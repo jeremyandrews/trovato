@@ -765,6 +765,21 @@ world plugin {
     // per-user records as a JSON array of UserExportData.
     export tap-user-export: func(user-json: string) -> string;
 
+    // Provider slot `mail.transport` (B315). Called only on a plugin the
+    // operator chose for the slot (`SLOT_MAIL_TRANSPORT`), never on any other.
+    // Slot taps are named `tap-slot-` plus the slot id with dots as dashes
+    // (`mail.transport` -> `tap-slot-mail-transport`; the bulk slot shares this
+    // tap and contract). The input is a JSON object with `"v": 1` and every field of the
+    // queued message (message_id, from_name, from_address, reply_to, to,
+    // subject, text, html, attachments [filename, content_type, base64 data],
+    // unsubscribe_url). The output is `{"result":"accepted"}`,
+    // `{"result":"temporary","message":...}` or `{"result":"permanent","message":...}`.
+    // `temporary` means the message was NOT accepted: the kernel may offer it to
+    // the next provider and retries it later. A provider unsure whether the far
+    // end took it must fail (trap or unreadable output), which is retried
+    // without falling over, so nothing is sent twice.
+    export tap-slot-mail-transport: func(message-json: string) -> string;
+
     // Account-recovery extension point (FR-7c). A plugin provides one or more
     // recovery *methods*; the kernel owns the *flow* (account binding, the flow
     // nonce, expiry, single-use, rate limiting). The opaque `recovery-json` is

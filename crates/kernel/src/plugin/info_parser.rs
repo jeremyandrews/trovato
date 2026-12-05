@@ -11,6 +11,14 @@ use std::path::Path;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
+/// The `[slots]` table of a plugin manifest.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct SlotsDecl {
+    /// Slot ids the plugin offers to fill, e.g. `["mail.transport"]`.
+    #[serde(default)]
+    pub provides: Vec<String>,
+}
+
 /// Plugin metadata parsed from `.info.toml`.
 #[derive(Debug, Clone, Deserialize)]
 pub struct PluginInfo {
@@ -72,6 +80,12 @@ pub struct PluginInfo {
     /// derived allowlist is known.
     #[serde(default)]
     pub record_types: Vec<RecordTypeDecl>,
+
+    /// Provider slots this plugin offers to fill (`[slots] provides`, B315).
+    /// Offering does nothing by itself: only the operator's setting puts a
+    /// plugin in a slot (`docs/design/slots.md`).
+    #[serde(default)]
+    pub slots: SlotsDecl,
 
     /// What `config export` and `config import` carry for this plugin
     /// (added by B92, after 0.105.0). See [`PluginConfigDecl`].
@@ -492,6 +506,9 @@ pub const KNOWN_TAPS: &[&str] = &[
     "tap_user_export",
     // Account recovery (FR-7c freeze gate — Story 4.5)
     "tap_account_recovery",
+    // Provider slot taps (B315): `tap_slot_` plus the slot id with dots as
+    // underscores. Called only on a plugin the operator chose for the slot.
+    "tap_slot_mail_transport",
     // AI governance
     "tap_ai_request",
     // Superseded by the three assistant taps below, which are dispatched.
@@ -698,6 +715,46 @@ impl PluginInfo {
                         KNOWN_HOST_INTERFACES.join(", ")
                     );
                 }
+            }
+        }
+
+        // Provider slots (B315): an offered slot must exist, the plugin must
+        // implement the slot's tap, and must not declare a host interface the
+        // slot forbids (a mail transport that also held `mail` could send
+        // through itself).
+        for id in &self.slots.provides {
+            let Some(def) = crate::slots::slot(id) else {
+                anyhow::bail!(
+                    "plugin '{}' offers unknown slot '{}'. Known slots: {}",
+                    self.name,
+                    id,
+                    crate::slots::SLOTS
+                        .iter()
+                        .map(|s| s.id)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                );
+            };
+            if !self.taps.implements.iter().any(|t| t == def.tap) {
+                anyhow::bail!(
+                    "plugin '{}' offers slot '{}' but does not implement {}",
+                    self.name,
+                    id,
+                    def.tap
+                );
+            }
+            if let Some(caps) = &self.capabilities
+                && let Some(bad) = caps
+                    .host_interfaces
+                    .iter()
+                    .find(|i| def.forbidden_interfaces.contains(&i.as_str()))
+            {
+                anyhow::bail!(
+                    "plugin '{}' offers slot '{}' and also declares the '{}' host interface, which a provider of that slot must not",
+                    self.name,
+                    id,
+                    bad
+                );
             }
         }
 
@@ -1501,6 +1558,7 @@ api_version = "1.2.3"
             migrations: super::MigrationConfig::default(),
             capabilities: None,
             record_types: vec![],
+            slots: Default::default(),
             config: Default::default(),
             vocabulary_owners: Vec::new(),
         }
@@ -1672,6 +1730,49 @@ host_interfaces = ["db", "not-a-real-interface"]
                 .to_string()
                 .contains("unknown host interface")
         );
+    }
+
+    fn slot_manifest(extra: &str, ifaces: &str) -> String {
+        format!(
+            r#"
+name = "pm"
+description = "d"
+version = "0.1.0"
+api_version = "0.106"
+{extra}
+[taps]
+implements = ["tap_slot_mail_transport"]
+[capabilities]
+host_interfaces = [{ifaces}]
+"#
+        )
+    }
+
+    #[test]
+    fn a_plugin_may_offer_a_slot_it_implements() {
+        let src = slot_manifest("[slots]\nprovides = [\"mail.transport\"]\n", "\"http\"");
+        // `[slots]` must come after top level keys, so put it last.
+        let src = src.replace("[slots]\nprovides = [\"mail.transport\"]\n", "")
+            + "[slots]\nprovides = [\"mail.transport\"]\n";
+        let info = PluginInfo::parse_str(&src, Path::new("pm.info.toml")).unwrap();
+        assert_eq!(info.slots.provides, vec!["mail.transport"]);
+    }
+
+    #[test]
+    fn a_plugin_offering_a_slot_and_the_mail_interface_is_refused() {
+        let src = slot_manifest("", "\"http\", \"mail\"")
+            + "[slots]\nprovides = [\"mail.transport\"]\n";
+        let e = PluginInfo::parse_str(&src, Path::new("pm.info.toml")).unwrap_err();
+        assert!(format!("{e:#}").contains("'mail' host interface"), "{e:#}");
+    }
+
+    #[test]
+    fn an_unknown_slot_or_a_missing_tap_is_refused() {
+        let src = slot_manifest("", "\"http\"") + "[slots]\nprovides = [\"mail.nothing\"]\n";
+        assert!(PluginInfo::parse_str(&src, Path::new("pm.info.toml")).is_err());
+        let src = "name=\"pm\"\ndescription=\"d\"\nversion=\"0.1.0\"\napi_version=\"0.106\"\n[slots]\nprovides=[\"mail.transport\"]\n";
+        let e = PluginInfo::parse_str(src, Path::new("pm.info.toml")).unwrap_err();
+        assert!(format!("{e:#}").contains("does not implement"), "{e:#}");
     }
 
     #[test]

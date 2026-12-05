@@ -51,6 +51,10 @@ pub struct TransportError {
     pub permanent: bool,
     /// What went wrong, for `mail_outbox.last_error`.
     pub message: String,
+    /// `true` when the transport is certain the message was not accepted, so a
+    /// chain may offer it to the next provider without sending it twice.
+    /// Meaningful only on a temporary failure; a permanent one ends a chain.
+    pub not_accepted: bool,
 }
 
 impl TransportError {
@@ -59,6 +63,16 @@ impl TransportError {
         Self {
             permanent: false,
             message: message.into(),
+            not_accepted: false,
+        }
+    }
+
+    /// A failure that may pass, and where the transport is certain the message
+    /// was not accepted (a chain may try the next provider).
+    pub fn temporary_not_accepted(message: impl Into<String>) -> Self {
+        Self {
+            not_accepted: true,
+            ..Self::temporary(message)
         }
     }
 
@@ -67,6 +81,7 @@ impl TransportError {
         Self {
             permanent: true,
             message: message.into(),
+            not_accepted: false,
         }
     }
 }
@@ -92,6 +107,17 @@ pub trait MailTransport: Send + Sync {
     /// when it has one, for `/metrics` and `/health`.
     fn breaker_state(&self) -> Option<&'static str> {
         None
+    }
+
+    /// Hand the message over and say who took it: `builtin`, or
+    /// `plugin:<machine name>`. The worker records it on the row.
+    async fn deliver(&self, message: &OutgoingMail) -> Result<String, TransportError> {
+        self.send(message).await.map(|()| self.sender_name())
+    }
+
+    /// How this transport names itself as a sender.
+    fn sender_name(&self) -> String {
+        "builtin".to_string()
     }
 }
 
@@ -226,6 +252,30 @@ pub fn build_message(mail: &OutgoingMail) -> Result<Message, TransportError> {
     message.map_err(|e| bad("message", &e))
 }
 
+/// Whether an SMTP failure leaves no doubt that the server did not accept the
+/// message: the connection or TLS never came up, the server asked for
+/// authentication, or it answered with a 4xx reply (RFC 5321 section 4.2.1: the
+/// command was not accepted and no action was taken). Anything else (an I/O
+/// error or timeout once the conversation had started, an unparseable reply)
+/// may have happened after the data went over, so a chain must not retry it
+/// elsewhere.
+fn smtp_certainly_not_accepted(
+    error: &lettre::transport::smtp::Error,
+    code: Option<&str>,
+) -> bool {
+    if code.is_some_and(|c| SMTP_AUTH_CODES.contains(&c)) || error.is_transient() || error.is_tls() {
+        return true;
+    }
+    // lettre does not expose its connection error kind; its Display begins
+    // with "Connection error" for a connect that failed and for nothing else.
+    !error.is_timeout()
+        && !error.is_client()
+        && !error.is_response()
+        && !error.is_transport_shutdown()
+        && error.status().is_none()
+        && error.to_string().starts_with("Connection error")
+}
+
 /// Sort an SMTP error into temporary or permanent.
 fn classify_smtp(error: &lettre::transport::smtp::Error) -> TransportError {
     let code = error.status().map(|c| c.to_string());
@@ -236,6 +286,8 @@ fn classify_smtp(error: &lettre::transport::smtp::Error) -> TransportError {
     let message = format!("SMTP: {error}");
     if permanent {
         TransportError::permanent(message)
+    } else if smtp_certainly_not_accepted(error, code.as_deref()) {
+        TransportError::temporary_not_accepted(message)
     } else {
         TransportError::temporary(message)
     }
@@ -266,7 +318,7 @@ impl MailTransport for SmtpTransport {
             .await;
         match outcome {
             Ok(result) => result,
-            Err(CircuitBreakerError::Open) => Err(TransportError::temporary(
+            Err(CircuitBreakerError::Open) => Err(TransportError::temporary_not_accepted(
                 "SMTP circuit breaker is open after repeated failures",
             )),
             Err(CircuitBreakerError::ServiceError(e)) => Err(e),

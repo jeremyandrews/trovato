@@ -755,6 +755,83 @@ pub enum RecoveryTapResult {
     },
 }
 
+// ---- Provider slot `mail.transport` (`tap_slot_mail_transport`, B315) --------
+//
+// A plugin the operator chose for the `mail.transport` slot receives one
+// message per call and answers with whether the far end took it.
+//
+//   #[plugin_tap]
+//   pub fn tap_slot_mail_transport(input: String) -> String { … }
+//
+// parse `input` as a [`MailTransportRequest`], answer a [`MailTransportResponse`]
+// serialized to JSON. The built in SMTP provider is held to the same contract.
+
+/// Wire version of the `mail.transport` request.
+pub const MAIL_TRANSPORT_REQUEST_VERSION: u32 = 1;
+
+/// One attachment of a [`MailTransportRequest`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MailTransportAttachment {
+    /// File name shown to the recipient.
+    pub filename: String,
+    /// MIME type.
+    pub content_type: String,
+    /// The file's bytes, base64 (standard alphabet, padded).
+    pub data: String,
+}
+
+/// Input to `tap_slot_mail_transport`: one fully resolved message.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MailTransportRequest {
+    /// Wire version, `1`.
+    pub v: u32,
+    /// `Message-ID` without angle brackets, stable across retries. Send it as
+    /// the message's `Message-ID` so a bounce report can name the queued row.
+    pub message_id: String,
+    /// Display name for `From`.
+    pub from_name: Option<String>,
+    /// `From` address.
+    pub from_address: String,
+    /// `Reply-To`, when there is one.
+    pub reply_to: Option<String>,
+    /// The one recipient.
+    pub to: String,
+    /// Subject line.
+    pub subject: String,
+    /// Plain text body.
+    pub text: String,
+    /// HTML alternative, when there is one.
+    pub html: Option<String>,
+    /// Files attached.
+    pub attachments: Vec<MailTransportAttachment>,
+    /// `List-Unsubscribe` target; set on bulk mail only.
+    pub unsubscribe_url: Option<String>,
+}
+
+/// Output of `tap_slot_mail_transport`, discriminated by `result`.
+///
+/// `temporary` means **the message was not accepted**: the kernel may offer it
+/// to the next provider of a chain and will retry it later. A provider that
+/// cannot be sure whether the far end took the message must not answer
+/// `temporary`; it should fail (trap or return unreadable output), which the
+/// kernel retries without trying another provider, so nothing is sent twice.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "result", rename_all = "snake_case")]
+pub enum MailTransportResponse {
+    /// The far end accepted the message for delivery.
+    Accepted,
+    /// Not accepted, and trying again later may work.
+    Temporary {
+        /// What went wrong, kept on the queued row.
+        message: String,
+    },
+    /// Not accepted, and trying again cannot help; the message is dropped.
+    Permanent {
+        /// What went wrong, kept on the queued row.
+        message: String,
+    },
+}
+
 /// Menu route definition returned by `tap_menu`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MenuDefinition {
