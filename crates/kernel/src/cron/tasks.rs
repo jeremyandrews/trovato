@@ -17,6 +17,7 @@ const ACCESSIBILITY_BACKFILL_BATCH: i64 = 500;
 
 /// Collection of cron tasks.
 pub struct CronTasks {
+    pub(crate) archive_worker: Option<services::data_export::ArchiveWorker>,
     pool: PgPool,
     files: Option<Arc<FileService>>,
     content_lock: Option<Arc<services::content_lock::ContentLockService>>,
@@ -78,6 +79,7 @@ impl CronTasks {
                 crate::system_log::DEFAULT_MAX_ROWS,
             ),
             update_check: None,
+            archive_worker: None,
         }
     }
 
@@ -95,6 +97,7 @@ impl CronTasks {
                 crate::system_log::DEFAULT_MAX_ROWS,
             ),
             update_check: None,
+            archive_worker: None,
         }
     }
 
