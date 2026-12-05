@@ -75,10 +75,18 @@ fn with_no_cron_key_every_key_is_refused() {
 #[test]
 fn the_old_default_set_explicitly_is_still_refused() {
     common::run_test(async {
-        let app = TestApp::with_config(|c| {
-            c.runtime.cron_key = Some("default-cron-key".to_string());
-        })
-        .await;
+        // `CRON_KEY=default-cron-key` in the environment, read the way the
+        // server reads it; the guard is gone before anything is awaited.
+        let resolved = {
+            let mut env = trovato_test_utils::env::EnvGuard::new();
+            env.set("CRON_KEY", "default-cron-key");
+            trovato_kernel::config::Config::from_env()
+                .expect("config resolves")
+                .runtime
+                .cron_key
+        };
+        assert_eq!(resolved, None, "the retired example value is no key");
+        let app = TestApp::with_config(move |c| c.runtime.cron_key = resolved).await;
         for key in ["default-cron-key", "anything"] {
             let (status, body) = post_cron(&app, key).await;
             assert_refused_as_disabled(status, &body);
