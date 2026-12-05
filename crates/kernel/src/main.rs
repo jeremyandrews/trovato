@@ -1434,12 +1434,12 @@ async fn run_server(log_receiver: system_log::SystemLogReceiver) -> Result<()> {
         }
     }
 
-    if let Some(worker) = message_worker {
-        if tokio::time::timeout_at(deadline, worker).await.is_err() {
-            warn!(
-                "The message worker did not stop in time; its claims return when their leases expire"
-            );
-        }
+    if let Some(worker) = message_worker
+        && tokio::time::timeout_at(deadline, worker).await.is_err()
+    {
+        warn!(
+            "The message worker did not stop in time; its claims return when their leases expire"
+        );
     }
 
     // Give background tasks a moment to finish their current iteration.

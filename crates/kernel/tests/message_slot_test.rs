@@ -333,6 +333,7 @@ fn number() -> String {
     format!("+4477{n:010}")
 }
 
+#[derive(sqlx::FromRow)]
 struct Row {
     status: String,
     attempts: i32,
@@ -346,36 +347,16 @@ struct Row {
 }
 
 async fn row(pool: &PgPool, id: i64) -> Row {
-    let r: (
-        String,
-        i32,
-        Option<String>,
-        Option<String>,
-        Option<String>,
-        Option<String>,
-        String,
-        String,
-        f64,
-    ) = sqlx::query_as(
-        "SELECT status, attempts, last_error, sent_via, provider_reference, sender, recipient, \
-                origin, EXTRACT(EPOCH FROM (next_attempt_at - now()))::float8 \
+    sqlx::query_as(
+        "SELECT status, attempts, last_error, sent_via, provider_reference AS reference, \
+                sender, recipient, origin, \
+                EXTRACT(EPOCH FROM (next_attempt_at - now()))::float8 AS wait \
          FROM message_outbox WHERE id = $1",
     )
     .bind(id)
     .fetch_one(pool)
     .await
-    .unwrap();
-    Row {
-        status: r.0,
-        attempts: r.1,
-        last_error: r.2,
-        sent_via: r.3,
-        reference: r.4,
-        sender: r.5,
-        recipient: r.6,
-        origin: r.7,
-        wait: r.8,
-    }
+    .unwrap()
 }
 
 async fn count(pool: &PgPool, tenant: Uuid) -> i64 {

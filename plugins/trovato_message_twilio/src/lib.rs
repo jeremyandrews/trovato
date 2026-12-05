@@ -187,7 +187,7 @@ fn send(request: &MessageSendRequest) -> Result<MessageSendResponse, String> {
     let http = HttpRequest::post(url, build_form(request, &from))
         .header("Content-Type", "application/x-www-form-urlencoded")
         .header("Accept", "application/json")
-        .header("Authorization", &basic_auth(&sid, &token))
+        .header("Authorization", basic_auth(&sid, &token))
         .timeout(20_000);
     match host::http_request(&http) {
         Ok(response) => Ok(map_response(response.status, &response.body)),
