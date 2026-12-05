@@ -5623,7 +5623,7 @@ fn search_statistics_and_assistant_conversations_stay_on_their_blog() {
             app.state
                 .search()
                 .analytics()
-                .record(&settings, &format!("{marker} gone"), 1)
+                .record(&settings, &format!("{marker} gone"), 1);
         })
         .await;
         app.state
