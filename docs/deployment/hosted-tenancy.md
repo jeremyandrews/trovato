@@ -55,6 +55,27 @@ until every server runs this release. Settings revisions
 (`config_revision`) carry the blog they belong to and are listed only on
 it.
 
+Part 5 gives each blog its own address and its own live routes. Every
+absolute URL a blog serves (its RSS and Atom feeds, its sitemap and the
+`Sitemap:` line of its `robots.txt`, the canonical and Open Graph links of
+its pages, and the item link in a comment notice) names the blog's own
+address, and its sitemap lists only its own items under its own aliases.
+See "Blog addresses" below. A gather saved on a blog's host (at
+`/admin/gather`, or through the API) is that blog's own: its routes, its
+feed and its `/gather/{id}` page serve on that blog only, and another blog
+can neither see, overwrite nor delete it. A gather saved on `NETWORK_HOST`,
+from the CLI or by a plugin is shared, as every gather was before: it serves
+on every blog, each listing its own content. Gather routes, feeds, plugin
+API routes and owned vocabulary routes are rebuilt when a gather is saved
+or deleted on any server, so a new route or feed serves without a restart:
+at once on the server that saved it, within one cache poll (250 ms) on the
+others, and within one gather reload (`CACHE_TTL_GATHER_QUERIES`) for a row
+written straight to the table. A server still running the previous release
+does not know which blog owns a gather and serves every gather on every blog
+(each listing its own content): during a rolling deploy, or after rolling
+back, do not save gathers on a blog's host until every server runs this
+release, or keep `host` mode off until then.
+
 What each cache, Redis key family, plugin storage call and job is:
 
 | Thing | Scope |
@@ -64,7 +85,8 @@ What each cache, Redis key family, plugin storage call and job is:
 | Field access cache | per blog, keyed `(blog, decision key)` |
 | Category and tag list caches | per blog, keyed `(blog, category)` |
 | Gather alias and distinct value caches | per blog, keyed `(blog, key)` |
-| Gather definitions cache | network wide (definitions are the network's) |
+| Gather definitions cache | network wide, holding each blog's own gathers beside the shared ones; a blog's own is served only on it (part 5) |
+| Gather routes, feeds, plugin API and owned vocabulary routes (`routes::live`) | one router for the shared gathers, and one per blog that owns gathers; rebuilt on a gather change (part 5) |
 | Redirect cache, navigation menu cache | per blog (part 3) |
 | User cache, content type registry, locale strings | network wide (accounts, types and translations are the network's) |
 | Theme stylesheet cache | per blog (themes part 3) |
@@ -83,8 +105,8 @@ What each cache, Redis key family, plugin storage call and job is:
 | Search index queue | network wide until the search part |
 
 Still shared between blogs until later parts land: plugin timers, the cron
-cycle itself, imports and the CLI (which write to the default blog); site
-address, feeds and the sitemap; search; blog roles; and the admin screen
+cycle itself, imports and the CLI (which write to the default blog);
+search; blog roles; and the admin screen
 for blog creation (the CLI is the only way to create a blog today). Do not point real traffic from several
 owners at one install in `host` mode until those parts land, even though
 resolution itself refuses an unrecognised host cleanly.
@@ -151,6 +173,34 @@ which DNS already tells them; it cannot cause a certificate to be issued.)
 Use `TENANT_RESOLUTION_METHOD=host` for a hosted network, never `header`:
 `header` trusts an `X-Tenant-ID` header from whoever sends it, and exists
 only for a proxy that sets it itself and strips it from clients.
+
+## Blog addresses
+
+A blog's address is the host of its primary domain (`tenant_domain` with
+`is_primary`), which `trovato blog create` sets to
+`{machine_name}.{BASE_DOMAIN}`. A blog with no primary domain uses its first
+domain: the oldest, then the first by name. The scheme, and a port when
+`SITE_URL` names one, come from `SITE_URL`: with
+`SITE_URL=https://network.example` a blog whose primary domain is
+`jibnotes.trovato.blog` links to `https://jibnotes.trovato.blog/...`, and
+with `SITE_URL=http://localhost:3000` (a development network) to
+`http://jibnotes.localhost:3000/...`.
+
+The address comes from the in-memory domain map, the same one resolution
+reads, so it costs no query, and it never comes from the request's `Host`
+header: a blog reached on a custom domain still links to its primary
+domain. Make the custom domain primary to link to it instead.
+
+These stay on `SITE_URL`, the network's address, on every blog: password
+reset, account verification and unsubscribe links in mail (accounts are the
+network's), the links in group invitation mail, and the WebAuthn relying
+party. Passkeys therefore work on `SITE_URL`'s own host only: the relying
+party's ID is that host and its origin is exactly `SITE_URL`
+(`services/webauthn.rs` `build_webauthn`, which allows no subdomains), so a
+passkey ceremony started on a blog's host, a subdomain of `BASE_DOMAIN` or
+a custom domain, fails the origin check. A user with a passkey signs in on
+the network's host (`SITE_URL`, normally `NETWORK_HOST`). A single site,
+and `NETWORK_HOST`, use `SITE_URL` exactly as before.
 
 ## Creating a blog
 

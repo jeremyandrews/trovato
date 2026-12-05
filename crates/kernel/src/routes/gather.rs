@@ -772,7 +772,7 @@ pub async fn execute_and_render(
     super::helpers::inject_site_context(state, session, &mut context, base_path).await;
     if !params.feeds.is_empty() {
         let mut feeds = params.feeds.clone();
-        feeds.extend(state.feed_links().iter().cloned());
+        feeds.extend(state.feeds().links.iter().cloned());
         context.insert("feeds", &feeds);
     }
 

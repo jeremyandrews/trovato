@@ -147,10 +147,11 @@ pub const PER_BLOG_TABLES: &[&str] = &[
 
 /// Kernel tables whose rows name their blog in `tenant_id` but which no
 /// plugin reads by blog: the job queue (`NULL` for a network wide job) and
-/// the settings revisions. A plugin's own SQL over them names no blog, so
-/// on a blog host it is refused, as over [`PER_BLOG_TABLES`]; a plugin
-/// reaches its jobs through the `queue` host interface.
-pub const BLOG_TAGGED_TABLES: &[&str] = &["plugin_queue", "config_revision"];
+/// the settings revisions, and the gather definitions (`NULL` for a shared
+/// gather, hosted tenancy part 5). A plugin's own SQL over them names no
+/// blog, so on a blog host it is refused, as over [`PER_BLOG_TABLES`]; a
+/// plugin reaches its jobs through the `queue` host interface.
+pub const BLOG_TAGGED_TABLES: &[&str] = &["plugin_queue", "config_revision", "gather_query"];
 
 /// Whether a plugin's own SQL over `table` is refused on a blog host: a
 /// per blog table ([`PER_BLOG_TABLES`]) or one whose rows name their blog
@@ -229,10 +230,67 @@ pub fn sql_filter_shared(column: &str) -> String {
     }
 }
 
+/// The base URL, with no trailing slash, that a blog's absolute links name
+/// (hosted tenancy part 5): `site_url` (the network's `SITE_URL`) as it is
+/// when `address` is `None`, which is every request of a single site and of
+/// the network host; otherwise `address` (the blog's stored primary domain,
+/// never a request's `Host`) under `site_url`'s scheme and explicit port.
+///
+/// A `site_url` that does not parse gives `https`, the scheme a public blog
+/// is served on.
+pub fn base_url_for<'a>(site_url: &'a str, address: Option<&str>) -> std::borrow::Cow<'a, str> {
+    let Some(host) = address else {
+        return std::borrow::Cow::Borrowed(site_url.trim_end_matches('/'));
+    };
+    let parsed = url::Url::parse(site_url.trim()).ok();
+    let scheme = parsed.as_ref().map_or("https", |url| url.scheme());
+    std::borrow::Cow::Owned(match parsed.as_ref().and_then(url::Url::port) {
+        Some(port) => format!("{scheme}://{host}:{port}"),
+        None => format!("{scheme}://{host}"),
+    })
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_plugins_sql_over_blog_owned_gathers_is_refused_on_a_blog_host() {
+        assert!(is_refused_on_blog_host("gather_query"));
+    }
+
+    #[test]
+    fn the_default_tenants_base_url_is_exactly_site_url() {
+        for site_url in [
+            "https://example.com",
+            "http://localhost:3000",
+            "http://192.0.2.7:8080",
+        ] {
+            assert_eq!(base_url_for(site_url, None), site_url);
+        }
+        // A trailing slash is dropped, as the feeds and sitemap always did.
+        assert_eq!(
+            base_url_for("https://example.com/", None),
+            "https://example.com"
+        );
+    }
+
+    #[test]
+    fn a_blogs_base_url_is_its_address_under_the_networks_scheme_and_port() {
+        assert_eq!(
+            base_url_for("https://network.example", Some("a.example")),
+            "https://a.example"
+        );
+        assert_eq!(
+            base_url_for("http://localhost:3000/", Some("a.localhost")),
+            "http://a.localhost:3000"
+        );
+        assert_eq!(
+            base_url_for("nonsense", Some("a.example")),
+            "https://a.example"
+        );
+    }
 
     #[test]
     fn outside_a_scope_nothing_is_filtered() {

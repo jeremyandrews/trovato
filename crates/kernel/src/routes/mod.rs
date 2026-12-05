@@ -70,6 +70,7 @@ pub mod image_style;
 pub mod install;
 pub mod item;
 pub mod item_form;
+pub mod live;
 pub mod lock;
 pub mod mail_preference;
 pub mod mail_webhook;
