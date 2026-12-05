@@ -428,6 +428,24 @@ impl SiteConfig {
         Ok(result.rows_affected() > 0)
     }
 
+    /// [`Self::delete`] on `executor` (a transaction the caller commits),
+    /// without telling the other servers: the caller bumps
+    /// `CacheKind::SiteConfig` (see [`bump_for_key`]) and purges once the
+    /// write has committed, as [`Self::set_in`] documents. Default tenant.
+    pub(crate) async fn delete_in<'e, E: sqlx::PgExecutor<'e>>(
+        executor: E,
+        key: &str,
+    ) -> Result<bool> {
+        let result = sqlx::query("DELETE FROM site_config WHERE key = $1 AND tenant_id = $2")
+            .bind(key)
+            .bind(crate::models::tenant::DEFAULT_TENANT_ID)
+            .execute(executor)
+            .await
+            .context("failed to delete site config")?;
+
+        Ok(result.rows_affected() > 0)
+    }
+
     pub async fn is_installed(pool: &PgPool) -> Result<bool> {
         let value = Self::get(pool, "installed").await?;
         Ok(value.map(|v| v.as_bool().unwrap_or(false)).unwrap_or(false))
