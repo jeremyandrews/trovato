@@ -60,10 +60,12 @@ pub fn build_body(request: &MailTransportRequest, stream: &str) -> Value {
         Some(name) if !name.is_empty() => format!("{} <{}>", quoted(name), request.from_address),
         _ => request.from_address.clone(),
     };
-    let mut headers = vec![json!({"Name": "Message-ID", "Value": format!("<{}>", request.message_id)})];
+    let mut headers =
+        vec![json!({"Name": "Message-ID", "Value": format!("<{}>", request.message_id)})];
     if let Some(url) = &request.unsubscribe_url {
         headers.push(json!({"Name": "List-Unsubscribe", "Value": format!("<{url}>")}));
-        headers.push(json!({"Name": "List-Unsubscribe-Post", "Value": "List-Unsubscribe=One-Click"}));
+        headers
+            .push(json!({"Name": "List-Unsubscribe-Post", "Value": "List-Unsubscribe=One-Click"}));
     }
     let mut body = json!({
         "From": from,
@@ -211,7 +213,12 @@ mod tests {
         assert_eq!(b["Attachments"][0]["Content"], "aGk=");
         assert_eq!(b["Attachments"][0]["ContentType"], "text/plain");
         let headers = b["Headers"].as_array().unwrap();
-        let find = |n: &str| headers.iter().find(|h| h["Name"] == n).map(|h| h["Value"].clone());
+        let find = |n: &str| {
+            headers
+                .iter()
+                .find(|h| h["Name"] == n)
+                .map(|h| h["Value"].clone())
+        };
         assert_eq!(find("Message-ID").unwrap(), "<outbox-9@blog.test>");
         assert_eq!(find("List-Unsubscribe").unwrap(), "<https://blog.test/u/x>");
         assert!(find("List-Unsubscribe-Post").is_some());
@@ -258,7 +265,10 @@ mod tests {
         for status in [401, 429, 500, 502, 503] {
             assert!(
                 matches!(
-                    map_response(status, r#"{"ErrorCode":10,"Message":"Bad or missing token"}"#),
+                    map_response(
+                        status,
+                        r#"{"ErrorCode":10,"Message":"Bad or missing token"}"#
+                    ),
                     MailTransportResponse::Temporary { .. }
                 ),
                 "{status}"
@@ -271,7 +281,10 @@ mod tests {
         for code in [300, 406, 411] {
             let body = format!(r#"{{"ErrorCode":{code},"Message":"refused"}}"#);
             assert!(
-                matches!(map_response(422, &body), MailTransportResponse::Permanent { .. }),
+                matches!(
+                    map_response(422, &body),
+                    MailTransportResponse::Permanent { .. }
+                ),
                 "{code}"
             );
         }
@@ -282,7 +295,10 @@ mod tests {
         for code in [400, 401, 405] {
             let body = format!(r#"{{"ErrorCode":{code},"Message":"signature"}}"#);
             assert!(
-                matches!(map_response(422, &body), MailTransportResponse::Temporary { .. }),
+                matches!(
+                    map_response(422, &body),
+                    MailTransportResponse::Temporary { .. }
+                ),
                 "{code}"
             );
         }

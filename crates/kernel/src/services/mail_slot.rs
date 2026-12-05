@@ -76,10 +76,7 @@ impl PluginMailTransport {
             plugin: plugin.to_string(),
             dispatcher,
             services,
-            breaker: CircuitBreaker::new(
-                format!("mail_slot_{plugin}"),
-                BreakerConfig::default(),
-            ),
+            breaker: CircuitBreaker::new(format!("mail_slot_{plugin}"), BreakerConfig::default()),
         }
     }
 
@@ -449,7 +446,10 @@ mod tests {
 
     #[tokio::test]
     async fn a_certain_refusal_falls_over_and_the_acceptor_is_recorded() {
-        let a = Scripted::new("plugin:a", Err(TransportError::temporary_not_accepted("503")));
+        let a = Scripted::new(
+            "plugin:a",
+            Err(TransportError::temporary_not_accepted("503")),
+        );
         let b = Scripted::new("builtin", Ok(()));
         let sender = chain(&[&a, &b]).deliver(&mail(None)).await.unwrap();
         assert_eq!(sender, "builtin");
@@ -476,11 +476,20 @@ mod tests {
 
     #[tokio::test]
     async fn every_provider_refusing_is_one_temporary_failure_naming_each() {
-        let a = Scripted::new("plugin:a", Err(TransportError::temporary_not_accepted("503")));
-        let b = Scripted::new("builtin", Err(TransportError::temporary_not_accepted("down")));
+        let a = Scripted::new(
+            "plugin:a",
+            Err(TransportError::temporary_not_accepted("503")),
+        );
+        let b = Scripted::new(
+            "builtin",
+            Err(TransportError::temporary_not_accepted("down")),
+        );
         let e = chain(&[&a, &b]).deliver(&mail(None)).await.unwrap_err();
         assert!(!e.permanent);
-        assert!(e.message.contains("plugin:a") && e.message.contains("builtin"), "{e}");
+        assert!(
+            e.message.contains("plugin:a") && e.message.contains("builtin"),
+            "{e}"
+        );
     }
 
     #[tokio::test]
@@ -492,7 +501,10 @@ mod tests {
             Arc::clone(&bulk) as Arc<dyn MailTransport>,
         );
         assert_eq!(routed.deliver(&mail(None)).await.unwrap(), "main");
-        assert_eq!(routed.deliver(&mail(Some("https://u"))).await.unwrap(), "bulk");
+        assert_eq!(
+            routed.deliver(&mail(Some("https://u"))).await.unwrap(),
+            "bulk"
+        );
         assert_eq!((main.calls(), bulk.calls()), (1, 1));
     }
 

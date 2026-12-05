@@ -19,7 +19,13 @@ use trovato_kernel::state::AppState;
 const POSTMARK: &str = "trovato_mail_postmark";
 
 /// Tests that flip the plugin's stored status take turns.
-static STATUS_TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+static STATUS_TURN: std::sync::LazyLock<std::sync::Arc<tokio::sync::Mutex<()>>> =
+    std::sync::LazyLock::new(|| std::sync::Arc::new(tokio::sync::Mutex::new(())));
+
+/// Take the turn, and keep it until this test's cleanups have run.
+async fn take_turn() {
+    common::hold_until_cleanup(STATUS_TURN.clone().lock_owned().await);
+}
 
 fn choice(value: &'static str) -> SlotChoices {
     SlotChoices::from_settings(|k| (k == "SLOT_MAIL_TRANSPORT").then(|| value.to_string())).unwrap()
@@ -69,7 +75,7 @@ async fn store_status(app: &TestApp, enabled: bool) {
 #[test]
 fn startup_refuses_a_plugin_that_is_not_enabled() {
     run_test(async {
-        let _turn = STATUS_TURN.lock().await;
+        take_turn().await;
         let app = shared_app().await;
         store_status(app, false).await;
         let why = start_with(choice("plugin:trovato_mail_postmark"))
@@ -84,7 +90,7 @@ fn startup_refuses_a_plugin_that_is_not_enabled() {
 #[test]
 fn startup_refuses_a_plugin_that_is_not_installed() {
     run_test(async {
-        let _turn = STATUS_TURN.lock().await;
+        take_turn().await;
         let why = start_with(choice("plugin:no_such_plugin_b315"))
             .await
             .unwrap_err();
@@ -97,7 +103,7 @@ fn startup_refuses_a_plugin_that_is_not_installed() {
 #[test]
 fn startup_refuses_an_enabled_plugin_that_does_not_declare_the_slot() {
     run_test(async {
-        let _turn = STATUS_TURN.lock().await;
+        take_turn().await;
         let app = shared_app().await;
         app.ensure_plugin_enabled("trovato_redirects").await;
         let why = start_with(choice("plugin:trovato_redirects"))
@@ -112,7 +118,7 @@ fn startup_refuses_an_enabled_plugin_that_does_not_declare_the_slot() {
 #[test]
 fn startup_accepts_the_enabled_plugin_that_declares_the_slot() {
     run_test(async {
-        let _turn = STATUS_TURN.lock().await;
+        take_turn().await;
         let app = shared_app().await;
         store_status(app, true).await;
         start_with(choice("plugin:trovato_mail_postmark"))
@@ -124,7 +130,7 @@ fn startup_accepts_the_enabled_plugin_that_declares_the_slot() {
 #[test]
 fn the_cli_refuses_to_disable_the_plugin_filling_a_slot() {
     run_test(async {
-        let _turn = STATUS_TURN.lock().await;
+        take_turn().await;
         let app = shared_app().await;
         store_status(app, true).await;
         let slots = choice("plugin:trovato_mail_postmark,builtin");
@@ -151,15 +157,15 @@ fn the_cli_refuses_to_disable_the_plugin_filling_a_slot() {
 #[test]
 fn the_admin_refuses_to_disable_the_plugin_filling_a_slot() {
     run_test(async {
-        let _turn = STATUS_TURN.lock().await;
+        take_turn().await;
         let shared = shared_app().await;
         store_status(shared, true).await;
         let app = TestApp::with_config(|c| {
-            c.slots =
-                SlotChoices::from_settings(|k| {
-                    (k == "SLOT_MAIL_TRANSPORT").then(|| "plugin:trovato_mail_postmark".to_string())
-                })
-                .unwrap();
+            c.plugins_dirs = vec![common::project_root().join("plugins")];
+            c.slots = SlotChoices::from_settings(|k| {
+                (k == "SLOT_MAIL_TRANSPORT").then(|| "plugin:trovato_mail_postmark".to_string())
+            })
+            .unwrap();
         })
         .await;
         let cookies = app

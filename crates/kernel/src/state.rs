@@ -623,16 +623,18 @@ impl AppState {
         // a slot but was not chosen loads as usual and its slot tap is never
         // called; say so once, so an operator sees an unchosen provider.
         crate::slots::check_providers(&config.slots, |name| {
-            discovered.get(name).map(|(info, _)| crate::slots::ProviderFacts {
-                enabled: enabled_set.contains(name),
-                provides: info.slots.provides.clone(),
-                implements: info.taps.implements.clone(),
-                host_interfaces: info
-                    .capabilities
-                    .as_ref()
-                    .map(|c| c.host_interfaces.clone())
-                    .unwrap_or_default(),
-            })
+            discovered
+                .get(name)
+                .map(|(info, _)| crate::slots::ProviderFacts {
+                    enabled: enabled_set.contains(name),
+                    provides: info.slots.provides.clone(),
+                    implements: info.taps.implements.clone(),
+                    host_interfaces: info
+                        .capabilities
+                        .as_ref()
+                        .map(|c| c.host_interfaces.clone())
+                        .unwrap_or_default(),
+                })
         })
         .map_err(|e| anyhow::anyhow!("{e}"))?;
         for (name, (info, _)) in &discovered {

@@ -1760,8 +1760,8 @@ host_interfaces = [{ifaces}]
 
     #[test]
     fn a_plugin_offering_a_slot_and_the_mail_interface_is_refused() {
-        let src = slot_manifest("", "\"http\", \"mail\"")
-            + "[slots]\nprovides = [\"mail.transport\"]\n";
+        let src =
+            slot_manifest("", "\"http\", \"mail\"") + "[slots]\nprovides = [\"mail.transport\"]\n";
         let e = PluginInfo::parse_str(&src, Path::new("pm.info.toml")).unwrap_err();
         assert!(format!("{e:#}").contains("'mail' host interface"), "{e:#}");
     }

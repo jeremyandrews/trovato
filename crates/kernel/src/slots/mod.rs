@@ -427,7 +427,10 @@ mod tests {
 
     #[test]
     fn the_setting_name_follows_the_id() {
-        assert_eq!(slot(MAIL_TRANSPORT).unwrap().setting(), "SLOT_MAIL_TRANSPORT");
+        assert_eq!(
+            slot(MAIL_TRANSPORT).unwrap().setting(),
+            "SLOT_MAIL_TRANSPORT"
+        );
         assert_eq!(
             slot(MAIL_TRANSPORT_BULK).unwrap().setting(),
             "SLOT_MAIL_TRANSPORT_BULK"
@@ -445,10 +448,7 @@ mod tests {
                 def.id
             );
         }
-        assert_eq!(
-            slot(MAIL_TRANSPORT).unwrap().tap,
-            "tap_slot_mail_transport"
-        );
+        assert_eq!(slot(MAIL_TRANSPORT).unwrap().tap, "tap_slot_mail_transport");
     }
 
     fn env(pairs: &'static [(&'static str, &'static str)]) -> impl Fn(&str) -> Option<String> {
@@ -500,7 +500,12 @@ mod tests {
 
     #[test]
     fn a_good_provider_passes_the_startup_check() {
-        let f = facts(true, &["mail.transport"], &["tap_slot_mail_transport"], &["http"]);
+        let f = facts(
+            true,
+            &["mail.transport"],
+            &["tap_slot_mail_transport"],
+            &["http"],
+        );
         check_providers(&SlotChoices::default(), |_| None).unwrap();
         // Offering the main slot also fills bulk, which shares its contract.
         check_providers(&chosen(), |_| Some(f.clone())).unwrap();
@@ -513,9 +518,15 @@ mod tests {
         let cases: Vec<(Option<ProviderFacts>, &str)> = vec![
             (None, "not installed"),
             (Some(facts(false, &both, &tap, &[])), "not enabled"),
-            (Some(facts(true, &[], &tap, &[])), "does not declare the slot"),
+            (
+                Some(facts(true, &[], &tap, &[])),
+                "does not declare the slot",
+            ),
             (Some(facts(true, &both, &[], &[])), "does not implement"),
-            (Some(facts(true, &both, &tap, &["mail"])), "'mail' host interface"),
+            (
+                Some(facts(true, &both, &tap, &["mail"])),
+                "'mail' host interface",
+            ),
         ];
         for (f, reason) in cases {
             let e = check_providers(&chosen(), |_| f.clone()).unwrap_err();
@@ -567,10 +578,8 @@ mod tests {
         let r: Option<Result<i32, &str>> =
             run_chain(&[1, 1], |_| async { Step::FallOver("down") }).await;
         assert_eq!(r, Some(Err("down")));
-        let r: Option<Result<i32, &str>> = run_chain::<i32, i32, &str, _, _>(&[], |_| async {
-            Step::Done(0)
-        })
-        .await;
+        let r: Option<Result<i32, &str>> =
+            run_chain::<i32, i32, &str, _, _>(&[], |_| async { Step::Done(0) }).await;
         assert_eq!(r, None);
     }
 
@@ -578,8 +587,7 @@ mod tests {
     #[tokio::test]
     async fn an_all_slot_asks_every_provider_and_the_slot_folds() {
         let providers = ["clean", "infected", "clean"];
-        let answers = ask_all(&providers, |p| async move { p })
-        .await;
+        let answers = ask_all(&providers, |p| async move { p }).await;
         assert_eq!(answers.len(), 3, "every provider is asked");
         assert_eq!(answers[1].0, "infected");
         let refused = answers.iter().any(|(_, a)| *a == "infected");

@@ -51,7 +51,8 @@ fn plugins_dir() -> PathBuf {
 
 /// The Postmark plugin reads its settings from `site_config`, which every test
 /// shares, so tests that use it take turns.
-static POSTMARK_TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+static POSTMARK_TURN: std::sync::LazyLock<Arc<tokio::sync::Mutex<()>>> =
+    std::sync::LazyLock::new(|| Arc::new(tokio::sync::Mutex::new(())));
 
 /// Both plugins loaded once, as the kernel loads them.
 fn dispatcher() -> Arc<TapDispatcher> {
@@ -70,9 +71,8 @@ fn dispatcher() -> Arc<TapDispatcher> {
 
 fn plugin_transport(plugin: &str, db: &PgPool) -> Arc<PluginMailTransport> {
     let dispatcher = dispatcher();
-    let services =
-        RequestServices::for_background(db.clone(), None, None, reqwest::Client::new())
-            .with_plugin_runtime(Arc::clone(dispatcher.runtime()));
+    let services = RequestServices::for_background(db.clone(), None, None, reqwest::Client::new())
+        .with_plugin_runtime(Arc::clone(dispatcher.runtime()));
     Arc::new(PluginMailTransport::new(plugin, dispatcher, services))
 }
 
@@ -238,7 +238,10 @@ struct Switchable {
 
 #[async_trait]
 impl MailTransport for Switchable {
-    async fn send(&self, mail: &OutgoingMail) -> Result<(), trovato_kernel::services::mail_transport::TransportError> {
+    async fn send(
+        &self,
+        mail: &OutgoingMail,
+    ) -> Result<(), trovato_kernel::services::mail_transport::TransportError> {
         self.pick().send(mail).await
     }
     fn breaker_state(&self) -> Option<&'static str> {
@@ -271,8 +274,14 @@ impl SmtpBackend {
             sink: tokio::sync::Mutex::new(None),
             transport: Arc::new(Switchable {
                 live: SmtpTransport::new("127.0.0.1", port, None, None, "none").unwrap(),
-                dead: SmtpTransport::new("127.0.0.1", SmtpSink::free_port().await, None, None, "none")
-                    .unwrap(),
+                dead: SmtpTransport::new(
+                    "127.0.0.1",
+                    SmtpSink::free_port().await,
+                    None,
+                    None,
+                    "none",
+                )
+                .unwrap(),
                 down: std::sync::atomic::AtomicBool::new(false),
             }),
             all: Mutex::default(),
@@ -336,19 +345,19 @@ impl Backend for SmtpBackend {
 struct PostmarkBackend {
     mock: MockPostmark,
     transport: Arc<PluginMailTransport>,
-    _turn: tokio::sync::MutexGuard<'static, ()>,
 }
 
 impl PostmarkBackend {
     async fn new(db: &PgPool) -> Self {
-        let turn = POSTMARK_TURN.lock().await;
+        // Held until this test's cleanups have run, so the next test's
+        // variables are not deleted by this one's cleanup.
+        common::hold_until_cleanup(POSTMARK_TURN.clone().lock_owned().await);
         let mock = MockPostmark::start().await;
         set_variable(db, "server_token", "test-token-not-real").await;
         set_variable(db, "api_url", &mock.url()).await;
         Self {
             mock,
             transport: plugin_transport(POSTMARK, db),
-            _turn: turn,
         }
     }
 }
@@ -367,7 +376,9 @@ impl Backend for PostmarkBackend {
     async fn arrange(&self, outcome: Outcome) -> String {
         match outcome {
             Outcome::Accepted => self.mock.answer_with(200, OK_BODY),
-            Outcome::Temporary => self.mock.answer_with(503, r#"{"ErrorCode":100,"Message":"maintenance"}"#),
+            Outcome::Temporary => self
+                .mock
+                .answer_with(503, r#"{"ErrorCode":100,"Message":"maintenance"}"#),
             Outcome::Permanent => self
                 .mock
                 .answer_with(422, r#"{"ErrorCode":406,"Message":"Inactive recipient"}"#),
@@ -474,10 +485,7 @@ fn full_mail_as(to: &str, bulk: bool, subject: &str) -> NewMail {
 }
 
 /// `(status, attempts, last_error, sent_via, seconds until the next attempt)`.
-async fn row(
-    pool: &PgPool,
-    id: i64,
-) -> (String, i32, Option<String>, Option<String>, f64) {
+async fn row(pool: &PgPool, id: i64) -> (String, i32, Option<String>, Option<String>, f64) {
     sqlx::query_as(
         "SELECT status, attempts, last_error, sent_via, \
                 EXTRACT(EPOCH FROM (next_attempt_at - now()))::float8 \
@@ -504,8 +512,8 @@ async fn contract_suite(db: &PgPool, backend: &dyn Backend) {
         .unwrap()
         .unwrap();
     let stats = worker.drain().await.unwrap();
-    assert_eq!(stats.sent, 1, "{name}: {stats:?}");
-    let (status, _, _, sent_via, _) = row(db, id).await;
+    let (status, _, error, sent_via, _) = row(db, id).await;
+    assert_eq!(stats.sent, 1, "{name}: {stats:?} {error:?}");
     assert_eq!(status, "sent", "{name}");
     assert_eq!(sent_via.as_deref(), Some(backend.sender()), "{name}");
     let seen = backend.seen(&to);
@@ -541,7 +549,10 @@ async fn contract_suite(db: &PgPool, backend: &dyn Backend) {
     let (status, attempts, error, sent_via, wait) = row(db, id).await;
     assert_eq!(status, "queued", "{name}");
     assert_eq!(attempts, 1, "{name}");
-    assert!(wait > 0.0, "{name}: backoff, not an immediate retry ({wait})");
+    assert!(
+        wait > 0.0,
+        "{name}: backoff, not an immediate retry ({wait})"
+    );
     assert!(error.is_some(), "{name}: the reason is kept");
     assert_eq!(sent_via, None, "{name}");
 
@@ -621,14 +632,24 @@ fn a_misbehaving_plugin_is_a_temporary_failure_and_trips_its_breaker() {
         for subject in ["trap", "garbage", "unknown"] {
             let e = transport.deliver(&outgoing(subject)).await.unwrap_err();
             assert!(!e.permanent, "{subject}: {e}");
-            assert!(!e.not_accepted, "{subject}: ambiguous, so no fall over: {e}");
-            assert!(e.message.contains(FAULTY), "{subject}: names the plugin: {e}");
+            assert!(
+                !e.not_accepted,
+                "{subject}: ambiguous, so no fall over: {e}"
+            );
+            assert!(
+                e.message.contains(FAULTY),
+                "{subject}: names the plugin: {e}"
+            );
         }
         assert_eq!(transport.breaker_state(), Some("closed"));
         for _ in 0..3 {
             transport.deliver(&outgoing("trap")).await.unwrap_err();
         }
-        assert_eq!(transport.breaker_state(), Some("open"), "five failures open it");
+        assert_eq!(
+            transport.breaker_state(),
+            Some("open"),
+            "five failures open it"
+        );
         // Open: the plugin is not called, and the refusal is certain.
         let e = transport.deliver(&outgoing("accepted")).await.unwrap_err();
         assert!(e.not_accepted && !e.permanent, "{e}");
@@ -716,7 +737,11 @@ fn a_chain_falls_over_only_when_the_first_provider_is_certain_it_refused() {
         assert_eq!(stats.sent, 1, "{stats:?}");
         let (status, _, _, sent_via, _) = row(&app.db, id).await;
         assert_eq!(status, "sent");
-        assert_eq!(sent_via.as_deref(), Some("builtin"), "SMTP is the recorded sender");
+        assert_eq!(
+            sent_via.as_deref(),
+            Some("builtin"),
+            "SMTP is the recorded sender"
+        );
         assert_eq!(postmark.seen(&to).len(), 1, "Postmark was asked first");
         assert_eq!(smtp.seen(&to).len(), 1, "SMTP sent it once");
 
@@ -872,12 +897,8 @@ fn with_no_slot_setting_mail_goes_through_smtp_alone() {
     run_test(async {
         let app = shared_app().await;
         let dispatcher = dispatcher();
-        let services = RequestServices::for_background(
-            app.db.clone(),
-            None,
-            None,
-            reqwest::Client::new(),
-        );
+        let services =
+            RequestServices::for_background(app.db.clone(), None, None, reqwest::Client::new());
         let smtp: Arc<dyn MailTransport> =
             Arc::new(SmtpTransport::new("127.0.0.1", 1, None, None, "none").unwrap());
         let built = trovato_kernel::services::mail_slot::build_transport(
@@ -911,22 +932,24 @@ fn the_bulk_setting_routes_bulk_mail_and_unset_follows_the_main_chain() {
         let smtp = SmtpBackend::new().await;
         smtp.arrange(Outcome::Accepted).await;
         let dispatcher = dispatcher();
-        let services = RequestServices::for_background(
-            app.db.clone(),
-            None,
-            None,
-            reqwest::Client::new(),
-        )
-        .with_plugin_runtime(Arc::clone(dispatcher.runtime()));
+        let services =
+            RequestServices::for_background(app.db.clone(), None, None, reqwest::Client::new())
+                .with_plugin_runtime(Arc::clone(dispatcher.runtime()));
 
         for (settings, bulk_via_smtp) in [
             (
-                &[("SLOT_MAIL_TRANSPORT", "plugin:trovato_mail_postmark,builtin")][..],
+                &[(
+                    "SLOT_MAIL_TRANSPORT",
+                    "plugin:trovato_mail_postmark,builtin",
+                )][..],
                 false,
             ),
             (
                 &[
-                    ("SLOT_MAIL_TRANSPORT", "plugin:trovato_mail_postmark,builtin"),
+                    (
+                        "SLOT_MAIL_TRANSPORT",
+                        "plugin:trovato_mail_postmark,builtin",
+                    ),
                     ("SLOT_MAIL_TRANSPORT_BULK", "builtin"),
                 ][..],
                 true,
@@ -946,8 +969,12 @@ fn the_bulk_setting_routes_bulk_mail_and_unset_follows_the_main_chain() {
             postmark.arrange(Outcome::Accepted).await;
             let plain = format!("plain-{}@b315.example.test", Uuid::now_v7().simple());
             let list = format!("list-{}@b315.example.test", Uuid::now_v7().simple());
-            mail.queue_now(full_mail(&plain, false).tenant(tenant)).await.unwrap();
-            mail.queue_now(full_mail(&list, true).tenant(tenant)).await.unwrap();
+            mail.queue_now(full_mail(&plain, false).tenant(tenant))
+                .await
+                .unwrap();
+            mail.queue_now(full_mail(&list, true).tenant(tenant))
+                .await
+                .unwrap();
             assert_eq!(worker.drain().await.unwrap().sent, 2);
             assert_eq!(postmark.seen(&plain).len(), 1, "plain mail: main chain");
             assert_eq!(smtp.seen(&plain).len(), 0);

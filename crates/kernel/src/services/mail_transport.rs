@@ -259,11 +259,9 @@ pub fn build_message(mail: &OutgoingMail) -> Result<Message, TransportError> {
 /// error or timeout once the conversation had started, an unparseable reply)
 /// may have happened after the data went over, so a chain must not retry it
 /// elsewhere.
-fn smtp_certainly_not_accepted(
-    error: &lettre::transport::smtp::Error,
-    code: Option<&str>,
-) -> bool {
-    if code.is_some_and(|c| SMTP_AUTH_CODES.contains(&c)) || error.is_transient() || error.is_tls() {
+fn smtp_certainly_not_accepted(error: &lettre::transport::smtp::Error, code: Option<&str>) -> bool {
+    if code.is_some_and(|c| SMTP_AUTH_CODES.contains(&c)) || error.is_transient() || error.is_tls()
+    {
         return true;
     }
     // lettre does not expose its connection error kind; its Display begins
