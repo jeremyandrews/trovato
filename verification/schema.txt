@@ -12,6 +12,6 @@ struct Standing: membership roles
 struct GroupStanding: group_type standing
 tagged GroupAccessFacts.unreadable:
 tagged GroupAccessFacts.read: own_type own_standing listed_as_content groups
-enum PluginVerdict: grant deny neutral
+enum PluginVerdict: grant grant_unpublished deny neutral
 enum AccessStep: bypass stage_missing internal_stage_anonymous group_unreadable group_allow group_deny published_fast_path plugin_deny plugin_grant role_any role_own role_own_unpublished no_grant
 struct AccessDecision: allowed step

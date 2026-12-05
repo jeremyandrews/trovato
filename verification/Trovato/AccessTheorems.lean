@@ -71,18 +71,34 @@ theorem step_published_some {f d} (h : step_published f = some d) :
     ∧ f.item.published = true ∧ has_permission f.viewer ACCESS_CONTENT = true := by
   unfold step_published at h; split at h <;> simp_all
 
+/-- On an unpublished item, a plugin grant reaches it exactly when some plugin
+answers the explicit unpublished grant: a plain Grant does not (B411). -/
+theorem grant_reaches_unpublished {f : AccessFacts} (h : f.item.published = false) :
+    f.plugins.any (grant_reaches_item f) = true ↔ .GrantUnpublished ∈ f.plugins := by
+  simp only [List.any_eq_true]
+  constructor
+  · rintro ⟨v, hv, hr⟩
+    cases v <;> simp_all [grant_reaches_item]
+  · intro hu; exact ⟨_, hu, rfl⟩
+
 theorem step_plugins_some {f d} (h : step_plugins f = some d) :
     (d = deny .PluginDeny ∧ .Deny ∈ f.plugins)
-    ∨ (d = allow .PluginGrant ∧ .Grant ∈ f.plugins ∧ .Deny ∉ f.plugins ∧ plugin_grant_counts f = true) := by
+    ∨ (d = allow .PluginGrant ∧ f.plugins.any (grant_reaches_item f) = true ∧ .Deny ∉ f.plugins
+        ∧ plugin_grant_counts f = true) := by
   unfold step_plugins at h; split at h
   · simp_all
   · split at h <;> simp_all
 
 theorem step_plugins_none {f} (h : step_plugins f = none) :
-    .Deny ∉ f.plugins ∧ ¬(.Grant ∈ f.plugins ∧ plugin_grant_counts f = true) := by
-  unfold step_plugins at h; split at h
-  · simp_all
-  · split at h <;> simp_all
+    .Deny ∉ f.plugins
+    ∧ ¬(f.plugins.any (grant_reaches_item f) = true ∧ plugin_grant_counts f = true) := by
+  unfold step_plugins at h
+  split at h
+  · simp at h
+  · split at h
+    · simp at h
+    · rename_i hd hg
+      exact ⟨by simpa using hd, fun ⟨a, b⟩ => hg (by simp [a, b])⟩
 
 /-- A role permission for any author's items is held (step 6's first test). -/
 def any_grant (f : AccessFacts) : Bool :=
@@ -194,7 +210,8 @@ theorem default_deny (f : AccessFacts)
     (no_group_allow : group_decision f ≠ .Allow)
     (no_fast_path : ¬(f.operation = "view" ∧ stage_is_internal f.stage = false
       ∧ f.item.published = true ∧ has_permission f.viewer ACCESS_CONTENT = true))
-    (no_plugin_grant : ¬(.Grant ∈ f.plugins ∧ .Deny ∉ f.plugins ∧ plugin_grant_counts f = true))
+    (no_plugin_grant : ¬(f.plugins.any (grant_reaches_item f) = true ∧ .Deny ∉ f.plugins
+      ∧ plugin_grant_counts f = true))
     (no_role_any : any_grant f = false)
     (no_role_own : is_author f → own_grant f = false ∧
       ¬(f.operation = "view" ∧ f.item.published = false
@@ -246,7 +263,7 @@ theorem unpublished_view (f : AccessFacts) (view : f.operation = "view")
         ∧ group_decision f = .Allow
         ∧ ¬(f.viewer.authenticated = false ∧ stage_is_internal f.stage = true))
       ∨ ((decide_item_access f).step = .PluginGrant
-        ∧ .Grant ∈ f.plugins ∧ .Deny ∉ f.plugins ∧ group_decision f = .Ungoverned)
+        ∧ .GrantUnpublished ∈ f.plugins ∧ .Deny ∉ f.plugins ∧ group_decision f = .Ungoverned)
       ∨ ((decide_item_access f).step = .RoleAny
         ∧ (has_permission f.viewer "view any content" = true
           ∨ has_permission f.viewer ("view any " ++ f.item.item_type) = true
@@ -280,7 +297,8 @@ theorem unpublished_view (f : AccessFacts) (view : f.operation = "view")
     · have := (step_published_some h).2.2.2.1; simp_all
     · rcases step_plugins_some h with ⟨hd, _⟩ | ⟨hd, hgr, hdn, _⟩
       · rw [hd] at hallowed; simp [deny] at hallowed
-      · right; right; left; rw [hd]; exact ⟨rfl, hgr, hdn, step_groups_none hg⟩
+      · right; right; left; rw [hd]
+        exact ⟨rfl, (grant_reaches_unpublished unpublished).mp hgr, hdn, step_groups_none hg⟩
     · rw [h] at hallowed ⊢
       rcases step_roles_cases f with ⟨hr, ha⟩ | ⟨hr, _, ⟨hau, hid⟩, ho⟩ | ⟨hr, _, ⟨hau, hid⟩, _, _, _, hv⟩ | ⟨hr, _⟩
       · right; right; right; left; rw [hr]; exact ⟨rfl, (any_grant_view view).mp ha⟩
@@ -289,10 +307,10 @@ theorem unpublished_view (f : AccessFacts) (view : f.operation = "view")
       · rw [hr] at hallowed; simp [deny] at hallowed
   · rintro (⟨h, _⟩ | ⟨h, _⟩ | ⟨h, _⟩ | ⟨h, _⟩ | ⟨h, _⟩ | ⟨h, _⟩) <;> exact allowed_of_step h rfl
 
-/-- An anonymous visitor with no plugin Grant, no group allow and no `view any` permission never sees an unpublished item. -/
+/-- An anonymous visitor with no plugin unpublished grant, no group allow and no `view any` permission never sees an unpublished item. -/
 theorem anonymous_never_sees_unpublished (f : AccessFacts) (view : f.operation = "view")
     (unpublished : f.item.published = false) (anon : anonymous f.viewer)
-    (no_plugin_grant : .Grant ∉ f.plugins) (no_group_allow : group_decision f ≠ .Allow)
+    (no_plugin_grant : .GrantUnpublished ∉ f.plugins) (no_group_allow : group_decision f ≠ .Allow)
     (no_view_any : has_permission f.viewer "view any content" = false
       ∧ has_permission f.viewer ("view any " ++ f.item.item_type) = false
       ∧ has_permission f.viewer ("view " ++ f.item.item_type ++ " content") = false) :
@@ -344,8 +362,8 @@ theorem unpublished_view_allowed_when (f : AccessFacts) (view : f.operation = "v
         -- GroupAllow: a governing group grants the view.
         ∧ (group_decision f = .Allow
           ∨ (group_decision f = .Ungoverned ∧ .Deny ∉ f.plugins
-            -- PluginGrant: a plugin grants it.
-            ∧ (.Grant ∈ f.plugins
+            -- PluginGrant: a plugin grants it with the unpublished grant.
+            ∧ (.GrantUnpublished ∈ f.plugins
               -- RoleAny.
               ∨ has_permission f.viewer "view any content" = true
               ∨ has_permission f.viewer ("view any " ++ f.item.item_type) = true
@@ -379,12 +397,17 @@ theorem unpublished_view_allowed_when (f : AccessFacts) (view : f.operation = "v
       have hpub : step_published f = none :=
         step_published_none_of (fun ⟨_, _, h, _⟩ => by simp [unpublished] at h)
       rw [decide_eq, hbn, step_stage_none_of found hint, step_groups_none_iff.mpr hu, hpub]
-      by_cases hgr : PluginVerdict.Grant ∈ f.plugins
-      · have : step_plugins f = some (allow .PluginGrant) := by
-          simp [step_plugins, plugin_grant_counts, hnd, hgr, view]
+      by_cases hgr : PluginVerdict.GrantUnpublished ∈ f.plugins
+      · have hr := (grant_reaches_unpublished unpublished).mpr hgr
+        have : step_plugins f = some (allow .PluginGrant) := by
+          simp [step_plugins, plugin_grant_counts, hnd, hr, view]
         rw [this]; rfl
-      · have hpl : step_plugins f = none := by
-          simp [step_plugins, plugin_grant_counts, hnd, hgr]
+      · have hr : f.plugins.any (grant_reaches_item f) = false := by
+          cases h : f.plugins.any (grant_reaches_item f)
+          · rfl
+          · exact absurd ((grant_reaches_unpublished unpublished).mp h) hgr
+        have hpl : step_plugins f = none := by
+          simp [step_plugins, hnd, hr]
         rw [hpl]
         simp only
         have hrest' := hrest.resolve_left hgr
@@ -770,7 +793,9 @@ theorem MoreGrants.stage_eq : step_stage f' = step_stage f := by
   unfold step_stage; rw [m.stage, m.authenticated]
 
 theorem MoreGrants.plugins_eq : step_plugins f' = step_plugins f := by
-  unfold step_plugins plugin_grant_counts; rw [m.plugins, m.operation, m.authenticated]
+  have hr : grant_reaches_item f' = grant_reaches_item f := by
+    funext v; cases v <;> simp [grant_reaches_item, m.item]
+  unfold step_plugins plugin_grant_counts; rw [m.plugins, m.operation, m.authenticated, hr]
 
 theorem MoreGrants.published_mono {d} (h : step_published f = some d) :
     step_published f' = some d := by

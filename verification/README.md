@@ -31,8 +31,9 @@ to the rule by `crates/kernel/tests/access_agreement_test.rs`.
 `decide_item_access`:
 
 1. **Default deny** (`default_deny`). When no step's grant condition holds (no
-   bypass, no group allow, no fast path, no counted plugin Grant, no role
-   permission), the answer is deny.
+   bypass, no group allow, no fast path, no plugin grant that reaches the item
+   and counts, no role permission), the answer is deny. A plain plugin `Grant`
+   reaches only a published item; `GrantUnpublished` reaches any (B411).
 2. **Internal stages** (`anonymous_never_on_internal_stage`). The anonymous
    visitor is denied every operation on an item on an Internal stage.
 3. **Unpublished items** (`unpublished_view`). Viewing an unpublished item is
@@ -40,15 +41,15 @@ to the rule by `crates/kernel/tests/access_agreement_test.rs`.
    of six steps decides it with its condition holding: the bypass (the
    administrator or the background principal); a group allow (a governing group
    grants the view, and the viewer is not anonymous on an Internal stage); a
-   plugin Grant (some plugin grants, none denies, and no group governs the
-   item); `view any content`, `view any {type}` or `view {type} content`; the
+   plugin grant (some plugin answers `GrantUnpublished`, none denies, and no
+   group governs the item; a plain `Grant` does not open an unpublished item); `view any content`, `view any {type}` or `view {type} content`; the
    signed in author holding `view own content` or `view own {type}`; or the
    signed in author holding `view own unpublished content`. Proven both ways.
    The converse is also stated from the facts alone
    (`unpublished_view_allowed_when`): when the facts open one of the six ways in
    and no earlier step closes it, the view is allowed. Its corollary
    (`anonymous_never_sees_unpublished`): an anonymous visitor with no plugin
-   Grant, no group allow and none of those role permissions never sees an
+   `GrantUnpublished`, no group allow and none of those role permissions never sees an
    unpublished item.
 4. **A plugin's Deny** (`plugin_deny_wins`). A plugin's Deny beats every role
    grant. The only answers other than that Deny are the ones an earlier step

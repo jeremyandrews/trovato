@@ -199,7 +199,7 @@ fn rust_schema() -> Schema {
     put(
         "enum PluginVerdict".into(),
         names(
-            variants!(PluginVerdict: Grant, Deny, Neutral)
+            variants!(PluginVerdict: Grant, GrantUnpublished, Deny, Neutral)
                 .iter()
                 .map(name)
                 .collect(),

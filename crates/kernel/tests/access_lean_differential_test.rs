@@ -322,10 +322,12 @@ fn groups() -> impl Strategy<Value = GroupAccessFacts> {
 }
 
 fn plugins() -> impl Strategy<Value = Vec<PluginVerdict>> {
+    // Deny weighted so that a plugin Deny appears in about 40% of cases.
     let verdict = prop_oneof![
-        Just(PluginVerdict::Grant),
-        Just(PluginVerdict::Deny),
-        Just(PluginVerdict::Neutral),
+        1 => Just(PluginVerdict::Grant),
+        1 => Just(PluginVerdict::GrantUnpublished),
+        2 => Just(PluginVerdict::Deny),
+        1 => Just(PluginVerdict::Neutral),
     ];
     prop::collection::vec(verdict, 0..=3)
 }

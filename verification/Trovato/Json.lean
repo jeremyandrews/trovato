@@ -34,7 +34,7 @@ instance : FromJson Trovato.Access.Membership where
   fromJson? := enumFromJson "membership" ((ctor_names% Trovato.Access.Membership).map snake)
     Trovato.Access.Membership.ofNat
 instance : FromJson PluginVerdict where
-  fromJson? := enumFromJson "verdict" ((ctor_names% PluginVerdict).map lower)
+  fromJson? := enumFromJson "verdict" ((ctor_names% PluginVerdict).map snake)
     PluginVerdict.ofNat
 instance : FromJson AccessStep where
   fromJson? := enumFromJson "step" ((ctor_names% AccessStep).map snake) AccessStep.ofNat

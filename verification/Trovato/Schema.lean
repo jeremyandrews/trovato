@@ -75,7 +75,7 @@ def schema : List String :=
     struct "GroupStanding" (field_names% GroupStanding),
     tagged "GroupAccessFacts" (snake "Unreadable") (ctor_params% GroupAccessFacts.Unreadable),
     tagged "GroupAccessFacts" (snake "Read") (ctor_params% GroupAccessFacts.Read),
-    enum "PluginVerdict" ((ctor_names% PluginVerdict).map lower),
+    enum "PluginVerdict" ((ctor_names% PluginVerdict).map snake),
     enum "AccessStep" ((ctor_names% AccessStep).map snake),
     struct "AccessDecision" (field_names% AccessDecision) ]
 

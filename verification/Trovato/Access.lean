@@ -110,9 +110,10 @@ inductive GroupAccessFacts where
 def GroupAccessFacts.none : GroupAccessFacts :=
   .Read Option.none ⟨.NotMember, []⟩ false []
 
-/-- `PluginVerdict`. -/
+/-- `PluginVerdict`. A plain `Grant` reaches only a published item;
+`GrantUnpublished` reaches any (B411). -/
 inductive PluginVerdict where
-  | Grant | Deny | Neutral
+  | Grant | GrantUnpublished | Deny | Neutral
   deriving Repr, DecidableEq, Inhabited
 
 /-- `AccessFacts`: everything the rule reads. -/
@@ -362,10 +363,18 @@ def step_published (facts : AccessFacts) : Option AccessDecision :=
 def plugin_grant_counts (facts : AccessFacts) : Bool :=
   facts.operation == "view" || facts.viewer.authenticated
 
+/-- `grant_reaches_item`: the explicit unpublished grant always, a plain
+Grant only on a published item. -/
+def grant_reaches_item (facts : AccessFacts) : PluginVerdict → Bool
+  | .GrantUnpublished => true
+  | .Grant => facts.item.published
+  | .Deny | .Neutral => false
+
 /-- `step_plugins`: step 5. -/
 def step_plugins (facts : AccessFacts) : Option AccessDecision :=
   if facts.plugins.contains .Deny then some (deny .PluginDeny)
-  else if facts.plugins.contains .Grant && plugin_grant_counts facts then some (allow .PluginGrant)
+  else if facts.plugins.any (grant_reaches_item facts) && plugin_grant_counts facts
+  then some (allow .PluginGrant)
   else none
 
 /-- `step_roles`: step 6. -/
