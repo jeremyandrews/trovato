@@ -32,6 +32,8 @@ pub const DENIED_TYPE: &str = "test_edit_denied";
 pub fn tap_item_access(input: ItemAccessInput) -> AccessResult {
     let op = input.operation.as_str();
     let grant = match input.item_type.as_str() {
+        // Deliberately unsafe. The kernel test needs a plugin that grants on
+        // matching IDs alone so it can prove anonymous writes are refused.
         OWN_TYPE => input.author_id == input.user_id,
         EDIT_TYPE | DENIED_TYPE => op == "edit",
         VIEW_TYPE => op == "view",
