@@ -95,8 +95,11 @@ The published image, `ghcr.io/jeremyandrews/trovato`, holds under `/app`:
 - `plugins/`, one directory per stock plugin, each with its module, its
   `.info.toml` and any migrations and assets. Among them is
   `trovato_field_access_ref`, the reference `tap_field_access` plugin. It ships
-  disabled: `trovato plugin enable trovato_field_access_ref` turns it on, and
-  its rules come from its `field_rules` variable
+  disabled. `kubectl exec deploy/trovato -- /app/trovato plugin enable
+  trovato_field_access_ref` (or the admin plugins page) records it as enabled,
+  and every server loads it on its next restart, so restart them one at a time
+  as [the enabled plugin set](#what-stays-per-server-on-purpose) describes. Its
+  rules come from its `field_rules` variable
   ([its README](../../plugins/trovato_field_access_ref/README.md)), so a site
   can have field level access rules without building a plugin of its own.
 - `trovato-mcp`, the MCP server: it gives an AI client the site's content as
@@ -120,6 +123,15 @@ since a terminal would corrupt it. The server logs to standard error. Read the
 token from a file rather than passing `--token`, which shows in the process
 list, or setting `TROVATO_API_TOKEN` in the Deployment, which every process in
 the pod would see.
+
+Whoever holds the Kubernetes credentials the MCP client launches `kubectl`
+with can run any command in the serving pod, not only `/app/trovato-mcp`:
+`pods/exec` does not restrict the command. That reaches the token file and
+the database and Redis settings in the pod's environment. The API token
+limits what the MCP server does, not what those credentials can do, so give
+them only to an operator who is already trusted with a shell in the pod, and
+scope their role to `pods/exec` on the Trovato Deployment's pods in its
+namespace.
 
 ## How a change on one server reaches the others
 

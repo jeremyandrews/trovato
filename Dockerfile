@@ -59,7 +59,8 @@ FROM cook AS builder
 COPY . .
 
 # The kernel, and the MCP server (crates/mcp-server), a STDIO server an
-# operator runs inside the pod with `kubectl exec -i` (docs/deployment/upgrades.md).
+# operator runs inside the pod with `kubectl exec -i` (docs/deployment/multi-server.md,
+# What the image carries).
 RUN cargo build --release --bin trovato --bin trovato-mcp
 
 RUN cargo build --target wasm32-wasip1 --release \
