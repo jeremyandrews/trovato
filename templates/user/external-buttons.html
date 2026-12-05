@@ -1,0 +1,7 @@
+{% if external_providers %}
+<nav class="external-login-providers" aria-label="{{ t(s="External login providers") }}">
+{% for provider in external_providers %}
+<a class="button button--secondary" href="/user/external/{{ provider.key }}/start{% if external_destination %}?destination={{ external_destination | urlencode_strict }}{% endif %}">{% if provider.icon %}<span aria-hidden="true">{{ provider.icon }}</span> {% endif %}{{ provider.text }}</a>
+{% endfor %}
+</nav>
+{% endif %}

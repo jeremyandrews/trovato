@@ -2151,3 +2151,11 @@ check saw the marker and nothing else: an administrator could open a plugin's
 screen through the kernel's gate and have every action on it refuse them. A
 plugin that wrote its own administrator special case can drop it; one that did
 not now works for administrators without changes.
+
+### External identity providers
+
+Enable `trovato_oidc_login` to offer external login alongside local sign in.
+The plugin creates its identity link table when enabled. Each provider starts
+disabled and email linking requires an explicit trust setting. Client secrets
+are resolved from the server environment. Set `COOKIE_SAME_SITE=lax` for the
+return from the provider. See [External login](docs/external-login.md).

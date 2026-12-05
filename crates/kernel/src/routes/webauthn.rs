@@ -697,6 +697,12 @@ async fn login_finish(
         )
         .await;
 
+    if state.is_plugin_enabled("trovato_oidc_login")
+        && let Some(destination) =
+            super::external_login::after_local_login(&state, &session, user.id).await
+    {
+        return Json(serde_json::json!({"success":true,"destination":destination})).into_response();
+    }
     Json(serde_json::json!({ "success": true })).into_response()
 }
 

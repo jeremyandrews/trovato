@@ -20,6 +20,7 @@ members = [
     "plugins/trovato_webhooks",
     "plugins/trovato_image_styles",
     "plugins/trovato_oauth2",
+    "plugins/trovato_oidc_login",
     "plugins/trovato_categories",
     "plugins/trovato_comments",
     "plugins/trovato_locale",
