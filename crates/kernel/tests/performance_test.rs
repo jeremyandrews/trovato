@@ -20,8 +20,9 @@ use common::perf::{Caches, PerfSite, Visitor, check, check_answered, expected, s
 use common::run_test;
 
 /// Held by a test that adds a comment row for a while (the measured comment
-/// post, BG18) and by the test that counts the generated site's comments: the
-/// tests in a target run in parallel.
+/// post, BG18), by the test that adds items for a while (the media reference
+/// pages, B459) and by the test that counts the generated site's comments and
+/// revisions: the tests in a target run in parallel.
 static COMMENT_ROWS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 const BOTH: [Caches; 2] = [Caches::Cold, Caches::Warm];
@@ -167,6 +168,201 @@ fn item_page_with_comments() {
             &[],
         )
         .await;
+    });
+}
+
+/// A small but real PNG: 8x8 pixels.
+fn small_png() -> Vec<u8> {
+    let img = image::RgbImage::from_fn(8, 8, |x, y| image::Rgb([x as u8 * 30, y as u8 * 30, 90]));
+    let mut out = std::io::Cursor::new(Vec::new());
+    img.write_to(&mut out, image::ImageFormat::Png).unwrap();
+    out.into_inner()
+}
+
+/// A page whose `RecordReference` field points at media items, each holding
+/// an image (B459), costs the same with one reference as with ten: the
+/// referenced items load in one statement (none warm) and their files in the
+/// one file lookup the page makes, so neither grows with the references.
+///
+/// The generator makes no media, and a type with a reference field makes every
+/// item page look for referrers, so the test holds the site alone while the
+/// types and items exist, and removes them before it lets go. The counts are
+/// checked after that, so a failed check cannot leave them behind.
+#[test]
+fn page_with_media_references() {
+    run_test(async {
+        let _rows = COMMENT_ROWS.lock().await;
+        let site = shared_site();
+        let app = &site.app;
+        let admin = trovato_kernel::tap::UserContext::administrator(
+            uuid::Uuid::nil(),
+            vec!["administer site".to_string()],
+        );
+        let media_type = "perf_media";
+        let page_type = "perf_media_page";
+
+        let alone = site.alone().await;
+        // A fallback should the setup itself fail: the explicit removal below
+        // is what the other tests rely on.
+        for name in [page_type, media_type] {
+            app.cleanup_content_type_on_exit(name);
+            let pool = app.db.clone();
+            let name = name.to_string();
+            common::defer_cleanup(move || async move {
+                let _ = sqlx::query("DELETE FROM item WHERE type = $1")
+                    .bind(&name)
+                    .execute(&pool)
+                    .await;
+            });
+        }
+        let media_fields = vec![
+            trovato_sdk::types::FieldDefinition::new(
+                "field_file",
+                trovato_sdk::types::FieldType::File,
+            ),
+            trovato_sdk::types::FieldDefinition::new(
+                "field_alt_text",
+                trovato_sdk::types::FieldType::Text { max_length: None },
+            ),
+        ];
+        let mut reference = trovato_sdk::types::FieldDefinition::new(
+            "field_media",
+            trovato_sdk::types::FieldType::RecordReference(media_type.to_string()),
+        );
+        reference.cardinality = -1;
+        for (name, fields) in [(media_type, media_fields), (page_type, vec![reference])] {
+            app.state
+                .content_types()
+                .replace(
+                    name,
+                    "Media reference probe",
+                    None,
+                    serde_json::json!({ "fields": serde_json::to_value(fields).unwrap() }),
+                )
+                .await
+                .unwrap();
+        }
+        let create = |item_type: &'static str, title: String, fields: serde_json::Value| {
+            let admin = admin.clone();
+            async move {
+                app.state
+                    .items()
+                    .create(
+                        trovato_kernel::models::CreateItem {
+                            item_type: item_type.to_string(),
+                            title,
+                            author_id: uuid::Uuid::nil(),
+                            status: Some(1),
+                            promote: Some(0),
+                            sticky: Some(0),
+                            fields: Some(fields),
+                            stage_id: Some(trovato_kernel::models::stage::LIVE_STAGE_ID),
+                            language: Some("en".to_string()),
+                            log: None,
+                        },
+                        &admin,
+                    )
+                    .await
+                    .unwrap()
+                    .id
+            }
+        };
+        let mut files = Vec::new();
+        let mut media = Vec::new();
+        for n in 1..=10 {
+            let up = app
+                .state
+                .files()
+                .upload(
+                    uuid::Uuid::nil(),
+                    &format!("perf-media-{n}.png"),
+                    "image/png",
+                    &small_png(),
+                )
+                .await
+                .unwrap();
+            let file_id = up.id;
+            let store = app.state.files().clone();
+            common::defer_cleanup(move || async move {
+                let _ = store.delete(file_id).await;
+            });
+            files.push(file_id);
+            media.push(
+                create(
+                    media_type,
+                    format!("Perf media {n}"),
+                    serde_json::json!({
+                        "field_file": file_id.to_string(),
+                        "field_alt_text": format!("Perf media alt {n}"),
+                    }),
+                )
+                .await,
+            );
+        }
+        let one = create(
+            page_type,
+            "Perf page with one media".to_string(),
+            serde_json::json!({ "field_media": [media[0].to_string()] }),
+        )
+        .await;
+        let ten = create(
+            page_type,
+            "Perf page with ten media".to_string(),
+            serde_json::json!({
+                "field_media": media.iter().map(|id| id.to_string()).collect::<Vec<_>>(),
+            }),
+        )
+        .await;
+
+        let mut visits = Vec::new();
+        for (page, id) in [("media_refs_1", one), ("media_refs_10", ten)] {
+            for caches in BOTH {
+                visits.push(
+                    alone
+                        .visit(page, Visitor::Anonymous, caches, &format!("/item/{id}"))
+                        .await,
+                );
+            }
+        }
+
+        // Remove everything before any other test may visit.
+        for id in [one, ten].into_iter().chain(media.iter().copied()) {
+            app.state.items().delete(id, &admin).await.unwrap();
+        }
+        for name in [page_type, media_type] {
+            sqlx::query("DELETE FROM item_type WHERE type = $1")
+                .bind(name)
+                .execute(&app.db)
+                .await
+                .unwrap();
+            app.state.content_types().invalidate(name);
+        }
+        for id in files {
+            app.state.files().delete(id).await.unwrap();
+        }
+        common::settle_cache_generations().await;
+        drop(alone);
+
+        for visit in &visits {
+            assert_eq!(visit.status, 200, "{}", visit.key);
+            assert!(
+                visit.body.contains("Perf media alt 1"),
+                "{} shows no image",
+                visit.key
+            );
+        }
+        assert!(visits[2].body.contains("Perf media alt 10"));
+        assert!(visits[3].body.contains("Perf media alt 10"));
+        for (with_one, with_ten) in [(&visits[0], &visits[2]), (&visits[1], &visits[3])] {
+            assert_eq!(
+                with_one.counts.queries, with_ten.counts.queries,
+                "{} and {} must cost the same statements",
+                with_one.key, with_ten.key
+            );
+        }
+        for visit in &visits {
+            check(visit);
+        }
     });
 }
 

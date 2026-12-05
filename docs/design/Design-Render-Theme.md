@@ -488,8 +488,8 @@ a link.
 |---|---|---|
 | `item` | the item: `id`, `title`, `type`, `fields`, `status`, `created`, and the rest | the row |
 | `children` | the rendered field HTML and plugin render output | the field pipeline |
-| `referenced_items` | `{field_name: [{id, title, type}]}` | `RecordReference` fields: the items the viewer may view |
-| `referenced_files` | `{field_name: [{id, url, filename, mime, size, alt}]}` | `File` fields: the files the viewer may be served. `url` is the file's `/files/{path}` address; there is no download route by id |
+| `referenced_items` | `{field_name: [{id, title, type, url, files: [{id, url, path, filename, mime, size, alt}], image}]}` | `RecordReference` fields: the items the viewer may view, each with its own files the viewer may be served. `image` is the first of them that is an image, or null |
+| `referenced_files` | `{field_name: [{id, url, path, filename, mime, size, alt}]}` | `File` fields: the files the viewer may be served. `url` is the file's `/files/{path}` address; there is no download route by id |
 | `referenced_tags` | `{field_name: [{id, label, slug, url, ancestors: [{id, label, slug, url}]}]}` | `CategoryReference` fields: the tags, each with its ancestors root first |
 | `reverse_references` | `{type_name: [{id, title}]}` | items whose `RecordReference` fields point at this one |
 
@@ -497,6 +497,47 @@ Each list keeps the field's order and leaves out a value that names nothing (a
 deleted file, a deleted tag) or that the viewer may not see. A field with
 nothing to show has no key, so `{% if referenced_tags.field_topics %}` is the
 test.
+
+A file of a referenced item goes through the same lookup and the same rule
+as a file of the page itself: the rule `/files/{path}` applies to every file.
+A file the viewer may not be served is left out of `files`, and a referenced
+item the viewer may not view is left out altogether, files and all. The
+`alt` of a referenced item's file is the referenced item's `field_alt_text`
+(what a media item's editors write), else the alt text on the file record,
+else the referenced item's title. `url` is the referenced item's
+`/item/{id}` page. The page loads every item its reference fields name in one
+statement (none when they are cached) and decides access for all of them as
+one batch: the stages are read once when more than one item is off Live, and
+the group facts in at most one query. Every file of the page and of those
+items then resolves in one lookup. The number of database statements does not
+grow with the number of references; `page_with_media_references` in the
+performance tests pins it for one and for ten published media items. A file
+record keeps no width or height, so an entry carries neither.
+
+`path` is the file's place in the file store. `image_style_url(file=f,
+style="thumbnail")` turns a file entry into the address of its derivative in
+that image style, `/files/styles/thumbnail/{path}`, and gives the file's own
+`url` back when no style is named or the file is not an image. It builds the
+address from the entry alone and costs no query. The style route checks
+access against the original on every request and makes the derivative on the
+first one, and a style named `w` and a width (`w800`) needs no configuration.
+The image styles plugin must be enabled for the address to serve.
+
+The stock theme renders a `RecordReference` field through
+`elements/field--record-reference.html` (or
+`elements/field--record-reference--{field_name}.html` when a theme has one):
+each file of the item, an image as an `<img>` with its alt text and
+`loading="lazy"`, in the image style the field's `settings.image_style` names,
+else the original, and any other file as a link named by its filename; an
+item with no file the viewer may be served as a link to its page. A media image a site shows by hand:
+
+```html
+{% for media in referenced_items.field_media | default(value=[]) %}
+  {% if media.image %}
+  <img src="{{ image_style_url(file=media.image, style="w800") }}" alt="{{ media.image.alt }}" loading="lazy">
+  {% endif %}
+{% endfor %}
+```
 
 A tag's `url` is the path of the gather route that lists its category: the
 route in a query's `display.routes` whose one parameter maps its path segment

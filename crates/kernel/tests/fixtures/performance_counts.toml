@@ -1358,8 +1358,8 @@ count = 1
 sql = "set local statement_timeout = ?"
 
 ["item.anonymous.cold"]
-queries = 22
-cache_gets = 16
+queries = 21
+cache_gets = 15
 cache_misses = 14
 cache_sets = 0
 plugin_calls = 0
@@ -1368,12 +1368,16 @@ gathers = 0
 renders = 1
 
 ["item.anonymous.cold".statements."select:item:749f977f"]
-count = 3
+count = 1
 sql = "select id, current_revision_id, type, title, author_id, status, created, changed, promote, sticky, fields, stage_id, language, item_group_id, retention_days, comment_mode, tenant_id from item where id = $?"
 
 ["item.anonymous.cold".statements."select:item:990fbf53"]
 count = 1
 sql = "select id, current_revision_id, type, title, author_id, status, created, changed, promote, sticky, fields, stage_id, language, item_group_id, retention_days, comment_mode from item where (fields @> $?::jsonb or fields @> $?::jsonb) and type = $? order by changed desc"
+
+["item.anonymous.cold".statements."select:item:a5f2eb6e"]
+count = 1
+sql = "select id, current_revision_id, type, title, author_id, status, created, changed, promote, sticky, fields, stage_id, language, item_group_id, retention_days, comment_mode, tenant_id from item where id = any($?)"
 
 ["item.anonymous.cold".statements."select:item_translation:fc36d24f"]
 count = 1
@@ -1416,8 +1420,8 @@ count = 1
 sql = 'with recursive comment_tree as ( select id, item_id, parent_id, author_id, subject, body, body_format, status, created, changed, depth, array[lpad((case when $? then ? - created else created end)::text, ?) || id::text] as sort_path from comment where item_id = $? and parent_id is null and status = $? union all select c.id, c.item_id, c.parent_id, c.author_id, c.subject, c.body, c.body_format, c.status, c.created, c.changed, c.depth, ct.sort_path || (lpad(c.created::text, ?) || c.id::text) from comment c join comment_tree ct on c.parent_id = ct.id where c.status = $? ) select id, item_id, parent_id, author_id, subject, body, body_format, status, created, changed, depth from comment_tree order by sort_path collate "C"'
 
 ["item.anonymous.warm"]
-queries = 14
-cache_gets = 16
+queries = 13
+cache_gets = 15
 cache_misses = 2
 cache_sets = 0
 plugin_calls = 0
@@ -1425,13 +1429,13 @@ host_calls = 0
 gathers = 0
 renders = 1
 
-["item.anonymous.warm".statements."select:item:749f977f"]
-count = 2
-sql = "select id, current_revision_id, type, title, author_id, status, created, changed, promote, sticky, fields, stage_id, language, item_group_id, retention_days, comment_mode, tenant_id from item where id = $?"
-
 ["item.anonymous.warm".statements."select:item:990fbf53"]
 count = 1
 sql = "select id, current_revision_id, type, title, author_id, status, created, changed, promote, sticky, fields, stage_id, language, item_group_id, retention_days, comment_mode from item where (fields @> $?::jsonb or fields @> $?::jsonb) and type = $? order by changed desc"
+
+["item.anonymous.warm".statements."select:item:a5f2eb6e"]
+count = 1
+sql = "select id, current_revision_id, type, title, author_id, status, created, changed, promote, sticky, fields, stage_id, language, item_group_id, retention_days, comment_mode, tenant_id from item where id = any($?)"
 
 ["item.anonymous.warm".statements."select:item_translation:fc36d24f"]
 count = 1
@@ -1466,8 +1470,8 @@ count = 1
 sql = 'with recursive comment_tree as ( select id, item_id, parent_id, author_id, subject, body, body_format, status, created, changed, depth, array[lpad((case when $? then ? - created else created end)::text, ?) || id::text] as sort_path from comment where item_id = $? and parent_id is null and status = $? union all select c.id, c.item_id, c.parent_id, c.author_id, c.subject, c.body, c.body_format, c.status, c.created, c.changed, c.depth, ct.sort_path || (lpad(c.created::text, ?) || c.id::text) from comment c join comment_tree ct on c.parent_id = ct.id where c.status = $? ) select id, item_id, parent_id, author_id, subject, body, body_format, status, created, changed, depth from comment_tree order by sort_path collate "C"'
 
 ["item.user.cold"]
-queries = 24
-cache_gets = 17
+queries = 23
+cache_gets = 16
 cache_misses = 15
 cache_sets = 0
 plugin_calls = 0
@@ -1476,12 +1480,16 @@ gathers = 0
 renders = 1
 
 ["item.user.cold".statements."select:item:749f977f"]
-count = 3
+count = 1
 sql = "select id, current_revision_id, type, title, author_id, status, created, changed, promote, sticky, fields, stage_id, language, item_group_id, retention_days, comment_mode, tenant_id from item where id = $?"
 
 ["item.user.cold".statements."select:item:990fbf53"]
 count = 1
 sql = "select id, current_revision_id, type, title, author_id, status, created, changed, promote, sticky, fields, stage_id, language, item_group_id, retention_days, comment_mode from item where (fields @> $?::jsonb or fields @> $?::jsonb) and type = $? order by changed desc"
+
+["item.user.cold".statements."select:item:a5f2eb6e"]
+count = 1
+sql = "select id, current_revision_id, type, title, author_id, status, created, changed, promote, sticky, fields, stage_id, language, item_group_id, retention_days, comment_mode, tenant_id from item where id = any($?)"
 
 ["item.user.cold".statements."select:item_translation:fc36d24f"]
 count = 1
@@ -1532,8 +1540,8 @@ count = 1
 sql = 'with recursive comment_tree as ( select id, item_id, parent_id, author_id, subject, body, body_format, status, created, changed, depth, array[lpad((case when $? then ? - created else created end)::text, ?) || id::text] as sort_path from comment where item_id = $? and parent_id is null and status = $? union all select c.id, c.item_id, c.parent_id, c.author_id, c.subject, c.body, c.body_format, c.status, c.created, c.changed, c.depth, ct.sort_path || (lpad(c.created::text, ?) || c.id::text) from comment c join comment_tree ct on c.parent_id = ct.id where c.status = $? ) select id, item_id, parent_id, author_id, subject, body, body_format, status, created, changed, depth from comment_tree order by sort_path collate "C"'
 
 ["item.user.warm"]
-queries = 14
-cache_gets = 17
+queries = 13
+cache_gets = 16
 cache_misses = 2
 cache_sets = 0
 plugin_calls = 0
@@ -1541,13 +1549,13 @@ host_calls = 0
 gathers = 0
 renders = 1
 
-["item.user.warm".statements."select:item:749f977f"]
-count = 2
-sql = "select id, current_revision_id, type, title, author_id, status, created, changed, promote, sticky, fields, stage_id, language, item_group_id, retention_days, comment_mode, tenant_id from item where id = $?"
-
 ["item.user.warm".statements."select:item:990fbf53"]
 count = 1
 sql = "select id, current_revision_id, type, title, author_id, status, created, changed, promote, sticky, fields, stage_id, language, item_group_id, retention_days, comment_mode from item where (fields @> $?::jsonb or fields @> $?::jsonb) and type = $? order by changed desc"
+
+["item.user.warm".statements."select:item:a5f2eb6e"]
+count = 1
+sql = "select id, current_revision_id, type, title, author_id, status, created, changed, promote, sticky, fields, stage_id, language, item_group_id, retention_days, comment_mode, tenant_id from item where id = any($?)"
 
 ["item.user.warm".statements."select:item_translation:fc36d24f"]
 count = 1
@@ -1640,6 +1648,254 @@ sql = "select * from tile where region = $? and stage_id = $? and status = ? ord
 ["login.anonymous.warm".statements."select:users:37216782"]
 count = 1
 sql = "select * from users where id = $?"
+
+["media_refs_1.anonymous.cold"]
+queries = 21
+cache_gets = 14
+cache_misses = 12
+cache_sets = 0
+plugin_calls = 0
+host_calls = 0
+gathers = 0
+renders = 1
+
+["media_refs_1.anonymous.cold".statements."select:file_managed:91b0d142"]
+count = 1
+sql = "select f.id, f.owner_id, f.uri, f.filename, f.filemime, f.filesize, f.alt_text, f.tenant_id, coalesce(array_agg(fr.item_id) filter (where fr.item_id is not null), ?) as item_ids from file_managed f left join file_reference fr on fr.file_id = f.id where f.uri = any($?) or f.id = any($?) group by f.id"
+
+["media_refs_1.anonymous.cold".statements."select:item:749f977f"]
+count = 1
+sql = "select id, current_revision_id, type, title, author_id, status, created, changed, promote, sticky, fields, stage_id, language, item_group_id, retention_days, comment_mode, tenant_id from item where id = $?"
+
+["media_refs_1.anonymous.cold".statements."select:item:8d37a2e0"]
+count = 1
+sql = "select id, current_revision_id, type, title, author_id, status, created, changed, promote, sticky, fields, stage_id, language, item_group_id, retention_days, comment_mode from item where id = any($?)"
+
+["media_refs_1.anonymous.cold".statements."select:item:990fbf53"]
+count = 2
+sql = "select id, current_revision_id, type, title, author_id, status, created, changed, promote, sticky, fields, stage_id, language, item_group_id, retention_days, comment_mode from item where (fields @> $?::jsonb or fields @> $?::jsonb) and type = $? order by changed desc"
+
+["media_refs_1.anonymous.cold".statements."select:item:a5f2eb6e"]
+count = 1
+sql = "select id, current_revision_id, type, title, author_id, status, created, changed, promote, sticky, fields, stage_id, language, item_group_id, retention_days, comment_mode, tenant_id from item where id = any($?)"
+
+["media_refs_1.anonymous.cold".statements."select:item_translation:fc36d24f"]
+count = 1
+sql = "select language from item_translation where item_id = $? order by language"
+
+["media_refs_1.anonymous.cold".statements."select:item_type:4deef075"]
+count = 1
+sql = "select type as type_name, label, description, has_title, title_label, plugin, settings from item_type where type = $?"
+
+["media_refs_1.anonymous.cold".statements."select:menu_link:17337ab4"]
+count = 1
+sql = "select id, menu_name, path, title, parent_id, weight, hidden, plugin, stage_id, created, changed from menu_link where stage_id = $? order by menu_name asc, weight asc, title asc"
+
+["media_refs_1.anonymous.cold".statements."select:role_permissions:fd553152"]
+count = 1
+sql = "select permission from role_permissions where role_id = $?"
+
+["media_refs_1.anonymous.cold".statements."select:site_config:5ae99b77"]
+count = 1
+sql = "select key, value, updated from site_config where tenant_id = $?"
+
+["media_refs_1.anonymous.cold".statements."select:site_config:897f0424"]
+count = 2
+sql = "select value from site_config where key = $? and tenant_id = $?"
+
+["media_refs_1.anonymous.cold".statements."select:tile:cc3dd263"]
+count = 4
+sql = "select * from tile where region = $? and stage_id = $? and status = ? order by weight asc, label asc"
+
+["media_refs_1.anonymous.cold".statements."select:url_alias:d98a1798"]
+count = 1
+sql = "select alias from url_alias where source = $? and stage_id = $? order by (language = $?) desc, created desc, id desc limit ?"
+
+["media_refs_1.anonymous.cold".statements."select:users:37216782"]
+count = 2
+sql = "select * from users where id = $?"
+
+["media_refs_1.anonymous.cold".statements."with:comment:6483e3db"]
+count = 1
+sql = 'with recursive comment_tree as ( select id, item_id, parent_id, author_id, subject, body, body_format, status, created, changed, depth, array[lpad((case when $? then ? - created else created end)::text, ?) || id::text] as sort_path from comment where item_id = $? and parent_id is null and status = $? union all select c.id, c.item_id, c.parent_id, c.author_id, c.subject, c.body, c.body_format, c.status, c.created, c.changed, c.depth, ct.sort_path || (lpad(c.created::text, ?) || c.id::text) from comment c join comment_tree ct on c.parent_id = ct.id where c.status = $? ) select id, item_id, parent_id, author_id, subject, body, body_format, status, created, changed, depth from comment_tree order by sort_path collate "C"'
+
+["media_refs_1.anonymous.warm"]
+queries = 15
+cache_gets = 14
+cache_misses = 0
+cache_sets = 0
+plugin_calls = 0
+host_calls = 0
+gathers = 0
+renders = 1
+
+["media_refs_1.anonymous.warm".statements."select:file_managed:91b0d142"]
+count = 1
+sql = "select f.id, f.owner_id, f.uri, f.filename, f.filemime, f.filesize, f.alt_text, f.tenant_id, coalesce(array_agg(fr.item_id) filter (where fr.item_id is not null), ?) as item_ids from file_managed f left join file_reference fr on fr.file_id = f.id where f.uri = any($?) or f.id = any($?) group by f.id"
+
+["media_refs_1.anonymous.warm".statements."select:item:8d37a2e0"]
+count = 1
+sql = "select id, current_revision_id, type, title, author_id, status, created, changed, promote, sticky, fields, stage_id, language, item_group_id, retention_days, comment_mode from item where id = any($?)"
+
+["media_refs_1.anonymous.warm".statements."select:item:990fbf53"]
+count = 2
+sql = "select id, current_revision_id, type, title, author_id, status, created, changed, promote, sticky, fields, stage_id, language, item_group_id, retention_days, comment_mode from item where (fields @> $?::jsonb or fields @> $?::jsonb) and type = $? order by changed desc"
+
+["media_refs_1.anonymous.warm".statements."select:item_translation:fc36d24f"]
+count = 1
+sql = "select language from item_translation where item_id = $? order by language"
+
+["media_refs_1.anonymous.warm".statements."select:item_type:4deef075"]
+count = 1
+sql = "select type as type_name, label, description, has_title, title_label, plugin, settings from item_type where type = $?"
+
+["media_refs_1.anonymous.warm".statements."select:site_config:5ae99b77"]
+count = 1
+sql = "select key, value, updated from site_config where tenant_id = $?"
+
+["media_refs_1.anonymous.warm".statements."select:site_config:897f0424"]
+count = 1
+sql = "select value from site_config where key = $? and tenant_id = $?"
+
+["media_refs_1.anonymous.warm".statements."select:tile:cc3dd263"]
+count = 4
+sql = "select * from tile where region = $? and stage_id = $? and status = ? order by weight asc, label asc"
+
+["media_refs_1.anonymous.warm".statements."select:url_alias:d98a1798"]
+count = 1
+sql = "select alias from url_alias where source = $? and stage_id = $? order by (language = $?) desc, created desc, id desc limit ?"
+
+["media_refs_1.anonymous.warm".statements."select:users:37216782"]
+count = 1
+sql = "select * from users where id = $?"
+
+["media_refs_1.anonymous.warm".statements."with:comment:6483e3db"]
+count = 1
+sql = 'with recursive comment_tree as ( select id, item_id, parent_id, author_id, subject, body, body_format, status, created, changed, depth, array[lpad((case when $? then ? - created else created end)::text, ?) || id::text] as sort_path from comment where item_id = $? and parent_id is null and status = $? union all select c.id, c.item_id, c.parent_id, c.author_id, c.subject, c.body, c.body_format, c.status, c.created, c.changed, c.depth, ct.sort_path || (lpad(c.created::text, ?) || c.id::text) from comment c join comment_tree ct on c.parent_id = ct.id where c.status = $? ) select id, item_id, parent_id, author_id, subject, body, body_format, status, created, changed, depth from comment_tree order by sort_path collate "C"'
+
+["media_refs_10.anonymous.cold"]
+queries = 21
+cache_gets = 23
+cache_misses = 21
+cache_sets = 0
+plugin_calls = 0
+host_calls = 0
+gathers = 0
+renders = 1
+
+["media_refs_10.anonymous.cold".statements."select:file_managed:91b0d142"]
+count = 1
+sql = "select f.id, f.owner_id, f.uri, f.filename, f.filemime, f.filesize, f.alt_text, f.tenant_id, coalesce(array_agg(fr.item_id) filter (where fr.item_id is not null), ?) as item_ids from file_managed f left join file_reference fr on fr.file_id = f.id where f.uri = any($?) or f.id = any($?) group by f.id"
+
+["media_refs_10.anonymous.cold".statements."select:item:749f977f"]
+count = 1
+sql = "select id, current_revision_id, type, title, author_id, status, created, changed, promote, sticky, fields, stage_id, language, item_group_id, retention_days, comment_mode, tenant_id from item where id = $?"
+
+["media_refs_10.anonymous.cold".statements."select:item:8d37a2e0"]
+count = 1
+sql = "select id, current_revision_id, type, title, author_id, status, created, changed, promote, sticky, fields, stage_id, language, item_group_id, retention_days, comment_mode from item where id = any($?)"
+
+["media_refs_10.anonymous.cold".statements."select:item:990fbf53"]
+count = 2
+sql = "select id, current_revision_id, type, title, author_id, status, created, changed, promote, sticky, fields, stage_id, language, item_group_id, retention_days, comment_mode from item where (fields @> $?::jsonb or fields @> $?::jsonb) and type = $? order by changed desc"
+
+["media_refs_10.anonymous.cold".statements."select:item:a5f2eb6e"]
+count = 1
+sql = "select id, current_revision_id, type, title, author_id, status, created, changed, promote, sticky, fields, stage_id, language, item_group_id, retention_days, comment_mode, tenant_id from item where id = any($?)"
+
+["media_refs_10.anonymous.cold".statements."select:item_translation:fc36d24f"]
+count = 1
+sql = "select language from item_translation where item_id = $? order by language"
+
+["media_refs_10.anonymous.cold".statements."select:item_type:4deef075"]
+count = 1
+sql = "select type as type_name, label, description, has_title, title_label, plugin, settings from item_type where type = $?"
+
+["media_refs_10.anonymous.cold".statements."select:menu_link:17337ab4"]
+count = 1
+sql = "select id, menu_name, path, title, parent_id, weight, hidden, plugin, stage_id, created, changed from menu_link where stage_id = $? order by menu_name asc, weight asc, title asc"
+
+["media_refs_10.anonymous.cold".statements."select:role_permissions:fd553152"]
+count = 1
+sql = "select permission from role_permissions where role_id = $?"
+
+["media_refs_10.anonymous.cold".statements."select:site_config:5ae99b77"]
+count = 1
+sql = "select key, value, updated from site_config where tenant_id = $?"
+
+["media_refs_10.anonymous.cold".statements."select:site_config:897f0424"]
+count = 2
+sql = "select value from site_config where key = $? and tenant_id = $?"
+
+["media_refs_10.anonymous.cold".statements."select:tile:cc3dd263"]
+count = 4
+sql = "select * from tile where region = $? and stage_id = $? and status = ? order by weight asc, label asc"
+
+["media_refs_10.anonymous.cold".statements."select:url_alias:d98a1798"]
+count = 1
+sql = "select alias from url_alias where source = $? and stage_id = $? order by (language = $?) desc, created desc, id desc limit ?"
+
+["media_refs_10.anonymous.cold".statements."select:users:37216782"]
+count = 2
+sql = "select * from users where id = $?"
+
+["media_refs_10.anonymous.cold".statements."with:comment:6483e3db"]
+count = 1
+sql = 'with recursive comment_tree as ( select id, item_id, parent_id, author_id, subject, body, body_format, status, created, changed, depth, array[lpad((case when $? then ? - created else created end)::text, ?) || id::text] as sort_path from comment where item_id = $? and parent_id is null and status = $? union all select c.id, c.item_id, c.parent_id, c.author_id, c.subject, c.body, c.body_format, c.status, c.created, c.changed, c.depth, ct.sort_path || (lpad(c.created::text, ?) || c.id::text) from comment c join comment_tree ct on c.parent_id = ct.id where c.status = $? ) select id, item_id, parent_id, author_id, subject, body, body_format, status, created, changed, depth from comment_tree order by sort_path collate "C"'
+
+["media_refs_10.anonymous.warm"]
+queries = 15
+cache_gets = 23
+cache_misses = 0
+cache_sets = 0
+plugin_calls = 0
+host_calls = 0
+gathers = 0
+renders = 1
+
+["media_refs_10.anonymous.warm".statements."select:file_managed:91b0d142"]
+count = 1
+sql = "select f.id, f.owner_id, f.uri, f.filename, f.filemime, f.filesize, f.alt_text, f.tenant_id, coalesce(array_agg(fr.item_id) filter (where fr.item_id is not null), ?) as item_ids from file_managed f left join file_reference fr on fr.file_id = f.id where f.uri = any($?) or f.id = any($?) group by f.id"
+
+["media_refs_10.anonymous.warm".statements."select:item:8d37a2e0"]
+count = 1
+sql = "select id, current_revision_id, type, title, author_id, status, created, changed, promote, sticky, fields, stage_id, language, item_group_id, retention_days, comment_mode from item where id = any($?)"
+
+["media_refs_10.anonymous.warm".statements."select:item:990fbf53"]
+count = 2
+sql = "select id, current_revision_id, type, title, author_id, status, created, changed, promote, sticky, fields, stage_id, language, item_group_id, retention_days, comment_mode from item where (fields @> $?::jsonb or fields @> $?::jsonb) and type = $? order by changed desc"
+
+["media_refs_10.anonymous.warm".statements."select:item_translation:fc36d24f"]
+count = 1
+sql = "select language from item_translation where item_id = $? order by language"
+
+["media_refs_10.anonymous.warm".statements."select:item_type:4deef075"]
+count = 1
+sql = "select type as type_name, label, description, has_title, title_label, plugin, settings from item_type where type = $?"
+
+["media_refs_10.anonymous.warm".statements."select:site_config:5ae99b77"]
+count = 1
+sql = "select key, value, updated from site_config where tenant_id = $?"
+
+["media_refs_10.anonymous.warm".statements."select:site_config:897f0424"]
+count = 1
+sql = "select value from site_config where key = $? and tenant_id = $?"
+
+["media_refs_10.anonymous.warm".statements."select:tile:cc3dd263"]
+count = 4
+sql = "select * from tile where region = $? and stage_id = $? and status = ? order by weight asc, label asc"
+
+["media_refs_10.anonymous.warm".statements."select:url_alias:d98a1798"]
+count = 1
+sql = "select alias from url_alias where source = $? and stage_id = $? order by (language = $?) desc, created desc, id desc limit ?"
+
+["media_refs_10.anonymous.warm".statements."select:users:37216782"]
+count = 1
+sql = "select * from users where id = $?"
+
+["media_refs_10.anonymous.warm".statements."with:comment:6483e3db"]
+count = 1
+sql = 'with recursive comment_tree as ( select id, item_id, parent_id, author_id, subject, body, body_format, status, created, changed, depth, array[lpad((case when $? then ? - created else created end)::text, ?) || id::text] as sort_path from comment where item_id = $? and parent_id is null and status = $? union all select c.id, c.item_id, c.parent_id, c.author_id, c.subject, c.body, c.body_format, c.status, c.created, c.changed, c.depth, ct.sort_path || (lpad(c.created::text, ?) || c.id::text) from comment c join comment_tree ct on c.parent_id = ct.id where c.status = $? ) select id, item_id, parent_id, author_id, subject, body, body_format, status, created, changed, depth from comment_tree order by sort_path collate "C"'
 
 ["password_change.user.post"]
 queries = 17

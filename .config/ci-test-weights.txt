@@ -19,6 +19,8 @@
 # (attempts 1 and 5, the same both times), where the partition placed it in
 # shard 3; the drift gate asked for it there. theme_sheet_test (BG27c) is from
 # 47283963117, where the drift gate found it unlisted.
+# tenant_isolation_test (BG4f) is from 47455506869 attempt 2 (B459), where the
+# drift gate found it unlisted.
 # record_gather_projection_test (B444) is estimated from
 # admin_record_view_test, which builds its own TestApp the same way, until a
 # CI run measures it. tenant_isolation_test (B458, with BG4f's part 4 cases)
