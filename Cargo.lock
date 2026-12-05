@@ -5707,6 +5707,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "test_mail_slot_faulty"
+version = "0.106.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "trovato-sdk",
+]
+
+[[package]]
 name = "test_members"
 version = "0.106.0"
 dependencies = [
@@ -6671,6 +6680,15 @@ dependencies = [
 
 [[package]]
 name = "trovato_locale"
+version = "0.106.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "trovato-sdk",
+]
+
+[[package]]
+name = "trovato_mail_postmark"
 version = "0.106.0"
 dependencies = [
  "serde",
