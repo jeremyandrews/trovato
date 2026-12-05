@@ -933,6 +933,8 @@ async fn plugin_settings_submit(
 }
 
 #[cfg(test)]
+// Tests may panic on a broken fixture, as the other unit test modules allow.
+#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
     use std::path::Path as FsPath;
