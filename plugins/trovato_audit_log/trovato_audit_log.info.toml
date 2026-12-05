@@ -23,4 +23,4 @@ files = [
 # the host interfaces named here (plus baseline WASI). Derived from the
 # compiled .wasm import section.
 [capabilities]
-host_interfaces = []
+host_interfaces = ["logging"]

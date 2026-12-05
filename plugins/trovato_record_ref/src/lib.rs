@@ -93,7 +93,7 @@ pub fn tap_perm() -> Vec<PermissionDefinition> {
 }
 
 /// Request the registered account cleanup in the kernel's deletion transaction.
-#[trovato_sdk::plugin_tap]
+#[plugin_tap]
 pub fn tap_user_delete(_account: serde_json::Value) -> serde_json::Value {
     serde_json::json!({"erase_column": "record_event.author_id"})
 }
