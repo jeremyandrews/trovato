@@ -175,6 +175,11 @@ pub struct PluginCheck {
     /// A SQL expression over the `item` row, the query builder's escaped
     /// output: the rows a plugin may decide.
     pub(crate) region: String,
+    /// The declared item fields plugins read (B411), as an expression over
+    /// the `item` row ([`crate::access::sql::declared_fields_sql`]): the
+    /// region query selects it as the rows' `fields`. `None` when no plugin
+    /// declared any, and the query reads no field.
+    pub(crate) fields_sql: Option<String>,
     /// Who asks the plugins.
     pub(crate) judge: Arc<dyn PluginJudge>,
 }
@@ -202,6 +207,10 @@ pub struct RegionRow {
     pub status: i16,
     /// Its stage.
     pub stage_id: Uuid,
+    /// The fields plugins declared they read for its type, with their
+    /// stored values (B411); JSON null when none are declared for it.
+    #[sqlx(default)]
+    pub fields: serde_json::Value,
 }
 
 /// Where the plugins change the answer for rows of the region: the rows the
@@ -329,10 +338,19 @@ impl SearchVisibility {
             // predicate, whose names and ids the query builder escaped: no
             // raw input.
             AssertSqlSafe(format!(
-                "SELECT id, type, author_id, status, stage_id FROM item \
+                "SELECT id, type, author_id, status, stage_id{fields} FROM item \
                  WHERE search_vector @@ to_tsquery('english', $1) \
                  AND stage_id = ANY($2) AND ({region}){ungoverned}{tenant} \
                  LIMIT $3",
+                // The statement without fields is the one search ran
+                // before B411, so a site no plugin declares fields on runs
+                // it unchanged. With them it reads the declared keys of the
+                // declared types alone, never a whole field document.
+                fields = plugins
+                    .fields_sql
+                    .as_deref()
+                    .map(|f| format!(", COALESCE({f}, 'null'::jsonb) AS fields"))
+                    .unwrap_or_default(),
                 region = plugins.region,
                 tenant = crate::tenant_scope::sql_filter("tenant_id"),
             )),

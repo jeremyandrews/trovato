@@ -11,8 +11,9 @@
 //!    background principal), to a holder of a permission for any author's
 //!    items (`view any content`, `view any {type}`, `view {type} content`),
 //!    to its signed in author with an own permission, or through the two
-//!    other documented routes: a plugin Grant or a group that grants it.
-//!    With neither of those in the facts, only the first three remain.
+//!    other documented routes: a plugin's explicit unpublished grant or a
+//!    group that grants it. With neither of those in the facts, only the
+//!    first three remain, and a plain plugin Grant never opens it (B411).
 //! 3. A plugin Deny wins over every role grant; only the administrator
 //!    bypass, a group's grant and the published fast path decide before
 //!    plugins are read.
@@ -208,6 +209,7 @@ fn plugins() -> impl Strategy<Value = Vec<PluginVerdict>> {
     prop::collection::vec(
         prop_oneof![
             Just(PluginVerdict::Grant),
+            Just(PluginVerdict::GrantUnpublished),
             Just(PluginVerdict::Deny),
             Just(PluginVerdict::Neutral)
         ],
@@ -319,8 +321,18 @@ proptest! {
             let by_other_route = matches!(d.step, AccessStep::PluginGrant | AccessStep::GroupAllow);
             prop_assert!(by_role || by_other_route, "{f:?} -> {d:?}");
         }
+        // A plain Grant does not reach an unpublished item (B411): turning
+        // every one into Neutral changes nothing.
+        let mut neutral = f.clone();
+        for p in &mut neutral.plugins {
+            if *p == PluginVerdict::Grant {
+                *p = PluginVerdict::Neutral;
+            }
+        }
+        prop_assert_eq!(d, decide_item_access(&neutral), "{:?}", f);
         // With no plugin granting and no group facts, only the roles remain.
-        f.plugins.retain(|p| *p != PluginVerdict::Grant);
+        f.plugins
+            .retain(|p| !matches!(p, PluginVerdict::Grant | PluginVerdict::GrantUnpublished));
         f.groups = GroupAccessFacts::none();
         let d = decide_item_access(&f);
         if d.allowed {

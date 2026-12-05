@@ -13,7 +13,8 @@
 //!
 //! The fixture `test_item_grant` answers Grant on its own types only:
 //! `test_grant_own` to the item's author for any operation, `test_grant_edit`
-//! for `edit` to everyone, `test_grant_view` for `view` to everyone, and
+//! for `edit` to everyone, `test_grant_view` for `view` to everyone (the
+//! explicit unpublished grant, which since B411 is what opens a draft), and
 //! `test_edit_denied` for `edit` to everyone, the type `test_item_deny` denies
 //! edit on. Both fixtures are loaded by this binary's app alone.
 //!

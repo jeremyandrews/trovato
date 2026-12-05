@@ -9,10 +9,10 @@
 //! page. Search now asks the plugins about the matching rows they may decide
 //! and takes their answers into both statements.
 //!
-//! Loads `trovato_blog` (a Grant to a post's author) and the fixture
-//! `test_item_deny` (a Deny on viewing `test_view_denied` items). Requires
-//! Postgres, Redis and both plugins' `.wasm` (built by CI before the test
-//! job).
+//! Loads `trovato_blog` (the explicit unpublished grant to a post's author)
+//! and the fixture `test_item_deny` (a Deny on viewing `test_view_denied`
+//! items). Requires Postgres, Redis and both plugins' `.wasm` (built by CI
+//! before the test job).
 
 mod common;
 

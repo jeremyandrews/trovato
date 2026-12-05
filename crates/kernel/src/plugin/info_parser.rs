@@ -96,6 +96,37 @@ pub struct PluginInfo {
     /// B108, after 0.104.0). See [`VocabularyOwnerDecl`].
     #[serde(default)]
     pub vocabulary_owners: Vec<VocabularyOwnerDecl>,
+
+    /// What this plugin's `tap_item_access` reads of an item besides its
+    /// metadata (added by B411). See [`AccessDecl`].
+    #[serde(default)]
+    pub access: AccessDecl,
+}
+
+/// The `[access]` table of a plugin manifest: the item fields the plugin's
+/// `tap_item_access` reads, per item type (B411).
+///
+/// ```toml
+/// [access]
+/// fields = { trip = ["field_audience"], event = ["field_audience", "field_venue"] }
+/// ```
+///
+/// The kernel puts these fields, with their stored values, in the `fields`
+/// map of the access input it sends this plugin about an item of that type,
+/// and no other field. A type not named gets an empty map. Additive: a
+/// manifest without the table declares nothing, as before.
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
+pub struct AccessDecl {
+    /// Item type machine name to the field names read for it.
+    #[serde(default)]
+    pub fields: std::collections::BTreeMap<String, Vec<String>>,
+}
+
+impl AccessDecl {
+    /// The fields declared for `item_type`, empty when none.
+    pub fn fields_for(&self, item_type: &str) -> &[String] {
+        self.fields.get(item_type).map_or(&[], Vec::as_slice)
+    }
 }
 
 /// One `[[vocabulary_owners]]` entry of a manifest: a kind of owner (a
@@ -783,6 +814,34 @@ impl PluginInfo {
                     self.name,
                     file
                 );
+            }
+        }
+
+        // Access fields (B411): machine names, each once per type.
+        for (item_type, fields) in &self.access.fields {
+            if !crate::routes::helpers::is_valid_machine_name(item_type) {
+                anyhow::bail!(
+                    "plugin info at {} declares access fields for '{item_type}', \
+                     which is not a valid item type machine name",
+                    path.display()
+                );
+            }
+            let mut seen = std::collections::HashSet::new();
+            for field in fields {
+                if !crate::routes::helpers::is_valid_machine_name(field) {
+                    anyhow::bail!(
+                        "plugin info at {} declares access field '{field}' for \
+                         '{item_type}', which is not a valid field machine name",
+                        path.display()
+                    );
+                }
+                if !seen.insert(field.as_str()) {
+                    anyhow::bail!(
+                        "plugin info at {} declares access field '{field}' for \
+                         '{item_type}' twice",
+                        path.display()
+                    );
+                }
             }
         }
 
@@ -1561,6 +1620,50 @@ api_version = "1.2.3"
             slots: Default::default(),
             config: Default::default(),
             vocabulary_owners: Vec::new(),
+            access: Default::default(),
+        }
+    }
+
+    #[test]
+    fn parse_access_fields() {
+        let toml = r#"
+name = "audience"
+description = "test"
+version = "1.0.0"
+
+[access]
+fields = { trip = ["field_audience"], event = ["field_audience", "field_venue"] }
+"#;
+        let info = PluginInfo::parse_str(toml, Path::new("audience.info.toml")).unwrap();
+        assert_eq!(info.access.fields_for("trip"), ["field_audience"]);
+        assert_eq!(
+            info.access.fields_for("event"),
+            ["field_audience", "field_venue"]
+        );
+        assert!(info.access.fields_for("page").is_empty());
+    }
+
+    #[test]
+    fn parse_without_access_declares_nothing() {
+        let toml = "name = \"plain\"\ndescription = \"t\"\nversion = \"1.0.0\"\n";
+        let info = PluginInfo::parse_str(toml, Path::new("plain.info.toml")).unwrap();
+        assert_eq!(info.access, AccessDecl::default());
+    }
+
+    #[test]
+    fn parse_rejects_bad_access_fields() {
+        for table in [
+            r#"fields = { "Trip Type" = ["field_audience"] }"#,
+            r#"fields = { trip = ["field audience"] }"#,
+            r#"fields = { trip = ["field_audience", "field_audience"] }"#,
+        ] {
+            let toml = format!(
+                "name = \"bad\"\ndescription = \"t\"\nversion = \"1.0.0\"\n[access]\n{table}\n"
+            );
+            assert!(
+                PluginInfo::parse_str(&toml, Path::new("bad.info.toml")).is_err(),
+                "{table}"
+            );
         }
     }
 
