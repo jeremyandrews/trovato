@@ -67,9 +67,17 @@ struct SiteValues {
 
 impl SiteValues {
     /// The settings as saved.
-    async fn load(state: &AppState) -> Self {
+    ///
+    /// A failed read of the robots.txt settings is an error rather than empty
+    /// settings: an empty form would read as "nothing blocked", and saving it
+    /// for an unrelated change would then remove the stored rules.
+    async fn load(state: &AppState) -> anyhow::Result<Self> {
         let pool = state.db();
-        Self {
+        let robots_keys: Vec<&str> = std::iter::once(ROBOTS_TXT_CUSTOM_KEY)
+            .chain(AI_CRAWLERS.iter().map(|(_, key)| *key))
+            .collect();
+        let robots = SiteConfig::get_many(pool, &robots_keys).await?;
+        Ok(Self {
             site_name: SiteConfig::site_name(pool)
                 .await
                 .unwrap_or_else(|_| "Trovato".to_string()),
@@ -106,26 +114,20 @@ impl SiteValues {
                 .unwrap_or(false),
             update_check: crate::update_status::setting_allows_check(pool).await,
             count_content_views: crate::content::view_counter::stored_setting(pool).await,
-            robots_txt_custom: SiteConfig::get(pool, ROBOTS_TXT_CUSTOM_KEY)
-                .await
-                .ok()
-                .flatten()
+            robots_txt_custom: robots
+                .get(ROBOTS_TXT_CUSTOM_KEY)
                 .and_then(|v| v.as_str().map(String::from))
                 .unwrap_or_default(),
-            ai_crawlers_blocked: {
-                let keys: Vec<&str> = AI_CRAWLERS.iter().map(|(_, key)| *key).collect();
-                let values = SiteConfig::get_many(pool, &keys).await.unwrap_or_default();
-                AI_CRAWLERS
-                    .iter()
-                    .map(|(_, key)| {
-                        (
-                            (*key).to_string(),
-                            values.get(*key).and_then(|v| v.as_bool()).unwrap_or(false),
-                        )
-                    })
-                    .collect()
-            },
-        }
+            ai_crawlers_blocked: AI_CRAWLERS
+                .iter()
+                .map(|(_, key)| {
+                    (
+                        (*key).to_string(),
+                        robots.get(*key).and_then(|v| v.as_bool()).unwrap_or(false),
+                    )
+                })
+                .collect(),
+        })
     }
 
     /// The settings as `posted`: a checkbox not submitted is off.
@@ -170,6 +172,53 @@ fn normalize_robots_txt(text: &str) -> Result<String, &'static str> {
         return Err("Custom robots.txt text must be at most 8 KiB.");
     }
     Ok(normalized)
+}
+
+/// Save the robots.txt text and the crawler blocks in one transaction, writing
+/// only what differs from what is stored: a submission that fails part way
+/// leaves all nine settings as they were, and an unrelated site edit neither
+/// writes them nor tells the other servers and the edge cache they changed.
+async fn save_robots(
+    pool: &sqlx::PgPool,
+    text: &str,
+    crawlers: &[(String, bool)],
+) -> anyhow::Result<()> {
+    use crate::models::tenant::DEFAULT_TENANT_ID;
+    let keys: Vec<&str> = std::iter::once(ROBOTS_TXT_CUSTOM_KEY)
+        .chain(crawlers.iter().map(|(key, _)| key.as_str()))
+        .collect();
+    let stored = SiteConfig::get_many(pool, &keys).await?;
+    let mut writes: Vec<(&str, serde_json::Value)> = Vec::new();
+    if stored
+        .get(ROBOTS_TXT_CUSTOM_KEY)
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        != text
+    {
+        writes.push((ROBOTS_TXT_CUSTOM_KEY, serde_json::json!(text)));
+    }
+    for (key, blocked) in crawlers {
+        let was = stored
+            .get(key.as_str())
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        if was != *blocked {
+            writes.push((key.as_str(), serde_json::json!(blocked)));
+        }
+    }
+    if writes.is_empty() {
+        return Ok(());
+    }
+    let mut tx = pool.begin().await?;
+    for (key, value) in &writes {
+        SiteConfig::set_in(&mut *tx, key, value.clone(), DEFAULT_TENANT_ID).await?;
+    }
+    tx.commit().await?;
+    for (key, _) in &writes {
+        crate::models::site_config::bump_for_key(key);
+        crate::models::site_config::purge_for_key(key);
+    }
+    Ok(())
 }
 
 // =============================================================================
@@ -633,7 +682,13 @@ async fn site_config_form(State(state): State<AppState>, session: Session) -> Re
         Ok(user) => user,
         Err(redirect) => return redirect,
     };
-    let values = SiteValues::load(&state).await;
+    let values = match SiteValues::load(&state).await {
+        Ok(values) => values,
+        Err(e) => {
+            tracing::error!(error = %e, "failed to read the site settings");
+            return render_server_error("Failed to load site settings.");
+        }
+    };
     render_site(&state, &session, &user, &values, &[]).await
 }
 
@@ -869,25 +924,12 @@ async fn site_config_submit(
     // This server counts (or stops) at once, the others on the bump.
     state.items().view_counter().clear();
 
-    // Search engines: already normalised by `validate_site`, which ran
-    // before this point and refused the submission (nothing above saved)
-    // had it failed.
-    let robots_txt_custom = normalize_robots_txt(&values.robots_txt_custom).unwrap_or_default();
-    if let Err(e) = SiteConfig::set(
-        pool,
-        ROBOTS_TXT_CUSTOM_KEY,
-        serde_json::json!(robots_txt_custom),
-    )
-    .await
-    {
-        tracing::error!(error = %e, "failed to save robots_txt_custom");
+    // Search engines: `validate_site` already refused a submission whose text
+    // failed normalising, so this is the normalised text.
+    let robots_txt_custom = robots_txt_custom.unwrap_or_default();
+    if let Err(e) = save_robots(pool, &robots_txt_custom, &values.ai_crawlers_blocked).await {
+        tracing::error!(error = %e, "failed to save the robots.txt settings");
         return render_server_error("Failed to save site settings.");
-    }
-    for (key, blocked) in &values.ai_crawlers_blocked {
-        if let Err(e) = SiteConfig::set(pool, key, serde_json::json!(blocked)).await {
-            tracing::error!(error = %e, key = %key, "failed to save an AI crawler block");
-            return render_server_error("Failed to save site settings.");
-        }
     }
 
     admin_form::submitted(&state, &user, &form_state, &posted).await;
