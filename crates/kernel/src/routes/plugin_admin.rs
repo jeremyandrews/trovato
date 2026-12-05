@@ -404,6 +404,9 @@ fn clear_field_name(name: &str) -> String {
 /// a hit here already means "enabled", with no separate disk read or status
 /// lookup.
 fn enabled_plugin_with_settings(state: &AppState, name: &str) -> Option<PluginInfo> {
+    if !state.is_plugin_enabled(name) {
+        return None;
+    }
     let compiled = state.plugin_runtime().get_plugin(name)?;
     if compiled.info.config.settings.is_empty() {
         return None;
@@ -417,10 +420,11 @@ fn enabled_plugin_with_settings(state: &AppState, name: &str) -> Option<PluginIn
 /// the same running registry rather than the persisted status the listing's
 /// other columns show, which can disagree with it until a restart.
 fn plugin_has_running_settings(state: &AppState, name: &str) -> bool {
-    state
-        .plugin_runtime()
-        .get_plugin(name)
-        .is_some_and(|p| !p.info.config.settings.is_empty())
+    state.is_plugin_enabled(name)
+        && state
+            .plugin_runtime()
+            .get_plugin(name)
+            .is_some_and(|p| !p.info.config.settings.is_empty())
 }
 
 /// The stored value of every setting `settings` declares, keyed by its own
