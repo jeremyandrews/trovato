@@ -193,10 +193,14 @@ is the answer:
    Internal is allowed with `access content`. Plugins are not asked, so a
    plugin cannot deny such an item: unpublish it instead.
 5. **Plugins.** A plugin's Deny denies; otherwise a plugin's Grant allows.
+   A Grant of anything but `view` to a viewer who is not signed in counts as
+   Neutral (B378).
 6. **Roles.** `{op} any content`, `{op} any {type}` and `{op} {type} content`
-   allow on anyone's item; `{op} own content` and `{op} own {type}` on the
-   viewer's own; `view own unpublished content` lets a signed in author view
-   their own unpublished item. Nothing granting is a deny.
+   allow on anyone's item; `{op} own content` and `{op} own {type}` on a
+   signed in viewer's own (the anonymous visitor is nobody's author, though
+   their nil id is the author of every config imported item); `view own
+   unpublished content` lets a signed in author view their own unpublished
+   item. Nothing granting is a deny.
 
 `check_access` reads each fact only when the steps before the one that needs
 it have not decided: an administrator costs no read, the stage row is read off

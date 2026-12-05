@@ -72,6 +72,7 @@ members = [
     # item-api SDK bindings; built with --target wasm32-wasip1.
     "plugins/test_item_writer",
     "plugins/test_item_deny",
+    "plugins/test_item_grant",
     # U40 background item-api fixture: save-item and delete-item from tap_cron
     # and tap_queue_worker under item_background; built with --target wasm32-wasip1.
     "plugins/test_item_background",

@@ -3347,11 +3347,21 @@ impl ItemService {
             state,
         ))
         .await;
+        let grant_counts = crate::access::decide::plugin_grant_counts(facts);
         Ok(results
             .iter()
-            .filter_map(|r| serde_json::from_str::<AccessResult>(&r.output).ok())
-            .map(|a| match a {
-                AccessResult::Grant => crate::access::PluginVerdict::Grant,
+            .filter_map(|r| {
+                serde_json::from_str::<AccessResult>(&r.output)
+                    .ok()
+                    .map(|a| (r, a))
+            })
+            .map(|(r, a)| match a {
+                AccessResult::Grant => {
+                    if !grant_counts {
+                        let _ = warn_ignored_grant(&r.plugin_name, operation);
+                    }
+                    crate::access::PluginVerdict::Grant
+                }
                 AccessResult::Deny => crate::access::PluginVerdict::Deny,
                 AccessResult::Neutral => crate::access::PluginVerdict::Neutral,
             })
@@ -4588,11 +4598,71 @@ impl ItemService {
     }
 }
 
+/// The plugin and operation pairs whose ignored write grant to a visitor who
+/// is not signed in has been logged (B378). A repeat costs one uncontended
+/// lock and two borrowed lookups, with no allocation.
+#[derive(Default)]
+struct IgnoredGrants {
+    seen: std::sync::Mutex<HashMap<String, std::collections::HashSet<String>>>,
+}
+
+impl IgnoredGrants {
+    /// Record `plugin` granting `operation`; `true` the first time only.
+    fn first(&self, plugin: &str, operation: &str) -> bool {
+        let Ok(mut seen) = self.seen.lock() else {
+            return false;
+        };
+        if seen.get(plugin).is_some_and(|ops| ops.contains(operation)) {
+            return false;
+        }
+        seen.entry(plugin.to_string())
+            .or_default()
+            .insert(operation.to_string())
+    }
+}
+
+/// Log, once per plugin and operation in this process, that `plugin`
+/// granted `operation` to a visitor who is not signed in and that the Grant
+/// was ignored (B378): [`crate::access::decide::step_plugins`] counts it as
+/// Neutral. Returns whether it logged.
+fn warn_ignored_grant(plugin: &str, operation: &str) -> bool {
+    static WARNED: std::sync::LazyLock<IgnoredGrants> =
+        std::sync::LazyLock::new(IgnoredGrants::default);
+    log_ignored_grant(&WARNED, plugin, operation)
+}
+
+/// [`warn_ignored_grant`] against the record `seen`.
+fn log_ignored_grant(seen: &IgnoredGrants, plugin: &str, operation: &str) -> bool {
+    let first = seen.first(plugin, operation);
+    if first {
+        warn!(
+            plugin,
+            operation,
+            "tap_item_access granted an operation other than view to a visitor who is not \
+             signed in; the Grant is ignored"
+        );
+    }
+    first
+}
+
 #[cfg(test)]
 // Tests are allowed to use unwrap/expect freely.
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    /// An ignored write grant is logged once per plugin and operation: a
+    /// repeat is silent, and another operation or another plugin logs again.
+    #[test]
+    fn an_ignored_grant_is_logged_once_per_plugin_and_operation() {
+        let seen = IgnoredGrants::default();
+        assert!(log_ignored_grant(&seen, "blog", "edit"));
+        assert!(!log_ignored_grant(&seen, "blog", "edit"));
+        assert!(log_ignored_grant(&seen, "blog", "delete"));
+        assert!(log_ignored_grant(&seen, "media", "edit"));
+        assert!(!log_ignored_grant(&seen, "media", "edit"));
+        assert!(!log_ignored_grant(&seen, "blog", "delete"));
+    }
 
     // =======================================================================
     // G-VIEW-OUTPUT-JSON-ENCODED (Argus M3): view-tap output decoding

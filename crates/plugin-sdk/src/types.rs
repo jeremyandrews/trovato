@@ -437,6 +437,13 @@ impl FieldDefinition {
 /// Sent by the kernel when checking item access permissions. Contains the item
 /// metadata, user context, and stage information needed for access decisions.
 ///
+/// The anonymous user is never an item's author. Its `user_id` is the nil
+/// UUID, which is also the `author_id` of every item written by config import,
+/// so a rule such as "an author may edit their own item" should check
+/// `user_authenticated` as well as `author_id == user_id`. The kernel enforces
+/// it anyway: a [`AccessResult::Grant`] of any operation but `view` to a user
+/// whose `user_authenticated` is false is ignored.
+///
 /// SYNC: An identical struct exists in `crates/kernel/src/content/item_service.rs`.
 /// The kernel serializes its copy; plugins deserialize this one. Both must have
 /// the same fields and serde attributes.
@@ -466,9 +473,16 @@ pub struct ItemAccessInput {
 }
 
 /// Access control result from `tap_item_access`.
+///
+/// Deny from any plugin wins; otherwise a Grant allows; all Neutral falls
+/// through to the role permissions. A Grant of anything but `view` to an
+/// unauthenticated user (`user_authenticated == false`) is ignored: the
+/// kernel counts it as Neutral and logs a warning naming the plugin. The
+/// anonymous user is never an item's author.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum AccessResult {
-    /// Explicitly grant access.
+    /// Explicitly grant access. To a user who is not signed in, only a
+    /// Grant of `view` counts.
     Grant,
     /// Explicitly deny access.
     Deny,
