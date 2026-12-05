@@ -767,7 +767,7 @@ async fn export_file_bytes(
 /// Import is idempotent — `ConfigStorage::save()` performs upsert, so
 /// re-running import on a partially-imported database converges correctly.
 ///
-/// A secret (a plugin table's secret column, a [`SECRET_VARIABLE_KEYS`]
+/// A secret (a plugin table's secret column, a [`super::SECRET_VARIABLE_KEYS`]
 /// variable) is resolved in phase 2 from the process environment: see
 /// [`import_config_with_env`].
 pub async fn import_config(
