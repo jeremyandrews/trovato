@@ -256,15 +256,16 @@ impl PluginSettingDecl {
     }
 }
 
-/// A posted field name the settings form reserves for itself: `op` is the
-/// submit button, and `{secret}__clear` is the Clear checkbox of a `secret`
+/// A posted field name the settings form reserves for itself: a name starting
+/// with `_` is one of the form's hidden fields (`_token`, `_form_build_id`),
+/// `op` is the submit button, `{secret}__status` is a secret's status line, and `{secret}__clear` is the Clear checkbox of a `secret`
 /// setting named `{secret}`. A setting declared under either shape would
 /// collide with that control in the posted body — an ordinary field named
 /// `token__clear` would always look like a posted Clear for a `secret` named
 /// `token`, and one named `op` would overwrite the submit button in the
 /// form's own element map.
 fn is_reserved_setting_name(name: &str) -> bool {
-    name == "op" || name.ends_with("__clear")
+    name == "op" || name.starts_with('_') || name.ends_with("__clear") || name.ends_with("__status")
 }
 
 /// Whether `name` is a valid `[config.settings]` key: lowercase letters,
@@ -1011,8 +1012,9 @@ impl PluginInfo {
             if is_reserved_setting_name(key) {
                 anyhow::bail!(
                     "plugin '{}': setting '{}' is a name the settings form reserves for its \
-                     own controls ('op', the submit button, and a name ending '__clear', a \
-                     secret's own Clear checkbox)",
+                     own controls ('op', the submit button, a name starting '_', like the hidden '_token' and \
+                     '_form_build_id', and a name ending '__clear' or '__status', a \
+                     secret's own controls)",
                     self.name,
                     key
                 );
@@ -1021,6 +1023,18 @@ impl PluginInfo {
                 anyhow::bail!(
                     "plugin '{}': setting '{}' is not a valid name (lowercase letters, \
                      digits and underscores only, at most 64 bytes)",
+                    self.name,
+                    key
+                );
+            }
+            // `site_config.key` is VARCHAR(64) and holds the whole
+            // `plugin.{plugin}.{setting}`, so the name alone fitting is not enough.
+            if format!("plugin.{}.{}", self.name, key).len() > 64 {
+                anyhow::bail!(
+                    "plugin '{}': setting '{}' is too long: its stored key \
+                     'plugin.{}.{}' may be at most 64 bytes",
+                    self.name,
+                    key,
                     self.name,
                     key
                 );
@@ -1395,6 +1409,15 @@ type = "secret"
             // A name that collides with a secret's own Clear checkbox, were
             // one of that name declared alongside a secret.
             "[config.settings.token__clear]\nlabel = \"X\"\ntype = \"string\"\n",
+            // Names of the hidden form fields, which the form template emits
+            // before any setting control.
+            "[config.settings._token]\nlabel = \"X\"\ntype = \"string\"\n",
+            "[config.settings._form_build_id]\nlabel = \"X\"\ntype = \"string\"\n",
+            // A secret's own status element.
+            "[config.settings.token__status]\nlabel = \"X\"\ntype = \"string\"\n",
+            // A name that fits alone but whose key `plugin.m.<name>` is over
+            // the 64 byte `site_config.key` limit (62 + 9 bytes here).
+            "[config.settings.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa]\nlabel = \"X\"\ntype = \"string\"\n",
             // An unknown property: a misspelled `max_length` must not be
             // silently ignored, leaving the default limit in force.
             "[config.settings.x]\nlabel = \"X\"\ntype = \"string\"\nmax_lenght = 10\n",

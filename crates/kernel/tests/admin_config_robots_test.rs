@@ -102,8 +102,8 @@ async fn admin_cookies(app: &TestApp) -> String {
     .await
 }
 
-/// Restore `robots_txt_custom`, every `AI_CRAWLERS` key, and the two
-/// registration keys, to what they held before the test.
+/// Restore `robots_txt_custom`, every `AI_CRAWLERS` key, and every other key
+/// the site settings form saves, to what they held before the test.
 ///
 /// The site settings form saves `registration_mode` through
 /// `RegistrationMode::save`, which deletes the legacy
@@ -119,10 +119,20 @@ async fn restore_robots_settings_on_exit(app: &TestApp) {
     for (_, key) in AI_CRAWLERS {
         before.push((key, SiteConfig::get(&app.db, key).await.unwrap()));
     }
+    // Every other key the site form writes, as well: a POST that leaves the
+    // slogan or a checkbox out saves the empty value or `false`.
     for key in [
         "robots_txt_custom",
         "user_registration",
         "allow_user_registration",
+        "site_name",
+        "site_slogan",
+        "site_mail",
+        "site_front_page",
+        "items_per_page",
+        "notify_admin_on_register",
+        trovato_kernel::update_status::UPDATE_CHECK_KEY,
+        trovato_kernel::content::view_counter::SETTING_KEY,
     ] {
         before.push((key, SiteConfig::get(&app.db, key).await.unwrap()));
     }

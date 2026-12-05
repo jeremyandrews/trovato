@@ -142,7 +142,7 @@ async fn list_plugins(State(state): State<AppState>, session: Session) -> Respon
             pending_restart: status_map
                 .get(name)
                 .is_some_and(|s| (s.status == STATUS_ENABLED) != state.is_plugin_enabled(name)),
-            has_settings: plugin_has_running_settings(&state, name),
+            has_settings: enabled_plugin_with_settings(&state, name).is_some(),
         });
     }
 
@@ -327,6 +327,13 @@ async fn toggle_plugin(
 // Helper functions
 // =============================================================================
 
+/// `response` with the status of a failed server side operation: the error
+/// page renders through the same helper as any admin page, which answers 200.
+fn as_server_error(mut response: Response) -> Response {
+    *response.status_mut() = axum::http::StatusCode::INTERNAL_SERVER_ERROR;
+    response
+}
+
 /// Render an error within the admin layout.
 ///
 /// Unlike `helpers::render_error` (bare 400 page) this renders the error
@@ -382,36 +389,23 @@ fn clear_field_name(name: &str) -> String {
     format!("{name}__clear")
 }
 
-/// `name`'s manifest, only when it is enabled on this server and declares at
-/// least one setting; `None` either way is the screen's 404.
+/// `name`'s running plugin, only when it is enabled on this server and
+/// declares at least one setting; `None` either way is the screen's 404, and
+/// the listing shows its "Settings" link on exactly the same answer.
 ///
 /// Reads the manifest already compiled into `state.plugin_runtime()` at
-/// startup rather than rediscovering every plugin's `.info.toml` from disk:
-/// only the plugins enabled when this server started are in that runtime, so
-/// a hit here already means "enabled", with no separate disk read or status
-/// lookup.
-fn enabled_plugin_with_settings(state: &AppState, name: &str) -> Option<PluginInfo> {
+/// startup rather than rediscovering every plugin's `.info.toml` from disk.
+fn enabled_plugin_with_settings(
+    state: &AppState,
+    name: &str,
+) -> Option<std::sync::Arc<crate::plugin::CompiledPlugin>> {
     if !state.is_plugin_enabled(name) {
         return None;
     }
-    let compiled = state.plugin_runtime().get_plugin(name)?;
-    if compiled.info.config.settings.is_empty() {
-        return None;
-    }
-    Some(compiled.info.clone())
-}
-
-/// Whether `name` is enabled on this server and declares at least one
-/// setting — what gates the listing's "Settings" link, kept in lock-step
-/// with [`enabled_plugin_with_settings`] (the route's own gate) by reading
-/// the same running registry rather than the persisted status the listing's
-/// other columns show, which can disagree with it until a restart.
-fn plugin_has_running_settings(state: &AppState, name: &str) -> bool {
-    state.is_plugin_enabled(name)
-        && state
-            .plugin_runtime()
-            .get_plugin(name)
-            .is_some_and(|p| !p.info.config.settings.is_empty())
+    state
+        .plugin_runtime()
+        .get_plugin(name)
+        .filter(|p| !p.info.config.settings.is_empty())
 }
 
 /// The stored value of every setting `settings` declares, keyed by its own
@@ -441,14 +435,34 @@ async fn load_setting_values(
         .collect())
 }
 
+/// A stored boolean. `host::variables_set` stores every value as a JSON string,
+/// so `"true"` and `"false"` read the same as the JSON booleans this screen
+/// writes.
+fn stored_bool(value: Option<&serde_json::Value>) -> Option<bool> {
+    match value? {
+        serde_json::Value::Bool(b) => Some(*b),
+        serde_json::Value::String(s) => s.trim().parse().ok(),
+        _ => None,
+    }
+}
+
+/// A stored whole number, from a JSON number or a numeric JSON string (see
+/// [`stored_bool`]).
+fn stored_i64(value: Option<&serde_json::Value>) -> Option<i64> {
+    match value? {
+        serde_json::Value::Number(n) => n.as_i64(),
+        serde_json::Value::String(s) => s.trim().parse().ok(),
+        _ => None,
+    }
+}
+
 /// A `bool` setting's effective value: what is stored, or the manifest's
 /// `default` when nothing is, or `false` when neither says. The GET form and
 /// the save comparison both call this, so a setting whose default is `true`
 /// and has never been saved reads the same both places: checked on the form,
 /// and "on" for the purpose of noticing a submission that unchecks it.
 fn effective_bool(value: Option<&serde_json::Value>, decl: &PluginSettingDecl) -> bool {
-    value
-        .and_then(|v| v.as_bool())
+    stored_bool(value)
         .or_else(|| decl.default.as_ref().and_then(|d| d.as_bool()))
         .unwrap_or(false)
 }
@@ -479,8 +493,7 @@ fn build_setting_element(
         Some(SettingType::Integer) => {
             let text = match posted {
                 Some(p) => p.get(name).unwrap_or_default().to_string(),
-                None => value
-                    .and_then(|v| v.as_i64())
+                None => stored_i64(value)
                     .or_else(|| decl.default.as_ref().and_then(|d| d.as_integer()))
                     .map(|n| n.to_string())
                     .unwrap_or_default(),
@@ -617,21 +630,24 @@ async fn plugin_settings_form(
         Ok(user) => user,
         Err(redirect) => return redirect,
     };
-    let Some(info) = enabled_plugin_with_settings(&state, &name) else {
+    let Some(compiled) = enabled_plugin_with_settings(&state, &name) else {
         return render_not_found();
     };
+    let info = &compiled.info;
     let stored = match load_setting_values(state.db(), &name, &info.config.settings).await {
         Ok(stored) => stored,
         Err(e) => {
             tracing::error!(error = %e, plugin = %name, "failed to read plugin settings");
-            return render_plugin_error(&state, &session, "Failed to load settings.").await;
+            return as_server_error(
+                render_plugin_error(&state, &session, "Failed to load settings.").await,
+            );
         }
     };
     let values = SettingsDisplay {
         stored,
         posted: None,
     };
-    render_settings(&state, &session, &user, &name, &info, &values, &[]).await
+    render_settings(&state, &session, &user, &name, info, &values, &[]).await
 }
 
 /// Check what was posted for `info`'s declared settings: each `string`,
@@ -686,93 +702,125 @@ fn validate_settings(info: &PluginInfo, posted: &PostedForm) -> Vec<ValidationEr
     errors
 }
 
+/// What [`save_settings`] did.
+struct SaveOutcome {
+    /// The settings whose effective value changed, for the audit log, which
+    /// never carries a value.
+    changed: Vec<String>,
+    /// Whether any row was written or removed, which is what other servers
+    /// and the field access cache must be told about.
+    wrote: bool,
+}
+
 /// Save the submission: only the keys `info` declares, by their declared
-/// type. Returns the names of the settings actually written or cleared, for
-/// the audit log, which never carries a value.
+/// type.
 ///
 /// Every write runs on one transaction, committed only once every declared
 /// setting has been written: a submission that changes several settings at
 /// once must not leave readers seeing some of them applied and others not,
 /// nor let the audit log name a change that a later write in the same
 /// submission then failed to make.
+///
+/// A `bool` with no stored row is written even when the submission leaves it
+/// at the form's default: `host::variables_get` answers a missing row with
+/// the plugin's own fallback and never reads the manifest's `default`, so the
+/// value the administrator saw has to be stored for the plugin to read it.
 async fn save_settings(
     pool: &sqlx::PgPool,
     plugin: &str,
     info: &PluginInfo,
     posted: &PostedForm,
     stored: &HashMap<String, serde_json::Value>,
-) -> anyhow::Result<Vec<String>> {
+) -> anyhow::Result<SaveOutcome> {
+    use crate::models::tenant::DEFAULT_TENANT_ID;
     let mut changed = Vec::new();
+    let mut written = Vec::new();
+    // One pass over the post body, so each setting looks its value up in a
+    // map rather than scanning every posted pair.
+    let mut index: HashMap<&str, &str> = HashMap::new();
+    for (k, v) in &posted.0 {
+        index.entry(k.as_str()).or_insert(v.as_str());
+    }
     let mut tx = pool.begin().await?;
     for (name, decl) in &info.config.settings {
         let full_key = setting_key(plugin, name);
         match decl.kind() {
             Some(SettingType::Bool) => {
-                let new = posted.contains(name);
+                let new = index.contains_key(name.as_str());
                 let old = effective_bool(stored.get(name), decl);
-                if new != old {
+                if new != old || !stored.contains_key(name) {
                     SiteConfig::set_in(
                         &mut *tx,
                         &full_key,
                         serde_json::json!(new),
-                        crate::models::tenant::DEFAULT_TENANT_ID,
+                        DEFAULT_TENANT_ID,
                     )
                     .await?;
-                    changed.push(name.clone());
+                    written.push(full_key);
+                    if new != old {
+                        changed.push(name.clone());
+                    }
                 }
             }
             Some(SettingType::Integer) => {
-                let raw = posted.get(name).unwrap_or_default().trim();
+                let raw = index.get(name.as_str()).copied().unwrap_or_default().trim();
                 if raw.is_empty() {
                     if stored.contains_key(name) {
                         SiteConfig::delete_in(&mut *tx, &full_key).await?;
+                        written.push(full_key);
                         changed.push(name.clone());
                     }
                 } else if let Ok(n) = raw.parse::<i64>()
-                    && stored.get(name).and_then(|v| v.as_i64()) != Some(n)
+                    && stored_i64(stored.get(name)) != Some(n)
                 {
                     SiteConfig::set_in(
                         &mut *tx,
                         &full_key,
                         serde_json::json!(n),
-                        crate::models::tenant::DEFAULT_TENANT_ID,
+                        DEFAULT_TENANT_ID,
                     )
                     .await?;
+                    written.push(full_key);
                     changed.push(name.clone());
                 }
             }
             Some(SettingType::String | SettingType::Text) => {
-                let raw = posted.get(name).unwrap_or_default();
+                let raw = index.get(name.as_str()).copied().unwrap_or_default();
                 if stored.get(name).and_then(|v| v.as_str()) != Some(raw) {
                     SiteConfig::set_in(
                         &mut *tx,
                         &full_key,
                         serde_json::json!(raw),
-                        crate::models::tenant::DEFAULT_TENANT_ID,
+                        DEFAULT_TENANT_ID,
                     )
                     .await?;
+                    written.push(full_key);
                     changed.push(name.clone());
                 }
             }
             Some(SettingType::Secret) => {
-                let clear = posted.contains(&clear_field_name(name));
-                let raw = posted.get(name).unwrap_or_default();
+                let clear = index.contains_key(clear_field_name(name).as_str());
+                let raw = index.get(name.as_str()).copied().unwrap_or_default();
                 if clear {
                     if stored.contains_key(name) {
                         SiteConfig::delete_in(&mut *tx, &full_key).await?;
+                        written.push(full_key);
                         changed.push(name.clone());
                     }
-                } else if !raw.is_empty() {
+                } else if !raw.is_empty() && stored.get(name).and_then(|v| v.as_str()) != Some(raw)
+                {
                     SiteConfig::set_in(
                         &mut *tx,
                         &full_key,
                         serde_json::json!(raw),
-                        crate::models::tenant::DEFAULT_TENANT_ID,
+                        DEFAULT_TENANT_ID,
                     )
                     .await?;
+                    written.push(full_key);
                     changed.push(name.clone());
                 }
-                // Posted empty with no Clear: keep the stored value untouched.
+                // Posted empty with no Clear, or the value already stored:
+                // nothing to do.
             }
             None => {}
         }
@@ -780,12 +828,14 @@ async fn save_settings(
     tx.commit().await?;
     // Every server drops its in-memory site config, as `SiteConfig::set` does,
     // once the writes above are visible to a fresh read.
-    for name in &changed {
-        let full_key = setting_key(plugin, name);
-        crate::models::site_config::bump_for_key(&full_key);
-        crate::models::site_config::purge_for_key(&full_key);
+    for full_key in &written {
+        crate::models::site_config::bump_for_key(full_key);
+        crate::models::site_config::purge_for_key(full_key);
     }
-    Ok(changed)
+    Ok(SaveOutcome {
+        changed,
+        wrote: !written.is_empty(),
+    })
 }
 
 /// Save the submitted settings.
@@ -802,17 +852,20 @@ async fn plugin_settings_submit(
         Ok(user) => user,
         Err(redirect) => return redirect,
     };
-    let Some(info) = enabled_plugin_with_settings(&state, &name) else {
+    let Some(compiled) = enabled_plugin_with_settings(&state, &name) else {
         return render_not_found();
     };
+    let info = &compiled.info;
     let stored = match load_setting_values(state.db(), &name, &info.config.settings).await {
         Ok(stored) => stored,
         Err(e) => {
             tracing::error!(error = %e, plugin = %name, "failed to read plugin settings");
-            return render_plugin_error(&state, &session, "Failed to load settings.").await;
+            return as_server_error(
+                render_plugin_error(&state, &session, "Failed to load settings.").await,
+            );
         }
     };
-    let errors = validate_settings(&info, &posted);
+    let errors = validate_settings(info, &posted);
     let form_id = settings_form_id(&name);
     let form_state = match admin_form::check(&state, &session, &user, &posted, &form_id, errors)
         .await
@@ -823,36 +876,140 @@ async fn plugin_settings_submit(
                 stored,
                 posted: Some(&posted),
             };
-            return render_settings(&state, &session, &user, &name, &info, &values, &errors).await;
+            return render_settings(&state, &session, &user, &name, info, &values, &errors).await;
         }
         Err(Err(response)) => return response,
     };
 
-    let changed = match save_settings(state.db(), &name, &info, &posted, &stored).await {
-        Ok(changed) => changed,
+    let outcome = match save_settings(state.db(), &name, info, &posted, &stored).await {
+        Ok(outcome) => outcome,
         Err(e) => {
             tracing::error!(error = %e, plugin = %name, "failed to save plugin settings");
-            return render_admin_template(
-                &state,
-                &crate::routes::helpers::get_user_context(&session, &state).await,
-                "admin/plugin-error.html",
-                {
-                    let mut context = tera::Context::new();
-                    context.insert("error_message", "Failed to save settings.");
-                    context.insert("path", &format!("/admin/plugins/{name}/settings"));
-                    context
-                },
-            )
-            .await;
+            return as_server_error(
+                render_admin_template(
+                    &state,
+                    &crate::routes::helpers::get_user_context(&session, &state).await,
+                    "admin/plugin-error.html",
+                    {
+                        let mut context = tera::Context::new();
+                        context.insert("error_message", "Failed to save settings.");
+                        context.insert("path", &format!("/admin/plugins/{name}/settings"));
+                        context
+                    },
+                )
+                .await,
+            );
         }
     };
+    if outcome.wrote {
+        // A setting may feed a `tap_field_access` plugin's rules, as a
+        // variable written by the plugin itself can (`host/variables.rs`):
+        // flush this server's field access decisions now and tell the others.
+        state.items().flush_field_access_cache();
+        crate::cache::generation::bump(crate::cache::generation::CacheKind::FieldAccess);
+    }
     admin_form::submitted(&state, &user, &form_state, &posted).await;
     tracing::info!(
         log_type = "plugin",
         plugin = %name,
-        settings = ?changed,
+        settings = ?outcome.changed,
         "plugin settings updated"
     );
     flash::set(&session, flash::Level::Status, "Settings saved.").await;
     Redirect::to(&format!("/admin/plugins/{name}/settings")).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path as FsPath;
+
+    fn info(settings: &str) -> PluginInfo {
+        PluginInfo::parse_str(
+            &format!("name = \"demo\"\ndescription = \"d\"\nversion = \"1.0.0\"\n{settings}"),
+            FsPath::new("demo.info.toml"),
+        )
+        .expect("manifest parses")
+    }
+
+    fn posted(pairs: &[(&str, &str)]) -> PostedForm {
+        PostedForm(
+            pairs
+                .iter()
+                .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                .collect(),
+        )
+    }
+
+    fn errored(errors: &[ValidationError]) -> Vec<String> {
+        errors.iter().map(|e| format!("{e:?}")).collect()
+    }
+
+    /// Each declared type is checked on the server by its own rule, and a
+    /// field that is not declared is never looked at.
+    #[test]
+    fn validation_follows_the_declared_type() {
+        let info = info(
+            "[config.settings.count]\nlabel = \"Count\"\ntype = \"integer\"\nmin = 1\nmax = 10\n\
+             [config.settings.name]\nlabel = \"Name\"\ntype = \"string\"\nmax_length = 5\n\
+             [config.settings.notes]\nlabel = \"Notes\"\ntype = \"text\"\nmax_length = 8\n\
+             [config.settings.token]\nlabel = \"Token\"\ntype = \"secret\"\nmax_length = 4\n\
+             [config.settings.flag]\nlabel = \"Flag\"\ntype = \"bool\"\n",
+        );
+        let ok = posted(&[
+            ("count", "10"),
+            ("name", "abcde"),
+            ("notes", "12345678"),
+            ("token", "abcd"),
+            ("undeclared", "anything at all, however long"),
+        ]);
+        assert!(validate_settings(&info, &ok).is_empty());
+        for (field, value) in [
+            ("count", "0"),
+            ("count", "11"),
+            ("count", "ten"),
+            ("count", "1.5"),
+            ("name", "abcdef"),
+            ("notes", "123456789"),
+            ("token", "abcde"),
+        ] {
+            let errors = validate_settings(&info, &posted(&[(field, value)]));
+            assert_eq!(
+                errors.len(),
+                1,
+                "{field}={value} must be refused: {:?}",
+                errored(&errors)
+            );
+        }
+        // An empty integer is allowed: it removes the stored value.
+        assert!(validate_settings(&info, &posted(&[("count", "")])).is_empty());
+    }
+
+    /// `host::variables_set` stores every value as a JSON string, so the
+    /// screen reads `"true"` and `"5"` as the boolean and the number they say.
+    #[test]
+    fn stored_values_written_as_strings_read_back() {
+        use serde_json::json;
+        assert_eq!(stored_bool(Some(&json!(true))), Some(true));
+        assert_eq!(stored_bool(Some(&json!("true"))), Some(true));
+        assert_eq!(stored_bool(Some(&json!("false"))), Some(false));
+        assert_eq!(stored_bool(Some(&json!("maybe"))), None);
+        assert_eq!(stored_bool(None), None);
+        assert_eq!(stored_i64(Some(&json!(5))), Some(5));
+        assert_eq!(stored_i64(Some(&json!("5"))), Some(5));
+        assert_eq!(stored_i64(Some(&json!("five"))), None);
+    }
+
+    /// A boolean with nothing stored is shown as its manifest default, and a
+    /// stored string `"false"` wins over a default of true.
+    #[test]
+    fn effective_bool_prefers_the_stored_value_then_the_default() {
+        use serde_json::json;
+        let info =
+            info("[config.settings.flag]\nlabel = \"Flag\"\ntype = \"bool\"\ndefault = true\n");
+        let decl = &info.config.settings["flag"];
+        assert!(effective_bool(None, decl));
+        assert!(!effective_bool(Some(&json!("false")), decl));
+        assert!(effective_bool(Some(&json!("true")), decl));
+    }
 }
