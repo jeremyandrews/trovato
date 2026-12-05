@@ -46,6 +46,7 @@ PLUGINS=(
   test_item_writer
   test_site_queries
   test_item_deny
+  test_item_grant
   test_item_background
   test_search_enqueue
   trovato_scheduled_publishing

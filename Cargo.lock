@@ -5718,6 +5718,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "test_item_grant"
+version = "0.106.0"
+dependencies = [
+ "trovato-sdk",
+]
+
+[[package]]
 name = "test_item_writer"
 version = "0.106.0"
 dependencies = [
