@@ -232,6 +232,55 @@ pub fn audit_pseudonym(key: &[u8], id: uuid::Uuid) -> anyhow::Result<String> {
     Ok(hex::encode(mac.finalize().into_bytes()))
 }
 
+/// Execute stock plugin cleanup on the caller's transaction. Plugins request
+/// only their own registered action. Installed tables still need cleanup
+/// when their plugin is disabled or its module is no longer on disk.
+pub(crate) async fn plugin_rows(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    id: uuid::Uuid,
+    requests: &[crate::tap::TapResult],
+) -> anyhow::Result<()> {
+    for (owner, column, table, statement) in [
+        (
+            "trovato_content_locking",
+            "editing_lock.user_id",
+            "public.editing_lock",
+            "DELETE FROM editing_lock WHERE user_id=$1",
+        ),
+        (
+            "trovato_record_ref",
+            "record_event.author_id",
+            "public.record_event",
+            "DELETE FROM record_event WHERE author_id=$1",
+        ),
+        (
+            "trovato_audit_log",
+            "audit_log.entity_id",
+            "public.audit_log",
+            "",
+        ),
+    ] {
+        if let Some(result) = requests.iter().find(|r| r.plugin_name == owner) {
+            let request: serde_json::Value = serde_json::from_str(&result.output)?;
+            anyhow::ensure!(
+                request["erase_column"] == column,
+                "unexpected account cleanup from {owner}"
+            );
+        }
+        if statement.is_empty() {
+            continue;
+        }
+        let installed: bool = sqlx::query_scalar("SELECT to_regclass($1) IS NOT NULL")
+            .bind(table)
+            .fetch_one(&mut **tx)
+            .await?;
+        if installed {
+            sqlx::query(statement).bind(id).execute(&mut **tx).await?;
+        }
+    }
+    Ok(())
+}
+
 pub(crate) async fn handle_audit(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     id: uuid::Uuid,
@@ -328,6 +377,60 @@ pub async fn impact(conn: &mut sqlx::PgConnection, id: uuid::Uuid) -> anyhow::Re
     .await?)
 }
 
+async fn remove_file_values(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    owner: uuid::Uuid,
+) -> anyhow::Result<()> {
+    use crate::content::file_refs;
+    let mut last = None::<uuid::Uuid>;
+    loop {
+        let rows: Vec<(uuid::Uuid, String, serde_json::Value)> = sqlx::query_as(
+            "SELECT i.id,i.type,i.fields FROM item i WHERE ($2::uuid IS NULL OR i.id>$2)
+             AND EXISTS (SELECT 1 FROM file_reference r JOIN file_managed f ON f.id=r.file_id
+                         WHERE r.item_id=i.id AND f.owner_id=$1)
+             ORDER BY i.id LIMIT 128 FOR UPDATE",
+        )
+        .bind(owner)
+        .bind(last)
+        .fetch_all(&mut **tx)
+        .await?;
+        if rows.is_empty() {
+            return Ok(());
+        }
+        last = rows.last().map(|r| r.0);
+        let ids: Vec<_> = rows.iter().map(|r| r.0).collect();
+        let refs: Vec<(uuid::Uuid,uuid::Uuid,String)> = sqlx::query_as(
+            "SELECT r.item_id,f.id,f.uri FROM file_reference r JOIN file_managed f ON f.id=r.file_id
+             WHERE r.item_id=ANY($1) AND f.owner_id=$2",
+        ).bind(&ids).bind(owner).fetch_all(&mut **tx).await?;
+        let mut definitions = std::collections::HashMap::new();
+        let mut updated = Vec::new();
+        for (id, kind, mut fields) in rows {
+            if !definitions.contains_key(&kind) {
+                definitions.insert(
+                    kind.clone(),
+                    file_refs::load_field_definitions(tx, &kind).await?,
+                );
+            }
+            let (file_ids, uris) = refs
+                .iter()
+                .filter(|r| r.0 == id)
+                .map(|r| (r.1, r.2.clone()))
+                .unzip::<_, _, Vec<_>, _>();
+            file_refs::remove_erased_references(&mut fields, &definitions[&kind], &file_ids, &uris);
+            updated.push(fields);
+        }
+        sqlx::query(
+            "UPDATE item i SET fields=v.fields FROM unnest($1::uuid[],$2::jsonb[]) v(id,fields)
+                     WHERE i.id=v.id AND i.fields IS DISTINCT FROM v.fields",
+        )
+        .bind(&ids)
+        .bind(&updated)
+        .execute(&mut **tx)
+        .await?;
+    }
+}
+
 pub(crate) async fn erase(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     id: uuid::Uuid,
@@ -395,6 +498,9 @@ pub(crate) async fn erase(
         .bind(id)
         .execute(&mut **tx)
         .await?;
+    if impact.shared_files > 0 {
+        remove_file_values(tx, id).await?;
+    }
     sqlx::query(
         "WITH gone AS (DELETE FROM file_managed WHERE owner_id=$1 RETURNING uri)
                  INSERT INTO pending_file_erasure(uri) SELECT uri FROM gone",

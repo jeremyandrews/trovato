@@ -21,6 +21,12 @@ pub fn tap_menu() -> Vec<MenuDefinition> {
     ]
 }
 
+/// Request the registered account cleanup in the kernel's deletion transaction.
+#[trovato_sdk::plugin_tap]
+pub fn tap_user_delete(_account: serde_json::Value) -> serde_json::Value {
+    serde_json::json!({"erase_column": "audit_log.entity_id"})
+}
+
 #[cfg(test)]
 // Tests are allowed to use unwrap/expect freely.
 #[allow(clippy::unwrap_used, clippy::expect_used)]

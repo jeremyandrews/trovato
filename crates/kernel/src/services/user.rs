@@ -174,8 +174,11 @@ pub(crate) fn account_deleted_event(user_id: Uuid) -> SecurityEvent {
         .subject(&user_id.to_string())
         .actor_decided()
         .detail("by", "operator")
-        .detail("items_reattributed", 0)
-        .detail("comments_reattributed", 0)
+        .detail("items_deleted", 0)
+        .detail("comments_deleted", 0)
+        .detail("comments_tombstoned", 0)
+        .detail("files_deleted", 0)
+        .detail("revisions_anonymized", 0)
 }
 
 /// An account [`UserService::update_in`] changed: the account as it is now,
@@ -786,9 +789,7 @@ impl UserService {
     /// it does so, and a plugin table with a foreign key onto `users` could not be
     /// cleaned afterwards at all.
     ///
-    /// [`User::delete`] reattributes the account's authored content to the anonymous
-    /// author inside its own transaction; see its documentation for why that is a
-    /// bug fix and not only a policy.
+    /// Erase authored content and record its disposition in the same transaction.
     ///
     /// Ends every session the account holds, everywhere (through `sessions`,
     /// the site's session registry): no session is worth keeping for an
@@ -828,7 +829,15 @@ impl UserService {
         if exists.is_none() {
             return Ok(false);
         }
-        self.dispatch_tap("tap_user_delete", id, acting_user).await;
+        let requests = self
+            .inner
+            .dispatcher
+            .dispatch(
+                "tap_user_delete",
+                &serde_json::json!({"user_id": id}).to_string(),
+                RequestState::new(acting_user.clone(), self.inner.tap_services.clone()),
+            )
+            .await;
 
         // Ended before the transaction opens, so `account.deleted` can say
         // how many were: Redis cannot join the transaction, and a count taken
@@ -847,6 +856,7 @@ impl UserService {
 
         let actor = actor_of(acting_user).filter(|a| *a != id);
         let by = if actor.is_some() { "admin" } else { "self" };
+        super::user_erasure::plugin_rows(&mut tx, id, &requests).await?;
         let item_service = self.inner.tap_services.item_service();
         if reassign {
             User::reattribute_content(&mut tx, id).await?;
@@ -880,25 +890,28 @@ impl UserService {
             //
             // Written in the delete's own transaction: when it cannot be
             // written, the account is not deleted.
-            self.inner
-                .audit
-                .security_in(
-                    &mut tx,
-                    SecurityEvent::new(SecurityEventKind::AccountDeleted)
-                        .subject(&id.to_string())
-                        .maybe_actor(actor)
-                        .actor_decided()
-                        .detail("by", by)
-                        .detail("items_deleted", counts.items)
-                        .detail("comments_deleted", counts.comments - counts.tombstones)
-                        .detail("comments_tombstoned", counts.tombstones)
-                        .detail("files_deleted", counts.files)
-                        .detail("revisions_anonymized", counts.revisions)
-                        .detail("audit_rows_pseudonymized", audit_kept)
-                        .detail("audit_rows_erased", audit_erased)
-                        .detail("sessions_revoked", sessions_revoked),
-                )
-                .await?;
+            let event = SecurityEvent::new(SecurityEventKind::AccountDeleted)
+                .subject(&id.to_string())
+                .maybe_actor(actor)
+                .actor_decided()
+                .detail("by", by)
+                .detail("items_deleted", counts.items)
+                .detail("comments_deleted", counts.comments - counts.tombstones)
+                .detail("comments_tombstoned", counts.tombstones)
+                .detail("files_deleted", counts.files)
+                .detail("revisions_anonymized", counts.revisions)
+                .detail("audit_rows_pseudonymized", audit_kept)
+                .detail("audit_rows_erased", audit_erased)
+                .detail("sessions_revoked", sessions_revoked);
+            if actor.is_some() {
+                self.inner.audit.security_in(&mut tx, event).await?;
+            } else {
+                // A fresh request IP on this final event would identify the erased account again.
+                self.inner
+                    .audit
+                    .security_as_built_in(&mut tx, event)
+                    .await?;
+            }
         }
         tx.commit()
             .await

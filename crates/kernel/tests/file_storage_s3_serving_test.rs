@@ -926,3 +926,34 @@ fn serve_unmanaged_files_false_refuses_only_the_unregistered_path() {
         assert_eq!(&body[..], BODY);
     });
 }
+
+#[test]
+fn account_deletion_removes_owned_s3_bytes() {
+    run_test(async {
+        let f = fixture().expect("the S3 fixture supplies an in-process store");
+        let owner = create_user(&f.app).await;
+        let (uri, _) = upload(&f.app, owner, "account-notes.txt", "text/plain", BODY).await;
+        let storage = other_server(f);
+        assert!(storage.exists(&uri).await.unwrap());
+        assert!(
+            f.app
+                .state
+                .users()
+                .delete(
+                    owner,
+                    &UserContext::authenticated(owner, vec![]),
+                    f.app.state.session_registry()
+                )
+                .await
+                .unwrap()
+        );
+        assert!(!storage.exists(&uri).await.unwrap());
+        let remaining: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM pending_file_erasure WHERE uri=$1")
+                .bind(&uri)
+                .fetch_one(&f.app.db)
+                .await
+                .unwrap();
+        assert_eq!(remaining, 0);
+    });
+}

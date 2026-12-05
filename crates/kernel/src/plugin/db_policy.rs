@@ -172,6 +172,7 @@ pub const TABLE_PROTECTED: &str = "table-protected";
 const PROTECTED_TABLES: &[&str] = &[
     "_sqlx_migrations",
     "account_audit_key",
+    "pending_file_erasure",
     "api_tokens",
     "email_verification_tokens",
     "form_state_cache",

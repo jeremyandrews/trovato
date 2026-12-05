@@ -617,6 +617,7 @@ impl User {
             anyhow::bail!("cannot delete anonymous user");
         }
 
+        crate::services::user_erasure::plugin_rows(tx, id, &[]).await?;
         crate::services::user_erasure::erase(tx, id, None).await?;
         crate::services::user_erasure::handle_audit(tx, id, None, false).await?;
         Self::delete_row(tx, id).await

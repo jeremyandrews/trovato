@@ -21,7 +21,7 @@ fn every_user_column_has_an_erasure_rule() {
             let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
                 continue;
             };
-            if !name.starts_with("trovato_") {
+            if name.starts_with("test_") || !path.join(format!("{name}.info.toml")).is_file() {
                 continue;
             }
             let manifest = path.join(format!("{name}.info.toml"));

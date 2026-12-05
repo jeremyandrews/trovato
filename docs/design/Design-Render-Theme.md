@@ -237,7 +237,7 @@ print it:
 
 | Key | What it holds |
 |---|---|
-| `author.name` | The name shown for the author: their display name when they set one, else their account name (`users.name`). A deleted account's content is reattributed to the kernel's anonymous sentinel account, which has its own row and its own name; an id matching no user row at all gets the kernel's anonymous display name. Never empty. |
+| `author.name` | The name shown for the author: their display name when they set one, else their account name (`users.name`). The anonymous sentinel account has its own row and display name; an id matching no user row at all gets the kernel's anonymous display name. Never empty. |
 | `author.url` | `/user/{id}`, present only when this viewer holds `access user profiles`. Absent (not an empty string) otherwise, and always absent for the anonymous sentinel: there is no profile to send a visitor to. |
 
 ```jinja

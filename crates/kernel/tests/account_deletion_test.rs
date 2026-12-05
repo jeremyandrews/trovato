@@ -1100,3 +1100,120 @@ fn an_admin_deletion_ends_the_accounts_sessions_and_empties_its_index() {
         cleanup(app, &admin).await;
     });
 }
+
+/// Deletion crosses many item batches. A bystander's thread, replies and
+/// revisions must survive while the erased author disappears from search.
+#[test]
+fn deleting_two_thousand_items_preserves_the_bystanders_thread() {
+    run_test(async {
+        let app = shared_app().await;
+        let author = seed_account(app, "delbatch", false).await;
+        let neighbor = seed_account(app, "delneighbor", false).await;
+        let word = format!("erasure{}", author.id.simple());
+        let pool = app.db.clone();
+        let author_id = author.id;
+        let neighbor_id = neighbor.id;
+        common::defer_cleanup(move || async move {
+            sqlx::query("DELETE FROM item WHERE author_id=ANY($1)")
+                .bind(&[author_id, neighbor_id][..])
+                .execute(&pool)
+                .await
+                .unwrap();
+            sqlx::query("DELETE FROM users WHERE id=ANY($1)")
+                .bind(&[author_id, neighbor_id][..])
+                .execute(&pool)
+                .await
+                .unwrap();
+        });
+        sqlx::query("INSERT INTO item (id,type,title,author_id,status,created,changed,fields)
+                     SELECT gen_random_uuid(),'conference',$1,$2,1,1,1,'{}' FROM generate_series(1,2000)")
+            .bind(&word).bind(author.id).execute(&app.db).await.unwrap();
+        let matches = || {
+            sqlx::query_scalar::<_,i64>(
+            "SELECT count(*) FROM item WHERE search_vector @@ plainto_tsquery('english',$1) AND author_id=$2")
+            .bind(&word).bind(author.id).fetch_one(&app.db)
+        };
+        assert_eq!(matches().await.unwrap(), 2000);
+        let parent = Uuid::now_v7();
+        let reply = Uuid::now_v7();
+        sqlx::query("INSERT INTO comment(id,item_id,parent_id,author_id,body,subject,status,created,changed)
+                     VALUES ($1,$2,NULL,$3,'erased body','erased subject',1,1,1),
+                            ($4,$2,$1,$5,'surviving reply','surviving subject',1,2,2)")
+            .bind(parent).bind(neighbor.item_id).bind(author.id).bind(reply).bind(neighbor.id)
+            .execute(&app.db).await.unwrap();
+        let revision = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO item_revision(id,item_id,title,author_id,status,created,fields,log)
+                     VALUES ($1,$2,'historic title',$3,1,1,'{}','historic log')",
+        )
+        .bind(revision)
+        .bind(neighbor.item_id)
+        .bind(author.id)
+        .execute(&app.db)
+        .await
+        .unwrap();
+        let files = app.state.files();
+        let upload = files
+            .upload(author.id, "garden.txt", "text/plain", b"garden field notes")
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO file_reference(file_id,item_id) VALUES ($1,$2)")
+            .bind(upload.id)
+            .bind(neighbor.item_id)
+            .execute(&app.db)
+            .await
+            .unwrap();
+        assert!(files.storage().exists(&upload.uri).await.unwrap());
+        let started = std::time::Instant::now();
+        assert!(
+            app.state
+                .users()
+                .delete(
+                    author.id,
+                    &trovato_kernel::tap::UserContext::authenticated(author.id, vec![]),
+                    app.state.session_registry()
+                )
+                .await
+                .unwrap()
+        );
+        eprintln!(
+            "Account deletion with 2,001 items took {:?}",
+            started.elapsed()
+        );
+        assert!(!files.storage().exists(&upload.uri).await.unwrap());
+        let refs: i64 = sqlx::query_scalar("SELECT count(*) FROM file_reference WHERE file_id=$1")
+            .bind(upload.id)
+            .fetch_one(&app.db)
+            .await
+            .unwrap();
+        assert_eq!(refs, 0);
+        assert_eq!(matches().await.unwrap(), 0);
+        let remaining: i64 = sqlx::query_scalar("SELECT count(*) FROM item WHERE title=$1")
+            .bind(&word)
+            .fetch_one(&app.db)
+            .await
+            .unwrap();
+        assert_eq!(remaining, 0);
+        let thread: (bool, String, Option<String>, Uuid) =
+            sqlx::query_as("SELECT tombstone,body,subject,author_id FROM comment WHERE id=$1")
+                .bind(parent)
+                .fetch_one(&app.db)
+                .await
+                .unwrap();
+        assert_eq!(thread, (true, String::new(), None, Uuid::nil()));
+        let child: (Uuid, Uuid, String) =
+            sqlx::query_as("SELECT author_id,parent_id,body FROM comment WHERE id=$1")
+                .bind(reply)
+                .fetch_one(&app.db)
+                .await
+                .unwrap();
+        assert_eq!(child, (neighbor.id, parent, "surviving reply".to_owned()));
+        let kept: (Uuid, String) =
+            sqlx::query_as("SELECT author_id,title FROM item_revision WHERE id=$1")
+                .bind(revision)
+                .fetch_one(&app.db)
+                .await
+                .unwrap();
+        assert_eq!(kept, (Uuid::nil(), "historic title".to_owned()));
+    });
+}
