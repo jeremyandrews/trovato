@@ -414,10 +414,9 @@ impl TestApp {
         }
 
         // HTTP cron has no default key (B376), so a test that posts to
-        // `/cron/{key}` gets an explicit one. `with_config` can still clear it.
-        if config.runtime.cron_key.is_none() {
-            config.runtime.cron_key = Some(TEST_CRON_KEY.to_string());
-        }
+        // `/cron/{key}` gets an explicit one, whatever `CRON_KEY` the environment
+        // holds. `with_config` can still change it.
+        config.runtime.cron_key = Some(TEST_CRON_KEY.to_string());
 
         customize(&mut config);
 

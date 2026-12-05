@@ -23,17 +23,26 @@ static REGISTRATION: Mutex<()> = Mutex::const_new(());
 async fn restore_registration_on_exit(app: &TestApp) {
     let mut saved = Vec::new();
     for key in ["user_registration", "allow_user_registration"] {
-        saved.push((key, SiteConfig::get(&app.db, key).await.ok().flatten()));
+        saved.push((
+            key,
+            SiteConfig::get(&app.db, key)
+                .await
+                .expect("read the registration setting before changing it"),
+        ));
     }
     let db = app.db.clone();
     common::defer_cleanup(move || async move {
         for (key, value) in saved {
             match value {
                 Some(value) => {
-                    let _ = SiteConfig::set(&db, key, value).await;
+                    SiteConfig::set(&db, key, value)
+                        .await
+                        .expect("restore the registration setting");
                 }
                 None => {
-                    let _ = SiteConfig::delete(&db, key).await;
+                    SiteConfig::delete(&db, key)
+                        .await
+                        .expect("remove the registration setting");
                 }
             }
         }
@@ -122,9 +131,19 @@ fn a_failed_verification_offers_registering_again_only_while_sign_up_is_open() {
         assert!(body.contains("Verification Failed"), "{body}");
         assert!(!body.contains("/user/register"), "{body}");
 
-        RegistrationMode::Open.save(&app.db).await.unwrap();
-        let (_, body) = page(app, "/user/verify/b376-no-such-token").await;
-        assert!(body.contains("Verification Failed"), "{body}");
-        assert!(body.contains("href=\"/user/register\""), "{body}");
+        for mode in [RegistrationMode::Open, RegistrationMode::Approval] {
+            mode.save(&app.db).await.unwrap();
+            for (path, href) in [
+                ("/user/verify/b376-no-such-token", "href=\"/user/register\""),
+                (
+                    "/it/user/verify/b376-no-such-token",
+                    "href=\"/it/user/register\"",
+                ),
+            ] {
+                let (_, body) = page(app, path).await;
+                assert!(body.contains("Verification Failed"), "{body}");
+                assert!(body.contains(href), "{mode:?} {path}: {body}");
+            }
+        }
     });
 }

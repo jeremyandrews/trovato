@@ -1484,9 +1484,12 @@ async fn verify_email(
             Ok(None) => {
                 // Offer registering again only where the form will not refuse.
                 let register_again = if registration_mode(&state).await.is_open() {
-                    "<p><a href=\"/user/register\">Register again</a></p>"
+                    format!(
+                        "<p><a href=\"{}/user/register\">Register again</a></p>",
+                        crate::i18n::request_language_prefix()
+                    )
                 } else {
-                    ""
+                    String::new()
                 };
                 return Html(format!(
                     "<h1>Verification Failed</h1>\

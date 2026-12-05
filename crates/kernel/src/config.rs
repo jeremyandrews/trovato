@@ -891,7 +891,7 @@ const RETIRED_CRON_KEY: &str = "default-cron-key";
 /// Resolve `CRON_KEY`: `None` (HTTP cron disabled) when it is unset, empty or
 /// the retired example value, the key otherwise.
 pub(crate) fn resolve_cron_key(raw: Option<String>) -> Option<String> {
-    raw.filter(|key| !key.trim().is_empty() && key != RETIRED_CRON_KEY)
+    raw.filter(|key| !key.is_empty() && key != RETIRED_CRON_KEY)
 }
 
 /// Resolve `COOKIE_SECURE`, refusing a combination that cannot be right.
@@ -1533,11 +1533,11 @@ mod config_tests {
         pairs.extend_from_slice(extra);
         config_from(&pairs).expect("config resolves")
     }
-    /// `CRON_KEY` (B376): unset, empty, blank or the retired example value
+    /// `CRON_KEY` (B376): unset, empty or the retired example value
     /// means no key, so HTTP cron is disabled; anything else is the key.
     #[test]
     fn cron_key_resolves_to_none_unless_a_real_one_is_set() {
-        for raw in [None, Some(""), Some("  "), Some("default-cron-key")] {
+        for raw in [None, Some(""), Some("default-cron-key")] {
             let config = match raw {
                 Some(raw) => with_db(&[("CRON_KEY", raw)]),
                 None => with_db(&[]),
@@ -1547,6 +1547,11 @@ mod config_tests {
         assert_eq!(
             with_db(&[("CRON_KEY", "k3y")]).runtime.cron_key.as_deref(),
             Some("k3y")
+        );
+        // Only the three cases above are retired; no strength rule applies.
+        assert_eq!(
+            with_db(&[("CRON_KEY", "  ")]).runtime.cron_key.as_deref(),
+            Some("  ")
         );
     }
 

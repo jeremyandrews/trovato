@@ -65,7 +65,7 @@ fn assert_refused_as_disabled(status: StatusCode, body: &serde_json::Value) {
 fn with_no_cron_key_every_key_is_refused() {
     common::run_test(async {
         let app = TestApp::with_config(|c| c.runtime.cron_key = None).await;
-        for key in ["default-cron-key", "anything"] {
+        for key in ["default-cron-key", "anything", "status"] {
             let (status, body) = post_cron(&app, key).await;
             assert_refused_as_disabled(status, &body);
         }
@@ -104,8 +104,10 @@ fn a_real_key_runs_cron_and_any_other_key_is_refused() {
         assert_eq!(body["status"], "error");
         assert!(body["tasks"].is_null(), "{body:?}");
 
-        let (status, body) = post_cron(&app, "default-cron-key").await;
-        assert_eq!(status, StatusCode::FORBIDDEN, "{body:?}");
+        for key in ["default-cron-key", "status"] {
+            let (status, body) = post_cron(&app, key).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{body:?}");
+        }
 
         let (status, body) = post_cron(&app, REAL_KEY).await;
         assert_eq!(status, StatusCode::OK, "{body:?}");
@@ -143,5 +145,16 @@ fn a_refused_attempt_does_not_log_the_key_it_submitted() {
             !logged.contains(near_miss),
             "the submitted key must not be logged: {logged:?}"
         );
+    });
+}
+
+/// The static `/cron/status` route shadows `/cron/{key}` for the key `status`;
+/// a POST there is still the key handler's.
+#[test]
+fn posting_to_the_status_path_is_a_key_like_any_other() {
+    common::run_test(async {
+        let app = TestApp::with_config(|c| c.runtime.cron_key = Some("status".to_string())).await;
+        let (status, body) = post_cron(&app, "status").await;
+        assert_eq!(status, StatusCode::OK, "{body:?}");
     });
 }
