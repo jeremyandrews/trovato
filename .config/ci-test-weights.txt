@@ -359,5 +359,5 @@ trovato-kernel::zz_file_store_cli_test 11.2
 trovato-kernel::zz_operator_cli_test 76.1
 trovato-kernel::zz_stage_review_test 20.2
 trovato-mcp::mcp_test 2.2
-trovato-search-index::incremental 30.0
+trovato-search-index::incremental 13.1
 trovato-search-index::name_clash 0.1
