@@ -83,10 +83,12 @@ impl LiveRoutes {
     ///
     /// # Errors
     ///
-    /// When two of the routes overlap (a gather route at a plugin API path,
-    /// say), which `axum` refuses; the message names the overlap. At startup
-    /// that stops the server, as the overlap did before; a later rebuild that
-    /// meets one keeps the routes it had and logs the error.
+    /// When two of the shared routes overlap (a shared gather's route at a
+    /// plugin API path, say), which `axum` refuses; the message names the
+    /// overlap. At startup that stops the server, as the overlap did before;
+    /// a later rebuild that meets one keeps the routes it had and logs the
+    /// error. A blog's own gather that collides is left out of its blog's
+    /// router and logged, never an error (see `build_tolerant`).
     pub fn install(
         state: &AppState,
         kernel: Router,
@@ -165,7 +167,9 @@ fn fingerprint(state: &AppState) -> u64 {
         .all_queries_with_owners()
         .into_iter()
         .map(|(query, owner)| {
-            let json = serde_json::to_string(&query).unwrap_or_default();
+            let json = serde_json::to_value(&query)
+                .map(|value| canonical(value).to_string())
+                .unwrap_or_default();
             (query.query_id, owner, json)
         })
         .collect();
@@ -187,6 +191,57 @@ fn fingerprint(state: &AppState) -> u64 {
     menus.hash(&mut hasher);
     owners.hash(&mut hasher);
     hasher.finish()
+}
+
+/// `value` with every object's keys in sorted order: a definition holds
+/// `HashMap`s (its includes), which serialize in a different order on each
+/// load, and the fingerprint must not change when the definition did not.
+fn canonical(value: serde_json::Value) -> serde_json::Value {
+    match value {
+        serde_json::Value::Object(map) => {
+            let mut entries: Vec<(String, serde_json::Value)> =
+                map.into_iter().map(|(k, v)| (k, canonical(v))).collect();
+            entries.sort_by(|a, b| a.0.cmp(&b.0));
+            serde_json::Value::Object(entries.into_iter().collect())
+        }
+        serde_json::Value::Array(items) => {
+            serde_json::Value::Array(items.into_iter().map(canonical).collect())
+        }
+        other => other,
+    }
+}
+
+/// Build the router of `base` and `extra`. When their routes collide, the
+/// gathers of `extra` are added one at a time in query id order and each one
+/// whose routes collide with what is already in is left out and logged, so
+/// one blog's gather never takes down the routes of anything else.
+fn build_tolerant(
+    build: &impl Fn(&[GatherQuery]) -> anyhow::Result<Router>,
+    base: &[GatherQuery],
+    mut extra: Vec<GatherQuery>,
+    audience: &str,
+) -> anyhow::Result<Router> {
+    let mut queries = base.to_vec();
+    queries.extend(extra.iter().cloned());
+    if let Ok(router) = build(&queries) {
+        return Ok(router);
+    }
+    extra.sort_by(|a, b| a.query_id.cmp(&b.query_id));
+    let mut kept = base.to_vec();
+    for query in extra {
+        let query_id = query.query_id.clone();
+        kept.push(query);
+        if let Err(e) = build(&kept) {
+            kept.pop();
+            tracing::error!(
+                query_id = %query_id,
+                audience,
+                error = %e,
+                "not routing a gather whose routes collide with another's; change its paths"
+            );
+        }
+    }
+    build(&kept)
 }
 
 fn build_set(
@@ -217,17 +272,30 @@ fn build_set(
             fingerprint,
         ));
     }
-    let mut every = shared.clone();
+    // In `host` mode every request is scoped, so the router of every gather
+    // would never be read: the shared one stands in for it, and two blogs'
+    // own gathers are never built into one router.
+    let host_mode = matches!(
+        state.runtime().tenant_resolution,
+        crate::middleware::TenantResolution::Host
+    );
+    let mut every = Vec::new();
     let mut blogs = HashMap::with_capacity(owned.len());
     for (tenant, own) in owned {
-        every.extend(own.iter().cloned());
-        let mut queries = shared.clone();
-        queries.extend(own);
-        blogs.insert(tenant, build(&queries)?);
+        if !host_mode {
+            every.extend(own.iter().cloned());
+        }
+        let audience = format!("blog {tenant}");
+        blogs.insert(tenant, build_tolerant(&build, &shared, own, &audience)?);
     }
+    let unscoped = if host_mode {
+        shared_router.clone()
+    } else {
+        build_tolerant(&build, &shared, every, "every gather")?
+    };
     Ok((
         RouteSet {
-            unscoped: build(&every)?,
+            unscoped,
             shared: shared_router,
             blogs,
         },

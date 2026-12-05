@@ -1320,7 +1320,7 @@ impl GatherService {
             .filter_map(|r| r.tenant_id.map(|t| (r.query_id.clone(), t)))
             .collect();
 
-        for row in rows {
+        fn parse(row: QueryRow) -> Result<GatherQuery> {
             let definition: QueryDefinition = serde_json::from_value(row.definition).context(
                 format!("failed to parse query definition for '{}'", row.query_id),
             )?;
@@ -1328,9 +1328,8 @@ impl GatherService {
                 "failed to parse query display for '{}'",
                 row.query_id
             ))?;
-
-            let query = GatherQuery {
-                query_id: row.query_id.clone(),
+            Ok(GatherQuery {
+                query_id: row.query_id,
                 label: row.label,
                 description: row.description,
                 definition,
@@ -1338,13 +1337,23 @@ impl GatherService {
                 plugin: row.plugin,
                 created: row.created,
                 changed: row.changed,
-            };
+            })
+        }
 
-            self.queries.insert(row.query_id, query);
+        // The routes are rebuilt from whatever was applied, even when a row
+        // fails to parse and the rest are not read.
+        let mut applied = Ok(());
+        for row in rows {
+            match parse(row) {
+                Ok(query) => self.queries.insert(query.query_id.clone(), query),
+                Err(e) => {
+                    applied = Err(e);
+                    break;
+                }
+            }
         }
         self.changed();
-
-        Ok(())
+        applied
     }
 
     /// Reload all queries from the database into cache.

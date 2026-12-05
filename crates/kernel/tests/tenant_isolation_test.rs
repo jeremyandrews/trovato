@@ -5043,3 +5043,81 @@ fn a_gather_row_inserted_after_boot_is_routed_by_the_next_reload() {
         assert!(failures.is_empty(), "{}", failures.join("\n"));
     });
 }
+
+/// A blog's own gather whose routes collide (its route is the path of the
+/// blog's own feed) is left out of that blog's router alone: the blog's
+/// other routes keep serving, another blog's new route serves at once, and
+/// the routes still build as they would at a restart.
+#[test]
+fn a_colliding_blog_gather_never_stops_any_other_route() {
+    run_test(async {
+        let app = site_app();
+        ensure_item_type(app).await;
+        let (admin, _) = admin_on(app, NETWORK_HOST).await;
+        let (host_a, tenant_a) = seed_blog(app, "bg4g-ca", admin).await;
+        let (host_b, tenant_b) = seed_blog(app, "bg4g-cb", admin).await;
+        let suffix = short_suffix();
+        let mark_a = format!("bg4gcol{suffix}a");
+        let mark_b = format!("bg4gcol{suffix}b");
+        item_on(app, tenant_a, &mark_a, admin, json!({}))
+            .await
+            .expect("A's item");
+        item_on(app, tenant_b, &mark_b, admin, json!({}))
+            .await
+            .expect("B's item");
+        let (_, cookies_a) = admin_on(app, &host_a).await;
+        let (_, cookies_b) = admin_on(app, &host_b).await;
+
+        let route_a = format!("/bg4g-col-{suffix}");
+        let rss_a = format!("/rss/bg4g-col-{suffix}.xml");
+        let first = format!("bg4g_col_{suffix}_1");
+        let second = format!("bg4g_col_{suffix}_2");
+        delete_gather_later(app, &first);
+        delete_gather_later(app, &second);
+        for query in [
+            listing_gather(&first, Some(&route_a), &rss_a),
+            // Its route is the first gather's feed path.
+            listing_gather(
+                &second,
+                Some(&rss_a),
+                &format!("/rss/bg4g-col-{suffix}-2.xml"),
+            ),
+        ] {
+            tenant_scope::scope(scope_of(tenant_a), app.state.gather().register_query(query))
+                .await
+                .expect("register A's gather");
+        }
+
+        let route_b = format!("/bg4g-col-{suffix}-b");
+        let third = format!("bg4g_col_{suffix}_b");
+        delete_gather_later(app, &third);
+        tenant_scope::scope(
+            scope_of(tenant_b),
+            app.state.gather().register_query(listing_gather(
+                &third,
+                Some(&route_b),
+                &format!("/rss/bg4g-col-{suffix}-b.xml"),
+            )),
+        )
+        .await
+        .expect("register B's gather");
+
+        let mut failures = Vec::new();
+        for (host, cookies, path, mark) in [
+            (&host_a, &cookies_a, &route_a, &mark_a),
+            (&host_a, &cookies_a, &rss_a, &mark_a),
+            (&host_b, &cookies_b, &route_b, &mark_b),
+        ] {
+            let (status, body) = send(app, host, cookies, Method::GET, path, None).await;
+            if status != StatusCode::OK || !body.contains(mark.as_str()) {
+                failures.push(format!("{path} on {host}: {status}"));
+            }
+        }
+        if let Err(e) =
+            trovato_kernel::routes::live::LiveRoutes::install(&app.state, axum::Router::new(), true)
+        {
+            failures.push(format!("the routes no longer build, as at a restart: {e}"));
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    });
+}
