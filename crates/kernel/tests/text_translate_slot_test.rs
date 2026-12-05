@@ -38,7 +38,14 @@ const ACTION: &str = "prefill=Prefill+with+machine+translation";
 
 /// Site wide AI providers and the fixture plugin's status are shared, so the
 /// tests of this file take turns.
-static TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+static TURN: std::sync::LazyLock<Arc<tokio::sync::Mutex<()>>> =
+    std::sync::LazyLock::new(|| Arc::new(tokio::sync::Mutex::new(())));
+
+/// Take the turn and keep it until this test's cleanups have run, so the next
+/// test never starts before a plugin status is put back.
+async fn take_turn() {
+    common::hold_until_cleanup(TURN.clone().lock_owned().await);
+}
 
 // ---------------------------------------------------------------------------
 // A mock AI provider that translates the way the fixture plugin does
@@ -592,7 +599,7 @@ async fn submit_unseen(app: &TestApp, who: &Editor, hidden: Uuid) -> (StatusCode
 #[test]
 fn the_built_in_provider_meets_the_contract() {
     run_test(async {
-        let _turn = TURN.lock().await;
+        take_turn().await;
         let app = shared_app().await;
         let mock = Mock::start().await;
         point_ai_at(app, &mock).await;
@@ -637,7 +644,7 @@ async fn app_with_the_fixture() -> TestApp {
 #[test]
 fn the_fixture_plugin_meets_the_contract() {
     run_test(async {
-        let _turn = TURN.lock().await;
+        take_turn().await;
         let app = app_with_the_fixture().await;
         let b = Backend {
             app: &app,
@@ -661,7 +668,7 @@ fn the_fixture_plugin_meets_the_contract() {
 #[test]
 fn the_built_in_provider_is_held_to_use_ai_and_charges_the_editor() {
     run_test(async {
-        let _turn = TURN.lock().await;
+        take_turn().await;
         let app = shared_app().await;
         let mock = Mock::start().await;
         point_ai_at(app, &mock).await;
@@ -736,7 +743,7 @@ fn the_built_in_provider_is_held_to_use_ai_and_charges_the_editor() {
 #[test]
 fn without_an_ai_provider_the_action_is_not_shown() {
     run_test(async {
-        let _turn = TURN.lock().await;
+        take_turn().await;
         let app = shared_app().await;
         sqlx::query("DELETE FROM site_config WHERE key IN ('ai_providers', 'ai_defaults')")
             .execute(&app.db)
@@ -767,7 +774,7 @@ fn without_an_ai_provider_the_action_is_not_shown() {
 #[test]
 fn a_plugin_provider_needs_no_use_ai_and_no_ai_provider() {
     run_test(async {
-        let _turn = TURN.lock().await;
+        take_turn().await;
         sqlx::query("DELETE FROM site_config WHERE key IN ('ai_providers', 'ai_defaults')")
             .execute(&shared_app().await.db)
             .await
@@ -812,7 +819,7 @@ fn a_field_the_editor_may_not_view_is_never_translated() {
     use trovato_sdk::types::{FieldDefinition, FieldType};
 
     run_test(async {
-        let _turn = TURN.lock().await;
+        take_turn().await;
         let shared = shared_app().await;
         enable_for_this_test(&shared.db, "trovato_field_access_ref").await;
         let app = app_with_the_fixture().await;
@@ -906,7 +913,7 @@ fn a_field_the_editor_may_not_view_is_never_translated() {
 #[test]
 fn saving_a_long_text_needs_the_text_format_of_the_original() {
     run_test(async {
-        let _turn = TURN.lock().await;
+        take_turn().await;
         let app = shared_app().await;
         let b = Backend {
             app,
