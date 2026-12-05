@@ -9,5 +9,5 @@ ALTER TABLE gather_query
     ADD COLUMN IF NOT EXISTS tenant_id UUID NULL
     REFERENCES tenant(id) ON DELETE CASCADE;
 
-CREATE INDEX IF NOT EXISTS idx_gather_query_tenant_id
-    ON gather_query (tenant_id) WHERE tenant_id IS NOT NULL;
+-- No index: the table holds a site's few gather definitions, read whole at
+-- startup and on each reload, never filtered by blog in SQL.
