@@ -173,6 +173,23 @@ rm -f "$WORK/pass.time"
 expect "shard: a pass that stops early still fails" 1 env PASS_TIME_FILE="$WORK/pass.time" PATH="$WORK/bin:$PATH" FAKE_METADATA="$WORK/dupes.json" SHARD=1 TOTAL_SHARDS=3 "$ROOT/scripts/ci-test-shard.sh"
 if grep -qE '^[0-9]+$' "$WORK/pass.time" 2> /dev/null; then pass "shard: PASS_TIME_FILE holds the pass's seconds however it ends"; else fail "shard: PASS_TIME_FILE holds the pass's seconds however it ends"; fi
 
+# PLAN_FILE (what scripts/test-all.sh asks the partition through): the lanes
+# together hold every target exactly once, and nothing is built.
+cat > "$WORK/plan.json" <<'EOF'
+{"packages": [
+  {"name": "a", "targets": [{"name": "t1_test", "kind": ["test"]}, {"name": "t2_test", "kind": ["test"]}, {"name": "cluster_test", "kind": ["test"]}]},
+  {"name": "b", "targets": [{"name": "t3_test", "kind": ["test"]}, {"name": "lib_b", "kind": ["lib"]}]}
+]}
+EOF
+for lane in 1 2; do
+  PLAN_FILE="$WORK/plan$lane.txt" PATH="$WORK/bin:$PATH" FAKE_METADATA="$WORK/plan.json" SHARD=$lane TOTAL_SHARDS=2 "$ROOT/scripts/ci-test-shard.sh" > "$WORK/out" 2>&1 || true
+done
+if [ "$(cat "$WORK/plan1.txt" "$WORK/plan2.txt" | sort | tr '\n' ' ')" = "a t1_test a t2_test b t3_test " ]; then
+  pass "shard: PLAN_FILE lanes hold every target once, and leave cluster_test out"
+else
+  fail "shard: PLAN_FILE lanes hold every target once, and leave cluster_test out"; cat "$WORK/plan1.txt" "$WORK/plan2.txt"
+fi
+
 # ── ci-time-budgets.sh ───────────────────────────────────────────────────────
 
 cat > "$WORK/budgets.txt" <<'EOF'
