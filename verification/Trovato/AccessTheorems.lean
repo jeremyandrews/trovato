@@ -473,4 +473,336 @@ theorem private_group_content_hidden (f : AccessFacts) (view : f.operation = "vi
     · rw [h] at hstep
       rcases step_roles_cases f with ⟨hr, _⟩ | ⟨hr, _⟩ | ⟨hr, _⟩ | ⟨hr, _⟩ <;> rw [hr] at hstep <;> cases hstep
 
+/-! ## Theorem 6: more grants never take access away -/
+
+/-- Two lists of the same length, related element by element (core Lean
+has no `Pointwise`). -/
+inductive Pointwise {α β} (R : α → β → Prop) : List α → List β → Prop
+  | nil : Pointwise R [] []
+  | cons {a b l l'} : R a b → Pointwise R l l' → Pointwise R (a :: l) (b :: l')
+
+/-- `s'` is `s` with the same membership and more individual group roles. -/
+def Standing.le (s s' : Standing) : Prop :=
+  s'.membership = s.membership ∧ ∀ r ∈ s.roles, r ∈ s'.roles
+
+/-- `g'` is `g`, a group of the same type, with more individual group roles. -/
+def GroupStanding.le (g g' : GroupStanding) : Prop :=
+  g'.group_type = g.group_type ∧ g.standing.le g'.standing
+
+/-- The same group facts, with more individual group roles in each group. -/
+def GroupAccessFacts.le : GroupAccessFacts → GroupAccessFacts → Prop
+  | .Unreadable, .Unreadable => True
+  | .Read ot os lc gs, .Read ot' os' lc' gs' =>
+    ot' = ot ∧ os.le os' ∧ lc' = lc ∧ Pointwise GroupStanding.le gs gs'
+  | _, _ => False
+
+/-- `f'` is `f` with more grants for the viewer: more site permissions, more
+site roles (and so more outsider and insider group roles) and more
+individual group roles. Nothing else differs. -/
+structure MoreGrants (f f' : AccessFacts) : Prop where
+  operation : f'.operation = f.operation
+  item : f'.item = f.item
+  stage : f'.stage = f.stage
+  plugins : f'.plugins = f.plugins
+  id : f'.viewer.id = f.viewer.id
+  authenticated : f'.viewer.authenticated = f.viewer.authenticated
+  admin : f'.viewer.admin = f.viewer.admin
+  background : f'.viewer.background = f.viewer.background
+  permissions : ∀ p ∈ f.viewer.permissions, p ∈ f'.viewer.permissions
+  site_roles : ∀ r ∈ f.viewer.site_roles, r ∈ f'.viewer.site_roles
+  groups : f.groups.le f'.groups
+
+theorem forall2_any {α β} {R : α → β → Prop} {p : α → Bool} {q : β → Bool} :
+    ∀ {l : List α} {l' : List β}, Pointwise R l l' →
+      (∀ a b, R a b → p a = true → q b = true) → l.any p = true → l'.any q = true
+  | _, _, .nil, _, h => by simp at h
+  | _, _, .cons hab rest, hpq, h => by
+    simp only [List.any_cons, Bool.or_eq_true] at h ⊢
+    rcases h with h | h
+    · exact Or.inl (hpq _ _ hab h)
+    · exact Or.inr (forall2_any rest hpq h)
+
+theorem forall2_any_eq {α β} {R : α → β → Prop} {p : α → Bool} {q : β → Bool}
+    {l : List α} {l' : List β} (h : Pointwise R l l') (hpq : ∀ a b, R a b → p a = q b) :
+    l.any p = l'.any q := by
+  induction h with
+  | nil => rfl
+  | cons hab _ ih => simp [List.any_cons, hpq _ _ hab, ih]
+
+section more
+variable {f f' : AccessFacts} (m : MoreGrants f f')
+include m
+
+theorem MoreGrants.has_mono {p : String} (h : has_permission f.viewer p = true) :
+    has_permission f'.viewer p = true := by
+  simp only [has_permission, List.contains_iff_mem] at h ⊢; exact m.permissions _ h
+
+theorem MoreGrants.holds_mono {r : String} (h : holds_site_role f.viewer r = true) :
+    holds_site_role f'.viewer r = true := by
+  simp only [holds_site_role, implied_site_role, m.authenticated, Bool.or_eq_true, beq_iff_eq,
+    List.contains_iff_mem] at h ⊢
+  rcases h with h | h
+  · exact Or.inl h
+  · exact Or.inr (m.site_roles _ h)
+
+theorem MoreGrants.mapped_mono {t : GroupTypeFacts} {s : RoleScope} {p : String}
+    (h : mapped_has t f.viewer s p = true) : mapped_has t f'.viewer s p = true := by
+  simp only [mapped_has, List.any_eq_true, Bool.and_eq_true] at h ⊢
+  obtain ⟨r, hr, ⟨hs, ⟨x, hx, hh⟩⟩, hg⟩ := h
+  exact ⟨r, hr, ⟨hs, ⟨x, hx, m.holds_mono hh⟩⟩, hg⟩
+
+theorem MoreGrants.scope_mono {t : GroupTypeFacts} {s s' : Standing} {p : String} (hs : s.le s')
+    (h : scope_has t f.viewer s p = true) : scope_has t f'.viewer s' p = true := by
+  obtain ⟨hmem, hroles⟩ := hs
+  unfold scope_has at h ⊢
+  rw [hmem]
+  by_cases ha : s.membership = .Active
+  · simp only [ha, bne_self_eq_false, Bool.false_eq_true, ite_false, insider_has,
+      Bool.or_eq_true, List.any_eq_true] at h ⊢
+    rcases h with h | ⟨r, hr, hi⟩
+    · exact Or.inl (m.mapped_mono h)
+    · exact Or.inr ⟨r, hroles r hr, hi⟩
+  · have hne : (s.membership != .Active) = true := by simp [ha]
+    simp only [hne, ite_true, outsider_has, Bool.and_eq_true] at h ⊢
+    exact ⟨h.1, m.mapped_mono h.2⟩
+
+theorem MoreGrants.meets_eq (c : Cond) : meets f' c = meets f c := by
+  have hi := m.item; have ha := m.authenticated; have hid := m.id
+  cases c <;> simp only [meets, hi, ha, hid]
+
+theorem MoreGrants.allowed_by_mono {t : GroupTypeFacts} {s s' : Standing} {cs : List Clause}
+    (hs : s.le s') (h : allowed_by f t s cs = true) : allowed_by f' t s' cs = true := by
+  simp only [allowed_by, List.any_eq_true, Bool.and_eq_true, List.all_eq_true] at h ⊢
+  obtain ⟨c, hc, hconds, hscope⟩ := h
+  exact ⟨c, hc, fun x hx => by rw [m.meets_eq]; exact hconds x hx, m.scope_mono hs hscope⟩
+
+/-- Group rules, for viewers who both do or both do not skip them: more
+grants keep an Allow and never govern what was ungoverned. -/
+theorem MoreGrants.group_decision_mono
+    (hb : bypasses_groups f'.viewer = bypasses_groups f.viewer) :
+    (Trovato.Access.group_decision f = .Allow → Trovato.Access.group_decision f' = .Allow)
+    ∧ (Trovato.Access.group_decision f = .Ungoverned
+        → Trovato.Access.group_decision f' = .Ungoverned) := by
+  have hg := m.groups
+  unfold Trovato.Access.group_decision
+  rw [hb, m.operation]
+  cases bypasses_groups f.viewer
+  · simp only [Bool.false_eq_true, ite_false]
+    cases hfg : f.groups <;> cases hfg' : f'.groups <;>
+      simp only [hfg, hfg', GroupAccessFacts.le] at hg
+    · simp
+    · obtain ⟨hot, hos, hlc, hgs⟩ := hg
+      subst hot hlc
+      cases normalize_operation f.operation with
+      | none => simp
+      | some op =>
+        simp only
+        split
+        · rename_i t _
+          split
+          · simp
+          · simp only [verdict]
+            constructor
+            · intro h; split at h
+              · rename_i ha; simp [m.allowed_by_mono hos ha]
+              · cases h
+            · intro h; split at h <;> cases h
+        · split
+          · simp
+          · simp only [List.any_filter, filter_isEmpty]
+            have e1 := forall2_any_eq (p := fun (g : GroupStanding) => governs g.group_type op)
+              (q := fun (g : GroupStanding) => governs g.group_type op) hgs (fun a b hab => by rw [hab.1])
+            constructor
+            · intro h; split at h
+              · rename_i ha
+                have := forall2_any (q := fun (g : GroupStanding) => governs g.group_type op &&
+                    Trovato.Access.allowed_by f' g.group_type g.standing (content_clauses op)) hgs
+                  (fun a b hab hp => by
+                    simp only [Bool.and_eq_true] at hp ⊢
+                    rw [hab.1]; exact ⟨hp.1, m.allowed_by_mono hab.2 hp.2⟩) ha
+                simp [this]
+              · split at h <;> cases h
+            · intro h; split at h
+              · cases h
+              · rename_i hn; split at h
+                · rename_i he
+                  rw [e1] at he
+                  have : ¬ ((‹List GroupStanding›).any fun (g : GroupStanding) =>
+                      governs g.group_type op && Trovato.Access.allowed_by f' g.group_type
+                        g.standing (content_clauses op)) = true := by
+                    intro hc
+                    simp only [List.any_eq_true, Bool.and_eq_true] at hc
+                    obtain ⟨g, hgm, hgv, _⟩ := hc
+                    simp only [Bool.not_eq_true', List.any_eq_false] at he
+                    exact absurd hgv (by simp [he g hgm])
+                  simp [this, he]
+                · cases h
+  · simp
+theorem MoreGrants.bypasses_mono (h : bypasses_groups f.viewer = true) :
+    bypasses_groups f'.viewer = true := by
+  simp only [bypasses_groups, Bool.or_eq_true, m.admin, m.background] at h ⊢
+  rcases h with (h | h) | h
+  · exact Or.inl (Or.inl h)
+  · exact Or.inl (Or.inr h)
+  · exact Or.inr (m.has_mono h)
+
+theorem MoreGrants.bypass_eq : step_bypass f' = step_bypass f := by
+  unfold step_bypass; rw [m.admin, m.background]
+
+theorem MoreGrants.stage_eq : step_stage f' = step_stage f := by
+  unfold step_stage; rw [m.stage, m.authenticated]
+
+theorem MoreGrants.plugins_eq : step_plugins f' = step_plugins f := by
+  unfold step_plugins plugin_grant_counts; rw [m.plugins, m.operation, m.authenticated]
+
+theorem MoreGrants.published_mono {d} (h : step_published f = some d) :
+    step_published f' = some d := by
+  obtain ⟨hd, hop, hint, hpub, hac⟩ := step_published_some h
+  have hac' := m.has_mono hac
+  subst hd
+  simp [step_published, m.operation, m.stage, m.item, hop, hint, hpub, hac']
+
+theorem MoreGrants.groups_none (h : step_groups f = none) : step_groups f' = none := by
+  apply step_groups_none_iff.mpr
+  cases hb' : bypasses_groups f'.viewer
+  · have hb : bypasses_groups f.viewer = false := by
+      cases hb : bypasses_groups f.viewer
+      · rfl
+      · rw [m.bypasses_mono hb] at hb'; cases hb'
+    exact (m.group_decision_mono (by rw [hb, hb'])).2 (step_groups_none h)
+  · exact group_decision_of_bypass hb'
+
+theorem MoreGrants.any_grant_mono (h : any_grant f = true) : any_grant f' = true := by
+  simp only [any_grant, List.any_eq_true, m.operation, m.item] at h ⊢
+  obtain ⟨g, hg, hh⟩ := h; exact ⟨g, hg, m.has_mono hh⟩
+
+theorem MoreGrants.own_grant_mono (h : own_grant f = true) : own_grant f' = true := by
+  simp only [own_grant, List.any_eq_true, m.operation, m.item] at h ⊢
+  obtain ⟨g, hg, hh⟩ := h; exact ⟨g, hg, m.has_mono hh⟩
+
+theorem MoreGrants.roles_mono (h : (step_roles f).allowed = true) :
+    (step_roles f').allowed = true := by
+  have ha : is_author f' ↔ is_author f := by simp [is_author, m.authenticated, m.id, m.item]
+  rcases step_roles_cases f with ⟨_, hany⟩ | ⟨_, _, hau, hown⟩ | ⟨_, _, hau, _, hop, hpub, hv⟩ | ⟨hr, _⟩
+  · have := m.any_grant_mono hany
+    rcases step_roles_cases f' with ⟨hr', _⟩ | ⟨hr', _⟩ | ⟨hr', _⟩ | ⟨_, hn, _⟩
+    · rw [hr']; rfl
+    · rw [hr']; rfl
+    · rw [hr']; rfl
+    · simp_all
+  · have := m.own_grant_mono hown
+    rcases step_roles_cases f' with ⟨hr', _⟩ | ⟨hr', _⟩ | ⟨hr', _⟩ | ⟨_, _, hn⟩
+    · rw [hr']; rfl
+    · rw [hr']; rfl
+    · rw [hr']; rfl
+    · have := (hn (ha.mpr hau)).1; simp_all
+  · have hv' := m.has_mono hv
+    rcases step_roles_cases f' with ⟨hr', _⟩ | ⟨hr', _⟩ | ⟨hr', _⟩ | ⟨_, _, hn⟩
+    · rw [hr']; rfl
+    · rw [hr']; rfl
+    · rw [hr']; rfl
+    · exact absurd ⟨by rw [m.operation]; exact hop, by rw [m.item]; exact hpub, hv'⟩
+        (hn (ha.mpr hau)).2
+  · rw [hr] at h; cases h
+
+end more
+
+/-- More grants never take access away: a viewer with more site permissions, site roles or group roles is allowed whatever they were allowed, except that gaining `bypass group access` skips group rules, so an item that only a group allowed may then be denied. -/
+theorem more_grants_never_deny (f f' : AccessFacts) (more : MoreGrants f f')
+    (allowed : (decide_item_access f).allowed = true) :
+    (decide_item_access f').allowed = true
+    ∨ ((decide_item_access f).step = .GroupAllow
+        ∧ has_permission f.viewer BYPASS_GROUP_ACCESS = false
+        ∧ has_permission f'.viewer BYPASS_GROUP_ACCESS = true) := by
+  have m := more
+  -- Once `f` passes steps 1 to 3, so does `f'`; if the fast path then
+  -- allows `f'`, it is allowed.
+  have past_groups : step_bypass f = none → step_stage f = none → step_groups f = none →
+      (step_published f' = none → (decide_item_access f').allowed = true) →
+      (decide_item_access f').allowed = true := by
+    intro hb hs hg k
+    cases hp' : step_published f'
+    · exact k hp'
+    · rename_i d'
+      have : decide_item_access f' = d' := by
+        rw [decide_eq, m.bypass_eq, hb, m.stage_eq, hs, m.groups_none hg, hp']
+      rw [this, (step_published_some hp').1]; rfl
+  rcases decide_cases f with h | ⟨hb, h⟩ | ⟨hb, hs, h⟩ | ⟨hb, hs, hg, h⟩ | ⟨hb, hs, hg, hp, h⟩ | ⟨hb, hs, hg, hp, hpl, h⟩
+  · left
+    have : decide_item_access f' = decide_item_access f := by rw [decide_eq f', m.bypass_eq, h]
+    rw [this]; exact allowed
+  · rcases step_stage_some h with hd | hd <;> rw [hd] at allowed <;> cases allowed
+  · rcases step_groups_some h with hd | ⟨hd, hgd⟩ | ⟨hd, _⟩
+    · rw [hd] at allowed; cases allowed
+    · have hbf : bypasses_groups f.viewer = false := by
+        cases hbf : bypasses_groups f.viewer
+        · rfl
+        · rw [group_decision_of_bypass hbf] at hgd; cases hgd
+      cases hbf' : bypasses_groups f'.viewer
+      · left
+        have hgd' := (m.group_decision_mono (by rw [hbf, hbf'])).1 hgd
+        have hsg' : step_groups f' = some (allow .GroupAllow) := by
+          unfold step_groups
+          split
+          · rename_i hu
+            simp only [Bool.and_eq_true, Bool.not_eq_true'] at hu
+            have : group_decision f' = .Deny := by
+              unfold group_decision
+              cases hfg : f'.groups
+              · simp [hu.2]
+              · simp [hfg, GroupAccessFacts.is_unreadable] at hu
+            rw [this] at hgd'; cases hgd'
+          · rw [hgd']
+        have : decide_item_access f' = allow .GroupAllow := by
+          rw [decide_eq, m.bypass_eq, hb, m.stage_eq, hs, hsg']
+        rw [this]; rfl
+      · right
+        simp only [bypasses_groups, Bool.or_eq_false_iff, Bool.or_eq_true, m.admin,
+          m.background] at hbf hbf'
+        refine ⟨by rw [hd]; rfl, hbf.2, ?_⟩
+        rcases hbf' with (h1 | h1) | h1
+        · rw [hbf.1.1] at h1; cases h1
+        · rw [hbf.1.2] at h1; cases h1
+        · exact h1
+    · rw [hd] at allowed; cases allowed
+  · left
+    have : decide_item_access f' = decide_item_access f := by
+      rw [decide_eq f', m.bypass_eq, hb, m.stage_eq, hs, m.groups_none hg, m.published_mono h]
+    rw [this]; exact allowed
+  · left
+    refine past_groups hb hs hg fun hp' => ?_
+    have : decide_item_access f' = decide_item_access f := by
+      rw [decide_eq f', m.bypass_eq, hb, m.stage_eq, hs, m.groups_none hg, hp', m.plugins_eq, h]
+    rw [this]; exact allowed
+  · left
+    refine past_groups hb hs hg fun hp' => ?_
+    have : decide_item_access f' = step_roles f' := by
+      rw [decide_eq f', m.bypass_eq, hb, m.stage_eq, hs, m.groups_none hg, hp', m.plugins_eq, hpl]
+    rw [this]; rw [h] at allowed; exact m.roles_mono allowed
+
+/-- The exception in `more_grants_never_deny` is real: gaining `bypass group access` can take away a view that only a group allowed. -/
+theorem bypass_group_access_can_deny :
+    ∃ f f', MoreGrants f f' ∧ (decide_item_access f).allowed = true
+      ∧ (decide_item_access f').allowed = false := by
+  let club : GroupTypeFacts :=
+    { machine_name := "club", «private» := false, governs := ["view"],
+      roles := [{ name := "visitor", scope := .Outsider, site_roles := [AUTHENTICATED_ROLE],
+                  admin := false, permissions := ["view content"] }] }
+  let g : GroupStanding := { group_type := club, standing := ⟨.NotMember, []⟩ }
+  let f : AccessFacts :=
+    { operation := "view",
+      viewer := { id := "u", authenticated := true, admin := false, background := false,
+                  permissions := [], site_roles := [] },
+      item := { id := "i", item_type := "page", author_id := "a", published := true },
+      stage := .Found "live" .Public,
+      groups := .Read none ⟨.NotMember, []⟩ true [g],
+      plugins := [] }
+  let f' : AccessFacts :=
+    { f with viewer := { f.viewer with permissions := [BYPASS_GROUP_ACCESS] } }
+  refine ⟨f, f', ?_, by decide, by decide⟩
+  exact { operation := rfl, item := rfl, stage := rfl, plugins := rfl, id := rfl,
+          authenticated := rfl, admin := rfl, background := rfl,
+          permissions := by simp [f], site_roles := by simp [f],
+          groups := ⟨rfl, ⟨rfl, by simp⟩, rfl, .cons ⟨rfl, ⟨rfl, by simp [g]⟩⟩ .nil⟩ }
+
 end Trovato.Access
