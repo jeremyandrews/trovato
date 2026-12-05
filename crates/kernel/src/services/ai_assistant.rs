@@ -350,7 +350,7 @@ pub fn truncate_snapshot(snapshot: &str, max_bytes: usize) -> String {
     }
     let head = &snapshot[..end];
     let cut = head.rfind('\n').map(|i| i + 1).unwrap_or(head.len());
-    format!("{}\n[snapshot truncated]", &head[..cut].trim_end())
+    format!("{}\n[snapshot truncated]", head[..cut].trim_end())
 }
 
 /// Truncate a tool result and say so.
