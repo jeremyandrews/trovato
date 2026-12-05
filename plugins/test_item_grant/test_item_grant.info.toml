@@ -1,0 +1,15 @@
+name = "test_item_grant"
+description = "B378 fixture: answers tap_item_access with Grant on items of its own test types"
+version = "0.106.0"
+api_version = "0.106"
+default_enabled = false
+dependencies = []
+
+[taps]
+implements = ["tap_item_access"]
+weight = 0
+
+# `logging` because the #[plugin_tap] macro references the logging import on
+# its error paths. Nothing else: the fixture only answers an access question.
+[capabilities]
+host_interfaces = ["logging"]

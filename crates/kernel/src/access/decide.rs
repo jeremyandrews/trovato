@@ -918,4 +918,81 @@ mod tests {
         assert_eq!(decide_item_access(&f), decide_item_access(&g));
         assert_eq!(decide_item_access(&f).step, AccessStep::StageMissing);
     }
+
+    /// An item whose author is the nil UUID, as config import writes it.
+    fn nil_authored(viewer: ViewerFacts, operation: &str) -> AccessFacts {
+        let mut f = facts(viewer, true, StageFacts::live());
+        f.operation = operation.to_string();
+        f.item.author_id = Uuid::nil();
+        f
+    }
+
+    #[test]
+    fn a_plugin_write_grant_to_the_anonymous_visitor_is_ignored() {
+        for op in ["edit", "update", "delete"] {
+            let mut f = nil_authored(viewer(false, &[ACCESS_CONTENT]), op);
+            f.plugins = vec![PluginVerdict::Grant];
+            assert_eq!(
+                decide_item_access(&f),
+                AccessDecision::deny(AccessStep::NoGrant),
+                "{op}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_plugin_write_grant_to_a_signed_in_user_stands() {
+        let mut f = nil_authored(viewer(true, &[]), "edit");
+        f.plugins = vec![PluginVerdict::Grant];
+        assert_eq!(
+            decide_item_access(&f),
+            AccessDecision::allow(AccessStep::PluginGrant)
+        );
+    }
+
+    #[test]
+    fn a_plugin_view_grant_to_the_anonymous_visitor_stands() {
+        let mut f = nil_authored(viewer(false, &[]), "view");
+        f.item.published = false;
+        f.plugins = vec![PluginVerdict::Grant];
+        assert_eq!(
+            decide_item_access(&f),
+            AccessDecision::allow(AccessStep::PluginGrant)
+        );
+    }
+
+    #[test]
+    fn a_plugin_deny_still_wins_for_the_anonymous_visitor() {
+        let mut f = nil_authored(viewer(false, &["edit any content"]), "edit");
+        f.plugins = vec![PluginVerdict::Grant, PluginVerdict::Deny];
+        assert_eq!(
+            decide_item_access(&f),
+            AccessDecision::deny(AccessStep::PluginDeny)
+        );
+    }
+
+    #[test]
+    fn the_anonymous_visitor_owns_no_nil_authored_item() {
+        for (op, perm) in [
+            ("edit", "edit own content"),
+            ("edit", "edit own page"),
+            ("delete", "delete own content"),
+        ] {
+            let f = nil_authored(viewer(false, &[perm]), op);
+            assert_eq!(
+                decide_item_access(&f),
+                AccessDecision::deny(AccessStep::NoGrant),
+                "{perm}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_any_permission_on_the_anonymous_role_still_grants() {
+        let f = nil_authored(viewer(false, &["edit any page"]), "edit");
+        assert_eq!(
+            decide_item_access(&f),
+            AccessDecision::allow(AccessStep::RoleAny)
+        );
+    }
 }
