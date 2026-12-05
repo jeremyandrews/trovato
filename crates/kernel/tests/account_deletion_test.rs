@@ -9,10 +9,7 @@
 //!
 //! 1. **A session cookie alone cannot delete an account.** The confirm screen and its
 //!    POST both require a fresh step-up.
-//! 2. **Content survives, reattributed.** An item and a comment written by the
-//!    deleted account are still there, owned by the anonymous author. Before this
-//!    change the delete did not merely skip that — it failed outright on a foreign
-//!    key.
+//! 2. **Authored items are erased.** Their revisions and comments go with them.
 //! 3. **The last active administrator cannot leave.**
 //! 4. **Sessions, credentials and tokens go.**
 //! 5. **A plugin gets to clean up**, through `tap_user_delete`.
@@ -128,7 +125,6 @@ struct Account {
     id: Uuid,
     cookies: String,
     item_id: Uuid,
-    item_title: String,
     comment_id: Uuid,
 }
 
@@ -197,7 +193,6 @@ async fn seed_account(app: &TestApp, label: &str, admin: bool) -> Account {
         id,
         cookies,
         item_id,
-        item_title,
         comment_id,
     }
 }
@@ -399,7 +394,7 @@ fn a_delete_without_a_valid_csrf_token_is_rejected() {
 
 /// The whole flow for a password account, with every consequence checked.
 #[test]
-fn a_password_account_deletes_itself_and_its_content_is_reattributed() {
+fn a_password_account_deletes_itself_and_its_content_is_deleted() {
     run_test(async {
         let app = shared_app().await;
         let account = seed_account(app, "delpw", false).await;
@@ -447,8 +442,8 @@ fn a_password_account_deletes_itself_and_its_content_is_reattributed() {
         )
         .await;
         assert!(
-            screen.contains("attributed to Anonymous"),
-            "the screen must say the content is reattributed, got: {screen}"
+            screen.contains("permanently deleted"),
+            "the screen must say the content is permanently deleted, got: {screen}"
         );
         assert!(
             screen.contains("1 item you wrote") && screen.contains("1 comment you wrote"),
@@ -489,34 +484,17 @@ fn a_password_account_deletes_itself_and_its_content_is_reattributed() {
             .unwrap();
         assert_eq!(alive, 0, "the account row must be gone");
 
-        // The content is not, and it belongs to the anonymous author.
-        let (item_author, item_title): (Uuid, String) =
-            sqlx::query_as("SELECT author_id, title FROM item WHERE id = $1")
-                .bind(account.item_id)
-                .fetch_one(&app.db)
-                .await
-                .expect("the item must survive its author");
-        assert_eq!(item_author, Uuid::nil(), "the item is now anonymous");
-        assert_eq!(item_title, account.item_title, "and otherwise unchanged");
-
-        let comment_author: Uuid =
-            sqlx::query_scalar("SELECT author_id FROM comment WHERE id = $1")
-                .bind(account.comment_id)
-                .fetch_one(&app.db)
-                .await
-                .expect("the comment must survive its author");
-        assert_eq!(comment_author, Uuid::nil());
-
-        let revision_authors: Vec<Uuid> =
-            sqlx::query_scalar("SELECT author_id FROM item_revision WHERE item_id = $1")
-                .bind(account.item_id)
-                .fetch_all(&app.db)
-                .await
-                .unwrap();
-        assert!(
-            !revision_authors.is_empty() && revision_authors.iter().all(|a| *a == Uuid::nil()),
-            "revisions must be reattributed too, got: {revision_authors:?}"
-        );
+        let remaining: (i64, i64, i64) = sqlx::query_as(
+            "SELECT (SELECT count(*) FROM item WHERE id = $1), \
+                    (SELECT count(*) FROM item_revision WHERE item_id = $1), \
+                    (SELECT count(*) FROM comment WHERE id = $2)",
+        )
+        .bind(account.item_id)
+        .bind(account.comment_id)
+        .fetch_one(&app.db)
+        .await
+        .unwrap();
+        assert_eq!(remaining, (0, 0, 0), "the authored content must be gone");
 
         // Tokens cascade away.
         let tokens: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM api_tokens WHERE user_id = $1")
@@ -554,8 +532,8 @@ fn a_password_account_deletes_itself_and_its_content_is_reattributed() {
             "the audit row must not name the account it just erased"
         );
         assert_eq!(details["by"], "self");
-        assert_eq!(details["items_reattributed"], 1);
-        assert_eq!(details["comments_reattributed"], 1);
+        assert_eq!(details["items_deleted"], 1);
+        assert_eq!(details["comments_deleted"], 1);
         assert_eq!(
             details["sessions_revoked"], indexed,
             "the event counts every session the deletion ended"
@@ -936,12 +914,12 @@ fn an_admin_can_delete_an_account_that_authored_content() {
             .unwrap();
         assert_eq!(alive, 0, "the account must be gone");
 
-        let item_author: Uuid = sqlx::query_scalar("SELECT author_id FROM item WHERE id = $1")
+        let items: i64 = sqlx::query_scalar("SELECT count(*) FROM item WHERE id = $1")
             .bind(victim.item_id)
             .fetch_one(&app.db)
             .await
-            .expect("the item must survive");
-        assert_eq!(item_author, Uuid::nil());
+            .unwrap();
+        assert_eq!(items, 0, "admin deletion must erase the authored item");
 
         cleanup(app, &victim).await;
         cleanup(app, &admin).await;
@@ -993,8 +971,8 @@ fn an_admin_deletion_is_audited_as_account_deleted() {
             "the row must name the administrator who did it"
         );
         assert_eq!(details["by"], "admin");
-        assert_eq!(details["items_reattributed"], 1);
-        assert_eq!(details["comments_reattributed"], 1);
+        assert_eq!(details["items_deleted"], 1);
+        assert_eq!(details["comments_deleted"], 1);
 
         cleanup(app, &victim).await;
         cleanup(app, &admin).await;
