@@ -1,6 +1,8 @@
 WITH account(u) AS (VALUES ($1::uuid))
 SELECT 'data_export_job' AS name, to_jsonb(t) AS data FROM data_export_job t, account WHERE user_id=u
 UNION ALL
+SELECT 'external_identity' AS name, to_jsonb(t) AS data FROM external_identity t, account WHERE user_id=u
+UNION ALL
 SELECT 'password_reset_tokens' AS name, to_jsonb(t) AS data FROM password_reset_tokens t, account WHERE id=u
 UNION ALL
 SELECT 'api_tokens' AS name, to_jsonb(t) AS data FROM api_tokens t, account WHERE id=u
