@@ -75,6 +75,22 @@ fn the_front_page_carries_no_blocked_style() {
         let app = shared_app().await;
         let response = get(app, "/", "10.80.1.1").await;
         assert_eq!(response.status(), StatusCode::OK, "GET /");
+        // The defect is the policy itself: a stock page that is clean is no
+        // use if the header still lets a `style=` through.
+        let csp = response
+            .headers()
+            .get("content-security-policy")
+            .expect("the front page carries an enforcing policy")
+            .to_str()
+            .expect("the policy is ASCII")
+            .to_string();
+        let style_src = csp
+            .split(';')
+            .map(str::trim)
+            .find(|d| d.starts_with("style-src"))
+            .expect("the policy has a style-src directive");
+        assert!(!style_src.contains("'unsafe-inline'"), "{style_src}");
+        assert!(!style_src.contains("unsafe-hashes"), "{style_src}");
         assert_no_blocked_style("/", &body_of(response).await);
     });
 }

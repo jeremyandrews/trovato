@@ -249,6 +249,20 @@ mod tests {
         assert!(csp.contains("frame-ancestors 'none'"));
     }
 
+    /// BL-68: `style-src` allows no inline style, and no other directive was
+    /// loosened to get there.
+    #[test]
+    fn default_style_src_carries_no_unsafe_inline() {
+        let csp = DEFAULT_CSP.to_str().unwrap();
+        let style_src = csp
+            .split(';')
+            .map(str::trim)
+            .find(|d| d.starts_with("style-src"))
+            .unwrap();
+        assert_eq!(style_src, "style-src 'self' https://fonts.googleapis.com");
+        assert!(!csp.contains("unsafe-hashes"));
+    }
+
     /// Resolve `SecurityHeaders` from an explicit settings map — no process
     /// environment involved, which is the point of the `from_lookup` split.
     fn from_map(pairs: &[(&str, &str)]) -> SecurityHeaders {
