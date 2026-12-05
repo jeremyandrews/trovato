@@ -707,7 +707,13 @@ async fn save_settings(
                 let new = posted.contains(name);
                 let old = effective_bool(stored.get(name), decl);
                 if new != old {
-                    SiteConfig::set_in(&mut *tx, &full_key, serde_json::json!(new)).await?;
+                    SiteConfig::set_in(
+                        &mut *tx,
+                        &full_key,
+                        serde_json::json!(new),
+                        crate::models::tenant::DEFAULT_TENANT_ID,
+                    )
+                    .await?;
                     changed.push(name.clone());
                 }
             }
@@ -721,14 +727,26 @@ async fn save_settings(
                 } else if let Ok(n) = raw.parse::<i64>()
                     && stored.get(name).and_then(|v| v.as_i64()) != Some(n)
                 {
-                    SiteConfig::set_in(&mut *tx, &full_key, serde_json::json!(n)).await?;
+                    SiteConfig::set_in(
+                        &mut *tx,
+                        &full_key,
+                        serde_json::json!(n),
+                        crate::models::tenant::DEFAULT_TENANT_ID,
+                    )
+                    .await?;
                     changed.push(name.clone());
                 }
             }
             Some(SettingType::String | SettingType::Text) => {
                 let raw = posted.get(name).unwrap_or_default();
                 if stored.get(name).and_then(|v| v.as_str()) != Some(raw) {
-                    SiteConfig::set_in(&mut *tx, &full_key, serde_json::json!(raw)).await?;
+                    SiteConfig::set_in(
+                        &mut *tx,
+                        &full_key,
+                        serde_json::json!(raw),
+                        crate::models::tenant::DEFAULT_TENANT_ID,
+                    )
+                    .await?;
                     changed.push(name.clone());
                 }
             }
@@ -741,7 +759,13 @@ async fn save_settings(
                         changed.push(name.clone());
                     }
                 } else if !raw.is_empty() {
-                    SiteConfig::set_in(&mut *tx, &full_key, serde_json::json!(raw)).await?;
+                    SiteConfig::set_in(
+                        &mut *tx,
+                        &full_key,
+                        serde_json::json!(raw),
+                        crate::models::tenant::DEFAULT_TENANT_ID,
+                    )
+                    .await?;
                     changed.push(name.clone());
                 }
                 // Posted empty with no Clear: keep the stored value untouched.
@@ -754,7 +778,7 @@ async fn save_settings(
     // once the writes above are visible to a fresh read.
     for name in &changed {
         let full_key = setting_key(plugin, name);
-        crate::cache::generation::bump(crate::cache::generation::CacheKind::SiteConfig);
+        crate::models::site_config::bump_for_key(&full_key);
         crate::models::site_config::purge_for_key(&full_key);
     }
     Ok(changed)
