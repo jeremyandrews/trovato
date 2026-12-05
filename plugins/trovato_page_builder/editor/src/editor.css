@@ -35,3 +35,14 @@
 @scope (.pb-section--width-full > .pb-zone-slot) to (.pb-zone-slot) {
   .pb-server-preview .pb-server-preview__html > * { max-width: none; }
 }
+/* dnd-kit (inside Puck) inserts its own <style> for the grabbing cursor and
+   selection suppression when a drag starts; a style-src without
+   'unsafe-inline' blocks that (BL-68). Puck marks the drag with this
+   attribute, so the same effect is a permanent rule. */
+[data-puck-dragging] {
+  cursor: grabbing !important;
+}
+[data-puck-dragging],
+[data-puck-dragging] * {
+  user-select: none !important;
+}
