@@ -5730,7 +5730,7 @@ fn search_statistics_and_assistant_conversations_stay_on_their_blog() {
         ] {
             let pid = Uuid::now_v7();
             proposal_ids.push(pid);
-            sqlx::query(
+            if let Err(e) = sqlx::query(
                 "INSERT INTO tool_proposal (id, tool, input, user_id, credential_kind, channel, \
                  summary, effect, created, expires, conversation_id, tenant_id) \
                  VALUES ($1, 'bg4h_tool', '{}', $2, 'session', 'assistant', $3, 'write', $4, \
@@ -5744,7 +5744,9 @@ fn search_statistics_and_assistant_conversations_stay_on_their_blog() {
             .bind(tenant_b)
             .execute(&app.db)
             .await
-            .expect("a proposal on B");
+            {
+                failures.push(format!("a proposal cannot be stored on B: {e}"));
+            }
         }
         let db = app.db.clone();
         let cleanup_ids = proposal_ids.clone();

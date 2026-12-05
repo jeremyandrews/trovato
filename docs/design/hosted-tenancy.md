@@ -74,9 +74,11 @@ files on disk (a blog picks among installed themes, never uploads one).
 **Per blog (every blog owner's own data and settings):**
 `item`, `item_revision`, `category`, `category_tag`, `file_managed`,
 `site_config` (blog-writable keys only), `url_alias`, `menu_link`, `tile`,
-`comment`, `redirect` (once it gains `tenant_id`), plugin-owned tables that
-hold blog content (`item_embeddings`, `search_daily`, `search_query_daily`,
-`config_revision`, `file_reference`, `category_tag_hierarchy`, plugin tables
+`comment`, `redirect` (once it gains `tenant_id`), the search and assistant
+tables (`item_embeddings`, `search_daily`, `search_query_daily`,
+`ai_conversation` and, found in part 6, `tool_proposal`; kernel tables, not
+plugin-owned as first written here), tables that hold blog content
+(`config_revision`, `file_reference`, `category_tag_hierarchy`, plugin tables
 under `trovato_blog`, `trovato_comments`, etc.), per-blog membership
 (`user_tenant` plus its new role column), every in-process cache keyed by
 content or settings (`RedirectCache`, the item/field-access/gather/category/
@@ -572,7 +574,7 @@ in order, each standing alone behind `TENANT_RESOLUTION_METHOD=host`.
    cron jobs scoped by blog.
 5. Per-blog site address, feeds, sitemap, canonical links and the
    startup-built routers.
-6. Search and its tables scoped by blog.
+6. Search and its tables scoped by blog (landed, BG4h; see "What part 6 built").
 7. Blog roles and disabling a blog.
 8. The admin screen, the route coverage test, screenshots and the benchmark.
 
@@ -1012,3 +1014,71 @@ matched route), and a language prefixed path reaches a gather route before an al
 same path. A gather save rebuilds every blog's router on the request; at
 many blogs owning gathers, rebuilding only the changed blog's router would
 cap that.
+
+## What part 6 built (BG4h)
+
+Re-verified against `main` first. The recheck differed from the design in
+these places, and the code was followed:
+
+- The keyword search is the kernel's `SearchService::search_with`
+  (`search/mod.rs`): one `COUNT(*)` and one ranked page over the same
+  predicate since B248, prefix matching (`:*`) since B307, and a third
+  statement for the rows a `tap_item_access` plugin decides. It never read
+  `tenant_id`. The AI chat's retrieval, the search tool and the JSON
+  search reach it too.
+- The static index is not a plugin's: the kernel builds one Pagefind bundle
+  (`cron/search_index.rs`, `cron/search_update.rs`) into
+  `PAGEFIND_OUTPUT_DIR`, with a page ledger, chunk plan, term cache and
+  change queue that are each one per install, and serves it at
+  `/static/pagefind/` to every host.
+- `ai_conversation` has a partial unique index, one open conversation per
+  person per scope, that two blogs would collide on; and the proposals a
+  conversation or a tool call makes (`tool_proposal`) are a table of their
+  own, listed at `/admin/proposals`, which the inventory above did not name.
+- `item_embeddings` exists only where pgvector is installed.
+
+**What changed.**
+
+- Search: the whole search predicate, the plugin granted rows included, and
+  the plugin region statement carry the request's blog filter (`AND
+  item.tenant_id = ...`, nothing outside a `host` scope). A search on a blog
+  finds, counts and pages that blog's items only, by keyword or prefix, on
+  the search page, the JSON search, the AI chat's retrieval and the search
+  tool. The filter rides on the statements that already run, and Postgres
+  combines the existing `idx_item_tenant_id` with the search GIN index in a
+  `BitmapAnd`, so no index was added to `item`.
+- Embeddings: migration `20261228000102` adds `item_embeddings.tenant_id`
+  (existing rows take their item's blog) and an index on `(tenant_id,
+  model)`. A stored embedding takes its item's blog in the same statement;
+  the similarity search (the semantic gather filter) ranks the request's
+  blog's embeddings only. The embedding status counts and the backfill at
+  `/admin/embed` cover the blog's own items.
+- Statistics: migration `20261228000100` (`_incompatible_`: the previous
+  release's flush names the old keys) keys `search_query_daily` by
+  `(tenant_id, day, query)` and `search_daily` by `(tenant_id, day)`. A
+  search is counted in memory under the request's blog and flushed with it;
+  a follow-up classification carries its request's scope to the classifier
+  task. `/admin/reports/search` reports the request's blog's rows only (the
+  network host its own). The AI query expansion cache is keyed by blog too,
+  so a hit never tells one blog what another blog's visitors searched for.
+- Conversations: migration `20261228000101` adds `ai_conversation.tenant_id`
+  and makes the open conversation index `(tenant_id, user_id, scope,
+  scope_id)`; migration `20261228000103` adds `tool_proposal.tenant_id`. A
+  conversation and a proposal are stored on the request's blog, and read,
+  listed, continued and decided there only.
+- The static index is **off in `host` mode**, as the run allowed when a per
+  blog bundle could not be built within this part: making it per blog means
+  a ledger, chunk plan, term cache, change queue and output directory per
+  blog and a build job per blog. Cron does not build it (a warning at
+  startup says why), nothing under `/static/pagefind/` is served on any
+  host, and the search page renders the server's results without starting
+  the browser search. A single site keeps it as before.
+- The search tables join `tenant_scope::BLOG_TAGGED_TABLES`, so a plugin's
+  own SQL over them is refused on a blog host.
+
+**Left for later.** A static index per blog, as above. The search settings
+(type boosts, analytics on or off, retention, the AI settings) stay the
+network's. The search index change queue still records every blog's item
+changes in `host` mode, at most one row per item, though nothing drains it.
+The MCP server binary runs its tools outside any blog scope. `reindex_bundle`
+recomputes every blog's items of a type, as types are shared.

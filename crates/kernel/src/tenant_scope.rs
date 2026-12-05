@@ -153,8 +153,7 @@ pub const PER_BLOG_TABLES: &[&str] = &[
 /// plugin reaches its jobs through the `queue` host interface. The search
 /// tables (hosted tenancy part 6) are here too: item embeddings, the search
 /// statistics, the assistant conversations and the proposals name their
-/// blog, and a
-/// plugin's SQL over them would read every blog's.
+/// blog, and a plugin's SQL over them would read every blog's.
 pub const BLOG_TAGGED_TABLES: &[&str] = &[
     "plugin_queue",
     "config_revision",
