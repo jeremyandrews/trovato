@@ -341,6 +341,33 @@ pub async fn save_queue_runner_config(pool: &PgPool, config: &QueueRunnerConfig)
 /// resident runner.
 pub const QUEUE_DRAIN_LEFT_TO_RUNNER: &str = "queue drain: left to the resident runner";
 
+/// Whether the static (Pagefind) search index is off under `resolution`: in
+/// `host` tenancy mode it is (hosted tenancy part 6), since the one bundle
+/// would hold every blog's items and be served on every blog's host.
+pub fn static_index_off(resolution: crate::middleware::TenantResolution) -> bool {
+    resolution == crate::middleware::TenantResolution::Host
+}
+
+/// Empty the static index's change queue where nothing drains it (`host`
+/// tenancy mode), so it never grows with every item ever changed or deleted.
+/// A full rebuild is requested when anything was discarded, so an install
+/// that later leaves `host` mode rebuilds its index from the items rather
+/// than applying a partial set of changes. Returns how many rows went.
+///
+/// # Errors
+///
+/// A database failure.
+pub async fn discard_static_index_queue(pool: &PgPool) -> anyhow::Result<u64> {
+    let discarded = sqlx::query("DELETE FROM search_index_queue")
+        .execute(pool)
+        .await?
+        .rows_affected();
+    if discarded > 0 {
+        pagefind::request_rebuild(pool).await;
+    }
+    Ok(discarded)
+}
+
 /// Whether cron leaves draining to the resident runner: only when the setting
 /// is on **and** this process's runner is running. On but not yet started (the
 /// runner is spawned at boot) is cron's to drain, or nobody would.
@@ -1070,6 +1097,11 @@ pub struct CronService {
     /// reaches a private or loopback address.
     http_allow: Arc<crate::host::http::PluginHttpAllowRuntime>,
     pagefind_enabled: bool,
+    /// `true` in `host` tenancy mode, where the static (Pagefind) index is not
+    /// built (hosted tenancy part 6): it is one bundle for the whole install,
+    /// served to every host, and would hold every blog's items. Search on a
+    /// blog is served by the server, filtered to the blog.
+    static_index_off: bool,
     /// The item-access seam the Pagefind export is filtered through, and the
     /// item service the background dispatch services carry for `item-api`.
     /// `None` in a harness that builds a `CronService` on its own, where the
@@ -1145,6 +1177,7 @@ impl CronService {
             items: None,
             gather: None,
             pagefind_enabled: false,
+            static_index_off: false,
             pagefind_output_dir: PathBuf::from("./static/pagefind"),
             rate_limiter: None,
             email: None,
@@ -1175,6 +1208,7 @@ impl CronService {
             items: None,
             gather: None,
             pagefind_enabled: false,
+            static_index_off: false,
             pagefind_output_dir: PathBuf::from("./static/pagefind"),
             rate_limiter: None,
             email: None,
@@ -1360,6 +1394,14 @@ impl CronService {
                 }
             }));
         self.pagefind_output_dir = runtime.pagefind_output_dir.clone();
+        self.static_index_off = static_index_off(runtime.tenant_resolution);
+        if self.static_index_off {
+            warn!(
+                "the static search index (Pagefind) is off in host tenancy mode: it is one \
+                 bundle for every blog and would show each blog's items on the others; \
+                 search is answered by the server, per blog"
+            );
+        }
         self.scheduler_interval_override = runtime.cron_interval_override;
     }
 
@@ -1860,8 +1902,21 @@ impl CronService {
             }
         }
 
+        // Where the static index is off, its change queue is emptied instead
+        // of drained.
+        if self.static_index_off {
+            match discard_static_index_queue(&self.pool).await {
+                Ok(0) => {}
+                Ok(n) => debug!(
+                    discarded = n,
+                    "static search index is off; its queue was emptied"
+                ),
+                Err(e) => warn!(error = %e, "failed to empty the static search index queue"),
+            }
+        }
+
         // Rebuild Pagefind index if the trovato_search plugin is enabled and requested it
-        if self.pagefind_enabled {
+        if self.pagefind_enabled && !self.static_index_off {
             if let Some(items) = self.items.clone() {
                 // A rebuild is never cut off part way. A requested full build
                 // clears its request before it starts and sets it again only
@@ -3491,6 +3546,16 @@ mod tests {
         // Never exceeds the ceiling, and never overflows on absurd inputs.
         assert_eq!(backoff_secs(1000), QUEUE_BACKOFF_CAP_SECS);
         assert!(backoff_secs(i32::MAX) <= QUEUE_BACKOFF_CAP_SECS);
+    }
+
+    /// The static search index is off in `host` tenancy mode only (hosted
+    /// tenancy part 6): a single site keeps it.
+    #[test]
+    fn the_static_index_is_off_in_host_mode_only() {
+        use crate::middleware::TenantResolution;
+        assert!(static_index_off(TenantResolution::Host));
+        assert!(!static_index_off(TenantResolution::Default));
+        assert!(!static_index_off(TenantResolution::Header));
     }
 
     #[test]
