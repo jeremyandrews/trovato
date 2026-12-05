@@ -40,7 +40,7 @@ cargo test --all --lib                        # unit tests, no database or Redis
 ```
 
 Testing, in two commands ([CONTRIBUTING.md](CONTRIBUTING.md#how-to-test-fast)).
-Run `./scripts/build-test-plugins.sh` once per checkout first:
+Run `./scripts/ci-build-plugins.sh` once per checkout first:
 
 ```sh
 ./scripts/test-changed.sh                     # the inner loop: only what your change touches

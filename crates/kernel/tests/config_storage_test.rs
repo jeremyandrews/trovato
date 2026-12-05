@@ -543,31 +543,28 @@ fn config_storage_does_not_write_to_revision_tables() {
             .await
             .expect("failed to save item type");
 
-        // Clean up any test data left by other tests first
-        // Delete associations first (FK constraint), then revisions
-        sqlx::query("DELETE FROM config_stage_association")
-            .execute(&app.db)
-            .await
-            .ok();
-        sqlx::query("DELETE FROM config_revision")
-            .execute(&app.db)
-            .await
-            .ok();
-
-        // Verify config_revision is still empty (DirectConfigStorage doesn't write here)
-        let revision_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM config_revision")
-            .fetch_one(&app.db)
+        // Count only rows naming this test's own entity: other tests write to
+        // these tables, and deleting theirs here would both hide a regression
+        // and remove rows this test did not create.
+        let revision_count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM config_revision WHERE entity_type = 'item_type' AND entity_id = $1",
+        )
+        .bind(&type_name)
+        .fetch_one(&app.db)
             .await
             .expect("failed to count revisions");
 
         assert_eq!(
             revision_count, 0,
-            "DirectConfigStorage should NOT write to config_revision (after test cleanup)"
+            "DirectConfigStorage should NOT write to config_revision for this entity"
         );
 
         // Verify config_stage_association is still empty
-        let assoc_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM config_stage_association")
-            .fetch_one(&app.db)
+        let assoc_count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM config_stage_association WHERE entity_type = 'item_type' AND entity_id = $1",
+        )
+        .bind(&type_name)
+        .fetch_one(&app.db)
             .await
             .expect("failed to count associations");
 

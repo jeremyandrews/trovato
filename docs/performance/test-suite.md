@@ -1,6 +1,10 @@
 # Fast test runs for agents (B274)
 
-Every number on this page comes from runs made in one session on one pod:
+Every number on this page comes from runs made in this task's sessions on one
+pod, with three exceptions named where they appear: the `config_storage_test`
+pool timeout output (the first run, on the tree before the fix), the 20 minute
+redirect inner loop timing (an earlier session), and the cache generation
+probe below (this session). The pod:
 8 vCPU (`DO-Premium-AMD`), 31 GiB RAM, a 387 GiB work disk, PostgreSQL 16
 (`max_connections = 100`) and Redis 7 as sidecars shared by everything in the
 pod, `rustc 1.96.0` (the pinned toolchain; it links with its default `lld`, and
@@ -19,7 +23,7 @@ binaries (336 in `trovato-kernel`, plus `search-index`, `mcp-server` and
 |---|---|
 | `scripts/test-changed.sh` | The inner loop: only the tests a change touches. |
 | `scripts/test-all.sh` | The final run: the integration binaries in 3 parallel lanes, unit and doc tests beside them. |
-| `scripts/build-test-plugins.sh` | Builds the WASM fixture plugins once per checkout. It calls `scripts/ci-build-plugins.sh`, the one list CI also uses (B235), instead of keeping a second list. |
+| `scripts/ci-build-plugins.sh` | Existing script, reused: builds the WASM fixture plugins once per checkout, the one list CI also uses (B235). |
 | `config_storage_test` + pool sizes | The root cause of its pool timeouts, fixed. |
 
 | | Not kept |
@@ -33,7 +37,7 @@ binaries (336 in `trovato-kernel`, plus `search-index`, `mcp-server` and
 
 ### Plugin build
 
-`./scripts/build-test-plugins.sh` took 2 m 06 s on a partly warm `target/`
+`./scripts/ci-build-plugins.sh` took 2 m 06 s on a partly warm `target/`
 (the pod started with 8.7 GB in it). 40 `.wasm` files.
 
 ### Cold
@@ -97,9 +101,12 @@ in "Slowest tests".
 
 A `TestApp` start is cheap here: a whole process of one test that starts one
 app (`plugin_mail_to_user_cron_test`) takes 285 to 335 ms from exec to exit, so
-an app start is at most 0.3 s, and 337 binaries start at most 100 s of app
-between them: **about 4 percent** of the 2460 s serial run, 2 percent of the
-warm cycle. The phases inside the start (WASM compile, template parse,
+an app start in that one process is at most 0.3 s. Extrapolated to 337
+binaries that is at most 100 s of app starts, about 4 percent of the serial
+run, but only for binaries that start one app like the sampled one: 46 files
+build further apps of their own (`TestApp::new` and the like), and neither
+those nor every binary's start was timed, so this is an estimate from one
+sample, not a measured suite total. The phases inside the start (WASM compile, template parse,
 migration check) were not split further: the cache experiment below bounds
 the WASM share, and nothing in these numbers makes the rest worth splitting.
 
@@ -171,8 +178,12 @@ was not rerun on this tree: the revert check needs the old fixture back in
    time: CI's weights say 71 s for `field_index_test`, this pod says 500.
 3. Gives each lane its own database (`<name>_lane<k>`, created when missing, and
    migrated by the fixture) and its own Redis database index (`/<k>`).
-   `redis-cli -n 1 set` is invisible to `-n 2 get` on this Redis. The kernel
-   keeps its cache generation counters in the database the URL names.
+   The kernel keeps its cache generation counters in the Redis hash `cache:gen`
+   of the database the URL names, and a bump is an `HINCRBY` on it
+   (`generation.rs`). Probed with that same command: `redis-cli -n 1 HINCRBY
+   cache:gen probe 1` returns 1, and `redis-cli -n 2 HGET cache:gen probe`
+   returns nothing. That is the Redis operation, not a full second app run
+   observing a bump through Trovato; the lanes were not instrumented further.
 4. Runs the lanes at once, each running its binaries one after another with
    `RUST_TEST_THREADS=4` and the working directory, `CARGO_MANIFEST_DIR` and
    `RUSTC_BOOTSTRAP=1` cargo would give, timed by `scripts/ci-test-timings.awk`.
@@ -328,6 +339,29 @@ binaries relinking; the tests themselves took seconds. This session did not
 repeat it, because it would have invalidated the build every other measurement
 here ran on.
 
+## Limits of this record
+
+- **Three lanes is not yet stable here.** Of the three lane runs on this pod's
+  weights, one failed `import_job_test` and the next `rate_limit_roles_test` and
+  `edge_cache_test` (pool timeouts), where the serial baseline did not. The
+  default stays 3 as the fastest count tried, but two consecutive clean default
+  runs are not on record; `--lanes 1` is the run to trust after touching shared
+  fixtures, and `--lanes 2` or `--threads 3` the first thing to try when a lane
+  flakes. The runner now shrinks the pools it hands out (and refuses a layout
+  that cannot fit) so the pool part of that is bounded by the server's limit.
+- **No cold run after the change, and no top twenty lists.** The cold build
+  was measured once before the change (it took a restart); no matching cold
+  run followed it, and the binary and test tables hold the ten slowest of the
+  runs made, not twenty.
+- **No folding trial.** Building and linking is over the 30 percent bar, so
+  folding a first area was the next step, and it was not tried. The reason
+  recorded above (337 files, a race to fix per area) is a reason to pick one
+  small area first, not to skip the trial; it is the next thing to do.
+- **Test names.** The only test file this branch changes is
+  `crates/kernel/tests/config_storage_test.rs`, where the same test
+  functions keep their names (checked against `origin/main` by function name); the whole suite inventory comparison is the
+  command under "How to reproduce" and was not rerun for every binary.
+
 ## How to reproduce
 
 ```sh
@@ -335,10 +369,10 @@ here ran on.
 nproc; free -g; df -h .; rustc -vV
 psql "$DATABASE_URL" -tAc 'SHOW max_connections'; which redis-cli
 
-./scripts/build-test-plugins.sh
+./scripts/ci-build-plugins.sh
 
 # cold
-cargo clean && ./scripts/build-test-plugins.sh
+cargo clean && ./scripts/ci-build-plugins.sh
 time cargo test --all --no-run --timings
 time env RUST_TEST_THREADS=3 cargo test --all --no-fail-fast
 du -sh target
@@ -356,6 +390,9 @@ time ./scripts/test-all.sh --lanes 3        # also 2 and 4; --lanes 1 is the sin
 # per binary and per test times of CI's own path
 SHARD=1 TOTAL_SHARDS=1 TIMINGS_FILE=target/targets.txt TEST_TIMINGS_FILE=target/tests.txt ./scripts/ci-test-shard.sh
 
-# the test lists, before and after (every test, by binary)
-cargo test --all --no-run --message-format=json | jq -r 'select(.profile.test == true and .executable != null) | .executable' | sort -u
+# the test inventories, before and after (every test name, doctests included);
+# run on main and on the branch and diff the files, the diff must be empty
+cargo test --all -- --list --format terse 2>/dev/null | sort > target/tests-$LABEL.txt
+cargo test --all --doc -- --list 2>/dev/null | sort >> target/tests-$LABEL.txt
+diff target/tests-main.txt target/tests-branch.txt
 ```

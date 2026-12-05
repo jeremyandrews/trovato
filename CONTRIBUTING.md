@@ -69,7 +69,7 @@ and have PostgreSQL and Redis reachable at `$DATABASE_URL` and `$REDIS_URL`
 (`docker compose up`, see "Integration tests need PostgreSQL and Redis" below):
 
 ```bash
-./scripts/build-test-plugins.sh
+./scripts/ci-build-plugins.sh
 ```
 
 Then two commands, and no others:

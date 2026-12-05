@@ -27,7 +27,7 @@
 #
 # Needs: cargo, jq, awk, git, psql, redis-cli (only to prove the lanes' Redis
 # indexes apart; skipped without it), the WASM plugins built once per checkout
-# with scripts/build-test-plugins.sh, and PostgreSQL and Redis at $DATABASE_URL
+# with scripts/ci-build-plugins.sh, and PostgreSQL and Redis at $DATABASE_URL
 # and $REDIS_URL. Bash 3.2 safe.
 set -euo pipefail
 
@@ -52,13 +52,14 @@ case "$LANES" in '' | *[!0-9]* | 0) echo "--lanes must be a positive number" >&2
 : "${DATABASE_URL:?DATABASE_URL must be set (see CONTRIBUTING.md)}"
 : "${REDIS_URL:?REDIS_URL must be set (see CONTRIBUTING.md)}"
 if [ ! -f "$ROOT/plugins/trovato_blog/trovato_blog.wasm" ]; then
-  echo "The WASM test plugins are not built. Run ./scripts/build-test-plugins.sh once, then this." >&2
+  echo "The WASM test plugins are not built. Run ./scripts/ci-build-plugins.sh once, then this." >&2
   exit 1
 fi
 
 OUT="$ROOT/target/test-all"
 rm -rf "$OUT"
 mkdir -p "$OUT"
+echo 1 > "$OUT/units.rc"; echo 0 > "$OUT/units.wall" # until the unit run records its own
 START=$(date +%s)
 
 # ---- 1. build ---------------------------------------------------------------
@@ -66,10 +67,10 @@ START=$(date +%s)
 echo "== Building every test binary =="
 cargo test --workspace --no-run --message-format=json > "$OUT/build.json"
 BUILT=$(date +%s)
-# <target> <package dir> <executable>, integration targets only.
+# <target> TAB <package dir> TAB <executable>, integration targets only (tabs, so a checkout path with spaces survives).
 jq -r 'select(.reason == "compiler-artifact" and .profile.test == true
               and .executable != null and (.target.kind | index("test")))
-       | "\(.target.name) \(.manifest_path | sub("/Cargo.toml$"; "")) \(.executable)"' \
+       | [.target.name, (.manifest_path | sub("/Cargo.toml$"; "")), .executable] | @tsv' \
   "$OUT/build.json" | sort -u > "$OUT/binaries.txt"
 if [ ! -s "$OUT/binaries.txt" ]; then
   echo "::error::cargo built no integration test binary; refusing to pass vacuously" >&2
@@ -98,29 +99,55 @@ echo "Built in $((BUILT - START)) s; $(wc -l < "$OUT/binaries.txt" | tr -d ' ') 
 
 # ---- 3. a database and a Redis index per lane -------------------------------
 
-DB_BASE="${DATABASE_URL%/*}"
-DB_NAME="${DATABASE_URL##*/}"
-DB_NAME="${DB_NAME%%\?*}"
-REDIS_BASE=$(printf '%s' "$REDIS_URL" | sed 's|/[0-9][0-9]*$||; s|/$||')
+# Split a URL into <base>/<name> and its query string, so the lanes keep every
+# connection option (sslmode and the like) the caller's URL carries.
+DB_QUERY=""
+case "$DATABASE_URL" in *\?*) DB_QUERY="?${DATABASE_URL#*\?}" ;; esac
+DB_NOQ="${DATABASE_URL%%\?*}"
+DB_BASE="${DB_NOQ%/*}"
+DB_NAME="${DB_NOQ##*/}"
+# The name goes into SQL (a lookup and a CREATE DATABASE); only plain names are
+# accepted, so there is nothing to quote.
+case "$DB_NAME" in
+  '' | *[!A-Za-z0-9_]*) echo "::error::database name '$DB_NAME' in DATABASE_URL must be letters, digits and underscores to derive lane databases" >&2; exit 2 ;;
+esac
+REDIS_QUERY=""
+case "$REDIS_URL" in *\?*) REDIS_QUERY="?${REDIS_URL#*\?}" ;; esac
+REDIS_BASE=$(printf '%s' "${REDIS_URL%%\?*}" | sed 's|/[0-9][0-9]*$||; s|/$||')
 MAX_CONN=$(psql "$DATABASE_URL" -tAc 'SHOW max_connections' | tr -d ' ')
 
 # Pools open at once in one lane: the shared app's, and up to one direct app per
-# test thread. Without an explicit size the fixture asks for 25 and 5 each; the
-# lanes together must leave 10 connections of the server's limit free.
+# test thread. The defaults come from the fixture itself, so a change to them
+# changes this calculation too. An inherited DATABASE_MAX_CONNECTIONS sets the
+# size of every pool. The lanes together must leave 10 server connections free.
+FIXTURE=crates/kernel-test-common/src/lib.rs
+SHARED_DEFAULT=$(sed -n 's/^const SHARED_POOL_SIZE: u32 = \([0-9]*\);.*/\1/p' "$FIXTURE")
+DIRECT_DEFAULT=$(sed -n 's/^const DIRECT_POOL_SIZE: u32 = \([0-9]*\);.*/\1/p' "$FIXTURE")
+if [ -z "$SHARED_DEFAULT" ] || [ -z "$DIRECT_DEFAULT" ]; then
+  echo "::error::cannot read the pool defaults from $FIXTURE" >&2
+  exit 1
+fi
+BUDGET=$((MAX_CONN - 10))
+PER_LANE_POOLS=$((THREADS + 1))
+if [ -n "${DATABASE_MAX_CONNECTIONS:-}" ]; then
+  WORST=$((LANES * PER_LANE_POOLS * DATABASE_MAX_CONNECTIONS))
+else
+  WORST=$((LANES * (SHARED_DEFAULT + DIRECT_DEFAULT * THREADS)))
+fi
 POOL=""
-if [ "$LANES" -gt 1 ]; then
-  WORST=$((LANES * (25 + 5 * THREADS)))
-  if [ "$WORST" -gt $((MAX_CONN - 10)) ]; then
-    POOL=$(((MAX_CONN - 10) / (LANES * (THREADS + 1))))
-    [ "$POOL" -lt 2 ] && POOL=2
+if [ "$WORST" -gt "$BUDGET" ]; then
+  POOL=$((BUDGET / (LANES * PER_LANE_POOLS)))
+  if [ "$POOL" -lt 2 ]; then
+    echo "::error::$LANES lane(s) of $THREADS threads cannot fit in $MAX_CONN server connections; use fewer lanes or threads" >&2
+    exit 2
   fi
 fi
 
 lane_db_url() { # lane_db_url <k>
-  if [ "$LANES" -eq 1 ]; then printf '%s' "$DATABASE_URL"; else printf '%s/%s_lane%s' "$DB_BASE" "$DB_NAME" "$1"; fi
+  if [ "$LANES" -eq 1 ]; then printf '%s' "$DATABASE_URL"; else printf '%s/%s_lane%s%s' "$DB_BASE" "$DB_NAME" "$1" "$DB_QUERY"; fi
 }
 lane_redis_url() {
-  if [ "$LANES" -eq 1 ]; then printf '%s' "$REDIS_URL"; else printf '%s/%s' "$REDIS_BASE" "$1"; fi
+  if [ "$LANES" -eq 1 ]; then printf '%s' "$REDIS_URL"; else printf '%s/%s%s' "$REDIS_BASE" "$1" "$REDIS_QUERY"; fi
 }
 
 k=1
@@ -144,9 +171,11 @@ run_lane() { # run_lane <k>
   {
     while read -r pkg tgt; do
       [ -z "$tgt" ] && continue
-      read -r _ dir exe <<EOF
-$(grep "^$tgt " "$OUT/binaries.txt" | head -1)
-EOF
+      dir=""
+      exe=""
+      while IFS=$'\t' read -r name d e; do
+        if [ "$name" = "$tgt" ]; then dir=$d; exe=$e; break; fi
+      done < "$OUT/binaries.txt"
       if [ -z "${exe:-}" ]; then
         echo "::error::no built binary for target $tgt" >&2
         echo "127 $tgt" >> "$OUT/lane$k.rc"
@@ -172,14 +201,17 @@ EOF
 }
 
 run_units() {
-  local t0
+  local t0 rc=0
   t0=$(date +%s)
+  # Each command's status is kept on its own: a failing or missing nextest must
+  # not be hidden by the doc tests that follow it.
   {
     echo "== unit tests (cargo nextest) =="
-    cargo nextest run --workspace --lib --bins --no-fail-fast
+    cargo nextest run --workspace --lib --bins --no-fail-fast || rc=1
     echo "== doc tests =="
-    cargo test --workspace --doc
-  } > "$OUT/units.log" 2>&1 && echo 0 > "$OUT/units.rc" || echo 1 > "$OUT/units.rc"
+    cargo test --workspace --doc || rc=1
+  } > "$OUT/units.log" 2>&1
+  echo $rc > "$OUT/units.rc"
   echo $(($(date +%s) - t0)) > "$OUT/units.wall"
 }
 
@@ -209,7 +241,16 @@ echo "== Summary =="
 k=1
 while [ "$k" -le "$LANES" ]; do
   n=$(wc -l < "$OUT/lane$k.plan" | tr -d ' ')
+  [ -e "$OUT/lane$k.rc" ] || : > "$OUT/lane$k.rc"
   bad=$(awk '$1 != 0 {c++} END {print c + 0}' "$OUT/lane$k.rc")
+  # A lane that stopped early recorded fewer results than it planned: those
+  # binaries did not run, which is a failure, not a pass.
+  done_n=$(wc -l < "$OUT/lane$k.rc" | tr -d ' ')
+  if [ "$done_n" -lt "$n" ]; then
+    echo "  lane $k recorded $done_n of $n planned binaries"
+    bad=$((bad + n - done_n))
+  fi
+  [ -s "$OUT/lane$k.wall" ] || echo 0 > "$OUT/lane$k.wall"
   echo "lane $k: $(cat "$OUT/lane$k.wall") s, $n binaries, $bad failed (database $(lane_db_url "$k" | sed 's|.*/||'))"
   if [ "$bad" -ne 0 ]; then
     FAILED=1
