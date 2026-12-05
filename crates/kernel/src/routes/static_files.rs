@@ -75,6 +75,15 @@ async fn serve_static(State(state): State<AppState>, Path(path): Path<String>) -
     let Some((file_path, content)) = found else {
         return not_found();
     };
+    // The same index reached by another spelling (`/static/./pagefind/...`,
+    // or a theme's fallback onto the stock directory that holds it) is
+    // refused too: in `host` mode nothing under the index directory is
+    // served, whatever path found it.
+    if crate::cron::static_index_off(runtime.tenant_resolution)
+        && is_inside(&file_path, &runtime.pagefind_output_dir).await
+    {
+        return not_found();
+    }
 
     // Determine content type
     let content_type = mime_from_path(&file_path);
@@ -120,6 +129,17 @@ fn plugin_path(path: &str) -> Option<(&str, &str)> {
 /// joined, so it holds for every root by construction: no ordering of the
 /// search path can produce an escape that a single directory would have
 /// rejected.
+/// Whether `file` is inside `dir`, comparing their canonical paths (so `.`
+/// segments and symbolic links cannot hide it). A path that cannot be
+/// resolved is treated as inside: the caller refuses it.
+async fn is_inside(file: &std::path::Path, dir: &std::path::Path) -> bool {
+    match (fs::canonicalize(file).await, fs::canonicalize(dir).await) {
+        (Ok(file), Ok(dir)) => file.starts_with(dir),
+        (Ok(_), Err(_)) => false,
+        (Err(_), _) => true,
+    }
+}
+
 async fn resolve_static_file(dirs: &[PathBuf], path: &str) -> Option<(PathBuf, Vec<u8>)> {
     // Security: prevent path traversal
     if path.contains("..") || path.contains('\0') {
@@ -313,6 +333,29 @@ mod tests {
             std::fs::create_dir_all(parent).expect("create asset subdir");
         }
         std::fs::write(path, body).expect("write asset");
+    }
+
+    /// The index directory guard (hosted tenancy part 6): a file of the
+    /// static root that is the index, found by the generic branch under any
+    /// spelling, is inside it; a file beside it is not.
+    #[tokio::test]
+    async fn a_file_of_the_index_is_inside_it_under_any_spelling() {
+        let root = scratch_root("pagefind_guard");
+        write_asset(&root, "pagefind/pagefind-entry.json", "{}");
+        write_asset(&root, "css/site.css", "body{}");
+        let index = root.join("pagefind");
+        let (found, _) = resolve_static_file(
+            std::slice::from_ref(&root),
+            "./pagefind/pagefind-entry.json",
+        )
+        .await
+        .expect("the generic branch reads it");
+        assert!(is_inside(&found, &index).await);
+        assert!(is_inside(&root.join("pagefind/pagefind-entry.json"), &index).await);
+        assert!(!is_inside(&root.join("css/site.css"), &index).await);
+        // An index directory that does not exist holds nothing.
+        assert!(!is_inside(&root.join("css/site.css"), &root.join("absent")).await);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     fn short_hash(body: &str) -> String {

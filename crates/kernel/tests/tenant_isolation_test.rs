@@ -5528,6 +5528,24 @@ fn search_on_one_blog_finds_and_counts_only_that_blogs_items() {
             )
             .await
             .expect("similarity on B");
+            // The network host ranks every blog's, as a network wide
+            // gather there needs.
+            let on_network = tenant_scope::scope(
+                Scope {
+                    tenant: trovato_kernel::models::tenant::DEFAULT_TENANT_ID,
+                    network_host: true,
+                },
+                store.similarity_search(&[1.0, 0.0, 0.0], &model, 50),
+            )
+            .await
+            .expect("similarity on the network host");
+            if on_network.len() != b_items.len() + 1 {
+                failures.push(format!(
+                    "similarity on the network host found {} of every blog's {}",
+                    on_network.len(),
+                    b_items.len() + 1
+                ));
+            }
             if on_b.len() != b_items.len() {
                 failures.push(format!(
                     "positive control: similarity on B found {} of B's {}",
@@ -5550,18 +5568,22 @@ fn search_on_one_blog_finds_and_counts_only_that_blogs_items() {
         defer_cleanup(move || async move {
             let _ = std::fs::remove_file(&remove);
         });
+        // By its own path and with a `.` segment. (The harness keeps the
+        // index outside the static directory, so the other spellings that
+        // reach it on a real site are the guard's unit tests in
+        // `routes::static_files`.)
+        let index_paths = [
+            format!("/static/pagefind/{file_name}"),
+            format!("/static/./pagefind/{file_name}"),
+        ];
         for host in [host_a.as_str(), NETWORK_HOST] {
-            let (status, body) = send(
-                app,
-                host,
-                &cookies_a,
-                Method::GET,
-                &format!("/static/pagefind/{file_name}"),
-                None,
-            )
-            .await;
-            if status != StatusCode::NOT_FOUND || body.contains(marker.as_str()) {
-                failures.push(format!("the static index is served on {host}: {status}"));
+            for path in &index_paths {
+                let (status, body) = send(app, host, &cookies_a, Method::GET, path, None).await;
+                if status != StatusCode::NOT_FOUND || body.contains(marker.as_str()) {
+                    failures.push(format!(
+                        "the static index is served on {host} at {path}: {status}"
+                    ));
+                }
             }
         }
         let (_, body) = send(
