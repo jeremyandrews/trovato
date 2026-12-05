@@ -1,0 +1,283 @@
+//! The routes built from data that changes while the server runs (hosted
+//! tenancy part 5, `docs/design/hosted-tenancy.md` "Startup-only routers").
+//!
+//! Gather route aliases ([`super::gather_routes`]), feeds ([`super::feed`]),
+//! plugin API routes ([`super::plugin_api`]) and owned vocabulary routes
+//! ([`super::owned_vocabulary`]) are built from the gather registry and the
+//! plugins' declarations. They used to be merged into the kernel's router
+//! once, at startup, so a gather route or feed added afterwards answered 404
+//! until a restart. They are now built into a [`LiveRoutes`] set that is
+//! rebuilt whenever the gather registry changes (a write on this server, a
+//! `CacheKind::Gather` bump from any server, the periodic reload) and
+//! swapped in behind one lock.
+//!
+//! A request the kernel's own routes do not match reaches the kernel
+//! router's fallback, [`dispatch`], which reads the current set once (a
+//! read lock and one reference count, no allocation) and hands the request
+//! to the router for the request's blog. That router tries the live routes,
+//! then URL aliases ([`crate::middleware::path_alias_fallback`]), which
+//! forward the rewritten request to the kernel routes and then the same live
+//! routes. Only a rebuild pays the cost of building routers.
+//!
+//! In `host` mode a blog's own gathers (a gather first saved on the blog's
+//! host, `gather_query.tenant_id`) are routed on that blog only: each blog
+//! that owns a gather gets its own router (the shared gathers and its own);
+//! every other blog, and the network host, share one router of the shared
+//! gathers. Outside a `host` scope (a single site) one router serves every
+//! gather, as the startup router did.
+
+use std::collections::{BTreeMap, HashMap};
+use std::hash::{Hash, Hasher};
+use std::sync::Arc;
+
+use axum::Router;
+use axum::body::Body;
+use axum::http::Request;
+use axum::response::Response;
+use tower_sessions::Session;
+use uuid::Uuid;
+
+use crate::gather::GatherQuery;
+use crate::state::AppState;
+
+/// The live routers, one per audience (see the module docs).
+#[derive(Clone)]
+struct RouteSet {
+    /// Every gather: a request outside a `host` scope (a single site).
+    unscoped: Router,
+    /// The shared gathers only: the network host and every blog that owns
+    /// no gather of its own.
+    shared: Router,
+    /// A blog that owns gathers: the shared ones and its own.
+    blogs: HashMap<Uuid, Router>,
+}
+
+impl RouteSet {
+    fn for_tenant(&self, tenant: Option<Uuid>) -> &Router {
+        match tenant {
+            None => &self.unscoped,
+            Some(tenant) => self.blogs.get(&tenant).unwrap_or(&self.shared),
+        }
+    }
+}
+
+/// The routes built from the gather registry and the plugins' declarations,
+/// rebuilt and swapped while the server runs. See the module docs.
+pub struct LiveRoutes {
+    current: parking_lot::RwLock<RouteSet>,
+    /// The fingerprint of what the current set was built from, held while
+    /// a rebuild runs so two rebuilds never interleave.
+    built_from: parking_lot::Mutex<u64>,
+    /// The kernel's own routes, with the state applied: where an alias is
+    /// forwarded first.
+    kernel: Router,
+    state: AppState,
+    /// Whether gather route aliases are served. Always in production; the
+    /// shared test fixture leaves them out unless it builds a whole site.
+    gather_routes: bool,
+}
+
+impl LiveRoutes {
+    /// Build the live routes for `state` behind the kernel's own `kernel`
+    /// routes, and rebuild them whenever the gather registry changes.
+    ///
+    /// # Errors
+    ///
+    /// When two of the routes overlap (a gather route at a plugin API path,
+    /// say), which `axum` refuses; the message names the overlap. At startup
+    /// that stops the server, as the overlap did before; a later rebuild that
+    /// meets one keeps the routes it had and logs the error.
+    pub fn install(
+        state: &AppState,
+        kernel: Router,
+        gather_routes: bool,
+    ) -> anyhow::Result<Arc<Self>> {
+        let (set, fingerprint) = build_set(state, &kernel, gather_routes)?;
+        let live = Arc::new(Self {
+            current: parking_lot::RwLock::new(set),
+            built_from: parking_lot::Mutex::new(fingerprint),
+            kernel,
+            state: state.clone(),
+            gather_routes,
+        });
+        // Weak: the routers hold the state, and the state must not hold them.
+        let weak = Arc::downgrade(&live);
+        state.gather().set_on_change(Arc::new(move || {
+            if let Some(live) = weak.upgrade() {
+                live.rebuild();
+            }
+        }));
+        Ok(live)
+    }
+
+    /// Rebuild the routers when what they are built from changed since the
+    /// last build, and swap them in. A request in flight keeps the router it
+    /// read; the next one reads the new set. A rebuild that fails keeps the
+    /// current set.
+    pub fn rebuild(&self) {
+        let mut built_from = self.built_from.lock();
+        if fingerprint(&self.state) == *built_from {
+            return;
+        }
+        match build_set(&self.state, &self.kernel, self.gather_routes) {
+            Ok((set, fingerprint)) => {
+                // The old set is dropped after the write lock is released.
+                let old = std::mem::replace(&mut *self.current.write(), set);
+                drop(old);
+                *built_from = fingerprint;
+                tracing::debug!("rebuilt the gather, feed and plugin routes");
+            }
+            Err(e) => {
+                tracing::error!(
+                    error = %e,
+                    "could not rebuild the gather, feed and plugin routes; \
+                     serving the previous ones"
+                );
+            }
+        }
+    }
+
+    /// The router for `tenant` (`None` outside a `host` scope): a reference
+    /// count, no allocation.
+    fn router_for(&self, tenant: Option<Uuid>) -> Router {
+        self.current.read().for_tenant(tenant).clone()
+    }
+}
+
+/// The kernel router's fallback: the live routes for the request's blog,
+/// then URL aliases. See the module docs.
+pub async fn dispatch(live: Arc<LiveRoutes>, request: Request<Body>) -> Response {
+    use tower::ServiceExt;
+    let router = live.router_for(crate::tenant_scope::tenant());
+    router
+        .oneshot(request)
+        .await
+        .unwrap_or_else(|err| match err {})
+}
+
+/// A hash of everything the live routes are built from: each gather with its
+/// owner, the plugins' menu entries and the vocabulary owners. Equal
+/// fingerprints build equal routers, so the periodic reload rebuilds nothing
+/// when nothing changed.
+fn fingerprint(state: &AppState) -> u64 {
+    let mut queries: Vec<(String, Option<Uuid>, String)> = state
+        .gather()
+        .all_queries_with_owners()
+        .into_iter()
+        .map(|(query, owner)| {
+            let json = serde_json::to_string(&query).unwrap_or_default();
+            (query.query_id, owner, json)
+        })
+        .collect();
+    queries.sort();
+    let mut menus: Vec<String> = state
+        .menu_registry()
+        .all()
+        .map(|menu| serde_json::to_string(menu).unwrap_or_default())
+        .collect();
+    menus.sort();
+    let mut owners: Vec<(String, String)> =
+        crate::content::owned_vocabulary::owners_of(state.plugin_runtime())
+            .into_iter()
+            .map(|owner| (owner.plugin, owner.decl.path))
+            .collect();
+    owners.sort();
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    queries.hash(&mut hasher);
+    menus.hash(&mut hasher);
+    owners.hash(&mut hasher);
+    hasher.finish()
+}
+
+fn build_set(
+    state: &AppState,
+    kernel: &Router,
+    gather_routes: bool,
+) -> anyhow::Result<(RouteSet, u64)> {
+    let fingerprint = fingerprint(state);
+    let menus: Vec<_> = state.menu_registry().all().cloned().collect();
+    let mut shared: Vec<GatherQuery> = Vec::new();
+    let mut owned: BTreeMap<Uuid, Vec<GatherQuery>> = BTreeMap::new();
+    for (query, owner) in state.gather().all_queries_with_owners() {
+        match owner {
+            Some(owner) => owned.entry(owner).or_default().push(query),
+            None => shared.push(query),
+        }
+    }
+    let build = |queries: &[GatherQuery]| {
+        build_router(state, kernel, gather_routes, queries, &menus)
+    };
+    let shared_router = build(&shared)?;
+    if owned.is_empty() {
+        return Ok((
+            RouteSet {
+                unscoped: shared_router.clone(),
+                shared: shared_router,
+                blogs: HashMap::new(),
+            },
+            fingerprint,
+        ));
+    }
+    let mut every = shared.clone();
+    let mut blogs = HashMap::with_capacity(owned.len());
+    for (tenant, own) in owned {
+        every.extend(own.iter().cloned());
+        let mut queries = shared.clone();
+        queries.extend(own);
+        blogs.insert(tenant, build(&queries)?);
+    }
+    Ok((
+        RouteSet {
+            unscoped: build(&every)?,
+            shared: shared_router,
+            blogs,
+        },
+        fingerprint,
+    ))
+}
+
+/// One audience's router: the live routes of `queries` and `menus`, falling
+/// back to URL aliases, which forward to the kernel routes and then these.
+fn build_router(
+    state: &AppState,
+    kernel: &Router,
+    gather_routes: bool,
+    queries: &[GatherQuery],
+    menus: &[crate::menu::MenuDefinition],
+) -> anyhow::Result<Router> {
+    // `Router::merge` panics on two routes at one path; turned into an error
+    // here so a rebuild at run time keeps the routes it had.
+    let live: Router<AppState> = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut live = Router::new();
+        if gather_routes {
+            live = live.merge(super::gather_routes::build_gather_route_router(queries));
+        }
+        live.merge(super::feed::build_feed_router(queries))
+            .merge(super::plugin_api::build_plugin_api_router(menus))
+            .merge(super::owned_vocabulary::router(state))
+    }))
+    .map_err(|panic| {
+        let message = panic
+            .downcast_ref::<String>()
+            .cloned()
+            .or_else(|| panic.downcast_ref::<&str>().map(|s| (*s).to_string()))
+            .unwrap_or_else(|| "overlapping routes".to_string());
+        anyhow::anyhow!("gather, feed and plugin routes overlap: {message}")
+    })?;
+    // Where an alias is forwarded: the kernel's routes, then these.
+    let forwarded = Arc::new(
+        kernel
+            .clone()
+            .fallback_service(live.clone().with_state(state.clone())),
+    );
+    let alias_state = state.clone();
+    Ok(live
+        .fallback(move |session: Session, request: Request<Body>| {
+            let forwarded = Arc::clone(&forwarded);
+            let state = alias_state.clone();
+            async move {
+                crate::middleware::path_alias_fallback(state, session, forwarded, request).await
+            }
+        })
+        .with_state(state.clone()))
+}

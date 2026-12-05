@@ -2194,6 +2194,22 @@ impl AppState {
         &self.inner.front_page
     }
 
+    /// The base URL, with no trailing slash, of every absolute URL the
+    /// current request's blog serves: its feeds, sitemap, canonical links and
+    /// item links in mail (hosted tenancy part 5). The blog's primary domain
+    /// (or its first domain) from the in memory directory, under `SITE_URL`'s
+    /// scheme; `SITE_URL` itself on a single site, on the network host and
+    /// outside a request. No query, and never the request's `Host`.
+    ///
+    /// Network wide addresses (account mail, the WebAuthn relying party)
+    /// keep `SITE_URL`.
+    pub fn base_url(&self) -> std::borrow::Cow<'_, str> {
+        let address = crate::tenant_scope::tenant()
+            .filter(|tenant| *tenant != crate::models::tenant::DEFAULT_TENANT_ID)
+            .and_then(|tenant| self.inner.tenant_domains.address_of(tenant));
+        crate::tenant_scope::base_url_for(&self.inner.runtime.site_url, address.as_deref())
+    }
+
     /// The hostname-to-tenant directory `TenantResolution::Host` reads.
     pub fn tenant_domains(&self) -> &Arc<crate::middleware::TenantDirectory> {
         &self.inner.tenant_domains

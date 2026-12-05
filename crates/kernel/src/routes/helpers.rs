@@ -372,7 +372,7 @@ pub async fn inject_site_context_for(
     if crate::routes::front::is_front_page_request() && !context.contains_key("page_meta") {
         context.insert(
             "page_meta",
-            &crate::content::PageMeta::for_path(&state.runtime().site_url, "/"),
+            &crate::content::PageMeta::for_path(&state.base_url(), "/"),
         );
     }
 

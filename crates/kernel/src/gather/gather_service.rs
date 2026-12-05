@@ -191,6 +191,15 @@ pub struct GatherService {
     /// record type declaring them, already warned about: the field is dropped
     /// on every run, and logged on the first.
     undeclared_warned: parking_lot::Mutex<HashSet<(String, String)>>,
+    /// The blog that owns each blog's own gather, by query id (hosted tenancy
+    /// part 5): `gather_query.tenant_id`, kept beside `queries` rather than in
+    /// [`GatherQuery`] so the definition every plugin and config file shares
+    /// is unchanged. A query id absent here is shared, served on every blog.
+    owners: parking_lot::RwLock<HashMap<String, Uuid>>,
+    /// Called after this server's registry changed (a write, a reload), so the
+    /// routes built from it (`routes::live`) are rebuilt at once. Unset until
+    /// the server installs its live routes, and in a narrow test harness.
+    on_change: OnceLock<Arc<dyn Fn() + Send + Sync>>,
 }
 
 /// Resolved context for a lightweight-record gather (P11g / D-54, D-55): the
@@ -401,7 +410,60 @@ impl GatherService {
             served: std::sync::RwLock::new(HashMap::new()),
             metrics,
             undeclared_warned: parking_lot::Mutex::new(HashSet::new()),
+            owners: parking_lot::RwLock::new(HashMap::new()),
+            on_change: OnceLock::new(),
         })
+    }
+
+    /// Call `hook` whenever this server's registry changes: after every
+    /// write and every reload (`routes::live` rebuilds its routers there).
+    /// The first call wins.
+    pub fn set_on_change(&self, hook: Arc<dyn Fn() + Send + Sync>) {
+        let _ = self.on_change.set(hook);
+    }
+
+    fn changed(&self) {
+        if let Some(hook) = self.on_change.get() {
+            hook();
+        }
+    }
+
+    /// The blog that owns `query_id`, `None` for a shared gather.
+    pub fn owner_of(&self, query_id: &str) -> Option<Uuid> {
+        self.owners.read().get(query_id).copied()
+    }
+
+    /// Every registered query with the blog that owns it (`None` when shared),
+    /// whatever the current request's host: what the routes are built from.
+    pub fn all_queries_with_owners(&self) -> Vec<(GatherQuery, Option<Uuid>)> {
+        let owners = self.owners.read();
+        self.queries
+            .iter()
+            .map(|(_k, v)| {
+                let owner = owners.get(&v.query_id).copied();
+                (v, owner)
+            })
+            .collect()
+    }
+
+    /// Whether `query` is served on the current request's host: see
+    /// [`served_here`], and a blog's own gather only on that blog (and
+    /// outside a `host` scope, where nothing is filtered).
+    fn serves(&self, query: &GatherQuery) -> bool {
+        served_here(query) && self.owner_admits(&query.query_id)
+    }
+
+    /// Whether the current scope sees `query_id`'s owner: always for a
+    /// shared gather and outside a scope; otherwise only on the owning blog.
+    fn owner_admits(&self, query_id: &str) -> bool {
+        match crate::tenant_scope::tenant() {
+            None => true,
+            Some(tenant) => self
+                .owners
+                .read()
+                .get(query_id)
+                .is_none_or(|owner| *owner == tenant),
+        }
     }
 
     /// The site's items per page, for a gather that names none of its own.
@@ -598,16 +660,22 @@ impl GatherService {
         let definition_json = serde_json::to_value(&query.definition)?;
         let display_json = serde_json::to_value(&query.display)?;
 
-        sqlx::query(
+        // A gather first saved on a blog's own host is that blog's (hosted
+        // tenancy part 5); one saved anywhere else is shared, as every gather
+        // was before. An existing gather keeps its owner, and another blog's
+        // own gather is never overwritten from a host that does not see it.
+        let stored = sqlx::query_scalar::<_, Option<Uuid>>(
             r#"
-            INSERT INTO gather_query (query_id, label, description, definition, display, plugin, created, changed)
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+            INSERT INTO gather_query (query_id, label, description, definition, display, plugin, created, changed, tenant_id)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
             ON CONFLICT (query_id) DO UPDATE SET
                 label = EXCLUDED.label,
                 description = EXCLUDED.description,
                 definition = EXCLUDED.definition,
                 display = EXCLUDED.display,
                 changed = EXCLUDED.changed
+            WHERE $10 OR gather_query.tenant_id IS NULL OR gather_query.tenant_id = $9
+            RETURNING tenant_id
             "#,
         )
         .bind(&query.query_id)
@@ -618,9 +686,14 @@ impl GatherService {
         .bind(&query.plugin)
         .bind(now)
         .bind(now)
-        .execute(&self.pool)
+        .bind(crate::tenant_scope::job_tenant())
+        .bind(crate::tenant_scope::current().is_none())
+        .fetch_optional(&self.pool)
         .await
         .context("failed to register query")?;
+        let Some(owner) = stored else {
+            anyhow::bail!("gather query '{query_id}' belongs to another blog");
+        };
 
         // A canonical URL saved here redirects at once, not at the next reload.
         if self.sync_canonical_redirect(&query).await {
@@ -628,7 +701,15 @@ impl GatherService {
         }
 
         // Cache in memory, and tell every other server to read the queries again.
+        {
+            let mut owners = self.owners.write();
+            match owner {
+                Some(owner) => owners.insert(query_id.clone(), owner),
+                None => owners.remove(&query_id),
+            };
+        }
         self.queries.insert(query_id, query);
+        self.changed();
         bump(CacheKind::Gather);
         crate::edge_cache::purge([crate::edge_cache::tags::SITE]);
 
@@ -642,7 +723,7 @@ impl GatherService {
     pub fn get_query(&self, query_id: &str) -> Option<GatherQuery> {
         self.metrics
             .cache_lookup(CacheName::GatherQuery, self.queries.get(query_id))
-            .filter(served_here)
+            .filter(|query| self.serves(query))
     }
 
     /// List all registered queries (those served on this request's host).
@@ -650,7 +731,7 @@ impl GatherService {
         self.queries
             .iter()
             .map(|(_k, v)| v)
-            .filter(served_here)
+            .filter(|query| self.serves(query))
             .collect()
     }
 
@@ -743,7 +824,7 @@ impl GatherService {
         self.queries
             .iter()
             .map(|(_k, v)| v)
-            .filter(served_here)
+            .filter(|query| self.serves(query))
             .find(|query| {
                 query.display.canonical_url.as_deref() == Some(path)
                     || query
@@ -775,7 +856,7 @@ impl GatherService {
         self.queries
             .iter()
             .map(|(_k, v)| v)
-            .filter(served_here)
+            .filter(|query| self.serves(query))
             .find(|query| {
                 query
                     .display
@@ -804,6 +885,7 @@ impl GatherService {
     fn tag_route(&self, category: &str) -> Option<(String, String)> {
         self.queries
             .iter()
+            .filter(|(_k, query)| self.owner_admits(&query.query_id))
             .flat_map(|(_k, query)| {
                 query
                     .display
@@ -1206,11 +1288,13 @@ impl GatherService {
             plugin: String,
             created: i64,
             changed: i64,
+            tenant_id: Option<Uuid>,
         }
 
         let _reload = self.writes.lock().await;
         let rows = sqlx::query_as::<_, QueryRow>(
-            "SELECT query_id, label, description, definition, display, plugin, created, changed FROM gather_query",
+            "SELECT query_id, label, description, definition, display, plugin, created, changed, \
+             tenant_id FROM gather_query",
         )
         .fetch_all(&self.pool)
         .await
@@ -1231,6 +1315,10 @@ impl GatherService {
         for query_id in gone {
             self.queries.invalidate(&query_id);
         }
+        *self.owners.write() = rows
+            .iter()
+            .filter_map(|r| r.tenant_id.map(|t| (r.query_id.clone(), t)))
+            .collect();
 
         for row in rows {
             let definition: QueryDefinition = serde_json::from_value(row.definition).context(
@@ -1254,6 +1342,7 @@ impl GatherService {
 
             self.queries.insert(row.query_id, query);
         }
+        self.changed();
 
         Ok(())
     }
@@ -1315,7 +1404,11 @@ impl GatherService {
         )
         .bind(&source)
         .bind(canonical)
-        .bind(crate::tenant_scope::write_tenant())
+        // A blog's own gather redirects on its blog, wherever this runs.
+        .bind(
+            self.owner_of(&query.query_id)
+                .unwrap_or_else(crate::tenant_scope::write_tenant),
+        )
         .execute(&self.pool)
         .await;
 
@@ -3416,13 +3509,25 @@ impl GatherService {
     pub async fn delete_query(&self, query_id: &str) -> Result<bool> {
         // Held from the write to the cache update; see `writes`.
         let _write = self.writes.lock().await;
-        let result = sqlx::query("DELETE FROM gather_query WHERE query_id = $1")
-            .bind(query_id)
-            .execute(&self.pool)
-            .await
-            .context("failed to delete query")?;
+        // Another blog's own gather is not this host's to delete (hosted
+        // tenancy part 5): the same rule as `register_query`'s update.
+        let result = sqlx::query(
+            "DELETE FROM gather_query WHERE query_id = $1 \
+             AND ($3 OR tenant_id IS NULL OR tenant_id = $2)",
+        )
+        .bind(query_id)
+        .bind(crate::tenant_scope::job_tenant())
+        .bind(crate::tenant_scope::current().is_none())
+        .execute(&self.pool)
+        .await
+        .context("failed to delete query")?;
+        if result.rows_affected() == 0 && !self.owner_admits(query_id) {
+            return Ok(false);
+        }
 
         self.queries.invalidate(query_id);
+        self.owners.write().remove(query_id);
+        self.changed();
         bump(CacheKind::Gather);
         crate::edge_cache::purge([crate::edge_cache::tags::SITE]);
 

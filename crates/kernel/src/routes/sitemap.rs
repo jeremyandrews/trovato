@@ -114,6 +114,9 @@ struct TranslationRow {
 /// Every path this module emits already starts with `/`, so a `SITE_URL` stored
 /// as `https://example.com/` would otherwise produce `https://example.com//blog`
 /// — a different URL to a crawler, and a duplicate of one it already has.
+/// What [`crate::state::AppState::base_url`] gives a single site; kept for the tests that
+/// pin that rule.
+#[cfg(test)]
 pub(crate) fn canonical_base(site_url: &str) -> &str {
     site_url.trim_end_matches('/')
 }
@@ -164,13 +167,16 @@ fn render_url_entry(
 /// when there is one. Without one it is the statement the sitemap ran before
 /// groups.
 fn sitemap_items_sql(group: Option<&str>) -> String {
+    // The request's blog only, in `host` mode (hosted tenancy part 5);
+    // nothing added outside a scope.
+    let tenant = crate::tenant_scope::sql_filter("tenant_id");
     match group {
-        None => {
-            "SELECT id, changed FROM item WHERE status = 1 AND stage_id = $1 ORDER BY changed DESC"
-                .to_string()
-        }
+        None => format!(
+            "SELECT id, changed FROM item WHERE status = 1 AND stage_id = $1{tenant} \
+             ORDER BY changed DESC"
+        ),
         Some(g) => format!(
-            "SELECT id, changed FROM item WHERE status = 1 AND stage_id = $1 AND {g} \
+            "SELECT id, changed FROM item WHERE status = 1 AND stage_id = $1{tenant} AND {g} \
              ORDER BY changed DESC"
         ),
     }
@@ -244,8 +250,12 @@ async fn sitemap_xml(State(state): State<AppState>) -> Response {
     };
 
     // Bulk-load URL aliases for item sources so we can emit friendly URLs.
+    // The blog's own aliases only (hosted tenancy part 5): another blog's
+    // alias of the same path must not name this blog's page.
     let aliases: std::collections::HashMap<String, String> = match sqlx::query_as::<_, AliasRow>(
-        "SELECT source, alias FROM url_alias WHERE source LIKE '/item/%' AND stage_id = $1",
+        sqlx::AssertSqlSafe(crate::tenant_scope::scoped_sql(
+            "SELECT source, alias FROM url_alias WHERE source LIKE '/item/%' AND stage_id = $1/*TENANT*/",
+        )),
     )
     .bind(LIVE_STAGE_ID)
     .fetch_all(state.db())
@@ -283,7 +293,10 @@ async fn sitemap_xml(State(state): State<AppState>) -> Response {
         }
     }
 
-    let base_url = canonical_base(&state.runtime().site_url);
+    // The blog's own address (hosted tenancy part 5), `SITE_URL` on a single
+    // site; never the request's `Host`.
+    let base_url = state.base_url();
+    let base_url = base_url.as_ref();
     let default_language = &state.default_language();
     // The default language's own prefix, on a site that prefixes it (B161).
     let default_prefix = state.languages().prefix(default_language);
@@ -403,7 +416,7 @@ async fn robots_txt(State(state): State<AppState>) -> Response {
     // Sitemap reference. Absolute for the same reason every `<loc>` is: the
     // robots.txt specification requires the sitemap address to be a full URL,
     // and a crawler reading a relative one has nothing to resolve it against.
-    let base_url = canonical_base(&state.runtime().site_url);
+    let base_url = state.base_url();
     sections.push(format!("Sitemap: {base_url}/sitemap.xml"));
 
     let body = sections.join("\n");

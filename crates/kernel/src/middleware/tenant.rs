@@ -87,6 +87,10 @@ impl TenantResolution {
 #[derive(Default)]
 pub struct TenantDirectory {
     map: parking_lot::RwLock<Arc<HashMap<String, TenantContext>>>,
+    /// Each blog's address host (hosted tenancy part 5): its primary domain,
+    /// or its first domain (oldest, then by name) when none is primary.
+    /// Rebuilt with `map`, from the same statement.
+    addresses: parking_lot::RwLock<Arc<HashMap<uuid::Uuid, Arc<str>>>>,
 }
 
 impl TenantDirectory {
@@ -99,6 +103,14 @@ impl TenantDirectory {
     /// Whether `hostname` is routed to any tenant, without cloning anything.
     pub fn contains(&self, hostname: &str) -> bool {
         self.map.read().contains_key(hostname)
+    }
+
+    /// The host `tenant`'s own absolute URLs name: its primary domain, or
+    /// its first domain when none is marked primary. `None` for a tenant
+    /// with no domain (the default tenant, a blog not loaded yet). A
+    /// reference count, no allocation.
+    pub fn address_of(&self, tenant: uuid::Uuid) -> Option<Arc<str>> {
+        self.addresses.read().get(&tenant).cloned()
     }
 
     /// How many hostnames are currently routed, for tests and diagnostics.
@@ -114,15 +126,22 @@ impl TenantDirectory {
     /// Rebuild the map from `tenant_domain`, swapping it in behind the lock.
     /// A reader never blocks on this beyond the brief write-lock window.
     pub async fn reload_from_db(&self, pool: &PgPool) -> anyhow::Result<()> {
+        // Ordered so each blog's address domain comes first among its rows:
+        // the primary one, else the oldest, then by name.
         let rows = sqlx::query_as::<_, (String, uuid::Uuid, String, String)>(
             "SELECT td.hostname, t.id, t.name, t.machine_name \
-             FROM tenant_domain td JOIN tenant t ON t.id = td.tenant_id",
+             FROM tenant_domain td JOIN tenant t ON t.id = td.tenant_id \
+             ORDER BY td.is_primary DESC, td.created, td.hostname",
         )
         .fetch_all(pool)
         .await?;
+        let mut addresses: HashMap<uuid::Uuid, Arc<str>> = HashMap::new();
         let map: HashMap<String, TenantContext> = rows
             .into_iter()
             .map(|(hostname, id, name, machine_name)| {
+                addresses
+                    .entry(id)
+                    .or_insert_with(|| Arc::from(hostname.as_str()));
                 (
                     hostname,
                     TenantContext {
@@ -133,9 +152,11 @@ impl TenantDirectory {
                 )
             })
             .collect();
-        // The old map is taken out under the write lock and dropped after it
-        // is released, so readers never wait on freeing every old entry.
+        // The old maps are taken out under the write lock and dropped after
+        // it is released, so readers never wait on freeing every old entry.
         let old = std::mem::replace(&mut *self.map.write(), Arc::new(map));
+        drop(old);
+        let old = std::mem::replace(&mut *self.addresses.write(), Arc::new(addresses));
         drop(old);
         Ok(())
     }
