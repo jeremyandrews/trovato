@@ -194,28 +194,8 @@ fn esc(s: &str) -> String {
     escape_html(s)
 }
 
-/// The few rules the group pages need: tabs in a row, facts in a grid, tables
-/// with room. Inline, so the pages need no asset and no JavaScript.
-const STYLE: &str = "<style>\
-.group-tabs{list-style:none;display:flex;flex-wrap:wrap;gap:.25rem 1rem;padding:0;margin:0 0 1rem;border-bottom:1px solid #cbd5e1}\
-.group-tabs a{display:block;padding:.5rem .75rem;text-decoration:none;border-bottom:3px solid transparent}\
-.group-tabs a[aria-current=page]{border-bottom-color:#6366f1;font-weight:600}\
-.group-summary,.group-meta{color:#475569}\
-.group-facts{display:grid;grid-template-columns:max-content 1fr;gap:.25rem 1.5rem;margin:1rem 0}\
-.group-facts dt{font-weight:600}.group-facts dd{margin:0}\
-table.group-members,table.group-directory,.group-page table{border-collapse:collapse;width:100%;margin:1rem 0}\
-.group-members th,.group-members td,.group-directory th,.group-directory td{text-align:left;padding:.5rem .75rem;border-bottom:1px solid #e2e8f0;vertical-align:top}\
-.group-action,.group-roles{display:inline-block;margin:0 .5rem .25rem 0}\
-.my-groups,.group-content,.group-types{list-style:none;padding:0}\
-.my-groups li,.group-content li{padding:.5rem 0;border-bottom:1px solid #e2e8f0}\
-.group-types{display:flex;flex-wrap:wrap;gap:.5rem 1rem}\
-</style>";
-
 fn page(title: &str, body: String) -> ApiResponse {
-    ApiResponse::themed(
-        title,
-        format!("{STYLE}<div class=\"group-page\">{body}</div>"),
-    )
+    ApiResponse::themed(title, format!("<div class=\"group-page\">{body}</div>"))
 }
 
 fn not_found() -> ApiResponse {

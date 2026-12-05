@@ -39,7 +39,8 @@
    selection suppression when a drag starts; a style-src without
    'unsafe-inline' blocks that (BL-68). Puck marks the drag with this
    attribute, so the same effect is a permanent rule. */
-[data-puck-dragging] {
+[data-puck-dragging],
+[data-puck-dragging] * {
   cursor: grabbing !important;
 }
 [data-puck-dragging],

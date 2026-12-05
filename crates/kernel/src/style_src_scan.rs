@@ -9,8 +9,12 @@
 //! misses `<STYLE>`; `data-style="..."` conversely matched that same
 //! substring, a false positive on an attribute CSP has no opinion about.
 //! `STYLE_ATTR` and `STYLE_TAG_OPEN` require the character before the name to
-//! be whitespace or the start of the scanned text, which `-` is not, so
+//! be whitespace, a closing quote or brace, or the start of the scanned text, which `-` is not, so
 //! `data-style` no longer matches while every spelling above does.
+
+// Each includer uses only part of this: the source guard never reads a live
+// response, the rendered-page test never scans raw source.
+#![allow(dead_code)]
 
 use std::sync::LazyLock;
 
@@ -18,7 +22,7 @@ use regex::Regex;
 
 #[allow(clippy::expect_used)]
 static STYLE_ATTR: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#"(?is)(?:^|\s)style\s*="#).expect("STYLE_ATTR"));
+    LazyLock::new(|| Regex::new(r#"(?is)(?:^|[\s"'}/])style\s*="#).expect("STYLE_ATTR"));
 
 #[allow(clippy::expect_used)]
 static STYLE_TAG_OPEN: LazyLock<Regex> =
@@ -102,6 +106,7 @@ mod tests {
             r#"<div STYLE="color:red">"#,
             r#"<div Style="color:red">"#,
             r#"<div style = "color:red">"#,
+            r#"<b class="q"style="w">"#,
             r#"<div  style="color:red">"#,
         ] {
             assert!(
@@ -121,7 +126,10 @@ mod tests {
 
     #[test]
     fn an_uppercase_style_element_is_still_a_style_element() {
-        let findings = blocked_style("<STYLE>body{color:red}</STYLE>", &NonceContext::StaticSource);
+        let findings = blocked_style(
+            "<STYLE>body{color:red}</STYLE>",
+            &NonceContext::StaticSource,
+        );
         assert_eq!(findings.len(), 1, "{findings:?}");
     }
 

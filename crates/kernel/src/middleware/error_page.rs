@@ -339,9 +339,10 @@ pub fn fallback_page(marker: &ErrorPage, (home, home_label): (&str, &str)) -> St
     let title = title_for(marker.status);
     format!(
         r#"<!DOCTYPE html>
-<html lang="en"><head><meta charset="utf-8"><title>{title}</title></head>
+<html lang="en"><head><meta charset="utf-8"><title>{title}</title>
+<link rel="stylesheet" href="/static/css/base.css"></head>
 <body>
-<main>
+<main class="error-fallback">
 <h1>{title}</h1>
 <p>{message}</p>
 <p><a href="{home}">{home_label}</a></p>
@@ -378,6 +379,9 @@ mod tests {
         let page = fallback_page(&marker, home_for("/admin/content"));
         assert!(page.contains(r#"href="/admin""#), "{page}");
         assert!(!page.contains("javascript:"), "{page}");
+        assert!(page.contains(r#"class="error-fallback""#), "{page}");
+        assert!(page.contains("/static/css/base.css"), "{page}");
+        assert!(!page.contains("style="), "{page}");
         assert!(
             page.contains("&lt;b&gt;gone"),
             "the message is escaped: {page}"

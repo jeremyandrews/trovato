@@ -67,6 +67,8 @@ pub mod update_status;
 
 #[cfg(test)]
 mod style_src_guard_tests;
+#[cfg(test)]
+mod style_src_scan;
 
 // Re-export key types for testing
 pub use config::Config;
