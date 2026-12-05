@@ -42,6 +42,24 @@ fn registered_account_rows_are_erased_and_bystander_rows_survive() {
             before.keys().collect::<Vec<_>>(),
             other.keys().collect::<Vec<_>>()
         );
+        sqlx::query("ALTER TABLE security_audit_log ADD CONSTRAINT refuse_erasure_event CHECK (kind <> 'account.deleted') NOT VALID")
+            .execute(&app.db).await.unwrap();
+        let aborted = app
+            .state
+            .users()
+            .delete(
+                subject,
+                &UserContext::authenticated(subject, vec![]),
+                app.state.session_registry(),
+            )
+            .await;
+        assert!(format!("{:#}", aborted.unwrap_err()).contains("refuse_erasure_event"));
+        assert_eq!(snapshot(&app.db, subject).await, before);
+        assert_eq!(snapshot(&app.db, bystander).await, other);
+        sqlx::query("ALTER TABLE security_audit_log DROP CONSTRAINT refuse_erasure_event")
+            .execute(&app.db)
+            .await
+            .unwrap();
         assert!(
             app.state
                 .users()
