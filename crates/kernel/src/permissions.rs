@@ -39,12 +39,14 @@ pub struct PermissionService {
 }
 
 struct PermissionServiceInner {
-    /// Cache of user_id -> permissions and role names (TTL-bounded).
+    /// Cache of (blog, user_id) -> permissions and role names (TTL-bounded).
     ///
     /// Read by context building on every request, and by the per-user rate
     /// limit, which runs on every authenticated request and must not cost a
-    /// query each.
-    user_cache: Cache<Uuid, UserAccess>,
+    /// query each. The blog is [`crate::tenant_scope::tenant`], `None`
+    /// outside a `host` mode request, so what a user was found to hold on one
+    /// blog is never answered on another (hosted tenancy part 4).
+    user_cache: Cache<(Option<Uuid>, Uuid), UserAccess>,
 
     /// Database pool for cache misses.
     pool: PgPool,
@@ -61,6 +63,7 @@ impl PermissionService {
                 user_cache: Cache::builder()
                     .max_capacity(MAX_CAPACITY)
                     .time_to_live(ttl)
+                    .support_invalidation_closures()
                     .build(),
                 pool,
                 metrics,
@@ -110,10 +113,11 @@ impl PermissionService {
 
     /// The cached entry for `user_id`, loading it on a miss.
     async fn access_for(&self, user_id: Uuid, anonymous: bool) -> Result<UserAccess> {
+        let key = (crate::tenant_scope::tenant(), user_id);
         if let Some(cached) = self
             .inner
             .metrics
-            .cache_lookup(CacheName::Permissions, self.inner.user_cache.get(&user_id))
+            .cache_lookup(CacheName::Permissions, self.inner.user_cache.get(&key))
         {
             return Ok(cached);
         }
@@ -134,7 +138,7 @@ impl PermissionService {
             permissions,
             roles: Arc::new(roles),
         };
-        self.inner.user_cache.insert(user_id, access.clone());
+        self.inner.user_cache.insert(key, access.clone());
         Ok(access)
     }
 
@@ -223,9 +227,14 @@ impl PermissionService {
     /// Invalidate the cache for a specific user, here and on every other server.
     ///
     /// Call this when a user's roles or permissions change, after the write
-    /// commits. Other servers clear their whole permission cache.
+    /// commits. Every blog's entry for the user goes. Other servers clear
+    /// their whole permission cache.
     pub fn invalidate_user(&self, user_id: Uuid) {
-        self.inner.user_cache.invalidate(&user_id);
+        // Infallible: the cache is built with invalidation closures.
+        let _ = self
+            .inner
+            .user_cache
+            .invalidate_entries_if(move |(_, user), _| *user == user_id);
         bump(CacheKind::Permissions);
     }
 

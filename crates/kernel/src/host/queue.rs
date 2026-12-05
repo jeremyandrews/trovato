@@ -20,6 +20,10 @@ use trovato_sdk::host_errors;
 /// Insert a job into `plugin_queue` with an explicit priority and first-attempt
 /// time. Shared by `push` (priority 0, no delay) and `enqueue`.
 ///
+/// The job is stored with the blog it is enqueued from
+/// ([`crate::tenant_scope::job_tenant`], `NULL` for a network wide job), and
+/// the drain runs it on that blog.
+///
 /// Returns `Ok(())` on success or `Err(())` if the insert failed (the caller
 /// maps that to its own error code); the plugin name is injected by the caller
 /// so plugins cannot enqueue under another plugin's identity.
@@ -35,8 +39,8 @@ async fn insert_job<'e>(
     sqlx::query(
         r#"
         INSERT INTO plugin_queue
-            (plugin_name, queue_name, payload, created_at, priority, next_attempt_at)
-        VALUES ($1, $2, $3, $4, $5, $6)
+            (plugin_name, queue_name, payload, created_at, priority, next_attempt_at, tenant_id)
+        VALUES ($1, $2, $3, $4, $5, $6, $7)
         "#,
     )
     .bind(plugin_name)
@@ -45,6 +49,7 @@ async fn insert_job<'e>(
     .bind(created_at)
     .bind(priority)
     .bind(next_attempt_at)
+    .bind(crate::tenant_scope::job_tenant())
     .execute(db)
     .await
     .map(|_| ())
