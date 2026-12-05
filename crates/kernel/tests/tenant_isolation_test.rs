@@ -220,8 +220,13 @@ async fn admin_on(app: &TestApp, host: &str) -> (Uuid, String) {
             .execute(&db)
             .await;
     });
-    app.state.lockout().clear_all(&name).await.ok();
-    let ip = common::test_ip_for(&name);
+    (id, login_as(app, host, &name).await)
+}
+
+/// The session cookies of `name` (password [`PASSWORD`]) signed in on `host`.
+async fn login_as(app: &TestApp, host: &str, name: &str) -> String {
+    app.state.lockout().clear_all(name).await.ok();
+    let ip = common::test_ip_for(name);
     app.state.rate_limiter().reset("login", &ip).await.ok();
     let response = app
         .request(
@@ -236,7 +241,7 @@ async fn admin_on(app: &TestApp, host: &str) -> (Uuid, String) {
         )
         .await;
     assert_eq!(response.status(), StatusCode::OK, "login on {host}");
-    (id, extract_cookies(&response))
+    extract_cookies(&response)
 }
 
 /// A fresh CSRF token from the front page's meta tag on `host`.
@@ -5282,6 +5287,538 @@ fn a_blogs_gather_never_takes_over_a_shared_route() {
         assert!(
             status == StatusCode::OK && matches!((at_newer, at_older), (Some(n), Some(o)) if n < o),
             "{route} on A ({status}) is not the shared gather's newest first listing"
+        );
+    });
+}
+
+// =============================================================================
+// Hosted tenancy part 6 (BG4h): search per blog
+// =============================================================================
+
+/// The `total` of a JSON search page.
+fn json_total(body: &str) -> Option<u64> {
+    serde_json::from_str::<serde_json::Value>(body)
+        .ok()?
+        .get("total")?
+        .as_u64()
+}
+
+/// A word only B's items hold is never found on A, as a whole word or as a
+/// prefix, by the search page, the JSON search or the search service the AI
+/// chat and the tools call; a word both blogs hold is counted, and paged,
+/// per blog; a similarity search on A never ranks B's items; and no static
+/// index is served on A, nor started by A's search page.
+#[test]
+fn search_on_one_blog_finds_and_counts_only_that_blogs_items() {
+    run_test(async {
+        let app = host_app();
+        let _turn = CACHE_TURN.read().await;
+        ensure_item_type(app).await;
+        let (admin, _) = admin_on(app, NETWORK_HOST).await;
+        let (host_a, tenant_a) = seed_blog(app, "bg4h-a", admin).await;
+        let (host_b, tenant_b) = seed_blog(app, "bg4h-b", admin).await;
+        let b = seed_b(app, tenant_b, admin).await;
+        let (_, cookies_a) = admin_on(app, &host_a).await;
+        let (_, cookies_b) = admin_on(app, &host_b).await;
+        let marker = &b.marker;
+        let prefix = &marker[..marker.len() - 4];
+        // The searches below are counted; their rows go before the blogs do.
+        let (state, db, words) = (app.state.clone(), app.db.clone(), marker.clone());
+        defer_cleanup(move || async move {
+            let _ = state.search().analytics().flush().await;
+            let _ = sqlx::query(
+                "DELETE FROM search_query_daily WHERE query LIKE $1 OR query LIKE 'bg4hboth%'",
+            )
+            .bind(format!("{}%", &words[..words.len() - 4]))
+            .execute(&db)
+            .await;
+        });
+
+        // A word on two of A's items and three of B's.
+        let shared = format!("bg4hboth{}", &Uuid::now_v7().simple().to_string()[20..]);
+        let mut a_items = Vec::new();
+        for n in 0..2 {
+            a_items.push(
+                item_on(app, tenant_a, &format!("{shared} a{n}"), admin, json!({}))
+                    .await
+                    .expect("A's item"),
+            );
+        }
+        let mut b_items = vec![b.item];
+        for n in 0..3 {
+            b_items.push(
+                item_on(app, tenant_b, &format!("{shared} b{n}"), admin, json!({}))
+                    .await
+                    .expect("B's item"),
+            );
+        }
+
+        let mut failures = Vec::new();
+
+        // Positive controls: B's own host finds B's word and counts B's
+        // items, so their absence on A is the tenant filter at work.
+        for q in [marker.as_str(), prefix] {
+            let (status, body) = send(
+                app,
+                &host_b,
+                &cookies_b,
+                Method::GET,
+                &format!("/api/v1/search?q={q}"),
+                None,
+            )
+            .await;
+            if status != StatusCode::OK || json_total(&body) != Some(1) {
+                failures.push(format!(
+                    "positive control: JSON search for {q} on B got {status}, total {:?}",
+                    json_total(&body)
+                ));
+            }
+        }
+        let (_, body) = send(
+            app,
+            &host_b,
+            &cookies_b,
+            Method::GET,
+            &format!("/search?q={prefix}"),
+            None,
+        )
+        .await;
+        if !body.contains(&b.item.to_string()) {
+            failures.push("positive control: B's search page does not link B's item".to_string());
+        }
+        let (_, body) = send(
+            app,
+            &host_b,
+            &cookies_b,
+            Method::GET,
+            &format!("/api/v1/search?q={shared}"),
+            None,
+        )
+        .await;
+        if json_total(&body) != Some(3) {
+            failures.push(format!(
+                "positive control: B counts {:?} of its 3 items",
+                json_total(&body)
+            ));
+        }
+
+        // Keyword and prefix: nothing of B on A. The page repeats the query,
+        // so what must be absent is B's item: its id (in its link) and its
+        // title.
+        let b_item = b.item.to_string();
+        let b_title = format!("{marker} item");
+        for q in [marker.as_str(), prefix] {
+            for path in [format!("/search?q={q}"), format!("/api/v1/search?q={q}")] {
+                let (status, body) = send(app, &host_a, &cookies_a, Method::GET, &path, None).await;
+                let found = body.contains(&b_item) || body.contains(&b_title);
+                if status != StatusCode::OK || found {
+                    failures.push(format!(
+                        "{path} on A: {status}{}",
+                        if found {
+                            ", and B's item was found"
+                        } else {
+                            ""
+                        }
+                    ));
+                }
+                if path.starts_with("/api") && json_total(&body) != Some(0) {
+                    failures.push(format!("{path} on A counts {:?}, not 0", json_total(&body)));
+                }
+            }
+        }
+
+        // Totals and pagers count A's items only.
+        let (_, body) = send(
+            app,
+            &host_a,
+            &cookies_a,
+            Method::GET,
+            &format!("/api/v1/search?q={shared}&per_page=1"),
+            None,
+        )
+        .await;
+        if json_total(&body) != Some(2) {
+            failures.push(format!(
+                "JSON search total on A is {:?}, not A's 2",
+                json_total(&body)
+            ));
+        }
+        let (_, body) = send(
+            app,
+            &host_a,
+            &cookies_a,
+            Method::GET,
+            &format!("/search?q={shared}&limit=1"),
+            None,
+        )
+        .await;
+        if !body.contains("Page 1 of 2") || body.contains(&format!("{shared} b")) {
+            failures.push("the search page on A does not page over A's 2 items only".to_string());
+        }
+        let (_, body) = send(
+            app,
+            &host_a,
+            &cookies_a,
+            Method::GET,
+            &format!("/search?q={shared}&limit=1&page=3"),
+            None,
+        )
+        .await;
+        if body.contains(&format!("{shared} b")) {
+            failures.push("page 3 of the search on A shows B's item".to_string());
+        }
+
+        // The search service itself, as the AI chat's retrieval and the
+        // search tool call it inside A's request.
+        let visibility = trovato_kernel::search::SearchVisibility::public(vec![LIVE_STAGE_ID]);
+        for q in [marker.as_str(), prefix, shared.as_str()] {
+            let results = tenant_scope::scope(
+                scope_of(tenant_a),
+                app.state.search().search_unrecorded(q, &visibility, 50, 0),
+            )
+            .await
+            .expect("search on A");
+            let foreign: Vec<_> = results
+                .results
+                .iter()
+                .filter(|r| b_items.contains(&r.id))
+                .collect();
+            let expected = if q == shared { 2 } else { 0 };
+            if !foreign.is_empty() || results.total != expected {
+                failures.push(format!(
+                    "the search service on A for {q}: total {}, {} of B's items",
+                    results.total,
+                    foreign.len()
+                ));
+            }
+        }
+
+        // Similarity: A's search never ranks B's items. The store exists
+        // only where pgvector is installed.
+        use trovato_kernel::services::vector_store::{PgVectorStore, VectorStore};
+        let store = PgVectorStore::new(app.db.clone()).await;
+        if store.is_available().await {
+            let model = format!("bg4h-test-{marker}");
+            store
+                .store_embedding(a_items[0], "body", &model, &[1.0, 0.0, 0.0])
+                .await
+                .expect("A's embedding");
+            for id in &b_items {
+                store
+                    .store_embedding(*id, "body", &model, &[1.0, 0.0, 0.0])
+                    .await
+                    .expect("B's embedding");
+            }
+            let on_a = tenant_scope::scope(
+                scope_of(tenant_a),
+                store.similarity_search(&[1.0, 0.0, 0.0], &model, 50),
+            )
+            .await
+            .expect("similarity on A");
+            let ids: Vec<Uuid> = on_a.iter().map(|r| r.item_id).collect();
+            if ids != vec![a_items[0]] {
+                failures.push(format!(
+                    "similarity search on A found {ids:?}, not only A's {}",
+                    a_items[0]
+                ));
+            }
+            let on_b = tenant_scope::scope(
+                scope_of(tenant_b),
+                store.similarity_search(&[1.0, 0.0, 0.0], &model, 50),
+            )
+            .await
+            .expect("similarity on B");
+            if on_b.len() != b_items.len() {
+                failures.push(format!(
+                    "positive control: similarity on B found {} of B's {}",
+                    on_b.len(),
+                    b_items.len()
+                ));
+            }
+        } else {
+            println!("pgvector unavailable: the similarity rows are skipped");
+        }
+
+        // The static index: one bundle for the whole install, so none of it
+        // is served on A, even a file holding B's words that is on disk.
+        let dir = app.state.runtime().pagefind_output_dir.clone();
+        std::fs::create_dir_all(&dir).expect("pagefind dir");
+        let file_name = format!("bg4h-{marker}.json");
+        let file = dir.join(&file_name);
+        std::fs::write(&file, format!("{{\"word\":\"{marker}\"}}")).expect("index file");
+        let remove = file.clone();
+        defer_cleanup(move || async move {
+            let _ = std::fs::remove_file(&remove);
+        });
+        for host in [host_a.as_str(), NETWORK_HOST] {
+            let (status, body) = send(
+                app,
+                host,
+                &cookies_a,
+                Method::GET,
+                &format!("/static/pagefind/{file_name}"),
+                None,
+            )
+            .await;
+            if status != StatusCode::NOT_FOUND || body.contains(marker.as_str()) {
+                failures.push(format!("the static index is served on {host}: {status}"));
+            }
+        }
+        let (_, body) = send(
+            app,
+            &host_a,
+            &cookies_a,
+            Method::GET,
+            &format!("/search?q={shared}"),
+            None,
+        )
+        .await;
+        if body.contains("scolta.js") {
+            failures.push("A's search page starts the browser index search".to_string());
+        }
+
+        assert!(
+            failures.is_empty(),
+            "{} search isolation row(s) failed:\n{}",
+            failures.len(),
+            failures.join("\n")
+        );
+    });
+}
+
+/// B's search statistics are counted on B and reported on B only, and an
+/// assistant conversation started on B is neither found nor readable on A,
+/// even by the person who started it.
+#[test]
+fn search_statistics_and_assistant_conversations_stay_on_their_blog() {
+    run_test(async {
+        let app = host_app();
+        let _turn = CACHE_TURN.read().await;
+        let (admin, _) = admin_on(app, NETWORK_HOST).await;
+        let (host_a, tenant_a) = seed_blog(app, "bg4h-sa", admin).await;
+        let (host_b, tenant_b) = seed_blog(app, "bg4h-sb", admin).await;
+        let marker = format!("bg4hstat{}", &Uuid::now_v7().simple().to_string()[20..]);
+        let db = app.db.clone();
+        let like = format!("{marker}%");
+        defer_cleanup(move || async move {
+            let _ = sqlx::query("DELETE FROM search_query_daily WHERE query LIKE $1")
+                .bind(&like)
+                .execute(&db)
+                .await;
+        });
+
+        let mut failures = Vec::new();
+
+        // Statistics: a search counted on B.
+        let settings = trovato_kernel::search::SearchSettings::default();
+        tenant_scope::scope(scope_of(tenant_b), async {
+            let analytics = app.state.search().analytics();
+            analytics.record(&settings, &marker, 0);
+            analytics.count(&settings, trovato_kernel::search::analytics::Counter::Unmet);
+        })
+        .await;
+        app.state
+            .search()
+            .analytics()
+            .flush()
+            .await
+            .expect("flush analytics");
+        let stored: Result<Vec<(Uuid, i32)>, _> =
+            sqlx::query_as("SELECT tenant_id, searches FROM search_query_daily WHERE query = $1")
+                .bind(&marker)
+                .fetch_all(&app.db)
+                .await;
+        match stored {
+            Ok(rows) if rows == vec![(tenant_b, 1)] => {}
+            other => failures.push(format!("B's search is stored as {other:?}")),
+        }
+        let unmet: Result<Vec<(Uuid,)>, _> = sqlx::query_as(
+            "SELECT tenant_id FROM search_daily WHERE unmet > 0 AND tenant_id IN ($1, $2)",
+        )
+        .bind(tenant_a)
+        .bind(tenant_b)
+        .fetch_all(&app.db)
+        .await;
+        match unmet {
+            Ok(rows) if rows == vec![(tenant_b,)] => {}
+            other => failures.push(format!("B's day counter is stored as {other:?}")),
+        }
+        let (admin_a, cookies_a) = admin_on(app, &host_a).await;
+        let (_, cookies_b) = admin_on(app, &host_b).await;
+        for (host, cookies, shown) in [(&host_b, &cookies_b, true), (&host_a, &cookies_a, false)] {
+            let (status, body) = send(
+                app,
+                host,
+                cookies,
+                Method::GET,
+                "/admin/reports/search",
+                None,
+            )
+            .await;
+            if status != StatusCode::OK || body.contains(&marker) != shown {
+                failures.push(format!(
+                    "the search report on {host} ({status}) {} B's query",
+                    if shown { "does not show" } else { "shows" }
+                ));
+            }
+        }
+
+        // An assistant conversation A's administrator started on B.
+        use trovato_kernel::models::assistant::Conversation;
+        let name: String = sqlx::query_scalar("SELECT name FROM users WHERE id = $1")
+            .bind(admin_a)
+            .fetch_one(&app.db)
+            .await
+            .expect("admin name");
+        let now = chrono::Utc::now().timestamp();
+        let conversation = Conversation {
+            id: Uuid::now_v7(),
+            user_id: admin_a,
+            plugin: "core".to_string(),
+            scope: "bg4h_scope".to_string(),
+            scope_id: None,
+            title: format!("{marker} conversation"),
+            status: "open".to_string(),
+            snapshot: String::new(),
+            links: json!([]),
+            transcript: json!([]),
+            message_count: 0,
+            tokens_used: 0,
+            created: now,
+            changed: now,
+        };
+        tenant_scope::scope(
+            scope_of(tenant_b),
+            Conversation::create(&app.db, &conversation),
+        )
+        .await
+        .expect("start the conversation on B");
+        let db = app.db.clone();
+        let id = conversation.id;
+        defer_cleanup(move || async move {
+            let _ = sqlx::query("DELETE FROM ai_conversation WHERE id = $1")
+                .bind(id)
+                .execute(&db)
+                .await;
+        });
+        let cookies_owner_b = login_as(app, &host_b, &name).await;
+        let path = format!("/api/v1/assistant/{id}");
+        let (status, body) = send(app, &host_b, &cookies_owner_b, Method::GET, &path, None).await;
+        if status != StatusCode::OK || !body.contains(&marker) {
+            failures.push(format!("positive control: {path} on B got {status}"));
+        }
+        let (status, body) = send(app, &host_a, &cookies_a, Method::GET, &path, None).await;
+        if status != StatusCode::NOT_FOUND || body.contains(&marker) {
+            failures.push(format!("{path} on A got {status}"));
+        }
+        let on_a = tenant_scope::scope(scope_of(tenant_a), async {
+            (
+                Conversation::find_by_id(&app.db, id).await,
+                Conversation::find_open(&app.db, admin_a, "bg4h_scope", None).await,
+            )
+        })
+        .await;
+        if !matches!(on_a, (Ok(None), Ok(None))) {
+            failures.push(format!("B's conversation is found on A: {on_a:?}"));
+        }
+        // The proposals made on B, one in the conversation and one from a
+        // tool call, are listed and shown on B only.
+        let mut proposal_ids = Vec::new();
+        for (conversation_id, summary) in [
+            (Some(id), format!("{marker} in conversation")),
+            (None, format!("{marker} from a tool call")),
+        ] {
+            let pid = Uuid::now_v7();
+            proposal_ids.push(pid);
+            if let Err(e) = sqlx::query(
+                "INSERT INTO tool_proposal (id, tool, input, user_id, credential_kind, channel, \
+                 summary, effect, created, expires, conversation_id, tenant_id) \
+                 VALUES ($1, 'bg4h_tool', '{}', $2, 'session', 'assistant', $3, 'write', $4, \
+                 $4 + 86400, $5, $6)",
+            )
+            .bind(pid)
+            .bind(admin_a)
+            .bind(&summary)
+            .bind(now)
+            .bind(conversation_id)
+            .bind(tenant_b)
+            .execute(&app.db)
+            .await
+            {
+                failures.push(format!("a proposal cannot be stored on B: {e}"));
+            }
+        }
+        let db = app.db.clone();
+        let cleanup_ids = proposal_ids.clone();
+        defer_cleanup(move || async move {
+            let _ = sqlx::query("DELETE FROM tool_proposal WHERE id = ANY($1)")
+                .bind(&cleanup_ids)
+                .execute(&db)
+                .await;
+        });
+        let (status, body) = send(
+            app,
+            &host_b,
+            &cookies_owner_b,
+            Method::GET,
+            "/admin/proposals?tool=bg4h_tool",
+            None,
+        )
+        .await;
+        if status != StatusCode::OK || body.matches(marker.as_str()).count() < 2 {
+            failures.push(format!(
+                "positive control: the proposal list on B ({status}) does not show B's two"
+            ));
+        }
+        let (status, body) = send(
+            app,
+            &host_a,
+            &cookies_a,
+            Method::GET,
+            "/admin/proposals?tool=bg4h_tool",
+            None,
+        )
+        .await;
+        if !status.is_success() || body.contains(marker.as_str()) {
+            failures.push(format!(
+                "the proposal list on A ({status}) shows B's proposals"
+            ));
+        }
+        for pid in &proposal_ids {
+            let path = format!("/admin/proposals/{pid}");
+            let (status, body) = send(app, &host_a, &cookies_a, Method::GET, &path, None).await;
+            if status != StatusCode::NOT_FOUND || body.contains(marker.as_str()) {
+                failures.push(format!("{path} on A got {status}"));
+            }
+        }
+
+        // A's own conversation of the same scope opens beside B's.
+        let own = Conversation {
+            id: Uuid::now_v7(),
+            title: "A's own".to_string(),
+            ..conversation.clone()
+        };
+        let own_id = own.id;
+        let db = app.db.clone();
+        defer_cleanup(move || async move {
+            let _ = sqlx::query("DELETE FROM ai_conversation WHERE id = $1")
+                .bind(own_id)
+                .execute(&db)
+                .await;
+        });
+        if let Err(e) =
+            tenant_scope::scope(scope_of(tenant_a), Conversation::create(&app.db, &own)).await
+        {
+            failures.push(format!(
+                "A cannot open its own conversation of the scope: {e:#}"
+            ));
+        }
+
+        assert!(
+            failures.is_empty(),
+            "{} statistics or conversation isolation row(s) failed:\n{}",
+            failures.len(),
+            failures.join("\n")
         );
     });
 }
