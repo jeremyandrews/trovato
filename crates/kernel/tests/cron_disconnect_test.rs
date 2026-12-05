@@ -27,7 +27,12 @@ const CRON_LOCK_KEY: &str = "cron:lock";
 fn a_disconnected_client_does_not_cancel_the_cron_run() {
     common::run_test(async {
         let app = common::shared_app().await;
-        let key = app.state.runtime().cron_key.clone();
+        let key = app
+            .state
+            .runtime()
+            .cron_key
+            .clone()
+            .expect("the test app has a cron key");
 
         let client =
             redis::Client::open(trovato_test_utils::env::redis_url()).expect("redis client");

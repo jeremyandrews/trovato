@@ -229,6 +229,9 @@ pub fn project_root() -> std::path::PathBuf {
 /// default.
 const EXTRA_TEST_LANGUAGES: &[(&str, &str, &str)] =
     &[("it", "Italian", "ltr"), ("he", "Hebrew", "rtl")];
+/// The `CRON_KEY` every test app gets unless the environment or the test sets
+/// another: there is no built-in default key.
+pub const TEST_CRON_KEY: &str = "test-cron-key";
 
 /// Applied once per test binary; see [`ensure_database_migrated`].
 static DATABASE_MIGRATED: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
@@ -387,6 +390,11 @@ impl TestApp {
         if std::env::var_os("DATABASE_MAX_CONNECTIONS").is_none() {
             config.database_max_connections = 25;
         }
+
+        // HTTP cron has no default key (B376), so a test that posts to
+        // `/cron/{key}` gets an explicit one, whatever `CRON_KEY` the environment
+        // holds. `with_config` can still change it.
+        config.runtime.cron_key = Some(TEST_CRON_KEY.to_string());
 
         customize(&mut config);
 
