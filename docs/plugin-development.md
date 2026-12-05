@@ -243,7 +243,9 @@ help = "The secret from the Cloudflare Turnstile dashboard."
 | `default` | No | The value the screen pre-fills when nothing is stored yet. Not allowed on `secret`: a default would ship the secret in the manifest, in the clear |
 
 The parser refuses an unknown type, an unknown key, a name outside
-`[a-z0-9_]`, `min` greater than `max`, `max_length` on a type with no length
+`[a-z0-9_]`, a name starting with `_` or ending in `__clear` or `__status` (the
+form uses those for its own fields), a name whose stored key
+`plugin.{your plugin}.{key}` is over 64 bytes, `min` greater than `max`, `max_length` on a type with no length
 to limit, and a default of the wrong type or outside its range, naming the
 plugin and the setting.
 
@@ -253,7 +255,11 @@ is never shown and never written, whatever a request carries. A `secret`
 setting is treated by `config export` and `config import` exactly as a
 manifest table's `secret_columns` entry is: never exported in the clear, and
 the screen never renders its stored value, only whether one is set. Leaving
-its field blank on save keeps the stored value; a "Clear" checkbox removes it.
+its field blank on save keeps the stored value; a "Clear" checkbox removes it. A
+boolean you declare is stored the first time the screen is saved, so a plugin
+reading it with `variables_get` sees the value the screen showed, not its own
+fallback. A value your plugin stored itself with `variables_set` (always a
+string) is read by the screen as the boolean or number it holds.
 
 A `plugin.{your plugin}.{key}` your code reads or writes with no
 `[config.settings]` entry for it is your own runtime state, such as a timer's
