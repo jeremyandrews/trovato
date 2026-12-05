@@ -166,7 +166,8 @@ pub struct SearchVisibility {
 /// The rows of a search a plugin's `tap_item_access` may decide, and how to
 /// ask (B401). A plugin's answer cannot be written in SQL, so search finds
 /// the matching rows in its region (ungoverned, on a stage the viewer
-/// may read, not opened by the published fast path), asks the plugins about
+/// may read: since B411 a plugin's Deny holds on the published fast path
+/// too), asks the plugins about
 /// each through its judge, and adds the ones a plugin opens to both
 /// statements and takes out the ones a plugin shuts. Its results and its
 /// total are then the item check's answer on plugin decided rows too.
@@ -175,6 +176,9 @@ pub struct PluginCheck {
     /// A SQL expression over the `item` row, the query builder's escaped
     /// output: the rows a plugin may decide.
     pub(crate) region: String,
+    /// Whether a plugin declared item fields it reads (B411), so the region
+    /// query must read the rows' fields for the judge.
+    pub(crate) read_fields: bool,
     /// Who asks the plugins.
     pub(crate) judge: Arc<dyn PluginJudge>,
 }
@@ -202,6 +206,9 @@ pub struct RegionRow {
     pub status: i16,
     /// Its stage.
     pub stage_id: Uuid,
+    /// Its fields, when a plugin declared fields it reads (B411); JSON null
+    /// otherwise.
+    pub fields: serde_json::Value,
 }
 
 /// Where the plugins change the answer for rows of the region: the rows the
@@ -329,10 +336,15 @@ impl SearchVisibility {
             // predicate, whose names and ids the query builder escaped: no
             // raw input.
             AssertSqlSafe(format!(
-                "SELECT id, type, author_id, status, stage_id FROM item \
+                "SELECT id, type, author_id, status, stage_id, {fields} FROM item \
                  WHERE search_vector @@ to_tsquery('english', $1) \
                  AND stage_id = ANY($2) AND ({region}){ungoverned}{tenant} \
                  LIMIT $3",
+                fields = if plugins.read_fields {
+                    "fields"
+                } else {
+                    "'null'::jsonb AS fields"
+                },
                 region = plugins.region,
                 tenant = crate::tenant_scope::sql_filter("tenant_id"),
             )),

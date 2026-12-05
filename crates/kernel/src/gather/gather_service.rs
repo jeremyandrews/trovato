@@ -2379,12 +2379,19 @@ impl GatherService {
         // not one per row. Otherwise each candidate is checked as it is
         // read, holding one reconstructed row at a time, as before groups.
         let group_aware = items.groups_may_apply(viewer).await;
+        // A row is rebuilt without its fields; a plugin that declared fields
+        // it reads gets them from one query per batch (B411).
+        let fields_read = !items.access_field_types().is_empty();
         let mut visible_positions: Vec<u64> = Vec::new();
-        if group_aware {
-            let candidate_items: Vec<Option<crate::models::Item>> = candidates
+        if group_aware || fields_read {
+            let mut candidate_items: Vec<Option<crate::models::Item>> = candidates
                 .iter()
                 .map(access::access_item_from_row)
                 .collect();
+            items
+                .fill_access_fields(tx, &mut candidate_items)
+                .await
+                .context("failed to read the fields plugins decide access from")?;
             let groups = items
                 .group_prefetch(tx, &candidate_items, "view", viewer)
                 .await;
@@ -2443,9 +2450,13 @@ impl GatherService {
             // (deny). The authoritative check_access catches plugin denies,
             // the authenticated role tier the SQL predicate omits, and group
             // rules again, as defence in depth.
-            if group_aware {
-                let batch_items: Vec<Option<crate::models::Item>> =
+            if group_aware || fields_read {
+                let mut batch_items: Vec<Option<crate::models::Item>> =
                     batch.iter().map(access::access_item_from_row).collect();
+                items
+                    .fill_access_fields(tx, &mut batch_items)
+                    .await
+                    .context("failed to read the fields plugins decide access from")?;
                 let groups = items.group_prefetch(tx, &batch_items, "view", viewer).await;
                 for (row, item) in batch.into_iter().zip(&batch_items) {
                     if visible.len() >= page_size {

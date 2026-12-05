@@ -40,9 +40,11 @@ pub fn tap_perm() -> Vec<PermissionDefinition> {
     PermissionDefinition::crud_for_type("blog")
 }
 
-/// A signed in author can view, edit and delete their own blog posts.
-/// An anonymous visitor and a post without an author both carry the nil UUID.
-/// Everyone else falls through to the kernel permission checks.
+/// A signed in author can view, edit and delete their own blog posts,
+/// drafts included: the explicit unpublished grant, since a plain `Grant`
+/// does not open an unpublished item (B411). An anonymous visitor and a post
+/// without an author both carry the nil UUID. Everyone else falls through to
+/// the kernel permission checks.
 #[plugin_tap]
 pub fn tap_item_access(input: ItemAccessInput) -> AccessResult {
     if input.item_type != "blog" {
@@ -50,7 +52,7 @@ pub fn tap_item_access(input: ItemAccessInput) -> AccessResult {
     }
 
     if input.user_authenticated && input.user_id == input.author_id {
-        return AccessResult::Grant;
+        return AccessResult::GrantUnpublished;
     }
 
     AccessResult::Neutral
@@ -112,6 +114,8 @@ mod tests {
             user_permissions: vec![],
             stage_id: None,
             stage_machine_name: None,
+            status: Some(0),
+            fields: Default::default(),
         }
     }
 
@@ -125,7 +129,10 @@ mod tests {
     fn access_grant_for_author() {
         let author = Uuid::nil();
         let input = access_input("blog", "edit", author, author);
-        assert_eq!(__inner_tap_item_access(input), AccessResult::Grant);
+        assert_eq!(
+            __inner_tap_item_access(input),
+            AccessResult::GrantUnpublished
+        );
     }
 
     #[test]
@@ -151,14 +158,20 @@ mod tests {
     fn access_grant_for_author_view() {
         let author = Uuid::nil();
         let input = access_input("blog", "view", author, author);
-        assert_eq!(__inner_tap_item_access(input), AccessResult::Grant);
+        assert_eq!(
+            __inner_tap_item_access(input),
+            AccessResult::GrantUnpublished
+        );
     }
 
     #[test]
     fn access_grant_for_author_delete() {
         let author = Uuid::nil();
         let input = access_input("blog", "delete", author, author);
-        assert_eq!(__inner_tap_item_access(input), AccessResult::Grant);
+        assert_eq!(
+            __inner_tap_item_access(input),
+            AccessResult::GrantUnpublished
+        );
     }
 
     #[test]

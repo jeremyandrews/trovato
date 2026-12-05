@@ -470,24 +470,64 @@ pub struct ItemAccessInput {
     /// Stage machine name (e.g., "incoming", "curated", "live").
     #[serde(default)]
     pub stage_machine_name: Option<String>,
+
+    /// The item's status: `1` published, anything else not (added by B411).
+    /// The kernel always fills it; `None` only from a kernel older than the
+    /// field. See [`Self::is_published`].
+    #[serde(default)]
+    pub status: Option<i16>,
+
+    /// The fields this plugin declared for the item's type in the `[access]`
+    /// table of its manifest, with their stored values (added by B411). A
+    /// field the plugin did not declare is never sent, and a declared field
+    /// the item does not have is absent from the map.
+    ///
+    /// ```toml
+    /// [access]
+    /// fields = { trip = ["field_audience"], event = ["field_audience", "field_venue"] }
+    /// ```
+    #[serde(default)]
+    pub fields: std::collections::BTreeMap<String, serde_json::Value>,
+}
+
+impl ItemAccessInput {
+    /// Whether the item is published (`status == 1`).
+    pub fn is_published(&self) -> bool {
+        self.status == Some(1)
+    }
 }
 
 /// Access control result from `tap_item_access`.
 ///
-/// Deny from any plugin wins; otherwise a Grant allows; all Neutral falls
-/// through to the role permissions. A Grant of anything but `view` to an
-/// unauthenticated user (`user_authenticated == false`) is ignored: the
-/// kernel counts it as Neutral and logs a warning naming the plugin. The
-/// anonymous user is never an item's author.
+/// Deny from any plugin wins, on every item, the published ones a viewer
+/// holding `access content` would otherwise see included. Otherwise a grant
+/// allows and all Neutral falls through to the role permissions.
+///
+/// A plain [`Self::Grant`] counts only on a published item: on an item whose
+/// status is not published it counts as Neutral, so a rule written about a
+/// type or an audience never opens drafts by accident. To open an
+/// unpublished item, return [`Self::GrantUnpublished`], which grants
+/// published and unpublished items alike.
+///
+/// A grant of anything but `view` to an unauthenticated user
+/// (`user_authenticated == false`) is ignored: the kernel counts it as
+/// Neutral and logs a warning naming the plugin. The anonymous user is
+/// never an item's author.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum AccessResult {
-    /// Explicitly grant access. To a user who is not signed in, only a
-    /// Grant of `view` counts.
+    /// Grant access to a published item. On an unpublished item it counts as
+    /// Neutral. To a user who is not signed in, only a grant of `view`
+    /// counts.
     Grant,
     /// Explicitly deny access.
     Deny,
     /// No opinion (let other plugins decide).
     Neutral,
+    /// Grant access whatever the item's status, unpublished included (added
+    /// by B411). To a user who is not signed in, only a grant of `view`
+    /// counts. From `tap_comment_access`, which reads no status, it is the
+    /// same as [`Self::Grant`].
+    GrantUnpublished,
 }
 
 /// Field-level access control result from `tap_field_access`.

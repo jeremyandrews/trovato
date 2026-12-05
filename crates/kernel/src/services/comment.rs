@@ -311,7 +311,9 @@ impl CommentService {
             if let Ok(access) = serde_json::from_str::<AccessResult>(&result.output) {
                 match access {
                     AccessResult::Deny => return Ok(false),
-                    AccessResult::Grant => has_grant = true,
+                    // A comment's grant does not read its status: the
+                    // explicit unpublished grant is a Grant here.
+                    AccessResult::Grant | AccessResult::GrantUnpublished => has_grant = true,
                     AccessResult::Neutral => {}
                 }
             }

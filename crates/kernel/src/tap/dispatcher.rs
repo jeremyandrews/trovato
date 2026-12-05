@@ -113,6 +113,35 @@ impl TapDispatcher {
         results
     }
 
+    /// Dispatch a tap to all implementing plugins, each with its own input:
+    /// `input_for` is called with each handler's plugin, in weight order,
+    /// and its answer is what that plugin receives. Otherwise as
+    /// [`Self::dispatch`]. For a tap whose input carries what each plugin
+    /// declared it reads (`tap_item_access` and its `[access]` fields, B411).
+    pub async fn dispatch_each<'a>(
+        &self,
+        tap_name: &str,
+        mut input_for: impl FnMut(&crate::plugin::PluginInfo) -> std::borrow::Cow<'a, str>,
+        state: RequestState,
+    ) -> Vec<TapResult> {
+        let handlers = self.registry.get_handlers(tap_name);
+        let mut results = Vec::with_capacity(handlers.len());
+        for handler in handlers {
+            let input = input_for(&handler.plugin.info);
+            match self
+                .invoke_handler(tap_name, &input, handler, state.clone())
+                .await
+            {
+                Ok(output) => results.push(TapResult {
+                    plugin_name: handler.plugin.info.name.clone(),
+                    output,
+                }),
+                Err(e) => log_tap_failure(&handler.plugin.info.name, tap_name, &e),
+            }
+        }
+        results
+    }
+
     /// Dispatch a tap and expect exactly one result.
     ///
     /// Useful for taps where only one plugin should respond.

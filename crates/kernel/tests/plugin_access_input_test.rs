@@ -384,9 +384,9 @@ async fn rest_list(item_type: &str, cookies: &str) -> BTreeSet<Uuid> {
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let json: serde_json::Value = serde_json::from_str(&body).expect("a JSON page");
-    json["items"]
+    json["data"]
         .as_array()
-        .expect("an items array")
+        .expect("a data array")
         .iter()
         .filter_map(|i| i["id"].as_str())
         .map(|s| Uuid::parse_str(s).expect("an id"))

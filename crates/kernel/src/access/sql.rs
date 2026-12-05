@@ -11,7 +11,8 @@
 //! What it leaves to its caller: group rules (a governed row is decided by
 //! the group predicate alone, [`crate::group::GroupPredicate`]), plugins
 //! (a plugin's answer cannot be known in SQL; [`plugin_region_sql`] names
-//! the rows one may decide, so a caller can ask the plugins about those),
+//! the rows one may decide, so a caller can ask the plugins about those:
+//! since B411 every row, a Deny holding on the published fast path too),
 //! and the administrator bypass (an administrator needs no predicate).
 
 use sea_query::{Expr, PostgresQueryBuilder, Query, Value};
@@ -199,16 +200,13 @@ pub fn site_rule_sql(
 /// The rows of an ungoverned item a plugin may decide for `viewer` and `op`:
 /// those the steps before the plugins leave open. Every row the stage step
 /// refuses must already be left out by the caller's stage list (an Internal
-/// stage for the anonymous visitor, a stage that does not exist); what is
-/// left is a row the published fast path does not allow. Asking the plugins
-/// about these rows alone, and the site rule about the rest, answers what
+/// stage for the anonymous visitor, a stage that does not exist). Since
+/// B411 a plugin's Deny holds on the published fast path too, so every row
+/// left is one a plugin may decide, whatever the viewer and the operation.
+/// Asking the plugins about these rows answers what
 /// [`super::decide_item_access`] answers for every ungoverned row.
-pub fn plugin_region_sql(viewer: &ViewerFacts, op: &str, internal_stages: &[Uuid]) -> String {
-    let not_internal = not_internal(internal_stages);
-    match fast_path(viewer, op, not_internal.as_deref()) {
-        Some(fast) => format!("NOT ({fast})"),
-        None => "TRUE".to_string(),
-    }
+pub fn plugin_region_sql(_viewer: &ViewerFacts, _op: &str, _internal_stages: &[Uuid]) -> String {
+    "TRUE".to_string()
 }
 
 /// `item.stage_id NOT IN (...)` over `internal_stages`, when there are any.
@@ -316,11 +314,13 @@ mod tests {
         assert!(signed_in.reads_author(), "{signed_in:?}");
     }
 
+    /// A plugin may deny a row the fast path opens (B411), so the region is
+    /// every row the caller's stage list admits.
     #[test]
-    fn the_plugin_region_is_what_the_fast_path_leaves() {
+    fn the_plugin_region_is_every_row() {
         assert_eq!(
             plugin_region_sql(&viewer(false, &["access content"]), "view", &[]),
-            "NOT (item.status = 1)"
+            "TRUE"
         );
         assert_eq!(
             plugin_region_sql(&viewer(true, &["access content"]), "edit", &[]),

@@ -110,6 +110,15 @@ pub(crate) fn item_embedding_text(item: &Item) -> String {
 /// Maximum entries in the item cache.
 const MAX_CAPACITY: u64 = 50_000;
 
+/// What a `tap_item_access` plugin is told about the item besides its
+/// metadata (B411): its status, and the stored fields each plugin picks its
+/// declared ones from.
+#[derive(Clone, Copy)]
+struct AccessSubject<'a> {
+    status: i16,
+    fields: &'a serde_json::Value,
+}
+
 /// Asks the plugins about a search's plugin region for one viewer
 /// ([`crate::search::PluginCheck`]).
 struct SearchPluginJudge {
@@ -269,6 +278,16 @@ pub struct ItemAccessInput {
     /// Stage machine name (e.g., "incoming", "curated", "live").
     #[serde(default)]
     pub stage_machine_name: Option<String>,
+
+    /// The item's status, `1` published (B411). Always filled by the kernel.
+    #[serde(default)]
+    pub status: Option<i16>,
+
+    /// The fields the receiving plugin declared for the item's type in its
+    /// manifest's `[access]` table, with their stored values, and no other
+    /// (B411). Each plugin gets its own map.
+    #[serde(default)]
+    pub fields: std::collections::BTreeMap<String, serde_json::Value>,
 }
 
 /// Viewer context carried in a [`FieldAccessBatchInput`].
@@ -3065,6 +3084,7 @@ impl ItemService {
             .has_tap("tap_item_access")
             .then(|| crate::search::PluginCheck {
                 region: crate::access::sql::plugin_region_sql(&facts, "view", &internal),
+                read_fields: !self.access_field_types().is_empty(),
                 judge: std::sync::Arc::new(SearchPluginJudge {
                     items: self.clone(),
                     viewer: viewer.clone(),
@@ -3089,17 +3109,21 @@ impl ItemService {
     /// 1. Admin and background-principal bypass (always allowed)
     /// 2. Stage visibility — anonymous users are denied on internal stages
     /// 3. Group rules — an item a group type governs is decided by them alone
-    /// 4. Published fast-path — public-stage + published + "access content"
-    /// 5. Plugin `tap_item_access` — Deny wins, then Grant
+    /// 4. Published fast-path — public-stage + published + "access content",
+    ///    unless a plugin denies
+    /// 5. Plugin `tap_item_access` — Deny wins, then a grant that reaches the
+    ///    item's status (a plain Grant only a published item, the explicit
+    ///    unpublished grant any)
     /// 6. Role-based fallback — generic and type-specific permission patterns
     ///
-    /// **Design note:** The published-view fast-path (step 4) runs before plugin
-    /// dispatch. This means plugins cannot Deny published items on public stages
-    /// via `tap_item_access` for "view" operations. This is intentional — it
-    /// optimizes the overwhelmingly common case (anonymous/authenticated users
-    /// viewing Live content) and matches the CMS convention that "published =
-    /// publicly visible." If a plugin needs to restrict specific Live items,
-    /// it should use item status (unpublish) rather than access denial.
+    /// **Design note (B411):** on the published-view fast path (step 4) the
+    /// plugins are asked when at least one enabled plugin implements
+    /// `tap_item_access`, and only a Deny is honoured there: anything else
+    /// allows, as before. So a plugin can hide a published Live item from a
+    /// viewer who holds `access content`. With no implementing plugin the
+    /// fast path reads nothing, as it always has. Each plugin's input carries
+    /// the item's status and the fields it declared in its manifest's
+    /// `[access]` table, taken from `item` as loaded: no extra query.
     pub async fn check_access(
         &self,
         item: &Item,
@@ -3362,23 +3386,99 @@ impl ItemService {
                 _ => GroupAccessFacts::Unreadable,
             },
         };
-        if decide::step_groups(&facts).is_some() || decide::step_published(&facts).is_some() {
+        if decide::step_groups(&facts).is_some() {
             return Ok(facts);
         }
 
-        // Step 5 reads the plugins' `tap_item_access` answers.
+        // Steps 4 and 5 read the plugins' `tap_item_access` answers: on the
+        // published fast path only a Deny counts (B411), past it any answer.
+        // With no plugin answering the tap nothing is asked, and the fast
+        // path allows as it did before.
+        if !self.inner.dispatcher.registry().has_tap("tap_item_access") {
+            return Ok(facts);
+        }
         facts.plugins = self
-            .plugin_verdicts(item.stage_id, &facts, operation, user)
+            .plugin_verdicts(
+                item.stage_id,
+                &facts,
+                AccessSubject {
+                    status: item.status,
+                    fields: &item.fields,
+                },
+                operation,
+                user,
+            )
             .await?;
         Ok(facts)
     }
 
+    /// The item types some `tap_item_access` plugin declared fields for in
+    /// its manifest's `[access]` table (B411); empty when none did, so a
+    /// caller holding items without their fields need not load them.
+    pub(crate) fn access_field_types(&self) -> std::collections::HashSet<String> {
+        self.inner
+            .dispatcher
+            .registry()
+            .get_handlers("tap_item_access")
+            .iter()
+            .flat_map(|h| {
+                h.plugin
+                    .info
+                    .access
+                    .fields
+                    .iter()
+                    .filter(|(_, fields)| !fields.is_empty())
+                    .map(|(item_type, _)| item_type.clone())
+            })
+            .collect()
+    }
+
+    /// Fill in the stored `fields` of each of `items` rebuilt from a
+    /// projection without them (its `fields` is JSON null) whose type a
+    /// `tap_item_access` plugin declared fields for, in one query read
+    /// through `conn` (B411). No query when no such item is in the batch.
+    pub(crate) async fn fill_access_fields(
+        &self,
+        conn: &mut sqlx::PgConnection,
+        items: &mut [Option<Item>],
+    ) -> Result<()> {
+        let types = self.access_field_types();
+        if types.is_empty() {
+            return Ok(());
+        }
+        let ids: Vec<Uuid> = items
+            .iter()
+            .flatten()
+            .filter(|i| i.fields.is_null() && types.contains(&i.item_type))
+            .map(|i| i.id)
+            .collect();
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let rows: Vec<(Uuid, serde_json::Value)> =
+            sqlx::query_as("SELECT id, fields FROM item WHERE id = ANY($1)")
+                .bind(&ids)
+                .fetch_all(&mut *conn)
+                .await
+                .context("load the fields plugins read for access")?;
+        let mut by_id: HashMap<Uuid, serde_json::Value> = rows.into_iter().collect();
+        for item in items.iter_mut().flatten() {
+            if let Some(fields) = by_id.remove(&item.id) {
+                item.fields = fields;
+            }
+        }
+        Ok(())
+    }
+
     /// The plugins' `tap_item_access` answers about the item `facts`
-    /// describe, on stage `stage_id`.
+    /// describe, on stage `stage_id`. Each plugin is sent the item's status
+    /// and the fields of `subject` it declared for the item's type, and no
+    /// other field (B411).
     async fn plugin_verdicts(
         &self,
         stage_id: Uuid,
         facts: &crate::access::AccessFacts,
+        subject: AccessSubject<'_>,
         operation: &str,
         user: &UserContext,
     ) -> Result<Vec<crate::access::PluginVerdict>> {
@@ -3395,15 +3495,41 @@ impl ItemService {
             user_permissions: user.permissions.clone(),
             stage_id: Some(stage_id),
             stage_machine_name: facts.stage.machine_name().map(str::to_string),
+            status: Some(subject.status),
+            fields: std::collections::BTreeMap::new(),
         };
         let input_json = serde_json::to_string(&input).context("serialize access input")?;
         let state = self.tap_state(user);
 
+        // A plugin that declared no field for the type gets the shared
+        // input; one that did gets its own, with those fields alone.
+        let input_for = |info: &crate::plugin::PluginInfo| {
+            let declared = info.access.fields_for(&facts.item.item_type);
+            if declared.is_empty() {
+                return std::borrow::Cow::Borrowed(input_json.as_str());
+            }
+            let mut own = input.clone();
+            own.fields = declared
+                .iter()
+                .filter_map(|name| {
+                    subject
+                        .fields
+                        .get(name)
+                        .map(|value| (name.clone(), value.clone()))
+                })
+                .collect();
+            // A map of strings to JSON values always serializes; were it
+            // not to, the plugin gets no field rather than another's.
+            std::borrow::Cow::Owned(
+                serde_json::to_string(&own).unwrap_or_else(|_| input_json.clone()),
+            )
+        };
+
         // Invoke tap_item_access, with the re-entrancy marker set: a handler
         // calling item-api would ask for another decision (see `reentry`).
-        let results = reentry::deciding_access(self.inner.dispatcher.dispatch(
+        let results = reentry::deciding_access(self.inner.dispatcher.dispatch_each(
             "tap_item_access",
-            &input_json,
+            input_for,
             state,
         ))
         .await;
@@ -3416,11 +3542,15 @@ impl ItemService {
                     .map(|a| (r, a))
             })
             .map(|(r, a)| match a {
-                AccessResult::Grant => {
+                AccessResult::Grant | AccessResult::GrantUnpublished => {
                     if !grant_counts {
                         let _ = warn_ignored_grant(&r.plugin_name, operation);
                     }
-                    crate::access::PluginVerdict::Grant
+                    if a == AccessResult::Grant {
+                        crate::access::PluginVerdict::Grant
+                    } else {
+                        crate::access::PluginVerdict::GrantUnpublished
+                    }
                 }
                 AccessResult::Deny => crate::access::PluginVerdict::Deny,
                 AccessResult::Neutral => crate::access::PluginVerdict::Neutral,
@@ -3474,7 +3604,16 @@ impl ItemService {
             };
             let without = decide_item_access(&facts).allowed;
             facts.plugins = match self
-                .plugin_verdicts(row.stage_id, &facts, "view", viewer)
+                .plugin_verdicts(
+                    row.stage_id,
+                    &facts,
+                    AccessSubject {
+                        status: row.status,
+                        fields: &row.fields,
+                    },
+                    "view",
+                    viewer,
+                )
                 .await
             {
                 Ok(v) => v,
@@ -4197,12 +4336,13 @@ impl ItemService {
     /// listed every published Live item, a private group's included.
     ///
     /// Group rules are in the query. For a viewer holding `access content`
-    /// (the resource's own gate) that makes the query exact: a published
-    /// Live item no group governs is allowed by the item check's published
-    /// fast path, which no plugin can deny, and a governed one by the group
-    /// predicate alone. Anyone else's rows go through the item check. One of
-    /// the item listings the access agreement test checks against
-    /// [`crate::access::decide_item_access`].
+    /// (the resource's own gate) on a site where no plugin answers
+    /// `tap_item_access`, that makes the query exact: a published Live item
+    /// no group governs is allowed by the item check's published fast path,
+    /// and a governed one by the group predicate alone. Anyone else's rows,
+    /// and every row when a plugin may deny one (B411), go through the item
+    /// check. One of the item listings the access agreement test checks
+    /// against [`crate::access::decide_item_access`].
     pub async fn recent_published_for(
         &self,
         viewer: &UserContext,
@@ -4211,7 +4351,11 @@ impl ItemService {
         let group = self.listing_group_predicate(viewer, None).await;
         let items =
             Item::list_published_in_groups(&self.inner.pool, group.as_ref(), limit, 0).await?;
-        if viewer.is_admin() || viewer.is_background() || viewer.has_permission("access content") {
+        if viewer.is_admin()
+            || viewer.is_background()
+            || (viewer.has_permission("access content")
+                && !self.inner.dispatcher.registry().has_tap("tap_item_access"))
+        {
             return Ok(items);
         }
         let page_len = items.len();
@@ -4793,10 +4937,13 @@ mod tests {
             user_permissions: vec![],
             stage_id: None,
             stage_machine_name: None,
+            status: Some(1),
+            fields: std::collections::BTreeMap::new(),
         };
 
         let json = serde_json::to_string(&input).unwrap();
         assert!(json.contains("\"operation\":\"view\""));
+        assert!(json.contains("\"status\":1"));
     }
 
     fn sample_item(title: &str, fields: serde_json::Value) -> Item {
@@ -4896,10 +5043,17 @@ mod tests {
             user_permissions: vec!["edit any content".to_string()],
             stage_id: Some(stage),
             stage_machine_name: Some("curated".to_string()),
+            status: Some(0),
+            fields: std::collections::BTreeMap::from([(
+                "field_audience".to_string(),
+                serde_json::json!("members"),
+            )]),
         };
 
         let json = serde_json::to_string(&input).unwrap();
         let parsed: ItemAccessInput = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed.status, Some(0));
+        assert_eq!(parsed.fields["field_audience"], "members");
 
         assert_eq!(parsed.item_id, id1);
         assert_eq!(parsed.author_id, id2);

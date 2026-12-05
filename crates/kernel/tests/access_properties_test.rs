@@ -11,17 +11,19 @@
 //!    background principal), to a holder of a permission for any author's
 //!    items (`view any content`, `view any {type}`, `view {type} content`),
 //!    to its signed in author with an own permission, or through the two
-//!    other documented routes: a plugin Grant or a group that grants it.
-//!    With neither of those in the facts, only the first three remain.
+//!    other documented routes: a plugin's explicit unpublished grant or a
+//!    group that grants it. With neither of those in the facts, only the
+//!    first three remain, and a plain plugin Grant never opens it (B411).
 //! 3. A plugin Deny wins over every role grant; only the administrator
-//!    bypass, a group's grant and the published fast path decide before
-//!    plugins are read.
+//!    bypass and a group's grant decide before plugins are read (before
+//!    B411 the published fast path did too).
 //! 4. An item in a private group (or a private group itself) is never
 //!    visible to an outsider or a pending or invited member who does not
 //!    hold `bypass group access`.
 //! 5. A step that decides does not read the facts of the steps after it:
 //!    changing the plugins' answers never changes a decision taken before
-//!    step 5.
+//!    step 4, and on the published fast path (step 4) only whether a
+//!    plugin denies counts (B411).
 //!
 //! Written before any fix to the SQL predicates, and not edited by the steps
 //! that make them agree.
@@ -208,6 +210,7 @@ fn plugins() -> impl Strategy<Value = Vec<PluginVerdict>> {
     prop::collection::vec(
         prop_oneof![
             Just(PluginVerdict::Grant),
+            Just(PluginVerdict::GrantUnpublished),
             Just(PluginVerdict::Deny),
             Just(PluginVerdict::Neutral)
         ],
@@ -319,8 +322,18 @@ proptest! {
             let by_other_route = matches!(d.step, AccessStep::PluginGrant | AccessStep::GroupAllow);
             prop_assert!(by_role || by_other_route, "{f:?} -> {d:?}");
         }
+        // A plain Grant does not reach an unpublished item (B411): turning
+        // every one into Neutral changes nothing.
+        let mut neutral = f.clone();
+        for p in &mut neutral.plugins {
+            if *p == PluginVerdict::Grant {
+                *p = PluginVerdict::Neutral;
+            }
+        }
+        prop_assert_eq!(d, decide_item_access(&neutral), "{:?}", f);
         // With no plugin granting and no group facts, only the roles remain.
-        f.plugins.retain(|p| *p != PluginVerdict::Grant);
+        f.plugins
+            .retain(|p| !matches!(p, PluginVerdict::Grant | PluginVerdict::GrantUnpublished));
         f.groups = GroupAccessFacts::none();
         let d = decide_item_access(&f);
         if d.allowed {
@@ -334,18 +347,19 @@ proptest! {
     }
 
     /// 3. A plugin Deny wins over role grants, except where a step before
-    ///    the plugins decides: the bypass, groups, the published fast path.
+    ///    the plugins decides: the bypass and groups. Since B411 it holds on
+    ///    the published fast path too.
     #[test]
     fn a_plugin_deny_wins_except_on_the_documented_fast_path(mut f in facts()) {
         f.plugins.push(PluginVerdict::Deny);
         let d = decide_item_access(&f);
         if d.allowed {
             prop_assert!(
-                matches!(d.step, AccessStep::Bypass | AccessStep::GroupAllow | AccessStep::PublishedFastPath),
+                matches!(d.step, AccessStep::Bypass | AccessStep::GroupAllow),
                 "{f:?} -> {d:?}"
             );
         }
-        if d.step == AccessStep::PublishedFastPath {
+        if d.step == AccessStep::PublishedPluginDeny {
             prop_assert!(
                 f.operation == "view" && f.item.published && !is_internal(&f) && has(&f, "access content")
             );
@@ -405,7 +419,15 @@ proptest! {
         let mut g = f.clone();
         g.plugins = other;
         let e = decide_item_access(&g);
-        if !matches!(d.step, AccessStep::PluginDeny | AccessStep::PluginGrant | AccessStep::RoleAny
+        let read_by_step_4 = matches!(
+            d.step,
+            AccessStep::PublishedFastPath | AccessStep::PublishedPluginDeny
+        );
+        if read_by_step_4 {
+            // Only a Deny counts on the fast path.
+            let denies = g.plugins.contains(&PluginVerdict::Deny);
+            prop_assert_eq!(e.allowed, !denies, "{:?} -> {:?}", g, e);
+        } else if !matches!(d.step, AccessStep::PluginDeny | AccessStep::PluginGrant | AccessStep::RoleAny
             | AccessStep::RoleOwn | AccessStep::RoleOwnUnpublished | AccessStep::NoGrant)
         {
             prop_assert_eq!(d, e);
