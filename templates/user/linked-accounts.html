@@ -1,0 +1,12 @@
+{% extends "page.html" %}
+{% block title %}{{ t(s="Linked accounts") }}{% endblock %}
+{% block content %}
+<div class="account-page">
+<h1>{{ t(s="Linked accounts") }}</h1>
+<nav aria-label="{{ t(s="Account") }}"><a href="/user/profile">{{ t(s="My account") }}</a></nav>
+{% if links %}<ul>{% for account in links %}<li>{{ account.1 }} ({{ account.2 }})</li>{% endfor %}</ul>
+{% else %}<p>{{ t(s="You have no linked accounts.") }}</p>{% endif %}
+{% if link %}{{ link | safe }} {# SAFE: kernel form renderer escapes all labels and values #}{% endif %}
+{% if unlink %}{{ unlink | safe }} {# SAFE: kernel form renderer escapes all labels and values #}{% endif %}
+</div>
+{% endblock %}

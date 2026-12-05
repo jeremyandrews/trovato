@@ -989,6 +989,17 @@ form select:focus {
 /* ═══════════════════════════════════════════════════════════════
    LOGIN CARD: the passkey block (templates/user/login.html)
    ═══════════════════════════════════════════════════════════════ */
+.external-login-providers {
+    display: grid;
+    gap: 0.5rem;
+    margin-block: 1rem;
+    text-align: center;
+}
+
+.login-card .external-login-providers {
+    margin-inline: 2rem;
+}
+
 .login-card__passkey {
     margin-top: 1rem;
 }

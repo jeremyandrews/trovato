@@ -6,6 +6,8 @@
 <div class="account-page account-page--profile">
     <h1 class="account-page__title">{{ t(s="My account") }}</h1>
 
+    {% if external_login_enabled %}<nav aria-label="{{ t(s="Account") }}"><a href="/user/linked-accounts">{{ t(s="Linked accounts") }}</a></nav>{% endif %}
+
     {% if success %}
     <div class="notice notice--ok notice--spaced">
         {{ success | escape }}

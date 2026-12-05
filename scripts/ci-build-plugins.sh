@@ -63,6 +63,7 @@ PLUGINS=(
   test_assistant_scope
   trovato_book
   trovato_contact
+  trovato_oidc_login
   trovato_ai
   test_form_taps
   test_form_taps_b

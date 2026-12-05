@@ -13,6 +13,8 @@ BEGIN
     INSERT INTO item(id,type,title,author_id,created,changed)
     VALUES (shared_item,'erasure_test','Shared','beb00000-0000-4000-8000-000000000002',1,1);
     FOR u IN SELECT id FROM users WHERE mail LIKE '%@example.test' LOOP
+        INSERT INTO external_identity (user_id,tenant_id,provider,issuer,subject,refresh_ciphertext)
+        VALUES (u,'00000000-0000-0000-0000-000000000001','school','https://school.example',u::text,decode('010203','hex'));
         INSERT INTO data_export_job(id,user_id) VALUES(u,u);
         INSERT INTO password_reset_tokens (id,user_id,token_hash,expires_at)
         VALUES (u,u,u::text,now()) ON CONFLICT DO NOTHING;

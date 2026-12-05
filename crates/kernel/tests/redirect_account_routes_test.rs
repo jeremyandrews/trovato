@@ -37,7 +37,9 @@ fn app() -> &'static TestApp {
                     .await
                     .ensure_plugin_enabled("trovato_redirects")
                     .await;
-                TestApp::new().await
+                let app = TestApp::new().await;
+                app.state.set_plugin_enabled("trovato_oidc_login", true);
+                app
             })
         })
         .join()

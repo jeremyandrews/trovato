@@ -25,7 +25,11 @@ fn registered_account_rows_are_erased_and_bystander_rows_survive() {
         let db = trovato_test_utils::ScratchDb::create("account_erasure_rows").await;
         trovato_kernel::db::run_migrations(db.pool()).await.unwrap();
         let app = TestApp::with_config(|config| config.database_url = db.url()).await;
-        for plugin in ["trovato_content_locking", "trovato_record_ref"] {
+        for plugin in [
+            "trovato_content_locking",
+            "trovato_record_ref",
+            "trovato_oidc_login",
+        ] {
             common::ensure_plugin_tables(&app, plugin);
             app.ensure_plugin_enabled(plugin).await;
         }
@@ -37,7 +41,7 @@ fn registered_account_rows_are_erased_and_bystander_rows_survive() {
         let bystander = Uuid::parse_str("beb00000-0000-4000-8000-000000000002").unwrap();
         let before = snapshot(&app.db, subject).await;
         let other = snapshot(&app.db, bystander).await;
-        assert_eq!(before.len(), 27, "every fixture must exist before deletion");
+        assert_eq!(before.len(), 28, "every fixture must exist before deletion");
         assert_eq!(
             before.keys().collect::<Vec<_>>(),
             other.keys().collect::<Vec<_>>()

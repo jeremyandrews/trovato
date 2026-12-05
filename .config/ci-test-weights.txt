@@ -340,7 +340,7 @@ trovato-kernel::update_banner_test 4.5
 trovato-kernel::update_status_test 7.2
 trovato-kernel::url_alias_test 4.1
 trovato-kernel::user_context_test 4.9
-trovato-kernel::user_data_export_test 4.3
+trovato-kernel::user_data_export_test 16.2
 trovato-kernel::user_directory_by_name_host_test 0.4
 trovato-kernel::user_directory_host_test 0.3
 trovato-kernel::user_directory_test 10.7
@@ -359,5 +359,5 @@ trovato-kernel::zz_file_store_cli_test 11.2
 trovato-kernel::zz_operator_cli_test 76.1
 trovato-kernel::zz_stage_review_test 20.2
 trovato-mcp::mcp_test 2.2
-trovato-search-index::incremental 30.0
+trovato-search-index::incremental 13.1
 trovato-search-index::name_clash 0.1

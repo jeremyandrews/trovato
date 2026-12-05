@@ -97,6 +97,7 @@ impl AccountRoute {
 /// Every module's account route table. A module that serves a route under
 /// `/user` adds its table here once; `serve` refuses one that is missing.
 const TABLES: &[&[AccountRoute]] = &[
+    super::external_login::ACCOUNT_ROUTES,
     super::user_profile::ACCOUNT_ROUTES,
     super::auth::ACCOUNT_ROUTES,
     super::mail_preference::ACCOUNT_ROUTES,
