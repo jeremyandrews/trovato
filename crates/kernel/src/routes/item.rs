@@ -1260,27 +1260,14 @@ pub(crate) struct PageResolution {
     pub references: ReferencedItems,
 }
 
-/// The uuids a `RecordReference` value names, in order, repeats kept: a uuid
-/// string or an array of them. Anything else names nothing.
-fn record_reference_ids(value: &serde_json::Value) -> Vec<Uuid> {
-    let values: Vec<&serde_json::Value> = match value {
-        serde_json::Value::Array(values) => values.iter().collect(),
-        value => vec![value],
-    };
-    values
-        .into_iter()
-        .filter_map(|v| v.as_str()?.trim().parse::<Uuid>().ok())
-        .collect()
-}
-
 /// Resolve what `fields` point at for `viewer` ([`PageResolution`]), in a
 /// fixed number of statements however many references or files there are:
 ///
 /// - every item a `RecordReference` field names loads in one batch
 ///   ([`crate::content::ItemService::load_many`], none when cached), and
 ///   only the ones the viewer may view are kept, under the item access rule
-///   and with the fields the viewer may not view dropped
-///   ([`crate::content::ItemService::filter_page_for_view`]);
+///   and with the fields the viewer may not view dropped, decided for the
+///   whole batch ([`crate::content::ItemService::filter_viewable`]);
 /// - the files of the page's File fields and of those items' File fields
 ///   resolve together in one lookup through the rule `/files/{path}` applies
 ///   ([`crate::content::ItemService::servable_files_by_id`]): a file the
@@ -1306,7 +1293,7 @@ pub(crate) async fn resolve_page(
             )
         })
         .filter_map(|d| {
-            let ids = record_reference_ids(fields.get(&d.field_name)?);
+            let ids = crate::content::file_refs::uuid_values(fields.get(&d.field_name));
             (!ids.is_empty()).then(|| (d.field_name.clone(), ids))
         })
         .collect();
@@ -1322,16 +1309,13 @@ pub(crate) async fn resolve_page(
         std::collections::HashMap::new()
     } else {
         match state.items().load_many(&all_ids).await {
-            Ok(items) => {
-                let count = items.len();
-                state
-                    .items()
-                    .filter_page_for_view(items, viewer, "view", count)
-                    .await
-                    .into_iter()
-                    .map(|item| (item.id, item))
-                    .collect()
-            }
+            Ok(items) => state
+                .items()
+                .filter_viewable(items, viewer, "view")
+                .await
+                .into_iter()
+                .map(|item| (item.id, item))
+                .collect(),
             Err(e) => {
                 tracing::warn!(error = %e, "failed to resolve reference fields");
                 std::collections::HashMap::new()
@@ -1379,13 +1363,22 @@ pub(crate) async fn resolve_page(
             })
     };
 
+    // Each viewable target's entry, built once however often it is named.
+    let entries: std::collections::HashMap<Uuid, serde_json::Value> = referenced
+        .values()
+        .map(|item| {
+            (
+                item.id,
+                referenced_item_entry(item, &definitions[&item.item_type], &files),
+            )
+        })
+        .collect();
     let references = reference_fields
         .into_iter()
         .filter_map(|(field_name, ids)| {
             let entries: Vec<serde_json::Value> = ids
                 .iter()
-                .filter_map(|id| referenced.get(id))
-                .map(|item| referenced_item_entry(item, &definitions[&item.item_type], &files))
+                .filter_map(|id| entries.get(id).cloned())
                 .collect();
             (!entries.is_empty()).then_some((field_name, entries))
         })
@@ -3634,8 +3627,8 @@ mod api_gate_tests {
 #[cfg(test)]
 mod tests {
     use super::{
-        PageFiles, human_size, record_reference_ids, referenced_item_entry, render_file_field,
-        render_file_value, render_telephone_value,
+        PageFiles, human_size, referenced_item_entry, render_file_field, render_file_value,
+        render_telephone_value,
     };
     use serde_json::json;
     use uuid::Uuid;
@@ -3705,23 +3698,6 @@ mod tests {
         assert_eq!(entry["files"][0]["id"], json!(served));
         assert!(entry["image"].is_null(), "a PDF is no image");
         assert!(!entry.to_string().contains(&refused.to_string()));
-    }
-
-    #[test]
-    fn a_reference_value_is_a_uuid_or_a_list_of_them() {
-        let a = Uuid::now_v7();
-        let b = Uuid::now_v7();
-        assert_eq!(record_reference_ids(&json!(a.to_string())), vec![a]);
-        assert_eq!(
-            record_reference_ids(&json!([
-                a.to_string(),
-                "nope",
-                b.to_string(),
-                a.to_string()
-            ])),
-            vec![a, b, a]
-        );
-        assert!(record_reference_ids(&json!({"id": a.to_string()})).is_empty());
     }
 
     #[test]

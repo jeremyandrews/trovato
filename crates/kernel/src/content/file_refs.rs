@@ -121,6 +121,14 @@ pub(crate) fn file_field_ids(value: Option<&serde_json::Value>) -> Vec<Uuid> {
 /// The file ids one File field's value holds, one per stored value, in the
 /// field's order, repeats kept: what a page renders, a value at a time.
 pub(crate) fn file_field_values(value: Option<&serde_json::Value>) -> Vec<Uuid> {
+    uuid_values(value)
+}
+
+/// The uuids a reference field's value holds, one per stored value, in
+/// order, repeats kept: a uuid string, or an array of them, each trimmed.
+/// Anything else names nothing. File and `RecordReference` fields store their
+/// targets the same way.
+pub(crate) fn uuid_values(value: Option<&serde_json::Value>) -> Vec<Uuid> {
     let values: Vec<&serde_json::Value> = match value {
         Some(serde_json::Value::Array(values)) => values.iter().collect(),
         Some(value) => vec![value],

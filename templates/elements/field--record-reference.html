@@ -1,8 +1,9 @@
 {#
   A RecordReference field on an item page: each item it points at that the
-  viewer may view. An image media item shows its image, in the image style
-  the field's `settings.image_style` names, else the original. An item with
-  other files links each file by its name. Any other item links to its page.
+  viewer may view. Each file of the item is shown: an image as the image, in
+  the image style the field's `settings.image_style` names, else the
+  original, and any other file as a link named by its filename. An item with
+  no file the viewer may be served links to its page.
 
   Context: `field_name`, `label`, `image_style`, and `refs`, each
   `{id, title, type, url, files, image}`; see `referenced_items` in
@@ -11,8 +12,10 @@
 <div class="field field--record-reference field-{{ field_name }}"><strong class="field__label">{{ label }}:</strong>
 {%- for ref in refs %}
 <div class="field__item">
-{%- if ref.image %}<img src="{{ image_style_url(file=ref.image, style=image_style) }}" alt="{{ ref.image.alt }}" loading="lazy">
-{%- elif ref.files %}{% for file in ref.files %}<a href="{{ file.url }}" type="{{ file.mime }}">{{ file.filename }}</a>{% if not loop.last %}, {% endif %}{% endfor %}
+{%- if ref.files %}{% for file in ref.files %}
+{%- if file.mime is starting_with("image/") %}<img src="{{ image_style_url(file=file, style=image_style) }}" alt="{{ file.alt }}" loading="lazy">
+{%- else %}<a href="{{ file.url }}" type="{{ file.mime }}">{{ file.filename }}</a>
+{%- endif %}{% endfor %}
 {%- else %}<a href="{{ ref.url }}">{{ ref.title }}</a>
 {%- endif -%}
 </div>

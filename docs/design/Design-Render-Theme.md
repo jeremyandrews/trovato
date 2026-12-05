@@ -506,9 +506,13 @@ item the viewer may not view is left out altogether, files and all. The
 (what a media item's editors write), else the alt text on the file record,
 else the referenced item's title. `url` is the referenced item's
 `/item/{id}` page. The page loads every item its reference fields name in one
-statement (none when they are cached) and every file of the page and of those
-items in one lookup, so ten references cost what one does. A file record keeps
-no width or height, so an entry carries neither.
+statement (none when they are cached) and decides access for all of them as
+one batch: the stages are read once when more than one item is off Live, and
+the group facts in at most one query. Every file of the page and of those
+items then resolves in one lookup. The number of database statements does not
+grow with the number of references; `page_with_media_references` in the
+performance tests pins it for one and for ten published media items. A file
+record keeps no width or height, so an entry carries neither.
 
 `path` is the file's place in the file store. `image_style_url(file=f,
 style="thumbnail")` turns a file entry into the address of its derivative in
@@ -522,10 +526,10 @@ The image styles plugin must be enabled for the address to serve.
 The stock theme renders a `RecordReference` field through
 `elements/field--record-reference.html` (or
 `elements/field--record-reference--{field_name}.html` when a theme has one):
-an item with an image as an `<img>` with its alt text and `loading="lazy"`, in
-the image style the field's `settings.image_style` names, else the original;
-an item with other files as a link to each file named by its filename; any
-other item as a link to its page. A media image a site shows by hand:
+each file of the item, an image as an `<img>` with its alt text and
+`loading="lazy"`, in the image style the field's `settings.image_style` names,
+else the original, and any other file as a link named by its filename; an
+item with no file the viewer may be served as a link to its page. A media image a site shows by hand:
 
 ```html
 {% for media in referenced_items.field_media | default(value=[]) %}

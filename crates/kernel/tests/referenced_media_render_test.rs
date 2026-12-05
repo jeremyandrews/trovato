@@ -538,3 +538,140 @@ fn the_media_items_own_page_shows_its_file() {
         assert_no_id(&html, file_id, "file");
     });
 }
+
+/// A referenced media item holding both an image and a PDF shows both: the
+/// image, and the PDF as a link named by its filename.
+#[test]
+fn a_referenced_item_with_an_image_and_a_document_shows_both() {
+    run_test(async {
+        let app = shared_app().await;
+        let tag = suffix();
+        let media_type = format!("b459_bmedia_{tag}");
+        let page_type = format!("b459_bpage_{tag}");
+        cleanup_type(app, &media_type);
+        put_type(
+            app,
+            &media_type,
+            &[
+                FieldDefinition::new("field_file", FieldType::File),
+                FieldDefinition::new("field_document", FieldType::File),
+                FieldDefinition::new("field_alt_text", FieldType::Text { max_length: None }),
+            ],
+        )
+        .await;
+        put_page_type(app, &page_type, &media_type, None).await;
+
+        let (png_id, png_uri) =
+            upload(app, &format!("both-{tag}.png"), "image/png", &small_png()).await;
+        let pdf_name = format!("both-{tag}.pdf");
+        let (pdf_id, pdf_uri) = upload(app, &pdf_name, "application/pdf", &small_pdf()).await;
+        let alt = format!("Both alt {tag}");
+        let media_id = create_item(
+            app,
+            &media_type,
+            &format!("Both media {tag}"),
+            1,
+            serde_json::json!({
+                "field_file": png_id.to_string(),
+                "field_document": pdf_id.to_string(),
+                "field_alt_text": alt,
+            }),
+        )
+        .await;
+        let page_id = create_item(
+            app,
+            &page_type,
+            &format!("Both page {tag}"),
+            1,
+            serde_json::json!({ "field_media": media_id.to_string() }),
+        )
+        .await;
+
+        let (status, html) = get_anonymous(app, &format!("/item/{page_id}"), "b459_ref_both").await;
+        assert_eq!(status, StatusCode::OK, "{html}");
+        let storage = app.state.files().storage();
+        let images = images_of(&html, &storage.public_url(&png_uri));
+        assert_eq!(images.len(), 1, "the image is shown:\n{html}");
+        assert_eq!(attribute(images[0], "alt").as_deref(), Some(alt.as_str()));
+        assert_eq!(
+            links_to(&html, &storage.public_url(&pdf_uri)),
+            vec![pdf_name],
+            "the PDF is linked beside the image:\n{html}"
+        );
+    });
+}
+
+/// Deciding access for the items a page points at costs the same statements
+/// for two items off Live as for ten: the stages are read once for the
+/// batch, not once per item, and the group facts in at most one query. One
+/// item off Live reads only its own stage.
+///
+/// The items are never stored: each sits on a stage id no stage has, which
+/// makes the decision read the stage and deny, the case that read once per
+/// item.
+#[test]
+fn deciding_access_for_off_live_references_costs_the_same_for_two_and_ten() {
+    use std::sync::Arc;
+    use tracing_subscriber::layer::SubscriberExt;
+    use trovato_kernel::telemetry::RequestProfile;
+    use trovato_kernel::telemetry::profile;
+    use trovato_kernel::telemetry::query_listener::query_listener;
+    // The binary's one global subscriber: a scoped one can miss the first
+    // statement of a callsite whose interest was cached before it existed.
+    static SUBSCRIBER: std::sync::Once = std::sync::Once::new();
+    SUBSCRIBER.call_once(|| {
+        tracing::subscriber::set_global_default(
+            tracing_subscriber::registry().with(query_listener()),
+        )
+        .expect("the only subscriber in this binary");
+    });
+    run_test(async {
+        let app = shared_app().await;
+        let off_live = |n: usize| -> Vec<trovato_kernel::models::Item> {
+            (0..n)
+                .map(|i| trovato_kernel::models::Item {
+                    id: Uuid::now_v7(),
+                    current_revision_id: None,
+                    item_type: "b459_off_live".to_string(),
+                    title: format!("Off Live {i}"),
+                    author_id: Uuid::now_v7(),
+                    status: 1,
+                    created: 0,
+                    changed: 0,
+                    promote: 0,
+                    sticky: 0,
+                    fields: serde_json::json!({}),
+                    stage_id: Uuid::now_v7(),
+                    language: "en".to_string(),
+                    item_group_id: Uuid::now_v7(),
+                    retention_days: None,
+                    comment_mode: None,
+                })
+                .collect()
+        };
+        let viewer = UserContext::anonymous();
+        let count = |items: Vec<trovato_kernel::models::Item>| {
+            let viewer = viewer.clone();
+            async move {
+                let profile = Arc::new(RequestProfile::new(None, false));
+                let visible = profile::scope(
+                    profile.clone(),
+                    app.state.items().filter_viewable(items, &viewer, "view"),
+                )
+                .await;
+                assert!(visible.is_empty(), "an item on a missing stage is denied");
+                profile.snapshot().queries
+            }
+        };
+        // Warm whatever the first decision loads once (the group types).
+        count(off_live(3)).await;
+        let one = count(off_live(1)).await;
+        let two = count(off_live(2)).await;
+        let ten = count(off_live(10)).await;
+        assert_eq!(
+            two, ten,
+            "two and ten items off Live cost the same statements"
+        );
+        assert!(one <= two, "one item off Live costs {one}, two cost {two}");
+    });
+}
