@@ -160,7 +160,22 @@ async fn post_as_bundle(app: &TestApp, path: &str, body: &Value) -> (StatusCode,
 }
 
 async fn send(app: &TestApp, path: &str, body: &Value, browser: bool) -> (StatusCode, Value) {
+    send_from(app, path, body, browser, None).await
+}
+
+/// [`send`] from the client address `ip`, so a test can spend a rate bucket of
+/// its own.
+async fn send_from(
+    app: &TestApp,
+    path: &str,
+    body: &Value,
+    browser: bool,
+    ip: Option<&str>,
+) -> (StatusCode, Value) {
     let mut request = Request::post(path).header(header::CONTENT_TYPE, "application/json");
+    if let Some(ip) = ip {
+        request = request.header("x-forwarded-for", ip);
+    }
     if browser {
         request = request.header("sec-fetch-dest", "empty");
     }
@@ -176,8 +191,8 @@ async fn send(app: &TestApp, path: &str, body: &Value, browser: bool) -> (Status
     (status, value)
 }
 
-/// Every field the fixture names is in `actual` with the same JSON type; arrays
-/// compare their first element.
+/// Every field the fixture names is in `actual` with the same JSON type; a
+/// non empty array has every element in the shape of the fixture's first.
 fn assert_shape(actual: &Value, expected: &Value, at: &str) {
     match (actual, expected) {
         (Value::Object(a), Value::Object(e)) => {
@@ -189,8 +204,11 @@ fn assert_shape(actual: &Value, expected: &Value, at: &str) {
             }
         }
         (Value::Array(a), Value::Array(e)) => {
-            if let (Some(a0), Some(e0)) = (a.first(), e.first()) {
-                assert_shape(a0, e0, &format!("{at}[0]"));
+            if let Some(e0) = e.first() {
+                assert!(!a.is_empty(), "{at} is empty, the fixture has elements");
+                for (i, item) in a.iter().enumerate() {
+                    assert_shape(item, e0, &format!("{at}[{i}]"));
+                }
             }
         }
         (Value::String(_), Value::String(_))
@@ -424,5 +442,182 @@ fn a_followup_with_only_excerpts_in_its_last_turn_is_refused() {
         .await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
         assert!(stub.bodies().is_empty());
+    });
+}
+
+/// Take `use ai` from the anonymous role until the test's cleanup returns it.
+async fn revoke_anonymous_use_ai(app: &'static TestApp) {
+    let role = trovato_kernel::models::role::well_known::ANONYMOUS_ROLE_ID;
+    sqlx::query("DELETE FROM role_permissions WHERE role_id = $1 AND permission = 'use ai'")
+        .bind(role)
+        .execute(&app.db)
+        .await
+        .unwrap();
+    app.state.permissions().invalidate_all();
+    common::defer_cleanup(move || async move {
+        sqlx::query(
+            "INSERT INTO role_permissions (role_id, permission) VALUES ($1, 'use ai') \
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(role)
+        .execute(&app.db)
+        .await
+        .unwrap();
+        app.state.permissions().invalidate_all();
+    });
+}
+
+/// A visitor without `use ai` degrades for the bundle and stays 401 for others.
+#[test]
+fn a_missing_use_ai_degrades_for_the_bundle_and_stays_401_for_others() {
+    run_test(async {
+        let app = shared_app().await;
+        let stub = ready(app, SearchSettings::default()).await;
+        revoke_anonymous_use_ai(app).await;
+        let id = make_item(app, "Contract title", "Server side evidence").await;
+        let url = format!("https://example.test/item/{id}");
+        for (path, req) in [
+            ("expand", "expand.request.json"),
+            ("summarize", "summarize.request.json"),
+            ("followup", "followup.request.json"),
+        ] {
+            let route = format!("/api/v1/search/{path}");
+            let request = request_fixture(req, &url);
+            let (status, body) = post_as_bundle(app, &route, &request).await;
+            assert_eq!(status, StatusCode::OK, "{path}: {body}");
+            assert_eq!(body["degraded"], true, "{path}: {body}");
+            assert_eq!(
+                body["degraded_reason"], "permission_denied",
+                "{path}: {body}"
+            );
+            let (status, _) = send(app, &route, &request, false).await;
+            assert_eq!(
+                status,
+                StatusCode::UNAUTHORIZED,
+                "{path} for another client"
+            );
+        }
+        assert!(stub.bodies().is_empty(), "nothing was sent");
+    });
+}
+
+/// A spent endpoint rate bucket is refused by the middleware before any
+/// handler runs: the bundle still gets its degraded answer, and any other
+/// client the 429.
+#[test]
+fn a_spent_rate_bucket_degrades_for_the_bundle_and_stays_429_for_others() {
+    run_test(async {
+        let app: &'static TestApp = Box::leak(Box::new(TestApp::with_rate_limits(|_| {}).await));
+        // Stages off, so a request that reaches the handler never calls the
+        // provider; the bucket still counts it.
+        let settings = SearchSettings {
+            expand: false,
+            summarize: false,
+            followup: false,
+            ..SearchSettings::default()
+        };
+        let stub = ready(app, settings).await;
+        let id = make_item(app, "Contract title", "Server side evidence").await;
+        let url = format!("https://example.test/item/{id}");
+        for (path, req) in [
+            ("expand", "expand.request.json"),
+            ("summarize", "summarize.request.json"),
+            ("followup", "followup.request.json"),
+        ] {
+            let route = format!("/api/v1/search/{path}");
+            let mut request = request_fixture(req, &url);
+            if path == "expand" {
+                request["query"] = Value::String("rust async".to_string());
+            }
+            let ip = common::test_ip_for(&Uuid::now_v7().to_string());
+            let mut limited = None;
+            for _ in 0..200 {
+                let (status, body) = send_from(app, &route, &request, true, Some(&ip)).await;
+                assert_eq!(status, StatusCode::OK, "{path}: {body}");
+                if body["degraded_reason"] == "rate_limited" {
+                    limited = Some(body);
+                    break;
+                }
+                assert_eq!(body["degraded_reason"], "disabled", "{path}: {body}");
+            }
+            let body = limited.unwrap_or_else(|| panic!("{path}: the bucket never filled"));
+            assert_shape(
+                &body,
+                &fixture(&format!("{path}.degraded.response.json")),
+                path,
+            );
+            if path == "expand" {
+                assert_eq!(body["terms"][0], "rust async", "{body}");
+            }
+            let (status, _) = send_from(app, &route, &request, false, Some(&ip)).await;
+            assert_eq!(
+                status,
+                StatusCode::TOO_MANY_REQUESTS,
+                "{path} for another client"
+            );
+        }
+        assert!(stub.bodies().is_empty());
+    });
+}
+
+/// The current question's own results are not crowded out by the opening
+/// turn's when the quota is small.
+#[test]
+fn a_followup_prefers_the_current_turns_results_within_the_quota() {
+    run_test(async {
+        let app = shared_app().await;
+        let settings = SearchSettings {
+            ai_summary_top_n: 1,
+            ..SearchSettings::default()
+        };
+        let stub = ready(app, settings).await;
+        let first = make_item(app, "First", "Opening evidence").await;
+        let second = make_item(app, "Second", "Current evidence").await;
+        let (status, body) = post_as_bundle(
+            app,
+            "/api/v1/search/followup",
+            &serde_json::json!({"messages": [
+                {"role": "user", "content": format!("rust\n\nSearch result excerpts:\n/item/{first}")},
+                {"role": "assistant", "content": "A short summary."},
+                {"role": "user", "content": format!("Tell me more\n\nAdditional search results for this follow-up:\n/item/{second}")},
+            ]}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let prompt = stub.bodies()[0]["messages"][0]["content"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(prompt.contains("Current evidence"), "{prompt}");
+        assert!(!prompt.contains("Opening evidence"), "{prompt}");
+    });
+}
+
+/// A question that names `results` itself is sent whole, even when it holds
+/// the bundle's excerpt marker.
+#[test]
+fn an_explicit_results_followup_keeps_its_question_whole() {
+    run_test(async {
+        let app = shared_app().await;
+        let stub = ready(app, SearchSettings::default()).await;
+        let id = make_item(app, "Contract title", "Server side evidence").await;
+        let question = "What does this mean?\n\nSearch result excerpts:\nthe pasted passage";
+        let (status, body) = send(
+            app,
+            "/api/v1/search/followup",
+            &serde_json::json!({
+                "messages": [{"role": "user", "content": question}],
+                "results": [{"url": format!("/item/{id}")}],
+            }),
+            false,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let prompt = stub.bodies()[0]["messages"][0]["content"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(prompt.contains("the pasted passage"), "{prompt}");
+        assert!(prompt.contains("Server side evidence"), "{prompt}");
     });
 }

@@ -465,14 +465,20 @@ bundle sends no `results` array.
   resolve to an item the viewer may see adds nothing.
 - Every response also carries the bundle's fields: `expand_primary_weight` on
   expand, `remaining` on follow up. The fork ignores both.
-- **Degraded answers.** The bundle's `fetch` is the one caller that is a
-  browser `fetch`, which sends `Sec-Fetch-Dest: empty`; the three requests are
-  otherwise identical to a script's. For such a request, a refusal that means
+- **Degraded answers.** The bundle sends nothing that tells its request from
+  any other browser `fetch` (a `Content-Type` and the body, no marker header), so
+  the kernel treats a request that sends `Sec-Fetch-Dest: empty` (every
+  browser `fetch` and XHR) as the bundle's. A same origin script that is not
+  the bundle gets the degraded body too; a script outside a browser does not.
+  For such a request, a refusal that means
   "this stage cannot answer" is HTTP 200 with the degraded body above and a
   `degraded_reason` of `disabled` (stage off, was 404), `permission_denied`
   (was 401 or 403), `rate_limited` (a spent token budget, was 429) or
-  `ai_error` (no provider or a provider failure, was 503). Every other client,
-  and every 400, keeps its status. Follow up degrades to
+  `ai_error` (no provider or a provider failure, was 503). Every client that is not a browser
+  fetch, and every 400, keeps its status. The same holds when the rate limit
+  middleware refuses the request before a handler runs: a spent bucket is
+  `rate_limited` and HTTP 200 for a browser fetch, and the 429 with
+  `Retry-After` for the rest. Follow up degrades to
   `{response: "", remaining: 0, degraded, degraded_reason}`, which the bundle
   reads as "No response available." rather than an error banner.
 - The fork in `static/js/scolta.js` is a browser `fetch` too, so its reader turns a
