@@ -4407,6 +4407,8 @@ pub(crate) const GATHER_DENIED_TABLES: &[&str] = &[
     "webhook_delivery",
     // Job payloads, which carry whatever a plugin queued.
     "plugin_queue",
+    // Queued imports (B458): their errors quote the import file's content.
+    "import_job",
 ];
 
 /// Whether a gather route pattern (`/topics/{slug}`) matches `path`.

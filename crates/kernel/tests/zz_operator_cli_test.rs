@@ -2261,3 +2261,189 @@ async fn queue_runner_disable_works_with_a_legacy_cycle() {
         "read as the nearest allowed cycle"
     );
 }
+
+// =============================================================================
+// trovato import: inside the running server (B458)
+// =============================================================================
+
+fn import_item_line(id: Uuid, title: &str) -> String {
+    format!(
+        "{}\n",
+        serde_json::json!({
+            "type": "item", "id": id, "item_type": "page", "title": title,
+            "author_id": Uuid::nil(), "created": 1_388_534_400, "changed": 1_451_606_400
+        })
+    )
+}
+
+async fn item_title(pool: &PgPool, id: Uuid) -> Option<String> {
+    sqlx::query_scalar("SELECT title FROM item WHERE id = $1")
+        .bind(id)
+        .fetch_optional(pool)
+        .await
+        .unwrap()
+}
+
+/// With no server, `trovato import` imports in its own process and says so;
+/// with one serving the site, it hands the file to that server, waits, and
+/// prints the same result, exiting nonzero when a line fails.
+#[tokio::test]
+async fn import_runs_inside_a_running_server_and_in_process_without_one() {
+    // An import bumps every cache kind: see CLEARING.
+    let _serial = CLEARING.lock().await;
+    let db = migrated("cli_import_server").await;
+    sqlx::query(
+        "INSERT INTO site_config (tenant_id, key, value) \
+         VALUES ($1, 'installed', 'true'::jsonb) \
+         ON CONFLICT (tenant_id, key) DO UPDATE SET value = EXCLUDED.value",
+    )
+    .bind(trovato_kernel::models::tenant::DEFAULT_TENANT_ID)
+    .execute(db.pool())
+    .await
+    .unwrap();
+
+    // No server: in this process, as before.
+    let alone = Uuid::now_v7();
+    let ran = run(
+        &db.url(),
+        &["import", "-"],
+        &import_item_line(alone, "B458 alone"),
+    )
+    .await;
+    assert_eq!(ran.code, Some(0), "{}", ran.all());
+    assert!(
+        ran.stdout
+            .contains("No server is running for this site; importing in this process."),
+        "{}",
+        ran.all()
+    );
+    assert!(
+        ran.stdout.contains("Imported 1 records from -:"),
+        "{}",
+        ran.all()
+    );
+    assert_eq!(
+        item_title(db.pool(), alone).await.as_deref(),
+        Some("B458 alone")
+    );
+
+    let server = Server::start(&db.url()).await;
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !trovato_kernel::import::job::server_present(db.pool())
+        .await
+        .unwrap()
+    {
+        assert!(
+            Instant::now() < deadline,
+            "the server never said it was there"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    // The command and the server share the site's file storage.
+    let uploads = server._work.0.join("uploads");
+    let uploads = uploads.to_str().unwrap();
+    let env = [("UPLOADS_DIR", uploads)];
+
+    let served = Uuid::now_v7();
+    let ran = run_with_env(
+        &db.url(),
+        &["import", "-"],
+        &import_item_line(served, "B458 served"),
+        &env,
+    )
+    .await;
+    assert_eq!(ran.code, Some(0), "{}", ran.all());
+    assert!(
+        ran.stdout
+            .contains("Handed to the running server as import job"),
+        "{}",
+        ran.all()
+    );
+    assert!(
+        ran.stdout.contains("Imported 1 records from -:"),
+        "{}",
+        ran.all()
+    );
+    assert!(
+        ran.stdout
+            .contains("  item: 1 created, 0 updated, 0 unchanged, 0 deleted"),
+        "{}",
+        ran.all()
+    );
+    assert_eq!(
+        item_title(db.pool(), served).await.as_deref(),
+        Some("B458 served")
+    );
+
+    // A failing line: nonzero, the line named, nothing written.
+    let rolled_back = Uuid::now_v7();
+    let bad = format!(
+        "{}{}\n",
+        import_item_line(rolled_back, "B458 rolled back"),
+        serde_json::json!({"type": "no_such_record_type", "id": Uuid::now_v7()})
+    );
+    let ran = run_with_env(&db.url(), &["import", "-"], &bad, &env).await;
+    assert_ne!(ran.code, Some(0), "{}", ran.all());
+    assert!(ran.stderr.contains("line 2:"), "{}", ran.all());
+    assert!(
+        ran.stderr.contains("(nothing was imported)"),
+        "{}",
+        ran.all()
+    );
+    assert_eq!(item_title(db.pool(), rolled_back).await, None);
+
+    // A dry run: reported, nothing written.
+    let dry = Uuid::now_v7();
+    let ran = run_with_env(
+        &db.url(),
+        &["import", "-", "--dry-run"],
+        &import_item_line(dry, "B458 dry"),
+        &env,
+    )
+    .await;
+    assert_eq!(ran.code, Some(0), "{}", ran.all());
+    assert!(
+        ran.stdout.contains("Would import 1 records from -:"),
+        "{}",
+        ran.all()
+    );
+    assert!(
+        ran.stdout.contains("1 change(s), none written."),
+        "{}",
+        ran.all()
+    );
+    assert_eq!(item_title(db.pool(), dry).await, None);
+
+    // `--in-process` runs here even with the server there.
+    let forced = Uuid::now_v7();
+    let ran = run(
+        &db.url(),
+        &["import", "-", "--in-process"],
+        &import_item_line(forced, "B458 forced"),
+    )
+    .await;
+    assert_eq!(ran.code, Some(0), "{}", ran.all());
+    assert!(!ran.stdout.contains("Handed to"), "{}", ran.all());
+    assert!(
+        !ran.stdout.contains("No server is running"),
+        "{}",
+        ran.all()
+    );
+    assert_eq!(
+        item_title(db.pool(), forced).await.as_deref(),
+        Some("B458 forced")
+    );
+
+    // No upload is left behind.
+    let left: Vec<_> = std::fs::read_dir(uploads)
+        .map(|dir| {
+            dir.filter_map(Result::ok)
+                .map(|e| e.file_name().to_string_lossy().to_string())
+                .filter(|name| name.starts_with(".trovato-import-"))
+                .collect()
+        })
+        .unwrap_or_default();
+    assert!(left.is_empty(), "uploads left behind: {left:?}");
+
+    server.stop().await;
+}
