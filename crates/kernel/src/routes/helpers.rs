@@ -313,7 +313,7 @@ pub async fn inject_site_context_for(
 
     // RSS autodiscovery. Resolved at startup, so this is a slice read rather
     // than a scan of the gather registry per render.
-    context.insert("feeds", state.feed_links());
+    context.insert("feeds", &state.feeds().links);
 
     // Language context variables.
     //

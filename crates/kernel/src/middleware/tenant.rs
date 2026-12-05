@@ -86,23 +86,30 @@ impl TenantResolution {
 /// `parking_lot::RwLock`'s uncontended read path costs the same in practice).
 #[derive(Default)]
 pub struct TenantDirectory {
-    map: parking_lot::RwLock<Arc<HashMap<String, TenantContext>>>,
+    map: parking_lot::RwLock<Arc<Directory>>,
+}
+
+/// One snapshot of `tenant_domain`, published whole so a reader never sees a
+/// host routed to a blog whose address is not there yet, and two reloads
+/// never leave the two halves from different snapshots.
+#[derive(Default)]
+struct Directory {
+    hosts: HashMap<String, TenantContext>,
     /// Each blog's address host (hosted tenancy part 5): its primary domain,
     /// or its first domain (oldest, then by name) when none is primary.
-    /// Rebuilt with `map`, from the same statement.
-    addresses: parking_lot::RwLock<Arc<HashMap<uuid::Uuid, Arc<str>>>>,
+    addresses: HashMap<uuid::Uuid, Arc<str>>,
 }
 
 impl TenantDirectory {
     /// The tenant routed to `hostname`, an already-[`normalize_host`]-ed
     /// value. `None` for a host this directory has never heard of.
     pub fn lookup(&self, hostname: &str) -> Option<TenantContext> {
-        self.map.read().get(hostname).cloned()
+        self.map.read().hosts.get(hostname).cloned()
     }
 
     /// Whether `hostname` is routed to any tenant, without cloning anything.
     pub fn contains(&self, hostname: &str) -> bool {
-        self.map.read().contains_key(hostname)
+        self.map.read().hosts.contains_key(hostname)
     }
 
     /// The host `tenant`'s own absolute URLs name: its primary domain, or
@@ -110,17 +117,17 @@ impl TenantDirectory {
     /// with no domain (the default tenant, a blog not loaded yet). A
     /// reference count, no allocation.
     pub fn address_of(&self, tenant: uuid::Uuid) -> Option<Arc<str>> {
-        self.addresses.read().get(&tenant).cloned()
+        self.map.read().addresses.get(&tenant).cloned()
     }
 
     /// How many hostnames are currently routed, for tests and diagnostics.
     pub fn len(&self) -> usize {
-        self.map.read().len()
+        self.map.read().hosts.len()
     }
 
     /// Whether the directory holds no hostnames at all.
     pub fn is_empty(&self) -> bool {
-        self.map.read().is_empty()
+        self.map.read().hosts.is_empty()
     }
 
     /// Rebuild the map from `tenant_domain`, swapping it in behind the lock.
@@ -152,11 +159,15 @@ impl TenantDirectory {
                 )
             })
             .collect();
-        // The old maps are taken out under the write lock and dropped after
+        // The old snapshot is taken out under the write lock and dropped after
         // it is released, so readers never wait on freeing every old entry.
-        let old = std::mem::replace(&mut *self.map.write(), Arc::new(map));
-        drop(old);
-        let old = std::mem::replace(&mut *self.addresses.write(), Arc::new(addresses));
+        let old = std::mem::replace(
+            &mut *self.map.write(),
+            Arc::new(Directory {
+                hosts: map,
+                addresses,
+            }),
+        );
         drop(old);
         Ok(())
     }

@@ -109,18 +109,6 @@ struct TranslationRow {
     language: String,
 }
 
-/// The site's base URL with any trailing slash removed.
-///
-/// Every path this module emits already starts with `/`, so a `SITE_URL` stored
-/// as `https://example.com/` would otherwise produce `https://example.com//blog`
-/// — a different URL to a crawler, and a duplicate of one it already has.
-/// What [`crate::state::AppState::base_url`] gives a single site; kept for the tests that
-/// pin that rule.
-#[cfg(test)]
-pub(crate) fn canonical_base(site_url: &str) -> &str {
-    site_url.trim_end_matches('/')
-}
-
 /// One `<url>` entry, rendered.
 ///
 /// `alternates` is empty for a page that exists in one language: a lone
@@ -491,16 +479,11 @@ mod tests {
     /// `https://example.com//blog` is a different URL to a crawler.
     #[test]
     fn the_base_url_never_doubles_the_slash() {
-        assert_eq!(
-            canonical_base("https://example.com/"),
-            "https://example.com"
-        );
-        assert_eq!(canonical_base("https://example.com"), "https://example.com");
-        assert_eq!(
-            canonical_base("https://example.com/sub/"),
-            "https://example.com/sub"
-        );
-        let entry = render_url_entry(canonical_base("https://example.com/"), "/blog", "", &[]);
+        // The base a single site's sitemap is rendered under
+        // (`AppState::base_url` outside a blog).
+        let base = |site_url| crate::tenant_scope::base_url_for(site_url, None);
+        assert_eq!(base("https://example.com/sub/"), "https://example.com/sub");
+        let entry = render_url_entry(&base("https://example.com/"), "/blog", "", &[]);
         assert!(
             entry.contains("<loc>https://example.com/blog</loc>"),
             "got {entry}"

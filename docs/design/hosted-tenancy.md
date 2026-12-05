@@ -986,17 +986,29 @@ gathers (`gather_query.tenant_id`).
 
 A blog's own gather whose routes collide with another route in its blog's
 router is left out of that router and logged; it never stops another
-audience's routes from building, nor the server from starting. In `host`
-mode no router holds two blogs' own gathers.
+audience's routes from building, nor the server from starting. A blog's own
+gather that asks for a path a shared gather serves (a route, a feed, its
+Atom path) is left out the same way, so a blog never takes over a shared
+route on its host. In `host` mode no router holds two blogs' own gathers.
+The feed autodiscovery links and the plan argument pages advertise from
+(`AppState::feeds`) are settled per audience from the same gathers and
+swapped in with the routers, where they used to be settled once at
+startup from every gather. A live route's response carries the template
+it matched (`routes::live::LiveRoute`), which the request metrics and trace
+span read, since outside the kernel router it is only the fallback. The
+domain directory publishes its host map and its address map as one
+snapshot. `gather_query` joins the tables a plugin's own SQL is refused
+over on a blog host (`tenant_scope::BLOG_TAGGED_TABLES`).
 
 **Left for later.** Group invitation mail and the `full_html` form action
 origin still name the network. Passkeys on blog hosts. Two blogs cannot
 each own a gather with the same query id. Because the live routes sit in
 the kernel router's fallback: a kernel route with a parameter now answers a
 path a static gather or plugin route used to win (`/users/featured`), a
-live route at a kernel path with another method gets the kernel's `405`,
-request metrics record `<fallback>` rather than the live route's template,
-and a language prefixed path reaches a gather route before an alias of the
+live route at a kernel path with another method gets the kernel's `405`
+(putting both in one router would move every kernel route behind the
+fallback, where `check_redirect`'s `/user` guard no longer sees the
+matched route), and a language prefixed path reaches a gather route before an alias of the
 same path. A gather save rebuilds every blog's router on the request; at
 many blogs owning gathers, rebuilding only the changed blog's router would
 cap that.

@@ -70,7 +70,11 @@ API routes and owned vocabulary routes are rebuilt when a gather is saved
 or deleted on any server, so a new route or feed serves without a restart:
 at once on the server that saved it, within one cache poll (250 ms) on the
 others, and within one gather reload (`CACHE_TTL_GATHER_QUERIES`) for a row
-written straight to the table.
+written straight to the table. A server still running the previous release
+does not know which blog owns a gather and serves every gather on every blog
+(each listing its own content): during a rolling deploy, or after rolling
+back, do not save gathers on a blog's host until every server runs this
+release, or keep `host` mode off until then.
 
 What each cache, Redis key family, plugin storage call and job is:
 

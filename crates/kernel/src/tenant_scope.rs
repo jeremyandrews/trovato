@@ -147,10 +147,11 @@ pub const PER_BLOG_TABLES: &[&str] = &[
 
 /// Kernel tables whose rows name their blog in `tenant_id` but which no
 /// plugin reads by blog: the job queue (`NULL` for a network wide job) and
-/// the settings revisions. A plugin's own SQL over them names no blog, so
-/// on a blog host it is refused, as over [`PER_BLOG_TABLES`]; a plugin
-/// reaches its jobs through the `queue` host interface.
-pub const BLOG_TAGGED_TABLES: &[&str] = &["plugin_queue", "config_revision"];
+/// the settings revisions, and the gather definitions (`NULL` for a shared
+/// gather, hosted tenancy part 5). A plugin's own SQL over them names no
+/// blog, so on a blog host it is refused, as over [`PER_BLOG_TABLES`]; a
+/// plugin reaches its jobs through the `queue` host interface.
+pub const BLOG_TAGGED_TABLES: &[&str] = &["plugin_queue", "config_revision", "gather_query"];
 
 /// Whether a plugin's own SQL over `table` is refused on a blog host: a
 /// per blog table ([`PER_BLOG_TABLES`]) or one whose rows name their blog
@@ -253,6 +254,11 @@ pub fn base_url_for<'a>(site_url: &'a str, address: Option<&str>) -> std::borrow
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_plugins_sql_over_blog_owned_gathers_is_refused_on_a_blog_host() {
+        assert!(is_refused_on_blog_host("gather_query"));
+    }
 
     #[test]
     fn the_default_tenants_base_url_is_exactly_site_url() {

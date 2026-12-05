@@ -162,7 +162,7 @@ pub async fn track_request_timing(
         .extensions()
         .get::<MatchedPath>()
         .map(|m| m.as_str().to_string());
-    let route_label = route.as_deref().unwrap_or(UNMATCHED_ROUTE);
+    let mut route_label = route.as_deref().unwrap_or(UNMATCHED_ROUTE);
 
     let profile = Arc::new(RequestProfile::new(
         Some(state.metrics().clone()),
@@ -192,6 +192,20 @@ pub async fn track_request_timing(
     let elapsed_ms = elapsed.as_millis();
     let snapshot = profile.snapshot();
     let status = response.status().as_u16();
+    // A live route (a feed, a gather route, a plugin API route) is matched
+    // inside the kernel router's fallback, and says which on its response.
+    let live = response
+        .extensions()
+        .get::<crate::routes::live::LiveRoute>()
+        .map(|live| live.0.as_str().to_string());
+    if route.is_none()
+        && let Some(live) = live.as_deref()
+    {
+        route_label = live;
+        span.record("http.route", live);
+        let name = format!("{method} {live}");
+        span.record("otel.name", name.as_str());
+    }
 
     span.record("http.response.status_code", status);
     span.record("trovato.db.queries", snapshot.queries);

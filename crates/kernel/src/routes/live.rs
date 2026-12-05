@@ -244,6 +244,140 @@ fn build_tolerant(
     build(&kept)
 }
 
+/// The gathers each audience is built from: the shared ones, and each
+/// blog's own. A blog's own gather that claims a path a shared gather already
+/// claims (a route, a feed or its Atom path) is left out and logged, so a blog
+/// never takes over a shared route on its host, whatever the query ids.
+struct Audiences {
+    shared: Vec<GatherQuery>,
+    owned: BTreeMap<Uuid, Vec<GatherQuery>>,
+}
+
+impl Audiences {
+    fn of(gather: &crate::gather::GatherService) -> Self {
+        let mut shared: Vec<GatherQuery> = Vec::new();
+        let mut owned: BTreeMap<Uuid, Vec<GatherQuery>> = BTreeMap::new();
+        for (query, owner) in gather.all_queries_with_owners() {
+            match owner {
+                Some(owner) => owned.entry(owner).or_default().push(query),
+                None => shared.push(query),
+            }
+        }
+        let taken: std::collections::HashSet<String> =
+            shared.iter().flat_map(claimed_paths).collect();
+        for (tenant, own) in &mut owned {
+            own.retain(|query| {
+                let clash = claimed_paths(query).into_iter().find(|p| taken.contains(p));
+                if let Some(path) = &clash {
+                    tracing::error!(
+                        query_id = %query.query_id,
+                        blog = %tenant,
+                        path = %path,
+                        "not routing a blog's gather at a path a shared gather serves; \
+                         change its paths"
+                    );
+                }
+                clash.is_none()
+            });
+        }
+        owned.retain(|_, own| !own.is_empty());
+        Self { shared, owned }
+    }
+}
+
+/// The paths `query` asks to be served at: its routes, its feed and the
+/// feed's Atom path.
+fn claimed_paths(query: &GatherQuery) -> Vec<String> {
+    let mut paths: Vec<String> = query
+        .display
+        .routes
+        .iter()
+        .map(|r| r.path.clone())
+        .collect();
+    if let Some(feed) = &query.display.feed {
+        paths.push(feed.path.clone());
+        if let Some(atom) = super::feed::atom_path(&feed.path) {
+            paths.push(atom);
+        }
+    }
+    paths
+}
+
+fn is_host_mode(state: &AppState) -> bool {
+    matches!(
+        state.runtime().tenant_resolution,
+        crate::middleware::TenantResolution::Host
+    )
+}
+
+/// The feeds one audience serves, for the pages it renders: the
+/// autodiscovery links of every page and the plan a page with an argument
+/// advertises from.
+#[derive(Debug, Default)]
+pub struct FeedAdverts {
+    /// The `<link rel="alternate">` feeds every page advertises.
+    pub links: Vec<super::feed::FeedLink>,
+    /// Which feed serves which path.
+    pub plan: super::feed::FeedPlan,
+}
+
+impl FeedAdverts {
+    fn of(queries: &[GatherQuery]) -> Arc<Self> {
+        let plan = super::feed::plan_feeds(queries);
+        let links = super::feed::feed_links_in(&plan, queries);
+        Arc::new(Self { links, plan })
+    }
+}
+
+/// [`FeedAdverts`] for each audience the live routes serve (see the module
+/// docs), from the same gathers as the routers.
+#[derive(Debug, Default)]
+pub struct FeedAudiences {
+    unscoped: Arc<FeedAdverts>,
+    shared: Arc<FeedAdverts>,
+    blogs: HashMap<Uuid, Arc<FeedAdverts>>,
+}
+
+impl FeedAudiences {
+    /// The feeds of each audience of `gather`'s registry. In `host` mode no
+    /// set mixes two blogs' own gathers.
+    pub fn from_gather(gather: &crate::gather::GatherService, host_mode: bool) -> Self {
+        Self::of(&Audiences::of(gather), host_mode)
+    }
+
+    fn of(audiences: &Audiences, host_mode: bool) -> Self {
+        let shared = FeedAdverts::of(&audiences.shared);
+        let mut every = audiences.shared.clone();
+        let mut blogs = HashMap::with_capacity(audiences.owned.len());
+        for (tenant, own) in &audiences.owned {
+            if !host_mode {
+                every.extend(own.iter().cloned());
+            }
+            let mut queries = audiences.shared.clone();
+            queries.extend(own.iter().cloned());
+            blogs.insert(*tenant, FeedAdverts::of(&queries));
+        }
+        let unscoped = if host_mode || audiences.owned.is_empty() {
+            Arc::clone(&shared)
+        } else {
+            FeedAdverts::of(&every)
+        };
+        Self {
+            unscoped,
+            shared,
+            blogs,
+        }
+    }
+
+    /// The feeds for `tenant` (`None` outside a `host` scope).
+    pub fn for_tenant(&self, tenant: Option<Uuid>) -> Arc<FeedAdverts> {
+        Arc::clone(match tenant {
+            None => &self.unscoped,
+            Some(tenant) => self.blogs.get(&tenant).unwrap_or(&self.shared),
+        })
+    }
+}
+
 fn build_set(
     state: &AppState,
     kernel: &Router,
@@ -251,48 +385,33 @@ fn build_set(
 ) -> anyhow::Result<(RouteSet, u64)> {
     let fingerprint = fingerprint(state);
     let menus: Vec<_> = state.menu_registry().all().cloned().collect();
-    let mut shared: Vec<GatherQuery> = Vec::new();
-    let mut owned: BTreeMap<Uuid, Vec<GatherQuery>> = BTreeMap::new();
-    for (query, owner) in state.gather().all_queries_with_owners() {
-        match owner {
-            Some(owner) => owned.entry(owner).or_default().push(query),
-            None => shared.push(query),
-        }
-    }
-    let build =
-        |queries: &[GatherQuery]| build_router(state, kernel, gather_routes, queries, &menus);
-    let shared_router = build(&shared)?;
-    if owned.is_empty() {
-        return Ok((
-            RouteSet {
-                unscoped: shared_router.clone(),
-                shared: shared_router,
-                blogs: HashMap::new(),
-            },
-            fingerprint,
-        ));
-    }
+    let audiences = Audiences::of(state.gather());
     // In `host` mode every request is scoped, so the router of every gather
     // would never be read: the shared one stands in for it, and two blogs'
     // own gathers are never built into one router.
-    let host_mode = matches!(
-        state.runtime().tenant_resolution,
-        crate::middleware::TenantResolution::Host
-    );
+    let host_mode = is_host_mode(state);
+    let build =
+        |queries: &[GatherQuery]| build_router(state, kernel, gather_routes, queries, &menus);
+    let shared_router = build_tolerant(&build, &[], audiences.shared.clone(), "shared gathers")?;
     let mut every = Vec::new();
-    let mut blogs = HashMap::with_capacity(owned.len());
-    for (tenant, own) in owned {
+    let mut blogs = HashMap::with_capacity(audiences.owned.len());
+    for (tenant, own) in &audiences.owned {
         if !host_mode {
             every.extend(own.iter().cloned());
         }
         let audience = format!("blog {tenant}");
-        blogs.insert(tenant, build_tolerant(&build, &shared, own, &audience)?);
+        blogs.insert(
+            *tenant,
+            build_tolerant(&build, &audiences.shared, own.clone(), &audience)?,
+        );
     }
-    let unscoped = if host_mode {
+    let unscoped = if host_mode || audiences.owned.is_empty() {
         shared_router.clone()
     } else {
-        build_tolerant(&build, &shared, every, "every gather")?
+        build_tolerant(&build, &audiences.shared, every, "every gather")?
     };
+    // The pages advertise exactly the feeds these routers serve.
+    state.set_feeds(FeedAudiences::of(&audiences, host_mode));
     Ok((
         RouteSet {
             unscoped,
@@ -331,6 +450,13 @@ fn build_router(
             .unwrap_or_else(|| "overlapping routes".to_string());
         anyhow::anyhow!("gather, feed and plugin routes overlap: {message}")
     })?;
+    // The route template a live route matched, for the request metrics and
+    // trace span outside, which see only the kernel router's fallback.
+    let live = if live.has_routes() {
+        live.route_layer(axum::middleware::from_fn(record_live_route))
+    } else {
+        live
+    };
     // Where an alias is forwarded: the kernel's routes, then these.
     let forwarded = Arc::new(
         kernel
@@ -347,4 +473,22 @@ fn build_router(
             }
         })
         .with_state(state.clone()))
+}
+
+/// The route template a live route matched, put on its response: the request
+/// metrics and trace span (`middleware::query_profiler`) run outside the
+/// kernel router, where a live route is only its fallback.
+#[derive(Debug, Clone)]
+pub struct LiveRoute(pub axum::extract::MatchedPath);
+
+async fn record_live_route(request: Request<Body>, next: axum::middleware::Next) -> Response {
+    let matched = request
+        .extensions()
+        .get::<axum::extract::MatchedPath>()
+        .cloned();
+    let mut response = next.run(request).await;
+    if let Some(matched) = matched {
+        response.extensions_mut().insert(LiveRoute(matched));
+    }
+    response
 }

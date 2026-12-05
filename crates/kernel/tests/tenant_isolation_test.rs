@@ -5121,3 +5121,167 @@ fn a_colliding_blog_gather_never_stops_any_other_route() {
         assert!(failures.is_empty(), "{}", failures.join("\n"));
     });
 }
+
+/// A page advertises (`<link rel="alternate">`) the feeds its own host
+/// serves, from the moment they are added: a blog's own feed on that blog
+/// only, never on another, and the set built at a restart is the same. A
+/// live feed's requests are counted under its route template, not as
+/// unmatched.
+#[test]
+fn a_blogs_own_feed_is_advertised_on_that_blog_only() {
+    run_test(async {
+        let app = host_app();
+        let _turn = CACHE_TURN.read().await;
+        ensure_item_type(app).await;
+        let (admin, _) = admin_on(app, NETWORK_HOST).await;
+        let (host_a, tenant_a) = seed_blog(app, "bg4g-fa", admin).await;
+        let (host_b, tenant_b) = seed_blog(app, "bg4g-fb", admin).await;
+        let suffix = short_suffix();
+        let item_a = item_on(
+            app,
+            tenant_a,
+            &format!("bg4gfeed{suffix}a"),
+            admin,
+            json!({}),
+        )
+        .await
+        .expect("A's item");
+        let item_b = item_on(
+            app,
+            tenant_b,
+            &format!("bg4gfeed{suffix}b"),
+            admin,
+            json!({}),
+        )
+        .await
+        .expect("B's item");
+        let (_, cookies_a) = admin_on(app, &host_a).await;
+        let (_, cookies_b) = admin_on(app, &host_b).await;
+
+        let rss_a = format!("/rss/bg4g-adv-{suffix}-a.xml");
+        let rss_b = format!("/rss/bg4g-adv-{suffix}-b.xml");
+        for (tenant, query_id, rss) in [
+            (tenant_a, format!("bg4g_adv_{suffix}_a"), &rss_a),
+            (tenant_b, format!("bg4g_adv_{suffix}_b"), &rss_b),
+        ] {
+            delete_gather_later(app, &query_id);
+            tenant_scope::scope(
+                scope_of(tenant),
+                app.state
+                    .gather()
+                    .register_query(listing_gather(&query_id, None, rss)),
+            )
+            .await
+            .expect("register a blog's feed");
+        }
+
+        let mut failures = Vec::new();
+        for (host, cookies, item, own, other) in [
+            (&host_a, &cookies_a, item_a, &rss_a, &rss_b),
+            (&host_b, &cookies_b, item_b, &rss_b, &rss_a),
+        ] {
+            let (status, page) = send(
+                app,
+                host,
+                cookies,
+                Method::GET,
+                &format!("/item/{item}"),
+                None,
+            )
+            .await;
+            // The template escapes `/` in an attribute.
+            let advertises = |path: &str| {
+                page.contains(&format!("href=\"{path}\""))
+                    || page.contains(&format!("href=\"{}\"", path.replace('/', "&#x2F;")))
+            };
+            if status != StatusCode::OK || !advertises(own) {
+                failures.push(format!(
+                    "{host} ({status}) does not advertise its feed {own}"
+                ));
+            }
+            if advertises(other) {
+                failures.push(format!("{host} advertises the other blog's feed {other}"));
+            }
+        }
+        // What a restart builds from the stored gathers.
+        let at_start =
+            trovato_kernel::routes::live::FeedAudiences::from_gather(app.state.gather(), true);
+        let paths = |tenant| -> Vec<String> {
+            at_start
+                .for_tenant(Some(tenant))
+                .links
+                .iter()
+                .map(|l| l.path.clone())
+                .collect()
+        };
+        if !paths(tenant_a).contains(&rss_a) || paths(tenant_a).contains(&rss_b) {
+            failures.push(format!("at a restart A advertises {:?}", paths(tenant_a)));
+        }
+
+        let (status, _) = send(app, &host_a, &cookies_a, Method::GET, &rss_a, None).await;
+        let metrics = app.state.metrics().encode();
+        if status != StatusCode::OK || !metrics.contains(&format!("path=\"{rss_a}\"")) {
+            failures.push(format!(
+                "A's feed ({status}) is not counted under its route"
+            ));
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    });
+}
+
+/// A blog's own gather that asks for a path a shared gather serves does not
+/// take it over on that blog, whichever query id sorts first.
+#[test]
+fn a_blogs_gather_never_takes_over_a_shared_route() {
+    run_test(async {
+        let app = site_app();
+        ensure_item_type(app).await;
+        let (admin, _) = admin_on(app, NETWORK_HOST).await;
+        let (host_a, tenant_a) = seed_blog(app, "bg4g-ta", admin).await;
+        let suffix = short_suffix();
+        let older = format!("bg4gtake{suffix}older");
+        let newer = format!("bg4gtake{suffix}newer");
+        item_on(app, tenant_a, &older, admin, json!({}))
+            .await
+            .expect("A's older item");
+        // `created` is in seconds: make the order unambiguous.
+        tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+        item_on(app, tenant_a, &newer, admin, json!({}))
+            .await
+            .expect("A's newer item");
+        let (_, cookies_a) = admin_on(app, &host_a).await;
+
+        let route = format!("/bg4g-take-{suffix}");
+        // Shared, newest first, and sorting after the blog's.
+        let shared_id = format!("zz_bg4g_take_{suffix}");
+        delete_gather_later(app, &shared_id);
+        app.state
+            .gather()
+            .register_query(listing_gather(
+                &shared_id,
+                Some(&route),
+                &format!("/rss/bg4g-take-{suffix}-shared.xml"),
+            ))
+            .await
+            .expect("register the shared gather");
+        // The blog's own, oldest first, at the same route.
+        let own_id = format!("aa_bg4g_take_{suffix}");
+        delete_gather_later(app, &own_id);
+        let mut own = listing_gather(
+            &own_id,
+            Some(&route),
+            &format!("/rss/bg4g-take-{suffix}-own.xml"),
+        );
+        own.definition.sorts[0].direction = serde_json::from_value(json!("asc")).unwrap();
+        tenant_scope::scope(scope_of(tenant_a), app.state.gather().register_query(own))
+            .await
+            .expect("register A's gather");
+
+        let (status, body) = send(app, &host_a, &cookies_a, Method::GET, &route, None).await;
+        let (at_newer, at_older) = (body.find(&newer), body.find(&older));
+        assert!(
+            status == StatusCode::OK && matches!((at_newer, at_older), (Some(n), Some(o)) if n < o),
+            "{route} on A ({status}) is not the shared gather's newest first listing"
+        );
+    });
+}
