@@ -788,3 +788,185 @@ fn a_plugin_provider_needs_no_use_ai_and_no_ai_provider() {
         assert_eq!(field_value(&html, "field_city"), "[it] Barga");
     });
 }
+
+/// Make `plugin` enabled in the stored status for this test, and disabled after.
+async fn enable_for_this_test(db: &sqlx::PgPool, plugin: &'static str) {
+    status::install_plugin(db, plugin, "0.106.0").await.unwrap();
+    status::set_status(db, plugin, status::STATUS_ENABLED)
+        .await
+        .unwrap();
+    let db = db.clone();
+    defer_cleanup(move || async move {
+        status::set_status(&db, plugin, status::STATUS_DISABLED)
+            .await
+            .ok();
+    });
+}
+
+/// A field the editor may not view is not in what they are shown and is never
+/// sent to a provider. The reference field access plugin governs `ssn` on the
+/// `person` type (it needs `view pii`); the fixture provider echoes whatever it
+/// is handed, so a field that was sent would come back in the form.
+#[test]
+fn a_field_the_editor_may_not_view_is_never_translated() {
+    use trovato_sdk::types::{FieldDefinition, FieldType};
+
+    run_test(async {
+        let _turn = TURN.lock().await;
+        let shared = shared_app().await;
+        enable_for_this_test(&shared.db, "trovato_field_access_ref").await;
+        let app = app_with_the_fixture().await;
+        let b = Backend {
+            app: &app,
+            names: "",
+            mock: None,
+        };
+        b.setup().await;
+
+        let fields = serde_json::json!({"fields": [
+            FieldDefinition::new("ssn", FieldType::Text { max_length: None }).label("SSN"),
+            FieldDefinition::new("bio", FieldType::Text { max_length: None }).label("Bio"),
+        ]});
+        app.restore_content_type_on_exit("person").await;
+        sqlx::query(
+            "INSERT INTO item_type (type, label, description, has_title, title_label, plugin, settings) \
+             VALUES ('person', 'Person', 'B319 field access fixture', true, 'Name', 'b319', $1) \
+             ON CONFLICT (type) DO UPDATE SET settings = EXCLUDED.settings",
+        )
+        .bind(&fields)
+        .execute(&app.db)
+        .await
+        .unwrap();
+        app.state
+            .content_types()
+            .replace(
+                "person",
+                "Person",
+                Some("B319 field access fixture"),
+                fields,
+            )
+            .await
+            .unwrap();
+        let item = app
+            .state
+            .items()
+            .create(
+                CreateItem {
+                    item_type: "person".to_string(),
+                    title: "Ada Lovelace".to_string(),
+                    author_id: Uuid::nil(),
+                    status: Some(1),
+                    promote: Some(0),
+                    sticky: Some(0),
+                    fields: Some(serde_json::json!({
+                        "ssn": "078-05-1120 SECRETSSN",
+                        "bio": "Writes about rivers."
+                    })),
+                    stage_id: Some(LIVE_STAGE_ID),
+                    language: Some("en".to_string()),
+                    log: Some("b319".to_string()),
+                },
+                &UserContext::administrator(Uuid::nil(), vec!["administer site".to_string()]),
+            )
+            .await
+            .unwrap()
+            .id;
+        remove_translation(&app, item).await;
+        let db = app.db.clone();
+        defer_cleanup(move || async move {
+            sqlx::query("DELETE FROM item WHERE id = $1")
+                .bind(item)
+                .execute(&db)
+                .await
+                .ok();
+        });
+
+        // Without `view pii`: the field is neither shown nor translated.
+        let who = editor(&app, &["access content", "translate content"]).await;
+        let (status, html) = submit(&app, &who, item, &[("title", "t")], ACTION, None).await;
+        assert_eq!(status, StatusCode::OK, "{html}");
+        assert_eq!(field_value(&html, "bio"), "[it] Writes about rivers.");
+        assert!(
+            !html.contains("SECRETSSN"),
+            "the hidden field's text is nowhere on the page: {html}"
+        );
+
+        // With it, the same field is translated, so the check above could fail.
+        let cleared = editor(&app, &["access content", "translate content", "view pii"]).await;
+        let (_, html) = submit(&app, &cleared, item, &[("title", "t")], ACTION, None).await;
+        assert!(
+            unescape(&field_value(&html, "ssn")).contains("SECRETSSN"),
+            "a viewer who may see the field has it translated: {html}"
+        );
+    });
+}
+
+/// A long text is saved with its original's text format, through the parse an
+/// edit uses: an editor who may not use that format cannot save it.
+#[test]
+fn saving_a_long_text_needs_the_text_format_of_the_original() {
+    run_test(async {
+        let _turn = TURN.lock().await;
+        let app = shared_app().await;
+        let b = Backend {
+            app,
+            names: "",
+            mock: None,
+        };
+        b.setup().await;
+        app.ensure_conference_type().await;
+        let item = app
+            .state
+            .items()
+            .create(
+                CreateItem {
+                    item_type: "conference".to_string(),
+                    title: "Full html conference".to_string(),
+                    author_id: Uuid::nil(),
+                    status: Some(1),
+                    promote: Some(0),
+                    sticky: Some(0),
+                    fields: Some(serde_json::json!({
+                        "field_editor_notes": {"value": "<p>Notes</p>", "format": "full_html"}
+                    })),
+                    stage_id: Some(LIVE_STAGE_ID),
+                    language: Some("en".to_string()),
+                    log: Some("b319".to_string()),
+                },
+                &UserContext::administrator(Uuid::nil(), vec!["administer site".to_string()]),
+            )
+            .await
+            .unwrap()
+            .id;
+        remove_translation(app, item).await;
+        let typed = [
+            ("title", "Conferenza"),
+            ("field_editor_notes", "<p>Note</p>"),
+        ];
+
+        let plain = editor(app, &["access content", "translate content"]).await;
+        let (status, html) = submit(app, &plain, item, &typed, "op=Save", None).await;
+        assert_eq!(status, StatusCode::OK, "the form is shown again: {html}");
+        assert!(
+            html.contains("may not use the full_html text format"),
+            "{html}"
+        );
+        assert!(stored(app, item).await.is_none(), "nothing was saved");
+
+        let allowed = editor(
+            app,
+            &["access content", "translate content", "use full_html"],
+        )
+        .await;
+        let (status, html) = submit(app, &allowed, item, &typed, "op=Save", None).await;
+        assert!(
+            status == StatusCode::SEE_OTHER || status == StatusCode::OK,
+            "{html}"
+        );
+        let (_, fields, _) = stored(app, item).await.expect("saved");
+        assert_eq!(
+            fields["field_editor_notes"],
+            serde_json::json!({"value": "<p>Note</p>", "format": "full_html"})
+        );
+    });
+}

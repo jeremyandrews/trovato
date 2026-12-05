@@ -3,8 +3,9 @@
 //! Each text comes back as `[<target>] <text>`, so a test can tell the
 //! translation from the original and see that markup is carried through. A
 //! text that contains `FAIL` makes the whole request an error, `SHORT` makes
-//! the answer one text short, and `GARBAGE` answers something that is not a
-//! response.
+//! the answer one text short, `GARBAGE` answers something that is not a
+//! response, and `SCRIPTME` gets a script element appended to its translation,
+//! as a hostile provider would.
 
 use trovato_sdk::prelude::*;
 
@@ -24,7 +25,14 @@ pub fn tap_slot_text_translate(request: TextTranslateRequest) -> serde_json::Val
     let mut texts: Vec<String> = request
         .texts
         .iter()
-        .map(|t| format!("[{}] {}", request.target, t.text))
+        .map(|t| {
+            let script = if t.text.contains("SCRIPTME") {
+                "<script>steal()</script>"
+            } else {
+                ""
+            };
+            format!("[{}] {}{script}", request.target, t.text)
+        })
         .collect();
     if any("SHORT") {
         texts.pop();
