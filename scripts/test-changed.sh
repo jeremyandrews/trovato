@@ -17,7 +17,7 @@
 #      file name contains that file's stem, or whose own source names the
 #      file's module path (`services/redirect.rs` selects a target matching
 #      `redirect` or mentioning `services::redirect`).
-#   5. Everything (`cargo test --all`), when crates/kernel/tests/common/,
+#   5. Everything (`cargo test --all`), when crates/kernel/tests/common/, crates/kernel-test-common/,
 #      migrations/, or a Cargo.toml or Cargo.lock anywhere changed: too much
 #      depends on those for a partial run to mean anything.
 #
@@ -126,11 +126,11 @@ RUN_ALL_WHY=""
 while read -r f; do
   [ -z "$f" ] && continue
   case "$f" in
-    crates/kernel/tests/common/*)
+    crates/kernel/tests/common/* | crates/kernel-test-common/*)
       RUN_ALL=1
       RUN_ALL_WHY="$RUN_ALL_WHY  $f touched the shared test fixture\n"
       ;;
-    migrations/*)
+    migrations/* | */migrations/*)
       RUN_ALL=1
       RUN_ALL_WHY="$RUN_ALL_WHY  $f is a migration\n"
       ;;
@@ -148,7 +148,7 @@ CHANGED_FILES
 if [ "$RUN_ALL" -eq 1 ]; then
   echo "Running everything:"
   printf '%b' "$RUN_ALL_WHY"
-  echo "Inner loop only: run the full suite before you finish (see CONTRIBUTING.md)."
+  echo "Inner loop only: run scripts/test-all.sh before you finish."
   exec env RUST_TEST_THREADS=4 cargo test --all --no-fail-fast
 fi
 
@@ -272,5 +272,5 @@ $SELECTED_TARGETS
 SEL
 fi
 
-echo "Inner loop only: run the full suite before you finish (see CONTRIBUTING.md)."
+echo "Inner loop only: run scripts/test-all.sh before you finish."
 exec env RUST_TEST_THREADS=4 cargo test "${ARGS[@]}"
