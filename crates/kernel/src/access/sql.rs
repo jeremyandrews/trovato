@@ -37,7 +37,12 @@ struct Grants {
 impl Grants {
     fn of(viewer: &ViewerFacts, op: &str) -> Self {
         let mut grants = Self::default();
-        for grant in &ROLE_GRANTS {
+        // The "own" grants reach only a signed in viewer, as in step 6
+        // (B378): the anonymous visitor is nobody's author.
+        for grant in ROLE_GRANTS
+            .iter()
+            .filter(|g| !g.own || viewer.authenticated)
+        {
             for permission in &viewer.permissions {
                 match (grant.granted_types(op, permission), grant.own) {
                     (Some(GrantedTypes::All), false) => grants.any_all = true,
@@ -138,8 +143,8 @@ pub const PUBLISHED_ONLY: &str = "(item.status = 1)";
 /// - step 4: viewing a published item on a stage that is not Internal, with
 ///   `access content`;
 /// - step 6: a role grant for any author's items of the type, for the
-///   viewer's own items of the type, or `view own unpublished content` on
-///   their own unpublished item when signed in.
+///   signed in viewer's own items of the type, or `view own unpublished
+///   content` on their own unpublished item when signed in.
 pub fn site_rule_sql(
     viewer: &ViewerFacts,
     op: &str,
@@ -161,7 +166,7 @@ pub fn site_rule_sql(
         allowed.push(format!("item.type IN {}", list(&grants.any_types)));
     }
     // "own" compares the stored author with the viewer's id, as step 6
-    // does, signed in or not.
+    // does; `Grants::of` leaves them out for a viewer who is not signed in.
     if grants.own_all {
         reads_author = true;
         allowed.push(format!("item.author_id = {author_param}"));
@@ -297,6 +302,20 @@ mod tests {
         );
     }
 
+    /// The "own" grants put no author clause in an anonymous viewer's rule
+    /// (B378): its nil id would match every config imported item.
+    #[test]
+    fn own_grants_give_the_anonymous_viewer_no_author_clause() {
+        let perms = ["edit own content", "edit own article"];
+        let anonymous = site_rule_sql(&viewer(false, &perms), "edit", &[], "$3");
+        assert!(!anonymous.reads_author(), "{anonymous:?}");
+        assert!(!anonymous.as_sql().contains("author_id"), "{anonymous:?}");
+        let article = site_rule_sql(&viewer(false, &["edit own article"]), "edit", &[], "$3");
+        assert_eq!(article.as_sql(), "FALSE");
+        let signed_in = site_rule_sql(&viewer(true, &perms), "edit", &[], "$3");
+        assert!(signed_in.reads_author(), "{signed_in:?}");
+    }
+
     #[test]
     fn the_plugin_region_is_what_the_fast_path_leaves() {
         assert_eq!(
@@ -322,11 +341,18 @@ mod tests {
             "view article content",
             "view any article",
             "view any content",
-            "view own content",
-            "view own article",
         ] {
             assert!(roles_may_grant(&viewer(false, &[perm]), "view"), "{perm}");
         }
+        // The "own" grants reach a signed in viewer only (B378): the
+        // anonymous visitor is nobody's author.
+        for perm in ["view own content", "view own article"] {
+            assert!(roles_may_grant(&viewer(true, &[perm]), "view"), "{perm}");
+        }
+        assert!(!roles_may_grant(
+            &viewer(false, &["view own article"]),
+            "view"
+        ));
         assert!(roles_may_grant(
             &viewer(true, &[VIEW_OWN_UNPUBLISHED]),
             "view"

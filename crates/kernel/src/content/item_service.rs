@@ -3347,11 +3347,21 @@ impl ItemService {
             state,
         ))
         .await;
+        let grant_counts = crate::access::decide::plugin_grant_counts(facts);
         Ok(results
             .iter()
-            .filter_map(|r| serde_json::from_str::<AccessResult>(&r.output).ok())
-            .map(|a| match a {
-                AccessResult::Grant => crate::access::PluginVerdict::Grant,
+            .filter_map(|r| {
+                serde_json::from_str::<AccessResult>(&r.output)
+                    .ok()
+                    .map(|a| (r, a))
+            })
+            .map(|(r, a)| match a {
+                AccessResult::Grant => {
+                    if !grant_counts {
+                        warn_ignored_grant(&r.plugin_name, operation);
+                    }
+                    crate::access::PluginVerdict::Grant
+                }
                 AccessResult::Deny => crate::access::PluginVerdict::Deny,
                 AccessResult::Neutral => crate::access::PluginVerdict::Neutral,
             })
@@ -4585,6 +4595,27 @@ impl ItemService {
     /// Get cache size.
     pub fn cache_size(&self) -> usize {
         self.inner.cache.entry_count() as usize
+    }
+}
+
+/// Log, once per plugin and operation in this process, that `plugin`
+/// granted `operation` to a visitor who is not signed in and that the Grant
+/// was ignored (B378): [`crate::access::decide::step_plugins`] counts it as
+/// Neutral.
+fn warn_ignored_grant(plugin: &str, operation: &str) {
+    type Seen = std::sync::Mutex<std::collections::HashSet<(String, String)>>;
+    static WARNED: std::sync::LazyLock<Seen> = std::sync::LazyLock::new(Default::default);
+    let first = WARNED
+        .lock()
+        .map(|mut seen| seen.insert((plugin.to_string(), operation.to_string())))
+        .unwrap_or(false);
+    if first {
+        warn!(
+            plugin,
+            operation,
+            "tap_item_access granted an operation other than view to a visitor who is not \
+             signed in; the Grant is ignored"
+        );
     }
 }
 
