@@ -10,7 +10,7 @@
 #
 # Selection, in this order:
 #   1. The lib/bin unit tests (`--lib --bins`) of every workspace package that
-#      has a changed file — anywhere in the package, source or test.
+#      has a changed file, anywhere in the package, source or test.
 #   2. Every integration test target whose own file changed.
 #   3. Every integration test target named on the command line.
 #   4. For a changed file under crates/*/src/, every integration target whose
@@ -24,7 +24,7 @@
 # "Changed" is `git diff --name-only` against the merge base with
 # origin/main (which already includes staged and unstaged edits to tracked
 # files, since the diff's other endpoint is the working tree) plus untracked
-# files. Rule 3 does not need a change at all — naming a target always
+# files. Rule 3 does not need a change at all, naming a target always
 # selects it.
 #
 # Always ends with a reminder that this is the inner loop, not the full gate:
