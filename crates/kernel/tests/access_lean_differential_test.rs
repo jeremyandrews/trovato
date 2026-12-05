@@ -376,12 +376,10 @@ impl Counts {
         if let GroupAccessFacts::Read {
             own_type, groups, ..
         } = &facts.groups
+            && (own_type.as_ref().is_some_and(|t| t.private)
+                || groups.iter().any(|g| g.group_type.private))
         {
-            if own_type.as_ref().is_some_and(|t| t.private)
-                || groups.iter().any(|g| g.group_type.private)
-            {
-                self.private_group += 1;
-            }
+            self.private_group += 1;
         }
         if matches!(
             facts.stage,

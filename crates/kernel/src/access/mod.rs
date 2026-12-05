@@ -20,4 +20,6 @@ pub use decide::{
 };
 
 #[cfg(test)]
+// Test code: a failed expectation is the test failing.
+#[allow(clippy::expect_used)]
 mod lean_schema_test;
