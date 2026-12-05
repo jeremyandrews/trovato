@@ -454,24 +454,17 @@ async fn remove_parts(storage: &dyn FileStorage, parts: Value) -> Result<()> {
     Ok(())
 }
 
-pub(crate) async fn remove_for_user(
+pub(crate) async fn queue_account_parts(
     tx: &mut Transaction<'_, Postgres>,
-    storage: &dyn FileStorage,
     owner: Uuid,
 ) -> Result<()> {
-    // Serialize deletion with the foreign key check on a new request.
-    sqlx::query("SELECT id FROM users WHERE id=$1 FOR UPDATE")
-        .bind(owner)
-        .execute(&mut **tx)
-        .await?;
-    let rows = sqlx::query_scalar::<_, Value>(
-        "SELECT parts FROM data_export_job WHERE user_id=$1 FOR UPDATE",
+    sqlx::query(
+        "WITH jobs AS (SELECT parts FROM data_export_job WHERE user_id=$1 FOR UPDATE)
+        INSERT INTO pending_file_erasure(uri) SELECT part->>'uri' FROM jobs
+        CROSS JOIN LATERAL jsonb_array_elements(jobs.parts) part ON CONFLICT DO NOTHING",
     )
     .bind(owner)
-    .fetch_all(&mut **tx)
+    .execute(&mut **tx)
     .await?;
-    for parts in rows {
-        remove_parts(storage, parts).await?;
-    }
     Ok(())
 }

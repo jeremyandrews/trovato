@@ -98,8 +98,8 @@ async fn serve_derivative(
 
     let original_uri = format!("local://{file_path}");
     let viewer = crate::routes::item::get_user_context(&session, &state).await;
-    match state.items().file_access(&original_uri, &viewer).await {
-        Ok(crate::content::FileAccess::Allowed { .. }) => {}
+    let managed = match state.items().file_access(&original_uri, &viewer).await {
+        Ok(crate::content::FileAccess::Allowed { .. }) => true,
         Ok(crate::content::FileAccess::Unmanaged) => {
             // BG16 follow-up: a ported or hosted site with
             // `SERVE_UNMANAGED_FILES=false` never serves a derivative of an
@@ -127,13 +127,14 @@ async fn serve_derivative(
                     return StatusCode::INTERNAL_SERVER_ERROR.into_response();
                 }
             }
+            false
         }
         Ok(crate::content::FileAccess::Denied) => return StatusCode::NOT_FOUND.into_response(),
         Err(e) => {
             tracing::warn!(error = %e, path = %file_path, "failed to authorize derivative access");
             return StatusCode::INTERNAL_SERVER_ERROR.into_response();
         }
-    }
+    };
     let cache_control =
         served_file_cache_control(&state, &original_uri, &viewer, PUBLIC_MAX_AGE).await;
     let range = requested_range(&headers);
@@ -235,7 +236,15 @@ async fn serve_derivative(
 
     let derivative = match result {
         Ok(Ok(data)) => {
-            if let Err(e) = state.files().storage().write(&derivative_uri, &data).await {
+            let stored = if managed {
+                state
+                    .files()
+                    .store_managed_derivative(&original_uri, &derivative_uri, &data)
+                    .await
+            } else {
+                state.files().storage().write(&derivative_uri, &data).await
+            };
+            if let Err(e) = stored {
                 tracing::warn!(error = %format!("{e:#}"), "failed to store derivative");
             }
             data

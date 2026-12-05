@@ -92,6 +92,12 @@ pub fn tap_perm() -> Vec<PermissionDefinition> {
     )]
 }
 
+/// Request the registered account cleanup in the kernel's deletion transaction.
+#[plugin_tap]
+pub fn tap_user_delete(_account: serde_json::Value) -> serde_json::Value {
+    serde_json::json!({"erase_column": "record_event.author_id"})
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {

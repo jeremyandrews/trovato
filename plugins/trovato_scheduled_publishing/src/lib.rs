@@ -282,8 +282,12 @@ pub fn tap_item_update(item: serde_json::Value) -> serde_json::Value {
 #[plugin_tap]
 pub fn tap_item_delete(item: serde_json::Value) -> serde_json::Value {
     if let Some(id) = item.get("id").and_then(|v| v.as_str()) {
-        for change in [&PUBLISH, &UNPUBLISH] {
-            let _ = host::timer_cancel(&timer_name(change, id));
+        let names = [&PUBLISH, &UNPUBLISH].map(|change| timer_name(change, id));
+        if item.get("account_erasure").and_then(|v| v.as_bool()) == Some(true) {
+            return serde_json::json!({ "cancel_timers": names });
+        }
+        for name in names {
+            let _ = host::timer_cancel(&name);
         }
     }
     serde_json::json!({})
@@ -346,6 +350,16 @@ pub fn tap_timer(input: TimerInput) -> serde_json::Value {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn account_deletion_cancels_both_timers_in_the_erasure_transaction() {
+        let result =
+            __inner_tap_item_delete(serde_json::json!({"id":"example","account_erasure":true}));
+        assert_eq!(
+            result["cancel_timers"],
+            serde_json::json!(["publish:example", "unpublish:example"])
+        );
+    }
 
     #[test]
     fn perm_returns_one_permission() {

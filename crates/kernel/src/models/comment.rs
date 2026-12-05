@@ -241,6 +241,10 @@ pub struct Comment {
     /// Unix timestamp when last changed.
     pub changed: i64,
 
+    /// An erased comment retained to connect surviving replies.
+    #[serde(default)]
+    pub tombstone: bool,
+
     /// Thread depth for display.
     pub depth: i16,
 }
@@ -358,7 +362,7 @@ impl Comment {
         let comment = sqlx::query_as::<_, Comment>(AssertSqlSafe(format!(
             "INSERT INTO comment (id, item_id, parent_id, author_id, subject, body, body_format, status, created, changed, tenant_id) \
              SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, tenant_id FROM item WHERE id = $2{} \
-             RETURNING id, item_id, parent_id, author_id, subject, body, body_format, status, created, changed, depth",
+             RETURNING id, item_id, parent_id, author_id, subject, body, body_format, status, created, changed, tombstone, depth",
             crate::tenant_scope::sql_filter("tenant_id")
         )))
         .bind(id)
@@ -385,7 +389,7 @@ impl Comment {
     ) -> Result<Option<Self>> {
         // Another blog's comment does not exist in this request's blog.
         let comment = sqlx::query_as::<_, Comment>(AssertSqlSafe(format!(
-            "SELECT id, item_id, parent_id, author_id, subject, body, body_format, status, created, changed, depth FROM comment WHERE id = $1{}",
+            "SELECT id, item_id, parent_id, author_id, subject, body, body_format, status, created, changed, tombstone, depth FROM comment WHERE id = $1{}",
             crate::tenant_scope::sql_filter("tenant_id")
         )))
         .bind(id)
@@ -417,7 +421,7 @@ impl Comment {
             r#"
             WITH RECURSIVE comment_tree AS (
                 -- Base case: top-level comments
-                SELECT id, item_id, parent_id, author_id, subject, body, body_format, status, created, changed, depth,
+                SELECT id, item_id, parent_id, author_id, subject, body, body_format, status, created, changed, tombstone, depth,
                        -- One key per level: the time, zero-padded so text order is
                        -- time order, then the id to break a tie. The top level
                        -- counts down from a far future instant when newest first.
@@ -428,13 +432,13 @@ impl Comment {
                 UNION ALL
 
                 -- Recursive case: replies
-                SELECT c.id, c.item_id, c.parent_id, c.author_id, c.subject, c.body, c.body_format, c.status, c.created, c.changed, c.depth,
+                SELECT c.id, c.item_id, c.parent_id, c.author_id, c.subject, c.body, c.body_format, c.status, c.created, c.changed, c.tombstone, c.depth,
                        ct.sort_path || (lpad(c.created::text, 12, '0') || c.id::text)
                 FROM comment c
                 JOIN comment_tree ct ON c.parent_id = ct.id
                 WHERE c.status = $2
             )
-            SELECT id, item_id, parent_id, author_id, subject, body, body_format, status, created, changed, depth
+            SELECT id, item_id, parent_id, author_id, subject, body, body_format, status, created, changed, tombstone, depth
             FROM comment_tree
             ORDER BY sort_path COLLATE "C"
             "#,
@@ -459,7 +463,7 @@ impl Comment {
     ) -> Result<Vec<Self>> {
         let comments = sqlx::query_as::<_, Comment>(AssertSqlSafe(format!(
             r#"
-            SELECT id, item_id, parent_id, author_id, subject, body, body_format, status, created, changed, depth
+            SELECT id, item_id, parent_id, author_id, subject, body, body_format, status, created, changed, tombstone, depth
             FROM comment
             WHERE item_id = $1 AND status = $4{tenant}
             ORDER BY created DESC
@@ -497,7 +501,7 @@ impl Comment {
     pub async fn list_all(pool: &PgPool, limit: i64, offset: i64) -> Result<Vec<Self>> {
         let comments = sqlx::query_as::<_, Comment>(AssertSqlSafe(format!(
             r#"
-            SELECT id, item_id, parent_id, author_id, subject, body, body_format, status, created, changed, depth
+            SELECT id, item_id, parent_id, author_id, subject, body, body_format, status, created, changed, tombstone, depth
             FROM comment
             WHERE 1=1{tenant}
             ORDER BY created DESC
@@ -522,7 +526,7 @@ impl Comment {
     pub async fn list_by_author(pool: &PgPool, author_id: Uuid) -> Result<Vec<Self>> {
         let comments = sqlx::query_as::<_, Comment>(AssertSqlSafe(format!(
             "SELECT id, item_id, parent_id, author_id, subject, body, body_format, status, \
-             created, changed, depth FROM comment WHERE author_id = $1{} ORDER BY created DESC",
+             created, changed, tombstone, depth FROM comment WHERE author_id = $1{} ORDER BY created DESC",
             crate::tenant_scope::sql_filter("tenant_id")
         )))
         .bind(author_id)
@@ -579,7 +583,7 @@ impl Comment {
     ) -> Result<Vec<Self>> {
         let comments = sqlx::query_as::<_, Comment>(AssertSqlSafe(format!(
             r#"
-            SELECT id, item_id, parent_id, author_id, subject, body, body_format, status, created, changed, depth
+            SELECT id, item_id, parent_id, author_id, subject, body, body_format, status, created, changed, tombstone, depth
             FROM comment
             WHERE status = $1{tenant}
             ORDER BY created DESC
@@ -635,7 +639,7 @@ impl Comment {
         };
         let list_sql = format!(
             "SELECT c.id, c.item_id, c.parent_id, c.author_id, c.subject, c.body, c.body_format, \
-             c.status, c.created, c.changed, c.depth {from}{conditions} \
+             c.status, c.created, c.changed, c.tombstone, c.depth {from}{conditions} \
              ORDER BY {order_by}, {ties} LIMIT ${} OFFSET ${}",
             n + 1,
             n + 2
@@ -711,7 +715,7 @@ impl Comment {
         let mut tx = conn.begin().await.context("failed to begin")?;
         let existing = sqlx::query_as::<_, Comment>(AssertSqlSafe(format!(
             "SELECT id, item_id, parent_id, author_id, subject, body, body_format, status, \
-             created, changed, depth FROM comment WHERE id = $1{} FOR UPDATE",
+             created, changed, tombstone, depth FROM comment WHERE id = $1{} FOR UPDATE",
             crate::tenant_scope::sql_filter("tenant_id")
         )))
         .bind(id)
@@ -740,7 +744,7 @@ impl Comment {
             UPDATE comment
             SET body = $1, body_format = $2, status = $3, changed = $4, subject = $5
             WHERE id = $6{tenant}
-            RETURNING id, item_id, parent_id, author_id, subject, body, body_format, status, created, changed, depth
+            RETURNING id, item_id, parent_id, author_id, subject, body, body_format, status, created, changed, tombstone, depth
             "#,
             tenant = crate::tenant_scope::sql_filter("tenant_id")
         )))
@@ -794,7 +798,7 @@ impl Comment {
     pub async fn get_replies(pool: &PgPool, comment_id: Uuid) -> Result<Vec<Self>> {
         let comments = sqlx::query_as::<_, Comment>(AssertSqlSafe(format!(
             r#"
-            SELECT id, item_id, parent_id, author_id, subject, body, body_format, status, created, changed, depth
+            SELECT id, item_id, parent_id, author_id, subject, body, body_format, status, created, changed, tombstone, depth
             FROM comment
             WHERE parent_id = $1 AND status = $2{tenant}
             ORDER BY created ASC

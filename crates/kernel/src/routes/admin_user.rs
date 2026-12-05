@@ -1343,6 +1343,10 @@ async fn delete_user_form(
     };
     let viewer = super::helpers::user_context_for(&state, &current_user).await;
     let mut context = tera::Context::new();
+    let Ok(counts) = crate::services::user_erasure::preview(state.db(), user_id).await else {
+        return render_server_error("Could not count the content affected by deletion.");
+    };
+    context.insert("impact", &counts);
     context.insert("account", &serde_json::json!({ "name": target_user.name }));
     context.insert("form", &form_html);
     context.insert("path", "/admin/people");
@@ -1705,19 +1709,14 @@ pub async fn cancel_account(
             }
         }
         CancelMethod::Reassign | CancelMethod::Delete => {
-            if method == CancelMethod::Delete {
-                for comment in crate::models::Comment::list_by_author(state.db(), target.id).await?
-                {
-                    state.comments().delete(comment.id, acting).await?;
-                }
-                for item in crate::models::Item::list_by_author(state.db(), target.id).await? {
-                    state.items().delete(item.id, acting).await?;
-                }
-            }
-            // `delete` ends the account's sessions itself.
             state
                 .users()
-                .delete(target.id, acting, state.session_registry())
+                .delete_account(
+                    target.id,
+                    acting,
+                    state.session_registry(),
+                    method == CancelMethod::Reassign,
+                )
                 .await?;
         }
     }

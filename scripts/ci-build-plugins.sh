@@ -54,6 +54,8 @@ PLUGINS=(
   test_menu_entries
   test_page_builder_components
   trovato_record_ref
+  trovato_content_locking
+  trovato_audit_log
   trovato_spam
   trovato_series
   test_plugin_api
