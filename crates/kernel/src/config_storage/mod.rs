@@ -79,10 +79,8 @@ pub const RUNTIME_STATE_KEYS: &[&str] = &[
 /// agree about which keys are secret with no second list to keep in sync.
 /// `trovato_mail_postmark` predates that mechanism and has not been converted
 /// to it; the entry above stands in for it until it is.
-pub const SECRET_VARIABLE_KEYS: &[&str] = &[
-    "plugin.trovato_mail_postmark.server_token",
-    "smtp_password",
-];
+pub const SECRET_VARIABLE_KEYS: &[&str] =
+    &["plugin.trovato_mail_postmark.server_token", "smtp_password"];
 
 /// Whether `key` holds a secret: a [`SECRET_VARIABLE_KEYS`] entry, or a
 /// `plugin.{plugin}.{setting}` key a loaded plugin manifest declares
