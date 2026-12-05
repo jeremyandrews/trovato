@@ -392,7 +392,41 @@ mod tests {
         assert_eq!(pending.queries.len(), MAX_KEYS_PER_WINDOW);
         assert_eq!(pending.dropped, 1);
         let default = crate::models::tenant::DEFAULT_TENANT_ID;
-        assert_eq!(pending.queries[&(default, today(), "q0".to_string())], (2, 1));
+        assert_eq!(
+            pending.queries[&(default, today(), "q0".to_string())],
+            (2, 1)
+        );
+    }
+
+    /// A search on a blog is counted on that blog (hosted tenancy part 6):
+    /// the same query on two blogs is two keys, never one.
+    #[tokio::test]
+    async fn each_blog_counts_its_own_searches() {
+        let a = aggregator();
+        let on = SearchSettings::default();
+        let blog = Uuid::now_v7();
+        let scope = crate::tenant_scope::Scope {
+            tenant: blog,
+            network_host: false,
+        };
+        crate::tenant_scope::scope(scope, async {
+            a.record(&on, "shared", 0);
+            a.count(&on, Counter::Unmet);
+        })
+        .await;
+        a.record(&on, "shared", 3);
+        let default = crate::models::tenant::DEFAULT_TENANT_ID;
+        let pending = a.lock_pending();
+        assert_eq!(
+            pending.queries[&(blog, today(), "shared".to_string())],
+            (1, 1)
+        );
+        assert_eq!(
+            pending.queries[&(default, today(), "shared".to_string())],
+            (1, 0)
+        );
+        assert_eq!(pending.days[&(blog, today())], [0, 0, 0, 0, 1]);
+        assert!(!pending.days.contains_key(&(default, today())));
     }
 
     #[tokio::test]

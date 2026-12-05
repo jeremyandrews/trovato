@@ -257,10 +257,10 @@ impl Conversation {
         sqlx::query_as::<_, Self>(AssertSqlSafe(tenant_scope::scoped_sql(
             "SELECT * FROM ai_conversation WHERE id = $1/*TENANT*/",
         )))
-            .bind(id)
-            .fetch_optional(pool)
-            .await
-            .context("failed to load conversation")
+        .bind(id)
+        .fetch_optional(pool)
+        .await
+        .context("failed to load conversation")
     }
 
     /// Write the transcript and the counters back.
@@ -298,11 +298,11 @@ impl Conversation {
         sqlx::query(AssertSqlSafe(tenant_scope::scoped_sql(
             "UPDATE ai_conversation SET status = 'closed', changed = $2 WHERE id = $1/*TENANT*/",
         )))
-            .bind(id)
-            .bind(now())
-            .execute(pool)
-            .await
-            .context("failed to close conversation")?;
+        .bind(id)
+        .bind(now())
+        .execute(pool)
+        .await
+        .context("failed to close conversation")?;
         Ok(())
     }
 }

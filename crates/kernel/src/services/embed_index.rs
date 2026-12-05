@@ -313,9 +313,9 @@ pub async fn status_counts(pool: &PgPool) -> Result<EmbedStatusCounts> {
         ),
     };
     let rows = sqlx::query_as::<_, (String, i64)>(sqlx::AssertSqlSafe(sql))
-    .fetch_all(pool)
-    .await
-    .context("aggregate embed status")?;
+        .fetch_all(pool)
+        .await
+        .context("aggregate embed status")?;
 
     let mut counts = EmbedStatusCounts::default();
     for (state, n) in rows {
@@ -369,11 +369,11 @@ pub async fn find_backfill_gaps(
         ),
     };
     let ids = sqlx::query_scalar::<_, Uuid>(sqlx::AssertSqlSafe(sql))
-    .bind(active_model)
-    .bind(limit)
-    .fetch_all(pool)
-    .await
-    .context("query embed backfill gaps")?;
+        .bind(active_model)
+        .bind(limit)
+        .fetch_all(pool)
+        .await
+        .context("query embed backfill gaps")?;
     Ok(ids)
 }
 

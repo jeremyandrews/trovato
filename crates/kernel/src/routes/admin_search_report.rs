@@ -118,8 +118,8 @@ async fn report(
         .fetch_one(pool);
     let top = sqlx::query_as::<_, QueryRow>(AssertSqlSafe(top_sql))
         .bind(since)
-    .bind(TOP_N)
-    .fetch_all(pool);
+        .bind(TOP_N)
+        .fetch_all(pool);
     let zero = sqlx::query_as::<_, QueryRow>(AssertSqlSafe(zero_sql))
         .bind(since)
         .bind(TOP_N)

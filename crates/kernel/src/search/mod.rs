@@ -1048,6 +1048,40 @@ mod tests {
         );
     }
 
+    /// In a blog's scope (hosted tenancy part 6) the whole predicate, the
+    /// rows a plugin granted included, is limited to the blog; outside one it
+    /// is exactly the predicate.
+    #[tokio::test]
+    async fn in_a_blog_scope_the_whole_predicate_is_limited_to_the_blog() {
+        let v = SearchVisibility::public(vec![Uuid::nil()]);
+        let correction = PluginCorrection {
+            granted: vec![Uuid::nil()],
+            denied: vec![],
+        };
+        assert_eq!(
+            v.predicate_with(&PluginCorrection::default(), 4, 5),
+            v.predicate()
+        );
+        let tenant = Uuid::now_v7();
+        let scope = crate::tenant_scope::Scope {
+            tenant,
+            network_host: false,
+        };
+        let (plain, corrected) = crate::tenant_scope::scope(scope, async {
+            (
+                v.predicate_with(&PluginCorrection::default(), 4, 5),
+                v.predicate_with(&correction, 4, 5),
+            )
+        })
+        .await;
+        let filter = format!(" AND item.tenant_id = '{tenant}'::uuid");
+        assert_eq!(plain, format!("({}){filter}", v.predicate()));
+        assert!(
+            corrected.starts_with("(((") && corrected.ends_with(&format!("::uuid[])){filter}")),
+            "{corrected}"
+        );
+    }
+
     /// With group rules the group predicate is inside the statement, and a
     /// predicate that cannot admit an unpublished row is simply added to
     /// the status rule.

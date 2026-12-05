@@ -3515,6 +3515,16 @@ mod tests {
         assert!(backoff_secs(i32::MAX) <= QUEUE_BACKOFF_CAP_SECS);
     }
 
+    /// The static search index is off in `host` tenancy mode only (hosted
+    /// tenancy part 6): a single site keeps it.
+    #[test]
+    fn the_static_index_is_off_in_host_mode_only() {
+        use crate::middleware::TenantResolution;
+        assert!(static_index_off(TenantResolution::Host));
+        assert!(!static_index_off(TenantResolution::Default));
+        assert!(!static_index_off(TenantResolution::Header));
+    }
+
     #[test]
     fn cron_keeps_draining_until_a_runner_is_running() {
         assert!(!runner_owns_drain(false, false));
