@@ -21,7 +21,8 @@
 # 47283963117, where the drift gate found it unlisted.
 # record_gather_projection_test (B444) is estimated from
 # admin_record_view_test, which builds its own TestApp the same way, until a
-# CI run measures it.
+# CI run measures it. tenant_isolation_test (B458, with BG4f's part 4 cases)
+# is from 47453936835, where the drift gate found it unlisted.
 # Every target in the tree at that run is listed; a later one runs at
 # @default. field_index_test is from 46748047179 alone: B396 seeds its fixture
 # once per run instead of once per test, which took it from 146 to 174 s to 71.
@@ -316,6 +317,7 @@ trovato-kernel::system_log_login_test 3.2
 trovato-kernel::telemetry_privacy_test 3.8
 trovato-kernel::template_context_test 5.5
 trovato-kernel::tenant_host_resolution_test 3.9
+trovato-kernel::tenant_isolation_test 21.4
 trovato-kernel::term_autocomplete_test 4.3
 trovato-kernel::text_format_config_test 3.2
 trovato-kernel::text_formats_test 3.7
