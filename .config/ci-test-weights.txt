@@ -19,6 +19,8 @@
 # (attempts 1 and 5, the same both times), where the partition placed it in
 # shard 3; the drift gate asked for it there. theme_sheet_test (BG27c) is from
 # 47283963117, where the drift gate found it unlisted.
+# tenant_isolation_test (BG4f) is from 47455506869 attempt 2 (B459), where the
+# drift gate found it unlisted.
 # record_gather_projection_test (B444) is estimated from
 # admin_record_view_test, which builds its own TestApp the same way, until a
 # CI run measures it.
@@ -316,6 +318,7 @@ trovato-kernel::system_log_login_test 3.2
 trovato-kernel::telemetry_privacy_test 3.8
 trovato-kernel::template_context_test 5.5
 trovato-kernel::tenant_host_resolution_test 3.9
+trovato-kernel::tenant_isolation_test 21.4
 trovato-kernel::term_autocomplete_test 4.3
 trovato-kernel::text_format_config_test 3.2
 trovato-kernel::text_formats_test 3.7
