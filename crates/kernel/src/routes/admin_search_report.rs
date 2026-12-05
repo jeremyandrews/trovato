@@ -3,17 +3,19 @@
 //! `GET /admin/reports/search?days=7|30|90`: totals, the top queries, the top
 //! queries that found nothing, the expansion cache hit rate and the follow-up
 //! sentiment counts, read from the two daily analytics tables. Each list is one
-//! aggregate query.
+//! aggregate query, over the request's blog's rows only in `host` mode.
 
 use axum::Router;
 use axum::extract::{Query, State};
 use axum::response::Response;
 use axum::routing::get;
 use serde::{Deserialize, Serialize};
+use sqlx::AssertSqlSafe;
 use tower_sessions::Session;
 
 use crate::search::SearchSettings;
 use crate::state::AppState;
+use crate::tenant_scope;
 
 use super::helpers::{render_admin_template, render_server_error, require_permission};
 
@@ -84,40 +86,47 @@ async fn report(
     let since = chrono::Utc::now().date_naive() - chrono::Duration::days(i64::from(days) - 1);
     let pool = state.db();
 
-    let totals = sqlx::query_as::<_, Totals>(
+    // Each blog's report counts its own searches only (hosted tenancy part
+    // 6): `/*TENANT*/` is the request's blog in a `host` scope, nothing on a
+    // single site, whose statements are unchanged.
+    let totals_sql = tenant_scope::scoped_sql(
         "SELECT COALESCE(SUM(searches), 0)::bigint AS searches, \
                 COALESCE(SUM(zero_results), 0)::bigint AS zero_results \
-         FROM search_query_daily WHERE day >= $1",
-    )
-    .bind(since)
-    .fetch_one(pool);
-    let top = sqlx::query_as::<_, QueryRow>(
+         FROM search_query_daily WHERE day >= $1/*TENANT*/",
+    );
+    let top_sql = tenant_scope::scoped_sql(
         "SELECT query, SUM(searches)::bigint AS searches, SUM(zero_results)::bigint AS zero_results \
-         FROM search_query_daily WHERE day >= $1 \
+         FROM search_query_daily WHERE day >= $1/*TENANT*/ \
          GROUP BY query ORDER BY searches DESC, query LIMIT $2",
-    )
-    .bind(since)
-    .bind(TOP_N)
-    .fetch_all(pool);
-    let zero = sqlx::query_as::<_, QueryRow>(
+    );
+    let zero_sql = tenant_scope::scoped_sql(
         "SELECT query, SUM(searches)::bigint AS searches, SUM(zero_results)::bigint AS zero_results \
-         FROM search_query_daily WHERE day >= $1 \
+         FROM search_query_daily WHERE day >= $1/*TENANT*/ \
          GROUP BY query HAVING SUM(zero_results) > 0 \
          ORDER BY zero_results DESC, query LIMIT $2",
-    )
-    .bind(since)
-    .bind(TOP_N)
-    .fetch_all(pool);
-    let daily = sqlx::query_as::<_, DailyTotals>(
+    );
+    let daily_sql = tenant_scope::scoped_sql(
         "SELECT COALESCE(SUM(expansion_hits), 0)::bigint AS expansion_hits, \
                 COALESCE(SUM(expansion_misses), 0)::bigint AS expansion_misses, \
                 COALESCE(SUM(satisfied), 0)::bigint AS satisfied, \
                 COALESCE(SUM(confused), 0)::bigint AS confused, \
                 COALESCE(SUM(unmet), 0)::bigint AS unmet \
-         FROM search_daily WHERE day >= $1",
-    )
-    .bind(since)
-    .fetch_one(pool);
+         FROM search_daily WHERE day >= $1/*TENANT*/",
+    );
+    let totals = sqlx::query_as::<_, Totals>(AssertSqlSafe(totals_sql))
+        .bind(since)
+        .fetch_one(pool);
+    let top = sqlx::query_as::<_, QueryRow>(AssertSqlSafe(top_sql))
+        .bind(since)
+    .bind(TOP_N)
+    .fetch_all(pool);
+    let zero = sqlx::query_as::<_, QueryRow>(AssertSqlSafe(zero_sql))
+        .bind(since)
+        .bind(TOP_N)
+        .fetch_all(pool);
+    let daily = sqlx::query_as::<_, DailyTotals>(AssertSqlSafe(daily_sql))
+        .bind(since)
+        .fetch_one(pool);
 
     let (totals, top, zero, daily) = match tokio::try_join!(totals, top, zero, daily) {
         Ok(all) => all,

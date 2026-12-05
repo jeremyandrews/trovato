@@ -344,6 +344,13 @@ pub const QUEUE_DRAIN_LEFT_TO_RUNNER: &str = "queue drain: left to the resident 
 /// Whether cron leaves draining to the resident runner: only when the setting
 /// is on **and** this process's runner is running. On but not yet started (the
 /// runner is spawned at boot) is cron's to drain, or nobody would.
+/// Whether the static (Pagefind) search index is off under `resolution`: in
+/// `host` tenancy mode it is (hosted tenancy part 6), since the one bundle
+/// would hold every blog's items and be served on every blog's host.
+pub fn static_index_off(resolution: crate::middleware::TenantResolution) -> bool {
+    resolution == crate::middleware::TenantResolution::Host
+}
+
 fn runner_owns_drain(setting_on: bool, runner_running: bool) -> bool {
     setting_on && runner_running
 }
@@ -1070,6 +1077,11 @@ pub struct CronService {
     /// reaches a private or loopback address.
     http_allow: Arc<crate::host::http::PluginHttpAllowRuntime>,
     pagefind_enabled: bool,
+    /// `true` in `host` tenancy mode, where the static (Pagefind) index is not
+    /// built (hosted tenancy part 6): it is one bundle for the whole install,
+    /// served to every host, and would hold every blog's items. Search on a
+    /// blog is served by the server, filtered to the blog.
+    static_index_off: bool,
     /// The item-access seam the Pagefind export is filtered through, and the
     /// item service the background dispatch services carry for `item-api`.
     /// `None` in a harness that builds a `CronService` on its own, where the
@@ -1145,6 +1157,7 @@ impl CronService {
             items: None,
             gather: None,
             pagefind_enabled: false,
+            static_index_off: false,
             pagefind_output_dir: PathBuf::from("./static/pagefind"),
             rate_limiter: None,
             email: None,
@@ -1175,6 +1188,7 @@ impl CronService {
             items: None,
             gather: None,
             pagefind_enabled: false,
+            static_index_off: false,
             pagefind_output_dir: PathBuf::from("./static/pagefind"),
             rate_limiter: None,
             email: None,
@@ -1360,6 +1374,14 @@ impl CronService {
                 }
             }));
         self.pagefind_output_dir = runtime.pagefind_output_dir.clone();
+        self.static_index_off = static_index_off(runtime.tenant_resolution);
+        if self.static_index_off {
+            warn!(
+                "the static search index (Pagefind) is off in host tenancy mode: it is one \
+                 bundle for every blog and would show each blog's items on the others; \
+                 search is answered by the server, per blog"
+            );
+        }
         self.scheduler_interval_override = runtime.cron_interval_override;
     }
 
@@ -1861,7 +1883,7 @@ impl CronService {
         }
 
         // Rebuild Pagefind index if the trovato_search plugin is enabled and requested it
-        if self.pagefind_enabled {
+        if self.pagefind_enabled && !self.static_index_off {
             if let Some(items) = self.items.clone() {
                 // A rebuild is never cut off part way. A requested full build
                 // clears its request before it starts and sets it again only

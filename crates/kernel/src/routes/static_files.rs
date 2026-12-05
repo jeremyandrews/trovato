@@ -34,6 +34,12 @@ async fn serve_static(State(state): State<AppState>, Path(path): Path<String>) -
     let runtime = state.runtime();
     let mut cache_control = "public, max-age=86400"; // 1 day cache
     let found = if let Some(rest) = pagefind_path(path) {
+        // In `host` tenancy mode there is no static index (hosted tenancy
+        // part 6): one built before the switch would hold every blog's
+        // items, so nothing of it is served on any host.
+        if crate::cron::static_index_off(runtime.tenant_resolution) {
+            return not_found();
+        }
         // The index's content addressed files never change under their names.
         // The fixed-name ones (`pagefind.js`, the UI files, the WASM and
         // `pagefind-entry.json`) are revalidated on every use, so a browser

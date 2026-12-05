@@ -14,7 +14,13 @@
 //! ([`super::sentiment`]). Never an IP address, account, session, user agent,
 //! referrer or a time finer than the day, in a table or in a log line.
 //!
-//! Bounded: at most [`MAX_KEYS_PER_WINDOW`] distinct (day, query) keys wait
+//! Every count belongs to a blog (hosted tenancy part 6): the blog of the
+//! request that searched, [`crate::tenant_scope::write_tenant`], which is the
+//! default tenant on a single site install and outside any request. Rows are
+//! keyed `(tenant_id, day, query)` and `(tenant_id, day)`, so one blog's
+//! report never counts another's searches.
+//!
+//! Bounded: at most [`MAX_KEYS_PER_WINDOW`] distinct (blog, day, query) keys wait
 //! between flushes; past that, new queries are dropped and the number dropped is
 //! logged at the next flush. A flush that fails is logged and its batch
 //! dropped, so memory never grows with an unreachable database. A crash loses at
@@ -27,13 +33,14 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use chrono::NaiveDate;
 use sqlx::PgPool;
+use uuid::Uuid;
 
 use super::{SearchSettings, normalize_query};
 
 /// How often the background task flushes.
 pub const FLUSH_INTERVAL: Duration = Duration::from_secs(30);
 
-/// Most distinct (day, query) keys held between two flushes.
+/// Most distinct (blog, day, query) keys held between two flushes.
 pub const MAX_KEYS_PER_WINDOW: usize = 10_000;
 
 /// Longest stored query, in characters.
@@ -112,8 +119,8 @@ type DayCounters = [i32; 5];
 
 #[derive(Default)]
 struct Pending {
-    queries: HashMap<(NaiveDate, String), (i32, i32)>,
-    days: HashMap<NaiveDate, DayCounters>,
+    queries: HashMap<(Uuid, NaiveDate, String), (i32, i32)>,
+    days: HashMap<(Uuid, NaiveDate), DayCounters>,
     dropped: u64,
     dropped_sentiment: u64,
 }
@@ -137,7 +144,8 @@ impl SearchAnalytics {
         }
     }
 
-    /// Count one search for `query` that found `result_count` results.
+    /// Count one search for `query` that found `result_count` results, on the
+    /// current request's blog.
     ///
     /// Synchronous and non blocking: a short lock on the in memory map and
     /// nothing else. Does nothing when analytics is off or the query normalizes
@@ -149,7 +157,7 @@ impl SearchAnalytics {
         let Some(query) = normalize_for_analytics(query) else {
             return;
         };
-        let key = (today(), query);
+        let key = (crate::tenant_scope::write_tenant(), today(), query);
         let mut pending = self.lock_pending();
         let full = pending.queries.len() >= MAX_KEYS_PER_WINDOW;
         match pending.queries.get_mut(&key) {
@@ -163,14 +171,17 @@ impl SearchAnalytics {
         }
     }
 
-    /// Add one to a per day counter. Synchronous and non blocking, like
+    /// Add one to a per day counter of the current request's blog. Synchronous and non blocking, like
     /// [`record`](Self::record), and likewise a no-op with analytics off.
     pub fn count(&self, settings: &SearchSettings, counter: Counter) {
         if !settings.analytics_enabled {
             return;
         }
         let mut pending = self.lock_pending();
-        let day = pending.days.entry(today()).or_default();
+        let day = pending
+            .days
+            .entry((crate::tenant_scope::write_tenant(), today()))
+            .or_default();
         let slot = &mut day[counter as usize];
         *slot = slot.saturating_add(1);
     }
@@ -259,11 +270,13 @@ fn today() -> NaiveDate {
 
 async fn write_batch(pool: &PgPool, batch: Pending) -> Result<()> {
     if !batch.queries.is_empty() {
+        let mut tenants = Vec::with_capacity(batch.queries.len());
         let mut days = Vec::with_capacity(batch.queries.len());
         let mut queries = Vec::with_capacity(batch.queries.len());
         let mut searches = Vec::with_capacity(batch.queries.len());
         let mut zero = Vec::with_capacity(batch.queries.len());
-        for ((day, query), (s, z)) in batch.queries {
+        for ((tenant, day, query), (s, z)) in batch.queries {
+            tenants.push(tenant);
             days.push(day);
             queries.push(query);
             searches.push(s);
@@ -271,9 +284,9 @@ async fn write_batch(pool: &PgPool, batch: Pending) -> Result<()> {
         }
         sqlx::query(
             r#"
-            INSERT INTO search_query_daily (day, query, searches, zero_results)
-            SELECT * FROM unnest($1::date[], $2::text[], $3::int[], $4::int[])
-            ON CONFLICT (day, query) DO UPDATE SET
+            INSERT INTO search_query_daily (tenant_id, day, query, searches, zero_results)
+            SELECT * FROM unnest($5::uuid[], $1::date[], $2::text[], $3::int[], $4::int[])
+            ON CONFLICT (tenant_id, day, query) DO UPDATE SET
                 searches = search_query_daily.searches + EXCLUDED.searches,
                 zero_results = search_query_daily.zero_results + EXCLUDED.zero_results
             "#,
@@ -282,15 +295,18 @@ async fn write_batch(pool: &PgPool, batch: Pending) -> Result<()> {
         .bind(&queries)
         .bind(&searches)
         .bind(&zero)
+        .bind(&tenants)
         .execute(pool)
         .await
         .context("flush search_query_daily")?;
     }
 
     if !batch.days.is_empty() {
+        let mut tenants = Vec::with_capacity(batch.days.len());
         let mut days = Vec::with_capacity(batch.days.len());
         let mut columns: [Vec<i32>; 5] = Default::default();
-        for (day, counters) in batch.days {
+        for ((tenant, day), counters) in batch.days {
+            tenants.push(tenant);
             days.push(day);
             for (column, value) in columns.iter_mut().zip(counters) {
                 column.push(value);
@@ -300,9 +316,11 @@ async fn write_batch(pool: &PgPool, batch: Pending) -> Result<()> {
         sqlx::query(
             r#"
             INSERT INTO search_daily
-                (day, expansion_hits, expansion_misses, satisfied, confused, unmet)
-            SELECT * FROM unnest($1::date[], $2::int[], $3::int[], $4::int[], $5::int[], $6::int[])
-            ON CONFLICT (day) DO UPDATE SET
+                (tenant_id, day, expansion_hits, expansion_misses, satisfied, confused, unmet)
+            SELECT * FROM unnest(
+                $7::uuid[], $1::date[], $2::int[], $3::int[], $4::int[], $5::int[], $6::int[]
+            )
+            ON CONFLICT (tenant_id, day) DO UPDATE SET
                 expansion_hits = search_daily.expansion_hits + EXCLUDED.expansion_hits,
                 expansion_misses = search_daily.expansion_misses + EXCLUDED.expansion_misses,
                 satisfied = search_daily.satisfied + EXCLUDED.satisfied,
@@ -316,6 +334,7 @@ async fn write_batch(pool: &PgPool, batch: Pending) -> Result<()> {
         .bind(&satisfied)
         .bind(&confused)
         .bind(&unmet)
+        .bind(&tenants)
         .execute(pool)
         .await
         .context("flush search_daily")?;
@@ -372,7 +391,8 @@ mod tests {
         let pending = a.lock_pending();
         assert_eq!(pending.queries.len(), MAX_KEYS_PER_WINDOW);
         assert_eq!(pending.dropped, 1);
-        assert_eq!(pending.queries[&(today(), "q0".to_string())], (2, 1));
+        let default = crate::models::tenant::DEFAULT_TENANT_ID;
+        assert_eq!(pending.queries[&(default, today(), "q0".to_string())], (2, 1));
     }
 
     #[tokio::test]
@@ -387,6 +407,7 @@ mod tests {
             ..SearchSettings::default()
         };
         a.count(&off, Counter::Unmet);
-        assert_eq!(a.lock_pending().days[&today()], [2, 0, 0, 0, 1]);
+        let default = crate::models::tenant::DEFAULT_TENANT_ID;
+        assert_eq!(a.lock_pending().days[&(default, today())], [2, 0, 0, 0, 1]);
     }
 }

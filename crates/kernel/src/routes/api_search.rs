@@ -187,6 +187,13 @@ async fn expand_query(
 
     let ttl = state.runtime().search_expand_cache_ttl;
     let cache_key = expansion_cache_key(&body.query, &site_name, &site_slogan);
+    // One blog's searches never warm another's cache (hosted tenancy part 6):
+    // a hit would tell a visitor what another blog's visitors searched for.
+    // Unchanged outside a `host` scope.
+    let cache_key = match crate::tenant_scope::tenant() {
+        Some(tenant) => format!("{cache_key}:{tenant}"),
+        None => cache_key,
+    };
 
     if ttl > 0
         && let Some(cached) = state.cache().get(&cache_key).await

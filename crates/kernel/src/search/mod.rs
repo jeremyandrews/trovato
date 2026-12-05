@@ -282,6 +282,11 @@ impl SearchVisibility {
     /// decide: the rows a plugin denied, bound at `$denied`, taken out, and
     /// the rows a plugin granted, bound at `$granted`, added. Unchanged when
     /// no plugin changed an answer.
+    ///
+    /// In a `host` mode scope the whole of it is limited to the request's
+    /// blog (hosted tenancy part 6), granted rows included, so neither the
+    /// count nor the page reaches another blog's item. Outside a scope (a
+    /// single site) the statement is unchanged.
     fn predicate_with(
         &self,
         correction: &PluginCorrection,
@@ -289,13 +294,20 @@ impl SearchVisibility {
         granted: usize,
     ) -> String {
         let predicate = self.predicate();
-        if correction.is_empty() {
-            return predicate;
+        let predicate = if correction.is_empty() {
+            predicate
+        } else {
+            format!(
+                "(({predicate}) AND item.id <> ALL(${denied}::uuid[])) \
+                 OR item.id = ANY(${granted}::uuid[])"
+            )
+        };
+        let tenant = crate::tenant_scope::sql_filter("item.tenant_id");
+        if tenant.is_empty() {
+            predicate
+        } else {
+            format!("({predicate}){tenant}")
         }
-        format!(
-            "(({predicate}) AND item.id <> ALL(${denied}::uuid[])) \
-             OR item.id = ANY(${granted}::uuid[])"
-        )
     }
 
     /// The plugins' answers on the rows of this search they may decide
@@ -319,9 +331,10 @@ impl SearchVisibility {
             AssertSqlSafe(format!(
                 "SELECT id, type, author_id, status, stage_id FROM item \
                  WHERE search_vector @@ to_tsquery('english', $1) \
-                 AND stage_id = ANY($2) AND ({region}){ungoverned} \
+                 AND stage_id = ANY($2) AND ({region}){ungoverned}{tenant} \
                  LIMIT $3",
                 region = plugins.region,
+                tenant = crate::tenant_scope::sql_filter("tenant_id"),
             )),
         )
         .bind(ts_query)
