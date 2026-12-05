@@ -1303,6 +1303,28 @@ mod config_tests {
         config_from(&pairs).expect("config resolves")
     }
 
+    /// Text message limits (B318): the documented defaults, `0` for no limit,
+    /// and a sender with a control character is dropped.
+    #[test]
+    fn message_limits_and_sender_settings() {
+        let d = with_db(&[]).message;
+        assert_eq!(
+            (d.daily_limit, d.recipient_hourly_limit, d.max_attempts),
+            (200, 5, 12)
+        );
+        assert_eq!(d.sender, None);
+        let c = with_db(&[
+            ("MESSAGE_DAILY_LIMIT", "0"),
+            ("MESSAGE_RECIPIENT_HOURLY_LIMIT", "-3"),
+            ("MESSAGE_SENDER", " MyBlog "),
+        ])
+        .message;
+        assert_eq!(c.daily_limit, 0);
+        assert_eq!(c.recipient_hourly_limit, 0, "a negative limit is none");
+        assert_eq!(c.sender.as_deref(), Some("MyBlog"));
+        assert_eq!(with_db(&[("MESSAGE_SENDER", "a\nb")]).message.sender, None);
+    }
+
     /// `CRON_INTERVAL_SECS` (B178): unset or empty leaves the site setting in
     /// charge; a number, `0` included, overrides it; anything else fails
     /// startup rather than being read as off.
