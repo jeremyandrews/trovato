@@ -562,8 +562,7 @@ impl AppState {
         // Create plugin runtime and load only enabled plugins. Resource bounds
         // (pool sizing + per-Store limiter + optional fuel, WASM-4) come from the
         // environment, falling back to the documented defaults.
-        let mut plugin_config = PluginConfig::from_env();
-        plugin_config.compilation_cache_dir = config.runtime.wasm_compilation_cache_dir.clone();
+        let plugin_config = PluginConfig::from_env();
         let mut plugin_runtime =
             PluginRuntime::new(&plugin_config).context("failed to create plugin runtime")?;
 

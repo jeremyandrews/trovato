@@ -78,6 +78,16 @@ fi
 
 # ---- 2. partition -----------------------------------------------------------
 
+# The CI weights are CI runners' times. The previous run on this machine left its
+# own (target/test-all-weights.txt), a better guide to this machine's long poles
+# (field_index_test is 70 s on CI and several minutes on a small pod); a first
+# run, or WEIGHTS set by the caller, uses the file it is given.
+HISTORY="$ROOT/target/test-all-weights.txt"
+if [ -z "${WEIGHTS:-}" ] && [ -r "$HISTORY" ]; then
+  export WEIGHTS="$HISTORY"
+  echo "Partitioning by the times of the last run here ($HISTORY)."
+fi
+
 k=1
 while [ "$k" -le "$LANES" ]; do
   PLAN_FILE="$OUT/lane$k.plan" SHARD=$k TOTAL_SHARDS=$LANES "$ROOT/scripts/ci-test-shard.sh" > "$OUT/lane$k.partition.log" 2>&1 \
@@ -213,6 +223,9 @@ echo "unit and doc tests: $(cat "$OUT/units.wall") s, $([ "$(cat "$OUT/units.rc"
 [ "$(cat "$OUT/units.rc")" = 0 ] || FAILED=1
 echo "10 slowest binaries:"
 cat "$OUT"/lane*.rc | sort -k3,3nr | head -10 | awk '{printf "  %5s s  %s\n", $3, $2}'
+# Keep this run's per target times for the next run's partition.
+{ grep '^@' "$ROOT/.config/ci-test-weights.txt"; cat "$OUT"/lane*.targets; } > "$HISTORY.new" 2> /dev/null \
+  && mv "$HISTORY.new" "$HISTORY" || true
 echo "build $((BUILT - START)) s, lanes $((LANES_END - LANES_START)) s, total $((END - START)) s"
 if [ "$FAILED" -ne 0 ]; then
   echo "FAILED"
