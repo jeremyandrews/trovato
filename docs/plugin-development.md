@@ -1383,8 +1383,10 @@ fn tap_item_access(input: ItemAccessInput) -> AccessResult {
         return AccessResult::Neutral;
     }
 
-    // Example: author can always access their own items
-    if input.user_id == input.author_id {
+    // Example: a signed in author can always access their own items. Check
+    // `user_authenticated`: the anonymous visitor's id is the nil UUID, which
+    // is also the author of every config imported item.
+    if input.user_authenticated && input.user_id == input.author_id {
         return AccessResult::Grant;
     }
 
@@ -1399,11 +1401,13 @@ fn tap_item_access(input: ItemAccessInput) -> AccessResult {
 
 | Value | Meaning |
 |-------|---------|
-| `Grant` | Explicitly allow access |
+| `Grant` | Explicitly allow access (for a user who is not signed in, `view` only) |
 | `Deny` | Explicitly deny (wins over Grant) |
 | `Neutral` | No opinion (let other plugins decide) |
 
-**Aggregation rule:** Deny > Grant > Neutral. If all plugins return Neutral, the kernel falls back to role permissions: `"{operation} any content"`, `"{operation} any {type}"` and `"{operation} {type} content"`, then for the item's author `"{operation} own content"` and `"{operation} own {type}"`, and for an author viewing their own unpublished item, `"view own unpublished content"`.
+**Aggregation rule:** Deny > Grant > Neutral. If all plugins return Neutral, the kernel falls back to role permissions: `"{operation} any content"`, `"{operation} any {type}"` and `"{operation} {type} content"`, then for the item's signed in author `"{operation} own content"` and `"{operation} own {type}"`, and for an author viewing their own unpublished item, `"view own unpublished content"`.
+
+**A visitor with no session cannot be granted a write.** A `Grant` of any operation but `view` to a user whose `user_authenticated` is false is ignored: the kernel counts it as Neutral and logs a warning naming the plugin, once per plugin and operation. The anonymous user is never an item's author either: its id is the nil UUID, which is also the author of every item written by config import, so the "own" permissions never reach it. A site that does want anonymous visitors to edit grants a role permission to the anonymous role, such as `edit any {type}`, which still works. A `Grant` of `view` to the anonymous visitor works as before.
 
 ---
 
@@ -2802,8 +2806,8 @@ fn tap_item_access(input: ItemAccessInput) -> AccessResult {
         return AccessResult::Neutral;
     }
 
-    // Author can always access their own posts
-    if input.user_id == input.author_id {
+    // A signed in author can always access their own posts
+    if input.user_authenticated && input.user_id == input.author_id {
         return AccessResult::Grant;
     }
 

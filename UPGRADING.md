@@ -98,6 +98,36 @@ applied, so `trovato migrate` finds nothing to do.
 
 ## Unreleased
 
+### No write grants to a visitor with no session (behavior change)
+
+**Behavior change.** **Who is affected:** a site whose plugin answers
+`tap_item_access` with `Grant` for `edit`, `delete` or another operation that
+is not `view` to a visitor who is not signed in, or whose anonymous role holds
+an "own" permission such as `edit own content` or `delete own {type}`.
+
+**What changed.** The anonymous visitor's id is the nil UUID, and every item
+written by config import carries the nil UUID as its author. A plugin rule of
+the natural form "an author may edit their own item" therefore matched every
+anonymous visitor on every imported item, and the kernel honoured it: an
+anonymous `POST /item/{id}/edit` saved. Now a plugin's `Grant` of any operation
+but `view` to a user who is not signed in counts as `Neutral`, and the kernel
+logs a warning naming the plugin, once per plugin and operation. The "own"
+permissions (`{op} own content`, `{op} own {type}`) apply to a signed in user
+only: the anonymous visitor is nobody's author. A plugin's `Grant` of `view`,
+its `Deny`, and every grant to a signed in user are unchanged. Of the stock
+plugins, `trovato_blog` grants its author rule for every operation, so an
+anonymous visitor no longer edits or deletes a nil authored blog post through
+it.
+
+**If you do want anonymous editing,** grant a role permission to the
+`anonymous user` role, such as `edit any {type}` or `delete any {type}`; those
+still work, and they are visible on the permissions page where a plugin's
+grant was not.
+
+**How to find out.** Look for `tap_item_access granted an operation other than
+view to a visitor who is not signed in` in the log after the upgrade, and for
+"own" permissions on the `anonymous user` role at `/admin/people/permissions`.
+
 ### MCP and API token writes now return a proposal a person applies
 
 **Affects** anyone whose agent or script writes through MCP (`item_create`,

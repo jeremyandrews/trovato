@@ -640,6 +640,11 @@ world plugin {
     export tap-item-insert: func(item-json: string) -> result<_, string>;
     export tap-item-update: func(item-json: string) -> result<_, string>;
     export tap-item-delete: func(item-id: string) -> result<_, string>;
+    // Item access: returns "Grant", "Deny" or "Neutral". A Deny from any
+    // plugin wins; otherwise a Grant allows. A Grant of anything but view to
+    // an unauthenticated user is ignored, and the anonymous user is never an
+    // item's author (its id, the nil UUID, is also the author of every config
+    // imported item).
     export tap-item-access: func(item-json: string, op: string) -> string;
 
     // Pre-save mutation hook — fires before insert/update; plugins may return
