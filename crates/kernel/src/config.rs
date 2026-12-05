@@ -325,6 +325,10 @@ mod tests {
 /// and `AppState` is handed to every request handler in the process.
 #[derive(Debug, Clone)]
 pub struct RuntimeConfig {
+    /// Maximum size of one downloadable archive volume.
+    pub data_export_part_max_bytes: usize,
+    /// Hours a completed archive remains available.
+    pub data_export_retention_hours: u32,
     /// Static-asset search path. A later directory wins a collision.
     pub static_dirs: Vec<PathBuf>,
 
@@ -1027,6 +1031,14 @@ impl Config {
             server_timing: crate::middleware::ServerTimingDetail::from_setting(
                 get("SERVER_TIMING").as_deref(),
             ),
+            data_export_part_max_bytes: parse_or(
+                get,
+                "DATA_EXPORT_PART_MAX_BYTES",
+                256 * 1024 * 1024_usize,
+            )
+            .max(1),
+            data_export_retention_hours: parse_or(get, "DATA_EXPORT_RETENTION_HOURS", 168_u32)
+                .max(1),
             profile_fingerprints: false,
             metrics_token,
             security_audit_retention_days: crate::audit::retention_days_from(

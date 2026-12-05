@@ -1239,7 +1239,7 @@ mod tests {
             ),
             // Builds a document of everything the account wrote.
             (
-                "GET",
+                "POST",
                 "/user/data-export",
                 "/user/data-export",
                 "data_export",

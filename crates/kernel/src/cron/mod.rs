@@ -1382,6 +1382,14 @@ impl CronService {
         self.tasks.set_email_service(email);
     }
 
+    /// Attach the worker that prepares account data archives.
+    pub(crate) fn set_archive_worker(
+        &mut self,
+        worker: crate::services::data_export::ArchiveWorker,
+    ) {
+        self.tasks.archive_worker = Some(worker);
+    }
+
     /// Run all cron tasks.
     ///
     /// Acquires a distributed lock before running to ensure only one
@@ -1448,6 +1456,13 @@ impl CronService {
 
         // Run tasks
         let mut tasks_run = Vec::new();
+
+        if let Some(worker) = &self.tasks.archive_worker {
+            match worker.run().await {
+                Ok(()) => tasks_run.push("data_export".to_string()),
+                Err(e) => warn!(error=%e,"account archive processing failed"),
+            }
+        }
 
         // Cleanup temporary files
         match bounded(

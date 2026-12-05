@@ -20,22 +20,19 @@
 //! whoever holds the file *be* those devices, which is the opposite of a privacy
 //! feature.
 //!
-//! # One request per hour
-//!
-//! The document is built in memory and is as large as the account's content, so it
-//! is the one authenticated read on the site whose cost scales with what the caller
-//! wrote. Once an hour per account is generous for the purpose and cheap to serve.
-//! An account with hundreds of thousands of items would want a queued export
-//! written to a file; that is not this, and the limit is named rather than
-//! discovered.
+//! A split ZIP gives the member a durable copy they can extract offline.
+//! A list of expiring links requires a live site until every file is fetched.
+//! Presigned storage URLs would also let a forwarded link bypass the owner check.
 
+use crate::content::submission::PostedForm;
+use axum::extract::Path;
 use axum::extract::State;
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::response::{Html, Redirect};
 use axum::response::{IntoResponse, Response};
-use serde::Serialize;
 use tower_sessions::Session;
+use uuid::Uuid;
 
-use crate::models::{Comment, Item, Role, SiteConfig};
 use crate::state::AppState;
 
 use super::helpers::require_login;
@@ -43,208 +40,38 @@ use super::helpers::require_login;
 /// The rate-limit category for the export.
 const RATE_CATEGORY: &str = "data_export";
 
-/// What the export document looks like.
-#[derive(Debug, Serialize)]
-struct DataExport {
-    /// The format's own version, so a consumer can tell what it is reading.
-    export_format: &'static str,
-    /// The site this came from, and when.
-    site: SiteInfo,
-    /// The account.
-    account: AccountInfo,
-    /// Roles held, by name.
-    roles: Vec<String>,
-    /// Every item this account authored.
-    items: Vec<ItemExport>,
-    /// Every comment this account wrote.
-    comments: Vec<CommentExport>,
-    /// Active sessions, metadata only.
-    sessions: Vec<SessionExport>,
-    /// What is not here, stated in the file as well as on the page.
-    not_included: Vec<&'static str>,
-}
-
-#[derive(Debug, Serialize)]
-struct SiteInfo {
-    name: String,
-    exported_at: i64,
-}
-
-#[derive(Debug, Serialize)]
-struct AccountInfo {
-    id: String,
-    username: String,
-    email: String,
-    created: i64,
-    last_login: Option<i64>,
-    status: i16,
-    is_admin: bool,
-}
-
-#[derive(Debug, Serialize)]
-struct ItemExport {
-    id: String,
-    r#type: String,
-    title: String,
-    status: i16,
-    created: i64,
-    changed: i64,
-    language: String,
-    fields: serde_json::Value,
-}
-
-#[derive(Debug, Serialize)]
-struct CommentExport {
-    id: String,
-    item_id: String,
-    parent_id: Option<String>,
-    subject: Option<String>,
-    body: String,
-    status: String,
-    created: i64,
-    changed: i64,
-}
-
-#[derive(Debug, Serialize)]
-struct SessionExport {
-    device_name: String,
-    user_agent: String,
-    created_at: i64,
-    last_seen: i64,
-}
-
 /// Serve the export.
 ///
-/// GET /user/data-export
+/// GET /user/data-export.json
 pub async fn export_my_data(State(state): State<AppState>, session: Session) -> Response {
     let user = match require_login(&state, &session).await {
         Ok(user) => user,
         Err(redirect) => return redirect,
     };
 
-    // Keyed on the account rather than the IP: this is a per-account cost, and two
-    // people behind one address should not be able to starve each other of their
-    // own data.
-    if let Err(retry_after) = state
-        .rate_limiter()
-        .check(RATE_CATEGORY, &user.id.to_string())
-        .await
-    {
-        let minutes = retry_after / 60;
-        return (
-            StatusCode::TOO_MANY_REQUESTS,
-            [(header::RETRY_AFTER, retry_after.to_string())],
-            axum::response::Html(format!(
-                "<h1>Not yet</h1><p>An export can be downloaded once an hour. \
-                 Try again in about {minutes} minute(s).</p>\
-                 <p><a href=\"/user/profile\">Back to my account</a></p>"
-            )),
-        )
-            .into_response();
+    let small: Result<bool, _> = sqlx::query_scalar("SELECT NOT EXISTS(SELECT 1 FROM item WHERE author_id=$1 OFFSET 999) AND NOT EXISTS(SELECT 1 FROM file_managed WHERE owner_id=$1)").bind(user.id).fetch_one(state.db()).await;
+    match small {
+        Ok(false) => return Redirect::to(PAGE).into_response(),
+        Err(_) => return super::helpers::render_server_error("Failed to check export size."),
+        Ok(true) => {}
+    }
+    if let Some(response) = limited(&state, user.id).await {
+        return response;
     }
 
     let pool = state.db();
-
-    let roles = Role::get_user_roles(pool, user.id)
-        .await
-        .map(|roles| roles.into_iter().map(|r| r.name).collect())
-        .unwrap_or_default();
-
-    let items = match Item::list_by_author(pool, user.id).await {
-        Ok(items) => items
-            .into_iter()
-            .map(|item| ItemExport {
-                id: item.id.to_string(),
-                r#type: item.item_type,
-                title: item.title,
-                status: item.status,
-                created: item.created,
-                changed: item.changed,
-                language: item.language,
-                fields: item.fields,
-            })
-            .collect(),
-        Err(e) => {
-            tracing::error!(error = %e, "failed to list a user's items for export");
-            return super::helpers::render_server_error("Failed to build the export.");
-        }
-    };
-
-    let comments = match Comment::list_by_author(pool, user.id).await {
-        Ok(comments) => comments
-            .into_iter()
-            .map(|comment| CommentExport {
-                id: comment.id.to_string(),
-                item_id: comment.item_id.to_string(),
-                parent_id: comment.parent_id.map(|p| p.to_string()),
-                subject: comment.subject,
-                body: comment.body,
-                // The label, not the raw number, and an unknown value says so
-                // rather than being silently reported as one of the known ones.
-                status: crate::models::CommentStatus::from_i16(comment.status).map_or_else(
-                    || format!("unknown ({})", comment.status),
-                    |status| status.label().to_string(),
-                ),
-                created: comment.created,
-                changed: comment.changed,
-            })
-            .collect(),
-        Err(e) => {
-            tracing::error!(error = %e, "failed to list a user's comments for export");
-            return super::helpers::render_server_error("Failed to build the export.");
-        }
-    };
-
-    // Metadata only. A session's token would let whoever reads the file be that
-    // session, which is the opposite of what this feature is for.
-    let sessions = state
-        .session_registry()
-        .list(user.id)
-        .await
-        .unwrap_or_default()
-        .into_iter()
-        .map(|entry| SessionExport {
-            device_name: entry.device_name,
-            user_agent: entry.user_agent,
-            created_at: entry.created_at,
-            last_seen: entry.last_seen,
-        })
-        .collect();
-
-    let export = DataExport {
-        export_format: "trovato-data-export-1",
-        site: SiteInfo {
-            name: SiteConfig::site_name(pool)
-                .await
-                .unwrap_or_else(|_| "Trovato".to_string()),
-            exported_at: chrono::Utc::now().timestamp(),
-        },
-        account: AccountInfo {
-            id: user.id.to_string(),
-            username: user.name.clone(),
-            email: user.mail.clone(),
-            created: user.created.timestamp(),
-            last_login: user.login.map(|t| t.timestamp()),
-            status: user.status,
-            is_admin: user.is_admin,
-        },
-        roles,
-        items,
-        comments,
-        sessions,
-        not_included: vec![
-            "Content you only viewed: this site keeps no reading history.",
-            "Session tokens and credential material.",
-        ],
-    };
-
-    let body = match serde_json::to_vec_pretty(&export) {
-        Ok(body) => body,
-        Err(e) => {
-            tracing::error!(error = %e, "failed to serialize a data export");
-            return super::helpers::render_server_error("Failed to build the export.");
-        }
-    };
+    let mut body = Vec::new();
+    if let Err(e) = crate::services::data_export::write_document(
+        pool,
+        state.session_registry(),
+        &user,
+        &mut body,
+    )
+    .await
+    {
+        tracing::error!(error = %e, "failed to build export");
+        return super::helpers::render_server_error("Failed to build the export.");
+    }
 
     // A filename an operating system will keep, derived from the username rather
     // than trusting it: a username is user input and this ends up in a header.
@@ -279,7 +106,135 @@ pub async fn export_my_data(State(state): State<AppState>, session: Session) -> 
         HeaderValue::from_static("no-store, private"),
     );
 
-    tracing::info!(user_id = %user.id, items = export.items.len(), "data export served");
+    tracing::info!(user_id = %user.id, "data export served");
 
     (StatusCode::OK, headers, body).into_response()
+}
+
+const PAGE: &str = "/user/data-export";
+
+async fn limited(state: &AppState, id: Uuid) -> Option<Response> {
+    let seconds = state
+        .rate_limiter()
+        .check(RATE_CATEGORY, &id.to_string())
+        .await
+        .err()?;
+    Some(
+        (
+            StatusCode::TOO_MANY_REQUESTS,
+            [(header::RETRY_AFTER, seconds.to_string())],
+            "One export request per hour.",
+        )
+            .into_response(),
+    )
+}
+
+pub(super) async fn request(
+    State(state): State<AppState>,
+    session: Session,
+    axum::Form(pairs): axum::Form<Vec<(String, String)>>,
+) -> Response {
+    let user = match require_login(&state, &session).await {
+        Ok(user) => user,
+        Err(response) => return response,
+    };
+    let posted = PostedForm(pairs);
+    let form =
+        match super::admin_form::check(&state, &session, &user, &posted, "data_export", Vec::new())
+            .await
+        {
+            Ok(form) => form,
+            Err(Err(response)) => return response,
+            Err(Ok(errors)) => return super::admin_form::refused(&errors),
+        };
+    if let Some(response) = limited(&state, user.id).await {
+        return response;
+    }
+    if let Err(e) = sqlx::query(
+        "INSERT INTO data_export_job(id,user_id,tenant_id) VALUES($1,$2,$3) ON CONFLICT DO NOTHING",
+    )
+    .bind(Uuid::now_v7())
+    .bind(user.id)
+    .bind(crate::tenant_scope::tenant())
+    .execute(state.db())
+    .await
+    {
+        tracing::error!(error=%e,"could not queue export");
+        return super::helpers::render_server_error("Failed to request archive.");
+    }
+    super::admin_form::submitted(&state, &user, &form, &posted).await;
+    Redirect::to(PAGE).into_response()
+}
+
+pub(super) async fn page(State(state): State<AppState>, session: Session) -> Response {
+    let user = match require_login(&state, &session).await {
+        Ok(user) => user,
+        Err(response) => return response,
+    };
+    let job = sqlx::query_scalar::<_,serde_json::Value>("SELECT jsonb_build_object('id',id,'status',CASE WHEN expires_at<=now() AND status='ready' THEN 'expired' ELSE status END,'expires',to_char(expires_at AT TIME ZONE 'UTC','YYYY-MM-DD HH24:MI UTC'),'count',jsonb_array_length(parts),'missing',missing) FROM data_export_job WHERE user_id=$1 AND tenant_id IS NOT DISTINCT FROM $2 ORDER BY requested_at DESC LIMIT 1")
+    .bind(user.id).bind(crate::tenant_scope::tenant()).fetch_optional(state.db()).await;
+    let Ok(job) = job else {
+        return super::helpers::render_server_error("Failed to read archive status.");
+    };
+    let mut context = tera::Context::new();
+    if let Some(job) = job {
+        context.insert("job", &job);
+    }
+    let form = crate::form::Form::new("data_export")
+        .action(PAGE)
+        .element("op", crate::form::FormElement::submit("Request archive"));
+    match super::admin_form::render(&state, &session, &user, form, &[]).await {
+        Ok(html) => context.insert("request_form", &html),
+        Err(response) => return response,
+    }
+    context.insert("max_bytes", &state.runtime().data_export_part_max_bytes);
+    context.insert("hours", &state.runtime().data_export_retention_hours);
+    super::helpers::inject_site_context(&state, &session, &mut context, PAGE).await;
+    match state
+        .theme()
+        .tera()
+        .render("user/data_export.html", &context)
+    {
+        Ok(html) => ([(header::CACHE_CONTROL, "no-store, private")], Html(html)).into_response(),
+        Err(e) => {
+            tracing::error!(error=%e,"rendering export page");
+            super::helpers::render_server_error("Failed to display archive.")
+        }
+    }
+}
+
+pub(super) async fn part(
+    State(state): State<AppState>,
+    session: Session,
+    Path((id, n)): Path<(Uuid, i32)>,
+) -> Response {
+    let user = match require_login(&state, &session).await {
+        Ok(user) => user,
+        Err(_) => return Redirect::to("/user/login").into_response(),
+    };
+    if n < 1 {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let uri=sqlx::query_scalar::<_,Option<String>>("SELECT parts -> $3::integer ->> 'uri' FROM data_export_job WHERE id=$1 AND user_id=$2 AND status='ready' AND expires_at>now() AND tenant_id IS NOT DISTINCT FROM $4")
+        .bind(id).bind(user.id).bind(n-1).bind(crate::tenant_scope::tenant()).fetch_optional(state.db()).await;
+    let uri = match uri {
+        Ok(Some(Some(uri))) => uri,
+        Ok(_) => return StatusCode::NOT_FOUND.into_response(),
+        Err(_) => return super::helpers::render_server_error("Failed to read archive status."),
+    };
+    match state.files().storage().read_stream(&uri, None).await {
+        Ok(part) => (
+            [
+                (header::CACHE_CONTROL, "no-store, private".to_string()),
+                (header::CONTENT_TYPE, "application/octet-stream".to_string()),
+                (
+                    header::CONTENT_DISPOSITION,
+                    format!("attachment; filename=\"export-{id}.zip.{n:03}\""),
+                ),
+            ],
+            axum::body::Body::from_stream(part.stream),
+        )
+            .into_response(),
+        Err(_) => super::helpers::render_server_error("Failed to read archive part."),
+    }
 }

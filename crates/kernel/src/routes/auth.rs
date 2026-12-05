@@ -2441,7 +2441,17 @@ pub(crate) const ACCOUNT_ROUTES: &[super::account::AccountRoute] = &[
     super::account::AccountRoute {
         path: "/user/data-export",
         param: super::account::Param::Any,
+        methods: || get(super::user_data_export::page).post(super::user_data_export::request),
+    },
+    super::account::AccountRoute {
+        path: "/user/data-export.json",
+        param: super::account::Param::Any,
         methods: || get(super::user_data_export::export_my_data),
+    },
+    super::account::AccountRoute {
+        path: "/user/data-export/{id}/part/{n}",
+        param: super::account::Param::Any,
+        methods: || get(super::user_data_export::part),
     },
 ];
 

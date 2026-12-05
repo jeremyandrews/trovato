@@ -283,7 +283,8 @@ pub(crate) fn range_not_satisfiable_response(total: u64) -> Response {
 fn is_working_name(c: &str) -> bool {
     // Case-blind, for a case-insensitive local filesystem.
     let c = c.to_ascii_lowercase();
-    c.starts_with(".trovato-write-check-")
+    c == "data-export"
+        || c.starts_with(".trovato-write-check-")
         || c.starts_with(".trovato-tmp-")
         || crate::import::job::is_upload_name(&c)
 }

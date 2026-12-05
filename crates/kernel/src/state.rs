@@ -1244,6 +1244,7 @@ impl AppState {
             cache_config.ttl_users,
             metrics.clone(),
             audit_trail.clone(),
+            files.storage().clone(),
         ));
 
         // Late-bind the user service into gather (B166): gather is constructed
@@ -1440,6 +1441,15 @@ impl AppState {
             audit.clone(),
         );
         cron.set_email_service(email.clone());
+        cron.set_archive_worker(services::data_export::ArchiveWorker {
+            pool: db.clone(),
+            storage: files.storage().clone(),
+            sessions: session_registry.clone(),
+            mail: email.clone(),
+            site_url: config.site_url.clone(),
+            part_max: config.runtime.data_export_part_max_bytes,
+            retention_hours: config.runtime.data_export_retention_hours,
+        });
         // The per-plugin `mail` bucket has to apply from `tap_cron` and
         // `tap_queue_worker`, not only from a request.
         cron.set_rate_limiter(rate_limiter.clone());

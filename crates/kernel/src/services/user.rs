@@ -66,6 +66,7 @@ pub struct UserService {
 }
 
 struct UserServiceInner {
+    storage: Arc<dyn crate::file::FileStorage>,
     pool: PgPool,
     dispatcher: Arc<TapDispatcher>,
     tap_services: RequestServices,
@@ -268,9 +269,11 @@ impl UserService {
         ttl: Duration,
         metrics: Arc<Metrics>,
         audit: AuditTrail,
+        storage: Arc<dyn crate::file::FileStorage>,
     ) -> Self {
         Self {
             inner: Arc::new(UserServiceInner {
+                storage,
                 pool,
                 dispatcher,
                 tap_services,
@@ -836,6 +839,7 @@ impl UserService {
         let actor = actor_of(acting_user).filter(|a| *a != id);
         let by = if actor.is_some() { "admin" } else { "self" };
         let mut tx = self.inner.pool.begin().await?;
+        super::data_export::remove_for_user(&mut tx, &*self.inner.storage, id).await?;
         let deleted = User::delete_in(&mut tx, id).await?;
         if deleted {
             // Deliberately **no** `.user(...)`: `security_audit_log.user_id`

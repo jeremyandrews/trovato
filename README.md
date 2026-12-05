@@ -42,6 +42,14 @@ Open http://localhost:3001 and follow the installer. The `full` profile is what 
 
 To build from source, see [INSTALL.md](INSTALL.md).
 
+## Download your account data
+
+Sign in and open **My account**, then **Request my data archive**. You can request one archive per hour. Return to this page to see its status. If your account has an email address and the site sends mail, you will also receive a notice linking to the page.
+
+Download all numbered parts to the same folder and open the first volume in 7-Zip. A single upload can span several parts. The ZIP contains your account JSON, your uploaded files and a manifest with each file’s starting part, path, size and SHA 256 digest. The manifest identifies uploads whose bytes were missing. The default part limit is 256 MiB and the default download window is 168 hours from completion. Operators can adjust these with `DATA_EXPORT_PART_MAX_BYTES` and `DATA_EXPORT_RETENTION_HOURS`.
+
+For accounts with fewer than 1,000 items and no uploaded files, the direct JSON download is available at `/user/data-export.json`. Larger accounts use the archive page at `/user/data-export`.
+
 ## Documentation
 
 Start with [Building Your First Site](docs/building-your-first-site.md), then the [Plugin Development Guide](docs/plugin-development.md). The [docs/design](docs/design/) directory covers how each part works, and [Terminology](docs/design/Terminology.md) defines the words Trovato uses.
