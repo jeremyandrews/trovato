@@ -47,7 +47,7 @@ struct Ceremony {
 }
 
 #[derive(Serialize, Deserialize)]
-struct Pending {
+pub(super) struct Pending {
     config_hash: Vec<u8>,
     identity: Identity,
     provider: String,
@@ -61,9 +61,10 @@ fn random() -> String {
     URL_SAFE_NO_PAD.encode(rand::random::<[u8; 32]>())
 }
 
+// The namespaced provider key must fit site_config.key (64 characters).
 fn valid_key(key: &str) -> bool {
     !key.is_empty()
-        && key.len() <= 64
+        && key.len() <= 29
         && key
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
@@ -298,6 +299,13 @@ async fn finish(
             && !query.code.is_empty(),
         "ceremony mismatch"
     );
+    ensure!(
+        !state
+            .lockout()
+            .is_locked(&format!("external:{ip}"), ip)
+            .await?,
+        "locked"
+    );
     let (provider, hash) = config(state, key).await?;
     ensure!(hash == pending.config_hash, "provider changed");
     let identity = provider
@@ -317,7 +325,7 @@ async fn finish(
                 .is_some_and(|u| u.id == user),
             "account unavailable"
         );
-        link(state, key, &identity, user, None).await?;
+        link(state.db(), key, &identity, user, None).await?;
         return Ok("/user/linked-accounts".into());
     }
     let linked: Option<Uuid> = sqlx::query_scalar(
@@ -361,7 +369,7 @@ async fn finish(
         );
         if linked.is_none() || identity.refresh_ciphertext.is_some() {
             link(
-                state,
+                state.db(),
                 key,
                 &identity,
                 id,
@@ -376,6 +384,10 @@ async fn finish(
             tracing::warn!("Failed to record external sign in");
         }
         let _ = state.lockout().clear_attempts(&user.name, ip).await;
+        let _ = state
+            .lockout()
+            .clear_attempts(&format!("external:{ip}"), ip)
+            .await;
         state
             .security_audit()
             .emit(
@@ -415,8 +427,8 @@ async fn finish(
     Ok(path.into())
 }
 
-async fn link(
-    state: &AppState,
+async fn link<'e>(
+    db: impl sqlx::PgExecutor<'e>,
     key: &str,
     identity: &Identity,
     id: Uuid,
@@ -438,7 +450,7 @@ async fn link(
     .bind(id)
     .bind(&identity.refresh_ciphertext)
     .bind(matching_email)
-    .fetch_optional(state.db())
+    .fetch_optional(db)
     .await?;
     ensure!(owner == Some(id), "identity already linked");
     Ok(())
@@ -452,16 +464,45 @@ pub(super) async fn prefill(session: &Session) -> Option<serde_json::Value> {
     .then(|| serde_json::json!({"username":p.identity.name,"mail":p.identity.email}))
 }
 
+impl Pending {
+    pub(super) async fn attach_registration(
+        &self,
+        transaction: &mut sqlx::PgConnection,
+        user: Uuid,
+    ) -> Result<()> {
+        link(transaction, &self.provider, &self.identity, user, None).await
+    }
+}
+
+pub(super) async fn registration(state: &AppState, session: &Session) -> Result<Pending> {
+    let p = session
+        .get::<Pending>(PENDING)
+        .await?
+        .context("missing registration")?;
+    ensure!(
+        state.is_plugin_enabled("trovato_oidc_login")
+            && p.expected.is_none()
+            && p.deadline >= chrono::Utc::now().timestamp()
+            && p.tenant == write_tenant()
+            && config(state, &p.provider).await?.1 == p.config_hash,
+        "registration expired"
+    );
+    Ok(p)
+}
+
+pub(super) async fn clear_pending(session: &Session) {
+    let _ = session.remove::<Pending>(PENDING).await;
+}
+
 pub(super) async fn complete_local(
     state: &AppState,
     session: &Session,
     id: Uuid,
-    new: bool,
 ) -> Result<Option<String>> {
     let Some(p) = session.remove::<Pending>(PENDING).await? else {
         return Ok(None);
     };
-    if p.expected != if new { None } else { Some(id) }
+    if p.expected != Some(id)
         || p.tenant != write_tenant()
         || p.deadline < chrono::Utc::now().timestamp()
     {
@@ -475,7 +516,7 @@ pub(super) async fn complete_local(
         config(state, &p.provider).await?.1 == p.config_hash,
         "provider changed"
     );
-    link(state, &p.provider, &p.identity, id, None).await?;
+    link(state.db(), &p.provider, &p.identity, id, None).await?;
     Ok(Some(p.destination))
 }
 

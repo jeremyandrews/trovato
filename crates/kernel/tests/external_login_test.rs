@@ -26,7 +26,7 @@ fn external_account_pages_consume_state_and_preserve_the_last_method() {
         let app = TestApp::new().await;
         app.state.set_plugin_enabled("trovato_oidc_login", true);
         common::ensure_plugin_tables(&app, "trovato_oidc_login");
-        let provider = format!("provider{}", Uuid::new_v4().simple());
+        let provider = format!("test{:020x}", Uuid::new_v4().as_u128() >> 48);
         let config_key = format!("plugin.trovato_oidc_login.provider_{provider}");
         let config = json!({"kind":"oauth2","enabled":true,"label":"Example","client_id":"test","scopes":"profile","authorize_url":"https://provider.example/auth","token_url":"https://provider.example/token","userinfo_url":"https://provider.example/user"});
         SiteConfig::set(&app.db, &config_key, json!(config.to_string()))
@@ -221,7 +221,7 @@ fn oidc_callback_matches_verified_email_and_rotates_the_login_session() {
         common::defer_cleanup(move || async move {
             provider.abort();
         });
-        let key = format!("oidc{}", Uuid::new_v4().simple());
+        let key = format!("oidc{:020x}", Uuid::new_v4().as_u128() >> 48);
         let config_key = format!("plugin.trovato_oidc_login.provider_{key}");
         let mut settings = json!({"kind":"oidc","enabled":true,"issuer":issuer,"client_id":"test-client","scopes":"openid email","trusted_email":false});
         let db = app.db.clone();
@@ -254,11 +254,46 @@ fn oidc_callback_matches_verified_email_and_rotates_the_login_session() {
                 .body(Body::empty())
                 .expect("GET")
         };
+        static REGISTRATION: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+        common::hold_until_cleanup(REGISTRATION.lock().await);
+        let prior = SiteConfig::get(&app.db, "user_registration")
+            .await
+            .expect("registration setting");
+        let db = app.db.clone();
+        let signup_name = common::username("new_oidc");
+        let signup_mail = format!("{signup_name}@example.org");
+        let cleanup_signup = signup_name.clone();
+        common::defer_cleanup(move || async move {
+            sqlx::query("DELETE FROM users WHERE name=$1")
+                .bind(cleanup_signup)
+                .execute(&db)
+                .await
+                .expect("remove registered user and link");
+            if let Some(value) = prior {
+                SiteConfig::set(&db, "user_registration", value)
+                    .await
+                    .expect("restore registration setting");
+            } else {
+                SiteConfig::delete(&db, "user_registration")
+                    .await
+                    .expect("remove registration setting");
+            }
+        });
         for (trusted, email, subject, expected) in [
             (false, mail.as_str(), "local-confirmation", "/user/login"),
             (true, mail.as_str(), "automatic", "/welcome"),
             (false, "changed@example.org", "automatic", "/welcome"),
+            (false, signup_mail.as_str(), "new", "closed"),
+            (false, signup_mail.as_str(), "new", "/user/register"),
         ] {
+            let mode = if expected == "/user/register" {
+                "approval"
+            } else {
+                "admin_only"
+            };
+            SiteConfig::set(&app.db, "user_registration", json!(mode))
+                .await
+                .expect("registration policy");
             settings["trusted_email"] = json!(trusted);
             SiteConfig::set(&app.db, &config_key, json!(settings.to_string()))
                 .await
@@ -279,7 +314,17 @@ fn oidc_callback_matches_verified_email_and_rotates_the_login_session() {
             let query: HashMap<_, _> = target.query_pairs().collect();
             let mut header = Header::new(Algorithm::EdDSA);
             header.kid = Some("test".into());
-            let token=encode(&header,&json!({"iss":issuer,"sub":subject,"aud":"test-client","exp":chrono::Utc::now().timestamp()+180,"nonce":query["nonce"],"email":email,"email_verified":true}),&EncodingKey::from_ed_der(private.as_ref())).expect("mock ID token");
+            let claims = json!({
+                "iss":issuer, "sub":subject, "aud":"test-client",
+                "exp":chrono::Utc::now().timestamp()+180, "nonce":query["nonce"],
+                "name":signup_name, "email":email, "email_verified":true,
+            });
+            let token = encode(
+                &header,
+                &claims,
+                &EncodingKey::from_ed_der(private.as_ref()),
+            )
+            .expect("mock ID token");
             *mock.response.lock().expect("response slot") =
                 (query["code_challenge"].to_string(), token);
             let cb = format!(
@@ -287,6 +332,18 @@ fn oidc_callback_matches_verified_email_and_rotates_the_login_session() {
                 query["state"]
             );
             let response = app.request_with_cookies(request(&cb), &session).await;
+            if expected == "closed" {
+                assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+                let exists = sqlx::query_scalar::<_, bool>(
+                    "SELECT EXISTS(SELECT 1 FROM users WHERE mail=$1)",
+                )
+                .bind(email)
+                .fetch_one(&app.db)
+                .await
+                .expect("check closed registration");
+                assert!(!exists);
+                continue;
+            }
             assert_eq!(response.status(), StatusCode::SEE_OTHER);
             assert_eq!(response.headers()[header::LOCATION], expected);
             if expected == "/welcome" {
@@ -298,6 +355,34 @@ fn oidc_callback_matches_verified_email_and_rotates_the_login_session() {
                 )
                 .await;
                 assert!(profile.contains(&name));
+            } else if expected == "/user/register" {
+                let form = html(app.request_with_cookies(request(expected), &session).await).await;
+                let visible = common::form_in(&form, "user_register").expect("registration form");
+                assert_eq!(
+                    common::input_value_in(visible, "username").as_deref(),
+                    Some(signup_name.as_str())
+                );
+                assert_eq!(
+                    common::input_value_in(visible, "mail").as_deref(),
+                    Some(email)
+                );
+                assert!(!visible.contains("type=\"password\""));
+                let fields = common::form_fields(&form, "user_register");
+                let submit = Request::post(expected)
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .header("x-forwarded-for", &ip)
+                    .body(Body::from(format!(
+                        "{fields}&external_registration=1&username={signup_name}&mail={email}"
+                    )))
+                    .expect("register");
+                let body = html(app.request_with_cookies(submit, &session).await).await;
+                assert!(body.contains("pending approval"));
+                let account:(String,i16,bool)=sqlx::query_as(
+                    "SELECT u.pass,u.status,(u.data->>'pending_approval')::boolean FROM users u
+                     JOIN external_identity e ON e.user_id=u.id WHERE u.name=$1 AND e.provider=$2 AND e.subject=$3"
+                ).bind(&signup_name).bind(&key).bind(subject).fetch_one(&app.db).await.expect("registered identity");
+                assert_eq!(account, (String::new(), 0, true));
+                continue;
             } else {
                 let before: i64 =
                     sqlx::query_scalar("SELECT count(*) FROM external_identity WHERE user_id=$1")

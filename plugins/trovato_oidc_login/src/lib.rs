@@ -45,9 +45,10 @@ pub fn tap_menu() -> Vec<MenuRoute> {
     ]
 }
 
+// The namespaced provider key must fit site_config.key (64 characters).
 fn valid_key(key: &str) -> bool {
     !key.is_empty()
-        && key.len() <= 64
+        && key.len() <= 29
         && key
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
@@ -72,7 +73,7 @@ fn settings_form(config: &Value) -> Value {
         elements[key] = json!({"type":"checkbox","title":title,"default_value":config[key].as_bool().unwrap_or(false),"weight":20});
     }
     elements["save"] = json!({"type":"submit","value":"Save provider","weight":30});
-    json!({"form_id":"external_login_provider","elements":elements})
+    json!({"form_id":"trovato_oidc_login_provider","elements":elements})
 }
 
 /// Present provider presets and save validated configuration through the form pipeline.
@@ -159,7 +160,9 @@ mod tests {
     fn gitlab_uses_an_editable_issuer_and_starts_untrusted() {
         let presets: Value =
             serde_json::from_str(include_str!("../presets.json")).expect("valid presets");
-        let fields = &settings_form(&presets["gitlab"])["elements"];
+        let form = settings_form(&presets["gitlab"]);
+        assert_eq!(form["form_id"], "trovato_oidc_login_provider");
+        let fields = &form["elements"];
         assert_eq!(fields["issuer"]["default_value"], "https://gitlab.com");
         assert_eq!(fields["kind"]["default_value"], "oidc");
         assert_eq!(fields["scopes"]["default_value"], "openid profile email");

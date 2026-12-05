@@ -8,7 +8,7 @@ address with the provider. Set `COOKIE_SAME_SITE=lax` and restart the kernel so 
 Visit `/admin/config/external-login` as an administrator with the
 **Configure external login providers** permission. Choose a preset. For a
 custom provider, open that page with a slash and a unique provider identifier
-appended. Use lowercase letters, digits and underscores. Keep the identifier
+appended. Use up to 29 lowercase letters, digits and underscores. Keep the identifier
 stable. Enter the client ID, the name of its secret environment variable and
 the scopes. Set the label and button text, enable the provider and save.
 Supply the variable to each kernel process before starting it. Its name must
@@ -52,7 +52,7 @@ An existing identity link takes precedence. A matching verified email can
 link an existing account automatically when the administrator enables
 **Trust verified email for account linking**. Otherwise the visitor proves
 ownership by signing in locally. A new visitor completes the site's
-registration form, including its required fields, and follows its normal
+registration form with their provider identity in place of a local password. The site applies its required fields and terms and follows its normal
 activation or approval process. Account holders manage their links under
 **My account**, **Linked accounts**.
 
