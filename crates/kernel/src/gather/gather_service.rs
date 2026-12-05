@@ -4901,11 +4901,9 @@ pub fn extract_field_value(item: &serde_json::Value, field_path: &str) -> Option
         // Parse fields if it's a JSON string (some drivers return JSONB as text)
         let fields_obj = if fields.is_object() {
             std::borrow::Cow::Borrowed(fields)
-        } else if let Some(s) = fields.as_str() {
-            let parsed: serde_json::Value = serde_json::from_str(s).ok()?;
-            std::borrow::Cow::Owned(parsed)
         } else {
-            return None;
+            let parsed: serde_json::Value = serde_json::from_str(fields.as_str()?).ok()?;
+            std::borrow::Cow::Owned(parsed)
         };
 
         // Traverse nested path (e.g., "nested.deep" → fields["nested"]["deep"])

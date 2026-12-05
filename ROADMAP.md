@@ -52,7 +52,7 @@ Those two are related and land together.
 
 ### Dependency advisories
 
-The wasmtime and cranelift batch is **done**: the runtime is on 49.0.2 and no
+The wasmtime and cranelift batch is **done**: the runtime is on 51.0.1 and no
 advisory against it remains. What is left is smaller. The quick-xml pair is
 blocked on an upstream `plist` release and is tracked rather than worked. The
 rmcp DNS-rebinding advisory does not apply to the STDIO transport Trovato uses,
