@@ -1,0 +1,1 @@
+Browser tests (admin-a11y job) now pin the no-index search results page and alias links in a stock listing; the unused Gather `RelationshipHandler` extension point is removed (internal, no plugin can be affected).

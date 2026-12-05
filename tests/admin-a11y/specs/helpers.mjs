@@ -29,3 +29,38 @@ export async function expectNoPageScroll(page) {
   const overflow = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
   expect(overflow, 'the page scrolls sideways').toBeLessThanOrEqual(0);
 }
+
+/**
+ * Give the first item the front page lists a URL alias through the admin edit
+ * form, run `body({ id, title, alias, visitor })`, and take the alias off
+ * again. `visitor` is a page in a fresh signed-out context, so checks of the
+ * public pages see what an anonymous visitor sees. The seeded site has no
+ * item aliases, so a check of alias links needs one.
+ */
+export async function withAliasedItem(page, alias, body) {
+  const baseURL = siteBase();
+  const context = await page.context().browser().newContext({ baseURL, storageState: { cookies: [], origins: [] } });
+  const visitor = await context.newPage();
+  // The item comes from what the visitor is shown, so it is one they may read.
+  await visitor.goto('/');
+  const first = visitor.locator('main a[href*="/item/"]').first();
+  const href = await first.getAttribute('href');
+  const title = (await first.innerText()).trim();
+  const id = href.split('/item/')[1].split(/[/?#]/)[0];
+  const setAlias = async (value) => {
+    await page.goto(`/admin/content/${id}/edit`);
+    await page.fill('#url_alias', value);
+    await Promise.all([page.waitForURL((u) => !u.pathname.endsWith('/edit')), page.click('form [type=submit]#op')]);
+  };
+  await setAlias(alias);
+  try {
+    await body({ id, title, alias, visitor });
+  } finally {
+    await context.close();
+    await setAlias('');
+  }
+}
+
+function siteBase() {
+  return process.env.ADMIN_A11Y_BASE || 'http://localhost:3199';
+}
