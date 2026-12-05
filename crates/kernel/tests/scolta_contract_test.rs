@@ -156,10 +156,10 @@ fn request_fixture(name: &str, item_url: &str) -> Value {
 
 /// What the bundle's `fetch` looks like to the server: a browser fetch.
 async fn post_as_bundle(app: &TestApp, path: &str, body: &Value) -> (StatusCode, Value) {
-    post(app, path, body, true).await
+    send(app, path, body, true).await
 }
 
-async fn post(app: &TestApp, path: &str, body: &Value, browser: bool) -> (StatusCode, Value) {
+async fn send(app: &TestApp, path: &str, body: &Value, browser: bool) -> (StatusCode, Value) {
     let mut request = Request::post(path).header(header::CONTENT_TYPE, "application/json");
     if browser {
         request = request.header("sec-fetch-dest", "empty");
@@ -314,9 +314,21 @@ fn a_stage_that_is_off_degrades_for_the_bundle_and_stays_404_for_others() {
         let id = make_item(app, "Contract title", "Server side evidence").await;
         let url = format!("https://example.test/item/{id}");
         for (path, req, want) in [
-            ("expand", "expand.request.json", "expand.degraded.response.json"),
-            ("summarize", "summarize.request.json", "summarize.degraded.response.json"),
-            ("followup", "followup.request.json", "followup.degraded.response.json"),
+            (
+                "expand",
+                "expand.request.json",
+                "expand.degraded.response.json",
+            ),
+            (
+                "summarize",
+                "summarize.request.json",
+                "summarize.degraded.response.json",
+            ),
+            (
+                "followup",
+                "followup.request.json",
+                "followup.degraded.response.json",
+            ),
         ] {
             let route = format!("/api/v1/search/{path}");
             let request = request_fixture(req, &url);
@@ -326,10 +338,13 @@ fn a_stage_that_is_off_degrades_for_the_bundle_and_stays_404_for_others() {
             assert_eq!(body["degraded"], true, "{path}: {body}");
             assert_eq!(body["degraded_reason"], "disabled", "{path}: {body}");
 
-            let (status, _) = post(app, &route, &request, false).await;
+            let (status, _) = send(app, &route, &request, false).await;
             assert_eq!(status, StatusCode::NOT_FOUND, "{path} for another client");
         }
-        assert!(stub.bodies().is_empty(), "an off stage never calls the provider");
+        assert!(
+            stub.bodies().is_empty(),
+            "an off stage never calls the provider"
+        );
     });
 }
 
@@ -369,7 +384,7 @@ fn a_spent_budget_degrades_for_the_bundle_and_stays_429_for_others() {
         assert_eq!(body["degraded_reason"], "rate_limited", "{body}");
         assert_eq!(body["terms"][0], request["query"], "{body}");
 
-        let (status, _) = post(app, "/api/v1/search/expand", &request, false).await;
+        let (status, _) = send(app, "/api/v1/search/expand", &request, false).await;
         assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
         assert!(stub.bodies().is_empty(), "{:?}", stub.bodies());
     });
@@ -389,5 +404,25 @@ fn a_bad_request_is_not_degraded() {
         )
         .await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    });
+}
+
+/// A last turn that is only browser built excerpts is empty once they are cut
+/// out, and no provider call is spent on it.
+#[test]
+fn a_followup_with_only_excerpts_in_its_last_turn_is_refused() {
+    run_test(async {
+        let app = shared_app().await;
+        let stub = ready(app, SearchSettings::default()).await;
+        let (status, body) = post_as_bundle(
+            app,
+            "/api/v1/search/followup",
+            &serde_json::json!({"messages": [
+                {"role": "user", "content": "\n\nSearch result excerpts:\n/item/x"}
+            ]}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(stub.bodies().is_empty());
     });
 }

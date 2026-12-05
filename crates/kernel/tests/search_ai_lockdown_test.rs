@@ -313,7 +313,10 @@ fn summarize_refuses_the_old_free_text_shape() {
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{body}");
-        assert!(stub.captured_bodies().is_empty(), "browser text must not be prompted");
+        assert!(
+            stub.captured_bodies().is_empty(),
+            "browser text must not be prompted"
+        );
 
         let (status, body) = post_json(
             app,

@@ -476,6 +476,9 @@ async fn followup_inner(
     let Some(last) = body.messages.last().filter(|m| is_user_role(&m.role)) else {
         return AppError::bad_request("A follow-up must end with a question").into_response();
     };
+    if last.content.trim().is_empty() {
+        return AppError::bad_request("A follow-up must end with a question").into_response();
+    }
     if let Some(refusal) = query_too_long(&last.content) {
         return refusal;
     }

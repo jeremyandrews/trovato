@@ -475,6 +475,9 @@ bundle sends no `results` array.
   and every 400, keeps its status. Follow up degrades to
   `{response: "", remaining: 0, degraded, degraded_reason}`, which the bundle
   reads as "No response available." rather than an error banner.
+- The fork in `static/js/scolta.js` is a browser `fetch` too, so its reader turns a
+  `degraded` answer back into the failure the status code used to be (a spent
+  budget is the "limit reached" path) until PR 4 deletes it.
 - The follow up turn cap stays a 400 for everyone, since it is a request the
   server cannot answer, not a stage that is down.
 
