@@ -187,7 +187,7 @@ async fn upload(
 }
 
 /// A conference item, published (`status` 1) or not (0), referencing `uri`.
-async fn item_referencing(app: &TestApp, title: &str, status: i16, uri: &str) {
+async fn item_referencing(app: &TestApp, title: &str, status: i16, uri: &str) -> Uuid {
     app.state
         .items()
         .create(
@@ -206,7 +206,8 @@ async fn item_referencing(app: &TestApp, title: &str, status: i16, uri: &str) {
             &admin(),
         )
         .await
-        .expect("create item");
+        .expect("create item")
+        .id
 }
 
 async fn get(app: &TestApp, path: &str, cookies: Option<&str>) -> axum::response::Response {
@@ -924,5 +925,65 @@ fn serve_unmanaged_files_false_refuses_only_the_unregistered_path() {
         );
         let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
         assert_eq!(&body[..], BODY);
+    });
+}
+
+#[test]
+fn account_deletion_removes_owned_s3_bytes() {
+    run_test(async {
+        let f = fixture().expect("the S3 fixture supplies an in-process store");
+        let owner = create_user(&f.app).await;
+        let (uri, path) = upload(
+            &f.app,
+            owner,
+            "account-picture.png",
+            "image/png",
+            &png_bytes(),
+        )
+        .await;
+        f.app.ensure_conference_type().await;
+        let item = item_referencing(&f.app, "Account picture", 1, &uri).await;
+        let db = f.app.db.clone();
+        common::defer_cleanup(move || async move {
+            sqlx::query("DELETE FROM item WHERE id=$1")
+                .bind(item)
+                .execute(&db)
+                .await
+                .unwrap();
+            let leftover: bool =
+                sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM item WHERE id=$1)")
+                    .bind(item)
+                    .fetch_one(&db)
+                    .await
+                    .unwrap();
+            assert!(!leftover);
+        });
+        let response = get(&f.app, &format!("/files/styles/w8/{path}"), None).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let derivative = format!("local://styles/w8/{path}");
+        let storage = other_server(f);
+        assert!(storage.exists(&uri).await.unwrap());
+        assert!(storage.exists(&derivative).await.unwrap());
+        assert!(
+            f.app
+                .state
+                .users()
+                .delete(
+                    owner,
+                    &UserContext::authenticated(owner, vec![]),
+                    f.app.state.session_registry()
+                )
+                .await
+                .unwrap()
+        );
+        assert!(!storage.exists(&uri).await.unwrap());
+        assert!(!storage.exists(&derivative).await.unwrap());
+        let remaining: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM pending_file_erasure WHERE uri=$1")
+                .bind(&uri)
+                .fetch_one(&f.app.db)
+                .await
+                .unwrap();
+        assert_eq!(remaining, 0);
     });
 }

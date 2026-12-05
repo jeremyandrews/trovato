@@ -66,10 +66,10 @@ pub struct UserService {
 }
 
 struct UserServiceInner {
-    storage: Arc<dyn crate::file::FileStorage>,
     pool: PgPool,
     dispatcher: Arc<TapDispatcher>,
     tap_services: RequestServices,
+    files: Arc<crate::file::FileService>,
     cache: Cache<Uuid, User>,
     /// Counts `cache` hits and misses.
     metrics: Arc<Metrics>,
@@ -174,8 +174,11 @@ pub(crate) fn account_deleted_event(user_id: Uuid) -> SecurityEvent {
         .subject(&user_id.to_string())
         .actor_decided()
         .detail("by", "operator")
-        .detail("items_reattributed", 0)
-        .detail("comments_reattributed", 0)
+        .detail("items_deleted", 0)
+        .detail("comments_deleted", 0)
+        .detail("comments_tombstoned", 0)
+        .detail("files_deleted", 0)
+        .detail("revisions_anonymized", 0)
 }
 
 /// An account [`UserService::update_in`] changed: the account as it is now,
@@ -269,14 +272,14 @@ impl UserService {
         ttl: Duration,
         metrics: Arc<Metrics>,
         audit: AuditTrail,
-        storage: Arc<dyn crate::file::FileStorage>,
+        files: Arc<crate::file::FileService>,
     ) -> Self {
         Self {
             inner: Arc::new(UserServiceInner {
-                storage,
                 pool,
                 dispatcher,
                 tap_services,
+                files,
                 cache: Cache::builder()
                     .max_capacity(MAX_CAPACITY)
                     .time_to_live(ttl)
@@ -786,9 +789,7 @@ impl UserService {
     /// it does so, and a plugin table with a foreign key onto `users` could not be
     /// cleaned afterwards at all.
     ///
-    /// [`User::delete`] reattributes the account's authored content to the anonymous
-    /// author inside its own transaction; see its documentation for why that is a
-    /// bug fix and not only a policy.
+    /// Erase authored content and record its disposition in the same transaction.
     ///
     /// Ends every session the account holds, everywhere (through `sessions`,
     /// the site's session registry): no session is worth keeping for an
@@ -808,18 +809,35 @@ impl UserService {
         acting_user: &UserContext,
         sessions: &crate::services::session_registry::SessionRegistry,
     ) -> Result<bool> {
-        // Dispatch tap before deletion
-        self.dispatch_tap("tap_user_delete", id, acting_user).await;
+        self.delete_account(id, acting_user, sessions, false).await
+    }
 
-        // Counted before the row goes: afterwards there is nothing left to
-        // count, and `User::delete` reattributes rather than erases, so the
-        // counts taken now are exactly what it reattributes.
-        let items = crate::models::Item::count_by_author(&self.inner.pool, id)
-            .await
-            .unwrap_or(0);
-        let comments = crate::models::Comment::count_by_author(&self.inner.pool, id)
-            .await
-            .unwrap_or(0);
+    pub(crate) async fn delete_account(
+        &self,
+        id: Uuid,
+        acting_user: &UserContext,
+        sessions: &crate::services::session_registry::SessionRegistry,
+        reassign: bool,
+    ) -> Result<bool> {
+        anyhow::ensure!(!id.is_nil(), "cannot delete anonymous user");
+        let mut tx = self.inner.pool.begin().await?;
+        let exists: Option<Uuid> =
+            sqlx::query_scalar("SELECT id FROM users WHERE id=$1 FOR UPDATE")
+                .bind(id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        if exists.is_none() {
+            return Ok(false);
+        }
+        let requests = self
+            .inner
+            .dispatcher
+            .dispatch(
+                "tap_user_delete",
+                &serde_json::json!({"user_id": id}).to_string(),
+                RequestState::new(acting_user.clone(), self.inner.tap_services.clone()),
+            )
+            .await;
 
         // Ended before the transaction opens, so `account.deleted` can say
         // how many were: Redis cannot join the transaction, and a count taken
@@ -838,9 +856,30 @@ impl UserService {
 
         let actor = actor_of(acting_user).filter(|a| *a != id);
         let by = if actor.is_some() { "admin" } else { "self" };
-        let mut tx = self.inner.pool.begin().await?;
-        super::data_export::remove_for_user(&mut tx, &*self.inner.storage, id).await?;
-        let deleted = User::delete_in(&mut tx, id).await?;
+        super::user_erasure::plugin_rows(&mut tx, id, &requests).await?;
+        let item_service = self.inner.tap_services.item_service();
+        if reassign {
+            User::reattribute_content(&mut tx, id).await?;
+        }
+        let affected_types: Vec<String> =
+            sqlx::query_scalar("SELECT machine_name FROM group_type g WHERE EXISTS (SELECT 1 FROM item i WHERE i.type=g.machine_name AND i.author_id=$1)")
+                .bind(id)
+                .fetch_all(&mut *tx)
+                .await?;
+        let counts = super::user_erasure::erase(
+            &mut tx,
+            id,
+            item_service.as_deref().map(|svc| (svc, acting_user)),
+        )
+        .await?;
+        let (audit_kept, audit_erased) = super::user_erasure::handle_audit(
+            &mut tx,
+            id,
+            actor,
+            self.inner.audit.content_enabled(),
+        )
+        .await?;
+        let deleted = User::delete_row(&mut tx, id).await?;
         if deleted {
             // Deliberately **no** `.user(...)`: `security_audit_log.user_id`
             // references `users` with `ON DELETE SET NULL`, and by now the
@@ -856,20 +895,28 @@ impl UserService {
             //
             // Written in the delete's own transaction: when it cannot be
             // written, the account is not deleted.
-            self.inner
-                .audit
-                .security_in(
-                    &mut tx,
-                    SecurityEvent::new(SecurityEventKind::AccountDeleted)
-                        .subject(&id.to_string())
-                        .maybe_actor(actor)
-                        .actor_decided()
-                        .detail("by", by)
-                        .detail("items_reattributed", items)
-                        .detail("comments_reattributed", comments)
-                        .detail("sessions_revoked", sessions_revoked),
-                )
-                .await?;
+            let event = SecurityEvent::new(SecurityEventKind::AccountDeleted)
+                .subject(&id.to_string())
+                .maybe_actor(actor)
+                .actor_decided()
+                .detail("by", by)
+                .detail("items_deleted", counts.items)
+                .detail("comments_deleted", counts.comments - counts.tombstones)
+                .detail("comments_tombstoned", counts.tombstones)
+                .detail("files_deleted", counts.files)
+                .detail("revisions_anonymized", counts.revisions)
+                .detail("audit_rows_pseudonymized", audit_kept)
+                .detail("audit_rows_erased", audit_erased)
+                .detail("sessions_revoked", sessions_revoked);
+            if actor.is_some() {
+                self.inner.audit.security_in(&mut tx, event).await?;
+            } else {
+                // A fresh request IP on this final event would identify the erased account again.
+                self.inner
+                    .audit
+                    .security_as_built_in(&mut tx, event)
+                    .await?;
+            }
         }
         tx.commit()
             .await
@@ -878,19 +925,18 @@ impl UserService {
 
         if deleted {
             self.invalidate(id);
-            // The delete gave the account's items to the anonymous author.
-            bump(CacheKind::Items);
+            if let Some(items) = item_service {
+                items.clear_erased_account_caches(id, &affected_types).await;
+            } else {
+                bump(CacheKind::Items);
+            }
+            bump(CacheKind::Gather);
+            crate::menu::invalidate_config_menus();
+            crate::edge_cache::purge([crate::edge_cache::tags::ITEMS.to_owned()]);
+            if let Err(error) = self.inner.files.erase_pending_files().await {
+                tracing::error!(%error, "account files remain queued for erasure");
+            }
             info!(user_id = %id, "user deleted");
-            self.inner
-                .audit
-                .record(
-                    "delete",
-                    "user",
-                    id,
-                    actor_of(acting_user),
-                    serde_json::json!({}),
-                )
-                .await;
 
             // A session that began between the revoke above and the commit:
             // ended without a per-session audit row, as those were, since the

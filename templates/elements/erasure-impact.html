@@ -1,0 +1,6 @@
+<ul>
+    <li>{{ t(s="All revisions and comments on these items are deleted, including comments from other people ({count}).", count=impact.other_comments) }}</li>
+    <li>{{ t(s="On surviving items, comments with replies become anonymous placeholders ({count}). The replies stay.", count=impact.tombstones) }}</li>
+    <li>{{ t(s="Revisions on other people's items stay in their history with an anonymous author ({count}).", count=impact.revisions) }}</li>
+    <li>{{ t(s="Uploaded files are deleted ({count}), including files used by other people's items ({shared}).", count=impact.files, shared=impact.shared_files) }}</li>
+</ul>

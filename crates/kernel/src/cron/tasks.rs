@@ -221,6 +221,7 @@ impl CronTasks {
     pub async fn cleanup_temp_files(&self) -> Result<u64> {
         // Use FileService if available (deletes both storage and DB)
         if let Some(files) = &self.files {
+            files.erase_pending_files().await?;
             return files.cleanup_temp_files(TEMP_FILE_MAX_AGE_SECS).await;
         }
 

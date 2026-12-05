@@ -7,6 +7,7 @@ dependencies = []
 
 [taps]
 implements = [
+    "tap_user_delete",
     "tap_field_access",
     "tap_perm",
 ]
