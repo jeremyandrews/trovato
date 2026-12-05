@@ -617,12 +617,16 @@ impl User {
             anyhow::bail!("cannot delete anonymous user");
         }
 
-        // Everything that points at this account and is not `ON DELETE CASCADE`
-        // has to be dealt with first, or the delete below fails on a foreign key.
-        // One transaction, because a half-reattributed account is worse than
-        // either outcome.
-        Self::reattribute_content(tx, id).await?;
+        crate::services::user_erasure::erase(tx, id, None).await?;
+        crate::services::user_erasure::handle_audit(tx, id, None, false).await?;
+        Self::delete_row(tx, id).await
+    }
 
+    pub(crate) async fn delete_row(
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        id: Uuid,
+    ) -> Result<bool> {
+        anyhow::ensure!(id != ANONYMOUS_USER_ID, "cannot delete anonymous user");
         let result = sqlx::query("DELETE FROM users WHERE id = $1")
             .bind(id)
             .execute(&mut **tx)

@@ -1244,6 +1244,7 @@ impl AppState {
             cache_config.ttl_users,
             metrics.clone(),
             audit_trail.clone(),
+            files.clone(),
         ));
 
         // Late-bind the user service into gather (B166): gather is constructed

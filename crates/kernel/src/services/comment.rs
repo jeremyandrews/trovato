@@ -372,6 +372,7 @@ mod tests {
 
     fn make_comment(author_id: Uuid) -> Comment {
         Comment {
+            tombstone: false,
             id: Uuid::now_v7(),
             item_id: Uuid::now_v7(),
             parent_id: None,
@@ -497,6 +498,7 @@ mod permission_tests {
 
     fn comment_by(author_id: Uuid) -> Comment {
         Comment {
+            tombstone: false,
             id: Uuid::now_v7(),
             item_id: Uuid::now_v7(),
             parent_id: None,

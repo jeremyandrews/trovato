@@ -205,6 +205,12 @@ impl AuditTrail {
         Self::default()
     }
 
+    pub(crate) fn content_enabled(&self) -> bool {
+        self.inner
+            .as_ref()
+            .is_some_and(|inner| inner.enabled_plugins.read().contains(AUDIT_LOG_PLUGIN))
+    }
+
     /// Record one content audit row, when `trovato_audit_log` is enabled.
     ///
     /// `actor` is who acted when the caller knows (a service handed a

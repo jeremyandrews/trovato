@@ -2467,6 +2467,16 @@ impl ItemService {
         }
     }
 
+    pub(crate) async fn notify_account_item_delete(
+        &self,
+        item: &Item,
+        user: &UserContext,
+    ) -> Result<()> {
+        self.dispatch_write_tap("tap_item_delete", &serde_json::to_string(item)?, user)
+            .await;
+        Ok(())
+    }
+
     /// Delete an item with tap_item_delete invocation.
     pub async fn delete(&self, id: Uuid, user: &UserContext) -> Result<bool> {
         Self::refuse_if_too_deep()?;

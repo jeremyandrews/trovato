@@ -39,5 +39,6 @@ pub mod tenant_service;
 pub mod tile;
 pub mod url_alias;
 pub mod user;
+pub mod user_erasure;
 pub mod vector_store;
 pub mod webauthn;

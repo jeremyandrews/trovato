@@ -50,6 +50,7 @@ struct SiteValues {
     front_page: String,
     items_per_page: String,
     registration_mode: String,
+    audit_handling: Option<String>,
     notify_admin_on_register: bool,
     update_check: bool,
     count_content_views: bool,
@@ -83,6 +84,11 @@ impl SiteValues {
                 .await
                 .as_str()
                 .to_string(),
+            audit_handling: SiteConfig::get(pool, "account_deletion_audit_handling")
+                .await
+                .ok()
+                .flatten()
+                .and_then(|v| v.as_str().map(str::to_owned)),
             notify_admin_on_register: SiteConfig::get(pool, "notify_admin_on_register")
                 .await
                 .ok()
@@ -104,6 +110,9 @@ impl SiteValues {
             front_page: text("front_page"),
             items_per_page: text("items_per_page"),
             registration_mode: text("registration_mode"),
+            audit_handling: posted
+                .get("account_deletion_audit_handling")
+                .map(str::to_owned),
             notify_admin_on_register: posted.contains("notify_admin_on_register"),
             update_check: posted.contains("update_check"),
             count_content_views: posted.contains("count_content_views"),
@@ -338,6 +347,15 @@ fn site_form(
                 .title("User registration")
                 .default_value(registration)
                 .weight(2),
+        )
+        .element(
+            "account_deletion_audit_handling",
+            FormElement::radio(vec![
+                ("pseudonymize".into(), "Keep pseudonymized events for incident tracing".into()),
+                ("erase".into(), "Erase the account's plugin audit events".into()),
+            ]).title("Plugin audit records after account deletion")
+              .default_value(values.audit_handling.as_deref().unwrap_or("pseudonymize"))
+              .weight(3),
         )
         .element(
             "email_delivery",
@@ -583,6 +601,16 @@ async fn validate_site(
         }
     }
 
+    if values
+        .audit_handling
+        .as_deref()
+        .is_some_and(|v| !matches!(v, "pseudonymize" | "erase"))
+    {
+        errors.push(ValidationError::field(
+            "account_deletion_audit_handling",
+            "Choose a listed audit setting.",
+        ));
+    }
     if crate::models::RegistrationMode::parse(values.registration_mode.trim()).is_none() {
         errors.push(ValidationError::field(
             "registration_mode",
@@ -669,6 +697,18 @@ async fn site_config_submit(
     };
     if let Err(e) = mode.save(pool).await {
         tracing::error!(error = %e, "failed to save user_registration");
+        return render_server_error("Failed to save site settings.");
+    }
+
+    if let Some(mode) = &values.audit_handling
+        && let Err(error) = SiteConfig::set(
+            pool,
+            "account_deletion_audit_handling",
+            serde_json::json!(mode),
+        )
+        .await
+    {
+        tracing::error!(%error, "failed to save deletion audit setting");
         return render_server_error("Failed to save site settings.");
     }
 

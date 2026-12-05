@@ -247,7 +247,18 @@ fn user_writes_are_audited() {
             .await
             .unwrap();
 
-        let rows = audit_rows(app, "user", &user.id.to_string()).await;
+        assert!(
+            audit_rows(app, "user", &user.id.to_string())
+                .await
+                .is_empty()
+        );
+        let key: Vec<u8> = sqlx::query_scalar("SELECT secret FROM account_audit_key")
+            .fetch_one(&app.db)
+            .await
+            .unwrap();
+        let hash = trovato_kernel::services::user_erasure::audit_pseudonym(&key, user.id).unwrap();
+        let rows = audit_rows(app, "user", &hash).await;
+        assert!(rows.iter().all(|row| !row.3.to_string().contains(&name)));
         assert_eq!(actions(&rows), ["create", "update", "delete"], "{rows:?}");
         assert!(rows.iter().all(|r| r.1 == Some(actor)), "{rows:?}");
         assert_eq!(rows[1].3["changed"], serde_json::json!(["mail"]));

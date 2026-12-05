@@ -3,13 +3,19 @@
 
 mod common;
 
-use common::{project_root, run_test, shared_app};
+use common::{project_root, run_test};
+use std::collections::HashMap;
+use trovato_kernel::plugin::{PluginInfo, migration, status};
 use trovato_kernel::services::user_erasure::REGISTRY;
 
 #[test]
 fn every_user_column_has_an_erasure_rule() {
     run_test(async {
-        let app = shared_app().await;
+        let db = trovato_test_utils::ScratchDb::create("user_data_coverage").await;
+        trovato_kernel::db::run_migrations(db.pool())
+            .await
+            .expect("kernel schema");
+        let mut plugins = HashMap::new();
         for entry in std::fs::read_dir(project_root().join("plugins")).expect("stock plugins") {
             let path = entry.expect("plugin directory").path();
             let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
@@ -18,8 +24,25 @@ fn every_user_column_has_an_erasure_rule() {
             if !name.starts_with("trovato_") {
                 continue;
             }
-            app.ensure_plugin_enabled(name).await;
-            common::ensure_plugin_tables(app, name);
+            let manifest = path.join(format!("{name}.info.toml"));
+            plugins.insert(
+                name.to_owned(),
+                PluginInfo::parse(&manifest).expect("stock manifest"),
+            );
+        }
+        for name in migration::resolve_migration_order(&plugins).expect("stock migration order") {
+            let plugin = &plugins[&name];
+            status::install_plugin(db.pool(), &name, &plugin.version)
+                .await
+                .expect("enable stock plugin");
+            migration::run_plugin_migrations(
+                db.pool(),
+                &name,
+                plugin,
+                &project_root().join("plugins").join(&name),
+            )
+            .await
+            .expect("stock plugin schema");
         }
         let columns: Vec<String> = sqlx::query_scalar(
             "SELECT c.table_name || '.' || c.column_name FROM information_schema.columns c
@@ -35,10 +58,16 @@ fn every_user_column_has_an_erasure_rule() {
                     AND a.attname = c.column_name))
              ORDER BY 1",
         )
-        .fetch_all(&app.db)
+        .fetch_all(db.pool())
         .await
         .expect("inspect live user references");
-        let uncovered: Vec<_> = columns.iter().filter(|c| !REGISTRY.iter().any(|r| r.column == c.as_str())).collect();
-        assert!(uncovered.is_empty(), "Uncovered user columns: {uncovered:?}. Add each entry to the erasure registry and add its account deletion test.");
+        let uncovered: Vec<_> = columns
+            .iter()
+            .filter(|c| !REGISTRY.iter().any(|r| r.column == c.as_str()))
+            .collect();
+        assert!(
+            uncovered.is_empty(),
+            "Uncovered user columns: {uncovered:?}. Add each entry to the erasure registry and add its account deletion test."
+        );
     });
 }

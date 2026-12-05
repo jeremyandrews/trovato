@@ -34,7 +34,9 @@
             {% if comment.subject %}
             <h3 class="comment__subject">{{ comment.subject }}</h3>
             {% endif %}
-            {% if comment.body_html %}
+            {% if comment.tombstone %}
+            <p class="comment__body">{{ t(s="Comment deleted") }}</p>
+            {% elif comment.body_html %}
             <div class="comment__body">
                 {{ comment.body_html | safe }} {# SAFE: FilterPipeline::for_format_safe output — render_comment_body sanitizes by the comment's text format before it reaches here #}
             </div>
