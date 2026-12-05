@@ -242,6 +242,66 @@ pub(crate) async fn sync_item_file_references_for(
     sync_item_file_references(conn, item_id, &refs).await
 }
 
+/// Remove stored references to files whose bytes are being erased. Resolve
+/// bare UUIDs only in File fields. Embedded links use the same path grammar
+/// as the reference index, including its endpoint at HTML punctuation.
+pub(crate) fn remove_erased_references(
+    fields: &mut serde_json::Value,
+    definitions: &[FieldDefinition],
+    ids: &[Uuid],
+    uris: &BTreeSet<String>,
+) {
+    fn clean(value: &mut serde_json::Value, uris: &BTreeSet<String>) {
+        match value {
+            serde_json::Value::Object(map) => map.values_mut().for_each(|v| clean(v, uris)),
+            serde_json::Value::Array(array) => array.iter_mut().for_each(|v| clean(v, uris)),
+            serde_json::Value::String(text) => {
+                for marker in ["local://", "/files/"] {
+                    let mut pos = 0;
+                    while let Some(offset) = text[pos..].find(marker) {
+                        let start = pos + offset;
+                        let path_start = start + marker.len();
+                        let len = text[path_start..]
+                            .chars()
+                            .take_while(|c| is_path_char(*c))
+                            .count();
+                        let end = path_start + len;
+                        if uris.contains(&format!("local://{}", &text[path_start..end])) {
+                            text.replace_range(start..end, "");
+                            pos = start;
+                        } else {
+                            pos = end;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    clean(fields, uris);
+    let Some(map) = fields.as_object_mut() else {
+        return;
+    };
+    for definition in definitions
+        .iter()
+        .filter(|d| matches!(d.field_type, FieldType::File))
+    {
+        let Some(value) = map.get_mut(&definition.field_name) else {
+            continue;
+        };
+        let erased = |v: &serde_json::Value| {
+            v.as_str()
+                .and_then(|v| v.trim().parse::<Uuid>().ok())
+                .is_some_and(|id| ids.contains(&id))
+        };
+        if let Some(array) = value.as_array_mut() {
+            array.retain(|v| !erased(v));
+        } else if erased(value) {
+            map.remove(&definition.field_name);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

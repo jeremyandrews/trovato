@@ -4509,6 +4509,8 @@ impl GatherService {
 /// record type's table. Any table whose name begins with `_sqlx` or `pg_` is
 /// refused as well (see [`is_denied_gather_table`]).
 pub(crate) const GATHER_DENIED_TABLES: &[&str] = &[
+    "account_audit_key",
+    "pending_file_erasure",
     "users",
     "user_roles",
     "roles",

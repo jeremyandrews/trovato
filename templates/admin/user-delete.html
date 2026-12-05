@@ -8,6 +8,8 @@
 {% block content %}
 <div class="admin-card">
     <p>{{ t(s="Delete the user {name}?", name=account.name) }}</p>
+    <p>{{ t(s="Items permanently deleted: {count}.", count=impact.items) }} {{ t(s="Comments by this account: {count}.", count=impact.comments) }}</p>
+    {% include "elements/erasure-impact.html" %}
     {{ form | safe }} {# SAFE: rendered by the theme engine from a kernel-built Form; every value is escaped by the form templates #}
 </div>
 {% endblock content %}

@@ -24,14 +24,10 @@
         <li>{{ t(s="Every signed-in session, on every device, including this one.") }}</li>
     </ul>
 
-    <h2 class="account-page__section account-page__section--small">{{ t(s="Kept, but no longer yours") }}</h2>
-    <ul>
-        <li>{{ t(s="{count} item you wrote.", plural="{count} items you wrote.", count=items) }}</li>
-        <li>{{ t(s="{count} comment you wrote.", plural="{count} comments you wrote.", count=comments) }}</li>
-    </ul>
-    <p>{{ t(s="They stay on the site, attributed to Anonymous.") }}</p>
-    <p class="text-muted">{{ t(s="They are not deleted because other people took part in those conversations, and removing one side of a discussion damages everyone else's record of it.") }}
-    {{ t(s="If you want a specific item or comment gone, delete it before deleting your account.") }}</p>
+    <h2>{{ t(s="Content permanently deleted") }}</h2>
+    <p>{{ t(s="{count} item you wrote.", plural="{count} items you wrote.", count=impact.items) }}
+    {{ t(s="{count} comment you wrote.", plural="{count} comments you wrote.", count=impact.comments) }}</p>
+    {% include "elements/erasure-impact.html" %}
 
     <h2 class="account-page__section account-page__section--small">{{ t(s="Before you go") }}</h2>
     <p>{{ t(s="If you want a copy of your data, download it first: after this you cannot.") }}

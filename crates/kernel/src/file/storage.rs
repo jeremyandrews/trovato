@@ -392,6 +392,11 @@ pub trait FileStorage: Send + Sync {
     /// Delete a file from storage. Deleting a file that is not there succeeds.
     async fn delete(&self, uri: &str) -> Result<()>;
 
+    /// Style directories that can contain cached copies of an original.
+    async fn stored_styles(&self) -> Result<Vec<String>> {
+        Ok(Vec::new())
+    }
+
     /// Check if a file exists.
     async fn exists(&self, uri: &str) -> Result<bool>;
 
@@ -699,6 +704,17 @@ impl FileStorage for S3FileStorage {
         }
     }
 
+    async fn stored_styles(&self) -> Result<Vec<String>> {
+        use object_store::ObjectStore;
+        let root = self.object_path("local://styles")?;
+        let listed = self.store.list_with_delimiter(Some(&root)).await?;
+        Ok(listed
+            .common_prefixes
+            .iter()
+            .filter_map(|path| path.filename().map(str::to_owned))
+            .collect())
+    }
+
     async fn exists(&self, uri: &str) -> Result<bool> {
         use object_store::ObjectStoreExt;
         let path = self.object_path(uri)?;
@@ -918,6 +934,23 @@ impl FileStorage for LocalFileStorage {
         }
 
         Ok(())
+    }
+
+    async fn stored_styles(&self) -> Result<Vec<String>> {
+        let mut styles = Vec::new();
+        let mut dirs = match fs::read_dir(self.base_path.join("styles")).await {
+            Ok(dirs) => dirs,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(styles),
+            Err(error) => return Err(error.into()),
+        };
+        while let Some(entry) = dirs.next_entry().await? {
+            if entry.file_type().await?.is_dir()
+                && let Ok(name) = entry.file_name().into_string()
+            {
+                styles.push(name);
+            }
+        }
+        Ok(styles)
     }
 
     async fn exists(&self, uri: &str) -> Result<bool> {

@@ -132,6 +132,14 @@ pub(crate) async fn import_file(run: &mut Run<'_>, r: FileRecord) -> Result<Outc
         None => {}
     }
 
+    let pending: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM pending_file_erasure WHERE lower(uri)=lower($1))",
+    )
+    .bind(&uri)
+    .fetch_one(&mut *run.tx)
+    .await?;
+    anyhow::ensure!(!pending, "file is pending storage erasure");
+
     let storage = run.state.files().storage();
     if let Some(root) = storage.local_dir() {
         check_local_containment(root, path)

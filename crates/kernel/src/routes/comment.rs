@@ -1339,6 +1339,7 @@ pub(crate) async fn render_thread(
                     .contains(&comment.author_id)
                     .then(|| format!("/user/{}", comment.author_id)),
                 "body_html": render_comment_body(comment),
+                "tombstone": comment.tombstone,
                 "can_edit": crate::services::comment::permission_allows(comment, "edit", viewer),
                 "can_delete": crate::services::comment::permission_allows(comment, "delete", viewer),
             })
@@ -1528,6 +1529,7 @@ async fn comment_for_page(state: &AppState, comment: &Comment) -> serde_json::Va
         "author_name": author_name,
         "subject": comment.subject,
         "body_html": render_comment_body(comment),
+                "tombstone": comment.tombstone,
     })
 }
 
@@ -2513,6 +2515,7 @@ mod tests {
 
     fn mailed(subject: Option<&str>, body: &str) -> Comment {
         Comment {
+            tombstone: false,
             id: Uuid::nil(),
             item_id: Uuid::nil(),
             parent_id: None,

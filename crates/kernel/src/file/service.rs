@@ -271,13 +271,15 @@ impl FileService {
     /// spelling must get that file's access check, never be served as an
     /// unmanaged file. An object store's keys are exact, so there it never does.
     pub async fn is_other_spelling_of_managed(&self, uri: &str) -> Result<bool> {
-        if self.storage.local_dir().is_none() {
-            return Ok(false);
-        }
+        let local = self.storage.local_dir().is_some();
         sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM file_managed WHERE lower(uri) = lower($1) AND uri <> $1)",
+            "SELECT EXISTS (SELECT 1 FROM pending_file_erasure
+                            WHERE uri = $1 OR ($2 AND lower(uri) = lower($1)))
+                 OR ($2 AND EXISTS (SELECT 1 FROM file_managed
+                                     WHERE lower(uri) = lower($1) AND uri <> $1))",
         )
         .bind(uri)
+        .bind(local)
         .fetch_one(&self.pool)
         .await
         .context("failed to look up other spellings of a file")
@@ -939,6 +941,70 @@ impl FileService {
         .await
         .context("failed to delete file record")?;
         Ok(result.rows_affected() > 0)
+    }
+
+    /// Serialize a new cached image with erasure of its managed original.
+    pub(crate) async fn store_managed_derivative(
+        &self,
+        original: &str,
+        copy: &str,
+        data: &[u8],
+    ) -> Result<()> {
+        let mut tx = self.pool.begin().await?;
+        let source: Option<Uuid> =
+            sqlx::query_scalar("SELECT id FROM file_managed WHERE uri=$1 FOR KEY SHARE")
+                .bind(original)
+                .fetch_optional(&mut *tx)
+                .await?;
+        if source.is_some() {
+            self.storage.write(copy, data).await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Remove objects queued by committed account deletions. A failure keeps
+    /// the path reserved for a later sweep. Workers claim disjoint rows.
+    pub async fn erase_pending_files(&self) -> Result<u64> {
+        let mut removed = 0;
+        loop {
+            let mut tx = self.pool.begin().await?;
+            let uris: Vec<String> = sqlx::query_scalar(
+                "SELECT uri FROM pending_file_erasure WHERE next_attempt <= now()
+                 ORDER BY next_attempt, uri LIMIT 64 FOR UPDATE SKIP LOCKED",
+            )
+            .fetch_all(&mut *tx)
+            .await?;
+            if uris.is_empty() {
+                tx.commit().await?;
+                return Ok(removed);
+            }
+            let styles = self.storage.stored_styles().await?;
+            let mut done = Vec::new();
+            for uri in &uris {
+                let remove = async {
+                    self.storage.delete(uri).await?;
+                    let path = uri.strip_prefix("local://").unwrap_or(uri);
+                    for name in &styles {
+                        let copy = crate::services::image_style::derivative_uri(name, path);
+                        self.storage.delete(&copy).await?;
+                    }
+                    anyhow::Ok(())
+                };
+                match remove.await {
+                    Ok(()) => done.push(uri.clone()),
+                    Err(error) => warn!(%uri, %error, "account file deletion deferred"),
+                }
+            }
+            sqlx::query("DELETE FROM pending_file_erasure WHERE uri = ANY($1)")
+                .bind(&done)
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query("UPDATE pending_file_erasure SET next_attempt = now() + interval '5 minutes' WHERE uri = ANY($1)")
+                .bind(&uris).execute(&mut *tx).await?;
+            tx.commit().await?;
+            removed += done.len() as u64;
+        }
     }
 
     /// Cleanup temporary files older than the given age.

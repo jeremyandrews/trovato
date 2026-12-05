@@ -76,6 +76,36 @@ async fn delete_object(
     StatusCode::NO_CONTENT.into_response()
 }
 
+async fn list_prefixes(
+    State((store, expected)): State<AppState>,
+    AxumPath(bucket): AxumPath<String>,
+    axum::extract::Query(query): axum::extract::Query<HashMap<String, String>>,
+) -> Response {
+    if bucket != expected {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let prefix = query.get("prefix").map(String::as_str).unwrap_or("");
+    let map = store.0.lock().unwrap();
+    let dirs: std::collections::BTreeSet<_> = map
+        .keys()
+        .filter_map(|key| {
+            key.strip_prefix(prefix)?
+                .split_once('/')
+                .map(|(dir, _)| dir)
+        })
+        .collect();
+    let mut xml = String::from("<ListBucketResult><IsTruncated>false</IsTruncated>");
+    for dir in dirs {
+        xml.push_str(&format!(
+            "<CommonPrefixes><Prefix>{}{}/</Prefix></CommonPrefixes>",
+            escape_xml(prefix),
+            escape_xml(dir)
+        ));
+    }
+    xml.push_str("</ListBucketResult>");
+    ([(header::CONTENT_TYPE, "application/xml")], xml).into_response()
+}
+
 /// `POST /{bucket}?delete`: the S3 Bulk Delete API (`DeleteObjects`), which
 /// `object_store`'s `ObjectStore::delete` default implementation uses instead
 /// of a plain per-object `DELETE` (real S3 and MinIO both support it; this
@@ -248,7 +278,7 @@ async fn start(bucket: String) -> String {
                 .head(head_object)
                 .delete(delete_object),
         )
-        .route("/{bucket}", post(bulk_delete))
+        .route("/{bucket}", post(bulk_delete).get(list_prefixes))
         .with_state((store, bucket));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await

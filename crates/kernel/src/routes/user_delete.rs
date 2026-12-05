@@ -42,11 +42,11 @@
 //! confirmation screen in the same terms:
 //!
 //! - The account row is **deleted**.
-//! - Authored items and comments are **reattributed to the anonymous author**, not
-//!   destroyed. Content integrity wins: a thread with holes in it damages every
-//!   other participant's record of a conversation they took part in. See
-//!   [`crate::models::User::reattribute_content`], which is also where the
-//!   foreign-key bug this uncovered is described.
+//! - Authored items, their revisions and all their comments are deleted.
+//!   Revisions on surviving items lose their author. On surviving threads,
+//!   comments with replies become anonymous placeholders and leaf comments go.
+//! - Owned files and their references are removed. A durable queue retries
+//!   deletion of the stored bytes after commit.
 //! - Sessions are **revoked everywhere**, through the Redis session registry.
 //! - WebAuthn credentials and API tokens are **deleted** (both cascade).
 //! - A security-audit event is emitted with the hashed account id, per the audit
@@ -499,12 +499,9 @@ async fn render_confirm(
     status: StatusCode,
     errors: &[ValidationError],
 ) -> Response {
-    let items = crate::models::Item::count_by_author(state.db(), user.id)
-        .await
-        .unwrap_or(0);
-    let comments = crate::models::Comment::count_by_author(state.db(), user.id)
-        .await
-        .unwrap_or(0);
+    let Ok(counts) = crate::services::user_erasure::preview(state.db(), user.id).await else {
+        return render_server_error("Could not count the content affected by deletion.");
+    };
     let last_admin = state
         .users()
         .active_admin_count()
@@ -524,8 +521,7 @@ async fn render_confirm(
     }
     context.insert("username", &user.name);
     context.insert("email", &user.mail);
-    context.insert("items", &items);
-    context.insert("comments", &comments);
+    context.insert("impact", &counts);
     context.insert("last_admin", &last_admin);
     let mut page = render_user_template(state, session, "user/delete-confirm.html", context).await;
     if page.status().is_success() {

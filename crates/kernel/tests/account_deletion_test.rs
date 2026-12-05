@@ -9,10 +9,7 @@
 //!
 //! 1. **A session cookie alone cannot delete an account.** The confirm screen and its
 //!    POST both require a fresh step-up.
-//! 2. **Content survives, reattributed.** An item and a comment written by the
-//!    deleted account are still there, owned by the anonymous author. Before this
-//!    change the delete did not merely skip that — it failed outright on a foreign
-//!    key.
+//! 2. **Authored items are erased.** Their revisions and comments go with them.
 //! 3. **The last active administrator cannot leave.**
 //! 4. **Sessions, credentials and tokens go.**
 //! 5. **A plugin gets to clean up**, through `tap_user_delete`.
@@ -128,7 +125,6 @@ struct Account {
     id: Uuid,
     cookies: String,
     item_id: Uuid,
-    item_title: String,
     comment_id: Uuid,
 }
 
@@ -197,7 +193,6 @@ async fn seed_account(app: &TestApp, label: &str, admin: bool) -> Account {
         id,
         cookies,
         item_id,
-        item_title,
         comment_id,
     }
 }
@@ -399,7 +394,7 @@ fn a_delete_without_a_valid_csrf_token_is_rejected() {
 
 /// The whole flow for a password account, with every consequence checked.
 #[test]
-fn a_password_account_deletes_itself_and_its_content_is_reattributed() {
+fn a_password_account_deletes_itself_and_its_content_is_deleted() {
     run_test(async {
         let app = shared_app().await;
         let account = seed_account(app, "delpw", false).await;
@@ -447,8 +442,8 @@ fn a_password_account_deletes_itself_and_its_content_is_reattributed() {
         )
         .await;
         assert!(
-            screen.contains("attributed to Anonymous"),
-            "the screen must say the content is reattributed, got: {screen}"
+            screen.contains("permanently deleted"),
+            "the screen must say the content is permanently deleted, got: {screen}"
         );
         assert!(
             screen.contains("1 item you wrote") && screen.contains("1 comment you wrote"),
@@ -489,34 +484,17 @@ fn a_password_account_deletes_itself_and_its_content_is_reattributed() {
             .unwrap();
         assert_eq!(alive, 0, "the account row must be gone");
 
-        // The content is not, and it belongs to the anonymous author.
-        let (item_author, item_title): (Uuid, String) =
-            sqlx::query_as("SELECT author_id, title FROM item WHERE id = $1")
-                .bind(account.item_id)
-                .fetch_one(&app.db)
-                .await
-                .expect("the item must survive its author");
-        assert_eq!(item_author, Uuid::nil(), "the item is now anonymous");
-        assert_eq!(item_title, account.item_title, "and otherwise unchanged");
-
-        let comment_author: Uuid =
-            sqlx::query_scalar("SELECT author_id FROM comment WHERE id = $1")
-                .bind(account.comment_id)
-                .fetch_one(&app.db)
-                .await
-                .expect("the comment must survive its author");
-        assert_eq!(comment_author, Uuid::nil());
-
-        let revision_authors: Vec<Uuid> =
-            sqlx::query_scalar("SELECT author_id FROM item_revision WHERE item_id = $1")
-                .bind(account.item_id)
-                .fetch_all(&app.db)
-                .await
-                .unwrap();
-        assert!(
-            !revision_authors.is_empty() && revision_authors.iter().all(|a| *a == Uuid::nil()),
-            "revisions must be reattributed too, got: {revision_authors:?}"
-        );
+        let remaining: (i64, i64, i64) = sqlx::query_as(
+            "SELECT (SELECT count(*) FROM item WHERE id = $1), \
+                    (SELECT count(*) FROM item_revision WHERE item_id = $1), \
+                    (SELECT count(*) FROM comment WHERE id = $2)",
+        )
+        .bind(account.item_id)
+        .bind(account.comment_id)
+        .fetch_one(&app.db)
+        .await
+        .unwrap();
+        assert_eq!(remaining, (0, 0, 0), "the authored content must be gone");
 
         // Tokens cascade away.
         let tokens: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM api_tokens WHERE user_id = $1")
@@ -554,8 +532,8 @@ fn a_password_account_deletes_itself_and_its_content_is_reattributed() {
             "the audit row must not name the account it just erased"
         );
         assert_eq!(details["by"], "self");
-        assert_eq!(details["items_reattributed"], 1);
-        assert_eq!(details["comments_reattributed"], 1);
+        assert_eq!(details["items_deleted"], 1);
+        assert_eq!(details["comments_deleted"], 1);
         assert_eq!(
             details["sessions_revoked"], indexed,
             "the event counts every session the deletion ended"
@@ -936,12 +914,12 @@ fn an_admin_can_delete_an_account_that_authored_content() {
             .unwrap();
         assert_eq!(alive, 0, "the account must be gone");
 
-        let item_author: Uuid = sqlx::query_scalar("SELECT author_id FROM item WHERE id = $1")
+        let items: i64 = sqlx::query_scalar("SELECT count(*) FROM item WHERE id = $1")
             .bind(victim.item_id)
             .fetch_one(&app.db)
             .await
-            .expect("the item must survive");
-        assert_eq!(item_author, Uuid::nil());
+            .unwrap();
+        assert_eq!(items, 0, "admin deletion must erase the authored item");
 
         cleanup(app, &victim).await;
         cleanup(app, &admin).await;
@@ -993,8 +971,8 @@ fn an_admin_deletion_is_audited_as_account_deleted() {
             "the row must name the administrator who did it"
         );
         assert_eq!(details["by"], "admin");
-        assert_eq!(details["items_reattributed"], 1);
-        assert_eq!(details["comments_reattributed"], 1);
+        assert_eq!(details["items_deleted"], 1);
+        assert_eq!(details["comments_deleted"], 1);
 
         cleanup(app, &victim).await;
         cleanup(app, &admin).await;
@@ -1120,5 +1098,142 @@ fn an_admin_deletion_ends_the_accounts_sessions_and_empties_its_index() {
 
         cleanup(app, &victim).await;
         cleanup(app, &admin).await;
+    });
+}
+
+/// Deletion crosses many item batches. A bystander's thread, replies and
+/// revisions must survive while the erased author disappears from search.
+#[test]
+fn deleting_two_thousand_items_preserves_the_bystanders_thread() {
+    run_test(async {
+        let app = shared_app().await;
+        let author = seed_account(app, "delbatch", false).await;
+        let neighbor = seed_account(app, "delneighbor", false).await;
+        let word = format!("erasure{}", author.id.simple());
+        let pool = app.db.clone();
+        let author_id = author.id;
+        let neighbor_id = neighbor.id;
+        common::defer_cleanup(move || async move {
+            sqlx::query("DELETE FROM item WHERE author_id=ANY($1)")
+                .bind(&[author_id, neighbor_id][..])
+                .execute(&pool)
+                .await
+                .unwrap();
+            sqlx::query("DELETE FROM users WHERE id=ANY($1)")
+                .bind(&[author_id, neighbor_id][..])
+                .execute(&pool)
+                .await
+                .unwrap();
+        });
+        sqlx::query("INSERT INTO item (id,type,title,author_id,status,created,changed,fields)
+                     SELECT gen_random_uuid(),'conference',$1,$2,1,1,1,'{}' FROM generate_series(1,2000)")
+            .bind(&word).bind(author.id).execute(&app.db).await.unwrap();
+        let matches = || {
+            sqlx::query_scalar::<_,i64>(
+            "SELECT count(*) FROM item WHERE search_vector @@ plainto_tsquery('english',$1) AND author_id=$2")
+            .bind(&word).bind(author.id).fetch_one(&app.db)
+        };
+        assert_eq!(matches().await.unwrap(), 2000);
+        let parent = Uuid::now_v7();
+        let reply = Uuid::now_v7();
+        sqlx::query("INSERT INTO comment(id,item_id,parent_id,author_id,body,subject,status,created,changed)
+                     VALUES ($1,$2,NULL,$3,'erased body','erased subject',1,1,1),
+                            ($4,$2,$1,$5,'surviving reply','surviving subject',1,2,2)")
+            .bind(parent).bind(neighbor.item_id).bind(author.id).bind(reply).bind(neighbor.id)
+            .execute(&app.db).await.unwrap();
+        let revision = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO item_revision(id,item_id,title,author_id,status,created,fields,log)
+                     VALUES ($1,$2,'historic title',$3,1,1,'{}','historic log')",
+        )
+        .bind(revision)
+        .bind(neighbor.item_id)
+        .bind(author.id)
+        .execute(&app.db)
+        .await
+        .unwrap();
+        let files = app.state.files();
+        let upload = files
+            .upload(author.id, "garden.txt", "text/plain", b"garden field notes")
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO file_reference(file_id,item_id) VALUES ($1,$2)")
+            .bind(upload.id)
+            .bind(neighbor.item_id)
+            .execute(&app.db)
+            .await
+            .unwrap();
+        assert!(files.storage().exists(&upload.uri).await.unwrap());
+        let index = common::search_index::Index::new(&app.db, app.state.items()).await;
+        let needle = common::search_index::unique_word("erased");
+        sqlx::query("UPDATE item SET title=$2 WHERE id=$1")
+            .bind(author.item_id)
+            .bind(&needle)
+            .execute(&app.db)
+            .await
+            .unwrap();
+        index.track(author.item_id);
+        index.track(neighbor.item_id);
+        index.take(&[author.item_id, neighbor.item_id]).await;
+        index.update().await;
+        assert!(
+            index
+                .search("en", &needle)
+                .contains(&format!("/item/{}", author.item_id))
+        );
+        let started = std::time::Instant::now();
+        assert!(
+            app.state
+                .users()
+                .delete(
+                    author.id,
+                    &trovato_kernel::tap::UserContext::authenticated(author.id, vec![]),
+                    app.state.session_registry()
+                )
+                .await
+                .unwrap()
+        );
+        eprintln!(
+            "Account deletion with 2,001 items took {:?}",
+            started.elapsed()
+        );
+        index.take(&[author.item_id, neighbor.item_id]).await;
+        index.update().await;
+        assert!(index.search("en", &needle).is_empty());
+        assert!(!files.storage().exists(&upload.uri).await.unwrap());
+        let refs: i64 = sqlx::query_scalar("SELECT count(*) FROM file_reference WHERE file_id=$1")
+            .bind(upload.id)
+            .fetch_one(&app.db)
+            .await
+            .unwrap();
+        assert_eq!(refs, 0);
+        assert_eq!(matches().await.unwrap(), 0);
+        let remaining: i64 = sqlx::query_scalar("SELECT count(*) FROM item WHERE title=$1")
+            .bind(&word)
+            .fetch_one(&app.db)
+            .await
+            .unwrap();
+        assert_eq!(remaining, 0);
+        let thread: (bool, String, Option<String>, Uuid) =
+            sqlx::query_as("SELECT tombstone,body,subject,author_id FROM comment WHERE id=$1")
+                .bind(parent)
+                .fetch_one(&app.db)
+                .await
+                .unwrap();
+        assert_eq!(thread, (true, String::new(), None, Uuid::nil()));
+        let child: (Uuid, Uuid, String) =
+            sqlx::query_as("SELECT author_id,parent_id,body FROM comment WHERE id=$1")
+                .bind(reply)
+                .fetch_one(&app.db)
+                .await
+                .unwrap();
+        assert_eq!(child, (neighbor.id, parent, "surviving reply".to_owned()));
+        let kept: (Uuid, String) =
+            sqlx::query_as("SELECT author_id,title FROM item_revision WHERE id=$1")
+                .bind(revision)
+                .fetch_one(&app.db)
+                .await
+                .unwrap();
+        assert_eq!(kept, (Uuid::nil(), "historic title".to_owned()));
     });
 }
