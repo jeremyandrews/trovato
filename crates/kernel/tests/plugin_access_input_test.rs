@@ -28,10 +28,11 @@ use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode, header};
 use common::{TestApp, run_test};
 use trovato_kernel::gather::{
-    DisplayFormat, FilterOperator, FilterValue, PagerConfig, PagerStyle, QueryContext,
-    QueryDefinition, QueryDisplay, QueryFilter,
+    DisplayFormat, FilterOperator, FilterValue, JoinType, PagerConfig, PagerStyle, QueryContext,
+    QueryDefinition, QueryDisplay, QueryFilter, QueryRelationship, RelationshipMode,
 };
 use trovato_kernel::models::Item;
+use trovato_kernel::models::item::UpdateItem;
 use trovato_kernel::models::stage::LIVE_STAGE_ID;
 use trovato_kernel::tap::UserContext;
 use uuid::Uuid;
@@ -287,6 +288,21 @@ async fn may(id: Uuid, operation: &str, viewer: &UserContext) -> bool {
 
 /// The ids a gather of every item whose title holds `word` shows `viewer`.
 async fn gathered(viewer: &UserContext, word: &str) -> BTreeSet<Uuid> {
+    gather_rows(viewer, word, &[LIVE_STAGE_ID], Vec::new())
+        .await
+        .into_iter()
+        .collect()
+}
+
+/// The item id of each row a gather of every item whose title holds `word`
+/// shows `viewer` reading `stages`, joined through `relationships`, with
+/// the gather's total checked against the rows it shows.
+async fn gather_rows(
+    viewer: &UserContext,
+    word: &str,
+    stages: &[Uuid],
+    relationships: Vec<QueryRelationship>,
+) -> Vec<Uuid> {
     let definition = QueryDefinition {
         base_table: "item".to_string(),
         filters: vec![QueryFilter {
@@ -298,6 +314,7 @@ async fn gathered(viewer: &UserContext, word: &str) -> BTreeSet<Uuid> {
             exposed_label: None,
             widget: Default::default(),
         }],
+        relationships,
         stage_aware: true,
         ..Default::default()
     };
@@ -327,14 +344,7 @@ async fn gathered(viewer: &UserContext, word: &str) -> BTreeSet<Uuid> {
     let result = app()
         .state
         .gather()
-        .execute_definition(
-            &definition,
-            &display,
-            1,
-            HashMap::new(),
-            LIVE_STAGE_ID,
-            &ctx,
-        )
+        .execute_definition_with_stages(&definition, &display, 1, HashMap::new(), stages, &ctx)
         .await
         .expect("gather executes");
     assert_eq!(
@@ -713,6 +723,20 @@ fn the_sitemap_lists_only_what_the_anonymous_visitor_may_open() {
         assert!(!rows.contains(&shown), "nothing grants the neutral item");
         assert!(!rows.contains(&denied));
         assert!(rows.contains(&granted), "the plugin's grant opens it");
+
+        // Checked two candidates at a time, across chunk boundaries, the
+        // answer for this test's items is the same. (Other tests in this
+        // binary add items meanwhile, so only these three are compared.)
+        let mine = BTreeSet::from([shown, denied, granted]);
+        let chunked: BTreeSet<Uuid> =
+            trovato_kernel::routes::sitemap::sitemap_item_rows_in_chunks(&app().state, &without, 2)
+                .await
+                .expect("sitemap rows in chunks")
+                .into_iter()
+                .map(|(id, _)| id)
+                .filter(|id| mine.contains(id))
+                .collect();
+        assert_eq!(chunked, BTreeSet::from([granted]));
     });
 }
 
@@ -745,5 +769,239 @@ fn the_blog_author_keeps_their_own_draft() {
         );
         assert!(!may(draft, "view", &as_other).await);
         assert!(!may(draft, "edit", &as_other).await);
+    });
+}
+
+/// A stage, removed with everything on it when the test ends.
+async fn stage() -> Uuid {
+    let id = common::create_test_stage(app(), "b411").await;
+    let pool = app().db.clone();
+    common::defer_cleanup(move || async move {
+        for sql in [
+            "DELETE FROM stage_item_revision WHERE stage_id = $1",
+            "DELETE FROM stage_deletion WHERE stage_id = $1",
+            "DELETE FROM url_alias WHERE stage_id = $1",
+            "DELETE FROM menu_link WHERE stage_id = $1",
+            "DELETE FROM item WHERE stage_id = $1",
+            "DELETE FROM stage_publish WHERE stage_id = $1",
+            "DELETE FROM stage_config WHERE tag_id = $1",
+            "DELETE FROM category_tag WHERE id = $1",
+        ] {
+            let _ = sqlx::query(sql).bind(id).execute(&pool).await;
+        }
+    });
+    id
+}
+
+/// The declared field decides a gather and its total, and search and its
+/// total: of two drafts of the declaring type, the one whose audience the
+/// plugin opens is listed and counted, the other is neither.
+#[test]
+fn gather_and_search_decide_from_the_declared_field() {
+    run_test(async {
+        let made = track(app());
+        let word = marker();
+        let author = plain_user(&made).await;
+        let viewer = plain_user(&made).await;
+        let nobody = UserContext::authenticated(viewer, Vec::new());
+        let open = item_with(
+            &made,
+            FIELDS_TYPE,
+            &format!("{word} open"),
+            author,
+            false,
+            serde_json::json!({"field_audience": "open"}),
+        )
+        .await;
+        item_with(
+            &made,
+            FIELDS_TYPE,
+            &format!("{word} staff"),
+            author,
+            false,
+            serde_json::json!({"field_audience": "staff"}),
+        )
+        .await;
+
+        assert_eq!(gathered(&nobody, &word).await, BTreeSet::from([open]));
+        let (found, total) = searched(&nobody, &word).await;
+        assert_eq!(found, BTreeSet::from([open]), "search");
+        assert_eq!(total, 1, "search counts only what the field opens");
+    });
+}
+
+/// A gather in a stage decides from the fields it shows, the stage's
+/// pending revision's, in its count and its page: a draft the Live fields
+/// open but the pending ones do not is not listed in the stage, and the
+/// other way round.
+#[test]
+fn a_staged_gather_decides_from_the_pending_fields() {
+    run_test(async {
+        let made = track(app());
+        let word = marker();
+        let author = plain_user(&made).await;
+        let viewer = plain_user(&made).await;
+        let nobody = UserContext::authenticated(viewer, Vec::new());
+        let editor = UserContext::administrator(author, vec!["administer site".to_string()]);
+        let staged = stage().await;
+
+        let closed_in_stage = item_with(
+            &made,
+            FIELDS_TYPE,
+            &format!("{word} closed in stage"),
+            author,
+            false,
+            serde_json::json!({"field_audience": "open"}),
+        )
+        .await;
+        let opened_in_stage = item_with(
+            &made,
+            FIELDS_TYPE,
+            &format!("{word} opened in stage"),
+            author,
+            false,
+            serde_json::json!({"field_audience": "staff"}),
+        )
+        .await;
+        for (id, audience) in [(closed_in_stage, "staff"), (opened_in_stage, "open")] {
+            app()
+                .state
+                .items()
+                .update_in_stage(
+                    id,
+                    UpdateItem {
+                        title: None,
+                        status: None,
+                        promote: None,
+                        sticky: None,
+                        fields: Some(serde_json::json!({"field_audience": audience})),
+                        log: None,
+                        stage_id: None,
+                        author_id: None,
+                        created: None,
+                    },
+                    staged,
+                    &editor,
+                )
+                .await
+                .expect("edit in the stage")
+                .expect("the item exists");
+        }
+
+        assert_eq!(
+            gathered(&nobody, &word).await,
+            BTreeSet::from([closed_in_stage]),
+            "Live shows the Live fields"
+        );
+        let rows = gather_rows(&nobody, &word, &[staged, LIVE_STAGE_ID], Vec::new()).await;
+        assert_eq!(rows, vec![opened_in_stage], "the stage shows its own");
+    });
+}
+
+/// A gather joined to a table with several rows per item decides every row
+/// of an item from that item's fields: none of the rows of a published item
+/// the declared field denies is shown, and every row of one it does not is.
+#[test]
+fn every_joined_row_of_an_item_is_decided_from_its_fields() {
+    run_test(async {
+        common::ensure_translation_table(app());
+        let made = track(app());
+        let word = marker();
+        let author = plain_user(&made).await;
+        let viewer = plain_user(&made).await;
+        // `view any content` without `access content`: not the published
+        // fast path, so the plugin decides.
+        let editor = UserContext::authenticated(viewer, vec!["view any content".to_string()]);
+        let denied = item_with(
+            &made,
+            FIELDS_TYPE,
+            &format!("{word} denied"),
+            author,
+            true,
+            serde_json::json!({"field_audience": "draft_only"}),
+        )
+        .await;
+        let shown = item_with(
+            &made,
+            FIELDS_TYPE,
+            &format!("{word} shown"),
+            author,
+            true,
+            serde_json::json!({"field_audience": "staff"}),
+        )
+        .await;
+        let ids = vec![denied, shown];
+        let pool = app().db.clone();
+        common::defer_cleanup(move || async move {
+            sqlx::query("DELETE FROM item_translation WHERE item_id = ANY($1)")
+                .bind(&ids)
+                .execute(&pool)
+                .await
+                .expect("remove the translations");
+        });
+        for id in [denied, shown] {
+            for language in ["de", "fr"] {
+                sqlx::query(
+                    "INSERT INTO item_translation (item_id, language, title, fields) \
+                     VALUES ($1, $2, 'b411', '{}'::jsonb)",
+                )
+                .bind(id)
+                .bind(language)
+                .execute(&app().db)
+                .await
+                .expect("insert a translation");
+            }
+        }
+
+        let translations = QueryRelationship {
+            name: "tr".to_string(),
+            target_table: "item_translation".to_string(),
+            join_type: JoinType::Left,
+            local_field: "id".to_string(),
+            foreign_field: "item_id".to_string(),
+            mode: RelationshipMode::Join,
+            conditions: Vec::new(),
+            local_table: None,
+        };
+        let rows = gather_rows(&editor, &word, &[LIVE_STAGE_ID], vec![translations]).await;
+        assert_eq!(rows, vec![shown, shown], "two rows of the shown item only");
+    });
+}
+
+/// A plugin that declared fields for the type and could not be asked,
+/// because the item's declared field makes its input too large, counts as a
+/// Deny: the role permission does not open what the plugin never saw.
+#[test]
+fn a_declaring_plugin_that_cannot_be_asked_refuses() {
+    run_test(async {
+        let made = track(app());
+        let author = plain_user(&made).await;
+        let viewer = plain_user(&made).await;
+        let editor = UserContext::authenticated(viewer, vec!["view any content".to_string()]);
+        let small = item_with(
+            &made,
+            FIELDS_TYPE,
+            "Small audience draft",
+            author,
+            false,
+            serde_json::json!({"field_audience": "staff"}),
+        )
+        .await;
+        assert!(may(small, "view", &editor).await, "the role decides");
+
+        // Over the 8 MiB a plugin's input may be.
+        let huge = item_with(
+            &made,
+            FIELDS_TYPE,
+            "Huge audience draft",
+            author,
+            false,
+            serde_json::json!({"field_audience": "x".repeat(9 * 1024 * 1024)}),
+        )
+        .await;
+        assert!(
+            !may(huge, "view", &editor).await,
+            "a plugin that never saw the item cannot be overruled by a role"
+        );
     });
 }

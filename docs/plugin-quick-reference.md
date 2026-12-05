@@ -236,9 +236,13 @@ The input carries `status` (`1` published; `input.is_published()`) and
 fields = { trip = ["field_audience"] }
 ```
 
-A published item on a stage that is not Internal is allowed to a viewer
-holding `access content` before plugins are asked, so a `Deny` does not hide
-it from them.
+A failed call to a plugin that declared fields for the item's type counts as
+its `Deny`.
+
+The plugins are not asked for the site administrator or background work,
+for an item a group type governs, or about a published item on a stage that
+is not Internal for a viewer holding `access content`, which is allowed
+before plugins are asked, so a `Deny` does not hide it from them.
 
 **Rule:** `Deny > grant > Neutral`. When every plugin is Neutral, the kernel
 falls back to role permissions: `{op} any content`, `{op} any {type}`,

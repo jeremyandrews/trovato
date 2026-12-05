@@ -305,26 +305,31 @@ impl CommentService {
             .dispatch("tap_comment_access", &input_json, state)
             .await;
 
-        // Aggregate: Deny wins, then Grant, else Neutral
-        let mut has_grant = false;
-        for result in results {
-            if let Ok(access) = serde_json::from_str::<AccessResult>(&result.output) {
-                match access {
-                    AccessResult::Deny => return Ok(false),
-                    // A comment's grant does not read its status: the
-                    // explicit unpublished grant is a Grant here.
-                    AccessResult::Grant | AccessResult::GrantUnpublished => has_grant = true,
-                    AccessResult::Neutral => {}
-                }
-            }
+        match comment_tap_verdict(results.iter().map(|r| r.output.as_str())) {
+            Some(allowed) => Ok(allowed),
+            None => Ok(permission_allows(comment, operation, user)),
         }
-
-        if has_grant {
-            return Ok(true);
-        }
-
-        Ok(permission_allows(comment, operation, user))
     }
+}
+
+/// The `tap_comment_access` answers aggregated: a Deny wins (`Some(false)`),
+/// then a Grant (`Some(true)`); `None` leaves it to the permissions. An
+/// answer that cannot be read counts for nothing.
+///
+/// [`AccessResult::GrantUnpublished`] is Neutral here. It is the item tap's
+/// grant past an unpublished status; a comment has no such status, and a
+/// plugin that returns it from the comment tap has mistaken the tap, so it
+/// grants nothing.
+fn comment_tap_verdict<'a>(outputs: impl IntoIterator<Item = &'a str>) -> Option<bool> {
+    let mut has_grant = false;
+    for output in outputs {
+        match serde_json::from_str::<AccessResult>(output) {
+            Ok(AccessResult::Deny) => return Some(false),
+            Ok(AccessResult::Grant) => has_grant = true,
+            Ok(AccessResult::GrantUnpublished | AccessResult::Neutral) | Err(_) => {}
+        }
+    }
+    has_grant.then_some(true)
 }
 
 /// The permission rule for one operation on one comment, with no tap asked.
@@ -371,6 +376,21 @@ pub fn permission_allows(comment: &Comment, operation: &str, user: &UserContext)
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_unpublished_grant_is_neutral_for_a_comment() {
+        assert_eq!(comment_tap_verdict(["\"GrantUnpublished\""]), None);
+        assert_eq!(
+            comment_tap_verdict(["\"GrantUnpublished\"", "\"Neutral\""]),
+            None
+        );
+        assert_eq!(
+            comment_tap_verdict(["\"GrantUnpublished\"", "\"Grant\""]),
+            Some(true)
+        );
+        assert_eq!(comment_tap_verdict(["\"Grant\"", "\"Deny\""]), Some(false));
+        assert_eq!(comment_tap_verdict(["not json"]), None);
+    }
 
     fn make_comment(author_id: Uuid) -> Comment {
         Comment {

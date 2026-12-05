@@ -499,9 +499,13 @@ impl ItemAccessInput {
 
 /// Access control result from `tap_item_access`.
 ///
-/// Deny from any plugin wins, on every item, the published ones a viewer
-/// holding `access content` would otherwise see included. Otherwise a grant
-/// allows and all Neutral falls through to the role permissions.
+/// The plugins are asked only when nothing earlier in the access rule has
+/// decided: not for the site administrator or the kernel's background work,
+/// not for an item a group type governs for the operation, and not for
+/// viewing a published item a viewer holding `access content` may see (the
+/// published fast path). When they are asked, Deny from any plugin wins;
+/// otherwise a grant allows and all Neutral falls through to the role
+/// permissions.
 ///
 /// A plain [`Self::Grant`] counts only on a published item: on an item whose
 /// status is not published it counts as Neutral, so a rule written about a
@@ -525,8 +529,9 @@ pub enum AccessResult {
     Neutral,
     /// Grant access whatever the item's status, unpublished included (added
     /// by B411). To a user who is not signed in, only a grant of `view`
-    /// counts. From `tap_comment_access`, which reads no status, it is the
-    /// same as [`Self::Grant`].
+    /// counts. From `tap_comment_access` it counts as Neutral: a comment
+    /// carries no status for it to reach past, and an older kernel would not
+    /// read it as a grant either.
     GrantUnpublished,
 }
 

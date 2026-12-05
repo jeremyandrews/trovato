@@ -3084,7 +3084,11 @@ impl ItemService {
             .has_tap("tap_item_access")
             .then(|| crate::search::PluginCheck {
                 region: crate::access::sql::plugin_region_sql(&facts, "view", &internal),
-                read_fields: !self.access_field_types().is_empty(),
+                fields_sql: crate::access::sql::declared_fields_sql(
+                    "item.type",
+                    "item.fields",
+                    &self.access_field_declarations(),
+                ),
                 judge: std::sync::Arc::new(SearchPluginJudge {
                     items: self.clone(),
                     viewer: viewer.clone(),
@@ -3415,62 +3419,33 @@ impl ItemService {
         Ok(facts)
     }
 
-    /// The item types some `tap_item_access` plugin declared fields for in
-    /// its manifest's `[access]` table (B411); empty when none did, so a
-    /// caller holding items without their fields need not load them.
-    pub(crate) fn access_field_types(&self) -> std::collections::HashSet<String> {
-        self.inner
+    /// The item fields the `tap_item_access` plugins declared in their
+    /// manifests' `[access]` tables (B411), per item type, every plugin's
+    /// together; empty when none declared any. A listing that rebuilds its
+    /// rows without their fields selects these
+    /// ([`crate::access::sql::declared_fields_sql`]); each plugin is still
+    /// sent only its own ([`declared_input_fields`]).
+    pub(crate) fn access_field_declarations(
+        &self,
+    ) -> std::collections::BTreeMap<String, std::collections::BTreeSet<String>> {
+        let mut declared: std::collections::BTreeMap<String, std::collections::BTreeSet<String>> =
+            std::collections::BTreeMap::new();
+        for handler in self
+            .inner
             .dispatcher
             .registry()
             .get_handlers("tap_item_access")
-            .iter()
-            .flat_map(|h| {
-                h.plugin
-                    .info
-                    .access
-                    .fields
-                    .iter()
-                    .filter(|(_, fields)| !fields.is_empty())
-                    .map(|(item_type, _)| item_type.clone())
-            })
-            .collect()
-    }
-
-    /// Fill in the stored `fields` of each of `items` rebuilt from a
-    /// projection without them (its `fields` is JSON null) whose type a
-    /// `tap_item_access` plugin declared fields for, in one query read
-    /// through `conn` (B411). No query when no such item is in the batch.
-    pub(crate) async fn fill_access_fields(
-        &self,
-        conn: &mut sqlx::PgConnection,
-        items: &mut [Option<Item>],
-    ) -> Result<()> {
-        let types = self.access_field_types();
-        if types.is_empty() {
-            return Ok(());
-        }
-        let ids: Vec<Uuid> = items
-            .iter()
-            .flatten()
-            .filter(|i| i.fields.is_null() && types.contains(&i.item_type))
-            .map(|i| i.id)
-            .collect();
-        if ids.is_empty() {
-            return Ok(());
-        }
-        let rows: Vec<(Uuid, serde_json::Value)> =
-            sqlx::query_as("SELECT id, fields FROM item WHERE id = ANY($1)")
-                .bind(&ids)
-                .fetch_all(&mut *conn)
-                .await
-                .context("load the fields plugins read for access")?;
-        let mut by_id: HashMap<Uuid, serde_json::Value> = rows.into_iter().collect();
-        for item in items.iter_mut().flatten() {
-            if let Some(fields) = by_id.remove(&item.id) {
-                item.fields = fields;
+        {
+            for (item_type, fields) in &handler.plugin.info.access.fields {
+                if !fields.is_empty() {
+                    declared
+                        .entry(item_type.clone())
+                        .or_default()
+                        .extend(fields.iter().cloned());
+                }
             }
         }
-        Ok(())
+        declared
     }
 
     /// The plugins' `tap_item_access` answers about the item `facts`
@@ -3506,21 +3481,13 @@ impl ItemService {
 
         // A plugin that declared no field for the type gets the shared
         // input; one that did gets its own, with those fields alone.
+        let item_type = facts.item.item_type.as_str();
         let input_for = |info: &crate::plugin::PluginInfo| {
-            let declared = info.access.fields_for(&facts.item.item_type);
-            if declared.is_empty() {
+            if info.access.fields_for(item_type).is_empty() {
                 return std::borrow::Cow::Borrowed(input_json.as_str());
             }
             let mut own = input.clone();
-            own.fields = declared
-                .iter()
-                .filter_map(|name| {
-                    subject
-                        .fields
-                        .get(name)
-                        .map(|value| (name.clone(), value.clone()))
-                })
-                .collect();
+            own.fields = declared_input_fields(&info.access, item_type, subject.fields);
             // A map of strings to JSON values always serializes; were it
             // not to, the plugin gets no field rather than another's.
             std::borrow::Cow::Owned(
@@ -3530,34 +3497,53 @@ impl ItemService {
 
         // Invoke tap_item_access, with the re-entrancy marker set: a handler
         // calling item-api would ask for another decision (see `reentry`).
-        let results = reentry::deciding_access(self.inner.dispatcher.dispatch_each(
+        let outcomes = reentry::deciding_access(self.inner.dispatcher.dispatch_each(
             "tap_item_access",
             input_for,
             state,
         ))
         .await;
-        let grant_counts = crate::access::decide::plugin_grant_counts(facts);
-        Ok(results
+        // A plugin that declared fields for this type decides from them; if
+        // its call fails (a declared value too large for its input, a trap)
+        // it cannot have said no, so it counts as a Deny. A plugin that reads
+        // no field keeps the rule every tap has: a failed call is no answer.
+        let declaring: std::collections::HashSet<&str> = self
+            .inner
+            .dispatcher
+            .registry()
+            .get_handlers("tap_item_access")
             .iter()
-            .filter_map(|r| {
-                serde_json::from_str::<AccessResult>(&r.output)
-                    .ok()
-                    .map(|a| (r, a))
-            })
-            .map(|(r, a)| match a {
-                AccessResult::Grant | AccessResult::GrantUnpublished => {
-                    if !grant_counts {
-                        let _ = warn_ignored_grant(&r.plugin_name, operation);
-                    }
-                    if a == AccessResult::Grant {
-                        crate::access::PluginVerdict::Grant
-                    } else {
-                        crate::access::PluginVerdict::GrantUnpublished
-                    }
+            .filter(|h| !h.plugin.info.access.fields_for(item_type).is_empty())
+            .map(|h| h.plugin.info.name.as_str())
+            .collect();
+        let mut failed_closed = Vec::new();
+        let results: Vec<crate::tap::TapResult> = outcomes
+            .into_iter()
+            .filter_map(|o| {
+                if o.output.is_none() && declaring.contains(o.plugin_name.as_str()) {
+                    warn!(
+                        plugin = %o.plugin_name,
+                        item_id = %facts.item.id,
+                        "tap_item_access failed for a plugin that reads declared fields; denying"
+                    );
+                    failed_closed.push(crate::access::PluginVerdict::Deny);
                 }
-                AccessResult::Deny => crate::access::PluginVerdict::Deny,
-                AccessResult::Neutral => crate::access::PluginVerdict::Neutral,
+                o.ok()
             })
+            .collect();
+        let grant_counts = crate::access::decide::plugin_grant_counts(facts);
+        Ok(failed_closed
+            .into_iter()
+            .chain(
+                results
+                    .iter()
+                    .filter_map(|r| {
+                        serde_json::from_str::<AccessResult>(&r.output)
+                            .ok()
+                            .map(|a| (r, a))
+                    })
+                    .map(|(r, a)| plugin_verdict(r, a, grant_counts, operation)),
+            )
             .collect())
     }
 
@@ -4823,6 +4809,45 @@ impl IgnoredGrants {
     }
 }
 
+/// The verdict one plugin's `tap_item_access` answer `a` counts as, logging
+/// a grant the kernel ignores ([`warn_ignored_grant`]).
+fn plugin_verdict(
+    r: &crate::tap::TapResult,
+    a: AccessResult,
+    grant_counts: bool,
+    operation: &str,
+) -> crate::access::PluginVerdict {
+    match a {
+        AccessResult::Grant | AccessResult::GrantUnpublished => {
+            if !grant_counts {
+                let _ = warn_ignored_grant(&r.plugin_name, operation);
+            }
+            if a == AccessResult::Grant {
+                crate::access::PluginVerdict::Grant
+            } else {
+                crate::access::PluginVerdict::GrantUnpublished
+            }
+        }
+        AccessResult::Deny => crate::access::PluginVerdict::Deny,
+        AccessResult::Neutral => crate::access::PluginVerdict::Neutral,
+    }
+}
+
+/// The fields of `fields` (an item's stored field document) a plugin whose
+/// manifest declares `access` is sent about an item of `item_type`: those it
+/// declared for that type that the item has, and no other (B411).
+fn declared_input_fields(
+    access: &crate::plugin::AccessDecl,
+    item_type: &str,
+    fields: &serde_json::Value,
+) -> std::collections::BTreeMap<String, serde_json::Value> {
+    access
+        .fields_for(item_type)
+        .iter()
+        .filter_map(|name| fields.get(name).map(|value| (name.clone(), value.clone())))
+        .collect()
+}
+
 /// Log, once per plugin and operation in this process, that `plugin`
 /// granted `operation` to a visitor who is not signed in and that the Grant
 /// was ignored (B378): [`crate::access::decide::step_plugins`] counts it as
@@ -4852,6 +4877,43 @@ fn log_ignored_grant(seen: &IgnoredGrants, plugin: &str, operation: &str) -> boo
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    /// Each plugin is sent the fields it declared for the item's type and no
+    /// other: two plugins declaring different fields of one type get two
+    /// different maps, and a type a plugin declared nothing for gets none.
+    #[test]
+    fn each_plugin_gets_only_its_own_declared_fields() {
+        let doc = serde_json::json!({
+            "field_audience": "members",
+            "field_venue": "hall",
+            "field_secret": "s3cret"
+        });
+        let one = crate::plugin::AccessDecl {
+            fields: [("trip".to_string(), vec!["field_audience".to_string()])].into(),
+        };
+        let two = crate::plugin::AccessDecl {
+            fields: [(
+                "trip".to_string(),
+                vec!["field_venue".to_string(), "field_missing".to_string()],
+            )]
+            .into(),
+        };
+        let first = declared_input_fields(&one, "trip", &doc);
+        let second = declared_input_fields(&two, "trip", &doc);
+        assert_eq!(
+            first.keys().collect::<Vec<_>>(),
+            ["field_audience"],
+            "{first:?}"
+        );
+        assert_eq!(first["field_audience"], "members");
+        assert_eq!(
+            second.keys().collect::<Vec<_>>(),
+            ["field_venue"],
+            "{second:?}"
+        );
+        assert!(declared_input_fields(&one, "event", &doc).is_empty());
+        assert!(declared_input_fields(&one, "trip", &serde_json::Value::Null).is_empty());
+    }
 
     /// An ignored write grant is logged once per plugin and operation: a
     /// repeat is silent, and another operation or another plugin logs again.

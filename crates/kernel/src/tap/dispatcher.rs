@@ -27,6 +27,25 @@ const BACKGROUND_TAPS: &[&str] = &[
     "tap_timer",
 ];
 
+/// One handler's outcome from [`TapDispatcher::dispatch_each`].
+#[derive(Debug, Clone)]
+pub struct HandlerOutcome {
+    /// The plugin that handled the tap.
+    pub plugin_name: String,
+    /// Its output, or `None` when the call failed (the failure is logged).
+    pub output: Option<String>,
+}
+
+impl HandlerOutcome {
+    /// The successful result, if the call succeeded.
+    pub fn ok(self) -> Option<TapResult> {
+        self.output.map(|output| TapResult {
+            plugin_name: self.plugin_name,
+            output,
+        })
+    }
+}
+
 /// Result from a single tap invocation.
 #[derive(Debug)]
 pub struct TapResult {
@@ -80,66 +99,59 @@ impl TapDispatcher {
         input_json: &str,
         state: RequestState,
     ) -> Vec<TapResult> {
+        self.dispatch_each(tap_name, |_| std::borrow::Cow::Borrowed(input_json), state)
+            .await
+            .into_iter()
+            .filter_map(HandlerOutcome::ok)
+            .collect()
+    }
+
+    /// Dispatch a tap to all implementing plugins, each with its own input:
+    /// `input_for` is called with each handler's plugin, in weight order,
+    /// and its answer is what that plugin receives. Every handler's outcome
+    /// is returned, a failed one (already logged) included, so a caller can
+    /// decide what a failure means for its tap. For a tap whose input
+    /// carries what each plugin declared it reads (`tap_item_access` and its
+    /// `[access]` fields, B411).
+    pub async fn dispatch_each<'a>(
+        &self,
+        tap_name: &str,
+        mut input_for: impl FnMut(&crate::plugin::PluginInfo) -> std::borrow::Cow<'a, str>,
+        state: RequestState,
+    ) -> Vec<HandlerOutcome> {
         let handlers = self.registry.get_handlers(tap_name);
         if handlers.is_empty() {
             debug!(tap = %tap_name, "no handlers registered for tap");
             return Vec::new();
         }
 
-        let mut results = Vec::with_capacity(handlers.len());
-
+        let mut outcomes = Vec::with_capacity(handlers.len());
         for handler in handlers {
-            match self
-                .invoke_handler(tap_name, input_json, handler, state.clone())
+            let input = input_for(&handler.plugin.info);
+            let output = match self
+                .invoke_handler(tap_name, &input, handler, state.clone())
                 .await
             {
-                Ok(output) => {
-                    results.push(TapResult {
-                        plugin_name: handler.plugin.info.name.clone(),
-                        output,
-                    });
+                Ok(output) => Some(output),
+                Err(e) => {
+                    log_tap_failure(&handler.plugin.info.name, tap_name, &e);
+                    None
                 }
-                Err(e) => log_tap_failure(&handler.plugin.info.name, tap_name, &e),
-            }
+            };
+            outcomes.push(HandlerOutcome {
+                plugin_name: handler.plugin.info.name.clone(),
+                output,
+            });
         }
 
         debug!(
             tap = %tap_name,
             handlers = handlers.len(),
-            results = results.len(),
+            results = outcomes.iter().filter(|o| o.output.is_some()).count(),
             "dispatch complete"
         );
 
-        results
-    }
-
-    /// Dispatch a tap to all implementing plugins, each with its own input:
-    /// `input_for` is called with each handler's plugin, in weight order,
-    /// and its answer is what that plugin receives. Otherwise as
-    /// [`Self::dispatch`]. For a tap whose input carries what each plugin
-    /// declared it reads (`tap_item_access` and its `[access]` fields, B411).
-    pub async fn dispatch_each<'a>(
-        &self,
-        tap_name: &str,
-        mut input_for: impl FnMut(&crate::plugin::PluginInfo) -> std::borrow::Cow<'a, str>,
-        state: RequestState,
-    ) -> Vec<TapResult> {
-        let handlers = self.registry.get_handlers(tap_name);
-        let mut results = Vec::with_capacity(handlers.len());
-        for handler in handlers {
-            let input = input_for(&handler.plugin.info);
-            match self
-                .invoke_handler(tap_name, &input, handler, state.clone())
-                .await
-            {
-                Ok(output) => results.push(TapResult {
-                    plugin_name: handler.plugin.info.name.clone(),
-                    output,
-                }),
-                Err(e) => log_tap_failure(&handler.plugin.info.name, tap_name, &e),
-            }
-        }
-        results
+        outcomes
     }
 
     /// Dispatch a tap and expect exactly one result.

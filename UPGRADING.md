@@ -118,7 +118,11 @@ an author still sees and edits their own drafts.
 two fields with defaults, `status` and `fields` (the item fields a plugin
 declares in a new optional `[access]` table of its manifest, for example
 `[access] fields = { trip = ["field_audience"] }`), so a plugin built against
-the previous SDK still loads and still reads its input.
+the previous SDK still loads and still reads its input. A plugin that
+declares fields for a type is the judge of that type: a failed call to it
+about such an item (an input over the 8 MiB limit, a trap) counts as its
+`Deny`. A `GrantUnpublished` returned from `tap_comment_access` counts as
+`Neutral`; a comment plugin grants with `Grant` as before.
 
 **How to find out.** Search your plugins for `AccessResult::Grant` in
 `tap_item_access` and ask, for each, whether the item can be unpublished at

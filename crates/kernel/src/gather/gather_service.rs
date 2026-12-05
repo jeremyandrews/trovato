@@ -1828,7 +1828,13 @@ impl GatherService {
             .with_viewer(context.viewer.clone())
             .with_record_published(record_ctx.as_ref().and_then(|c| c.published_column.clone()))
             .with_field_kinds(field_kinds)
-            .with_served(served, type_gin);
+            .with_served(served, type_gin)
+            .with_access_fields(
+                self.item_access
+                    .get()
+                    .map(|items| items.access_field_declarations())
+                    .unwrap_or_default(),
+            );
 
         // Execute count and main queries with a statement timeout for safety.
         // Use a transaction so SET LOCAL applies correctly and resets on commit/rollback.
@@ -2365,11 +2371,20 @@ impl GatherService {
         // The scan names the five columns it reads rather than turning each
         // whole row into JSON: `to_jsonb` of the row would decompress every
         // candidate's field document, up to `max_scan` of them a request.
+        //
+        // When a plugin declared item fields it decides access from (B411),
+        // the scan also reads those keys, and only for the declared types,
+        // from the column the builder projects them in.
         let scan_sql = builder.build_window(0, max_scan);
+        let access_fields = if builder.projects_access_fields() {
+            format!(", '{c}', to_jsonb(t.{c})", c = access::ACCESS_FIELDS_COLUMN)
+        } else {
+            String::new()
+        };
         let candidates: Vec<serde_json::Value> = sqlx::query_scalar(AssertSqlSafe(format!(
             "SELECT jsonb_build_object('id', to_jsonb(t.id), 'type', to_jsonb(t.type), \
              'author_id', to_jsonb(t.author_id), 'stage_id', to_jsonb(t.stage_id), \
-             'status', to_jsonb(t.status)) FROM ({scan_sql}) t"
+             'status', to_jsonb(t.status){access_fields}) FROM ({scan_sql}) t"
         )))
         .fetch_all(&mut **tx)
         .await
@@ -2379,19 +2394,12 @@ impl GatherService {
         // not one per row. Otherwise each candidate is checked as it is
         // read, holding one reconstructed row at a time, as before groups.
         let group_aware = items.groups_may_apply(viewer).await;
-        // A row is rebuilt without its fields; a plugin that declared fields
-        // it reads gets them from one query per batch (B411).
-        let fields_read = !items.access_field_types().is_empty();
         let mut visible_positions: Vec<u64> = Vec::new();
-        if group_aware || fields_read {
-            let mut candidate_items: Vec<Option<crate::models::Item>> = candidates
+        if group_aware {
+            let candidate_items: Vec<Option<crate::models::Item>> = candidates
                 .iter()
                 .map(access::access_item_from_row)
                 .collect();
-            items
-                .fill_access_fields(tx, &mut candidate_items)
-                .await
-                .context("failed to read the fields plugins decide access from")?;
             let groups = items
                 .group_prefetch(tx, &candidate_items, "view", viewer)
                 .await;
@@ -2442,6 +2450,10 @@ impl GatherService {
             .fetch_all(&mut **tx)
             .await
             .context("failed to execute main query window")?;
+            // Rebuilt before the internal columns are stripped: the declared
+            // access fields ride in one of them.
+            let batch_items: Vec<Option<crate::models::Item>> =
+                batch.iter().map(access::access_item_from_row).collect();
             strip_copy_column(&mut batch);
             let got = batch.len() as u64;
             scanned += got;
@@ -2450,13 +2462,7 @@ impl GatherService {
             // (deny). The authoritative check_access catches plugin denies,
             // the authenticated role tier the SQL predicate omits, and group
             // rules again, as defence in depth.
-            if group_aware || fields_read {
-                let mut batch_items: Vec<Option<crate::models::Item>> =
-                    batch.iter().map(access::access_item_from_row).collect();
-                items
-                    .fill_access_fields(tx, &mut batch_items)
-                    .await
-                    .context("failed to read the fields plugins decide access from")?;
+            if group_aware {
                 let groups = items.group_prefetch(tx, &batch_items, "view", viewer).await;
                 for (row, item) in batch.into_iter().zip(&batch_items) {
                     if visible.len() >= page_size {
@@ -2472,13 +2478,13 @@ impl GatherService {
                     }
                 }
             } else {
-                for row in batch {
+                for (row, item) in batch.into_iter().zip(&batch_items) {
                     if visible.len() >= page_size {
                         break;
                     }
-                    if let Some(item) = access::access_item_from_row(&row)
+                    if let Some(item) = item
                         && items
-                            .check_access(&item, "view", viewer)
+                            .check_access(item, "view", viewer)
                             .await
                             .unwrap_or(false)
                     {
@@ -4971,11 +4977,13 @@ type NamedFiles = Vec<(String, Vec<Uuid>)>;
 
 /// Remove the copy column (`item.filter_values`, B207) from rows selected
 /// as `item.*`: it repeats some of `fields` for the indexes, and is not part
-/// of an item.
+/// of an item. Also removes the access fields column (B411), which only the
+/// access pass reads.
 fn strip_copy_column(rows: &mut [serde_json::Value]) {
     for row in rows {
         if let Some(obj) = row.as_object_mut() {
             obj.remove(field_sql::COPY_COLUMN);
+            obj.remove(access::ACCESS_FIELDS_COLUMN);
         }
     }
 }

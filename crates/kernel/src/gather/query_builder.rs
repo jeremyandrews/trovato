@@ -87,6 +87,10 @@ pub struct GatherQueryBuilder {
     /// not see are never fetched. `None` when no group type governs the
     /// queried item types, which leaves the emitted SQL as it was.
     group_predicate: Option<crate::group::GroupPredicate>,
+    /// The item fields `tap_item_access` plugins declared, per type (B411):
+    /// projected as `super::access::ACCESS_FIELDS_COLUMN` so the access
+    /// pass can send them. Empty leaves the emitted SQL as it was.
+    access_fields: std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
 }
 
 impl GatherQueryBuilder {
@@ -105,6 +109,7 @@ impl GatherQueryBuilder {
             served: HashSet::new(),
             type_gin: false,
             group_predicate: None,
+            access_fields: std::collections::BTreeMap::new(),
         }
     }
 
@@ -126,6 +131,7 @@ impl GatherQueryBuilder {
             served: HashSet::new(),
             type_gin: false,
             group_predicate: None,
+            access_fields: std::collections::BTreeMap::new(),
         }
     }
 
@@ -159,6 +165,24 @@ impl GatherQueryBuilder {
     pub fn with_viewer(mut self, viewer: Option<UserContext>) -> Self {
         self.viewer = viewer;
         self
+    }
+
+    /// Set the item fields `tap_item_access` plugins declared (B411), so each
+    /// item row carries them, read from the same expression the row shows,
+    /// in the access fields column the gather's access pass reads.
+    pub fn with_access_fields(
+        mut self,
+        declared: std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
+    ) -> Self {
+        self.access_fields = declared;
+        self
+    }
+
+    /// Whether item rows carry `super::access::ACCESS_FIELDS_COLUMN`.
+    pub(crate) fn projects_access_fields(&self) -> bool {
+        self.is_item_table()
+            && !self.definition.aggregation.is_grouped()
+            && !self.access_fields.is_empty()
     }
 
     /// Set the group access predicate (B298a), applied with the other
@@ -673,6 +697,18 @@ impl GatherQueryBuilder {
                 }
             }
             self.add_access_columns(query);
+        }
+        if self.projects_access_fields() {
+            let table = &self.definition.base_table;
+            let sql = crate::access::sql::declared_fields_sql(
+                &format!("\"{table}\".\"type\""),
+                &self.base_fields_sql(table),
+                &self.access_fields,
+            );
+            query.expr_as(
+                Self::cust_or_null(sql),
+                Alias::new(super::access::ACCESS_FIELDS_COLUMN),
+            );
         }
     }
 

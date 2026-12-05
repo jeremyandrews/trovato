@@ -1427,11 +1427,18 @@ Besides the item's id, type, author, stage and the viewer, the input carries:
   Each key is an item type machine name and each value the field machine
   names read for it. An item of a type not named gets an empty map, as does a
   declared field the item does not have. Each plugin gets only its own
-  declared fields, never another plugin's. The values come from the item the
-  kernel already loaded for the check, so declaring fields costs no query on
-  the item page; a listing that rebuilds its rows without the fields (a
-  gather, a search's plugin region) reads the declared ones for its whole
-  batch in one query.
+  declared fields, never another plugin's. The values are the ones the
+  viewer is shown: on the item page the item the kernel already loaded for
+  the check, and in a gather or a search's plugin region the declared keys
+  selected in the listing's own query, row by row, so a stage's pending
+  revision is decided from its own fields and no extra query runs.
+
+  A plugin that declares fields for a type decides that type: when the
+  kernel cannot ask it about an item of the type (its input would be over
+  the 8 MiB a plugin input may be, or the call traps or runs out of time),
+  the item counts as denied by it rather than left to the role permissions.
+  A plugin that declares nothing keeps the rule of every tap: a failed call
+  is no answer.
 
 **Note:** The kernel already handles published-item access (checking `"access content"` permission) and has a permission fallback that checks `"{operation} {type} content"`. Most plugins should return `Neutral` and rely on this built-in behavior. Only implement `tap_item_access` if you need custom logic beyond standard permission checks.
 
@@ -1457,9 +1464,15 @@ before any plugin is asked, so a `Deny` does not hide a published Live item
 from such a viewer. Unpublish it instead, or take `access content` from the
 role. (B411 measured asking the plugins there for a Deny: with the stock
 plugins a 1,000 item listing went from p50 5.38 ms to 46.68 ms, a call per
-plugin per published row, and it was left out pending a ruling.) A `Deny`
-holds everywhere else: unpublished items, edit and delete, Internal stages,
-and viewers without `access content`.
+plugin per published row, and it was left out pending a ruling.)
+
+**Where the plugins are asked at all.** The plugins answer only once the
+earlier steps of the access rule have passed, so a `Deny` (and a grant) has
+no effect on the site administrator or the kernel's background work, which
+are allowed everything; on an item a group type governs for the operation,
+which group rules alone decide; or on the published fast path above. Past
+those, a `Deny` holds: on unpublished items, on edit and delete, and for
+viewers without `access content`.
 
 **Aggregation rule:** Deny > grant > Neutral, where a plain Grant on an
 unpublished item is Neutral. If all plugins return Neutral, the kernel falls back to role permissions: `"{operation} any content"`, `"{operation} any {type}"` and `"{operation} {type} content"`, then for the item's signed in author `"{operation} own content"` and `"{operation} own {type}"`, and for an author viewing their own unpublished item, `"view own unpublished content"`.
