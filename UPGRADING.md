@@ -119,10 +119,14 @@ plugins, `trovato_blog` grants its author rule for every operation, so an
 anonymous visitor no longer edits or deletes a nil authored blog post through
 it.
 
-**If you do want anonymous editing,** grant a role permission to the
-`anonymous user` role, such as `edit any {type}` or `delete any {type}`; those
-still work, and they are visible on the permissions page where a plugin's
-grant was not.
+**If you do want anonymous editing,** grant the `anonymous user` role a
+permission for any author's items, such as `edit {type} content` (the
+per-type permission a plugin declares with `crud_for_type`, `edit blog
+content` for the blog) or `edit any content`; those still work, and they are
+visible on the permissions page where a plugin's grant was not. The same
+goes for `delete {type} content` and `delete any content` through the item
+API (`POST /item/{id}/delete` with the `X-CSRF-Token` header); the delete
+confirmation page asks a visitor to sign in first, as it did before.
 
 **How to find out.** Look for `tap_item_access granted an operation other than
 view to a visitor who is not signed in` in the log after the upgrade, and for

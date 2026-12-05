@@ -406,7 +406,7 @@ pub fn step_published(facts: &AccessFacts) -> Option<AccessDecision> {
 /// author of every config imported item, so a plugin rule such as "an author
 /// may edit their own item" would otherwise hand every visitor write access
 /// to all of them. A site that wants anonymous editing grants a role
-/// permission instead (`edit any {type}`).
+/// permission instead (`edit {type} content` or `edit any content`).
 pub fn step_plugins(facts: &AccessFacts) -> Option<AccessDecision> {
     if facts.plugins.contains(&PluginVerdict::Deny) {
         Some(AccessDecision::deny(AccessStep::PluginDeny))

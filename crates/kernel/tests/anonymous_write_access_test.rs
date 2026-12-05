@@ -51,11 +51,12 @@ const DENY_FIXTURE_LOCK: i64 = 0x_B690_0000_0002;
 /// Held while `test_item_grant` is enabled for an app to load it.
 const GRANT_FIXTURE_LOCK: i64 = 0x_B378_0000_0001;
 
-/// Serializes seeding of the fixture types across binaries and shards.
-const TYPE_SEED_LOCK: i64 = 0x_B378_0000_0002;
-
-/// The test that grants `edit own content` to the anonymous role holds this,
-/// so no other test here sees the anonymous role changed under it.
+/// Held by the test that grants `edit own content` and `delete own content`
+/// to the anonymous role, from the grant until its cleanup has taken it away
+/// again, so two runs of that test in one process never overlap and one never
+/// removes a grant the other still needs. It does not keep other tests from
+/// seeing the grant: none of them depends on it, since the anonymous visitor
+/// owns no item.
 static ANONYMOUS_ROLE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 static APP: std::sync::OnceLock<TestApp> = std::sync::OnceLock::new();
@@ -121,54 +122,27 @@ async fn build_app() -> TestApp {
     app
 }
 
-/// The fixture types. Permanent fixtures, as `test_edit_denied` is for the
-/// other binaries that load `test_item_deny`: found, not made again, on a
-/// second run.
+/// The fixture types, upserted through the type registry, which writes the
+/// row and its cache entry. Permanent fixtures, as `test_edit_denied` is for
+/// the other binaries that load `test_item_deny` (its label and description
+/// here are theirs, so an upsert from either leaves the same row).
 async fn seed_types(app: &TestApp) {
     let settings = serde_json::json!({ "fields": [], "title_label": "Title" });
-    let mut tx = app.db.begin().await.expect("begin type seed");
-    sqlx::query("SELECT pg_advisory_xact_lock($1)")
-        .bind(TYPE_SEED_LOCK)
-        .execute(&mut *tx)
-        .await
-        .expect("take type seed lock");
-    for (machine, label) in [
-        (OWN_TYPE, "Grant own"),
-        (EDIT_TYPE, "Grant edit"),
-        (VIEW_TYPE, "Grant view"),
-        (DENIED_TYPE, "Edit denied"),
-    ] {
-        sqlx::query(
-            "INSERT INTO item_type (type, label, description, has_title, title_label, \
-             plugin, settings) \
-             VALUES ($1, $2, 'A B378 access fixture type', true, 'Title', 'core', $3) \
-             ON CONFLICT (type) DO NOTHING",
-        )
-        .bind(machine)
-        .bind(label)
-        .bind(&settings)
-        .execute(&mut *tx)
-        .await
-        .expect("seed a fixture type");
-    }
-    tx.commit().await.expect("commit type seed");
-
-    for (machine, label) in [
-        (OWN_TYPE, "Grant own"),
-        (EDIT_TYPE, "Grant edit"),
-        (VIEW_TYPE, "Grant view"),
-        (DENIED_TYPE, "Edit denied"),
+    for (machine, label, description) in [
+        (OWN_TYPE, "Grant own", "A B378 access fixture type"),
+        (EDIT_TYPE, "Grant edit", "A B378 access fixture type"),
+        (VIEW_TYPE, "Grant view", "A B378 access fixture type"),
+        (
+            DENIED_TYPE,
+            "Edit denied",
+            "Items a fixture plugin denies edit on",
+        ),
     ] {
         app.state
             .content_types()
-            .replace(
-                machine,
-                label,
-                Some("A B378 access fixture type"),
-                settings.clone(),
-            )
+            .replace(machine, label, Some(description), settings.clone())
             .await
-            .ok();
+            .unwrap_or_else(|e| panic!("seed the fixture type {machine}: {e:#}"));
     }
 }
 
@@ -357,6 +331,13 @@ fn anonymous_ip() -> String {
     test_ip_for(&format!("b378-anon-{}", Uuid::now_v7().simple()))
 }
 
+/// The answers a refused anonymous write may get: 401 (sign in first) or 403.
+/// Anything else, a server error or a redirect included, is not a refusal by
+/// the access check.
+fn refused_anonymous(status: StatusCode) -> bool {
+    matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN)
+}
+
 /// Anonymous edit and delete refused on `item`, through the routes and
 /// through the access check, with the item unchanged in the database. The
 /// routes go first, so a failure says whether an anonymous request saved.
@@ -369,8 +350,8 @@ async fn assert_anonymous_cannot_write(app: &TestApp, item: &Item, what: &str) {
         "{what}: an anonymous POST /item/{{id}}/edit answered {edit} and must not save"
     );
     assert!(
-        !edit.is_success(),
-        "{what}: an anonymous edit must be refused, got {edit}"
+        refused_anonymous(edit),
+        "{what}: an anonymous edit must be refused as unauthenticated or forbidden, got {edit}"
     );
 
     let delete = post_delete(app, "", &ip, item.id).await;
@@ -380,8 +361,8 @@ async fn assert_anonymous_cannot_write(app: &TestApp, item: &Item, what: &str) {
         "{what}: an anonymous POST /item/{{id}}/delete answered {delete} and must not delete"
     );
     assert!(
-        !delete.is_success(),
-        "{what}: an anonymous delete must be refused, got {delete}"
+        refused_anonymous(delete),
+        "{what}: an anonymous delete must be refused as unauthenticated or forbidden, got {delete}"
     );
 
     let anonymous = UserContext::anonymous();
@@ -606,7 +587,7 @@ fn a_deny_still_wins_over_a_grant() {
                 "b378 denied",
             )
             .await;
-            assert!(!edit.is_success(), "the denied edit is refused, got {edit}");
+            assert_eq!(edit, StatusCode::FORBIDDEN, "the denied edit is refused");
             assert_eq!(
                 stored_title(app, contested.id).await.as_deref(),
                 Some(contested.title.as_str()),
