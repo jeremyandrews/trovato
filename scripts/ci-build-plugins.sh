@@ -97,7 +97,7 @@ PLUGINS=(
   trovato_oauth2
   trovato_redirects
   trovato_seo
-  trovato_webhooks
+  test_text_translate
 )
 
 if [ "${1:-}" = "--list" ]; then

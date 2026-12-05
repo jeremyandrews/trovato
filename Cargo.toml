@@ -137,6 +137,7 @@ members = [
     # confined to its own timers; built with --target wasm32-wasip1.
     "plugins/test_timer",
     "plugins/test_mail_slot_faulty",
+    "plugins/test_text_translate",
 ]
 # B216 dev tool: decodes Pagefind indexes and proves per page tokenizing
 # matches a full CLI build. Its own workspace and lockfile, not a member: the
