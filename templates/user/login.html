@@ -16,6 +16,7 @@
 
         {{ login_form | safe }} {# SAFE: kernel form renderer output — every value in it is escaped by the form templates #}
 
+    {% include "user/external-buttons.html" %}
         {% if webauthn_available %}
         {# The passkey path is the SSR entry point onto the same JSON ceremony
            endpoints an API client drives. Hidden unless the browser supports

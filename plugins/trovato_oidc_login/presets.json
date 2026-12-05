@@ -1,0 +1,62 @@
+{
+  "google": {
+    "label": "Google",
+    "kind": "oidc",
+    "issuer": "https://accounts.google.com",
+    "scopes": "openid profile email"
+  },
+  "microsoft": {
+    "label": "Microsoft",
+    "kind": "oidc",
+    "issuer": "https://login.microsoftonline.com/YOUR_TENANT_ID/v2.0",
+    "scopes": "openid profile email"
+  },
+  "gitlab": {
+    "label": "GitLab",
+    "kind": "oidc",
+    "issuer": "https://gitlab.com",
+    "scopes": "openid profile email"
+  },
+  "keycloak": {
+    "label": "Keycloak",
+    "kind": "oidc",
+    "issuer": "https://keycloak.example.org/realms/YOUR_REALM",
+    "scopes": "openid profile email"
+  },
+  "github": {
+    "label": "GitHub",
+    "kind": "oauth2",
+    "authorize_url": "https://github.com/login/oauth/authorize",
+    "token_url": "https://github.com/login/oauth/access_token",
+    "userinfo_url": "https://api.github.com/user",
+    "scopes": "read:user user:email",
+    "subject_claim": "id",
+    "name_claim": "login",
+    "email_claim": "email",
+    "verified_claim": "email_verified"
+  },
+  "facebook": {
+    "label": "Facebook",
+    "kind": "oauth2",
+    "authorize_url": "https://www.facebook.com/dialog/oauth",
+    "token_url": "https://graph.facebook.com/oauth/access_token",
+    "userinfo_url": "https://graph.facebook.com/me?fields=id,name,email",
+    "scopes": "public_profile email",
+    "subject_claim": "id",
+    "name_claim": "name",
+    "email_claim": "email",
+    "verified_claim": "email_verified"
+  },
+  "linkedin": {
+    "label": "LinkedIn",
+    "kind": "oauth2",
+    "authorize_url": "https://www.linkedin.com/oauth/v2/authorization",
+    "token_url": "https://www.linkedin.com/oauth/v2/accessToken",
+    "userinfo_url": "https://api.linkedin.com/v2/userinfo",
+    "scopes": "openid profile email",
+    "subject_claim": "sub",
+    "name_claim": "name",
+    "email_claim": "email",
+    "verified_claim": "email_verified"
+  }
+}

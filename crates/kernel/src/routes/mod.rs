@@ -57,6 +57,7 @@ pub mod batch;
 pub mod category;
 pub mod comment;
 pub mod cron;
+pub(crate) mod external_login;
 pub mod feed;
 pub mod file;
 pub mod flash;
@@ -70,6 +71,7 @@ pub mod image_style;
 pub mod install;
 pub mod item;
 pub mod item_form;
+pub(crate) mod linked_accounts;
 pub mod live;
 pub mod lock;
 pub mod mail_preference;
@@ -126,6 +128,7 @@ plugin_gate!(gate_categories, "trovato_categories");
 plugin_gate!(gate_comments, "trovato_comments");
 plugin_gate!(gate_content_translation, "trovato_content_translation");
 plugin_gate!(gate_image_styles, "trovato_image_styles");
+plugin_gate!(gate_external_login, "trovato_oidc_login");
 plugin_gate!(gate_oauth2, "trovato_oauth2");
 plugin_gate!(gate_audit_log, "trovato_audit_log");
 plugin_gate!(gate_redirects, "trovato_redirects");
@@ -141,6 +144,7 @@ pub(crate) const RUNTIME_GATED_NAMES: &[&str] = &[
     "trovato_content_locking",
     "trovato_content_translation",
     "trovato_image_styles",
+    "trovato_oidc_login",
     "trovato_oauth2",
     "trovato_block_editor",
     "trovato_audit_log",
@@ -185,6 +189,12 @@ pub fn gated_plugin_routes(state: &AppState) -> Router<AppState> {
             image_style::router().route_layer(axum::middleware::from_fn_with_state(
                 state.clone(),
                 gate_image_styles,
+            )),
+        )
+        .merge(
+            external_login::router().route_layer(axum::middleware::from_fn_with_state(
+                state.clone(),
+                gate_external_login,
             )),
         )
         .merge(
