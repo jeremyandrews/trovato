@@ -206,7 +206,8 @@ pub struct RegionRow {
     /// Its stage.
     pub stage_id: Uuid,
     /// Its fields, when a plugin declared fields it reads (B411); JSON null
-    /// otherwise.
+    /// otherwise, when the query does not select them.
+    #[sqlx(default)]
     pub fields: serde_json::Value,
 }
 
@@ -335,15 +336,14 @@ impl SearchVisibility {
             // predicate, whose names and ids the query builder escaped: no
             // raw input.
             AssertSqlSafe(format!(
-                "SELECT id, type, author_id, status, stage_id, {fields} FROM item \
+                "SELECT id, type, author_id, status, stage_id{fields} FROM item \
                  WHERE search_vector @@ to_tsquery('english', $1) \
                  AND stage_id = ANY($2) AND ({region}){ungoverned}{tenant} \
                  LIMIT $3",
-                fields = if plugins.read_fields {
-                    "fields"
-                } else {
-                    "'null'::jsonb AS fields"
-                },
+                // The statement without fields is the one search ran
+                // before B411, so a site no plugin declares fields on runs
+                // it unchanged.
+                fields = if plugins.read_fields { ", fields" } else { "" },
                 region = plugins.region,
                 tenant = crate::tenant_scope::sql_filter("tenant_id"),
             )),
