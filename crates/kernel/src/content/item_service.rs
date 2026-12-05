@@ -3037,7 +3037,7 @@ impl ItemService {
     /// carried by [`crate::file::MediaScope::VisibleTo`]. When a plugin
     /// answers `tap_item_access`, the plugins are asked once about the rows
     /// they may decide among items that reference a file, as search asks
-    /// them ([`crate::search::SearchVisibility::item_rule_with_plugins`]).
+    /// them (`SearchVisibility::item_rule_with_plugins`).
     pub async fn media_viewer(
         &self,
         viewer: &UserContext,

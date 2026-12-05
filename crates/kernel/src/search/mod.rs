@@ -334,9 +334,16 @@ impl SearchVisibility {
             // condition, whose names and ids the query builder escaped, and
             // compile-time constants: no raw input.
             AssertSqlSafe(format!(
-                "SELECT id, type, author_id, status, stage_id FROM item \
+                "SELECT id, type, author_id, status, stage_id{fields} FROM item \
                  WHERE stage_id = ANY($1) AND ({region}){ungoverned} AND ({candidates}){tenant} \
                  LIMIT $2",
+                // The declared keys of the declared types alone, as search
+                // reads them (B411).
+                fields = plugins
+                    .fields_sql
+                    .as_deref()
+                    .map(|f| format!(", COALESCE({f}, 'null'::jsonb) AS fields"))
+                    .unwrap_or_default(),
                 region = plugins.region,
                 tenant = crate::tenant_scope::sql_filter("tenant_id"),
             )),
