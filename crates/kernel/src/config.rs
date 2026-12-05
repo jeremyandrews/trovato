@@ -339,8 +339,10 @@ pub struct RuntimeConfig {
     /// server serves.
     pub pagefind_output_dir: PathBuf,
 
-    /// Secret path segment guarding `POST /cron/{key}`.
-    pub cron_key: String,
+    /// Secret path segment guarding `POST /cron/{key}` (`CRON_KEY`). `None`
+    /// when unset, empty or the retired example value `default-cron-key`: HTTP
+    /// cron is then disabled and the route refuses every key.
+    pub cron_key: Option<String>,
 
     /// Security response headers, with the Content-Security-Policy already
     /// assembled. Built once so serving a response is a header clone rather
@@ -761,6 +763,16 @@ impl Settings<'_> {
     }
 }
 
+/// The example value `.env.example` used to ship for `CRON_KEY`. Anyone could
+/// read it, so a site that still has it has no key.
+const RETIRED_CRON_KEY: &str = "default-cron-key";
+
+/// Resolve `CRON_KEY`: `None` (HTTP cron disabled) when it is unset, empty or
+/// the retired example value, the key otherwise.
+pub(crate) fn resolve_cron_key(raw: Option<String>) -> Option<String> {
+    raw.filter(|key| !key.trim().is_empty() && key != RETIRED_CRON_KEY)
+}
+
 /// Resolve `COOKIE_SECURE`, refusing a combination that cannot be right.
 ///
 /// `never` with an `https://` `SITE_URL` is refused: that site is served over
@@ -1027,7 +1039,7 @@ impl Config {
         let runtime = RuntimeConfig {
             static_dirs,
             pagefind_output_dir,
-            cron_key: get("CRON_KEY").unwrap_or_else(|| "default-cron-key".to_string()),
+            cron_key: resolve_cron_key(get("CRON_KEY")),
             security_headers: crate::middleware::SecurityHeaders::from_lookup(get),
             tenant_resolution: crate::middleware::TenantResolution::from_lookup(get),
             // Normalised exactly as a request's `Host` is, so the two compare
@@ -1258,6 +1270,22 @@ mod config_tests {
         let mut pairs = vec![("DATABASE_URL", "postgres://localhost/x")];
         pairs.extend_from_slice(extra);
         config_from(&pairs).expect("config resolves")
+    }
+    /// `CRON_KEY` (B376): unset, empty, blank or the retired example value
+    /// means no key, so HTTP cron is disabled; anything else is the key.
+    #[test]
+    fn cron_key_resolves_to_none_unless_a_real_one_is_set() {
+        for raw in [None, Some(""), Some("  "), Some("default-cron-key")] {
+            let config = match raw {
+                Some(raw) => with_db(&[("CRON_KEY", raw)]),
+                None => with_db(&[]),
+            };
+            assert_eq!(config.runtime.cron_key, None, "{raw:?}");
+        }
+        assert_eq!(
+            with_db(&[("CRON_KEY", "k3y")]).runtime.cron_key.as_deref(),
+            Some("k3y")
+        );
     }
 
     /// `CRON_INTERVAL_SECS` (B178): unset or empty leaves the site setting in
@@ -1624,7 +1652,10 @@ mod config_tests {
             config.runtime.pagefind_output_dir,
             PathBuf::from("./static/pagefind")
         );
-        assert_eq!(config.runtime.cron_key, "default-cron-key");
+        assert_eq!(
+            config.runtime.cron_key, None,
+            "an unset CRON_KEY disables HTTP cron"
+        );
         assert_eq!(config.runtime.slow_request_threshold_ms, 100);
         assert_eq!(
             config.runtime.security_audit_retention_days,
@@ -1737,7 +1768,7 @@ mod config_tests {
             ("JWT_SECRET", "0123456789abcdef0123456789abcdef"),
             ("SHUTDOWN_TIMEOUT_SECS", "5"),
         ]);
-        assert_eq!(config.runtime.cron_key, "s3cret");
+        assert_eq!(config.runtime.cron_key.as_deref(), Some("s3cret"));
         assert_eq!(config.runtime.slow_request_threshold_ms, 250);
         assert_eq!(config.runtime.security_audit_retention_days, 30);
         assert_eq!(
@@ -1789,7 +1820,10 @@ mod config_tests {
 
         let config = Config::from_env().expect("config resolves from the environment");
         assert_eq!(config.database_url, "postgres://localhost/from_env_probe");
-        assert_eq!(config.runtime.cron_key, "from-the-environment");
+        assert_eq!(
+            config.runtime.cron_key.as_deref(),
+            Some("from-the-environment")
+        );
         assert_eq!(
             config.runtime.static_dirs,
             vec![PathBuf::from("/srv/from_env_probe")]

@@ -864,10 +864,10 @@ fn e2e_cron_valid_key_runs() {
         let _cron = CRON_RUN_LOCK.lock().await;
         let app = shared_app().await;
 
-        // Use the default key (tests don't set CRON_KEY env var)
+        // The test app has an explicit key (there is no default)
         let response = app
             .request(
-                Request::post("/cron/default-cron-key")
+                Request::post(format!("/cron/{}", common::TEST_CRON_KEY))
                     .body(Body::empty())
                     .unwrap(),
             )
