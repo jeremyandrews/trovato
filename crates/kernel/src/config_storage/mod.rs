@@ -69,15 +69,8 @@ pub const RUNTIME_STATE_KEYS: &[&str] = &[
 ///
 /// - `plugin.trovato_mail_postmark.server_token`: the Postmark server token
 ///   `trovato_mail_postmark` sends with each message (B315).
-<<<<<<< HEAD
 /// - `plugin.trovato_message_twilio.auth_token`: the Twilio auth token
 ///   `trovato_message_twilio` sends with each message (B318).
-/// - `plugin.trovato_cdn_purge_http.secret`: the bearer token
-///   `trovato_cdn_purge_http` sends with a purge (B303).
-/// - `plugin.trovato_cdn_purge_cloudflare.api_token`: the Cloudflare API
-///   token `trovato_cdn_purge_cloudflare` sends with a purge (B303).
-=======
->>>>>>> 2d7feb66 (Plugin settings: read what plugins store, flush field access, one transaction for robots rules)
 /// - `smtp_password`: no longer written or read (B26 moved SMTP to the
 ///   environment and deleted the key), but a database restored from an older
 ///   export may hold it again, and export must never write it.
@@ -91,12 +84,7 @@ pub const RUNTIME_STATE_KEYS: &[&str] = &[
 /// to it; the entry above stands in for it until it is.
 pub const SECRET_VARIABLE_KEYS: &[&str] = &[
     "plugin.trovato_mail_postmark.server_token",
-<<<<<<< HEAD
     "plugin.trovato_message_twilio.auth_token",
-    "plugin.trovato_cdn_purge_http.secret",
-    "plugin.trovato_cdn_purge_cloudflare.api_token",
-=======
->>>>>>> 2d7feb66 (Plugin settings: read what plugins store, flush field access, one transaction for robots rules)
     "smtp_password",
 ];
 
