@@ -33,11 +33,59 @@ Existing rows stay on the default blog. The menus plugins declare at startup
 (the registry of built in and plugin menu routes) are the network's own and
 are not per blog until the startup routers are built.
 
-Still shared between blogs until later parts land: in-process and Redis
-caches other than those two, plugin storage and queued jobs (cron, imports and the CLI
-still write to the default blog); site address, feeds and the sitemap;
-search; blog roles; and the admin screen for blog creation (the CLI is the
-only way to create a blog today). Do not point real traffic from several
+Part 4 isolates caches, plugin storage and jobs. Every in-process cache
+that holds one blog's data answers a blog only its own entries: the
+permission cache (keyed by blog and user, so what a user was found to hold
+on one blog is never answered on another), the field access, category and
+tag, gather alias and distinct value caches, and, from part 3, the redirect
+and navigation caches. The item cache keeps one entry per item, which is
+globally unique, and answers it only on the item's own blog. A write still
+clears a cache kind for every blog at once, as before. A plugin's cache
+entries and tags are stored under `plugin:{tenant_id}:{plugin}:...` on a
+blog (the network keeps `plugin:{plugin}:...`), and its variables are stored
+on the blog that set them, read back from the blog's own value or else the
+network's. A queued job remembers the blog it was enqueued from
+(`plugin_queue.tenant_id`, and `tenant_id` in an embed job's payload) and
+runs on that blog; a job enqueued on `NETWORK_HOST`, from cron or from the
+CLI is network wide, as every job was before. During a rolling deploy
+(or after rolling back) a server still running the previous release claims
+queued jobs without reading their blog and runs them network wide, so let
+the queue drain before the last old server stops, or keep `host` mode off
+until every server runs this release. Settings revisions
+(`config_revision`) carry the blog they belong to and are listed only on
+it.
+
+What each cache, Redis key family, plugin storage call and job is:
+
+| Thing | Scope |
+|---|---|
+| Permission cache (`permissions.rs`) | per blog, keyed `(blog, user)` |
+| Item cache (`content/item_service.rs`) | per blog, keyed by item id, served only on the item's blog |
+| Field access cache | per blog, keyed `(blog, decision key)` |
+| Category and tag list caches | per blog, keyed `(blog, category)` |
+| Gather alias and distinct value caches | per blog, keyed `(blog, key)` |
+| Gather definitions cache | network wide (definitions are the network's) |
+| Redirect cache, navigation menu cache | per blog (part 3) |
+| User cache, content type registry, locale strings | network wide (accounts, types and translations are the network's) |
+| Theme stylesheet cache | per blog (themes part 3) |
+| Redis plugin cache (`plugin:...`) | per blog on a blog, today's key on the network |
+| Redis cache generations (`cache:gen`) | network wide: a write clears a kind for every blog |
+| Redis sessions, rate limits, login lockout, OAuth codes, batches, mail webhook tokens, cron lock | network wide (accounts and abuse limits are the network's) |
+| Search settings and expansion cache | network wide until the search part |
+| Plugin `variables` | per blog, falling back to the network's value |
+| Plugin `cache-api` | per blog |
+| Plugin `db` tables | refused on a blog's host over content tables (part 2) and over `plugin_queue` and `config_revision` |
+| Plugin `queue` jobs and kernel embed jobs (`plugin_queue`) | per blog: the enqueuing blog, `NULL` for network wide |
+| Dead-letter queue endpoints (`/api/v1/queue/dlq`) | per blog on a blog's host; every job on `NETWORK_HOST` |
+| Plugin `timer` timers (`scheduled_timer`) | network wide: unique per plugin and name, not yet per blog |
+| `tap_cron` and the kernel's own cron tasks | network wide |
+| Mail outbox (`mail_outbox`) | per blog (its own `tenant_id`) |
+| Search index queue | network wide until the search part |
+
+Still shared between blogs until later parts land: plugin timers, the cron
+cycle itself, imports and the CLI (which write to the default blog); site
+address, feeds and the sitemap; search; blog roles; and the admin screen
+for blog creation (the CLI is the only way to create a blog today). Do not point real traffic from several
 owners at one install in `host` mode until those parts land, even though
 resolution itself refuses an unrecognised host cleanly.
 

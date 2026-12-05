@@ -56,6 +56,33 @@ pub fn write_tenant() -> Uuid {
     tenant().unwrap_or(DEFAULT_TENANT_ID)
 }
 
+/// The tenant a background job enqueued now carries (hosted tenancy part 4):
+/// the request's blog, or `None` (network wide) outside a scope and on the
+/// network host, which is what every job carried before.
+pub fn job_tenant() -> Option<Uuid> {
+    tenant().filter(|tenant| *tenant != DEFAULT_TENANT_ID)
+}
+
+/// Run a background job's `future` on the blog it was enqueued from: inside
+/// that blog's scope, as a request on the blog's own host runs, so every read
+/// and write the job makes is the blog's. A network wide job (`None`) runs
+/// with no scope, as every job ran before.
+pub async fn for_job<F: Future>(tenant: Option<Uuid>, future: F) -> F::Output {
+    match tenant {
+        Some(tenant) => {
+            scope(
+                Scope {
+                    tenant,
+                    network_host: false,
+                },
+                future,
+            )
+            .await
+        }
+        None => future.await,
+    }
+}
+
 /// Whether a row stored for `row_tenant` is visible in the current scope.
 pub fn admits(row_tenant: Uuid) -> bool {
     tenant().is_none_or(|tenant| tenant == row_tenant)
@@ -118,10 +145,33 @@ pub const PER_BLOG_TABLES: &[&str] = &[
     "redirect",
 ];
 
+/// Kernel tables whose rows name their blog in `tenant_id` but which no
+/// plugin reads by blog: the job queue (`NULL` for a network wide job) and
+/// the settings revisions. A plugin's own SQL over them names no blog, so
+/// on a blog host it is refused, as over [`PER_BLOG_TABLES`]; a plugin
+/// reaches its jobs through the `queue` host interface.
+pub const BLOG_TAGGED_TABLES: &[&str] = &["plugin_queue", "config_revision"];
+
+/// Whether a plugin's own SQL over `table` is refused on a blog host: a
+/// per blog table ([`PER_BLOG_TABLES`]) or one whose rows name their blog
+/// ([`BLOG_TAGGED_TABLES`]).
+pub fn is_refused_on_blog_host(table: &str) -> bool {
+    is_per_blog_table(table) || BLOG_TAGGED_TABLES.contains(&table)
+}
+
 /// Network tables that record every blog's activity but carry no
 /// `tenant_id` yet: in `host` mode nothing over them answers on a blog host,
 /// so a blog's admin cannot read another blog's titles from them.
 pub const NETWORK_ONLY_TABLES: &[&str] = &["audit_log"];
+
+/// The blog of a request on a blog's own host, `None` on the network host
+/// and outside a scope: what a read of rows that name their blog (where
+/// `NULL` is network wide) is limited to.
+pub fn blog_host_tenant() -> Option<Uuid> {
+    current()
+        .filter(|scope| !scope.network_host)
+        .map(|scope| scope.tenant)
+}
 
 /// Whether `table` is network only (see [`NETWORK_ONLY_TABLES`]).
 pub fn is_network_only_table(table: &str) -> bool {
@@ -242,6 +292,33 @@ mod tests {
         let seen: Vec<_> = stream.collect().await;
         assert_eq!(seen, vec![Some(blog)]);
         assert_eq!(tenant(), None);
+    }
+
+    #[tokio::test]
+    async fn a_job_carries_its_blog_and_runs_on_it() {
+        assert_eq!(job_tenant(), None);
+        let blog = Uuid::now_v7();
+        let carried = scope(
+            Scope {
+                tenant: blog,
+                network_host: false,
+            },
+            async { job_tenant() },
+        )
+        .await;
+        assert_eq!(carried, Some(blog));
+        let on_network = scope(
+            Scope {
+                tenant: DEFAULT_TENANT_ID,
+                network_host: true,
+            },
+            async { job_tenant() },
+        )
+        .await;
+        assert_eq!(on_network, None, "a network host job is network wide");
+        assert_eq!(for_job(carried, async { tenant() }).await, Some(blog));
+        assert!(for_job(carried, async { on_blog_host() }).await);
+        assert_eq!(for_job(None, async { tenant() }).await, None);
     }
 
     #[tokio::test]

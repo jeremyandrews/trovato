@@ -30,7 +30,7 @@ use wasmtime::Linker;
 use crate::plugin::PluginState;
 
 pub use ai::register_ai_functions;
-pub use cache::register_cache_functions;
+pub use cache::{register_cache_functions, scoped_plugin_cache_key, scoped_plugin_cache_tag};
 pub use crypto::register_crypto_functions;
 pub use db::register_db_functions;
 pub use group::register_group_functions;

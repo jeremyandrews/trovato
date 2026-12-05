@@ -186,7 +186,7 @@ struct ItemServiceInner {
     /// Deny-wins aggregation result, 5-minute TTL. **Shared** (`Arc`) with the
     /// `tap_services` `RequestServices` so a plugin config write flushes the same
     /// cache these read paths consult (amendment α).
-    field_access_cache: Arc<Cache<String, bool>>,
+    field_access_cache: Arc<Cache<(Option<Uuid>, String), bool>>,
     /// Counts hits and misses in every cache above.
     metrics: Arc<Metrics>,
     /// Optional embedding provider used to (re)generate item embeddings on
@@ -3419,12 +3419,17 @@ impl ItemService {
         item_type: &str,
         field: &str,
         operation: &str,
-    ) -> String {
+    ) -> (Option<Uuid>, String) {
         let perm_hash = Self::perm_hash(user);
         let authenticated = u8::from(user.authenticated);
-        format!(
-            "{perm_hash:x}:{}:{authenticated}:{item_type}:{field}:{operation}",
-            user.id
+        // Per blog: a plugin's field rules may read its per blog variables
+        // (hosted tenancy part 4).
+        (
+            crate::tenant_scope::tenant(),
+            format!(
+                "{perm_hash:x}:{}:{authenticated}:{item_type}:{field}:{operation}",
+                user.id
+            ),
         )
     }
 
@@ -3929,9 +3934,45 @@ impl ItemService {
             }
         }
 
+        self.filter_visible_fields(&mut visible, user, operation)
+            .await;
+        visible
+    }
+
+    /// Check a retrieval batch before using its contents for a provider request.
+    /// An unreadable access decision aborts the whole batch.
+    pub(crate) async fn visible_context_items(
+        &self,
+        candidates: Vec<Item>,
+        user: &UserContext,
+    ) -> Result<Vec<Item>> {
+        if candidates.is_empty() {
+            return Ok(candidates);
+        }
+        let facts = self.access_facts_batch(&candidates, "view", user).await?;
+        let mut visible = Vec::new();
+        for (item, facts) in candidates.into_iter().zip(facts) {
+            anyhow::ensure!(
+                !matches!(facts.groups, crate::access::GroupAccessFacts::Unreadable),
+                "could not read group access facts"
+            );
+            if crate::access::decide_item_access(&facts).allowed {
+                visible.push(item);
+            }
+        }
+        self.filter_visible_fields(&mut visible, user, "view").await;
+        Ok(visible)
+    }
+
+    async fn filter_visible_fields(
+        &self,
+        visible: &mut [Item],
+        user: &UserContext,
+        operation: &str,
+    ) {
         // Tier 2 — field layer: one decision per distinct type (union of fields).
         let mut fields_by_type: HashMap<String, Vec<String>> = HashMap::new();
-        for item in &visible {
+        for item in visible.iter() {
             if let Some(obj) = item.fields.as_object() {
                 let names = fields_by_type.entry(item.item_type.clone()).or_default();
                 for k in obj.keys() {
@@ -3948,13 +3989,11 @@ impl ItemService {
                 .await;
             decisions_by_type.insert(item_type, decisions);
         }
-        for item in &mut visible {
+        for item in visible {
             if let Some(decisions) = decisions_by_type.get(&item.item_type) {
                 apply_field_decisions(&mut item.fields, decisions);
             }
         }
-
-        visible
     }
 
     /// List items by type.
@@ -4779,14 +4818,16 @@ mod tests {
     fn shared_field_access_cache_flush_empties_it() {
         // Amendment α: a config write flushes the whole field-access cache.
         let cache = crate::tap::new_field_access_cache();
-        cache.insert("k1".to_string(), true);
-        cache.insert("k2".to_string(), false);
+        let k1 = (None, "k1".to_string());
+        let k2 = (Some(Uuid::now_v7()), "k2".to_string());
+        cache.insert(k1.clone(), true);
+        cache.insert(k2.clone(), false);
         cache.run_pending_tasks();
-        assert_eq!(cache.get("k1"), Some(true));
+        assert_eq!(cache.get(&k1), Some(true));
         cache.invalidate_all();
         cache.run_pending_tasks();
-        assert!(cache.get("k1").is_none(), "flush must empty the cache");
-        assert!(cache.get("k2").is_none());
+        assert!(cache.get(&k1).is_none(), "flush must empty the cache");
+        assert!(cache.get(&k2).is_none());
     }
     // =======================================================================
     // S4 — the decision cache is keyed on the viewer, not only on their
@@ -4800,7 +4841,7 @@ mod tests {
     // up to five minutes.
     // =======================================================================
 
-    fn key(user: &UserContext, field: &str) -> String {
+    fn key(user: &UserContext, field: &str) -> (Option<Uuid>, String) {
         ItemService::field_access_cache_key(user, "person", field, "view")
     }
 

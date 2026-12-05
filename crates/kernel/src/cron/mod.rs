@@ -212,6 +212,9 @@ struct ClaimedJob {
     attempts: i32,
     /// Attempt bound after which the job is dead-lettered.
     max_attempts: i32,
+    /// The blog the job was enqueued from, `None` for a network wide job: the
+    /// job runs on it ([`crate::tenant_scope::for_job`]).
+    tenant_id: Option<uuid::Uuid>,
 }
 
 /// How far past a worker's own CPU budget the drain waits before it stops
@@ -646,9 +649,13 @@ async fn run_queue_job_inner(
         .limits()
         .background_tap_epoch_deadline_secs;
     let started = std::time::Instant::now();
-    let outcome = dispatcher
-        .dispatch_to_plugin_outcome("tap_queue_worker", &input_json, &plugin_name, state)
-        .await;
+    // On the blog the job was enqueued from, so every host call the worker
+    // makes reads and writes that blog's rows (hosted tenancy part 4).
+    let outcome = crate::tenant_scope::for_job(
+        job.tenant_id,
+        dispatcher.dispatch_to_plugin_outcome("tap_queue_worker", &input_json, &plugin_name, state),
+    )
+    .await;
     let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
 
     let settled = match outcome {
@@ -1041,7 +1048,7 @@ SET status = 'claimed',
     attempts = q.attempts + 1
 FROM picked
 WHERE q.id = picked.id
-RETURNING q.id, q.payload, q.attempts, q.max_attempts
+RETURNING q.id, q.payload, q.attempts, q.max_attempts, q.tenant_id
 "#;
 
 /// Cron service for scheduled operations.
@@ -2377,7 +2384,15 @@ impl CronService {
                     let pool = self.pool.clone();
                     let ai = self.ai_providers.clone();
                     let vs = self.vector_store.clone();
-                    tokio::spawn(async move { run_embed_job(pool, ai, vs, job).await })
+                    tokio::spawn(async move {
+                        // On the blog the job was enqueued from: the item
+                        // load and every write are that blog's.
+                        crate::tenant_scope::for_job(
+                            job.tenant_id,
+                            run_embed_job(pool, ai, vs, job),
+                        )
+                        .await
+                    })
                 })
                 .collect();
 
@@ -2534,6 +2549,7 @@ impl CronService {
                     payload: row.try_get("payload").ok()?,
                     attempts: row.try_get("attempts").ok()?,
                     max_attempts: row.try_get("max_attempts").ok()?,
+                    tenant_id: row.try_get("tenant_id").ok()?,
                 })
             })
             .collect())
