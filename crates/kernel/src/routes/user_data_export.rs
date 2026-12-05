@@ -6,6 +6,8 @@
 //! A list of expiring links requires a live site until every file is fetched.
 //! Presigned storage URLs would also let a forwarded link bypass the owner check.
 
+use std::io::Seek;
+
 use crate::content::submission::PostedForm;
 use axum::extract::Path;
 use axum::extract::State;
@@ -45,7 +47,9 @@ pub async fn export_my_data(State(state): State<AppState>, session: Session) -> 
     let Ok(mut conn) = state.db().acquire().await else {
         return super::helpers::render_server_error("Failed to read account content.");
     };
-    let mut body = Vec::new();
+    let Ok(mut body) = tempfile::tempfile() else {
+        return super::helpers::render_server_error("Failed to prepare the JSON download.");
+    };
     if let Err(e) = crate::services::data_export::write_document(
         &mut conn,
         state.session_registry(),
@@ -93,7 +97,16 @@ pub async fn export_my_data(State(state): State<AppState>, session: Session) -> 
 
     tracing::info!(user_id = %user.id, "data export served");
 
-    (StatusCode::OK, headers, body).into_response()
+    if body.rewind().is_err() {
+        return super::helpers::render_server_error("Failed to read the JSON download.");
+    }
+    let stream = tokio_util::io::ReaderStream::new(tokio::fs::File::from_std(body));
+    (
+        StatusCode::OK,
+        headers,
+        axum::body::Body::from_stream(stream),
+    )
+        .into_response()
 }
 
 const PAGE: &str = "/user/data-export";

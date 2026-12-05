@@ -458,6 +458,8 @@ async fn archive_round_trip(s3: bool) {
     use trovato_kernel::services::data_export::ArchiveWorker;
 
     trovato_test_utils::env::load_dotenv();
+    // Initialize the shared fixture's once-only migration on its own database.
+    common::ensure_database_migrated(&trovato_test_utils::env::database_url()).await;
     let db = trovato_test_utils::ScratchDb::create("export").await;
     trovato_kernel::db::run_migrations(db.pool()).await.unwrap();
     let tmp = tempfile::tempdir().unwrap();
