@@ -29,3 +29,27 @@ export async function expectNoPageScroll(page) {
   const overflow = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
   expect(overflow, 'the page scrolls sideways').toBeLessThanOrEqual(0);
 }
+
+/**
+ * Give the first item the front page lists a URL alias through the admin edit
+ * form, run `body({ id, title, alias })`, and take the alias off again. The
+ * seeded site has no item aliases, so a check of alias links needs one.
+ */
+export async function withAliasedItem(page, alias, body) {
+  await page.goto('/');
+  const first = page.locator('main a[href*="/item/"]').first();
+  const href = await first.getAttribute('href');
+  const title = (await first.innerText()).trim();
+  const id = href.split('/item/')[1].split(/[/?#]/)[0];
+  const setAlias = async (value) => {
+    await page.goto(`/admin/content/${id}/edit`);
+    await page.fill('#url_alias', value);
+    await Promise.all([page.waitForURL((u) => !u.pathname.endsWith('/edit')), page.click('form [type=submit]#op')]);
+  };
+  await setAlias(alias);
+  try {
+    await body({ id, title, alias });
+  } finally {
+    await setAlias('');
+  }
+}

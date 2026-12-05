@@ -28,15 +28,6 @@ pub struct FilterContext {
     pub stage_id: Uuid,
 }
 
-/// Context passed to relationship handlers during SQL generation.
-#[derive(Debug, Clone)]
-pub struct RelationshipContext {
-    /// Base table name.
-    pub base_table: String,
-    /// Current stage UUID.
-    pub stage_id: Uuid,
-}
-
 /// Context passed to sort handlers during SQL generation.
 #[derive(Debug, Clone)]
 pub struct SortContext {
@@ -75,26 +66,6 @@ pub trait FilterHandler: Send + Sync {
         let _ = (config, pool);
         Box::pin(async move { Ok(filter) })
     }
-}
-
-/// Join specification returned by relationship handlers.
-#[derive(Debug, Clone)]
-pub struct JoinSpec {
-    /// Target table to join.
-    pub target_table: String,
-    /// Alias for the joined table.
-    pub alias: String,
-    /// Join type (inner, left, right).
-    pub join_type: super::types::JoinType,
-    /// ON condition expression.
-    pub on_condition: SimpleExpr,
-}
-
-/// Handler for custom relationship/join types.
-pub trait RelationshipHandler: Send + Sync {
-    /// Build a join specification.
-    fn build_join(&self, config: &serde_json::Value, ctx: &RelationshipContext)
-    -> Result<JoinSpec>;
 }
 
 /// Handler for custom sort operators.
@@ -176,13 +147,6 @@ struct FilterRegistration {
     plugin: Option<String>,
 }
 
-struct RelationshipRegistration {
-    handler_name: String,
-    config: serde_json::Value,
-    /// The plugin that declared it; `None` for a kernel built-in.
-    plugin: Option<String>,
-}
-
 struct SortRegistration {
     handler_name: String,
     config: serde_json::Value,
@@ -207,15 +171,11 @@ fn is_valid_extension_name(name: &str) -> bool {
 pub struct GatherExtensionRegistry {
     /// Built-in filter handler implementations, keyed by handler name.
     filter_handlers: HashMap<String, Box<dyn FilterHandler>>,
-    /// Built-in relationship handler implementations.
-    relationship_handlers: HashMap<String, Box<dyn RelationshipHandler>>,
     /// Built-in sort handler implementations.
     sort_handlers: HashMap<String, Box<dyn SortHandler>>,
 
     /// Registered filter extensions: extension name → registration.
     filter_extensions: HashMap<String, FilterRegistration>,
-    /// Registered relationship extensions.
-    relationship_extensions: HashMap<String, RelationshipRegistration>,
     /// Registered sort extensions.
     sort_extensions: HashMap<String, SortRegistration>,
 }
@@ -231,10 +191,8 @@ impl GatherExtensionRegistry {
     pub fn new() -> Self {
         let mut registry = Self {
             filter_handlers: HashMap::new(),
-            relationship_handlers: HashMap::new(),
             sort_handlers: HashMap::new(),
             filter_extensions: HashMap::new(),
-            relationship_extensions: HashMap::new(),
             sort_extensions: HashMap::new(),
         };
 
@@ -267,15 +225,6 @@ impl GatherExtensionRegistry {
     /// Register a built-in filter handler by name.
     pub fn register_filter_handler(&mut self, name: &str, handler: Box<dyn FilterHandler>) {
         self.filter_handlers.insert(name.to_string(), handler);
-    }
-
-    /// Register a built-in relationship handler by name.
-    pub fn register_relationship_handler(
-        &mut self,
-        name: &str,
-        handler: Box<dyn RelationshipHandler>,
-    ) {
-        self.relationship_handlers.insert(name.to_string(), handler);
     }
 
     /// Register a built-in sort handler by name.
@@ -332,27 +281,13 @@ impl GatherExtensionRegistry {
                     ));
                     continue;
                 }
-                if !self.relationship_handlers.contains_key(&rel.handler) {
-                    warnings.push(format!(
-                        "plugin '{}': relationship '{}' references unknown handler '{}'",
-                        plugin_name, rel.name, rel.handler
-                    ));
-                    continue;
-                }
-                if self.relationship_extensions.contains_key(&rel.name) {
-                    warnings.push(format!(
-                        "plugin '{}': relationship '{}' overwrites existing extension",
-                        plugin_name, rel.name
-                    ));
-                }
-                self.relationship_extensions.insert(
-                    rel.name,
-                    RelationshipRegistration {
-                        handler_name: rel.handler,
-                        config: rel.config,
-                        plugin: Some(plugin_name.clone()),
-                    },
-                );
+                // No relationship handler exists to build a join: the extension
+                // point was never consulted, so a declaration is only reported.
+                warnings.push(format!(
+                    "plugin '{}': relationship '{}' references unknown handler '{}'",
+                    plugin_name, rel.name, rel.handler
+                ));
+                continue;
             }
 
             for sort in decl.sorts {
@@ -401,20 +336,6 @@ impl GatherExtensionRegistry {
             .get(name)
             .filter(|reg| declared_here(reg.plugin.as_deref()))?;
         let handler = self.filter_handlers.get(&reg.handler_name)?;
-        Some((handler.as_ref(), &reg.config))
-    }
-
-    /// Look up a relationship extension, where its plugin runs (see
-    /// [`Self::get_filter`]).
-    pub fn get_relationship(
-        &self,
-        name: &str,
-    ) -> Option<(&dyn RelationshipHandler, &serde_json::Value)> {
-        let reg = self
-            .relationship_extensions
-            .get(name)
-            .filter(|reg| declared_here(reg.plugin.as_deref()))?;
-        let handler = self.relationship_handlers.get(&reg.handler_name)?;
         Some((handler.as_ref(), &reg.config))
     }
 
