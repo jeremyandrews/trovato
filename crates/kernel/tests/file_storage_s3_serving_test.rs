@@ -187,7 +187,7 @@ async fn upload(
 }
 
 /// A conference item, published (`status` 1) or not (0), referencing `uri`.
-async fn item_referencing(app: &TestApp, title: &str, status: i16, uri: &str) {
+async fn item_referencing(app: &TestApp, title: &str, status: i16, uri: &str) -> Uuid {
     app.state
         .items()
         .create(
@@ -206,7 +206,8 @@ async fn item_referencing(app: &TestApp, title: &str, status: i16, uri: &str) {
             &admin(),
         )
         .await
-        .expect("create item");
+        .expect("create item")
+        .id
 }
 
 async fn get(app: &TestApp, path: &str, cookies: Option<&str>) -> axum::response::Response {
@@ -940,7 +941,23 @@ fn account_deletion_removes_owned_s3_bytes() {
             &png_bytes(),
         )
         .await;
-        item_referencing(&f.app, "Account picture", 1, &uri).await;
+        f.app.ensure_conference_type().await;
+        let item = item_referencing(&f.app, "Account picture", 1, &uri).await;
+        let db = f.app.db.clone();
+        common::defer_cleanup(move || async move {
+            sqlx::query("DELETE FROM item WHERE id=$1")
+                .bind(item)
+                .execute(&db)
+                .await
+                .unwrap();
+            let leftover: bool =
+                sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM item WHERE id=$1)")
+                    .bind(item)
+                    .fetch_one(&db)
+                    .await
+                    .unwrap();
+            assert!(!leftover);
+        });
         let response = get(&f.app, &format!("/files/styles/w8/{path}"), None).await;
         assert_eq!(response.status(), StatusCode::OK);
         let derivative = format!("local://styles/w8/{path}");
