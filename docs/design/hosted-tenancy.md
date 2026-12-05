@@ -984,6 +984,19 @@ The four startup routers are `routes::live`, rebuilt and swapped as
 amended above, with one router per blog that owns a gather. Blogs may own
 gathers (`gather_query.tenant_id`).
 
+A blog's own gather whose routes collide with another route in its blog's
+router is left out of that router and logged; it never stops another
+audience's routes from building, nor the server from starting. In `host`
+mode no router holds two blogs' own gathers.
+
 **Left for later.** Group invitation mail and the `full_html` form action
 origin still name the network. Passkeys on blog hosts. Two blogs cannot
-each own a gather with the same query id.
+each own a gather with the same query id. Because the live routes sit in
+the kernel router's fallback: a kernel route with a parameter now answers a
+path a static gather or plugin route used to win (`/users/featured`), a
+live route at a kernel path with another method gets the kernel's `405`,
+request metrics record `<fallback>` rather than the live route's template,
+and a language prefixed path reaches a gather route before an alias of the
+same path. A gather save rebuilds every blog's router on the request; at
+many blogs owning gathers, rebuilding only the changed blog's router would
+cap that.
