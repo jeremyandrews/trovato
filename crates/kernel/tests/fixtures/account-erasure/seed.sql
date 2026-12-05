@@ -17,8 +17,8 @@ BEGIN
         VALUES (u,u,u::text,now()) ON CONFLICT DO NOTHING;
         INSERT INTO api_tokens (id,user_id,name,token_hash)
         VALUES (u,u,'seed',u::text) ON CONFLICT DO NOTHING;
-        INSERT INTO email_verification_tokens (id,user_id,token_hash,expires_at)
-        VALUES (u,u,u::text,now()) ON CONFLICT DO NOTHING;
+        INSERT INTO email_verification_tokens (id,user_id,token_hash,expires_at,purpose)
+        VALUES (u,u,u::text,now(),'registration') ON CONFLICT DO NOTHING;
         INSERT INTO user_roles (user_id,role_id)
         VALUES (u,'00000000-0000-0000-0000-000000000002') ON CONFLICT DO NOTHING;
         INSERT INTO user_tenant (user_id,tenant_id)
@@ -63,5 +63,16 @@ BEGIN
         VALUES (replace(u::text,'-',''),'test','club',u::text) ON CONFLICT DO NOTHING;
         INSERT INTO security_audit_log (id,user_id,actor_id,kind,ip_address)
         VALUES (u,u,u,'test.audit','203.0.113.47') ON CONFLICT DO NOTHING;
+        INSERT INTO group_relationship(id,group_id,kind,target_type,target_id,owner_id,created)
+        VALUES (u,shared_item,'member','user',u,u,1);
     END LOOP;
+    INSERT INTO group_relationship(id,group_id,kind,target_type,target_id,owner_id,created)
+    VALUES ('beb00000-0000-4000-8000-000000000033',shared_item,'content','item',shared_item,
+            'beb00000-0000-4000-8000-000000000001',1);
+    INSERT INTO ai_proposal(id,conversation_id,user_id,scope,tool,description,risk,model,arguments,created,resolved_by)
+    SELECT 'beb00000-0000-4000-8000-000000000033',id,user_id,'test','test','test','low','test','{}',1,
+           'beb00000-0000-4000-8000-000000000001' FROM ai_conversation WHERE user_id='beb00000-0000-4000-8000-000000000002';
+    INSERT INTO tool_proposal(id,user_id,tool,input,credential_kind,channel,summary,effect,created,expires,decided_by)
+    VALUES ('beb00000-0000-4000-8000-000000000033','beb00000-0000-4000-8000-000000000002',
+            'test','{}','session','web','test','write',1,2,'beb00000-0000-4000-8000-000000000001');
 END $$;

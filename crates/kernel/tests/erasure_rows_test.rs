@@ -37,7 +37,7 @@ fn registered_account_rows_are_erased_and_bystander_rows_survive() {
         let bystander = Uuid::parse_str("beb00000-0000-4000-8000-000000000002").unwrap();
         let before = snapshot(&app.db, subject).await;
         let other = snapshot(&app.db, bystander).await;
-        assert_eq!(before.len(), 25, "every fixture must exist before deletion");
+        assert_eq!(before.len(), 26, "every fixture must exist before deletion");
         assert_eq!(
             before.keys().collect::<Vec<_>>(),
             other.keys().collect::<Vec<_>>()
@@ -53,6 +53,15 @@ fn registered_account_rows_are_erased_and_bystander_rows_survive() {
                 .await
                 .unwrap()
         );
+        let provenance: (Option<Uuid>, Option<Uuid>, Option<Uuid>) = sqlx::query_as(
+            "SELECT g.owner_id,a.resolved_by,t.decided_by FROM group_relationship g
+             JOIN ai_proposal a ON a.id=g.id JOIN tool_proposal t ON t.id=g.id
+             WHERE g.id='beb00000-0000-4000-8000-000000000033'",
+        )
+        .fetch_one(&app.db)
+        .await
+        .unwrap();
+        assert_eq!(provenance, (None, None, None));
         let remaining = snapshot(&app.db, subject).await;
         assert_eq!(snapshot(&app.db, bystander).await, other);
         let mut expected = BTreeMap::new();

@@ -1164,6 +1164,23 @@ fn deleting_two_thousand_items_preserves_the_bystanders_thread() {
             .await
             .unwrap();
         assert!(files.storage().exists(&upload.uri).await.unwrap());
+        let index = common::search_index::Index::new(&app.db, app.state.items()).await;
+        let needle = common::search_index::unique_word("erased");
+        sqlx::query("UPDATE item SET title=$2 WHERE id=$1")
+            .bind(author.item_id)
+            .bind(&needle)
+            .execute(&app.db)
+            .await
+            .unwrap();
+        index.track(author.item_id);
+        index.track(neighbor.item_id);
+        index.take(&[author.item_id, neighbor.item_id]).await;
+        index.update().await;
+        assert!(
+            index
+                .search("en", &needle)
+                .contains(&format!("/item/{}", author.item_id))
+        );
         let started = std::time::Instant::now();
         assert!(
             app.state
@@ -1180,6 +1197,9 @@ fn deleting_two_thousand_items_preserves_the_bystanders_thread() {
             "Account deletion with 2,001 items took {:?}",
             started.elapsed()
         );
+        index.take(&[author.item_id, neighbor.item_id]).await;
+        index.update().await;
+        assert!(index.search("en", &needle).is_empty());
         assert!(!files.storage().exists(&upload.uri).await.unwrap());
         let refs: i64 = sqlx::query_scalar("SELECT count(*) FROM file_reference WHERE file_id=$1")
             .bind(upload.id)

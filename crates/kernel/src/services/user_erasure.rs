@@ -281,6 +281,10 @@ pub(crate) async fn plugin_rows(
     Ok(())
 }
 
+/// A pseudonym supports incident tracing under a site's legitimate interest
+/// assessment (GDPR Article 6(1)(f) and Recital 49). Article 17(3)(e)
+/// applies where records are necessary for legal claims. These records
+/// remain personal data subject to the site's retention limit.
 pub(crate) async fn handle_audit(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     id: uuid::Uuid,

@@ -1343,9 +1343,8 @@ async fn delete_user_form(
     };
     let viewer = super::helpers::user_context_for(&state, &current_user).await;
     let mut context = tera::Context::new();
-    let counts = match crate::services::user_erasure::preview(state.db(), user_id).await {
-        Ok(counts) => counts,
-        Err(_) => return render_server_error("Could not count the content affected by deletion."),
+    let Ok(counts) = crate::services::user_erasure::preview(state.db(), user_id).await else {
+        return render_server_error("Could not count the content affected by deletion.");
     };
     context.insert("impact", &counts);
     context.insert("account", &serde_json::json!({ "name": target_user.name }));

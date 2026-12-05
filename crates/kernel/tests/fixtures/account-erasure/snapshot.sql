@@ -48,3 +48,5 @@ UNION ALL
 SELECT 'category' AS name, to_jsonb(t) AS data FROM category t, account WHERE owner_id=u::text
 UNION ALL
 SELECT 'security_audit_log' AS name, to_jsonb(t) AS data FROM security_audit_log t, account WHERE id=u
+UNION ALL
+SELECT 'group_relationship', to_jsonb(t) FROM group_relationship t, account WHERE id=u

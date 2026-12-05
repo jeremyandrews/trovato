@@ -499,9 +499,8 @@ async fn render_confirm(
     status: StatusCode,
     errors: &[ValidationError],
 ) -> Response {
-    let counts = match crate::services::user_erasure::preview(state.db(), user.id).await {
-        Ok(counts) => counts,
-        Err(_) => return render_server_error("Could not count the content affected by deletion."),
+    let Ok(counts) = crate::services::user_erasure::preview(state.db(), user.id).await else {
+        return render_server_error("Could not count the content affected by deletion.");
     };
     let last_admin = state
         .users()
