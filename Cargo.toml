@@ -317,12 +317,16 @@ opt-level = 3
 # The search index (B218): tokenizing (the vendored fossick over lol_html), CBOR,
 # gzip and SHA-1 run for every page the index and gate tests build. Unoptimized
 # they took the crate's random update proof to 72 s on CI; optimized, 11 s
-# locally with every batch compared to a full build.
+# locally with every batch compared to a full build. The data export dependency
+# enables zlib-rs for flate2. Both gzip backends are listed so whichever one
+# flate2 uses stays optimized.
 [profile.dev.package.trovato-search-index]
 opt-level = 3
 [profile.dev.package.lol_html]
 opt-level = 3
 [profile.dev.package.miniz_oxide]
+opt-level = 3
+[profile.dev.package.zlib-rs]
 opt-level = 3
 [profile.dev.package.sha1]
 opt-level = 3
