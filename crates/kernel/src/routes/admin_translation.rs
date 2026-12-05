@@ -33,6 +33,16 @@ const TRANSLATION_DELETE_FORM_ID: &str = "content_translation_delete_form";
 /// machinery (every `_` name) and the submit button.
 const SUBMIT_NAME: &str = "op";
 
+/// The name of the action that prefills the form with a machine translation.
+const PREFILL_NAME: &str = "prefill";
+
+/// The hidden field that carries "this started from a machine draft" from the
+/// prefilled form to the save.
+const MACHINE_DRAFT_NAME: &str = "_machine_draft";
+
+/// What the usage and the form call the action.
+const PREFILL_LABEL: &str = "Prefill with machine translation";
+
 /// Create the content translation admin router.
 pub fn router() -> Router<AppState> {
     Router::new()
@@ -54,6 +64,12 @@ fn as_text(value: &serde_json::Value) -> String {
     match value {
         serde_json::Value::String(s) => s.clone(),
         serde_json::Value::Null => String::new(),
+        // A long text stored with its text format: the form shows the text.
+        serde_json::Value::Object(o)
+            if o.get("value").is_some_and(serde_json::Value::is_string) =>
+        {
+            as_text(&o["value"])
+        }
         other => other.to_string(),
     }
 }
@@ -77,6 +93,8 @@ fn translation_form(
     content_type: Option<&trovato_sdk::types::ContentTypeDefinition>,
     values: &std::collections::HashMap<String, String>,
     original: &dyn Fn(UiMessage) -> String,
+    offer_prefill: bool,
+    machine_draft: bool,
 ) -> crate::form::Form {
     use trovato_sdk::types::FieldType;
 
@@ -120,10 +138,28 @@ fn translation_form(
                 .weight(weight),
         );
     }
-    form.element(
-        SUBMIT_NAME,
-        FormElement::submit("Save translation").weight(1000),
-    )
+    // Save is first in the page, so Enter in a text box saves rather than
+    // asks a provider.
+    form = form
+        .element(
+            MACHINE_DRAFT_NAME,
+            FormElement::hidden()
+                .default_value(if machine_draft { "1" } else { "0" })
+                .weight(999),
+        )
+        .element(
+            SUBMIT_NAME,
+            FormElement::submit("Save translation").weight(1000),
+        );
+    if offer_prefill {
+        form = form.element(
+            PREFILL_NAME,
+            FormElement::submit(PREFILL_LABEL)
+                .attribute("class", "button--secondary")
+                .weight(1001),
+        );
+    }
+    form
 }
 
 /// The form that removes the `lang` translation of item `id`. It asks first
@@ -228,7 +264,7 @@ async fn translation_edit(
         Ok(user) => user,
         Err(refusal) => return refusal,
     };
-    render_translation_edit(&state, &session, &user, id, &lang, None, &[]).await
+    render_translation_edit(&state, &session, &user, id, &lang, None, &[], None).await
 }
 
 /// The translation screen for item `id` in `lang`: the form, showing the
@@ -242,6 +278,7 @@ async fn render_translation_edit(
     lang: &str,
     posted: Option<&PostedForm>,
     errors: &[ValidationError],
+    machine_note: Option<String>,
 ) -> Response {
     // Same bar as the list, and the same field filtering: the side-by-side form
     // puts every field of the original on the page.
@@ -303,7 +340,27 @@ async fn render_translation_edit(
     let text = super::admin_nav::AdminText::for_page(state, &user_ctx, &path).await;
     let locale = state.locale().map(|l| &**l);
     let translated = |message: UiMessage| message.text(locale, &text.lang);
-    let form = translation_form(&item, lang, content_type.as_ref(), &values, &translated);
+    // The action is offered when the provider the operator chose can be
+    // reached, and to someone who may use it: the built in provider is the AI
+    // provider, which asks for `use ai`.
+    let offer_prefill = crate::services::text_translate::available(state).await
+        && (!crate::services::text_translate::uses_ai(state) || user_ctx.can("use ai"));
+    // A translation started from a machine draft stays marked as one until it
+    // is replaced: the stored flag, or the draft on the screen now.
+    let machine_draft = machine_note.is_some()
+        || match posted {
+            Some(posted) => posted.get(MACHINE_DRAFT_NAME) == Some("1"),
+            None => state.items().is_machine_draft(id, lang).await,
+        };
+    let form = translation_form(
+        &item,
+        lang,
+        content_type.as_ref(),
+        &values,
+        &translated,
+        offer_prefill,
+        machine_draft,
+    );
     let form_html = match admin_form::render(state, session, user, form, errors).await {
         Ok(html) => html,
         Err(response) => return response,
@@ -333,6 +390,8 @@ async fn render_translation_edit(
     context.insert("translation", &translation);
     context.insert("item_id", &id.to_string());
     context.insert("form", &form_html);
+    context.insert("machine_note", &machine_note);
+    context.insert("machine_draft", &machine_draft);
     context.insert("delete_form", &delete_form_html);
     // `page--admin.html` reads `path` to mark the active admin menu entry.
     context.insert("path", &path);
@@ -415,6 +474,10 @@ async fn translation_save(
         );
     }
 
+    if posted.contains(PREFILL_NAME) {
+        return prefill(&state, &session, &user, &user_ctx, id, &lang, posted).await;
+    }
+
     // The form token and saved state, checked after the permission and the
     // item so an unauthorized caller learns nothing from the difference.
     let title = posted.get("title").unwrap_or_default().trim().to_string();
@@ -445,6 +508,7 @@ async fn translation_save(
                 &lang,
                 Some(&posted),
                 &errors,
+                None,
             )
             .await;
         }
@@ -456,12 +520,63 @@ async fn translation_save(
     // is no field. A box left empty is a field not translated: the overlay
     // then leaves the original in place, where an empty string would blank it
     // in this language (a link or a city the translator never touched).
+    //
+    // A long text whose original carries a text format is saved with that
+    // format, through the same parse an edit goes through: the format must be
+    // one this editor may use, and the filter of that format runs when the
+    // translation is shown, whether the text was typed or came from a
+    // machine draft.
+    let content_type = state.content_types().get(&item.item_type);
+    let permitted = crate::content::submission::permitted_text_formats(&user_ctx);
     let mut fields = serde_json::Map::new();
+    let mut format_errors = Vec::new();
     for (key, value) in &posted.0 {
-        if !key.starts_with('_') && key != "title" && key != SUBMIT_NAME && !value.trim().is_empty()
+        if key.starts_with('_')
+            || key == "title"
+            || key == SUBMIT_NAME
+            || key == PREFILL_NAME
+            || value.trim().is_empty()
         {
-            fields.insert(key.clone(), serde_json::Value::String(value.clone()));
+            continue;
         }
+        let long_text = content_type.as_ref().and_then(|ct| {
+            ct.fields.iter().find(|f| {
+                &f.field_name == key
+                    && matches!(f.field_type, trovato_sdk::types::FieldType::TextLong)
+            })
+        });
+        let format = item
+            .fields
+            .get(key)
+            .and_then(|v| v.get("format"))
+            .and_then(serde_json::Value::as_str);
+        let stored = match (long_text, format) {
+            (Some(field), Some(format)) => {
+                match crate::content::field_value::parse(field, value, Some(format), &permitted) {
+                    Ok(Some(parsed)) => parsed,
+                    Ok(None) => continue,
+                    Err(e) => {
+                        format_errors.push(e);
+                        continue;
+                    }
+                }
+            }
+            _ => serde_json::Value::String(value.clone()),
+        };
+        fields.insert(key.clone(), stored);
+    }
+    if !format_errors.is_empty() {
+        return render_translation_edit(
+            &state,
+            &session,
+            &user,
+            id,
+            &lang,
+            Some(&posted),
+            &format_errors,
+            None,
+        )
+        .await;
     }
     let fields = serde_json::Value::Object(fields);
 
@@ -477,6 +592,10 @@ async fn translation_save(
         .await
     {
         Ok(_) => {
+            state
+                .items()
+                .set_machine_draft(id, &lang, posted.get(MACHINE_DRAFT_NAME) == Some("1"))
+                .await;
             admin_form::submitted(&state, &user, &form_state, &posted).await;
             tracing::info!(item_id = %id, language = %lang, "translation saved");
             let msg = format!("The {lang} translation has been saved.");
@@ -489,6 +608,155 @@ async fn translation_save(
             render_server_error("Failed to save the translation.")
         }
     }
+}
+
+/// The texts of `item` a machine translation is asked for, with the form
+/// field each fills: the title, then each `Text` and `TextLong` field that has
+/// something in it. `item` is the item as the editor may see it, so a field they
+/// may not view is not in it and is never sent to a provider.
+fn texts_to_translate(
+    item: &Item,
+    content_type: Option<&trovato_sdk::types::ContentTypeDefinition>,
+) -> Vec<(String, trovato_sdk::types::TextTranslateText)> {
+    use trovato_sdk::types::{FieldType, TextTranslateText};
+
+    let plain = |text: String| TextTranslateText {
+        text,
+        format: "plain".to_string(),
+    };
+    let mut out = Vec::new();
+    if !item.title.trim().is_empty() {
+        out.push(("title".to_string(), plain(item.title.clone())));
+    }
+    let fields = content_type.map(|ct| ct.fields.as_slice()).unwrap_or(&[]);
+    for field in fields {
+        let long = match field.field_type {
+            FieldType::Text { .. } => false,
+            FieldType::TextLong => true,
+            _ => continue,
+        };
+        let Some(value) = item.fields.get(&field.field_name) else {
+            continue;
+        };
+        let text = as_text(value);
+        if text.trim().is_empty() {
+            continue;
+        }
+        // A long text stored with a text format other than plain text is
+        // markup; the provider is told so it keeps the tags.
+        let markup = long
+            && value
+                .get("format")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|f| f != crate::content::text_format::PLAIN_TEXT);
+        out.push((
+            field.field_name.clone(),
+            TextTranslateText {
+                text,
+                format: if markup { "html" } else { "plain" }.to_string(),
+            },
+        ));
+    }
+    out
+}
+
+/// Prefill the form with a machine translation of the item: ask the chosen
+/// provider and show the form again with its answer in the boxes. Nothing is
+/// saved; the editor reviews the draft and saves it like any translation.
+async fn prefill(
+    state: &AppState,
+    session: &Session,
+    user: &User,
+    user_ctx: &crate::tap::UserContext,
+    id: Uuid,
+    lang: &str,
+    posted: PostedForm,
+) -> Response {
+    use crate::services::text_translate as slot;
+
+    // The built in provider is the AI provider: it asks for `use ai`, as every
+    // AI feature does, and its calls are charged to this editor.
+    if slot::uses_ai(state) && !user_ctx.can("use ai") {
+        return super::helpers::refusal_for(user_ctx, "Permission required: use ai")
+            .into_response();
+    }
+    let form_state = match admin_form::check(
+        state,
+        session,
+        user,
+        &posted,
+        TRANSLATION_FORM_ID,
+        Vec::new(),
+    )
+    .await
+    {
+        Ok(form_state) => form_state,
+        Err(Ok(errors)) => {
+            return render_translation_edit(
+                state,
+                session,
+                user,
+                id,
+                lang,
+                Some(&posted),
+                &errors,
+                None,
+            )
+            .await;
+        }
+        Err(Err(response)) => return response,
+    };
+    drop(form_state);
+    if !slot::available(state).await {
+        return render_error("Machine translation is not set up for this site.");
+    }
+
+    // What the provider is sent is the item as this editor may see it, the
+    // same filtered view the form shows beside each box.
+    let Some(item) = state
+        .items()
+        .load_for_view_filtered(id, user_ctx, "view")
+        .await
+        .ok()
+        .flatten()
+    else {
+        return render_not_found();
+    };
+    let content_type = state.content_types().get(&item.item_type);
+    let wanted = texts_to_translate(&item, content_type.as_ref());
+    let texts: Vec<_> = wanted.iter().map(|(_, t)| t.clone()).collect();
+    let draft = match slot::translate(state, user_ctx, &item.language, lang, &texts).await {
+        Ok(draft) => draft,
+        Err(e) => {
+            let errors = [ValidationError::form(e.to_string())];
+            return render_translation_edit(
+                state,
+                session,
+                user,
+                id,
+                lang,
+                Some(&posted),
+                &errors,
+                None,
+            )
+            .await;
+        }
+    };
+
+    // The posted form with each translated box replaced.
+    let mut pairs = posted.0.clone();
+    for ((name, _), translated) in wanted.iter().zip(&draft.texts) {
+        match pairs.iter_mut().find(|(k, _)| k == name) {
+            Some(pair) => pair.1 = translated.clone(),
+            None => pairs.push((name.clone(), translated.clone())),
+        }
+    }
+    let by = match &draft.model {
+        Some(model) => format!("{} ({model})", draft.provider),
+        None => draft.provider.clone(),
+    };
+    let posted = PostedForm(pairs);
+    render_translation_edit(state, session, user, id, lang, Some(&posted), &[], Some(by)).await
 }
 
 /// A translation write in a stage to an item that is not the stage's own:

@@ -23,6 +23,11 @@
         text is the field's hint, so a translator hears or reads the source
         on the field itself. -#}
     <p>{{ t(s="Each field shows its original, in {original}, under its name. Write it in {language}.", original=item.language, language=language) }}</p>
+    {% if machine_note %}
+    <p class="machine-note" role="status">{{ t(s="This is a machine draft from {provider}. Nothing is saved until you review it and press Save translation.", provider=machine_note) }}</p>
+    {% elif machine_draft %}
+    <p class="machine-note">{{ t(s="This translation started from a machine draft.") }}</p>
+    {% endif %}
     {{ form | safe }} {# SAFE: rendered by the theme engine from a kernel-built Form; every value is escaped by the form templates #}
 </div>
 
