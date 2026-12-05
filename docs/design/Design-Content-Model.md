@@ -255,6 +255,23 @@ answers, a Grant and a Deny, to the check. `crates/kernel/tests/access_propertie
 the rule itself, and `crates/kernel/tests/fixtures/access_cases.json` holds 20
 hand written cases with their answers.
 
+#### Proven properties
+
+A Lean 4 model of the rule (`verification/Trovato/Access.lean`, B400a) mirrors
+`decide_item_access` step for step, and the Lean kernel proves six properties
+of it (`verification/Trovato/AccessTheorems.lean`): default deny; the anonymous
+visitor never gets an item on an Internal stage; exactly which steps can show an
+unpublished item; a plugin's Deny beats every role grant unless the bypass, the
+stage, group rules or the published fast path decided first; private groups
+hide their content from outsiders, pending and invited members, within the two
+stated limits (a type that does not govern `view`, and a viewer who skips group
+rules); and more grants never take access away, except that gaining `bypass
+group access` can deny an item only a group allowed. A differential test
+(`crates/kernel/tests/access_lean_differential_test.rs`) runs the Rust function
+and the model's oracle on generated facts in CI, so the proofs are about the code
+that ships. [verification/README.md](../../verification/README.md) states each
+property in full and says what to do when either side fails.
+
 ---
 
 ## Stages and revisions
