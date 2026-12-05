@@ -167,13 +167,18 @@ CHANGED_PKGS=$(printf '%s\n' "$CHANGED_PKGS" | grep -v '^$' || true)
 
 # ---- rule 2: a target's own file changed ------------------------------------
 
+# Pure bash membership test, no process per target: CHANGED is wrapped in
+# newlines so a whole line is matched.
+NL=$'\n'
 OWN_FILE_TARGETS=""
 while IFS=$'\t' read -r pkg tgt src; do
   [ -z "$pkg" ] && continue
-  if printf '%s\n' "$CHANGED" | grep -qxF "$src"; then
-    OWN_FILE_TARGETS="$OWN_FILE_TARGETS
+  case "$NL$CHANGED$NL" in
+    *"$NL$src$NL"*)
+      OWN_FILE_TARGETS="$OWN_FILE_TARGETS
 $pkg	$tgt	own file $src changed"
-  fi
+      ;;
+  esac
 done <<TARGETS
 $TARGET_TABLE
 TARGETS
@@ -200,15 +205,20 @@ TARGETS
 done
 
 # ---- rule 4: stem or module path match under crates/*/src/ ------------------
+#
+# Any integration target of the workspace may match, not only the changed
+# file's own package: a test in another crate consumes a changed dependency.
+# Module paths are looked for in every target's source in ONE awk pass however
+# many files changed, so the scan cost does not grow with the change set.
 
-STEM_TARGETS=""
+SRC_FILES=$(printf '%s\n' "$TARGET_TABLE" | awk -F'\t' 'NF {print $3}')
+FILES_STEMS=""   # "<file>\t<stem>\t<modpath>" per changed source file
+MODPATHS=""      # "|"-joined module paths to look for
 while read -r f; do
   case "$f" in
     crates/*/src/*.rs) ;;
     *) continue ;;
   esac
-  pkg=$(owning_package "$f")
-  [ -z "$pkg" ] && continue
   stem=$(basename "$f" .rs)
   # crates/<crate>/src/<subpath>.rs -> <subpath> with / as ::; mod.rs names
   # its directory, not a "mod" module.
@@ -219,15 +229,36 @@ while read -r f; do
     [ "$subpath" = "." ] && subpath=""
   fi
   modpath=$(printf '%s' "$subpath" | sed 's#/#::#g')
+  FILES_STEMS="$FILES_STEMS
+$f	$stem	$modpath"
+  [ -n "$modpath" ] && MODPATHS="$MODPATHS|$modpath"
+done <<CHANGED_FILES
+$CHANGED
+CHANGED_FILES
+
+# "<source file>\t<module path>" for each target source naming a module path.
+HITS=""
+if [ -n "$MODPATHS" ] && [ -n "$SRC_FILES" ]; then
+  # shellcheck disable=SC2086 # the list is paths without spaces or globs
+  HITS=$(awk -v pats="${MODPATHS#|}" '
+    BEGIN { n = split(pats, P, "|") }
+    { for (i = 1; i <= n; i++) if (!((FILENAME, i) in seen) && index($0, P[i])) { seen[FILENAME, i] = 1; print FILENAME "\t" P[i] } }
+  ' $SRC_FILES 2> /dev/null || true)
+fi
+
+STEM_TARGETS=""
+while IFS=$'\t' read -r f stem modpath; do
+  [ -z "$f" ] && continue
   while IFS=$'\t' read -r tpkg tgt src; do
     [ -z "$tpkg" ] && continue
-    [ "$tpkg" != "$pkg" ] && continue
     matched=0
     case "$tgt" in
       *"$stem"*) matched=1 ;;
     esac
-    if [ "$matched" -eq 0 ] && [ -n "$modpath" ] && grep -qF -- "$modpath" "$ROOT/$src" 2>/dev/null; then
-      matched=1
+    if [ "$matched" -eq 0 ] && [ -n "$modpath" ]; then
+      case "$NL$HITS$NL" in
+        *"$NL$src	$modpath$NL"*) matched=1 ;;
+      esac
     fi
     if [ "$matched" -eq 1 ]; then
       STEM_TARGETS="$STEM_TARGETS
@@ -236,9 +267,9 @@ $tpkg	$tgt	matches changed $f"
   done <<TARGETS
 $TARGET_TABLE
 TARGETS
-done <<CHANGED_FILES
-$CHANGED
-CHANGED_FILES
+done <<STEMS
+$FILES_STEMS
+STEMS
 
 # ---- compose -----------------------------------------------------------------
 
@@ -262,7 +293,12 @@ ARGS=(--no-fail-fast)
 for p in $ALL_PKGS; do
   ARGS+=(-p "$p")
 done
-ARGS+=(--lib --bins)
+# Unit tests only for a change that touched a package; naming a target alone
+# runs just that target. (cargo applies --lib --bins to every -p package, so a
+# target in another package than a changed one brings its unit tests too.)
+if [ -n "$CHANGED_PKGS" ]; then
+  ARGS+=(--lib --bins)
+fi
 if [ -n "$SELECTED_TARGETS" ]; then
   while IFS=$'\t' read -r _ tgt _; do
     [ -z "$tgt" ] && continue

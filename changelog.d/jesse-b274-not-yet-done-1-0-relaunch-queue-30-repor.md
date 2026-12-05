@@ -11,7 +11,7 @@ every test with the integration binaries in parallel lanes, each with its own
 database and Redis index, partitioned by the CI shard partition. A directly
 built test `TestApp` now defaults to a pool of 5 connections and the shared
 one keeps 25, and `config_storage_test` uses the shared app like the rest of
-the suite. `scripts/build-test-plugins.sh` builds the WASM fixture plugins once
+the suite. `scripts/ci-build-plugins.sh` builds the WASM fixture plugins once
 per checkout. A compilation cache for the plugin modules was measured and not
 kept: it saved nothing a run could see. The numbers are in
 `docs/performance/test-suite.md`.

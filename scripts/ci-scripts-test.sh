@@ -1493,20 +1493,6 @@ if [ "$(id -u)" -ne 0 ]; then
   expect "no drupal: an unreadable in scope file fails" 1 "$NDC" "$WORK/nd" "$WORK/nd-empty.txt"
   chmod 644 "$WORK/nd/templates/t.html"
 fi
-# ── scripts/build-test-plugins.sh stays in lock-step with CI ────────────────
-#
-# CI's "Build WASM plugins" step is `./scripts/ci-build-plugins.sh`, which
-# holds the one list of plugins (B235, after Test and Coverage each kept a
-# hand-written copy and drifted apart). build-test-plugins.sh is the
-# agent-facing name used in CONTRIBUTING.md and AGENTS.md; it must delegate to
-# ci-build-plugins.sh rather than keep a second list that could drift the same
-# way B235 fixed.
-if grep -q 'ci-build-plugins\.sh"$' "$ROOT/scripts/build-test-plugins.sh"; then
-  pass "build-test-plugins: delegates to ci-build-plugins.sh instead of keeping its own list"
-else
-  fail "build-test-plugins: does not delegate to ci-build-plugins.sh"
-fi
-
 # ── scripts/test-changed.sh selection logic ─────────────────────────────────
 #
 # A made-up two-package workspace, entirely under $WORK: no real build, no
@@ -1520,6 +1506,7 @@ echo '// fixture' > "$TC_WS/crates/kernel/tests/redirect_query_test.rs"
 echo '// fixture' > "$TC_WS/crates/kernel/tests/front_page_test.rs"
 echo 'use services::redirect;' > "$TC_WS/crates/kernel/tests/feed_test.rs"
 echo '// fixture' > "$TC_WS/crates/search_index/tests/search_index_test.rs"
+echo 'use services::redirect;' > "$TC_WS/crates/search_index/tests/consumer_test.rs"
 
 cat > "$WORK/tc-metadata.json" <<EOF
 {"packages": [
@@ -1529,7 +1516,8 @@ cat > "$WORK/tc-metadata.json" <<EOF
     {"name": "feed_test", "kind": ["test"], "src_path": "$TC_WS/crates/kernel/tests/feed_test.rs"}
   ]},
   {"name": "trovato-search-index", "manifest_path": "$TC_WS/crates/search_index/Cargo.toml", "targets": [
-    {"name": "search_index_test", "kind": ["test"], "src_path": "$TC_WS/crates/search_index/tests/search_index_test.rs"}
+    {"name": "search_index_test", "kind": ["test"], "src_path": "$TC_WS/crates/search_index/tests/search_index_test.rs"},
+    {"name": "consumer_test", "kind": ["test"], "src_path": "$TC_WS/crates/search_index/tests/consumer_test.rs"}
   ]}
 ]}
 EOF
@@ -1565,13 +1553,23 @@ if grep -q "integration target redirect_query_test" "$WORK/out" \
 else
   fail "test-changed: a src/ change selects its crate's unit tests and matching targets"; sed 's/^/     /' "$WORK/out"
 fi
-if grep -q "cargo test --no-fail-fast -p trovato-kernel --lib --bins --test redirect_query_test --test feed_test" "$WORK/tc-cargo-test.log"; then
+if grep -q "integration target consumer_test (trovato-search-index)" "$WORK/out"; then
+  pass "test-changed: a src/ change selects a matching target of another package"
+else
+  fail "test-changed: a src/ change selects a matching target of another package"; sed 's/^/     /' "$WORK/out"
+fi
+if grep -q -e "--test redirect_query_test --test feed_test" "$WORK/tc-cargo-test.log"; then
   pass "test-changed: it runs the selection in one cargo invocation"
 else
   fail "test-changed: it runs the selection in one cargo invocation"; sed 's/^/     /' "$WORK/tc-cargo-test.log"
 fi
 
 changed "" front_page_test search_index_test
+if ! grep -q -e '--lib' "$WORK/tc-cargo-test.log"; then
+  pass "test-changed: naming targets alone runs no unit tests"
+else
+  fail "test-changed: naming targets alone runs no unit tests"; sed 's/^/     /' "$WORK/tc-cargo-test.log"
+fi
 if grep -q "integration target front_page_test (trovato-kernel): named on the command line" "$WORK/out" \
   && grep -q "integration target search_index_test (trovato-search-index): named on the command line" "$WORK/out"; then
   pass "test-changed: named targets are selected across packages with no change at all"
@@ -1617,6 +1615,55 @@ fi
 expect "test-changed: an unknown named target is refused" 1 \
   env PATH="$WORK/tc-bin:$PATH" TEST_CHANGED_ROOT_OVERRIDE="$TC_WS" TEST_CHANGED_OVERRIDE="" \
   "$ROOT/scripts/test-changed.sh" no_such_target_xyz
+
+# ── scripts/test-all.sh reports a failed or missing component ───────────────
+#
+# A copy of the runner in a made-up checkout, with a fake cargo (a canned
+# metadata and build listing, a nextest and doc test whose exit status the case
+# chooses), a fake psql, and one fake integration binary.
+TA_WS="$WORK/ta ws" # a space in the path is part of the case
+mkdir -p "$TA_WS/scripts" "$TA_WS/.config" "$TA_WS/crates/kernel/tests" "$TA_WS/crates/kernel-test-common/src" \
+  "$TA_WS/plugins/trovato_blog" "$TA_WS/bin"
+cp "$ROOT/scripts/test-all.sh" "$ROOT/scripts/ci-test-shard.sh" "$ROOT/scripts/ci-test-timings.awk" "$TA_WS/scripts/"
+cp "$ROOT/.config/ci-test-weights.txt" "$TA_WS/.config/"
+cp "$ROOT/crates/kernel-test-common/src/lib.rs" "$TA_WS/crates/kernel-test-common/src/lib.rs"
+: > "$TA_WS/plugins/trovato_blog/trovato_blog.wasm"
+cat > "$TA_WS/crates/kernel/tests/a_test.rs" <<'EOF'
+// fixture
+EOF
+cat > "$TA_WS/bin/a_test" <<'EOF'
+#!/bin/sh
+echo "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s"
+exit "${FAKE_BIN_RC:-0}"
+EOF
+cat > "$TA_WS/bin/psql" <<'EOF'
+#!/bin/sh
+case "$*" in *max_connections*) echo 100 ;; esac
+exit 0
+EOF
+cat > "$TA_WS/bin/cargo" <<EOF
+#!/bin/sh
+case "\$1" in
+  metadata) echo '{"packages":[{"name":"trovato-kernel","manifest_path":"$TA_WS/crates/kernel/Cargo.toml","targets":[{"name":"a_test","kind":["test"],"src_path":"$TA_WS/crates/kernel/tests/a_test.rs"}]}]}' ;;
+  nextest) exit "\${FAKE_NEXTEST_RC:-0}" ;;
+  test)
+    case "\$*" in
+      *--no-run*) echo '{"reason":"compiler-artifact","profile":{"test":true},"executable":"$TA_WS/bin/a_test","manifest_path":"$TA_WS/crates/kernel/Cargo.toml","target":{"name":"a_test","kind":["test"]}}' ;;
+      *--doc*) exit "\${FAKE_DOC_RC:-0}" ;;
+    esac ;;
+esac
+EOF
+chmod +x "$TA_WS/bin/"* "$TA_WS/scripts/test-all.sh"
+ta() { # ta <expected exit> <label> [VAR=value...]
+  local want=$1 label=$2 rc=0; shift 2
+  env PATH="$TA_WS/bin:$PATH" DATABASE_URL="postgres://u:p@localhost/db?sslmode=disable" REDIS_URL="redis://localhost" \
+    "$@" "$TA_WS/scripts/test-all.sh" --lanes 1 > "$WORK/ta.out" 2>&1 || rc=$?
+  if [ "$rc" -eq "$want" ]; then pass "test-all: $label"; else fail "test-all: $label (exit $rc, wanted $want)"; sed 's/^/     /' "$WORK/ta.out"; fi
+}
+ta 0 "everything passing passes, from a path with a space"
+ta 1 "a failing nextest run fails" FAKE_NEXTEST_RC=1
+ta 1 "a failing doc test run fails" FAKE_DOC_RC=1
+ta 1 "a failing integration binary fails" FAKE_BIN_RC=1
 
 echo
 if [ "$FAILS" -ne 0 ]; then
