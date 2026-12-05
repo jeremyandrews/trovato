@@ -223,7 +223,9 @@ impl ArchiveWorker {
         zip.start_file("export.json", deflate)?;
         write_document(&self.pool, &self.sessions, user, &mut zip).await?;
         let mut rows=sqlx::query_as::<_,(Uuid,String,String,String,i64)>("SELECT id,filename,uri,filemime,filesize FROM file_managed WHERE owner_id=$1 AND ($2::uuid IS NULL OR tenant_id=$2) ORDER BY id").bind(user.id).bind(crate::tenant_scope::tenant()).fetch(&self.pool);
-        let mut manifest = Vec::new();
+        let document = zip.finish_into_readable()?;
+        let mut zip = ZipWriter::new(tempfile::tempfile()?);
+        let mut manifest = tempfile::tempfile()?;
         let mut missing = 0;
         while let Some(row) = rows.next().await {
             let (id, name, uri, mime, size) = row?;
@@ -266,22 +268,72 @@ impl ArchiveWorker {
                 entry["missing"] = json!(true);
                 missing += 1;
             }
-            manifest.push(entry);
+            serde_json::to_writer(&mut manifest, &entry)?;
+            manifest.write_all(b"\n")?;
         }
-        let mut archive = zip.finish_into_readable()?;
-        for entry in &mut manifest {
-            if let Some(path) = entry["path"].as_str() {
-                let start = archive.by_name(path)?.header_start();
-                entry["part"] = json!(1 + start / self.part_max.max(1) as u64);
-            }
-        }
-        let mut zip = ZipWriter::new_append(archive.into_inner())?;
-        zip.start_file("manifest.json", deflate)?;
-        serde_json::to_writer(&mut zip, &manifest)?;
+        let mut files = zip.finish_into_readable()?;
+        let cap = self.part_max.max(1) as u64;
+        let document_size = document.central_directory_start();
+        let size_probe = manifest_archive(&mut manifest, &mut files, 0, cap)?;
+        let manifest_size = size_probe.central_directory_start();
+        drop(size_probe);
+        let index = manifest_archive(
+            &mut manifest,
+            &mut files,
+            document_size + manifest_size,
+            cap,
+        )?;
+        anyhow::ensure!(
+            index.central_directory_start() == manifest_size,
+            "manifest volume offsets changed"
+        );
+        let mut zip = ZipWriter::new_append(document.into_inner())?;
+        zip.merge_archive(index)?;
+        zip.merge_archive(files)?;
         let mut file = zip.finish()?;
         file.rewind()?;
         Ok((file, missing))
     }
+}
+
+// A volume number appears inside the manifest that precedes the payload it
+// locates. Fixed width JSON numbers (using leading JSON whitespace) and stored
+// DEFLATE blocks make its encoded length independent of the volume numbers.
+fn manifest_archive(
+    rows: &mut std::fs::File,
+    files: &mut zip::ZipArchive<std::fs::File>,
+    file_offset: u64,
+    cap: u64,
+) -> Result<zip::ZipArchive<std::fs::File>> {
+    use std::io::{BufRead, BufReader};
+    rows.rewind()?;
+    let mut zip = ZipWriter::new(tempfile::tempfile()?);
+    let options = SimpleFileOptions::default()
+        .large_file(true)
+        .compression_method(CompressionMethod::Deflated)
+        .compression_level(Some(0));
+    zip.start_file("manifest.json", options)?;
+    zip.write_all(b"[")?;
+    for (i, line) in BufReader::new(rows).lines().enumerate() {
+        let line = line?;
+        let entry: Value = serde_json::from_str(&line)?;
+        if i > 0 {
+            zip.write_all(b",")?;
+        }
+        if let Some(path) = entry["path"].as_str() {
+            let part = 1 + (file_offset + files.by_name(path)?.header_start()) / cap;
+            let mut fields = entry.as_object().context("manifest record")?.clone();
+            fields.remove("part");
+            let mut json = serde_json::to_vec(&fields)?;
+            json.pop();
+            zip.write_all(&json)?;
+            write!(zip, ",\"part\":{part:20}}}")?;
+        } else {
+            zip.write_all(line.as_bytes())?;
+        }
+    }
+    zip.write_all(b"]")?;
+    Ok(zip.finish_into_readable()?)
 }
 
 async fn remove_parts(storage: &dyn FileStorage, parts: Value) -> Result<()> {
@@ -298,6 +350,11 @@ pub(crate) async fn remove_for_user(
     storage: &dyn FileStorage,
     owner: Uuid,
 ) -> Result<()> {
+    // Serialize deletion with the foreign key check on a new request.
+    sqlx::query("SELECT id FROM users WHERE id=$1 FOR UPDATE")
+        .bind(owner)
+        .execute(&mut **tx)
+        .await?;
     let rows = sqlx::query_scalar::<_, Value>(
         "SELECT parts FROM data_export_job WHERE user_id=$1 FOR UPDATE",
     )

@@ -49,11 +49,12 @@ pub async fn export_my_data(State(state): State<AppState>, session: Session) -> 
         Err(redirect) => return redirect,
     };
 
-    let small: Result<bool, _> = sqlx::query_scalar("SELECT NOT EXISTS(SELECT 1 FROM item WHERE author_id=$1 OFFSET 999) AND NOT EXISTS(SELECT 1 FROM file_managed WHERE owner_id=$1)").bind(user.id).fetch_one(state.db()).await;
-    match small {
-        Ok(false) => return Redirect::to(PAGE).into_response(),
+    match content_counts(&state, user.id).await {
+        Ok((items, files)) if items >= 1000 || files > 0 => {
+            return Redirect::to(PAGE).into_response();
+        }
         Err(_) => return super::helpers::render_server_error("Failed to check export size."),
-        Ok(true) => {}
+        Ok(_) => {}
     }
     if let Some(response) = limited(&state, user.id).await {
         return response;
@@ -112,6 +113,17 @@ pub async fn export_my_data(State(state): State<AppState>, session: Session) -> 
 }
 
 const PAGE: &str = "/user/data-export";
+
+async fn content_counts(state: &AppState, id: Uuid) -> sqlx::Result<(i64, i64)> {
+    sqlx::query_as(
+        "SELECT (SELECT count(*) FROM item WHERE author_id=$1 AND ($2::uuid IS NULL OR tenant_id=$2)),
+                (SELECT count(*) FROM file_managed WHERE owner_id=$1 AND ($2::uuid IS NULL OR tenant_id=$2))",
+    )
+    .bind(id)
+    .bind(crate::tenant_scope::tenant())
+    .fetch_one(state.db())
+    .await
+}
 
 async fn limited(state: &AppState, id: Uuid) -> Option<Response> {
     let seconds = state
@@ -177,6 +189,11 @@ pub(super) async fn page(State(state): State<AppState>, session: Session) -> Res
         return super::helpers::render_server_error("Failed to read archive status.");
     };
     let mut context = tera::Context::new();
+    let Ok((items, files)) = content_counts(&state, user.id).await else {
+        return super::helpers::render_server_error("Failed to read account content counts.");
+    };
+    context.insert("items", &items);
+    context.insert("files", &files);
     if let Some(job) = job {
         context.insert("job", &job);
     }
