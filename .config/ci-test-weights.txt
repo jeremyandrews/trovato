@@ -219,8 +219,8 @@ trovato-kernel::login_page_test 3.2
 trovato-kernel::login_tile_test 3.2
 trovato-kernel::logout_button_style_test 0.0
 trovato-kernel::logout_test 3.4
-trovato-kernel::mail_slot_test 24.2
 trovato-kernel::mail_queue_test 8.7
+trovato-kernel::mail_slot_test 24.2
 trovato-kernel::maintenance_mode_test 3.7
 trovato-kernel::media_alt_text_test 4.0
 trovato-kernel::menu_admin_test 4.8
