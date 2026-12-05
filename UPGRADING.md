@@ -542,6 +542,7 @@ offer the slot or does not implement its tap, and the plugin cannot be disabled
 until the setting is changed. See [docs/deployment/mail-slot.md](docs/deployment/mail-slot.md)
 and [docs/design/slots.md](docs/design/slots.md).
 
+<<<<<<< HEAD
 ### Text messages: the `message.send` slot
 
 Nothing changes unless `SLOT_MESSAGE_SEND` is set: with it unset or `builtin`, no
@@ -561,6 +562,33 @@ Who is affected: only a site that chooses a plugin for the slot, under the rules
 the mail slot (the server refuses to start if the plugin is missing or does not fit,
 and it cannot be disabled until the setting is changed). The recipient's number and
 the message go to the vendor chosen. See [docs/deployment/message-slot.md](docs/deployment/message-slot.md)
+=======
+### Machine translation prefill for editors
+
+Nothing changes for a site with no AI provider configured: the translation form
+looks and saves exactly as before. With one configured (a chat provider,
+enabled), editors who hold both `translate content` and `use ai` now see a
+"Prefill with machine translation" button on the translation form. It sends the
+item's title and its `Text` and `TextLong` fields, as that editor may see them,
+to the AI provider, fills the form's boxes with the answer and saves nothing;
+the editor reviews the draft and presses Save translation. The call counts
+against the editor's AI token budget (usage source `translate`).
+
+Item text leaves the site for the AI provider, or for the plugin's vendor when
+`SLOT_TEXT_TRANSLATE=plugin:<machine name>` names one. Leave the setting unset
+for the AI provider, and remove the `use ai` permission from roles that should
+not send item text out.
+
+What is new, all additive: the `text.translate` slot (`SLOT_TEXT_TRANSLATE`,
+default `builtin`), its tap `tap_slot_text_translate`, and a `machine_draft`
+column on `item_translation` (a `NOT NULL DEFAULT FALSE` column added by
+`trovato_content_translation`'s second migration; the previous release neither
+reads nor writes it, so a rollback is safe). A translation saved from a machine
+draft is marked, and the translation screen says so. A saved `TextLong`
+translation now keeps its original's text format, so its filter runs when the
+translation is shown, as it does for an edit. See
+[docs/deployment/text-translate-slot.md](docs/deployment/text-translate-slot.md)
+>>>>>>> 45e2634f ([B319] Text translate slot and the prefill action on the translation form)
 and [docs/design/slots.md](docs/design/slots.md).
 
 ### MCP and API token writes now return a proposal a person applies

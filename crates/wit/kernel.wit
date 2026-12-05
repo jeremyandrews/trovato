@@ -935,6 +935,7 @@ world plugin {
     // without falling over, so one attempt never reaches two providers.
     export tap-slot-mail-transport: func(message-json: string) -> string;
 
+<<<<<<< HEAD
     // Provider slot `message.send` (B318). Called only on a plugin the operator
     // chose for the slot (`SLOT_MESSAGE_SEND`), never on any other. The input
     // is a JSON object with `"v": 1`, `message_id` (stable across retries, so a
@@ -957,6 +958,21 @@ world plugin {
     // manifest may declare `[slots.min_interval_ms] "geo.geocode" = 1000`, the
     // least time between two calls to the provider on one server.
     export tap-slot-geo-geocode: func(request-json: string) -> string;
+=======
+    // Provider slot `text.translate` (B319). Called only on the plugin the
+    // operator chose (`SLOT_TEXT_TRANSLATE=plugin:<name>`), only when an editor
+    // presses "Prefill with machine translation" on a translation form. The
+    // input is a JSON object `{"v":1,"source":"en","target":"fr","texts":[
+    // {"text":...,"format":"plain"|"html"}]}`: at most 50 texts and 128 KiB per
+    // call, all from one item the editor may see (a larger item arrives in
+    // several calls). The output is `{"result":"translated","texts":[...]}`
+    // with exactly one string per input, same order, or
+    // `{"result":"error","message":...}`. In `html` texts keep tags and
+    // attributes as given. A wrong length or unreadable output is a failure:
+    // nothing is filled and nothing is saved, and the editor sees an error.
+    // There is no fall over; the slot is mode `one`.
+    export tap-slot-text-translate: func(request-json: string) -> string;
+>>>>>>> 45e2634f ([B319] Text translate slot and the prefill action on the translation form)
 
     // Account-recovery extension point (FR-7c). A plugin provides one or more
     // recovery *methods*; the kernel owns the *flow* (account binding, the flow

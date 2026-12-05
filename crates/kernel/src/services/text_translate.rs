@@ -1,0 +1,340 @@
+//! The `text.translate` slot (B319, `docs/design/slots.md`).
+//!
+//! An editor on a translation form presses "Prefill with machine translation"
+//! and the texts of the item they may see are translated by one provider: the
+//! site's AI provider (the built in provider, through the one AI send path) or
+//! the plugin the operator chose with `SLOT_TEXT_TRANSLATE`. Both are held to
+//! one contract: a [`TextTranslateRequest`] in, exactly one translation per
+//! text, in order, out. The kernel never fills a form from part of an answer,
+//! and nothing here saves anything.
+//!
+//! The slot has mode `one`, so there is no fall over: any failure is shown to
+//! the editor, who can try again.
+
+use trovato_sdk::types::{
+    TEXT_TRANSLATE_MAX_BYTES, TEXT_TRANSLATE_MAX_TEXTS, TEXT_TRANSLATE_REQUEST_VERSION,
+    TextTranslateRequest, TextTranslateResponse, TextTranslateText,
+};
+
+use crate::services::ai_provider::{
+    AiCallError, AiCaller, AiOperationType, ChatRequest, ResolvedProvider,
+};
+use crate::slots::{self, Provider};
+use crate::state::AppState;
+use crate::tap::{DispatchOutcome, RequestState, UserContext};
+
+/// What the usage log records the built in provider's calls as.
+pub const USAGE_SOURCE: &str = "translate";
+
+/// The most tokens one batch's answer may use.
+const MAX_ANSWER_TOKENS: u32 = 8192;
+
+/// The system prompt of the built in provider.
+const SYSTEM_PROMPT: &str = "You are a translation engine. The user message is a JSON array of \
+objects, each with a \"format\" (\"plain\" or \"html\") and a \"text\". Translate each text from \
+{source} to {target}. In an \"html\" text keep every HTML tag and attribute exactly as given and \
+translate only the text between the tags. Translate nothing else, and add nothing. Answer with \
+only a JSON array of strings: one translation per input object, the same length and in the same \
+order as the input.";
+
+/// What a successful translation hands back.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Draft {
+    /// One translation per requested text, in order.
+    pub texts: Vec<String>,
+    /// The provider that produced them, as the form's note names it.
+    pub provider: String,
+    /// The model, for the built in provider.
+    pub model: Option<String>,
+}
+
+/// Why a translation was not made.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum TranslateError {
+    /// No provider is configured for the slot.
+    #[error("no translation provider is configured")]
+    Unavailable,
+    /// The editor's token budget is spent.
+    #[error("The AI usage limit for this period has been reached.")]
+    Budget,
+    /// The provider failed or answered unusably. The text is safe to show.
+    #[error("{0}")]
+    Failed(String),
+}
+
+/// The generic words shown for any provider failure.
+const FAILED: &str =
+    "The translation provider could not translate this item. Nothing was changed; try again.";
+
+/// Whether the built in provider has an AI provider to use: one enabled, with a
+/// chat model.
+pub async fn builtin_available(state: &AppState) -> bool {
+    matches!(
+        state
+            .ai_providers()
+            .resolve_provider(AiOperationType::Chat, None)
+            .await,
+        Ok(Some(_))
+    )
+}
+
+/// The provider the operator chose for the slot.
+fn chosen(state: &AppState) -> Provider {
+    state
+        .slots()
+        .providers(slots::TEXT_TRANSLATE)
+        .first()
+        .cloned()
+        .unwrap_or(Provider::Builtin)
+}
+
+/// Whether the machine translation action is offered at all: the built in
+/// provider needs an AI provider, a plugin provider is always there (the
+/// startup check has proven it is installed and enabled).
+pub async fn available(state: &AppState) -> bool {
+    match chosen(state) {
+        Provider::Builtin => builtin_available(state).await,
+        Provider::Plugin(_) => true,
+    }
+}
+
+/// Whether the provider the operator chose is the built in one, which is held
+/// to the `use ai` permission and the editor's token budget.
+pub fn uses_ai(state: &AppState) -> bool {
+    chosen(state) == Provider::Builtin
+}
+
+/// Cut `texts` into requests of at most 50 texts and 128 KiB, in order.
+///
+/// # Errors
+///
+/// A single text over the byte limit, which no batch can hold.
+pub fn batches(texts: &[TextTranslateText]) -> Result<Vec<Vec<TextTranslateText>>, TranslateError> {
+    let mut out: Vec<Vec<TextTranslateText>> = Vec::new();
+    let mut current: Vec<TextTranslateText> = Vec::new();
+    let mut bytes = 0usize;
+    for text in texts {
+        let size = text.text.len();
+        if size > TEXT_TRANSLATE_MAX_BYTES {
+            return Err(TranslateError::Failed(
+                "One of the texts is too long to translate in one piece.".to_string(),
+            ));
+        }
+        if !current.is_empty()
+            && (current.len() >= TEXT_TRANSLATE_MAX_TEXTS
+                || bytes + size > TEXT_TRANSLATE_MAX_BYTES)
+        {
+            out.push(std::mem::take(&mut current));
+            bytes = 0;
+        }
+        bytes += size;
+        current.push(text.clone());
+    }
+    if !current.is_empty() {
+        out.push(current);
+    }
+    Ok(out)
+}
+
+/// Read the built in provider's answer: a JSON array of exactly `expected`
+/// strings, and nothing else. Anything other is a failure, never a partial
+/// fill.
+///
+/// # Errors
+///
+/// A text that is not a JSON array of strings of the expected length.
+pub fn parse_answer(answer: &str, expected: usize) -> Result<Vec<String>, String> {
+    let texts: Vec<String> = serde_json::from_str(answer.trim())
+        .map_err(|e| format!("the answer is not a JSON array of strings: {e}"))?;
+    if texts.len() != expected {
+        return Err(format!(
+            "the answer has {} texts, expected {expected}",
+            texts.len()
+        ));
+    }
+    Ok(texts)
+}
+
+/// Translate `texts` from `source` to `target` for `user`, with the provider
+/// the operator chose, in batches. All or nothing.
+///
+/// The caller has already checked the permissions (`translate content`, and
+/// `use ai` for the built in provider) and chosen `texts` from the item the
+/// editor may see; this is the one place the texts leave the kernel.
+///
+/// # Errors
+///
+/// [`TranslateError`]: no provider, a spent budget, or any failure.
+pub async fn translate(
+    state: &AppState,
+    user: &UserContext,
+    source: &str,
+    target: &str,
+    texts: &[TextTranslateText],
+) -> Result<Draft, TranslateError> {
+    let batches = batches(texts)?;
+    match chosen(state) {
+        Provider::Builtin => {
+            let resolved = match state
+                .ai_providers()
+                .resolve_provider(AiOperationType::Chat, None)
+                .await
+            {
+                Ok(Some(resolved)) => resolved,
+                _ => return Err(TranslateError::Unavailable),
+            };
+            let mut out = Vec::with_capacity(texts.len());
+            for batch in &batches {
+                out.extend(builtin_batch(state, user, &resolved, source, target, batch).await?);
+            }
+            Ok(Draft {
+                texts: out,
+                provider: resolved.config.label.clone(),
+                model: Some(resolved.model.clone()),
+            })
+        }
+        Provider::Plugin(name) => {
+            let mut out = Vec::with_capacity(texts.len());
+            for batch in &batches {
+                out.extend(plugin_batch(state, user, &name, source, target, batch).await?);
+            }
+            Ok(Draft {
+                texts: out,
+                provider: format!("plugin {name}"),
+                model: None,
+            })
+        }
+    }
+}
+
+/// One batch through the AI send path, charged to `user`.
+async fn builtin_batch(
+    state: &AppState,
+    user: &UserContext,
+    resolved: &ResolvedProvider,
+    source: &str,
+    target: &str,
+    batch: &[TextTranslateText],
+) -> Result<Vec<String>, TranslateError> {
+    let system = SYSTEM_PROMPT
+        .replace("{source}", source)
+        .replace("{target}", target);
+    let input: Vec<serde_json::Value> = batch
+        .iter()
+        .map(|t| serde_json::json!({"format": t.format, "text": t.text}))
+        .collect();
+    let input =
+        serde_json::to_string(&input).map_err(|_| TranslateError::Failed(FAILED.to_string()))?;
+    // No temperature: current Claude models answer 400 to a hard coded one.
+    let request = ChatRequest::system_and_user(&system, &input, MAX_ANSWER_TOKENS);
+    let caller = AiCaller::user(user.id, USAGE_SOURCE);
+    let completion = match state
+        .ai_providers()
+        .chat_once(resolved, &caller, &request)
+        .await
+    {
+        Ok(completion) => completion,
+        Err(AiCallError::BudgetExceeded) => return Err(TranslateError::Budget),
+        Err(e) => {
+            tracing::warn!(error = %e, "translation request failed");
+            return Err(TranslateError::Failed(FAILED.to_string()));
+        }
+    };
+    parse_answer(&completion.text.unwrap_or_default(), batch.len()).map_err(|why| {
+        tracing::warn!(%why, "translation answer refused");
+        TranslateError::Failed(FAILED.to_string())
+    })
+}
+
+/// One batch through the chosen plugin's slot tap.
+async fn plugin_batch(
+    state: &AppState,
+    user: &UserContext,
+    plugin: &str,
+    source: &str,
+    target: &str,
+    batch: &[TextTranslateText],
+) -> Result<Vec<String>, TranslateError> {
+    let failed = |why: &str| {
+        tracing::warn!(plugin, %why, "translation plugin failed");
+        TranslateError::Failed(FAILED.to_string())
+    };
+    let request = TextTranslateRequest {
+        v: TEXT_TRANSLATE_REQUEST_VERSION,
+        source: source.to_string(),
+        target: target.to_string(),
+        texts: batch.to_vec(),
+    };
+    let input = serde_json::to_string(&request).map_err(|e| failed(&e.to_string()))?;
+    let tap = slots::slot(slots::TEXT_TRANSLATE)
+        .map(|s| s.tap)
+        .unwrap_or("tap_slot_text_translate");
+    let request_state = RequestState::new(user.clone(), state.tap_services().clone());
+    let outcome = state
+        .tap_dispatcher()
+        .dispatch_to_plugin_outcome(tap, &input, plugin, request_state)
+        .await;
+    let output = match outcome {
+        DispatchOutcome::Ok(result) => result.output,
+        DispatchOutcome::NoHandler => return Err(failed("does not implement the tap")),
+        DispatchOutcome::CpuExhausted => return Err(failed("ran out of its CPU budget")),
+        DispatchOutcome::WallClockExceeded => return Err(failed("ran past its time limit")),
+        DispatchOutcome::Failed(e) => return Err(failed(&format!("failed: {e}"))),
+    };
+    match serde_json::from_str::<TextTranslateResponse>(&output) {
+        Ok(TextTranslateResponse::Translated { texts }) if texts.len() == batch.len() => Ok(texts),
+        Ok(TextTranslateResponse::Translated { texts }) => Err(failed(&format!(
+            "answered {} texts for {}",
+            texts.len(),
+            batch.len()
+        ))),
+        Ok(TextTranslateResponse::Error { message }) => Err(failed(&message)),
+        Err(e) => Err(failed(&format!("unreadable answer: {e}"))),
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    fn text(s: &str) -> TextTranslateText {
+        TextTranslateText {
+            text: s.to_string(),
+            format: "plain".to_string(),
+        }
+    }
+
+    #[test]
+    fn a_batch_holds_at_most_fifty_texts() {
+        let texts: Vec<_> = (0..120).map(|i| text(&i.to_string())).collect();
+        let b = batches(&texts).unwrap();
+        assert_eq!(b.iter().map(Vec::len).collect::<Vec<_>>(), vec![50, 50, 20]);
+        let flat: Vec<_> = b.into_iter().flatten().collect();
+        assert_eq!(flat, texts, "order is kept");
+    }
+
+    #[test]
+    fn a_batch_holds_at_most_128_kib() {
+        let big = "x".repeat(100 * 1024);
+        let b = batches(&[text(&big), text(&big), text("tail")]).unwrap();
+        assert_eq!(b.iter().map(Vec::len).collect::<Vec<_>>(), vec![1, 2]);
+        assert!(batches(&[text(&"x".repeat(TEXT_TRANSLATE_MAX_BYTES + 1))]).is_err());
+    }
+
+    #[test]
+    fn no_texts_make_no_batches() {
+        assert!(batches(&[]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn the_answer_is_a_json_array_of_the_expected_length_or_nothing() {
+        assert_eq!(parse_answer(r#" ["a","b"] "#, 2).unwrap(), vec!["a", "b"]);
+        assert!(parse_answer(r#"["a"]"#, 2).is_err(), "too short");
+        assert!(parse_answer(r#"["a","b","c"]"#, 2).is_err(), "too long");
+        assert!(parse_answer("```json\n[\"a\"]\n```", 1).is_err(), "fenced");
+        assert!(parse_answer(r#"{"a":1}"#, 1).is_err(), "not an array");
+        assert!(parse_answer(r#"["a", 1]"#, 2).is_err(), "not strings");
+        assert!(parse_answer("Sure! [\"a\"]", 1).is_err(), "prose");
+    }
+}

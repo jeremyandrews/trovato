@@ -563,8 +563,12 @@ pub const KNOWN_TAPS: &[&str] = &[
     // Provider slot taps (B315): `tap_slot_` plus the slot id with dots as
     // underscores. Called only on a plugin the operator chose for the slot.
     "tap_slot_mail_transport",
+<<<<<<< HEAD
     "tap_slot_message_send",
     "tap_slot_geo_geocode",
+=======
+    "tap_slot_text_translate",
+>>>>>>> 45e2634f ([B319] Text translate slot and the prefill action on the translation form)
     // AI governance
     "tap_ai_request",
     // Superseded by the three assistant taps below, which are dispatched.

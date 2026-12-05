@@ -166,6 +166,7 @@ not declare the `mail` host interface, since a transport that could also send ma
 through the kernel would send through itself. The plugin that ships with it is
 `trovato_mail_postmark`.
 
+<<<<<<< HEAD
 ## The message slot
 
 `message.send`, `chain`, setting `SLOT_MESSAGE_SEND` (default `builtin`), tap
@@ -274,6 +275,59 @@ sends nothing. The address is not logged. Operators: [deployment/geocoding.md](.
 The plugin that ships with it is `trovato_geo_nominatim`, tested against a mock on
 `127.0.0.1`; `crates/kernel/tests/geo_slot_test.rs` is the contract suite, run
 against the built in provider and the plugin.
+=======
+## The text translate slot, built in
+
+`text.translate`, mode `one`, setting `SLOT_TEXT_TRANSLATE` (`builtin` by
+default), tap `tap_slot_text_translate`. An editor on the translation form
+(`/admin/content/{id}/translate/{lang}`) presses "Prefill with machine
+translation" and the chosen provider translates the item's text for them to
+review and save. Nothing is translated or published without an editor.
+
+**The contract.** The request carries `"v": 1`, the source and target language
+codes and an ordered list of texts, each with a `format` of `plain` or `html`.
+The answer is `{"result":"translated","texts":[...]}`, one string per text in
+the same order, or `{"result":"error","message":...}`. A request holds at most 50
+texts and 128 KiB; a larger item is sent in batches. In an `html` text the tags
+and attributes stay as given and only the text between them is translated. The
+types are `TextTranslateRequest` and `TextTranslateResponse` in the SDK.
+
+**The failure rule** is `services::text_translate::translate`. The slot is
+`one`, so nothing falls over. A provider error, a trap, unreadable output or an
+answer of the wrong length is a failure of the whole request: the form shows an
+error, keeps what the editor had, and nothing is filled from part of an answer.
+
+**The built in provider is the AI provider.** It is available when an AI
+provider with a chat model is configured and enabled; otherwise the action is
+hidden. It sends one request per batch through `AiProviderService::chat_once`,
+attributed to the editor (so their token budget is charged, usage source
+`translate`), with a system prompt that asks for only a JSON array of strings,
+the same length and order as the input, and parses the answer strictly. It sets
+no temperature. It asks for `use ai` besides `translate content`; a plugin
+provider asks for `translate content` only. This does not make the AI provider a
+slot (see "Decided against"): the translation action is the slot, and its built
+in provider happens to use the AI send path.
+
+**Forbidden host interfaces:** `db` and `mail`. A translator is handed the texts
+and needs nothing else of the kernel.
+
+**What reaches a provider.** Only the title and the `Text` and `TextLong` fields
+of the item as the editor may see it (`load_for_view_filtered`: the item
+decision and the field tier). Text formats are reapplied on save: a `TextLong`
+translation is stored with its original's format, through the same parse an
+edit goes through, so the format's filter runs when it is shown.
+
+**Privacy.** Item text goes to the site's AI provider, or to the vendor behind
+the plugin the operator chose. Leaving the AI provider unconfigured, or not
+granting `use ai`, keeps item text on the site.
+
+**What the editor sees.** A note on the prefilled form names the provider and
+model; the saved translation carries one flag (`item_translation.machine_draft`,
+a column of `trovato_content_translation`) that the translation screen shows.
+
+The fixture provider is `plugins/test_text_translate`; the suite is
+`crates/kernel/tests/text_translate_slot_test.rs`. No vendor plugin ships.
+>>>>>>> 45e2634f ([B319] Text translate slot and the prefill action on the translation form)
 
 ## Planned slots
 
@@ -285,7 +339,12 @@ Next:
 
 Candidates, none built yet:
 
+<<<<<<< HEAD
 - `text.translate` (`one`): machine translation for editors.
+=======
+- `message.send` (`chain`): SMS and chat notifications.
+- `geo.geocode` (`chain`): address to coordinates, results cached.
+>>>>>>> 45e2634f ([B319] Text translate slot and the prefill action on the translation form)
 - `file.scan` (`all`): malware scanning on upload; any "infected" refuses.
 - `privacy.consent` (`one`): the consent banner and the scripts it gates,
   described as data like the human check. Waiting: the research in

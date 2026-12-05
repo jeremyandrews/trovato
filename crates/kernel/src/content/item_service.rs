@@ -2167,6 +2167,39 @@ impl ItemService {
         Ok(row)
     }
 
+    /// Record whether the `language` translation of `item_id` started from a
+    /// machine draft (B319). The flag is a column the translation plugin's
+    /// second migration adds; where it is not there yet this does nothing.
+    pub async fn set_machine_draft(&self, item_id: Uuid, language: &str, machine: bool) {
+        let result = sqlx::query(
+            "UPDATE item_translation SET machine_draft = $3 \
+             WHERE item_id = $1 AND language = $2",
+        )
+        .bind(item_id)
+        .bind(language)
+        .bind(machine)
+        .execute(&self.inner.pool)
+        .await;
+        if let Err(e) = result {
+            tracing::warn!(error = %e, %item_id, language, "could not record the machine draft flag");
+        }
+    }
+
+    /// Whether the `language` translation of `item_id` started from a machine
+    /// draft. `false` for no translation, or where the column is not there.
+    pub async fn is_machine_draft(&self, item_id: Uuid, language: &str) -> bool {
+        sqlx::query_scalar::<_, bool>(
+            "SELECT machine_draft FROM item_translation WHERE item_id = $1 AND language = $2",
+        )
+        .bind(item_id)
+        .bind(language)
+        .fetch_optional(&self.inner.pool)
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or(false)
+    }
+
     /// Remove an item's translation in one language.
     ///
     /// Returns whether a row was there to remove. The counterpart of
