@@ -29,6 +29,12 @@ pub const USAGE_SOURCE: &str = "translate";
 /// The most tokens one batch's answer may use.
 const MAX_ANSWER_TOKENS: u32 = 8192;
 
+/// The most bytes of text the built in provider sends in one request. The
+/// contract allows 128 KiB, but a model's answer is as long as its input and is
+/// cut off at [`MAX_ANSWER_TOKENS`]; a cut off answer is not a JSON array, so a
+/// larger batch would fail for good. A text over this goes alone.
+const BUILTIN_BATCH_BYTES: usize = 12 * 1024;
+
 /// The system prompt of the built in provider.
 const SYSTEM_PROMPT: &str = "You are a translation engine. The user message is a JSON array of \
 objects, each with a \"format\" (\"plain\" or \"html\") and a \"text\". Translate each text from \
@@ -109,20 +115,23 @@ pub fn uses_ai(state: &AppState) -> bool {
 /// # Errors
 ///
 /// A single text over the byte limit, which no batch can hold.
-pub fn batches(texts: &[TextTranslateText]) -> Result<Vec<Vec<TextTranslateText>>, TranslateError> {
+pub fn batches(
+    texts: &[TextTranslateText],
+    max_bytes: usize,
+) -> Result<Vec<Vec<TextTranslateText>>, TranslateError> {
     let mut out: Vec<Vec<TextTranslateText>> = Vec::new();
     let mut current: Vec<TextTranslateText> = Vec::new();
     let mut bytes = 0usize;
     for text in texts {
         let size = text.text.len();
-        if size > TEXT_TRANSLATE_MAX_BYTES {
+        if size > TEXT_TRANSLATE_MAX_BYTES.max(max_bytes) {
             return Err(TranslateError::Failed(
                 "One of the texts is too long to translate in one piece.".to_string(),
             ));
         }
         if !current.is_empty()
             && (current.len() >= TEXT_TRANSLATE_MAX_TEXTS
-                || bytes + size > TEXT_TRANSLATE_MAX_BYTES)
+                || bytes + size > max_bytes.min(TEXT_TRANSLATE_MAX_BYTES))
         {
             out.push(std::mem::take(&mut current));
             bytes = 0;
@@ -172,16 +181,20 @@ pub async fn translate(
     target: &str,
     texts: &[TextTranslateText],
 ) -> Result<Draft, TranslateError> {
-    let batches = batches(texts)?;
+    let max_bytes = if uses_ai(state) {
+        BUILTIN_BATCH_BYTES
+    } else {
+        TEXT_TRANSLATE_MAX_BYTES
+    };
+    let batches = batches(texts, max_bytes)?;
     match chosen(state) {
         Provider::Builtin => {
-            let resolved = match state
+            let Ok(Some(resolved)) = state
                 .ai_providers()
                 .resolve_provider(AiOperationType::Chat, None)
                 .await
-            {
-                Ok(Some(resolved)) => resolved,
-                _ => return Err(TranslateError::Unavailable),
+            else {
+                return Err(TranslateError::Unavailable);
             };
             let mut out = Vec::with_capacity(texts.len());
             for batch in &batches {
@@ -308,7 +321,7 @@ mod tests {
     #[test]
     fn a_batch_holds_at_most_fifty_texts() {
         let texts: Vec<_> = (0..120).map(|i| text(&i.to_string())).collect();
-        let b = batches(&texts).unwrap();
+        let b = batches(&texts, TEXT_TRANSLATE_MAX_BYTES).unwrap();
         assert_eq!(b.iter().map(Vec::len).collect::<Vec<_>>(), vec![50, 50, 20]);
         let flat: Vec<_> = b.into_iter().flatten().collect();
         assert_eq!(flat, texts, "order is kept");
@@ -317,14 +330,36 @@ mod tests {
     #[test]
     fn a_batch_holds_at_most_128_kib() {
         let big = "x".repeat(100 * 1024);
-        let b = batches(&[text(&big), text(&big), text("tail")]).unwrap();
+        let b = batches(
+            &[text(&big), text(&big), text("tail")],
+            TEXT_TRANSLATE_MAX_BYTES,
+        )
+        .unwrap();
         assert_eq!(b.iter().map(Vec::len).collect::<Vec<_>>(), vec![1, 2]);
-        assert!(batches(&[text(&"x".repeat(TEXT_TRANSLATE_MAX_BYTES + 1))]).is_err());
+        assert!(
+            batches(
+                &[text(&"x".repeat(TEXT_TRANSLATE_MAX_BYTES + 1))],
+                TEXT_TRANSLATE_MAX_BYTES
+            )
+            .is_err()
+        );
     }
 
     #[test]
     fn no_texts_make_no_batches() {
-        assert!(batches(&[]).unwrap().is_empty());
+        assert!(batches(&[], TEXT_TRANSLATE_MAX_BYTES).unwrap().is_empty());
+    }
+
+    #[test]
+    fn the_built_in_provider_sends_smaller_batches_than_the_contract_allows() {
+        let five_kib = "x".repeat(5 * 1024);
+        let texts: Vec<_> = (0..4).map(|_| text(&five_kib)).collect();
+        let b = batches(&texts, BUILTIN_BATCH_BYTES).unwrap();
+        assert_eq!(b.iter().map(Vec::len).collect::<Vec<_>>(), vec![2, 2]);
+        // A text over the batch size but within the contract goes alone.
+        let big = text(&"y".repeat(20 * 1024));
+        let b = batches(&[text("a"), big, text("b")], BUILTIN_BATCH_BYTES).unwrap();
+        assert_eq!(b.iter().map(Vec::len).collect::<Vec<_>>(), vec![1, 1, 1]);
     }
 
     #[test]
