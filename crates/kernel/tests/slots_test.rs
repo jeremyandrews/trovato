@@ -138,7 +138,7 @@ fn the_cli_refuses_to_disable_the_plugin_filling_a_slot() {
             status::get_enabled_names(&app.db)
                 .await
                 .unwrap()
-                .contains(POSTMARK),
+                .contains(&POSTMARK.to_string()),
             "still enabled"
         );
         // With no slot setting the same call disables it.
@@ -209,7 +209,7 @@ fn the_admin_refuses_to_disable_the_plugin_filling_a_slot() {
             status::get_enabled_names(&app.db)
                 .await
                 .unwrap()
-                .contains(POSTMARK),
+                .contains(&POSTMARK.to_string()),
             "still enabled"
         );
     });

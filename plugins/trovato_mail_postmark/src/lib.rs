@@ -147,32 +147,29 @@ fn send(request: &MailTransportRequest) -> Result<MailTransportResponse, String>
 }
 
 /// The `mail.transport` slot tap.
+///
+/// Returns a JSON value rather than a [`MailTransportResponse`] so that the one
+/// ambiguous case can answer something that is not a valid response at all.
 #[plugin_tap]
-pub fn tap_slot_mail_transport(input_json: String) -> String {
-    let request: MailTransportRequest = match serde_json::from_str(&input_json) {
-        Ok(r) => r,
-        Err(e) => {
-            return serde_json::to_string(&MailTransportResponse::Permanent {
-                message: format!("unreadable request: {e}"),
-            })
-            .unwrap_or_default();
-        }
-    };
+pub fn tap_slot_mail_transport(request: MailTransportRequest) -> Value {
     if request.v != MAIL_TRANSPORT_REQUEST_VERSION {
-        return serde_json::to_string(&MailTransportResponse::Permanent {
+        return answer(&MailTransportResponse::Permanent {
             message: format!("unsupported request version {}", request.v),
-        })
-        .unwrap_or_default();
+        });
     }
     match send(&request) {
-        Ok(answer) => serde_json::to_string(&answer).unwrap_or_default(),
+        Ok(response) => answer(&response),
         Err(e) => {
             host::log("warn", NAME, &e);
             // Deliberately not a valid answer: ambiguous, so the kernel retries
             // from the top of the chain and does not fall over.
-            format!("ambiguous: {e}")
+            Value::String(format!("ambiguous: {e}"))
         }
     }
+}
+
+fn answer(response: &MailTransportResponse) -> Value {
+    serde_json::to_value(response).unwrap_or(Value::Null)
 }
 
 #[cfg(test)]
@@ -292,8 +289,18 @@ mod tests {
     }
 
     #[test]
-    fn the_tap_refuses_an_unreadable_request_for_good() {
-        let out = __inner_tap_slot_mail_transport("nope".into());
-        assert!(out.contains("\"permanent\""), "{out}");
+    fn an_unsupported_request_version_is_refused_for_good() {
+        let mut r = request();
+        r.v = 2;
+        let out = __inner_tap_slot_mail_transport(r);
+        assert_eq!(out["result"], "permanent");
+    }
+
+    #[test]
+    fn without_a_token_nothing_is_sent_and_the_answer_is_a_certain_refusal() {
+        // The native test stub reads every variable as its default (empty).
+        let out = __inner_tap_slot_mail_transport(request());
+        assert_eq!(out["result"], "temporary");
+        assert!(out["message"].as_str().unwrap().contains("server_token"));
     }
 }

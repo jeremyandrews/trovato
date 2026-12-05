@@ -1972,12 +1972,13 @@ host_interfaces = ["http", "logging", "variables"]   # never "mail"
 
 ```rust
 #[plugin_tap]
-pub fn tap_slot_mail_transport(input_json: String) -> String {
-    let request: MailTransportRequest = serde_json::from_str(&input_json).unwrap();
-    // send it, then answer with a MailTransportResponse:
+pub fn tap_slot_mail_transport(request: MailTransportRequest) -> MailTransportResponse {
+    // Send it, then answer:
     //   Accepted, Temporary { message } (NOT accepted, may be tried elsewhere),
-    //   or Permanent { message } (never going to work)
-    serde_json::to_string(&MailTransportResponse::Accepted).unwrap()
+    //   or Permanent { message } (never going to work).
+    // If you cannot tell whether the far end took it, do not answer Temporary:
+    // fail (trap), and the kernel retries without trying another provider.
+    MailTransportResponse::Accepted
 }
 ```
 

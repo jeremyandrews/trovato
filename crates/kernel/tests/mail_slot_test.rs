@@ -158,7 +158,7 @@ impl MockPostmark {
         let task = tokio::spawn(async move {
             axum::serve(listener, app).await.ok();
         });
-        trovato_kernel::host::http::allow_loopback_http_for_tests(&format!(
+        trovato_kernel::host::allow_loopback_http_for_tests(&format!(
             "http://127.0.0.1:{port}/email"
         ));
         Self { port, state, task }
@@ -227,10 +227,39 @@ fn header(data: &str, name: &str) -> Option<String> {
         .map(|l| l[prefix.len()..].trim().to_string())
 }
 
+/// SMTP to the live sink, or to a port nothing listens on, as a test chooses.
+/// (A sink that is merely stopped keeps the pooled connection it already
+/// holds, so it would not look like an outage.)
+struct Switchable {
+    live: SmtpTransport,
+    dead: SmtpTransport,
+    down: std::sync::atomic::AtomicBool,
+}
+
+#[async_trait]
+impl MailTransport for Switchable {
+    async fn send(&self, mail: &OutgoingMail) -> Result<(), trovato_kernel::services::mail_transport::TransportError> {
+        self.pick().send(mail).await
+    }
+    fn breaker_state(&self) -> Option<&'static str> {
+        self.pick().breaker_state()
+    }
+}
+
+impl Switchable {
+    fn pick(&self) -> &SmtpTransport {
+        if self.down.load(std::sync::atomic::Ordering::SeqCst) {
+            &self.dead
+        } else {
+            &self.live
+        }
+    }
+}
+
 struct SmtpBackend {
     port: u16,
     sink: tokio::sync::Mutex<Option<SmtpSink>>,
-    transport: Arc<SmtpTransport>,
+    transport: Arc<Switchable>,
     all: Mutex<Vec<common::smtp_sink::Envelope>>,
 }
 
@@ -240,9 +269,12 @@ impl SmtpBackend {
         Self {
             port,
             sink: tokio::sync::Mutex::new(None),
-            transport: Arc::new(
-                SmtpTransport::new("127.0.0.1", port, None, None, "none").unwrap(),
-            ),
+            transport: Arc::new(Switchable {
+                live: SmtpTransport::new("127.0.0.1", port, None, None, "none").unwrap(),
+                dead: SmtpTransport::new("127.0.0.1", SmtpSink::free_port().await, None, None, "none")
+                    .unwrap(),
+                down: std::sync::atomic::AtomicBool::new(false),
+            }),
             all: Mutex::default(),
         }
     }
@@ -261,12 +293,11 @@ impl Backend for SmtpBackend {
     }
     async fn arrange(&self, outcome: Outcome) -> String {
         let mut sink = self.sink.lock().await;
-        if outcome == Outcome::Temporary {
-            if let Some(s) = sink.take() {
-                self.all.lock().unwrap().extend(s.messages());
-                s.stop().await;
-            }
-        } else if sink.is_none() {
+        self.transport.down.store(
+            outcome == Outcome::Temporary,
+            std::sync::atomic::Ordering::SeqCst,
+        );
+        if sink.is_none() {
             *sink = Some(SmtpSink::start_on(self.port).await);
         }
         let tag = Uuid::now_v7().simple();
@@ -716,7 +747,7 @@ fn a_postmark_transport_failure_is_retried_from_the_top_not_sent_through_smtp() 
         // Point the plugin at a port nothing listens on, still allowed.
         let dead = SmtpSink::free_port().await;
         let dead_url = format!("http://127.0.0.1:{dead}/email");
-        trovato_kernel::host::http::allow_loopback_http_for_tests(&dead_url);
+        trovato_kernel::host::allow_loopback_http_for_tests(&dead_url);
         set_variable(&app.db, "api_url", &dead_url).await;
         let chain: Arc<dyn MailTransport> = Arc::new(ChainMailTransport::new(vec![
             postmark.transport(),

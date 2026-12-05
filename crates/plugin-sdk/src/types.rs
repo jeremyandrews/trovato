@@ -761,10 +761,9 @@ pub enum RecoveryTapResult {
 // message per call and answers with whether the far end took it.
 //
 //   #[plugin_tap]
-//   pub fn tap_slot_mail_transport(input: String) -> String { … }
+//   pub fn tap_slot_mail_transport(request: MailTransportRequest) -> MailTransportResponse { … }
 //
-// parse `input` as a [`MailTransportRequest`], answer a [`MailTransportResponse`]
-// serialized to JSON. The built in SMTP provider is held to the same contract.
+// The built in SMTP provider is held to the same contract.
 
 /// Wire version of the `mail.transport` request.
 pub const MAIL_TRANSPORT_REQUEST_VERSION: u32 = 1;
