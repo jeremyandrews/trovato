@@ -157,6 +157,16 @@ pub const REGISTRY: &[Entry] = &[
         reason: "Remove pending mail except the deletion confirmation.",
     },
     Entry {
+        column: "message_outbox.locked_by",
+        action: Action::Keep,
+        reason: "The message worker owns this lease.",
+    },
+    Entry {
+        column: "message_outbox.recipient",
+        action: Action::Keep,
+        reason: "A phone number a sender gave, linked to no account; the body is cleared after seven days and the row deleted after ninety.",
+    },
+    Entry {
         column: "mail_suppression.address",
         action: Action::Keep,
         reason: "Suppression prevents further delivery to the address.",
