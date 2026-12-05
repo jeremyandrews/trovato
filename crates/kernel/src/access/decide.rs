@@ -19,10 +19,13 @@
 //! 3. [`step_groups`]: an item a group type governs for the operation is
 //!    decided by group rules alone ([`group_decision`]).
 //! 4. [`step_published`]: viewing a published item on a stage that is not
-//!    Internal is allowed with `access content`.
-//! 5. [`step_plugins`]: a plugin's Deny denies; otherwise a plugin's Grant
-//!    allows. A Grant of anything but `view` to a viewer who is not signed
-//!    in counts for nothing (B378).
+//!    Internal is allowed with `access content`. No plugin is asked (B411
+//!    measured asking them for a Deny here and left it out; see
+//!    [`step_published`]).
+//! 5. [`step_plugins`]: a plugin's Deny denies; otherwise a plugin's grant
+//!    allows. A plain Grant counts only on a published item, the explicit
+//!    unpublished grant on any (B411). A grant of anything but `view` to a
+//!    viewer who is not signed in counts for nothing (B378).
 //! 6. [`step_roles`]: the site role permissions, from [`ROLE_GRANTS`];
 //!    nothing granting is a deny. The anonymous visitor is nobody's author,
 //!    so the "own" permissions never reach them (B378).
@@ -30,7 +33,8 @@
 //! A step reads only the facts it names, so a fact an earlier step makes
 //! irrelevant need not be gathered: `check_access` reads the stage only
 //! past step 1, the group standing only past step 2, and asks the plugins
-//! only past step 4.
+//! only past step 4, and only when a plugin answers `tap_item_access` at
+//! all.
 
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -258,10 +262,14 @@ impl GroupAccessFacts {
 
 /// One plugin's `tap_item_access` answer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "snake_case")]
 pub enum PluginVerdict {
-    /// Allow, unless another plugin denies.
+    /// Allow a published item, unless another plugin denies. On an item
+    /// that is not published it counts for nothing (B411).
     Grant,
+    /// Allow the item whatever its status, unless another plugin denies
+    /// (B411).
+    GrantUnpublished,
     /// Deny, whatever any other plugin says.
     Deny,
     /// No opinion.
@@ -391,6 +399,12 @@ pub fn step_groups(facts: &AccessFacts) -> Option<AccessDecision> {
 /// Step 4: published content on a stage that is not Internal is viewable by
 /// anyone with `access content`. Plugins are not asked, so a plugin cannot
 /// deny such an item: to hide one, unpublish it.
+///
+/// B411 asked the plugins here when one answers `tap_item_access` and
+/// honoured a Deny. With the stock plugins enabled that is a WASM call per
+/// plugin for every published item a listing checks, and a gather over
+/// 1,000 published items went from p50 5.38 ms, p95 6.24 ms to p50
+/// 46.68 ms, p95 69.09 ms, so it was left out pending a ruling.
 pub fn step_published(facts: &AccessFacts) -> Option<AccessDecision> {
     (facts.operation == "view"
         && !stage_is_internal(&facts.stage)
@@ -399,7 +413,13 @@ pub fn step_published(facts: &AccessFacts) -> Option<AccessDecision> {
     .then_some(AccessDecision::allow(AccessStep::PublishedFastPath))
 }
 
-/// Step 5: plugins. Deny wins, then Grant; all Neutral passes.
+/// Step 5: plugins. Deny wins, then a grant that counts; all Neutral
+/// passes.
+///
+/// A plain Grant counts only on a published item; on one that is not
+/// published it is Neutral, and only the explicit unpublished grant opens
+/// it (B411). A plugin granting by type or audience thus never opens
+/// drafts by accident.
 ///
 /// A Grant of any operation but `view` to a viewer who is not signed in
 /// counts as Neutral (B378): the anonymous visitor's id is the nil UUID, the
@@ -410,10 +430,23 @@ pub fn step_published(facts: &AccessFacts) -> Option<AccessDecision> {
 pub fn step_plugins(facts: &AccessFacts) -> Option<AccessDecision> {
     if facts.plugins.contains(&PluginVerdict::Deny) {
         Some(AccessDecision::deny(AccessStep::PluginDeny))
-    } else if facts.plugins.contains(&PluginVerdict::Grant) && plugin_grant_counts(facts) {
+    } else if facts.plugins.iter().any(|v| grant_reaches_item(facts, *v))
+        && plugin_grant_counts(facts)
+    {
         Some(AccessDecision::allow(AccessStep::PluginGrant))
     } else {
         None
+    }
+}
+
+/// Whether `verdict` is a grant that reaches the item's status: the
+/// explicit unpublished grant always, a plain Grant only on a published
+/// item (B411).
+pub fn grant_reaches_item(facts: &AccessFacts, verdict: PluginVerdict) -> bool {
+    match verdict {
+        PluginVerdict::GrantUnpublished => true,
+        PluginVerdict::Grant => facts.item.published,
+        PluginVerdict::Deny | PluginVerdict::Neutral => false,
     }
 }
 
@@ -916,6 +949,49 @@ mod tests {
     }
 
     #[test]
+    fn a_plain_grant_counts_only_on_a_published_item() {
+        let mut f = facts(viewer(true, &[]), false, StageFacts::live());
+        f.plugins = vec![PluginVerdict::Grant];
+        for op in ["view", "edit", "delete"] {
+            f.operation = op.to_string();
+            assert_eq!(
+                decide_item_access(&f),
+                AccessDecision::deny(AccessStep::NoGrant),
+                "{op}"
+            );
+        }
+        f.item.published = true;
+        for op in ["view", "edit", "delete"] {
+            f.operation = op.to_string();
+            assert_eq!(
+                decide_item_access(&f),
+                AccessDecision::allow(AccessStep::PluginGrant),
+                "{op}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_explicit_unpublished_grant_counts_on_any_item() {
+        for published in [false, true] {
+            let mut f = facts(viewer(true, &[]), published, StageFacts::live());
+            f.operation = "edit".to_string();
+            f.plugins = vec![PluginVerdict::GrantUnpublished];
+            assert_eq!(
+                decide_item_access(&f),
+                AccessDecision::allow(AccessStep::PluginGrant),
+                "published: {published}"
+            );
+            f.plugins.push(PluginVerdict::Deny);
+            assert_eq!(
+                decide_item_access(&f),
+                AccessDecision::deny(AccessStep::PluginDeny),
+                "published: {published}"
+            );
+        }
+    }
+
+    #[test]
     fn a_plugin_deny_beats_a_role_grant() {
         let mut f = facts(
             viewer(true, &["view any content"]),
@@ -973,10 +1049,16 @@ mod tests {
     fn a_plugin_view_grant_to_the_anonymous_visitor_stands() {
         let mut f = nil_authored(viewer(false, &[]), "view");
         f.item.published = false;
-        f.plugins = vec![PluginVerdict::Grant];
+        f.plugins = vec![PluginVerdict::GrantUnpublished];
         assert_eq!(
             decide_item_access(&f),
             AccessDecision::allow(AccessStep::PluginGrant)
+        );
+        // A plain Grant does not reach the unpublished item (B411).
+        f.plugins = vec![PluginVerdict::Grant];
+        assert_eq!(
+            decide_item_access(&f),
+            AccessDecision::deny(AccessStep::NoGrant)
         );
     }
 

@@ -178,13 +178,29 @@ fn sitemap_items_sql(group: Option<&str>) -> String {
 /// ungrouped published Live item the item check answers from `access
 /// content` alone (its published fast path, which no plugin can deny), so
 /// when the anonymous role holds it the query is the whole answer. When it
-/// does not, the candidates go through the item check, as the static search
-/// export's do, so the sitemap never names an address the visitor would be
-/// refused.
+/// does not, the candidates go through the item check as the anonymous
+/// visitor, [`SITEMAP_CHECK_CHUNK`] items at a time
+/// ([`ItemService::access_batch`], the decision of a single check in a
+/// fixed number of statements a chunk), so the sitemap never names an
+/// address the visitor would be refused, and holds at most one chunk of
+/// loaded items however large the site.
+///
+/// [`ItemService::access_batch`]: crate::content::ItemService::access_batch
 #[doc(hidden)]
 pub async fn sitemap_item_rows(
     state: &AppState,
     anonymous: &crate::tap::UserContext,
+) -> anyhow::Result<Vec<(uuid::Uuid, i64)>> {
+    sitemap_item_rows_in_chunks(state, anonymous, SITEMAP_CHECK_CHUNK).await
+}
+
+/// [`sitemap_item_rows`], checking `chunk` candidates at a time (at least
+/// one), so a test can cross a chunk boundary with a few items.
+#[doc(hidden)]
+pub async fn sitemap_item_rows_in_chunks(
+    state: &AppState,
+    anonymous: &crate::tap::UserContext,
+    chunk: usize,
 ) -> anyhow::Result<Vec<(uuid::Uuid, i64)>> {
     let group = state
         .items()
@@ -201,22 +217,29 @@ pub async fn sitemap_item_rows(
     if anonymous.is_admin() || anonymous.has_permission("access content") {
         return Ok(rows.into_iter().map(|r| (r.id, r.changed)).collect());
     }
-    let ids: Vec<uuid::Uuid> = rows.iter().map(|r| r.id).collect();
-    let items = crate::models::Item::find_by_ids(state.db(), &ids).await?;
-    let count = items.len();
-    let visible: std::collections::HashSet<uuid::Uuid> = state
-        .items()
-        .filter_page_for_view(items, anonymous, "view", count)
-        .await
-        .into_iter()
-        .map(|i| i.id)
-        .collect();
-    Ok(rows
-        .into_iter()
-        .filter(|r| visible.contains(&r.id))
-        .map(|r| (r.id, r.changed))
-        .collect())
+    let mut visible: Vec<(uuid::Uuid, i64)> = Vec::new();
+    for chunk in rows.chunks(chunk.max(1)) {
+        let ids: Vec<uuid::Uuid> = chunk.iter().map(|r| r.id).collect();
+        let items = crate::models::Item::find_by_ids(state.db(), &ids).await?;
+        let allowed = state.items().access_batch(&items, "view", anonymous).await;
+        let allowed: std::collections::HashSet<uuid::Uuid> = items
+            .iter()
+            .zip(allowed)
+            .filter_map(|(item, allowed)| allowed.then_some(item.id))
+            .collect();
+        visible.extend(
+            chunk
+                .iter()
+                .filter(|r| allowed.contains(&r.id))
+                .map(|r| (r.id, r.changed)),
+        );
+    }
+    Ok(visible)
 }
+
+/// How many sitemap candidates are loaded and checked at a time when the
+/// anonymous visitor lacks `access content` ([`sitemap_item_rows`]).
+pub const SITEMAP_CHECK_CHUNK: usize = 1_000;
 
 /// Generate sitemap.xml listing the published live-stage items an anonymous
 /// visitor may view ([`sitemap_item_rows`]).

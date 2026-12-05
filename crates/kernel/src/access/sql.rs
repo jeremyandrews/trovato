@@ -218,6 +218,38 @@ pub fn plugin_region_sql(viewer: &ViewerFacts, op: &str, internal_stages: &[Uuid
     }
 }
 
+/// The item fields `tap_item_access` plugins declared they read (B411), as
+/// one SQL expression over a row: for a row whose type (`type_expr`) some
+/// plugin declared fields for, a JSON object of those declared keys of
+/// `fields_expr` that the row has; for any other row, NULL. Type and field
+/// names are inlined and escaped by the query builder. `None` when nothing
+/// is declared, so a caller selects nothing new.
+///
+/// A listing that rebuilds its rows without their fields selects this
+/// instead of the whole `fields` document: it reads only what a plugin will
+/// be sent, from the same expression the row shows (a stage's pending
+/// revision included), so each row, a repeated one too, carries its own.
+pub fn declared_fields_sql(
+    type_expr: &str,
+    fields_expr: &str,
+    declared: &std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
+) -> Option<String> {
+    let arms: Vec<String> = declared
+        .iter()
+        .filter(|(_, names)| !names.is_empty())
+        .map(|(item_type, names)| {
+            let names: Vec<String> = names.iter().cloned().collect();
+            format!(
+                "WHEN {} THEN (SELECT jsonb_object_agg(e.key, e.value) \
+                 FROM jsonb_each({fields_expr}) e WHERE e.key IN {})",
+                render("$1", vec![item_type.clone().into()]),
+                list(&names)
+            )
+        })
+        .collect();
+    (!arms.is_empty()).then(|| format!("(CASE {type_expr} {} END)", arms.join(" ")))
+}
+
 /// `item.stage_id NOT IN (...)` over `internal_stages`, when there are any.
 fn not_internal(internal_stages: &[Uuid]) -> Option<String> {
     (!internal_stages.is_empty()).then(|| format!("item.stage_id NOT IN {}", list(internal_stages)))
@@ -334,6 +366,26 @@ mod tests {
             "TRUE"
         );
         assert_eq!(plugin_region_sql(&viewer(true, &[]), "view", &[]), "TRUE");
+    }
+
+    #[test]
+    fn declared_fields_read_only_declared_types_and_keys() {
+        use std::collections::{BTreeMap, BTreeSet};
+        assert_eq!(
+            declared_fields_sql("item.type", "item.fields", &BTreeMap::new()),
+            None
+        );
+        let declared = BTreeMap::from([(
+            "trip".to_string(),
+            BTreeSet::from(["field_audience".to_string(), "x') OR TRUE --".to_string()]),
+        )]);
+        assert_eq!(
+            declared_fields_sql("item.type", "item.fields", &declared).as_deref(),
+            Some(
+                "(CASE item.type WHEN 'trip' THEN (SELECT jsonb_object_agg(e.key, e.value) \
+             FROM jsonb_each(item.fields) e WHERE e.key IN ('field_audience', E'x\\') OR TRUE --')) END)"
+            )
+        );
     }
 
     /// A type grant under its older name (`view article content`) lets the

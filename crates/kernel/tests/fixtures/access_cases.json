@@ -430,7 +430,7 @@
   },
   {
     "name": "plugin_grant_without_roles",
-    "why": "A plugin Grant allows with no role grant.",
+    "why": "A plugin explicit unpublished grant allows an unpublished item with no role grant (B411).",
     "facts": {
       "operation": "view",
       "viewer": {
@@ -446,6 +446,94 @@
         "item_type": "page",
         "author_id": "00000000-0000-7000-8000-000000000009",
         "published": false
+      },
+      "stage": {
+        "kind": "found",
+        "machine_name": "live",
+        "visibility": "public"
+      },
+      "groups": {
+        "kind": "read",
+        "own_type": null,
+        "own_standing": {
+          "membership": "not_member",
+          "roles": []
+        },
+        "listed_as_content": false,
+        "groups": []
+      },
+      "plugins": [
+        "neutral",
+        "grant_unpublished"
+      ]
+    },
+    "expected": {
+      "allowed": true,
+      "step": "plugin_grant"
+    }
+  },
+  {
+    "name": "plain_plugin_grant_on_unpublished_counts_for_nothing",
+    "why": "A plain plugin Grant does not reach an unpublished item; with no role grant it is denied (B411).",
+    "facts": {
+      "operation": "view",
+      "viewer": {
+        "id": "00000000-0000-7000-8000-000000000007",
+        "authenticated": true,
+        "admin": false,
+        "background": false,
+        "permissions": [],
+        "site_roles": []
+      },
+      "item": {
+        "id": "00000000-0000-7000-8000-000000000001",
+        "item_type": "page",
+        "author_id": "00000000-0000-7000-8000-000000000009",
+        "published": false
+      },
+      "stage": {
+        "kind": "found",
+        "machine_name": "live",
+        "visibility": "public"
+      },
+      "groups": {
+        "kind": "read",
+        "own_type": null,
+        "own_standing": {
+          "membership": "not_member",
+          "roles": []
+        },
+        "listed_as_content": false,
+        "groups": []
+      },
+      "plugins": [
+        "neutral",
+        "grant"
+      ]
+    },
+    "expected": {
+      "allowed": false,
+      "step": "no_grant"
+    }
+  },
+  {
+    "name": "plain_plugin_grant_on_published",
+    "why": "A plain plugin Grant allows a published item to a viewer without access content (B411).",
+    "facts": {
+      "operation": "view",
+      "viewer": {
+        "id": "00000000-0000-7000-8000-000000000007",
+        "authenticated": true,
+        "admin": false,
+        "background": false,
+        "permissions": [],
+        "site_roles": []
+      },
+      "item": {
+        "id": "00000000-0000-7000-8000-000000000001",
+        "item_type": "page",
+        "author_id": "00000000-0000-7000-8000-000000000009",
+        "published": true
       },
       "stage": {
         "kind": "found",
