@@ -424,13 +424,6 @@ impl TestApp {
         // rewrites in middleware cannot change which route is matched. The
         // fallback receives all unmatched requests, resolves any URL alias, and
         // re-dispatches to the inner router with the rewritten URI.
-        let gather_routes = if site {
-            trovato_kernel::routes::gather_routes::build_gather_route_router(
-                &state.gather().list_queries(),
-            )
-        } else {
-            Router::new()
-        };
         let inner_router: Router<trovato_kernel::state::AppState> = Router::new()
             .merge(trovato_kernel::routes::front::router())
             .merge(trovato_kernel::routes::install::router())
@@ -459,37 +452,22 @@ impl TestApp {
             .merge(trovato_kernel::routes::sitemap::router())
             .merge(trovato_kernel::routes::tenant_domain::router())
             // Plugin-gated routes — runtime middleware returns 404 when disabled
-            .merge(trovato_kernel::routes::gated_plugin_routes(&state))
-            // RSS feeds declared by gather query display configs.
-            .merge(gather_routes)
-            .merge(trovato_kernel::routes::feed::build_feed_router(
-                &state.gather().list_queries(),
-            ))
-            // Plugin-served API routes (G-NO-PLUGIN-HTTP).
-            .merge(trovato_kernel::routes::plugin_api::build_plugin_api_router(
-                &state.menu_registry().all().cloned().collect::<Vec<_>>(),
-            ))
-            // Owner routes for declared vocabulary owners (B108).
-            .merge(trovato_kernel::routes::owned_vocabulary::router(&state));
+            .merge(trovato_kernel::routes::gated_plugin_routes(&state));
 
-        let inner_with_state: Router = inner_router.clone().with_state(state.clone());
-        let shared_router = std::sync::Arc::new(inner_with_state);
+        // The live routes (feeds, plugin API and owned vocabulary routes, and
+        // the gathers' own routes for a whole site), rebuilt when the gathers
+        // change, as in `main.rs`.
+        let live_routes = trovato_kernel::routes::live::LiveRoutes::install(
+            &state,
+            inner_router.clone().with_state(state.clone()),
+            site,
+        )
+        .expect("the live routes do not overlap");
 
         let probe_state = state.clone();
         let router = inner_router
-            .fallback({
-                let router = shared_router.clone();
-                let app_state = state.clone();
-                move |session: tower_sessions::Session, request: axum::extract::Request| {
-                    let router = router.clone();
-                    let app_state = app_state.clone();
-                    async move {
-                        trovato_kernel::middleware::path_alias_fallback(
-                            app_state, session, router, request,
-                        )
-                        .await
-                    }
-                }
+            .fallback(move |request: axum::extract::Request| {
+                trovato_kernel::routes::live::dispatch(live_routes.clone(), request)
             })
             // Middleware layers (must match main.rs ordering):
             // MockConnectInfo → resolve_client_ip → TraceLayer → session →

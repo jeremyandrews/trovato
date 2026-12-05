@@ -2159,7 +2159,8 @@ pub(crate) async fn comment_mail_context(
     item: &crate::models::Item,
     commenter_name: Option<&str>,
 ) -> Option<CommentMail> {
-    let email_service = state.email()?;
+    // No notice without a mail service.
+    state.email()?;
     if !crate::models::comment::notify_authors(state.db()).await {
         return None;
     }
@@ -2181,7 +2182,8 @@ pub(crate) async fn comment_mail_context(
     Some(CommentMail {
         to,
         site_name,
-        action_url: format!("{}/item/{}", email_service.site_url(), item.id),
+        // The item's own blog address (hosted tenancy part 5).
+        action_url: format!("{}/item/{}", state.base_url(), item.id),
         item_title: item.title.clone(),
         item_author_id: item.author_id,
         commenter_name: commenter_name.unwrap_or("Someone").to_string(),

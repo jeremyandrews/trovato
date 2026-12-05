@@ -313,7 +313,7 @@ pub async fn inject_site_context_for(
 
     // RSS autodiscovery. Resolved at startup, so this is a slice read rather
     // than a scan of the gather registry per render.
-    context.insert("feeds", state.feed_links());
+    context.insert("feeds", &state.feeds().links);
 
     // Language context variables.
     //
@@ -372,7 +372,7 @@ pub async fn inject_site_context_for(
     if crate::routes::front::is_front_page_request() && !context.contains_key("page_meta") {
         context.insert(
             "page_meta",
-            &crate::content::PageMeta::for_path(&state.runtime().site_url, "/"),
+            &crate::content::PageMeta::for_path(&state.base_url(), "/"),
         );
     }
 

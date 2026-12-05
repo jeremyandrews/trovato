@@ -1,6 +1,7 @@
 # Hosted Tenancy: One Install, Many Blogs by Host Name
 
-**Status:** Design, parts 1 and 2 landed (see "What this run built" at the end).
+**Status:** Design, parts 1 to 5 landed (see "What this run built" and the
+"What part N built" sections at the end).
 **Read against:** `origin/main` at `0833f5e`, re-verified fact by fact (see
 "Problem statement recheck" below) and re-confirmed still current at
 `44458dcd` by this run; informed by [bottega-needs.md](bottega-needs.md)
@@ -300,6 +301,14 @@ only when no domain row exists yet (practically: during the tenant's own
 admin session before its first domain is attached, which cannot happen under
 this design since domain creation is part of blog creation).
 
+**Amended in part 5 (BG4g).** Built as `AppState::base_url`: the scheme,
+and a port when `SITE_URL` names one, come from `SITE_URL`, not a fixed
+`https`, so a development network on `http://localhost:3000` links its
+blogs as `http://{hostname}:3000`. A blog with no primary row uses its
+first domain (oldest, then by name) rather than `SITE_URL`; `SITE_URL` is
+left only for a tenant with no domain at all. The map is the resolution
+directory's, filled by the same statement.
+
 ### WebAuthn and login across blogs
 
 One account, one set of passkeys, works on every blog — sessions and
@@ -319,6 +328,17 @@ through the existing session flow) rather than registering a second,
 domain-bound credential — documented as a known limitation, not fixed here,
 since WebAuthn's origin binding makes "one passkey, any domain" impossible
 without a cross-origin ceremony this run does not build.
+
+**Amended in part 5 (BG4g): the code binds passkeys to `SITE_URL`'s own
+host, not to the base domain.** `services/webauthn.rs` `build_webauthn`
+takes the RP ID from `SITE_URL`'s host (`network.trovato.blog`, say, not
+`trovato.blog`) and the origin from `SITE_URL` exactly, without
+`allow_subdomains`. So a passkey ceremony on any blog host, under the base
+domain or not, fails the origin check, and passkeys work on the network
+host only. The relying party stays the network's, as decided; widening it
+(an RP ID of the base domain with subdomains allowed) changes which
+credentials an existing install accepts and is left for the roles and login
+part. The operator guide says so.
 
 ### Plugins
 
@@ -389,6 +409,20 @@ Tenant reaches plugin code through additive fields only:
   one deliberate cross blog listing (the network front page) say so in its
   definition. In `default` mode nothing changes: no scope exists, so no
   filter is added and `network_wide` is ignored.
+
+  **Amended in part 5 (BG4g): a blog may own a gather.** "A gather route
+  and a feed added on a blog serve there and never on another" needs a
+  definition that belongs to one blog, so `gather_query` gains a nullable
+  `tenant_id` (migration `20261227000100`, expand only: `NULL` is shared,
+  and every existing row and every row an older binary writes stays
+  shared). A gather first saved on a blog's own host stores the blog; one
+  saved anywhere else is shared. Query ids stay globally unique. A blog's
+  own gather is invisible on every other host (`GatherService::get_query`,
+  `list_queries`, path lookups and tag routes), its routes and feed are in
+  that blog's router only, and a save or delete from a host that does not
+  see it changes nothing. The owner is kept beside the definition in
+  `GatherService`, not in `GatherQuery`, so config files, the API and every
+  plugin see the definition unchanged.
 - Refusing a source path that collides with a kernel or plugin route: a new
   `is_reserved_path(path: &str) -> bool` function (one place, used by both
   `Redirect::create` and the alias-creation path) strips a leading language
@@ -444,6 +478,23 @@ today; only a rebuild (on a gather/feed config change, which is rare) pays
 the router-construction cost. `build_plugin_api_router` and the menu registry
 follow the same pattern. This is the mechanism BL-134 and BL-121 both need;
 building it once here closes both rows.
+
+**Amended in part 5 (BG4g).** Built as `routes::live::LiveRoutes`, behind a
+`parking_lot::RwLock`, not `arc-swap`, for the reason the domain directory
+gives (no new dependency; an uncontended read costs the same). It holds
+gather routes, feeds, plugin API routes and owned vocabulary routes. The
+menu registry itself is still read at startup (plugins declare their menus
+when they load); the plugin API routes built from it are rebuilt with the
+rest. The rebuild is driven by the gather registry rather than by the bump
+alone: `GatherService` calls it after every write on this server (so the
+writing server serves the new route before the write returns) and after
+every reload (a bump from another server, the periodic reload), and a
+fingerprint of the definitions skips a rebuild when nothing changed. The
+dynamic routes moved out of the kernel router into its fallback: a kernel
+route now wins over a gather route at the same path, where the merge used
+to panic at boot, and an overlap among the dynamic routes keeps the
+previous set and logs the error instead of panicking. Per blog: see
+"Uniqueness per blog" for the blog's own gathers each blog's router adds.
 
 ### Disabling a blog
 
@@ -891,3 +942,73 @@ server still on the previous release (a rolling deploy, a rollback) runs
 network wide. `tap_cron` and the kernel's own cron tasks run
 network wide, imports and the CLI still write to the default blog, and the
 search index queue is the search part's.
+
+## What part 5 built (BG4g)
+
+Re-verified against `main` first. The recheck differed from the design in
+these places, and the code was followed (each amended above):
+
+- The domain directory is a `parking_lot::RwLock`, not an `ArcSwap`; the
+  router swap uses the same.
+- The WebAuthn relying party is `SITE_URL`'s host with an exact origin, so
+  passkeys work on the network host only.
+- Gather definitions are shared, so a route a blog adds could not be that
+  blog's alone without an owner: `gather_query.tenant_id` is added.
+- The sitemap listed every blog's items and aliases: its two statements
+  now carry the request's blog filter (nothing outside a `host` scope, so a
+  single site's statements are unchanged).
+- `SITE_URL` reaches absolute URLs through `RuntimeConfig::site_url` and the
+  mail service's copy of it. The inventory, each marked:
+
+| Use | File, function | Scope |
+|---|---|---|
+| Feed channel, self and entry links | `routes/feed.rs` `serve_feed` | per blog |
+| Sitemap `<loc>` and alternates | `routes/sitemap.rs` `sitemap_xml` | per blog |
+| `robots.txt` `Sitemap:` line | `routes/sitemap.rs` `robots_txt` | per blog |
+| Item page canonical and Open Graph links | `routes/item.rs` (`PageMeta::for_item`) | per blog |
+| Front page canonical link | `routes/helpers.rs` (`PageMeta::for_path`) | per blog |
+| Comment notice item link | `routes/comment.rs` `comment_mail_context` | per blog |
+| Group invitation links | `group/flows.rs` `group_url`, `my_groups_url` | network wide (follow up) |
+| Account verification, password reset, account admin mail | `routes/auth.rs`, `routes/password_reset.rs`, `routes/admin_user.rs` | network wide (accounts) |
+| Plugin mail unsubscribe link | `host/mail.rs` | network wide (accounts) |
+| WebAuthn relying party | `state.rs` (`build_webauthn`) | network wide |
+| Form action origin kept by `full_html` | `content/filter.rs` `set_site_origin` | network wide (follow up) |
+| Boot warning for an unusable `SITE_URL` | `main.rs` (`feed::warn_if_site_url_unusable`) | network wide |
+
+**What changed.** `AppState::base_url` gives the request's blog its
+address from the in-memory directory (`TenantDirectory::address_of`, filled
+by the one statement that fills the host map), and every per blog use above
+reads it; outside a `host` scope and on the network host it is `SITE_URL`
+with any trailing slash dropped, exactly what the feeds and sitemap used.
+The four startup routers are `routes::live`, rebuilt and swapped as
+amended above, with one router per blog that owns a gather. Blogs may own
+gathers (`gather_query.tenant_id`).
+
+A blog's own gather whose routes collide with another route in its blog's
+router is left out of that router and logged; it never stops another
+audience's routes from building, nor the server from starting. A blog's own
+gather that asks for a path a shared gather serves (a route, a feed, its
+Atom path) is left out the same way, so a blog never takes over a shared
+route on its host. In `host` mode no router holds two blogs' own gathers.
+The feed autodiscovery links and the plan argument pages advertise from
+(`AppState::feeds`) are settled per audience from the same gathers and
+swapped in with the routers, where they used to be settled once at
+startup from every gather. A live route's response carries the template
+it matched (`routes::live::LiveRoute`), which the request metrics and trace
+span read, since outside the kernel router it is only the fallback. The
+domain directory publishes its host map and its address map as one
+snapshot. `gather_query` joins the tables a plugin's own SQL is refused
+over on a blog host (`tenant_scope::BLOG_TAGGED_TABLES`).
+
+**Left for later.** Group invitation mail and the `full_html` form action
+origin still name the network. Passkeys on blog hosts. Two blogs cannot
+each own a gather with the same query id. Because the live routes sit in
+the kernel router's fallback: a kernel route with a parameter now answers a
+path a static gather or plugin route used to win (`/users/featured`), a
+live route at a kernel path with another method gets the kernel's `405`
+(putting both in one router would move every kernel route behind the
+fallback, where `check_redirect`'s `/user` guard no longer sees the
+matched route), and a language prefixed path reaches a gather route before an alias of the
+same path. A gather save rebuilds every blog's router on the request; at
+many blogs owning gathers, rebuilding only the changed blog's router would
+cap that.

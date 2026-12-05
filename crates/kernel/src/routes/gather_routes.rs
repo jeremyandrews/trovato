@@ -297,7 +297,7 @@ async fn handle_gather_route(
     // `/blog/author/jeremy/feed.xml`).
     let feeds = query
         .map(|query| {
-            crate::routes::feed::argument_feed_links_in(state.feed_plan(), &query, &segments)
+            crate::routes::feed::argument_feed_links_in(&state.feeds().plan, &query, &segments)
         })
         .unwrap_or_default();
     let params = ExecuteParams::new(page, stage, all_filters)

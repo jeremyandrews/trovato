@@ -995,7 +995,9 @@ async fn serve_feed(
         return (StatusCode::NOT_FOUND, "Feed not found").into_response();
     }
 
-    let site_url = crate::routes::sitemap::canonical_base(&state.runtime().site_url).to_string();
+    // The blog's own address (hosted tenancy part 5), `SITE_URL` on a single
+    // site; never the request's `Host`.
+    let site_url = state.base_url().into_owned();
     let rows: Vec<&serde_json::Value> = result.items.iter().take(config.items as usize).collect();
     let item_ids: Vec<Uuid> = rows.iter().filter_map(|row| row_uuid(row)).collect();
     let meta = load_entry_meta(&state, &item_ids).await;
