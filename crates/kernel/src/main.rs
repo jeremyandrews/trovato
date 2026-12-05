@@ -49,6 +49,7 @@ mod routes;
 mod search;
 mod services;
 mod session;
+mod slots;
 mod stage;
 mod state;
 mod system_log;
@@ -1718,7 +1719,7 @@ async fn run_plugin_command(action: PluginAction) -> Result<()> {
             plugin::cli::cmd_plugin_enable(&pool, &config.plugins_dirs, &name).await?;
         }
         PluginAction::Disable { name } => {
-            plugin::cli::cmd_plugin_disable(&pool, &name).await?;
+            plugin::cli::cmd_plugin_disable(&pool, &config.slots, &name).await?;
         }
     }
 

@@ -132,6 +132,25 @@ confirmation page asks a visitor to sign in first, as it did before.
 view to a visitor who is not signed in` in the log after the upgrade, and for
 "own" permissions on the `anonymous user` role at `/admin/people/permissions`.
 
+### Provider slots, and the mail transport as the first
+
+Nothing changes unless `SLOT_MAIL_TRANSPORT` (or `SLOT_MAIL_TRANSPORT_BULK`) is
+set: with neither, mail goes through SMTP exactly as before, and the SMTP path is
+untouched.
+
+What is new, all additive: one new tap, `tap_slot_mail_transport`, which the
+kernel calls only on a plugin the operator chose; an optional `[slots]` section
+in a plugin manifest (`provides = ["mail.transport"]`); a nullable
+`mail_outbox.sent_via` column recording which provider accepted a message (the
+previous release neither reads nor writes it, so a rollback is safe); and the
+`trovato_mail_postmark` plugin, disabled by default.
+
+Who is affected: only a site that chooses a plugin for the slot. Once it does,
+the server refuses to start if that plugin is not installed, not enabled, does not
+offer the slot or does not implement its tap, and the plugin cannot be disabled
+until the setting is changed. See [docs/deployment/mail-slot.md](docs/deployment/mail-slot.md)
+and [docs/design/slots.md](docs/design/slots.md).
+
 ### MCP and API token writes now return a proposal a person applies
 
 **Affects** anyone whose agent or script writes through MCP (`item_create`,

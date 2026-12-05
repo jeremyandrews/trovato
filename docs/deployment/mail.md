@@ -10,7 +10,9 @@ backoff for about six hours. The design is in
 
 ## Transport
 
-SMTP is the only transport built in. Mail is off until `SMTP_HOST` is set;
+SMTP is the built in transport; a plugin can provide another (see
+[mail through a plugin](mail-slot.md)). Mail is off until `SMTP_HOST` is set,
+or a plugin transport is chosen;
 with it unset, nothing is queued and the pages that would send mail say so.
 
 | Setting | Default | Meaning |

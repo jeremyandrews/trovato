@@ -269,6 +269,10 @@ struct AppStateInner {
     /// the site settings page to show.
     smtp_summary: crate::config::SmtpSummary,
 
+    /// The operator's provider choice for every slot, as read at startup. Nothing
+    /// at runtime changes it.
+    slots: crate::slots::SlotChoices,
+
     // --- Optional services (available when their plugins are enabled) ---
     /// Audit logging service.
     audit: Option<Arc<services::audit::AuditService>>,
@@ -613,6 +617,44 @@ impl AppState {
             .filter(|dir| dir.is_dir())
             .collect();
 
+        // Provider slots (B315): every plugin the operator chose for a slot
+        // must be enabled, offer the slot and implement its tap, or the server
+        // refuses to start, as a bad `COOKIE_SECURE` does. A plugin that offers
+        // a slot but was not chosen loads as usual and its slot tap is never
+        // called; say so once, so an operator sees an unchosen provider.
+        crate::slots::check_providers(&config.slots, |name| {
+            discovered
+                .get(name)
+                .map(|(info, _)| crate::slots::ProviderFacts {
+                    enabled: enabled_set.contains(name),
+                    provides: info.slots.provides.clone(),
+                    implements: info.taps.implements.clone(),
+                    host_interfaces: info
+                        .capabilities
+                        .as_ref()
+                        .map(|c| c.host_interfaces.clone())
+                        .unwrap_or_default(),
+                })
+        })
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+        for (name, (info, _)) in &discovered {
+            if !enabled_set.contains(name) {
+                continue;
+            }
+            for slot_id in &info.slots.provides {
+                let chosen = config.slots.plugin_choices().iter().any(|(def, p)| {
+                    p == name && (def.id == slot_id || def.default_from == Some(slot_id.as_str()))
+                });
+                if !chosen {
+                    info!(
+                        plugin = %name,
+                        slot = %slot_id,
+                        "plugin offers a slot but the operator has not chosen it; its slot tap is never called"
+                    );
+                }
+            }
+        }
+
         // Run pending plugin migrations for enabled plugins
         let enabled_discovered: std::collections::HashMap<
             String,
@@ -632,42 +674,80 @@ impl AppState {
         // Create tap registry
         let tap_registry = Arc::new(TapRegistry::from_plugins(&plugin_runtime));
 
+        // A chosen provider whose module failed to compile was skipped by the
+        // loader; the manifest check above cannot see that, so check the
+        // loaded set too.
+        for (def, plugin) in config.slots.plugin_choices() {
+            if plugin_runtime.get_plugin(&plugin).is_none() {
+                anyhow::bail!(
+                    "{}: plugin {plugin} is chosen for slot {} but its module did not load (see the plugin errors above)",
+                    def.setting(),
+                    def.id
+                );
+            }
+        }
+
         // Create tap dispatcher
         let tap_dispatcher = Arc::new(TapDispatcher::new(
             plugin_runtime.clone(),
             tap_registry.clone(),
         ));
 
-        // Initialize email service (conditionally, when SMTP_HOST is set).
+        // Initialize the email service.
         //
         // Built here, before the first tap dispatch (`tap_install` below) and the
         // tap services template, because the `mail` host interface is served
         // from both: a plugin sending mail uses this same service, and therefore
-        // the same SMTP transport, `from` address and circuit breaker the
-        // kernel's own mail uses, on every dispatch path.
-        let email = config.smtp_host.as_ref().and_then(|host| {
-            match services::mail_transport::SmtpTransport::new(
-                host,
-                config.smtp_port,
-                config.smtp_username.as_deref(),
-                config.smtp_password.as_deref(),
-                &config.smtp_encryption,
-            ) {
-                Ok(transport) => {
-                    info!(host = %host, port = config.smtp_port, "SMTP email service configured");
-                    Some(Arc::new(services::email::EmailService::new(
-                        db.clone(),
-                        Arc::new(transport),
-                        config.smtp_from_email.clone(),
-                        config.site_url.clone(),
-                        config.mail.clone(),
-                    )))
+        // the same transport, `from` address and circuit breakers the kernel's
+        // own mail uses, on every dispatch path.
+        //
+        // The transport is the operator's choice of providers for the
+        // `mail.transport` slots (`SLOT_MAIL_TRANSPORT`, `docs/design/slots.md`).
+        // With no setting it is the SMTP transport alone, built only when
+        // `SMTP_HOST` is set, as before. A plugin provider needs the tap
+        // dispatcher, which exists by this point, so nothing about the order of
+        // startup moved.
+        let smtp: Option<Arc<dyn services::mail_transport::MailTransport>> =
+            config.smtp_host.as_ref().and_then(|host| {
+                match services::mail_transport::SmtpTransport::new(
+                    host,
+                    config.smtp_port,
+                    config.smtp_username.as_deref(),
+                    config.smtp_password.as_deref(),
+                    &config.smtp_encryption,
+                ) {
+                    Ok(transport) => {
+                        info!(host = %host, port = config.smtp_port, "SMTP email service configured");
+                        Some(Arc::new(transport) as Arc<dyn services::mail_transport::MailTransport>)
+                    }
+                    Err(e) => {
+                        tracing::error!(error = %e, "failed to initialize email service");
+                        None
+                    }
                 }
-                Err(e) => {
-                    tracing::error!(error = %e, "failed to initialize email service");
-                    None
-                }
-            }
+            });
+        let slot_services = RequestServices::for_background(
+            db.clone(),
+            None,
+            None,
+            crate::host::http::build_outbound_client(),
+        )
+        .with_plugin_runtime(plugin_runtime.clone())
+        .with_http_allow(plugin_http_allow.clone());
+        let email = services::mail_slot::build_transport(
+            &config.slots,
+            smtp,
+            &tap_dispatcher,
+            &slot_services,
+        )
+        .map(|transport| {
+            Arc::new(services::email::EmailService::new(
+                db.clone(),
+                transport,
+                config.smtp_from_email.clone(),
+                config.site_url.clone(),
+                config.mail.clone(),
+            ))
         });
 
         use crate::tap::{RequestServices, RequestState, UserContext};
@@ -1579,6 +1659,7 @@ impl AppState {
                 recovery_providers,
                 email,
                 smtp_summary: config.smtp_summary(),
+                slots: config.slots.clone(),
                 audit,
                 content_lock,
                 image_styles,
@@ -2119,6 +2200,11 @@ impl AppState {
     /// Get the email service (if SMTP is configured).
     pub fn email(&self) -> Option<&Arc<services::email::EmailService>> {
         self.inner.email.as_ref()
+    }
+
+    /// The operator's provider choice for every slot.
+    pub fn slots(&self) -> &crate::slots::SlotChoices {
+        &self.inner.slots
     }
 
     /// The SMTP configuration the email service was built from, without the
