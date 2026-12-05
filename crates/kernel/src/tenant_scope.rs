@@ -152,7 +152,8 @@ pub const PER_BLOG_TABLES: &[&str] = &[
 /// blog, so on a blog host it is refused, as over [`PER_BLOG_TABLES`]; a
 /// plugin reaches its jobs through the `queue` host interface. The search
 /// tables (hosted tenancy part 6) are here too: item embeddings, the search
-/// statistics and the assistant conversations name their blog, and a
+/// statistics, the assistant conversations and the proposals name their
+/// blog, and a
 /// plugin's SQL over them would read every blog's.
 pub const BLOG_TAGGED_TABLES: &[&str] = &[
     "plugin_queue",
@@ -162,6 +163,7 @@ pub const BLOG_TAGGED_TABLES: &[&str] = &[
     "search_daily",
     "search_query_daily",
     "ai_conversation",
+    "tool_proposal",
 ];
 
 /// Whether a plugin's own SQL over `table` is refused on a blog host: a

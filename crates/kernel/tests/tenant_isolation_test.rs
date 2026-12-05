@@ -5721,6 +5721,75 @@ fn search_statistics_and_assistant_conversations_stay_on_their_blog() {
         if !matches!(on_a, (Ok(None), Ok(None))) {
             failures.push(format!("B's conversation is found on A: {on_a:?}"));
         }
+        // The proposals made on B, one in the conversation and one from a
+        // tool call, are listed and shown on B only.
+        let mut proposal_ids = Vec::new();
+        for (conversation_id, summary) in [
+            (Some(id), format!("{marker} in conversation")),
+            (None, format!("{marker} from a tool call")),
+        ] {
+            let pid = Uuid::now_v7();
+            proposal_ids.push(pid);
+            sqlx::query(
+                "INSERT INTO tool_proposal (id, tool, input, user_id, credential_kind, channel, \
+                 summary, effect, created, expires, conversation_id, tenant_id) \
+                 VALUES ($1, 'bg4h_tool', '{}', $2, 'session', 'assistant', $3, 'write', $4, \
+                 $4 + 86400, $5, $6)",
+            )
+            .bind(pid)
+            .bind(admin_a)
+            .bind(&summary)
+            .bind(now)
+            .bind(conversation_id)
+            .bind(tenant_b)
+            .execute(&app.db)
+            .await
+            .expect("a proposal on B");
+        }
+        let db = app.db.clone();
+        let cleanup_ids = proposal_ids.clone();
+        defer_cleanup(move || async move {
+            let _ = sqlx::query("DELETE FROM tool_proposal WHERE id = ANY($1)")
+                .bind(&cleanup_ids)
+                .execute(&db)
+                .await;
+        });
+        let (status, body) = send(
+            app,
+            &host_b,
+            &cookies_owner_b,
+            Method::GET,
+            "/admin/proposals?tool=bg4h_tool",
+            None,
+        )
+        .await;
+        if status != StatusCode::OK || body.matches(marker.as_str()).count() < 2 {
+            failures.push(format!(
+                "positive control: the proposal list on B ({status}) does not show B's two"
+            ));
+        }
+        let (status, body) = send(
+            app,
+            &host_a,
+            &cookies_a,
+            Method::GET,
+            "/admin/proposals?tool=bg4h_tool",
+            None,
+        )
+        .await;
+        if !status.is_success() || body.contains(marker.as_str()) {
+            failures.push(format!(
+                "the proposal list on A ({status}) shows B's proposals"
+            ));
+        }
+        for pid in &proposal_ids {
+            let path = format!("/admin/proposals/{pid}");
+            let (status, body) = send(app, &host_a, &cookies_a, Method::GET, &path, None).await;
+            if status != StatusCode::NOT_FOUND || body.contains(marker.as_str()) {
+                failures.push(format!("{path} on A got {status}"));
+            }
+        }
+
         // A's own conversation of the same scope opens beside B's.
         let own = Conversation {
             id: Uuid::now_v7(),
