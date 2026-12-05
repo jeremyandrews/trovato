@@ -30,7 +30,7 @@ use std::collections::{HashMap, hash_map::Entry};
 use axum::Json;
 use axum::extract::State;
 use axum::extract::rejection::JsonRejection;
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
 use tower_sessions::Session;
@@ -96,28 +96,49 @@ struct ExpandRequest {
 #[derive(Debug, Serialize)]
 struct ExpandResponse {
     terms: Vec<String>,
+    expand_primary_weight: f64,
 }
+
+impl ExpandResponse {
+    fn new(terms: Vec<String>) -> Self {
+        Self {
+            terms,
+            expand_primary_weight: EXPAND_PRIMARY_WEIGHT,
+        }
+    }
+}
+
+/// How much the original query's results count against the expansion's: the
+/// canonical bundle's `expand_primary_weight` (its server default is 0.5).
+const EXPAND_PRIMARY_WEIGHT: f64 = 0.5;
 
 /// Request for AI summary.
 ///
 /// No prompt text travels in this body: `results` names the search results the
 /// summary is about, by URL, and the server resolves and reads them itself
 /// ([`build_results_context`]). `deny_unknown_fields` so an old client sending
-/// `context` or `excerpts` (free text the server once trusted) gets a 400
-/// instead of being silently ignored.
+/// `excerpts` (free text the server once trusted) gets a 400. `context`, the
+/// canonical bundle's field, is accepted and never trusted.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SummarizeRequest {
     query: String,
     #[serde(default)]
     results: Vec<ResultRef>,
+    /// The excerpts the Scolta bundle builds in the browser. Never read as
+    /// prompt text: only the result URLs it names are used, and only when
+    /// `results` is empty ([`urls_in_context`]).
+    #[serde(default)]
+    context: Option<String>,
 }
 
 /// Request for follow-up conversation.
 ///
 /// `messages` is the conversation so far, oldest first; `results` is this
 /// turn's search results, by URL, the same as [`SummarizeRequest::results`].
-/// This is the one shape `scolta.js` sends; there is no second accepted shape.
+/// The fork sends `results`; the canonical bundle sends only `messages`, with
+/// its excerpts inside the user turns, which [`strip_browser_context`] takes
+/// out again.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct FollowupRequest {
@@ -158,8 +179,15 @@ struct Message {
 async fn expand_query(
     State(state): State<AppState>,
     session: Session,
+    headers: HeaderMap,
     Json(body): Json<ExpandRequest>,
 ) -> Response {
+    let fallback = body.query.clone();
+    let response = expand_inner(state, session, body).await;
+    degrade_for_bundle(&headers, response, Stage::Expand { query: fallback })
+}
+
+async fn expand_inner(state: AppState, session: Session, body: ExpandRequest) -> Response {
     let settings = SearchSettings::load(state.db(), state.cache()).await;
     if !settings.expand {
         return stage_off("Query expansion");
@@ -203,7 +231,7 @@ async fn expand_query(
             .search()
             .analytics()
             .count(&settings, Counter::ExpansionHit);
-        return Json(ExpandResponse { terms }).into_response();
+        return Json(ExpandResponse::new(terms)).into_response();
     }
     state
         .search()
@@ -269,7 +297,7 @@ async fn expand_query(
         }
     }
 
-    Json(ExpandResponse { terms }).into_response()
+    Json(ExpandResponse::new(terms)).into_response()
 }
 
 /// Cache tag for every stored query expansion, so the set can be dropped at once
@@ -309,6 +337,16 @@ pub fn expansion_cache_key(query: &str, site_name: &str, site_slogan: &str) -> S
 async fn summarize(
     State(state): State<AppState>,
     session: Session,
+    headers: HeaderMap,
+    body: Result<Json<SummarizeRequest>, JsonRejection>,
+) -> Response {
+    let response = summarize_inner(state, session, body).await;
+    degrade_for_bundle(&headers, response, Stage::Summarize)
+}
+
+async fn summarize_inner(
+    state: AppState,
+    session: Session,
     body: Result<Json<SummarizeRequest>, JsonRejection>,
 ) -> Response {
     let settings = SearchSettings::load(state.db(), state.cache()).await;
@@ -331,10 +369,14 @@ async fn summarize(
         return refusal;
     }
 
+    let mut refs = body.results;
+    if refs.is_empty()
+        && let Some(context) = &body.context
+    {
+        refs = urls_in_context(context);
+    }
     let context_text =
-        match build_results_context(state.db(), state.items(), &viewer, &settings, &body.results)
-            .await
-        {
+        match build_results_context(state.db(), state.items(), &viewer, &settings, &refs).await {
             Ok(text) => text,
             Err(e) => return e.into_response(),
         };
@@ -361,6 +403,16 @@ async fn summarize(
 async fn followup(
     State(state): State<AppState>,
     session: Session,
+    headers: HeaderMap,
+    body: Result<Json<FollowupRequest>, JsonRejection>,
+) -> Response {
+    let response = followup_inner(state, session, body).await;
+    degrade_for_bundle(&headers, response, Stage::Followup)
+}
+
+async fn followup_inner(
+    state: AppState,
+    session: Session,
     body: Result<Json<FollowupRequest>, JsonRejection>,
 ) -> Response {
     let settings = SearchSettings::load(state.db(), state.cache()).await;
@@ -371,10 +423,21 @@ async fn followup(
         Ok(v) => v,
         Err(refusal) => return refusal,
     };
-    let body = match body {
+    let mut body = match body {
         Ok(Json(value)) => value,
         Err(e) => return json_refusal(e),
     };
+    // The canonical bundle carries its excerpts inside the user turns. Take
+    // them out (keeping the URLs they name) before anything is counted or
+    // sent: the prompt's search context is built here, from access checked
+    // items, never from what the browser pasted.
+    let mut named = Vec::new();
+    for m in body.messages.iter_mut().filter(|m| is_user_role(&m.role)) {
+        named.extend(strip_browser_context(&mut m.content));
+    }
+    if body.results.is_empty() {
+        body.results = named;
+    }
 
     // A role outside the two the prompt is built from is refused outright,
     // rather than let through uncounted: that is how an unbounded number of
@@ -440,6 +503,10 @@ async fn followup(
         "response",
     )
     .await;
+    // The follow-ups still allowed after this one; the opening question is
+    // not a follow-up.
+    let remaining = (settings.max_followups as usize + 1).saturating_sub(user_turns);
+    let response = with_remaining(response, remaining).await;
 
     // Classify the follow-up off the request path: queued, never awaited.
     if response.status().is_success()
@@ -450,6 +517,139 @@ async fn followup(
         state.sentiment().submit(question, previous_answer);
     }
 
+    response
+}
+
+// ============================================================================
+// The Scolta bundle contract
+// ============================================================================
+
+/// The user turn's marker before the excerpts the bundle builds in the browser.
+const BUNDLE_EXCERPTS_MARKER: &str = "\n\nSearch result excerpts:\n";
+/// The marker before the extra results a bundle follow-up appends.
+const BUNDLE_EXTRA_MARKER: &str = "\n\nAdditional search results for this follow-up:\n";
+
+/// Result URLs named in browser built excerpts, as [`ResultRef`]s.
+///
+/// The bundle puts each result's URL alone on a line of its context. Only
+/// the path of such a line is kept; the server resolves it and checks access
+/// itself, so the browser's text never reaches a prompt, only a reference
+/// that [`build_results_context`] verifies and bounds by `ai_summary_top_n`.
+fn urls_in_context(context: &str) -> Vec<ResultRef> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for line in context.lines() {
+        let line = line.trim();
+        let path = if let Some(rest) = line
+            .strip_prefix("https://")
+            .or_else(|| line.strip_prefix("http://"))
+        {
+            rest.find('/').map(|i| &rest[i..])
+        } else if line.starts_with('/') {
+            Some(line)
+        } else {
+            None
+        };
+        let Some(path) = path else { continue };
+        if path.contains(char::is_whitespace) {
+            continue;
+        }
+        let path = path.split(['?', '#']).next().unwrap_or(path);
+        if path.len() > 2048 || !seen.insert(path.to_string()) {
+            continue;
+        }
+        out.push(ResultRef {
+            url: path.to_string(),
+        });
+    }
+    out
+}
+
+/// Cut the browser built excerpts out of a user turn, returning the result
+/// URLs they named. What is left is the visitor's own words.
+fn strip_browser_context(content: &mut String) -> Vec<ResultRef> {
+    let Some(at) = [BUNDLE_EXCERPTS_MARKER, BUNDLE_EXTRA_MARKER]
+        .iter()
+        .filter_map(|m| content.find(m))
+        .min()
+    else {
+        return Vec::new();
+    };
+    let named = urls_in_context(&content[at..]);
+    content.truncate(at);
+    named
+}
+
+/// Which stage a response belongs to, for the degraded answer.
+enum Stage {
+    Expand { query: String },
+    Summarize,
+    Followup,
+}
+
+/// Whether the request is a browser `fetch`, which is what the Scolta bundle
+/// makes. A browser always sends `Sec-Fetch-Dest: empty` for `fetch` and
+/// XHR; a script or other API client does not, and keeps the status codes.
+fn from_browser_fetch(headers: &HeaderMap) -> bool {
+    headers
+        .get("sec-fetch-dest")
+        .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"empty"))
+}
+
+/// Turn a refusal into the bundle's `degraded` answer (HTTP 200) so search
+/// carries on without the AI stage. A stage switched off (404), a permission
+/// refusal (401, 403), a spent budget (429) and a provider failure (503) are
+/// degraded; a malformed request (400) is not. A request that is not a browser
+/// fetch gets the response unchanged.
+fn degrade_for_bundle(headers: &HeaderMap, response: Response, stage: Stage) -> Response {
+    if !from_browser_fetch(headers) {
+        return response;
+    }
+    let reason = match response.status() {
+        StatusCode::NOT_FOUND => "disabled",
+        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => "permission_denied",
+        StatusCode::TOO_MANY_REQUESTS => "rate_limited",
+        StatusCode::SERVICE_UNAVAILABLE => "ai_error",
+        _ => return response,
+    };
+    let body = match stage {
+        Stage::Expand { query } => serde_json::json!({
+            "terms": [query],
+            "expand_primary_weight": EXPAND_PRIMARY_WEIGHT,
+            "degraded": true,
+            "degraded_reason": reason,
+        }),
+        Stage::Summarize => serde_json::json!({
+            "degraded": true,
+            "degraded_reason": reason,
+        }),
+        Stage::Followup => serde_json::json!({
+            "response": "",
+            "remaining": 0,
+            "degraded": true,
+            "degraded_reason": reason,
+        }),
+    };
+    Json(body).into_response()
+}
+
+/// Add `remaining` to a successful follow-up answer.
+async fn with_remaining(response: Response, remaining: usize) -> Response {
+    if !response.status().is_success() {
+        return response;
+    }
+    let (parts, body) = response.into_parts();
+    let Ok(bytes) = axum::body::to_bytes(body, 1024 * 1024).await else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    let Ok(mut value) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    if let Some(object) = value.as_object_mut() {
+        object.insert("remaining".to_string(), remaining.into());
+    }
+    let mut response = Json(value).into_response();
+    *response.status_mut() = parts.status;
     response
 }
 

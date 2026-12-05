@@ -395,6 +395,89 @@ PR 6 waits on Scolta.
 
 ---
 
+## Scolta bundle contract
+
+This section is the contract the kernel's three AI endpoints meet, read from
+scolta-php `v1.4.0`: the browser half is `assets/js/scolta.js`, the server half
+is `src/Http/AiEndpointHandler.php`. Where this section and those files differ,
+the files win. Line numbers are those of the `v1.4.0` tag. Fixtures for every
+row are in `crates/kernel/tests/fixtures/scolta-contract/`, and
+`crates/kernel/tests/scolta_contract_test.rs` sends them through the router.
+
+### `POST` expand (`endpoints.expand`)
+
+| Direction | Field | Type | Where |
+| --- | --- | --- | --- |
+| request | `query` | string, 1 to 500 bytes after trimming | `scolta.js:1237-1241`; `AiEndpointHandler.php:123` |
+| response, read | `terms` | array of strings; a bare array is also read | `scolta.js:1257-1261` |
+| response, read | `sort_hint` | `{field, direction: asc or desc}`, optional | `scolta.js:1262-1266` |
+| response, read | `subject_terms` | array, optional | `scolta.js:1267` |
+| response, read | `filter_hint` | object of strings, optional | `scolta.js:1268-1270` |
+| response, read | `degraded`, `degraded_reason` | `true` and a string; only logged to the console, `terms` is still used | `scolta.js:1251-1256` |
+| response, sent | `expand_primary_weight` | number, 0.5 by default | `AiEndpointHandler.php:154-158` |
+| degraded body | `{terms: [query], expand_primary_weight, degraded: true, degraded_reason}`, HTTP 200 | | `AiEndpointHandler.php:214-222` |
+
+A non 2xx answer makes the bundle drop expansion (`scolta.js:1244-1248`).
+The kernel sends `terms` and `expand_primary_weight`; it has no sortable or
+filter fields of its own, so `sort_hint`, `subject_terms` and `filter_hint`
+are left out, which the bundle treats as absent.
+
+### `POST` summarize (`endpoints.summarize`)
+
+| Direction | Field | Type | Where |
+| --- | --- | --- | --- |
+| request | `query` | string, 1 to 500 bytes; the bundle appends ` (also searched: a, b)` | `scolta.js:1632-1640`; `AiEndpointHandler.php:267` |
+| request | `context` | string of up to 100,000 bytes: per result `[n] title`, the absolute URL, a metadata line, then excerpt text | `scolta.js:1585-1600, 1640`; `AiEndpointHandler.php:270` |
+| response, read | `summary` | non empty string | `scolta.js:1645-1654` |
+| response, read | `degraded`, `degraded_reason` | with no `summary`, the bundle shows no summary and search goes on | `AiEndpointHandler.php:299-321` |
+| degraded body | `{degraded: true, degraded_reason}`, HTTP 200 | | `AiEndpointHandler.php:308, 312, 321` |
+
+A non 2xx answer is thrown as `HTTP <status>` and ends the summary
+(`scolta.js:1643`).
+
+### `POST` follow up (`endpoints.followup`)
+
+| Direction | Field | Type | Where |
+| --- | --- | --- | --- |
+| request | `messages` | array of `{role: user or assistant, content: string}`; the first user turn holds `Search query: ...\n\nSearch result excerpts:\n<context>`, a later user turn may end with `\n\nAdditional search results for this follow-up:\n<context>`; the last turn is the user's | `scolta.js:1651-1655, 1990-1998`; `AiEndpointHandler.php:333-370` |
+| response, read | `response` | non empty string, else "No response available." | `scolta.js:2012-2020` |
+| response, read | `remaining` | number, else computed in the browser | `scolta.js:2015` |
+| degraded body | `{response: "", remaining: 0}` when AI is unconfigured | | `AiEndpointHandler.php:404` |
+
+On a non 2xx answer the bundle shows "Follow-up unavailable", or "Follow-up
+limit reached" for a message containing `429` (`scolta.js:2009, 2027-2040`). The
+bundle sends no `results` array.
+`remaining` is `maxFollowUps - followUpsSoFar - 1`, floored at 0
+(`AiEndpointHandler.php:373-401`).
+
+### How the kernel meets it
+
+- The three requests are accepted as the bundle sends them. The fork's
+  request forms (`results: [{url}]`) are still accepted, so the fork keeps
+  working until the bundle replaces it.
+- **Server built context stays.** Nothing the browser sends as text reaches a
+  prompt except the visitor's own query and conversation turns, which are size
+  bounded as before. The bundle's `context`, and the excerpts inside its user
+  turns, are cut out; only the result URLs they name are kept (lines that are
+  an absolute URL or a path), and each is resolved on the server to an item on
+  the Live stage and read through the viewer's item and field access, bounded
+  by `ai_summary_top_n` and `ai_summary_max_chars`. A URL that does not
+  resolve to an item the viewer may see adds nothing.
+- Every response also carries the bundle's fields: `expand_primary_weight` on
+  expand, `remaining` on follow up. The fork ignores both.
+- **Degraded answers.** The bundle's `fetch` is the one caller that is a
+  browser `fetch`, which sends `Sec-Fetch-Dest: empty`; the three requests are
+  otherwise identical to a script's. For such a request, a refusal that means
+  "this stage cannot answer" is HTTP 200 with the degraded body above and a
+  `degraded_reason` of `disabled` (stage off, was 404), `permission_denied`
+  (was 401 or 403), `rate_limited` (a spent token budget, was 429) or
+  `ai_error` (no provider or a provider failure, was 503). Every other client,
+  and every 400, keeps its status. Follow up degrades to
+  `{response: "", remaining: 0, degraded, degraded_reason}`, which the bundle
+  reads as "No response available." rather than an error banner.
+- The follow up turn cap stays a 400 for everyone, since it is a request the
+  server cannot answer, not a stage that is down.
+
 ## Proposals for the Scolta team
 
 None of these block D. Each is general and would help every binding, not only
