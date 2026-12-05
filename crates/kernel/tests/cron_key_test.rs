@@ -1,0 +1,139 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+//! `POST /cron/{key}` with no usable `CRON_KEY` (B376, BL-87).
+//!
+//! A site that never set the key must not let a stranger trigger cron: an
+//! unset or empty key, or the old example value `default-cron-key`, disables
+//! HTTP cron. A real key runs it, and a refused attempt never writes the key
+//! it was given into the log.
+//!
+//! Requires Postgres + Redis (`TestApp`); runs in CI.
+
+mod common;
+
+use std::io::Write;
+use std::sync::{Arc, Mutex};
+
+use axum::body::{Body, to_bytes};
+use axum::http::{Request, StatusCode};
+use common::TestApp;
+
+const DISABLED: &str = "HTTP cron is disabled on this site: set CRON_KEY";
+const REAL_KEY: &str = "b376-a-real-cron-key";
+
+/// A `MakeWriter` that keeps everything logged.
+#[derive(Clone, Default)]
+struct Captured(Arc<Mutex<Vec<u8>>>);
+
+impl Write for Captured {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Captured {
+    type Writer = Captured;
+    fn make_writer(&'a self) -> Self::Writer {
+        self.clone()
+    }
+}
+
+async fn post_cron(app: &TestApp, key: &str) -> (StatusCode, serde_json::Value) {
+    let response = app
+        .request(
+            Request::post(format!("/cron/{key}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    let status = response.status();
+    let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    (status, serde_json::from_slice(&bytes).unwrap_or_default())
+}
+
+fn assert_refused_as_disabled(status: StatusCode, body: &serde_json::Value) {
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body:?}");
+    assert_eq!(body["status"], "error", "{body:?}");
+    assert_eq!(body["message"], DISABLED, "{body:?}");
+    assert!(body["tasks"].is_null(), "cron must not have run: {body:?}");
+}
+
+#[test]
+fn with_no_cron_key_every_key_is_refused() {
+    common::run_test(async {
+        let app = TestApp::with_config(|c| c.runtime.cron_key = None).await;
+        for key in ["default-cron-key", "anything"] {
+            let (status, body) = post_cron(&app, key).await;
+            assert_refused_as_disabled(status, &body);
+        }
+    });
+}
+
+#[test]
+fn the_old_default_set_explicitly_is_still_refused() {
+    common::run_test(async {
+        let app = TestApp::with_config(|c| {
+            c.runtime.cron_key = Some("default-cron-key".to_string());
+        })
+        .await;
+        for key in ["default-cron-key", "anything"] {
+            let (status, body) = post_cron(&app, key).await;
+            assert_refused_as_disabled(status, &body);
+        }
+    });
+}
+
+#[test]
+fn a_real_key_runs_cron_and_any_other_key_is_refused() {
+    common::run_test(async {
+        let app = TestApp::with_config(|c| c.runtime.cron_key = Some(REAL_KEY.to_string())).await;
+
+        let (status, body) = post_cron(&app, "wrong-key").await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body:?}");
+        assert_eq!(body["status"], "error");
+        assert!(body["tasks"].is_null(), "{body:?}");
+
+        let (status, body) = post_cron(&app, "default-cron-key").await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body:?}");
+
+        let (status, body) = post_cron(&app, REAL_KEY).await;
+        assert_eq!(status, StatusCode::OK, "{body:?}");
+        assert!(
+            body["status"] == "completed" || body["status"] == "skipped",
+            "{body:?}"
+        );
+    });
+}
+
+#[test]
+fn a_refused_attempt_does_not_log_the_key_it_submitted() {
+    common::run_test(async {
+        let app = TestApp::with_config(|c| c.runtime.cron_key = Some(REAL_KEY.to_string())).await;
+        let near_miss = "b376-a-real-cron-kez";
+
+        let captured = Captured::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(captured.clone())
+            .with_max_level(tracing::Level::TRACE)
+            .with_ansi(false)
+            .finish();
+        let status = {
+            let _default = tracing::subscriber::set_default(subscriber);
+            post_cron(&app, near_miss).await.0
+        };
+        assert_eq!(status, StatusCode::FORBIDDEN);
+
+        let logged = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+        assert!(
+            logged.contains("cron"),
+            "the refusal should be logged at all: {logged:?}"
+        );
+        assert!(
+            !logged.contains(near_miss),
+            "the submitted key must not be logged: {logged:?}"
+        );
+    });
+}
