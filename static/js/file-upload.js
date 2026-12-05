@@ -35,8 +35,8 @@
 
         removeBtn.addEventListener('click', function() {
             hiddenInput.value = '';
-            previewDiv.style.display = 'none';
-            inputDiv.style.display = '';
+            previewDiv.hidden = true;
+            inputDiv.hidden = false;
             var nameSpan = previewDiv.querySelector('.file-upload-widget__filename');
             if (nameSpan) nameSpan.textContent = '';
             var img = previewDiv.querySelector('.file-upload-widget__image');
@@ -91,8 +91,8 @@
                 previewDiv.insertBefore(img, previewDiv.firstChild);
             }
 
-            previewDiv.style.display = '';
-            inputDiv.style.display = 'none';
+            previewDiv.hidden = false;
+            inputDiv.hidden = true;
         }
 
         function onUploadError(message) {
