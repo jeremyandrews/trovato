@@ -196,9 +196,11 @@ weights).
 | 2 | 1814 | 2 (`client_ip_storage_test`, `edge_cache_test`: pool timeouts) |
 | 3, CI weights | 1333 | 0 |
 | 3, this pod's weights | 1383 | 1 (`import_job_test`) |
+| 3, this pod's weights, second pass | 1334 | 2 (`rate_limit_roles_test`, `edge_cache_test`: pool timeouts) |
 | 4 | 1207 | 11 (pool timeouts, `timer_test` timing) |
+| 1 (single database, `$DATABASE_URL`, 4 threads; `clippy` and `cargo doc` ran beside it) | 2774 | 1 (`integration_test::e2e_admin_list_users`, below) |
 
-Besides the failures above, every run failed `field_index_test`, which also
+Every run besides these also failed `field_index_test`, which also
 fails on a clean `main` here.
 
 The pattern is the earlier session's finding again: the lanes share one
@@ -247,6 +249,31 @@ now 61 percent of the cycle.
 - **A migrated template database.** Migrations are checked once per binary and
   the check is part of the 0.3 s app start, so they cannot be 5 percent of
   anything.
+
+## Failures that depend on how the suite is run
+
+Not caused by this change; seen only in the runs named, and recorded because the
+full command is meant to be green and on this pod it is not:
+
+- **Concurrent lanes: pool timeouts.** Across five lane runs, `edge_cache_test`
+  (twice), `client_ip_storage_test`, `import_job_test`, `rate_limit_roles_test`
+  and a dozen binaries in the 4 lane run failed with `pool timed out while
+  waiting for an open connection` or a timing window (`timer_test`). They pass
+  on their own and in the serial run. The lanes share one PostgreSQL, whose
+  stalls under `field_index_test`'s database copies and 3 or 4 busy lanes
+  starve a pool; setting each lane's `DATABASE_MAX_CONNECTIONS` to 6 (3 lanes)
+  may add to it, but 2 lanes with the fixture's own pool sizes failed too.
+  Nothing here fixes it; a lane count or thread count that this pod bears
+  without flakes would need its own measurement.
+- **One database: `integration_test::e2e_admin_list_users`.** With
+  `--lanes 1` on the long lived `trovato_test`, the first page of
+  `/admin/people` no longer holds the test's user, because earlier runs left
+  users that sort before it; the lane databases are as old but are not as full.
+  This is the "local gate is stronger than CI" interference `CONTRIBUTING.md`
+  names, not a regression of this change.
+
+The "passes twice in a row" check therefore cannot be met on this pod: both 3 lane passes
+ended red on `field_index_test` plus a different pair of flakes each.
 
 ## Pre-existing failures
 
