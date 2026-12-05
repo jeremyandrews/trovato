@@ -85,6 +85,8 @@ pub struct MailRow {
     pub held_reason: Option<String>,
     pub created_at: String,
     pub sent_at: Option<String>,
+    /// The transport that accepted it: `builtin` or `plugin:<name>`.
+    pub sent_via: Option<String>,
     pub bounced: bool,
     pub complained: bool,
 }
@@ -94,6 +96,7 @@ const ROW_COLUMNS: &str = "m.id, m.tenant_id, t.name AS blog, m.kind, m.category
      m.subject, m.status, m.attempts, m.last_error, m.held_reason, \
      to_char(m.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') AS created_at, \
      to_char(m.sent_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') AS sent_at, \
+     m.sent_via, \
      m.bounced_at IS NOT NULL AS bounced, m.complained_at IS NOT NULL AS complained";
 
 /// A page of messages matching `filter`, newest first.

@@ -68,6 +68,8 @@ PLUGINS=(
   trovato_cdn_purge_cloudflare
   test_timer
   trovato_groups
+  trovato_mail_postmark
+  test_mail_slot_faulty
 )
 
 if [ "${1:-}" = "--list" ]; then

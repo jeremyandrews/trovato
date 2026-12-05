@@ -562,6 +562,10 @@ pub struct Config {
     /// From address for outgoing email.
     pub smtp_from_email: String,
 
+    /// Which providers fill each slot (`SLOT_MAIL_TRANSPORT`, `SLOT_MAIL_TRANSPORT_BULK`).
+    /// Every slot on its built in provider unless the operator says otherwise.
+    pub slots: crate::slots::SlotChoices,
+
     /// Public site URL for constructing links in emails.
     pub site_url: String,
 
@@ -926,6 +930,12 @@ impl Config {
         let smtp_from_email =
             get("SMTP_FROM_EMAIL").unwrap_or_else(|| "noreply@localhost".to_string());
 
+        // Provider slots: one setting each. A bad value is a hard error, like
+        // `COOKIE_SECURE`: a dropped entry would quietly leave mail on a
+        // transport the operator did not choose.
+        let slots = crate::slots::SlotChoices::from_settings(|k| get(k))
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+
         let site_url = get("SITE_URL").unwrap_or_else(|| format!("http://localhost:{port}"));
 
         let gather_max_page_size = parse_or(get, "GATHER_MAX_PAGE_SIZE", 100);
@@ -1087,6 +1097,7 @@ impl Config {
             smtp_password,
             smtp_encryption,
             smtp_from_email,
+            slots,
             site_url,
             gather_max_page_size,
             language_negotiation_methods,

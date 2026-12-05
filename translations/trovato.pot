@@ -6840,6 +6840,10 @@ msgstr ""
 msgid "not configured: mail is not sent"
 msgstr ""
 
+#: crates/kernel/src/routes/admin_config.rs:155
+msgid "not configured: mail goes through a mail transport plugin"
+msgstr ""
+
 #: templates/admin/gather-builder.html:32
 msgid "not indexed: a field of this type cannot have an index."
 msgstr ""

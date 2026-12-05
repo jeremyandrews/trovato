@@ -46,6 +46,7 @@ pub mod routes;
 pub mod search;
 pub mod services;
 pub mod session;
+pub mod slots;
 pub mod stage;
 pub mod state;
 pub mod system_log;
