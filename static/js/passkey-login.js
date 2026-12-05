@@ -79,7 +79,7 @@
           }
         });
       })
-      .then(function () { window.location.href = "/"; })
+      .then(function (result) { window.location.href = result.destination || "/"; })
       .catch(function (err) {
         show(err.message || "Sign-in failed.", "error");
         button.disabled = false;

@@ -478,7 +478,7 @@ pub fn allow_loopback_http_for_tests(url: &str) {
         .insert(url.trim_end_matches('/').to_string());
 }
 
-fn loopback_allowed_for_tests(url: &str) -> bool {
+pub(crate) fn loopback_allowed_for_tests(url: &str) -> bool {
     TEST_LOOPBACK_URLS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -924,7 +924,18 @@ fn build_entry_client(
     entry: &plugin_http_allow::Entry,
     backend: Arc<dyn HostResolver>,
 ) -> reqwest::Client {
-    let builder = match &entry.destination {
+    let builder = entry_builder(entry, backend);
+    #[allow(clippy::expect_used)]
+    builder
+        .build()
+        .expect("plugin-allowlist outbound HTTP client must build")
+}
+
+fn entry_builder(
+    entry: &plugin_http_allow::Entry,
+    backend: Arc<dyn HostResolver>,
+) -> reqwest::ClientBuilder {
+    match &entry.destination {
         plugin_http_allow::Destination::Host(name) => reqwest::Client::builder()
             .dns_resolver(Arc::new(EntryAllowResolver {
                 backend,
@@ -934,11 +945,28 @@ fn build_entry_client(
         plugin_http_allow::Destination::Ip(_) | plugin_http_allow::Destination::Cidr(_) => {
             builder_with_resolver(backend)
         }
-    };
-    #[allow(clippy::expect_used)]
-    builder
-        .build()
-        .expect("plugin-allowlist outbound HTTP client must build")
+    }
+}
+
+impl PluginHttpAllowRuntime {
+    /// Select the resolver for a provider endpoint before credentials are attached.
+    pub(crate) fn external_login_builder(
+        &self,
+        url: &Url,
+    ) -> anyhow::Result<reqwest::ClientBuilder> {
+        if let Some(allowed) = self
+            .entries
+            .iter()
+            .find(|a| a.entry.matches("trovato_oidc_login", url))
+        {
+            return Ok(entry_builder(&allowed.entry, Arc::new(SystemResolver)));
+        }
+        anyhow::ensure!(
+            loopback_allowed_for_tests(url.as_str()) || check_url_policy(url).is_ok(),
+            "provider endpoint refused"
+        );
+        Ok(hardened_outbound_builder())
+    }
 }
 
 /// The single status/header representation shared by the one-shot `request` and

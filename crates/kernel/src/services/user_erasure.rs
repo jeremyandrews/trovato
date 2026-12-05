@@ -107,6 +107,11 @@ pub const REGISTRY: &[Entry] = &[
         reason: "The account owns this row through its foreign key.",
     },
     Entry {
+        column: "external_identity.user_id",
+        action: Action::Cascade,
+        reason: "Delete the account’s provider links and any encrypted refresh tokens.",
+    },
+    Entry {
         column: "record_event.author_id",
         action: Action::PluginTap,
         reason: "Remove records the account authored.",
