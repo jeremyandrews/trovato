@@ -49,6 +49,10 @@ pub const GATED_ROUTE_PLUGINS: &[GatedPlugin] = &[
         description: "Image style derivative routes",
     },
     GatedPlugin {
+        name: "trovato_oidc_login",
+        description: "External identity login",
+    },
+    GatedPlugin {
         name: "trovato_oauth2",
         description: "OAuth2 authorization routes",
     },

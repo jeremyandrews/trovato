@@ -260,7 +260,20 @@ async fn login_form_submit(
             if crate::middleware::password_change_required(&session).await {
                 return Redirect::to("/user/profile").into_response();
             }
-            Redirect::to(destination.as_deref().unwrap_or("/")).into_response()
+            let linked = if let Ok(Some(id)) = session.get::<uuid::Uuid>(SESSION_USER_ID).await {
+                match super::external_login::complete_local(&state, &session, id, false).await {
+                    Ok(path) => path,
+                    Err(_) => {
+                        return super::helpers::render_error(
+                            "Signed in. The external account could not be linked.",
+                        );
+                    }
+                }
+            } else {
+                None
+            };
+            Redirect::to(linked.as_deref().or(destination.as_deref()).unwrap_or("/"))
+                .into_response()
         }
         Err(e) => {
             let errors = [crate::form::ValidationError::form(e.message())];
@@ -298,6 +311,16 @@ async fn render_login_page(
     };
 
     let mut context = tera::Context::new();
+    context.insert(
+        "external_providers",
+        &super::external_login::buttons(state)
+            .await
+            .unwrap_or_default(),
+    );
+    context.insert(
+        "external_destination",
+        &destination.filter(|s| is_safe_destination(s)),
+    );
     context.insert("login_form", &form);
     if let Some(notice) = notice {
         context.insert("success", notice);
@@ -808,7 +831,7 @@ struct RegisterJsonRequest {
 /// used to read the unrelated boolean `allow_user_registration`, so the form's
 /// three-mode selector changed nothing and config import of the boolean was the
 /// only way to open registration.
-async fn registration_mode(state: &AppState) -> crate::models::RegistrationMode {
+pub(super) async fn registration_mode(state: &AppState) -> crate::models::RegistrationMode {
     crate::models::RegistrationMode::load(state.db()).await
 }
 
@@ -840,7 +863,8 @@ async fn register_form(State(state): State<AppState>, session: Session) -> Respo
         return registration_closed().into_response();
     }
 
-    render_register_form(&state, &session, &[], None, None).await
+    let values = super::external_login::prefill(&session).await;
+    render_register_form(&state, &session, &[], None, values.as_ref()).await
 }
 
 /// The registration form, `user_register`, showing `values` (username,
@@ -910,6 +934,12 @@ async fn render_register_form(
     if let Some(success) = success {
         context.insert("success", success);
     } else {
+        context.insert(
+            "external_providers",
+            &super::external_login::buttons(state)
+                .await
+                .unwrap_or_default(),
+        );
         match super::admin_form::render_as(
             state,
             session,
@@ -1034,6 +1064,14 @@ async fn register_form_submit(
                     &super::item_form::tap_state(&state, &viewer),
                 )
                 .await;
+            if super::external_login::complete_local(&state, &session, result.user_id, true)
+                .await
+                .is_err()
+            {
+                return super::helpers::render_error(
+                    "Account created. Sign in locally to link the provider.",
+                );
+            }
             let message = registration_message(&result);
             render_register_form(&state, &session, &[], Some(&message), None).await
         }
@@ -1124,6 +1162,7 @@ fn name_taken_message(name: &str) -> String {
 
 /// Result of a successful registration.
 struct RegistrationResult {
+    user_id: uuid::Uuid,
     /// Whether a verification email was queued (mail is configured).
     email_sent: bool,
     /// Whether the account waits for an administrator (approval mode).
@@ -1196,6 +1235,7 @@ async fn do_register(
             mark_if_pending_approval(state, user.id, needs_approval, &user_ctx).await?;
         info!(user_id = %user.id, "user registered (pending verification)");
         return Ok(RegistrationResult {
+            user_id: user.id,
             email_sent: false,
             pending_approval,
         });
@@ -1294,6 +1334,7 @@ async fn do_register(
         mark_if_pending_approval(state, user.id, needs_approval, &user_ctx).await?;
     info!(user_id = %user.id, "user registered (pending verification); verification email queued");
     Ok(RegistrationResult {
+        user_id: user.id,
         email_sent: true,
         pending_approval,
     })
@@ -1867,6 +1908,10 @@ pub(crate) async fn render_profile(
     };
 
     let mut context = tera::Context::new();
+    context.insert(
+        "external_login_enabled",
+        &state.is_plugin_enabled("trovato_oidc_login"),
+    );
     context.insert("profile_form", &form);
     context.insert("password_form", &password_form);
     if let Some(success) = page.success {
