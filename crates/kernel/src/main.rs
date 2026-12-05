@@ -184,12 +184,25 @@ enum Commands {
     /// identical to what is stored changes nothing, so a rerun reports 0
     /// changes. Any record that fails is reported with its line number, and
     /// nothing is written. Exits nonzero on any failure.
+    ///
+    /// When a server is serving the site, the file is handed to it as an
+    /// import job and runs inside that server, which already holds the
+    /// plugins and templates; this command waits and prints the same result.
+    /// With no server running it imports in this process, and says so.
     Import {
         /// The file to import (`-` reads stdin).
         file: std::path::PathBuf,
         /// Check every record and report what would change; write nothing.
         #[arg(long)]
         dry_run: bool,
+        /// Import in this process even when a server is running (an offline
+        /// load, a fresh install).
+        #[arg(long)]
+        in_process: bool,
+        /// Import into this blog (its machine name) rather than the
+        /// network's own site.
+        #[arg(long)]
+        blog: Option<String>,
     },
     /// Apply pending kernel and plugin migrations, under one lock.
     ///
@@ -665,7 +678,12 @@ async fn main() -> Result<()> {
         Some(Commands::Search { action }) => run_search_command(action).await,
         Some(Commands::Item { action }) => run_item_command(action).await,
         Some(Commands::Stage { action }) => run_stage_command(action).await,
-        Some(Commands::Import { file, dry_run }) => run_import_command(&file, dry_run).await,
+        Some(Commands::Import {
+            file,
+            dry_run,
+            in_process,
+            blog,
+        }) => run_import_command(&file, dry_run, in_process, blog.as_deref()).await,
         Some(Commands::Migrate {
             status,
             dry_run,
@@ -1019,6 +1037,17 @@ async fn run_server(log_receiver: system_log::SystemLogReceiver) -> Result<()> {
         info!(workers = mail_workers.len(), "Mail workers started");
     }
 
+    // The import worker (B458): runs `trovato import` jobs inside this
+    // process, one at a time, with the plugins and templates it already
+    // holds. Always spawned: idle, it waits on a Postgres NOTIFY and looks
+    // at the queue twice a minute. On `workers_token`: it claims nothing from
+    // the signal on, and a job already running is waited for below.
+    let import_worker = {
+        let state = state.clone();
+        let token = workers_token.clone();
+        tokio::spawn(async move { crate::import::job::run_worker(state, token).await })
+    };
+
     // The edge cache purge drain (B303): turns pending tags into one
     // `tap_cache_purge` dispatch a second, for as long as the process runs.
     crate::edge_cache::spawn_drain(state.clone());
@@ -1360,6 +1389,16 @@ async fn run_server(log_receiver: system_log::SystemLogReceiver) -> Result<()> {
         .is_err()
     {
         warn!("A timer did not finish before the shutdown deadline; its lease returns it");
+    }
+    // Always waited for, within the deadline: an import job cut off here
+    // rolls back with this process, and is failed as abandoned when next seen.
+    if tokio::time::timeout_at(deadline, import_worker)
+        .await
+        .is_err()
+    {
+        warn!(
+            "An import job did not finish before the shutdown deadline; it is failed and nothing it read is written"
+        );
     }
     // Always waited for, within the deadline: a mail worker stops after at most
     // the one send in flight, and putting its other claims back now saves them
@@ -2089,21 +2128,237 @@ async fn create_user_from_cli(
 /// `trovato import`: content from another site, through `import::import`
 /// (`docs/design/import.md`). Runs as the operator, the bypass every command
 /// here runs with; the records are still checked as the forms check them.
-async fn run_import_command(file: &std::path::Path, dry_run: bool) -> Result<()> {
+///
+/// When a server is serving the site, and `--in-process` is not given, the
+/// file goes to that server as an import job (`import::job`) and this process
+/// only waits for it, so the server's plugins and templates, already loaded,
+/// are not loaded a second time here. With no server, the import runs here,
+/// as it always has.
+async fn run_import_command(
+    file: &std::path::Path,
+    dry_run: bool,
+    in_process: bool,
+    blog: Option<&str>,
+) -> Result<()> {
     let config = Config::from_env().context("failed to load configuration")?;
+    let name = file.display().to_string();
+
+    // Read once, for both paths, only when it is stdin: a file is opened
+    // again by whichever path runs.
+    let mut stdin_data = None;
+    if !in_process {
+        let pool = db::create_pool(&config).await?;
+        let tenant = blog_tenant(&pool, blog).await?;
+        match import_through_server(
+            &config,
+            &pool,
+            file,
+            &name,
+            tenant,
+            dry_run,
+            &mut stdin_data,
+        )
+        .await?
+        {
+            Some(report) => {
+                print_import_report(&name, &report);
+                return Ok(());
+            }
+            None => println!("No server is running for this site; importing in this process."),
+        }
+    }
+
     let state = AppState::new(&config)
         .await
         .context("failed to initialize application state")?;
-
-    let name = file.display().to_string();
-    let report = if name == "-" {
-        import::import(&state, std::io::stdin().lock(), dry_run).await?
-    } else {
-        let opened = std::fs::File::open(file).with_context(|| format!("cannot open {name}"))?;
-        import::import(&state, std::io::BufReader::new(opened), dry_run).await?
+    let tenant = blog_tenant(state.db(), blog).await?;
+    let run = async {
+        if let Some(data) = &stdin_data {
+            import::import(&state, data.as_slice(), dry_run).await
+        } else if name == "-" {
+            import::import(&state, std::io::stdin().lock(), dry_run).await
+        } else {
+            let opened =
+                std::fs::File::open(file).with_context(|| format!("cannot open {name}"))?;
+            import::import(&state, std::io::BufReader::new(opened), dry_run).await
+        }
     };
+    // In the same scope a server's job for the same site runs in, so the
+    // database ends the same whichever path ran: a blog's, or the network's
+    // own site (every model write and delete scoped to it).
+    let scope = match tenant {
+        Some(tenant) => tenant_scope::Scope {
+            tenant,
+            network_host: tenant == models::tenant::DEFAULT_TENANT_ID,
+        },
+        None => tenant_scope::Scope {
+            tenant: models::tenant::DEFAULT_TENANT_ID,
+            network_host: true,
+        },
+    };
+    let report = tenant_scope::scope(scope, run).await?;
+    print_import_report(&name, &report);
+    Ok(())
+}
 
-    let verb = if dry_run { "Would import" } else { "Imported" };
+/// The tenant `--blog` names, `None` for the network's own site.
+async fn blog_tenant(pool: &sqlx::PgPool, blog: Option<&str>) -> Result<Option<Uuid>> {
+    let Some(blog) = blog else {
+        return Ok(None);
+    };
+    let tenant = models::tenant::Tenant::find_by_machine_name(pool, blog)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("no blog with machine name '{blog}'"))?;
+    Ok(Some(tenant.id))
+}
+
+/// Hand the import to the running server and wait for its result: `None`
+/// when no server is serving the site (or none took the job, which is then
+/// withdrawn), so the caller imports in process instead.
+async fn import_through_server(
+    config: &Config,
+    pool: &sqlx::PgPool,
+    file: &std::path::Path,
+    name: &str,
+    tenant: Option<Uuid>,
+    dry_run: bool,
+    stdin_data: &mut Option<Vec<u8>>,
+) -> Result<Option<import::ImportReport>> {
+    use import::job;
+
+    match job::server_present(pool).await {
+        Ok(true) => {}
+        Ok(false) => return Ok(None),
+        Err(e) => {
+            println!("Could not ask the database whether a server is running ({e:#}).");
+            return Ok(None);
+        }
+    }
+
+    // Stdin is read once and kept for the fallback; a file is read here and
+    // dropped once stored, and opened again if the fallback runs.
+    let read;
+    let data: &[u8] = if name == "-" {
+        let mut data = Vec::new();
+        std::io::Read::read_to_end(&mut std::io::stdin().lock(), &mut data)
+            .context("cannot read stdin")?;
+        stdin_data.insert(data).as_slice()
+    } else {
+        read = std::fs::read(file).with_context(|| format!("cannot open {name}"))?;
+        read.as_slice()
+    };
+    let storage =
+        crate::file::build_storage(&config.file_storage, &config.uploads_dir, &config.files_url)?;
+    let tenant = tenant.unwrap_or(models::tenant::DEFAULT_TENANT_ID);
+    let id = job::enqueue(pool, storage.as_ref(), tenant, name, data, dry_run).await?;
+    println!("Handed to the running server as import job {id}; waiting for it.");
+    let outcome = wait_for_import_job(pool, storage.as_ref(), id).await;
+    // The server removes the upload from its storage; this removes it from
+    // the command's, in case the two are not the same (a misconfiguration
+    // the job fails on, which must not leave a site's content behind). Only
+    // once the job is over: a job still queued or running reads it yet.
+    match job::remove_upload_if_over(pool, storage.as_ref(), id).await {
+        Ok(true) => {}
+        Ok(false) => println!(
+            "Import job {id} is still in the server's hands; its file is removed when it ends."
+        ),
+        Err(e) => warn!(error = %format!("{e:#}"), "could not remove the import file's upload"),
+    }
+    outcome
+}
+
+/// Wait for import job `id` to end, printing its progress. `None` when the
+/// job was withdrawn unclaimed. Ctrl-C withdraws a job no server has claimed
+/// yet; a claimed one carries on in the server, and the command says so.
+async fn wait_for_import_job(
+    pool: &sqlx::PgPool,
+    storage: &dyn crate::file::FileStorage,
+    id: Uuid,
+) -> Result<Option<import::ImportReport>> {
+    use import::job::{self, JobState};
+    let interrupted = tokio::signal::ctrl_c();
+    tokio::pin!(interrupted);
+
+    let queued_since = std::time::Instant::now();
+    // Abandoned jobs are swept by every server too; a waiting command only
+    // needs to notice its own server stopping, so it sweeps now and then.
+    let mut last_sweep: Option<std::time::Instant> = None;
+    let mut shown_progress = 0;
+    let mut last_shown = std::time::Instant::now();
+    loop {
+        tokio::select! {
+            () = tokio::time::sleep(std::time::Duration::from_millis(500)) => {}
+            _ = &mut interrupted => {
+                if job::withdraw(pool, storage, id).await? {
+                    anyhow::bail!("Interrupted: import job {id} was withdrawn; nothing was imported.");
+                }
+                anyhow::bail!(
+                    "Interrupted: import job {id} is already running in the server and carries \
+                     on there; it commits all of the file or none of it."
+                );
+            }
+        }
+        // A job whose server stopped is failed here as anywhere else.
+        if last_sweep.is_none_or(|at| at.elapsed() >= std::time::Duration::from_secs(15)) {
+            last_sweep = Some(std::time::Instant::now());
+            if let Err(e) = job::fail_orphans(pool, storage).await {
+                warn!(error = %format!("{e:#}"), "could not check for abandoned import jobs");
+            }
+        }
+        let Some(current) = job::load(pool, id).await? else {
+            anyhow::bail!("import job {id} disappeared");
+        };
+        match current.state {
+            JobState::Queued => {
+                // No server took it, and none is there to: take it back.
+                if queued_since.elapsed() > std::time::Duration::from_secs(30)
+                    && !job::server_present(pool).await.unwrap_or(false)
+                    && job::withdraw(pool, storage, id).await?
+                {
+                    println!("No server took import job {id}; withdrawn.");
+                    return Ok(None);
+                }
+            }
+            JobState::Running => {
+                if current.progress != shown_progress
+                    && last_shown.elapsed() >= std::time::Duration::from_secs(5)
+                {
+                    println!("  ... line {}", current.progress);
+                    shown_progress = current.progress;
+                    last_shown = std::time::Instant::now();
+                }
+            }
+            JobState::Succeeded if current.finished => {
+                return current
+                    .report
+                    .map(Some)
+                    .ok_or_else(|| anyhow::anyhow!("import job {id} succeeded with no report"));
+            }
+            JobState::Succeeded => {}
+            JobState::Failed => {
+                let message = current
+                    .error
+                    .unwrap_or_else(|| "the import failed".to_string());
+                return Err(match current.error_line {
+                    Some(line) => import::ImportFailed {
+                        line: usize::try_from(line).unwrap_or_default(),
+                        message,
+                    }
+                    .into(),
+                    None => anyhow::anyhow!("{message} (nothing was imported)"),
+                });
+            }
+        }
+    }
+}
+
+/// What `trovato import` prints for a finished import, from either path.
+fn print_import_report(name: &str, report: &import::ImportReport) {
+    let verb = if report.dry_run {
+        "Would import"
+    } else {
+        "Imported"
+    };
     println!("{verb} {} records from {name}:", report.records);
     for line in report.lines() {
         println!("{line}");
@@ -2111,7 +2366,7 @@ async fn run_import_command(file: &std::path::Path, dry_run: bool) -> Result<()>
     println!(
         "{} change(s){}.",
         report.changes(),
-        if dry_run { ", none written" } else { "" }
+        if report.dry_run { ", none written" } else { "" }
     );
     if let Some(note) = &report.cache_note {
         println!("{note}");
@@ -2119,7 +2374,6 @@ async fn run_import_command(file: &std::path::Path, dry_run: bool) -> Result<()>
     for warning in &report.file_cleanup_warnings {
         println!("Warning: {warning}");
     }
-    Ok(())
 }
 
 /// `trovato item`: an operator acting directly on an item, the same database

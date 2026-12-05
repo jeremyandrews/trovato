@@ -12,7 +12,8 @@ use uuid::Uuid;
 
 use super::record::{ItemRecord, RevisionRecord};
 use super::{
-    Outcome, Run, require_flag, require_id, require_language, require_order, require_user,
+    Outcome, Run, SiteTable, refuse_other_site, require_flag, require_id, require_language,
+    require_order, require_user,
 };
 use crate::content::file_refs::{self, FileReferences};
 use crate::models::Item;
@@ -35,14 +36,21 @@ fn check_comment_mode(value: Option<&str>) -> Result<Option<String>> {
     }
 }
 
-/// The stored item `id`, locked for the rest of the import.
+/// The stored item `id` of the run's site, locked for the rest of the
+/// import. An id another site holds fails ([`refuse_other_site`]).
 async fn stored_item(run: &mut Run<'_>, id: Uuid) -> Result<Option<Item>> {
-    let sql = format!("SELECT {ITEM_COLUMNS} FROM item WHERE id = $1 FOR UPDATE");
-    sqlx::query_as::<_, Item>(sqlx::AssertSqlSafe(sql))
+    let sql =
+        format!("SELECT {ITEM_COLUMNS} FROM item WHERE id = $1 AND tenant_id = $2 FOR UPDATE");
+    let stored = sqlx::query_as::<_, Item>(sqlx::AssertSqlSafe(sql))
         .bind(id)
+        .bind(run.tenant)
         .fetch_optional(&mut *run.tx)
         .await
-        .context("failed to look up the item")
+        .context("failed to look up the item")?;
+    if stored.is_none() {
+        refuse_other_site(run, SiteTable::Item, id).await?;
+    }
+    Ok(stored)
 }
 
 /// Whether a revision `id` is stored, of any item.
@@ -260,9 +268,9 @@ pub(crate) async fn import_item(run: &mut Run<'_>, r: ItemRecord) -> Result<Outc
         // named: the default one, or Live if none is marked.
         sqlx::query(
             "INSERT INTO item (id, current_revision_id, type, title, author_id, status, created, \
-             changed, promote, sticky, fields, stage_id, language, item_group_id) \
+             changed, promote, sticky, fields, stage_id, language, item_group_id, tenant_id) \
              VALUES ($1, NULL, $2, $3, $4, $5, $6, $7, $8, $9, $10, \
-             COALESCE((SELECT tag_id FROM stage_config WHERE is_default), $11), $12, $1)",
+             COALESCE((SELECT tag_id FROM stage_config WHERE is_default), $11), $12, $1, $13)",
         )
         .bind(r.id)
         .bind(&r.item_type)
@@ -276,6 +284,7 @@ pub(crate) async fn import_item(run: &mut Run<'_>, r: ItemRecord) -> Result<Outc
         .bind(&fields)
         .bind(LIVE_STAGE_ID)
         .bind(&language)
+        .bind(run.tenant)
         .execute(&mut *run.tx)
         .await
         .context("failed to insert the item")?;
@@ -283,8 +292,8 @@ pub(crate) async fn import_item(run: &mut Run<'_>, r: ItemRecord) -> Result<Outc
 
     let log_default;
     sqlx::query(
-        "INSERT INTO item_revision (id, item_id, author_id, title, status, fields, created, log) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+        "INSERT INTO item_revision (id, item_id, author_id, title, status, fields, created, log, \
+         tenant_id) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
     )
     .bind(revision_id)
     .bind(r.id)
@@ -301,6 +310,7 @@ pub(crate) async fn import_item(run: &mut Run<'_>, r: ItemRecord) -> Result<Outc
         }
         (None, None) => stored.is_none().then_some("Initial revision"),
     })
+    .bind(run.tenant)
     .execute(&mut *run.tx)
     .await
     .context("failed to insert the revision")?;
@@ -467,12 +477,16 @@ pub(crate) async fn import_revision(run: &mut Run<'_>, r: RevisionRecord) -> Res
     };
     let stored: Option<StoredRevision> = sqlx::query_as(
         "SELECT item_id, author_id, title, status, fields, created, log \
-         FROM item_revision WHERE id = $1",
+         FROM item_revision WHERE id = $1 AND tenant_id = $2",
     )
     .bind(r.id)
+    .bind(run.tenant)
     .fetch_optional(&mut *run.tx)
     .await
     .context("failed to look up the revision")?;
+    if stored.is_none() {
+        refuse_other_site(run, SiteTable::Revision, r.id).await?;
+    }
     if let Some(stored) = stored {
         if stored == wanted {
             return Ok(Outcome::Unchanged);
@@ -510,8 +524,8 @@ pub(crate) async fn import_revision(run: &mut Run<'_>, r: RevisionRecord) -> Res
     check_fields(run, &item.item_type, &mut fields, None).await?;
 
     sqlx::query(
-        "INSERT INTO item_revision (id, item_id, author_id, title, status, fields, created, log) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+        "INSERT INTO item_revision (id, item_id, author_id, title, status, fields, created, log, \
+         tenant_id) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
     )
     .bind(r.id)
     .bind(r.item_id)
@@ -521,6 +535,7 @@ pub(crate) async fn import_revision(run: &mut Run<'_>, r: RevisionRecord) -> Res
     .bind(&fields)
     .bind(r.created)
     .bind(&r.log)
+    .bind(run.tenant)
     .execute(&mut *run.tx)
     .await
     .context("failed to insert the revision")?;

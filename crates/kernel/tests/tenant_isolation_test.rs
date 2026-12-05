@@ -4347,3 +4347,242 @@ fn a_blog_reads_an_inherited_setting_in_one_statement() {
         );
     });
 }
+
+/// Run queued import jobs, as a server does, until `id` has finished.
+async fn finish_import_job(app: &TestApp, id: Uuid) -> trovato_kernel::import::job::Job {
+    use trovato_kernel::import::job;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    loop {
+        let current = job::load(&app.db, id).await.unwrap().expect("the job");
+        if current.finished {
+            return current;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "import job {id} never finished: {current:?}"
+        );
+        if job::run_next(&app.state, "tenant-isolation-test")
+            .await
+            .unwrap()
+            .is_none()
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    }
+}
+
+/// An import job for blog A (B458) runs in A's scope: it writes A's rows,
+/// and a record naming B's item, comment, alias, a file path or tile machine
+/// name B holds, or an account fails, with nothing written, B's rows as they
+/// were and no id of B's the record did not name in the message.
+#[test]
+fn an_import_job_for_one_blog_cannot_reach_another_blogs_rows() {
+    use trovato_kernel::import::job::{self, JobState};
+
+    run_test(async {
+        let app = host_app();
+        let _turn = CACHE_TURN.read().await;
+        ensure_item_type(app).await;
+        let (admin, _) = admin_on(app, NETWORK_HOST).await;
+        let (_, tenant_a) = seed_blog(app, "b458-job-a", admin).await;
+        let (_, tenant_b) = seed_blog(app, "b458-job-b", admin).await;
+        let m = Uuid::now_v7().simple().to_string()[16..].to_string();
+        let title_b = format!("B458 B's own {m}");
+        let item_b = item_on(app, tenant_b, &title_b, admin, json!({}))
+            .await
+            .expect("B's item");
+        let alias_b = tenant_scope::scope(
+            scope_of(tenant_b),
+            UrlAlias::create(
+                &app.db,
+                CreateUrlAlias {
+                    source: format!("/item/{item_b}"),
+                    alias: format!("/b458-b-own-{m}"),
+                    language: Some("en".to_string()),
+                    stage_id: Some(LIVE_STAGE_ID),
+                },
+            ),
+        )
+        .await
+        .expect("B's alias");
+        // A file and a tile of B's, whose path and machine name a record for
+        // A then claims.
+        let file_b = file_on(app, tenant_b, admin, "b458-b-file.txt").await;
+        let (tile_b, tile_name_b) = (Uuid::now_v7(), format!("b458_b_tile_{m}"));
+        tenant_scope::scope(
+            scope_of(tenant_b),
+            trovato_kernel::import::import(
+                &app.state,
+                format!(
+                    "{}\n",
+                    json!({"type": "tile", "id": tile_b, "machine_name": tile_name_b,
+                           "label": "B458 B's tile", "region": "sidebar_first",
+                           "config": {"body": "<p>B</p>", "format": "filtered_html"},
+                           "created": 1_388_534_400, "changed": 1_388_534_400})
+                )
+                .as_bytes(),
+                false,
+            ),
+        )
+        .await
+        .expect("B's tile");
+        let mut failures = Vec::new();
+
+        let run = |lines: Vec<serde_json::Value>| async move {
+            let text: String = lines.iter().map(|l| format!("{l}\n")).collect();
+            let storage = app.state.files().storage().clone();
+            let id = job::enqueue(
+                &app.db,
+                storage.as_ref(),
+                tenant_a,
+                "tenant-isolation.ndjson",
+                text.as_bytes(),
+                false,
+            )
+            .await
+            .expect("queue");
+            let db = app.db.clone();
+            defer_cleanup(move || async move {
+                let _ = storage.delete(&job::upload_uri(id)).await;
+                let _ = sqlx::query("DELETE FROM import_job WHERE id = $1")
+                    .bind(id)
+                    .execute(&db)
+                    .await;
+            });
+            finish_import_job(app, id).await
+        };
+        let item = |id: Uuid, title: &str| {
+            json!({"type": "item", "id": id, "item_type": ITEM_TYPE, "title": title,
+                   "author_id": admin, "created": 1_388_534_400, "changed": FUTURE + 1})
+        };
+
+        // A's own new item: stored on A, revision included.
+        let item_a = Uuid::now_v7();
+        let done = run(vec![item(item_a, &format!("B458 A's own {m}"))]).await;
+        if done.state != JobState::Succeeded {
+            failures.push(format!("A's own item: {done:?}"));
+        }
+        for sql in [
+            "SELECT tenant_id FROM item WHERE id = $1",
+            "SELECT tenant_id FROM item_revision WHERE item_id = $1 LIMIT 1",
+        ] {
+            let stored = stored_tenant(app, sql, item_a).await;
+            if stored != Some(tenant_a) {
+                failures.push(format!("{sql}: {stored:?}, expected A {tenant_a}"));
+            }
+        }
+
+        // Records naming B's rows, or an account: each refused, nothing
+        // written, and no id of B's that the record did not name given away.
+        let refused = [
+            (
+                "B's item changed",
+                vec![item(item_b, &format!("hijacked {m}"))],
+                "another site",
+                None,
+            ),
+            (
+                "a comment on B's item",
+                vec![
+                    json!({"type": "comment", "id": Uuid::now_v7(), "item_id": item_b,
+                            "author_id": admin, "subject": "x", "body": "<p>x</p>",
+                            "created": 1_388_534_400, "changed": 1_388_534_400}),
+                ],
+                "another site",
+                None,
+            ),
+            (
+                "B's item deleted",
+                vec![json!({"type": "delete", "kind": "item", "id": item_b})],
+                "another site",
+                None,
+            ),
+            (
+                "B's alias deleted",
+                vec![json!({"type": "delete", "kind": "alias", "id": alias_b.id})],
+                "another site",
+                None,
+            ),
+            (
+                "B's file's path",
+                vec![
+                    json!({"type": "file", "id": Uuid::now_v7(), "owner_id": admin,
+                            "path": file_b.uri.trim_start_matches("local://"),
+                            "filename": "b458.txt", "mime_type": "text/plain",
+                            "created": 1_388_534_400}),
+                ],
+                "another site",
+                Some(file_b.id),
+            ),
+            (
+                "B's tile's machine name",
+                vec![
+                    json!({"type": "tile", "id": Uuid::now_v7(), "machine_name": tile_name_b,
+                            "label": "B458 A's tile", "region": "sidebar_first",
+                            "config": {"body": "<p>A</p>", "format": "filtered_html"},
+                            "created": 1_388_534_400, "changed": 1_388_534_400}),
+                ],
+                "another site",
+                Some(tile_b),
+            ),
+            (
+                "an account",
+                vec![
+                    json!({"type": "user", "id": Uuid::now_v7(), "name": format!("b458_{m}"),
+                            "mail": format!("b458_{m}@example.com"), "created": 1_388_534_400}),
+                ],
+                "whole network",
+                None,
+            ),
+        ];
+        for (what, lines, says, hidden) in refused {
+            let created = Uuid::now_v7();
+            let mut lines = lines;
+            lines.insert(0, item(created, &format!("B458 rolled back {m}")));
+            let done = run(lines).await;
+            let error = done.error.clone().unwrap_or_default();
+            if done.state != JobState::Failed || !error.contains(says) {
+                failures.push(format!(
+                    "{what}: expected a refusal naming '{says}', got {done:?}"
+                ));
+            }
+            if let Some(hidden) = hidden
+                && error.contains(&hidden.to_string())
+            {
+                failures.push(format!(
+                    "{what}: the refusal names B's row {hidden}: {error}"
+                ));
+            }
+            if stored_tenant(app, "SELECT tenant_id FROM item WHERE id = $1", created)
+                .await
+                .is_some()
+            {
+                failures.push(format!("{what}: the job's earlier line was written"));
+            }
+        }
+        let title_now: Option<String> = sqlx::query_scalar("SELECT title FROM item WHERE id = $1")
+            .bind(item_b)
+            .fetch_optional(&app.db)
+            .await
+            .expect("B's item");
+        if title_now.as_deref() != Some(title_b.as_str()) {
+            failures.push(format!("B's item is now {title_now:?}"));
+        }
+        if stored_tenant(
+            app,
+            "SELECT tenant_id FROM url_alias WHERE id = $1",
+            alias_b.id,
+        )
+        .await
+            != Some(tenant_b)
+        {
+            failures.push("B's alias is gone".to_string());
+        }
+        assert!(
+            failures.is_empty(),
+            "{} row(s) failed:\n{}",
+            failures.len(),
+            failures.join("\n")
+        );
+    });
+}

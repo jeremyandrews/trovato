@@ -174,6 +174,9 @@ const PROTECTED_TABLES: &[&str] = &[
     "api_tokens",
     "email_verification_tokens",
     "form_state_cache",
+    // Queued imports (B458): a row here is an import the server runs as the
+    // operator, with the migration power of choosing ids and dates.
+    "import_job",
     "oauth_client",
     "password_reset_tokens",
     "plugin_migration",

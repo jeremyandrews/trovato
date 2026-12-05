@@ -82,9 +82,25 @@ impl StoredUser {
     }
 }
 
+/// Refuse an account record in a run for one blog. Accounts are the whole
+/// network's, not one blog's (`users` has no `tenant_id`): a job for blog A
+/// that could create, change or delete an account could change one blog B's
+/// people sign in with. Accounts are imported in a run for the network's own
+/// site, the default tenant, which is what `trovato import` is without a blog.
+fn require_network(run: &Run<'_>) -> Result<()> {
+    if run.tenant != crate::models::tenant::DEFAULT_TENANT_ID {
+        anyhow::bail!(
+            "accounts belong to the whole network, not one blog; import user records for the \
+             network's own site"
+        );
+    }
+    Ok(())
+}
+
 /// Import one `user` record.
 pub(crate) async fn import_user(run: &mut Run<'_>, r: UserRecord) -> Result<Outcome> {
     require_id(r.id, "id")?;
+    require_network(run)?;
     let name = r.name.trim().to_string();
     let mail = r.mail.trim().to_string();
     let display_name = r.display_name.trim().to_string();
@@ -294,6 +310,7 @@ pub(crate) async fn import_user(run: &mut Run<'_>, r: UserRecord) -> Result<Outc
 /// is idempotent.
 pub(crate) async fn delete_user(run: &mut Run<'_>, id: Uuid) -> Result<Outcome> {
     require_id(id, "id")?;
+    require_network(run)?;
     let stored: Option<(bool, i16)> =
         sqlx::query_as("SELECT is_admin, status FROM users WHERE id = $1 FOR UPDATE")
             .bind(id)
