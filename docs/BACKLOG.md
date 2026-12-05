@@ -15,7 +15,7 @@ Trovato.
 A line number is where the thing is at `d3f4cd7`; the source documents' own line
 numbers are often stale and are not repeated.
 
-In short: 123 distinct findings, 91 of them open, and 24 proposed as blocking the
+In short: 123 distinct findings, 89 of them open, and 24 proposed as blocking the
 1.0 tag, plus 25 marked as a Ritrovo gate by the ruling of 2026-09-17. The [Tally](#tally) lists them and [Why these block 1.0](#why-these-block-10)
 argues each.
 
@@ -624,15 +624,15 @@ row.
 
 ## Tally
 
-123 distinct findings after merging duplicates. By status: 83 open, 5 partly fixed
-(BL-03, BL-06, BL-07, BL-21, BL-25), 32 fixed, 2 that do not reproduce, and 1 decided
-(BL-109). By class: 24 proposed to block 1.0, 33 to ship in 1.0.x, 33 to wait until
-after 1.0, and 33 closed. The two partitions cross at three rows: of the two that do
+123 distinct findings after merging duplicates. By status: 82 open, 5 partly fixed
+(BL-03, BL-06, BL-07, BL-21, BL-25), 33 fixed, 2 that do not reproduce, and 1 decided
+(BL-109). By class: 24 proposed to block 1.0, 33 to ship in 1.0.x, 32 to wait until
+after 1.0, and 34 closed. The two partitions cross at three rows: of the two that do
 not reproduce, BL-14 is closed and BL-71 stays in 1.0.x until two consecutive runs
 on one database confirm it; and BL-02 is fixed in the kernel and stays in 1.0 for
-the SDK half its row names. So the 33 closed are 29 of the first 30 fixed, BL-14,
+the SDK half its row names. So the 34 closed are 30 of the first 31 fixed, BL-14,
 BL-109, BL-82 and BL-83 (the two latter fixed by B358, see below). Everything not
-closed — 90 rows — is what "open" means in the paragraph
+closed — 89 rows — is what "open" means in the paragraph
 above, and the five partly fixed rows are inside it, each one open on the half its
 row names.
 
