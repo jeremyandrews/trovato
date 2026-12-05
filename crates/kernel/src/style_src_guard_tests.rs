@@ -19,6 +19,8 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::style_src_scan::{NonceContext, blocked_style};
+
 fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../..")
@@ -44,96 +46,144 @@ fn is_allowed(relative: &str, allowlist: &[String]) -> bool {
     allowlist.iter().any(|prefix| relative.starts_with(prefix))
 }
 
-/// Every file under `root` (relative to the repository root) whose name ends
-/// in one of `extensions`.
-fn files_under(root: &str, extensions: &[&str]) -> Vec<(String, String)> {
-    fn walk(dir: &Path, root_len: usize, extensions: &[&str], out: &mut Vec<(String, String)>) {
-        let Ok(entries) = std::fs::read_dir(dir) else {
-            return;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_dir() {
-                walk(&path, root_len, extensions, out);
-                continue;
-            }
-            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-                continue;
-            };
-            if !extensions.iter().any(|ext| name.ends_with(ext)) {
-                continue;
-            }
-            let relative = path.to_string_lossy()[root_len..]
-                .trim_start_matches('/')
-                .replace('\\', "/");
-            let content = std::fs::read_to_string(&path)
-                .unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
-            out.push((relative, content));
-        }
-    }
-
-    let full_root = repo_root().join(root);
-    let root_len = repo_root().to_string_lossy().len();
-    let mut out = Vec::new();
-    if full_root.is_dir() {
-        walk(&full_root, root_len, extensions, &mut out);
-    }
-    out
+/// What a scan covered and what it found.
+#[derive(Default)]
+struct Scan {
+    failures: Vec<String>,
+    files: usize,
 }
 
-/// A `style=` attribute, or a `<style>` element with no `nonce="..."`.
-fn blocked_style(content: &str) -> Vec<String> {
-    let mut findings = Vec::new();
-    if content.contains("style=\"") {
-        findings.push("a style= attribute".to_string());
-    }
-    for (start, _) in content.match_indices("<style") {
-        let tag_end = content[start..]
-            .find('>')
-            .map(|i| start + i)
-            .unwrap_or(content.len());
-        let tag = &content[start..tag_end];
-        if !tag.contains("nonce=") {
-            findings.push(format!("an un-nonced <style>: {tag}"));
+/// Scans every file under `dir` whose name ends in one of `extensions`, one
+/// file at a time (so memory is bounded by the largest file, not the tree).
+/// A path on the allow list is skipped before it is read. A directory or
+/// file that cannot be read is a failure naming its path: a silent skip
+/// would let the guard pass over part of the tree it promises to cover.
+fn scan_dir(dir: &Path, root: &Path, extensions: &[&str], allow: &[String], scan: &mut Scan) {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) => {
+            scan.failures
+                .push(format!("{}: cannot read directory: {e}", dir.display()));
+            return;
+        }
+    };
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(e) => {
+                scan.failures
+                    .push(format!("{}: cannot list an entry: {e}", dir.display()));
+                continue;
+            }
+        };
+        let path = entry.path();
+        let relative = path
+            .strip_prefix(root)
+            .expect("under the repository root")
+            .to_string_lossy()
+            .replace('\\', "/");
+        let is_dir = match entry.file_type() {
+            Ok(t) => t.is_dir(),
+            Err(e) => {
+                scan.failures.push(format!("{relative}: cannot stat: {e}"));
+                continue;
+            }
+        };
+        if is_dir {
+            if !is_allowed(&format!("{relative}/"), allow) {
+                scan_dir(&path, root, extensions, allow, scan);
+            }
+            continue;
+        }
+        if !extensions.iter().any(|ext| relative.ends_with(ext)) || is_allowed(&relative, allow) {
+            continue;
+        }
+        match std::fs::read_to_string(&path) {
+            Ok(content) => {
+                scan.files += 1;
+                for finding in blocked_style(&content, &NonceContext::StaticSource) {
+                    scan.failures.push(format!("{relative}: {finding}"));
+                }
+            }
+            Err(e) => scan.failures.push(format!("{relative}: cannot read: {e}")),
         }
     }
-    findings
+}
+
+/// Scans a root that must exist.
+fn scan_root(relative: &str, extensions: &[&str], allow: &[String], scan: &mut Scan) {
+    let root = repo_root();
+    let dir = root.join(relative);
+    if !dir.is_dir() {
+        scan.failures
+            .push(format!("{relative}: required scan root is missing"));
+        return;
+    }
+    scan_dir(&dir, &root, extensions, allow, scan);
 }
 
 #[test]
 fn templates_and_scripts_carry_no_blocked_style() {
-    let allowlist = allowlist();
-    let mut failures = Vec::new();
+    let allow = allowlist();
+    let mut scan = Scan::default();
 
-    let mut candidates = files_under("templates", &[".html"]);
-    candidates.extend(
-        files_under("plugins", &[".html"])
-            .into_iter()
-            .filter(|(relative, _)| {
-                // Only a plugin's own templates/ directory, matching
-                // `plugins/*/templates/` (`relative` is rooted at the repository
-                // root: `plugins/<name>/templates/...`).
-                relative
-                    .split('/')
-                    .nth(2)
-                    .is_some_and(|segment| segment == "templates")
-            }),
-    );
-    candidates.extend(files_under("static/js", &[".js"]));
+    scan_root("templates", &[".html"], &allow, &mut scan);
+    scan_root("static/js", &[".js"], &allow, &mut scan);
 
-    for (relative, content) in candidates {
-        if is_allowed(&relative, &allowlist) {
-            continue;
+    // Only each plugin's own templates/ directory, `plugins/*/templates/`:
+    // the rest of a plugin (an editor's installed dependencies, say) is
+    // never walked.
+    let plugins = repo_root().join("plugins");
+    match std::fs::read_dir(&plugins) {
+        Ok(entries) => {
+            for entry in entries.flatten() {
+                let templates = entry.path().join("templates");
+                if templates.is_dir() {
+                    scan_dir(&templates, &repo_root(), &[".html"], &allow, &mut scan);
+                }
+            }
         }
-        for finding in blocked_style(&content) {
-            failures.push(format!("{relative}: {finding}"));
-        }
+        Err(e) => scan
+            .failures
+            .push(format!("plugins: cannot read directory: {e}")),
     }
 
     assert!(
-        failures.is_empty(),
+        scan.files > 100,
+        "the guard scanned only {} files; the tree it promises to cover is missing",
+        scan.files
+    );
+    assert!(
+        scan.failures.is_empty(),
         "style-src carries no 'unsafe-inline' (BL-68); these were dropped \
          silently by a browser enforcing it:\n{}",
-        failures.join("\n")
+        scan.failures.join("\n")
     );
+}
+
+#[test]
+fn an_unreadable_directory_is_a_failure_naming_its_path() {
+    let root = std::env::temp_dir().join(format!("style_guard_{}", std::process::id()));
+    let missing = root.join("nope");
+    std::fs::create_dir_all(&root).unwrap();
+    let mut scan = Scan::default();
+    scan_dir(&missing, &root, &[".html"], &[], &mut scan);
+    std::fs::remove_dir_all(&root).unwrap();
+    assert_eq!(scan.failures.len(), 1, "{:?}", scan.failures);
+    assert!(scan.failures[0].contains("nope"), "{:?}", scan.failures);
+}
+
+#[test]
+fn an_allow_listed_directory_is_skipped_unread() {
+    let root = std::env::temp_dir().join(format!("style_guard_allow_{}", std::process::id()));
+    let mail = root.join("email");
+    std::fs::create_dir_all(&mail).unwrap();
+    std::fs::write(mail.join("a.html"), r#"<p style="color:red">"#).unwrap();
+    std::fs::write(root.join("b.html"), r#"<p style='color:red'>"#).unwrap();
+    let mut scan = Scan::default();
+    scan_dir(&root, &root, &[".html"], &["email/".to_string()], &mut scan);
+    std::fs::remove_dir_all(&root).unwrap();
+    assert_eq!(scan.files, 1);
+    assert_eq!(scan.failures.len(), 1, "{:?}", scan.failures);
+    assert!(scan.failures[0].starts_with("b.html"));
 }

@@ -879,7 +879,7 @@ or markup a plugin's JavaScript inserts — rather than running it. Nothing
 refuses to load and nothing errors: the element or attribute that carried the
 style renders without it, visually degraded, exactly as an inline script
 already degrades under `script-src` (BL-08). The stock templates, the stock
-JavaScript, and the installer and fallback-error pages that render outside the
+JavaScript, and the installer, fallback-error and group pages that render outside the
 theme engine carry no `style=` of their own any more, their declarations
 having moved to the stylesheet for their area, a `data-*` attribute plus a
 stylesheet rule, or a CSSOM assignment (`el.style.foo = ...`, which this

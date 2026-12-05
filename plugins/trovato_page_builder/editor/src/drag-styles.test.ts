@@ -13,7 +13,8 @@ const css = readFileSync(resolve(__dirname, "editor.css"), "utf8");
 
 describe("the drag cursor and selection-suppression rules", () => {
   it("key off Puck's own data-puck-dragging attribute, not an injected style", () => {
-    expect(css).toMatch(/\[data-puck-dragging\][^{]*\{[^}]*cursor:\s*grabbing\s*!important/);
+    // Descendants carry their own `cursor: grab`, which beats an inherited cursor.
+    expect(css).toMatch(/\[data-puck-dragging\] \*[^{]*\{[^}]*cursor:\s*grabbing\s*!important/);
     expect(css).toMatch(/\[data-puck-dragging\][^{]*\{[^}]*user-select:\s*none\s*!important/);
   });
 });
