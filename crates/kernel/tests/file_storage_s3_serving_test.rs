@@ -932,9 +932,21 @@ fn account_deletion_removes_owned_s3_bytes() {
     run_test(async {
         let f = fixture().expect("the S3 fixture supplies an in-process store");
         let owner = create_user(&f.app).await;
-        let (uri, _) = upload(&f.app, owner, "account-notes.txt", "text/plain", BODY).await;
+        let (uri, path) = upload(
+            &f.app,
+            owner,
+            "account-picture.png",
+            "image/png",
+            &png_bytes(),
+        )
+        .await;
+        item_referencing(&f.app, "Account picture", 1, &uri).await;
+        let response = get(&f.app, &format!("/files/styles/w8/{path}"), None).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let derivative = format!("local://styles/w8/{path}");
         let storage = other_server(f);
         assert!(storage.exists(&uri).await.unwrap());
+        assert!(storage.exists(&derivative).await.unwrap());
         assert!(
             f.app
                 .state
@@ -948,6 +960,7 @@ fn account_deletion_removes_owned_s3_bytes() {
                 .unwrap()
         );
         assert!(!storage.exists(&uri).await.unwrap());
+        assert!(!storage.exists(&derivative).await.unwrap());
         let remaining: i64 =
             sqlx::query_scalar("SELECT count(*) FROM pending_file_erasure WHERE uri=$1")
                 .bind(&uri)
