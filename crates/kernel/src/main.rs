@@ -1016,12 +1016,13 @@ async fn run_server(log_receiver: system_log::SystemLogReceiver) -> Result<()> {
         if state.runtime().cron_key.is_none() {
             if scheduler_config.enabled() {
                 info!(
-                    "CRON_KEY is not set: HTTP cron is disabled; the built-in scheduler runs cron"
+                    "CRON_KEY has no usable value: HTTP cron is disabled; the built-in scheduler runs cron"
                 );
             } else {
                 tracing::warn!(
-                    "CRON_KEY is not set: HTTP cron is disabled, and the built-in cron scheduler is \
-                     off too, so cron never runs. Set CRON_KEY or CRON_INTERVAL_SECS"
+                    "CRON_KEY is unset, empty or the retired example value: HTTP cron is disabled, \
+                     and the built-in cron scheduler is off too, so cron only runs from the admin \
+                     reports page. Set CRON_KEY or CRON_INTERVAL_SECS"
                 );
             }
         }
