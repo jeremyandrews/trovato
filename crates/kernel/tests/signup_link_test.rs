@@ -17,8 +17,10 @@ use trovato_kernel::models::{RegistrationMode, SiteConfig};
 /// The registration setting is one row shared by every test here.
 static REGISTRATION: Mutex<()> = Mutex::const_new(());
 
-/// Set the mode, and put both registration settings back when the test ends.
-async fn set_registration(app: &TestApp, mode: RegistrationMode) {
+/// Put both registration settings back when the test ends. Called once, before
+/// the test changes the mode: a second call would save the first change as the
+/// original.
+async fn restore_registration_on_exit(app: &TestApp) {
     let mut saved = Vec::new();
     for key in ["user_registration", "allow_user_registration"] {
         saved.push((key, SiteConfig::get(&app.db, key).await.ok().flatten()));
@@ -36,7 +38,6 @@ async fn set_registration(app: &TestApp, mode: RegistrationMode) {
             }
         }
     });
-    mode.save(&app.db).await.unwrap();
 }
 
 async fn page(app: &TestApp, path: &str) -> (StatusCode, String) {
@@ -63,9 +64,11 @@ async fn page(app: &TestApp, path: &str) -> (StatusCode, String) {
 #[test]
 fn the_login_page_has_no_sign_up_link_while_registration_is_closed() {
     run_test(async {
-        let _one = REGISTRATION.lock().await;
+        // Held until the cleanup has restored the setting, not just the body.
+        common::hold_until_cleanup(REGISTRATION.lock().await);
         let app = shared_app().await;
-        set_registration(app, RegistrationMode::AdminOnly).await;
+        restore_registration_on_exit(app).await;
+        RegistrationMode::AdminOnly.save(&app.db).await.unwrap();
 
         for path in ["/user/login", "/it/user/login"] {
             let (status, body) = page(app, path).await;
@@ -84,10 +87,12 @@ fn the_login_page_has_no_sign_up_link_while_registration_is_closed() {
 #[test]
 fn the_login_page_links_to_sign_up_in_each_open_mode_with_the_language_prefix() {
     run_test(async {
-        let _one = REGISTRATION.lock().await;
+        // Held until the cleanup has restored the setting, not just the body.
+        common::hold_until_cleanup(REGISTRATION.lock().await);
         let app = shared_app().await;
+        restore_registration_on_exit(app).await;
         for mode in [RegistrationMode::Open, RegistrationMode::Approval] {
-            set_registration(app, mode).await;
+            mode.save(&app.db).await.unwrap();
             let (status, body) = page(app, "/user/login").await;
             assert_eq!(status, StatusCode::OK);
             assert!(
@@ -107,15 +112,17 @@ fn the_login_page_links_to_sign_up_in_each_open_mode_with_the_language_prefix() 
 #[test]
 fn a_failed_verification_offers_registering_again_only_while_sign_up_is_open() {
     run_test(async {
-        let _one = REGISTRATION.lock().await;
+        // Held until the cleanup has restored the setting, not just the body.
+        common::hold_until_cleanup(REGISTRATION.lock().await);
         let app = shared_app().await;
+        restore_registration_on_exit(app).await;
 
-        set_registration(app, RegistrationMode::AdminOnly).await;
+        RegistrationMode::AdminOnly.save(&app.db).await.unwrap();
         let (_, body) = page(app, "/user/verify/b376-no-such-token").await;
         assert!(body.contains("Verification Failed"), "{body}");
         assert!(!body.contains("/user/register"), "{body}");
 
-        set_registration(app, RegistrationMode::Open).await;
+        RegistrationMode::Open.save(&app.db).await.unwrap();
         let (_, body) = page(app, "/user/verify/b376-no-such-token").await;
         assert!(body.contains("Verification Failed"), "{body}");
         assert!(body.contains("href=\"/user/register\""), "{body}");
