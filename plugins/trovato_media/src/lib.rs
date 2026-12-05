@@ -39,8 +39,10 @@ pub fn tap_item_access(input: ItemAccessInput) -> AccessResult {
     // visitor's id is the nil uuid, which is also the author of every media
     // item written without one (config import, the CLI), so comparing ids
     // alone granted every such draft, and its file, to anonymous visitors.
+    // The explicit unpublished grant: the author's own drafts too, which a
+    // plain Grant does not open (B411).
     if input.user_authenticated && input.user_id == input.author_id {
-        return AccessResult::Grant;
+        return AccessResult::GrantUnpublished;
     }
     AccessResult::Neutral
 }
@@ -101,6 +103,8 @@ mod tests {
             user_permissions: vec![],
             stage_id: None,
             stage_machine_name: None,
+            status: Some(0),
+            fields: Default::default(),
         }
     }
 
@@ -108,7 +112,10 @@ mod tests {
     fn access_grant_for_author() {
         let author = Uuid::nil();
         let input = access_input("media", "edit", author, author);
-        assert_eq!(__inner_tap_item_access(input), AccessResult::Grant);
+        assert_eq!(
+            __inner_tap_item_access(input),
+            AccessResult::GrantUnpublished
+        );
     }
 
     #[test]

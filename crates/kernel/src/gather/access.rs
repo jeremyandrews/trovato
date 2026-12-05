@@ -32,6 +32,13 @@ use uuid::Uuid;
 /// list. `type` is the item-type column (`Item`'s `#[sqlx(rename = "type")]`).
 pub(crate) const ACCESS_COLUMNS: [&str; 5] = ["id", "type", "status", "author_id", "stage_id"];
 
+/// The column an item row carries the fields `tap_item_access` plugins
+/// declared in, when any are declared (B411): the declared keys of the
+/// fields the row shows (a stage's pending revision included), or null for
+/// a type with none declared. The access pass reads it into the rebuilt
+/// item; it is removed from every row before the row is returned.
+pub(crate) const ACCESS_FIELDS_COLUMN: &str = "_access_fields";
+
 /// Tuning for the D-26 over-fetch / geometric-backfill loop.
 ///
 /// These were `LazyLock` statics reading the environment on first use, which made
@@ -184,8 +191,9 @@ fn parse_uuid(obj: &serde_json::Map<String, serde_json::Value>, key: &str) -> Op
 
 /// Reconstruct the access-relevant slice of an [`Item`] from a projected gather
 /// row (`row_to_json` output). Only the fields [`crate::content::ItemService::check_access`]
-/// reads are populated (id, type, author_id, status, stage_id); the rest carry
-/// harmless defaults. Returns `None` if the row lacks a parseable `id` or `type`
+/// reads are populated (id, type, author_id, status, stage_id, and the
+/// declared access fields from [`ACCESS_FIELDS_COLUMN`] when the row carries
+/// them); the rest carry harmless defaults. Returns `None` if the row lacks a parseable `id` or `type`
 /// — such a row cannot be access-checked and the caller must drop it (deny).
 pub(crate) fn access_item_from_row(row: &serde_json::Value) -> Option<Item> {
     let obj = row.as_object()?;
@@ -212,7 +220,13 @@ pub(crate) fn access_item_from_row(row: &serde_json::Value) -> Option<Item> {
         changed: 0,
         promote: 0,
         sticky: 0,
-        fields: serde_json::Value::Null,
+        // The plugins' declared fields alone, as the row shows them; the
+        // check sends each plugin its own of these.
+        fields: obj
+            .get(ACCESS_FIELDS_COLUMN)
+            .filter(|v| v.is_object())
+            .cloned()
+            .unwrap_or(serde_json::Value::Null),
         stage_id,
         language: "en".to_string(),
         item_group_id: Uuid::nil(),

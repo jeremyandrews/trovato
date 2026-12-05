@@ -5785,6 +5785,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "test_item_access_facts"
+version = "0.106.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "trovato-sdk",
+]
+
+[[package]]
 name = "test_item_background"
 version = "0.106.0"
 dependencies = [
