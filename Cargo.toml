@@ -323,6 +323,9 @@ opt-level = 3
 opt-level = 3
 [profile.dev.package.miniz_oxide]
 opt-level = 3
+# The ZIP export selects this flate2 backend for the workspace.
+[profile.dev.package.zlib-rs]
+opt-level = 3
 [profile.dev.package.sha1]
 opt-level = 3
 [profile.dev.package.minicbor]
