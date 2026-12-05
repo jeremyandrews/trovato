@@ -5925,6 +5925,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "test_text_translate"
+version = "0.106.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "trovato-sdk",
+]
+
+[[package]]
 name = "test_timer"
 version = "0.106.0"
 dependencies = [
