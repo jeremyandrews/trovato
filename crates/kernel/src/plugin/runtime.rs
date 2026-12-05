@@ -277,11 +277,6 @@ pub struct PluginConfig {
     /// Per-`Store` resource bounds (WASM-4): linear-memory / table caps and the
     /// optional fuel budget, attached to every plugin `Store` at creation.
     pub limits: ResourceLimits,
-    /// Directory for wasmtime's compilation cache. `None`, the default, turns
-    /// the cache off and compiles every module on each load. Wasmtime keys an
-    /// entry by the module bytes, the engine settings and its own version, so a
-    /// changed plugin or engine never reads a stale entry.
-    pub compilation_cache_dir: Option<std::path::PathBuf>,
 }
 
 impl Default for PluginConfig {
@@ -290,7 +285,6 @@ impl Default for PluginConfig {
             max_instances: 1000,
             max_memory_pages: 1024, // 64MB max per instance
             limits: ResourceLimits::default(),
-            compilation_cache_dir: None,
         }
     }
 }
@@ -945,16 +939,6 @@ fn create_engine(config: &PluginConfig) -> Result<Engine> {
 
     // Optimize for speed
     wasmtime_config.cranelift_opt_level(wasmtime::OptLevel::Speed);
-
-    // Wasmtime's own compilation cache, only when a directory is configured.
-    if let Some(dir) = &config.compilation_cache_dir {
-        let mut cache_config = wasmtime::CacheConfig::new();
-        cache_config.with_directory(dir);
-        let cache = wasmtime::Cache::new(cache_config)
-            .into_anyhow()
-            .context("failed to open the wasmtime compilation cache")?;
-        wasmtime_config.cache(Some(cache));
-    }
 
     Engine::new(&wasmtime_config)
         .into_anyhow()

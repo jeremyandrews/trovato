@@ -230,8 +230,6 @@ impl crate::plugin::PluginConfig {
                     lim_defaults.background_wallclock_ceiling_secs,
                 ),
             },
-            // Set from `RuntimeConfig` by `AppState::new`, not read here.
-            compilation_cache_dir: None,
         }
     }
 }
@@ -368,12 +366,6 @@ pub struct RuntimeConfig {
     /// directory they share, so the index one server builds is the one every
     /// server serves.
     pub pagefind_output_dir: PathBuf,
-
-    /// Directory for wasmtime's own compilation cache (`PLUGIN_COMPILATION_CACHE_DIR`).
-    /// Unset, which is the production default, every plugin is compiled again on
-    /// each start. The test fixture points it at `target/wasm-cache` so the
-    /// hundreds of test apps one run starts compile each plugin once.
-    pub wasm_compilation_cache_dir: Option<PathBuf>,
 
     /// Secret path segment guarding `POST /cron/{key}`.
     pub cron_key: String,
@@ -1163,9 +1155,6 @@ impl Config {
         let runtime = RuntimeConfig {
             static_dirs,
             pagefind_output_dir,
-            wasm_compilation_cache_dir: get("PLUGIN_COMPILATION_CACHE_DIR")
-                .filter(|v| !v.trim().is_empty())
-                .map(PathBuf::from),
             cron_key: get("CRON_KEY").unwrap_or_else(|| "default-cron-key".to_string()),
             security_headers: crate::middleware::SecurityHeaders::from_lookup(get),
             tenant_resolution: crate::middleware::TenantResolution::from_lookup(get),
