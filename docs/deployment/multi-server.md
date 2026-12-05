@@ -87,6 +87,52 @@ different filesystem, each file is copied to a temporary name there first.
 Everything else every server needs is in the image: plugins, templates and
 static files. Give every server the same image and the same environment.
 
+## What the image carries
+
+The published image, `ghcr.io/jeremyandrews/trovato`, holds under `/app`:
+
+- `trovato`, the kernel, which the image runs.
+- `plugins/`, one directory per stock plugin, each with its module, its
+  `.info.toml` and any migrations and assets. Among them is
+  `trovato_field_access_ref`, the reference `tap_field_access` plugin. It ships
+  disabled. `kubectl exec deploy/trovato -- /app/trovato plugin enable
+  trovato_field_access_ref` (or the admin plugins page) records it as enabled,
+  and every server loads it on its next restart, so restart them one at a time
+  as [the enabled plugin set](#what-stays-per-server-on-purpose) describes. Its
+  rules come from its `field_rules` variable
+  ([its README](../../plugins/trovato_field_access_ref/README.md)), so a site
+  can have field level access rules without building a plugin of its own.
+- `trovato-mcp`, the MCP server: it gives an AI client the site's content as
+  the account behind an API token. It talks to its client over standard input
+  and output and has no network listener, so it runs inside a serving pod,
+  where the pod's environment already names the database, Redis and the
+  plugin and template directories.
+- `templates/` and `static/`.
+
+To run `trovato-mcp`, make an API token at `/user/tokens` as the account the
+client should act as (never an administrator), put it in a Kubernetes Secret
+mounted into the pod as a file (`/etc/trovato-mcp/token` below), and have the
+MCP client start this command:
+
+```sh
+kubectl exec -i deploy/trovato -- /app/trovato-mcp --token-file /etc/trovato-mcp/token
+```
+
+`-i` keeps standard input open, which is the MCP transport; leave out `-t`,
+since a terminal would corrupt it. The server logs to standard error. Read the
+token from a file rather than passing `--token`, which shows in the process
+list, or setting `TROVATO_API_TOKEN` in the Deployment, which every process in
+the pod would see.
+
+Whoever holds the Kubernetes credentials the MCP client launches `kubectl`
+with can run any command in the serving pod, not only `/app/trovato-mcp`:
+`pods/exec` does not restrict the command. That reaches the token file and
+the database and Redis settings in the pod's environment. The API token
+limits what the MCP server does, not what those credentials can do, so give
+them only to an operator who is already trusted with a shell in the pod, and
+scope their role to `pods/exec` on the Trovato Deployment's pods in its
+namespace.
+
 ## How a change on one server reaches the others
 
 Each server keeps a few caches in its own memory: permissions, users, items,

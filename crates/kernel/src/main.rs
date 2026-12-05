@@ -1133,42 +1133,31 @@ async fn run_server(log_receiver: system_log::SystemLogReceiver) -> Result<()> {
         // The reverse-proxy certificate-authorization endpoint (BG4 part a).
         .merge(routes::tenant_domain::router())
         // Plugin-gated routes — runtime middleware returns 404 when disabled.
-        .merge(routes::gated_plugin_routes(&state))
-        // Dynamic gather route aliases from query display configs.
-        .merge(routes::gather_routes::build_gather_route_router(
-            &state.gather().list_queries(),
-        ))
-        // RSS and Atom feeds declared by gather query display configs.
-        .merge(routes::feed::build_feed_router(&state.gather().list_queries()))
-        // Plugin-served API routes from `tap_menu` entries whose handler_type
-        // is `api` (G-NO-PLUGIN-HTTP). Entries that name a callback without
-        // asking for `api` are logged: that combination registers nothing.
-        .merge(routes::plugin_api::build_plugin_api_router(
-            &state.menu_registry().all().cloned().collect::<Vec<_>>(),
-        ))
-        // Owner routes for the vocabulary owners plugins declare (B108).
-        .merge(routes::owned_vocabulary::router(&state));
+        .merge(routes::gated_plugin_routes(&state));
 
-    // Wrap the inner router with state so we can clone it for the fallback.
-    let inner_with_state: Router = inner_router.clone().with_state(state.clone());
-    let shared_router = Arc::new(inner_with_state);
+    // The routes built from data that changes while the server runs (hosted
+    // tenancy part 5, `routes::live`): gather route aliases and feeds from
+    // the gather display configs, plugin API routes from `tap_menu` entries
+    // whose handler_type is `api` (G-NO-PLUGIN-HTTP; an entry that names a
+    // callback without asking for `api` is logged and registers nothing), and
+    // the owner routes of the vocabulary owners plugins declare (B108).
+    // Rebuilt when the gathers change, so a new gather route or feed serves
+    // without a restart, and looked up per blog in `host` mode.
+    let live_routes = routes::live::LiveRoutes::install(
+        &state,
+        inner_router.clone().with_state(state.clone()),
+        true,
+    )?;
 
-    // Build the outer app with a fallback that handles path alias resolution.
-    // In Axum 0.8, Router::layer() middleware runs AFTER route matching, so
-    // URI rewriting in middleware cannot affect which route is matched.
-    // The fallback receives all unmatched requests and forwards them to the
-    // inner router after resolving any URL alias.
+    // Build the outer app with a fallback that serves the live routes, then
+    // path aliases. In Axum 0.8, Router::layer() middleware runs AFTER route
+    // matching, so URI rewriting in middleware cannot affect which route is
+    // matched. The fallback receives all unmatched requests, tries the live
+    // routes, then forwards to the kernel and live routes after resolving
+    // any URL alias.
     let app = inner_router
-        .fallback({
-            let router = shared_router.clone();
-            let app_state = state.clone();
-            move |session: Session, request: axum::extract::Request| {
-                let router = router.clone();
-                let app_state = app_state.clone();
-                async move {
-                    crate::middleware::path_alias_fallback(app_state, session, router, request).await
-                }
-            }
+        .fallback(move |request: axum::extract::Request| {
+            routes::live::dispatch(live_routes.clone(), request)
         })
         // Middleware layers (last added = first executed in request flow):
         // TraceLayer → track_request_timing → security_headers → CORS → cache headers →

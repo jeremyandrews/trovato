@@ -838,7 +838,7 @@ async fn view_item(
     let page_meta = crate::content::PageMeta::for_item(
         &item,
         &canonical_path,
-        &state.runtime().site_url,
+        &state.base_url(),
         &site_name,
         &content_type_fields,
     );

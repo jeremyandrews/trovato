@@ -153,18 +153,14 @@ struct AppStateInner {
     /// RSS feed autodiscovery links, from the gather queries that declare a
     /// feed.
     ///
-    /// Resolved once at startup rather than per render, for two reasons. The
-    /// feed *routes* are registered once from the same query set, so a list
-    /// rebuilt per request could advertise a feed that no route serves until the
-    /// next restart. And the query cache hands out cloned definitions, so
-    /// rebuilding this per request would deep-clone every gather query to read
-    /// two strings out of a few of them.
-    feed_links: Vec<crate::routes::feed::FeedLink>,
-
-    /// Which feed serves which path, settled once at startup from the same
-    /// query set the feed router is built from: what a page with an argument
-    /// may advertise ([`crate::routes::feed::argument_feed_links_in`]).
-    feed_plan: crate::routes::feed::FeedPlan,
+    /// Settled from the same query sets the live feed routes are built from
+    /// (`routes::live`), one per audience (a single site, the shared gathers,
+    /// each blog that owns gathers), and swapped in with them on every
+    /// rebuild, so a page never advertises a feed its host does not serve.
+    /// Not rebuilt per request: the query cache hands out cloned definitions,
+    /// so that would deep-clone every gather query to read two strings out of
+    /// a few of them.
+    feeds: parking_lot::RwLock<Arc<crate::routes::live::FeedAudiences>>,
 
     /// Search service for full-text search.
     search: Arc<SearchService>,
@@ -1010,11 +1006,16 @@ impl AppState {
             .await
             .context("failed to register default gather queries")?;
 
-        // Feed autodiscovery links, from the same query set `main` builds the
-        // feed router from.
-        let startup_queries = gather.list_queries();
-        let feed_plan = crate::routes::feed::plan_feeds(&startup_queries);
-        let feed_links = crate::routes::feed::feed_links_in(&feed_plan, &startup_queries);
+        // Feed autodiscovery, per audience, from the same query sets the live
+        // feed routes are built from (replaced on every rebuild).
+        let feeds =
+            parking_lot::RwLock::new(Arc::new(crate::routes::live::FeedAudiences::from_gather(
+                &gather,
+                matches!(
+                    config.runtime.tenant_resolution,
+                    crate::middleware::TenantResolution::Host
+                ),
+            )));
 
         // Load languages early so locale service can pre-load translations
         // and the trans filter is available when theme engine is created.
@@ -1548,8 +1549,7 @@ impl AppState {
                 groups,
                 categories,
                 gather,
-                feed_links,
-                feed_plan,
+                feeds,
                 search,
                 sentiment,
                 ai_providers,
@@ -1943,16 +1943,23 @@ impl AppState {
         &self.inner.categories
     }
 
-    /// RSS feed autodiscovery links for the site's head.
-    ///
-    /// Frozen at startup, so it always matches the registered feed routes.
-    pub fn feed_links(&self) -> &[crate::routes::feed::FeedLink] {
-        &self.inner.feed_links
+    /// The feeds the current request's host serves: the autodiscovery links
+    /// for the site's head and the plan a page with an argument advertises
+    /// from. Always the set the live feed routes were built from, so a page
+    /// never advertises another blog's feed or misses a new one. A read lock
+    /// and a reference count.
+    pub fn feeds(&self) -> Arc<crate::routes::live::FeedAdverts> {
+        self.inner
+            .feeds
+            .read()
+            .for_tenant(crate::tenant_scope::tenant())
     }
 
-    /// Which feed serves which path, settled at startup.
-    pub fn feed_plan(&self) -> &crate::routes::feed::FeedPlan {
-        &self.inner.feed_plan
+    /// Replace the feeds advertised per audience, when the live routes are
+    /// rebuilt (`routes::live`).
+    pub fn set_feeds(&self, feeds: crate::routes::live::FeedAudiences) {
+        let old = std::mem::replace(&mut *self.inner.feeds.write(), Arc::new(feeds));
+        drop(old);
     }
 
     /// Get the gather service.
@@ -2192,6 +2199,22 @@ impl AppState {
     /// The configured front page path, cached (`routes::front`).
     pub fn front_page(&self) -> &crate::routes::front::FrontPageConfig {
         &self.inner.front_page
+    }
+
+    /// The base URL, with no trailing slash, of every absolute URL the
+    /// current request's blog serves: its feeds, sitemap, canonical links and
+    /// item links in mail (hosted tenancy part 5). The blog's primary domain
+    /// (or its first domain) from the in memory directory, under `SITE_URL`'s
+    /// scheme; `SITE_URL` itself on a single site, on the network host and
+    /// outside a request. No query, and never the request's `Host`.
+    ///
+    /// Network wide addresses (account mail, the WebAuthn relying party)
+    /// keep `SITE_URL`.
+    pub fn base_url(&self) -> std::borrow::Cow<'_, str> {
+        let address = crate::tenant_scope::tenant()
+            .filter(|tenant| *tenant != crate::models::tenant::DEFAULT_TENANT_ID)
+            .and_then(|tenant| self.inner.tenant_domains.address_of(tenant));
+        crate::tenant_scope::base_url_for(&self.inner.runtime.site_url, address.as_deref())
     }
 
     /// The hostname-to-tenant directory `TenantResolution::Host` reads.

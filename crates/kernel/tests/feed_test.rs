@@ -2242,7 +2242,9 @@ fn a_rendered_page_advertises_only_feeds_it_serves() {
             assert_eq!(&served, title, "{href} is the feed its tag names");
         }
 
-        // A path declared after startup is not served yet, so not advertised.
+        // A path declared after startup is served at once, and advertised
+        // with it; the path it replaced is neither (feed routes are rebuilt
+        // when a gather changes, hosted tenancy part 5).
         let mut moved = arg.clone();
         moved.display.feed.as_mut().unwrap().paths =
             vec![format!("{base}/author/{{user}}/rss.xml")];
@@ -2253,10 +2255,35 @@ fn a_rendered_page_advertises_only_feeds_it_serves() {
             .expect("re-register");
         let (status, html) = fetch(page).await;
         assert_eq!(status, StatusCode::OK, "{html}");
-        let after = alternate_links(&html);
+        let after: Vec<_> = alternate_links(&html)
+            .into_iter()
+            .filter(|(_, _, href)| href.starts_with(&base))
+            .collect();
         assert!(
-            !after.iter().any(|(_, _, href)| href.contains("/rss.")),
-            "a path no route serves is not advertised: {after:?}"
+            after
+                .iter()
+                .any(|(_, _, href)| *href == format!("{base}/author/{name}/rss.xml")),
+            "the new path is advertised: {after:?}"
+        );
+        assert!(
+            !after
+                .iter()
+                .any(|(_, _, href)| href.contains(&format!("/author/{name}/feed."))),
+            "the replaced path is not advertised: {after:?}"
+        );
+        for (kind, _, href) in &after {
+            let (status, body) = fetch(href.clone()).await;
+            assert_eq!(
+                status,
+                StatusCode::OK,
+                "advertised {kind} {href} serves: {body}"
+            );
+        }
+        let (status, _) = fetch(format!("{base}/author/{name}/feed.xml")).await;
+        assert_eq!(
+            status,
+            StatusCode::NOT_FOUND,
+            "the replaced path is not served"
         );
     });
 }
