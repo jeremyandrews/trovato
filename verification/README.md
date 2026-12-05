@@ -44,9 +44,12 @@ to the rule by `crates/kernel/tests/access_agreement_test.rs`.
    item); `view any content`, `view any {type}` or `view {type} content`; the
    signed in author holding `view own content` or `view own {type}`; or the
    signed in author holding `view own unpublished content`. Proven both ways.
-   Its corollary (`anonymous_never_sees_unpublished`): an anonymous visitor with
-   no plugin Grant, no group allow and none of those role permissions never sees
-   an unpublished item.
+   The converse is also stated from the facts alone
+   (`unpublished_view_allowed_when`): when the facts open one of the six ways in
+   and no earlier step closes it, the view is allowed. Its corollary
+   (`anonymous_never_sees_unpublished`): an anonymous visitor with no plugin
+   Grant, no group allow and none of those role permissions never sees an
+   unpublished item.
 4. **A plugin's Deny** (`plugin_deny_wins`). A plugin's Deny beats every role
    grant. The only answers other than that Deny are the ones an earlier step
    gives: the bypass, the stage step, group rules on a governed item (unreadable
@@ -63,7 +66,12 @@ to the rule by `crates/kernel/tests/access_agreement_test.rs`.
    group access` skip group rules (likewise). Its corollary
    (`private_group_content_hidden`): when every governing group holding an item
    is private, an outsider, a pending member and an invited member never see
-   it.
+   it. The theorem is about content, an item that is not itself a group. An
+   item that is itself a group is decided by its own type's rules alone
+   (`group_item_ignores_enclosing_groups`): the groups it is listed in change
+   nothing, so a private group does not hide a group item listed in it when the
+   item's own type does not govern `view`
+   (`private_group_does_not_hide_a_group_item` gives such a case).
 6. **More grants never take access away** (`more_grants_never_deny`). A viewer
    with more site permissions, more site roles or more individual group roles
    is allowed whatever they were allowed before, with one exception, proven
@@ -82,9 +90,11 @@ if any is `sorryAx` or anything but `propext`, `Classical.choice` and
 `Quot.sound` (`native_decide` would show up as an extra axiom). It finds the
 theorems by module, so a new one is checked without being listed.
 
-## The proofs are about the code that ships
+## How the model is held to the Rust
 
-The model is a second implementation, so it is held to the first:
+The proofs are about the Lean definition. The model is a second
+implementation, and nothing proves it equal to the Rust; it is held to the
+Rust by testing, which shows agreement on the cases tried, not on every input:
 
 - `trovato_spec` (`Main.lean`) reads one JSON `AccessFacts` per line on standard
   input and writes one JSON `AccessDecision` per line, in serde's shape, by
@@ -94,11 +104,15 @@ The model is a second implementation, so it is held to the first:
   unpublished items each appear in at least a quarter of cases, and every step
   decides some), streams them to `trovato_spec`, and compares each answer with
   the Rust function's. It also replays `crates/kernel/tests/fixtures/access_cases.json`.
+- Generated facts draw on small fixed pools (operations, item types,
+  permissions, three user ids, at most three groups and three plugins), chosen
+  so that names coincide and every step decides. A disagreement outside those
+  pools would not be seen.
 - `schema.txt` is what `trovato_spec --schema` prints: every structure's fields
   and every enum's variants, read from the Lean definitions. The unit test
   `access::lean_schema_test` builds the same list from serde, so adding a field
   to `AccessFacts` or a variant to `AccessStep` fails `cargo test` until the
-  model follows. CI checks the file against the oracle.
+  model follows. The differential test checks the file against the oracle.
 
 ## Building and running locally
 

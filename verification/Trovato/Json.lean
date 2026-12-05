@@ -42,9 +42,36 @@ instance : FromJson AccessStep where
 instance : ToJson AccessStep where
   toJson s := Json.str (((ctor_names% AccessStep).map snake)[s.ctorIdx]!)
 
+/-- A `Uuid` in its canonical spelling, lowercase and hyphenated, as the
+`uuid` crate parses it: hyphenated, simple (32 digits), braced or
+`urn:uuid:`, in either case. The model compares two ids as strings, so two
+spellings of one id must read alike. A string the crate would reject is an
+error here too. -/
+def canonicalUuid (s : String) : Except String String := do
+  let all := s.toList
+  let body :=
+    if s.startsWith "urn:uuid:" then all.drop 9
+    else if all.length == 38 && all.head? == some '{' && all.getLast? == some '}' then
+      (all.drop 1).take 36
+    else all
+  let hyphens := [8, 13, 18, 23]
+  let digits ←
+    if body.length == 32 then pure body
+    else if body.length == 36 && hyphens.all (fun i => body[i]! == '-') then
+      pure ((List.range 36).zip body |>.filter (fun (i, _) => !hyphens.contains i) |>.map (·.2))
+    else throw s!"invalid UUID `{s}`"
+  unless digits.all Char.isHexDigit do throw s!"invalid UUID `{s}`"
+  let d := digits.map Char.toLower
+  let part (i n : Nat) := String.ofList ((d.drop i).take n)
+  return s!"{part 0 8}-{part 8 4}-{part 12 4}-{part 16 4}-{part 20 12}"
+
+/-- Read the `Uuid` field `key`, in its canonical spelling. -/
+def getUuid (j : Json) (key : String) : Except String String := do
+  canonicalUuid (← j.getObjValAs? String key)
+
 instance : FromJson ViewerFacts where
   fromJson? j := return {
-    id := ← j.getObjValAs? String "id"
+    id := ← getUuid j "id"
     authenticated := ← j.getObjValAs? Bool "authenticated"
     admin := ← j.getObjValAs? Bool "admin"
     background := ← j.getObjValAs? Bool "background"
@@ -53,9 +80,9 @@ instance : FromJson ViewerFacts where
 
 instance : FromJson ItemFacts where
   fromJson? j := return {
-    id := ← j.getObjValAs? String "id"
+    id := ← getUuid j "id"
     item_type := ← j.getObjValAs? String "item_type"
-    author_id := ← j.getObjValAs? String "author_id"
+    author_id := ← getUuid j "author_id"
     published := ← j.getObjValAs? Bool "published" }
 
 instance : FromJson StageFacts where

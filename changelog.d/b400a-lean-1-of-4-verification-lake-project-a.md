@@ -8,7 +8,8 @@ never taking access away (with the one exception, `bypass group access`, proven
 exactly). A new `Lean` workflow builds the proofs, fails on any axiom beyond
 Lean's standard three, and runs a differential test that compares the Rust
 function with the model's oracle on 20,000 generated cases per pull request and
-a million nightly, so the proofs hold of the code that ships. A unit test fails
+a million nightly. The proofs are about the model; the differential test shows
+the Rust agrees with it on every case tried, not on every input. A unit test fails
 when a field is added to the access facts without the model following.
 `verification/README.md` says what each property means and how to run it all
 locally.

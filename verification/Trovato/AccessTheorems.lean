@@ -5,9 +5,9 @@ import Trovato.Access
 
 Theorems about `Trovato.Access.decide_item_access`, the model of the Rust
 `decide_item_access`. Each is proven by the Lean kernel from the
-definitions in `Trovato/Access.lean`; the differential test checks that the
-Rust function gives the same answer as the model, so these hold of the code
-that ships. `verification/README.md` says each in plain words.
+definitions in `Trovato/Access.lean`. The differential test checks that the
+Rust function gives the same answer as the model on generated facts; that is
+testing, not a proof that the two are equal. `verification/README.md` says each in plain words.
 
 The file has two parts: lemmas about each step, then the theorems.
 -/
@@ -320,6 +320,89 @@ theorem step_published_none_of {f : AccessFacts}
     exact absurd ⟨hc.1.1.1, hc.1.1.2, hc.1.2, hc.2⟩ h
   · rfl
 
+theorem step_groups_of_allow {f : AccessFacts} (h : group_decision f = .Allow) :
+    step_groups f = some (allow .GroupAllow) := by
+  unfold step_groups
+  split
+  · rename_i hu
+    simp only [Bool.and_eq_true, Bool.not_eq_true'] at hu
+    have : group_decision f = .Deny := by
+      unfold group_decision
+      cases hfg : f.groups
+      · simp [hu.2]
+      · simp [hfg, GroupAccessFacts.is_unreadable] at hu
+    rw [this] at h; cases h
+  · rw [h]
+
+/-- Viewing an unpublished item is allowed whenever the facts open one of the six ways in and no earlier step closes it: the converse of `unpublished_view`, read from the facts alone. -/
+theorem unpublished_view_allowed_when (f : AccessFacts) (view : f.operation = "view")
+    (unpublished : f.item.published = false)
+    (opens :
+      -- Bypass: the administrator or the background principal.
+      (f.viewer.admin = true ∨ f.viewer.background = true)
+      ∨ (f.stage ≠ .Missing ∧ ¬(stage_is_internal f.stage = true ∧ f.viewer.authenticated = false)
+        -- GroupAllow: a governing group grants the view.
+        ∧ (group_decision f = .Allow
+          ∨ (group_decision f = .Ungoverned ∧ .Deny ∉ f.plugins
+            -- PluginGrant: a plugin grants it.
+            ∧ (.Grant ∈ f.plugins
+              -- RoleAny.
+              ∨ has_permission f.viewer "view any content" = true
+              ∨ has_permission f.viewer ("view any " ++ f.item.item_type) = true
+              ∨ has_permission f.viewer ("view " ++ f.item.item_type ++ " content") = true
+              -- RoleOwn and RoleOwnUnpublished: the signed in author.
+              ∨ (f.viewer.authenticated = true ∧ f.viewer.id = f.item.author_id
+                ∧ (has_permission f.viewer "view own content" = true
+                  ∨ has_permission f.viewer ("view own " ++ f.item.item_type) = true
+                  ∨ has_permission f.viewer VIEW_OWN_UNPUBLISHED = true))))))) :
+    (decide_item_access f).allowed = true := by
+  rcases opens with hb | ⟨found, hint, hg | ⟨hu, hnd, hrest⟩⟩
+  · rw [decide_eq]
+    have : step_bypass f = some (allow .Bypass) := by
+      unfold step_bypass; rcases hb with h | h <;> simp [h]
+    rw [this]; rfl
+  · by_cases hb : f.viewer.admin = true ∨ f.viewer.background = true
+    · rw [decide_eq]
+      have : step_bypass f = some (allow .Bypass) := by
+        unfold step_bypass; rcases hb with h | h <;> simp [h]
+      rw [this]; rfl
+    · have hbn : step_bypass f = none := step_bypass_none.mpr (by
+        cases ha : f.viewer.admin <;> cases hbg : f.viewer.background <;> simp_all)
+      rw [decide_eq, hbn, step_stage_none_of found hint, step_groups_of_allow hg]; rfl
+  · by_cases hb : f.viewer.admin = true ∨ f.viewer.background = true
+    · rw [decide_eq]
+      have : step_bypass f = some (allow .Bypass) := by
+        unfold step_bypass; rcases hb with h | h <;> simp [h]
+      rw [this]; rfl
+    · have hbn : step_bypass f = none := step_bypass_none.mpr (by
+        cases ha : f.viewer.admin <;> cases hbg : f.viewer.background <;> simp_all)
+      have hpub : step_published f = none :=
+        step_published_none_of (fun ⟨_, _, h, _⟩ => by simp [unpublished] at h)
+      rw [decide_eq, hbn, step_stage_none_of found hint, step_groups_none_iff.mpr hu, hpub]
+      by_cases hgr : PluginVerdict.Grant ∈ f.plugins
+      · have : step_plugins f = some (allow .PluginGrant) := by
+          simp [step_plugins, plugin_grant_counts, hnd, hgr, view]
+        rw [this]; rfl
+      · have hpl : step_plugins f = none := by
+          simp [step_plugins, plugin_grant_counts, hnd, hgr]
+        rw [hpl]
+        simp only
+        have hrest' := hrest.resolve_left hgr
+        rcases step_roles_cases f with ⟨h, _⟩ | ⟨h, _⟩ | ⟨h, _⟩ | ⟨h, hany, hown⟩
+        · rw [h]; rfl
+        · rw [h]; rfl
+        · rw [h]; rfl
+        · exfalso
+          rcases hrest' with h1 | h1 | h1 | ⟨hau, hid, hperm⟩
+          · have := (any_grant_view view).mpr (Or.inl h1); simp_all
+          · have := (any_grant_view view).mpr (Or.inr (Or.inl h1)); simp_all
+          · have := (any_grant_view view).mpr (Or.inr (Or.inr h1)); simp_all
+          · obtain ⟨ho, hn⟩ := hown ⟨hau, hid⟩
+            rcases hperm with h2 | h2 | h2
+            · have := (own_grant_view view).mpr (Or.inl h2); simp_all
+            · have := (own_grant_view view).mpr (Or.inr h2); simp_all
+            · exact hn ⟨view, unpublished, h2⟩
+
 /-! ## Theorem 4: a plugin's Deny -/
 
 /-- A plugin's Deny beats every role grant: the answer is that Deny unless the bypass, the stage step, group rules on a governed item or the published fast path decided first, and on an item none of those decide, it is that Deny. -/
@@ -374,7 +457,7 @@ theorem decide_without_groups {f : AccessFacts} (g : GroupAccessFacts)
 theorem filter_isEmpty {α} (l : List α) (p : α → Bool) : (l.filter p).isEmpty = !l.any p := by
   cases h : l.any p <;> simp_all [List.isEmpty_iff, List.filter_eq_nil_iff]
 
-/-- Private groups: a view of grouped content by a viewer who does not skip group rules is allowed only by group rules, through a group where the viewer is an active member or whose type is not private; a type that does not govern view hides nothing, and a viewer who skips group rules is not affected by groups at all. -/
+/-- Private groups: a view of grouped content (an item that is not itself a group) by a viewer who does not skip group rules is allowed only by group rules, through a group where the viewer is an active member or whose type is not private; a type that does not govern view hides nothing, and a viewer who skips group rules is not affected by groups at all. An item that is itself a group is decided by its own type alone (`group_item_ignores_enclosing_groups`). -/
 theorem private_groups (f : AccessFacts) (view : f.operation = "view")
     (own_standing : Standing) (listed : Bool) (gs : List GroupStanding)
     (content : f.groups = .Read none own_standing listed gs) :
@@ -472,6 +555,40 @@ theorem private_group_content_hidden (f : AccessFacts) (view : f.operation = "vi
     · rcases step_plugins_some h with ⟨hd, _⟩ | ⟨hd, _⟩ <;> rw [hd] at hstep <;> cases hstep
     · rw [h] at hstep
       rcases step_roles_cases f with ⟨hr, _⟩ | ⟨hr, _⟩ | ⟨hr, _⟩ | ⟨hr, _⟩ <;> rw [hr] at hstep <;> cases hstep
+
+/-- An item that is itself a group is decided by its own type's rules alone: which groups it is listed in, and whether it is listed as content, change nothing. -/
+theorem group_item_ignores_enclosing_groups (f : AccessFacts) (t : GroupTypeFacts)
+    (own_standing : Standing) (listed listed' : Bool) (gs gs' : List GroupStanding)
+    (group_item : f.groups = .Read (some t) own_standing listed gs) :
+    decide_item_access f
+      = decide_item_access { f with groups := .Read (some t) own_standing listed' gs' } := by
+  have hg : step_groups f
+      = step_groups { f with groups := .Read (some t) own_standing listed' gs' } := by
+    unfold step_groups group_decision
+    rw [group_item]; rfl
+  rw [decide_eq f, decide_eq { f with groups := .Read (some t) own_standing listed' gs' }, hg]; rfl
+
+/-- So a private group does not hide a group item listed in it: a published group whose own type does not govern `view` is seen by an outsider with `access content`. -/
+theorem private_group_does_not_hide_a_group_item :
+    ∃ f : AccessFacts, f.operation = "view" ∧ bypasses_groups f.viewer = false
+      ∧ (∃ s gs, f.groups = .Read (some
+          { machine_name := "club", «private» := false, governs := [], roles := [] }) s true gs
+        ∧ ∀ g ∈ gs, g.group_type.«private» = true ∧ governs g.group_type "view" = true
+          ∧ g.standing.membership = .NotMember)
+      ∧ (decide_item_access f).allowed = true := by
+  let team : GroupTypeFacts :=
+    { machine_name := "team", «private» := true, governs := ["view"], roles := [] }
+  let f : AccessFacts :=
+    { operation := "view",
+      viewer := { id := "u", authenticated := true, admin := false, background := false,
+                  permissions := [ACCESS_CONTENT], site_roles := [] },
+      item := { id := "i", item_type := "club", author_id := "a", published := true },
+      stage := .Found "live" .Public,
+      groups := .Read (some { machine_name := "club", «private» := false, governs := [],
+                              roles := [] })
+        ⟨.NotMember, []⟩ true [⟨team, ⟨.NotMember, []⟩⟩],
+      plugins := [] }
+  exact ⟨f, rfl, by decide, ⟨_, _, rfl, by simp [team, governs]⟩, by decide⟩
 
 /-! ## Theorem 6: more grants never take access away -/
 

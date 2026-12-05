@@ -2,7 +2,7 @@
 //! The Rust access rule against its Lean model (B400a).
 //!
 //! `verification/` holds a Lean model of [`decide_item_access`] and proofs of
-//! what it guarantees. Those proofs are about the code that ships only if the
+//! what it guarantees. Those proofs carry over to the Rust only as far as the
 //! two give the same answer, and this test is where that is checked: it starts
 //! the model's oracle, `trovato_spec`, once, streams generated facts to it one
 //! JSON line at a time, and compares each answer with the Rust function's. It
@@ -24,7 +24,6 @@
 //! model (and its proofs). See `verification/README.md`.
 
 use std::cell::RefCell;
-use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
@@ -69,7 +68,11 @@ impl Oracle {
 
     /// The model's answer for `facts`, as the JSON it wrote.
     fn ask(&mut self, facts: &AccessFacts) -> serde_json::Value {
-        let line = serde_json::to_string(facts).expect("facts serialize");
+        self.ask_line(&serde_json::to_string(facts).expect("facts serialize"))
+    }
+
+    /// The model's answer to one raw input line.
+    fn ask_line(&mut self, line: &str) -> serde_json::Value {
         writeln!(self.stdin, "{line}").expect("write to the oracle");
         self.stdin.flush().expect("flush to the oracle");
         let mut answer = String::new();
@@ -89,9 +92,13 @@ impl Drop for Oracle {
     }
 }
 
-/// `None` when the two agree, else a report naming the facts.
-fn disagreement(facts: &AccessFacts, lean: &serde_json::Value) -> Option<String> {
-    let rust = decide_item_access(facts);
+/// `None` when the Rust decision `rust` and the model's answer agree, else a
+/// report naming the facts.
+fn disagreement(
+    facts: &AccessFacts,
+    rust: AccessDecision,
+    lean: &serde_json::Value,
+) -> Option<String> {
     let rust_json = serde_json::to_value(rust).expect("decision serializes");
     (lean != &rust_json).then(|| {
         format!(
@@ -359,7 +366,8 @@ fn facts() -> impl Strategy<Value = AccessFacts> {
 #[derive(Default)]
 struct Counts {
     cases: u64,
-    steps: BTreeMap<String, u64>,
+    /// By the step's position in `EVERY_STEP`.
+    steps: [u64; EVERY_STEP.len()],
     private_group: u64,
     internal_stage: u64,
     plugin_deny: u64,
@@ -369,10 +377,7 @@ struct Counts {
 impl Counts {
     fn add(&mut self, facts: &AccessFacts, decision: AccessDecision) {
         self.cases += 1;
-        *self
-            .steps
-            .entry(format!("{:?}", decision.step))
-            .or_default() += 1;
+        self.steps[step_index(decision.step)] += 1;
         if let GroupAccessFacts::Read {
             own_type, groups, ..
         } = &facts.groups
@@ -399,21 +404,44 @@ impl Counts {
     }
 }
 
-const EVERY_STEP: [AccessStep; 13] = [
-    AccessStep::Bypass,
-    AccessStep::StageMissing,
-    AccessStep::InternalStageAnonymous,
-    AccessStep::GroupUnreadable,
-    AccessStep::GroupAllow,
-    AccessStep::GroupDeny,
-    AccessStep::PublishedFastPath,
-    AccessStep::PluginDeny,
-    AccessStep::PluginGrant,
-    AccessStep::RoleAny,
-    AccessStep::RoleOwn,
-    AccessStep::RoleOwnUnpublished,
-    AccessStep::NoGrant,
-];
+/// Every `AccessStep`. Listed once: the same list makes the exhaustive match
+/// in `step_index`, so a new variant fails to compile until it is listed.
+macro_rules! steps {
+    ($($v:ident),* $(,)?) => {
+        const EVERY_STEP: &[AccessStep] = &[$(AccessStep::$v),*];
+
+        /// The step's position in `EVERY_STEP`.
+        fn step_index(step: AccessStep) -> usize {
+            let mut i = 0;
+            $(
+                if matches!(step, AccessStep::$v) {
+                    return i;
+                }
+                i += 1;
+            )*
+            // Unreachable for a listed variant; the match below makes an
+            // unlisted one a compile error.
+            match step {
+                $(AccessStep::$v)|* => unreachable!("{i}"),
+            }
+        }
+    };
+}
+steps!(
+    Bypass,
+    StageMissing,
+    InternalStageAnonymous,
+    GroupUnreadable,
+    GroupAllow,
+    GroupDeny,
+    PublishedFastPath,
+    PluginDeny,
+    PluginGrant,
+    RoleAny,
+    RoleOwn,
+    RoleOwnUnpublished,
+    NoGrant,
+);
 
 // ---------------------------------------------------------------------------
 // The tests
@@ -435,8 +463,9 @@ fn the_rust_rule_and_the_lean_model_agree_on_generated_facts() {
     let mut runner = TestRunner::new(config);
     let result = runner.run(&facts(), |facts| {
         let lean = oracle.borrow_mut().ask(&facts);
-        counts.borrow_mut().add(&facts, decide_item_access(&facts));
-        match disagreement(&facts, &lean) {
+        let rust = decide_item_access(&facts);
+        counts.borrow_mut().add(&facts, rust);
+        match disagreement(&facts, rust, &lean) {
             None => Ok(()),
             Some(report) => Err(TestCaseError::fail(report)),
         }
@@ -452,8 +481,8 @@ fn the_rust_rule_and_the_lean_model_agree_on_generated_facts() {
         counts.cases
     );
     println!("cases per deciding step:");
-    for step in EVERY_STEP {
-        let n = counts.steps.get(&format!("{step:?}")).copied().unwrap_or(0);
+    for &step in EVERY_STEP {
+        let n = counts.steps[step_index(step)];
         println!("  {:<24} {n:>9}  {:>5.1}%", format!("{step:?}"), pct(n));
     }
     println!("cases with:");
@@ -464,17 +493,20 @@ fn the_rust_rule_and_the_lean_model_agree_on_generated_facts() {
         ("an unpublished item", counts.unpublished),
     ] {
         println!("  {what:<24} {n:>9}  {:>5.1}%", pct(n));
+        // Each is generated in about 40% of cases or more: below 25% in a
+        // thousand cases is not chance but a generator that stopped making it.
         assert!(
-            pct(n) >= 25.0,
+            counts.cases < 1000 || pct(n) >= 25.0,
             "the generator should give {what} in a quarter of cases, not {:.1}%",
             pct(n)
         );
     }
-    // Every step is reached once the run is big enough to expect it.
-    if counts.cases >= 2000 {
-        for step in EVERY_STEP {
+    // Every step is reached once the run is big enough to expect it: the
+    // rarest decides about 0.3% of cases, so 20,000 expect about 60 each.
+    if counts.cases >= 20_000 {
+        for &step in EVERY_STEP {
             assert!(
-                counts.steps.contains_key(&format!("{step:?}")),
+                counts.steps[step_index(step)] > 0,
                 "no generated case was decided by {step:?}"
             );
         }
@@ -507,7 +539,7 @@ fn the_lean_model_gives_every_hand_written_case_its_expected_answer() {
         if lean != expected {
             wrong.push(format!("{}: expected {expected}, Lean {lean}", case.name));
         }
-        if let Some(report) = disagreement(&case.facts, &lean) {
+        if let Some(report) = disagreement(&case.facts, decide_item_access(&case.facts), &lean) {
             wrong.push(format!("{}: {report}", case.name));
         }
     }
@@ -536,5 +568,93 @@ fn the_lean_oracle_prints_the_checked_in_schema() {
         printed, file,
         "verification/schema.txt is not what the Lean model prints; regenerate it with \
          `cd verification && lake exe trovato_spec --schema > schema.txt`"
+    );
+}
+
+/// Facts the decision of which turns on the author's id: a signed in viewer
+/// holding only `view own unpublished content`, viewing an unpublished item
+/// whose `author_id` is spelled `author`.
+fn own_unpublished_line(author: &str) -> String {
+    let viewer = Uuid::from_u128(0xA7);
+    let facts = AccessFacts {
+        operation: "view".to_string(),
+        viewer: ViewerFacts {
+            id: viewer,
+            authenticated: true,
+            admin: false,
+            background: false,
+            permissions: vec!["view own unpublished content".to_string()],
+            site_roles: vec![],
+        },
+        item: ItemFacts {
+            id: Uuid::from_u128(1),
+            item_type: "page".to_string(),
+            author_id: viewer,
+            published: false,
+        },
+        stage: StageFacts::live(),
+        groups: GroupAccessFacts::none(),
+        plugins: vec![],
+    };
+    let mut value = serde_json::to_value(&facts).expect("facts serialize");
+    value["item"]["author_id"] = serde_json::Value::String(author.to_string());
+    value.to_string()
+}
+
+#[test]
+fn the_lean_model_reads_every_uuid_spelling_the_rust_reads() {
+    let Some(mut oracle) = Oracle::start() else {
+        return;
+    };
+    let id = Uuid::from_u128(0xA7);
+    let hyphenated = id.hyphenated().to_string();
+    for spelling in [
+        hyphenated.clone(),
+        hyphenated.to_uppercase(),
+        id.simple().to_string(),
+        id.simple().to_string().to_uppercase(),
+        id.braced().to_string(),
+        id.urn().to_string(),
+        // Another id: not the viewer's item.
+        Uuid::from_u128(0xA8)
+            .hyphenated()
+            .to_string()
+            .to_uppercase(),
+    ] {
+        let line = own_unpublished_line(&spelling);
+        let facts: AccessFacts = serde_json::from_str(&line)
+            .unwrap_or_else(|e| panic!("Rust reads the id {spelling}: {e}"));
+        let rust = decide_item_access(&facts);
+        assert_eq!(
+            rust.allowed,
+            facts.item.author_id == id,
+            "{spelling}: the Rust rule sees the viewer's own item exactly when the ids match"
+        );
+        let lean = oracle.ask_line(&line);
+        let rust_json = serde_json::to_value(rust).expect("serializes");
+        assert_eq!(
+            lean, rust_json,
+            "the author id spelled {spelling}: Rust {rust_json}, Lean {lean}"
+        );
+    }
+}
+
+#[test]
+fn a_blank_line_gets_an_error_answer_and_the_stream_stays_in_step() {
+    let Some(mut oracle) = Oracle::start() else {
+        return;
+    };
+    for blank in ["", "   ", "\t"] {
+        let answer = oracle.ask_line(blank);
+        assert!(
+            answer.get("error").is_some(),
+            "a blank line {blank:?} is answered with an error, not {answer}"
+        );
+    }
+    let line = own_unpublished_line(&Uuid::from_u128(0xA7).to_string());
+    assert_eq!(
+        oracle.ask_line(&line),
+        serde_json::json!({"allowed": true, "step": "role_own_unpublished"}),
+        "the answer after the blank lines is the next line's"
     );
 }

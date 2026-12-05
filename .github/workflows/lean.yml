@@ -2,8 +2,9 @@ name: Lean
 
 # The Lean model of the item access rule (B400a): the proofs build, they use
 # no axiom beyond Lean's three standard ones, and the Rust rule gives the same
-# answer as the model on generated facts. verification/README.md says what is
-# proven and what a failure here means.
+# answer as the model on generated facts. The differential test target also
+# checks the oracle's schema against verification/schema.txt.
+# verification/README.md says what is proven and what a failure here means.
 #
 # A workflow of its own so the nightly run, which asks for a million cases,
 # does not run the rest of CI with it.
@@ -80,10 +81,6 @@ jobs:
       - name: Axiom check
         working-directory: verification
         run: lake env lean scripts/check_axioms.lean
-
-      - name: The oracle prints the checked in schema
-        working-directory: verification
-        run: diff -u schema.txt <(.lake/build/bin/trovato_spec --schema)
 
       - uses: dtolnay/rust-toolchain@master
         with:

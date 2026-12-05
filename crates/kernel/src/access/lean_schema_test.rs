@@ -5,11 +5,13 @@
 //! variants, read from the Lean definitions. This test builds the same list
 //! from serde and compares the two, so a field added to [`AccessFacts`] (or
 //! anything it holds), or a variant added to [`AccessDecision`]'s step, fails
-//! here until the Lean model changes too and the file is regenerated. CI
-//! checks that the file is what the oracle prints.
+//! here until the Lean model changes too and the file is regenerated. The
+//! differential test (`tests/access_lean_differential_test.rs`) checks that
+//! the file is what the oracle prints.
 //!
-//! The variant lists below are kept honest by `exhaustive`: a new variant is
-//! a compile error in this test until it is listed.
+//! Each enum's variants are listed once, in a `variants!` call that also
+//! makes an exhaustive match: a new variant is a compile error in this test
+//! until it is listed, and once listed it is in the schema.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -66,90 +68,33 @@ fn tagged<T: Serialize>(v: &T) -> (String, BTreeSet<String>) {
     (kind, fields)
 }
 
-const VISIBILITIES: [StageVisibilityFact; 3] = [
-    StageVisibilityFact::Public,
-    StageVisibilityFact::Accessible,
-    StageVisibilityFact::Internal,
-];
-const SCOPES: [RoleScope; 3] = [
-    RoleScope::Outsider,
-    RoleScope::Insider,
-    RoleScope::Individual,
-];
-const MEMBERSHIPS: [Membership; 4] = [
-    Membership::NotMember,
-    Membership::Pending,
-    Membership::Invited,
-    Membership::Active,
-];
-const VERDICTS: [PluginVerdict; 3] = [
-    PluginVerdict::Grant,
-    PluginVerdict::Deny,
-    PluginVerdict::Neutral,
-];
-const STEPS: [AccessStep; 13] = [
-    AccessStep::Bypass,
-    AccessStep::StageMissing,
-    AccessStep::InternalStageAnonymous,
-    AccessStep::GroupUnreadable,
-    AccessStep::GroupAllow,
-    AccessStep::GroupDeny,
-    AccessStep::PublishedFastPath,
-    AccessStep::PluginDeny,
-    AccessStep::PluginGrant,
-    AccessStep::RoleAny,
-    AccessStep::RoleOwn,
-    AccessStep::RoleOwnUnpublished,
-    AccessStep::NoGrant,
-];
+/// Every variant of an enum, as a `Vec`. The same list makes an exhaustive
+/// match, so a variant added to the enum fails to compile here until it is
+/// listed, and listing it puts it in the schema.
+macro_rules! variants {
+    ($t:ident: $($v:ident),* $(,)?) => {{
+        #[allow(dead_code)] // Never called: it exists for the exhaustiveness check.
+        fn exhaustive(x: $t) {
+            match x {
+                $($t::$v)|* => {}
+            }
+        }
+        vec![$($t::$v),*]
+    }};
+}
 
-/// Fails to compile when a variant is added and not listed above.
-#[allow(dead_code)] // Never called: it exists for the compiler's exhaustiveness check.
-fn exhaustive(
-    v: StageVisibilityFact,
-    s: RoleScope,
-    m: Membership,
-    p: PluginVerdict,
-    step: AccessStep,
-    stage: &StageFacts,
-    groups: &GroupAccessFacts,
-) {
-    use AccessStep::*;
-    match v {
-        StageVisibilityFact::Public
-        | StageVisibilityFact::Accessible
-        | StageVisibilityFact::Internal => {}
-    }
-    match s {
-        RoleScope::Outsider | RoleScope::Insider | RoleScope::Individual => {}
-    }
-    match m {
-        Membership::NotMember | Membership::Pending | Membership::Invited | Membership::Active => {}
-    }
-    match p {
-        PluginVerdict::Grant | PluginVerdict::Deny | PluginVerdict::Neutral => {}
-    }
-    match step {
-        Bypass
-        | StageMissing
-        | InternalStageAnonymous
-        | GroupUnreadable
-        | GroupAllow
-        | GroupDeny
-        | PublishedFastPath
-        | PluginDeny
-        | PluginGrant
-        | RoleAny
-        | RoleOwn
-        | RoleOwnUnpublished
-        | NoGrant => {}
-    }
-    match stage {
-        StageFacts::Missing | StageFacts::Found { .. } => {}
-    }
-    match groups {
-        GroupAccessFacts::Unreadable | GroupAccessFacts::Read { .. } => {}
-    }
+/// The fields of each variant of a tagged enum, by `kind`. The same list
+/// makes an exhaustive match.
+macro_rules! tagged_variants {
+    ($t:ident: $($v:ident $pat:tt => $sample:expr),* $(,)?) => {{
+        #[allow(dead_code)] // Never called: it exists for the exhaustiveness check.
+        fn exhaustive(x: &$t) {
+            match x {
+                $($t::$v $pat)|* => {}
+            }
+        }
+        vec![$(tagged(&$sample)),*]
+    }};
 }
 
 /// The schema as serde writes the Rust types.
@@ -210,35 +155,68 @@ fn rust_schema() -> Schema {
     put("struct ItemFacts".into(), keys(&json(&facts.item)));
     put(
         "enum StageVisibilityFact".into(),
-        names(VISIBILITIES.iter().map(name).collect()),
+        names(
+            variants!(StageVisibilityFact: Public, Accessible, Internal)
+                .iter()
+                .map(name)
+                .collect(),
+        ),
     );
-    for stage in [StageFacts::Missing, StageFacts::live()] {
-        let (kind, fields) = tagged(&stage);
+    for (kind, fields) in tagged_variants!(StageFacts:
+        Missing {} => StageFacts::Missing,
+        Found { .. } => StageFacts::live(),
+    ) {
         put(format!("tagged StageFacts.{kind}"), fields);
     }
     put("struct GroupRoleFacts".into(), keys(&json(&role)));
     put(
         "enum RoleScope".into(),
-        names(SCOPES.iter().map(name).collect()),
+        names(
+            variants!(RoleScope: Outsider, Insider, Individual)
+                .iter()
+                .map(name)
+                .collect(),
+        ),
     );
     put("struct GroupTypeFacts".into(), keys(&json(&group_type)));
     put(
         "enum Membership".into(),
-        names(MEMBERSHIPS.iter().map(name).collect()),
+        names(
+            variants!(Membership: NotMember, Pending, Invited, Active)
+                .iter()
+                .map(name)
+                .collect(),
+        ),
     );
     put("struct Standing".into(), keys(&json(&standing)));
     put("struct GroupStanding".into(), keys(&json(&group)));
-    for groups in [GroupAccessFacts::Unreadable, read] {
-        let (kind, fields) = tagged(&groups);
+    for (kind, fields) in tagged_variants!(GroupAccessFacts:
+        Unreadable {} => GroupAccessFacts::Unreadable,
+        Read { .. } => read,
+    ) {
         put(format!("tagged GroupAccessFacts.{kind}"), fields);
     }
     put(
         "enum PluginVerdict".into(),
-        names(VERDICTS.iter().map(name).collect()),
+        names(
+            variants!(PluginVerdict: Grant, Deny, Neutral)
+                .iter()
+                .map(name)
+                .collect(),
+        ),
     );
     put(
         "enum AccessStep".into(),
-        names(STEPS.iter().map(name).collect()),
+        names(
+            variants!(AccessStep:
+                Bypass, StageMissing, InternalStageAnonymous, GroupUnreadable, GroupAllow,
+                GroupDeny, PublishedFastPath, PluginDeny, PluginGrant, RoleAny, RoleOwn,
+                RoleOwnUnpublished, NoGrant,
+            )
+            .iter()
+            .map(name)
+            .collect(),
+        ),
     );
     put("struct AccessDecision".into(), keys(&json(&decision)));
     s

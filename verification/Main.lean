@@ -8,8 +8,9 @@ import Trovato.Schema
 Reads one JSON `AccessFacts` per line on standard input and writes one JSON
 `AccessDecision` per line, in serde's shape, by running
 `Trovato.Access.decide_item_access`: the definition the theorems are
-about. A line that does not parse is answered with `{"error": "..."}`, so
-the differential test reports it instead of hanging. Each answer is flushed
+about. Every line is answered: one that does not parse (a blank line included)
+with `{"error": "..."}`, so the differential test reports it instead of
+hanging. Each answer is flushed
 at once, so a caller may write a case and read its answer in turn.
 
 `trovato_spec --schema` prints `Trovato.Schema.schema` instead.
@@ -27,10 +28,10 @@ def answer (line : String) : String :=
 partial def loop (stdin : IO.FS.Stream) (stdout : IO.FS.Stream) : IO Unit := do
   let line ← stdin.getLine
   if line.isEmpty then return
-  let line := line.trimAsciiEnd.toString
-  unless line.isEmpty do
-    stdout.putStrLn (answer line)
-    stdout.flush
+  -- Every line gets an answer, a blank one too (an error), so a caller
+  -- that writes a line and waits for its answer never waits forever.
+  stdout.putStrLn (answer line.trimAsciiEnd.toString)
+  stdout.flush
   loop stdin stdout
 
 def main (args : List String) : IO UInt32 := do

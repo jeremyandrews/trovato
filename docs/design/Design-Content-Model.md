@@ -265,11 +265,13 @@ unpublished item; a plugin's Deny beats every role grant unless the bypass, the
 stage, group rules or the published fast path decided first; private groups
 hide their content from outsiders, pending and invited members, within the two
 stated limits (a type that does not govern `view`, and a viewer who skips group
-rules); and more grants never take access away, except that gaining `bypass
-group access` can deny an item only a group allowed. A differential test
-(`crates/kernel/tests/access_lean_differential_test.rs`) runs the Rust function
-and the model's oracle on generated facts in CI, so the proofs are about the code
-that ships. [verification/README.md](../../verification/README.md) states each
+rules; an item that is itself a group is decided by its own type alone, so
+the groups it is listed in do not hide it); and more grants never take access
+away, except that gaining `bypass group access` can deny an item only a group
+allowed. The proofs are about the model. A differential test
+(`crates/kernel/tests/access_lean_differential_test.rs`) holds the Rust function
+to it, comparing the two on generated facts in CI: agreement on every case
+tried, not a proof of equality. [verification/README.md](../../verification/README.md) states each
 property in full and says what to do when either side fails.
 
 ---
