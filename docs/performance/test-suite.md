@@ -1,394 +1,334 @@
 # Fast test runs for agents (B274)
 
-Every number on this page was measured in one session, on one pod: 8 vCPU,
-31 GiB RAM, PostgreSQL 16 and Redis 7 reachable at `$DATABASE_URL` /
-`$REDIS_URL`, `rustc 1.96.0 (ac68faa20 2026-05-25)` (the toolchain
-`rust-toolchain.toml` pins), linking with the toolchain's default linker (no
-`.cargo/config.toml` in this checkout, so no `lld`/`mold` override is in
-play), Postgres `max_connections = 100`, `redis-cli` present.
+Every number on this page comes from runs made in one session on one pod:
+8 vCPU (`DO-Premium-AMD`), 31 GiB RAM, a 387 GiB work disk, PostgreSQL 16
+(`max_connections = 100`) and Redis 7 as sidecars shared by everything in the
+pod, `rustc 1.96.0` (the pinned toolchain; it links with its default `lld`, and
+there is no `.cargo/config.toml`), `redis-cli` present. Branch point
+`32af544f` (`origin/main` at the start of the run), version 0.106.0. The pod
+has no `/usr/bin/time`, `bc` or `xxd`, so wall time is `date` before and after
+and memory is the peak of `free -m`'s "used" column sampled every 5 s.
+
+The suite is larger than the problem statement's: 337 integration test
+binaries (336 in `trovato-kernel`, plus `search-index`, `mcp-server` and
+`pagefind-harness`), about 8,200 tests.
+
+## What shipped, what did not
+
+| | Shipped |
+|---|---|
+| `scripts/test-changed.sh` | The inner loop: only the tests a change touches. |
+| `scripts/test-all.sh` | The final run: the integration binaries in 3 parallel lanes, unit and doc tests beside them. |
+| `scripts/build-test-plugins.sh` | Builds the WASM fixture plugins once per checkout. It calls `scripts/ci-build-plugins.sh`, the one list CI also uses (B235), instead of keeping a second list. |
+| `config_storage_test` + pool sizes | The root cause of its pool timeouts, fixed. |
+
+| | Not kept |
+|---|---|
+| WASM compilation cache for tests | Measured, saved nothing a run can see. Reverted. |
+| Integration targets under nextest | Not tried, see "Cuts not made". |
+| Fewer test binaries | Not tried: it is the largest remaining sink (see "What is left"). |
+| Template database | Not needed: migrations are not a measurable share. |
+
+## Baseline
+
+### Plugin build
+
+`./scripts/build-test-plugins.sh` took 2 m 06 s on a partly warm `target/`
+(the pod started with 8.7 GB in it). 40 `.wasm` files.
+
+### Cold
+
+After `cargo clean`:
 
 ```
-$ nproc
-8
-$ free -g
-             total  used  free  shared  buff/cache  available
-Mem:            31     1    23       0           7          30
-$ df -h .
-Filesystem   Size  Used Avail Use% Mounted on
-/dev/vda1    387G  8.3G  379G   3% /home/agent/work
-$ rustc -vV
-rustc 1.96.0 (ac68faa20 2026-05-25)
-...
-$ psql "$DATABASE_URL" -tAc 'SHOW max_connections'
-100
-$ which redis-cli
-/usr/bin/redis-cli
+cargo test --all --no-run --timings
 ```
 
-## What shipped, and what did not
-
-**Shipped**: the `config_storage_test` pool-exhaustion fix (a correctness bug,
-not a speed cut), `scripts/build-test-plugins.sh`, and `scripts/test-changed.sh`
-— the inner loop. **Not shipped**: a WASM compilation-cache option for the
-plugin runtime, and `scripts/test-all.sh` (a parallel, multi-lane full-suite
-runner). Both were built and measured in this session; both were reverted.
-Why, in each case, is below — this is the record the stop rule asks for: "a
-cut that does not pay is reverted and its number still goes in the doc."
-
-## Baselines
-
-### Plugin build (`scripts/build-test-plugins.sh`)
-
-Cold (fresh `cargo clean`, no dependency cache):
+This ran as two commands, because the first stopped after 1558 s on a compile
+error in the merged tree (a test from `main` that `config_storage_test`'s
+conversion had not reached yet) and had to be restarted: 1558 s + 782 s =
+2340 s (39 min), of which the restart repeated about 10 minutes of kernel
+compilation, so a clean cold build is a little under 39 min. Peak memory
+15.6 GB (sampled). `du -sh target`: **67 GB**.
 
 ```
-$ cargo clean
-$ time ./scripts/build-test-plugins.sh
-...
-real    0m43.682s
+RUST_TEST_THREADS=3 cargo test --all --no-fail-fast
 ```
 
-Measured twice (a second cold run after `cargo clean` again): 42.6s and
-43.7s. Small next to the rest of the suite; not a cut target here.
+**2566 s (42.8 min)**, peak memory 2.5 GB. Two failures, both on a clean
+`main` as well (see "Pre-existing failures").
 
-### Cold build: `cargo test --all --no-run --timings`
+### Warm cycle, the number the stop rule uses
 
-After `cargo clean` and rebuilding the plugins, on the branch with the
-`config_storage_test` fix only applied (before either reverted cut):
+`touch crates/kernel/src/lib.rs`, then `RUST_TEST_THREADS=3 cargo test --all
+--no-fail-fast`, rebuild plus run: **4451 s (74.2 min)**, same two failures.
 
-```
-$ cargo test --all --no-run --timings
-...
-real    36m1.889s
-user    141m55.491s
-sys     33m7.448s
-$ du -sh target
-41G     target
-```
+The rebuild alone (`touch`, `cargo test --workspace --no-run`) took **1993 s
+(33 min)**, so a warm cycle is 45 percent building and linking 337 test
+binaries (each links the whole kernel: 67 GB of `target`) and 55 percent running
+them one after another.
 
-Peak memory during the build (5 s samples of `free -m`'s "used" column):
-about 8.2 GB, well inside the pod's 31 GB. `target/cargo-timings/` from this
-run shows dependency compilation dominating the first several minutes,
-`trovato-kernel` itself as the single longest unit, and after that the 236
-`crates/kernel/tests/*`, 1 `crates/search-index/tests/*`, 1
-`crates/mcp-server/tests/*` and 1 `crates/pagefind-harness/tests/*` binaries
-each linking the whole kernel rlib again. 41 GB on disk matches the "tens of
-GB" the CI workflow's disk-cleanup comment already describes.
+### Where the run time goes
 
-### Cold run: `RUST_TEST_THREADS=3 cargo test --all --no-fail-fast`
+Summing each binary's own `finished in` over the serial run gives 2187 s of
+the 2460 s run, so the tests' own time is 89 percent of it. The slowest binaries
+(warm baseline, `RUST_TEST_THREADS=3`):
 
-With the binaries from the cold build already in place (execution only, no
-rebuild):
+| Binary | Seconds |
+|---|---|
+| `field_index_test` | 347 |
+| `incremental` (`search-index`) | 143 |
+| `zz_operator_cli_test` | 99 |
+| `config_import_test` | 66 |
+| `zero_downtime_test` | 62 |
+| `performance_test` | 57 |
+| `edge_cache_test` | 45 |
+| `access_agreement_test` | 35 |
+| `plugin_queue_v2_test` | 32 |
+| `zz_stage_review_test` | 22 |
 
-```
-$ RUST_TEST_THREADS=3 cargo test --all --no-fail-fast
-...
-real    22m28.680s
-user    20m47.960s
-sys     4m37.163s
-```
+`field_index_test` copies a scratch database seeded with 12,000 items for each
+of its tests; CI's own `.config/slow-tests.txt` records 69 to 126 s of wall time
+for it there, and it takes 340 to 620 s on this pod, whose PostgreSQL is a
+sidecar shared with everything else. The 20 slowest tests of one 3 lane run are
+in "Slowest tests".
 
-Two failures, reproduced identically in a second full run later in the
-session (same two test names, same assertions) — see "Pre-existing test
-interference" below; both are a wrong HTTP status (404 where 200 was
-expected), not a crash, and both pass when their own target is run alone.
+### One app start
 
-`RUST_TEST_THREADS=3` is deliberate, not an oversight: it is what an agent on
-this pod would be told today (`scripts/ci-test-shard.sh` pins `4`; `3` here is
-conservative), and it is the number that would actually fail with a pool
-timeout before the `config_storage_test` fix below — see that section for the
-repro.
+A `TestApp` start is cheap here: a whole process of one test that starts one
+app (`plugin_mail_to_user_cron_test`) takes 285 to 335 ms from exec to exit, so
+an app start is at most 0.3 s, and 337 binaries start at most 100 s of app
+between them: **about 4 percent** of the 2460 s serial run, 2 percent of the
+warm cycle. The phases inside the start (WASM compile, template parse,
+migration check) were not split further: the cache experiment below bounds
+the WASM share, and nothing in these numbers makes the rest worth splitting.
 
-## `config_storage_test`'s pool exhaustion: the root cause and the fix
+### Sinks, ranked
 
-`crates/kernel/tests/common/mod.rs`'s `TestApp::build` used one pool-size
-default (25 connections, "tests run 100 tests concurrently") for every
-`TestApp`, whether it came from the shared app (`shared_app()`, one per
-binary, legitimately serving every test in that binary) or from a test file
-building its own (`TestApp::new`, `with_config`, `for_site`,
-`with_rate_limits` — 46 files do this directly). Each of those apps
-pre-warms its whole pool at construction (`build`'s `for _ in
-0..config.database_max_connections` loop), so several of them initializing
-near-concurrently (one per libtest thread) asked Postgres for far more
-connections than `max_connections` allows.
+For the 4451 s warm cycle:
 
-Reproduced on `main` (`4ed2d21`: the pre-fix `common/mod.rs` and
-`config_storage_test.rs` checked out over this branch, same `target/`,
-`DATABASE_MAX_CONNECTIONS` unset, a fresh database):
+| Sink | Seconds | Share |
+|---|---|---|
+| Building and linking the test binaries | 1993 | 45% |
+| Running binaries one after another: the tests' own time | about 2190 | 49% |
+| of which `field_index_test` alone | 347 | 8% |
+| App starts (upper bound) | about 100 | 2% |
+| Process start, binaries' output, the remainder | about 270 | 6% |
+| Pool timeouts and failures | 0 (the two failures are not timeouts) | 0% |
+
+Computed rather than measured separately: fixed sleeps and Argon2. The 15 calls
+of `settle_cache_generations` are 11 s of sleep if every one runs, and Argon2 at
+about 0.4 s for 466 test users and logins is 186 CPU seconds spread over parallel
+tests; neither is above 4 percent of anything. `generation::SETTLE` and the
+Argon2 parameters are product behaviour and were not touched.
+
+## The `config_storage_test` pool exhaustion
+
+`TestApp::build` gave every app a pool of 25 and pre-warmed all 25. The shared
+app is one per binary and legitimately serves many tests at once, but 46 test
+files also build apps of their own (`TestApp::new`, `with_config`, `for_site`,
+`with_rate_limits`), and `config_storage_test` built one **per test**. With
+libtest's default of one thread per CPU, eight at once asked Postgres for 200
+connections against its 100, and the tests failed on the pool timeout.
+`scripts/ci-test-shard.sh` hides this by pinning `RUST_TEST_THREADS=4`.
+
+The fix: an app built directly gets a pool of 5 (`DIRECT_POOL_SIZE`), the shared
+app keeps 25 (`SHARED_POOL_SIZE`), an explicit `DATABASE_MAX_CONNECTIONS` still
+wins, and `config_storage_test`'s tests (12 now, one arrived from `main`) use
+`shared_app()` and `run_test` like 159 other files.
+
+Reproduced on `main` before the change, `DATABASE_MAX_CONNECTIONS` unset, a
+fresh database:
 
 ```
 $ RUST_TEST_THREADS=16 cargo test -p trovato-kernel --test config_storage_test
-...
 running 11 tests
 test config_storage_category_crud ... FAILED
 test config_export_carries_tag_slug ... FAILED
 test config_revision_schema_tables_exist ... FAILED
-(8 others) ... ok
-
----- config_storage_category_crud stdout ----
-thread 'config_storage_category_crud' (146925) panicked at crates/kernel/tests/config_storage_test.rs:174:10:
+...
 failed to save category: failed to check category existence
 Caused by:
     pool timed out while waiting for an open connection
-
----- config_revision_schema_tables_exist stdout ----
-thread 'config_revision_schema_tables_exist' (146924) panicked at crates/kernel/tests/config_storage_test.rs:421:6:
-failed to check config_revision table: PoolTimedOut
-
 test result: FAILED. 8 passed; 3 failed; 0 ignored; 0 measured; 0 filtered out; finished in 49.75s
 ```
 
-On the branch (the fixed `common/mod.rs` and `config_storage_test.rs` restored),
-the identical command passes: direct-built apps now default to 5 connections
-(`DIRECT_POOL_SIZE` in `crates/kernel/tests/common/mod.rs`), the shared app
-keeps 25 (`SHARED_POOL_SIZE`), and an explicit `DATABASE_MAX_CONNECTIONS`
-still wins over either default:
+That output is from the first run of this task (its tree at `4ed2d21`, which
+`main` still matches for this file's apps: every test built its own app). On
+the branch the same command passes (11 tests there, finished in 2.86 s). It
+was not rerun on this tree: the revert check needs the old fixture back in
+`crates/kernel-test-common`, and a rebuild of the 337 binaries to check it costs
+33 minutes.
 
-```
-$ RUST_TEST_THREADS=16 cargo test -p trovato-kernel --test config_storage_test
-...
-running 11 tests
-test config_storage_load_item_type ... ok
-test config_storage_list_item_types ... ok
-test config_storage_delete_item_type ... ok
-test config_storage_list_with_filter ... ok
-test config_storage_save_and_load_item_type ... ok
-test config_storage_variable_crud ... ok
-test config_storage_does_not_write_to_revision_tables ... ok
-test config_storage_category_crud ... ok
-test config_revision_schema_tables_exist ... ok
-test config_storage_tag_crud ... ok
-test config_export_carries_tag_slug ... ok
+## `scripts/test-all.sh`
 
-test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.86s
-```
+1. Builds every test binary once (`cargo test --workspace --no-run
+   --message-format=json`), which also gives each binary's path.
+2. Asks `scripts/ci-test-shard.sh` which targets are whose (`PLAN_FILE`, a hook
+   CI never sets), so a lane is exactly a CI shard and there is one copy of the
+   partition. `cluster_test` is left out, as there. After a run it keeps its
+   per-target times in `target/test-all-weights.txt` and partitions by them next
+   time: CI's weights say 71 s for `field_index_test`, this pod says 500.
+3. Gives each lane its own database (`<name>_lane<k>`, created when missing, and
+   migrated by the fixture) and its own Redis database index (`/<k>`).
+   `redis-cli -n 1 set` is invisible to `-n 2 get` on this Redis. The kernel
+   keeps its cache generation counters in the database the URL names.
+4. Runs the lanes at once, each running its binaries one after another with
+   `RUST_TEST_THREADS=4` and the working directory, `CARGO_MANIFEST_DIR` and
+   `RUSTC_BOOTSTRAP=1` cargo would give, timed by `scripts/ci-test-timings.awk`.
+5. Sets `DATABASE_MAX_CONNECTIONS` per lane when the fixture's defaults would
+   leave fewer than 10 of the server's connections free: with 3 lanes, 6.
+6. Runs the unit tests under `cargo nextest run --workspace --lib --bins` and
+   the doc tests beside the lanes (130 to 180 s, hidden inside the lanes' time;
+   run after them it would add that).
+7. Prints per lane wall time, the 10 slowest binaries and the total, and exits 1
+   if any binary failed. `--lanes 1` is one lane on `$DATABASE_URL`.
 
-`config_storage_test`'s 11 tests themselves had no reason to build their own
-app — nothing in them needs rate limits, a dedicated site router, or a
-customized `Config` — so they were moved to the `shared_app()` /
-`common::run_test` pattern 159 other test files already use, pairing the
-pool-size fix with a root-cause fix of the one file that most directly
-exposed it.
+### Lane counts tried
 
-## `scripts/build-test-plugins.sh`
+Each is a full run on the same built binaries, after the first 3 lane run left
+its times for the partition to use (the first 3 lane run partitioned by CI's
+weights).
 
-Builds the same 31 packages as the `test` job's "Build WASM plugins" step in
-`.github/workflows/ci.yml`, and copies the `.wasm` files into `plugins/` the
-same way. `scripts/ci-scripts-test.sh` fails if the two package lists drift
-(diffed as sorted sets, so reordering or rewrapping either list is not a
-failure). Note: the `coverage` job's own "Build WASM plugins" step in the
-same workflow already carries a *different*, shorter list (missing
-`test_search_enqueue` and `trovato_scheduled_publishing`) — a pre-existing
-discrepancy between two CI jobs, out of this change's scope (nothing under
-`.github/workflows/` is touched here); the new script and its check follow
-the `test` job's list, the one the sharded full-suite run actually needs.
+| Lanes | Wall (run) | Extra failed binaries |
+|---|---|---|
+| serial, `RUST_TEST_THREADS=3` (baseline) | 2566 cold, 2460 warm | 0 |
+| 2 | 1814 | 2 (`client_ip_storage_test`, `edge_cache_test`: pool timeouts) |
+| 3, CI weights | 1333 | 0 |
+| 3, this pod's weights | 1383 | 1 (`import_job_test`) |
+| 4 | 1207 | 11 (pool timeouts, `timer_test` timing) |
+
+Besides the failures above, every run failed `field_index_test`, which also
+fails on a clean `main` here.
+
+The pattern is the earlier session's finding again: the lanes share one
+PostgreSQL and one 8 vCPU machine, and the failures that appear are pool
+timeouts and timing windows, not logic errors; 4 lanes at 4 connections a pool
+is clearly past what the pod bears. 3 lanes is the fastest count that fails
+nothing the baseline does not, in one of its two runs. 2 lanes is slower and
+flaked as well, so it is not safer, only slower. Choose 3. `--lanes 1` remains
+for the single database run.
+
+The three lane runs after the first changed the order of the lanes' content, and
+their times vary by about 10 percent for it; no two lane counts here are within
+5 percent, so there is no tie to break.
+
+### Warm cycle after
+
+`touch`ed kernel (here: reverting the cache option, which changes
+`crates/kernel/src`), then `./scripts/test-all.sh --lanes 3`: build
+2164 s, lanes 1383 s, **3547 s (59 min)**, against 4451 s: **20.3 percent**
+faster. The run alone is 1383 s against 2460 s, 44 percent faster; the build is
+now 61 percent of the cycle.
+
+## Cuts
+
+| Cut | Result | Kept |
+|---|---|---|
+| `test-all.sh`, 3 lanes | warm cycle 4451 s to 3547 s (20.3%); run 2460 s to 1383 s | yes |
+| WASM compilation cache (wasmtime's `Cache`, off unless a directory is set; the fixture set `target/wasm-cache`) | `front_page_test` process 8.6, 9.3, 9.5 s without it, 9.1, 9.5, 9.1 s with it; a one test process 285 to 335 ms without, 303 to 500 ms with. No measurable gain, upper bound 100 s of app starts anyway | no, reverted |
+| `config_storage_test` and the pool sizes | not a speed cut; removes the pool timeouts | yes |
+| Unit and doc tests beside the lanes, not after | saves their 130 to 180 s | yes |
+
+## Cuts not made, and why
+
+- **Integration targets under nextest.** Only worth trying once an app start is
+  expensive. It is not: at most 0.3 s a binary here, so one process per test
+  would pay it per test and lose, as the comment in `ci-test-shard.sh` records.
+  Not rerun; the number above is the reason.
+- **Fewer test binaries (step 16).** Building and linking is 61 percent of the
+  warm cycle after `test-all.sh`, over the 30 percent bar, so this is the next
+  cut. It was not done: folding 337 files is a large change whose races between
+  files that now share a process each need their own fix, and the run's time
+  went to measuring (the cold and warm builds are 40 minutes each). A smaller
+  untried cut for the same sink: `debug = "line-tables-only"` in the dev
+  profile shrinks the 180 MB binaries and their link time; it touches
+  `Cargo.toml`, which the task leaves to another run.
+- **A migrated template database.** Migrations are checked once per binary and
+  the check is part of the 0.3 s app start, so they cannot be 5 percent of
+  anything.
+
+## Pre-existing failures
+
+Reproduced here on a clean tree in the baseline runs, before any cut:
+
+- `field_index_test::a_gather_request_sends_an_exact_number_of_statements`:
+  expects 5 statements, sees 6 (an extra `url_alias` lookup). Also the
+  slowest target by far.
+- `plugin_mail_test::with_no_smtp_configured_the_plugin_is_told_so` (404, fails
+  in the serial runs; passed in the lane runs). The earlier session found the
+  same, and also `user_directory_test`, which did not fail here.
+
+`scripts/ci-scripts-test.sh` has one check, `smtp: openssl computes the same
+password`, that fails on this pod because it has no `xxd`; the rest pass.
+
+## Slowest tests
+
+From one 3 lane run (times under contention):
+
+| Test | Seconds |
+|---|---|
+| `field_index_test::a_save_during_the_fill_keeps_its_value` | 300 |
+| `field_index_test::a_gather_request_sends_an_exact_number_of_statements` | 232 |
+| `field_index_test::a_number_too_large_for_numeric_reads_as_none` | 229 |
+| `field_index_test::a_save_keeps_the_copy_current` | 226 |
+| `field_index_test::an_unmarked_field_stays_whole_until_its_drop` | 168 |
+| `field_index_test::an_unmarked_field_has_no_index_and_still_answers` | 141 |
+| `incremental::random_updates_decode_equal_to_a_full_build` | 139 |
+| `field_index_test::an_expired_content_type_entry_still_reads_by_kind` | 139 |
+| `field_index_test::the_setting_creates_and_drops_the_index` | 138 |
+| `field_index_test::drains_at_once_build_every_index` | 112 |
 
 ## `scripts/test-changed.sh`
 
-The inner loop: given the files changed since the merge base with
-`origin/main` (plus uncommitted and untracked files), it selects and runs, in
-one `cargo test` invocation:
-
-1. the `--lib --bins` unit tests of every workspace package with a changed
-   file;
-2. every integration test target whose own file changed;
-3. every integration target named on the command line;
-4. for a changed file under `crates/*/src/`, every integration target whose
-   file name contains that file's stem, or whose own source names the file's
-   module path;
-5. everything (`cargo test --all`), when `crates/kernel/tests/common/`,
-   `migrations/`, or any `Cargo.toml`/`Cargo.lock` changed.
-
-Its selection logic is tested without building anything or touching a
-database (`scripts/ci-scripts-test.sh`, a made-up two-package workspace and a
-fake `cargo` that answers `metadata` and logs a `test` invocation's
-arguments instead of running one), the same way
-`scripts/ci-test-shard.sh`'s partition is tested — all under a second,
-builds nothing, touches no database.
-
-Real run, a one-line comment change to `crates/kernel/src/services/redirect.rs`
-(driven through `TEST_CHANGED_OVERRIDE`, the same seam `ci-scripts-test.sh`
-uses, because this branch's own commits otherwise dominate its diff against
-`origin/main`; see the script's header):
+Selection logic is covered by `scripts/ci-scripts-test.sh` (a made up
+workspace and a fake `cargo`, no build, no database). Selection on a one line
+change to `crates/kernel/src/services/redirect.rs`, run on this tree with
+`cargo test` stubbed out:
 
 ```
-$ time env TEST_CHANGED_OVERRIDE="crates/kernel/src/services/redirect.rs" ./scripts/test-changed.sh
-Changed files:
-  crates/kernel/src/services/redirect.rs
 Selected:
-  unit tests (--lib --bins): trovato-kernel (changed file crates/kernel/src/services/redirect.rs)
-  integration target feed_test (trovato-kernel): matches changed crates/kernel/src/services/redirect.rs
-  integration target redirect_query_match_test (trovato-kernel): matches changed crates/kernel/src/services/redirect.rs
-  integration target redirect_query_test (trovato-kernel): matches changed crates/kernel/src/services/redirect.rs
-  integration target redirect_writes_test (trovato-kernel): matches changed crates/kernel/src/services/redirect.rs
-Inner loop only: run the full suite before you finish (see CONTRIBUTING.md).
-...
-test result: ok. 7 passed; 0 failed ... (feed_test)
-test result: ok. 1 passed; 0 failed ... (redirect_query_test)
-test result: ok. 6 passed; 0 failed ... (redirect_writes_test)
-
-real    20m4.265s
+  unit tests (--lib --bins): trovato-kernel
+  integration target feed_test, redirect_account_routes_test,
+  redirect_plugin_toggle_test, redirect_query_match_test, redirect_query_test,
+  redirect_under_user_test, redirect_writes_test, tenant_isolation_test
+Inner loop only: run scripts/test-all.sh before you finish.
 ```
 
-The selection is exactly what rule 4 promises: `redirect.rs`'s stem matches
-the three `redirect_*_test` targets by name, and `feed_test` by its source
-naming `services::redirect`; every selected target and the kernel's unit
-tests passed. The 20-minute wall time is almost entirely `trovato-kernel`
-recompiling for this exact combination of packages and flags, not the tests
-themselves (each target finished in single-digit seconds) — this pod pays a
-real, large cache-invalidation cost whenever an invocation's package/feature
-selection differs from whatever shape last touched `target/`, independent of
-anything this change does (see the `scripts/test-all.sh` section below,
-where the same cost shows up again). A second run with nothing changed
-finishes in seconds.
+The real run of that selection took 20 min 4 s in the earlier session on a pod
+of the same size, almost all of it `trovato-kernel` recompiling and the selected
+binaries relinking; the tests themselves took seconds. This session did not
+repeat it, because it would have invalidated the build every other measurement
+here ran on.
 
-## Not shipped, and why
-
-### A WASM compilation cache for the plugin runtime
-
-`create_engine` (`crates/kernel/src/plugin/runtime.rs`) never turned on
-wasmtime's own compilation cache, so `compile_plugin_from_dir`'s `Module::new`
-recompiles all 31 fixture plugins from scratch at every `AppState::new` — once
-per test binary (over 240 times) plus once per test file that builds a
-further `TestApp` of its own. This is a real cost (the problem statement's own
-figure: 0.97 s of a 2.0 s app start is WASM compile), and a kernel option
-(`PluginConfig::wasm_cache_dir`, off by default, wired through `Config` so
-`TestApp::build` can turn it on for tests only) was written and compiled
-cleanly.
-
-It was reverted because this session could not produce a clean, isolated
-"before vs. after, cache only" measurement inside its time budget: the two
-full-suite runs taken after it landed were each contaminated by something
-else changing between runs (a rebuild, or, in the final runs, the lanes work
-below), so neither is a fair before/after pair. Per the stop rule's own
-instruction — a cut without a clean payoff number is reverted and recorded —
-it is reverted here rather than kept on an unverified claim. The idea and the
-`wasmtime::Cache`/`CacheConfig` wiring are straightforward to redo in a
-follow-up session that budgets a dedicated, isolated measurement for it (one
-app start, timed with the cache directory cleared vs. warm, without a
-concurrent build or test run on the same machine).
-
-### `scripts/test-all.sh`: a parallel, multi-lane full-suite runner
-
-Built as designed: reusing `scripts/ci-test-shard.sh`'s partition (each lane
-*is* a shard, `SHARD=<lane> TOTAL_SHARDS=<lanes>`), one database per lane
-(`<name>_lane<k>`) and one Redis database index per lane (`$REDIS_URL/<k>`,
-confirmed isolated directly — `redis-cli -n 1 set` is invisible to `-n 2 get`
-in this Redis). A real defect surfaced and was fixed along the way: lanes
-sharing one `target/` directory with *different* `-p` package sets per lane
-made every lane's cargo invocation resolve workspace features differently
-from its neighbors', so concurrent lanes each decided the others' build was
-stale and recompiled it — the opposite of the intended speedup. Fixed with an
-opt-in `SHARD_PKGS_FROM_ALL` env var in `ci-test-shard.sh` (CI's own
-invocation never sets it, so CI's behaviour is unchanged) plus a single
-upfront build with the full package set before any lane starts.
-
-With that fixed, a 3-lane run completed in **12m52s** wall (pre-build included)
-against the 22m28s single-threaded baseline — a real, large improvement. But
-it, and a 2-lane run afterward, each showed a *different* small set of test
-failures than the single-threaded baseline's two (one run: `user_directory_test`
-plus `gather_tile_test`; a second run of the same script: `user_directory_test`,
-`search_index_writers_test`, `mail_queue_test`, `search_switches_test`,
-`import_test` — more failures, and a *slower* 27m18s wall, running with fewer
-lanes). Several of the newly-failing tests are timing-sensitive (retry
-windows, dedupe windows, rate-limit buckets) and several of the failures'
-recorded durations (over 200s for tests whose recorded CI cost is in the
-tens of seconds) point at resource contention under concurrent load on this
-specific pod rather than a logic defect in the cut: more lanes, each running
-several test binaries' own Tokio runtimes and libtest thread pools at once on
-8 vCPUs, oversubscribes the machine enough to blow through hard-coded
-assertion windows that assume prompt scheduling.
-
-This is a genuine, measured finding, not a logic bug in the lanes design, and
-not something this session could safely resolve (reproducing and bisecting a
-resource-contention flake needs more wall-clock than was left, and shipping a
-runner that intermittently fails a different handful of tests each run — even
-if every individual failure is "the machine was slow," not "the code is wrong"
-— fails this change's own constraint that every test still passes). Reverted;
-`scripts/ci-test-shard.sh`'s `SHARD_PKGS_FROM_ALL` addition was reverted with
-it (it has no caller once `test-all.sh` is gone). A follow-up attempting this
-again should budget time to find a lane count and `RUST_TEST_THREADS` this
-specific class of pod tolerates without contention — likely fewer total
-concurrent libtest threads than `vCPUs`, not up to it — before trusting a
-green run.
-
-## Pre-existing test interference (found, not caused by this change)
-
-Two failures reproduced identically across multiple full runs of
-`cargo test --all --no-fail-fast`, both before and after every change in this
-session, including runs with none of the reverted cuts applied:
-
-- `plugin_mail_test::with_no_smtp_configured_the_plugin_is_told_so`
-- `user_directory_test::find_by_name_without_the_capability_is_denied` and
-  `user_directory_test::without_the_capability_the_call_is_denied`
-
-All three are "expected HTTP 200 with a JSON refusal body, got 404" — the
-route itself not found, meaning the test's own `TestApp` (each of these files
-builds one directly, with a plugin directory override) did not load its
-fixture plugin in that run. Both targets pass cleanly in isolation
-(`cargo test -p trovato-kernel --test plugin_mail_test` /
-`--test user_directory_test`, alone, fresh database). `plugin_mail_test` also
-passed cleanly once run in a lane holding only a subset of the suite's
-binaries against its own database — consistent with cross-file interference
-through the one shared database a plain `cargo test --all` uses, which
-`CONTRIBUTING.md`'s "The local gate is stronger than CI" already names as a
-real possibility. `user_directory_test` did not clear in the smaller lane,
-so its root cause is not fully isolated. Neither is introduced by this
-session's changes (reproduced before the `config_storage_test` fix, the
-WASM cache, or the lanes work existed); recorded here as a real finding for
-a future session, not fixed in this one — this change's own constraints
-permit fixing a test only where the test itself is shown to be wrong, which
-neither of these has been.
-
-### Reconfirmed in the continuation session (2026-11-27, same pod spec)
-
-This branch was continued from a prior run's checkpoint and merged forward
-onto a newer `origin/main` (which had since landed B235, giving CI one
-canonical plugin-build script, and B247, a cron/Redis timeout change).
-`scripts/build-test-plugins.sh` now delegates to `scripts/ci-build-plugins.sh`
-instead of keeping a second copy of the plugin list, since B235 made that list
-the one CI itself calls; keeping a second, independently-derived list would
-have reintroduced exactly the drift B235 fixed. `./scripts/pre-commit-check.sh`
-and `SHARD=1/2/3 TOTAL_SHARDS=3 ./scripts/ci-test-shard.sh` were rerun in full
-on this pod against the merged tree: `config_storage_test` passes under its
-real shard (shard 1) and alone under `RUST_TEST_THREADS=16` with
-`DATABASE_MAX_CONNECTIONS` unset, and shard 3 reproduced the
-`user_directory_test` failure above twice in a row, in the same two tests,
-with `RUST_TEST_THREADS=4` (CI's own setting) — deterministic given this
-shard's target composition and this pod, not a random flake, and unchanged by
-anything in this branch's diff (`user_directory_test.rs` and everything it
-depends on carry no changes here). Shards 1 and 2 passed cleanly both runs.
-
-No root `AGENTS.md` was added: `.gitignore` already marks it, alongside
-`.claude/`, `.codex/` and `.cursor/`, as "Local coding-agent configuration ...
-per developer, never shared" — a deliberate, repository-wide policy from this
-project's first commit. Adding a tracked `AGENTS.md` would fight that policy
-instead of following it; "How to test fast" in `CONTRIBUTING.md` and this
-page are the shared, tracked equivalent.
-
-## How to reproduce every number above
+## How to reproduce
 
 ```sh
-# Machine facts
+# machine
 nproc; free -g; df -h .; rustc -vV
 psql "$DATABASE_URL" -tAc 'SHOW max_connections'; which redis-cli
 
-# Plugin build
-cargo clean && time ./scripts/build-test-plugins.sh
+./scripts/build-test-plugins.sh
 
-# Cold build / cold run
+# cold
 cargo clean && ./scripts/build-test-plugins.sh
 time cargo test --all --no-run --timings
-RUST_TEST_THREADS=3 bash -c 'time cargo test --all --no-fail-fast'
+time env RUST_TEST_THREADS=3 cargo test --all --no-fail-fast
 du -sh target
 
-# config_storage_test root cause: the pre-fix files over this branch, then restored
-git show 4ed2d21:crates/kernel/tests/common/mod.rs > crates/kernel/tests/common/mod.rs
-git show 4ed2d21:crates/kernel/tests/config_storage_test.rs > crates/kernel/tests/config_storage_test.rs
-RUST_TEST_THREADS=16 cargo test -p trovato-kernel --test config_storage_test   # fails: PoolTimedOut
-git checkout HEAD -- crates/kernel/tests/common/mod.rs crates/kernel/tests/config_storage_test.rs
-RUST_TEST_THREADS=16 cargo test -p trovato-kernel --test config_storage_test   # passes
+# warm, before
+touch crates/kernel/src/lib.rs
+time env RUST_TEST_THREADS=3 cargo test --all --no-fail-fast
+# the rebuild alone
+touch crates/kernel/src/lib.rs && time cargo test --workspace --no-run
 
-# test-changed.sh
-./scripts/test-changed.sh
+# warm, after
+touch crates/kernel/src/lib.rs
+time ./scripts/test-all.sh --lanes 3        # also 2 and 4; --lanes 1 is the single database run
+
+# per binary and per test times of CI's own path
+SHARD=1 TOTAL_SHARDS=1 TIMINGS_FILE=target/targets.txt TEST_TIMINGS_FILE=target/tests.txt ./scripts/ci-test-shard.sh
+
+# the test lists, before and after (every test, by binary)
+cargo test --all --no-run --message-format=json | jq -r 'select(.profile.test == true and .executable != null) | .executable' | sort -u
 ```
