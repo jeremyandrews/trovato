@@ -63,6 +63,7 @@
                     <td>{{ m.attempts }}</td>
                     <td>
                         {% if m.sent_at %}<span class="mail-note">{{ t(s="sent {at}", at=m.sent_at) }}</span>{% endif %}
+                        {% if m.sent_via %}<span class="mail-note">{{ t(s="via {sender}", sender=m.sent_via) }}</span>{% endif %}
                         {% if m.held_reason %}<span class="mail-note">{{ t(s="held: {reason}", reason=m.held_reason) }}</span>{% endif %}
                         {% if m.last_error %}<span class="mail-note">{{ m.last_error }}</span>{% endif %}
                     </td>

@@ -110,6 +110,7 @@ refuses the call with a documented error rather than truncating it.
 | **System** | `tap_cron` | `CronInput {timestamp}` | `Result<(), String>` |
 | **System** | `tap_cache_purge` | `{tags: [string], all: bool}` | `Result<_, String>`, enqueue only, see [cdn.md](deployment/cdn.md) |
 | **System** | `tap_timer` | `TimerInput {name, payload, run_at, fired_at, repeat_secs, attempt}` | `{}` or `{"error": "..."}` |
+| **Slots** | `tap_slot_mail_transport` | `MailTransportRequest {v, message_id, from_name, from_address, reply_to, to, subject, text, html, attachments[{filename, content_type, data (base64)}], unsubscribe_url}` | `MailTransportResponse`: `accepted`, `temporary` (not accepted) or `permanent`. Called only on a plugin the operator chose (`SLOT_MAIL_TRANSPORT`); the manifest needs `[slots] provides = ["mail.transport"]`. See [design/slots.md](design/slots.md), [deployment/mail-slot.md](deployment/mail-slot.md) |
 | **Lifecycle** | `tap_install` | - | `Result<(), String>` |
 | **Lifecycle** | `tap_enable`, `tap_disable` | declared in the WIT, not called by the kernel yet | |
 

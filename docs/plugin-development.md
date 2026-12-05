@@ -17,6 +17,7 @@ For the signatures on one page (taps, host calls, field types, builders), see
 9. [Database Operations](#database-operations)
 10. [Caching](#caching)
 11. [Inter-Plugin Communication](#inter-plugin-communication)
+11b. [Providing a backend: provider slots](#providing-a-backend-provider-slots)
 12. [Letting an assistant configure your plugin](#letting-an-assistant-configure-your-plugin)
 13. [Owned vocabularies](#owned-vocabularies)
 14. [Page builder components](#page-builder-components)
@@ -1947,6 +1948,44 @@ if host::plugin_exists("other_plugin") {
     )?;
 }
 ```
+
+---
+
+## Providing a backend: provider slots
+
+A plugin can stand in for a named kernel backend, a **slot**, when the operator
+chooses it. The kernel fixes the slot's contract; the plugin offers to fill it
+and implements the slot's tap; only the operator's environment setting puts it in
+the slot. The first slot is `mail.transport`:
+
+```toml
+# my_mailer.info.toml
+[taps]
+implements = ["tap_slot_mail_transport"]
+
+[slots]
+provides = ["mail.transport"]
+
+[capabilities]
+host_interfaces = ["http", "logging", "variables"]   # never "mail"
+```
+
+```rust
+#[plugin_tap]
+pub fn tap_slot_mail_transport(request: MailTransportRequest) -> MailTransportResponse {
+    // Send it, then answer:
+    //   Accepted, Temporary { message } (NOT accepted, may be tried elsewhere),
+    //   or Permanent { message } (never going to work).
+    // If you cannot tell whether the far end took it, do not answer Temporary:
+    // fail (trap), and the kernel retries without trying another provider.
+    MailTransportResponse::Accepted
+}
+```
+
+`plugins/trovato_mail_postmark` is the worked example. A slot's tap is named
+`tap_slot_` plus the slot id with dots as underscores. The rules, the modes and
+how to add a slot are in [design/slots.md](design/slots.md); how an operator
+chooses the mail provider is in [deployment/mail-slot.md](deployment/mail-slot.md).
 
 ---
 
