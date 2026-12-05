@@ -247,24 +247,48 @@ fn every_import_only_type_is_documented_as_a_decision() {
     }
 }
 
+/// The value of the `<input>` named `name` in `html`, as rendered.
+fn input_value(html: &str, name: &str) -> String {
+    let needle = format!(r#"name="{name}""#);
+    let at = html.find(&needle).expect("the input is on the form");
+    let start = html[..at].rfind('<').expect("an opening tag");
+    let end = at + html[at..].find('>').expect("a closing bracket");
+    let tag = &html[start..end];
+    let vat = tag.find(r#"value=""#).expect("a value") + 7;
+    let vend = tag[vat..].find('"').expect("a closing quote") + vat;
+    tag[vat..vend].to_string()
+}
+
 /// B358: every `AI_CRAWLERS` key and `robots_txt_custom` round trip through
-/// `/admin/config/site`'s save path and change what the setting itself
-/// produces, exactly as the audit above claims for the `variable` entity
-/// type as a whole.
+/// `/admin/config/site`: posted on the form, stored under their own
+/// `site_config` key, served by `/robots.txt`, and shown checked on the form
+/// again, so a broken save mapping for any one of them fails here.
 #[test]
 fn ai_crawler_and_robots_txt_custom_keys_round_trip_through_the_site_form() {
     run_test(async {
         let app = shared_app().await;
         let cookies = admin_cookies(app).await;
 
+        // The form saves every setting it carries, so put back every key it
+        // writes, present or absent, in the default tenant.
+        let mut keys: Vec<&'static str> = AI_CRAWLERS.iter().map(|(_, key)| *key).collect();
+        keys.extend([
+            "robots_txt_custom",
+            "site_name",
+            "site_slogan",
+            "site_mail",
+            "site_front_page",
+            "items_per_page",
+            "user_registration",
+            "allow_user_registration",
+            "notify_admin_on_register",
+            trovato_kernel::update_status::UPDATE_CHECK_KEY,
+            trovato_kernel::content::view_counter::SETTING_KEY,
+        ]);
         let mut before: Vec<(&'static str, Option<serde_json::Value>)> = Vec::new();
-        for (_, key) in AI_CRAWLERS {
+        for key in keys {
             before.push((key, SiteConfig::get(&app.db, key).await.unwrap()));
         }
-        before.push((
-            "robots_txt_custom",
-            SiteConfig::get(&app.db, "robots_txt_custom").await.unwrap(),
-        ));
         let db = app.db.clone();
         defer_cleanup(move || async move {
             for (key, value) in before {
@@ -272,66 +296,101 @@ fn ai_crawler_and_robots_txt_custom_keys_round_trip_through_the_site_form() {
                     Some(v) => {
                         let _ = SiteConfig::set(&db, key, v).await;
                     }
+                    // Scoped to the default tenant, as `SiteConfig` is: a
+                    // row another tenant owns under the same key is not ours.
                     None => {
-                        let _ = sqlx::query("DELETE FROM site_config WHERE key = $1")
-                            .bind(key)
-                            .execute(&db)
-                            .await;
+                        let _ = SiteConfig::delete(&db, key).await;
                     }
                 }
             }
         });
 
-        // Every key saves through the screen: set them all, then confirm
-        // each is stored under its own `site_config` key.
-        for (_, key) in AI_CRAWLERS {
-            SiteConfig::set(&app.db, key, serde_json::json!(true))
+        let get = |uri: &'static str, cookies: String| async move {
+            let response = app
+                .request_with_cookies(Request::get(uri).body(Body::empty()).unwrap(), &cookies)
+                .await;
+            let status = response.status();
+            let bytes = axum::body::to_bytes(response.into_body(), 4 * 1024 * 1024)
                 .await
                 .unwrap();
-        }
-        SiteConfig::set(
-            &app.db,
-            "robots_txt_custom",
-            serde_json::json!("User-agent: Audit\nDisallow: /"),
-        )
-        .await
-        .unwrap();
+            (status, String::from_utf8_lossy(&bytes).into_owned())
+        };
 
-        let response = app
-            .request_with_cookies(
-                Request::get("/admin/config/site")
-                    .body(Body::empty())
-                    .unwrap(),
-                &cookies,
-            )
-            .await;
-        assert_eq!(response.status(), StatusCode::OK);
-        let bytes = axum::body::to_bytes(response.into_body(), 4 * 1024 * 1024)
-            .await
-            .unwrap();
-        let html = String::from_utf8_lossy(&bytes);
+        let (status, html) = get("/admin/config/site", cookies.clone()).await;
+        assert_eq!(status, StatusCode::OK);
         assert!(
             html.contains("Search engines"),
             "the site form must carry the Search engines section"
         );
+
+        // Post the form back as the browser would, with every crawler
+        // checked and the custom text set.
+        let mut body = format!(
+            "_token={}&_form_build_id={}&site_name={}&site_mail={}&front_page={}&items_per_page={}&registration_mode={}&robots_txt_custom={}",
+            urlencoding::encode(&input_value(&html, "_token")),
+            urlencoding::encode(&input_value(&html, "_form_build_id")),
+            urlencoding::encode(&SiteConfig::site_name(&app.db).await.unwrap()),
+            urlencoding::encode("audit@example.com"),
+            urlencoding::encode(
+                &SiteConfig::front_page(&app.db)
+                    .await
+                    .unwrap()
+                    .unwrap_or_default()
+            ),
+            urlencoding::encode("10"),
+            urlencoding::encode(
+                trovato_kernel::models::RegistrationMode::load(&app.db)
+                    .await
+                    .as_str()
+            ),
+            urlencoding::encode("User-agent: Audit\nDisallow: /"),
+        );
+        for (_, key) in AI_CRAWLERS {
+            body.push_str(&format!("&{key}=1"));
+        }
+        let response = app
+            .request_with_cookies(
+                Request::builder()
+                    .method("POST")
+                    .uri("/admin/config/site")
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .body(Body::from(body))
+                    .unwrap(),
+                &cookies,
+            )
+            .await;
+        assert!(response.status().is_redirection(), "{}", response.status());
+
         for (agent, key) in AI_CRAWLERS {
-            assert!(
-                html.contains(key),
-                "the {agent} toggle ({key}) must be on the site form"
+            assert_eq!(
+                SiteConfig::get(&app.db, key).await.unwrap(),
+                Some(serde_json::json!(true)),
+                "{agent} must be stored under {key}"
             );
         }
-        assert!(html.contains("robots_txt_custom"));
+        assert_eq!(
+            SiteConfig::get(&app.db, "robots_txt_custom").await.unwrap(),
+            Some(serde_json::json!("User-agent: Audit\nDisallow: /"))
+        );
 
-        // And what robots.txt serves reflects the stored values.
-        let robots = app
-            .request(Request::get("/robots.txt").body(Body::empty()).unwrap())
-            .await;
-        let bytes = axum::body::to_bytes(robots.into_body(), 4 * 1024 * 1024)
-            .await
-            .unwrap();
-        let body = String::from_utf8_lossy(&bytes);
-        assert!(body.contains("GPTBot"), "got {body}");
-        assert!(body.contains("User-agent: Audit"), "got {body}");
+        let (_, robots) = get("/robots.txt", String::new()).await;
+        for (agent, _) in AI_CRAWLERS {
+            assert!(
+                robots.contains(&format!("User-agent: {agent}\nDisallow: /")),
+                "{agent} must be blocked in robots.txt: {robots}"
+            );
+        }
+        assert!(robots.contains("User-agent: Audit"), "got {robots}");
+
+        // And the form shows every one checked.
+        let (_, html) = get("/admin/config/site", cookies.clone()).await;
+        for (agent, key) in AI_CRAWLERS {
+            let at = html
+                .find(&format!(r#"name="{key}""#))
+                .unwrap_or_else(|| panic!("the {agent} toggle ({key}) must be on the form"));
+            let tag = &html[html[..at].rfind('<').unwrap()..at + html[at..].find('>').unwrap()];
+            assert!(tag.contains("checked"), "{agent} must show checked: {tag}");
+        }
     });
 }
 

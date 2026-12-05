@@ -18,3 +18,17 @@ weight = 0
 # compiled .wasm import section.
 [capabilities]
 host_interfaces = ["http", "logging", "queue", "variables"]
+
+# The variables the plugin reads through host::variables_get, declared so
+# they have a screen at /admin/plugins/trovato_cdn_purge_http/settings and
+# the secret is treated as one by config export and import (B358).
+[config.settings.url]
+label = "Purge URL"
+type = "string"
+max_length = 2048
+help = "Where the purge is POSTed. While it is empty, purges are dropped with a warning in the log."
+
+[config.settings.secret]
+label = "Bearer secret"
+type = "secret"
+help = "Optional. Sent as the Authorization bearer token with each purge."

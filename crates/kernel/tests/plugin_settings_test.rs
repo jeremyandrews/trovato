@@ -116,9 +116,17 @@ async fn stored_secret(app: &TestApp) -> Option<serde_json::Value> {
 
 /// Restore whatever `SECRET_KEY` held before a test, after it ends.
 async fn clear_secret_on_exit(app: &TestApp) {
+    let before = SiteConfig::get(&app.db, SECRET_KEY).await.unwrap();
     let db = app.db.clone();
     defer_cleanup(move || async move {
-        let _ = SiteConfig::delete(&db, SECRET_KEY).await;
+        match before {
+            Some(value) => {
+                let _ = SiteConfig::set(&db, SECRET_KEY, value).await;
+            }
+            None => {
+                let _ = SiteConfig::delete(&db, SECRET_KEY).await;
+            }
+        }
     });
 }
 
@@ -304,6 +312,68 @@ fn an_undeclared_posted_key_is_ignored() {
         assert!(
             undeclared.is_none(),
             "an undeclared key must never be written"
+        );
+    });
+}
+
+const CF_PATH: &str = "/admin/plugins/trovato_cdn_purge_cloudflare/settings";
+const CF_ZONE_KEY: &str = "plugin.trovato_cdn_purge_cloudflare.zone_id";
+
+/// Put `CF_ZONE_KEY` back as it was, after a test.
+async fn restore_zone_on_exit(app: &TestApp) {
+    let before = SiteConfig::get(&app.db, CF_ZONE_KEY).await.unwrap();
+    let db = app.db.clone();
+    defer_cleanup(move || async move {
+        match before {
+            Some(value) => {
+                let _ = SiteConfig::set(&db, CF_ZONE_KEY, value).await;
+            }
+            None => {
+                let _ = SiteConfig::delete(&db, CF_ZONE_KEY).await;
+            }
+        }
+    });
+}
+
+/// A `string` setting is checked on the server against its length (255 by
+/// default) whatever the client sends: a refused value redisplays the form
+/// with a field error and saves nothing; a valid one saves.
+#[test]
+fn a_string_setting_is_validated_on_the_server() {
+    run_test(async {
+        hold_until_cleanup(SERIAL.lock().await);
+        let app = settings_app();
+        restore_zone_on_exit(app).await;
+        app.ensure_plugin_enabled("trovato_cdn_purge_cloudflare")
+            .await;
+        let cookies = admin(app, "b358cfzone").await;
+
+        let html = body_string(get(app, &cookies, CF_PATH).await).await;
+        let pairs = csrf_pairs(&html);
+        let too_long = "z".repeat(300);
+        let response = post_form(
+            app,
+            &cookies,
+            CF_PATH,
+            format!("{pairs}&zone_id={too_long}"),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK, "redisplays the form");
+        let html = body_string(response).await;
+        assert!(html.contains("at most 255 characters"), "got {html}");
+        assert_ne!(
+            SiteConfig::get(&app.db, CF_ZONE_KEY).await.unwrap(),
+            Some(serde_json::json!(too_long)),
+            "a refused value must not be saved"
+        );
+
+        let html = body_string(get(app, &cookies, CF_PATH).await).await;
+        let pairs = csrf_pairs(&html);
+        let response = post_form(app, &cookies, CF_PATH, format!("{pairs}&zone_id=zone123")).await;
+        assert!(response.status().is_redirection(), "{}", response.status());
+        assert_eq!(
+            SiteConfig::get(&app.db, CF_ZONE_KEY).await.unwrap(),
+            Some(serde_json::json!("zone123"))
         );
     });
 }

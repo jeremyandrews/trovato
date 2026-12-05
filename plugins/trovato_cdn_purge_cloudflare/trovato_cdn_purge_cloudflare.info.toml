@@ -18,3 +18,16 @@ weight = 0
 # compiled .wasm import section.
 [capabilities]
 host_interfaces = ["http", "logging", "queue", "variables"]
+
+# The variables the plugin reads through host::variables_get, declared so
+# they have a screen at /admin/plugins/trovato_cdn_purge_cloudflare/settings
+# and the token is treated as a secret by config export and import (B358).
+[config.settings.zone_id]
+label = "Zone ID"
+type = "string"
+help = "The Cloudflare zone to purge."
+
+[config.settings.api_token]
+label = "API token"
+type = "secret"
+help = "A token scoped to Cache Purge on that zone."

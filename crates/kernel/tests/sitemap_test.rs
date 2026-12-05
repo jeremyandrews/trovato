@@ -391,6 +391,32 @@ fn robots_txt_reads_its_settings_in_one_query() {
             "the one batched query must return all nine stored keys: {}",
             batched_reads[0]
         );
+
+        // No single-key read besides the batch: `robots_txt` adds exactly the one
+        // batched statement to what every request already runs, so a page that
+        // reads none of its own (an unknown path) runs as many `site_config`
+        // statements as `/robots.txt` does, less that one.
+        let site_config_statements = |sqls: &[String]| {
+            sqls.iter()
+                .filter(|sql| sql.contains("site_config"))
+                .count()
+        };
+        let baseline_seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let subscriber = tracing_subscriber::registry().with(Statements(baseline_seen.clone()));
+        let _ = app
+            .request(
+                Request::get("/no-such-page-b358-robots-baseline")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .with_subscriber(subscriber)
+            .await;
+        let baseline = site_config_statements(&baseline_seen.lock().unwrap());
+        assert!(
+            site_config_statements(&statements) <= baseline + 1,
+            "robots_txt ran more than its one batched site_config statement beyond the \
+             {baseline} every request runs: {statements:#?}"
+        );
     });
 }
 
