@@ -278,6 +278,28 @@ impl SearchVisibility {
         )
     }
 
+    /// The item check's answer for this viewer as one SQL expression over
+    /// the `item` row, without the search text, the stage list or the
+    /// plugins: `TRUE` for the bypass, else the site rule for an ungoverned
+    /// row and the group predicate for a governed one, as
+    /// [`Self::predicate`] decides them. For a listing of something items
+    /// vouch for (the media library, B437) rather than of the items
+    /// themselves. The site rule's author placeholder is whatever the
+    /// caller asked [`crate::content::ItemService`] to build it with.
+    pub(crate) fn item_rule_sql(&self) -> String {
+        if self.admin_bypass {
+            return "TRUE".to_string();
+        }
+        let site = self
+            .site_rule
+            .as_ref()
+            .map_or(crate::access::sql::PUBLISHED_ONLY, |r| r.as_sql());
+        match &self.group {
+            Some(group) => group.deciding_governed_rows(site),
+            None => format!("({site})"),
+        }
+    }
+
     /// [`Self::predicate`] with the plugins' answers on the rows they
     /// decide: the rows a plugin denied, bound at `$denied`, taken out, and
     /// the rows a plugin granted, bound at `$granted`, added. Unchanged when

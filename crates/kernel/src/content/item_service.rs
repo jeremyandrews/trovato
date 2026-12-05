@@ -2659,10 +2659,13 @@ impl ItemService {
     }
 
     /// Which of `files` may be streamed to `viewer` under the any-referencing
-    /// policy (D-29): the viewer is an admin; **or** an item referencing the
-    /// file passes item-level `check_access("view")`; **or** the file is
-    /// referenced by no item (orphan / in-flight upload) and the viewer is its
-    /// uploader. The referencing items of the whole set load in one query.
+    /// policy (D-29): the viewer administers files
+    /// ([`crate::file::administers_files`], B437: an administrator, or a
+    /// holder of `access files` or `administer files`, who list every file
+    /// too); **or** an item referencing the file passes item-level
+    /// `check_access("view")`; **or** the file is referenced by no item
+    /// (orphan / in-flight upload) and the viewer is its uploader. The
+    /// referencing items of the whole set load in one query.
     async fn servable_files(
         &self,
         files: &[ManagedFileRefs],
@@ -2673,7 +2676,7 @@ impl ItemService {
             .iter()
             .filter(|f| crate::tenant_scope::admits(f.tenant_id))
             .collect();
-        if viewer.is_admin() {
+        if crate::file::administers_files(viewer) {
             return Ok(files.iter().map(|f| f.id).collect());
         }
         let mut item_ids: Vec<Uuid> = files.iter().flat_map(|f| f.item_ids.clone()).collect();
@@ -3000,6 +3003,42 @@ impl ItemService {
         viewer: &UserContext,
         requested_stage_ids: &[Uuid],
     ) -> crate::search::SearchVisibility {
+        // The viewer's id is bound as `$3`, never written into the text, so
+        // every viewer holding the same grants runs the same statement.
+        self.item_visibility(viewer, requested_stage_ids, "$3")
+            .await
+    }
+
+    /// What `viewer` may see of the media library (B437): their own
+    /// uploads, and the files an item they may view references, on the
+    /// stages [`crate::routes::helpers::read_stages`] gave the request.
+    ///
+    /// The item part is search's rule ([`Self::search_visibility`]): the
+    /// same stage list, site rule and group predicate, built once here and
+    /// carried by [`crate::file::MediaScope::VisibleTo`]. The plugins' part
+    /// is not: a file whose only visible item a plugin's `tap_item_access`
+    /// grants is left out of the listing (see [`crate::file::MediaScope`]).
+    pub async fn media_viewer(
+        &self,
+        viewer: &UserContext,
+        requested_stage_ids: &[Uuid],
+    ) -> crate::file::MediaViewer {
+        // The media statements bind the viewer's id at `$1` and the stage
+        // list at `$2`.
+        let visibility = self
+            .item_visibility(viewer, requested_stage_ids, "$1")
+            .await;
+        crate::file::MediaViewer::new(viewer.id, &visibility)
+    }
+
+    /// [`Self::search_visibility`] with the viewer's id bound at
+    /// `author_param` in the site rule.
+    async fn item_visibility(
+        &self,
+        viewer: &UserContext,
+        requested_stage_ids: &[Uuid],
+        author_param: &str,
+    ) -> crate::search::SearchVisibility {
         use crate::search::SearchVisibility;
 
         if viewer.is_admin() || viewer.is_background() {
@@ -3046,9 +3085,7 @@ impl ItemService {
         };
 
         let facts = crate::access::ViewerFacts::of(viewer);
-        // The viewer's id is bound as `$3`, never written into the text, so
-        // every viewer holding the same grants runs the same statement.
-        let site_rule = crate::access::sql::site_rule_sql(&facts, "view", &internal, "$3");
+        let site_rule = crate::access::sql::site_rule_sql(&facts, "view", &internal, author_param);
         let own_unpublished_author = site_rule.reads_author().then_some(viewer.id);
 
         // Group rules (B298b) inside both statements, so a grouped item the
