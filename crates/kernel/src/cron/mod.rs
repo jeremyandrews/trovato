@@ -341,9 +341,6 @@ pub async fn save_queue_runner_config(pool: &PgPool, config: &QueueRunnerConfig)
 /// resident runner.
 pub const QUEUE_DRAIN_LEFT_TO_RUNNER: &str = "queue drain: left to the resident runner";
 
-/// Whether cron leaves draining to the resident runner: only when the setting
-/// is on **and** this process's runner is running. On but not yet started (the
-/// runner is spawned at boot) is cron's to drain, or nobody would.
 /// Whether the static (Pagefind) search index is off under `resolution`: in
 /// `host` tenancy mode it is (hosted tenancy part 6), since the one bundle
 /// would hold every blog's items and be served on every blog's host.
@@ -351,6 +348,29 @@ pub fn static_index_off(resolution: crate::middleware::TenantResolution) -> bool
     resolution == crate::middleware::TenantResolution::Host
 }
 
+/// Empty the static index's change queue where nothing drains it (`host`
+/// tenancy mode), so it never grows with every item ever changed or deleted.
+/// A full rebuild is requested when anything was discarded, so an install
+/// that later leaves `host` mode rebuilds its index from the items rather
+/// than applying a partial set of changes. Returns how many rows went.
+///
+/// # Errors
+///
+/// A database failure.
+pub async fn discard_static_index_queue(pool: &PgPool) -> anyhow::Result<u64> {
+    let discarded = sqlx::query("DELETE FROM search_index_queue")
+        .execute(pool)
+        .await?
+        .rows_affected();
+    if discarded > 0 {
+        pagefind::request_rebuild(pool).await;
+    }
+    Ok(discarded)
+}
+
+/// Whether cron leaves draining to the resident runner: only when the setting
+/// is on **and** this process's runner is running. On but not yet started (the
+/// runner is spawned at boot) is cron's to drain, or nobody would.
 fn runner_owns_drain(setting_on: bool, runner_running: bool) -> bool {
     setting_on && runner_running
 }
@@ -1879,6 +1899,19 @@ impl CronService {
             .await
             {
                 tasks_run.push(entry);
+            }
+        }
+
+        // Where the static index is off, its change queue is emptied instead
+        // of drained.
+        if self.static_index_off {
+            match discard_static_index_queue(&self.pool).await {
+                Ok(0) => {}
+                Ok(n) => debug!(
+                    discarded = n,
+                    "static search index is off; its queue was emptied"
+                ),
+                Err(e) => warn!(error = %e, "failed to empty the static search index queue"),
             }
         }
 

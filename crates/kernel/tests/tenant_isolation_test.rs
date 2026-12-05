@@ -5322,20 +5322,27 @@ fn search_on_one_blog_finds_and_counts_only_that_blogs_items() {
         let (_, cookies_b) = admin_on(app, &host_b).await;
         let marker = &b.marker;
         let prefix = &marker[..marker.len() - 4];
-        // The searches below are counted; their rows go before the blogs do.
+
+        // A word on two of A's items and three of B's.
+        let shared = format!("bg4hboth{}", &Uuid::now_v7().simple().to_string()[20..]);
+        // The searches below are counted on A and B; their rows go before
+        // the blogs do (the blogs' deletion would take them too).
         let (state, db, words) = (app.state.clone(), app.db.clone(), marker.clone());
+        let shared_word = shared.clone();
         defer_cleanup(move || async move {
             let _ = state.search().analytics().flush().await;
             let _ = sqlx::query(
-                "DELETE FROM search_query_daily WHERE query LIKE $1 OR query LIKE 'bg4hboth%'",
+                "DELETE FROM search_query_daily WHERE tenant_id IN ($1, $2) \
+                 AND (query = $3 OR query LIKE $4 OR query LIKE $5)",
             )
+            .bind(tenant_a)
+            .bind(tenant_b)
+            .bind(&shared_word)
+            .bind(format!("{shared_word} %"))
             .bind(format!("{}%", &words[..words.len() - 4]))
             .execute(&db)
             .await;
         });
-
-        // A word on two of A's items and three of B's.
-        let shared = format!("bg4hboth{}", &Uuid::now_v7().simple().to_string()[20..]);
         let mut a_items = Vec::new();
         for n in 0..2 {
             a_items.push(
@@ -5528,21 +5535,35 @@ fn search_on_one_blog_finds_and_counts_only_that_blogs_items() {
             )
             .await
             .expect("similarity on B");
-            // The network host ranks every blog's, as a network wide
-            // gather there needs.
+            // The network host ranks its own items only, so other blogs'
+            // embeddings never crowd an ordinary gather's candidates out;
+            // a network wide gather there asks for every blog's.
+            let network = Scope {
+                tenant: trovato_kernel::models::tenant::DEFAULT_TENANT_ID,
+                network_host: true,
+            };
             let on_network = tenant_scope::scope(
-                Scope {
-                    tenant: trovato_kernel::models::tenant::DEFAULT_TENANT_ID,
-                    network_host: true,
-                },
+                network,
                 store.similarity_search(&[1.0, 0.0, 0.0], &model, 50),
             )
             .await
             .expect("similarity on the network host");
-            if on_network.len() != b_items.len() + 1 {
+            if !on_network.is_empty() {
                 failures.push(format!(
-                    "similarity on the network host found {} of every blog's {}",
-                    on_network.len(),
+                    "similarity on the network host ranks {} blog items",
+                    on_network.len()
+                ));
+            }
+            let every_blog = tenant_scope::scope(
+                network,
+                store.similarity_search_for(&[1.0, 0.0, 0.0], &model, 50, None),
+            )
+            .await
+            .expect("network wide similarity");
+            if every_blog.len() != b_items.len() + 1 {
+                failures.push(format!(
+                    "network wide similarity found {} of every blog's {}",
+                    every_blog.len(),
                     b_items.len() + 1
                 ));
             }
@@ -5851,5 +5872,105 @@ fn search_statistics_and_assistant_conversations_stay_on_their_blog() {
             failures.len(),
             failures.join("\n")
         );
+    });
+}
+
+/// Where the static index is off, its change queue is emptied rather than
+/// left to grow with every item ever changed or deleted.
+#[test]
+fn the_static_index_queue_is_emptied_where_the_index_is_off() {
+    run_test(async {
+        let app = host_app();
+        let ids: Vec<Uuid> = (0..3).map(|_| Uuid::now_v7()).collect();
+        let db = app.db.clone();
+        let cleanup = ids.clone();
+        defer_cleanup(move || async move {
+            let _ = sqlx::query("DELETE FROM search_index_queue WHERE item_id = ANY($1)")
+                .bind(&cleanup)
+                .execute(&db)
+                .await;
+        });
+        // Rows as the delete trigger leaves them for items that are gone.
+        for id in &ids {
+            sqlx::query(
+                "INSERT INTO search_index_queue (item_id, op, reason) VALUES ($1, 2, 'item') \
+                 ON CONFLICT (item_id) DO NOTHING",
+            )
+            .bind(id)
+            .execute(&app.db)
+            .await
+            .expect("queue a deleted item");
+        }
+        let discarded = trovato_kernel::cron::discard_static_index_queue(&app.db)
+            .await
+            .expect("empty the queue");
+        assert!(discarded >= 3, "discarded {discarded}");
+        let left: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM search_index_queue WHERE item_id = ANY($1)")
+                .bind(&ids)
+                .fetch_one(&app.db)
+                .await
+                .expect("count the queue");
+        assert_eq!(left, 0);
+    });
+}
+
+/// A blog deleted while the analytics flush runs never takes another blog's
+/// counts down with it: the flush either sees it gone or holds it until the
+/// counts are written.
+#[test]
+fn a_blog_deleted_during_a_flush_never_drops_another_blogs_counts() {
+    run_test(async {
+        let app = host_app();
+        let (kept, doomed) = (Uuid::now_v7(), Uuid::now_v7());
+        for tenant in [kept, doomed] {
+            let name = format!("bg4hflush{}", &tenant.simple().to_string()[16..]);
+            sqlx::query("INSERT INTO tenant (id, name, machine_name) VALUES ($1, $2, $2)")
+                .bind(tenant)
+                .bind(&name)
+                .execute(&app.db)
+                .await
+                .expect("a bare tenant");
+        }
+        let db = app.db.clone();
+        defer_cleanup(move || async move {
+            let _ = sqlx::query("DELETE FROM tenant WHERE id = ANY($1)")
+                .bind(vec![kept, doomed])
+                .execute(&db)
+                .await;
+        });
+        let query = format!("bg4hflush{}", Uuid::now_v7().simple());
+        let settings = trovato_kernel::search::SearchSettings::default();
+        let analytics = app.state.search().analytics();
+        for tenant in [kept, doomed] {
+            tenant_scope::scope(scope_of(tenant), async {
+                analytics.record(&settings, &query, 1);
+            })
+            .await;
+        }
+
+        // The delete holds the blog's row while the flush starts.
+        let mut deleting = app.db.begin().await.expect("begin the delete");
+        sqlx::query("DELETE FROM tenant WHERE id = $1")
+            .bind(doomed)
+            .execute(&mut *deleting)
+            .await
+            .expect("delete the blog");
+        let state = app.state.clone();
+        let flush = tokio::spawn(async move { state.search().analytics().flush().await });
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        deleting.commit().await.expect("commit the delete");
+        flush
+            .await
+            .expect("the flush task")
+            .expect("the flush succeeds");
+
+        let stored: Vec<(Uuid, i32)> =
+            sqlx::query_as("SELECT tenant_id, searches FROM search_query_daily WHERE query = $1")
+                .bind(&query)
+                .fetch_all(&app.db)
+                .await
+                .expect("read the counts");
+        assert_eq!(stored, vec![(kept, 1)]);
     });
 }

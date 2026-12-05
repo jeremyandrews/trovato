@@ -342,20 +342,8 @@ pub async fn find_backfill_gaps(
     active_model: &str,
     limit: i64,
 ) -> Result<Vec<Uuid>> {
-    let sql = match crate::tenant_scope::tenant() {
-        None => r#"
-        SELECT i.id
-        FROM item i
-        LEFT JOIN item_embed_status s ON s.item_id = i.id
-        WHERE s.item_id IS NULL
-           OR s.state <> 'indexed'
-           OR s.model IS DISTINCT FROM $1
-        ORDER BY i.changed DESC
-        LIMIT $2
-        "#
-        .to_string(),
-        Some(_) => format!(
-            r#"
+    let sql = format!(
+        r#"
         SELECT i.id
         FROM item i
         LEFT JOIN item_embed_status s ON s.item_id = i.id
@@ -365,9 +353,8 @@ pub async fn find_backfill_gaps(
         ORDER BY i.changed DESC
         LIMIT $2
         "#,
-            crate::tenant_scope::sql_filter("i.tenant_id")
-        ),
-    };
+        crate::tenant_scope::sql_filter("i.tenant_id")
+    );
     let ids = sqlx::query_scalar::<_, Uuid>(sqlx::AssertSqlSafe(sql))
         .bind(active_model)
         .bind(limit)

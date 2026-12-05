@@ -1051,7 +1051,8 @@ these places, and the code was followed:
   (existing rows take their item's blog) and an index on `(tenant_id,
   model)`. A stored embedding takes its item's blog in the same statement;
   the similarity search (the semantic gather filter) ranks the request's
-  blog's embeddings only. The embedding status counts and the backfill at
+  blog's embeddings only, and the network host's own, except for a network
+  wide gather there, which ranks every blog's before its `LIMIT`. The embedding status counts and the backfill at
   `/admin/embed` cover the blog's own items.
 - Statistics: migration `20261228000100` (`_incompatible_`: the previous
   release's flush names the old keys) keys `search_query_daily` by
@@ -1065,7 +1066,8 @@ these places, and the code was followed:
   and makes the open conversation index `(tenant_id, user_id, scope,
   scope_id)`; migration `20261228000103` adds `tool_proposal.tenant_id`. A
   conversation and a proposal are stored on the request's blog, and read,
-  listed, continued and decided there only.
+  listed, continued and decided there only. The chat's history in a session
+  is kept under a per blog key.
 - The static index is **off in `host` mode**, as the run allowed when a per
   blog bundle could not be built within this part: making it per blog means
   a ledger, chunk plan, term cache, change queue and output directory per
@@ -1078,7 +1080,9 @@ these places, and the code was followed:
 
 **Left for later.** A static index per blog, as above. The search settings
 (type boosts, analytics on or off, retention, the AI settings) stay the
-network's. The search index change queue still records every blog's item
-changes in `host` mode, at most one row per item, though nothing drains it.
+network's. In `host` mode cron empties the search index change queue
+rather than draining it, and requests a full rebuild for an install that
+later leaves `host` mode. The browser search's facet filters go with the
+static index; the server search has none.
 The MCP server binary runs its tools outside any blog scope. `reindex_bundle`
 recomputes every blog's items of a type, as types are shared.

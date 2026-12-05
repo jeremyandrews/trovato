@@ -80,7 +80,7 @@ async fn serve_static(State(state): State<AppState>, Path(path): Path<String>) -
     // refused too: in `host` mode nothing under the index directory is
     // served, whatever path found it.
     if crate::cron::static_index_off(runtime.tenant_resolution)
-        && is_inside(&file_path, &runtime.pagefind_output_dir).await
+        && in_an_index_dir(&file_path, &index_dirs(runtime)).await
     {
         return not_found();
     }
@@ -119,6 +119,37 @@ fn plugin_path(path: &str) -> Option<(&str, &str)> {
     (!plugin.is_empty() && !file.is_empty()).then_some((plugin, file))
 }
 
+/// Every directory a static index may be in: `PAGEFIND_OUTPUT_DIR`, and the
+/// default spot (`pagefind/`) under each static root, where a bundle built
+/// before `PAGEFIND_OUTPUT_DIR` moved may still be.
+fn index_dirs(runtime: &crate::config::RuntimeConfig) -> Vec<PathBuf> {
+    std::iter::once(runtime.pagefind_output_dir.clone())
+        .chain(runtime.static_dirs.iter().map(|dir| dir.join("pagefind")))
+        .collect()
+}
+
+/// Whether `file` is inside any of `dirs` (see [`is_inside`]).
+async fn in_an_index_dir(file: &std::path::Path, dirs: &[PathBuf]) -> bool {
+    for dir in dirs {
+        if is_inside(file, dir).await {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether `file` is inside `dir`, comparing their canonical paths (so `.`
+/// segments and symbolic links cannot hide it). A `file` that cannot be
+/// resolved counts as inside, so the caller refuses it; a `dir` that does
+/// not exist holds nothing.
+async fn is_inside(file: &std::path::Path, dir: &std::path::Path) -> bool {
+    match (fs::canonicalize(file).await, fs::canonicalize(dir).await) {
+        (Ok(file), Ok(dir)) => file.starts_with(dir),
+        (Ok(_), Err(_)) => false,
+        (Err(_), _) => true,
+    }
+}
+
 /// Find the highest-precedence readable file for `path` across the search path.
 ///
 /// Directories are searched from the end, so a later directory wins a
@@ -129,17 +160,6 @@ fn plugin_path(path: &str) -> Option<(&str, &str)> {
 /// joined, so it holds for every root by construction: no ordering of the
 /// search path can produce an escape that a single directory would have
 /// rejected.
-/// Whether `file` is inside `dir`, comparing their canonical paths (so `.`
-/// segments and symbolic links cannot hide it). A path that cannot be
-/// resolved is treated as inside: the caller refuses it.
-async fn is_inside(file: &std::path::Path, dir: &std::path::Path) -> bool {
-    match (fs::canonicalize(file).await, fs::canonicalize(dir).await) {
-        (Ok(file), Ok(dir)) => file.starts_with(dir),
-        (Ok(_), Err(_)) => false,
-        (Err(_), _) => true,
-    }
-}
-
 async fn resolve_static_file(dirs: &[PathBuf], path: &str) -> Option<(PathBuf, Vec<u8>)> {
     // Security: prevent path traversal
     if path.contains("..") || path.contains('\0') {
@@ -353,6 +373,14 @@ mod tests {
         assert!(is_inside(&found, &index).await);
         assert!(is_inside(&root.join("pagefind/pagefind-entry.json"), &index).await);
         assert!(!is_inside(&root.join("css/site.css"), &index).await);
+        // A bundle left in a static root's `pagefind/` after the index moved
+        // elsewhere is still an index directory.
+        let moved = root.join("elsewhere");
+        assert!(
+            in_an_index_dir(&found, &[moved.clone(), root.join("pagefind")]).await,
+            "the stale bundle beside a moved index"
+        );
+        assert!(!in_an_index_dir(&root.join("css/site.css"), &[moved, index.clone()]).await);
         // An index directory that does not exist holds nothing.
         assert!(!is_inside(&root.join("css/site.css"), &root.join("absent")).await);
         let _ = std::fs::remove_dir_all(&root);

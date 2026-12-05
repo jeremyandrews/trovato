@@ -183,15 +183,22 @@ start against it. `20261228000101_ai_conversation_tenant.sql`,
 existing embeddings take their item's blog) and
 `20261228000103_tool_proposal_tenant.sql` add `tenant_id` to
 `ai_conversation`, `item_embeddings` and `tool_proposal`, all compatible with
-the previous release. On a single site every row stays on the default tenant
-and search behaves as before.
+the previous release. `20261228000104_tool_proposal_tenant_index.sql` builds
+an index on `tool_proposal (tenant_id, created)` concurrently, and
+`20261228000105_search_daily_day_index.sql` one on `search_daily (day)`. On a
+single site every row stays on the default tenant and search behaves as
+before.
 
 In `host` mode the static search index (the Pagefind bundle) is off: it is one
 bundle for the whole install, so cron no longer builds it, `/static/pagefind/`
 answers `404` on every host, and the search page shows the server's results,
-filtered to the blog, without the browser search. A warning at startup says
-so. A bundle built before the switch is left on disk, unserved; remove
-`PAGEFIND_OUTPUT_DIR` by hand if you want the space back.
+filtered to the blog, without the browser search (and so without its facet
+filters). No file under `PAGEFIND_OUTPUT_DIR`, nor under `pagefind/` in any
+static directory, is served in `host` mode by any path. Cron empties the
+index's change queue instead of draining it, and requests a full rebuild for
+the day the install leaves `host` mode. A warning at startup says so. A
+bundle built before the switch is left on disk, unserved; remove it by hand
+if you want the space back.
 
 **What to do.** Take the site offline (or drain to maintenance mode) before
 running `trovato migrate`, replace every server with this release's binary,
