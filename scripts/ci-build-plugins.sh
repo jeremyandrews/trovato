@@ -98,6 +98,7 @@ PLUGINS=(
   trovato_redirects
   trovato_seo
   trovato_webhooks
+  trovato_captcha
 )
 
 if [ "${1:-}" = "--list" ]; then
