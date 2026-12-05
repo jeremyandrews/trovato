@@ -195,6 +195,52 @@ page) is the ids the write produced or touched, such as `{"id": "..."}`, not
 the tool's output: that output was read with the access of the person who
 applied it. Read the item yourself with `item_get`.
 
+### Search statistics are counted per blog: planned downtime
+
+**Who is affected:** anyone who upgrades by rolling image replacement rather
+than planned downtime, anyone running `TENANT_RESOLUTION_METHOD=host`, and
+anyone with their own SQL that writes `search_query_daily` or `search_daily`
+with `ON CONFLICT`. Nobody running a single server with brief downtime at each
+release needs to act.
+
+**What changed.** Hosted tenancy part 6
+([docs/design/hosted-tenancy.md](docs/design/hosted-tenancy.md)) makes search
+per blog.
+`20261228000100_incompatible_search_analytics_per_tenant.sql` adds `tenant_id`
+to `search_query_daily` and `search_daily` (existing rows on the default
+tenant) and widens their primary keys to `(tenant_id, day, query)` and
+`(tenant_id, day)`. The previous release's analytics flush names the old keys
+as its `ON CONFLICT` arbiters, so it would fail against the new schema; the
+migration is therefore named `_incompatible_`, and older binaries refuse to
+start against it. `20261228000101_ai_conversation_tenant.sql`,
+`20261228000102_item_embeddings_tenant.sql` (only where pgvector is installed;
+existing embeddings take their item's blog) and
+`20261228000103_tool_proposal_tenant.sql` add `tenant_id` to
+`ai_conversation`, `item_embeddings` and `tool_proposal`, all compatible with
+the previous release. `20261228000104_tool_proposal_tenant_index.sql` builds
+an index on `tool_proposal (tenant_id, created)` concurrently, and
+`20261228000105_search_daily_day_index.sql` one on `search_daily (day)`. On a
+single site every row stays on the default tenant and search behaves as
+before.
+
+In `host` mode the static search index (the Pagefind bundle) is off: it is one
+bundle for the whole install, so cron no longer builds it, `/static/pagefind/`
+answers `404` on every host, and the search page shows the server's results,
+filtered to the blog, without the browser search (and so without its facet
+filters). No file under `PAGEFIND_OUTPUT_DIR`, nor under `pagefind/` in any
+static directory, is served in `host` mode by any path. Cron empties the
+index's change queue instead of draining it, and requests a full rebuild for
+the day the install leaves `host` mode. A warning at startup says so. A
+bundle built before the switch is left on disk, unserved; remove it by hand
+if you want the space back.
+
+**What to do.** Take the site offline (or drain to maintenance mode) before
+running `trovato migrate`, replace every server with this release's binary,
+then bring it back. Rolling back after the migration means restoring from
+backup, as with any `_incompatible_` migration. Change your own SQL that writes
+the two statistics tables with `ON CONFLICT (day, query)` or `ON CONFLICT
+(day)` to name `(tenant_id, day, query)` and `(tenant_id, day)`.
+
 ### URL aliases, redirects and menu links are unique per blog: planned downtime
 
 **Who is affected:** anyone who upgrades by rolling image replacement rather

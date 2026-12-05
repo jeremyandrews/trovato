@@ -150,8 +150,20 @@ pub const PER_BLOG_TABLES: &[&str] = &[
 /// the settings revisions, and the gather definitions (`NULL` for a shared
 /// gather, hosted tenancy part 5). A plugin's own SQL over them names no
 /// blog, so on a blog host it is refused, as over [`PER_BLOG_TABLES`]; a
-/// plugin reaches its jobs through the `queue` host interface.
-pub const BLOG_TAGGED_TABLES: &[&str] = &["plugin_queue", "config_revision", "gather_query"];
+/// plugin reaches its jobs through the `queue` host interface. The search
+/// tables (hosted tenancy part 6) are here too: item embeddings, the search
+/// statistics, the assistant conversations and the proposals name their
+/// blog, and a plugin's SQL over them would read every blog's.
+pub const BLOG_TAGGED_TABLES: &[&str] = &[
+    "plugin_queue",
+    "config_revision",
+    "gather_query",
+    "item_embeddings",
+    "search_daily",
+    "search_query_daily",
+    "ai_conversation",
+    "tool_proposal",
+];
 
 /// Whether a plugin's own SQL over `table` is refused on a blog host: a
 /// per blog table ([`PER_BLOG_TABLES`]) or one whose rows name their blog

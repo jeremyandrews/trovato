@@ -42,6 +42,9 @@ fn classifier_caller() -> AiCaller {
 struct Job {
     question: String,
     previous_answer: String,
+    /// The scope of the request that asked (hosted tenancy part 6): the
+    /// classification is counted on that blog, and reads its site name.
+    scope: Option<crate::tenant_scope::Scope>,
 }
 
 /// The sending side of the classifier queue. One per kernel process, owned by
@@ -65,6 +68,7 @@ impl SentimentQueue {
         let job = Job {
             question: clip(question),
             previous_answer: clip(previous_answer),
+            scope: crate::tenant_scope::current(),
         };
         if self.tx.try_send(job).is_err() {
             self.search.analytics().note_dropped_sentiment();
@@ -98,7 +102,12 @@ async fn run(
     pool: PgPool,
 ) {
     while let Some(job) = rx.recv().await {
-        classify(job, &search, &ai, &pool).await;
+        match job.scope {
+            Some(scope) => {
+                crate::tenant_scope::scope(scope, classify(job, &search, &ai, &pool)).await;
+            }
+            None => classify(job, &search, &ai, &pool).await,
+        }
     }
 }
 

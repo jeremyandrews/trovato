@@ -58,6 +58,7 @@
     </div>
 </div>
 
+{% if static_index | default(value=true) %}
 <link rel="stylesheet" href="/static/css/scolta.css">
 
 {# Scolta configuration, rendered from the search settings model
@@ -70,4 +71,5 @@
 </script>
 <script src="/static/js/scolta.js"></script>
 <script src="/static/js/search-init.js"></script>
+{% endif %}
 {% endblock %}
