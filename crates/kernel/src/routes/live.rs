@@ -204,9 +204,8 @@ fn build_set(
             None => shared.push(query),
         }
     }
-    let build = |queries: &[GatherQuery]| {
-        build_router(state, kernel, gather_routes, queries, &menus)
-    };
+    let build =
+        |queries: &[GatherQuery]| build_router(state, kernel, gather_routes, queries, &menus);
     let shared_router = build(&shared)?;
     if owned.is_empty() {
         return Ok((

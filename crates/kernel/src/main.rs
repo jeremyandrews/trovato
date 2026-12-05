@@ -1143,8 +1143,11 @@ async fn run_server(log_receiver: system_log::SystemLogReceiver) -> Result<()> {
     // the owner routes of the vocabulary owners plugins declare (B108).
     // Rebuilt when the gathers change, so a new gather route or feed serves
     // without a restart, and looked up per blog in `host` mode.
-    let live_routes =
-        routes::live::LiveRoutes::install(&state, inner_router.clone().with_state(state.clone()), true)?;
+    let live_routes = routes::live::LiveRoutes::install(
+        &state,
+        inner_router.clone().with_state(state.clone()),
+        true,
+    )?;
 
     // Build the outer app with a fallback that serves the live routes, then
     // path aliases. In Axum 0.8, Router::layer() middleware runs AFTER route

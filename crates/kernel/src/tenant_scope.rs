@@ -280,7 +280,10 @@ mod tests {
             base_url_for("http://localhost:3000/", Some("a.localhost")),
             "http://a.localhost:3000"
         );
-        assert_eq!(base_url_for("nonsense", Some("a.example")), "https://a.example");
+        assert_eq!(
+            base_url_for("nonsense", Some("a.example")),
+            "https://a.example"
+        );
     }
 
     #[test]

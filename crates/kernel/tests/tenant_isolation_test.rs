@@ -4663,12 +4663,24 @@ fn a_blogs_feeds_sitemap_and_links_name_its_own_address() {
         let (host_a, tenant_a) = seed_blog(app, "bg4g-a", admin).await;
         let (host_b, tenant_b) = seed_blog(app, "bg4g-b", admin).await;
         let suffix = short_suffix();
-        let item_a = item_on(app, tenant_a, &format!("bg4g{suffix} on A"), admin, json!({}))
-            .await
-            .expect("A's item");
-        let item_b = item_on(app, tenant_b, &format!("bg4g{suffix} on B"), admin, json!({}))
-            .await
-            .expect("B's item");
+        let item_a = item_on(
+            app,
+            tenant_a,
+            &format!("bg4g{suffix} on A"),
+            admin,
+            json!({}),
+        )
+        .await
+        .expect("A's item");
+        let item_b = item_on(
+            app,
+            tenant_b,
+            &format!("bg4g{suffix} on B"),
+            admin,
+            json!({}),
+        )
+        .await
+        .expect("B's item");
         let (_, cookies_a) = admin_on(app, &host_a).await;
         let (_, cookies_b) = admin_on(app, &host_b).await;
 
@@ -4708,11 +4720,20 @@ fn a_blogs_feeds_sitemap_and_links_name_its_own_address() {
             }
             let (_, robots) = send(app, host, cookies, Method::GET, "/robots.txt", None).await;
             if !robots.contains(&format!("Sitemap: {base}/sitemap.xml")) {
-                failures.push(format!("robots.txt on {host} does not name {base}/sitemap.xml"));
+                failures.push(format!(
+                    "robots.txt on {host} does not name {base}/sitemap.xml"
+                ));
             }
             pages.push(("robots.txt", robots));
-            let (status, page) =
-                send(app, host, cookies, Method::GET, &format!("/item/{own}"), None).await;
+            let (status, page) = send(
+                app,
+                host,
+                cookies,
+                Method::GET,
+                &format!("/item/{own}"),
+                None,
+            )
+            .await;
             if status != StatusCode::OK
                 || !page.contains(&format!(
                     "<link rel=\"canonical\" href=\"{base}/item/{own}\">"
@@ -4799,8 +4820,13 @@ fn a_blog_without_a_primary_domain_names_its_first_domain() {
             .await
             .expect("make the second domain primary");
         let robots = robots_on(first.clone()).await;
-        if !robots.contains(&format!("Sitemap: {}/sitemap.xml", address_of(app, &second))) {
-            failures.push(format!("with the second domain primary, robots.txt says: {robots}"));
+        if !robots.contains(&format!(
+            "Sitemap: {}/sitemap.xml",
+            address_of(app, &second)
+        )) {
+            failures.push(format!(
+                "with the second domain primary, robots.txt says: {robots}"
+            ));
         }
         assert!(failures.is_empty(), "{}", failures.join("\n"));
     });
@@ -4889,11 +4915,14 @@ fn a_gather_route_and_feed_added_on_a_blog_serve_there_at_once_and_nowhere_else(
                     body.contains(&mark_b)
                 ));
             }
-            if path != &route && !body.contains(&format!("{base_a}{rss}")) {
+            if path != &route && !body.contains(&format!("{base_a}{path}")) {
                 failures.push(format!("{path} on A does not name its address {base_a}"));
             }
         }
-        for (host, cookies) in [(&host_b, &cookies_b), (&NETWORK_HOST.to_string(), &network_cookies)] {
+        for (host, cookies) in [
+            (&host_b, &cookies_b),
+            (&NETWORK_HOST.to_string(), &network_cookies),
+        ] {
             for path in [&route, &rss, &atom, &format!("/gather/{query_a}")] {
                 let (status, body) = send(app, host, cookies, Method::GET, path, None).await;
                 if status != StatusCode::NOT_FOUND || body.contains(&mark_a) {
@@ -4962,5 +4991,55 @@ fn a_gather_route_and_feed_added_on_a_blog_serve_there_at_once_and_nowhere_else(
             failures.len(),
             failures.join("\n")
         );
+    });
+}
+
+/// A gather row written straight to `gather_query` after boot (what a CLI
+/// `config import` or a direct insert does, BL-121) is routed by the next
+/// reload, the periodic one every server runs, with no restart.
+#[test]
+fn a_gather_row_inserted_after_boot_is_routed_by_the_next_reload() {
+    run_test(async {
+        let app = site_app();
+        ensure_item_type(app).await;
+        let (admin, _) = admin_on(app, NETWORK_HOST).await;
+        let (host_a, tenant_a) = seed_blog(app, "bg4g-ins", admin).await;
+        let suffix = short_suffix();
+        let mark = format!("bg4gins{suffix}");
+        item_on(app, tenant_a, &mark, admin, json!({}))
+            .await
+            .expect("A's item");
+        let (_, cookies_a) = admin_on(app, &host_a).await;
+
+        let query_id = format!("bg4g_inserted_{suffix}");
+        let route = format!("/bg4g-inserted-{suffix}");
+        let rss = format!("/rss/bg4g-inserted-{suffix}.xml");
+        let query = listing_gather(&query_id, Some(&route), &rss);
+        delete_gather_later(app, &query_id);
+        sqlx::query(
+            "INSERT INTO gather_query (query_id, label, description, definition, display, plugin, \
+             created, changed) VALUES ($1, $2, NULL, $3, $4, 'core', 0, 0)",
+        )
+        .bind(&query_id)
+        .bind(&query.label)
+        .bind(serde_json::to_value(&query.definition).unwrap())
+        .bind(serde_json::to_value(&query.display).unwrap())
+        .execute(&app.db)
+        .await
+        .expect("insert the gather row");
+        app.state
+            .gather()
+            .reload_from_db()
+            .await
+            .expect("the periodic reload");
+
+        let mut failures = Vec::new();
+        for path in [&route, &rss] {
+            let (status, body) = send(app, &host_a, &cookies_a, Method::GET, path, None).await;
+            if status != StatusCode::OK || !body.contains(&mark) {
+                failures.push(format!("{path} after the reload: {status}"));
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
     });
 }
