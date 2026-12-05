@@ -1,0 +1,1 @@
+**Behavior change:** Members can request a private archive with their uploaded files at `/user/data-export`. The small account JSON download moves to `/user/data-export.json`. [#474](https://github.com/jeremyandrews/trovato/pull/474)

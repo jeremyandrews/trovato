@@ -194,13 +194,11 @@ pub(crate) async fn served_file_cache_control(
 /// and an import job's upload, `.trovato-import-*` (`import::job`), a site's
 /// whole content export, private until the job removes it.
 pub(crate) fn is_original_upload_path(path: &str) -> bool {
-    !path
+    !path.split('/').next().is_some_and(|first| {
+        first.eq_ignore_ascii_case("styles") || first.eq_ignore_ascii_case("data-export")
+    }) && path
         .split('/')
-        .next()
-        .is_some_and(|first| first.eq_ignore_ascii_case("styles"))
-        && path
-            .split('/')
-            .all(|c| !c.is_empty() && c != "." && !is_working_name(c))
+        .all(|c| !c.is_empty() && c != "." && !is_working_name(c))
 }
 
 /// Whether a path with no `file_managed` row may be served as an unmanaged
@@ -615,12 +613,14 @@ mod tests {
         assert!(is_original_upload_path("photo.jpg"));
         assert!(is_original_upload_path("file..name.txt"));
         assert!(is_original_upload_path("stylesheet/notes.txt"));
+        assert!(is_original_upload_path("2026/09/data-export/notes.txt"));
     }
 
     #[test]
     fn original_upload_path_rejects_trovato_working_names() {
         assert!(!is_original_upload_path(".trovato-write-check-0197"));
         assert!(!is_original_upload_path(".Trovato-Write-Check-0197"));
+        assert!(!is_original_upload_path("DATA-EXPORT/private/part-1.zip"));
         assert!(!is_original_upload_path("Styles/w400/photo.jpg"));
         assert!(!is_original_upload_path("STYLES/w400/photo.jpg"));
         assert!(!is_original_upload_path("2026/11/.trovato-tmp-0197abc"));
