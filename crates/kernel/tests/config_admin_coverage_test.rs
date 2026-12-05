@@ -26,8 +26,11 @@ mod common;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use common::{TestApp, project_root, run_test, shared_app};
+use common::{TestApp, defer_cleanup, project_root, run_test, shared_app};
 use trovato_kernel::config_storage::yaml::ENTITY_TYPE_ORDER;
+use trovato_kernel::models::SiteConfig;
+use trovato_kernel::plugin::runtime::PluginRuntime;
+use trovato_kernel::routes::sitemap::AI_CRAWLERS;
 use uuid::Uuid;
 
 /// How a config entity type is managed.
@@ -232,6 +235,210 @@ fn every_import_only_type_is_documented_as_a_decision() {
              so. Expected to find: {sentence:?}"
         );
     }
+}
+
+/// The value of the `<input>` named `name` in `html`, as rendered.
+fn input_value(html: &str, name: &str) -> String {
+    let needle = format!(r#"name="{name}""#);
+    let at = html.find(&needle).expect("the input is on the form");
+    let start = html[..at].rfind('<').expect("an opening tag");
+    let end = at + html[at..].find('>').expect("a closing bracket");
+    let tag = &html[start..end];
+    let vat = tag.find(r#"value=""#).expect("a value") + 7;
+    let vend = tag[vat..].find('"').expect("a closing quote") + vat;
+    tag[vat..vend].to_string()
+}
+
+/// B358: every `AI_CRAWLERS` key and `robots_txt_custom` round trip through
+/// `/admin/config/site`: posted on the form, stored under their own
+/// `site_config` key, served by `/robots.txt`, and shown checked on the form
+/// again, so a broken save mapping for any one of them fails here.
+#[test]
+fn ai_crawler_and_robots_txt_custom_keys_round_trip_through_the_site_form() {
+    run_test(async {
+        let app = shared_app().await;
+        let cookies = admin_cookies(app).await;
+
+        // The form saves every setting it carries, so put back every key it
+        // writes, present or absent, in the default tenant.
+        let mut keys: Vec<&'static str> = AI_CRAWLERS.iter().map(|(_, key)| *key).collect();
+        keys.extend([
+            "robots_txt_custom",
+            "site_name",
+            "site_slogan",
+            "site_mail",
+            "site_front_page",
+            "items_per_page",
+            "user_registration",
+            "allow_user_registration",
+            "notify_admin_on_register",
+            trovato_kernel::update_status::UPDATE_CHECK_KEY,
+            trovato_kernel::content::view_counter::SETTING_KEY,
+        ]);
+        let mut before: Vec<(&'static str, Option<serde_json::Value>)> = Vec::new();
+        for key in keys {
+            before.push((key, SiteConfig::get(&app.db, key).await.unwrap()));
+        }
+        let db = app.db.clone();
+        defer_cleanup(move || async move {
+            for (key, value) in before {
+                match value {
+                    Some(v) => {
+                        let _ = SiteConfig::set(&db, key, v).await;
+                    }
+                    // Scoped to the default tenant, as `SiteConfig` is: a
+                    // row another tenant owns under the same key is not ours.
+                    None => {
+                        let _ = SiteConfig::delete(&db, key).await;
+                    }
+                }
+            }
+        });
+
+        let get = |uri: &'static str, cookies: String| async move {
+            let response = app
+                .request_with_cookies(Request::get(uri).body(Body::empty()).unwrap(), &cookies)
+                .await;
+            let status = response.status();
+            let bytes = axum::body::to_bytes(response.into_body(), 4 * 1024 * 1024)
+                .await
+                .unwrap();
+            (status, String::from_utf8_lossy(&bytes).into_owned())
+        };
+
+        let (status, html) = get("/admin/config/site", cookies.clone()).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            html.contains("Search engines"),
+            "the site form must carry the Search engines section"
+        );
+
+        // Post the form back as the browser would, with every crawler
+        // checked and the custom text set.
+        let mut body = format!(
+            "_token={}&_form_build_id={}&site_name={}&site_mail={}&front_page={}&items_per_page={}&registration_mode={}&robots_txt_custom={}",
+            urlencoding::encode(&input_value(&html, "_token")),
+            urlencoding::encode(&input_value(&html, "_form_build_id")),
+            urlencoding::encode(&SiteConfig::site_name(&app.db).await.unwrap()),
+            urlencoding::encode("audit@example.com"),
+            urlencoding::encode(
+                &SiteConfig::front_page(&app.db)
+                    .await
+                    .unwrap()
+                    .unwrap_or_default()
+            ),
+            urlencoding::encode("10"),
+            urlencoding::encode(
+                trovato_kernel::models::RegistrationMode::load(&app.db)
+                    .await
+                    .as_str()
+            ),
+            urlencoding::encode("User-agent: Audit\nDisallow: /"),
+        );
+        for (_, key) in AI_CRAWLERS {
+            body.push_str(&format!("&{key}=1"));
+        }
+        let response = app
+            .request_with_cookies(
+                Request::builder()
+                    .method("POST")
+                    .uri("/admin/config/site")
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .body(Body::from(body))
+                    .unwrap(),
+                &cookies,
+            )
+            .await;
+        assert!(response.status().is_redirection(), "{}", response.status());
+
+        for (agent, key) in AI_CRAWLERS {
+            assert_eq!(
+                SiteConfig::get(&app.db, key).await.unwrap(),
+                Some(serde_json::json!(true)),
+                "{agent} must be stored under {key}"
+            );
+        }
+        assert_eq!(
+            SiteConfig::get(&app.db, "robots_txt_custom").await.unwrap(),
+            Some(serde_json::json!("User-agent: Audit\nDisallow: /"))
+        );
+
+        let (_, robots) = get("/robots.txt", String::new()).await;
+        for (agent, _) in AI_CRAWLERS {
+            assert!(
+                robots.contains(&format!("User-agent: {agent}\nDisallow: /")),
+                "{agent} must be blocked in robots.txt: {robots}"
+            );
+        }
+        assert!(robots.contains("User-agent: Audit"), "got {robots}");
+
+        // And the form shows every one checked.
+        let (_, html) = get("/admin/config/site", cookies.clone()).await;
+        for (agent, key) in AI_CRAWLERS {
+            let at = html
+                .find(&format!(r#"name="{key}""#))
+                .unwrap_or_else(|| panic!("the {agent} toggle ({key}) must be on the form"));
+            let tag = &html[html[..at].rfind('<').unwrap()..at + html[at..].find('>').unwrap()];
+            assert!(tag.contains("checked"), "{agent} must show checked: {tag}");
+        }
+    });
+}
+
+/// B358: every stock plugin manifest declaring `[config.settings]` gets a
+/// settings screen that serves for an administrator and not for an
+/// anonymous visitor.
+#[test]
+fn every_stock_plugin_declaring_settings_has_a_working_screen() {
+    run_test(async {
+        let root = project_root();
+        let handle = common::shared_runtime_handle();
+        let app = std::thread::spawn(move || {
+            handle.block_on(async {
+                TestApp::with_config(|config| {
+                    config.templates_dirs = vec![root.join("templates")];
+                    config.plugins_dirs = vec![root.join("plugins")];
+                })
+                .await
+            })
+        })
+        .join()
+        .expect("settings coverage app init thread panicked");
+
+        let discovered = PluginRuntime::discover_plugins(app.state.plugins_dirs()).await;
+        let declaring: Vec<&String> = discovered
+            .iter()
+            .filter(|(_, (info, _))| !info.config.settings.is_empty())
+            .map(|(name, _)| name)
+            .collect();
+        assert!(
+            !declaring.is_empty(),
+            "at least trovato_captcha must declare a setting"
+        );
+
+        let cookies = admin_cookies(&app).await;
+        for name in declaring {
+            app.ensure_plugin_enabled(name).await;
+            let path = format!("/admin/plugins/{name}/settings");
+
+            let response = app
+                .request_with_cookies(Request::get(&path).body(Body::empty()).unwrap(), &cookies)
+                .await;
+            assert_eq!(
+                response.status(),
+                StatusCode::OK,
+                "{path} must serve for an administrator"
+            );
+
+            let response = app
+                .request(Request::get(&path).body(Body::empty()).unwrap())
+                .await;
+            assert_ne!(
+                response.status(),
+                StatusCode::OK,
+                "{path} must refuse an anonymous visitor"
+            );
+        }
+    });
 }
 
 /// And the documentation does not claim a screen exists where the audit says none

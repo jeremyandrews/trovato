@@ -19,6 +19,7 @@ use crate::form::{FormElement, ValidationError};
 use crate::i18n::{UiMessage, data_html};
 use crate::models::SiteConfig;
 use crate::routes::admin_nav::AdminText;
+use crate::routes::sitemap::{AI_CRAWLERS, ROBOTS_TXT_CUSTOM_KEY};
 use crate::state::AppState;
 
 use super::admin_form;
@@ -26,6 +27,10 @@ use super::helpers::{render_admin_template, render_server_error, require_permiss
 
 /// Default items per page when not configured.
 const DEFAULT_ITEMS_PER_PAGE: &str = "10";
+
+/// The longest accepted `robots_txt_custom`, after line endings are
+/// normalised to `\n`: 8 KiB.
+const ROBOTS_TXT_CUSTOM_MAX_BYTES: usize = 8192;
 
 /// The page's address, where the settings form posts.
 const PATH: &str = "/admin/config/site";
@@ -54,13 +59,25 @@ struct SiteValues {
     notify_admin_on_register: bool,
     update_check: bool,
     count_content_views: bool,
+    robots_txt_custom: String,
+    /// Each `AI_CRAWLERS` entry's config key and whether it is blocked, in
+    /// `AI_CRAWLERS` order.
+    ai_crawlers_blocked: Vec<(String, bool)>,
 }
 
 impl SiteValues {
     /// The settings as saved.
-    async fn load(state: &AppState) -> Self {
+    ///
+    /// A failed read of the robots.txt settings is an error rather than empty
+    /// settings: an empty form would read as "nothing blocked", and saving it
+    /// for an unrelated change would then remove the stored rules.
+    async fn load(state: &AppState) -> anyhow::Result<Self> {
         let pool = state.db();
-        Self {
+        let robots_keys: Vec<&str> = std::iter::once(ROBOTS_TXT_CUSTOM_KEY)
+            .chain(AI_CRAWLERS.iter().map(|(_, key)| *key))
+            .collect();
+        let robots = SiteConfig::get_many(pool, &robots_keys).await?;
+        Ok(Self {
             site_name: SiteConfig::site_name(pool)
                 .await
                 .unwrap_or_else(|_| "Trovato".to_string()),
@@ -97,7 +114,20 @@ impl SiteValues {
                 .unwrap_or(false),
             update_check: crate::update_status::setting_allows_check(pool).await,
             count_content_views: crate::content::view_counter::stored_setting(pool).await,
-        }
+            robots_txt_custom: robots
+                .get(ROBOTS_TXT_CUSTOM_KEY)
+                .and_then(|v| v.as_str().map(String::from))
+                .unwrap_or_default(),
+            ai_crawlers_blocked: AI_CRAWLERS
+                .iter()
+                .map(|(_, key)| {
+                    (
+                        (*key).to_string(),
+                        robots.get(*key).and_then(|v| v.as_bool()).unwrap_or(false),
+                    )
+                })
+                .collect(),
+        })
     }
 
     /// The settings as `posted`: a checkbox not submitted is off.
@@ -116,8 +146,79 @@ impl SiteValues {
             notify_admin_on_register: posted.contains("notify_admin_on_register"),
             update_check: posted.contains("update_check"),
             count_content_views: posted.contains("count_content_views"),
+            robots_txt_custom: text(ROBOTS_TXT_CUSTOM_KEY),
+            ai_crawlers_blocked: AI_CRAWLERS
+                .iter()
+                .map(|(_, key)| ((*key).to_string(), posted.contains(key)))
+                .collect(),
         }
     }
+}
+
+/// `text` with its line endings normalised to `\n`, refused when it carries a
+/// NUL or other control character besides newline and tab, or is longer than
+/// [`ROBOTS_TXT_CUSTOM_MAX_BYTES`] afterwards.
+fn normalize_robots_txt(text: &str) -> Result<String, &'static str> {
+    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+    if normalized
+        .chars()
+        .any(|c| c.is_control() && c != '\n' && c != '\t')
+    {
+        return Err(
+            "Custom robots.txt text may not contain control characters other than newline and tab.",
+        );
+    }
+    if normalized.len() > ROBOTS_TXT_CUSTOM_MAX_BYTES {
+        return Err("Custom robots.txt text must be at most 8 KiB.");
+    }
+    Ok(normalized)
+}
+
+/// Save the robots.txt text and the crawler blocks in one transaction, writing
+/// only what differs from what is stored: a submission that fails part way
+/// leaves all nine settings as they were, and an unrelated site edit neither
+/// writes them nor tells the other servers and the edge cache they changed.
+async fn save_robots(
+    pool: &sqlx::PgPool,
+    text: &str,
+    crawlers: &[(String, bool)],
+) -> anyhow::Result<()> {
+    use crate::models::tenant::DEFAULT_TENANT_ID;
+    let keys: Vec<&str> = std::iter::once(ROBOTS_TXT_CUSTOM_KEY)
+        .chain(crawlers.iter().map(|(key, _)| key.as_str()))
+        .collect();
+    let stored = SiteConfig::get_many(pool, &keys).await?;
+    let mut writes: Vec<(&str, serde_json::Value)> = Vec::new();
+    if stored
+        .get(ROBOTS_TXT_CUSTOM_KEY)
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        != text
+    {
+        writes.push((ROBOTS_TXT_CUSTOM_KEY, serde_json::json!(text)));
+    }
+    for (key, blocked) in crawlers {
+        let was = stored
+            .get(key.as_str())
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        if was != *blocked {
+            writes.push((key.as_str(), serde_json::json!(blocked)));
+        }
+    }
+    if writes.is_empty() {
+        return Ok(());
+    }
+    let mut tx = pool.begin().await?;
+    for (key, value) in &writes {
+        SiteConfig::set_in(&mut *tx, key, value.clone(), DEFAULT_TENANT_ID).await?;
+    }
+    tx.commit().await?;
+    for (key, _) in &writes {
+        crate::models::site_config::bump_for_key(key);
+        crate::models::site_config::purge_for_key(key);
+    }
+    Ok(())
 }
 
 // =============================================================================
@@ -434,18 +535,70 @@ fn site_form(
                 ),
         )
         .element(
+            "search_engines",
+            search_engines_fieldset(state, text, values).weight(6),
+        )
+        .element(
             "effect",
             FormElement::markup(format!(
                 r#"<p class="form__effect"><strong class="form__effect-label">{}</strong> {}</p>"#,
                 text.html("What this changes:", &[]),
                 text.html(
-                    "the site name, slogan, email address, front page, registration rule and notifications, for every visitor, as soon as you save. The email delivery and session cookie settings are read only here.",
+                    "the site name, slogan, email address, front page, registration rule, notifications and robots.txt, for every visitor, as soon as you save. The email delivery and session cookie settings are read only here.",
                     &[]
                 )
             ))
             .weight(9),
         )
         .element("op", FormElement::submit("Save settings").weight(10))
+}
+
+/// The "Search engines" fieldset: the custom robots.txt text and one
+/// checkbox per [`AI_CRAWLERS`] entry, so the list of crawlers has the one
+/// source.
+fn search_engines_fieldset(
+    state: &AppState,
+    text: &AdminText,
+    values: &SiteValues,
+) -> crate::form::FormElement {
+    let mut fieldset = FormElement::fieldset()
+        .title("Search engines")
+        .child(
+            ROBOTS_TXT_CUSTOM_KEY,
+            FormElement::textarea(6)
+                .title("Custom robots.txt text")
+                .description(
+                    "Appended after the default rules and before the Sitemap line. Plain text, at most 8 KiB.",
+                )
+                .default_value(values.robots_txt_custom.clone())
+                .weight(0),
+        )
+        .child(
+            "ai_crawlers_description",
+            FormElement::markup(format!(
+                r#"<p class="description">{}</p>"#,
+                text.html(
+                    "Block an AI crawler in robots.txt by checking it below.",
+                    &[]
+                )
+            ))
+            .weight(1),
+        );
+    for (i, &(agent, key)) in AI_CRAWLERS.iter().enumerate() {
+        let blocked = values
+            .ai_crawlers_blocked
+            .iter()
+            .find(|(k, _)| k == key)
+            .is_some_and(|(_, blocked)| *blocked);
+        fieldset = fieldset.child(
+            key,
+            FormElement::checkbox()
+                .title(words(state, text, "Block {agent}", &[("agent", agent)]))
+                .default_value(blocked)
+                .weight(2 + i as i32),
+        );
+    }
+    fieldset
 }
 
 /// The "Send test email" form: one button, which mails the site address.
@@ -529,7 +682,13 @@ async fn site_config_form(State(state): State<AppState>, session: Session) -> Re
         Ok(user) => user,
         Err(redirect) => return redirect,
     };
-    let values = SiteValues::load(&state).await;
+    let values = match SiteValues::load(&state).await {
+        Ok(values) => values,
+        Err(e) => {
+            tracing::error!(error = %e, "failed to read the site settings");
+            return render_server_error("Failed to load site settings.");
+        }
+    };
     render_site(&state, &session, &user, &values, &[]).await
 }
 
@@ -538,6 +697,7 @@ async fn validate_site(
     state: &AppState,
     text: &AdminText,
     values: &SiteValues,
+    robots_txt_custom: &Result<String, &'static str>,
 ) -> Vec<ValidationError> {
     let mut errors = Vec::new();
 
@@ -627,6 +787,11 @@ async fn validate_site(
             "Invalid registration mode.",
         ));
     }
+
+    if let Err(message) = robots_txt_custom {
+        errors.push(ValidationError::field(ROBOTS_TXT_CUSTOM_KEY, *message));
+    }
+
     errors
 }
 
@@ -646,7 +811,8 @@ async fn site_config_submit(
     let values = SiteValues::posted(&posted);
     let viewer = super::helpers::user_context_for(&state, &user).await;
     let text = AdminText::for_page(&state, &viewer, PATH).await;
-    let errors = validate_site(&state, &text, &values).await;
+    let robots_txt_custom = normalize_robots_txt(&values.robots_txt_custom);
+    let errors = validate_site(&state, &text, &values, &robots_txt_custom).await;
     let form_state =
         match admin_form::check(&state, &session, &user, &posted, SITE_FORM_ID, errors).await {
             Ok(form_state) => form_state,
@@ -757,6 +923,14 @@ async fn site_config_submit(
     }
     // This server counts (or stops) at once, the others on the bump.
     state.items().view_counter().clear();
+
+    // Search engines: `validate_site` already refused a submission whose text
+    // failed normalising, so this is the normalised text.
+    let robots_txt_custom = robots_txt_custom.unwrap_or_default();
+    if let Err(e) = save_robots(pool, &robots_txt_custom, &values.ai_crawlers_blocked).await {
+        tracing::error!(error = %e, "failed to save the robots.txt settings");
+        return render_server_error("Failed to save site settings.");
+    }
 
     admin_form::submitted(&state, &user, &form_state, &posted).await;
     flash::set(

@@ -173,6 +173,126 @@ pub struct PluginConfigDecl {
     /// Per config table, the columns that hold a secret.
     #[serde(default)]
     pub secret_columns: std::collections::BTreeMap<String, Vec<String>>,
+    /// Settings an operator sets on this plugin's own admin settings screen
+    /// (added by B358, plugin API 0.106). See [`PluginSettingDecl`].
+    #[serde(default)]
+    pub settings: std::collections::BTreeMap<String, PluginSettingDecl>,
+}
+
+/// One `[config.settings.<key>]` entry: a `site_config` value, stored under
+/// `plugin.{plugin}.{key}` exactly as `host::variables_get`/`variables_set`
+/// read and write it, that an operator sets on
+/// `/admin/plugins/{plugin}/settings` rather than only by config import.
+///
+/// ```toml
+/// [config.settings.turnstile_secret_key]
+/// label = "Turnstile secret key"
+/// type = "secret"
+/// help = "The secret from the Cloudflare Turnstile dashboard."
+/// ```
+///
+/// `type` is one of `string` (text, `max_length` default 255), `text`
+/// (a longer text, `max_length` default 8192), `bool`, `integer` (optional
+/// `min` and `max`) or `secret` (`max_length` default 512, rendered on the
+/// settings screen as "set" or "not set" and never as its value). `label` is
+/// required; `help`, `max_length`, `min`, `max` and `default` are optional.
+/// A `secret` setting may not declare `default`: a default would ship the
+/// secret in the manifest, in the clear, which is exactly what declaring it
+/// secret is for avoiding.
+///
+/// Additive: a manifest without `[config.settings]` declares no settings, and
+/// the settings screen does not exist for a plugin that declares none.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct PluginSettingDecl {
+    /// What the settings screen labels the field.
+    pub label: String,
+    /// `string`, `text`, `bool`, `integer` or `secret`.
+    #[serde(rename = "type")]
+    pub setting_type: String,
+    /// Help text shown under the field.
+    #[serde(default)]
+    pub help: Option<String>,
+    /// Longest accepted value in characters, for `string`, `text` and
+    /// `secret`. Defaults to 255, 8192 and 512 respectively.
+    #[serde(default)]
+    pub max_length: Option<u32>,
+    /// Smallest accepted value, for `integer`.
+    #[serde(default)]
+    pub min: Option<i64>,
+    /// Largest accepted value, for `integer`.
+    #[serde(default)]
+    pub max: Option<i64>,
+    /// The value the settings screen pre-fills when nothing is stored yet.
+    /// Never written until an operator saves the screen. Not allowed on a
+    /// `secret` setting.
+    #[serde(default)]
+    pub default: Option<toml::Value>,
+}
+
+/// The `type`s a `[config.settings.<key>]` entry may declare.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingType {
+    /// A short text value, `max_length` default 255.
+    String,
+    /// A longer text value, `max_length` default 8192.
+    Text,
+    /// A checkbox.
+    Bool,
+    /// A whole number, optionally bounded by `min` and `max`.
+    Integer,
+    /// A value never rendered once stored, `max_length` default 512.
+    Secret,
+}
+
+impl PluginSettingDecl {
+    /// The `type` this declares, or `None` when it names none of the five.
+    pub fn kind(&self) -> Option<SettingType> {
+        match self.setting_type.as_str() {
+            "string" => Some(SettingType::String),
+            "text" => Some(SettingType::Text),
+            "bool" => Some(SettingType::Bool),
+            "integer" => Some(SettingType::Integer),
+            "secret" => Some(SettingType::Secret),
+            _ => None,
+        }
+    }
+
+    /// The longest accepted value, for a type `max_length` applies to; `None`
+    /// for `bool` and `integer`, which it does not.
+    pub fn effective_max_length(&self) -> Option<u32> {
+        match self.kind()? {
+            SettingType::String => Some(self.max_length.unwrap_or(255)),
+            SettingType::Text => Some(self.max_length.unwrap_or(8192)),
+            SettingType::Secret => Some(self.max_length.unwrap_or(512)),
+            SettingType::Bool | SettingType::Integer => None,
+        }
+    }
+}
+
+/// A posted field name the settings form reserves for itself: a name starting
+/// with `_` is one of the form's hidden fields (`_token`, `_form_build_id`),
+/// `op` is the submit button, `{secret}__status` is a secret's status line, and `{secret}__clear` is the Clear checkbox of a `secret`
+/// setting named `{secret}`. A setting declared under either shape would
+/// collide with that control in the posted body — an ordinary field named
+/// `token__clear` would always look like a posted Clear for a `secret` named
+/// `token`, and one named `op` would overwrite the submit button in the
+/// form's own element map.
+fn is_reserved_setting_name(name: &str) -> bool {
+    name == "op" || name.starts_with('_') || name.ends_with("__clear") || name.ends_with("__status")
+}
+
+/// Whether `name` is a valid `[config.settings]` key: lowercase letters,
+/// digits and underscores only, matching the `plugin.{plugin}.{name}`
+/// `site_config` key it becomes, and not a name the settings form reserves
+/// for its own controls (see [`is_reserved_setting_name`]).
+fn is_valid_setting_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+        && !is_reserved_setting_name(name)
 }
 
 /// A lightweight-record type declaration (P11g / D-53) — the manifest surface
@@ -942,6 +1062,128 @@ impl PluginInfo {
             }
         }
 
+        // Settings (B358): a valid name, a known type, min <= max only on an
+        // integer, max_length only on string/text/secret, a default whose
+        // shape matches its type and range, and no default on a secret.
+        for (key, decl) in &self.config.settings {
+            if is_reserved_setting_name(key) {
+                anyhow::bail!(
+                    "plugin '{}': setting '{}' is a name the settings form reserves for its \
+                     own controls ('op', the submit button, a name starting '_', like the hidden '_token' and \
+                     '_form_build_id', and a name ending '__clear' or '__status', a \
+                     secret's own controls)",
+                    self.name,
+                    key
+                );
+            }
+            if !is_valid_setting_name(key) {
+                anyhow::bail!(
+                    "plugin '{}': setting '{}' is not a valid name (lowercase letters, \
+                     digits and underscores only, at most 64 bytes)",
+                    self.name,
+                    key
+                );
+            }
+            // `site_config.key` is VARCHAR(64) and holds the whole
+            // `plugin.{plugin}.{setting}`, so the name alone fitting is not enough.
+            if format!("plugin.{}.{}", self.name, key).len() > 64 {
+                anyhow::bail!(
+                    "plugin '{}': setting '{}' is too long: its stored key \
+                     'plugin.{}.{}' may be at most 64 bytes",
+                    self.name,
+                    key,
+                    self.name,
+                    key
+                );
+            }
+            let Some(kind) = decl.kind() else {
+                anyhow::bail!(
+                    "plugin '{}': setting '{}' has unknown type '{}' (must be one of \
+                     string, text, bool, integer, secret)",
+                    self.name,
+                    key,
+                    decl.setting_type
+                );
+            };
+            if (decl.min.is_some() || decl.max.is_some()) && kind != SettingType::Integer {
+                anyhow::bail!(
+                    "plugin '{}': setting '{}' sets min or max but is type '{}', not integer",
+                    self.name,
+                    key,
+                    decl.setting_type
+                );
+            }
+            if let (Some(min), Some(max)) = (decl.min, decl.max)
+                && min > max
+            {
+                anyhow::bail!(
+                    "plugin '{}': setting '{}' has min {} greater than max {}",
+                    self.name,
+                    key,
+                    min,
+                    max
+                );
+            }
+            if decl.max_length.is_some()
+                && !matches!(
+                    kind,
+                    SettingType::String | SettingType::Text | SettingType::Secret
+                )
+            {
+                anyhow::bail!(
+                    "plugin '{}': setting '{}' sets max_length but is type '{}', which has no \
+                     length to limit",
+                    self.name,
+                    key,
+                    decl.setting_type
+                );
+            }
+            if let Some(default) = &decl.default {
+                if kind == SettingType::Secret {
+                    anyhow::bail!(
+                        "plugin '{}': setting '{}' is type secret and must not declare a \
+                         default; a default would ship the secret in the manifest",
+                        self.name,
+                        key
+                    );
+                }
+                let type_ok = match kind {
+                    SettingType::String | SettingType::Text => default.as_str().is_some(),
+                    SettingType::Bool => default.as_bool().is_some(),
+                    SettingType::Integer => default.as_integer().is_some(),
+                    SettingType::Secret => false,
+                };
+                if !type_ok {
+                    anyhow::bail!(
+                        "plugin '{}': setting '{}' has a default that is not a {}",
+                        self.name,
+                        key,
+                        decl.setting_type
+                    );
+                }
+                if kind == SettingType::Integer
+                    && let Some(n) = default.as_integer()
+                    && (decl.min.is_some_and(|min| n < min) || decl.max.is_some_and(|max| n > max))
+                {
+                    anyhow::bail!(
+                        "plugin '{}': setting '{}' has a default outside its min/max range",
+                        self.name,
+                        key
+                    );
+                }
+                if matches!(kind, SettingType::String | SettingType::Text)
+                    && let Some(s) = default.as_str()
+                    && s.chars().count() as u32 > decl.effective_max_length().unwrap_or(u32::MAX)
+                {
+                    anyhow::bail!(
+                        "plugin '{}': setting '{}' has a default longer than its max_length",
+                        self.name,
+                        key
+                    );
+                }
+            }
+        }
+
         Ok(())
     }
 
@@ -1122,6 +1364,144 @@ secret_columns = { webhook = ["secret"] }
                 "secret_columns = {bad} must be refused"
             );
         }
+    }
+
+    #[test]
+    fn parse_each_setting_type() {
+        let toml = r#"
+name = "settings_fixture"
+description = "Settings"
+version = "1.0.0"
+
+[config.settings.a_string]
+label = "A string"
+type = "string"
+max_length = 40
+default = "hello"
+
+[config.settings.a_text]
+label = "A text"
+type = "text"
+help = "Longer text"
+
+[config.settings.a_bool]
+label = "A bool"
+type = "bool"
+default = true
+
+[config.settings.an_integer]
+label = "An integer"
+type = "integer"
+min = 1
+max = 10
+default = 5
+
+[config.settings.a_secret]
+label = "A secret"
+type = "secret"
+"#;
+        let info = PluginInfo::parse_str(toml, Path::new("test.toml")).unwrap();
+        assert_eq!(info.config.settings.len(), 5);
+
+        let a_string = &info.config.settings["a_string"];
+        assert_eq!(a_string.kind(), Some(SettingType::String));
+        assert_eq!(a_string.effective_max_length(), Some(40));
+        assert_eq!(a_string.default.as_ref().unwrap().as_str(), Some("hello"));
+
+        let a_text = &info.config.settings["a_text"];
+        assert_eq!(a_text.kind(), Some(SettingType::Text));
+        assert_eq!(a_text.effective_max_length(), Some(8192), "the default");
+        assert_eq!(a_text.help.as_deref(), Some("Longer text"));
+
+        let a_bool = &info.config.settings["a_bool"];
+        assert_eq!(a_bool.kind(), Some(SettingType::Bool));
+        assert_eq!(a_bool.effective_max_length(), None);
+        assert_eq!(a_bool.default.as_ref().unwrap().as_bool(), Some(true));
+
+        let an_integer = &info.config.settings["an_integer"];
+        assert_eq!(an_integer.kind(), Some(SettingType::Integer));
+        assert_eq!(an_integer.min, Some(1));
+        assert_eq!(an_integer.max, Some(10));
+        assert_eq!(an_integer.default.as_ref().unwrap().as_integer(), Some(5));
+
+        let a_secret = &info.config.settings["a_secret"];
+        assert_eq!(a_secret.kind(), Some(SettingType::Secret));
+        assert_eq!(a_secret.effective_max_length(), Some(512), "the default");
+        assert!(a_secret.default.is_none());
+
+        let minimal = PluginInfo::parse_str(
+            "name = \"m\"\ndescription = \"m\"\nversion = \"0.1.0\"\n",
+            Path::new("test.toml"),
+        )
+        .unwrap();
+        assert!(
+            minimal.config.settings.is_empty(),
+            "absent [config.settings] declares nothing"
+        );
+    }
+
+    #[test]
+    fn reject_bad_settings() {
+        let wrap =
+            |body: &str| format!("name = \"m\"\ndescription = \"m\"\nversion = \"0.1.0\"\n{body}");
+        let cases = [
+            // Unknown type.
+            "[config.settings.x]\nlabel = \"X\"\ntype = \"json\"\n",
+            // Name outside [a-z0-9_].
+            "[config.settings.\"Bad-Name\"]\nlabel = \"X\"\ntype = \"string\"\n",
+            // min/max on a non-integer type.
+            "[config.settings.x]\nlabel = \"X\"\ntype = \"string\"\nmin = 1\n",
+            // min greater than max.
+            "[config.settings.x]\nlabel = \"X\"\ntype = \"integer\"\nmin = 10\nmax = 1\n",
+            // max_length on a type with no length.
+            "[config.settings.x]\nlabel = \"X\"\ntype = \"bool\"\nmax_length = 10\n",
+            // A default of the wrong type.
+            "[config.settings.x]\nlabel = \"X\"\ntype = \"integer\"\ndefault = \"nope\"\n",
+            // A default outside min/max.
+            "[config.settings.x]\nlabel = \"X\"\ntype = \"integer\"\nmin = 1\nmax = 5\ndefault = 9\n",
+            // A default on a secret.
+            "[config.settings.x]\nlabel = \"X\"\ntype = \"secret\"\ndefault = \"shh\"\n",
+            // A name reserved for the settings form's own submit button.
+            "[config.settings.op]\nlabel = \"X\"\ntype = \"string\"\n",
+            // A name that collides with a secret's own Clear checkbox, were
+            // one of that name declared alongside a secret.
+            "[config.settings.token__clear]\nlabel = \"X\"\ntype = \"string\"\n",
+            // Names of the hidden form fields, which the form template emits
+            // before any setting control.
+            "[config.settings._token]\nlabel = \"X\"\ntype = \"string\"\n",
+            "[config.settings._form_build_id]\nlabel = \"X\"\ntype = \"string\"\n",
+            // A secret's own status element.
+            "[config.settings.token__status]\nlabel = \"X\"\ntype = \"string\"\n",
+            // A name that fits alone but whose key `plugin.m.<name>` is over
+            // the 64 byte `site_config.key` limit (62 + 9 bytes here).
+            "[config.settings.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa]\nlabel = \"X\"\ntype = \"string\"\n",
+            // An unknown property: a misspelled `max_length` must not be
+            // silently ignored, leaving the default limit in force.
+            "[config.settings.x]\nlabel = \"X\"\ntype = \"string\"\nmax_lenght = 10\n",
+        ];
+        for body in cases {
+            let toml = wrap(body);
+            assert!(
+                PluginInfo::parse_str(&toml, Path::new("test.toml")).is_err(),
+                "must be refused: {body}"
+            );
+        }
+    }
+
+    /// A `string`/`text` default is measured in characters, not bytes: a
+    /// single multibyte character counts as one toward `max_length`, not as
+    /// however many bytes it takes in UTF-8.
+    #[test]
+    fn default_length_is_counted_in_characters_not_bytes() {
+        let toml = "name = \"m\"\ndescription = \"m\"\nversion = \"0.1.0\"\n\
+             [config.settings.x]\nlabel = \"X\"\ntype = \"string\"\nmax_length = 1\n\
+             default = \"\u{e9}\"\n"; // "é", two UTF-8 bytes, one character
+        let info = PluginInfo::parse_str(toml, Path::new("test.toml"))
+            .expect("a one-character multibyte default must satisfy max_length = 1");
+        assert_eq!(
+            info.config.settings["x"].default.as_ref().unwrap().as_str(),
+            Some("\u{e9}")
+        );
     }
 
     #[test]

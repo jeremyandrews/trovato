@@ -61,29 +61,63 @@ pub const RUNTIME_STATE_KEYS: &[&str] = &[
     "queue_runner",
 ];
 
-/// `site_config` keys that hold a secret. Export writes the reference
-/// `env:TROVATO_SECRET_VARIABLE_<KEY>_VALUE` in place of the value (nothing
+/// `site_config` keys that hold a secret and that no plugin manifest declares. Export writes
+/// the reference `env:TROVATO_SECRET_VARIABLE_<KEY>_VALUE` in place of the value (nothing
 /// when the value is empty), and import resolves it as it does a plugin
 /// table's secret column (see [`plugin_config`]).
 ///
-/// - `plugin.trovato_captcha.turnstile_secret_key`: the Turnstile secret
-///   `trovato_captcha` reads through `host::variables_get`.
 /// - `plugin.trovato_mail_postmark.server_token`: the Postmark server token
 ///   `trovato_mail_postmark` sends with each message (B315).
-/// - `plugin.trovato_cdn_purge_http.secret`: the bearer token
-///   `trovato_cdn_purge_http` sends with a purge (B303).
-/// - `plugin.trovato_cdn_purge_cloudflare.api_token`: the Cloudflare API
-///   token `trovato_cdn_purge_cloudflare` sends with a purge (B303).
 /// - `smtp_password`: no longer written or read (B26 moved SMTP to the
 ///   environment and deleted the key), but a database restored from an older
 ///   export may hold it again, and export must never write it.
-pub const SECRET_VARIABLE_KEYS: &[&str] = &[
-    "plugin.trovato_captcha.turnstile_secret_key",
-    "plugin.trovato_mail_postmark.server_token",
-    "plugin.trovato_cdn_purge_http.secret",
-    "plugin.trovato_cdn_purge_cloudflare.api_token",
-    "smtp_password",
-];
+///
+/// A plugin's own `plugin.{plugin}.{setting}` secret is not listed here: it is
+/// a `[config.settings.<setting>]` entry of type `secret` in that plugin's
+/// manifest (B358), checked by [`is_secret_variable_key`] instead. Declaring
+/// it there, once, is what lets `/admin/plugins/{plugin}/settings` and export
+/// agree about which keys are secret with no second list to keep in sync.
+/// `trovato_mail_postmark` predates that mechanism and has not been converted
+/// to it; the entry above stands in for it until it is.
+pub const SECRET_VARIABLE_KEYS: &[&str] =
+    &["plugin.trovato_mail_postmark.server_token", "smtp_password"];
+
+/// Whether `key` holds a secret: a [`SECRET_VARIABLE_KEYS`] entry, or a
+/// `plugin.{plugin}.{setting}` key a loaded plugin manifest declares
+/// `secret` under `[config.settings]`.
+///
+/// `storage.plugins()` is `None` for a [`ConfigStorage`] built with no
+/// manifests at hand, and a `plugin.*` key's own plugin can be missing from a
+/// `Some` set too (its manifest failed to load, or it is not on disk where
+/// this storage looks). Either way the declaration cannot be read, so the
+/// setting's own name is judged the way `redact_for_export` already judges an
+/// undeclared plugin table column
+/// ([`plugin_config::looks_like_credential`]): a name that says `secret`,
+/// `password` or similar is treated as one regardless. A manifest that is at
+/// hand and simply does not declare the setting a `secret` is trusted: the
+/// heuristic only covers what a declaration cannot be read for, not what it
+/// positively says is not one.
+pub fn is_secret_variable_key(storage: &dyn ConfigStorage, key: &str) -> bool {
+    if SECRET_VARIABLE_KEYS.contains(&key) {
+        return true;
+    }
+    let Some(rest) = key.strip_prefix("plugin.") else {
+        return false;
+    };
+    let Some((plugin, setting)) = rest.split_once('.') else {
+        return false;
+    };
+    match storage.plugins().and_then(|plugins| plugins.info(plugin)) {
+        // The manifest is at hand: what it says is final, declared or not.
+        Some(info) => info
+            .config
+            .settings
+            .get(setting)
+            .is_some_and(|decl| decl.kind() == Some(crate::plugin::SettingType::Secret)),
+        // No manifest to read: fall back on the name.
+        None => plugin_config::looks_like_credential(setting),
+    }
+}
 
 /// The column a variable's secret is in, for [`plugin_config::secret_env_name`].
 pub const SECRET_VARIABLE_COLUMN: &str = "value";
@@ -725,6 +759,105 @@ mod tests {
         };
 
         assert_eq!(format!("{entity}"), "variable:site_name");
+    }
+
+    /// A [`ConfigStorage`] exposing only `plugins()`, for the tests below:
+    /// nothing else here is reachable through [`is_secret_variable_key`].
+    struct PluginsOnly(PluginConfigSet);
+
+    #[async_trait]
+    impl ConfigStorage for PluginsOnly {
+        async fn load(&self, _: &str, _: &str) -> Result<Option<ConfigEntity>> {
+            unimplemented!()
+        }
+        async fn save(&self, _: &ConfigEntity) -> Result<()> {
+            unimplemented!()
+        }
+        async fn delete(&self, _: &str, _: &str) -> Result<bool> {
+            unimplemented!()
+        }
+        async fn list(&self, _: &str, _: Option<&ConfigFilter>) -> Result<Vec<ConfigEntity>> {
+            unimplemented!()
+        }
+        fn plugins(&self) -> Option<&PluginConfigSet> {
+            Some(&self.0)
+        }
+    }
+
+    fn storage_with_one_plugin(manifest: &str) -> PluginsOnly {
+        let info = crate::plugin::PluginInfo::parse_str(manifest, std::path::Path::new("t.toml"))
+            .expect("manifest parses");
+        let mut plugins = std::collections::HashMap::new();
+        plugins.insert(
+            info.name.clone(),
+            (info, std::path::PathBuf::from("/does/not/matter")),
+        );
+        PluginsOnly(PluginConfigSet::from_discovered(plugins))
+    }
+
+    /// A key no plugin or [`SECRET_VARIABLE_KEYS`] entry names is not secret.
+    #[test]
+    fn an_undeclared_key_is_not_secret() {
+        let storage =
+            storage_with_one_plugin("name = \"demo\"\ndescription = \"d\"\nversion = \"1.0.0\"\n");
+        assert!(!is_secret_variable_key(&storage, "plugin.demo.anything"));
+        assert!(!is_secret_variable_key(&storage, "plugin.other.anything"));
+        // The manifest is at hand and does not declare it, so a credential
+        // shaped name does not make runtime state a secret.
+        assert!(!is_secret_variable_key(
+            &storage,
+            "plugin.demo.password_attempts"
+        ));
+    }
+
+    /// `SECRET_VARIABLE_KEYS` still names a secret with no plugin manifest at
+    /// hand (`storage.plugins()` is `None`), and so does a `plugin.*` key
+    /// whose own name looks like a credential: a missing manifest must not
+    /// let a secret like the Turnstile key export in the clear just because
+    /// its plugin is not on disk where this storage looked. A key that does
+    /// not look like a credential is left alone, so the fallback stays
+    /// narrow rather than treating every unexplained `plugin.*` key as one.
+    #[test]
+    fn a_credential_shaped_key_is_secret_with_no_plugins_known() {
+        struct NoPlugins;
+        #[async_trait]
+        impl ConfigStorage for NoPlugins {
+            async fn load(&self, _: &str, _: &str) -> Result<Option<ConfigEntity>> {
+                unimplemented!()
+            }
+            async fn save(&self, _: &ConfigEntity) -> Result<()> {
+                unimplemented!()
+            }
+            async fn delete(&self, _: &str, _: &str) -> Result<bool> {
+                unimplemented!()
+            }
+            async fn list(&self, _: &str, _: Option<&ConfigFilter>) -> Result<Vec<ConfigEntity>> {
+                unimplemented!()
+            }
+        }
+        assert!(is_secret_variable_key(&NoPlugins, "smtp_password"));
+        assert!(is_secret_variable_key(
+            &NoPlugins,
+            "plugin.trovato_captcha.turnstile_secret_key"
+        ));
+        assert!(!is_secret_variable_key(
+            &NoPlugins,
+            "plugin.trovato_captcha.enabled"
+        ));
+    }
+
+    /// A `[config.settings.<key>]` entry of type `secret` makes
+    /// `plugin.{plugin}.{key}` a secret key; a non-secret setting does not.
+    #[test]
+    fn a_declared_secret_setting_is_a_secret_key() {
+        let storage = storage_with_one_plugin(
+            "name = \"demo\"\ndescription = \"d\"\nversion = \"1.0.0\"\n\
+             [config.settings.endpoint]\nlabel = \"Endpoint\"\ntype = \"secret\"\n\
+             [config.settings.greeting]\nlabel = \"Greeting\"\ntype = \"string\"\n",
+        );
+        assert!(is_secret_variable_key(&storage, "plugin.demo.endpoint"));
+        assert!(!is_secret_variable_key(&storage, "plugin.demo.greeting"));
+        assert!(!is_secret_variable_key(&storage, "plugin.demo.undeclared"));
     }
 
     #[test]
