@@ -321,3 +321,32 @@ fn a_plugin_deny_takes_the_item_out_of_the_page_and_the_total() {
         assert_eq!(kept, ids, "the page check drops nothing");
     });
 }
+
+#[test]
+fn blog_draft_routes_refuse_anonymous_and_allow_the_author_to_view() {
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode, header};
+
+    run_test(async {
+        let app = app();
+        let made = track(app);
+        let (author, cookies) = common::user_holding(app, "b466", &["access content"]).await;
+        made.lock().unwrap().users.push(author);
+        let own = item(app, &made, "blog", "Author draft", author, false).await;
+        let unowned = item(app, &made, "blog", "Authorless draft", Uuid::nil(), false).await;
+
+        for (path, session, expected) in [
+            (format!("/item/{own}"), cookies.as_str(), StatusCode::OK),
+            (format!("/item/{unowned}"), "", StatusCode::NOT_FOUND),
+            (format!("/item/{unowned}/edit"), "", StatusCode::NOT_FOUND),
+            (format!("/item/{unowned}/delete"), "", StatusCode::FORBIDDEN),
+        ] {
+            let request = Request::get(&path)
+                .header(header::ACCEPT, "text/html")
+                .body(Body::empty())
+                .unwrap();
+            let response = app.request_with_cookies(request, session).await;
+            assert_eq!(response.status(), expected, "{path}");
+        }
+    });
+}
