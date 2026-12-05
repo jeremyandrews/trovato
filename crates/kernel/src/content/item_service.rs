@@ -2467,6 +2467,14 @@ impl ItemService {
         }
     }
 
+    pub(crate) async fn clear_erased_account_caches(&self, user: Uuid, item_types: &[String]) {
+        self.clear_cache();
+        self.inner.groups.forget_user(user).await;
+        for kind in item_types {
+            self.inner.groups.forget_type(kind).await;
+        }
+    }
+
     pub(crate) async fn notify_account_item_delete(
         &self,
         item: &Item,

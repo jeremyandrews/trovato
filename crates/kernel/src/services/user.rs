@@ -861,6 +861,11 @@ impl UserService {
         if reassign {
             User::reattribute_content(&mut tx, id).await?;
         }
+        let affected_types: Vec<String> =
+            sqlx::query_scalar("SELECT machine_name FROM group_type g WHERE EXISTS (SELECT 1 FROM item i WHERE i.type=g.machine_name AND i.author_id=$1)")
+                .bind(id)
+                .fetch_all(&mut *tx)
+                .await?;
         let counts = super::user_erasure::erase(
             &mut tx,
             id,
@@ -921,7 +926,7 @@ impl UserService {
         if deleted {
             self.invalidate(id);
             if let Some(items) = item_service {
-                items.clear_cache();
+                items.clear_erased_account_caches(id, &affected_types).await;
             } else {
                 bump(CacheKind::Items);
             }
