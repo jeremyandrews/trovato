@@ -375,6 +375,16 @@ impl TestApp {
                 .join("pagefind");
         }
 
+        // Compile each fixture plugin once per checkout, not once per app: a
+        // full run starts hundreds of apps, and compiling the plugins was about
+        // half of each start. Wasmtime's own cache, keyed by the module bytes,
+        // the engine settings and the wasmtime version, so a rebuilt plugin is
+        // never served stale. Any value of the variable, even empty, wins.
+        if std::env::var_os("PLUGIN_COMPILATION_CACHE_DIR").is_none() {
+            config.runtime.wasm_compilation_cache_dir =
+                Some(project_root.join("target").join("wasm-cache"));
+        }
+
         // Trust the mocked loopback peer (see MockConnectInfo below) so the
         // per-test X-Forwarded-For isolation `login` relies on passes the RATE-1
         // trusted-proxy gate.
