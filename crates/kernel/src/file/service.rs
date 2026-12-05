@@ -943,6 +943,26 @@ impl FileService {
         Ok(result.rows_affected() > 0)
     }
 
+    /// Serialize a new cached image with erasure of its managed original.
+    pub(crate) async fn store_managed_derivative(
+        &self,
+        original: &str,
+        copy: &str,
+        data: &[u8],
+    ) -> Result<()> {
+        let mut tx = self.pool.begin().await?;
+        let source: Option<Uuid> =
+            sqlx::query_scalar("SELECT id FROM file_managed WHERE uri=$1 FOR KEY SHARE")
+                .bind(original)
+                .fetch_optional(&mut *tx)
+                .await?;
+        if source.is_some() {
+            self.storage.write(copy, data).await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
     /// Remove objects queued by committed account deletions. A failure keeps
     /// the path reserved for a later sweep. Workers claim disjoint rows.
     pub async fn erase_pending_files(&self) -> Result<u64> {
@@ -959,9 +979,19 @@ impl FileService {
                 tx.commit().await?;
                 return Ok(removed);
             }
+            let styles = self.storage.stored_styles().await?;
             let mut done = Vec::new();
             for uri in &uris {
-                match self.storage.delete(uri).await {
+                let remove = async {
+                    self.storage.delete(uri).await?;
+                    let path = uri.strip_prefix("local://").unwrap_or(uri);
+                    for name in &styles {
+                        let copy = crate::services::image_style::derivative_uri(name, path);
+                        self.storage.delete(&copy).await?;
+                    }
+                    anyhow::Ok(())
+                };
+                match remove.await {
                     Ok(()) => done.push(uri.clone()),
                     Err(error) => warn!(%uri, %error, "account file deletion deferred"),
                 }

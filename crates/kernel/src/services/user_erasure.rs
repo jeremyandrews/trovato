@@ -505,22 +505,6 @@ pub(crate) async fn erase(
     if impact.shared_files > 0 {
         remove_file_values(tx, id).await?;
     }
-    if impact.files > 0
-        && sqlx::query_scalar::<_, bool>("SELECT to_regclass('public.image_style') IS NOT NULL")
-            .fetch_one(&mut **tx)
-            .await?
-    {
-        sqlx::query(
-            "INSERT INTO pending_file_erasure(uri)
-            SELECT 'local://styles/' || s.name || '/' || substr(f.uri,9)
-            FROM file_managed f CROSS JOIN image_style s
-            WHERE f.owner_id=$1 AND f.uri LIKE 'local://%' AND f.filemime LIKE 'image/%'
-            ON CONFLICT DO NOTHING",
-        )
-        .bind(id)
-        .execute(&mut **tx)
-        .await?;
-    }
     sqlx::query(
         "WITH gone AS (DELETE FROM file_managed WHERE owner_id=$1 RETURNING uri)
                  INSERT INTO pending_file_erasure(uri) SELECT uri FROM gone",
