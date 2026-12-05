@@ -479,6 +479,16 @@ that no kernel code ever called and a WASM plugin cannot implement. A plugin
 manifest that declares a Gather relationship still parses and still gets the
 "unknown handler" warning it always got. Nothing to do.
 
+### No default cron key (behavior change)
+
+**Behavior change.** **Who is affected:** a site that calls `POST /cron/default-cron-key`, either because it never set `CRON_KEY` (the kernel then used that value) or because it copied `.env.example`, which shipped it.
+
+**What changed.** `CRON_KEY` has no default. Unset, empty, or the literal `default-cron-key`, HTTP cron is disabled: `POST /cron/{key}` answers 403 "HTTP cron is disabled on this site: set CRON_KEY" for every key, and startup logs a warning when the built-in scheduler is off too. The old default let anyone who read the example file trigger cron, plugin AI spend and index rebuilds included.
+
+**Do this before you upgrade, if an outside caller runs cron.** Set a key and use it in the caller's URL: `openssl rand -hex 32`, then `CRON_KEY=<that value>` in the environment. Or drop the outside caller and let the built-in scheduler run cron, which needs no key (`CRON_INTERVAL_SECS`, or the setting on `/admin/reports/cron`).
+
+**To find out whether this is you:** `grep -rn "cron/default-cron-key"` over your crontabs, systemd timers and sidecar definitions, and check that `CRON_KEY` is set in the running environment.
+
 ### No write grants to a visitor with no session (behavior change)
 
 **Behavior change.** **Who is affected:** a site whose plugin answers

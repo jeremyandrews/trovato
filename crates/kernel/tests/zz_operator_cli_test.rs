@@ -499,7 +499,7 @@ async fn install_creates_an_administrator_and_cron_runs() {
     // fresh container with nobody to open the web installer.
     let server = Server::start(&db.url()).await;
     let response = http()
-        .post(format!("{}/cron/default-cron-key", server.base))
+        .post(format!("{}/cron/{CRON_TEST_KEY}", server.base))
         .send()
         .await
         .unwrap();
@@ -710,6 +710,9 @@ async fn install_reads_the_environment_and_flags_win() {
 // =============================================================================
 
 /// A running `trovato serve`.
+/// The explicit `CRON_KEY` the served site is given: there is no default.
+const CRON_TEST_KEY: &str = "operator-cli-cron-key";
+
 struct Server {
     child: Child,
     base: String,
@@ -729,6 +732,7 @@ impl Server {
             .env("PORT", port.to_string())
             // Long enough that only an invalidation, never the TTL, can
             // explain a fresh read inside this test.
+            .env("CRON_KEY", CRON_TEST_KEY)
             .env("CACHE_TTL", "3600")
             .env("CACHE_TTL_ITEMS", "3600")
             // Every server here is reached from 127.0.0.1 and the tests run at

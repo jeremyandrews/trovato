@@ -314,6 +314,11 @@ async fn render_login_page(
         context.insert("success", notice);
     }
     context.insert("webauthn_available", &state.webauthn().is_some());
+    // The sign up link is offered only where `/user/register` will not refuse.
+    context.insert(
+        "registration_open",
+        &registration_mode(state).await.is_open(),
+    );
     super::helpers::inject_site_context_for(state, session, &viewer, &mut context, "/user/login")
         .await;
 
@@ -1477,12 +1482,16 @@ async fn verify_email(
         match EmailVerificationToken::find_valid(state.db(), &token, PURPOSE_REGISTRATION).await {
             Ok(Some(v)) => v,
             Ok(None) => {
-                return Html(
+                // Offer registering again only where the form will not refuse.
+                let register_again = if registration_mode(&state).await.is_open() {
+                    "<p><a href=\"/user/register\">Register again</a></p>"
+                } else {
+                    ""
+                };
+                return Html(format!(
                     "<h1>Verification Failed</h1>\
-                     <p>Invalid or expired verification link.</p>\
-                     <p><a href=\"/user/register\">Register again</a></p>"
-                        .to_string(),
-                )
+                     <p>Invalid or expired verification link.</p>{register_again}"
+                ))
                 .into_response();
             }
             Err(e) => {

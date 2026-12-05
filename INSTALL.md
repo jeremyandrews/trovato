@@ -97,7 +97,7 @@ RUST_LOG=info,sqlx=warn
 | `TRUSTED_PROXIES` | *(empty: trust none)* | Reverse proxies whose `X-Forwarded-For` and `X-Forwarded-Proto` are believed, as comma-separated addresses and CIDR ranges. See "Behind a reverse proxy" below. |
 | `PLUGIN_HTTP_PRIVATE_ALLOW` | *(empty: no plugin reaches one)* | Lets one named plugin reach one named private or loopback destination and port over HTTP, for example a self-hosted Varnish cache: `<plugin>@<destination>:<port>` entries, comma-separated. See [docs/plugin-development.md](docs/plugin-development.md#reaching-private-addresses-from-plugins). |
 | `CLIENT_IP_STORAGE` | `full` | How much of a client address is stored: `full`, `truncated` or `none`. See "Client addresses and privacy" below. |
-| `CRON_KEY` | *(none)* | Shared secret in the cron URL, `POST /cron/<CRON_KEY>`. Change it before exposing the server. |
+| `CRON_KEY` | *(none: HTTP cron is disabled)* | Shared secret in the cron URL, `POST /cron/<CRON_KEY>`. Unset, empty or `default-cron-key`, the route refuses every key. Generate one with `openssl rand -hex 32`. The built-in scheduler does not need it. |
 | `CRON_INTERVAL_SECS` | *(none)* | Seconds between the built-in scheduler's cron runs, overriding the `cron_interval_secs` site setting (default 300). `0` turns the scheduler off. Unset leaves the site setting in charge; see [Cron](#cron). |
 | `TIMER_MAX_CONCURRENT` | *(none)* | Most timers one server fires at once, overriding the timers throttle (default 4). See [Timers](#timers). |
 | `TIMER_MAX_PER_PLUGIN` | *(none)* | Most timers one plugin may hold, overriding the throttle (default 10,000). |

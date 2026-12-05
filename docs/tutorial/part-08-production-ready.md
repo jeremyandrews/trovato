@@ -48,8 +48,9 @@ EOF
   Without it, `/metrics` answers 404 to everyone outside the container.
 - **`HEALTH_TOKEN`** does the same for the detailed health report.
 - **`CRON_KEY`** is the secret in `/cron/{key}`, the address an outside caller
-  uses to run the scheduled tasks. Unset, it is `default-cron-key`, which anyone
-  can guess. Until now it was `tutorial-cron-key`.
+  uses to run the scheduled tasks. Unset or empty, HTTP cron is switched off and
+  the route refuses every key; the built-in scheduler still runs cron. Generate
+  one with `openssl rand -hex 32`.
 
 `METRICS_TOKEN` and `HEALTH_TOKEN` must be at least 32 characters. With a shorter
 one the kernel refuses to start, and `docker logs ritrovo-kernel` says why:
