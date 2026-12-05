@@ -1,6 +1,6 @@
 //! Browser ceremonies for the external login plugin.
-mod management;
-mod protocol;
+use super::linked_accounts;
+use crate::external_identity as protocol;
 
 use anyhow::{Context, Result, ensure};
 use axum::{
@@ -29,7 +29,7 @@ use crate::{
     tenant_scope::write_tenant,
 };
 
-const PREFIX: &str = "plugin.trovato_oidc_login.provider_";
+pub(super) const PREFIX: &str = "plugin.trovato_oidc_login.provider_";
 const BINDING: &str = "external_login_binding";
 const PENDING: &str = "external_login_pending";
 
@@ -83,8 +83,8 @@ async fn config(state: &AppState, key: &str) -> Result<(Provider, Vec<u8>)> {
 
 #[derive(Serialize)]
 pub(super) struct Button {
-    key: String,
-    text: String,
+    pub(super) key: String,
+    pub(super) text: String,
     icon: String,
 }
 
@@ -127,7 +127,7 @@ pub(super) async fn buttons(state: &AppState) -> Result<Vec<Button>> {
     Ok(buttons)
 }
 
-async fn failure(state: &AppState, ip: &str) -> Response {
+pub(super) async fn failure(state: &AppState, ip: &str) -> Response {
     let _ = state
         .lockout()
         .record_failed_attempt(&format!("external:{ip}"), ip)
@@ -163,7 +163,7 @@ async fn start(
     }
 }
 
-async fn begin(
+pub(super) async fn begin(
     state: &AppState,
     session: &Session,
     key: String,
@@ -548,7 +548,7 @@ pub(crate) const ACCOUNT_ROUTES: &[AccountRoute] = &[
     AccountRoute {
         path: "/user/linked-accounts",
         param: Param::Any,
-        methods: || get(management::page).post(management::change),
+        methods: || get(linked_accounts::page).post(linked_accounts::change),
     },
     AccountRoute {
         path: "/user/external/{provider}/start",

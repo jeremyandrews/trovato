@@ -20,6 +20,7 @@ pub mod cron;
 pub mod db;
 pub mod edge_cache;
 pub mod error;
+pub(crate) mod external_identity;
 pub mod file;
 pub mod form;
 pub mod gather;

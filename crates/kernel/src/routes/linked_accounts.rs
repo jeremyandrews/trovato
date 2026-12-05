@@ -1,5 +1,6 @@
 //! Account holder forms for linking and removing external identities.
-use super::{begin, buttons, failure};
+use super::external_login::{PREFIX, begin, buttons, failure};
+use crate::external_identity::Provider;
 use crate::routes::{admin_form, helpers};
 use crate::{
     content::submission::PostedForm,
@@ -172,7 +173,7 @@ async fn unlink(state: &AppState, user: Uuid, choice: &str) -> Result<()> {
         .bind(write_tenant())
         .bind(user)
         .bind(id)
-        .bind(super::PREFIX)
+        .bind(PREFIX)
         .bind(crate::models::tenant::DEFAULT_TENANT_ID)
         .fetch_all(&mut *tx)
         .await?;
@@ -180,7 +181,7 @@ async fn unlink(state: &AppState, user: Uuid, choice: &str) -> Result<()> {
             config
                 .as_ref()
                 .and_then(serde_json::Value::as_str)
-                .and_then(|raw| serde_json::from_str::<super::Provider>(raw).ok())
+                .and_then(|raw| serde_json::from_str::<Provider>(raw).ok())
                 .is_some_and(|p| {
                     p.enabled
                         && !p.client_id.is_empty()
