@@ -70,6 +70,8 @@ pub const RUNTIME_STATE_KEYS: &[&str] = &[
 ///   `trovato_captcha` reads through `host::variables_get`.
 /// - `plugin.trovato_mail_postmark.server_token`: the Postmark server token
 ///   `trovato_mail_postmark` sends with each message (B315).
+/// - `plugin.trovato_message_twilio.auth_token`: the Twilio auth token
+///   `trovato_message_twilio` sends with each message (B318).
 /// - `plugin.trovato_cdn_purge_http.secret`: the bearer token
 ///   `trovato_cdn_purge_http` sends with a purge (B303).
 /// - `plugin.trovato_cdn_purge_cloudflare.api_token`: the Cloudflare API
@@ -80,6 +82,7 @@ pub const RUNTIME_STATE_KEYS: &[&str] = &[
 pub const SECRET_VARIABLE_KEYS: &[&str] = &[
     "plugin.trovato_captcha.turnstile_secret_key",
     "plugin.trovato_mail_postmark.server_token",
+    "plugin.trovato_message_twilio.auth_token",
     "plugin.trovato_cdn_purge_http.secret",
     "plugin.trovato_cdn_purge_cloudflare.api_token",
     "smtp_password",

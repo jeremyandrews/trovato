@@ -29,6 +29,7 @@ pub mod mail_slot;
 pub mod mail_transport;
 pub mod mail_worker;
 pub mod menu_link;
+pub mod message;
 pub mod oauth;
 pub mod pathauto;
 pub mod recovery_builtins;

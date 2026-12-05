@@ -35,7 +35,7 @@ item_background = false
 
 `item-api`, `db`, `variables`, `request-context`, `user-api`, `cache-api`,
 `plugin-api`, `logging`, `ai-api`, `crypto-api`, `http`, `queue`, `mail`,
-`text-format`, `query`, `vocabulary`, `timer`, `group-api`. What each holds is in `crates/wit/kernel.wit` and
+`text-format`, `query`, `vocabulary`, `timer`, `group-api`, `message`. What each holds is in `crates/wit/kernel.wit` and
 [plugin-development.md](plugin-development.md#host-functions).
 
 Two of them are how a plugin does ordinary website work without `raw_sql`:

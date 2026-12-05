@@ -265,6 +265,9 @@ struct AppStateInner {
     /// Email delivery service (available when SMTP_HOST is configured).
     email: Option<Arc<services::email::EmailService>>,
 
+    /// Text message queue and the providers chosen for `message.send` (B318).
+    message: Arc<services::message::MessageService>,
+
     /// What the email service above was built from, without the secrets, for
     /// the site settings page to show.
     smtp_summary: crate::config::SmtpSummary,
@@ -750,6 +753,14 @@ impl AppState {
             ))
         });
 
+        // The text message queue (B318): the providers the operator chose for
+        // `message.send`, none by default, which refuses every send.
+        let message = Arc::new(services::message::MessageService::new(
+            db.clone(),
+            services::message::build_transport(&config.slots, &tap_dispatcher, &slot_services),
+            config.message.clone(),
+        ));
+
         use crate::tap::{RequestServices, RequestState, UserContext};
 
         // Dispatch tap_install for enabled plugins that haven't had it called yet.
@@ -1234,6 +1245,7 @@ impl AppState {
         if let Some(ref email) = email {
             tap_services = tap_services.with_email(email.clone());
         }
+        tap_services = tap_services.with_message(message.clone());
         let tap_services = tap_services;
 
         // Create item service (needs tap_services for presave/insert/update taps;
@@ -1521,6 +1533,7 @@ impl AppState {
             audit.clone(),
         );
         cron.set_email_service(email.clone());
+        cron.set_message_service(message.clone());
         cron.set_archive_worker(services::data_export::ArchiveWorker {
             pool: db.clone(),
             storage: files.storage().clone(),
@@ -1669,6 +1682,7 @@ impl AppState {
                 recovery_flows,
                 recovery_providers,
                 email,
+                message: message.clone(),
                 smtp_summary: config.smtp_summary(),
                 slots: config.slots.clone(),
                 audit,
@@ -2211,6 +2225,11 @@ impl AppState {
     /// Get the email service (if SMTP is configured).
     pub fn email(&self) -> Option<&Arc<services::email::EmailService>> {
         self.inner.email.as_ref()
+    }
+
+    /// The text message queue (B318).
+    pub fn message(&self) -> &Arc<services::message::MessageService> {
+        &self.inner.message
     }
 
     /// The operator's provider choice for every slot.

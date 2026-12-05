@@ -2056,6 +2056,54 @@ pub fn tap_slot_mail_transport(request: MailTransportRequest) -> MailTransportRe
 how to add a slot are in [design/slots.md](design/slots.md); how an operator
 chooses the mail provider is in [deployment/mail-slot.md](deployment/mail-slot.md).
 
+The second slot is `message.send`, for text messages (SMS or a chat gateway):
+
+```toml
+# my_sms.info.toml
+[taps]
+implements = ["tap_slot_message_send"]
+
+[slots]
+provides = ["message.send"]
+
+[capabilities]
+host_interfaces = ["http", "logging", "variables"]   # never "db", "mail" or "message"
+```
+
+```rust
+#[plugin_tap]
+pub fn tap_slot_message_send(request: MessageSendRequest) -> MessageSendResponse {
+    // request.to is E.164, request.body is plain text of at most 1600
+    // characters, request.message_id is stable across retries (deduplicate on
+    // it if the vendor can), request.sender is the operator's sender id.
+    MessageSendResponse::Accepted { reference: None }
+}
+```
+
+The failure rule is mail's. `plugins/trovato_message_twilio` is the worked
+example; [deployment/message-slot.md](deployment/message-slot.md) is how an
+operator chooses it.
+
+### Sending a text message from a plugin
+
+A plugin that declares the `message` host interface can queue one text message:
+
+```rust
+let id = host::message_send("+14155550100", "Your table is ready")?; // the message id
+```
+
+The kernel normalises the recipient to E.164, refuses a body that is empty or
+over 1600 characters, and enforces the site's daily cap and the recipient's
+hourly cap (`MESSAGE_DAILY_LIMIT`, `MESSAGE_RECIPIENT_HOURLY_LIMIT`). Success
+means queued: the message worker sends it through the site's provider with
+retries, and delivery is not reported back. A refusal is one of
+`ERR_MESSAGE_NOT_CONFIGURED` (no provider), `ERR_MESSAGE_INVALID_RECIPIENT`,
+`ERR_MESSAGE_INVALID_BODY`, `ERR_MESSAGE_DAILY_LIMIT` or
+`ERR_MESSAGE_RECIPIENT_LIMIT` ([plugin-error-codes.md](plugin-error-codes.md));
+nothing is queued, and a retry loop on a refusal only fills the log. A provider
+plugin must not declare `message`. The number and the body go to the vendor the
+operator chose.
+
 ---
 
 ## Letting an assistant configure your plugin

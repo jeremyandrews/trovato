@@ -1,0 +1,22 @@
+name = "trovato_message_twilio"
+description = "Sends the site's text messages through Twilio's Messages API (the message.send slot)"
+version = "0.106.0"
+api_version = "0.106"
+default_enabled = false
+dependencies = []
+
+[taps]
+implements = [
+    "tap_slot_message_send",
+]
+weight = 0
+
+# Offers the message slot. Offering does nothing by itself: the operator
+# chooses it with SLOT_MESSAGE_SEND=plugin:trovato_message_twilio.
+[slots]
+provides = ["message.send"]
+
+# Deny unless declared. Neither `db` nor `mail` nor `message`: a provider must
+# not read the database, or send through the services it serves.
+[capabilities]
+host_interfaces = ["http", "logging", "variables"]

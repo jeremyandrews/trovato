@@ -5,7 +5,8 @@ backends. The kernel names the slot, fixes its contract and its mode; the
 built in backend is a provider behind that same contract; a plugin offers to
 fill the slot in its manifest; and only the operator chooses which providers
 take part, and in what order. This page is the runway for every slot after the
-first. The first is `mail.transport`.
+first. The first is `mail.transport`; the second, `message.send`, adds a queue
+and a worker of its own on the same shape.
 
 ## Three ways a plugin takes part
 
@@ -132,6 +133,8 @@ them would put untrusted code on the security path or on every request.
    `TapDispatcher::dispatch_to_plugin_outcome`, never `dispatch` (which calls every
    implementer). `services/mail_slot.rs` is the model, and `build_transport` is
    where `state.rs` turns the operator's choice into the providers.
+   `services/message.rs` is the same pattern with its own queue table and worker,
+   for a slot whose work is not mail.
 4. Write the shared contract test suite once and run it against the built in
    provider and against the example plugin (`crates/kernel/tests/mail_slot_test.rs`,
    `contract_suite`, is the model). `slots_test.rs` is the model for the startup
@@ -156,6 +159,57 @@ not declare the `mail` host interface, since a transport that could also send ma
 through the kernel would send through itself. The plugin that ships with it is
 `trovato_mail_postmark`.
 
+## The message slot
+
+`message.send`, `chain`, setting `SLOT_MESSAGE_SEND` (default `builtin`), tap
+`tap_slot_message_send`. It sends short text messages (SMS, or a chat gateway)
+through whichever vendor the operator chose. The built in provider refuses every
+send, so a site with no provider never pretends to deliver: the send is refused
+with "no message provider configured" and nothing is queued.
+
+**The contract.** The request has `"v": 1` and `message_id` (stable across
+retries, so a provider can deduplicate), `to` (E.164), `body` (plain text, at
+most 1600 characters, the common concatenated SMS ceiling) and `sender` (the
+operator's sender id, `MESSAGE_SENDER`, optional). The response is
+`{"result":"accepted","reference":...}` (the reference is the provider's own id,
+optional), `{"result":"temporary","message":...}` (certain the message was not
+accepted) or `{"result":"permanent","message":...}`. Anything else (a trap, a
+timeout, unreadable output) is ambiguous, as for mail.
+
+**The failure rule** is mail's: fall over only when the provider is certain it
+did not accept, an ambiguous failure ends the attempt and the worker retries
+later from the top of the chain, a permanent refusal stops the chain
+(`services::message::ChainMessageTransport::deliver`). The built in provider
+answers "certainly not accepted", so it never ends a chain it is named in.
+
+**Forbidden host interfaces** are `db`, `mail` and `message`: a provider gets the
+message and the vendor's HTTP API, cannot read the database, and cannot send
+through the services it serves, so it cannot loop.
+
+**Queue and worker.** One table, `message_outbox`, and one writer,
+`MessageService::queue`: the CLI (`trovato message send <to> <body>`) and the
+`message` host interface (`message-send(to, body)`, deny unless declared) both
+go through it. The worker (`MessageWorker`) is the mail worker's shape: claims
+due rows with `FOR UPDATE SKIP LOCKED`, backoff with jitter, a claim lease,
+`sent_via` recording which provider accepted a row and `provider_reference` its
+id for the message. It is started only when a plugin is chosen: rows queued
+under an earlier choice wait for a provider rather than fail. Finished rows lose
+their bodies after seven days and are deleted after ninety.
+
+**Limits**, both refused at queue time with a clear error, counted and inserted
+under one lock per blog so concurrent callers cannot pass them together:
+`MESSAGE_DAILY_LIMIT` (default 200 per blog per 24 hours) and
+`MESSAGE_RECIPIENT_HOURLY_LIMIT` (default 5 per recipient per hour); 0 means no
+limit. A looping plugin costs real money. The recipient is normalised with
+`content::field_value::telephone_e164`, the one E.164 function; a number without
+a country prefix is refused before queueing.
+
+**Privacy.** The recipient's number and the body go to the vendor the operator
+chose, and are stored in `message_outbox` (bodies for seven days after the
+message finishes). Say so in the site's privacy notice.
+
+The plugin that ships with it is `trovato_message_twilio`.
+
 ## Planned slots
 
 Next:
@@ -166,7 +220,6 @@ Next:
 
 Candidates, none built yet:
 
-- `message.send` (`chain`): SMS and chat notifications.
 - `text.translate` (`one`): machine translation for editors.
 - `geo.geocode` (`chain`): address to coordinates, results cached.
 - `file.scan` (`all`): malware scanning on upload; any "infected" refuses.

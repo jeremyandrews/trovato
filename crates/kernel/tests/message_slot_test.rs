@@ -410,7 +410,8 @@ fn the_built_in_provider_refuses_every_send_and_queues_nothing() {
         );
         assert_eq!(count(&app.db, tenant).await, 0, "nothing is queued");
 
-        // And the provider itself, asked directly, refuses for good.
+        // And the provider itself, asked directly, refuses, certain nothing was
+        // accepted (so it never ends a chain it is named in).
         let builtin = BuiltinMessageTransport;
         let message = OutgoingMessage {
             message_id: "msg-1".into(),
@@ -419,11 +420,9 @@ fn the_built_in_provider_refuses_every_send_and_queues_nothing() {
             sender: None,
         };
         let refused = builtin.deliver(&message).await.unwrap_err();
-        assert!(refused.permanent, "{refused}");
+        assert!(!refused.permanent && refused.not_accepted, "{refused}");
         assert!(
-            refused
-                .message
-                .contains("no message provider configured"),
+            refused.message.contains("no message provider configured"),
             "{refused}"
         );
         assert_eq!(builtin.sender_name(), "builtin");
@@ -448,6 +447,7 @@ fn the_twilio_plugin_meets_the_message_send_contract() {
         let r = row(db, id).await;
         assert_eq!(stats.sent, 1, "{name}: {stats:?} {:?}", r.last_error);
         assert_eq!(r.status, "sent");
+        assert_eq!(r.origin, "cli");
         assert_eq!(r.sent_via.as_deref(), Some("plugin:trovato_message_twilio"));
         assert_eq!(
             r.reference.as_deref(),
@@ -599,10 +599,7 @@ fn an_ambiguous_failure_is_retried_from_the_top_and_never_falls_over() {
         ]);
         let svc = service(db, Some(Arc::new(chain)), config(200, 50));
         let worker = MessageWorker::new(&svc, DrainScope::Tenant(tenant));
-        let id = svc
-            .queue(tenant, &number(), "Maybe", "cli")
-            .await
-            .unwrap();
+        let id = svc.queue(tenant, &number(), "Maybe", "cli").await.unwrap();
         let stats = worker.drain().await.unwrap();
         assert_eq!(stats.retried, 1, "{stats:?}");
         assert_eq!(second.calls(), 0, "never sent twice");
@@ -708,10 +705,7 @@ fn a_body_must_be_text_of_at_most_1600_characters() {
         let tenant = blog(db).await;
         let svc = service(db, Some(Scripted::accepting("p")), config(200, 50));
         for bad in [String::new(), "   ".to_string(), "x".repeat(1601)] {
-            let e = svc
-                .queue(tenant, &number(), &bad, "cli")
-                .await
-                .unwrap_err();
+            let e = svc.queue(tenant, &number(), &bad, "cli").await.unwrap_err();
             assert!(matches!(e, MessageError::InvalidBody(_)), "{e:?}");
         }
         // 1600 characters, counted as characters and not bytes.
@@ -842,7 +836,8 @@ fn a_plugin_without_the_message_interface_cannot_send() {
                 .expect_err("an undeclared message import must not load")
                 .to_string();
             assert!(
-                err.contains("imports host interface 'message'") && err.contains("does not declare"),
+                err.contains("imports host interface 'message'")
+                    && err.contains("does not declare"),
                 "[{label}] {err}"
             );
         }

@@ -182,6 +182,27 @@ offer the slot or does not implement its tap, and the plugin cannot be disabled
 until the setting is changed. See [docs/deployment/mail-slot.md](docs/deployment/mail-slot.md)
 and [docs/design/slots.md](docs/design/slots.md).
 
+### Text messages: the `message.send` slot
+
+Nothing changes unless `SLOT_MESSAGE_SEND` is set: with it unset or `builtin`, no
+message is queued or sent, no message worker starts, and every send (the new
+`trovato message send` command, or a plugin's `message-send`) is refused with "no
+message provider configured".
+
+What is new, all additive: one new tap, `tap_slot_message_send`, which the kernel
+calls only on a plugin the operator chose; a new host interface, `message`, a
+plugin must declare; six new error codes (-120 to -125); a new table,
+`message_outbox`, that the previous release neither reads nor writes (so a
+rollback is safe); the settings `MESSAGE_DAILY_LIMIT` (200), `MESSAGE_RECIPIENT_HOURLY_LIMIT`
+(5), `MESSAGE_SENDER` and `MESSAGE_MAX_ATTEMPTS`; and the `trovato_message_twilio`
+plugin, disabled by default.
+
+Who is affected: only a site that chooses a plugin for the slot, under the rules of
+the mail slot (the server refuses to start if the plugin is missing or does not fit,
+and it cannot be disabled until the setting is changed). The recipient's number and
+the message go to the vendor chosen. See [docs/deployment/message-slot.md](docs/deployment/message-slot.md)
+and [docs/design/slots.md](docs/design/slots.md).
+
 ### MCP and API token writes now return a proposal a person applies
 
 **Affects** anyone whose agent or script writes through MCP (`item_create`,

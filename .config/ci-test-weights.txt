@@ -222,6 +222,7 @@ trovato-kernel::logout_test 3.4
 trovato-kernel::mail_queue_test 8.7
 trovato-kernel::mail_slot_test 24.2
 trovato-kernel::maintenance_mode_test 3.7
+trovato-kernel::message_slot_test 20.0
 trovato-kernel::media_alt_text_test 4.0
 trovato-kernel::menu_admin_test 4.8
 trovato-kernel::menu_tree_test 8.1

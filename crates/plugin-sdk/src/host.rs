@@ -206,6 +206,20 @@ unsafe extern "C" {
 }
 
 #[cfg(target_arch = "wasm32")]
+#[link(wasm_import_module = "trovato:kernel/message")]
+unsafe extern "C" {
+    #[link_name = "message-send"]
+    fn __message_send(
+        to_ptr: i32,
+        to_len: i32,
+        body_ptr: i32,
+        body_len: i32,
+        out_ptr: i32,
+        out_max_len: i32,
+    ) -> i32;
+}
+
+#[cfg(target_arch = "wasm32")]
 #[link(wasm_import_module = "trovato:kernel/group-api")]
 unsafe extern "C" {
     #[link_name = "is-member"]
@@ -1325,6 +1339,37 @@ pub fn filter_text(text: &str, format: &str) -> Result<String, i32> {
     String::from_utf8(buf).map_err(|_| crate::host_errors::ERR_SDK_UTF8)
 }
 
+/// Queue a text message to one recipient (B318). Needs `message` in
+/// `[capabilities] host_interfaces`.
+///
+/// `to` must normalise to E.164 (a leading `+` or `00`, then 7 to 15 digits)
+/// and `body` is plain text of at most 1600 characters. Success returns the
+/// message id: the message is queued, sent by the site's `message.send`
+/// provider with retries; it does not mean delivered. Refusals, each with its
+/// own code, mean nothing was queued: `ERR_MESSAGE_NOT_CONFIGURED`,
+/// `ERR_MESSAGE_INVALID_RECIPIENT`, `ERR_MESSAGE_INVALID_BODY`,
+/// `ERR_MESSAGE_DAILY_LIMIT` and `ERR_MESSAGE_RECIPIENT_LIMIT`. SMS costs real
+/// money: do not retry a refusal in a loop.
+#[cfg(target_arch = "wasm32")]
+pub fn message_send(to: &str, body: &str) -> Result<String, i32> {
+    let mut buf = vec![0u8; 256];
+    let result = unsafe {
+        __message_send(
+            to.as_ptr() as i32,
+            to.len() as i32,
+            body.as_ptr() as i32,
+            body.len() as i32,
+            buf.as_mut_ptr() as i32,
+            buf.len() as i32,
+        )
+    };
+    if result < 0 {
+        return Err(result);
+    }
+    buf.truncate(result as usize);
+    String::from_utf8(buf).map_err(|_| crate::host_errors::ERR_SDK_UTF8)
+}
+
 /// Whether the acting user is an active member of the group (B298c). Needs
 /// the `group-api` host interface.
 #[cfg(target_arch = "wasm32")]
@@ -1911,6 +1956,15 @@ pub fn timer_get(_name: &str) -> Result<Option<crate::types::TimerInfo>, i32> {
 #[cfg(not(target_arch = "wasm32"))]
 pub fn filter_text(_text: &str, _format: &str) -> Result<String, i32> {
     Err(crate::host_errors::ERR_TEXT_FORMAT_UNKNOWN)
+}
+
+/// Queue a text message (stub for native testing).
+///
+/// There is no kernel to send through, so this answers
+/// `ERR_MESSAGE_NOT_CONFIGURED` rather than pretend a message was queued.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn message_send(_to: &str, _body: &str) -> Result<String, i32> {
+    Err(crate::host_errors::ERR_MESSAGE_NOT_CONFIGURED)
 }
 
 /// Execute a DML statement (stub for native testing, always returns 0).

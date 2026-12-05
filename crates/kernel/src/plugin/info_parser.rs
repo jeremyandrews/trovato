@@ -540,6 +540,7 @@ pub const KNOWN_TAPS: &[&str] = &[
     // Provider slot taps (B315): `tap_slot_` plus the slot id with dots as
     // underscores. Called only on a plugin the operator chose for the slot.
     "tap_slot_mail_transport",
+    "tap_slot_message_send",
     // AI governance
     "tap_ai_request",
     // Superseded by the three assistant taps below, which are dispatched.
@@ -601,6 +602,8 @@ pub const KNOWN_HOST_INTERFACES: &[&str] = &[
     "timer",
     // Membership as the acting user (added by B298c).
     "group-api",
+    // Queue a text message (added by B318, after 0.106.0).
+    "message",
 ];
 
 fn default_true() -> bool {

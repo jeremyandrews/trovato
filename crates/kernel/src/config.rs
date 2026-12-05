@@ -639,6 +639,9 @@ pub struct Config {
     /// Mail outbox, worker and limit settings (BG18). See [`MailConfig`].
     pub mail: MailConfig,
 
+    /// Text message limits and sender (B318). See [`MessageConfig`].
+    pub message: MessageConfig,
+
     /// The configuration request handling reads. See [`RuntimeConfig`].
     pub runtime: RuntimeConfig,
 }
@@ -678,6 +681,45 @@ pub struct MailConfig {
     /// The mail provider's webhook signing key (`MAIL_WEBHOOK_SIGNING_KEY`).
     /// Unset, the bounce webhook answers 404.
     pub webhook_signing_key: Option<WebhookKey>,
+}
+
+/// Text message limits and sender (B318, `docs/design/slots.md`).
+///
+/// A limit of 0 means no limit. Both limits are checked when a message is
+/// queued: a looping plugin costs real money for every message it sends.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MessageConfig {
+    /// Messages one blog may queue per 24 hours (`MESSAGE_DAILY_LIMIT`, 200).
+    pub daily_limit: i64,
+    /// Messages to one recipient per hour (`MESSAGE_RECIPIENT_HOURLY_LIMIT`, 5).
+    pub recipient_hourly_limit: i64,
+    /// Attempts before a message is marked failed (`MESSAGE_MAX_ATTEMPTS`, 12).
+    pub max_attempts: i32,
+    /// The sender id handed to the provider (`MESSAGE_SENDER`): a number or an
+    /// alphanumeric id the vendor has approved. Unset, the provider uses its own
+    /// configured sender.
+    pub sender: Option<String>,
+}
+
+impl Default for MessageConfig {
+    fn default() -> Self {
+        Self::from_lookup(&|_| None)
+    }
+}
+
+impl MessageConfig {
+    /// Resolve from `lookup`, with the documented defaults.
+    pub(crate) fn from_lookup(lookup: Lookup<'_>) -> Self {
+        let count = |name: &str, default: i64| parse_or(lookup, name, default).max(0);
+        Self {
+            daily_limit: count("MESSAGE_DAILY_LIMIT", 200),
+            recipient_hourly_limit: count("MESSAGE_RECIPIENT_HOURLY_LIMIT", 5),
+            max_attempts: parse_positive_or(lookup, "MESSAGE_MAX_ATTEMPTS", 12) as i32,
+            sender: lookup("MESSAGE_SENDER")
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty() && !s.chars().any(char::is_control)),
+        }
+    }
 }
 
 /// A webhook signing key: a secret, so its `Debug` never prints it.
@@ -1122,6 +1164,7 @@ impl Config {
             shutdown_drain,
             health_token,
             mail: MailConfig::from_lookup(get),
+            message: MessageConfig::from_lookup(get),
             runtime,
         })
     }

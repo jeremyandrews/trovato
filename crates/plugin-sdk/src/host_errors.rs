@@ -639,6 +639,42 @@ pub const ERR_GROUP_CONFLICT: i32 = -113;
 pub const ERR_GROUP_LIMIT: i32 = -114;
 
 // =============================================================================
+// Message errors (`trovato:kernel/message`, B318)
+// =============================================================================
+
+/// No message provider is configured: `SLOT_MESSAGE_SEND` is `builtin`, which
+/// refuses every send. Nothing was queued.
+///
+/// Added by B318, after 0.106.0.
+pub const ERR_MESSAGE_NOT_CONFIGURED: i32 = -120;
+
+/// The recipient does not normalise to an E.164 number (a leading `+` or `00`
+/// and 7 to 15 digits).
+///
+/// Added by B318, after 0.106.0.
+pub const ERR_MESSAGE_INVALID_RECIPIENT: i32 = -121;
+
+/// The body is empty, or longer than 1600 characters.
+///
+/// Added by B318, after 0.106.0.
+pub const ERR_MESSAGE_INVALID_BODY: i32 = -122;
+
+/// The site's daily message cap (`MESSAGE_DAILY_LIMIT`) is reached.
+///
+/// Added by B318, after 0.106.0.
+pub const ERR_MESSAGE_DAILY_LIMIT: i32 = -123;
+
+/// The recipient's hourly cap (`MESSAGE_RECIPIENT_HOURLY_LIMIT`) is reached.
+///
+/// Added by B318, after 0.106.0.
+pub const ERR_MESSAGE_RECIPIENT_LIMIT: i32 = -124;
+
+/// The message could not be queued (a storage failure). Nothing was queued.
+///
+/// Added by B318, after 0.106.0.
+pub const ERR_MESSAGE_QUEUE_FAILED: i32 = -125;
+
+// =============================================================================
 // HTTP API errors (`trovato:kernel/http`)
 // =============================================================================
 
