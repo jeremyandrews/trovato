@@ -1,0 +1,394 @@
+/-!
+# The item access rule
+
+A model of `decide_item_access` in `crates/kernel/src/access/decide.rs`
+(B401), written to be read beside it. Every structure mirrors the Rust
+type of the same name field for field, with the same field names, and
+every definition mirrors the Rust function of the same name. Where the Rust
+reads a list with `iter().any(..)`, the model reads it with `List.any`.
+
+The theorems are in `Trovato/AccessTheorems.lean`; the oracle the
+differential test runs (`Main.lean`) calls `decide_item_access` below.
+-/
+
+namespace Trovato.Access
+
+/-! ## Constants (`decide.rs`, top of the file) -/
+
+/-- `BYPASS_GROUP_ACCESS`: the site permission that skips group rules. -/
+def BYPASS_GROUP_ACCESS : String := "bypass group access"
+/-- `ACCESS_CONTENT`: the site permission the published fast path reads. -/
+def ACCESS_CONTENT : String := "access content"
+/-- `VIEW_OWN_UNPUBLISHED`. -/
+def VIEW_OWN_UNPUBLISHED : String := "view own unpublished content"
+/-- `ANONYMOUS_ROLE`: the site role every anonymous visitor holds. -/
+def ANONYMOUS_ROLE : String := "anonymous user"
+/-- `AUTHENTICATED_ROLE`: the site role every signed in user holds. -/
+def AUTHENTICATED_ROLE : String := "authenticated user"
+
+/-! ## Facts (`AccessFacts` and the types it holds)
+
+A `Uuid` is modeled by its canonical string: the rule only compares two
+of them for equality. -/
+
+/-- `ViewerFacts`. -/
+structure ViewerFacts where
+  id : String
+  authenticated : Bool
+  admin : Bool
+  background : Bool
+  permissions : List String
+  site_roles : List String
+  deriving Repr, Inhabited
+
+/-- `ItemFacts`. -/
+structure ItemFacts where
+  id : String
+  item_type : String
+  author_id : String
+  published : Bool
+  deriving Repr, Inhabited
+
+/-- `StageVisibilityFact`. -/
+inductive StageVisibilityFact where
+  | Public | Accessible | Internal
+  deriving Repr, DecidableEq, Inhabited
+
+/-- `StageFacts`. -/
+inductive StageFacts where
+  | Missing
+  | Found (machine_name : String) (visibility : StageVisibilityFact)
+  deriving Repr, Inhabited
+
+/-- `RoleScope` (`crates/kernel/src/group/types.rs`). -/
+inductive RoleScope where
+  | Outsider | Insider | Individual
+  deriving Repr, DecidableEq, Inhabited
+
+/-- `GroupRoleFacts`. -/
+structure GroupRoleFacts where
+  name : String
+  scope : RoleScope
+  site_roles : List String
+  admin : Bool
+  permissions : List String
+  deriving Repr, Inhabited
+
+/-- `GroupTypeFacts`. (`private` is a Lean keyword, hence `«private»`.) -/
+structure GroupTypeFacts where
+  machine_name : String
+  «private» : Bool
+  governs : List String
+  roles : List GroupRoleFacts
+  deriving Repr, Inhabited
+
+/-- `Membership`. -/
+inductive Membership where
+  | NotMember | Pending | Invited | Active
+  deriving Repr, DecidableEq, Inhabited
+
+/-- `Standing`. -/
+structure Standing where
+  membership : Membership
+  roles : List String
+  deriving Repr, Inhabited
+
+/-- `GroupStanding`. -/
+structure GroupStanding where
+  group_type : GroupTypeFacts
+  standing : Standing
+  deriving Repr, Inhabited
+
+/-- `GroupAccessFacts`. -/
+inductive GroupAccessFacts where
+  | Unreadable
+  | Read (own_type : Option GroupTypeFacts) (own_standing : Standing)
+      (listed_as_content : Bool) (groups : List GroupStanding)
+  deriving Repr, Inhabited
+
+/-- `GroupAccessFacts::none()`: no group says anything. -/
+def GroupAccessFacts.none : GroupAccessFacts :=
+  .Read Option.none ⟨.NotMember, []⟩ false []
+
+/-- `PluginVerdict`. -/
+inductive PluginVerdict where
+  | Grant | Deny | Neutral
+  deriving Repr, DecidableEq, Inhabited
+
+/-- `AccessFacts`: everything the rule reads. -/
+structure AccessFacts where
+  operation : String
+  viewer : ViewerFacts
+  item : ItemFacts
+  stage : StageFacts
+  groups : GroupAccessFacts
+  plugins : List PluginVerdict
+  deriving Repr, Inhabited
+
+/-! ## The answer (`AccessStep`, `AccessDecision`, `GroupDecision`) -/
+
+/-- `AccessStep`: the step that decided. -/
+inductive AccessStep where
+  | Bypass
+  | StageMissing
+  | InternalStageAnonymous
+  | GroupUnreadable
+  | GroupAllow
+  | GroupDeny
+  | PublishedFastPath
+  | PluginDeny
+  | PluginGrant
+  | RoleAny
+  | RoleOwn
+  | RoleOwnUnpublished
+  | NoGrant
+  deriving Repr, DecidableEq, Inhabited
+
+/-- `AccessDecision`. -/
+structure AccessDecision where
+  allowed : Bool
+  step : AccessStep
+  deriving Repr, DecidableEq, Inhabited
+
+/-- `AccessDecision::allow`. -/
+def AccessDecision.allow (step : AccessStep) : AccessDecision := ⟨true, step⟩
+/-- `AccessDecision::deny`. -/
+def AccessDecision.deny (step : AccessStep) : AccessDecision := ⟨false, step⟩
+
+/-- `GroupDecision`. -/
+inductive GroupDecision where
+  | Ungoverned | Allow | Deny
+  deriving Repr, DecidableEq, Inhabited
+
+open AccessDecision
+
+/-! ## Small readers -/
+
+/-- `has_permission`: the raw set test. -/
+def has_permission (viewer : ViewerFacts) (permission : String) : Bool :=
+  viewer.permissions.contains permission
+
+/-- `stage_is_internal`. -/
+def stage_is_internal : StageFacts → Bool
+  | .Found _ .Internal => true
+  | _ => false
+
+/-- `normalize_operation` (`crates/kernel/src/group/types.rs`). -/
+def normalize_operation : String → Option String
+  | "view" => some "view"
+  | "update" => some "update"
+  | "edit" => some "update"
+  | "delete" => some "delete"
+  | _ => Option.none
+
+/-! ## Groups -/
+
+/-- `implied_site_role`. -/
+def implied_site_role (viewer : ViewerFacts) : String :=
+  if viewer.authenticated then AUTHENTICATED_ROLE else ANONYMOUS_ROLE
+
+/-- `holds_site_role`. -/
+def holds_site_role (viewer : ViewerFacts) (name : String) : Bool :=
+  name == implied_site_role viewer || viewer.site_roles.contains name
+
+/-- `role_grants`. -/
+def role_grants (role : GroupRoleFacts) (permission : String) : Bool :=
+  role.admin || role.permissions.contains permission
+
+/-- `mapped_has`. -/
+def mapped_has (t : GroupTypeFacts) (viewer : ViewerFacts) (scope : RoleScope)
+    (permission : String) : Bool :=
+  t.roles.any fun r =>
+    r.scope == scope && r.site_roles.any (holds_site_role viewer) && role_grants r permission
+
+/-- `outsider_has`: nothing at all in a private type. -/
+def outsider_has (t : GroupTypeFacts) (viewer : ViewerFacts) (permission : String) : Bool :=
+  !t.«private» && mapped_has t viewer .Outsider permission
+
+/-- `insider_has`. -/
+def insider_has (t : GroupTypeFacts) (viewer : ViewerFacts) (permission : String) : Bool :=
+  mapped_has t viewer .Insider permission
+
+/-- The individual role named `name`, as `scope_has` finds it: the first of
+the type's roles with that name, granting only if it is an individual role. -/
+def individual_grants (t : GroupTypeFacts) (permission : String) (name : String) : Bool :=
+  match t.roles.find? (fun r => r.name == name) with
+  | some r => r.scope == .Individual && role_grants r permission
+  | none => false
+
+/-- `scope_has`: an active member holds insider and individual roles; anyone
+else holds the outsider roles. -/
+def scope_has (t : GroupTypeFacts) (viewer : ViewerFacts) (standing : Standing)
+    (permission : String) : Bool :=
+  if standing.membership != .Active then
+    outsider_has t viewer permission
+  else
+    insider_has t viewer permission || standing.roles.any (individual_grants t permission)
+
+/-- `Cond`. -/
+inductive Cond where
+  | Published | Unpublished | Own
+  deriving Repr, DecidableEq
+
+/-- `Clause`. -/
+structure Clause where
+  conds : List Cond
+  permission : String
+
+/-- `content_clauses`. -/
+def content_clauses : String → List Clause
+  | "view" => [⟨[.Published], "view content"⟩,
+               ⟨[.Unpublished], "view unpublished content"⟩,
+               ⟨[.Unpublished, .Own], "view own unpublished content"⟩]
+  | "update" => [⟨[], "update any content"⟩, ⟨[.Own], "update own content"⟩]
+  | "delete" => [⟨[], "delete any content"⟩, ⟨[.Own], "delete own content"⟩]
+  | _ => []
+
+/-- `group_clauses`. -/
+def group_clauses : String → List Clause
+  | "view" => [⟨[.Published], "view group"⟩, ⟨[.Unpublished], "view unpublished group"⟩]
+  | "update" => [⟨[], "update group"⟩]
+  | "delete" => [⟨[], "delete group"⟩]
+  | _ => []
+
+/-- `meets`. The anonymous visitor is nobody's author. -/
+def meets (facts : AccessFacts) : Cond → Bool
+  | .Published => facts.item.published
+  | .Unpublished => !facts.item.published
+  | .Own => facts.viewer.authenticated && facts.item.author_id == facts.viewer.id
+
+/-- `allowed_by`. -/
+def allowed_by (facts : AccessFacts) (t : GroupTypeFacts) (standing : Standing)
+    (clauses : List Clause) : Bool :=
+  clauses.any fun c =>
+    c.conds.all (meets facts) && scope_has t facts.viewer standing c.permission
+
+/-- `governs`. -/
+def governs (t : GroupTypeFacts) (op : String) : Bool :=
+  t.governs.contains op
+
+/-- `verdict`. -/
+def verdict (allowed : Bool) : GroupDecision :=
+  if allowed then .Allow else .Deny
+
+/-- `bypasses_groups`. -/
+def bypasses_groups (viewer : ViewerFacts) : Bool :=
+  viewer.admin || viewer.background || has_permission viewer BYPASS_GROUP_ACCESS
+
+/-- `group_decision`. The Rust loop over the governing groups returns Allow
+at the first that grants; past the loop it is Deny when any governed. -/
+def group_decision (facts : AccessFacts) : GroupDecision :=
+  if bypasses_groups facts.viewer then .Ungoverned else
+  match facts.groups with
+  | .Unreadable => .Deny
+  | .Read own_type own_standing listed_as_content groups =>
+    match normalize_operation facts.operation with
+    | none => .Ungoverned
+    | some op =>
+      match own_type with
+      | some t =>
+        if !governs t op then .Ungoverned
+        else verdict (allowed_by facts t own_standing (group_clauses op))
+      | none =>
+        if !listed_as_content then .Ungoverned else
+        let governing := groups.filter fun g => governs g.group_type op
+        if governing.any (fun g => allowed_by facts g.group_type g.standing (content_clauses op))
+        then .Allow
+        else if governing.isEmpty then .Ungoverned
+        else .Deny
+
+/-! ## Role grants (`RolePattern`, `RoleGrant`, `ROLE_GRANTS`) -/
+
+/-- `RolePattern`. -/
+inductive RolePattern where
+  | AnyContent | AnyType | TypeContent | OwnContent | OwnType
+  deriving Repr, DecidableEq
+
+/-- `RoleGrant`. -/
+structure RoleGrant where
+  pattern : RolePattern
+  own : Bool
+
+/-- `RoleGrant::permission`. -/
+def RoleGrant.permission (g : RoleGrant) (op item_type : String) : String :=
+  match g.pattern with
+  | .AnyContent => op ++ " any content"
+  | .AnyType => op ++ " any " ++ item_type
+  | .TypeContent => op ++ " " ++ item_type ++ " content"
+  | .OwnContent => op ++ " own content"
+  | .OwnType => op ++ " own " ++ item_type
+
+/-- `ROLE_GRANTS`, in the order they are read. -/
+def ROLE_GRANTS : List RoleGrant :=
+  [⟨.AnyContent, false⟩, ⟨.AnyType, false⟩, ⟨.TypeContent, false⟩,
+   ⟨.OwnContent, true⟩, ⟨.OwnType, true⟩]
+
+/-! ## The steps -/
+
+/-- `step_bypass`: step 1. -/
+def step_bypass (facts : AccessFacts) : Option AccessDecision :=
+  if facts.viewer.admin || facts.viewer.background then some (allow .Bypass) else none
+
+/-- `step_stage`: step 2. -/
+def step_stage (facts : AccessFacts) : Option AccessDecision :=
+  match facts.stage with
+  | .Missing => some (deny .StageMissing)
+  | .Found _ visibility =>
+    if visibility == .Internal && !facts.viewer.authenticated
+    then some (deny .InternalStageAnonymous) else none
+
+/-- Whether the group facts could not be read (`matches!(.., Unreadable)`). -/
+def GroupAccessFacts.is_unreadable : GroupAccessFacts → Bool
+  | .Unreadable => true
+  | .Read .. => false
+
+/-- `step_groups`: step 3. -/
+def step_groups (facts : AccessFacts) : Option AccessDecision :=
+  if facts.groups.is_unreadable && !bypasses_groups facts.viewer then
+    some (deny .GroupUnreadable)
+  else
+    match group_decision facts with
+    | .Ungoverned => none
+    | .Allow => some (allow .GroupAllow)
+    | .Deny => some (deny .GroupDeny)
+
+/-- `step_published`: step 4. -/
+def step_published (facts : AccessFacts) : Option AccessDecision :=
+  if facts.operation == "view" && !stage_is_internal facts.stage && facts.item.published
+     && has_permission facts.viewer ACCESS_CONTENT
+  then some (allow .PublishedFastPath) else none
+
+/-- `plugin_grant_counts`. -/
+def plugin_grant_counts (facts : AccessFacts) : Bool :=
+  facts.operation == "view" || facts.viewer.authenticated
+
+/-- `step_plugins`: step 5. -/
+def step_plugins (facts : AccessFacts) : Option AccessDecision :=
+  if facts.plugins.contains .Deny then some (deny .PluginDeny)
+  else if facts.plugins.contains .Grant && plugin_grant_counts facts then some (allow .PluginGrant)
+  else none
+
+/-- `step_roles`: step 6. -/
+def step_roles (facts : AccessFacts) : AccessDecision :=
+  let op := facts.operation
+  let held := fun (g : RoleGrant) => has_permission facts.viewer (g.permission op facts.item.item_type)
+  if (ROLE_GRANTS.filter (!·.own)).any held then allow .RoleAny
+  else if facts.viewer.authenticated && facts.viewer.id == facts.item.author_id then
+    if (ROLE_GRANTS.filter (·.own)).any held then allow .RoleOwn
+    else if op == "view" && facts.viewer.authenticated && !facts.item.published
+        && has_permission facts.viewer VIEW_OWN_UNPUBLISHED
+    then allow .RoleOwnUnpublished
+    else deny .NoGrant
+  else deny .NoGrant
+
+/-! ## The rule -/
+
+/-- `decide_item_access`: the first step that decides is the answer. -/
+def decide_item_access (facts : AccessFacts) : AccessDecision :=
+  (step_bypass facts <|> step_stage facts <|> step_groups facts
+    <|> step_published facts <|> step_plugins facts).getD (step_roles facts)
+
+/-- `decide`: the rule, under the name the theorems' prose uses. -/
+abbrev decide (facts : AccessFacts) : AccessDecision := decide_item_access facts
+
+end Trovato.Access
