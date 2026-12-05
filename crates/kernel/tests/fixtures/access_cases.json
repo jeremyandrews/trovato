@@ -562,7 +562,7 @@
   },
   {
     "name": "plugin_deny_on_published_fast_path",
-    "why": "A plugin Deny holds on the published fast path (B411).",
+    "why": "The published fast path runs before plugins: a plugin cannot deny it.",
     "facts": {
       "operation": "view",
       "viewer": {
@@ -601,8 +601,8 @@
       ]
     },
     "expected": {
-      "allowed": false,
-      "step": "published_plugin_deny"
+      "allowed": true,
+      "step": "published_fast_path"
     }
   },
   {

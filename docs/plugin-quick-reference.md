@@ -222,12 +222,25 @@ item.changed              // i64 (unix timestamp)
 ## Access Results
 
 ```rust
-AccessResult::Grant    // Allow access
-AccessResult::Deny     // Deny (wins over Grant)
-AccessResult::Neutral  // No opinion
+AccessResult::Grant             // Allow a published item (Neutral on a draft)
+AccessResult::GrantUnpublished  // Allow whatever the status, drafts included
+AccessResult::Deny              // Deny (wins over both grants)
+AccessResult::Neutral           // No opinion
 ```
 
-**Rule:** `Deny > Grant > Neutral`. When every plugin is Neutral, the kernel
+The input carries `status` (`1` published; `input.is_published()`) and
+`fields`, only the fields the plugin declared for the item's type:
+
+```toml
+[access]
+fields = { trip = ["field_audience"] }
+```
+
+A published item on a stage that is not Internal is allowed to a viewer
+holding `access content` before plugins are asked, so a `Deny` does not hide
+it from them.
+
+**Rule:** `Deny > grant > Neutral`. When every plugin is Neutral, the kernel
 falls back to role permissions: `{op} any content`, `{op} any {type}`,
 `{op} {type} content`, the `own` variants for the author, and
 `view own unpublished content`.

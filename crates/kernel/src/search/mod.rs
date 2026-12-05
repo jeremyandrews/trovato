@@ -166,8 +166,7 @@ pub struct SearchVisibility {
 /// The rows of a search a plugin's `tap_item_access` may decide, and how to
 /// ask (B401). A plugin's answer cannot be written in SQL, so search finds
 /// the matching rows in its region (ungoverned, on a stage the viewer
-/// may read: since B411 a plugin's Deny holds on the published fast path
-/// too), asks the plugins about
+/// may read, not opened by the published fast path), asks the plugins about
 /// each through its judge, and adds the ones a plugin opens to both
 /// statements and takes out the ones a plugin shuts. Its results and its
 /// total are then the item check's answer on plugin decided rows too.

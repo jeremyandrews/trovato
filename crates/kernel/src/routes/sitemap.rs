@@ -176,11 +176,10 @@ fn sitemap_items_sql(group: Option<&str>) -> String {
 /// Group rules (B298b) are in the query: a private group's content, or
 /// content its group shows only to members, is never fetched. For an
 /// ungrouped published Live item the item check answers from `access
-/// content` alone (its published fast path) when no plugin answers
-/// `tap_item_access`, so then, when the anonymous role holds it, the query
-/// is the whole answer. Otherwise (the role lacks it, or a plugin may deny
-/// an item on the fast path, B411) the candidates go through the item check
-/// as the anonymous visitor, batched ([`ItemService::filter_viewable`], the
+/// content` alone (its published fast path, which no plugin can deny), so
+/// when the anonymous role holds it the query is the whole answer. When it
+/// does not, the candidates go through the item check as the anonymous
+/// visitor, batched ([`ItemService::filter_viewable`], the
 /// rule of the static search export's seam in a fixed number of
 /// statements), so the sitemap never names an address the visitor would be
 /// refused.
@@ -203,8 +202,7 @@ pub async fn sitemap_item_rows(
             .bind(LIVE_STAGE_ID)
             .fetch_all(state.db())
             .await?;
-    let plugins_decide = state.tap_dispatcher().registry().has_tap("tap_item_access");
-    if anonymous.is_admin() || (anonymous.has_permission("access content") && !plugins_decide) {
+    if anonymous.is_admin() || anonymous.has_permission("access content") {
         return Ok(rows.into_iter().map(|r| (r.id, r.changed)).collect());
     }
     let ids: Vec<uuid::Uuid> = rows.iter().map(|r| r.id).collect();

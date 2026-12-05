@@ -19,8 +19,9 @@
 //! 3. [`step_groups`]: an item a group type governs for the operation is
 //!    decided by group rules alone ([`group_decision`]).
 //! 4. [`step_published`]: viewing a published item on a stage that is not
-//!    Internal is allowed with `access content`, unless a plugin denies it
-//!    (B411).
+//!    Internal is allowed with `access content`. No plugin is asked (B411
+//!    measured asking them for a Deny here and left it out; see
+//!    [`step_published`]).
 //! 5. [`step_plugins`]: a plugin's Deny denies; otherwise a plugin's grant
 //!    allows. A plain Grant counts only on a published item, the explicit
 //!    unpublished grant on any (B411). A grant of anything but `view` to a
@@ -32,9 +33,8 @@
 //! A step reads only the facts it names, so a fact an earlier step makes
 //! irrelevant need not be gathered: `check_access` reads the stage only
 //! past step 1, the group standing only past step 2, and asks the plugins
-//! past step 3, and on the fast path of step 4 only when a plugin answers
-//! `tap_item_access` at all. With no plugin asked the plugins' answers are
-//! empty, and step 4 allows as it did before B411.
+//! only past step 4, and only when a plugin answers `tap_item_access` at
+//! all.
 
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -299,8 +299,6 @@ pub enum AccessStep {
     /// Step 4: a published item on a stage that is not Internal, viewed with
     /// `access content`.
     PublishedFastPath,
-    /// Step 4: such an item, denied by a plugin (B411).
-    PublishedPluginDeny,
     /// Step 5: a plugin denied.
     PluginDeny,
     /// Step 5: a plugin granted and none denied.
@@ -399,27 +397,20 @@ pub fn step_groups(facts: &AccessFacts) -> Option<AccessDecision> {
 }
 
 /// Step 4: published content on a stage that is not Internal is viewable by
-/// anyone with `access content`, unless a plugin denies it (B411). Only a
-/// Deny is read here: a grant adds nothing to an item already allowed.
+/// anyone with `access content`. Plugins are not asked, so a plugin cannot
+/// deny such an item: to hide one, unpublish it.
+///
+/// B411 asked the plugins here when one answers `tap_item_access` and
+/// honoured a Deny. With the stock plugins enabled that is a WASM call per
+/// plugin for every published item a listing checks, and a gather over
+/// 1,000 published items went from p50 5.38 ms, p95 6.24 ms to p50
+/// 46.68 ms, p95 69.09 ms, so it was left out pending a ruling.
 pub fn step_published(facts: &AccessFacts) -> Option<AccessDecision> {
-    if !on_fast_path(facts) {
-        return None;
-    }
-    if facts.plugins.contains(&PluginVerdict::Deny) {
-        Some(AccessDecision::deny(AccessStep::PublishedPluginDeny))
-    } else {
-        Some(AccessDecision::allow(AccessStep::PublishedFastPath))
-    }
-}
-
-/// Whether step 4 decides: viewing a published item on a stage that is not
-/// Internal, with `access content`. The plugins' answers decide only which
-/// way.
-pub fn on_fast_path(facts: &AccessFacts) -> bool {
-    facts.operation == "view"
+    (facts.operation == "view"
         && !stage_is_internal(&facts.stage)
         && facts.item.published
-        && has_permission(&facts.viewer, ACCESS_CONTENT)
+        && has_permission(&facts.viewer, ACCESS_CONTENT))
+    .then_some(AccessDecision::allow(AccessStep::PublishedFastPath))
 }
 
 /// Step 5: plugins. Deny wins, then a grant that counts; all Neutral
@@ -948,22 +939,12 @@ mod tests {
     }
 
     #[test]
-    fn a_plugin_deny_holds_on_the_published_fast_path() {
+    fn the_published_fast_path_ignores_a_plugin_deny() {
         let mut f = facts(viewer(false, &[ACCESS_CONTENT]), true, StageFacts::live());
+        f.plugins = vec![PluginVerdict::Deny];
         assert_eq!(
             decide_item_access(&f),
             AccessDecision::allow(AccessStep::PublishedFastPath)
-        );
-        f.plugins = vec![PluginVerdict::Grant, PluginVerdict::Neutral];
-        assert_eq!(
-            decide_item_access(&f),
-            AccessDecision::allow(AccessStep::PublishedFastPath),
-            "only a Deny is read on the fast path"
-        );
-        f.plugins = vec![PluginVerdict::GrantUnpublished, PluginVerdict::Deny];
-        assert_eq!(
-            decide_item_access(&f),
-            AccessDecision::deny(AccessStep::PublishedPluginDeny)
         );
     }
 

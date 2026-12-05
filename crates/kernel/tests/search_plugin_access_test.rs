@@ -1,19 +1,18 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 //! Search takes the plugins' `tap_item_access` answers in (B401).
 //!
-//! The item check asks the plugins about a row: a grant opens one the
-//! published fast path does not, a Deny shuts it, on the fast path too since
-//! B411. Search decides in SQL, which
+//! The item check asks the plugins about a row the published fast path does
+//! not open: a Grant opens it, a Deny shuts it. Search decides in SQL, which
 //! cannot ask a plugin, so before B401 it left out a row only a plugin opens
 //! (the blog plugin's author on their own unpublished post) and counted a row
 //! a plugin shuts in its total, while the per page check dropped it from the
 //! page. Search now asks the plugins about the matching rows they may decide
 //! and takes their answers into both statements.
 //!
-//! Loads `trovato_blog` (the explicit unpublished grant to a post's author) and the fixture
-//! `test_item_deny` (a Deny on viewing `test_view_denied` items). Requires
-//! Postgres, Redis and both plugins' `.wasm` (built by CI before the test
-//! job).
+//! Loads `trovato_blog` (the explicit unpublished grant to a post's author)
+//! and the fixture `test_item_deny` (a Deny on viewing `test_view_denied`
+//! items). Requires Postgres, Redis and both plugins' `.wasm` (built by CI
+//! before the test job).
 
 mod common;
 
@@ -276,8 +275,7 @@ fn a_plugin_grant_lets_search_find_and_count_the_item() {
 
 /// An item a plugin refuses the viewer is neither shown nor counted, though
 /// the viewer's `view any content` admits it; a published one on Live is
-/// refused too, since a plugin's Deny holds on the published fast path
-/// (B411).
+/// still found, since the published fast path decides before any plugin.
 #[test]
 fn a_plugin_deny_takes_the_item_out_of_the_page_and_the_total() {
     run_test(async {
@@ -314,15 +312,12 @@ fn a_plugin_deny_takes_the_item_out_of_the_page_and_the_total() {
             !may_view(denied, &ctx).await,
             "the fixture's Deny shuts the draft"
         );
-        assert!(
-            !may_view(fast_path, &ctx).await,
-            "the fixture's Deny shuts the published item too"
-        );
+        assert!(may_view(fast_path, &ctx).await);
         assert!(may_view(granted, &ctx).await);
 
         let (ids, total, kept) = search(&ctx, &word).await;
-        assert_eq!(ids, BTreeSet::from([granted]));
-        assert_eq!(total, 1, "neither denied item is counted");
+        assert_eq!(ids, BTreeSet::from([fast_path, granted]));
+        assert_eq!(total, 2, "the denied draft is not counted");
         assert_eq!(kept, ids, "the page check drops nothing");
     });
 }

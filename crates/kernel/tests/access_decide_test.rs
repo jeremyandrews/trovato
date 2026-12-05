@@ -4,9 +4,9 @@
 //!
 //! `tests/fixtures/access_cases.json` holds 22 cases (two added by B411),
 //! each a set of [`AccessFacts`] and the [`AccessDecision`] the rule must
-//! give, with a line saying why. A later model of the rule in a proof assistant reads the same
-//! file, so the facts' JSON is part of the contract: every fact round trips
-//! through JSON unchanged.
+//! give, with a line saying why. A later model of the rule in a proof
+//! assistant reads the same file, so the facts' JSON is part of the
+//! contract: every fact round trips through JSON unchanged.
 //!
 //! Written before any fix to the SQL predicates, and not edited by the steps
 //! that make them agree.
@@ -81,7 +81,6 @@ fn the_cases_reach_every_step_but_none() {
         AccessStep::GroupAllow,
         AccessStep::GroupDeny,
         AccessStep::PublishedFastPath,
-        AccessStep::PublishedPluginDeny,
         AccessStep::PluginDeny,
         AccessStep::PluginGrant,
         AccessStep::RoleAny,

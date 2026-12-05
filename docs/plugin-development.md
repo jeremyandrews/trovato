@@ -1377,17 +1377,28 @@ retries and the exactly once guarantee are in [plugin-timers.md](plugin-timers.m
 fn tap_item_access(input: ItemAccessInput) -> AccessResult {
     // ItemAccessInput provides lightweight access fields (not the full Item):
     //   item_id, item_type, author_id, operation, user_id,
-    //   user_authenticated, user_permissions, stage_id, stage_machine_name
+    //   user_authenticated, user_permissions, stage_id, stage_machine_name,
+    //   status (1 published), fields (only the ones declared in [access])
 
     // Only handle our own content types
     if input.item_type != "my_plugin_type" {
         return AccessResult::Neutral;
     }
 
-    // Example: a signed in author can always access their own items. Check
+    // Example: a signed in author can always access their own items, drafts
+    // included, so the explicit unpublished grant. Check
     // `user_authenticated`: the anonymous visitor's id is the nil UUID, which
     // is also the author of every config imported item.
     if input.user_authenticated && input.user_id == input.author_id {
+        return AccessResult::GrantUnpublished;
+    }
+
+    // Example: a field this plugin declared decides who else sees a
+    // published item. A plain Grant never opens a draft.
+    if input.operation == "view"
+        && input.fields.get("field_audience").and_then(|v| v.as_str()) == Some("members")
+        && input.user_authenticated
+    {
         return AccessResult::Grant;
     }
 
@@ -1396,17 +1407,62 @@ fn tap_item_access(input: ItemAccessInput) -> AccessResult {
 }
 ```
 
+### What the input carries
+
+Besides the item's id, type, author, stage and the viewer, the input carries:
+
+- `status`: the item's status, `1` published, anything else not.
+  `input.is_published()` reads it. The kernel always fills it; it is an
+  `Option` only so a plugin built against this SDK reads `None` from a kernel
+  older than the field.
+- `fields`: the item fields this plugin declared it reads, with their stored
+  values, and no other field. A plugin declares them per item type in an
+  `[access]` table in its `.info.toml`:
+
+  ```toml
+  [access]
+  fields = { trip = ["field_audience"], event = ["field_audience", "field_venue"] }
+  ```
+
+  Each key is an item type machine name and each value the field machine
+  names read for it. An item of a type not named gets an empty map, as does a
+  declared field the item does not have. Each plugin gets only its own
+  declared fields, never another plugin's. The values come from the item the
+  kernel already loaded for the check, so declaring fields costs no query on
+  the item page; a listing that rebuilds its rows without the fields (a
+  gather, a search's plugin region) reads the declared ones for its whole
+  batch in one query.
+
 **Note:** The kernel already handles published-item access (checking `"access content"` permission) and has a permission fallback that checks `"{operation} {type} content"`. Most plugins should return `Neutral` and rely on this built-in behavior. Only implement `tap_item_access` if you need custom logic beyond standard permission checks.
 
 ### AccessResult Values
 
 | Value | Meaning |
 |-------|---------|
-| `Grant` | Explicitly allow access (for a user who is not signed in, `view` only) |
-| `Deny` | Explicitly deny (wins over Grant) |
+| `Grant` | Allow a **published** item. On an item whose status is not published it counts as Neutral. For a user who is not signed in, `view` only. |
+| `GrantUnpublished` | Allow the item whatever its status, unpublished included. For a user who is not signed in, `view` only. |
+| `Deny` | Explicitly deny (wins over both grants) |
 | `Neutral` | No opinion (let other plugins decide) |
 
-**Aggregation rule:** Deny > Grant > Neutral. If all plugins return Neutral, the kernel falls back to role permissions: `"{operation} any content"`, `"{operation} any {type}"` and `"{operation} {type} content"`, then for the item's signed in author `"{operation} own content"` and `"{operation} own {type}"`, and for an author viewing their own unpublished item, `"view own unpublished content"`.
+**A plain Grant never opens a draft.** A rule written about a type or an
+audience ("members see trips") returns `Grant`, and the kernel counts it only
+on a published item, so the rule cannot open drafts by accident. A plugin that
+means to open an unpublished item, such as the author's own draft, returns
+`GrantUnpublished`. Before B411 a plain `Grant` opened unpublished items too;
+see `UPGRADING.md`.
+
+**The published fast path does not ask plugins.** Viewing a published item on
+a stage that is not Internal is allowed to any viewer holding `access content`
+before any plugin is asked, so a `Deny` does not hide a published Live item
+from such a viewer. Unpublish it instead, or take `access content` from the
+role. (B411 measured asking the plugins there for a Deny: with the stock
+plugins a 1,000 item listing went from p50 5.38 ms to 46.68 ms, a call per
+plugin per published row, and it was left out pending a ruling.) A `Deny`
+holds everywhere else: unpublished items, edit and delete, Internal stages,
+and viewers without `access content`.
+
+**Aggregation rule:** Deny > grant > Neutral, where a plain Grant on an
+unpublished item is Neutral. If all plugins return Neutral, the kernel falls back to role permissions: `"{operation} any content"`, `"{operation} any {type}"` and `"{operation} {type} content"`, then for the item's signed in author `"{operation} own content"` and `"{operation} own {type}"`, and for an author viewing their own unpublished item, `"view own unpublished content"`.
 
 **A visitor with no session cannot be granted a write.** A `Grant` of any operation but `view` to a user whose `user_authenticated` is false is ignored: the kernel counts it as Neutral and logs a warning naming the plugin, once per plugin and operation. The anonymous user is never an item's author either: its id is the nil UUID, which is also the author of every item written by config import, so the "own" permissions never reach it. A site that does want anonymous visitors to edit grants the anonymous role a permission for any author's items, such as `edit {type} content` (declared by `crud_for_type`) or `edit any content`, which still works. A `Grant` of `view` to the anonymous visitor works as before.
 
@@ -2845,9 +2901,9 @@ fn tap_item_access(input: ItemAccessInput) -> AccessResult {
         return AccessResult::Neutral;
     }
 
-    // A signed in author can always access their own posts
+    // A signed in author can always access their own posts, drafts included
     if input.user_authenticated && input.user_id == input.author_id {
-        return AccessResult::Grant;
+        return AccessResult::GrantUnpublished;
     }
 
     // Defer to kernel permission fallback

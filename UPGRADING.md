@@ -98,6 +98,33 @@ applied, so `trovato migrate` finds nothing to do.
 
 ## Unreleased
 
+### A plugin's plain `Grant` no longer opens an unpublished item (behavior change)
+
+**Behavior change.** **Who is affected:** a site running a plugin whose
+`tap_item_access` returns `Grant` for an item that is not published (a draft,
+an archived item) and relies on that grant to show, edit or delete it.
+
+**What changed.** A plain `AccessResult::Grant` now counts only on a published
+item (`status = 1`). On any other item the kernel treats it as `Neutral`, so a
+rule written about a type or an audience never opens drafts by accident. A new
+variant, `AccessResult::GrantUnpublished`, grants whatever the item's status.
+`Deny` still wins over both. The stock `trovato_blog` and `trovato_media`
+plugins now return `GrantUnpublished` for the signed in author's own items, so
+an author still sees and edits their own drafts.
+
+**What to do.** A plugin that means to open unpublished items must return
+`AccessResult::GrantUnpublished` there, built against this release's
+`trovato-sdk`. Nothing else in the contract changed: the access input gains
+two fields with defaults, `status` and `fields` (the item fields a plugin
+declares in a new optional `[access]` table of its manifest, for example
+`[access] fields = { trip = ["field_audience"] }`), so a plugin built against
+the previous SDK still loads and still reads its input.
+
+**How to find out.** Search your plugins for `AccessResult::Grant` in
+`tap_item_access` and ask, for each, whether the item can be unpublished at
+that point. After the upgrade, a page that showed a draft through a plugin and
+now answers 404 is one.
+
 ### No write grants to a visitor with no session (behavior change)
 
 **Behavior change.** **Who is affected:** a site whose plugin answers

@@ -3109,21 +3109,26 @@ impl ItemService {
     /// 1. Admin and background-principal bypass (always allowed)
     /// 2. Stage visibility — anonymous users are denied on internal stages
     /// 3. Group rules — an item a group type governs is decided by them alone
-    /// 4. Published fast-path — public-stage + published + "access content",
-    ///    unless a plugin denies
+    /// 4. Published fast-path — public-stage + published + "access content"
     /// 5. Plugin `tap_item_access` — Deny wins, then a grant that reaches the
     ///    item's status (a plain Grant only a published item, the explicit
     ///    unpublished grant any)
     /// 6. Role-based fallback — generic and type-specific permission patterns
     ///
-    /// **Design note (B411):** on the published-view fast path (step 4) the
-    /// plugins are asked when at least one enabled plugin implements
-    /// `tap_item_access`, and only a Deny is honoured there: anything else
-    /// allows, as before. So a plugin can hide a published Live item from a
-    /// viewer who holds `access content`. With no implementing plugin the
-    /// fast path reads nothing, as it always has. Each plugin's input carries
-    /// the item's status and the fields it declared in its manifest's
-    /// `[access]` table, taken from `item` as loaded: no extra query.
+    /// **Design note:** The published-view fast-path (step 4) runs before plugin
+    /// dispatch. This means plugins cannot Deny published items on public stages
+    /// via `tap_item_access` for "view" operations. This is intentional — it
+    /// optimizes the overwhelmingly common case (anonymous/authenticated users
+    /// viewing Live content) and matches the CMS convention that "published =
+    /// publicly visible." If a plugin needs to restrict specific Live items,
+    /// it should use item status (unpublish) rather than access denial. B411
+    /// measured asking the plugins for a Deny there: with the stock plugins a
+    /// 1,000 item listing went from p50 5.38 ms to 46.68 ms, so it was left
+    /// out (see [`crate::access::decide::step_published`]).
+    ///
+    /// Each plugin's input carries the item's status and the fields it
+    /// declared in its manifest's `[access]` table, taken from `item` as
+    /// loaded: no extra query (B411).
     pub async fn check_access(
         &self,
         item: &Item,
@@ -3386,14 +3391,12 @@ impl ItemService {
                 _ => GroupAccessFacts::Unreadable,
             },
         };
-        if decide::step_groups(&facts).is_some() {
+        if decide::step_groups(&facts).is_some() || decide::step_published(&facts).is_some() {
             return Ok(facts);
         }
 
-        // Steps 4 and 5 read the plugins' `tap_item_access` answers: on the
-        // published fast path only a Deny counts (B411), past it any answer.
-        // With no plugin answering the tap nothing is asked, and the fast
-        // path allows as it did before.
+        // Step 5 reads the plugins' `tap_item_access` answers. With no
+        // plugin answering the tap there is nothing to ask.
         if !self.inner.dispatcher.registry().has_tap("tap_item_access") {
             return Ok(facts);
         }
@@ -4336,13 +4339,12 @@ impl ItemService {
     /// listed every published Live item, a private group's included.
     ///
     /// Group rules are in the query. For a viewer holding `access content`
-    /// (the resource's own gate) on a site where no plugin answers
-    /// `tap_item_access`, that makes the query exact: a published Live item
-    /// no group governs is allowed by the item check's published fast path,
-    /// and a governed one by the group predicate alone. Anyone else's rows,
-    /// and every row when a plugin may deny one (B411), go through the item
-    /// check. One of the item listings the access agreement test checks
-    /// against [`crate::access::decide_item_access`].
+    /// (the resource's own gate) that makes the query exact: a published
+    /// Live item no group governs is allowed by the item check's published
+    /// fast path, which no plugin can deny, and a governed one by the group
+    /// predicate alone. Anyone else's rows go through the item check. One of
+    /// the item listings the access agreement test checks against
+    /// [`crate::access::decide_item_access`].
     pub async fn recent_published_for(
         &self,
         viewer: &UserContext,
@@ -4351,11 +4353,7 @@ impl ItemService {
         let group = self.listing_group_predicate(viewer, None).await;
         let items =
             Item::list_published_in_groups(&self.inner.pool, group.as_ref(), limit, 0).await?;
-        if viewer.is_admin()
-            || viewer.is_background()
-            || (viewer.has_permission("access content")
-                && !self.inner.dispatcher.registry().has_tap("tap_item_access"))
-        {
+        if viewer.is_admin() || viewer.is_background() || viewer.has_permission("access content") {
             return Ok(items);
         }
         let page_len = items.len();

@@ -477,8 +477,9 @@ fn the_explicit_unpublished_grant_opens_the_draft() {
 /// 1.3: a plugin's Deny holds on a published Live item for a viewer holding
 /// `access content`: the item page, a gather, the REST item and list, and
 /// search all leave it out, while a published item no plugin denies is shown
-/// everywhere.
+/// everywhere. Ignored with step 4 (see the ignore reason).
 #[test]
+#[ignore = "B411 step 4 (a plugin Deny on the published fast path) is reverted pending a ruling: with the stock plugins it took a 1,000 item gather from p50 5.38 ms, p95 6.24 ms to p50 46.68 ms, p95 69.09 ms"]
 fn a_plugin_deny_holds_on_a_published_live_item() {
     run_test(async {
         let made = track(app());
@@ -592,7 +593,10 @@ fn the_plugin_reads_the_status_and_its_declared_fields() {
         .await;
         assert!(!may(staff, "view", &nobody).await, "the value is read");
 
-        // Published, audience draft_only: denied even to `access content`.
+        // Published, audience draft_only: the plugin denies. A viewer
+        // without `access content` is not on the published fast path, so the
+        // Deny holds over their `view any content`. (Over `access content`
+        // it is step 4's, in the ignored test below.)
         let published = item_with(
             &made,
             FIELDS_TYPE,
@@ -602,7 +606,8 @@ fn the_plugin_reads_the_status_and_its_declared_fields() {
             serde_json::json!({"field_audience": "draft_only"}),
         )
         .await;
-        assert!(!may(published, "view", &reader).await, "status 1 is read");
+        let editor = UserContext::authenticated(viewer, vec!["view any content".to_string()]);
+        assert!(!may(published, "view", &editor).await, "status 1 is read");
         // The same value on a draft: the fixture has no opinion, so the
         // reader's `view any content` decides.
         let draft = item_with(
@@ -631,9 +636,57 @@ fn the_plugin_reads_the_status_and_its_declared_fields() {
     });
 }
 
-/// 1.5: the sitemap leaves out a published Live item a plugin denies to the
-/// anonymous visitor, and lists nothing a plugin does not grant when the
-/// anonymous role lacks `access content`.
+/// 1.4, step 4's part: the declared field's Deny holds on a published item
+/// over `access content` too. Ignored with step 4 (see the ignore reason).
+#[test]
+#[ignore = "B411 step 4 (a plugin Deny on the published fast path) is reverted pending a ruling: with the stock plugins it took a 1,000 item gather from p50 5.38 ms, p95 6.24 ms to p50 46.68 ms, p95 69.09 ms"]
+fn a_declared_field_deny_holds_on_the_published_fast_path() {
+    run_test(async {
+        let made = track(app());
+        let author = plain_user(&made).await;
+        let viewer = plain_user(&made).await;
+        let reader = UserContext::authenticated(
+            viewer,
+            vec!["access content".to_string(), "view any content".to_string()],
+        );
+        let published = item_with(
+            &made,
+            FIELDS_TYPE,
+            "Draft only, published",
+            author,
+            true,
+            serde_json::json!({"field_audience": "draft_only"}),
+        )
+        .await;
+        assert!(!may(published, "view", &reader).await, "status 1 is read");
+    });
+}
+
+/// 1.5, step 4's part: the sitemap leaves out a published Live item a plugin
+/// denies to the anonymous visitor, who holds `access content`. Ignored with
+/// step 4 (see the ignore reason).
+#[test]
+#[ignore = "B411 step 4 (a plugin Deny on the published fast path) is reverted pending a ruling: with the stock plugins it took a 1,000 item gather from p50 5.38 ms, p95 6.24 ms to p50 46.68 ms, p95 69.09 ms"]
+fn the_sitemap_leaves_out_an_item_a_plugin_denies_the_anonymous_visitor() {
+    run_test(async {
+        let made = track(app());
+        let author = plain_user(&made).await;
+        let denied = item(&made, DENY_TYPE, "Sitemap denied", author, true).await;
+        let shown = item(&made, NEUTRAL_TYPE, "Sitemap shown", author, true).await;
+
+        let (status, body) = get("/sitemap.xml", "", "application/xml").await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            !body.contains(&denied.to_string()),
+            "the sitemap names the denied item"
+        );
+        assert!(body.contains(&shown.to_string()), "{body}");
+    });
+}
+
+/// 1.5: the sitemap lists the published Live items the anonymous visitor may
+/// open, and nothing a plugin does not grant when the anonymous role lacks
+/// `access content`.
 #[test]
 fn the_sitemap_lists_only_what_the_anonymous_visitor_may_open() {
     run_test(async {
@@ -645,10 +698,6 @@ fn the_sitemap_lists_only_what_the_anonymous_visitor_may_open() {
 
         let (status, body) = get("/sitemap.xml", "", "application/xml").await;
         assert_eq!(status, StatusCode::OK);
-        assert!(
-            !body.contains(&denied.to_string()),
-            "the sitemap names the denied item"
-        );
         assert!(body.contains(&shown.to_string()), "{body}");
 
         // The anonymous role without `access content`: only a plugin's
