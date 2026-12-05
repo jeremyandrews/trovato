@@ -21,9 +21,11 @@
 //! 4. [`step_published`]: viewing a published item on a stage that is not
 //!    Internal is allowed with `access content`.
 //! 5. [`step_plugins`]: a plugin's Deny denies; otherwise a plugin's Grant
-//!    allows.
+//!    allows. A Grant of anything but `view` to a viewer who is not signed
+//!    in counts for nothing (B378).
 //! 6. [`step_roles`]: the site role permissions, from [`ROLE_GRANTS`];
-//!    nothing granting is a deny.
+//!    nothing granting is a deny. The anonymous visitor is nobody's author,
+//!    so the "own" permissions never reach them (B378).
 //!
 //! A step reads only the facts it names, so a fact an earlier step makes
 //! irrelevant need not be gathered: `check_access` reads the stage only
@@ -398,14 +400,28 @@ pub fn step_published(facts: &AccessFacts) -> Option<AccessDecision> {
 }
 
 /// Step 5: plugins. Deny wins, then Grant; all Neutral passes.
+///
+/// A Grant of any operation but `view` to a viewer who is not signed in
+/// counts as Neutral (B378): the anonymous visitor's id is the nil UUID, the
+/// author of every config imported item, so a plugin rule such as "an author
+/// may edit their own item" would otherwise hand every visitor write access
+/// to all of them. A site that wants anonymous editing grants a role
+/// permission instead (`edit {type} content` or `edit any content`).
 pub fn step_plugins(facts: &AccessFacts) -> Option<AccessDecision> {
     if facts.plugins.contains(&PluginVerdict::Deny) {
         Some(AccessDecision::deny(AccessStep::PluginDeny))
-    } else if facts.plugins.contains(&PluginVerdict::Grant) {
+    } else if facts.plugins.contains(&PluginVerdict::Grant) && plugin_grant_counts(facts) {
         Some(AccessDecision::allow(AccessStep::PluginGrant))
     } else {
         None
     }
+}
+
+/// Whether a plugin's Grant counts for `facts.operation` and the viewer:
+/// always for `view`, and for any other operation only to a signed in
+/// viewer (B378).
+pub fn plugin_grant_counts(facts: &AccessFacts) -> bool {
+    facts.operation == "view" || facts.viewer.authenticated
 }
 
 /// Step 6: the site role permissions in [`ROLE_GRANTS`]; nothing granting
@@ -417,8 +433,11 @@ pub fn step_roles(facts: &AccessFacts) -> AccessDecision {
     if ROLE_GRANTS.iter().filter(|g| !g.own).any(&held) {
         return AccessDecision::allow(AccessStep::RoleAny);
     }
-    // "own" grants apply when the viewer's id is the author's, as stored.
-    if facts.viewer.id == facts.item.author_id {
+    // "own" grants apply when the viewer's id is the author's, as stored,
+    // and only to a signed in viewer: the anonymous visitor is nobody's
+    // author, though their nil id matches the author of every config
+    // imported item (B378).
+    if facts.viewer.authenticated && facts.viewer.id == facts.item.author_id {
         if ROLE_GRANTS.iter().filter(|g| g.own).any(held) {
             return AccessDecision::allow(AccessStep::RoleOwn);
         }
@@ -917,5 +936,82 @@ mod tests {
         g.plugins = vec![PluginVerdict::Grant];
         assert_eq!(decide_item_access(&f), decide_item_access(&g));
         assert_eq!(decide_item_access(&f).step, AccessStep::StageMissing);
+    }
+
+    /// An item whose author is the nil UUID, as config import writes it.
+    fn nil_authored(viewer: ViewerFacts, operation: &str) -> AccessFacts {
+        let mut f = facts(viewer, true, StageFacts::live());
+        f.operation = operation.to_string();
+        f.item.author_id = Uuid::nil();
+        f
+    }
+
+    #[test]
+    fn a_plugin_write_grant_to_the_anonymous_visitor_is_ignored() {
+        for op in ["edit", "update", "delete"] {
+            let mut f = nil_authored(viewer(false, &[ACCESS_CONTENT]), op);
+            f.plugins = vec![PluginVerdict::Grant];
+            assert_eq!(
+                decide_item_access(&f),
+                AccessDecision::deny(AccessStep::NoGrant),
+                "{op}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_plugin_write_grant_to_a_signed_in_user_stands() {
+        let mut f = nil_authored(viewer(true, &[]), "edit");
+        f.plugins = vec![PluginVerdict::Grant];
+        assert_eq!(
+            decide_item_access(&f),
+            AccessDecision::allow(AccessStep::PluginGrant)
+        );
+    }
+
+    #[test]
+    fn a_plugin_view_grant_to_the_anonymous_visitor_stands() {
+        let mut f = nil_authored(viewer(false, &[]), "view");
+        f.item.published = false;
+        f.plugins = vec![PluginVerdict::Grant];
+        assert_eq!(
+            decide_item_access(&f),
+            AccessDecision::allow(AccessStep::PluginGrant)
+        );
+    }
+
+    #[test]
+    fn a_plugin_deny_still_wins_for_the_anonymous_visitor() {
+        let mut f = nil_authored(viewer(false, &["edit any content"]), "edit");
+        f.plugins = vec![PluginVerdict::Grant, PluginVerdict::Deny];
+        assert_eq!(
+            decide_item_access(&f),
+            AccessDecision::deny(AccessStep::PluginDeny)
+        );
+    }
+
+    #[test]
+    fn the_anonymous_visitor_owns_no_nil_authored_item() {
+        for (op, perm) in [
+            ("edit", "edit own content"),
+            ("edit", "edit own page"),
+            ("delete", "delete own content"),
+        ] {
+            let f = nil_authored(viewer(false, &[perm]), op);
+            assert_eq!(
+                decide_item_access(&f),
+                AccessDecision::deny(AccessStep::NoGrant),
+                "{perm}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_any_permission_on_the_anonymous_role_still_grants() {
+        let f = nil_authored(viewer(false, &["edit any page"]), "edit");
+        assert_eq!(
+            decide_item_access(&f),
+            AccessDecision::allow(AccessStep::RoleAny)
+        );
     }
 }

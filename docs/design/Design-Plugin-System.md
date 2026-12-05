@@ -120,7 +120,7 @@ The WIT file records the benchmark behind this choice. The Phase 0 benchmarks, k
 | Tap | How outputs combine |
 |-----|---------------------|
 | `tap_item_view` | Each output is HTML or a render tree, and the kernel appends them in weight order. |
-| `tap_item_access` | A `Deny` from any plugin denies. Otherwise a `Grant` allows. All `Neutral` falls through to the role permissions. |
+| `tap_item_access` | A `Deny` from any plugin denies. Otherwise a `Grant` allows, except that a `Grant` of anything but `view` to a user who is not signed in is ignored. All `Neutral` falls through to the role permissions. |
 | `tap_item_presave` | Returned `fields` merge into the write, and the last plugin wins for each field. |
 | `tap_item_insert`, `tap_item_update`, `tap_item_delete` | Notifications. The kernel does not read the output, and a failure cannot stop the write. |
 | `tap_menu`, `tap_perm`, `tap_admin_nav` | The kernel reads each plugin's list once at startup and merges them. |
