@@ -143,7 +143,7 @@ async fn allow_export(app: &TestApp, user_id: Uuid) {
 async fn fetch_export(app: &TestApp, author: &Author) -> axum::response::Response {
     allow_export(app, author.id).await;
     app.request_with_cookies(
-        Request::get("/user/data-export")
+        Request::get("/user/data-export.json")
             .body(Body::empty())
             .unwrap(),
         &author.cookies,
@@ -310,7 +310,7 @@ fn a_second_export_inside_the_hour_is_refused() {
         // Deliberately not resetting the bucket this time.
         let second = app
             .request_with_cookies(
-                Request::get("/user/data-export")
+                Request::get("/user/data-export.json")
                     .body(Body::empty())
                     .unwrap(),
                 &author.cookies,
@@ -338,7 +338,7 @@ fn an_anonymous_visitor_cannot_download_an_export() {
 
         let response = app
             .request(
-                Request::get("/user/data-export")
+                Request::get("/user/data-export.json")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -380,6 +380,45 @@ fn the_profile_page_offers_the_download_and_states_the_exclusions() {
             "the page must say the limit before someone hits it"
         );
 
+        cleanup(app, &author).await;
+    });
+}
+
+/// The page is safe to refresh and the request needs its signed form.
+#[test]
+fn export_page_offers_a_request_without_creating_a_job() {
+    run_test(async {
+        let app = shared_app().await;
+        let author = seed_author(app, "exppage").await;
+        let page = app
+            .request_with_cookies(
+                Request::get("/user/data-export")
+                    .body(Body::empty())
+                    .unwrap(),
+                &author.cookies,
+            )
+            .await;
+        assert_eq!(page.status(), StatusCode::OK);
+        let html = body_text(page).await;
+        assert!(html.contains("Request archive"));
+        assert!(html.contains("_form_build_id"));
+        let refused = app
+            .request_with_cookies(
+                Request::post("/user/data-export")
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .body(Body::empty())
+                    .unwrap(),
+                &author.cookies,
+            )
+            .await;
+        assert!(!refused.status().is_success() && !refused.status().is_redirection());
+        let count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM data_export_job WHERE user_id = $1")
+                .bind(author.id)
+                .fetch_one(&app.db)
+                .await
+                .unwrap();
+        assert_eq!(count, 0);
         cleanup(app, &author).await;
     });
 }
