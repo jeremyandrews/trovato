@@ -45,6 +45,9 @@ pub struct SlotDef {
     pub mode: Mode,
     /// Host interfaces a provider of this slot must not declare.
     pub forbidden_interfaces: &'static [&'static str],
+    /// Where the slot's failure rule is written, as a path to the code that
+    /// decides which failures fall over, stop or retry.
+    pub failure_rule: &'static str,
     /// Another slot whose choice this slot follows when its own is unset.
     pub default_from: Option<&'static str>,
 }
@@ -53,6 +56,10 @@ pub struct SlotDef {
 pub const MAIL_TRANSPORT: &str = "mail.transport";
 /// The transport for bulk mail (a message with an unsubscribe address).
 pub const MAIL_TRANSPORT_BULK: &str = "mail.transport.bulk";
+
+/// The mail slots' failure rule: fall over only when the provider is certain it
+/// did not accept the message.
+const MAIL_FAILURE_RULE: &str = "services::mail_slot::ChainMailTransport::deliver";
 
 /// Every slot the kernel has.
 pub const SLOTS: &[SlotDef] = &[
@@ -63,6 +70,7 @@ pub const SLOTS: &[SlotDef] = &[
         mode: Mode::Chain,
         // A mail transport that could also send mail through the kernel would
         // send through itself.
+        failure_rule: MAIL_FAILURE_RULE,
         forbidden_interfaces: &["mail"],
         default_from: None,
     },
@@ -71,6 +79,7 @@ pub const SLOTS: &[SlotDef] = &[
         tap: "tap_slot_mail_transport",
         builtin: "builtin",
         mode: Mode::Chain,
+        failure_rule: MAIL_FAILURE_RULE,
         forbidden_interfaces: &["mail"],
         default_from: Some(MAIL_TRANSPORT),
     },
@@ -406,6 +415,7 @@ mod tests {
         builtin: "builtin",
         mode: Mode::One,
         forbidden_interfaces: &[],
+        failure_rule: "test",
         default_from: None,
     };
     const STAND_IN_ALL: SlotDef = SlotDef {

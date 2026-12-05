@@ -813,7 +813,9 @@ pub struct MailTransportRequest {
 /// to the next provider of a chain and will retry it later. A provider that
 /// cannot be sure whether the far end took the message must not answer
 /// `temporary`; it should fail (trap or return unreadable output), which the
-/// kernel retries without trying another provider, so nothing is sent twice.
+/// kernel retries without trying another provider, so one attempt never reaches two
+/// providers (delivery is at least once: a lost answer can mean a later retry
+/// delivers the message again).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "result", rename_all = "snake_case")]
 pub enum MailTransportResponse {

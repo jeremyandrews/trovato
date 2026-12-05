@@ -68,7 +68,10 @@ accepted"), an open circuit breaker, or for SMTP a failure before the message wa
 taken (connect, TLS, authentication, a 4xx reply). Anything ambiguous (a trap, a
 timeout, unreadable output, an I/O error once the data started) ends the attempt
 as a temporary failure *without* falling over, and the queue's backoff retries it
-later from the top of the chain. So no message is sent twice. A permanent failure
+later from the top of the chain. So one attempt never reaches two providers. Delivery
+is at least once, not exactly once: if a provider took the message and its answer
+was lost, the retry can deliver it again (a provider may use the `Message-ID` to
+deduplicate). A permanent failure
 stops the chain. A slot whose work is not idempotent must write its rule this
 carefully; a slot whose work is idempotent (a geocode lookup) can fall over on
 any failure.

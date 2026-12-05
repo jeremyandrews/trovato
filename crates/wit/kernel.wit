@@ -777,7 +777,7 @@ world plugin {
     // `temporary` means the message was NOT accepted: the kernel may offer it to
     // the next provider and retries it later. A provider unsure whether the far
     // end took it must fail (trap or unreadable output), which is retried
-    // without falling over, so nothing is sent twice.
+    // without falling over, so one attempt never reaches two providers.
     export tap-slot-mail-transport: func(message-json: string) -> string;
 
     // Account-recovery extension point (FR-7c). A plugin provides one or more

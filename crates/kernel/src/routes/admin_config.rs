@@ -148,7 +148,17 @@ fn email_delivery_markup(state: &AppState, text: &AdminText) -> String {
             "smtp-host",
             "SMTP host",
             smtp.host.as_deref().map_or_else(
-                || text.html("not configured: mail is not sent", &[]),
+                || {
+                    // A mail transport plugin can carry the mail without SMTP.
+                    if state.email().is_some() {
+                        text.html(
+                            "not configured: mail goes through a mail transport plugin",
+                            &[],
+                        )
+                    } else {
+                        text.html("not configured: mail is not sent", &[])
+                    }
+                },
                 data_html,
             ),
         ),

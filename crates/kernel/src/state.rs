@@ -674,6 +674,19 @@ impl AppState {
         // Create tap registry
         let tap_registry = Arc::new(TapRegistry::from_plugins(&plugin_runtime));
 
+        // A chosen provider whose module failed to compile was skipped by the
+        // loader; the manifest check above cannot see that, so check the
+        // loaded set too.
+        for (def, plugin) in config.slots.plugin_choices() {
+            if plugin_runtime.get_plugin(&plugin).is_none() {
+                anyhow::bail!(
+                    "{}: plugin {plugin} is chosen for slot {} but its module did not load (see the plugin errors above)",
+                    def.setting(),
+                    def.id
+                );
+            }
+        }
+
         // Create tap dispatcher
         let tap_dispatcher = Arc::new(TapDispatcher::new(
             plugin_runtime.clone(),

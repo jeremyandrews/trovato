@@ -33,7 +33,7 @@ not accept the message: a plugin's `temporary` answer, its circuit breaker open,
 for SMTP a failure before the message was taken (connection, TLS, authentication, a
 4xx reply). Anything uncertain (a trap, a timeout, unreadable output) ends the
 attempt as a temporary failure and the queue retries it later from the top of the
-chain, so a message is never sent twice. A permanent failure stops the chain.
+chain, so one attempt never reaches two providers (delivery stays at least once). A permanent failure stops the chain.
 
 The provider that accepted a message is recorded on its `mail_outbox` row and shown
 in the mail log (`/admin/reports/mail`) as `via builtin` or `via plugin:<name>`.

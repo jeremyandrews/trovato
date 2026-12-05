@@ -164,15 +164,29 @@ impl MailTransport for PluginMailTransport {
     }
 }
 
+/// How long a chain may spend before it stops trying further providers: well
+/// inside the outbox claim lease, so a retry never overlaps a live attempt.
+const CHAIN_BUDGET: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// The providers of one slot, tried in order.
 pub struct ChainMailTransport {
     providers: Vec<Arc<dyn MailTransport>>,
+    budget: std::time::Duration,
 }
 
 impl ChainMailTransport {
     /// A chain over `providers`, first choice first.
     pub fn new(providers: Vec<Arc<dyn MailTransport>>) -> Self {
-        Self { providers }
+        Self {
+            providers,
+            budget: CHAIN_BUDGET,
+        }
+    }
+
+    /// The same chain with another time budget.
+    pub fn with_budget(mut self, budget: std::time::Duration) -> Self {
+        self.budget = budget;
+        self
     }
 }
 
@@ -184,9 +198,22 @@ impl MailTransport for ChainMailTransport {
 
     async fn deliver(&self, mail: &OutgoingMail) -> Result<String, TransportError> {
         let skipped = std::sync::Mutex::new(Vec::<String>::new());
+        let started = std::time::Instant::now();
+        let budget = self.budget;
         let result = slots::run_chain(&self.providers, |p| {
             let skipped = &skipped;
             async move {
+                // The outbox claim is a lease: a chain that has used most of it
+                // must not start another provider, or a second worker could take
+                // the row while this one is still delivering it.
+                if started.elapsed() > budget
+                    && !skipped.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+                {
+                    return Step::Stop(TransportError::temporary(format!(
+                        "the chain used its time budget before trying {}",
+                        p.sender_name()
+                    )));
+                }
                 match p.deliver(mail).await {
                     Ok(sender) => Step::Done(sender),
                     // Certain it did not accept: the next provider may try.
@@ -331,16 +358,27 @@ pub fn build_transport(
             _ => Some(Arc::new(ChainMailTransport::new(members)) as Arc<dyn MailTransport>),
         }
     };
-    let main = chain_for(slots::MAIL_TRANSPORT)?;
+    let main = chain_for(slots::MAIL_TRANSPORT);
     if choices.providers(slots::MAIL_TRANSPORT) == choices.providers(slots::MAIL_TRANSPORT_BULK) {
-        return Some(main);
+        return main;
     }
     // A bulk chain the operator set but that has no provider (`builtin` with
     // no `SMTP_HOST`) must not quietly send bulk mail through the main chain
     // they chose for other mail: it holds the mail, retried, and says why.
-    let bulk = chain_for(slots::MAIL_TRANSPORT_BULK).unwrap_or_else(|| {
+    let bulk = chain_for(slots::MAIL_TRANSPORT_BULK);
+    if main.is_none() && bulk.is_none() {
+        return None;
+    }
+    let bulk = bulk.unwrap_or_else(|| {
         Arc::new(UnavailableMailTransport(
             "no provider is available for mail.transport.bulk (the built in provider needs SMTP_HOST)",
+        ))
+    });
+    // No main provider (`builtin` with no `SMTP_HOST`) but a bulk one: bulk mail
+    // still goes out, and other mail is held, retried, until one is set.
+    let main = main.unwrap_or_else(|| {
+        Arc::new(UnavailableMailTransport(
+            "no provider is available for mail.transport (the built in provider needs SMTP_HOST)",
         ))
     });
     Some(Arc::new(RoutedMailTransport::new(main, bulk)))
@@ -484,6 +522,19 @@ mod tests {
         let e = chain(&[&a, &b]).deliver(&mail(None)).await.unwrap_err();
         assert!(!e.permanent);
         assert_eq!((a.calls(), b.calls()), (1, 0), "never sent twice");
+    }
+
+    #[tokio::test]
+    async fn a_chain_past_its_budget_does_not_start_another_provider() {
+        let a = Scripted::new(
+            "plugin:a",
+            Err(TransportError::temporary_not_accepted("503")),
+        );
+        let b = Scripted::new("builtin", Ok(()));
+        let chain = chain(&[&a, &b]).with_budget(std::time::Duration::ZERO);
+        let e = chain.deliver(&mail(None)).await.unwrap_err();
+        assert!(!e.permanent && !e.not_accepted, "{e}");
+        assert_eq!((a.calls(), b.calls()), (1, 0));
     }
 
     #[tokio::test]

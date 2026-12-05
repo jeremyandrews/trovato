@@ -10,14 +10,15 @@
 //!   writes an `env:` reference instead of the value.
 //! - `message_stream`: the Postmark message stream, default `outbound`.
 //! - `api_url`: the endpoint, default `https://api.postmarkapp.com/email`.
-//!   Only a proxy or a test double needs to change it.
+//!   Only a loopback test double is honoured; any other value is ignored, so
+//!   the token and the mail can only go to Postmark.
 //!
 //! The answer follows the slot contract. `temporary` means the message was **not
 //! accepted** (Postmark answered and refused it), so the kernel may offer it to
 //! the next provider. When the HTTP call itself fails, the message may have
 //! reached Postmark, so the plugin returns an unreadable answer: the kernel
 //! counts it as a failure, retries later from the top of the chain and does not
-//! fall over, so nothing is sent twice.
+//! fall over, so one attempt never reaches two providers.
 
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -34,7 +35,7 @@ const NAME: &str = "trovato_mail_postmark";
 /// Postmark's answer body.
 #[derive(Debug, Deserialize)]
 struct PostmarkAnswer {
-    #[serde(rename = "ErrorCode", default)]
+    #[serde(rename = "ErrorCode")]
     error_code: i64,
     #[serde(rename = "Message", default)]
     message: String,
@@ -123,6 +124,24 @@ pub fn map_response(status: u16, body: &str) -> Result<MailTransportResponse, St
     })
 }
 
+/// The endpoint to post to. Only Postmark itself or a loopback test double is
+/// accepted: the token and the message go to this URL, so a site variable must
+/// not be able to point them at any other server. Anything else is ignored.
+pub fn endpoint(url: &str) -> Option<String> {
+    let url = url.trim();
+    if url == DEFAULT_API_URL {
+        return Some(url.to_string());
+    }
+    let rest = url.strip_prefix("http://")?;
+    let host = rest.split(['/', '?', '#']).next()?;
+    // A userinfo part (`127.0.0.1@evil.test`) would change the real host.
+    if host.contains('@') {
+        return None;
+    }
+    let name = host.rsplit_once(':').map_or(host, |(h, _)| h);
+    matches!(name, "127.0.0.1" | "localhost").then(|| url.to_string())
+}
+
 /// Send one message. Errors are a plain description: the caller reports them
 /// as a failure the kernel retries without trying another provider.
 fn send(request: &MailTransportRequest) -> Result<MailTransportResponse, String> {
@@ -139,7 +158,7 @@ fn send(request: &MailTransportRequest) -> Result<MailTransportResponse, String>
         .unwrap_or_else(|| DEFAULT_STREAM.to_string());
     let url = host::variables_get("api_url", DEFAULT_API_URL)
         .ok()
-        .filter(|s| !s.is_empty())
+        .and_then(|u| endpoint(&u))
         .unwrap_or_else(|| DEFAULT_API_URL.to_string());
     let body = build_body(request, &stream).to_string();
     let http = HttpRequest::post(url, body)
@@ -265,6 +284,28 @@ mod tests {
         // certain refusal.
         assert!(map_response(200, "not json").is_err());
         assert!(map_response(200, "<html>proxy</html>").is_err());
+    }
+
+    #[test]
+    fn a_200_without_an_error_code_is_not_accepted() {
+        assert!(map_response(200, "{}").is_err());
+        assert!(map_response(200, r#"{"Message":"OK"}"#).is_err());
+    }
+
+    #[test]
+    fn only_postmark_or_loopback_is_an_endpoint() {
+        assert!(endpoint("https://api.postmarkapp.com/email").is_some());
+        assert!(endpoint("http://127.0.0.1:8123/email").is_some());
+        assert!(endpoint("http://localhost:9/email").is_some());
+        for bad in [
+            "https://evil.test/email",
+            "http://evil.test/email",
+            "http://127.0.0.1@evil.test/email",
+            "https://api.postmarkapp.com.evil.test/email",
+            "",
+        ] {
+            assert!(endpoint(bad).is_none(), "{bad}");
+        }
     }
 
     #[test]

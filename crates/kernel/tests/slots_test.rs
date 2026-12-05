@@ -33,12 +33,17 @@ fn choice(value: &'static str) -> SlotChoices {
 
 /// Start the server's state with `slots` and return why it refused, if it did.
 async fn start_with(slots: SlotChoices) -> Result<(), String> {
+    start_in(slots, common::project_root().join("plugins")).await
+}
+
+/// As [`start_with`], reading plugins from `plugins_dir`.
+async fn start_in(slots: SlotChoices, plugins_dir: std::path::PathBuf) -> Result<(), String> {
     trovato_test_utils::env::load_dotenv();
     let project_root = common::project_root();
     let mut config = Config::from_env().expect("config");
     config.templates_dirs = vec![project_root.join("templates")];
     config.runtime.static_dirs = vec![project_root.join("static")];
-    config.plugins_dirs = vec![project_root.join("plugins")];
+    config.plugins_dirs = vec![plugins_dir];
     config.slots = slots;
     common::ensure_database_migrated(&config.database_url).await;
     AppState::new(&config)
@@ -218,5 +223,38 @@ fn the_admin_refuses_to_disable_the_plugin_filling_a_slot() {
                 .contains(&POSTMARK.to_string()),
             "still enabled"
         );
+    });
+}
+
+/// A chosen provider whose manifest is fine but whose module cannot be
+/// compiled does not load; startup must refuse it, naming the slot and plugin.
+#[test]
+fn startup_refuses_a_chosen_plugin_whose_module_does_not_load() {
+    run_test(async {
+        take_turn().await;
+        let app = shared_app().await;
+        store_status(app, true).await;
+        let dir =
+            std::env::temp_dir().join(format!("b315-bad-module-{}", uuid::Uuid::now_v7().simple()));
+        let cleanup_dir = dir.clone();
+        defer_cleanup(move || async move {
+            std::fs::remove_dir_all(cleanup_dir).ok();
+        });
+        let plugin = dir.join(POSTMARK);
+        std::fs::create_dir_all(&plugin).unwrap();
+        let src = common::project_root().join("plugins").join(POSTMARK);
+        let info = format!("{POSTMARK}.info.toml");
+        std::fs::copy(src.join(&info), plugin.join(&info)).unwrap();
+        std::fs::write(
+            plugin.join(format!("{POSTMARK}.wasm")),
+            b"not a wasm module",
+        )
+        .unwrap();
+        let why = start_in(choice("plugin:trovato_mail_postmark"), dir)
+            .await
+            .unwrap_err();
+        assert!(why.contains("mail.transport"), "{why}");
+        assert!(why.contains("trovato_mail_postmark"), "{why}");
+        assert!(why.contains("did not load"), "{why}");
     });
 }

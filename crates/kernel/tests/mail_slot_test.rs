@@ -76,13 +76,23 @@ fn plugin_transport(plugin: &str, db: &PgPool) -> Arc<PluginMailTransport> {
     Arc::new(PluginMailTransport::new(plugin, dispatcher, services))
 }
 
-/// Set a Postmark site variable for this test, removed afterwards.
+/// Set a Postmark site variable for this test. Only the default tenant's row
+/// is touched, and cleanup puts back what was there before.
 async fn set_variable(db: &PgPool, name: &str, value: &str) {
     let key = format!("plugin.{POSTMARK}.{name}");
+    let tenant = trovato_kernel::models::DEFAULT_TENANT_ID;
+    let before: Option<serde_json::Value> =
+        sqlx::query_scalar("SELECT value FROM site_config WHERE tenant_id = $1 AND key = $2")
+            .bind(tenant)
+            .bind(&key)
+            .fetch_optional(db)
+            .await
+            .unwrap();
     sqlx::query(
-        "INSERT INTO site_config (key, value) VALUES ($1, to_jsonb($2::text)) \
+        "INSERT INTO site_config (tenant_id, key, value) VALUES ($1, $2, to_jsonb($3::text)) \
          ON CONFLICT (tenant_id, key) DO UPDATE SET value = EXCLUDED.value",
     )
+    .bind(tenant)
     .bind(&key)
     .bind(value)
     .execute(db)
@@ -90,11 +100,23 @@ async fn set_variable(db: &PgPool, name: &str, value: &str) {
     .unwrap();
     let db = db.clone();
     defer_cleanup(move || async move {
-        sqlx::query("DELETE FROM site_config WHERE key = $1")
-            .bind(key)
-            .execute(&db)
-            .await
-            .ok();
+        match before {
+            Some(v) => {
+                sqlx::query("UPDATE site_config SET value = $3 WHERE tenant_id = $1 AND key = $2")
+                    .bind(tenant)
+                    .bind(key)
+                    .bind(v)
+                    .execute(&db)
+                    .await
+                    .ok()
+            }
+            None => sqlx::query("DELETE FROM site_config WHERE tenant_id = $1 AND key = $2")
+                .bind(tenant)
+                .bind(key)
+                .execute(&db)
+                .await
+                .ok(),
+        };
     });
 }
 
@@ -788,6 +810,65 @@ fn a_postmark_transport_failure_is_retried_from_the_top_not_sent_through_smtp() 
         assert_eq!(stats.retried, 1, "{stats:?}");
         assert_eq!(row(&app.db, id).await.0, "queued");
         assert!(smtp.seen(&to).is_empty(), "never sent twice");
+
+        // Postmark is back and the row is due: the retry starts at the top of
+        // the chain, Postmark accepts it, and SMTP is still untouched.
+        postmark.arrange(Outcome::Accepted).await;
+        sqlx::query(
+            "UPDATE site_config SET value = to_jsonb($3::text) WHERE tenant_id = $1 AND key = $2",
+        )
+        .bind(trovato_kernel::models::DEFAULT_TENANT_ID)
+        .bind(format!("plugin.{POSTMARK}.api_url"))
+        .bind(postmark.mock.url())
+        .execute(&app.db)
+        .await
+        .unwrap();
+        sqlx::query("UPDATE mail_outbox SET next_attempt_at = now() WHERE id = $1")
+            .bind(id)
+            .execute(&app.db)
+            .await
+            .unwrap();
+        let stats = worker.drain().await.unwrap();
+        assert_eq!(stats.sent, 1, "{stats:?}");
+        assert_eq!(postmark.seen(&to).len(), 1, "the retry went to Postmark");
+        assert!(smtp.seen(&to).is_empty(), "SMTP never sent it");
+    });
+}
+
+/// With only the bulk setting naming a plugin and no SMTP host, bulk mail still
+/// goes out through the plugin; other mail is held for retry.
+#[test]
+fn a_bulk_only_plugin_setting_still_delivers_bulk_mail() {
+    run_test(async {
+        let app = shared_app().await;
+        let postmark = PostmarkBackend::new(&app.db).await;
+        postmark.arrange(Outcome::Accepted).await;
+        let dispatcher = dispatcher();
+        let services =
+            RequestServices::for_background(app.db.clone(), None, None, reqwest::Client::new())
+                .with_plugin_runtime(Arc::clone(dispatcher.runtime()));
+        let transport = trovato_kernel::services::mail_slot::build_transport(
+            &choices(&[("SLOT_MAIL_TRANSPORT_BULK", "plugin:trovato_mail_postmark")]),
+            None,
+            &dispatcher,
+            &services,
+        )
+        .expect("the bulk chain has a provider");
+        let tenant = blog(&app.db).await;
+        let mail = service(&app.db, transport, 5);
+        let worker = MailWorker::new(&mail, Lane::Any, DrainScope::Tenant(tenant));
+        let plain = format!("plain-{}@b315.example.test", Uuid::now_v7().simple());
+        let list = format!("list-{}@b315.example.test", Uuid::now_v7().simple());
+        mail.queue_now(full_mail(&plain, false).tenant(tenant))
+            .await
+            .unwrap();
+        mail.queue_now(full_mail(&list, true).tenant(tenant))
+            .await
+            .unwrap();
+        let stats = worker.drain().await.unwrap();
+        assert_eq!((stats.sent, stats.retried), (1, 1), "{stats:?}");
+        assert_eq!(postmark.seen(&list).len(), 1);
+        assert!(postmark.seen(&plain).is_empty());
     });
 }
 
