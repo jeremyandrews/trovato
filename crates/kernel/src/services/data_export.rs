@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use sqlx::{PgPool, Postgres, Transaction};
 use std::{
-    io::{Read, Seek, Write},
+    io::{Seek, Write},
     sync::Arc,
 };
 use tokio_stream::StreamExt;
@@ -189,11 +189,15 @@ impl ArchiveWorker {
             .await?
             .context("export owner disappeared")?;
         let archive = self.build(&mut tx, &user).await;
-        let (mut file, missing) = match archive {
+        let (file, missing) = match archive {
             Ok(archive) => archive,
             Err(e) => {
-                self.fail(&mut tx, id, &user, &e).await?;
-                tx.commit().await?;
+                // A failed content query can leave its transaction aborted.
+                tx.rollback().await?;
+                if let Some(mut failure) = self.lock_attempt(id, attempt).await? {
+                    self.fail(&mut failure, id, &user, &e).await?;
+                    failure.commit().await?;
+                }
                 return Ok(());
             }
         };
@@ -216,14 +220,10 @@ impl ArchiveWorker {
         let Some(mut tx) = self.lock_attempt(id, attempt).await? else {
             return Ok(());
         };
-        for part in &parts {
-            let mut bytes = vec![0; usize::try_from(part.size)?];
-            file.read_exact(&mut bytes)?;
-            if let Err(e) = self.storage.write(&part.uri, &bytes).await {
-                self.fail(&mut tx, id, &user, &e).await?;
-                tx.commit().await?;
-                return Ok(());
-            }
+        if let Err(e) = self.store_parts(file, &parts).await {
+            self.fail(&mut tx, id, &user, &e).await?;
+            tx.commit().await?;
+            return Ok(());
         }
         sqlx::query(
             "UPDATE data_export_job SET status='ready', finished_at=clock_timestamp(),
@@ -243,6 +243,17 @@ impl ArchiveWorker {
         )
         .await?;
         tx.commit().await?;
+        Ok(())
+    }
+
+    async fn store_parts(&self, file: std::fs::File, parts: &[Part]) -> Result<()> {
+        use tokio::io::AsyncReadExt;
+        let mut file = tokio::fs::File::from_std(file);
+        for part in parts {
+            let mut bytes = vec![0; usize::try_from(part.size)?];
+            file.read_exact(&mut bytes).await?;
+            self.storage.write(&part.uri, &bytes).await?;
+        }
         Ok(())
     }
 
@@ -433,9 +444,7 @@ fn manifest_archive(
 
 async fn remove_parts(storage: &dyn FileStorage, parts: Value) -> Result<()> {
     for part in serde_json::from_value::<Vec<Part>>(parts)? {
-        if storage.exists(&part.uri).await? {
-            storage.delete(&part.uri).await?;
-        }
+        storage.delete(&part.uri).await?;
     }
     Ok(())
 }
