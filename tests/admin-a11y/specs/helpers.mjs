@@ -38,8 +38,12 @@ export async function expectNoPageScroll(page) {
  * item aliases, so a check of alias links needs one.
  */
 export async function withAliasedItem(page, alias, body) {
-  await page.goto('/');
-  const first = page.locator('main a[href*="/item/"]').first();
+  const baseURL = siteBase();
+  const context = await page.context().browser().newContext({ baseURL, storageState: { cookies: [], origins: [] } });
+  const visitor = await context.newPage();
+  // The item comes from what the visitor is shown, so it is one they may read.
+  await visitor.goto('/');
+  const first = visitor.locator('main a[href*="/item/"]').first();
   const href = await first.getAttribute('href');
   const title = (await first.innerText()).trim();
   const id = href.split('/item/')[1].split(/[/?#]/)[0];
@@ -48,14 +52,15 @@ export async function withAliasedItem(page, alias, body) {
     await page.fill('#url_alias', value);
     await Promise.all([page.waitForURL((u) => !u.pathname.endsWith('/edit')), page.click('form [type=submit]#op')]);
   };
-  const origin = new URL(page.url()).origin;
   await setAlias(alias);
-  const context = await page.context().browser().newContext({ baseURL: origin, storageState: { cookies: [], origins: [] } });
-  const visitor = await context.newPage();
   try {
     await body({ id, title, alias, visitor });
   } finally {
     await context.close();
     await setAlias('');
   }
+}
+
+function siteBase() {
+  return process.env.ADMIN_A11Y_BASE || 'http://localhost:3199';
 }
