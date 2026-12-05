@@ -1447,6 +1447,7 @@ impl AppState {
             sessions: session_registry.clone(),
             mail: email.clone(),
             site_url: config.site_url.clone(),
+            domains: tenant_domains.clone(),
             part_max: config.runtime.data_export_part_max_bytes,
             retention_hours: config.runtime.data_export_retention_hours,
         });

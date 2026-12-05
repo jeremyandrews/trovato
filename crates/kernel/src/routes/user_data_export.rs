@@ -183,8 +183,21 @@ pub(super) async fn page(State(state): State<AppState>, session: Session) -> Res
         Ok(user) => user,
         Err(response) => return response,
     };
-    let job = sqlx::query_scalar::<_,serde_json::Value>("SELECT jsonb_build_object('id',id,'status',CASE WHEN expires_at<=now() AND status='ready' THEN 'expired' ELSE status END,'expires',to_char(expires_at AT TIME ZONE 'UTC','YYYY-MM-DD HH24:MI UTC'),'count',jsonb_array_length(parts),'missing',missing) FROM data_export_job WHERE user_id=$1 AND tenant_id IS NOT DISTINCT FROM $2 ORDER BY requested_at DESC LIMIT 1")
-    .bind(user.id).bind(crate::tenant_scope::tenant()).fetch_optional(state.db()).await;
+    let job = sqlx::query_scalar::<_, serde_json::Value>(
+        "SELECT jsonb_build_object(
+            'id', id,
+            'status', CASE WHEN expires_at <= now() AND status='ready' THEN 'expired' ELSE status END,
+            'expires', to_char(expires_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI UTC'),
+            'count', jsonb_array_length(parts),
+            'missing', missing)
+         FROM data_export_job
+         WHERE user_id = $1 AND tenant_id IS NOT DISTINCT FROM $2
+         ORDER BY requested_at DESC LIMIT 1",
+    )
+    .bind(user.id)
+    .bind(crate::tenant_scope::tenant())
+    .fetch_optional(state.db())
+    .await;
     let Ok(job) = job else {
         return super::helpers::render_server_error("Failed to read archive status.");
     };
@@ -214,7 +227,7 @@ pub(super) async fn page(State(state): State<AppState>, session: Session) -> Res
     {
         Ok(html) => ([(header::CACHE_CONTROL, "no-store, private")], Html(html)).into_response(),
         Err(e) => {
-            tracing::error!(error=%e,"rendering export page");
+            tracing::error!(error=?e,"rendering export page");
             super::helpers::render_server_error("Failed to display archive.")
         }
     }
@@ -225,15 +238,22 @@ pub(super) async fn part(
     session: Session,
     Path((id, n)): Path<(Uuid, i32)>,
 ) -> Response {
-    let user = match require_login(&state, &session).await {
-        Ok(user) => user,
-        Err(_) => return Redirect::to("/user/login").into_response(),
+    let Ok(user) = require_login(&state, &session).await else {
+        return Redirect::to("/user/login").into_response();
     };
     if n < 1 {
         return StatusCode::NOT_FOUND.into_response();
     }
-    let uri=sqlx::query_scalar::<_,Option<String>>("SELECT parts -> $3::integer ->> 'uri' FROM data_export_job WHERE id=$1 AND user_id=$2 AND status='ready' AND expires_at>now() AND tenant_id IS NOT DISTINCT FROM $4")
-        .bind(id).bind(user.id).bind(n-1).bind(crate::tenant_scope::tenant()).fetch_optional(state.db()).await;
+    let uri = sqlx::query_scalar::<_, Option<String>>(
+        "SELECT parts -> $3::integer ->> 'uri' FROM data_export_job WHERE id=$1 AND user_id=$2 AND
+             status='ready' AND expires_at>now() AND tenant_id IS NOT DISTINCT FROM $4",
+    )
+    .bind(id)
+    .bind(user.id)
+    .bind(n - 1)
+    .bind(crate::tenant_scope::tenant())
+    .fetch_optional(state.db())
+    .await;
     let uri = match uri {
         Ok(Some(Some(uri))) => uri,
         Ok(_) => return StatusCode::NOT_FOUND.into_response(),

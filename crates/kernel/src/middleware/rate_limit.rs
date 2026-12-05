@@ -86,12 +86,7 @@ pub struct RateLimitConfig {
     /// does.
     pub comment: (u32, Duration),
 
-    /// Personal-data export downloads.
-    ///
-    /// The one authenticated read whose cost scales with what the caller wrote: the
-    /// document holds every item and comment on the account. Once an hour is
-    /// generous for the purpose (GDPR article 15 is not a thing anyone needs twice a
-    /// minute) and bounds the cost.
+    /// One archive request or small JSON download per account per hour.
     pub data_export: (u32, Duration),
 
     /// AI search query expansion.
@@ -1242,6 +1237,13 @@ mod tests {
                 "POST",
                 "/user/data-export",
                 "/user/data-export",
+                "data_export",
+                InHandler("user_data_export.rs"),
+            ),
+            (
+                "GET",
+                "/user/data-export.json",
+                "/user/data-export.json",
                 "data_export",
                 InHandler("user_data_export.rs"),
             ),

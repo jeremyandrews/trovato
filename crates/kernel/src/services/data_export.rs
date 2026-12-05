@@ -33,10 +33,37 @@ pub(crate) async fn write_document(
         .into_iter()
         .map(|r| r.name)
         .collect();
-    let sessions:Vec<_>=sessions.list(user.id).await?.into_iter().map(|s|json!({"device_name":s.device_name,"user_agent":s.user_agent,"created_at":s.created_at,"last_seen":s.last_seen})).collect();
-    let head = json!({"export_format":"trovato-data-export-1","site":{"name":SiteConfig::site_name(pool).await.unwrap_or_else(|_|"Trovato".into()),"exported_at":chrono::Utc::now().timestamp()},
-        "account":{"id":user.id,"username":user.name,"email":user.mail,"created":user.created.timestamp(),"last_login":user.login.map(|t|t.timestamp()),"status":user.status,"is_admin":user.is_admin},
-        "roles":roles,"sessions":sessions,"not_included":["Content you only viewed: this site keeps no reading history.","Session tokens and credential material."]});
+    let sessions: Vec<_> = sessions
+        .list(user.id)
+        .await?
+        .into_iter()
+        .map(|session| {
+            json!({
+                "device_name": session.device_name,
+                "user_agent": session.user_agent,
+                "created_at": session.created_at,
+                "last_seen": session.last_seen
+            })
+        })
+        .collect();
+    let head = json!({
+        "export_format": "trovato-data-export-1",
+        "site": {
+            "name": SiteConfig::site_name(pool).await.unwrap_or_else(|_| "Trovato".into()),
+            "exported_at": chrono::Utc::now().timestamp()
+        },
+        "account": {
+            "id": user.id, "username": user.name, "email": user.mail,
+            "created": user.created.timestamp(), "last_login": user.login.map(|t| t.timestamp()),
+            "status": user.status, "is_admin": user.is_admin
+        },
+        "roles": roles,
+        "sessions": sessions,
+        "not_included": [
+            "Content you only viewed: this site keeps no reading history.",
+            "Session tokens and credential material."
+        ]
+    });
     let mut prefix = serde_json::to_vec(&head)?;
     prefix.pop();
     out.write_all(&prefix)?;
@@ -88,6 +115,8 @@ pub struct ArchiveWorker {
     pub mail: Option<Arc<EmailService>>,
     /// Site address used in notifications.
     pub site_url: String,
+    /// Canonical addresses for jobs requested on a hosted blog.
+    pub domains: Arc<crate::middleware::TenantDirectory>,
     /// Maximum bytes per downloadable volume.
     pub part_max: usize,
     /// Lifetime of a completed archive.
@@ -99,7 +128,10 @@ impl ArchiveWorker {
     pub async fn run(&self) -> Result<()> {
         loop {
             let mut tx = self.pool.begin().await?;
-            let due=sqlx::query_as::<_,(Uuid,Value)>("SELECT id,parts FROM data_export_job WHERE status='ready' AND expires_at<=now() ORDER BY expires_at LIMIT 1 FOR UPDATE SKIP LOCKED").fetch_optional(&mut *tx).await?;
+            let due=sqlx::query_as::<_,(Uuid,Value)>(
+            "SELECT id,parts FROM data_export_job WHERE status='ready' AND expires_at<=now() ORDER BY
+             expires_at LIMIT 1 FOR UPDATE SKIP LOCKED",
+        ).fetch_optional(&mut *tx).await?;
             let Some((id, parts)) = due else { break };
             remove_parts(&*self.storage, parts).await?;
             sqlx::query("UPDATE data_export_job SET status='expired',parts='[]' WHERE id=$1")
@@ -109,16 +141,36 @@ impl ArchiveWorker {
             tx.commit().await?;
         }
         let mut tx = self.pool.begin().await?;
-        let job=sqlx::query_as::<_,(Uuid,Uuid,Option<Uuid>,Value)>("SELECT id,user_id,tenant_id,parts FROM data_export_job WHERE status='queued' OR (status='running' AND started_at<now()-interval '10 minutes') ORDER BY requested_at LIMIT 1 FOR UPDATE SKIP LOCKED").fetch_optional(&mut *tx).await?;
+        let job=sqlx::query_as::<_,(Uuid,Uuid,Option<Uuid>,Value)>(
+            "SELECT id,user_id,tenant_id,parts FROM data_export_job WHERE status='queued' OR
+             (status='running' AND started_at<now()-interval '10 minutes') ORDER BY requested_at LIMIT
+             1 FOR UPDATE SKIP LOCKED",
+        ).fetch_optional(&mut *tx).await?;
         let Some((id, owner, tenant, old_parts)) = job else {
             return Ok(());
         };
+        crate::tenant_scope::for_job(tenant, self.process(tx, id, owner, old_parts)).await
+    }
+
+    async fn process(
+        &self,
+        mut tx: Transaction<'_, Postgres>,
+        id: Uuid,
+        owner: Uuid,
+        old_parts: Value,
+    ) -> Result<()> {
         remove_parts(&*self.storage, old_parts).await?;
         let user = User::find_by_id(&self.pool, owner)
             .await?
             .context("export owner disappeared")?;
-        sqlx::query("UPDATE data_export_job SET status='running',started_at=now(),attempts=attempts+1,parts='[]' WHERE id=$1").bind(id).execute(&mut *tx).await?;
-        let archive = crate::tenant_scope::for_job(tenant, self.build(&user)).await;
+        sqlx::query(
+            "UPDATE data_export_job SET
+             status='running',started_at=now(),attempts=attempts+1,parts='[]' WHERE id=$1",
+        )
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+        let archive = self.build(&user).await;
         let (mut file, missing) = match archive {
             Ok(archive) => archive,
             Err(e) => {
@@ -144,7 +196,9 @@ impl ArchiveWorker {
             .await?;
         tx.commit().await?;
         let mut tx = self.pool.begin().await?;
-        if sqlx::query_scalar::<_,Uuid>("SELECT id FROM data_export_job WHERE id=$1 AND status='running' AND parts=$2 FOR UPDATE").bind(id).bind(serde_json::to_value(&parts)?).fetch_optional(&mut *tx).await?.is_none(){return Ok(());}
+        if sqlx::query_scalar::<_,Uuid>(
+            "SELECT id FROM data_export_job WHERE id=$1 AND status='running' AND parts=$2 FOR UPDATE",
+        ).bind(id).bind(serde_json::to_value(&parts)?).fetch_optional(&mut *tx).await?.is_none(){return Ok(());}
         for part in &parts {
             let mut bytes = vec![0; usize::try_from(part.size)?];
             file.read_exact(&mut bytes)?;
@@ -155,7 +209,10 @@ impl ArchiveWorker {
                 return Ok(());
             }
         }
-        sqlx::query("UPDATE data_export_job SET status='ready',finished_at=now(),expires_at=now()+$2*interval '1 hour',missing=$3 WHERE id=$1").bind(id).bind(f64::from(self.retention_hours)).bind(missing).execute(&mut *tx).await?;
+        sqlx::query(
+            "UPDATE data_export_job SET status='ready',finished_at=now(),expires_at=now()+$2*interval
+             '1 hour',missing=$3 WHERE id=$1",
+        ).bind(id).bind(f64::from(self.retention_hours)).bind(missing).execute(&mut *tx).await?;
         self.notify(
             &mut tx,
             id,
@@ -179,9 +236,11 @@ impl ArchiveWorker {
         if let Some(mail) = &self.mail
             && !user.mail.trim().is_empty()
         {
+            let address = crate::tenant_scope::tenant().and_then(|id| self.domains.address_of(id));
+            let base = crate::tenant_scope::base_url_for(&self.site_url, address.as_deref());
             let text = format!(
                 "{subject}. {message}\n\nSign in at {}/user/data-export",
-                self.site_url.trim_end_matches('/')
+                base.trim_end_matches('/')
             );
             mail.queue(
                 &mut **tx,
@@ -200,7 +259,14 @@ impl ArchiveWorker {
         user: &User,
         error: &anyhow::Error,
     ) -> Result<()> {
-        sqlx::query("UPDATE data_export_job SET status='failed',finished_at=now(),error=$2,parts='[]' WHERE id=$1").bind(id).bind(format!("{error:#}")).execute(&mut **tx).await?;
+        sqlx::query(
+            "UPDATE data_export_job SET status='failed',finished_at=now(),error=$2,parts='[]' WHERE
+             id=$1",
+        )
+        .bind(id)
+        .bind(format!("{error:#}"))
+        .execute(&mut **tx)
+        .await?;
         self.notify(
             tx,
             id,
@@ -222,7 +288,10 @@ impl ArchiveWorker {
             .compression_method(CompressionMethod::Stored);
         zip.start_file("export.json", deflate)?;
         write_document(&self.pool, &self.sessions, user, &mut zip).await?;
-        let mut rows=sqlx::query_as::<_,(Uuid,String,String,String,i64)>("SELECT id,filename,uri,filemime,filesize FROM file_managed WHERE owner_id=$1 AND ($2::uuid IS NULL OR tenant_id=$2) ORDER BY id").bind(user.id).bind(crate::tenant_scope::tenant()).fetch(&self.pool);
+        let mut rows=sqlx::query_as::<_,(Uuid,String,String,String,i64)>(
+            "SELECT id,filename,uri,filemime,filesize FROM file_managed WHERE owner_id=$1 AND ($2::uuid
+             IS NULL OR tenant_id=$2) ORDER BY id",
+        ).bind(user.id).bind(crate::tenant_scope::tenant()).fetch(&self.pool);
         let document = zip.finish_into_readable()?;
         let mut zip = ZipWriter::new(tempfile::tempfile()?);
         let mut manifest = tempfile::tempfile()?;
@@ -274,21 +343,33 @@ impl ArchiveWorker {
         let mut files = zip.finish_into_readable()?;
         let cap = self.part_max.max(1) as u64;
         let document_size = document.central_directory_start();
-        let size_probe = manifest_archive(&mut manifest, &mut files, 0, cap)?;
-        let manifest_size = size_probe.central_directory_start();
-        drop(size_probe);
-        let index = manifest_archive(
-            &mut manifest,
-            &mut files,
-            document_size + manifest_size,
-            cap,
-        )?;
-        anyhow::ensure!(
-            index.central_directory_start() == manifest_size,
-            "manifest volume offsets changed"
-        );
+        let probe = manifest_archive(&mut manifest, &mut files, document_size, cap)?;
+        let mut file_offset = document_size + probe.central_directory_start();
+        drop(probe);
+
+        // Manifest compression depends on the volume numbers it contains.
+        // Reserve its measured size, then grow that reservation if encoding
+        // the final numbers needs more space. ZIP directory offsets allow
+        // unused bytes between local entries.
+        let index = loop {
+            let index = manifest_archive(&mut manifest, &mut files, file_offset, cap)?;
+            let end = document_size + index.central_directory_start();
+            if end <= file_offset {
+                break index;
+            }
+            file_offset = end.checked_add(1024).context("archive offset overflow")?;
+        };
         let mut zip = ZipWriter::new_append(document.into_inner())?;
         zip.merge_archive(index)?;
+        let prefix = zip.finish_into_readable()?;
+        let prefix_end = prefix.central_directory_start();
+        let file = prefix.into_inner();
+        let mut cursor = file.try_clone()?;
+        let mut zip = ZipWriter::new_append(file)?;
+        // Both handles share their position. Discard the temporary directory
+        // and start the payload exactly where the manifest says it starts.
+        cursor.set_len(prefix_end)?;
+        cursor.seek(std::io::SeekFrom::Start(file_offset))?;
         zip.merge_archive(files)?;
         let mut file = zip.finish()?;
         file.rewind()?;
@@ -296,9 +377,7 @@ impl ArchiveWorker {
     }
 }
 
-// A volume number appears inside the manifest that precedes the payload it
-// locates. Fixed width JSON numbers (using leading JSON whitespace) and stored
-// DEFLATE blocks make its encoded length independent of the volume numbers.
+// Keep manifest records on disk while calculating each upload's volume.
 fn manifest_archive(
     rows: &mut std::fs::File,
     files: &mut zip::ZipArchive<std::fs::File>,
@@ -310,27 +389,19 @@ fn manifest_archive(
     let mut zip = ZipWriter::new(tempfile::tempfile()?);
     let options = SimpleFileOptions::default()
         .large_file(true)
-        .compression_method(CompressionMethod::Deflated)
-        .compression_level(Some(0));
+        .compression_method(CompressionMethod::Deflated);
     zip.start_file("manifest.json", options)?;
     zip.write_all(b"[")?;
     for (i, line) in BufReader::new(rows).lines().enumerate() {
         let line = line?;
-        let entry: Value = serde_json::from_str(&line)?;
+        let mut entry: Value = serde_json::from_str(&line)?;
         if i > 0 {
             zip.write_all(b",")?;
         }
         if let Some(path) = entry["path"].as_str() {
-            let part = 1 + (file_offset + files.by_name(path)?.header_start()) / cap;
-            let mut fields = entry.as_object().context("manifest record")?.clone();
-            fields.remove("part");
-            let mut json = serde_json::to_vec(&fields)?;
-            json.pop();
-            zip.write_all(&json)?;
-            write!(zip, ",\"part\":{part:20}}}")?;
-        } else {
-            zip.write_all(line.as_bytes())?;
+            entry["part"] = json!(1 + (file_offset + files.by_name(path)?.header_start()) / cap);
         }
+        serde_json::to_writer(&mut zip, &entry)?;
     }
     zip.write_all(b"]")?;
     Ok(zip.finish_into_readable()?)

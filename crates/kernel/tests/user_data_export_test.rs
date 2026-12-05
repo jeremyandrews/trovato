@@ -43,13 +43,18 @@ async fn seed_author(app: &TestApp, label: &str) -> Author {
         &format!("{username}@example.com"),
     )
     .await;
-    let cookies = app.login(&username, "test-password-123").await;
+
     let id: Uuid = sqlx::query_scalar("SELECT id FROM users WHERE name = $1")
         .bind(&username)
         .fetch_one(&app.db)
         .await
         .expect("the account must exist");
 
+    let state = app.state.clone();
+    common::defer_cleanup(move || async move {
+        cleanup_owner(&state, id).await;
+    });
+    let cookies = app.login(&username, "test-password-123").await;
     app.ensure_conference_type().await;
 
     let item_title = format!("Item by {username}");
@@ -112,23 +117,27 @@ async fn seed_author(app: &TestApp, label: &str) -> Author {
 }
 
 async fn cleanup(app: &TestApp, author: &Author) {
-    let _ = app
-        .state
+    cleanup_owner(&app.state, author.id).await;
+}
+
+async fn cleanup_owner(state: &trovato_kernel::state::AppState, id: Uuid) {
+    state
         .session_registry()
-        .revoke_all_except(author.id, None)
-        .await;
-    let _ = sqlx::query("DELETE FROM comment WHERE author_id = $1")
-        .bind(author.id)
-        .execute(&app.db)
-        .await;
-    let _ = sqlx::query("DELETE FROM item WHERE author_id = $1")
-        .bind(author.id)
-        .execute(&app.db)
-        .await;
-    let _ = sqlx::query("DELETE FROM users WHERE id = $1")
-        .bind(author.id)
-        .execute(&app.db)
-        .await;
+        .revoke_all_except(id, None)
+        .await
+        .unwrap();
+    for query in [
+        "DELETE FROM file_managed WHERE owner_id=$1",
+        "DELETE FROM comment WHERE author_id=$1",
+        "DELETE FROM item WHERE author_id=$1",
+        "DELETE FROM users WHERE id=$1",
+    ] {
+        sqlx::query(query)
+            .bind(id)
+            .execute(state.db())
+            .await
+            .unwrap();
+    }
 }
 
 /// Reset the account's export bucket, so a test is never limited by an earlier one.
@@ -472,6 +481,9 @@ async fn archive_round_trip(s3: bool) {
         }
     })
     .await;
+    common::defer_cleanup(move || async move {
+        drop((db, tmp));
+    });
     let owner = seed_author(&app, "archive").await;
     let other = seed_author(&app, "other").await;
     if s3 {
@@ -498,8 +510,18 @@ async fn archive_round_trip(s3: bool) {
         (file, uri.clone()),
         (missing, format!("local://uploads/{missing}.jpg")),
     ] {
-        sqlx::query("INSERT INTO file_managed(id,owner_id,filename,uri,filemime,filesize,status,created,changed) VALUES($1,$2,'photo.jpg',$3,'image/jpeg',$4,1,1,1)")
-            .bind(id).bind(owner.id).bind(path).bind(bytes.len() as i64).execute(&app.db).await.unwrap();
+        sqlx::query(
+            "INSERT INTO
+             file_managed(id,owner_id,filename,uri,filemime,filesize,status,created,changed)
+             VALUES($1,$2,'photo.jpg',$3,'image/jpeg',$4,1,1,1)",
+        )
+        .bind(id)
+        .bind(owner.id)
+        .bind(path)
+        .bind(bytes.len() as i64)
+        .execute(&app.db)
+        .await
+        .unwrap();
     }
     assert!(post_request(&app, &owner).await.status().is_redirection());
     let refused = post_request(&app, &owner).await;
@@ -517,6 +539,7 @@ async fn archive_round_trip(s3: bool) {
         sessions: app.state.session_registry().clone(),
         mail: Some(app.state.email().unwrap().clone()),
         site_url: "http://example.test".into(),
+        domains: app.state.tenant_domains().clone(),
         part_max: 8192,
         retention_hours: 168,
     };
@@ -630,7 +653,12 @@ async fn archive_round_trip(s3: bool) {
         .unwrap();
     cleanup(&app, &owner).await;
     cleanup(&app, &other).await;
-    let remaining:i64=sqlx::query_scalar("SELECT (SELECT count(*) FROM users WHERE id IN ($1,$2))+(SELECT count(*) FROM data_export_job WHERE id=$3)+(SELECT count(*) FROM file_managed WHERE owner_id=$1)+(SELECT count(*) FROM item WHERE author_id IN ($1,$2))+(SELECT count(*) FROM comment WHERE author_id IN ($1,$2))+(SELECT count(*) FROM mail_outbox WHERE dedupe_key=$4)")
+    let remaining:i64=sqlx::query_scalar(
+            "SELECT (SELECT count(*) FROM users WHERE id IN ($1,$2))+(SELECT count(*) FROM
+             data_export_job WHERE id=$3)+(SELECT count(*) FROM file_managed WHERE owner_id=$1)+(SELECT
+             count(*) FROM item WHERE author_id IN ($1,$2))+(SELECT count(*) FROM comment WHERE
+             author_id IN ($1,$2))+(SELECT count(*) FROM mail_outbox WHERE dedupe_key=$4)",
+        )
         .bind(owner.id).bind(other.id).bind(id).bind(key).fetch_one(&app.db).await.unwrap();
     assert_eq!(remaining, 0);
 }
