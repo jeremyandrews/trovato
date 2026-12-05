@@ -39,12 +39,21 @@ static HSTS: HeaderValue = HeaderValue::from_static("max-age=31536000; includeSu
 /// scripts or handlers are tracked as BL-08 in `docs/BACKLOG.md`, and those
 /// scripts do not run under this policy.
 ///
-/// `style-src` keeps `'unsafe-inline'` because 100+ inline `style=`
-/// attributes would break without it; inline styles are a low XSS risk.
+/// `style-src` carries no `'unsafe-inline'` either (BL-68), so the browser
+/// refuses every inline `style=` attribute and `<style>` block. Static
+/// declarations moved to the stylesheet for their area (`static/css/theme.css`,
+/// `admin.css`, `forms.css`, `scolta.css`, `media-picker.css`, a new
+/// `install.css`); a data-driven value became a class plus a data attribute
+/// or a CSSOM assignment from a script file; the one response that truly
+/// varies per request (none, today) would carry a nonce instead, never a
+/// `style=`, because a nonce cannot attach to an attribute. A plugin or theme
+/// fragment that still emits `style=` keeps rendering — the browser just
+/// ignores that one attribute — so this is additive to the plugin contract,
+/// not a break (see `CHANGELOG.md`, `UPGRADING.md`).
 static DEFAULT_CSP: HeaderValue = HeaderValue::from_static(
     "default-src 'self'; \
      script-src 'self' 'wasm-unsafe-eval' https://cdn.jsdelivr.net; \
-     style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; \
+     style-src 'self' https://fonts.googleapis.com; \
      img-src 'self' data:; \
      font-src 'self' https://fonts.gstatic.com; \
      connect-src 'self'; \
@@ -140,9 +149,9 @@ impl Default for SecurityHeaders {
 ///   ([`forwarded_https`]); the header from any other peer is ignored
 ///
 /// The CSP comes from [`SecurityHeaders`] on the application state, resolved at
-/// startup. script-src does not include 'unsafe-inline', so an inline script is
-/// blocked (see `DEFAULT_CSP`). style-src keeps 'unsafe-inline' for inline
-/// `style=` attributes (low XSS risk).
+/// startup. Neither script-src nor style-src includes 'unsafe-inline', so an
+/// inline script or an inline `style=`/`<style>` is blocked (see
+/// `DEFAULT_CSP`).
 pub async fn inject_security_headers(
     State(state): State<AppState>,
     request: Request<Body>,
@@ -238,6 +247,20 @@ mod tests {
         let csp = DEFAULT_CSP.to_str().unwrap();
         assert!(csp.contains("default-src 'self'"));
         assert!(csp.contains("frame-ancestors 'none'"));
+    }
+
+    /// BL-68: `style-src` allows no inline style, and no other directive was
+    /// loosened to get there.
+    #[test]
+    fn default_style_src_carries_no_unsafe_inline() {
+        let csp = DEFAULT_CSP.to_str().unwrap();
+        let style_src = csp
+            .split(';')
+            .map(str::trim)
+            .find(|d| d.starts_with("style-src"))
+            .unwrap();
+        assert_eq!(style_src, "style-src 'self' https://fonts.googleapis.com");
+        assert!(!csp.contains("unsafe-hashes"));
     }
 
     /// Resolve `SecurityHeaders` from an explicit settings map — no process

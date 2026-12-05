@@ -1267,3 +1267,28 @@ form select:focus {
         padding: 2rem 1.5rem 1.5rem;
     }
 }
+
+/* Group pages (plugins/trovato_groups): tabs in a row, facts in a grid,
+   tables with room. Here, not in a <style> element, because style-src
+   carries no 'unsafe-inline' (BL-68). */
+.group-tabs{list-style:none;display:flex;flex-wrap:wrap;gap:.25rem 1rem;padding:0;margin:0 0 1rem;border-bottom:1px solid #cbd5e1}
+.group-tabs a{display:block;padding:.5rem .75rem;text-decoration:none;border-bottom:3px solid transparent}
+.group-tabs a[aria-current=page]{border-bottom-color:#6366f1;font-weight:600}
+.group-summary,.group-meta{color:#475569}
+.group-facts{display:grid;grid-template-columns:max-content 1fr;gap:.25rem 1.5rem;margin:1rem 0}
+.group-facts dt{font-weight:600}.group-facts dd{margin:0}
+table.group-members,table.group-directory,.group-page table{border-collapse:collapse;width:100%;margin:1rem 0}
+.group-members th,.group-members td,.group-directory th,.group-directory td{text-align:left;padding:.5rem .75rem;border-bottom:1px solid #e2e8f0;vertical-align:top}
+.group-action,.group-roles{display:inline-block;margin:0 .5rem .25rem 0}
+.my-groups,.group-content,.group-types{list-style:none;padding:0}
+.my-groups li,.group-content li{padding:.5rem 0;border-bottom:1px solid #e2e8f0}
+.group-types{display:flex;flex-wrap:wrap;gap:.5rem 1rem}
+
+/* The built-in fallback error page (middleware/error_page.rs), which has no
+   theme to lean on and cannot carry a style attribute (BL-68). */
+main.error-fallback {
+    max-width: 600px;
+    margin: 100px auto;
+    text-align: center;
+    font-family: sans-serif;
+}
