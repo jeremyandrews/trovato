@@ -447,7 +447,9 @@ are in [`docs/design/import.md`](design/import.md); a worked example is in
   second process's startup floor. The command prints `Handed to the running
   server as import job <id>; waiting for it.`, the line it has reached every
   few seconds, then the same result as an import in process, and exits
-  nonzero when a line fails. The upload is removed when the job ends. A server
+  nonzero when a line fails. The upload is removed when the job ends; a
+  command interrupted after the server has started the job leaves it running
+  there, and its upload with it, until it ends. A server
   runs one import at a time, and a site one at a time across every server; a
   further job waits its turn. The command and the server must share the file
   storage (`FILE_STORAGE`, and `UPLOADS_DIR` for a directory).

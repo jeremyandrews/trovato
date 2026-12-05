@@ -133,8 +133,10 @@ pub(crate) async fn import_tile(run: &mut Run<'_>, r: TileRecord) -> Result<Outc
     if stored.as_ref() == Some(&wanted) {
         return Ok(Outcome::Unchanged);
     }
-    let holder: Option<Uuid> = sqlx::query_scalar(
-        "SELECT id FROM tile WHERE machine_name = $1 AND stage_id = $2 AND id <> $3",
+    // A machine name is unique across every site; one another site holds
+    // is refused without naming that site's tile.
+    let holder: Option<(Uuid, Uuid)> = sqlx::query_as(
+        "SELECT id, tenant_id FROM tile WHERE machine_name = $1 AND stage_id = $2 AND id <> $3",
     )
     .bind(&wanted.machine_name)
     .bind(LIVE_STAGE_ID)
@@ -142,11 +144,16 @@ pub(crate) async fn import_tile(run: &mut Run<'_>, r: TileRecord) -> Result<Outc
     .fetch_optional(&mut *run.tx)
     .await
     .context("failed to look up the machine name")?;
-    if let Some(holder) = holder {
-        anyhow::bail!(
+    match holder {
+        Some((_, tenant)) if tenant != run.tenant => anyhow::bail!(
+            "machine_name '{}' belongs to another site",
+            wanted.machine_name
+        ),
+        Some((holder, _)) => anyhow::bail!(
             "machine_name '{}' is already tile {holder}",
             wanted.machine_name
-        );
+        ),
+        None => {}
     }
 
     if stored.is_some() {

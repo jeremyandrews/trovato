@@ -13,12 +13,14 @@
 //! upload (a working name the file routes refuse, [`is_upload_name`]) and
 //! records an `import_job` row for one tenant. A server claims queued jobs,
 //! streams the upload line by line and runs the import in the job's tenant
-//! scope, then removes the upload, whether the job succeeded or failed.
+//! scope, then removes the upload, whether the job succeeded or failed. A
+//! removal that fails is tried again before the server next claims a job.
 //!
 //! Two fixed rules, not settings: a server process runs at most one import at
 //! a time (its worker runs one job, then the next), and a tenant has at most
 //! one running import across every server (the unique index
-//! `import_job_one_running_per_tenant`); further jobs wait, queued.
+//! `import_job_one_running_per_tenant`); further jobs wait, queued, until the
+//! tenant's job before them has finished, its work after the commit included.
 //!
 //! The job is marked succeeded inside the import's own transaction
 //! (`JobRun::confirm_in`), so the two commit together or not at all. A
@@ -73,7 +75,10 @@ pub const UPLOAD_PREFIX: &str = ".trovato-import-";
 
 /// Whether a path component is an import job's upload.
 pub fn is_upload_name(component: &str) -> bool {
-    component.to_ascii_lowercase().starts_with(UPLOAD_PREFIX)
+    component
+        .as_bytes()
+        .get(..UPLOAD_PREFIX.len())
+        .is_some_and(|start| start.eq_ignore_ascii_case(UPLOAD_PREFIX.as_bytes()))
 }
 
 /// Where a job's upload is stored.
@@ -131,9 +136,11 @@ pub struct Job {
     pub error_line: Option<i64>,
     /// The server that claimed it.
     pub claimed_by: Option<String>,
-    /// Whether the job has finished in full: its result recorded and its
-    /// upload removed.
+    /// Whether the job has finished in full: its run over and its result
+    /// recorded. The tenant's next job waits until then.
     pub finished: bool,
+    /// Whether its upload is gone from the server's storage.
+    pub upload_removed: bool,
 }
 
 #[derive(sqlx::FromRow)]
@@ -150,10 +157,11 @@ struct JobRow {
     error_line: Option<i64>,
     claimed_by: Option<String>,
     finished: Option<i64>,
+    upload_removed: bool,
 }
 
 const JOB_COLUMNS: &str = "id, tenant_id, source, file_uri, dry_run, state, progress, report, \
-                           error, error_line, claimed_by, finished";
+                           error, error_line, claimed_by, finished, upload_removed";
 
 impl JobRow {
     fn into_job(self) -> Result<Job> {
@@ -173,6 +181,7 @@ impl JobRow {
             error_line: self.error_line,
             claimed_by: self.claimed_by,
             finished: self.finished.is_some(),
+            upload_removed: self.upload_removed,
         })
     }
 }
@@ -333,15 +342,69 @@ pub async fn fail_orphans(pool: &PgPool, storage: &dyn FileStorage) -> Result<us
             job = %id, claimed_by = claimed_by.as_deref().unwrap_or("?"),
             "import job abandoned by a stopped server: marked failed"
         );
-        if let Err(e) = storage.delete(uri).await {
-            warn!(uri = %uri, error = %format!("{e:#}"), "import job: failed to remove an abandoned upload");
+        match storage.delete(uri).await {
+            Ok(()) => {
+                sqlx::query("UPDATE import_job SET upload_removed = true WHERE id = $1")
+                    .bind(id)
+                    .execute(pool)
+                    .await
+                    .context("failed to record an import upload's removal")?;
+            }
+            Err(e) => {
+                warn!(uri = %uri, error = %format!("{e:#}"), "import job: failed to remove an abandoned upload; tried again later");
+            }
         }
     }
     Ok(orphans.len())
 }
 
-/// Claim the oldest queued job whose tenant has no import running, for
-/// `instance`. `None` when there is none to claim, including when another
+/// How many left over uploads one sweep removes at most.
+const UPLOADS_PER_SWEEP: i64 = 100;
+
+/// Remove the uploads of finished jobs whose removal failed when they ended,
+/// and record each removal, so no import file stays in the site's storage.
+/// Run by a server, with its own storage, before it claims a job.
+pub async fn remove_left_uploads(pool: &PgPool, storage: &dyn FileStorage) -> Result<()> {
+    let left: Vec<(Uuid, String)> = sqlx::query_as(
+        "SELECT id, file_uri FROM import_job \
+         WHERE finished IS NOT NULL AND NOT upload_removed ORDER BY finished DESC LIMIT $1",
+    )
+    .bind(UPLOADS_PER_SWEEP)
+    .fetch_all(pool)
+    .await
+    .context("failed to look for import uploads left behind")?;
+    for (id, uri) in left {
+        if let Err(e) = storage.delete(&uri).await {
+            warn!(job = %id, uri = %uri, error = %format!("{e:#}"), "import job: failed to remove its upload; tried again later");
+            continue;
+        }
+        sqlx::query("UPDATE import_job SET upload_removed = true WHERE id = $1")
+            .bind(id)
+            .execute(pool)
+            .await
+            .context("failed to record an import upload's removal")?;
+    }
+    Ok(())
+}
+
+/// Remove the upload of job `id` from `storage` once the job is over:
+/// finished, withdrawn or gone. `false`, removing nothing, while the job is
+/// still queued or running, since its server reads the upload yet.
+pub async fn remove_upload_if_over(
+    pool: &PgPool,
+    storage: &dyn FileStorage,
+    id: Uuid,
+) -> Result<bool> {
+    if load(pool, id).await?.is_some_and(|job| !job.finished) {
+        return Ok(false);
+    }
+    storage.delete(&upload_uri(id)).await?;
+    Ok(true)
+}
+
+/// Claim the oldest queued job whose tenant has no import unfinished, for
+/// `instance`. A job that has committed but not yet finished (its upload
+/// and its result still being dealt with) holds its tenant's turn too. `None` when there is none to claim, including when another
 /// server claimed the same tenant's job at the same moment (the unique index
 /// on a running job's tenant refuses the second).
 pub async fn claim(pool: &PgPool, instance: &str) -> Result<Option<Job>> {
@@ -352,7 +415,9 @@ pub async fn claim(pool: &PgPool, instance: &str) -> Result<Option<Job>> {
          WHERE id = ( \
             SELECT j.id FROM import_job j WHERE j.state = 'queued' \
               AND NOT EXISTS (SELECT 1 FROM import_job r \
-                              WHERE r.tenant_id = j.tenant_id AND r.state = 'running') \
+                              WHERE r.tenant_id = j.tenant_id \
+                                AND r.state IN ('running', 'succeeded') \
+                                AND r.finished IS NULL) \
             ORDER BY j.created, j.id LIMIT 1 FOR UPDATE SKIP LOCKED) \
          RETURNING {JOB_COLUMNS}"
     );
@@ -482,16 +547,20 @@ pub async fn run_claimed(state: &AppState, job: Job, instance: &str) {
     })
     .await;
 
-    // Removed before the result is recorded, so a job seen finished has no
-    // upload left.
-    if let Err(e) = state.files().storage().delete(&job.file_uri).await {
-        warn!(uri = %job.file_uri, error = %format!("{e:#}"), "import job: failed to remove its upload");
-    }
+    // Removed before the result is recorded; a removal that fails is
+    // recorded too, and tried again by the abandoned job sweep.
+    let upload_removed = match state.files().storage().delete(&job.file_uri).await {
+        Ok(()) => true,
+        Err(e) => {
+            warn!(uri = %job.file_uri, error = %format!("{e:#}"), "import job: failed to remove its upload; tried again later");
+            false
+        }
+    };
     let recorded = match &outcome {
         Ok(report) => {
             sqlx::query(
                 "UPDATE import_job SET state = 'succeeded', progress = GREATEST(progress, $3), \
-             report = $4, finished = EXTRACT(EPOCH FROM now())::bigint \
+             report = $4, upload_removed = $5, finished = EXTRACT(EPOCH FROM now())::bigint \
              WHERE id = $1 AND claimed_by = $2 AND state IN ('running', 'succeeded') \
                AND finished IS NULL",
             )
@@ -499,6 +568,7 @@ pub async fn run_claimed(state: &AppState, job: Job, instance: &str) {
             .bind(instance)
             .bind(report.records as i64)
             .bind(report_to_json(report))
+            .bind(upload_removed)
             .execute(state.db())
             .await
         }
@@ -509,13 +579,14 @@ pub async fn run_claimed(state: &AppState, job: Job, instance: &str) {
             };
             sqlx::query(
                 "UPDATE import_job SET state = 'failed', error = $3, error_line = $4, \
-                 finished = EXTRACT(EPOCH FROM now())::bigint \
+                 upload_removed = $5, finished = EXTRACT(EPOCH FROM now())::bigint \
                  WHERE id = $1 AND claimed_by = $2 AND state = 'running' AND finished IS NULL",
             )
             .bind(job.id)
             .bind(instance)
             .bind(message)
             .bind(line)
+            .bind(upload_removed)
             .execute(state.db())
             .await
         }
@@ -547,6 +618,7 @@ pub async fn run_claimed(state: &AppState, job: Job, instance: &str) {
 /// The id of the job run, `None` when there was nothing to claim.
 pub async fn run_next(state: &AppState, instance: &str) -> Result<Option<Uuid>> {
     fail_orphans(state.db(), state.files().storage().as_ref()).await?;
+    remove_left_uploads(state.db(), state.files().storage().as_ref()).await?;
     let Some(job) = claim(state.db(), instance).await? else {
         return Ok(None);
     };

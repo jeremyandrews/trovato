@@ -90,14 +90,54 @@ pub(crate) async fn import_file(run: &mut Run<'_>, r: FileRecord) -> Result<Outc
     }
     reject_unsafe_shape(path).with_context(|| format!("'{path}'"))?;
 
+    let uri = format!("local://{path}");
+
+    // The rows first, the bytes after: a path or an id another site holds is
+    // refused before this import reads a byte of it.
+    let stored: Option<StoredFile> = sqlx::query_as(
+        "SELECT uri, owner_id, filename, filemime, filesize, status, created FROM file_managed \
+         WHERE id = $1 AND tenant_id = $2 FOR UPDATE",
+    )
+    .bind(r.id)
+    .bind(run.tenant)
+    .fetch_optional(&mut *run.tx)
+    .await
+    .context("failed to look up the file")?;
+    if stored.is_none() {
+        refuse_other_site(run, SiteTable::File, r.id).await?;
+    }
+    if let Some(stored) = &stored
+        && stored.uri != uri
+    {
+        anyhow::bail!(
+            "file {} is stored at '{}', not '{uri}': a file's path cannot be changed by import",
+            r.id,
+            stored.uri
+        );
+    }
+
+    // The storage URI is unique: another id cannot already hold this path.
+    let holder: Option<(Uuid, Uuid)> =
+        sqlx::query_as("SELECT id, tenant_id FROM file_managed WHERE uri = $1 AND id <> $2")
+            .bind(&uri)
+            .bind(r.id)
+            .fetch_optional(&mut *run.tx)
+            .await
+            .context("failed to look up the path")?;
+    match holder {
+        Some((_, tenant)) if tenant != run.tenant => {
+            anyhow::bail!("'{path}' belongs to another site");
+        }
+        Some((holder, _)) => anyhow::bail!("'{path}' is already file {holder}"),
+        None => {}
+    }
+
     let storage = run.state.files().storage();
     if let Some(root) = storage.local_dir() {
         check_local_containment(root, path)
             .await
             .with_context(|| format!("'{path}'"))?;
     }
-
-    let uri = format!("local://{path}");
     let data = storage.read(&uri).await.map_err(|e| {
         if is_not_found(&e) {
             anyhow::anyhow!("'{path}' not found in the file store")
@@ -117,42 +157,8 @@ pub(crate) async fn import_file(run: &mut Run<'_>, r: FileRecord) -> Result<Outc
         status: FileStatus::Permanent as i16,
         created: r.created,
     };
-
-    let stored: Option<StoredFile> = sqlx::query_as(
-        "SELECT uri, owner_id, filename, filemime, filesize, status, created FROM file_managed \
-         WHERE id = $1 AND tenant_id = $2 FOR UPDATE",
-    )
-    .bind(r.id)
-    .bind(run.tenant)
-    .fetch_optional(&mut *run.tx)
-    .await
-    .context("failed to look up the file")?;
-    if stored.is_none() {
-        refuse_other_site(run, SiteTable::File, r.id).await?;
-    }
-    if let Some(stored) = &stored
-        && stored.uri != wanted.uri
-    {
-        anyhow::bail!(
-            "file {} is stored at '{}', not '{uri}': a file's path cannot be changed by import",
-            r.id,
-            stored.uri
-        );
-    }
     if stored.as_ref() == Some(&wanted) {
         return Ok(Outcome::Unchanged);
-    }
-
-    // The storage URI is unique: another id cannot already hold this path.
-    let holder: Option<Uuid> =
-        sqlx::query_scalar("SELECT id FROM file_managed WHERE uri = $1 AND id <> $2")
-            .bind(&uri)
-            .bind(r.id)
-            .fetch_optional(&mut *run.tx)
-            .await
-            .context("failed to look up the path")?;
-    if let Some(holder) = holder {
-        anyhow::bail!("'{path}' is already file {holder}");
     }
 
     if stored.is_some() {

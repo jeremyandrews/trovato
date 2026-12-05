@@ -32,8 +32,12 @@ CREATE TABLE import_job (
     -- Renewed every few seconds by the claiming server while it runs; a stale
     -- one means that server stopped.
     heartbeat   BIGINT,
-    -- Set once the result is recorded and the upload removed.
-    finished    BIGINT
+    -- Set once the result is recorded, after the upload was removed or
+    -- tried; until then the tenant's next job waits.
+    finished    BIGINT,
+    -- Whether the upload is gone. A removal that failed is tried again by
+    -- the abandoned job sweep.
+    upload_removed BOOLEAN NOT NULL DEFAULT false
 );
 
 -- At most one running import per tenant, across every server.
@@ -45,3 +49,7 @@ CREATE INDEX import_job_queued ON import_job (created, id) WHERE state = 'queued
 
 -- Jobs still owing a result, for the abandoned job sweep.
 CREATE INDEX import_job_unfinished ON import_job (heartbeat) WHERE finished IS NULL;
+
+-- Finished jobs whose upload is still to be removed.
+CREATE INDEX import_job_upload_left ON import_job (finished)
+    WHERE finished IS NOT NULL AND NOT upload_removed;

@@ -2224,7 +2224,7 @@ async fn import_through_server(
     dry_run: bool,
     stdin_data: &mut Option<Vec<u8>>,
 ) -> Result<Option<import::ImportReport>> {
-    use import::job::{self, JobState};
+    use import::job;
 
     match job::server_present(pool).await {
         Ok(true) => {}
@@ -2235,26 +2235,34 @@ async fn import_through_server(
         }
     }
 
-    let data = if name == "-" {
+    // Stdin is read once and kept for the fallback; a file is read here and
+    // dropped once stored, and opened again if the fallback runs.
+    let read;
+    let data: &[u8] = if name == "-" {
         let mut data = Vec::new();
         std::io::Read::read_to_end(&mut std::io::stdin().lock(), &mut data)
             .context("cannot read stdin")?;
-        stdin_data.insert(data).clone()
+        stdin_data.insert(data).as_slice()
     } else {
-        std::fs::read(file).with_context(|| format!("cannot open {name}"))?
+        read = std::fs::read(file).with_context(|| format!("cannot open {name}"))?;
+        read.as_slice()
     };
     let storage =
         crate::file::build_storage(&config.file_storage, &config.uploads_dir, &config.files_url)?;
     let tenant = tenant.unwrap_or(models::tenant::DEFAULT_TENANT_ID);
-    let id = job::enqueue(pool, storage.as_ref(), tenant, name, &data, dry_run).await?;
-    drop(data);
+    let id = job::enqueue(pool, storage.as_ref(), tenant, name, data, dry_run).await?;
     println!("Handed to the running server as import job {id}; waiting for it.");
     let outcome = wait_for_import_job(pool, storage.as_ref(), id).await;
     // The server removes the upload from its storage; this removes it from
     // the command's, in case the two are not the same (a misconfiguration
-    // the job fails on, which must not leave a site's content behind).
-    if let Err(e) = storage.delete(&job::upload_uri(id)).await {
-        warn!(error = %format!("{e:#}"), "could not remove the import file's upload");
+    // the job fails on, which must not leave a site's content behind). Only
+    // once the job is over: a job still queued or running reads it yet.
+    match job::remove_upload_if_over(pool, storage.as_ref(), id).await {
+        Ok(true) => {}
+        Ok(false) => println!(
+            "Import job {id} is still in the server's hands; its file is removed when it ends."
+        ),
+        Err(e) => warn!(error = %format!("{e:#}"), "could not remove the import file's upload"),
     }
     outcome
 }
@@ -2272,6 +2280,9 @@ async fn wait_for_import_job(
     tokio::pin!(interrupted);
 
     let queued_since = std::time::Instant::now();
+    // Abandoned jobs are swept by every server too; a waiting command only
+    // needs to notice its own server stopping, so it sweeps now and then.
+    let mut last_sweep: Option<std::time::Instant> = None;
     let mut shown_progress = 0;
     let mut last_shown = std::time::Instant::now();
     loop {
@@ -2288,8 +2299,11 @@ async fn wait_for_import_job(
             }
         }
         // A job whose server stopped is failed here as anywhere else.
-        if let Err(e) = job::fail_orphans(pool, storage).await {
-            warn!(error = %format!("{e:#}"), "could not check for abandoned import jobs");
+        if last_sweep.is_none_or(|at| at.elapsed() >= std::time::Duration::from_secs(15)) {
+            last_sweep = Some(std::time::Instant::now());
+            if let Err(e) = job::fail_orphans(pool, storage).await {
+                warn!(error = %format!("{e:#}"), "could not check for abandoned import jobs");
+            }
         }
         let Some(current) = job::load(pool, id).await? else {
             anyhow::bail!("import job {id} disappeared");

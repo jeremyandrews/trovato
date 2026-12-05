@@ -3588,8 +3588,9 @@ async fn finish_import_job(app: &TestApp, id: Uuid) -> trovato_kernel::import::j
 }
 
 /// An import job for blog A (B458) runs in A's scope: it writes A's rows,
-/// and a record naming B's item, comment or an account fails, with nothing
-/// written and B's rows as they were.
+/// and a record naming B's item, comment, alias, a file path or tile machine
+/// name B holds, or an account fails, with nothing written, B's rows as they
+/// were and no id of B's the record did not name in the message.
 #[test]
 fn an_import_job_for_one_blog_cannot_reach_another_blogs_rows() {
     use trovato_kernel::import::job::{self, JobState};
@@ -3620,6 +3621,27 @@ fn an_import_job_for_one_blog_cannot_reach_another_blogs_rows() {
         )
         .await
         .expect("B's alias");
+        // A file and a tile of B's, whose path and machine name a record for
+        // A then claims.
+        let file_b = file_on(app, tenant_b, admin, "b458-b-file.txt").await;
+        let (tile_b, tile_name_b) = (Uuid::now_v7(), format!("b458_b_tile_{m}"));
+        tenant_scope::scope(
+            scope_of(tenant_b),
+            trovato_kernel::import::import(
+                &app.state,
+                format!(
+                    "{}\n",
+                    json!({"type": "tile", "id": tile_b, "machine_name": tile_name_b,
+                           "label": "B458 B's tile", "region": "sidebar_first",
+                           "config": {"body": "<p>B</p>", "format": "filtered_html"},
+                           "created": 1_388_534_400, "changed": 1_388_534_400})
+                )
+                .as_bytes(),
+                false,
+            ),
+        )
+        .await
+        .expect("B's tile");
         let mut failures = Vec::new();
 
         let run = |lines: Vec<serde_json::Value>| async move {
@@ -3667,12 +3689,13 @@ fn an_import_job_for_one_blog_cannot_reach_another_blogs_rows() {
         }
 
         // Records naming B's rows, or an account: each refused, nothing
-        // written.
+        // written, and no id of B's that the record did not name given away.
         let refused = [
             (
                 "B's item changed",
                 vec![item(item_b, &format!("hijacked {m}"))],
                 "another site",
+                None,
             ),
             (
                 "a comment on B's item",
@@ -3682,16 +3705,41 @@ fn an_import_job_for_one_blog_cannot_reach_another_blogs_rows() {
                             "created": 1_388_534_400, "changed": 1_388_534_400}),
                 ],
                 "another site",
+                None,
             ),
             (
                 "B's item deleted",
                 vec![json!({"type": "delete", "kind": "item", "id": item_b})],
                 "another site",
+                None,
             ),
             (
                 "B's alias deleted",
                 vec![json!({"type": "delete", "kind": "alias", "id": alias_b.id})],
                 "another site",
+                None,
+            ),
+            (
+                "B's file's path",
+                vec![
+                    json!({"type": "file", "id": Uuid::now_v7(), "owner_id": admin,
+                            "path": file_b.uri.trim_start_matches("local://"),
+                            "filename": "b458.txt", "mime_type": "text/plain",
+                            "created": 1_388_534_400}),
+                ],
+                "another site",
+                Some(file_b.id),
+            ),
+            (
+                "B's tile's machine name",
+                vec![
+                    json!({"type": "tile", "id": Uuid::now_v7(), "machine_name": tile_name_b,
+                            "label": "B458 A's tile", "region": "sidebar_first",
+                            "config": {"body": "<p>A</p>", "format": "filtered_html"},
+                            "created": 1_388_534_400, "changed": 1_388_534_400}),
+                ],
+                "another site",
+                Some(tile_b),
             ),
             (
                 "an account",
@@ -3700,9 +3748,10 @@ fn an_import_job_for_one_blog_cannot_reach_another_blogs_rows() {
                             "mail": format!("b458_{m}@example.com"), "created": 1_388_534_400}),
                 ],
                 "whole network",
+                None,
             ),
         ];
-        for (what, lines, says) in refused {
+        for (what, lines, says, hidden) in refused {
             let created = Uuid::now_v7();
             let mut lines = lines;
             lines.insert(0, item(created, &format!("B458 rolled back {m}")));
@@ -3711,6 +3760,13 @@ fn an_import_job_for_one_blog_cannot_reach_another_blogs_rows() {
             if done.state != JobState::Failed || !error.contains(says) {
                 failures.push(format!(
                     "{what}: expected a refusal naming '{says}', got {done:?}"
+                ));
+            }
+            if let Some(hidden) = hidden
+                && error.contains(&hidden.to_string())
+            {
+                failures.push(format!(
+                    "{what}: the refusal names B's row {hidden}: {error}"
                 ));
             }
             if stored_tenant(app, "SELECT tenant_id FROM item WHERE id = $1", created)

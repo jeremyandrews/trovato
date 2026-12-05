@@ -522,15 +522,21 @@ sees this site's servers. With a server there, the command:
 The server's worker wakes on the `NOTIFY` (or every 30 seconds without one),
 claims the oldest queued job, streams the upload from storage line by line
 into the same `import()` (`Input::Stored`), inside the job's tenant scope, and
-removes the upload when the job ends, whether it succeeded or failed. The
+removes the upload when the job ends, whether it succeeded or failed. A
+removal that fails is recorded on the job (`upload_removed`) and tried again
+before the server next claims a job, so no import file stays in the site's
+storage. The command removes its own copy only once the job is over, so a
+command interrupted while a server runs its job leaves that server's file in
+place. The
 guarantees are the ones above, unchanged: one transaction, nothing written
 when any line fails, `--dry-run` writes nothing, the delete after create
 checks refuse, the file format is the same.
 
 **One per process, one per tenant.** A server's worker runs one job at a
 time, so a server process never holds two imports. A tenant has at most one
-running import across every server: the claim skips a tenant with a running
-job, and a unique index on a running job's tenant
+running import across every server: the claim skips a tenant whose job is
+running, or has committed and not yet finished (its upload still being
+removed and its result recorded), and a unique index on a running job's tenant
 (`import_job_one_running_per_tenant`) refuses the second when two servers
 claim at the same moment. A further job waits, queued. These are fixed rules,
 not settings.
@@ -541,7 +547,8 @@ running and still claimed by this server. A running job's server renews a
 heartbeat every five seconds. A job whose heartbeat is a minute old belongs to
 a server that stopped: its transaction ended with its connection, so nothing
 was written, and whichever server or waiting command looks next marks it
-failed and removes its upload. It is never queued again; the operator runs the
+failed and removes its upload; a waiting command looks every 15 seconds,
+a server before every claim. It is never queued again; the operator runs the
 command again. A server that only stalled for a minute and then reaches its
 commit finds the job no longer its own, and rolls back.
 
