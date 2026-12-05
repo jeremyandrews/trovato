@@ -39,6 +39,14 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --all --lib                        # unit tests, no database or Redis
 ```
 
+Testing, in two commands ([CONTRIBUTING.md](CONTRIBUTING.md#how-to-test-fast)).
+Run `./scripts/build-test-plugins.sh` once per checkout first:
+
+```sh
+./scripts/test-changed.sh                     # the inner loop: only what your change touches
+./scripts/test-all.sh                         # the last step: every test, in parallel lanes
+```
+
 The full suite needs PostgreSQL and Redis (`docker compose up` starts both):
 `createdb trovato_test`, point `DATABASE_URL` at it, then `cargo test --all`.
 The database need not be fresh or migrated ([CONTRIBUTING.md](CONTRIBUTING.md#the-local-gate-is-stronger-than-ci)).
