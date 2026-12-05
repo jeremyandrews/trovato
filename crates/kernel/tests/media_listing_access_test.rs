@@ -216,7 +216,11 @@ impl Fixture {
         for id in files {
             let _ = self.app.state.files().delete(id).await;
         }
-        let _ = ItemType::delete(&self.db, &self.doc).await;
+        // The group type made a content type of its own; `delete_type`
+        // leaves it, so both go here, after the items of either type.
+        for t in [&self.doc, &self.group_type] {
+            let _ = ItemType::delete(&self.db, t).await;
+        }
         let stage = *self.stage.lock().unwrap();
         if let Some(stage) = stage {
             let _ = trovato_kernel::models::stage::Stage::delete(&self.db, stage).await;
@@ -226,6 +230,31 @@ impl Fixture {
             .execute(&self.db)
             .await
             .ok();
+    }
+}
+
+impl Fixture {
+    /// Clean up now and assert nothing this fixture made is left: the suite
+    /// runs twice on one database.
+    async fn cleanup_and_check(&self) {
+        self.cleanup().await;
+        let users: Vec<Uuid> = self.users.lock().unwrap().clone();
+        let files: Vec<Uuid> = self.files.lock().unwrap().clone();
+        let left: i64 = sqlx::query_scalar(
+            "SELECT (SELECT COUNT(*) FROM item WHERE title LIKE $1) \
+             + (SELECT COUNT(*) FROM item_type WHERE type = ANY($2)) \
+             + (SELECT COUNT(*) FROM group_type WHERE machine_name = ANY($2)) \
+             + (SELECT COUNT(*) FROM file_managed WHERE id = ANY($3)) \
+             + (SELECT COUNT(*) FROM users WHERE id = ANY($4))",
+        )
+        .bind(format!("%{}%", self.marker))
+        .bind(vec![self.doc.clone(), self.group_type.clone()])
+        .bind(&files)
+        .bind(&users)
+        .fetch_one(&self.db)
+        .await
+        .expect("leftover count");
+        assert_eq!(left, 0, "the fixture leaves nothing behind");
     }
 }
 
@@ -444,5 +473,6 @@ fn the_media_listing_and_download_follow_the_item_access_rule() {
         }
 
         assert!(failures.is_empty(), "{failures:#?}");
+        fx.cleanup_and_check().await;
     });
 }
