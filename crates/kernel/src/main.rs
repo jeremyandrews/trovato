@@ -21,6 +21,7 @@ mod cron;
 mod db;
 mod edge_cache;
 mod error;
+mod external_identity;
 mod file;
 mod form;
 mod gather;
