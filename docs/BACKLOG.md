@@ -660,8 +660,8 @@ partly fixed in the same pass, because #84 had made the sitemap and robots.txt
 absolute without the row saying so. Recomputed from the rows at `3c0c0d9`.
 
 B358 closed BL-82 and BL-83, moving each from open to fixed and from its class
-(1.0.x and post respectively) to closed: 85 open becomes 83, 30 fixed becomes
-32, and the 31 closed becomes 33. It also added BL-175, left open and post like
+(1.0.x and post respectively) to closed: 84 open becomes 82, 31 fixed becomes
+33, and the 32 closed becomes 34. It also added BL-175, left open and post like
 the rows this page's later sections add, so it is not folded into the 123
 here.
 
