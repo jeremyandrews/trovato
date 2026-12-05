@@ -1458,7 +1458,7 @@ impl CronService {
         let mut tasks_run = Vec::new();
 
         if let Some(worker) = &self.tasks.archive_worker {
-            match worker.run().await {
+            match Box::pin(worker.run()).await {
                 Ok(()) => tasks_run.push("data_export".to_string()),
                 Err(e) => warn!(error=%e,"account archive processing failed"),
             }
