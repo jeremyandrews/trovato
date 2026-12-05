@@ -228,6 +228,24 @@ impl SlotChoices {
             .map(|(def, _)| def)
             .collect()
     }
+
+    /// The refusal to disable or uninstall `plugin` while it fills a slot, or
+    /// `None` when it fills none. Names each slot with the setting to change
+    /// first.
+    pub fn disable_refusal(&self, plugin: &str) -> Option<String> {
+        let held = self.filled_by(plugin);
+        if held.is_empty() {
+            return None;
+        }
+        let parts: Vec<String> = held
+            .iter()
+            .map(|def| format!("slot {} ({})", def.id, def.setting()))
+            .collect();
+        Some(format!(
+            "Cannot disable or uninstall {plugin}: it fills {}. Change the setting first, restart the server, then disable the plugin.",
+            parts.join(" and ")
+        ))
+    }
 }
 
 /// What the startup check needs to know about a plugin.
@@ -317,12 +335,13 @@ pub enum Step<T, E> {
 /// Which failures fall over is the slot's decision, made in `attempt`.
 pub async fn run_chain<P, T, E, F, Fut>(providers: &[P], mut attempt: F) -> Option<Result<T, E>>
 where
-    F: FnMut(&P) -> Fut,
+    P: Clone,
+    F: FnMut(P) -> Fut,
     Fut: Future<Output = Step<T, E>>,
 {
     let mut last = None;
     for p in providers {
-        match attempt(p).await {
+        match attempt(p.clone()).await {
             Step::Done(v) => return Some(Ok(v)),
             Step::Stop(e) => return Some(Err(e)),
             Step::FallOver(e) => last = Some(Err(e)),
@@ -333,14 +352,15 @@ where
 
 /// Ask every provider and return each answer with its provider, in order. The
 /// slot's own code folds them.
-pub async fn ask_all<P, A, F, Fut>(providers: &[P], mut ask: F) -> Vec<(&P, A)>
+pub async fn ask_all<P, A, F, Fut>(providers: &[P], mut ask: F) -> Vec<(P, A)>
 where
-    F: FnMut(&P) -> Fut,
+    P: Clone,
+    F: FnMut(P) -> Fut,
     Fut: Future<Output = A>,
 {
     let mut out = Vec::with_capacity(providers.len());
     for p in providers {
-        out.push((p, ask(p).await));
+        out.push((p.clone(), ask(p.clone()).await));
     }
     out
 }
@@ -512,11 +532,18 @@ mod tests {
         assert!(c.filled_by("other").is_empty());
     }
 
+    #[test]
+    fn disabling_a_filling_plugin_is_refused_naming_the_slot_and_setting() {
+        let msg = chosen().disable_refusal("pm").unwrap();
+        assert!(msg.contains("mail.transport"), "{msg}");
+        assert!(msg.contains("SLOT_MAIL_TRANSPORT"), "{msg}");
+        assert!(chosen().disable_refusal("other").is_none());
+    }
+
     #[tokio::test]
     async fn a_chain_stops_at_done_or_stop_and_falls_over_otherwise() {
-        let r = run_chain(&[1, 2, 3], |p| {
-            let p = *p;
-            async move {
+        let r = run_chain(&[1, 2, 3], |p| async move {
+            {
                 match p {
                     1 => Step::FallOver("one"),
                     2 => Step::Done(p),
@@ -526,9 +553,8 @@ mod tests {
         })
         .await;
         assert_eq!(r, Some(Ok(2)));
-        let r = run_chain(&[1, 3, 2], |p| {
-            let p = *p;
-            async move {
+        let r = run_chain(&[1, 3, 2], |p| async move {
+            {
                 match p {
                     1 => Step::FallOver("one"),
                     2 => Step::Done(p),
@@ -552,13 +578,10 @@ mod tests {
     #[tokio::test]
     async fn an_all_slot_asks_every_provider_and_the_slot_folds() {
         let providers = ["clean", "infected", "clean"];
-        let answers = ask_all(&providers, |p| {
-            let p = *p;
-            async move { p }
-        })
+        let answers = ask_all(&providers, |p| async move { p })
         .await;
         assert_eq!(answers.len(), 3, "every provider is asked");
-        assert_eq!(*answers[1].0, "infected");
+        assert_eq!(answers[1].0, "infected");
         let refused = answers.iter().any(|(_, a)| *a == "infected");
         assert!(refused);
     }

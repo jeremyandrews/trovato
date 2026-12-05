@@ -544,9 +544,17 @@ pub async fn cmd_plugin_enable(pool: &PgPool, plugins_dirs: &[PathBuf], name: &s
 /// CLI commands run in a separate process without access to the server's
 /// in-memory `AppState`. Changes take effect on the next server restart.
 /// For immediate effect, use the admin UI (`/admin/plugins`) instead.
-pub async fn cmd_plugin_disable(pool: &PgPool, name: &str) -> Result<()> {
+pub async fn cmd_plugin_disable(
+    pool: &PgPool,
+    slots: &crate::slots::SlotChoices,
+    name: &str,
+) -> Result<()> {
     if !status::is_installed(pool, name).await? {
         bail!("plugin '{name}' is not installed.");
+    }
+    // A plugin the operator put in a slot cannot be disabled out from under it.
+    if let Some(refusal) = slots.disable_refusal(name) {
+        bail!("{refusal}");
     }
 
     let updated = status::set_status(pool, name, status::STATUS_DISABLED).await?;

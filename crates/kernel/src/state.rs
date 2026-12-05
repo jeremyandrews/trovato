@@ -269,6 +269,10 @@ struct AppStateInner {
     /// the site settings page to show.
     smtp_summary: crate::config::SmtpSummary,
 
+    /// The operator's provider choice for every slot, as read at startup. Nothing
+    /// at runtime changes it.
+    slots: crate::slots::SlotChoices,
+
     // --- Optional services (available when their plugins are enabled) ---
     /// Audit logging service.
     audit: Option<Arc<services::audit::AuditService>>,
@@ -1640,6 +1644,7 @@ impl AppState {
                 recovery_providers,
                 email,
                 smtp_summary: config.smtp_summary(),
+                slots: config.slots.clone(),
                 audit,
                 content_lock,
                 image_styles,
@@ -2180,6 +2185,11 @@ impl AppState {
     /// Get the email service (if SMTP is configured).
     pub fn email(&self) -> Option<&Arc<services::email::EmailService>> {
         self.inner.email.as_ref()
+    }
+
+    /// The operator's provider choice for every slot.
+    pub fn slots(&self) -> &crate::slots::SlotChoices {
+        &self.inner.slots
     }
 
     /// The SMTP configuration the email service was built from, without the
