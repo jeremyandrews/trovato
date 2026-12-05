@@ -23,12 +23,12 @@ use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
 
 /// Write the version one document, fetching authored content one row at a time.
 pub(crate) async fn write_document(
-    pool: &PgPool,
+    conn: &mut sqlx::PgConnection,
     sessions: &SessionRegistry,
     user: &User,
     out: &mut (impl Write + Send),
 ) -> Result<()> {
-    let roles: Vec<_> = Role::get_user_roles(pool, user.id)
+    let roles: Vec<_> = Role::get_user_roles(&mut *conn, user.id)
         .await?
         .into_iter()
         .map(|r| r.name)
@@ -49,7 +49,7 @@ pub(crate) async fn write_document(
     let head = json!({
         "export_format": "trovato-data-export-1",
         "site": {
-            "name": SiteConfig::site_name(pool).await.unwrap_or_else(|_| "Trovato".into()),
+            "name": SiteConfig::site_name(&mut *conn).await.unwrap_or_else(|_| "Trovato".into()),
             "exported_at": chrono::Utc::now().timestamp()
         },
         "account": {
@@ -81,7 +81,7 @@ pub(crate) async fn write_document(
         let mut rows = sqlx::query_scalar::<_, Value>(query)
             .bind(user.id)
             .bind(crate::tenant_scope::tenant())
-            .fetch(pool);
+            .fetch(&mut *conn);
         let mut first = true;
         while let Some(row) = rows.next().await {
             if !first {
@@ -128,49 +128,67 @@ impl ArchiveWorker {
     pub async fn run(&self) -> Result<()> {
         loop {
             let mut tx = self.pool.begin().await?;
-            let due=sqlx::query_as::<_,(Uuid,Value)>(
-            "SELECT id,parts FROM data_export_job WHERE status='ready' AND expires_at<=now() ORDER BY
-             expires_at LIMIT 1 FOR UPDATE SKIP LOCKED",
-        ).fetch_optional(&mut *tx).await?;
-            let Some((id, parts)) = due else { break };
+            let due = sqlx::query_as::<_, (Uuid,Value)>(
+                "SELECT id, parts FROM data_export_job
+                 WHERE (status='ready' AND expires_at <= now()) OR (status='failed' AND parts <> '[]')
+                 ORDER BY expires_at LIMIT 1 FOR UPDATE SKIP LOCKED",
+            ).fetch_optional(&mut *tx).await?;
+            let Some((id, parts)) = due else {
+                break;
+            };
             remove_parts(&*self.storage, parts).await?;
-            sqlx::query("UPDATE data_export_job SET status='expired',parts='[]' WHERE id=$1")
-                .bind(id)
-                .execute(&mut *tx)
-                .await?;
+            sqlx::query(
+                "UPDATE data_export_job SET parts='[]',
+                 status=CASE WHEN status='ready' THEN 'expired' ELSE status END WHERE id=$1",
+            )
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
             tx.commit().await?;
         }
         let mut tx = self.pool.begin().await?;
-        let job=sqlx::query_as::<_,(Uuid,Uuid,Option<Uuid>,Value)>(
-            "SELECT id,user_id,tenant_id,parts FROM data_export_job WHERE status='queued' OR
-             (status='running' AND started_at<now()-interval '10 minutes') ORDER BY requested_at LIMIT
-             1 FOR UPDATE SKIP LOCKED",
+        let job = sqlx::query_as::<_, (Uuid,Uuid,Option<Uuid>,Value)>(
+            "SELECT id,user_id,tenant_id,parts FROM data_export_job
+             WHERE status='queued' OR (status='running' AND started_at < now() - interval '10 minutes')
+             ORDER BY requested_at LIMIT 1 FOR UPDATE SKIP LOCKED",
         ).fetch_optional(&mut *tx).await?;
         let Some((id, owner, tenant, old_parts)) = job else {
             return Ok(());
         };
-        crate::tenant_scope::for_job(tenant, self.process(tx, id, owner, old_parts)).await
-    }
-
-    async fn process(
-        &self,
-        mut tx: Transaction<'_, Postgres>,
-        id: Uuid,
-        owner: Uuid,
-        old_parts: Value,
-    ) -> Result<()> {
         remove_parts(&*self.storage, old_parts).await?;
-        let user = User::find_by_id(&self.pool, owner)
-            .await?
-            .context("export owner disappeared")?;
-        sqlx::query(
-            "UPDATE data_export_job SET
-             status='running',started_at=now(),attempts=attempts+1,parts='[]' WHERE id=$1",
+        let attempt: i32 = sqlx::query_scalar(
+            "UPDATE data_export_job SET status='running', started_at=clock_timestamp(),
+             attempts=attempts+1, parts='[]' WHERE id=$1 RETURNING attempts",
         )
         .bind(id)
-        .execute(&mut *tx)
+        .fetch_one(&mut *tx)
         .await?;
-        let archive = self.build(&user).await;
+        tx.commit().await?;
+        crate::tenant_scope::for_job(tenant, self.process(id, owner, attempt)).await
+    }
+
+    async fn lock_attempt(
+        &self,
+        id: Uuid,
+        attempt: i32,
+    ) -> Result<Option<Transaction<'_, Postgres>>> {
+        let mut tx = self.pool.begin().await?;
+        let owned = sqlx::query_scalar::<_, Uuid>(
+            "SELECT id FROM data_export_job WHERE id=$1 AND status='running' AND attempts=$2 FOR UPDATE",
+        ).bind(id).bind(attempt).fetch_optional(&mut *tx).await?;
+        Ok(owned.map(|_| tx))
+    }
+
+    async fn process(&self, id: Uuid, owner: Uuid, attempt: i32) -> Result<()> {
+        let Some(mut tx) = self.lock_attempt(id, attempt).await? else {
+            return Ok(());
+        };
+        let user = sqlx::query_as::<_, User>("SELECT * FROM users WHERE id=$1")
+            .bind(owner)
+            .fetch_optional(&mut *tx)
+            .await?
+            .context("export owner disappeared")?;
+        let archive = self.build(&mut tx, &user).await;
         let (mut file, missing) = match archive {
             Ok(archive) => archive,
             Err(e) => {
@@ -195,24 +213,27 @@ impl ArchiveWorker {
             .execute(&mut *tx)
             .await?;
         tx.commit().await?;
-        let mut tx = self.pool.begin().await?;
-        if sqlx::query_scalar::<_,Uuid>(
-            "SELECT id FROM data_export_job WHERE id=$1 AND status='running' AND parts=$2 FOR UPDATE",
-        ).bind(id).bind(serde_json::to_value(&parts)?).fetch_optional(&mut *tx).await?.is_none(){return Ok(());}
+        let Some(mut tx) = self.lock_attempt(id, attempt).await? else {
+            return Ok(());
+        };
         for part in &parts {
             let mut bytes = vec![0; usize::try_from(part.size)?];
             file.read_exact(&mut bytes)?;
             if let Err(e) = self.storage.write(&part.uri, &bytes).await {
-                remove_parts(&*self.storage, serde_json::to_value(&parts)?).await?;
                 self.fail(&mut tx, id, &user, &e).await?;
                 tx.commit().await?;
                 return Ok(());
             }
         }
         sqlx::query(
-            "UPDATE data_export_job SET status='ready',finished_at=now(),expires_at=now()+$2*interval
-             '1 hour',missing=$3 WHERE id=$1",
-        ).bind(id).bind(f64::from(self.retention_hours)).bind(missing).execute(&mut *tx).await?;
+            "UPDATE data_export_job SET status='ready', finished_at=clock_timestamp(),
+             expires_at=clock_timestamp() + $2 * interval '1 hour', missing=$3 WHERE id=$1",
+        )
+        .bind(id)
+        .bind(f64::from(self.retention_hours))
+        .bind(missing)
+        .execute(&mut *tx)
+        .await?;
         self.notify(
             &mut tx,
             id,
@@ -260,8 +281,7 @@ impl ArchiveWorker {
         error: &anyhow::Error,
     ) -> Result<()> {
         sqlx::query(
-            "UPDATE data_export_job SET status='failed',finished_at=now(),error=$2,parts='[]' WHERE
-             id=$1",
+            "UPDATE data_export_job SET status='failed', finished_at=clock_timestamp(), error=$2 WHERE id=$1",
         )
         .bind(id)
         .bind(format!("{error:#}"))
@@ -277,7 +297,11 @@ impl ArchiveWorker {
         .await
     }
 
-    async fn build(&self, user: &User) -> Result<(std::fs::File, i64)> {
+    async fn build(
+        &self,
+        conn: &mut sqlx::PgConnection,
+        user: &User,
+    ) -> Result<(std::fs::File, i64)> {
         let file = tempfile::tempfile()?;
         let mut zip = ZipWriter::new(file);
         let deflate = SimpleFileOptions::default()
@@ -287,11 +311,11 @@ impl ArchiveWorker {
             .large_file(true)
             .compression_method(CompressionMethod::Stored);
         zip.start_file("export.json", deflate)?;
-        write_document(&self.pool, &self.sessions, user, &mut zip).await?;
+        write_document(&mut *conn, &self.sessions, user, &mut zip).await?;
         let mut rows=sqlx::query_as::<_,(Uuid,String,String,String,i64)>(
             "SELECT id,filename,uri,filemime,filesize FROM file_managed WHERE owner_id=$1 AND ($2::uuid
              IS NULL OR tenant_id=$2) ORDER BY id",
-        ).bind(user.id).bind(crate::tenant_scope::tenant()).fetch(&self.pool);
+        ).bind(user.id).bind(crate::tenant_scope::tenant()).fetch(&mut *conn);
         let document = zip.finish_into_readable()?;
         let mut zip = ZipWriter::new(tempfile::tempfile()?);
         let mut manifest = tempfile::tempfile()?;

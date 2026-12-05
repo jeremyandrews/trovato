@@ -385,7 +385,7 @@ fn the_profile_page_offers_the_download_and_states_the_exclusions() {
             "the page must say what is not in the export, got: {html}"
         );
         assert!(
-            html.contains("One download per hour"),
+            html.contains("One archive request per hour"),
             "the page must say the limit before someone hits it"
         );
 
@@ -533,6 +533,30 @@ async fn archive_round_trip(s3: bool) {
             .fetch_one(&app.db)
             .await
             .unwrap();
+    let cleanup_pool = app.db.clone();
+    let cleanup_store = storage.clone();
+    common::defer_cleanup(move || async move {
+        let parts = sqlx::query_scalar::<_, serde_json::Value>(
+            "SELECT parts FROM data_export_job WHERE id=$1",
+        )
+        .bind(id)
+        .fetch_optional(&cleanup_pool)
+        .await
+        .unwrap();
+        if let Some(parts) = parts {
+            for part in parts.as_array().unwrap() {
+                let uri = part["uri"].as_str().unwrap();
+                if cleanup_store.exists(uri).await.unwrap() {
+                    cleanup_store.delete(uri).await.unwrap();
+                }
+            }
+        }
+        sqlx::query("DELETE FROM mail_outbox WHERE dedupe_key=$1")
+            .bind(format!("data-export-{id}"))
+            .execute(&cleanup_pool)
+            .await
+            .unwrap();
+    });
     let worker = ArchiveWorker {
         pool: app.db.clone(),
         storage: storage.clone(),
@@ -556,13 +580,6 @@ async fn archive_round_trip(s3: bool) {
     let mut joined = Vec::new();
     for (index, part) in parts.iter().enumerate() {
         let uri = part["uri"].as_str().unwrap();
-        let cleanup_storage = storage.clone();
-        let cleanup_uri = uri.to_owned();
-        common::defer_cleanup(move || async move {
-            if cleanup_storage.exists(&cleanup_uri).await.unwrap() {
-                cleanup_storage.delete(&cleanup_uri).await.unwrap();
-            }
-        });
         let path = format!("/user/data-export/{id}/part/{}", index + 1);
         let req = || Request::get(&path).body(Body::empty()).unwrap();
         let response = app.request_with_cookies(req(), &owner.cookies).await;

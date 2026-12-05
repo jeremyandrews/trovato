@@ -206,8 +206,8 @@ impl SiteConfig {
     /// per blog theme key is read through this (the theme map reads every
     /// theme row in one query, `theme::choice::read_rows`, with the same
     /// rule).
-    pub async fn get_own_for_tenant(
-        pool: &PgPool,
+    pub async fn get_own_for_tenant<'e>(
+        pool: impl sqlx::PgExecutor<'e>,
         key: &str,
         tenant_id: uuid::Uuid,
     ) -> Result<Option<serde_json::Value>> {
@@ -412,8 +412,10 @@ impl SiteConfig {
     }
 
     /// Get the site name.
-    pub async fn site_name(pool: &PgPool) -> Result<String> {
-        let value = Self::get(pool, "site_name").await?;
+    pub async fn site_name<'e>(pool: impl sqlx::PgExecutor<'e>) -> Result<String> {
+        let value =
+            Self::get_own_for_tenant(pool, "site_name", crate::models::tenant::DEFAULT_TENANT_ID)
+                .await?;
         Ok(value
             .and_then(|v| v.as_str().map(String::from))
             .unwrap_or_else(|| "Trovato".to_string()))

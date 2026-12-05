@@ -1,24 +1,6 @@
-//! "Download my data": one JSON document holding everything the site keeps that
-//! is the account holder's own.
-//!
-//! # Why this exists at all
-//!
-//! For a site operated from the EU with open registration, GDPR article 15 gives a
-//! person the right to a copy of their data, and until now Trovato had no way to
-//! produce one. That is the legal reading; the practical one is that a person who
-//! cannot get their own writing back out of a site does not really have it.
-//!
-//! # What is in it, and what is deliberately not
-//!
-//! In: the profile fields, the roles held, every authored item with its fields and
-//! timestamps, every comment, and the metadata of active sessions.
-//!
-//! Not in: **anything the person merely looked at.** Trovato keeps no reading
-//! history to export, and the page says so rather than leaving the absence to be
-//! guessed at. Also not in: session tokens or credential material. A session's
-//! metadata answers "which of my devices are logged in"; the token would let
-//! whoever holds the file *be* those devices, which is the opposite of a privacy
-//! feature.
+//! Members request an archive of their profile, roles, authored items, comments,
+//! session metadata and uploaded files. The status page and every volume require
+//! the owning account's session. Session tokens and credentials stay private.
 //!
 //! A split ZIP gives the member a durable copy they can extract offline.
 //! A list of expiring links requires a live site until every file is fetched.
@@ -60,10 +42,12 @@ pub async fn export_my_data(State(state): State<AppState>, session: Session) -> 
         return response;
     }
 
-    let pool = state.db();
+    let Ok(mut conn) = state.db().acquire().await else {
+        return super::helpers::render_server_error("Failed to read account content.");
+    };
     let mut body = Vec::new();
     if let Err(e) = crate::services::data_export::write_document(
-        pool,
+        &mut conn,
         state.session_registry(),
         &user,
         &mut body,
