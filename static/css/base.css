@@ -1217,9 +1217,10 @@ form select:focus {
     display: none;
 }
 
-/* A File field's image is shown at its own size, never wider than the
-   column it sits in. */
-.field--file img {
+/* A File field's image, and the image of an item a reference field points
+   at, is shown at its own size, never wider than the column it sits in. */
+.field--file img,
+.field--record-reference img {
     max-width: 100%;
     height: auto;
 }

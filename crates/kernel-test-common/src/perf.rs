@@ -685,6 +685,31 @@ impl PerfSite {
         extra_query: bool,
     ) -> Visit {
         let _turn = self.one_at_a_time.lock().await;
+        self.visit_in_turn(page, visitor, caches, path, extra_query)
+            .await
+    }
+
+    /// The site to one test alone until the guard drops: no other test
+    /// visits, submits or writes meanwhile. For a test that adds content of a
+    /// shape the other pages do not expect (a type with a reference field
+    /// makes every item page look for referrers) and removes it before it
+    /// lets go. It visits through [`Alone::visit`].
+    pub async fn alone(&self) -> Alone<'_> {
+        Alone {
+            site: self,
+            _turn: self.one_at_a_time.lock().await,
+        }
+    }
+
+    /// [`Self::visit_with`] for a caller already holding the turn.
+    async fn visit_in_turn(
+        &self,
+        page: &str,
+        visitor: Visitor,
+        caches: Caches,
+        path: &str,
+        extra_query: bool,
+    ) -> Visit {
         match caches {
             Caches::Cold => self.make_cold().await,
             Caches::Warm => {
@@ -712,6 +737,21 @@ impl PerfSite {
             key,
             body,
         }
+    }
+}
+
+/// The performance site held by one test alone ([`PerfSite::alone`]).
+pub struct Alone<'a> {
+    site: &'a PerfSite,
+    _turn: tokio::sync::MutexGuard<'a, ()>,
+}
+
+impl Alone<'_> {
+    /// [`PerfSite::visit`], while this test holds the site alone.
+    pub async fn visit(&self, page: &str, visitor: Visitor, caches: Caches, path: &str) -> Visit {
+        self.site
+            .visit_in_turn(page, visitor, caches, path, false)
+            .await
     }
 }
 

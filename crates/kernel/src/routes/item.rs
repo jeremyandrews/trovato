@@ -550,10 +550,12 @@ async fn view_item(
         .map(|ct| ct.fields.clone())
         .unwrap_or_default();
 
-    // Resolve File fields to the files this viewer may fetch: one query for
-    // every file the item names, filtered by the rule `/files/{path}` applies.
-    // The rendered fields and the template's `referenced_files` both read it.
-    let page_files = resolve_page_files(&state, &user, &item.fields, &content_type_fields).await;
+    // Resolve the File and RecordReference fields once: the referenced items
+    // this viewer may view, and every file of the page and of those items the
+    // viewer may fetch, under the rule `/files/{path}` applies, in a fixed
+    // number of statements. The rendered fields, `referenced_files` and
+    // `referenced_items` all read it.
+    let page = resolve_page(&state, &user, &item.fields, &content_type_fields).await;
 
     // Render fields through filter pipeline
     let (mut children_html, page_stylesheets, page_root) = render_item_fields(
@@ -563,7 +565,7 @@ async fn view_item(
         &content_type_fields,
         &active_language,
         &item.title,
-        Some(&page_files),
+        Some(&page),
     )
     .await;
 
@@ -577,54 +579,9 @@ async fn view_item(
         .collect();
     children_html.push_str(&plugin_output);
 
-    // Resolve forward RecordReference fields to linked item titles/URLs
-    let mut referenced_items: std::collections::HashMap<String, Vec<serde_json::Value>> =
-        std::collections::HashMap::new();
-    if let Some(ct) = state.content_types().get(&item.item_type) {
-        for field_def in &ct.fields {
-            if matches!(
-                field_def.field_type,
-                trovato_sdk::types::FieldType::RecordReference(_)
-            ) && let Some(val) = item.fields.get(&field_def.field_name)
-            {
-                let ids: Vec<&str> = if let Some(s) = val.as_str() {
-                    vec![s]
-                } else if let Some(arr) = val.as_array() {
-                    arr.iter().filter_map(|v| v.as_str()).collect()
-                } else {
-                    vec![]
-                };
-                let mut refs = Vec::new();
-                for id_str in ids {
-                    // The viewer passed `check_access` for *this* item, which
-                    // says nothing about the items it points at: a reference to
-                    // a draft used to render that draft's title to anyone who
-                    // could see the referring page.
-                    if let Ok(ref_id) = id_str.parse::<Uuid>()
-                        && let Ok(Some(ref_item)) = state.items().load(ref_id).await
-                        && state
-                            .items()
-                            .check_access(&ref_item, "view", &user)
-                            .await
-                            .unwrap_or(false)
-                    {
-                        refs.push(serde_json::json!({
-                            "id": ref_item.id,
-                            "title": ref_item.title,
-                            "type": ref_item.item_type,
-                        }));
-                    }
-                }
-                if !refs.is_empty() {
-                    referenced_items.insert(field_def.field_name.clone(), refs);
-                }
-            }
-        }
-    }
-
     // The File field values as the template reads them, keyed by field name,
     // from the files resolved above.
-    let referenced_files = files_by_field(&item.fields, &content_type_fields, &page_files);
+    let referenced_files = files_by_field(&item.fields, &content_type_fields, &page.files);
 
     // Resolve CategoryReference fields to their tags: one query for the tags,
     // one recursive query for their ancestors, and the URL of the gather route
@@ -759,7 +716,7 @@ async fn view_item(
     {
         context.insert("author", &author);
     }
-    context.insert("referenced_items", &referenced_items);
+    context.insert("referenced_items", &page.references);
     context.insert("referenced_files", &referenced_files);
     context.insert("referenced_tags", &referenced_tags);
     context.insert("reverse_references", &reverse_references);
@@ -930,9 +887,9 @@ async fn view_item(
 /// page builder content. `language` is the language the page is rendered
 /// in: a Link to an item is shown at that language's alias when the target
 /// has one. `title` is the item's title, an image's alt text when its file
-/// record has none. `files` is every file the fields name that `viewer` may
-/// be served ([`resolve_page_files`]), when the caller has already resolved
-/// them; `None` resolves them here, in one lookup, and only when a File field
+/// record has none. `page` is what the File and RecordReference fields
+/// point at that `viewer` may see ([`resolve_page`]), when the caller has
+/// already resolved it; `None` resolves it here, and only when such a field
 /// has a value.
 pub(crate) async fn render_item_fields(
     state: &AppState,
@@ -941,23 +898,25 @@ pub(crate) async fn render_item_fields(
     content_type_fields: &[trovato_sdk::types::FieldDefinition],
     language: &str,
     title: &str,
-    files: Option<&PageFiles>,
+    page: Option<&PageResolution>,
 ) -> (String, Vec<String>, Option<serde_json::Value>) {
     let mut children_html = String::new();
     let mut stylesheets: Vec<String> = Vec::new();
     let mut page_root: Option<serde_json::Value> = None;
 
-    // Every file a File field in `fields` names, with the ones this viewer may
-    // not be served already left out, so a page with several files is one
-    // lookup, not one per file.
+    // Every file a File field in `fields` names and every item a
+    // RecordReference field names, with the ones this viewer may not see
+    // already left out, so a page with several is a fixed number of lookups,
+    // not one per value.
     let resolved;
-    let files = match files {
-        Some(files) => files,
+    let page = match page {
+        Some(page) => page,
         None => {
-            resolved = resolve_page_files(state, viewer, fields, content_type_fields).await;
+            resolved = resolve_page(state, viewer, fields, content_type_fields).await;
             &resolved
         }
     };
+    let files = &page.files;
 
     // Every `/item/<uuid>` a Link field in `fields` names, resolved to its
     // Live alias in one query, so a page with several links is not one round
@@ -1048,6 +1007,15 @@ pub(crate) async fn render_item_fields(
                         let rendered =
                             render_file_field(name, content_type_fields, value, files, title);
                         children_html.push_str(&rendered);
+                        continue;
+                    }
+                    trovato_sdk::types::FieldType::RecordReference(_) => {
+                        children_html.push_str(&render_reference_field(
+                            state,
+                            field_def,
+                            content_type_fields,
+                            &page.references,
+                        ));
                         continue;
                     }
                     trovato_sdk::types::FieldType::Telephone => {
@@ -1271,30 +1239,263 @@ pub(crate) async fn render_item_fields(
 /// ([`crate::content::ItemService::servable_files_by_id`]).
 pub(crate) type PageFiles = std::collections::HashMap<Uuid, serde_json::Value>;
 
-/// Resolve every file the File fields of `fields` name to the ones `viewer`
-/// may be served ([`PageFiles`]): only File fields are read, never the rest of
-/// the payload, and no query is made when no File field has a value,
-/// else one for the files and one for the items referencing them, the rule
-/// `/files/{path}` applies. A failed lookup is logged and resolves nothing, so
-/// the page renders without its files rather than failing.
-pub(crate) async fn resolve_page_files(
+/// The items a page's `RecordReference` fields point at, as the template
+/// reads them (`referenced_items`): keyed by field name, one entry per stored
+/// value the viewer may view, in the field's order, each
+/// `{id, title, type, url, files, image}`. `files` are the referenced item's
+/// own File field values the viewer may be served, each a [`PageFiles`] entry
+/// whose `alt` is the referenced item's `field_alt_text`, else the file's alt
+/// text, else the referenced item's title; `image` is the first of them that
+/// is an `image/*` file, or null. A field with no viewable target is left out.
+pub(crate) type ReferencedItems = std::collections::HashMap<String, Vec<serde_json::Value>>;
+
+/// What a page shows of the files and items its fields point at, resolved
+/// once ([`resolve_page`]): the rendered fields and the template both read it.
+#[derive(Debug, Default)]
+pub(crate) struct PageResolution {
+    /// Every file the page may show the viewer: its own File fields' files
+    /// and its referenced items' files.
+    pub files: PageFiles,
+    /// The `referenced_items` the template reads.
+    pub references: ReferencedItems,
+}
+
+/// Resolve what `fields` point at for `viewer` ([`PageResolution`]), in a
+/// fixed number of statements however many references or files there are:
+///
+/// - every item a `RecordReference` field names loads in one batch
+///   ([`crate::content::ItemService::load_many`], none when cached), and
+///   only the ones the viewer may view are kept, under the item access rule
+///   and with the fields the viewer may not view dropped, decided for the
+///   whole batch ([`crate::content::ItemService::filter_viewable`]);
+/// - the files of the page's File fields and of those items' File fields
+///   resolve together in one lookup through the rule `/files/{path}` applies
+///   ([`crate::content::ItemService::servable_files_by_id`]): a file the
+///   viewer may not be served is left out, for a referenced item exactly as
+///   for the page's own fields.
+///
+/// No query is made when no such field has a value. A failed lookup is
+/// logged and resolves nothing, so the page renders without it rather than
+/// failing.
+pub(crate) async fn resolve_page(
     state: &AppState,
     viewer: &UserContext,
     fields: &serde_json::Value,
     content_type_fields: &[trovato_sdk::types::FieldDefinition],
-) -> PageFiles {
-    let ids = crate::content::file_refs::file_field_ids_in(fields, content_type_fields);
-    if ids.is_empty() {
-        return PageFiles::new();
+) -> PageResolution {
+    // The stored ids of each RecordReference field, in field order.
+    let reference_fields: Vec<(String, Vec<Uuid>)> = content_type_fields
+        .iter()
+        .filter(|d| {
+            matches!(
+                d.field_type,
+                trovato_sdk::types::FieldType::RecordReference(_)
+            )
+        })
+        .filter_map(|d| {
+            let ids = crate::content::file_refs::uuid_values(fields.get(&d.field_name));
+            (!ids.is_empty()).then(|| (d.field_name.clone(), ids))
+        })
+        .collect();
+    let all_ids: Vec<Uuid> = reference_fields
+        .iter()
+        .flat_map(|(_, ids)| ids.iter().copied())
+        .collect();
+
+    // The referenced items the viewer may view. The viewer passed the access
+    // check for the page's own item, which says nothing about the items it
+    // points at: a reference to a draft must not show that draft.
+    let referenced: std::collections::HashMap<Uuid, crate::models::Item> = if all_ids.is_empty() {
+        std::collections::HashMap::new()
+    } else {
+        match state.items().load_many(&all_ids).await {
+            Ok(items) => state
+                .items()
+                .filter_viewable(items, viewer, "view")
+                .await
+                .into_iter()
+                .map(|item| (item.id, item))
+                .collect(),
+            Err(e) => {
+                tracing::warn!(error = %e, "failed to resolve reference fields");
+                std::collections::HashMap::new()
+            }
+        }
+    };
+
+    // The File field definitions of each referenced type, looked up once.
+    let mut definitions: std::collections::HashMap<
+        String,
+        Vec<trovato_sdk::types::FieldDefinition>,
+    > = std::collections::HashMap::new();
+    for item in referenced.values() {
+        if !definitions.contains_key(&item.item_type) {
+            let fields = state
+                .content_types()
+                .get(&item.item_type)
+                .map(|ct| ct.fields.clone())
+                .unwrap_or_default();
+            definitions.insert(item.item_type.clone(), fields);
+        }
     }
-    let storage = state.files().storage();
+
+    // One lookup for every file the page and its referenced items name.
+    let mut file_ids = crate::content::file_refs::file_field_ids_in(fields, content_type_fields);
+    for item in referenced.values() {
+        file_ids.extend(crate::content::file_refs::file_field_ids_in(
+            &item.fields,
+            &definitions[&item.item_type],
+        ));
+    }
+    file_ids.sort();
+    file_ids.dedup();
+    let files = if file_ids.is_empty() {
+        PageFiles::new()
+    } else {
+        let storage = state.files().storage();
+        state
+            .items()
+            .servable_files_by_id(&file_ids, |uri| storage.public_url(uri), viewer)
+            .await
+            .unwrap_or_else(|e| {
+                tracing::warn!(error = %e, "failed to resolve file fields");
+                PageFiles::new()
+            })
+    };
+
+    // Each viewable target's entry, built once however often it is named.
+    let entries: std::collections::HashMap<Uuid, serde_json::Value> = referenced
+        .values()
+        .map(|item| {
+            (
+                item.id,
+                referenced_item_entry(item, &definitions[&item.item_type], &files),
+            )
+        })
+        .collect();
+    let references = reference_fields
+        .into_iter()
+        .filter_map(|(field_name, ids)| {
+            let entries: Vec<serde_json::Value> = ids
+                .iter()
+                .filter_map(|id| entries.get(id).cloned())
+                .collect();
+            (!entries.is_empty()).then_some((field_name, entries))
+        })
+        .collect();
+
+    PageResolution { files, references }
+}
+
+/// One referenced item as the template reads it (see [`ReferencedItems`]):
+/// `{id, title, type, url, files, image}`, its files those of `files` its own
+/// File fields name, in field order.
+fn referenced_item_entry(
+    item: &crate::models::Item,
+    definitions: &[trovato_sdk::types::FieldDefinition],
+    files: &PageFiles,
+) -> serde_json::Value {
+    // The media item's own alt text, which its editors keep, before the file
+    // record's, before the title.
+    let item_alt = item
+        .fields
+        .get("field_alt_text")
+        .and_then(|v| {
+            v.as_str()
+                .or_else(|| v.get("value").and_then(|v| v.as_str()))
+        })
+        .map(str::trim)
+        .filter(|a| !a.is_empty());
+    let entries: Vec<serde_json::Value> = definitions
+        .iter()
+        .filter(|d| matches!(d.field_type, trovato_sdk::types::FieldType::File))
+        .flat_map(|d| crate::content::file_refs::file_field_ids(item.fields.get(&d.field_name)))
+        .filter_map(|id| files.get(&id).cloned())
+        .map(|mut file| {
+            let file_alt = file
+                .get("alt")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|a| !a.is_empty())
+                .map(str::to_string);
+            let alt = item_alt
+                .map(str::to_string)
+                .or(file_alt)
+                .unwrap_or_else(|| item.title.clone());
+            if let Some(obj) = file.as_object_mut() {
+                obj.insert("alt".to_string(), serde_json::Value::String(alt));
+            }
+            file
+        })
+        .collect();
+    let image = entries
+        .iter()
+        .find(|f| {
+            f.get("mime")
+                .and_then(|m| m.as_str())
+                .is_some_and(|m| m.starts_with("image/"))
+        })
+        .cloned()
+        .unwrap_or(serde_json::Value::Null);
+    serde_json::json!({
+        "id": item.id,
+        "title": item.title,
+        "type": item.item_type,
+        "url": format!("/item/{}", item.id),
+        "files": entries,
+        "image": image,
+    })
+}
+
+/// The HTML a `RecordReference` field renders as, through the theme's
+/// `elements/field--record-reference--<field>` or
+/// `elements/field--record-reference` template: each target the viewer may
+/// view ([`ReferencedItems`]), an image media item as its image, in the
+/// image style the field's `settings.image_style` names, else the original.
+/// Empty when the field has no viewable target, or the template fails (the
+/// failure is logged).
+fn render_reference_field(
+    state: &AppState,
+    field_def: &trovato_sdk::types::FieldDefinition,
+    content_type_fields: &[trovato_sdk::types::FieldDefinition],
+    references: &ReferencedItems,
+) -> String {
+    let Some(refs) = references.get(&field_def.field_name) else {
+        return String::new();
+    };
+    let name = &field_def.field_name;
+    let safe_name: String = name
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .collect();
+    let suggestions = [
+        format!("elements/field--record-reference--{safe_name}"),
+        "elements/field--record-reference".to_string(),
+    ];
+    let suggestion_refs: Vec<&str> = suggestions.iter().map(String::as_str).collect();
+    let Some(template) = state.theme().resolve_template(&suggestion_refs) else {
+        return String::new();
+    };
+    let image_style = field_def
+        .settings
+        .get("image_style")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let mut context = tera::Context::new();
+    context.insert("field_name", name);
+    context.insert(
+        "label",
+        &crate::content::revision_compare::field_label(content_type_fields, name),
+    );
+    context.insert("refs", refs);
+    context.insert("image_style", image_style);
     state
-        .items()
-        .servable_files_by_id(&ids, |uri| storage.public_url(uri), viewer)
-        .await
+        .theme()
+        .tera()
+        .render(&template, &context)
         .unwrap_or_else(|e| {
-            tracing::warn!(error = %e, "failed to resolve file fields");
-            PageFiles::new()
+            tracing::warn!(field = %name, error = %e, "failed to render a reference field");
+            String::new()
         })
 }
 
@@ -3425,8 +3626,79 @@ mod api_gate_tests {
 
 #[cfg(test)]
 mod tests {
-    use super::{human_size, render_file_field, render_file_value, render_telephone_value};
+    use super::{
+        PageFiles, human_size, referenced_item_entry, render_file_field, render_file_value,
+        render_telephone_value,
+    };
     use serde_json::json;
+    use uuid::Uuid;
+
+    fn media(title: &str, fields: serde_json::Value) -> crate::models::Item {
+        crate::models::Item {
+            id: Uuid::nil(),
+            current_revision_id: None,
+            item_type: "media".to_string(),
+            title: title.to_string(),
+            author_id: Uuid::nil(),
+            status: 1,
+            created: 0,
+            changed: 0,
+            promote: 0,
+            sticky: 0,
+            fields,
+            stage_id: Uuid::nil(),
+            language: "en".to_string(),
+            item_group_id: Uuid::nil(),
+            retention_days: None,
+            comment_mode: None,
+        }
+    }
+
+    fn media_fields() -> Vec<trovato_sdk::types::FieldDefinition> {
+        vec![trovato_sdk::types::FieldDefinition::new(
+            "field_file",
+            trovato_sdk::types::FieldType::File,
+        )]
+    }
+
+    fn file(id: Uuid, mime: &str, alt: Option<&str>) -> serde_json::Value {
+        json!({"id": id, "url": "/files/a.png", "path": "a.png", "mime": mime, "alt": alt})
+    }
+
+    #[test]
+    fn a_referenced_image_takes_the_media_alt_then_the_file_alt_then_the_title() {
+        let id = Uuid::now_v7();
+        let files: PageFiles = [(id, file(id, "image/png", Some("File alt")))].into();
+        let value = json!({"field_file": id.to_string(), "field_alt_text": "Media alt"});
+        let entry = referenced_item_entry(&media("Title", value), &media_fields(), &files);
+        assert_eq!(entry["image"]["alt"], "Media alt");
+        assert_eq!(entry["files"][0]["alt"], "Media alt");
+        assert_eq!(entry["url"], format!("/item/{}", Uuid::nil()));
+
+        let value = json!({"field_file": id.to_string(), "field_alt_text": " "});
+        let entry = referenced_item_entry(&media("Title", value), &media_fields(), &files);
+        assert_eq!(entry["image"]["alt"], "File alt");
+
+        let files: PageFiles = [(id, file(id, "image/png", None))].into();
+        let value = json!({"field_file": id.to_string()});
+        let entry = referenced_item_entry(&media("Title", value), &media_fields(), &files);
+        assert_eq!(entry["image"]["alt"], "Title");
+    }
+
+    #[test]
+    fn a_file_the_viewer_may_not_be_served_is_not_in_the_entry() {
+        // `files` holds only what the viewer may be served: a file missing
+        // from it is in neither `files` nor `image`.
+        let served = Uuid::now_v7();
+        let refused = Uuid::now_v7();
+        let files: PageFiles = [(served, file(served, "application/pdf", None))].into();
+        let value = json!({"field_file": [refused.to_string(), served.to_string()]});
+        let entry = referenced_item_entry(&media("Title", value), &media_fields(), &files);
+        assert_eq!(entry["files"].as_array().map(Vec::len), Some(1));
+        assert_eq!(entry["files"][0]["id"], json!(served));
+        assert!(entry["image"].is_null(), "a PDF is no image");
+        assert!(!entry.to_string().contains(&refused.to_string()));
+    }
 
     #[test]
     fn a_telephone_dials_its_e164_form_when_it_has_one() {

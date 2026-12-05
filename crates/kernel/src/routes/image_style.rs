@@ -55,7 +55,7 @@ fn validate_image_path(path: &str) -> bool {
 
 /// Whether `name` can be an image style's machine name: ASCII letters, digits,
 /// `_` and `-`, nothing else (no `/`, `\`, `.` or `%`).
-fn is_style_name(name: &str) -> bool {
+pub(crate) fn is_style_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 64
         && name

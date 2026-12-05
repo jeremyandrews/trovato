@@ -613,12 +613,15 @@ pub struct RowFile {
 }
 
 impl ManagedFileRefs {
-    /// The file as a template reads it: `{id, url, filename, mime, size,
-    /// alt}`, `size` in bytes.
+    /// The file as a template reads it: `{id, url, path, filename, mime,
+    /// size, alt}`, `size` in bytes. `path` is the file's place in the file
+    /// store (its URI after `local://`), what `/files/styles/<style>/<path>`
+    /// and the `image_style_url` template function name a derivative by.
     fn entry(&self, public_url: impl Fn(&str) -> String) -> serde_json::Value {
         serde_json::json!({
             "id": self.id,
             "url": public_url(&self.uri),
+            "path": self.uri.strip_prefix("local://"),
             "filename": self.filename,
             "mime": self.filemime,
             "size": self.filesize,
@@ -1366,6 +1369,39 @@ impl ItemService {
         crate::edge_cache::tags::record_item(id);
 
         Ok(Some(item))
+    }
+
+    /// Load every item `ids` names, in the order of `ids`, a repeated id
+    /// once: [`Self::load`] for a batch. The ones in the item cache cost no
+    /// query and the rest load in one, which fills the cache, so a page
+    /// pointing at many items pays one statement cold and none warm, however
+    /// many it points at. An id naming no item, or another blog's item, is
+    /// left out. Access is the caller's to decide.
+    pub async fn load_many(&self, ids: &[Uuid]) -> Result<Vec<Item>> {
+        let mut seen: std::collections::HashSet<Uuid> = std::collections::HashSet::new();
+        let unique: Vec<Uuid> = ids.iter().copied().filter(|id| seen.insert(*id)).collect();
+        let mut found: HashMap<Uuid, Item> = HashMap::new();
+        let mut missing = Vec::new();
+        for id in &unique {
+            match self.cached_item(*id) {
+                Some(Some(item)) => {
+                    found.insert(*id, item);
+                }
+                Some(None) => {}
+                None => missing.push(*id),
+            }
+        }
+        for (item, tenant) in Item::find_by_ids_with_tenant(&self.inner.pool, &missing).await? {
+            self.inner.cache.insert(item.id, (item.clone(), tenant));
+            if crate::tenant_scope::admits(tenant) {
+                found.insert(item.id, item);
+            }
+        }
+        Ok(unique
+            .into_iter()
+            .filter_map(|id| found.remove(&id))
+            .inspect(|item| crate::edge_cache::tags::record_item(item.id))
+            .collect())
     }
 
     /// Put `stage`'s pending revision of `item` (B441) over it: its title,
@@ -2583,12 +2619,13 @@ impl ItemService {
         let mut item_ids: Vec<Uuid> = files.iter().flat_map(|f| f.item_ids.clone()).collect();
         item_ids.sort();
         item_ids.dedup();
-        let mut viewable = std::collections::HashSet::new();
-        for item in Item::find_by_ids(&self.inner.pool, &item_ids).await? {
-            if self.check_access(&item, "view", viewer).await? {
-                viewable.insert(item.id);
-            }
-        }
+        let items = Item::find_by_ids(&self.inner.pool, &item_ids).await?;
+        let allowed = self.access_batch(&items, "view", viewer).await;
+        let viewable: std::collections::HashSet<Uuid> = items
+            .iter()
+            .zip(allowed)
+            .filter_map(|(item, allowed)| allowed.then_some(item.id))
+            .collect();
         Ok(files
             .iter()
             .filter(|f| {
@@ -3937,6 +3974,85 @@ impl ItemService {
         self.filter_visible_fields(&mut visible, user, operation)
             .await;
         visible
+    }
+
+    /// The items of `candidates` that `user` may `operation`, in their order,
+    /// each cut to the fields `user` may `operation`: the rule of
+    /// [`Self::filter_page_for_view`], decided for the whole batch in a fixed
+    /// number of statements however many candidates there are
+    /// ([`Self::access_batch`]). For a page resolving the items its fields
+    /// point at.
+    pub async fn filter_viewable(
+        &self,
+        candidates: Vec<Item>,
+        user: &UserContext,
+        operation: &str,
+    ) -> Vec<Item> {
+        let allowed = self.access_batch(&candidates, operation, user).await;
+        let mut visible: Vec<Item> = candidates
+            .into_iter()
+            .zip(allowed)
+            .filter_map(|(item, allowed)| allowed.then_some(item))
+            .collect();
+        self.filter_visible_fields(&mut visible, user, operation)
+            .await;
+        visible
+    }
+
+    /// Whether `user` may `operation` each of `items`, in their order: the
+    /// decision [`Self::check_access`] makes, with the facts that cost reads
+    /// read once for the batch. The stages are read once when more than one
+    /// item is off Live (one item off Live reads its own stage, as a single
+    /// check does), and the group facts of every item in at most one query.
+    /// A decision that cannot be made denies, as `check_access`'s callers do.
+    pub async fn access_batch(
+        &self,
+        items: &[Item],
+        operation: &str,
+        user: &UserContext,
+    ) -> Vec<bool> {
+        if items.is_empty() {
+            return Vec::new();
+        }
+        let off_live = items
+            .iter()
+            .filter(|item| item.stage_id != LIVE_STAGE_ID)
+            .count();
+        let stages = if off_live > 1 && !(user.is_admin() || user.is_background()) {
+            match self.stage_view().await {
+                Ok(view) => Some(view),
+                Err(e) => {
+                    // Each check then reads its own stage, as a single one does.
+                    warn!(error = %e, "stages could not be read for a batch");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let refs: Vec<&Item> = items.iter().collect();
+        let groups = match self.inner.pool.acquire().await {
+            Ok(mut conn) => {
+                self.group_prefetch_of(&mut conn, &refs, operation, user)
+                    .await
+            }
+            Err(e) => {
+                warn!(error = %e, "no connection for group facts; denying grouped items");
+                GroupPrefetch::Failed
+            }
+        };
+        let mut allowed = Vec::with_capacity(items.len());
+        for item in items {
+            let decision = self
+                .gather_access_facts(item, operation, user, Some(&groups), stages.as_deref())
+                .await
+                .map(|facts| crate::access::decide_item_access(&facts).allowed);
+            allowed.push(decision.unwrap_or_else(|e| {
+                warn!(item_id = %item.id, error = %e, "access check failed, denying");
+                false
+            }));
+        }
+        allowed
     }
 
     /// Check a retrieval batch before using its contents for a provider request.
