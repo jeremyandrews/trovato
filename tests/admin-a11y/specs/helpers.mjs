@@ -32,8 +32,10 @@ export async function expectNoPageScroll(page) {
 
 /**
  * Give the first item the front page lists a URL alias through the admin edit
- * form, run `body({ id, title, alias })`, and take the alias off again. The
- * seeded site has no item aliases, so a check of alias links needs one.
+ * form, run `body({ id, title, alias, visitor })`, and take the alias off
+ * again. `visitor` is a page in a fresh signed-out context, so checks of the
+ * public pages see what an anonymous visitor sees. The seeded site has no
+ * item aliases, so a check of alias links needs one.
  */
 export async function withAliasedItem(page, alias, body) {
   await page.goto('/');
@@ -46,10 +48,14 @@ export async function withAliasedItem(page, alias, body) {
     await page.fill('#url_alias', value);
     await Promise.all([page.waitForURL((u) => !u.pathname.endsWith('/edit')), page.click('form [type=submit]#op')]);
   };
+  const origin = new URL(page.url()).origin;
   await setAlias(alias);
+  const context = await page.context().browser().newContext({ baseURL: origin, storageState: { cookies: [], origins: [] } });
+  const visitor = await context.newPage();
   try {
-    await body({ id, title, alias });
+    await body({ id, title, alias, visitor });
   } finally {
+    await context.close();
     await setAlias('');
   }
 }

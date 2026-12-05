@@ -281,7 +281,6 @@ impl GatherExtensionRegistry {
                     "plugin '{}': relationship '{}' references unknown handler '{}'",
                     plugin_name, rel.name, rel.handler
                 ));
-                continue;
             }
 
             for sort in decl.sorts {
