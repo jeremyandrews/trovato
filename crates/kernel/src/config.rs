@@ -230,6 +230,8 @@ impl crate::plugin::PluginConfig {
                     lim_defaults.background_wallclock_ceiling_secs,
                 ),
             },
+            // Set from `RuntimeConfig` by `AppState::new`, not read here.
+            compilation_cache_dir: None,
         }
     }
 }

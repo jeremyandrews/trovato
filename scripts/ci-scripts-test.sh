@@ -270,6 +270,22 @@ LIST="$WORK/empty.list" expect "bundle: a listing of no tests fails the shard" 1
 sed 's/"name": "mcp_test"/"name": "ci_shard_bundle"/' "$WORK/bundle.json" > "$WORK/reserved.json"
 META="$WORK/reserved.json" expect "bundle: another package's target named ci_shard_bundle is refused" 1 bshard
 if grep -qF "trovato-mcp ci_shard_bundle" "$WORK/out" && ! grep -q "cargo test" "$WORK/bundle.log"; then pass "bundle: by name, before anything builds"; else fail "bundle: by name, before anything builds"; sed 's/^/     /' "$WORK/out"; fi
+# PLAN_FILE (what scripts/test-all.sh asks the partition through): the lanes
+# together hold every target exactly once, and nothing is built.
+cat > "$WORK/plan.json" <<'EOF'
+{"packages": [
+  {"name": "a", "targets": [{"name": "t1_test", "kind": ["test"]}, {"name": "t2_test", "kind": ["test"]}, {"name": "cluster_test", "kind": ["test"]}]},
+  {"name": "b", "targets": [{"name": "t3_test", "kind": ["test"]}, {"name": "lib_b", "kind": ["lib"]}]}
+]}
+EOF
+for lane in 1 2; do
+  PLAN_FILE="$WORK/plan$lane.txt" PATH="$WORK/bin:$PATH" FAKE_METADATA="$WORK/plan.json" SHARD=$lane TOTAL_SHARDS=2 "$ROOT/scripts/ci-test-shard.sh" > "$WORK/out" 2>&1 || true
+done
+if [ "$(cat "$WORK/plan1.txt" "$WORK/plan2.txt" | sort | tr '\n' ' ')" = "a t1_test a t2_test b t3_test " ]; then
+  pass "shard: PLAN_FILE lanes hold every target once, and leave cluster_test out"
+else
+  fail "shard: PLAN_FILE lanes hold every target once, and leave cluster_test out"; cat "$WORK/plan1.txt" "$WORK/plan2.txt"
+fi
 
 # ── ci-time-budgets.sh ───────────────────────────────────────────────────────
 
