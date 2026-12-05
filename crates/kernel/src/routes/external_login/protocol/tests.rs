@@ -88,7 +88,18 @@ async fn verifies_provider_tokens_and_refreshes_unknown_keys() {
     let server = tokio::spawn(async move {
         axum::serve(socket, app).await.expect("mock provider");
     });
-    let http = client().expect("HTTP client");
+    for suffix in [
+        "",
+        "/.well-known/openid-configuration",
+        "/authorize",
+        "/keys",
+        "/token",
+        "/user",
+    ] {
+        crate::host::allow_loopback_http_for_tests(&format!("{issuer}{suffix}"));
+    }
+    let allow = crate::host::http::PluginHttpAllowRuntime::empty();
+    let http = Transport(&allow);
     let mut p = Provider {
         kind: "oidc".into(),
         issuer,

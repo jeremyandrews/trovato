@@ -2138,4 +2138,5 @@ not now works for administrators without changes.
 Enable `trovato_oidc_login` to offer external login alongside local sign in.
 The plugin creates its identity link table when enabled. Each provider starts
 disabled and email linking requires an explicit trust setting. Client secrets
-are resolved from the server environment. See [External login](docs/external-login.md).
+are resolved from the server environment. Set `COOKIE_SAME_SITE=lax` for the
+return from the provider. See [External login](docs/external-login.md).

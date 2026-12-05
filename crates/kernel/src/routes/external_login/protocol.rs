@@ -5,7 +5,7 @@ use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use jsonwebtoken::{Algorithm, DecodingKey, Validation, decode, decode_header, jwk::JwkSet};
 use moka::future::Cache;
-use reqwest::{Client, Response, Url};
+use reqwest::{Response, Url};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -61,33 +61,36 @@ static KEYS: LazyLock<Cache<String, JwkSet>> = LazyLock::new(|| {
         .build()
 });
 
-pub(super) fn client() -> Result<Client> {
-    Ok(crate::host::http::hardened_outbound_builder()
-        .no_proxy()
-        .use_rustls_tls()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(15))
-        .user_agent("Trovato external login")
-        .build()?)
+pub(super) struct Transport<'a>(pub &'a crate::host::http::PluginHttpAllowRuntime);
+
+impl Transport<'_> {
+    fn request(&self, method: reqwest::Method, url: Url) -> Result<reqwest::RequestBuilder> {
+        let client = self
+            .0
+            .external_login_builder(&url)?
+            .no_proxy()
+            .use_rustls_tls()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(15))
+            .user_agent("Trovato external login")
+            .build()?;
+        Ok(client.request(method, url))
+    }
+
+    fn get(&self, url: Url) -> Result<reqwest::RequestBuilder> {
+        self.request(reqwest::Method::GET, url)
+    }
+    fn post(&self, url: Url) -> Result<reqwest::RequestBuilder> {
+        self.request(reqwest::Method::POST, url)
+    }
 }
 
 fn endpoint(value: &str) -> Result<Url> {
     let url = Url::parse(value)?;
-    let secure = url.scheme() == "https"
-        || (cfg!(test) && url.scheme() == "http" && url.host_str() == Some("127.0.0.1"));
+    let secure = url.scheme() == "https" || crate::host::http::loopback_allowed_for_tests(value);
     ensure!(
         secure && url.username().is_empty() && url.password().is_none() && url.fragment().is_none(),
         "invalid endpoint"
-    );
-    let blocked = match url.host() {
-        Some(url::Host::Ipv4(ip)) => crate::net_policy::is_disallowed_ip(ip.into()),
-        Some(url::Host::Ipv6(ip)) => crate::net_policy::is_disallowed_ip(ip.into()),
-        Some(url::Host::Domain(_)) => false,
-        None => true,
-    };
-    ensure!(
-        !blocked || (cfg!(test) && url.host_str() == Some("127.0.0.1")),
-        "invalid endpoint address"
     );
     Ok(url)
 }
@@ -106,7 +109,7 @@ async fn read<T: DeserializeOwned>(mut response: Response) -> Result<T> {
 }
 
 impl Provider {
-    pub(super) async fn endpoints(&self, http: &Client) -> Result<Endpoints> {
+    pub(super) async fn endpoints(&self, http: &Transport<'_>) -> Result<Endpoints> {
         ensure!(
             self.enabled && !self.client_id.is_empty(),
             "provider disabled or incomplete"
@@ -120,7 +123,7 @@ impl Provider {
                     self.issuer.trim_end_matches('/')
                 );
                 let metadata: Endpoints =
-                    read(http.get(endpoint(&discovery)?).send().await?).await?;
+                    read(http.get(endpoint(&discovery)?)?.send().await?).await?;
                 ensure!(metadata.issuer == self.issuer, "issuer mismatch");
                 endpoint(&metadata.jwks_uri)?;
                 endpoint(&metadata.token_endpoint)?;
@@ -170,7 +173,7 @@ impl Provider {
 
     pub(super) async fn exchange(
         &self,
-        http: &Client,
+        http: &Transport<'_>,
         endpoints: &Endpoints,
         callback: &str,
         code: &str,
@@ -185,7 +188,7 @@ impl Provider {
             ("client_id", &self.client_id),
         ];
         let mut request = http
-            .post(endpoint(&endpoints.token_endpoint)?)
+            .post(endpoint(&endpoints.token_endpoint)?)?
             .header("Accept", "application/json");
         let secret;
         if !self.secret_env.is_empty() {
@@ -221,7 +224,7 @@ impl Provider {
             let mut keys = KEYS.get(&endpoints.jwks_uri).await;
             if keys.as_ref().and_then(|set| set.find(&kid)).is_none() {
                 let fetched: JwkSet =
-                    read(http.get(endpoint(&endpoints.jwks_uri)?).send().await?).await?;
+                    read(http.get(endpoint(&endpoints.jwks_uri)?)?.send().await?).await?;
                 KEYS.insert(endpoints.jwks_uri.clone(), fetched.clone())
                     .await;
                 keys = Some(fetched);
@@ -295,7 +298,7 @@ impl Provider {
                 .as_str()
                 .context("missing access token")?;
             let claims: Value = read(
-                http.get(endpoint(&self.userinfo_url)?)
+                http.get(endpoint(&self.userinfo_url)?)?
                     .bearer_auth(token)
                     .send()
                     .await?,

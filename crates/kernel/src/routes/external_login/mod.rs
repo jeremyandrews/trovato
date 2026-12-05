@@ -91,8 +91,16 @@ pub(super) async fn buttons(state: &AppState) -> Result<Vec<Button>> {
     if !state.is_plugin_enabled("trovato_oidc_login") {
         return Ok(Vec::new());
     }
-    let rows = sqlx::query_as::<_,(String,serde_json::Value)>("SELECT DISTINCT ON (key) key,value FROM site_config WHERE starts_with(key,$1) AND tenant_id IN ($2,$3) ORDER BY key, (tenant_id=$2) DESC")
-        .bind(PREFIX).bind(write_tenant()).bind(crate::models::tenant::DEFAULT_TENANT_ID).fetch_all(state.db()).await?;
+    let rows = sqlx::query_as::<_, (String, serde_json::Value)>(
+        "SELECT DISTINCT ON (key) key, value FROM site_config
+         WHERE starts_with(key, $1) AND tenant_id IN ($2, $3)
+         ORDER BY key, (tenant_id = $2) DESC",
+    )
+    .bind(PREFIX)
+    .bind(write_tenant())
+    .bind(crate::models::tenant::DEFAULT_TENANT_ID)
+    .fetch_all(state.db())
+    .await?;
     let mut buttons = Vec::new();
     for (name, value) in rows {
         let key = name.trim_start_matches(PREFIX);
@@ -142,9 +150,12 @@ async fn start(
     State(state): State<AppState>,
     session: Session,
     Path(key): Path<String>,
-    Query(query): Query<super::auth::LoginQuery>,
+    query: Result<Query<super::auth::LoginQuery>, axum::extract::rejection::QueryRejection>,
     Extension(ip): Extension<ClientIp>,
 ) -> Response {
+    let Ok(Query(query)) = query else {
+        return failure(&state, &ip.0).await;
+    };
     match begin(&state, &session, key, query.destination, None, &ip.0).await {
         Ok(url) => Redirect::to(&url).into_response(),
         Err(_) => failure(&state, &ip.0).await,
@@ -171,7 +182,9 @@ async fn begin(
         "locked"
     );
     let (provider, config_hash) = config(state, &key).await?;
-    let endpoints = provider.endpoints(&protocol::client()?).await?;
+    let endpoints = provider
+        .endpoints(&protocol::Transport(&state.tap_services().http_allow))
+        .await?;
     let callback = format!(
         "{}/user/external/{key}/callback",
         state.base_url().trim_end_matches('/')
@@ -220,9 +233,12 @@ async fn callback(
     State(state): State<AppState>,
     session: Session,
     Path(key): Path<String>,
-    Query(query): Query<Callback>,
+    query: Result<Query<Callback>, axum::extract::rejection::QueryRejection>,
     Extension(ip): Extension<ClientIp>,
 ) -> Response {
+    let Ok(Query(query)) = query else {
+        return failure(&state, &ip.0).await;
+    };
     match finish(&state, &session, &key, query, &ip.0).await {
         Ok(path) => Redirect::to(&path).into_response(),
         Err(_) => failure(&state, &ip.0).await,
@@ -286,7 +302,7 @@ async fn finish(
     ensure!(hash == pending.config_hash, "provider changed");
     let identity = provider
         .exchange(
-            &protocol::client()?,
+            &protocol::Transport(&state.tap_services().http_allow),
             &pending.endpoints,
             &pending.callback,
             &query.code,
@@ -294,12 +310,26 @@ async fn finish(
             &pending.nonce,
         )
         .await?;
-    let linked: Option<Uuid> = sqlx::query_scalar("SELECT user_id FROM external_identity WHERE tenant_id=$1 AND provider=$2 AND issuer=$3 AND subject=$4")
-        .bind(write_tenant()).bind(key).bind(&identity.issuer).bind(&identity.subject).fetch_optional(state.db()).await?;
     if let Some(user) = current {
-        link(state, key, &identity, user).await?;
+        ensure!(
+            super::helpers::session_user(state, session)
+                .await
+                .is_some_and(|u| u.id == user),
+            "account unavailable"
+        );
+        link(state, key, &identity, user, None).await?;
         return Ok("/user/linked-accounts".into());
     }
+    let linked: Option<Uuid> = sqlx::query_scalar(
+        "SELECT user_id FROM external_identity
+         WHERE tenant_id=$1 AND provider=$2 AND issuer=$3 AND subject=$4",
+    )
+    .bind(write_tenant())
+    .bind(key)
+    .bind(&identity.issuer)
+    .bind(&identity.subject)
+    .fetch_optional(state.db())
+    .await?;
     let matched = if linked.is_none() && identity.verified && !identity.email.is_empty() {
         let ids = sqlx::query_scalar::<_, Uuid>(
             "SELECT id FROM users WHERE lower(mail)=lower($1) LIMIT 2",
@@ -330,7 +360,14 @@ async fn finish(
             "account unavailable"
         );
         if linked.is_none() || identity.refresh_ciphertext.is_some() {
-            link(state, key, &identity, id).await?;
+            link(
+                state,
+                key,
+                &identity,
+                id,
+                linked.is_none().then_some(identity.email.as_str()),
+            )
+            .await?;
         }
         setup_session(session, id, false)
             .await
@@ -378,9 +415,31 @@ async fn finish(
     Ok(path.into())
 }
 
-async fn link(state: &AppState, key: &str, identity: &Identity, id: Uuid) -> Result<()> {
-    let owner: Option<Uuid> = sqlx::query_scalar("INSERT INTO external_identity (tenant_id,provider,issuer,subject,user_id,refresh_ciphertext) VALUES ($1,$2,$3,$4,$5,$6) ON CONFLICT (tenant_id,provider,issuer,subject) DO UPDATE SET refresh_ciphertext=COALESCE(EXCLUDED.refresh_ciphertext,external_identity.refresh_ciphertext) WHERE external_identity.user_id=EXCLUDED.user_id RETURNING user_id")
-        .bind(write_tenant()).bind(key).bind(&identity.issuer).bind(&identity.subject).bind(id).bind(&identity.refresh_ciphertext).fetch_optional(state.db()).await?;
+async fn link(
+    state: &AppState,
+    key: &str,
+    identity: &Identity,
+    id: Uuid,
+    matching_email: Option<&str>,
+) -> Result<()> {
+    let owner: Option<Uuid> = sqlx::query_scalar(
+        "INSERT INTO external_identity (tenant_id, provider, issuer, subject, user_id, refresh_ciphertext)
+         SELECT $1, $2, $3, $4, id, $6 FROM users
+         WHERE id = $5 AND ($7::text IS NULL OR (lower(mail) = lower($7) AND status = 1))
+         ON CONFLICT (tenant_id, provider, issuer, subject) DO UPDATE
+         SET refresh_ciphertext = COALESCE(EXCLUDED.refresh_ciphertext, external_identity.refresh_ciphertext)
+         WHERE external_identity.user_id = EXCLUDED.user_id
+         RETURNING user_id",
+    )
+    .bind(write_tenant())
+    .bind(key)
+    .bind(&identity.issuer)
+    .bind(&identity.subject)
+    .bind(id)
+    .bind(&identity.refresh_ciphertext)
+    .bind(matching_email)
+    .fetch_optional(state.db())
+    .await?;
     ensure!(owner == Some(id), "identity already linked");
     Ok(())
 }
@@ -416,7 +475,7 @@ pub(super) async fn complete_local(
         config(state, &p.provider).await?.1 == p.config_hash,
         "provider changed"
     );
-    link(state, &p.provider, &p.identity, id).await?;
+    link(state, &p.provider, &p.identity, id, None).await?;
     Ok(Some(p.destination))
 }
 
@@ -439,7 +498,19 @@ pub(crate) const ACCOUNT_ROUTES: &[AccountRoute] = &[
 ];
 
 pub(crate) fn router() -> Router<AppState> {
-    super::account::serve(Router::new(), ACCOUNT_ROUTES)
+    super::account::serve(Router::new(), ACCOUNT_ROUTES).route_layer(
+        axum::middleware::map_response(|response: Response| async move {
+            use axum::http::header::{CACHE_CONTROL, REFERRER_POLICY};
+            (
+                [
+                    (CACHE_CONTROL, "no-store"),
+                    (REFERRER_POLICY, "no-referrer"),
+                ],
+                response,
+            )
+                .into_response()
+        }),
+    )
 }
 
 #[cfg(test)]

@@ -3,7 +3,7 @@
 Install and enable `trovato_oidc_login`. Set the public site URL to the
 HTTPS address visitors use. The provider sends the browser back to
 `https://YOUR_SITE/user/external/PROVIDER/callback`. Register this exact
-address with the provider. Keep a working local administrator account during setup.
+address with the provider. Set `COOKIE_SAME_SITE=lax` and restart the kernel so the browser sends its session cookie on the provider’s top level callback. Keep a working local administrator account during setup.
 
 Visit `/admin/config/external-login` as an administrator with the
 **Configure external login providers** permission. Choose a preset. For a
@@ -37,7 +37,7 @@ must match the discovery document exactly. [Keycloak administration guide](https
 
 The Microsoft preset takes a tenant specific issuer. Replace the tenant
 placeholder before enabling it. The GitLab preset uses `https://gitlab.com`.
-For self hosted GitLab, enter its public HTTPS issuer. Linked accounts use the
+For self hosted GitLab, enter its HTTPS issuer. If the server is on a private network, add its hostname and port to the operator setting, for example `PLUGIN_HTTP_PRIVATE_ALLOW=trovato_oidc_login@gitlab.example.org:443`. Linked accounts use the
 subject, so changing a GitLab username preserves the link.
 
 GitHub, LinkedIn and Facebook presets use explicit OAuth2 endpoints. For a

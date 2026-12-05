@@ -154,3 +154,177 @@ fn external_account_pages_consume_state_and_preserve_the_last_method() {
         assert_eq!(count, 1);
     });
 }
+
+/// The provider returns precisely the signed assertion prepared for the browser's
+/// authorization request, after checking the matching PKCE verifier.
+#[derive(Clone)]
+struct MockProvider {
+    issuer: String,
+    public: String,
+    response: std::sync::Arc<std::sync::Mutex<(String, String)>>,
+}
+
+#[test]
+fn oidc_callback_matches_verified_email_and_rotates_the_login_session() {
+    run_test(async {
+        use axum::{
+            Form, Json, Router,
+            extract::State,
+            routing::{get, post},
+        };
+        use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+        use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
+        use ring::{
+            rand::SystemRandom,
+            signature::{Ed25519KeyPair, KeyPair},
+        };
+        use sha2::{Digest, Sha256};
+        use std::{
+            collections::HashMap,
+            sync::{Arc, Mutex},
+        };
+        let app = TestApp::new().await;
+        app.state.set_plugin_enabled("trovato_oidc_login", true);
+        common::ensure_plugin_tables(&app, "trovato_oidc_login");
+        let sock = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("mock socket");
+        let issuer = format!("http://{}", sock.local_addr().expect("mock address"));
+        for suffix in [
+            "",
+            "/.well-known/openid-configuration",
+            "/authorize",
+            "/keys",
+            "/token",
+        ] {
+            trovato_kernel::host::allow_loopback_http_for_tests(&format!("{issuer}{suffix}"));
+        }
+        let private = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).expect("test key");
+        let pair = Ed25519KeyPair::from_pkcs8(private.as_ref()).expect("key pair");
+        let mock = MockProvider {
+            issuer: issuer.clone(),
+            public: URL_SAFE_NO_PAD.encode(pair.public_key().as_ref()),
+            response: Arc::new(Mutex::new((String::new(), String::new()))),
+        };
+        let mock_router=Router::new().route("/.well-known/openid-configuration",get(|State(m):State<MockProvider>|async move{
+            Json(json!({"issuer":m.issuer,"authorization_endpoint":format!("{}/authorize",m.issuer),"token_endpoint":format!("{}/token",m.issuer),"jwks_uri":format!("{}/keys",m.issuer)}))
+        })).route("/keys",get(|State(m):State<MockProvider>|async move{
+            Json(json!({"keys":[{"kid":"test","kty":"OKP","crv":"Ed25519","x":m.public,"alg":"EdDSA","use":"sig"}]}))
+        })).route("/token",post(|State(m):State<MockProvider>,Form(form):Form<HashMap<String,String>>|async move{
+            let (challenge,token)=m.response.lock().expect("token response").clone();
+            assert_eq!(challenge,URL_SAFE_NO_PAD.encode(Sha256::digest(form["code_verifier"].as_bytes())));
+            Json(json!({"id_token":token}))
+        })).with_state(mock.clone());
+        let provider = tokio::spawn(async move {
+            axum::serve(sock, mock_router).await.expect("mock provider");
+        });
+        common::defer_cleanup(move || async move {
+            provider.abort();
+        });
+        let key = format!("oidc{}", Uuid::new_v4().simple());
+        let config_key = format!("plugin.trovato_oidc_login.provider_{key}");
+        let mut settings = json!({"kind":"oidc","enabled":true,"issuer":issuer,"client_id":"test-client","scopes":"openid email","trusted_email":false});
+        let db = app.db.clone();
+        let cleanup_key = config_key.clone();
+        common::defer_cleanup(move || async move {
+            sqlx::query("DELETE FROM site_config WHERE key=$1 AND tenant_id=$2")
+                .bind(cleanup_key)
+                .bind(DEFAULT_TENANT_ID)
+                .execute(&db)
+                .await
+                .expect("remove provider");
+        });
+        let name = common::username("oidc");
+        let mail = format!("{name}@example.org");
+        let ip = common::test_ip_for(&name);
+        let db = app.db.clone();
+        let cleanup_name = name.clone();
+        common::defer_cleanup(move || async move {
+            sqlx::query("DELETE FROM users WHERE name=$1")
+                .bind(cleanup_name)
+                .execute(&db)
+                .await
+                .expect("remove account and links");
+        });
+        app.create_test_user(&name, "example-password", &mail).await;
+        let user = common::user_id_of(&app, &name).await;
+        let request = |path: &str| {
+            Request::get(path)
+                .header("x-forwarded-for", &ip)
+                .body(Body::empty())
+                .expect("GET")
+        };
+        for (trusted, email, subject, expected) in [
+            (false, mail.as_str(), "local-confirmation", "/user/login"),
+            (true, mail.as_str(), "automatic", "/welcome"),
+            (false, "changed@example.org", "automatic", "/welcome"),
+        ] {
+            settings["trusted_email"] = json!(trusted);
+            SiteConfig::set(&app.db, &config_key, json!(settings.to_string()))
+                .await
+                .expect("configure provider");
+            let start = app
+                .request(request(&format!(
+                    "/user/external/{key}/start?destination=/welcome"
+                )))
+                .await;
+            assert_eq!(start.status(), StatusCode::SEE_OTHER);
+            let session = common::extract_cookies(&start);
+            let target = url::Url::parse(
+                start.headers()[header::LOCATION]
+                    .to_str()
+                    .expect("redirect"),
+            )
+            .expect("authorize URL");
+            let query: HashMap<_, _> = target.query_pairs().collect();
+            let mut header = Header::new(Algorithm::EdDSA);
+            header.kid = Some("test".into());
+            let token=encode(&header,&json!({"iss":issuer,"sub":subject,"aud":"test-client","exp":chrono::Utc::now().timestamp()+180,"nonce":query["nonce"],"email":email,"email_verified":true}),&EncodingKey::from_ed_der(private.as_ref())).expect("mock ID token");
+            *mock.response.lock().expect("response slot") =
+                (query["code_challenge"].to_string(), token);
+            let cb = format!(
+                "/user/external/{key}/callback?state={}&code=issued",
+                query["state"]
+            );
+            let response = app.request_with_cookies(request(&cb), &session).await;
+            assert_eq!(response.status(), StatusCode::SEE_OTHER);
+            assert_eq!(response.headers()[header::LOCATION], expected);
+            if expected == "/welcome" {
+                let rotated = common::extract_cookies(&response);
+                assert!(!rotated.is_empty() && session != rotated);
+                let profile = html(
+                    app.request_with_cookies(request("/user/profile"), &rotated)
+                        .await,
+                )
+                .await;
+                assert!(profile.contains(&name));
+            } else {
+                let before: i64 =
+                    sqlx::query_scalar("SELECT count(*) FROM external_identity WHERE user_id=$1")
+                        .bind(user)
+                        .fetch_one(&app.db)
+                        .await
+                        .expect("count links");
+                assert_eq!(before, 0);
+                let login = html(
+                    app.request_with_cookies(request("/user/login"), &session)
+                        .await,
+                )
+                .await;
+                let fields = common::form_fields(&login, "user_login");
+                let local = Request::post("/user/login")
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .header("x-forwarded-for", &ip)
+                    .body(Body::from(format!(
+                        "{fields}&username={name}&password=example-password"
+                    )))
+                    .expect("local login");
+                let result = app.request_with_cookies(local, &session).await;
+                assert_eq!(result.status(), StatusCode::SEE_OTHER);
+                assert_eq!(result.headers()[header::LOCATION], "/welcome");
+            }
+            let owner:Uuid=sqlx::query_scalar("SELECT user_id FROM external_identity WHERE provider=$1 AND issuer=$2 AND subject=$3").bind(&key).bind(&issuer).bind(subject).fetch_one(&app.db).await.expect("identity link");
+            assert_eq!(owner, user);
+        }
+    });
+}

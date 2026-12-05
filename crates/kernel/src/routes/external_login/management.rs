@@ -27,8 +27,17 @@ pub(super) async fn page(State(state): State<AppState>, session: Session) -> Res
     let Ok(providers) = buttons(&state).await else {
         return helpers::render_server_error("Unable to load providers.");
     };
-    let Ok(links)=sqlx::query_as::<_,(Uuid,String,String)>("SELECT id,provider,subject FROM external_identity WHERE user_id=$1 AND tenant_id=$2 ORDER BY provider,subject")
-        .bind(user.id).bind(write_tenant()).fetch_all(state.db()).await else {return helpers::render_server_error("Unable to load linked accounts.");};
+    let Ok(links) = sqlx::query_as::<_, (Uuid, String, String)>(
+        "SELECT id, provider, subject FROM external_identity
+         WHERE user_id = $1 AND tenant_id = $2 ORDER BY provider, subject",
+    )
+    .bind(user.id)
+    .bind(write_tenant())
+    .fetch_all(state.db())
+    .await
+    else {
+        return helpers::render_server_error("Unable to load linked accounts.");
+    };
     let mut ctx = tera::Context::new();
     ctx.insert("links", &links);
     let add = providers
@@ -125,7 +134,7 @@ pub(super) async fn change(
                 .security_audit()
                 .emit(
                     crate::audit::SecurityEvent::failure(
-                        crate::audit::SecurityEventKind::LoginFailed,
+                        crate::audit::SecurityEventKind::CredentialRemovalBlocked,
                     )
                     .user(user.id)
                     .detail("method", "external_unlink"),
@@ -152,21 +161,36 @@ async fn unlink(state: &AppState, user: Uuid, choice: &str) -> Result<()> {
             .bind(user)
             .fetch_one(&mut *tx)
             .await?;
-    if !has_password && !passkey {
-        let others=sqlx::query_as::<_,(String,String)>("SELECT provider,issuer FROM external_identity WHERE tenant_id=$1 AND user_id=$2 AND id<>$3").bind(write_tenant()).bind(user).bind(id).fetch_all(&mut *tx).await?;
-        let mut available = false;
-        for (key, issuer) in others {
-            if let Ok((provider, _)) = super::config(state, &key).await
-                && (if provider.kind == "oidc" {
-                    provider.issuer
-                } else {
-                    provider.userinfo_url
-                }) == issuer
-            {
-                available = true;
-                break;
-            }
-        }
+    let local_sign_in = has_password || (passkey && state.webauthn().is_some());
+    if !local_sign_in {
+        let others = sqlx::query_as::<_, (String, Option<serde_json::Value>)>(
+            "SELECT e.issuer,
+                    (SELECT value FROM site_config WHERE key = $4 || e.provider
+                     AND tenant_id IN ($1, $5) ORDER BY (tenant_id = $1) DESC LIMIT 1)
+             FROM external_identity e WHERE e.tenant_id = $1 AND e.user_id = $2 AND e.id <> $3",
+        )
+        .bind(write_tenant())
+        .bind(user)
+        .bind(id)
+        .bind(super::PREFIX)
+        .bind(crate::models::tenant::DEFAULT_TENANT_ID)
+        .fetch_all(&mut *tx)
+        .await?;
+        let available = others.iter().any(|(issuer, config)| {
+            config
+                .as_ref()
+                .and_then(serde_json::Value::as_str)
+                .and_then(|raw| serde_json::from_str::<super::Provider>(raw).ok())
+                .is_some_and(|p| {
+                    p.enabled
+                        && !p.client_id.is_empty()
+                        && match p.kind.as_str() {
+                            "oidc" => p.issuer == *issuer,
+                            "oauth2" => p.userinfo_url == *issuer,
+                            _ => false,
+                        }
+                })
+        });
         ensure!(available, "last sign in method");
     }
     let removed =

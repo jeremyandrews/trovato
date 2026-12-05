@@ -58,6 +58,12 @@ fn settings_form(config: &Value) -> Value {
     for (weight, (key, title)) in FIELDS.iter().enumerate() {
         elements[key] = json!({"type":"textfield","title":title,"default_value":config[key].as_str().unwrap_or_default(),"weight":weight});
     }
+    elements["kind"]["type"] = json!("select");
+    elements["kind"]["options"] = json!([
+        ["oidc", "OpenID Connect"],
+        ["oauth2", "OAuth2 with userinfo mapping"]
+    ]);
+    elements["kind"]["title"] = json!("Protocol");
     for (key, title) in [
         ("enabled", "Enable provider"),
         ("store_refresh", "Save encrypted refresh tokens"),
@@ -83,7 +89,9 @@ pub fn tap_api(request: ApiRequest) -> ApiResponse {
             let label = escape_html(preset["label"].as_str().unwrap_or(key));
             html.push_str(&format!("<li><a href=\"{PATH}/{key}\">{label}</a></li>"));
         }
-        html.push_str("</ul>");
+        html.push_str(&format!(
+            "<li><a href=\"{PATH}/custom\">Custom provider</a></li></ul>"
+        ));
         return ApiResponse::themed("External login", html);
     }
     let Some(key) = request.params.get("provider").filter(|key| valid_key(key)) else {
@@ -125,12 +133,11 @@ pub fn tap_api(request: ApiRequest) -> ApiResponse {
         saved[field] = json!(values.get(field).and_then(Value::as_str) == Some("1"));
     }
     let secret = saved["secret_env"].as_str().unwrap_or_default();
-    if !secret.is_empty()
-        && !(secret.starts_with("TROVATO_OIDC_")
-            && secret
-                .bytes()
-                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_'))
-    {
+    let valid_reference = secret.starts_with("TROVATO_OIDC_")
+        && secret
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_');
+    if !(secret.is_empty() || valid_reference) {
         return ApiResponse::error(400, "Use a TROVATO_OIDC_ environment variable name");
     }
     if !matches!(saved["kind"].as_str(), Some("oidc" | "oauth2")) {
