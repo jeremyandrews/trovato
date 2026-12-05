@@ -1386,6 +1386,11 @@ jobs:
           load: true
           tags: trovato-cluster:local
           cache-from: type=gha,scope=cluster-cook
+      # What the image is said to carry (B412): the field access reference
+      # plugin and a working /app/trovato-mcp. Prints the image size too, so a
+      # change to what ships shows what it cost.
+      - name: Check the image contents
+        run: ./scripts/ci-check-image-contents.sh trovato-cluster:local
       - name: Start the cluster
         run: docker compose -f docker-compose.cluster.yml up -d --no-build
       - name: Wait for the cluster test build

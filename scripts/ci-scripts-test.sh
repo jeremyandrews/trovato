@@ -9,7 +9,8 @@
 # scripts/ci-check-pinned-images.sh), and the compose host port check
 # (scripts/ci-check-host-ports.sh), the Markdown inputs check
 # (scripts/ci-check-md-inputs.sh), the gha cache-to check
-# (scripts/ci-check-no-gha-cache-to.sh), the Coverage shard script
+# (scripts/ci-check-no-gha-cache-to.sh), the image contents check
+# (scripts/ci-check-image-contents.sh), the Coverage shard script
 # (scripts/ci-coverage-shard.sh), the Test job's step conditions, the
 # test pyramid census (scripts/test-pyramid-report.sh) and the agent guide's
 # docs path script (.agents/skills/writing-trovato-plugins/scripts/docs-path.sh)
@@ -1038,6 +1039,50 @@ expect "gha cache: a .yaml file is checked too" 1 gha '      cache-to: type=gha'
 expect "gha cache: a missing directory fails" 1 "$ROOT/scripts/ci-check-no-gha-cache-to.sh" "$WORK/no-such-directory"
 rm -rf "$WORK/gha-empty" && mkdir "$WORK/gha-empty"
 expect "gha cache: a directory with no workflow fails" 1 "$ROOT/scripts/ci-check-no-gha-cache-to.sh" "$WORK/gha-empty"
+
+# ── ci-check-image-contents.sh (B412) ───────────────────────────────────────
+# A stub docker: `image inspect` answers a size (or fails for a missing
+# image), and `run` runs the in-image check under sh with /app rewritten to
+# a made-up tree, so each requirement can be taken away in turn. The tree's
+# path has a space in it, so the rewrite must quote it.
+
+mkdir -p "$WORK/img/bin"
+cat > "$WORK/img/bin/docker" <<'STUB'
+#!/usr/bin/env bash
+case "$1 $2" in
+  "image inspect") [ "${IMG_MISSING:-0}" = 1 ] && exit 1; echo 104857600; exit 0 ;;
+esac
+# run --rm --entrypoint sh <image> -c <script>
+script=${!#}
+exec sh -c "${script//\/app\//\"\$IMG_ROOT\"/}"
+STUB
+chmod +x "$WORK/img/bin/docker"
+img_tree() {
+  rm -rf "$WORK/img/with space/app"
+  mkdir -p "$WORK/img/with space/app/plugins/trovato_field_access_ref"
+  touch "$WORK/img/with space/app/plugins/trovato_field_access_ref/trovato_field_access_ref.wasm" \
+        "$WORK/img/with space/app/plugins/trovato_field_access_ref/trovato_field_access_ref.info.toml"
+  # shellcheck disable=SC2016 # the stub's own $1, on purpose
+  printf '#!/bin/sh\n[ "$1" = --help ]\n' > "$WORK/img/with space/app/trovato-mcp"
+  chmod +x "$WORK/img/with space/app/trovato-mcp"
+}
+img() { DOCKER="$WORK/img/bin/docker" IMG_ROOT="$WORK/img/with space/app" "$ROOT/scripts/ci-check-image-contents.sh" "$@"; }
+img_tree
+expect "image: a complete image passes" 0 img x:local
+has "image: and its size is printed" "$WORK/out" "image x:local: 104857600 bytes (100 MiB)"
+expect "image: no image argument fails" 1 img
+IMG_MISSING=1 expect "image: a missing image fails" 1 img x:local
+rm "$WORK/img/with space/app/plugins/trovato_field_access_ref/trovato_field_access_ref.wasm"
+expect "image: no field access module fails" 1 img x:local
+has "image: and names it" "$WORK/out" "missing: $WORK/img/with space/app/plugins/trovato_field_access_ref/trovato_field_access_ref.wasm"
+img_tree; rm "$WORK/img/with space/app/plugins/trovato_field_access_ref/trovato_field_access_ref.info.toml"
+expect "image: no field access manifest fails" 1 img x:local
+img_tree; rm "$WORK/img/with space/app/trovato-mcp"
+expect "image: no trovato-mcp fails" 1 img x:local
+img_tree; chmod -x "$WORK/img/with space/app/trovato-mcp"
+expect "image: a trovato-mcp that is not executable fails" 1 img x:local
+img_tree; printf '#!/bin/sh\nexit 3\n' > "$WORK/img/with space/app/trovato-mcp"
+expect "image: a trovato-mcp whose --help fails, fails" 1 img x:local
 
 # ── ci-coverage-shard.sh (B371) ─────────────────────────────────────────────
 # A failing unit part must not keep the shard's integration targets from
