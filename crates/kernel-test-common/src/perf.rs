@@ -1,4 +1,4 @@
-//! Performance tests, Gander style: exact counts per page, not timings.
+//! Performance tests: exact counts per page, not timings.
 //!
 //! A [`PerfSite`] is a whole site on a database of its own: a scratch
 //! database, migrated, with a fixed set of plugins enabled, filled by

@@ -8,7 +8,7 @@
 //! - a log line, under `RUST_LOG=info,tower_http=debug,sqlx=warn`, the filter
 //!   that prints each request's span and request lines (the default before
 //!   B428; the default now prints less);
-//! - any Gander span or event, captured at `TRACE`, fields and all;
+//! - any telemetry span or event, captured at `TRACE`, fields and all;
 //! - every span exported with trace export on (into an in-memory exporter
 //!   instead of OTLP), its attributes and events, including the `db.query`
 //!   spans made from sqlx's statements;
@@ -133,7 +133,7 @@ fn no_secret_reaches_any_telemetry() {
     // Export on, into memory: a simple exporter and every trace sampled, so
     // what is exported is complete when a request returns.
     // The layers are in a different order from production on purpose, with a
-    // capture of every Gander field beside them; `export_stack_test` checks
+    // capture of every telemetry field beside them; `export_stack_test` checks
     // the production stack itself.
     let exporter = opentelemetry_sdk::trace::InMemorySpanExporter::default();
     let export_layer = trovato_kernel::telemetry::export::install(
@@ -141,21 +141,21 @@ fn no_secret_reaches_any_telemetry() {
             .with_simple_exporter(exporter.clone())
             .build(),
     );
-    let subscriber = tracing_subscriber::registry()
-        .with(export_layer)
-        .with(
-            tracing_subscriber::fmt::layer()
+    let subscriber =
+        tracing_subscriber::registry()
+            .with(export_layer)
+            .with(
+                tracing_subscriber::fmt::layer()
                 .with_ansi(false)
                 .with_writer(move || writer.clone())
                 // Set explicitly: the default no longer prints the request
                 // span, and this test checks what that span carries.
                 .with_filter(EnvFilter::new(REQUEST_LOG_FILTER)),
-        )
-        .with(
-            CaptureAll(captured.clone())
-                .with_filter(Targets::new().with_target("gander", tracing::Level::TRACE)),
-        )
-        .with(trovato_kernel::telemetry::query_listener::query_listener());
+            )
+            .with(CaptureAll(captured.clone()).with_filter(
+                Targets::new().with_target("trovato::telemetry", tracing::Level::TRACE),
+            ))
+            .with(trovato_kernel::telemetry::query_listener::query_listener());
     let dispatch = tracing::Dispatch::new(subscriber);
     tracing::dispatcher::set_global_default(dispatch).expect("one subscriber per test binary");
 
@@ -421,7 +421,7 @@ fn no_secret_reaches_any_telemetry() {
 
         // The user id and name are in the existing login audit line ("user
         // logged in", for the site log), so they are checked against what this
-        // telemetry adds: the Gander spans and events, Server-Timing, /metrics
+        // telemetry adds: the telemetry spans and events, Server-Timing, /metrics
         // and the exported spans.
         let added = output
             .lines()

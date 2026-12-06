@@ -6048,7 +6048,7 @@ fails. The request profile now keeps each statement's normalised text next to
 its fingerprint, and a quoted identifier left unterminated no longer carries
 the rest of the statement into it.
 
-Traces can now leave the process. With `TRACING_EXPORT=otlp` the kernel sends its Gander spans (the request, every database statement, Redis cache call, plugin tap and host call, gather, render, queue job and outgoing HTTP call) over OTLP/HTTP to whatever `OTEL_EXPORTER_OTLP_ENDPOINT` names: Jaeger, Grafana Tempo, Honeycomb, Datadog or an OpenTelemetry Collector. Statements become `db.query` spans after the fact, from sqlx's own report, carrying the fingerprint and the normalised SQL with every literal replaced. A batch processor on its own thread does the sending, so no request waits on it; `OTEL_TRACES_SAMPLER_ARG` keeps a share of traces. Export is off by default, and off it costs nothing: no layer is interested in the spans, so they are never built.
+Traces can now leave the process. With `TRACING_EXPORT=otlp` the kernel sends its telemetry spans (the request, every database statement, Redis cache call, plugin tap and host call, gather, render, queue job and outgoing HTTP call) over OTLP/HTTP to whatever `OTEL_EXPORTER_OTLP_ENDPOINT` names: Jaeger, Grafana Tempo, Honeycomb, Datadog or an OpenTelemetry Collector. Statements become `db.query` spans after the fact, from sqlx's own report, carrying the fingerprint and the normalised SQL with every literal replaced. A batch processor on its own thread does the sending, so no request waits on it; `OTEL_TRACES_SAMPLER_ARG` keeps a share of traces. Export is off by default, and off it costs nothing: no layer is interested in the spans, so they are never built.
 
 `/metrics` no longer answers the internet. It used to give anyone who could reach the server the route templates, request rates, pool sizes and circuit breaker states. It now answers a loopback caller that is not a reverse proxy relaying someone else, or a request carrying `Authorization: Bearer` with the new `METRICS_TOKEN` (at least 32 characters); anything else gets a 404. A Prometheus on another host needs the token. A reverse proxy on the same host must add a forwarding header (`X-Forwarded-For`, `X-Real-IP` or `Forwarded`) to what it passes on, or refuse `/metrics` itself: nginx adds none unless configured to (see `docs/tracing.md`).
 
@@ -6062,7 +6062,7 @@ call site is wrapped), `CacheLayer`, the in-process cache counter, the plugin
 export call, the host call wrapper, the gather runner, the theme engine's
 render entry points, every outgoing HTTP call the kernel makes (plugin HTTP and AI calls, search, the
 assistant and the release check), and the queue job
-runner. The spans use the tracing target `gander` at `TRACE`, so with tracing
+runner. The spans use the tracing target `trovato::telemetry` at `TRACE`, so with tracing
 off, the default, nothing is interested in them and creating one allocates
 nothing (`tracing_off_test` measures it). The design is
 `docs/design/tracing-and-performance-tests.md`.
