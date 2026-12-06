@@ -10,7 +10,7 @@
 //! uses in its own settings (`moderation_workflow`, defaulting to
 //! [`EDITORIAL`]). Each transition is granted by its own permission, named
 //! `use <workflow id> transition <transition id>`; the shipped default,
-//! [`builtin_editorial`], keeps Drupal's Editorial workflow's names exactly
+//! [`builtin_editorial`], keeps the existing permission names exactly
 //! (`use editorial transition publish`, and so on), so an existing site's
 //! roles keep their grants and its items keep moving exactly as they did.
 //!
@@ -49,7 +49,7 @@ pub const EDITORIAL: &str = "editorial";
 
 /// The permission that lets a user read the latest revision of an item they
 /// may view, when it is ahead of the one the item row holds, and the
-/// moderated content list (Drupal's `view latest version`).
+/// moderated content list.
 pub const VIEW_LATEST_VERSION: &str = "view latest version";
 
 /// A state a workflow's items may be in.
@@ -119,8 +119,7 @@ fn parse(value: &serde_json::Value) -> Result<Workflows, String> {
 }
 
 /// The Editorial workflow: Draft, Published and Archived, with the five
-/// transitions Drupal's content moderation module ships, named exactly as it
-/// names them. Pure, and what a moderated type uses when
+/// transitions the workflow has always had, with their permission names. Pure, and what a moderated type uses when
 /// [`WORKFLOWS_KEY`] is absent or unreadable, or names no workflow with the
 /// id the type asks for (each logged as a warning, since it is otherwise
 /// invisible to an operator).
@@ -674,7 +673,7 @@ mod tests {
     }
 
     #[test]
-    fn the_permission_names_are_drupals() {
+    fn the_permission_names_are_the_existing_ones() {
         let workflow = builtin_editorial();
         let names: Vec<String> = workflow
             .transitions
