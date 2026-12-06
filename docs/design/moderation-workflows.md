@@ -126,9 +126,9 @@ publishing, without a bespoke "stay" rule.
 permission already follows (`routes::admin_user::grid_permissions`,
 `config_storage::yaml::known_permissions`). The shipped `editorial` workflow's
 five transition ids (`create_new_draft`, `publish`, `archive`,
-`archived_draft`, `archived_published`) are exactly Drupal's Editorial
-workflow's, so `use editorial transition publish` and the rest are unchanged
-for a migrated site; only where they live changed, from a compiled-in list to
+`archived_draft`, `archived_published`) keep their ids, so `use editorial
+transition publish` and the rest are unchanged for an existing site; only
+where they live changed, from a compiled-in list to
 a value every transition of every stored workflow derives.
 
 `view latest version` (read access to a draft ahead of the published
