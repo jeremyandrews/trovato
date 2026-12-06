@@ -18,6 +18,7 @@ pub mod config_storage;
 pub mod content;
 pub mod cron;
 pub mod db;
+pub mod display;
 pub mod edge_cache;
 pub mod error;
 pub(crate) mod external_identity;

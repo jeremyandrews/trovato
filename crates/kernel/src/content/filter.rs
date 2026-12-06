@@ -623,6 +623,14 @@ pub enum Policy {
     /// language and highlighter classes, table cell alignment classes,
     /// footnote ids and disabled task list checkboxes.
     Markdown,
+    /// Display markup (`docs/design/display.md`, section 6), and a plugin's
+    /// item view output: [`Policy::PageBuilder`] plus what display markup
+    /// needs and nothing that runs or styles. `picture`, `source`, the
+    /// image's `srcset` family, `button`, `dialog`, `time`, media players,
+    /// prefixed ids, `tabindex` of `0` or `-1`, `hidden`, `inert`, the ARIA
+    /// state attributes, `data-*` and `rel` from an allowlist. No `style`,
+    /// event handler, `script`, `form` or `target`.
+    Display,
 }
 
 impl Policy {
@@ -633,6 +641,7 @@ impl Policy {
             Self::TrustedHtml => &TRUSTED_HTML_BUILDER,
             Self::PageBuilder => &PAGE_BUILDER_BUILDER,
             Self::Markdown => &MARKDOWN_BUILDER,
+            Self::Display => &DISPLAY_BUILDER,
         }
     }
 }
@@ -731,6 +740,139 @@ static PAGE_BUILDER_BUILDER: std::sync::LazyLock<ammonia::Builder<'static>> =
         // allowed, and the default rel="noopener noreferrer" goes with it.
         builder.add_tag_attribute_values("a", "target", ["_blank"]);
         builder.add_generic_attributes(["aria-label", "role", "lang"]);
+        builder
+    });
+
+/// The `rel` values [`Policy::Display`] keeps.
+pub(crate) const DISPLAY_REL_ALLOWED: &[&str] = &[
+    "prev",
+    "next",
+    "nofollow",
+    "noopener",
+    "noreferrer",
+    "sponsored",
+    "ugc",
+    "tag",
+    "author",
+];
+
+/// The ARIA attributes [`Policy::Display`] keeps, beside `aria-label`.
+const DISPLAY_ARIA: &[&str] = &[
+    "aria-expanded",
+    "aria-controls",
+    "aria-current",
+    "aria-sort",
+    "aria-selected",
+    "aria-orientation",
+    "aria-roledescription",
+    "aria-live",
+    "aria-hidden",
+    "aria-labelledby",
+    "aria-describedby",
+    "aria-disabled",
+    "aria-modal",
+];
+
+/// [`Policy::Display`].
+///
+/// Built on the page builder's allowlist. Two departures from the design
+/// record's list, both stricter: `target` is not kept (a `_blank` link needs
+/// `noopener` beside it, which an attribute filter cannot see to add, and
+/// every current browser opens such a link without an opener anyway, so
+/// the attribute is dropped rather than half checked), and an `id` is kept
+/// only with the `display-` prefix ammonia adds, so no fragment can claim an
+/// id the page itself uses.
+static DISPLAY_BUILDER: std::sync::LazyLock<ammonia::Builder<'static>> =
+    std::sync::LazyLock::new(|| {
+        let mut builder = ammonia::Builder::default();
+        builder.add_generic_attributes(["class"]);
+        builder.add_tags([
+            "section",
+            "aside",
+            "details",
+            "summary",
+            "article",
+            "figure",
+            "figcaption",
+            "nav",
+            "iframe",
+            "picture",
+            "source",
+            "button",
+            "dialog",
+            "time",
+            "audio",
+            "video",
+            "track",
+            "header",
+            "footer",
+        ]);
+        builder.add_tag_attributes(
+            "iframe",
+            [
+                "src",
+                "title",
+                "frameborder",
+                "allow",
+                "allowfullscreen",
+                "loading",
+            ],
+        );
+        builder.add_tag_attributes(
+            "img",
+            [
+                "loading",
+                "srcset",
+                "sizes",
+                "width",
+                "height",
+                "decoding",
+                "fetchpriority",
+            ],
+        );
+        builder.add_tag_attributes(
+            "source",
+            ["src", "srcset", "sizes", "type", "media", "width", "height"],
+        );
+        builder.add_tag_attributes("details", ["name", "open"]);
+        builder.add_tag_attributes("button", ["type"]);
+        builder.add_tag_attributes("dialog", ["open"]);
+        builder.add_tag_attributes("time", ["datetime"]);
+        for media in ["audio", "video"] {
+            builder.add_tag_attributes(
+                media,
+                [
+                    "src", "controls", "muted", "loop", "preload", "playsinline", "autoplay",
+                    "poster", "width", "height",
+                ],
+            );
+        }
+        builder.add_tag_attributes("track", ["src", "kind", "srclang", "label", "default"]);
+        builder.add_tag_attributes("a", ["rel"]);
+        builder.link_rel(None);
+        builder.add_generic_attributes(["aria-label", "role", "lang", "id", "tabindex", "hidden", "inert"]);
+        builder.add_generic_attributes(DISPLAY_ARIA.iter().copied());
+        builder.generic_attribute_prefixes(["data-"].into_iter().collect());
+        builder.id_prefix(Some("display-"));
+        builder.attribute_filter(|_element, attribute, value| match attribute {
+            "rel" => {
+                let kept: Vec<&str> = value
+                    .split_whitespace()
+                    .filter(|token| {
+                        DISPLAY_REL_ALLOWED
+                            .iter()
+                            .any(|allowed| token.eq_ignore_ascii_case(allowed))
+                    })
+                    .collect();
+                if kept.is_empty() {
+                    None
+                } else {
+                    Some(kept.join(" ").into())
+                }
+            }
+            "tabindex" => matches!(value.trim(), "0" | "-1").then(|| value.trim().to_string().into()),
+            _ => Some(value.into()),
+        });
         builder
     });
 
@@ -1968,7 +2110,7 @@ mod policy_tests {
     /// caller's allowlist: every tag and attribute each kept, it keeps.
     #[test]
     fn every_caller_keeps_what_it_kept() {
-        let callers: [(&str, String); 8] = [
+        let callers: [(&str, String); 9] = [
             (
                 "filtered_html",
                 fingerprint(|s| FilteredHtmlFilter.process(s)),
@@ -1995,6 +2137,10 @@ mod policy_tests {
             ),
             ("strip_html", fingerprint(strip_html)),
             ("ai_chat", fingerprint(strip_html)),
+            (
+                "display",
+                fingerprint(|s| FilterPipeline::sanitize(Policy::Display, s)),
+            ),
         ];
         for (caller, now) in callers {
             assert_eq!(now, recorded(caller), "{caller} keeps something different");
@@ -2013,6 +2159,7 @@ mod policy_tests {
             Policy::TrustedHtml,
             Policy::PageBuilder,
             Policy::Markdown,
+            Policy::Display,
         ] {
             let out = FilterPipeline::sanitize(policy, input);
             assert!(!out.contains("script"), "{policy:?}: {out}");

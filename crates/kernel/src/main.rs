@@ -19,6 +19,7 @@ mod config_storage;
 mod content;
 mod cron;
 mod db;
+mod display;
 mod edge_cache;
 mod error;
 mod external_identity;

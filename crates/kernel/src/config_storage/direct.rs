@@ -141,6 +141,49 @@ impl DirectConfigStorage {
         Ok(())
     }
 
+    /// Save a lens configuration, checked strictly against its item type's
+    /// current fields: a type that does not exist, or a configuration the
+    /// checks refuse, is an error naming every problem.
+    async fn save_lens(&self, lens: &super::ConfigLens) -> Result<()> {
+        let item_type = ItemType::find_by_type(&self.pool, &lens.item_type)
+            .await?
+            .with_context(|| {
+                format!(
+                    "lens.{}.{} names item type '{}', which does not exist",
+                    lens.item_type, lens.lens, lens.item_type
+                )
+            })?;
+        let fields: Vec<trovato_sdk::types::FieldDefinition> = item_type
+            .settings
+            .get("fields")
+            .cloned()
+            .map(serde_json::from_value)
+            .transpose()
+            .context("the item type's field definitions do not parse")?
+            .unwrap_or_default();
+        match crate::display::store::save(
+            &self.pool,
+            &lens.item_type,
+            &lens.lens,
+            &lens.config(),
+            &fields,
+        )
+        .await?
+        {
+            Ok(()) => Ok(()),
+            Err(errors) => anyhow::bail!(
+                "invalid lens.{}.{}: {}",
+                lens.item_type,
+                lens.lens,
+                errors
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            ),
+        }
+    }
+
     async fn delete_file(&self, id: &str) -> Result<bool> {
         let id = id.parse::<Uuid>().context("invalid file UUID")?;
         self.files()?.delete(id).await
@@ -1581,6 +1624,14 @@ impl ConfigStorage for DirectConfigStorage {
                 .map(ConfigEntity::TextFormat)),
             entity_types::MENU_LINK => self.load_menu_link(id).await,
             entity_types::FILE => self.load_file(id).await,
+            entity_types::LENS => {
+                let Some((item_type, lens)) = crate::display::store::split_id(id) else {
+                    return Ok(None);
+                };
+                Ok(crate::display::store::find(&self.pool, item_type, lens)
+                    .await?
+                    .map(|l| ConfigEntity::Lens(super::ConfigLens::from_stored(l))))
+            }
             entity_types::PLUGIN_STATUS => Ok(plugin_config::load_status(&self.pool, id)
                 .await?
                 .map(ConfigEntity::PluginStatus)),
@@ -1626,6 +1677,7 @@ impl ConfigStorage for DirectConfigStorage {
                 saved
             }
             ConfigEntity::File(f) => self.save_file(f).await,
+            ConfigEntity::Lens(l) => self.save_lens(l).await,
             ConfigEntity::PluginStatus(p) => self.save_plugin_status(p).await,
             ConfigEntity::PluginRow(r) => plugin_config::save_row(&self.pool, r).await,
         };
@@ -1666,6 +1718,12 @@ impl ConfigStorage for DirectConfigStorage {
             }
             entity_types::MENU_LINK => self.delete_menu_link(id).await,
             entity_types::FILE => self.delete_file(id).await,
+            entity_types::LENS => match crate::display::store::split_id(id) {
+                Some((item_type, lens)) => {
+                    crate::display::store::delete(&self.pool, item_type, lens).await
+                }
+                None => Ok(false),
+            },
             entity_types::PLUGIN_STATUS => plugin_config::delete_status(&self.pool, id).await,
             _ => Err(anyhow::anyhow!("unknown entity type: {entity_type}")),
         };
@@ -1701,6 +1759,11 @@ impl ConfigStorage for DirectConfigStorage {
                 .collect()),
             entity_types::MENU_LINK => self.list_menu_links(filter).await,
             entity_types::FILE => self.list_files(filter).await,
+            entity_types::LENS => Ok(crate::display::store::list(&self.pool)
+                .await?
+                .into_iter()
+                .map(|l| ConfigEntity::Lens(super::ConfigLens::from_stored(l)))
+                .collect()),
             entity_types::PLUGIN_STATUS => Ok(plugin_config::list_statuses(&self.pool)
                 .await?
                 .into_iter()
