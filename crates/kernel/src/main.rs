@@ -686,6 +686,10 @@ enum UserAction {
         /// Username.
         username: String,
     },
+    /// Delete again every account the erasure ledger lists that exists in the
+    /// database. Run it right after restoring a backup taken before those
+    /// accounts were deleted.
+    ReplayErasures,
 }
 
 #[derive(Subcommand)]
@@ -2249,6 +2253,25 @@ async fn run_user_command(action: UserAction) -> Result<()> {
                 "{}",
                 bump_from_cli(&config, &[CacheKind::Permissions]).await
             );
+        }
+        UserAction::ReplayErasures => {
+            let state = AppState::new(&config)
+                .await
+                .context("failed to initialize application state")?;
+            let deleted = services::user_erasure::replay_erasures(
+                &pool,
+                state.users(),
+                state.session_registry(),
+            )
+            .await?;
+            if deleted.is_empty() {
+                println!("No erased account exists in this database.");
+            } else {
+                println!("Deleted {} account(s) the ledger lists:", deleted.len());
+                for id in deleted {
+                    println!("  {id}");
+                }
+            }
         }
         UserAction::Roles { username } => {
             let user = models::User::find_by_name(&pool, &username)

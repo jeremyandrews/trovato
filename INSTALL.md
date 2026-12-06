@@ -630,6 +630,12 @@ file store (a read-write volume for `UPLOADS_DIR`, or an S3 bucket with
 Kubernetes, migrations run as their own step; see
 [docs/deployment/upgrades.md](docs/deployment/upgrades.md).
 
+## Data retention and backups
+
+How long each kind of personal data is kept, the setting behind each, what
+deleting an account does to it, and what to do after restoring a backup are in
+[docs/deployment/data-retention.md](docs/deployment/data-retention.md).
+
 ## Behind a CDN
 
 `EDGE_CACHE_MAX_AGE` and `EDGE_CACHE_S_MAXAGE` (both unset by default, so

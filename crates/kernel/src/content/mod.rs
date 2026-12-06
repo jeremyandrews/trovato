@@ -57,10 +57,10 @@ pub use form::{
 };
 pub use item_service::{
     ACCESS_CONTENT, ADMINISTER_CONTENT, DELETE_REVISIONS, FileAccess, ItemRevisions, ItemService,
-    ItemTranslation, PUBLISH_CONTENT, PUBLISH_STAGES, PageBuilderInvalid, RevisionAccess,
-    RevisionDeleted, RevisionSelection, RowFile, SET_ITEM_COMMENT_STATUS, TRANSLATE_CONTENT,
-    TranslationRefused, USE_STAGES, VIEW_OWN_UNPUBLISHED, VIEW_REVISIONS, WriteDenied,
-    decode_view_output,
+    ItemTranslation, MAX_RETENTION_DAYS, PUBLISH_CONTENT, PUBLISH_STAGES, PageBuilderInvalid,
+    RetentionOutcome, RevisionAccess, RevisionDeleted, RevisionSelection, RowFile,
+    SET_ITEM_COMMENT_STATUS, SET_ITEM_RETENTION, TRANSLATE_CONTENT, TranslationRefused, USE_STAGES,
+    VIEW_OWN_UNPUBLISHED, VIEW_REVISIONS, WriteDenied, decode_view_output,
 };
 pub use page_meta::PageMeta;
 pub use record_type::{

@@ -96,6 +96,7 @@ pub(crate) async fn build(
     extra.extend(publishing_element(state, user, type_name, item).await);
     extra.extend(menu_element(state, user, item).await);
     extra.extend(comment_override_element(state, user, type_name, item).await);
+    extra.extend(retention_element(user, item));
     let mode = preview_mode(state, type_name).await;
     if mode != PreviewMode::Disabled {
         let text = super::admin_nav::AdminText::for_page(state, user, action).await;
@@ -981,6 +982,8 @@ pub(crate) struct Publishing {
     pub sticky: Option<i16>,
     pub author_id: Option<Uuid>,
     pub created: Option<i64>,
+    /// The retention window: the outer `None` when the field was not offered.
+    pub retention: Option<Option<i32>>,
 }
 
 /// Read the publishing options from a submission, checking that a named
@@ -992,6 +995,11 @@ pub(crate) async fn requested_publishing(
 ) -> Result<Publishing, Vec<ValidationError>> {
     let mut out = Publishing::default();
     let mut errors = Vec::new();
+
+    match requested_retention(posted) {
+        Ok(retention) => out.retention = retention,
+        Err(found) => errors.extend(found),
+    }
 
     if posted.contains(PROMOTION_RENDERED) {
         out.promote = Some(i16::from(posted.contains("promote")));
@@ -1107,6 +1115,90 @@ pub(crate) fn requested_comment_mode(
         .map(str::trim)
         .filter(|v| !v.is_empty())
         .map(str::to_string)
+}
+
+/// The form field that holds an item's retention window in days.
+pub(crate) const RETENTION_FIELD: &str = "retention_days";
+/// Posted beside the retention field when the form rendered it, so a form that
+/// never offered it is read as "leave it" and an empty box as "keep".
+pub(crate) const RETENTION_RENDERED: &str = "_retention_rendered";
+
+/// The item's retention window (B385b): delete this item that many days after
+/// it was created. Offered only to a holder of `set item retention`; nothing
+/// for anyone else, so there is nothing to post and [`requested_retention`]
+/// reads it as "leave it". The service decides the value again
+/// ([`ItemService::gate_retention`]).
+///
+/// [`ItemService::gate_retention`]: crate::content::ItemService::gate_retention
+pub(crate) fn retention_element(
+    user: &UserContext,
+    item: Option<&Item>,
+) -> Vec<(String, FormElement)> {
+    use crate::content::{MAX_RETENTION_DAYS, SET_ITEM_RETENTION};
+
+    if !user.can(SET_ITEM_RETENTION) {
+        return Vec::new();
+    }
+    let current = item
+        .and_then(|i| i.retention_days)
+        .map(|d| d.to_string())
+        .unwrap_or_default();
+    let fieldset = FormElement::fieldset()
+        .title("Retention")
+        .weight(crate::content::STATUS_WEIGHT + 7)
+        .attribute("id", "item-retention")
+        .child(
+            RETENTION_FIELD,
+            FormElement::input("number")
+                .title("Delete after (days)")
+                .attribute("min", "1")
+                .attribute("max", MAX_RETENTION_DAYS.to_string())
+                .attribute("step", "1")
+                .default_value(current)
+                .description(
+                    "Delete this item this many days after it was created. \
+                     Leave empty to keep it. If you set a default on your account page, \
+                     an empty box on a new item takes that default.",
+                )
+                .weight(0),
+        )
+        .child(
+            RETENTION_RENDERED,
+            FormElement::hidden().default_value("1").weight(1),
+        );
+    vec![("retention".to_string(), fieldset)]
+}
+
+/// Read a retention window from text: empty is "none", otherwise a whole
+/// number of days from 1 to [`MAX_RETENTION_DAYS`].
+///
+/// [`MAX_RETENTION_DAYS`]: crate::content::MAX_RETENTION_DAYS
+pub(crate) fn parse_retention_days(value: &str) -> Result<Option<i32>, String> {
+    let value = value.trim();
+    if value.is_empty() {
+        return Ok(None);
+    }
+    match value.parse::<i32>() {
+        Ok(days) if (1..=crate::content::MAX_RETENTION_DAYS).contains(&days) => Ok(Some(days)),
+        _ => Err(format!(
+            "Retention must be a whole number of days from 1 to {}.",
+            crate::content::MAX_RETENTION_DAYS
+        )),
+    }
+}
+
+/// The retention window a submission asked for: the outer `None` when the
+/// field was not offered (leave it), `Some(None)` for an empty box (keep, or
+/// the author's default on a new item), `Some(Some(days))` for a window.
+pub(crate) fn requested_retention(
+    posted: &PostedForm,
+) -> Result<Option<Option<i32>>, Vec<ValidationError>> {
+    if !posted.contains(RETENTION_RENDERED) {
+        return Ok(None);
+    }
+    parse_retention_days(posted.get(RETENTION_FIELD).unwrap_or_default())
+        .map(Some)
+        .map_err(|message| vec![ValidationError::field(RETENTION_FIELD, message)])
 }
 
 /// A `datetime-local` value (with or without seconds), read as UTC.

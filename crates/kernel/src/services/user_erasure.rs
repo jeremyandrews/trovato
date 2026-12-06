@@ -32,6 +32,11 @@ pub struct Entry {
 /// Account identifiers covered by the live schema guard.
 pub const REGISTRY: &[Entry] = &[
     Entry {
+        column: "erased_account.user_id",
+        action: Action::Keep,
+        reason: "The erasure ledger holds the bare id of a deleted account so a restored backup can be erased again; it names nothing else and expires with ERASURE_LEDGER_RETENTION_DAYS.",
+    },
+    Entry {
         column: "data_export_job.user_id",
         action: Action::Cascade,
         reason: "Queue archive parts for storage erasure before the account removes its jobs.",
@@ -552,4 +557,73 @@ pub(crate) async fn erase(
         sqlx::query(statement).bind(id).execute(&mut **tx).await?;
     }
     Ok(impact)
+}
+
+/// Days the erasure ledger keeps an id when `ERASURE_LEDGER_RETENTION_DAYS`
+/// is not set. Longer than a year, so it outlasts a typical backup rotation.
+pub const DEFAULT_LEDGER_RETENTION_DAYS: i64 = 400;
+
+/// Append a deleted account's id to the erasure ledger, inside the deleting
+/// transaction. The ledger holds the bare id and the time, nothing else.
+///
+/// # Errors
+///
+/// Fails when the insert does, which rolls the deletion back with it: an
+/// erasure the ledger cannot record would not survive a restore.
+pub async fn record_erasure(conn: &mut sqlx::PgConnection, id: uuid::Uuid) -> anyhow::Result<()> {
+    sqlx::query(
+        "INSERT INTO erased_account (user_id) VALUES ($1) \
+         ON CONFLICT (user_id) DO UPDATE SET erased_at = now()",
+    )
+    .bind(id)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// Drop ledger entries erased more than `days` before `now`. Returns how many.
+///
+/// # Errors
+///
+/// Fails when the delete does.
+pub async fn prune_ledger(
+    pool: &sqlx::PgPool,
+    days: i64,
+    now: chrono::DateTime<chrono::Utc>,
+) -> anyhow::Result<u64> {
+    let cutoff = now - chrono::Duration::days(days);
+    let result = sqlx::query("DELETE FROM erased_account WHERE erased_at < $1")
+        .bind(cutoff)
+        .execute(pool)
+        .await?;
+    Ok(result.rows_affected())
+}
+
+/// Erase again every ledger account that exists in the database, as after a
+/// restore from a backup taken before the account was deleted. Each goes
+/// through the ordinary account deletion. Returns the ids deleted.
+///
+/// # Errors
+///
+/// Fails on the first account whose deletion fails; the ones before it stay
+/// deleted and a second run continues with the rest.
+pub async fn replay_erasures(
+    pool: &sqlx::PgPool,
+    users: &super::user::UserService,
+    sessions: &super::session_registry::SessionRegistry,
+) -> anyhow::Result<Vec<uuid::Uuid>> {
+    let ids: Vec<uuid::Uuid> = sqlx::query_scalar(
+        "SELECT e.user_id FROM erased_account e JOIN users u ON u.id = e.user_id \
+         ORDER BY e.erased_at, e.user_id",
+    )
+    .fetch_all(pool)
+    .await?;
+    let actor = crate::tap::UserContext::background();
+    let mut deleted = Vec::new();
+    for id in ids {
+        if users.delete(id, &actor, sessions).await? {
+            deleted.push(id);
+        }
+    }
+    Ok(deleted)
 }

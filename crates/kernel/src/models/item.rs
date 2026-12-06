@@ -430,7 +430,7 @@ impl Item {
 
     /// Create a new item with initial revision.
     pub async fn create(pool: &PgPool, input: CreateItem) -> Result<Self> {
-        Self::create_with_file_refs(pool, input, None, None, None, None).await
+        Self::create_with_file_refs(pool, input, None, None, None, None, None).await
     }
 
     /// [`Self::create`], also writing the item's file references (and promoting
@@ -452,6 +452,7 @@ impl Item {
         created: Option<i64>,
         moderation_state: Option<&str>,
         group: Option<&crate::group::GroupSeed>,
+        retention_days: Option<i32>,
     ) -> Result<Self> {
         let now = chrono::Utc::now().timestamp();
         let item_id = Uuid::now_v7();
@@ -463,10 +464,11 @@ impl Item {
         // Insert item (without current_revision_id first)
         sqlx::query(
             r#"
-            INSERT INTO item (id, current_revision_id, type, title, author_id, status, created, changed, promote, sticky, fields, stage_id, language, item_group_id, tenant_id)
+            INSERT INTO item (id, current_revision_id, type, title, author_id, status, created, changed, promote, sticky, fields, stage_id, language, item_group_id, tenant_id, retention_days)
             VALUES ($1, NULL, $2, $3, $4, $5, $6, $7, $8, $9, $10,
                     COALESCE($11, (SELECT tag_id FROM stage_config WHERE is_default), $14),
-                    $12, $13, $15)
+                    $12, $13, $15,
+                    COALESCE($16, (SELECT data_retention_days FROM users WHERE id = $4)))
             "#,
         )
         .bind(item_id)
@@ -490,6 +492,8 @@ impl Item {
         .bind(LIVE_STAGE_ID)
         // The request's blog, or the default tenant outside a `host` request.
         .bind(crate::tenant_scope::write_tenant())
+        // `None` takes the author's own default, `users.data_retention_days`.
+        .bind(retention_days)
         .execute(&mut *tx)
         .await
         .context("failed to insert item")?;
@@ -497,8 +501,9 @@ impl Item {
         // Insert initial revision
         sqlx::query(
             r#"
-            INSERT INTO item_revision (id, item_id, author_id, title, status, fields, created, log, moderation_state, tenant_id)
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, (SELECT tenant_id FROM item WHERE id = $2))
+            INSERT INTO item_revision (id, item_id, author_id, title, status, fields, created, log, moderation_state, tenant_id, retention_days)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, (SELECT tenant_id FROM item WHERE id = $2),
+                    (SELECT retention_days FROM item WHERE id = $2))
             "#,
         )
         .bind(revision_id)
@@ -631,8 +636,9 @@ impl Item {
         // Create new revision FIRST (before updating item to point to it)
         sqlx::query(
             r#"
-            INSERT INTO item_revision (id, item_id, author_id, title, status, fields, created, log, moderation_state, tenant_id)
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, (SELECT tenant_id FROM item WHERE id = $2))
+            INSERT INTO item_revision (id, item_id, author_id, title, status, fields, created, log, moderation_state, tenant_id, retention_days)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, (SELECT tenant_id FROM item WHERE id = $2),
+                    (SELECT retention_days FROM item WHERE id = $2))
             "#,
         )
         .bind(revision_id)
@@ -732,6 +738,66 @@ impl Item {
         .await
         .context("failed to set the item's comment mode")?;
         Ok(result.rows_affected() > 0)
+    }
+
+    /// Set the item's retention window: it is deleted that many days after
+    /// its `created` time. `None` clears it (kept indefinitely). Not
+    /// revisioned: revisions made later copy it, ones already made keep what
+    /// they were written with. `false` when no row matched.
+    pub async fn set_retention(pool: &PgPool, id: Uuid, days: Option<i32>) -> Result<bool> {
+        let result = sqlx::query(AssertSqlSafe(format!(
+            "UPDATE item SET retention_days = $1 WHERE id = $2{}",
+            crate::tenant_scope::sql_filter("tenant_id")
+        )))
+        .bind(days)
+        .bind(id)
+        .execute(pool)
+        .await
+        .context("failed to set the item's retention")?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    /// Ids of items whose retention window has passed at `now` (a Unix
+    /// timestamp), oldest expiry first, at most `limit`. An item with no
+    /// `retention_days` is never listed. Reads the partial index on the expiry.
+    pub async fn expired_ids(pool: &PgPool, now: i64, limit: i64) -> Result<Vec<Uuid>> {
+        sqlx::query_scalar(
+            "SELECT id FROM item \
+             WHERE retention_days IS NOT NULL \
+               AND created + retention_days::bigint * 86400 <= $1 \
+             ORDER BY created + retention_days::bigint * 86400, id \
+             LIMIT $2",
+        )
+        .bind(now)
+        .bind(limit)
+        .fetch_all(pool)
+        .await
+        .context("failed to find expired items")
+    }
+
+    /// `(item id, revision id)` of past revisions whose own retention window
+    /// has passed at `now`, at most `limit`. A revision that is its item's
+    /// current one, or a stage's pending one, is never listed.
+    pub async fn expired_revisions(
+        pool: &PgPool,
+        now: i64,
+        limit: i64,
+    ) -> Result<Vec<(Uuid, Uuid)>> {
+        sqlx::query_as(
+            "SELECT r.item_id, r.id FROM item_revision r \
+             JOIN item i ON i.id = r.item_id \
+             WHERE r.retention_days IS NOT NULL \
+               AND r.created + r.retention_days::bigint * 86400 <= $1 \
+               AND r.id IS DISTINCT FROM i.current_revision_id \
+               AND NOT EXISTS (SELECT 1 FROM stage_item_revision s WHERE s.revision_id = r.id) \
+             ORDER BY r.created + r.retention_days::bigint * 86400, r.id \
+             LIMIT $2",
+        )
+        .bind(now)
+        .bind(limit)
+        .fetch_all(pool)
+        .await
+        .context("failed to find expired revisions")
     }
 
     /// Delete an item and all its revisions.
@@ -982,8 +1048,8 @@ impl Item {
             ),
         };
         let inserted = sqlx::query(AssertSqlSafe(format!(
-            "INSERT INTO item_revision (id, item_id, author_id, title, status, fields, created, log, moderation_state, tenant_id) \
-             SELECT $1, $2, $3, $4, 0, $5, $6, $7, $8, tenant_id FROM item WHERE id = $2{}",
+            "INSERT INTO item_revision (id, item_id, author_id, title, status, fields, created, log, moderation_state, tenant_id, retention_days) \
+             SELECT $1, $2, $3, $4, 0, $5, $6, $7, $8, tenant_id, retention_days FROM item WHERE id = $2{}",
             crate::tenant_scope::sql_filter("tenant_id")
         )))
         .bind(revision_id)
@@ -1096,8 +1162,8 @@ impl Item {
         };
         let inserted = sqlx::query(AssertSqlSafe(format!(
             "INSERT INTO item_revision (id, item_id, author_id, title, status, fields, created, \
-             log, moderation_state, tenant_id, stage_id) \
-             SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, tenant_id, $10 FROM item WHERE id = $2{}",
+             log, moderation_state, tenant_id, stage_id, retention_days) \
+             SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, tenant_id, $10, retention_days FROM item WHERE id = $2{}",
             crate::tenant_scope::sql_filter("tenant_id")
         )))
         .bind(revision_id)
