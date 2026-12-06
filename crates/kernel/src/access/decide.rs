@@ -1167,4 +1167,140 @@ mod tests {
             AccessDecision::allow(AccessStep::RoleAny)
         );
     }
+
+    /// A type whose only role is the outsider role `public`, mapped from
+    /// `anonymous user`, granting `view group` and `view content` (B485a).
+    fn trip_type(private: bool) -> GroupTypeFacts {
+        GroupTypeFacts {
+            machine_name: "trip".to_string(),
+            private,
+            governs: vec!["view".to_string()],
+            roles: vec![GroupRoleFacts {
+                name: "public".to_string(),
+                scope: RoleScope::Outsider,
+                site_roles: vec![ANONYMOUS_ROLE.to_string()],
+                admin: false,
+                permissions: vec!["view group".to_string(), "view content".to_string()],
+            }],
+        }
+    }
+
+    /// A view of a published trip (`own`) or a published item in one, by
+    /// `viewer` with `membership` there.
+    fn trip_facts(
+        viewer: ViewerFacts,
+        private: bool,
+        own: bool,
+        published: bool,
+        membership: Membership,
+    ) -> AccessFacts {
+        let mut f = facts(viewer, published, StageFacts::live());
+        let standing = Standing {
+            membership,
+            roles: Vec::new(),
+        };
+        f.groups = if own {
+            f.item.item_type = "trip".to_string();
+            GroupAccessFacts::Read {
+                own_type: Some(trip_type(private)),
+                own_standing: standing,
+                listed_as_content: false,
+                groups: Vec::new(),
+            }
+        } else {
+            GroupAccessFacts::Read {
+                own_type: None,
+                own_standing: Standing::default(),
+                listed_as_content: true,
+                groups: vec![GroupStanding {
+                    group_type: trip_type(private),
+                    standing,
+                }],
+            }
+        };
+        f
+    }
+
+    #[test]
+    fn nobody_sees_less_of_a_public_group_than_the_anonymous_visitor() {
+        let editor = ViewerFacts {
+            site_roles: vec!["editor".to_string()],
+            ..viewer(true, &["access content"])
+        };
+        let cases = [
+            (
+                "anonymous",
+                viewer(false, &["access content"]),
+                Membership::NotMember,
+            ),
+            (
+                "signed in non member",
+                viewer(true, &["access content"]),
+                Membership::NotMember,
+            ),
+            (
+                "pending member",
+                viewer(true, &["access content"]),
+                Membership::Pending,
+            ),
+            (
+                "invited member",
+                viewer(true, &["access content"]),
+                Membership::Invited,
+            ),
+            ("active member, no insider role", editor, Membership::Active),
+        ];
+        for (who, v, membership) in cases {
+            for own in [true, false] {
+                let what = if own { "the group" } else { "its content" };
+                let open = trip_facts(v.clone(), false, own, true, membership);
+                assert_eq!(group_decision(&open), GroupDecision::Allow, "{who}: {what}");
+                assert_eq!(
+                    decide_item_access(&open),
+                    AccessDecision::allow(AccessStep::GroupAllow),
+                    "{who}: {what}"
+                );
+                // A private type has no floor.
+                let shut = trip_facts(v.clone(), true, own, true, membership);
+                assert_eq!(
+                    decide_item_access(&shut),
+                    AccessDecision::deny(AccessStep::GroupDeny),
+                    "{who}: {what} in a private type"
+                );
+            }
+            // An unpublished group: the floor grants `view group` only.
+            let draft = trip_facts(v.clone(), false, true, false, Membership::NotMember);
+            assert_eq!(
+                decide_item_access(&draft),
+                AccessDecision::deny(AccessStep::GroupDeny),
+                "{who}: an unpublished group"
+            );
+            for p in ["view group", "view content"] {
+                assert!(
+                    scope_has(
+                        &trip_type(false),
+                        &v,
+                        &Standing {
+                            membership,
+                            roles: vec![]
+                        },
+                        p
+                    ),
+                    "{who}: {p}"
+                );
+                assert!(
+                    !scope_has(
+                        &trip_type(true),
+                        &v,
+                        &Standing {
+                            membership,
+                            roles: vec![]
+                        },
+                        p
+                    ),
+                    "{who}: {p} in a private type"
+                );
+            }
+        }
+    }
 }
