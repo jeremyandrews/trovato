@@ -7,9 +7,11 @@
 # 46713247133 and 46720291922 on main and 46748047179 on the B396 pull request
 # (2026-12-01), from their test-timings-shard-N artifacts. group_test and
 # group_access_agreement_test, added after them, are from run 46771296832;
-# access_agreement_test (B401) is the median of 46896557247, 46902163328
+# access_agreement_test (B401) was the median of 46896557247, 46902163328
 # and 46902336599, where the drift gate (scripts/ci-time-budgets.sh) found
-# it unlisted. zz_stage_review_test (B429) is from 47040802514, where the
+# it unlisted; it is 48.5 s from 47638350858 (B480, which added clubs, two
+# viewers and bypass holders that now read group facts), where shard 4 went
+# over its budget twice. zz_stage_review_test (B429) is from 47040802514, where the
 # drift gate found it unlisted. redirect_account_routes_test (B426) is from
 # 47153847761, where the drift gate found it unlisted (12.0 s on main in
 # 47152070429, 17.4 s in 47140730100: it varies by runner). theme_choice_test
@@ -55,7 +57,7 @@
 @shard3 148
 @shard4 220
 
-trovato-kernel::access_agreement_test 33.1
+trovato-kernel::access_agreement_test 48.5
 trovato-kernel::access_administration_pages_test 5.2
 trovato-kernel::access_denied_page_test 3.7
 trovato-kernel::access_rules_test 4.2
