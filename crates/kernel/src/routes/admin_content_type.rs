@@ -134,6 +134,7 @@ struct ContentTypeFormData {
     comment_threading: Option<String>,
     comment_order: Option<String>,
     comment_per_page: Option<String>,
+    allow_anonymous_release: Option<String>,
 }
 
 /// The per-type defaults the content type form edits, by settings key. Each
@@ -167,6 +168,7 @@ impl ContentTypeFormData {
             comment_threading: get("comment_threading"),
             comment_order: get("comment_order"),
             comment_per_page: get("comment_per_page"),
+            allow_anonymous_release: get("allow_anonymous_release"),
         }
     }
 
@@ -199,6 +201,10 @@ impl ContentTypeFormData {
                 serde_json::Value::Bool(self.switch(key)),
             );
         }
+        settings.insert(
+            crate::services::anonymous_release::SETTING.to_string(),
+            serde_json::Value::Bool(self.allow_anonymous_release.is_some()),
+        );
         settings.insert(
             crate::content::preview::SETTING.to_string(),
             serde_json::Value::from(self.preview_mode().as_str()),
@@ -242,6 +248,8 @@ impl ContentTypeFormData {
         for key in DEFAULT_SWITCHES {
             values[*key] = serde_json::Value::Bool(self.switch(key));
         }
+        values[crate::services::anonymous_release::SETTING] =
+            serde_json::Value::Bool(self.allow_anonymous_release.is_some());
         values[crate::content::preview::SETTING] =
             serde_json::Value::from(self.preview_mode().as_str());
         for (key, value) in self.comment_settings().to_settings() {
@@ -281,6 +289,11 @@ fn content_type_form(
             .and_then(serde_json::Value::as_bool)
             .unwrap_or(false)
     };
+    // Unlike the switches above, this one is on when nothing is stored.
+    let allow_release = values
+        .get(crate::services::anonymous_release::SETTING)
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(true);
     let per_page = values
         .get(crate::content::comment_settings::PER_PAGE)
         .cloned()
@@ -431,6 +444,19 @@ fn content_type_form(
                         )
                         .default_value(switch("moderation"))
                         .weight(4),
+                )
+                .child(
+                    "allow_anonymous_release",
+                    FormElement::checkbox()
+                        .title("Allow release as anonymous")
+                        .description(
+                            "When a person deletes their account they may choose to keep their \
+                             posts and comments without their name. Untick this to delete \
+                             items of this type (and comments on them) with the account \
+                             regardless of that choice.",
+                        )
+                        .default_value(allow_release)
+                        .weight(5),
                 ),
         )
         .element(
@@ -661,6 +687,11 @@ async fn edit_content_type_form(
                 .unwrap_or(false),
         );
     }
+    values[crate::services::anonymous_release::SETTING] = serde_json::Value::Bool(
+        db_type
+            .as_ref()
+            .is_none_or(|it| crate::services::anonymous_release::type_allows(&it.settings)),
+    );
     values[crate::content::preview::SETTING] = serde_json::Value::from(
         crate::content::preview::PreviewMode::of(db_type.as_ref().map(|it| &it.settings)).as_str(),
     );
