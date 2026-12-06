@@ -1286,6 +1286,31 @@ output buffer. Filter with the format the text was written in, and when the
 author's format is not one the viewer's request may use, fall back to
 `plain_text`, which is always allowed and escapes everything.
 
+### Calling an AI Provider
+
+Declare `ai-api` in `host_interfaces` and call `host::ai_request`. The AI types
+(`AiRequest`, `AiRequestOptions`, `AiMessage`, `AiUsage`, `AiOperationType`,
+`AiRequestContext`, `AiRequestDecision` and `AiResponse`) are
+`#[non_exhaustive]`, so a later minor release can add a field or a variant
+without breaking your plugin: build them with their constructors and `with_`
+setters, never a struct literal, and match an enum with a wildcard arm. The
+`trovato_ai` field rule is the model:
+
+```rust
+use trovato_sdk::host;
+use trovato_sdk::types::{AiMessage, AiRequest, AiRequestOptions};
+
+let request = AiRequest::chat(vec![
+    AiMessage::system("Respond with only the requested content."),
+    AiMessage::user(&prompt),
+])
+.with_options(AiRequestOptions::new().with_max_tokens(500));
+let response = host::ai_request(&request)?;
+```
+
+The kernel serves `Chat` and `Embedding` (`AiRequest::embedding(text)`) and
+refuses any other operation with `ERR_AI_OPERATION_UNSUPPORTED`.
+
 ### Reaching private addresses from plugins
 
 A plugin's outbound HTTP (`request` and the streaming `http-open`) refuses a

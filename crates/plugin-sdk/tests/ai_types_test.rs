@@ -6,6 +6,9 @@
 //! literals of the previous SDK produced (checked inside the crate by
 //! `ai_wire_tests`), so the kernel reads a new plugin and an old one alike.
 
+// Tests are allowed to use unwrap/expect freely.
+#![allow(clippy::expect_used)]
+
 use trovato_sdk::types::{
     AiMessage, AiOperationType, AiRequest, AiRequestContext, AiRequestDecision, AiRequestOptions,
     AiUsage,

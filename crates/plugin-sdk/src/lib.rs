@@ -10,7 +10,9 @@ pub mod host_errors;
 pub mod render;
 pub mod types;
 
+// Tests are allowed to use unwrap/expect freely.
 #[cfg(test)]
+#[allow(clippy::expect_used)]
 mod ai_wire_tests;
 
 pub use render::escape_html;

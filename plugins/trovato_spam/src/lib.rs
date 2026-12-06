@@ -196,28 +196,17 @@ fn tap_queue_worker(job: Value) -> Value {
         return json!({ "status": "ok", "verdict": "hold", "applied": false });
     }
 
-    let request = AiRequest {
-        operation: AiOperationType::Moderation,
-        provider_id: None,
-        model: None,
-        messages: vec![
-            AiMessage {
-                role: "system".to_string(),
-                content: SYSTEM_PROMPT.to_string(),
-            },
-            AiMessage {
-                role: "user".to_string(),
-                content: classification_prompt(&job, body),
-            },
-        ],
-        input: None,
-        options: AiRequestOptions {
+    let request = AiRequest::new(AiOperationType::Moderation)
+        .with_messages(vec![
+            AiMessage::system(SYSTEM_PROMPT),
+            AiMessage::user(classification_prompt(&job, body)),
+        ])
+        .with_options(
             // A verdict is a word; there is no reason to pay for more.
-            max_tokens: Some(64),
-            temperature: Some(0.0),
-            ..AiRequestOptions::default()
-        },
-    };
+            AiRequestOptions::new()
+                .with_max_tokens(64)
+                .with_temperature(0.0),
+        );
 
     let response = match trovato_sdk::host::ai_request(&request) {
         Ok(response) => response,
