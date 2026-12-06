@@ -172,12 +172,32 @@ async fn file_status(app: &TestApp, id: Uuid) -> Option<FileStatus> {
     app.state.files().get(id).await.unwrap().map(|f| f.status)
 }
 
-/// Make the file look as old as the cron cleanup's cutoff, so
-/// `cleanup_temp_files(0)` would take it if it were still temporary.
+/// How far [`backdate`] moves a file into the past: two hours.
+const BACKDATE_SECS: i64 = 7200;
+
+/// Make the file look old enough for [`sweep_backdated`] to take it if it
+/// were still temporary.
 async fn backdate(app: &TestApp, id: Uuid) {
-    sqlx::query("UPDATE file_managed SET created = created - 7200 WHERE id = $1")
+    sqlx::query("UPDATE file_managed SET created = created - $2 WHERE id = $1")
         .bind(id)
+        .bind(BACKDATE_SECS)
         .execute(&app.db)
+        .await
+        .unwrap();
+}
+
+/// Run the temporary file cleanup over backdated files only.
+///
+/// The cleanup is global: it deletes every temporary `file_managed` row older
+/// than its cutoff, and the bytes. With a cutoff of now it took every upload
+/// another test had made a second or more earlier and not yet referenced, so
+/// a concurrent test's item then pointed at a file with no bytes, and its
+/// published file was a 404. An hour is older than any running test's
+/// upload and younger than a backdated one.
+async fn sweep_backdated(app: &TestApp) {
+    app.state
+        .files()
+        .cleanup_temp_files(BACKDATE_SECS / 2)
         .await
         .unwrap();
 }
@@ -331,7 +351,7 @@ fn create_promotes_a_referenced_file_and_cleanup_keeps_it() {
 
         backdate(app, kept).await;
         backdate(app, control).await;
-        app.state.files().cleanup_temp_files(0).await.unwrap();
+        sweep_backdated(app).await;
         assert_eq!(
             file_status(app, control).await,
             None,
@@ -377,9 +397,56 @@ fn update_promotes_a_newly_referenced_file_and_cleanup_keeps_it() {
             "a file an item references is permanent after ItemService::update"
         );
         backdate(app, file_id).await;
-        app.state.files().cleanup_temp_files(0).await.unwrap();
+        sweep_backdated(app).await;
         assert_eq!(file_status(app, file_id).await, Some(FileStatus::Permanent));
         assert_eq!(anon_get(app, &path).await.status(), StatusCode::OK);
+    });
+}
+
+/// The cleanup these tests run leaves alone an upload a concurrent test made
+/// moments ago and has not referenced yet: here one a minute old, still
+/// temporary, survives it with its bytes. Under `cleanup_temp_files(0)` it
+/// was deleted, which is how the multi value gallery test came to serve a
+/// published file as a 404 when it ran beside the two cleanup tests.
+#[test]
+fn the_cleanup_these_tests_run_spares_another_tests_fresh_upload() {
+    run_test(async {
+        let app = shared_app().await;
+        let owner = create_user(app).await;
+        let pool = app.db.clone();
+        common::defer_cleanup(move || async move {
+            let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+                .bind(owner)
+                .execute(&pool)
+                .await;
+        });
+        let (fresh, path) = upload_png(app, owner).await;
+        // Registered second so it runs first: the file references its owner.
+        common::defer_cleanup(move || async move {
+            let _ = app.state.files().delete(fresh).await;
+        });
+        sqlx::query("UPDATE file_managed SET created = created - 60 WHERE id = $1")
+            .bind(fresh)
+            .execute(&app.db)
+            .await
+            .unwrap();
+
+        sweep_backdated(app).await;
+
+        assert_eq!(
+            file_status(app, fresh).await,
+            Some(FileStatus::Temporary),
+            "a fresh upload is not the sweep's to take"
+        );
+        assert!(
+            app.state
+                .files()
+                .storage()
+                .exists(&format!("local://{path}"))
+                .await
+                .unwrap(),
+            "and its bytes are still there"
+        );
     });
 }
 
