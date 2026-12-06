@@ -297,7 +297,7 @@ fn the_group_shows_only_with_the_permission() {
 #[test]
 fn creating_an_item_with_a_schedule_stores_it_and_sets_the_timer() {
     run(|app| async move {
-        let (_uid, cookies) = editor(app, "b326create", "UTC").await;
+        let (uid, cookies) = editor(app, "b326create", "UTC").await;
 
         let add_path = format!("/item/add/{TYPE}");
         let html = get_page(app, &cookies, &add_path).await;
@@ -318,11 +318,24 @@ fn creating_an_item_with_a_schedule_stores_it_and_sets_the_timer() {
             "a saved form lands on the item: {status}: {text}"
         );
         let id: Uuid = sqlx::query_scalar(
-            "SELECT id FROM item WHERE title = 'New via add form' ORDER BY created DESC LIMIT 1",
+            "SELECT id FROM item WHERE title = 'New via add form' AND author_id = $1",
         )
+        .bind(uid)
         .fetch_one(&app.db)
         .await
         .unwrap();
+        // The form created this item and its timer: remove both.
+        let db = app.db.clone();
+        common::defer_cleanup(move || async move {
+            let _ = sqlx::query("DELETE FROM scheduled_timer WHERE name = $1")
+                .bind(format!("publish:{id}"))
+                .execute(&db)
+                .await;
+            let _ = sqlx::query("DELETE FROM item WHERE id = $1")
+                .bind(id)
+                .execute(&db)
+                .await;
+        });
         assert_eq!(item_status(app, id).await, 0);
 
         // 2027-06-15 12:00 UTC: this editor's zone is UTC, no conversion.
