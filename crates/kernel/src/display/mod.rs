@@ -11,7 +11,7 @@
 //!
 //! The steps, for the item page:
 //!
-//! 1. [`load::render`] loads what the plan reads ([`plan::DisplayInput`]):
+//! 1. `load::render` loads what the plan reads ([`plan::DisplayInput`]):
 //!    the lens configuration ([`store`]), the files, referenced items and
 //!    aliases the fields name, and the page builder fields' output, every
 //!    referenced item access checked before it is kept;

@@ -20,7 +20,7 @@ pub struct DisplayTree {
     /// The lens node.
     pub lens: LensNode,
     /// A key over every input the plan read, so a later fragment cache can
-    /// keep this tree's drawn HTML ([`super::cache_key`]).
+    /// keep this tree's drawn HTML (`plan::cache_key`).
     pub cache_key: String,
     /// The edge cache tags the display configuration it used adds to a
     /// response (`lens:<type>.<lens>`).
