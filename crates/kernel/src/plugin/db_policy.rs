@@ -179,6 +179,10 @@ const PROTECTED_TABLES: &[&str] = &[
     // Queued imports (B458): a row here is an import the server runs as the
     // operator, with the migration power of choosing ids and dates.
     "import_job",
+    // Queued text messages (B318): a row is a billable send the caps never
+    // counted, and holds other plugins' recipients and bodies. A plugin
+    // reaches the queue through the `message` host interface.
+    "message_outbox",
     "oauth_client",
     "password_reset_tokens",
     "plugin_migration",

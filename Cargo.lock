@@ -5853,6 +5853,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "test_message_send"
+version = "0.106.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "trovato-sdk",
+]
+
+[[package]]
 name = "test_owned_vocabulary"
 version = "0.106.0"
 dependencies = [
@@ -6825,6 +6834,17 @@ dependencies = [
  "serde",
  "serde_json",
  "trovato-sdk",
+]
+
+[[package]]
+name = "trovato_message_twilio"
+version = "0.106.0"
+dependencies = [
+ "base64 0.22.1",
+ "serde",
+ "serde_json",
+ "trovato-sdk",
+ "url",
 ]
 
 [[package]]

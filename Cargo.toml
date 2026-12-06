@@ -35,6 +35,8 @@ members = [
     "plugins/trovato_page_builder",
     "plugins/trovato_captcha",
     "plugins/trovato_mail_postmark",
+    "plugins/trovato_message_twilio",
+    "plugins/test_message_send",
     # Edge caching CDN purge (B303): one tap_cache_purge plugin per CDN. The
     # plain HTTP POST plugin and the Cloudflare-specific one.
     "plugins/trovato_cdn_purge_http",

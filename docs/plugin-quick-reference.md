@@ -111,6 +111,7 @@ refuses the call with a documented error rather than truncating it.
 | **System** | `tap_cache_purge` | `{tags: [string], all: bool}` | `Result<_, String>`, enqueue only, see [cdn.md](deployment/cdn.md) |
 | **System** | `tap_timer` | `TimerInput {name, payload, run_at, fired_at, repeat_secs, attempt}` | `{}` or `{"error": "..."}` |
 | **Slots** | `tap_slot_mail_transport` | `MailTransportRequest {v, message_id, from_name, from_address, reply_to, to, subject, text, html, attachments[{filename, content_type, data (base64)}], unsubscribe_url}` | `MailTransportResponse`: `accepted`, `temporary` (not accepted) or `permanent`. Called only on a plugin the operator chose (`SLOT_MAIL_TRANSPORT`); the manifest needs `[slots] provides = ["mail.transport"]`. See [design/slots.md](design/slots.md), [deployment/mail-slot.md](deployment/mail-slot.md) |
+| **Slots** | `tap_slot_message_send` | `MessageSendRequest {v, message_id, to (E.164), body (at most 1600 characters), sender?}` | `MessageSendResponse`: `accepted {reference?}`, `temporary` (not accepted) or `permanent`. Called only on a plugin the operator chose (`SLOT_MESSAGE_SEND`); the manifest needs `[slots] provides = ["message.send"]` and no `db`, `mail` or `message` interface. See [deployment/message-slot.md](deployment/message-slot.md) |
 | **Lifecycle** | `tap_install` | - | `Result<(), String>` |
 | **Lifecycle** | `tap_enable`, `tap_disable` | declared in the WIT, not called by the kernel yet | |
 
@@ -289,6 +290,12 @@ Many recipients: `queue_push` one job per recipient, send from `tap_queue_worker
 ```rust
 host::mail_send_to_site_contacts("Subject", "Body", &[])?;  // site contact only
 host::mail_send_to_user(&user_id, "Subject", "Body")?;      // one member, by id
+```
+
+### Text messages
+Needs `message` in `host_interfaces`. Queued, not delivered; refused past the site's caps (see [plugin-development.md](plugin-development.md#providing-a-backend-provider-slots)).
+```rust
+let id = host::message_send("+14155550100", "Text")?;  // E.164 recipient; returns the message id
 ```
 
 ### Items

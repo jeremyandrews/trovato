@@ -166,6 +166,20 @@ Returned by the `trovato:kernel/group-api` host functions (B298c).
 | -113 | `ERR_GROUP_CONFLICT` | The join policy or the membership's state does not allow it: a closed group, a request already waiting, an invitation that expired, nothing to answer | Re read the membership and offer the action that fits |
 | -114 | `ERR_GROUP_LIMIT` | The group is at its `max_members` | Tell the user the group is full |
 
+## Message Errors
+
+Returned by `host::message_send` (`trovato:kernel/message`, B318). A refusal
+means nothing was queued.
+
+| Code | Constant | Meaning | Recovery |
+|------|----------|---------|----------|
+| -120 | `ERR_MESSAGE_NOT_CONFIGURED` | No message provider is configured (`SLOT_MESSAGE_SEND` is `builtin`) | Tell the operator; do not retry |
+| -121 | `ERR_MESSAGE_INVALID_RECIPIENT` | The recipient does not normalise to E.164 (a leading `+` or `00`, then 7 to 15 digits) | Ask for the number with its country code |
+| -122 | `ERR_MESSAGE_INVALID_BODY` | The body is empty, or over 1600 characters | Shorten it |
+| -123 | `ERR_MESSAGE_DAILY_LIMIT` | The site's daily cap (`MESSAGE_DAILY_LIMIT`, default 200) is reached | Stop sending until tomorrow, or ask the operator to raise it |
+| -124 | `ERR_MESSAGE_RECIPIENT_LIMIT` | The recipient's hourly cap (`MESSAGE_RECIPIENT_HOURLY_LIMIT`, default 5) is reached | Wait; do not retry in a loop |
+| -125 | `ERR_MESSAGE_QUEUE_FAILED` | The message could not be stored | Retry later |
+
 ## User Directory Errors
 
 Returned by `host::load_users`, `host::find_user_by_name` and

@@ -265,6 +265,9 @@ struct AppStateInner {
     /// Email delivery service (available when SMTP_HOST is configured).
     email: Option<Arc<services::email::EmailService>>,
 
+    /// Text message queue and the providers chosen for `message.send` (B318).
+    message: Arc<services::message::MessageService>,
+
     /// What the email service above was built from, without the secrets, for
     /// the site settings page to show.
     smtp_summary: crate::config::SmtpSummary,
@@ -750,6 +753,14 @@ impl AppState {
             ))
         });
 
+        // The text message queue (B318): the providers the operator chose for
+        // `message.send`, none by default, which refuses every send.
+        let message = Arc::new(services::message::MessageService::new(
+            db.clone(),
+            services::message::build_transport(&config.slots, &tap_dispatcher, &slot_services),
+            config.message.clone(),
+        ));
+
         use crate::tap::{RequestServices, RequestState, UserContext};
 
         // Dispatch tap_install for enabled plugins that haven't had it called yet.
@@ -777,6 +788,7 @@ impl AppState {
             let tap_install_dispatcher = tap_dispatcher.clone();
             let tap_install_limiter = rate_limiter.clone();
             let tap_install_email = email.clone();
+            let tap_install_message = message.clone();
             let tap_install_http_allow = plugin_http_allow.clone();
             tokio::spawn(async move {
                 let http = crate::host::http::build_outbound_client();
@@ -822,6 +834,7 @@ impl AppState {
                     if let Some(ref email) = tap_install_email {
                         install_services = install_services.with_email(email.clone());
                     }
+                    install_services = install_services.with_message(tap_install_message.clone());
                     install_services.set_item_service(&items);
                     install_services.set_gather_service(&gather);
                     let install_state =
@@ -1234,6 +1247,7 @@ impl AppState {
         if let Some(ref email) = email {
             tap_services = tap_services.with_email(email.clone());
         }
+        tap_services = tap_services.with_message(message.clone());
         let tap_services = tap_services;
 
         // Create item service (needs tap_services for presave/insert/update taps;
@@ -1521,6 +1535,7 @@ impl AppState {
             audit.clone(),
         );
         cron.set_email_service(email.clone());
+        cron.set_message_service(message.clone());
         cron.set_archive_worker(services::data_export::ArchiveWorker {
             pool: db.clone(),
             storage: files.storage().clone(),
@@ -1669,6 +1684,7 @@ impl AppState {
                 recovery_flows,
                 recovery_providers,
                 email,
+                message: message.clone(),
                 smtp_summary: config.smtp_summary(),
                 slots: config.slots.clone(),
                 audit,
@@ -2213,6 +2229,11 @@ impl AppState {
         self.inner.email.as_ref()
     }
 
+    /// The text message queue (B318).
+    pub fn message(&self) -> &Arc<services::message::MessageService> {
+        &self.inner.message
+    }
+
     /// The operator's provider choice for every slot.
     pub fn slots(&self) -> &crate::slots::SlotChoices {
         &self.inner.slots
@@ -2460,6 +2481,15 @@ impl AppState {
         {
             circuit_breakers.push((
                 "email_smtp".to_string(),
+                CircuitBreakerHealth {
+                    state: state.to_string(),
+                },
+            ));
+        }
+
+        if let Some(state) = self.inner.message.breaker_state() {
+            circuit_breakers.push((
+                "message_send".to_string(),
                 CircuitBreakerHealth {
                     state: state.to_string(),
                 },

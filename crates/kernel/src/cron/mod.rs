@@ -1128,6 +1128,9 @@ pub struct CronService {
     /// `tap_cron` and `tap_queue_worker` send rather than report that SMTP is
     /// not configured.
     email: Option<Arc<crate::services::email::EmailService>>,
+    /// The text message queue, for the `message` host calls from `tap_cron` and
+    /// `tap_queue_worker`, and for retention (B318).
+    message: Option<Arc<crate::services::message::MessageService>>,
     /// Wall-clock budget for one drain pass ([`QUEUE_DRAIN_BUDGET_SECS`]).
     /// Carried here rather than read from the constant so a deployment can tune
     /// it and a test can drive it to a value it can observe.
@@ -1181,6 +1184,7 @@ impl CronService {
             pagefind_output_dir: PathBuf::from("./static/pagefind"),
             rate_limiter: None,
             email: None,
+            message: None,
             drain_budget: Duration::from_secs(QUEUE_DRAIN_BUDGET_SECS),
             abandon_slack: JOB_ABANDON_SLACK,
             job_ceiling: None,
@@ -1212,6 +1216,7 @@ impl CronService {
             pagefind_output_dir: PathBuf::from("./static/pagefind"),
             rate_limiter: None,
             email: None,
+            message: None,
             drain_budget: Duration::from_secs(QUEUE_DRAIN_BUDGET_SECS),
             abandon_slack: JOB_ABANDON_SLACK,
             job_ceiling: None,
@@ -1422,6 +1427,12 @@ impl CronService {
     ) {
         self.email = email.clone();
         self.tasks.set_email_service(email);
+    }
+
+    /// Set the text message service: for the plugin `message` calls made from
+    /// `tap_cron` and `tap_queue_worker`.
+    pub fn set_message_service(&mut self, message: Arc<crate::services::message::MessageService>) {
+        self.message = Some(message);
     }
 
     /// Attach the worker that prepares account data archives.
@@ -1651,6 +1662,28 @@ impl CronService {
                 ));
             }
             Some(Err(e)) => warn!(error = %e, "failed to apply mail retention"),
+            _ => {}
+        }
+
+        // Text message retention (B318)
+        match bounded(
+            "purge_message_outbox",
+            self.task_timeout,
+            &mut tasks_run,
+            crate::services::message::purge(&self.pool, 1000),
+        )
+        .await
+        {
+            Some(Ok((cleared, deleted))) if cleared + deleted > 0 => {
+                info!(
+                    cleared,
+                    deleted, "message retention: bodies cleared, old messages deleted"
+                );
+                tasks_run.push(format!(
+                    "purge_message_outbox: {cleared} cleared, {deleted} deleted"
+                ));
+            }
+            Some(Err(e)) => warn!(error = %e, "failed to apply message retention"),
             _ => {}
         }
 
@@ -2729,6 +2762,9 @@ impl CronService {
         }
         if let Some(email) = self.email.clone() {
             services = services.with_email(email);
+        }
+        if let Some(message) = self.message.clone() {
+            services = services.with_message(message);
         }
         // The `item-api` host functions decide with this. Unbound, every
         // `save-item` and `delete-item` from `tap_cron` and `tap_queue_worker`
