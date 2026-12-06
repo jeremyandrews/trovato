@@ -11,6 +11,7 @@
 //! test instead.
 
 pub mod env;
+pub mod ports;
 /// A Postgres database created for one test and dropped when that test ends.
 pub mod scratch_db;
 

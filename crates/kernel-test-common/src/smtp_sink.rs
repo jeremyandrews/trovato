@@ -12,6 +12,8 @@
 
 use std::sync::{Arc, Mutex};
 
+use trovato_test_utils::ports::ReservedPort;
+
 /// One message as the server received it.
 #[derive(Default, Debug, Clone)]
 pub struct Envelope {
@@ -31,19 +33,17 @@ pub struct SmtpSink {
 impl SmtpSink {
     /// Bind an ephemeral port and start accepting.
     pub async fn start() -> Self {
-        Self::start_on(0).await
+        Self::start_on(ReservedPort::new()).await
     }
 
-    /// Bind `port` (0 for any) and start accepting. A fixed port lets a test
-    /// bring the sink back where an app already points, after [`Self::stop`].
-    pub async fn start_on(port: u16) -> Self {
-        let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
-            .await
-            .expect("bind a port for the SMTP sink");
-        let port = listener
-            .local_addr()
-            .expect("read the sink's local address")
-            .port();
+    /// Start accepting on a port the test reserved earlier: an app can be
+    /// pointed at `reserved.port()` while the mail server is "down" (a
+    /// reserved port closes every connection) and the sink brought up there
+    /// later. The socket stays bound throughout, so no other test can take
+    /// the port in between.
+    pub async fn start_on(reserved: ReservedPort) -> Self {
+        let port = reserved.port();
+        let listener = reserved.listen().await;
         let messages: Arc<Mutex<Vec<Envelope>>> = Arc::new(Mutex::new(Vec::new()));
 
         let accepted = Arc::clone(&messages);
@@ -71,14 +71,6 @@ impl SmtpSink {
     pub async fn stop(self) {
         self.accept.abort();
         let _ = self.accept.await;
-    }
-
-    /// A loopback port nothing listens on (bound, then released).
-    pub async fn free_port() -> u16 {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind an ephemeral port");
-        listener.local_addr().expect("local address").port()
     }
 
     /// Every message received so far.
