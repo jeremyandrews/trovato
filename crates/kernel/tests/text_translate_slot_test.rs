@@ -1086,7 +1086,7 @@ fn a_link_title_is_translated_and_a_field_named_prefill_saves() {
             .await
             .unwrap()
             .id;
-        remove_translation(&app, item).await;
+        remove_translation(app, item).await;
         let db = app.db.clone();
         defer_cleanup(move || async move {
             sqlx::query("DELETE FROM item WHERE id = $1")
@@ -1097,12 +1097,12 @@ fn a_link_title_is_translated_and_a_field_named_prefill_saves() {
         });
 
         let who = b.editor().await;
-        let (status, html) = submit(&app, &who, item, &[("title", "")], ACTION, None).await;
+        let (status, html) = submit(app, &who, item, &[("title", "")], ACTION, None).await;
         assert_eq!(status, StatusCode::OK, "{html}");
         assert_eq!(field_value(&html, "homepage_title"), "[it] Visit Barga");
         assert_eq!(field_value(&html, "title"), "[it] Town page");
         assert!(
-            stored(&app, item).await.is_none(),
+            stored(app, item).await.is_none(),
             "the action saves nothing"
         );
 
@@ -1111,12 +1111,12 @@ fn a_link_title_is_translated_and_a_field_named_prefill_saves() {
             ("title", "[it] Town page"),
             ("homepage_title", "[it] Visit Barga"),
         ];
-        let (status, body) = submit(&app, &who, item, &typed, "op=Save", None).await;
+        let (status, body) = submit(app, &who, item, &typed, "op=Save", None).await;
         assert!(
             status == StatusCode::SEE_OTHER || status == StatusCode::OK,
             "{status}: {body}"
         );
-        let (_, fields, _) = stored(&app, item).await.expect("saved");
+        let (_, fields, _) = stored(app, item).await.expect("saved");
         assert_eq!(
             fields["homepage"],
             serde_json::json!({"uri": "https://example.com/barga", "title": "[it] Visit Barga", "new_tab": true}),
@@ -1124,19 +1124,19 @@ fn a_link_title_is_translated_and_a_field_named_prefill_saves() {
         );
 
         // A field named `prefill` is an ordinary box: saving it saves.
-        remove_translation(&app, item).await;
+        remove_translation(app, item).await;
         sqlx::query("DELETE FROM item_translation WHERE item_id = $1")
             .bind(item)
             .execute(&app.db)
             .await
             .unwrap();
         let typed = [("title", "Pagina"), ("prefill", "Scritto a mano")];
-        let (status, body) = submit(&app, &who, item, &typed, "op=Save", None).await;
+        let (status, body) = submit(app, &who, item, &typed, "op=Save", None).await;
         assert!(
             status == StatusCode::SEE_OTHER || status == StatusCode::OK,
             "{status}: {body}"
         );
-        let (title, fields, machine) = stored(&app, item).await.expect("saved, not prefilled");
+        let (title, fields, machine) = stored(app, item).await.expect("saved, not prefilled");
         assert_eq!(title, "Pagina");
         assert_eq!(fields["prefill"], "Scritto a mano", "{fields}");
         assert!(!machine);
