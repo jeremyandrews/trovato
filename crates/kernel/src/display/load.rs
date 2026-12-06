@@ -192,8 +192,7 @@ pub(crate) async fn render(
         definitions: request.definitions.to_vec(),
     };
     let context = Context {
-        tenant: crate::tenant_scope::tenant()
-            .unwrap_or(crate::models::tenant::DEFAULT_TENANT_ID),
+        tenant: crate::tenant_scope::tenant().unwrap_or(crate::models::tenant::DEFAULT_TENANT_ID),
         theme: state.theme().current_theme_name(),
         theme_settings_version: settings_version(state),
         stage: request.stage,

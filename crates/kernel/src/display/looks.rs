@@ -51,7 +51,15 @@ impl Look {
 const DEFINITIONS: &[(&str, &[&str], &str)] = &[
     (
         "text_plain",
-        &["text", "integer", "float", "boolean", "date", "email", "category_reference"],
+        &[
+            "text",
+            "integer",
+            "float",
+            "boolean",
+            "date",
+            "email",
+            "category_reference",
+        ],
         "",
     ),
     ("text_formatted", &["text", "text_long"], ""),
@@ -427,7 +435,12 @@ fn target_label(target: &super::tree::Target) -> String {
         ),
         super::tree::Target::Lens { node } => format!(
             "<a href=\"{}\">{}</a>",
-            escape(&node.item_id.map(|id| format!("/item/{id}")).unwrap_or_default()),
+            escape(
+                &node
+                    .item_id
+                    .map(|id| format!("/item/{id}"))
+                    .unwrap_or_default()
+            ),
             crate::i18n::data_html(&node.title)
         ),
     }

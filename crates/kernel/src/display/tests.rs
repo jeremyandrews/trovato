@@ -11,7 +11,12 @@ use super::plan::{Context, ItemData, Support, TraversalPath};
 use super::tree::{LensNode, Prepared, Target};
 use super::*;
 
-fn item(id: Uuid, item_type: &str, fields: serde_json::Value, defs: Vec<FieldDefinition>) -> ItemData {
+fn item(
+    id: Uuid,
+    item_type: &str,
+    fields: serde_json::Value,
+    defs: Vec<FieldDefinition>,
+) -> ItemData {
     ItemData {
         id: Some(id),
         item_type: item_type.to_string(),
@@ -48,7 +53,8 @@ fn an_item_plans_in_its_types_field_order_not_its_stored_key_order() {
         FieldDefinition::new("alpha", FieldType::Integer).label("Alpha"),
         FieldDefinition::new("mid", FieldType::TextLong).label("Mid"),
     ];
-    let fields = json!({ "alpha": 1, "mid": { "value": "m", "format": "plain_text" }, "zeta": "z" });
+    let fields =
+        json!({ "alpha": 1, "mid": { "value": "m", "format": "plain_text" }, "zeta": "z" });
     // The stored map really is alphabetical.
     let stored: Vec<&String> = fields.as_object().unwrap().keys().collect();
     assert_eq!(stored, ["alpha", "mid", "zeta"]);
@@ -89,7 +95,11 @@ fn values_no_field_declares_follow_the_declared_ones_in_a_generated_lens() {
         json!({ "zz_old": "x", "b": 2, "aa_old": "y" }),
         defs.clone(),
     );
-    let tree = plan(&item, &ResolvedLens::generated(lens::FULL, &defs), &Support::default());
+    let tree = plan(
+        &item,
+        &ResolvedLens::generated(lens::FULL, &defs),
+        &Support::default(),
+    );
     assert_eq!(field_order(&tree.lens), ["b", "aa_old", "zz_old"]);
 }
 
@@ -131,7 +141,11 @@ fn a_text_format_key_is_not_a_field() {
         json!({ "body": { "value": "<b>x</b>", "format": "filtered_html" }, "body_format": "filtered_html" }),
         defs.clone(),
     );
-    let tree = plan(&item, &ResolvedLens::generated(lens::FULL, &defs), &Support::default());
+    let tree = plan(
+        &item,
+        &ResolvedLens::generated(lens::FULL, &defs),
+        &Support::default(),
+    );
     assert_eq!(field_order(&tree.lens), ["body"]);
     let body = tree.lens.fields().next().unwrap();
     assert_eq!(body.look, "text_formatted");
@@ -190,10 +204,18 @@ fn chain(ids: &[Uuid]) -> (Vec<FieldDefinition>, LensConfig, Support) {
         .lenses
         .insert(("node".into(), lens::FULL.into()), resolved);
     for (i, id) in ids.iter().enumerate() {
-        let next = ids.get(i + 1).map(|n| vec![n.to_string()]).unwrap_or_default();
+        let next = ids
+            .get(i + 1)
+            .map(|n| vec![n.to_string()])
+            .unwrap_or_default();
         support.items.insert(
             *id,
-            item(*id, "node", json!({ "name": format!("n{i}"), "next": next }), defs.clone()),
+            item(
+                *id,
+                "node",
+                json!({ "name": format!("n{i}"), "next": next }),
+                defs.clone(),
+            ),
         );
     }
     (defs, config, support)
@@ -303,7 +325,10 @@ fn the_plan_is_deterministic_and_its_key_covers_its_inputs() {
     let second = plan(&one, &lens, &Support::default());
     assert_eq!(first, second);
     let two = item(Uuid::nil(), "t", json!({ "a": 2 }), defs);
-    assert_ne!(first.cache_key, plan(&two, &lens, &Support::default()).cache_key);
+    assert_ne!(
+        first.cache_key,
+        plan(&two, &lens, &Support::default()).cache_key
+    );
     assert_eq!(first.cache_tags, ["lens:t.full"]);
 }
 
@@ -321,4 +346,95 @@ fn the_item_page_suggestions_keep_theme_overrides_first_at_each_level() {
             "lens/full".to_string(),
         ]
     );
+}
+
+/// Plan `fields` of a one-field type and draw that field without a theme.
+fn draw_one(definition: FieldDefinition, value: serde_json::Value, support: &Support) -> String {
+    let name = definition.field_name.clone();
+    let defs = vec![definition];
+    let item = item(Uuid::nil(), "t", json!({ name: value }), defs.clone());
+    let tree = plan(&item, &ResolvedLens::generated(lens::FULL, &defs), support);
+    let node = tree.lens.fields().next().expect("the field is planned");
+    looks::draw_pure(node).expect("a pure look")
+}
+
+#[test]
+fn a_telephone_dials_its_e164_form_when_it_has_one() {
+    let html = draw_one(
+        FieldDefinition::new("phone", FieldType::Telephone).label("Phone"),
+        json!({"value": "+39 0583 123456", "e164": "+390583123456"}),
+        &Support::default(),
+    );
+    assert!(
+        html.contains("<a href=\"tel:+390583123456\">+39 0583 123456</a>"),
+        "{html}"
+    );
+}
+
+#[test]
+fn a_national_telephone_dials_its_digits_without_a_country_prefix() {
+    let html = draw_one(
+        FieldDefinition::new("phone", FieldType::Telephone).label("Phone"),
+        json!({"value": "0583 123456"}),
+        &Support::default(),
+    );
+    assert!(
+        html.contains("<a href=\"tel:0583123456\">0583 123456</a>"),
+        "{html}"
+    );
+}
+
+#[test]
+fn any_other_file_is_a_link_named_by_its_filename_with_its_size() {
+    let id = Uuid::now_v7();
+    let mut support = Support::default();
+    support.files.insert(
+        id,
+        json!({"url": "/files/p.pdf", "filename": "R&D <plan>.pdf", "mime": "application/pdf", "size": 2_621_440}),
+    );
+    let html = draw_one(
+        FieldDefinition::new("doc", FieldType::File).label("Doc"),
+        json!(id.to_string()),
+        &support,
+    );
+    assert!(
+        html.contains(
+            "<a href=\"/files/p.pdf\" type=\"application/pdf\">R&amp;D &lt;plan&gt;.pdf</a> <span class=\"field__file-size\">(2.5 MB)</span>"
+        ),
+        "{html}"
+    );
+}
+
+#[test]
+fn a_file_named_twice_renders_twice_in_the_fields_order() {
+    let a = Uuid::now_v7();
+    let b = Uuid::now_v7();
+    let missing = Uuid::now_v7();
+    let mut support = Support::default();
+    for (id, url) in [(a, "/files/a.pdf"), (b, "/files/b.pdf")] {
+        support.files.insert(
+            id,
+            json!({"url": url, "filename": "f.pdf", "mime": "application/pdf", "size": 1}),
+        );
+    }
+    let html = draw_one(
+        FieldDefinition::new("docs", FieldType::File).label("Docs"),
+        json!([
+            a.to_string(),
+            b.to_string(),
+            missing.to_string(),
+            a.to_string()
+        ]),
+        &support,
+    );
+    let order: Vec<&str> = html
+        .match_indices("href=\"")
+        .map(|(i, _)| &html[i + 6..i + 18])
+        .collect();
+    assert_eq!(
+        order,
+        ["/files/a.pdf", "/files/b.pdf", "/files/a.pdf"],
+        "{html}"
+    );
+    assert!(!html.contains(&missing.to_string()), "{html}");
 }

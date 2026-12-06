@@ -842,15 +842,31 @@ static DISPLAY_BUILDER: std::sync::LazyLock<ammonia::Builder<'static>> =
             builder.add_tag_attributes(
                 media,
                 [
-                    "src", "controls", "muted", "loop", "preload", "playsinline", "autoplay",
-                    "poster", "width", "height",
+                    "src",
+                    "controls",
+                    "muted",
+                    "loop",
+                    "preload",
+                    "playsinline",
+                    "autoplay",
+                    "poster",
+                    "width",
+                    "height",
                 ],
             );
         }
         builder.add_tag_attributes("track", ["src", "kind", "srclang", "label", "default"]);
         builder.add_tag_attributes("a", ["rel"]);
         builder.link_rel(None);
-        builder.add_generic_attributes(["aria-label", "role", "lang", "id", "tabindex", "hidden", "inert"]);
+        builder.add_generic_attributes([
+            "aria-label",
+            "role",
+            "lang",
+            "id",
+            "tabindex",
+            "hidden",
+            "inert",
+        ]);
         builder.add_generic_attributes(DISPLAY_ARIA.iter().copied());
         builder.generic_attribute_prefixes(["data-"].into_iter().collect());
         builder.id_prefix(Some("display-"));
@@ -870,7 +886,9 @@ static DISPLAY_BUILDER: std::sync::LazyLock<ammonia::Builder<'static>> =
                     Some(kept.join(" ").into())
                 }
             }
-            "tabindex" => matches!(value.trim(), "0" | "-1").then(|| value.trim().to_string().into()),
+            "tabindex" => {
+                matches!(value.trim(), "0" | "-1").then(|| value.trim().to_string().into())
+            }
             _ => Some(value.into()),
         });
         builder

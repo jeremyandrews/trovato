@@ -49,7 +49,12 @@ impl FieldVisibility {
     /// ran: the item page's rule, where a field the viewer may not see is
     /// not in the item at all.
     pub fn of_filtered(fields: &Value) -> Self {
-        Self::allow(fields.as_object().into_iter().flat_map(|o| o.keys().cloned()))
+        Self::allow(
+            fields
+                .as_object()
+                .into_iter()
+                .flat_map(|o| o.keys().cloned()),
+        )
     }
 
     /// Whether `field` may be shown.
@@ -249,8 +254,7 @@ fn plan_lens(input: &DisplayInput<'_>) -> LensNode {
     let mut group_at: HashMap<String, (usize, usize)> = HashMap::new();
 
     for entry in &entries {
-        if is_text_format_key(definitions, &entry.field) || !input.visibility.allows(&entry.field)
-        {
+        if is_text_format_key(definitions, &entry.field) || !input.visibility.allows(&entry.field) {
             continue;
         }
         let Some(value) = item.fields.get(&entry.field) else {
@@ -300,7 +304,10 @@ fn plan_lens(input: &DisplayInput<'_>) -> LensNode {
                             html: String::new(),
                         },
                     });
-                    group_at.insert(group.name.clone(), (region, regions[region].items.len() - 1));
+                    group_at.insert(
+                        group.name.clone(),
+                        (region, regions[region].items.len() - 1),
+                    );
                 }
             }
         }
@@ -339,8 +346,16 @@ fn plan_field(
     let settings = look
         .schema()
         .read(&Value::Object(entry.settings.clone()), &ctx, &owner);
-    let label = crate::content::revision_compare::field_label(&input.item.definitions, &entry.field);
-    let values = prepare(input, &look_name, &settings, &entry.field, definition, value);
+    let label =
+        crate::content::revision_compare::field_label(&input.item.definitions, &entry.field);
+    let values = prepare(
+        input,
+        &look_name,
+        &settings,
+        &entry.field,
+        definition,
+        value,
+    );
     Some(FieldNode {
         field: entry.field.clone(),
         look: look_name,

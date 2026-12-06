@@ -22,14 +22,12 @@ pub fn applies_to(name: &str) -> bool {
 }
 
 /// `X | safe`, with any spacing, inside `{{ }}` or a tag.
-static SAFE_USE: LazyLock<Option<regex::Regex>> = LazyLock::new(|| {
-    regex::Regex::new(r"([A-Za-z0-9_.\[\]]+)\s*\|\s*safe\b").ok()
-});
+static SAFE_USE: LazyLock<Option<regex::Regex>> =
+    LazyLock::new(|| regex::Regex::new(r"([A-Za-z0-9_.\[\]]+)\s*\|\s*safe\b").ok());
 
 /// What a template may not contain at all.
-static FORBIDDEN: LazyLock<Option<regex::Regex>> = LazyLock::new(|| {
-    regex::Regex::new(r"\{%-?\s*(autoescape\s+false|filter\s+safe)\b").ok()
-});
+static FORBIDDEN: LazyLock<Option<regex::Regex>> =
+    LazyLock::new(|| regex::Regex::new(r"\{%-?\s*(autoescape\s+false|filter\s+safe)\b").ok());
 
 /// Whether `expression`, printed with `safe`, is one the tree vouches for:
 /// a field's, group's or row's `html`, or the sanitised plugin fragment.

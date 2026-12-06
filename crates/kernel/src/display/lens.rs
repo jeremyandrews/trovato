@@ -14,8 +14,8 @@ use serde_json::{Map, Value};
 use trovato_sdk::types::{FieldDefinition, FieldType};
 
 use super::looks;
-use crate::settings_schema::validate::{ItemField, ValidationContext};
 use crate::settings_schema::SettingsSchema;
+use crate::settings_schema::validate::{ItemField, ValidationContext};
 
 /// The lens the item page draws an item through.
 pub const FULL: &str = "full";
@@ -471,10 +471,7 @@ pub fn validate(lens: &str, config: &LensConfig, fields: &[FieldDefinition]) -> 
                     .validate(&Value::Object(entry.settings.clone()), &ctx)
                 {
                     for problem in problems {
-                        fail(
-                            format!("{path}.settings.{}", problem.path),
-                            problem.message,
-                        );
+                        fail(format!("{path}.settings.{}", problem.path), problem.message);
                     }
                 }
             }
@@ -549,7 +546,9 @@ pub fn read_lenient(
         known
     });
     let mut seen = HashSet::new();
-    config.fields.retain(|entry| seen.insert(entry.field.clone()));
+    config
+        .fields
+        .retain(|entry| seen.insert(entry.field.clone()));
     for entry in &mut config.fields {
         let Some(def) = fields.iter().find(|f| f.field_name == entry.field) else {
             continue;

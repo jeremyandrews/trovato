@@ -721,10 +721,16 @@ fn the_blog_item_template_renders_as_its_snapshot() {
         let app = shared_app().await;
         let theme = app.state.theme();
         let post = Uuid::parse_str("01947800-c000-7000-8000-0000000000b1").unwrap();
+        // The item page's suggestions (`display::item_template_suggestions`):
+        // since B478c the stock template is `lens/full--blog`, a theme's
+        // `elements/item*` override still first at each level.
         let suggestions = [
             format!("elements/item--blog--{post}"),
+            format!("lens/full--blog--{post}"),
             "elements/item--blog".to_string(),
+            "lens/full--blog".to_string(),
             "elements/item".to_string(),
+            "lens/full".to_string(),
         ];
         let refs: Vec<&str> = suggestions.iter().map(String::as_str).collect();
         let template = theme.resolve_template(&refs).expect("a blog template");
@@ -738,9 +744,22 @@ fn the_blog_item_template_renders_as_its_snapshot() {
                 "created": CREATED,
             }),
         );
+        let body = "<div class=\"field field-field_body\"><p>river stone lantern.</p></div>";
+        context.insert("children", body);
+        // The display tree as the item page hands it over: the `full` lens,
+        // stacked, its one region holding the body field's drawn html.
         context.insert(
-            "children",
-            "<div class=\"field field-field_body\"><p>river stone lantern.</p></div>",
+            "display",
+            &serde_json::json!({
+                "lens": {
+                    "lens": "full",
+                    "layout": "stack",
+                    "regions": [{
+                        "name": "body",
+                        "items": [{ "kind": "field", "field": { "field": "field_body", "html": body } }],
+                    }],
+                },
+            }),
         );
         context.insert("plugin_output", "");
         context.insert("view_count", &3);

@@ -1,0 +1,15 @@
+<article class="item item--page">{#
+  The `full` lens: an item as its own page draws it (docs/design/display.md,
+  section 3). Draws the display plan's tree, `display.lens`, and decides
+  nothing: each region's fields and groups in order, then the cleaned plugin
+  view output. A theme's `elements/item*` template, the item page's template
+  before lenses, still takes precedence at each level of specificity.
+#}
+    <header class="item__header">
+        <h1 class="item__title">{{ item.title }}</h1>
+    </header>
+
+    <div class="item__content">
+        {% if display.lens.layout != "stack" %}<div class="lens-layout lens-layout--{{ display.lens.layout }}">{% endif %}{% for region in display.lens.regions %}{% if display.lens.layout != "stack" %}<div class="lens-region lens-region--{{ region.name }}">{% endif %}{% for part in region.items %}{% if part.kind == "group" %}{{ part.group.html | safe }}{% else %}{{ part.field.html | safe }}{% endif %}{% endfor %}{% if display.lens.layout != "stack" %}</div>{% endif %}{% endfor %}{% if display.lens.layout != "stack" %}</div>{% endif %}{{ plugin_output | safe }} {# SAFE: the display plan's field and group html (look output, and text through its own text format) and plugin_output, cleaned by display::plugin_output::sanitize (Policy::Display) #}
+    </div>
+</article>

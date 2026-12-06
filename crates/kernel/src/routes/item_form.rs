@@ -154,16 +154,21 @@ pub(crate) async fn render_preview(
     fields: &Map<String, Value>,
     page_path: &str,
 ) -> String {
-    let (fields_html, _stylesheets, _page_root) = super::item::render_item_fields(
+    let fields_html = super::item::render_item_fields(
         state,
         user,
+        None,
+        &content_type.machine_name,
         &Value::Object(fields.clone()),
         &content_type.fields,
         &state.default_language(),
         title,
         None,
     )
-    .await;
+    .await
+    .tree
+    .lens
+    .html();
     // The preview's own words in the admin language on an admin page
     // (`page_path`), the English source on the front end.
     let text = super::admin_nav::AdminText::for_page(state, user, page_path).await;

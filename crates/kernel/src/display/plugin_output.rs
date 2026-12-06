@@ -79,7 +79,9 @@ mod tests {
         );
         assert!(
             out.starts_with(r#"<div class="seo-metadata" hidden="" data-og-type="article"></div>"#)
-                || out.starts_with(r#"<div class="seo-metadata" hidden data-og-type="article"></div>"#),
+                || out.starts_with(
+                    r#"<div class="seo-metadata" hidden data-og-type="article"></div>"#
+                ),
             "{out}"
         );
         // The first block ends at its first `</script>`, so it does not
@@ -112,7 +114,10 @@ mod tests {
     fn display_markup_is_kept() {
         let html = r#"<picture><source srcset="/a.avif 1x" type="image/avif"><img src="/a.jpg" alt="A" width="10" height="5" decoding="async"></picture><button type="button" aria-expanded="false" data-behaviour="tabs">B</button><time datetime="2026-01-01">Jan</time>"#;
         let out = sanitize(html);
-        assert!(out.contains("<picture><source srcset=\"/a.avif 1x\" type=\"image/avif\">"), "{out}");
+        assert!(
+            out.contains("<picture><source srcset=\"/a.avif 1x\" type=\"image/avif\">"),
+            "{out}"
+        );
         assert!(out.contains("decoding=\"async\""), "{out}");
         assert!(out.contains("aria-expanded=\"false\""), "{out}");
         assert!(out.contains("data-behaviour=\"tabs\""), "{out}");
