@@ -364,14 +364,48 @@ pub struct FieldAccessBatchResult {
 /// 3. else (all `NoOpinion`, no implementer, or all outputs unparseable) ⇒ the
 ///    shipped default **ALLOW** (fail-open — field access refines item access).
 ///
-/// A plugin whose output does not parse as a [`FieldAccessBatchResult`]
-/// contributes no vote (mirrors the dispatcher skipping a trapped handler). The
-/// returned map has an entry for every field in `fields`.
+/// A plugin whose output does not parse as a batch result, a JSON object with a
+/// `decisions` object, contributes no vote (mirrors the dispatcher skipping a
+/// trapped handler). Within a batch that does parse, each field's vote is read
+/// on its own, so a vote this kernel cannot read hides that field
+/// ([`field_access_denies`] fails closed) and never costs the batch's other
+/// votes, a Deny among them. The returned map has an entry for every field in
+/// `fields`.
 fn aggregate_field_decisions(fields: &[String], results: &[TapResult]) -> HashMap<String, bool> {
-    // Parse each plugin's batch result once; unparseable output = no vote.
-    let parsed: Vec<FieldAccessBatchResult> = results
+    /// A batch result whose votes are read one field at a time.
+    #[derive(serde::Deserialize)]
+    struct RawBatch {
+        decisions: HashMap<String, serde_json::Value>,
+    }
+
+    // Parse each plugin's batch once; unparseable output = no vote. A vote
+    // this kernel cannot read, such as a verdict a newer SDK added, denies.
+    let parsed: Vec<HashMap<String, bool>> = results
         .iter()
-        .filter_map(|r| serde_json::from_str::<FieldAccessBatchResult>(&r.output).ok())
+        .filter_map(|r| {
+            let batch = serde_json::from_str::<RawBatch>(&r.output).ok()?;
+            Some(
+                batch
+                    .decisions
+                    .into_iter()
+                    .map(|(field, vote)| {
+                        let denies = match serde_json::from_value::<FieldAccessResult>(vote) {
+                            Ok(vote) => field_access_denies(&vote),
+                            Err(error) => {
+                                tracing::warn!(
+                                    plugin = %r.plugin_name,
+                                    field = %field,
+                                    error = %error,
+                                    "tap_field_access returned a vote this kernel cannot read; hiding the field"
+                                );
+                                true
+                            }
+                        };
+                        (field, denies)
+                    })
+                    .collect(),
+            )
+        })
         .collect();
 
     let mut out = HashMap::with_capacity(fields.len());
@@ -382,7 +416,7 @@ fn aggregate_field_decisions(fields: &[String], results: &[TapResult]) -> HashMa
         // so the aggregated boolean reduces to "no plugin said Deny".
         let denied = parsed
             .iter()
-            .any(|p| p.decisions.get(field).is_some_and(field_access_denies));
+            .any(|p| p.get(field).copied().unwrap_or(false));
         out.insert(field.clone(), !denied);
     }
     out
@@ -4963,19 +4997,61 @@ mod tests {
             .unwrap_or_else(|| panic!("pub enum {name} in the SDK"));
         let body = &source[start..];
         let body = &body[body.find('{').unwrap() + 1..body.find("\n}").unwrap()];
-        body.lines()
-            .map(str::trim)
-            .filter(|l| !l.is_empty() && !l.starts_with("//") && !l.starts_with('#'))
-            .map(|l| {
-                l.trim_end_matches(',')
-                    .split(|c: char| !c.is_alphanumeric() && c != '_')
-                    .next()
-                    .unwrap()
-                    .to_string()
-            })
-            .collect::<std::collections::BTreeSet<_>>()
-            .into_iter()
-            .collect()
+        enum_variant_names(body)
+    }
+
+    /// The variant names in an enum body: the identifier that opens each
+    /// line at nesting depth zero, skipping comments and attributes, so the
+    /// fields of a struct or tuple variant written over several lines are
+    /// not taken for variants. Sorted.
+    fn enum_variant_names(body: &str) -> Vec<String> {
+        let mut depth = 0usize;
+        let mut names = std::collections::BTreeSet::new();
+        for line in body.lines().map(str::trim) {
+            let code = line.split("//").next().unwrap_or("");
+            if depth == 0 && !code.is_empty() && !code.starts_with('#') {
+                let name: String = code
+                    .chars()
+                    .take_while(|c| c.is_alphanumeric() || *c == '_')
+                    .collect();
+                if !name.is_empty() {
+                    names.insert(name);
+                }
+            }
+            for c in code.chars() {
+                match c {
+                    '{' | '(' | '[' => depth += 1,
+                    '}' | ')' | ']' => depth = depth.saturating_sub(1),
+                    _ => {}
+                }
+            }
+        }
+        names.into_iter().collect()
+    }
+
+    /// The variant parser takes each variant once, whatever shape it has.
+    #[test]
+    fn enum_variant_names_skip_the_fields_of_multiline_variants() {
+        let body = r#"
+    /// A unit variant.
+    Grant,
+    #[serde(rename = "x")]
+    Deny(String),
+    Detailed {
+        /// Why.
+        reason: String,
+        codes: Vec<(u8, u8)>,
+    },
+    Tuple(
+        String,
+        u32,
+    ),
+    Neutral, // trailing comment
+"#;
+        assert_eq!(
+            enum_variant_names(body),
+            ["Deny", "Detailed", "Grant", "Neutral", "Tuple"]
+        );
     }
 
     /// Every current `AccessResult` variant, named, with the verdict it maps
@@ -5292,6 +5368,22 @@ mod tests {
 
     /// Build a `TapResult` whose output is a serialized `FieldAccessBatchResult`
     /// from a list of `(field, decision)` pairs.
+    /// A vote this kernel cannot read, such as a verdict a newer SDK added,
+    /// hides that field and leaves the batch's other votes standing: a Deny
+    /// beside it still hides its own field.
+    #[test]
+    fn an_unreadable_field_vote_hides_its_field_and_keeps_the_other_votes() {
+        let fields = vec!["ssn".to_string(), "salary".to_string(), "title".to_string()];
+        let newer = TapResult {
+            plugin_name: "newer".to_string(),
+            output: r#"{"decisions":{"ssn":"Deny","salary":"Redact","title":"Allow"}}"#.to_string(),
+        };
+        let decisions = aggregate_field_decisions(&fields, &[newer]);
+        assert!(!decisions["ssn"], "the Deny beside the unknown vote counts");
+        assert!(!decisions["salary"], "the unknown vote hides its field");
+        assert!(decisions["title"], "an Allow beside it is unchanged");
+    }
+
     fn field_result(plugin: &str, votes: &[(&str, FieldAccessResult)]) -> TapResult {
         let decisions = votes
             .iter()

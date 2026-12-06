@@ -74,9 +74,10 @@ fn permission_for_operation(op: &trovato_sdk::types::AiOperationType) -> &'stati
         AiOperationType::Embedding => "use ai embeddings",
         AiOperationType::ImageGeneration => "use ai image generation",
         // SpeechToText, TextToSpeech, Moderation, and any operation a newer
-        // SDK adds: base permission only here. The send path refuses every
-        // operation it serves no route for with ERR_AI_OPERATION_UNSUPPORTED,
-        // so the base permission never lets an unknown operation through.
+        // SDK adds: base permission only here. The host refuses every
+        // operation it serves no route for with ERR_AI_OPERATION_UNSUPPORTED
+        // (`operation_is_served`), so the base permission never lets an
+        // unknown operation through.
         _ => "use ai",
     }
 }
@@ -127,6 +128,36 @@ fn authorize_ai_request(
         return Err(host_errors::ERR_AI_PERMISSION_DENIED);
     }
     Ok(())
+}
+
+/// Whether the kernel serves `op` at all. Every other operation, including one
+/// a newer SDK adds, is refused with `ERR_AI_OPERATION_UNSUPPORTED` before a
+/// provider is looked for, so the plugin hears that the operation is the
+/// problem rather than that no provider is configured.
+fn operation_is_served(op: &trovato_sdk::types::AiOperationType) -> bool {
+    use trovato_sdk::types::AiOperationType;
+    matches!(op, AiOperationType::Chat | AiOperationType::Embedding)
+}
+
+/// The host error for request JSON that does not parse as an [`AiRequest`].
+///
+/// An `operation` string this kernel does not know, from a plugin built
+/// against a newer SDK, is `ERR_AI_OPERATION_UNSUPPORTED`: the request is well
+/// formed, the kernel just does not serve that operation. Anything else is
+/// `ERR_AI_INVALID_REQUEST`.
+fn unreadable_request_code(request_json: &str) -> i32 {
+    let unknown_operation = serde_json::from_str::<serde_json::Value>(request_json)
+        .ok()
+        .and_then(|v| v.get("operation").cloned())
+        .filter(serde_json::Value::is_string)
+        .is_some_and(|op| {
+            serde_json::from_value::<trovato_sdk::types::AiOperationType>(op).is_err()
+        });
+    if unknown_operation {
+        host_errors::ERR_AI_OPERATION_UNSUPPORTED
+    } else {
+        host_errors::ERR_AI_INVALID_REQUEST
+    }
 }
 
 // =============================================================================
@@ -393,7 +424,7 @@ pub fn register_ai_functions(linker: &mut Linker<PluginState>) -> Result<()> {
                                 error = %e,
                                 "invalid AiRequest JSON from plugin"
                             );
-                            return host_errors::ERR_AI_INVALID_REQUEST;
+                            return unreadable_request_code(&request_json);
                         }
                     };
 
@@ -445,6 +476,17 @@ pub fn register_ai_functions(linker: &mut Linker<PluginState>) -> Result<()> {
                             }
                             return code;
                         }
+                    }
+
+                    // Refuse an operation the kernel serves no route for before
+                    // looking for a provider for it.
+                    if !operation_is_served(&request.operation) {
+                        warn!(
+                            plugin = %plugin_name,
+                            operation = ?request.operation,
+                            "AI request refused: the kernel does not serve this operation"
+                        );
+                        return host_errors::ERR_AI_OPERATION_UNSUPPORTED;
                     }
 
                     // Convert SDK operation type to kernel operation type via serde
@@ -1174,8 +1216,8 @@ mod tests {
     }
 
     // -------------------------------------------------------------------------
-    // B408 — `tap_ai_request` aggregation: deny wins, AllowModified is allow,
-    // an unknown decision is allow with a warning.
+    // `tap_ai_request` aggregation: deny wins, AllowModified is allow, and an
+    // unknown decision is allow with a warning.
     // -------------------------------------------------------------------------
 
     #[test]
@@ -1213,15 +1255,48 @@ mod tests {
 
     #[test]
     fn an_unknown_decision_from_a_newer_plugin_counts_as_allow() {
+        #[derive(Clone, Default)]
+        struct Captured(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Captured {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Captured {
+            type Writer = Captured;
+            fn make_writer(&'a self) -> Self::Writer {
+                self.clone()
+            }
+        }
+
         // A unit variant and a variant with a payload, as a later SDK might add.
         for output in [
             "\"AllowWithNote\"",
             r#"{"AllowModifiedRequest":{"messages":[]}}"#,
         ] {
-            assert_eq!(
-                aggregate_ai_request_decisions([("newer", output)]),
-                AiRequestVerdict::Allow,
-                "{output}"
+            let captured = Captured::default();
+            let subscriber = tracing_subscriber::fmt()
+                .with_writer(captured.clone())
+                .with_ansi(false)
+                .with_max_level(tracing::Level::TRACE)
+                .finish();
+            let verdict = tracing::subscriber::with_default(subscriber, || {
+                aggregate_ai_request_decisions([("newer", output)])
+            });
+            assert_eq!(verdict, AiRequestVerdict::Allow, "{output}");
+            let log = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+            assert!(
+                log.contains("WARN")
+                    && log.contains("newer")
+                    && log.contains("counting it as allow"),
+                "an unknown decision is logged at warn, naming the plugin; log was:\n{log}"
             );
         }
         // And it never hides a deny from another handler.
@@ -1246,6 +1321,44 @@ mod tests {
                 reason: String::new()
             }
         );
+    }
+
+    #[test]
+    fn only_chat_and_embedding_are_served() {
+        assert!(operation_is_served(&AiOperationType::Chat));
+        assert!(operation_is_served(&AiOperationType::Embedding));
+        for op in [
+            AiOperationType::ImageGeneration,
+            AiOperationType::SpeechToText,
+            AiOperationType::TextToSpeech,
+            AiOperationType::Moderation,
+        ] {
+            assert!(!operation_is_served(&op), "{op:?}");
+        }
+    }
+
+    #[test]
+    fn a_request_naming_an_unknown_operation_is_unsupported_not_invalid() {
+        // Well formed, from a plugin built against a newer SDK.
+        assert_eq!(
+            unreadable_request_code(
+                r#"{"operation":"video_generation","messages":[],"options":{}}"#
+            ),
+            host_errors::ERR_AI_OPERATION_UNSUPPORTED
+        );
+        // Malformed in other ways stays invalid.
+        for json in [
+            "not json",
+            r#"{"messages":[]}"#,
+            r#"{"operation":7}"#,
+            r#"{"operation":"chat","messages":"nope"}"#,
+        ] {
+            assert_eq!(
+                unreadable_request_code(json),
+                host_errors::ERR_AI_INVALID_REQUEST,
+                "{json}"
+            );
+        }
     }
 
     #[test]

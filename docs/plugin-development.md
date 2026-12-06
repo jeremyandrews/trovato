@@ -1309,7 +1309,8 @@ let response = host::ai_request(&request)?;
 ```
 
 The kernel serves `Chat` and `Embedding` (`AiRequest::embedding(text)`) and
-refuses any other operation with `ERR_AI_OPERATION_UNSUPPORTED`.
+refuses any other operation, including one named by a newer SDK, with
+`ERR_AI_OPERATION_UNSUPPORTED` before it looks for a provider.
 
 The access verdicts `AccessResult` and `FieldAccessResult` are
 `#[non_exhaustive]` for the same reason: return their variants as before and
