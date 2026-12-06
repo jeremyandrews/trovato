@@ -1353,9 +1353,10 @@ async fn delete_user_form(
     let Ok(counts) = crate::services::user_erasure::preview(state.db(), user_id).await else {
         return render_server_error("Could not count the content affected by deletion.");
     };
-    if let Ok(release) = state.users().release_preview(user_id).await {
-        context.insert("release", &release);
-    }
+    let Ok(release) = state.users().release_preview(user_id).await else {
+        return render_server_error("Could not count the content that could be released.");
+    };
+    context.insert("release", &release);
     context.insert("impact", &counts);
     context.insert("account", &serde_json::json!({ "name": target_user.name }));
     context.insert("form", &form_html);

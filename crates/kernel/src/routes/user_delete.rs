@@ -532,9 +532,10 @@ async fn render_confirm(
     }
     context.insert("username", &user.name);
     context.insert("email", &user.mail);
-    if let Ok(release) = state.users().release_preview(user.id).await {
-        context.insert("release", &release);
-    }
+    let Ok(release) = state.users().release_preview(user.id).await else {
+        return render_server_error("Could not count the content that could be released.");
+    };
+    context.insert("release", &release);
     context.insert("impact", &counts);
     context.insert("last_admin", &last_admin);
     let mut page = render_user_template(state, session, "user/delete-confirm.html", context).await;

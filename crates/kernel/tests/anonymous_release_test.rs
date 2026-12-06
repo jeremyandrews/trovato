@@ -150,6 +150,10 @@ async fn fixture(app: &TestApp, closed_allows: Option<bool>) -> Fixture {
     let pool = app.db.clone();
     let all_items: Vec<Uuid> = ids.iter().map(|i| i.0).collect();
     defer_cleanup(move || async move {
+        let _ = sqlx::query("DELETE FROM security_audit_log WHERE kind = 'account.deleted' AND subject_hash = $1")
+            .bind(trovato_kernel::audit::hash_subject(&user.to_string()))
+            .execute(&pool)
+            .await;
         let _ = sqlx::query("DELETE FROM file_managed WHERE id = $1")
             .bind(file)
             .execute(&pool)
@@ -163,6 +167,10 @@ async fn fixture(app: &TestApp, closed_allows: Option<bool>) -> Fixture {
             .execute(&pool)
             .await;
         let _ = sqlx::query("DELETE FROM item WHERE id = ANY($1)")
+            .bind(&all_items)
+            .execute(&pool)
+            .await;
+        let _ = sqlx::query("DELETE FROM search_index_queue WHERE item_id = ANY($1)")
             .bind(&all_items)
             .execute(&pool)
             .await;
@@ -263,6 +271,11 @@ fn opting_in_with_every_type_allowing_releases_it_all() {
         let preview = app.state.users().release_preview(f.user).await.unwrap();
         assert_eq!((preview.items, preview.comments), (2, 2));
         assert!(preview.refusals.is_empty());
+        sqlx::query("DELETE FROM search_index_queue WHERE item_id = ANY($1)")
+            .bind(vec![f.open_item, f.closed_item])
+            .execute(&app.db)
+            .await
+            .unwrap();
         delete(app, &f, true).await;
         for id in [f.open_item, f.closed_item] {
             assert_eq!(author_of(app, "item", id).await, Uuid::nil());
@@ -371,5 +384,46 @@ fn a_forbidding_provider_beats_an_allowing_type() {
         assert!(!exists(app, "item", f.open_item).await, "provider wins");
         assert!(!exists(app, "comment", f.open_comment).await);
         assert_eq!(author_of(app, "item", f.closed_item).await, Uuid::nil());
+    });
+}
+
+#[test]
+fn a_comment_on_someone_elses_item_is_released_or_deleted_by_its_type() {
+    run_test(async {
+        let app = shared_app().await;
+        let f = fixture(app, None).await;
+        let other = fixture(app, None).await;
+        // The first account comments on the second account's two items, one
+        // of an allowing type and one of a forbidding type.
+        let now = chrono::Utc::now().timestamp();
+        let mut comments = Vec::new();
+        for item in [other.open_item, other.closed_item] {
+            let id = Uuid::now_v7();
+            sqlx::query(
+                "INSERT INTO comment (id, item_id, parent_id, author_id, body, body_format, \
+                 status, created, changed) VALUES ($1, $2, NULL, $3, 'Visiting', 'plain_text', 1, $4, $4)",
+            )
+            .bind(id)
+            .bind(item)
+            .bind(f.user)
+            .bind(now)
+            .execute(&app.db)
+            .await
+            .unwrap();
+            comments.push(id);
+        }
+        let preview = app.state.users().release_preview(f.user).await.unwrap();
+        assert_eq!((preview.items, preview.comments), (1, 2));
+        assert_eq!((preview.items_refused, preview.comments_refused), (1, 2));
+        delete(app, &f, true).await;
+        assert_eq!(author_of(app, "comment", comments[0]).await, Uuid::nil());
+        assert!(!exists(app, "comment", comments[1]).await);
+        assert!(exists(app, "item", other.open_item).await);
+        assert!(exists(app, "item", other.closed_item).await);
+        assert_eq!(
+            author_of(app, "item", other.open_item).await,
+            other.user,
+            "someone else's item keeps its author"
+        );
     });
 }

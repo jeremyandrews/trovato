@@ -24,7 +24,7 @@
         <li>{{ t(s="Every signed-in session, on every device, including this one.") }}</li>
     </ul>
 
-    <h2>{{ t(s="Content permanently deleted") }}</h2>
+    <h2>{{ t(s="Content deleted unless you choose to keep it") }}</h2>
     <p>{{ t(s="{count} item you wrote.", plural="{count} items you wrote.", count=impact.items) }}
     {{ t(s="{count} comment you wrote.", plural="{count} comments you wrote.", count=impact.comments) }}</p>
     {% include "elements/erasure-impact.html" %}

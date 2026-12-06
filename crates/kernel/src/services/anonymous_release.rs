@@ -60,8 +60,11 @@ impl Decision {
 /// `UserService::release_policies`.
 ///
 /// A provider is consulted for every item the person wrote and for every item
-/// they commented on, so it should be cheap. It runs before the deletion's
-/// transaction writes anything and must not call back into account deletion.
+/// they commented on, so it should be cheap. The providers registered when a
+/// deletion starts are the ones consulted for all of it. A provider may be
+/// asked while the deletion's transaction holds locks and has already written
+/// other rows, so it must not call back into account deletion or wait on
+/// those rows.
 ///
 /// This is a kernel side seam; plugins do not see it as a tap yet.
 #[async_trait::async_trait]
@@ -105,26 +108,19 @@ pub struct TypeSettings {
 impl TypeSettings {
     /// Read every content type's setting.
     pub async fn load(conn: &mut sqlx::PgConnection) -> anyhow::Result<Self> {
-        let rows: Vec<(String, String, serde_json::Value)> =
+        // `settings` may be SQL NULL; such a type has no setting, so allows.
+        let rows: Vec<(String, String, Option<serde_json::Value>)> =
             sqlx::query_as("SELECT type, label, settings FROM item_type")
                 .fetch_all(conn)
                 .await?;
         Ok(Self {
             by_type: rows
                 .into_iter()
-                .map(|(name, label, settings)| (name, (type_allows(&settings), label)))
+                .map(|(name, label, settings)| {
+                    (name, (settings.as_ref().is_none_or(type_allows), label))
+                })
                 .collect(),
         })
-    }
-
-    /// Settings for tests and callers that already know them.
-    pub fn from_pairs(pairs: impl IntoIterator<Item = (String, String, bool)>) -> Self {
-        Self {
-            by_type: pairs
-                .into_iter()
-                .map(|(name, label, allow)| (name, (allow, label)))
-                .collect(),
-        }
     }
 
     /// The label to show for `type_name`.
@@ -151,13 +147,23 @@ pub async fn anonymous_release_allowed(
     types: &TypeSettings,
     policies: &AnonymousReleasePolicies,
 ) -> Decision {
+    decide(item, types, &policies.snapshot()).await
+}
+
+/// [`anonymous_release_allowed`] against a provider list taken once, so a
+/// whole preview or deletion is decided by the same providers.
+async fn decide(
+    item: &Item,
+    types: &TypeSettings,
+    providers: &[Arc<dyn AnonymousReleasePolicy>],
+) -> Decision {
     if let Some((false, label)) = types.by_type.get(&item.item_type) {
         return Decision::Forbidden {
             by: PolicySource::ContentType(item.item_type.clone()),
             reason: format!("The {label} content type does not allow release as anonymous."),
         };
     }
-    for provider in policies.snapshot() {
+    for provider in providers {
         if let Decision::Forbidden { by, reason } = provider.assess(item).await {
             return Decision::Forbidden { by, reason };
         }
@@ -186,6 +192,8 @@ pub struct ReleaseCounts {
 pub struct Refusal {
     /// Content type label, or the provider's name.
     pub label: String,
+    /// Whether a registered policy provider, not the content type, refused.
+    pub provider: bool,
     /// Items deleted because of it.
     pub items: u64,
     /// Comments deleted because of it.
@@ -193,16 +201,21 @@ pub struct Refusal {
 }
 
 impl ReleaseCounts {
-    fn refuse(&mut self, label: &str, items: u64, comments: u64) {
+    fn refuse(&mut self, label: &str, provider: bool, items: u64, comments: u64) {
         self.items_refused += items;
         self.comments_refused += comments;
-        match self.refusals.iter_mut().find(|r| r.label == label) {
+        match self
+            .refusals
+            .iter_mut()
+            .find(|r| r.label == label && r.provider == provider)
+        {
             Some(r) => {
                 r.items += items;
                 r.comments += comments;
             }
             None => self.refusals.push(Refusal {
                 label: label.to_string(),
+                provider,
                 items,
                 comments,
             }),
@@ -220,15 +233,22 @@ pub(crate) async fn release(
     apply: bool,
 ) -> anyhow::Result<ReleaseCounts> {
     let types = TypeSettings::load(conn).await?;
+    let providers = policies.snapshot();
     let mut counts = ReleaseCounts::default();
     let mut last: Option<uuid::Uuid> = None;
     loop {
-        let items: Vec<Item> = sqlx::query_as(
+        // A preview only reads; only a deletion locks the rows it rewrites.
+        let items: Vec<Item> = sqlx::query_as(if apply {
             "SELECT * FROM item i WHERE ($2::uuid IS NULL OR i.id > $2)
                AND (i.author_id = $1 OR EXISTS
                     (SELECT 1 FROM comment c WHERE c.item_id = i.id AND c.author_id = $1))
-             ORDER BY i.id LIMIT 128 FOR UPDATE",
-        )
+             ORDER BY i.id LIMIT 128 FOR UPDATE"
+        } else {
+            "SELECT * FROM item i WHERE ($2::uuid IS NULL OR i.id > $2)
+               AND (i.author_id = $1 OR EXISTS
+                    (SELECT 1 FROM comment c WHERE c.item_id = i.id AND c.author_id = $1))
+             ORDER BY i.id LIMIT 128"
+        })
         .bind(user)
         .bind(last)
         .fetch_all(&mut *conn)
@@ -237,17 +257,22 @@ pub(crate) async fn release(
         last = Some(tail.id);
         let mut released_items = Vec::new();
         let mut released_comment_items = Vec::new();
+        let page_ids: Vec<uuid::Uuid> = items.iter().map(|i| i.id).collect();
+        let comment_counts: HashMap<uuid::Uuid, i64> = sqlx::query_as(
+            "SELECT item_id, count(*) FROM comment
+             WHERE author_id = $1 AND item_id = ANY($2) GROUP BY item_id",
+        )
+        .bind(user)
+        .bind(&page_ids)
+        .fetch_all(&mut *conn)
+        .await?
+        .into_iter()
+        .collect();
         for item in &items {
-            let decision = anonymous_release_allowed(item, &types, policies).await;
+            let decision = decide(item, &types, &providers).await;
             let own = item.author_id == user;
-            let comments: i64 = sqlx::query_scalar(
-                "SELECT count(*) FROM comment WHERE item_id = $1 AND author_id = $2",
-            )
-            .bind(item.id)
-            .bind(user)
-            .fetch_one(&mut *conn)
-            .await?;
-            let comments = u64::try_from(comments).unwrap_or(0);
+            let comments =
+                u64::try_from(comment_counts.get(&item.id).copied().unwrap_or(0)).unwrap_or(0);
             match decision {
                 Decision::Allowed => {
                     if own {
@@ -260,11 +285,11 @@ pub(crate) async fn release(
                     }
                 }
                 Decision::Forbidden { by, .. } => {
-                    let label = match by {
-                        PolicySource::ContentType(t) => types.label(&t).to_string(),
-                        PolicySource::Provider(name) => name,
+                    let (label, provider) = match by {
+                        PolicySource::ContentType(t) => (types.label(&t).to_string(), false),
+                        PolicySource::Provider(name) => (name, true),
                     };
-                    counts.refuse(&label, u64::from(own), comments);
+                    counts.refuse(&label, provider, u64::from(own), comments);
                 }
             }
         }
@@ -282,12 +307,6 @@ pub(crate) async fn release(
             .bind(&released_items)
             .execute(&mut *conn)
             .await?;
-            sqlx::query("UPDATE item_revision SET author_id = $2 WHERE author_id = $1 AND item_id = ANY($3)")
-                .bind(user)
-                .bind(crate::models::user::ANONYMOUS_USER_ID)
-                .bind(&released_items)
-                .execute(&mut *conn)
-                .await?;
             sqlx::query("UPDATE item SET author_id = $2 WHERE id = ANY($1)")
                 .bind(&released_items)
                 .bind(crate::models::user::ANONYMOUS_USER_ID)
@@ -304,13 +323,6 @@ pub(crate) async fn release(
             .execute(&mut *conn)
             .await?;
         }
-        // The triggers queue the rewritten rows; naming them says why.
-        let queued: Vec<_> = released_items
-            .iter()
-            .chain(&released_comment_items)
-            .map(|id| crate::search::index_queue::Queued::upsert(*id))
-            .collect();
-        crate::search::index_queue::enqueue(&mut *conn, &queued, "account_release").await?;
     }
     Ok(counts)
 }
