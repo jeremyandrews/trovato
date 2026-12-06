@@ -67,6 +67,8 @@ PLUGINS=(
   trovato_ai
   test_form_taps
   test_form_taps_b
+  test_user_export
+  test_user_export_bad
   test_owned_vocabulary
   trovato_cdn_purge_http
   trovato_cdn_purge_cloudflare

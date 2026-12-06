@@ -1,6 +1,7 @@
 //! External identity provider configuration.
 use serde_json::{Value, json};
-use trovato_sdk::{escape_html, host, prelude::*};
+use trovato_sdk::types::UserExportData;
+use trovato_sdk::{escape_html, host, plugin_tap_result, prelude::*};
 
 const PATH: &str = "/admin/config/external-login";
 const PERMISSION: &str = "administer external login";
@@ -29,6 +30,38 @@ pub fn tap_perm() -> Vec<PermissionDefinition> {
         PERMISSION,
         "Configure external login providers",
     )]
+}
+
+/// Export the external identities linked to this account: which provider, issuer
+/// and subject. The stored refresh token is credential material and is left out.
+/// A failed read fails the export of this plugin's data, so the archive names it
+/// under `plugin_errors` instead of showing an empty set.
+#[plugin_tap_result]
+pub fn tap_user_export(account: Value) -> Result<Vec<UserExportData>, String> {
+    const PAGE: usize = 500;
+    let Some(user_id) = account.get("user_id").and_then(Value::as_str) else {
+        return Ok(Vec::new());
+    };
+    let mut records: Vec<Value> = Vec::new();
+    loop {
+        let json = host::query_raw(
+            "SELECT id, provider, issuer, subject FROM external_identity WHERE user_id = $1::uuid ORDER BY provider, issuer, subject LIMIT 500 OFFSET $2::bigint",
+            &[json!(user_id), json!(records.len())],
+        )
+        .map_err(|code| format!("query failed: {code}"))?;
+        let page: Vec<Value> =
+            serde_json::from_str(&json).map_err(|e| format!("unreadable rows: {e}"))?;
+        let full = page.len() == PAGE;
+        records.extend(page);
+        if !full {
+            break;
+        }
+    }
+    Ok(vec![UserExportData {
+        plugin_name: "trovato_oidc_login".to_string(),
+        data_type: "external_identity".to_string(),
+        records,
+    }])
 }
 
 /// Provider configuration pages.

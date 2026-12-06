@@ -1,0 +1,99 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://trovato.rs/schemas/trovato-data-export-2.json",
+  "title": "Trovato account data export, format 2",
+  "type": "object",
+  "required": ["@context", "export_format", "site", "account", "consent", "roles", "sessions", "plugins", "plugin_errors", "items", "comments", "not_included"],
+  "properties": {
+    "@context": {
+      "type": "array",
+      "minItems": 2,
+      "prefixItems": [
+        {"const": "https://www.w3.org/ns/activitystreams"},
+        {"const": {"trovato": "https://trovato.rs/ns#"}}
+      ]
+    },
+    "export_format": {"const": "trovato-data-export-2"},
+    "site": {
+      "type": "object",
+      "required": ["name", "exported_at"],
+      "properties": {"name": {"type": "string"}, "exported_at": {"type": "integer"}}
+    },
+    "account": {
+      "type": "object",
+      "required": ["id", "username", "email", "url", "created", "last_login", "status", "is_admin"],
+      "properties": {
+        "id": {"type": "string"},
+        "username": {"type": "string"},
+        "email": {"type": "string"},
+        "url": {"type": "string"},
+        "created": {"type": "integer"},
+        "last_login": {"type": ["integer", "null"]},
+        "status": {"type": "integer"},
+        "is_admin": {"type": "boolean"}
+      }
+    },
+    "consent": {
+      "type": "object",
+      "required": ["given", "date", "policy_version", "data_retention_days"],
+      "properties": {
+        "given": {"type": ["boolean", "null"]},
+        "date": {"type": ["string", "null"], "format": "date-time"},
+        "policy_version": {"type": ["string", "null"]},
+        "data_retention_days": {"type": ["integer", "null"]}
+      }
+    },
+    "roles": {"type": "array", "items": {"type": "string"}},
+    "sessions": {"type": "array", "items": {"type": "object"}},
+    "plugins": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "required": ["data_type", "records"],
+          "properties": {"data_type": {"type": "string"}, "records": {"type": "array"}}
+        }
+      }
+    },
+    "plugin_errors": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["plugin", "error"],
+        "properties": {"plugin": {"type": "string"}, "error": {"type": "string"}}
+      }
+    },
+    "items": {"type": "array", "items": {"$ref": "#/$defs/object"}},
+    "comments": {
+      "type": "array",
+      "items": {"allOf": [{"$ref": "#/$defs/object"}, {"required": ["inReplyTo"], "properties": {"type": {"const": "Note"}}}]}
+    },
+    "not_included": {"type": "array", "items": {"type": "string"}}
+  },
+  "$defs": {
+    "object": {
+      "type": "object",
+      "required": ["type", "id", "attributedTo", "published", "updated", "content", "mediaType"],
+      "properties": {
+        "type": {"enum": ["Article", "Note"]},
+        "id": {"type": "string", "format": "uri"},
+        "inReplyTo": {"type": "string", "format": "uri"},
+        "attributedTo": {"type": "string", "format": "uri"},
+        "published": {"type": "string", "format": "date-time"},
+        "updated": {"type": "string", "format": "date-time"},
+        "name": {"type": "string"},
+        "content": {"type": "string"},
+        "mediaType": {"const": "text/html"},
+        "attachment": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["type", "url"],
+            "properties": {"type": {"enum": ["Document", "Image"]}, "url": {"type": "string"}}
+          }
+        }
+      }
+    }
+  }
+}

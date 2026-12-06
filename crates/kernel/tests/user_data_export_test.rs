@@ -197,7 +197,7 @@ fn the_export_holds_the_accounts_profile_items_and_comments() {
         let export: serde_json::Value =
             serde_json::from_str(&body).expect("the export must be JSON");
 
-        assert_eq!(export["export_format"], "trovato-data-export-1");
+        assert_eq!(export["export_format"], "trovato-data-export-2");
         assert_eq!(export["account"]["username"], author.username);
         assert_eq!(export["account"]["id"], author.id.to_string());
         assert!(
@@ -207,9 +207,9 @@ fn the_export_holds_the_accounts_profile_items_and_comments() {
 
         let items = export["items"].as_array().expect("items must be an array");
         assert_eq!(items.len(), 1, "the one authored item must be present");
-        assert_eq!(items[0]["title"], author.item_title);
+        assert_eq!(items[0]["name"], author.item_title);
         assert_eq!(
-            items[0]["fields"]["field_city"], "Trento",
+            items[0]["trovato:fields"]["field_city"], "Trento",
             "an item's fields must be exported, not just its title"
         );
 
@@ -217,9 +217,13 @@ fn the_export_holds_the_accounts_profile_items_and_comments() {
             .as_array()
             .expect("comments must be an array");
         assert_eq!(comments.len(), 1);
-        assert_eq!(comments[0]["body"], author.comment_body);
+        assert!(
+            comments[0]["content"]
+                .as_str()
+                .is_some_and(|c| c.contains(&author.comment_body))
+        );
         assert_eq!(
-            comments[0]["status"], "Published",
+            comments[0]["trovato:status"], "Published",
             "a comment's status must be the label, not the raw number"
         );
 
@@ -568,6 +572,8 @@ async fn archive_round_trip(s3: bool) {
         domains: app.state.tenant_domains().clone(),
         part_max: 8192,
         retention_hours: 168,
+        dispatcher: app.state.tap_dispatcher().clone(),
+        tap_services: app.state.tap_services().clone(),
     };
     worker.run().await.unwrap();
     let parts: serde_json::Value = sqlx::query_scalar(
@@ -616,7 +622,7 @@ async fn archive_round_trip(s3: bool) {
     let mut archive = zip::ZipArchive::new(Cursor::new(joined)).unwrap();
     let export: serde_json::Value =
         serde_json::from_reader(archive.by_name("export.json").unwrap()).unwrap();
-    assert_eq!(export["items"][0]["title"], owner.item_title);
+    assert_eq!(export["items"][0]["name"], owner.item_title);
     let manifest: Vec<serde_json::Value> =
         serde_json::from_reader(archive.by_name("manifest.json").unwrap()).unwrap();
     assert_eq!(manifest.len(), 2);
