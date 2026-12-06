@@ -881,6 +881,8 @@ impl UserService {
         .await?;
         let deleted = User::delete_row(&mut tx, id).await?;
         if deleted {
+            // The bare id, so a restored backup can be erased again.
+            super::user_erasure::record_erasure(&mut tx, id).await?;
             // Deliberately **no** `.user(...)`: `security_audit_log.user_id`
             // references `users` with `ON DELETE SET NULL`, and by now the
             // account is gone, so an insert naming its id would fail the

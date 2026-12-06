@@ -862,10 +862,12 @@ async fn add_content_submit(
 
     match state
         .items()
-        .create_moderated(
+        .create_retained(
             input,
             publishing.created,
             requested_moderation_state(&posted),
+            // An empty box takes the author's own default.
+            publishing.retention.flatten(),
             &user_ctx,
         )
         .await
@@ -1212,6 +1214,26 @@ async fn edit_content_submit(
     }
 
     let moves = input.stage_id.is_some_and(|to| to != row_stage);
+    // On the item row, so a stage's own edit of a Live item leaves it. Set
+    // before the save, so the new revision carries it.
+    if let Some(days) = publishing.retention
+        && stage.is_none_or(|s| s == crate::models::stage::LIVE_STAGE_ID)
+        && let Err(e) = state.items().set_retention(item_id, days, &user_ctx).await
+    {
+        return render_content_form(
+            &state,
+            &session,
+            &user_ctx,
+            &content_type,
+            Some(&item),
+            Some(&posted),
+            &[crate::form::ValidationError::field(
+                super::item_form::RETENTION_FIELD,
+                e.to_string(),
+            )],
+        )
+        .await;
+    }
     match state
         .items()
         .update_moderated_in(

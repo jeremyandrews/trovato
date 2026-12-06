@@ -199,9 +199,26 @@ pub struct ItemSubmission {
     /// in JSON. `None` leaves it; `ItemService::set_comment_mode` normalizes
     /// the rest.
     pub comment_mode: Option<String>,
+    /// The retention window asked for (B385b), as sent: `retention_days` on a
+    /// form and in JSON (a number, or `null` for none). `None` when it was not
+    /// sent, which leaves it. Read through `ItemSubmission::retention`.
+    pub retention_days: Option<String>,
 }
 
 impl ItemSubmission {
+    /// The retention window this submission asks for: the outer `None` when
+    /// it said nothing, `Some(None)` for none, `Some(Some(days))` for a
+    /// window. A value that is not a window is a 400. Whether this user may
+    /// set it is `ItemService`'s decision.
+    fn retention(&self) -> Result<Option<Option<i32>>, AppError> {
+        match self.retention_days.as_deref() {
+            None => Ok(None),
+            Some(value) => super::item_form::parse_retention_days(value)
+                .map(Some)
+                .map_err(AppError::bad_request),
+        }
+    }
+
     /// The stage this submission asks for: `None` when it asked for none (or
     /// sent an empty value, the selector's "stay"), a 400 when the value is not
     /// a stage id. Whether the item may go there is `ItemService`'s decision.
@@ -238,6 +255,9 @@ impl ItemSubmission {
             stage: get("_stage"),
             moderation_state: get("moderation_state").filter(|s| !s.is_empty()),
             comment_mode: super::item_form::requested_comment_mode(&form),
+            retention_days: form
+                .contains(super::item_form::RETENTION_RENDERED)
+                .then(|| get(super::item_form::RETENTION_FIELD).unwrap_or_default()),
             posted: Some(form),
         }
     }
@@ -268,6 +288,11 @@ impl ItemSubmission {
                 .get("comment_mode")
                 .and_then(|v| v.as_str())
                 .map(String::from),
+            retention_days: body.get("retention_days").map(|v| match v {
+                serde_json::Value::Null => String::new(),
+                serde_json::Value::String(s) => s.clone(),
+                other => other.to_string(),
+            }),
             posted: None,
         }
     }
@@ -2086,12 +2111,15 @@ async fn create_item(
         log: request.log.clone(),
     };
 
+    // An empty box takes the author's own default, as no field does.
+    let retention = request.retention()?.flatten();
     let item = state
         .items()
-        .create_moderated(
+        .create_retained(
             input,
             publishing.created,
             request.moderation_state.as_deref(),
+            retention,
             &user,
         )
         .await
@@ -2459,6 +2487,17 @@ async fn update_item(
     // Naming the stage the item is already on is no move (the service clears
     // it), so it does not make a stage save a Live one here either.
     let moves = input.stage_id.is_some_and(|to| to != row_stage);
+    // The window is on the item row, so a stage's own edit of a Live item
+    // leaves it. Set before the save, so its new revision carries it.
+    if let Some(days) = request.retention()?
+        && stage.is_none_or(|s| s == crate::models::stage::LIVE_STAGE_ID)
+    {
+        state
+            .items()
+            .set_retention(id, days, &user)
+            .await
+            .map_err(|e| write_error(e, "set item retention"))?;
+    }
     match state
         .items()
         .update_moderated_in(id, input, request.moderation_state.as_deref(), stage, &user)
