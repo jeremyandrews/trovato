@@ -438,11 +438,13 @@ pub fn validate(lens: &str, config: &LensConfig, fields: &[FieldDefinition]) -> 
         }
         let field_type = definition.map(|d| field_type_name(&d.field_type));
         if let Some(schema) = FIELD.as_ref() {
-            let mut ctx = ValidationContext::default();
-            ctx.item_fields = Some(&item_fields);
-            ctx.field_type = field_type;
-            ctx.looks = Some(&look_types);
-            ctx.lenses = Some(&lens_names);
+            let ctx = ValidationContext {
+                item_fields: Some(&item_fields),
+                field_type,
+                looks: Some(&look_types),
+                lenses: Some(&lens_names),
+                ..ValidationContext::default()
+            };
             let mut value = serde_json::json!({
                 "field": entry.field,
                 "label": label_name(entry.label),
@@ -463,8 +465,10 @@ pub fn validate(lens: &str, config: &LensConfig, fields: &[FieldDefinition]) -> 
         };
         match look_name.as_deref().and_then(looks::find) {
             Some(look) => {
-                let mut ctx = ValidationContext::default();
-                ctx.lenses = Some(&lens_names);
+                let ctx = ValidationContext {
+                    lenses: Some(&lens_names),
+                    ..ValidationContext::default()
+                };
                 if let Err(problems) = look
                     .schema()
                     .validate(&Value::Object(entry.settings.clone()), &ctx)

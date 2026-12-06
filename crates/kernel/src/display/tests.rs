@@ -248,12 +248,12 @@ fn nested_lenses_stop_at_depth_three_with_a_linked_label() {
     // Depths 1, 2 and 3 are drawn through the lens; the item at depth 3
     // shows its reference as a linked label.
     let mut node = tree.lens.clone();
-    for depth in 1..=3 {
+    for (depth, id) in ids.iter().enumerate().take(4).skip(1) {
         let targets = next_targets(&node);
         let Target::Lens { node: inner } = &targets[0] else {
             panic!("depth {depth} is not drawn through a lens: {targets:?}");
         };
-        assert_eq!(inner.item_id, Some(ids[depth]));
+        assert_eq!(inner.item_id, Some(*id));
         node = (**inner).clone();
     }
     let targets = next_targets(&node);
