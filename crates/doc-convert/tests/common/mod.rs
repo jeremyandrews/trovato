@@ -1,3 +1,4 @@
+#![allow(clippy::expect_used)] // fixture builders assert by panicking
 //! Fixtures built in code with the `zip` writer, so no binary file is
 //! committed.
 

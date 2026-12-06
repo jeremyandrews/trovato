@@ -1,3 +1,4 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)] // tests assert by panicking
 //! Golden, limit and malformed input tests for the converter.
 
 mod common;
