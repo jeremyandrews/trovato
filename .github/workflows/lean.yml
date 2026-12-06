@@ -1,0 +1,99 @@
+name: Lean
+
+# The Lean model of the item access rule (B400a): the proofs build, they use
+# no axiom beyond Lean's three standard ones, and the Rust rule gives the same
+# answer as the model on generated facts. The differential test target also
+# checks the oracle's schema against verification/schema.txt.
+# verification/README.md says what is proven and what a failure here means.
+#
+# A workflow of its own so the nightly run, which asks for a million cases,
+# does not run the rest of CI with it.
+
+on:
+  push:
+    branches: [main]
+    # The same filter as ci.yml: Markdown alone cannot change a proof or the
+    # rule (see the comment there).
+    paths:
+      - '**'
+      - '!**/*.md'
+  pull_request:
+    branches: [main]
+    paths:
+      - '**'
+      - '!**/*.md'
+  schedule:
+    # Nightly, with PROPTEST_CASES=1000000.
+    - cron: '17 3 * * *'
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+  # Kept in lock-step with ci.yml's RUST_TOOLCHAIN and rust-toolchain.toml.
+  RUST_TOOLCHAIN: "1.97.0"
+  CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+  # The elan release the installer comes from. The Lean toolchain itself is
+  # pinned by verification/lean-toolchain, which lake reads.
+  ELAN_VERSION: "v4.5.0"
+
+jobs:
+  lean:
+    name: Lean proofs and differential test
+    runs-on: ubuntu-latest
+    # BUDGET: expected time plus half, to catch a hang. A cold run spends most
+    # of its time building the kernel's test target; the Lean build takes
+    # under a minute. The nightly million cases add about four minutes.
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install elan
+        run: |
+          curl -sSfL "https://raw.githubusercontent.com/leanprover/elan/${ELAN_VERSION}/elan-init.sh" -o "$RUNNER_TEMP/elan-init.sh"
+          sh "$RUNNER_TEMP/elan-init.sh" -y --default-toolchain none --no-modify-path
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+
+      - name: Cache the Lean toolchain and build
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.elan
+            verification/.lake
+          key: lean-${{ runner.os }}-${{ hashFiles('verification/lean-toolchain', 'verification/lakefile.toml', 'verification/**/*.lean') }}
+          restore-keys: |
+            lean-${{ runner.os }}-
+
+      - name: Build the model, the proofs and the oracle
+        working-directory: verification
+        run: lake build
+
+      # The axiom check below would catch each of these too; this names the
+      # line.
+      - name: No sorry, admit or native_decide
+        run: |
+          if grep -rnwE 'sorry|admit|native_decide' verification/Trovato verification/Main.lean; then
+            echo "::error::a proof uses sorry, admit or native_decide"
+            exit 1
+          fi
+
+      - name: Axiom check
+        working-directory: verification
+        run: lake env lean scripts/check_axioms.lean
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+
+      # Saved on main only, like every rust-cache in ci.yml (see the note on
+      # the Test job's).
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Differential test
+        env:
+          TROVATO_SPEC_BIN: ${{ github.workspace }}/verification/.lake/build/bin/trovato_spec
+          PROPTEST_CASES: ${{ github.event_name == 'schedule' && '1000000' || '20000' }}
+        run: cargo test -p trovato-kernel --test access_lean_differential_test -- --nocapture
