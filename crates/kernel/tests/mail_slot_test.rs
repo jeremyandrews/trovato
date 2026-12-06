@@ -34,6 +34,7 @@ use trovato_kernel::services::mail_slot::{
 use trovato_kernel::services::mail_transport::{MailTransport, OutgoingMail, SmtpTransport};
 use trovato_kernel::services::mail_worker::{DrainScope, Lane, MailWorker};
 use trovato_kernel::tap::{RequestServices, TapDispatcher, TapRegistry};
+use trovato_test_utils::ports::ReservedPort;
 use uuid::Uuid;
 
 const FROM: &str = "noreply@b315.example.test";
@@ -249,7 +250,8 @@ fn header(data: &str, name: &str) -> Option<String> {
         .map(|l| l[prefix.len()..].trim().to_string())
 }
 
-/// SMTP to the live sink, or to a port nothing listens on, as a test chooses.
+/// SMTP to the live sink, or to a port that closes every connection, as a
+/// test chooses.
 /// (A sink that is merely stopped keeps the pooled connection it already
 /// holds, so it would not look like an outage.)
 struct Switchable {
@@ -282,29 +284,24 @@ impl Switchable {
 }
 
 struct SmtpBackend {
-    port: u16,
-    sink: tokio::sync::OnceCell<SmtpSink>,
+    sink: SmtpSink,
     transport: Arc<Switchable>,
+    /// Held for the backend's life: a port that closes every connection.
+    _dead: ReservedPort,
 }
 
 impl SmtpBackend {
     async fn new() -> Self {
-        let port = SmtpSink::free_port().await;
+        let sink = SmtpSink::start().await;
+        let dead = ReservedPort::new();
         Self {
-            port,
-            sink: tokio::sync::OnceCell::new(),
             transport: Arc::new(Switchable {
-                live: SmtpTransport::new("127.0.0.1", port, None, None, "none").unwrap(),
-                dead: SmtpTransport::new(
-                    "127.0.0.1",
-                    SmtpSink::free_port().await,
-                    None,
-                    None,
-                    "none",
-                )
-                .unwrap(),
+                live: SmtpTransport::new("127.0.0.1", sink.port, None, None, "none").unwrap(),
+                dead: SmtpTransport::new("127.0.0.1", dead.port(), None, None, "none").unwrap(),
                 down: std::sync::atomic::AtomicBool::new(false),
             }),
+            sink,
+            _dead: dead,
         }
     }
 }
@@ -325,9 +322,6 @@ impl Backend for SmtpBackend {
             outcome == Outcome::Temporary,
             std::sync::atomic::Ordering::SeqCst,
         );
-        self.sink
-            .get_or_init(|| SmtpSink::start_on(self.port))
-            .await;
         let tag = Uuid::now_v7().simple();
         match outcome {
             Outcome::Permanent => format!("bounce-{tag}@b315.example.test"),
@@ -336,9 +330,7 @@ impl Backend for SmtpBackend {
     }
     fn seen(&self, recipient: &str) -> Vec<Seen> {
         self.sink
-            .get()
-            .map(SmtpSink::messages)
-            .unwrap_or_default()
+            .messages()
             .into_iter()
             .filter(|m| m.recipients.iter().any(|r| r == recipient))
             .map(|m| Seen {
@@ -787,9 +779,10 @@ fn a_postmark_transport_failure_is_retried_from_the_top_not_sent_through_smtp() 
         let app = shared_app().await;
         let smtp = SmtpBackend::new().await;
         let postmark = PostmarkBackend::new(&app.db).await;
-        // Point the plugin at a port nothing listens on, still allowed.
-        let dead = SmtpSink::free_port().await;
-        let dead_url = format!("http://127.0.0.1:{dead}/email");
+        // Point the plugin at a port that closes every connection, still allowed.
+        // Held until the test ends, so the port keeps closing connections.
+        let dead = ReservedPort::new();
+        let dead_url = format!("http://127.0.0.1:{}/email", dead.port());
         trovato_kernel::host::allow_loopback_http_for_tests(&dead_url);
         set_variable(&app.db, "api_url", &dead_url).await;
         let chain: Arc<dyn MailTransport> = Arc::new(ChainMailTransport::new(vec![
