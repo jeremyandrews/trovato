@@ -11,7 +11,8 @@ import { chromium } from 'playwright';
 
 const BASE = process.env.ADMIN_A11Y_BASE || 'http://localhost:3199';
 const USER = process.env.ADMIN_A11Y_USER || 'gen_admin';
-const PASSWORD = process.env.ADMIN_A11Y_PASSWORD || 'ScreenshotAdmin123';
+const PASSWORD = process.env.ADMIN_A11Y_PASSWORD;
+if (!PASSWORD) throw new Error('ADMIN_A11Y_PASSWORD is required');
 const OUT = '../../docs/screenshots/B300';
 
 const browser = await chromium.launch();
@@ -21,7 +22,7 @@ await page.fill('#username', USER);
 await page.fill('#password', PASSWORD);
 await Promise.all([page.waitForURL((u) => !u.pathname.startsWith('/user/login')), page.click('form [type=submit]')]);
 
-const label = 'Anthropic (invalid key)';
+const label = `Anthropic (invalid key) ${Date.now()}`;
 await page.goto(`${BASE}/admin/system/ai-providers/add`);
 await page.getByLabel('Label').fill(label);
 await page.getByLabel('Protocol').selectOption('anthropic');

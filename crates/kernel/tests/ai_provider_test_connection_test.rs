@@ -54,7 +54,7 @@ async fn body_json(response: axum::response::Response) -> serde_json::Value {
     })
 }
 
-/// Save a provider whose endpoint refuses connections, sign in an admin, and
+/// Save a provider whose base URL the connection test refuses (loopback), sign in an admin, and
 /// return the provider id, the login cookies and the list page's test form
 /// fields (`_token`, `_form_build_id`), as the script would submit them.
 async fn provider_and_form(app: &TestApp, tag: &str) -> (String, String, String, String) {
@@ -136,15 +136,11 @@ fn a_urlencoded_post_the_fixed_script_now_sends_reaches_the_handler() {
 
         assert_eq!(response.status(), StatusCode::OK);
         let json = body_json(response).await;
-        // The connection test ran against the unreachable endpoint: a real
-        // failure with a numeric latency, not a CSRF, lookup or extractor
-        // refusal.
+        // The connection test ran and refused the loopback address: its own
+        // message, not a CSRF, lookup or extractor refusal.
         assert_eq!(json["success"], false, "{json}");
-        let message = json["message"].as_str().unwrap_or_default();
-        assert!(
-            !message.starts_with("Invalid request")
-                && message != "Provider not found."
-                && message != "CSRF validation failed.",
+        assert_eq!(
+            json["message"], "URL must not target private, loopback, or link-local addresses.",
             "the handler should have run the test: {json}"
         );
         assert!(json["latency_ms"].is_number(), "{json}");
@@ -186,15 +182,56 @@ fn a_multipart_post_the_old_script_sent_still_gets_the_json_failure_shape() {
 
         // Never axum's plain text rejection: the same shape every other
         // failure in this handler answers with.
-        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
         let json = body_json(response).await;
         assert_eq!(json["success"], false);
-        assert!(
-            json["message"]
-                .as_str()
-                .is_some_and(|m| m.starts_with("Invalid request")),
-            "a human readable message: {json}"
-        );
+        assert_eq!(json["code"], "invalid_request", "{json}");
+        assert_eq!(json["message"], "Invalid request.");
         assert!(json["latency_ms"].is_number(), "{json}");
+    });
+}
+
+#[test]
+fn a_second_post_with_the_token_the_first_answer_returned_reaches_the_handler() {
+    run_test(async {
+        let app = shared_app().await;
+        let (id, cookies, token, build_id) = provider_and_form(app, "b300twice").await;
+
+        let post = |token: String| {
+            let form = format!(
+                "_token={}&_form_build_id={}",
+                urlencoding::encode(&token),
+                urlencoding::encode(&build_id)
+            );
+            let cookies = cookies.clone();
+            let id = id.clone();
+            async move {
+                body_json(
+                    app.request_with_cookies(
+                        Request::post(format!("/admin/system/ai-providers/{id}/test"))
+                            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                            .body(Body::from(form))
+                            .unwrap(),
+                        &cookies,
+                    )
+                    .await,
+                )
+                .await
+            }
+        };
+
+        let first = post(token.clone()).await;
+        assert_ne!(first["message"], "CSRF validation failed.", "{first}");
+        let fresh = first["csrf_token"].as_str().expect("a fresh token");
+        assert_ne!(fresh, token);
+
+        // The first token is spent; a replay is refused, and the answer
+        // still carries a token that works.
+        let replay = post(token).await;
+        assert_eq!(replay["message"], "CSRF validation failed.", "{replay}");
+
+        let second = post(fresh.to_string()).await;
+        assert_ne!(second["message"], "CSRF validation failed.", "{second}");
+        assert!(second["latency_ms"].is_number(), "{second}");
     });
 }
