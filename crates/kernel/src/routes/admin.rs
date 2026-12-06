@@ -704,7 +704,7 @@ async fn media_library(
             Some(FileStatus::Permanent),
             mime_prefix,
             search,
-            MediaScope::All,
+            &MediaScope::All,
             "newest",
             PER_PAGE,
             query.offset(),
@@ -724,7 +724,7 @@ async fn media_library(
             Some(FileStatus::Permanent),
             mime_prefix,
             search,
-            MediaScope::All,
+            &MediaScope::All,
         )
         .await
         .unwrap_or(0);

@@ -7,7 +7,8 @@
 //! (the blog plugin's author on their own unpublished post) and counted a row
 //! a plugin shuts in its total, while the per page check dropped it from the
 //! page. Search now asks the plugins about the matching rows they may decide
-//! and takes their answers into both statements.
+//! and takes their answers into both statements. The media library takes
+//! them in the same way (B437).
 //!
 //! Loads `trovato_blog` (the explicit unpublished grant to a post's author)
 //! and the fixture `test_item_deny` (a Deny on viewing `test_view_denied`
@@ -348,5 +349,149 @@ fn blog_draft_routes_refuse_anonymous_and_allow_the_author_to_view() {
             let response = app.request_with_cookies(request, session).await;
             assert_eq!(response.status(), expected, "{path}");
         }
+    });
+}
+
+/// The media library takes the plugins' answers in too (B437): a file on an
+/// item a plugin shuts is not listed or counted, even to a viewer whose role
+/// grant opens the item, and a file on an item only a plugin opens is. The
+/// download answer agrees.
+#[test]
+fn the_media_listing_takes_the_plugins_answers_in() {
+    run_test(async {
+        let app = app();
+        let made = track(app);
+        let word = marker();
+        let uploader = user(app, &made).await;
+        let author = user(app, &made).await;
+        let other = user(app, &made).await;
+
+        let files: Arc<Mutex<Vec<Uuid>>> = Arc::default();
+        let to_remove = files.clone();
+        let file_service = app.state.files().clone();
+        common::defer_cleanup(move || async move {
+            let ids = to_remove.lock().unwrap().clone();
+            for id in ids {
+                let _ = file_service.delete(id).await;
+            }
+        });
+        let attach = |label: &'static str, item: Uuid| {
+            let word = word.clone();
+            let files = files.clone();
+            async move {
+                let up = app
+                    .state
+                    .files()
+                    .upload(
+                        uploader,
+                        &format!("{word}-{label}.txt"),
+                        "text/plain",
+                        b"b437",
+                    )
+                    .await
+                    .expect("upload");
+                files.lock().unwrap().push(up.id);
+                app.state
+                    .files()
+                    .mark_permanent(up.id)
+                    .await
+                    .expect("permanent");
+                sqlx::query(
+                    "INSERT INTO file_reference (file_id, item_id, tenant_id) \
+                     SELECT $1, $2, tenant_id FROM file_managed WHERE id = $1",
+                )
+                .bind(up.id)
+                .bind(item)
+                .execute(&app.db)
+                .await
+                .expect("reference");
+                up.uri
+            }
+        };
+        // The author's unpublished items: one the fixture plugin denies, one
+        // the blog plugin grants them.
+        let denied = item(
+            app,
+            &made,
+            VIEW_DENIED_TYPE,
+            &format!("{word} denied"),
+            author,
+            false,
+        )
+        .await;
+        let post = item(app, &made, "blog", &format!("{word} post"), author, false).await;
+        let denied_uri = attach("denied", denied).await;
+        let post_uri = attach("post", post).await;
+
+        let listed = |viewer: UserContext| {
+            let word = word.clone();
+            async move {
+                let scope = trovato_kernel::file::MediaScope::VisibleTo(
+                    app.state
+                        .items()
+                        .media_viewer(&viewer, &[LIVE_STAGE_ID])
+                        .await,
+                );
+                let status = Some(trovato_kernel::file::FileStatus::Permanent);
+                let rows = app
+                    .state
+                    .files()
+                    .list_filtered_media(status, None, Some(&word), &scope, "name", 100, 0)
+                    .await
+                    .expect("list");
+                let total = app
+                    .state
+                    .files()
+                    .count_filtered_media(status, None, Some(&word), &scope)
+                    .await
+                    .expect("count");
+                let names: BTreeSet<String> = rows.into_iter().map(|f| f.filename).collect();
+                (names, total)
+            }
+        };
+        let serves = |uri: String, viewer: UserContext| async move {
+            app.state
+                .items()
+                .can_serve_file(&uri, &viewer)
+                .await
+                .expect("file access")
+        };
+        let post_name = format!("{word}-post.txt");
+
+        // The author's role grant opens both drafts; the plugins shut one.
+        let as_author = UserContext::authenticated(
+            author,
+            vec![
+                "access content".to_string(),
+                "view own unpublished content".to_string(),
+            ],
+        );
+        assert!(!may_view(denied, &as_author).await, "the fixture denies");
+        assert_eq!(
+            listed(as_author.clone()).await,
+            (BTreeSet::from([post_name.clone()]), 1),
+            "the author lists the post's file, not the denied one"
+        );
+        assert!(!serves(denied_uri.clone(), as_author.clone()).await);
+        assert!(serves(post_uri.clone(), as_author).await);
+
+        // Without a role grant, only the blog plugin opens the post.
+        let plain_author = UserContext::authenticated(author, vec!["access content".to_string()]);
+        assert!(
+            may_view(post, &plain_author).await,
+            "the blog plugin grants"
+        );
+        assert_eq!(
+            listed(plain_author.clone()).await,
+            (BTreeSet::from([post_name]), 1),
+            "a plugin grant lists the post's file"
+        );
+        assert!(serves(post_uri.clone(), plain_author).await);
+
+        // Anyone else: neither.
+        let as_other = UserContext::authenticated(other, vec!["access content".to_string()]);
+        assert_eq!(listed(as_other.clone()).await, (BTreeSet::new(), 0));
+        assert!(!serves(denied_uri, as_other.clone()).await);
+        assert!(!serves(post_uri, as_other).await);
     });
 }
