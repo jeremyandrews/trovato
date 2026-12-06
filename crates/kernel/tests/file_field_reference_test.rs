@@ -649,13 +649,16 @@ fn no_served_response_carries_the_svg_content_type() {
         let png = small_png();
 
         // A managed file stored under an .svg name before upload checked the
-        // extension: its stored type is the validated one.
+        // extension: its stored type is the validated one. Stamped now, as an
+        // upload is: a temporary file dated 1970 is any concurrent cleanup's
+        // to delete before the item below references it.
         let id = Uuid::now_v7();
         let uri = format!("local://b72/{}_x.svg", id.simple());
         app.state.files().storage().write(&uri, &png).await.unwrap();
         sqlx::query(
             "INSERT INTO file_managed (id, owner_id, filename, uri, filemime, filesize, status, created, changed) \
-             VALUES ($1, $2, 'x.svg', $3, 'image/png', $4, 0, 0, 0)",
+             VALUES ($1, $2, 'x.svg', $3, 'image/png', $4, 0, \
+                     EXTRACT(EPOCH FROM now())::bigint, EXTRACT(EPOCH FROM now())::bigint)",
         )
         .bind(id)
         .bind(owner)
