@@ -74,6 +74,7 @@ struct UserServiceInner {
     /// Counts `cache` hits and misses.
     metrics: Arc<Metrics>,
     audit: AuditTrail,
+    release_policies: Arc<super::anonymous_release::AnonymousReleasePolicies>,
 }
 
 /// Set `user_id`'s password from the command line, where no site is running,
@@ -286,6 +287,7 @@ impl UserService {
                     .build(),
                 metrics,
                 audit,
+                release_policies: Arc::default(),
             }),
         }
     }
@@ -809,7 +811,37 @@ impl UserService {
         acting_user: &UserContext,
         sessions: &crate::services::session_registry::SessionRegistry,
     ) -> Result<bool> {
-        self.delete_account(id, acting_user, sessions, false).await
+        self.delete_account(id, acting_user, sessions, false, false)
+            .await
+    }
+
+    /// [`Self::delete`] for a person who chose to release their content as
+    /// anonymous. Every item and comment nothing forbids releasing (see
+    /// [`super::anonymous_release`]) is kept under the anonymous author; the
+    /// rest is deleted as in [`Self::delete`].
+    pub async fn delete_releasing(
+        &self,
+        id: Uuid,
+        acting_user: &UserContext,
+        sessions: &crate::services::session_registry::SessionRegistry,
+    ) -> Result<bool> {
+        self.delete_account(id, acting_user, sessions, false, true)
+            .await
+    }
+
+    /// The providers that may forbid a release as anonymous.
+    pub fn release_policies(&self) -> &Arc<super::anonymous_release::AnonymousReleasePolicies> {
+        &self.inner.release_policies
+    }
+
+    /// What releasing `id`'s content as anonymous would keep and what it would
+    /// still delete, for the confirmation screens. Writes nothing.
+    pub async fn release_preview(
+        &self,
+        id: Uuid,
+    ) -> Result<super::anonymous_release::ReleaseCounts> {
+        let mut conn = self.inner.pool.acquire().await?;
+        super::anonymous_release::release(&mut conn, id, &self.inner.release_policies, false).await
     }
 
     pub(crate) async fn delete_account(
@@ -818,6 +850,7 @@ impl UserService {
         acting_user: &UserContext,
         sessions: &crate::services::session_registry::SessionRegistry,
         reassign: bool,
+        release: bool,
     ) -> Result<bool> {
         anyhow::ensure!(!id.is_nil(), "cannot delete anonymous user");
         let mut tx = self.inner.pool.begin().await?;
@@ -861,6 +894,12 @@ impl UserService {
         if reassign {
             User::reattribute_content(&mut tx, id).await?;
         }
+        let released = if release && !reassign {
+            super::anonymous_release::release(&mut tx, id, &self.inner.release_policies, true)
+                .await?
+        } else {
+            Default::default()
+        };
         let affected_types: Vec<String> =
             sqlx::query_scalar("SELECT machine_name FROM group_type g WHERE EXISTS (SELECT 1 FROM item i WHERE i.type=g.machine_name AND i.author_id=$1)")
                 .bind(id)
@@ -907,7 +946,10 @@ impl UserService {
                 .detail("revisions_anonymized", counts.revisions)
                 .detail("audit_rows_pseudonymized", audit_kept)
                 .detail("audit_rows_erased", audit_erased)
-                .detail("sessions_revoked", sessions_revoked);
+                .detail("sessions_revoked", sessions_revoked)
+                .detail("anonymous_release_opt_in", release && !reassign)
+                .detail("items_released", released.items)
+                .detail("comments_released", released.comments);
             if actor.is_some() {
                 self.inner.audit.security_in(&mut tx, event).await?;
             } else {
