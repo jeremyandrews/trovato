@@ -942,9 +942,17 @@ dropped. Two kinds of copy are set aside first. A copy its own stage deletes is
 removed, as that stage's publish would have removed it. A copy of another
 blog's item, which only imported data can hold, stays an item of its own.
 
-**What to do.** Read the output of `trovato migrate`: the conversion prints
-what it converted and what it set aside. Review a stage before publishing it
-after the upgrade, with `trovato stage review <stage>`.
+**What to do.** Run this release's migrations with the conversion's report
+let through to the log. It is a PostgreSQL notice, which the default log
+filter (`info,sqlx=warn`) drops:
+
+```sh
+RUST_LOG=info,sqlx=warn,sqlx::postgres::notice=info trovato migrate
+```
+
+Set the same `RUST_LOG` on the server instead if it migrates on start. The
+report says what was converted and what was set aside. Review a stage before
+publishing it after the upgrade, with `trovato stage review <stage>`.
 
 ### The admin sort order needs PostgreSQL with ICU
 
@@ -974,6 +982,21 @@ Each grant runs once, so a permission you later revoke stays revoked.
 
 **What to do.** Nothing, unless a role should not have one of them. Revoke it
 on the permissions page.
+
+### `access files` and `administer files` now serve every file
+
+**Who is affected:** a site that grants `access files` or `administer files`
+to a role other than the administrators.
+
+**What changed.** A holder of either permission is now served every file at
+`/files/`, whatever item holds it, as the admin file screens and the media
+browser already listed every file to them. Before, only an administrator was
+served a file that the item check would refuse, such as one on an unpublished
+item or in a private group's item.
+
+**What to do.** Before upgrading, check which roles hold these two permissions
+on the permissions page. Revoke them from any role that should not read the
+files on content it cannot otherwise see.
 
 ## v0.105.0 — 2026-11-25
 

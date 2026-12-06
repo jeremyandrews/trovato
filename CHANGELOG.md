@@ -68,9 +68,9 @@ paths, Markdown renders tables, File and Image fields and referenced media show
 as images, and a site can sit behind a CDN that it purges.
 
 Running a site takes less outside help. Cron runs on its own timer, precise
-timers fire at an exact second on exactly one server, uploads can live in an S3
-compatible bucket and stream with ranges, and a Redis that stops answering no
-longer hangs a cron run. Visitors can sign in with OpenID Connect and OAuth2
+timers are set for an exact second and claimed by one server, uploads can live
+in an S3 compatible bucket and stream with ranges, and a Redis that stops
+answering no longer hangs a cron run. Visitors can sign in with OpenID Connect and OAuth2
 providers, and the mail transport is the first provider slot a plugin can fill.
 
 The first click on Save did nothing on any form with a Blocks field, such as a

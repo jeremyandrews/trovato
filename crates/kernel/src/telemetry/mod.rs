@@ -266,6 +266,28 @@ mod tests {
         );
     }
 
+    /// Whether `filter` lets through an INFO event on the target sqlx gives a
+    /// PostgreSQL `NOTICE`, which is how a migration's `RAISE NOTICE` reaches
+    /// the log.
+    fn notice_enabled(filter: tracing_subscriber::EnvFilter) -> bool {
+        use tracing_subscriber::layer::SubscriberExt;
+        let subscriber = tracing_subscriber::registry().with(filter);
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::event_enabled!(target: "sqlx::postgres::notice", tracing::Level::INFO)
+        })
+    }
+
+    #[test]
+    fn the_default_filter_hides_migration_notices_and_the_upgrade_override_shows_them() {
+        // UPGRADING.md tells an operator to run the stage copy conversion
+        // with this RUST_LOG, because its report is a `RAISE NOTICE`, which
+        // the default `sqlx=warn` drops.
+        assert!(!notice_enabled(log_filter(None)));
+        assert!(notice_enabled(log_filter(Some(
+            "info,sqlx=warn,sqlx::postgres::notice=info"
+        ))));
+    }
+
     /// The default filter, as text.
     fn default_filter_text() -> String {
         tracing_subscriber::EnvFilter::new(DEFAULT_LOG_FILTER).to_string()
