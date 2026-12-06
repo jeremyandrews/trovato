@@ -3,7 +3,10 @@ appear in the item type's field order instead of the alphabetical order of
 their machine names, and that order is the only change to the HTML of any
 existing item page: every other byte is the same. A test pins the item pages
 of twelve items of six types, as a visitor and as an administrator, against
-snapshots taken on the previous renderer.
+snapshots taken on the previous renderer. An item with two page builder
+fields now takes its page root values and its stylesheet order from the one
+first in field order. Every item page also carries a new edge cache tag,
+`lens:<type>.full`, so saving that lens's configuration purges its pages.
 
 A plugin's `tap_item_view` answer that is a string of HTML is now cleaned
 before the page prints it, with a new sanitiser policy, `Policy::Display`: no

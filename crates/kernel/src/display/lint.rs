@@ -41,43 +41,66 @@ fn allowed(expression: &str) -> bool {
     last == Some("html") && matches!(owner, Some("field" | "group" | "row"))
 }
 
+/// The Tera tags of `source` (`{{ ... }}` and `{% ... %}`), each with the
+/// line it starts on, read as Tera reads them: a tag may span lines, a
+/// string literal inside it may hold `}}` or `{#`, and a `{# ... #}` comment
+/// outside any tag is skipped.
+fn tags(source: &str) -> Vec<(usize, &str)> {
+    let mut found = Vec::new();
+    let bytes = source.as_bytes();
+    let mut at = 0;
+    while let Some(offset) = source[at..].find('{') {
+        let start = at + offset;
+        let close = match bytes.get(start + 1) {
+            Some(b'{') => "}}",
+            Some(b'%') => "%}",
+            Some(b'#') => {
+                at = source[start + 2..]
+                    .find("#}")
+                    .map_or(source.len(), |end| start + 2 + end + 2);
+                continue;
+            }
+            _ => {
+                at = start + 1;
+                continue;
+            }
+        };
+        // Find the closing delimiter outside any string literal.
+        let mut end = None;
+        let mut quote: Option<u8> = None;
+        let mut k = start + 2;
+        while k < bytes.len() {
+            let b = bytes[k];
+            match quote {
+                Some(q) if b == q => quote = None,
+                Some(_) => {}
+                None if matches!(b, b'"' | b'\'' | b'`') => quote = Some(b),
+                None if source[k..].starts_with(close) => {
+                    end = Some(k + 2);
+                    break;
+                }
+                None => {}
+            }
+            k += 1;
+        }
+        let end = end.unwrap_or(source.len());
+        let line = source[..start].matches('\n').count() + 1;
+        found.push((line, &source[start..end]));
+        at = end;
+    }
+    found
+}
+
 /// Every breach of the rule in `source`, as `line N: message`; empty when
-/// the template may be loaded. Comments are skipped.
+/// the template may be loaded. Comments are skipped; a tag that spans lines
+/// is read whole.
 pub fn check(source: &str) -> Vec<String> {
     let (Some(safe_use), Some(forbidden)) = (SAFE_USE.as_ref(), FORBIDDEN.as_ref()) else {
         return vec!["the template lint could not be built".to_string()];
     };
     let mut problems = Vec::new();
-    let mut in_comment = false;
-    for (index, raw) in source.lines().enumerate() {
-        // Drop `{# ... #}` comments, which may span lines.
-        let mut line = String::new();
-        let mut rest = raw;
-        loop {
-            if in_comment {
-                match rest.find("#}") {
-                    Some(end) => {
-                        rest = &rest[end + 2..];
-                        in_comment = false;
-                    }
-                    None => break,
-                }
-            } else {
-                match rest.find("{#") {
-                    Some(start) => {
-                        line.push_str(&rest[..start]);
-                        rest = &rest[start + 2..];
-                        in_comment = true;
-                    }
-                    None => {
-                        line.push_str(rest);
-                        break;
-                    }
-                }
-            }
-        }
-        let number = index + 1;
-        for capture in safe_use.captures_iter(&line) {
+    for (number, tag) in tags(source) {
+        for capture in safe_use.captures_iter(tag) {
             let expression = capture.get(1).map_or("", |m| m.as_str());
             if !allowed(expression) {
                 problems.push(format!(
@@ -85,7 +108,7 @@ pub fn check(source: &str) -> Vec<String> {
                 ));
             }
         }
-        if forbidden.is_match(&line) {
+        if forbidden.is_match(tag) {
             problems.push(format!(
                 "line {number}: a display template may not turn escaping off"
             ));
@@ -118,6 +141,18 @@ mod tests {
     fn turning_escaping_off_is_refused() {
         assert!(!check("{% autoescape false %}{{ x }}{% endautoescape %}").is_empty());
         assert!(!check("{% filter safe %}{{ x }}{% endfilter %}").is_empty());
+    }
+
+    #[test]
+    fn a_tag_split_over_lines_is_read_whole() {
+        assert!(!check("{{ item.title |\n safe }}").is_empty());
+        assert!(!check("{% filter\n safe %}{{ x }}{% endfilter %}").is_empty());
+    }
+
+    #[test]
+    fn a_comment_marker_in_a_string_hides_nothing() {
+        let problems = check("{{ \"{#\" }}{{ item.title | safe }}{{ \"#}\" }}");
+        assert_eq!(problems.len(), 1, "{problems:?}");
     }
 
     #[test]

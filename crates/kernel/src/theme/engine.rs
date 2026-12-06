@@ -1773,8 +1773,10 @@ impl ThemeEngine {
     /// A plugin's `tap_item_view` output as page HTML: a render tree drawn as
     /// [`Self::render_plugin_output`] draws it, and anything else, which is a
     /// string of HTML, cleaned by [`crate::display::plugin_output::sanitize`]
-    /// (`Policy::Display`, JSON-LD reprinted) so no plugin puts a script, a
-    /// form, a style or an event handler on an item page.
+    /// (`Policy::Display`, JSON-LD reprinted) so no string answer puts a
+    /// script, a form, a style or an event handler on an item page. A render
+    /// tree is drawn as it always was (`docs/design/display.md`, "Plugin view
+    /// output"), under the render element rules, not `Policy::Display`.
     pub fn render_view_output(&self, raw: &str) -> String {
         let trimmed = raw.trim();
         if trimmed.starts_with('{')
@@ -1814,6 +1816,22 @@ impl ThemeEngine {
         // Render children first, then the wrapper template
         let children_html = self.render_element(element, &mut context)?;
         context.insert("children", &children_html);
+        // The `lens/full*` templates walk a display tree: here it is the one
+        // the element drew, a stacked lens holding it as its only part.
+        context.insert(
+            "display",
+            &serde_json::json!({
+                "lens": {
+                    "lens": crate::display::lens::FULL,
+                    "layout": "stack",
+                    "regions": [{
+                        "name": "body",
+                        "items": [{ "kind": "field", "field": { "html": children_html } }],
+                    }],
+                },
+            }),
+        );
+        context.insert("plugin_output", "");
 
         self.tera()
             .render(&template, &context)

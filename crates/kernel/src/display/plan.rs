@@ -72,6 +72,9 @@ pub enum Step {
     Item(Uuid),
     /// A gather, by query id.
     Gather(String),
+    /// The page's own item when it has no id yet (the form preview): the
+    /// root of the path, so what it references starts at depth one.
+    Unsaved,
 }
 
 /// The items and gathers between the page and the thing being drawn: one
@@ -86,7 +89,7 @@ impl TraversalPath {
     /// The path of a page drawing `item`.
     pub fn starting_at(item: Option<Uuid>) -> Self {
         Self {
-            steps: item.map(Step::Item).into_iter().collect(),
+            steps: vec![item.map_or(Step::Unsaved, Step::Item)],
         }
     }
 

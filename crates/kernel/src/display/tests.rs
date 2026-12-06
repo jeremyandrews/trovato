@@ -438,3 +438,11 @@ fn a_file_named_twice_renders_twice_in_the_fields_order() {
     );
     assert!(!html.contains(&missing.to_string()), "{html}");
 }
+
+#[test]
+fn an_unsaved_item_is_the_root_of_its_path() {
+    let path = TraversalPath::starting_at(None);
+    assert_eq!(path.depth(), 0);
+    let below = path.enter(super::plan::Step::Item(Uuid::nil()));
+    assert_eq!(below.depth(), 1);
+}
