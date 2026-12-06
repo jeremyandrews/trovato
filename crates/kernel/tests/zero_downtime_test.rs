@@ -27,6 +27,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::process::{Child, Command};
 use trovato_test_utils::ScratchDb;
+use trovato_test_utils::ports::ReservedPort;
 
 /// The binary this branch builds.
 fn this_bin() -> PathBuf {
@@ -51,6 +52,15 @@ fn kernel_migration_count() -> i64 {
         .count() as i64
 }
 
+/// A port for a `trovato serve` child the test must reach: bound, read,
+/// released.
+///
+/// Released because the child binds it itself, and a socket the test kept
+/// bound would make the child's `listen` fail on Linux, `SO_REUSEADDR` or not.
+/// Between the release and the child's bind another process can take the
+/// port; closing that window needs `serve` to accept a listening socket or to
+/// report the port it bound to `PORT=0`. A child the test never connects to
+/// gets `PORT=0`, and a port that must stay down is a [`ReservedPort`].
 fn free_port() -> u16 {
     StdListener::bind("127.0.0.1:0")
         .unwrap()
@@ -884,9 +894,14 @@ async fn status_and_dry_run_take_no_lock() {
 async fn migrate_needs_no_redis() {
     let db = ScratchDb::create("bg10_no_redis").await;
     let work = TempDir::new("no-redis");
+    // Held until the test ends, so nothing can start listening there.
+    let no_redis = ReservedPort::new();
     let out = command(&this_bin(), &db.url(), &work)
         .arg("migrate")
-        .env("REDIS_URL", format!("redis://127.0.0.1:{}", free_port()))
+        .env(
+            "REDIS_URL",
+            format!("redis://127.0.0.1:{}", no_redis.port()),
+        )
         .output()
         .await
         .unwrap();
@@ -1342,9 +1357,11 @@ async fn sigterm_while_waiting_for_the_schema_exits_cleanly() {
 /// `MIGRATE_ON_START=false` server exit: it waits, alive and not ready.
 #[tokio::test(flavor = "multi_thread")]
 async fn serve_waits_while_postgres_is_unreachable() {
+    // Held until the test ends, so nothing can start listening there.
+    let no_postgres = ReservedPort::new();
     let nowhere = format!(
         "postgres://trovato:trovato@127.0.0.1:{}/nowhere",
-        free_port()
+        no_postgres.port()
     );
     let mut server = Server::start(&this_bin(), &nowhere, &[("MIGRATE_ON_START", "false")]).await;
     server
@@ -1410,7 +1427,7 @@ async fn binary_refuses_a_newer_incompatible_migration() {
         Duration::from_secs(60),
         command(&this_bin(), &url, &work)
             .arg("serve")
-            .env("PORT", free_port().to_string())
+            .env("PORT", "0")
             .env("MIGRATE_ON_START", "true")
             .output(),
     )
@@ -2204,7 +2221,7 @@ async fn previous_release_serves_on_this_schema() {
             Duration::from_secs(120),
             command(&previous, &url, &work)
                 .arg("serve")
-                .env("PORT", free_port().to_string())
+                .env("PORT", "0")
                 .env("MIGRATE_ON_START", "true")
                 .env("TEMPLATES_DIR", &templates)
                 .env("STATIC_DIR", &statics)
