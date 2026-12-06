@@ -31,11 +31,17 @@ value:
         - {id: published, label: Published, published: true, default_revision: true}
         - {id: archived, label: Archived, published: false, default_revision: true}
       transitions:
-        - {id: submit, label: Submit, from: [draft], to: in_review}
+        - {id: create_draft, label: Create Draft, from: [draft], to: draft}
+        - {id: submit, label: Submit, from: [draft, published], to: in_review}
         - {id: approve, label: Approve, from: [in_review], to: approved}
         - {id: publish, label: Publish, from: [approved], to: published}
         - {id: archive, label: Archive, from: [published], to: archived}
 ```
+
+A save is always gated as a transition, so a new item (which starts at
+`default_state`) and an author's repeated saves of a draft need a self move at
+that state, `create_draft` here. `submit` also leaves `published`, which is
+how a published item gets a forward review.
 
 The kernel parses it into a typed `ModerationWorkflow` (`content/moderation.rs`,
 beside the free functions it replaces): an id, a label, a `default_state`, an
@@ -196,7 +202,7 @@ value is:
   state at all (unreachable from anywhere, so never anything but dead
   configuration); two states, two transitions or two workflows sharing an id;
   a workflow with no published state; a `default_state` that is not one of
-  its states; a state id longer than 32 characters or not matching
+  its states; a workflow, transition or state id longer than 32 characters or not matching
   `^[a-z][a-z0-9_]*$`; a published state that is not also a default-revision
   state; the same state id meaning something different (a different
   `published` or `default_revision`) in two workflows of the same value,

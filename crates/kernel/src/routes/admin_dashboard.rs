@@ -213,13 +213,15 @@ async fn waiting(
         // The states a draft waits to be reviewed in: every non-published
         // state that is not the default revision (what Draft means today),
         // across whichever workflows are in use.
-        let workflows = state
-            .items()
-            .moderation_workflows_in_use()
-            .await
-            .unwrap_or_default();
+        let type_workflows = match state.items().moderation_type_workflows().await {
+            Ok(pairs) => pairs,
+            Err(e) => {
+                tracing::error!(error = %e, "failed to read the moderation workflows");
+                Vec::new()
+            }
+        };
         let mut review_states: Vec<String> = Vec::new();
-        for workflow in &workflows {
+        for (_, workflow) in &type_workflows {
             for s in workflow.states.iter().filter(|s| !s.default_revision) {
                 if !review_states.contains(&s.id) {
                     review_states.push(s.id.clone());
@@ -228,8 +230,10 @@ async fn waiting(
         }
         let drafts = crate::models::Item::list_moderated_for_workflows(
             state.db(),
+            &type_workflows,
             &[],
             Some(&review_states),
+            None,
             200,
         )
         .await
