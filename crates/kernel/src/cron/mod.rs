@@ -1381,6 +1381,8 @@ impl CronService {
             runtime.system_log_retention_days,
             runtime.system_log_max_rows,
         );
+        self.tasks
+            .set_erasure_ledger_retention_days(runtime.erasure_ledger_retention_days);
         // The update check is off unless the process allows it. The client is the
         // same SSRF-hardened outbound client the plugin fetchers use: this request
         // goes to a name resolved at runtime, so it gets the same rebinding-safe
@@ -1629,6 +1631,48 @@ impl CronService {
                 tasks_run.push(format!("cleanup_expired_locks: {count}"));
             }
             Some(Err(e)) => warn!(error = %e, "failed to cleanup locks"),
+            _ => {}
+        }
+
+        // Retention windows set on items and revisions.
+        if let Some(items) = &self.items {
+            match bounded(
+                "enforce_item_retention",
+                self.task_timeout,
+                &mut tasks_run,
+                items.enforce_retention(chrono::Utc::now().timestamp()),
+            )
+            .await
+            {
+                Some(Ok(done)) if done.items + done.revisions > 0 => {
+                    info!(
+                        items = done.items,
+                        revisions = done.revisions,
+                        "retention: expired content deleted"
+                    );
+                    tasks_run.push(format!(
+                        "enforce_item_retention: {} items, {} revisions",
+                        done.items, done.revisions
+                    ));
+                }
+                Some(Err(e)) => warn!(error = %e, "failed to enforce item retention"),
+                _ => {}
+            }
+        }
+
+        // The erasure ledger keeps an id only as long as a backup might.
+        match bounded(
+            "prune_erasure_ledger",
+            self.task_timeout,
+            &mut tasks_run,
+            self.tasks.prune_erasure_ledger(),
+        )
+        .await
+        {
+            Some(Ok(count)) if count > 0 => {
+                tasks_run.push(format!("prune_erasure_ledger: {count}"));
+            }
+            Some(Err(e)) => warn!(error = %e, "failed to prune the erasure ledger"),
             _ => {}
         }
 

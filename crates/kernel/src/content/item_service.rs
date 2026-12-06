@@ -443,11 +443,35 @@ pub const VIEW_OWN_UNPUBLISHED: &str = crate::access::decide::VIEW_OWN_UNPUBLISH
 /// migration; an administrator holds it implicitly.
 pub const SET_ITEM_COMMENT_STATUS: &str = "set item comment status";
 
+/// The permission that lets a user set how long an item is kept: it is deleted
+/// that many days after it was created. Granted by no migration; an
+/// administrator holds it implicitly. A member's own default
+/// (`users.data_retention_days`) needs no permission.
+pub const SET_ITEM_RETENTION: &str = "set item retention";
+
+/// The longest retention window an item may carry, in days (a hundred years).
+pub const MAX_RETENTION_DAYS: i32 = 36_500;
+
 /// The permission [`ItemService::check_access`]'s published fast-path reads:
 /// without it, nothing is shown to a viewer by that path at all. Named here so
 /// [`ItemService::search_visibility`] can ask for it under its own name rather
 /// than a repeated string literal.
 pub const ACCESS_CONTENT: &str = "access content";
+
+/// Items and revisions one retention run deletes at most, each.
+pub const RETENTION_BATCH: i64 = 200;
+
+/// Batches of items one retention run deletes at most.
+pub const RETENTION_ROUNDS: usize = 10;
+
+/// What one [`ItemService::enforce_retention`] run deleted.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RetentionOutcome {
+    /// Items deleted because their window passed.
+    pub items: u64,
+    /// Past revisions deleted because their window passed.
+    pub revisions: u64,
+}
 
 /// A write refused by one of the two item write gates.
 ///
@@ -488,6 +512,9 @@ pub enum WriteDenied {
     /// The write would change the item's own comment override, and the user
     /// does not hold [`SET_ITEM_COMMENT_STATUS`].
     CommentMode,
+    /// The write would change the item's retention window, and the user does
+    /// not hold [`SET_ITEM_RETENTION`].
+    Retention,
     /// An edit in a stage would change what a revision does not hold: the
     /// item's promotion, sticky placement, author or authored on time. A
     /// stage's pending revision carries title, fields and status, so the
@@ -524,6 +551,10 @@ impl std::fmt::Display for WriteDenied {
             Self::CommentMode => write!(
                 f,
                 "changing this item's comment status requires `{SET_ITEM_COMMENT_STATUS}`"
+            ),
+            Self::Retention => write!(
+                f,
+                "changing how long an item is kept requires `{SET_ITEM_RETENTION}`"
             ),
             Self::LiveOnlyInStage => write!(
                 f,
@@ -950,7 +981,7 @@ impl ItemService {
         moderation_state: Option<&str>,
         user: &UserContext,
     ) -> Result<Item> {
-        self.create_inner(input, created, moderation_state, user, None)
+        self.create_inner(input, created, moderation_state, user, None, None)
             .await
     }
 
@@ -963,7 +994,7 @@ impl ItemService {
         user: &UserContext,
         group: &crate::group::GroupSeed,
     ) -> Result<Item> {
-        self.create_inner(input, None, None, user, Some(group))
+        self.create_inner(input, None, None, user, Some(group), None)
             .await
     }
 
@@ -974,8 +1005,10 @@ impl ItemService {
         moderation_state: Option<&str>,
         user: &UserContext,
         group: Option<&crate::group::GroupSeed>,
+        retention_days: Option<i32>,
     ) -> Result<Item> {
         Self::refuse_if_too_deep()?;
+        Self::gate_retention(user, retention_days, None)?;
         // An item that names no language is in the site's default language,
         // not a hard-coded one: its alias and its translations are keyed on it.
         if input.language.is_none() {
@@ -1083,6 +1116,7 @@ impl ItemService {
             created,
             moderated_state,
             group,
+            retention_days,
         )
         .await?;
 
@@ -4061,6 +4095,141 @@ impl ItemService {
         } else {
             Ok(())
         }
+    }
+
+    /// Decide whether a write may set an item's retention window: `requested`
+    /// is what the caller asks for, `stored` the item's current window
+    /// (`None` on a create, where nothing is stored). Asking for what is
+    /// already stored is no change. A holder of [`SET_ITEM_RETENTION`] (or the
+    /// background principal) may set it; anyone else is refused any change.
+    /// A window outside `1..=`[`MAX_RETENTION_DAYS`] is refused for all.
+    pub fn gate_retention(
+        user: &UserContext,
+        requested: Option<i32>,
+        stored: Option<i32>,
+    ) -> Result<(), anyhow::Error> {
+        let Some(days) = requested else {
+            return Ok(());
+        };
+        anyhow::ensure!(
+            (1..=MAX_RETENTION_DAYS).contains(&days),
+            "retention must be between 1 and {MAX_RETENTION_DAYS} days"
+        );
+        if Some(days) == stored || user.is_background() || user.can(SET_ITEM_RETENTION) {
+            Ok(())
+        } else {
+            Err(WriteDenied::Retention.into())
+        }
+    }
+
+    /// [`Self::create_moderated`], with an item retention window: the item is
+    /// deleted `retention_days` after it was created. `None` takes the
+    /// author's own default (`users.data_retention_days`), if they set one.
+    /// Asking for a window is decided by [`Self::gate_retention`].
+    pub async fn create_retained(
+        &self,
+        input: CreateItem,
+        created: Option<i64>,
+        moderation_state: Option<&str>,
+        retention_days: Option<i32>,
+        user: &UserContext,
+    ) -> Result<Item> {
+        self.create_inner(input, created, moderation_state, user, None, retention_days)
+            .await
+    }
+
+    /// Set `id`'s retention window (`None` keeps it indefinitely), as
+    /// [`Self::set_comment_mode`] sets its override: after the edit access
+    /// check, gated by [`Self::gate_retention`], not a revision of its own.
+    /// Revisions made afterwards copy the window; one already made keeps what
+    /// it was written with, as revisions are immutable. `Ok(None)` when no
+    /// item answers `id`. A save that also changes the item should call this
+    /// first, so its new revision carries the new window.
+    pub async fn set_retention(
+        &self,
+        id: Uuid,
+        retention_days: Option<i32>,
+        user: &UserContext,
+    ) -> Result<Option<Item>> {
+        let Some(existing) = self.load(id).await? else {
+            return Ok(None);
+        };
+        if !self.check_access(&existing, "edit", user).await? {
+            anyhow::bail!("access denied");
+        }
+        if retention_days == existing.retention_days {
+            return Ok(Some(existing));
+        }
+        match retention_days {
+            Some(_) => Self::gate_retention(user, retention_days, existing.retention_days)?,
+            None if user.is_background() || user.can(SET_ITEM_RETENTION) => {}
+            None => return Err(WriteDenied::Retention.into()),
+        }
+        Item::set_retention(&self.inner.pool, id, retention_days).await?;
+        self.invalidate(id);
+        self.audit(
+            "update",
+            id,
+            Some(user),
+            serde_json::json!({ "retention_days": retention_days }),
+        )
+        .await;
+        self.load(id).await
+    }
+
+    /// Delete what has outlived its retention window at `now` (a Unix
+    /// timestamp): expired items, each through [`Self::delete`] as the
+    /// background principal so taps, aliases, the search index, embeddings and
+    /// caches behave as for a manual delete, then expired past revisions. An
+    /// item's current revision is never deleted by this. At most
+    /// [`RETENTION_ROUNDS`] batches of [`RETENTION_BATCH`] items and one batch of
+    /// revisions per call; the cron task runs again.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the expiry cannot be read. An item that cannot be deleted is
+    /// logged and left for the next run.
+    pub async fn enforce_retention(&self, now: i64) -> Result<RetentionOutcome> {
+        let background = UserContext::background();
+        let mut outcome = RetentionOutcome::default();
+        // A few batches a run, stopping early when one deletes nothing, so an
+        // item that cannot be deleted does not hold the rest back.
+        for _ in 0..RETENTION_ROUNDS {
+            let ids = Item::expired_ids(&self.inner.pool, now, RETENTION_BATCH).await?;
+            let before = outcome.items;
+            for id in &ids {
+                match self.delete(*id, &background).await {
+                    Ok(true) => outcome.items += 1,
+                    Ok(false) => {}
+                    Err(error) => warn!(item_id = %id, %error, "retention: item not deleted"),
+                }
+            }
+            if outcome.items == before {
+                break;
+            }
+        }
+        for (item_id, revision_id) in
+            Item::expired_revisions(&self.inner.pool, now, RETENTION_BATCH).await?
+        {
+            match Item::delete_revision(&self.inner.pool, item_id, revision_id).await {
+                Ok(true) => {
+                    outcome.revisions += 1;
+                    self.invalidate(item_id);
+                    self.audit(
+                        "delete_revision",
+                        item_id,
+                        Some(&background),
+                        serde_json::json!({ "revision_id": revision_id, "reason": "retention" }),
+                    )
+                    .await;
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    warn!(%item_id, %revision_id, %error, "retention: revision not deleted");
+                }
+            }
+        }
+        Ok(outcome)
     }
 
     /// Decide whether a write may set an item's own comment override

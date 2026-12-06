@@ -90,6 +90,9 @@ pub struct UpdateUser {
     pub language: Option<String>,
     pub data: Option<serde_json::Value>,
     pub display_name: Option<String>,
+    /// The member's default retention for what they post, in days: the outer
+    /// `None` leaves it, `Some(None)` clears it (keep), `Some(Some(n))` sets it.
+    pub data_retention_days: Option<Option<i32>>,
 }
 
 /// An account's fields a change to which is a security event, as they were
@@ -336,6 +339,10 @@ impl User {
             params.push(format!("display_name = ${param_idx}"));
             param_idx += 1;
         }
+        if input.data_retention_days.is_some() {
+            params.push(format!("data_retention_days = ${param_idx}"));
+            param_idx += 1;
+        }
 
         if params.is_empty() {
             // Nothing to update: the account as it is, unchanged.
@@ -384,6 +391,9 @@ impl User {
         }
         if let Some(ref display_name) = input.display_name {
             query_builder = query_builder.bind(display_name);
+        }
+        if let Some(days) = input.data_retention_days {
+            query_builder = query_builder.bind(days);
         }
         query_builder = query_builder.bind(id);
 

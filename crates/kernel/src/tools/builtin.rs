@@ -174,6 +174,21 @@ fn write_error(e: anyhow::Error) -> ToolError {
     }
 }
 
+/// A retention window must be a whole number of days in range; `zero_clears`
+/// lets an update spell "keep it" as 0.
+fn check_retention(days: Option<i32>, zero_clears: bool) -> Result<(), ToolError> {
+    match days {
+        Some(0) if zero_clears => Ok(()),
+        Some(d) if !(1..=crate::content::MAX_RETENTION_DAYS).contains(&d) => {
+            Err(ToolError::invalid(
+                "/retention_days",
+                "retention must be between 1 and 36500 days",
+            ))
+        }
+        _ => Ok(()),
+    }
+}
+
 /// An item-level access denial answers as "not found" so existence is not
 /// revealed; a write gate refusal is the permission error it is.
 fn item_error(e: anyhow::Error, id: Uuid) -> ToolError {
@@ -327,6 +342,9 @@ struct ItemCreateInput {
     title: String,
     /// Status: 1 = published, 0 = unpublished (the default for a caller who may not publish).
     status: Option<i16>,
+    /// Delete the item this many days after it is created (1 to 36500). Needs the
+    /// `set item retention` permission. Omit to keep it, or to take the author's own default.
+    retention_days: Option<i32>,
     /// Dynamic fields as a JSON object (content type specific).
     fields: FieldsMap,
 }
@@ -351,6 +369,7 @@ fn item_create() -> Tool {
         "create content",
         |ctx: ToolContext, input: ItemCreateInput| async move {
             check_title(&input.title)?;
+            check_retention(input.retention_days, false)?;
             if ctx.state.content_types().get(&input.content_type).is_none() {
                 return Err(ToolError::invalid(
                     "/content_type",
@@ -373,7 +392,7 @@ fn item_create() -> Tool {
             let item = ctx
                 .state
                 .items()
-                .create(create, &ctx.user)
+                .create_retained(create, None, None, input.retention_days, &ctx.user)
                 .await
                 .map_err(write_error)?;
             let mut item = item;
@@ -431,6 +450,9 @@ struct ItemUpdateInput {
     fields: FieldsMap,
     /// Revision log message describing the change.
     log: Option<String>,
+    /// Delete the item this many days after it was created (1 to 36500), or 0 to keep it
+    /// indefinitely. Needs the `set item retention` permission. Omit to leave it.
+    retention_days: Option<i32>,
 }
 
 fn item_update() -> Tool {
@@ -445,7 +467,16 @@ fn item_update() -> Tool {
             if let Some(title) = &input.title {
                 check_title(title)?;
             }
+            check_retention(input.retention_days, true)?;
             let id = input.id;
+            // Set first, so the save's new revision carries the window.
+            if let Some(days) = input.retention_days {
+                ctx.state
+                    .items()
+                    .set_retention(id, (days != 0).then_some(days), &ctx.user)
+                    .await
+                    .map_err(|e| item_error(e, id))?;
+            }
             let update = UpdateItem {
                 author_id: None,
                 created: None,
