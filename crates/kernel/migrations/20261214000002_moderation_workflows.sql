@@ -43,4 +43,4 @@ INSERT INTO site_config (key, value) VALUES (
             }
         ]
     }'::jsonb
-) ON CONFLICT (tenant_id, key) DO NOTHING;
+) ON CONFLICT DO NOTHING;
