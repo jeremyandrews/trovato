@@ -196,7 +196,8 @@ against the editor's AI token budget (usage source `translate`).
 Item text leaves the site for the AI provider, or for the plugin's vendor when
 `SLOT_TEXT_TRANSLATE=plugin:<machine name>` names one. Leave the setting unset
 for the AI provider, and remove the `use ai` permission from roles that should
-not send item text out.
+not send item text out. With a plugin chosen, `use ai` does not apply: remove
+`translate content` instead.
 
 What is new, all additive: the `text.translate` slot (`SLOT_TEXT_TRANSLATE`,
 default `builtin`), its tap `tap_slot_text_translate`, and a `machine_draft`

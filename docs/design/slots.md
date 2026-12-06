@@ -198,8 +198,10 @@ translation is stored with its original's format, through the same parse an
 edit goes through, so the format's filter runs when it is shown.
 
 **Privacy.** Item text goes to the site's AI provider, or to the vendor behind
-the plugin the operator chose. Leaving the AI provider unconfigured, or not
-granting `use ai`, keeps item text on the site.
+the plugin the operator chose. With the built in provider, leaving the AI
+provider unconfigured, or not granting `use ai`, keeps item text on the site;
+with a plugin chosen, only withholding `translate content` or returning the
+setting to `builtin` does.
 
 **What the editor sees.** A note on the prefilled form names the provider and
 model; the saved translation carries one flag (`item_translation.machine_draft`,

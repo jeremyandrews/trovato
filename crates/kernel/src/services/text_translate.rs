@@ -110,28 +110,43 @@ pub fn uses_ai(state: &AppState) -> bool {
     chosen(state) == Provider::Builtin
 }
 
-/// Cut `texts` into requests of at most 50 texts and 128 KiB, in order.
+/// Bytes of a request that are not texts: the version, the language codes and
+/// the JSON punctuation around the list. A batch is cut so the whole request,
+/// not just its texts, stays within [`TEXT_TRANSLATE_MAX_BYTES`].
+const ENVELOPE_BYTES: usize = 1024;
+
+/// The bytes `text` takes on the wire: its JSON encoding, with the quotes and
+/// escapes, and the comma that follows it.
+fn wire_size(text: &TextTranslateText) -> usize {
+    serde_json::to_string(text).map_or(usize::MAX, |s| s.len().saturating_add(1))
+}
+
+/// Cut `texts` into requests of at most 50 texts and 128 KiB on the wire, in
+/// order.
 ///
 /// # Errors
 ///
-/// A single text over the byte limit, which no batch can hold.
+/// A single text that no request can hold.
 pub fn batches(
     texts: &[TextTranslateText],
     max_bytes: usize,
 ) -> Result<Vec<Vec<TextTranslateText>>, TranslateError> {
+    let contract = TEXT_TRANSLATE_MAX_BYTES - ENVELOPE_BYTES;
+    let limit = max_bytes
+        .min(TEXT_TRANSLATE_MAX_BYTES)
+        .saturating_sub(ENVELOPE_BYTES);
     let mut out: Vec<Vec<TextTranslateText>> = Vec::new();
     let mut current: Vec<TextTranslateText> = Vec::new();
     let mut bytes = 0usize;
     for text in texts {
-        let size = text.text.len();
-        if size > TEXT_TRANSLATE_MAX_BYTES.max(max_bytes) {
+        let size = wire_size(text);
+        if size > contract {
             return Err(TranslateError::Failed(
                 "One of the texts is too long to translate in one piece.".to_string(),
             ));
         }
         if !current.is_empty()
-            && (current.len() >= TEXT_TRANSLATE_MAX_TEXTS
-                || bytes + size > max_bytes.min(TEXT_TRANSLATE_MAX_BYTES))
+            && (current.len() >= TEXT_TRANSLATE_MAX_TEXTS || bytes.saturating_add(size) > limit)
         {
             out.push(std::mem::take(&mut current));
             bytes = 0;
@@ -279,9 +294,11 @@ async fn plugin_batch(
         texts: batch.to_vec(),
     };
     let input = serde_json::to_string(&request).map_err(|e| failed(&e.to_string()))?;
-    let tap = slots::slot(slots::TEXT_TRANSLATE)
-        .map(|s| s.tap)
-        .unwrap_or("tap_slot_text_translate");
+    // The slot's tap comes from the registry; a slot missing from it is a
+    // fault to show, not a name to guess.
+    let Some(tap) = slots::slot(slots::TEXT_TRANSLATE).map(|s| s.tap) else {
+        return Err(failed("the slot is not registered"));
+    };
     let request_state = RequestState::new(user.clone(), state.tap_services().clone());
     let outcome = state
         .tap_dispatcher()
@@ -294,15 +311,27 @@ async fn plugin_batch(
         DispatchOutcome::WallClockExceeded => return Err(failed("ran past its time limit")),
         DispatchOutcome::Failed(e) => return Err(failed(&format!("failed: {e}"))),
     };
-    match serde_json::from_str::<TextTranslateResponse>(&output) {
-        Ok(TextTranslateResponse::Translated { texts }) if texts.len() == batch.len() => Ok(texts),
-        Ok(TextTranslateResponse::Translated { texts }) => Err(failed(&format!(
-            "answered {} texts for {}",
-            texts.len(),
-            batch.len()
-        ))),
-        Ok(TextTranslateResponse::Error { message }) => Err(failed(&message)),
-        Err(e) => Err(failed(&format!("unreadable answer: {e}"))),
+    read_plugin_answer(&output, batch.len()).map_err(|why| failed(&why))
+}
+
+/// Read a plugin's answer: exactly `expected` translated texts. The reason a
+/// refusal gives is for the log, so it never carries the plugin's own error
+/// message, which may echo the item's text.
+///
+/// # Errors
+///
+/// An error answer, an unreadable one, or one of the wrong length.
+pub fn read_plugin_answer(output: &str, expected: usize) -> Result<Vec<String>, String> {
+    match serde_json::from_str::<TextTranslateResponse>(output) {
+        Ok(TextTranslateResponse::Translated { texts }) if texts.len() == expected => Ok(texts),
+        Ok(TextTranslateResponse::Translated { texts }) => {
+            Err(format!("answered {} texts for {expected}", texts.len()))
+        }
+        Ok(TextTranslateResponse::Error { message }) => Err(format!(
+            "reported an error ({} bytes of message)",
+            message.len()
+        )),
+        Err(e) => Err(format!("unreadable answer: {e}")),
     }
 }
 
@@ -371,5 +400,43 @@ mod tests {
         assert!(parse_answer(r#"{"a":1}"#, 1).is_err(), "not an array");
         assert!(parse_answer(r#"["a", 1]"#, 2).is_err(), "not strings");
         assert!(parse_answer("Sure! [\"a\"]", 1).is_err(), "prose");
+    }
+
+    #[test]
+    fn a_request_stays_within_128_kib_on_the_wire() {
+        // Quotes and control characters double in size once encoded; the whole
+        // request, envelope included, must still fit.
+        let heavy = TextTranslateText {
+            text: "\"\n".repeat(30 * 1024),
+            format: "html".to_string(),
+        };
+        let texts = vec![heavy.clone(), heavy.clone(), heavy.clone(), heavy];
+        for batch in batches(&texts, TEXT_TRANSLATE_MAX_BYTES).unwrap() {
+            let wire = serde_json::to_string(&TextTranslateRequest {
+                v: TEXT_TRANSLATE_REQUEST_VERSION,
+                source: "en".to_string(),
+                target: "it".to_string(),
+                texts: batch,
+            })
+            .unwrap();
+            assert!(
+                wire.len() <= TEXT_TRANSLATE_MAX_BYTES,
+                "{} bytes",
+                wire.len()
+            );
+        }
+        let one = text(&"x".repeat(TEXT_TRANSLATE_MAX_BYTES - 10));
+        assert!(batches(&[one], TEXT_TRANSLATE_MAX_BYTES).is_err());
+    }
+
+    #[test]
+    fn a_plugin_error_message_does_not_reach_the_reason() {
+        let answer = r#"{"result":"error","message":"rejected: SECRET-MARKER"}"#;
+        let why = read_plugin_answer(answer, 1).unwrap_err();
+        assert!(!why.contains("SECRET-MARKER"), "{why}");
+        assert_eq!(
+            read_plugin_answer(r#"{"result":"translated","texts":["a"]}"#, 1).unwrap(),
+            vec!["a"]
+        );
     }
 }

@@ -34,7 +34,10 @@ const TRANSLATION_DELETE_FORM_ID: &str = "content_translation_delete_form";
 const SUBMIT_NAME: &str = "op";
 
 /// The name of the action that prefills the form with a machine translation.
-const PREFILL_NAME: &str = "prefill";
+///
+/// A `_` name, so it can never be a content field's machine name: the save
+/// treats every `_` name as form machinery.
+const PREFILL_NAME: &str = "_prefill";
 
 /// The hidden field that carries "this started from a machine draft" from the
 /// prefilled form to the save.
@@ -72,6 +75,16 @@ fn as_text(value: &serde_json::Value) -> String {
         }
         other => other.to_string(),
     }
+}
+
+/// The name of the box that holds the title of the link field `field`.
+fn link_title_name(field: &str) -> String {
+    format!("{field}_title")
+}
+
+/// The title of a stored link value, empty when it has none.
+fn link_title(value: Option<&serde_json::Value>) -> String {
+    crate::content::field_value::form_link_title(value)
 }
 
 /// The translation form for `item` in `lang`, showing `values` (the title and
@@ -117,6 +130,26 @@ fn translation_form(
         let element = match field.field_type {
             FieldType::Text { .. } => FormElement::textfield(),
             FieldType::TextLong => FormElement::textarea(6),
+            // A link's address is the same in every language; its title is
+            // text to translate, in a box of its own.
+            FieldType::Link => {
+                let title = link_title(item.fields.get(&field.field_name));
+                if title.is_empty() {
+                    continue;
+                }
+                let name = link_title_name(&field.field_name);
+                let hint = original(UiMessage::new("Original: {text}").arg("text", title));
+                let default = value(&name);
+                form = form.element(
+                    name,
+                    FormElement::textfield()
+                        .title(field.label.clone())
+                        .description(hint)
+                        .default_value(default)
+                        .weight(weight),
+                );
+                continue;
+            }
             _ => continue,
         };
         let source = item
@@ -331,6 +364,12 @@ async fn render_translation_edit(
                 })
                 .unwrap_or_default();
             values.insert("title".to_string(), t.title.clone());
+            for field in content_type.iter().flat_map(|ct| &ct.fields) {
+                if matches!(field.field_type, trovato_sdk::types::FieldType::Link) {
+                    let title = link_title(t.fields.get(&field.field_name));
+                    values.insert(link_title_name(&field.field_name), title);
+                }
+            }
             values
         }
         (None, None) => std::collections::HashMap::new(),
@@ -343,8 +382,9 @@ async fn render_translation_edit(
     // The action is offered when the provider the operator chose can be
     // reached, and to someone who may use it: the built in provider is the AI
     // provider, which asks for `use ai`.
-    let offer_prefill = crate::services::text_translate::available(state).await
-        && (!crate::services::text_translate::uses_ai(state) || user_ctx.can("use ai"));
+    let offer_prefill = (!crate::services::text_translate::uses_ai(state)
+        || user_ctx.can("use ai"))
+        && crate::services::text_translate::available(state).await;
     // A translation started from a machine draft stays marked as one until it
     // is replaced: the stored flag, or the draft on the screen now.
     let machine_draft = machine_note.is_some()
@@ -530,11 +570,38 @@ async fn translation_save(
     let permitted = crate::content::submission::permitted_text_formats(&user_ctx);
     let mut fields = serde_json::Map::new();
     let mut format_errors = Vec::new();
+    // A translated link keeps the original's address and tab setting; only its
+    // title is the translator's, from the box named for it.
+    let link_boxes: Vec<(String, String)> = content_type
+        .iter()
+        .flat_map(|ct| &ct.fields)
+        .filter(|f| matches!(f.field_type, trovato_sdk::types::FieldType::Link))
+        .map(|f| (f.field_name.clone(), link_title_name(&f.field_name)))
+        .collect();
+    for (name, title_box) in &link_boxes {
+        let title = posted.get(title_box).unwrap_or_default().trim();
+        let Some(original) = item.fields.get(name).filter(|v| v.get("uri").is_some()) else {
+            continue;
+        };
+        if title.is_empty() {
+            continue;
+        }
+        if title.chars().count() > crate::content::field_value::MAX_LINK_TITLE_LENGTH {
+            format_errors.push(ValidationError::field(
+                title_box,
+                "The link title is too long.",
+            ));
+            continue;
+        }
+        let mut link = original.clone();
+        link["title"] = serde_json::Value::String(title.to_string());
+        fields.insert(name.clone(), link);
+    }
     for (key, value) in &posted.0 {
         if key.starts_with('_')
             || key == "title"
             || key == SUBMIT_NAME
-            || key == PREFILL_NAME
+            || link_boxes.iter().any(|(_, b)| b == key)
             || value.trim().is_empty()
         {
             continue;
@@ -633,6 +700,13 @@ fn texts_to_translate(
         let long = match field.field_type {
             FieldType::Text { .. } => false,
             FieldType::TextLong => true,
+            FieldType::Link => {
+                let title = link_title(item.fields.get(&field.field_name));
+                if !title.trim().is_empty() {
+                    out.push((link_title_name(&field.field_name), plain(title)));
+                }
+                continue;
+            }
             _ => continue,
         };
         let Some(value) = item.fields.get(&field.field_name) else {

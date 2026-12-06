@@ -34,7 +34,7 @@ const FIXTURE: &str = "test_text_translate";
 const PREFILL: &str = "Prefill with machine translation";
 const PROVIDER_LABEL: &str = "B319 stub";
 const MODEL: &str = "b319-model";
-const ACTION: &str = "prefill=Prefill+with+machine+translation";
+const ACTION: &str = "_prefill=Prefill+with+machine+translation";
 
 /// Site wide AI providers and the fixture plugin's status are shared, so the
 /// tests of this file take turns.
@@ -135,8 +135,38 @@ impl Mock {
     }
 }
 
-/// Point the Chat operation at the mock; cleanup removes the rows.
+/// The two keys the AI provider settings live in.
+const AI_KEYS: [&str; 2] = ["ai_providers", "ai_defaults"];
+
+/// Remember the AI settings as they are now and put them back, value or
+/// absence, when the test's cleanup runs.
+async fn restore_ai_config_later(db: &sqlx::PgPool) {
+    let mut before = Vec::new();
+    for key in AI_KEYS {
+        before.push((key, SiteConfig::get(db, key).await.expect("read AI config")));
+    }
+    let db = db.clone();
+    defer_cleanup(move || async move {
+        for (key, value) in before {
+            match value {
+                Some(value) => SiteConfig::set(&db, key, value).await.ok(),
+                None => SiteConfig::delete(&db, key).await.ok().map(|_| ()),
+            };
+        }
+    });
+}
+
+/// Remove the AI settings for this test; cleanup puts back what was there.
+async fn clear_ai_config(db: &sqlx::PgPool) {
+    restore_ai_config_later(db).await;
+    for key in AI_KEYS {
+        SiteConfig::delete(db, key).await.expect("clear AI config");
+    }
+}
+
+/// Point the Chat operation at the mock; cleanup puts back what was there.
 async fn point_ai_at(app: &TestApp, mock: &Mock) {
+    restore_ai_config_later(&app.db).await;
     SiteConfig::set(
         &app.db,
         "ai_providers",
@@ -160,16 +190,6 @@ async fn point_ai_at(app: &TestApp, mock: &Mock) {
     )
     .await
     .expect("write ai_defaults");
-    let db = app.db.clone();
-    defer_cleanup(move || async move {
-        for key in ["ai_providers", "ai_defaults"] {
-            sqlx::query("DELETE FROM site_config WHERE key = $1")
-                .bind(key)
-                .execute(&db)
-                .await
-                .ok();
-        }
-    });
 }
 
 // ---------------------------------------------------------------------------
@@ -390,6 +410,14 @@ impl Backend<'_> {
     }
 
     async fn item(&self, title: &str) -> Uuid {
+        // A type another test changed and put back bumps every app's content
+        // type cache to empty until it reloads; be sure this app has reloaded.
+        self.app
+            .state
+            .content_types()
+            .reload_from_db()
+            .await
+            .expect("reload the content types");
         let id = make_item(self.app, title, 1, Uuid::nil()).await;
         remove_translation(self.app, id).await;
         id
@@ -468,7 +496,16 @@ async fn contract_save_filters_and_flags(b: &Backend<'_>) {
     // The format's filter runs when the translation is shown, as for any edit.
     let (status, view) = page(b.app, &who, &format!("/it/item/{item}")).await;
     assert_eq!(status, StatusCode::OK, "{view}");
-    assert!(view.contains("Doors open"), "the translation is shown");
+    assert!(
+        fields["field_editor_notes"]["value"]
+            .as_str()
+            .is_some_and(|v| v.contains("<script>steal()</script>")),
+        "the saved value still holds what the provider answered: {fields}"
+    );
+    assert!(
+        view.contains("[it] <p>Doors open"),
+        "the page shows the translated body, not the original: {view}"
+    );
     assert!(
         !view.contains("steal()"),
         "the filtered_html filter removed the script: {view}"
@@ -745,10 +782,7 @@ fn without_an_ai_provider_the_action_is_not_shown() {
     run_test(async {
         take_turn().await;
         let app = shared_app().await;
-        sqlx::query("DELETE FROM site_config WHERE key IN ('ai_providers', 'ai_defaults')")
-            .execute(&app.db)
-            .await
-            .unwrap();
+        clear_ai_config(&app.db).await;
         let b = Backend {
             app,
             names: "",
@@ -775,10 +809,7 @@ fn without_an_ai_provider_the_action_is_not_shown() {
 fn a_plugin_provider_needs_no_use_ai_and_no_ai_provider() {
     run_test(async {
         take_turn().await;
-        sqlx::query("DELETE FROM site_config WHERE key IN ('ai_providers', 'ai_defaults')")
-            .execute(&shared_app().await.db)
-            .await
-            .unwrap();
+        clear_ai_config(&shared_app().await.db).await;
         let app = app_with_the_fixture().await;
         let b = Backend {
             app: &app,
@@ -787,7 +818,20 @@ fn a_plugin_provider_needs_no_use_ai_and_no_ai_provider() {
         };
         b.setup().await;
         let item = b.item("Conference plugin only").await;
+        without_default_use_ai(&app).await;
         let who = editor(&app, &["access content", "translate content"]).await;
+        let user = trovato_kernel::models::User::find_by_id(&app.db, who.id)
+            .await
+            .unwrap()
+            .expect("the editor exists");
+        assert!(
+            !app.state
+                .permissions()
+                .user_has_permission(&user, "use ai")
+                .await
+                .unwrap(),
+            "this editor really lacks use ai"
+        );
         let (_, html) = page(&app, &who, &format!("/admin/content/{item}/translate/it")).await;
         assert!(html.contains(PREFILL), "{html}");
         let (status, html) = submit(&app, &who, item, &[("title", "t")], ACTION, None).await;
@@ -975,5 +1019,122 @@ fn saving_a_long_text_needs_the_text_format_of_the_original() {
             fields["field_editor_notes"],
             serde_json::json!({"value": "<p>Note</p>", "format": "full_html"})
         );
+    });
+}
+
+/// A link's title is prefilled and saved as a translation while its address
+/// and tab setting stay the original's; and a content field that happens to be
+/// named `prefill` is an ordinary field, saved without asking a provider.
+#[test]
+fn a_link_title_is_translated_and_a_field_named_prefill_saves() {
+    use trovato_sdk::types::{FieldDefinition, FieldType};
+
+    run_test(async {
+        take_turn().await;
+        let app = app_with_the_fixture().await;
+        let b = Backend {
+            app: &app,
+            names: "plugin test_text_translate",
+            mock: None,
+        };
+        b.setup().await;
+
+        let fields = serde_json::json!({"fields": [
+            FieldDefinition::new("homepage", FieldType::Link).label("Homepage"),
+            FieldDefinition::new("prefill", FieldType::Text { max_length: None }).label("Prefill"),
+        ]});
+        app.restore_content_type_on_exit("linky").await;
+        sqlx::query(
+            "INSERT INTO item_type (type, label, description, has_title, title_label, plugin, settings) \
+             VALUES ('linky', 'Linky', 'B319 link fixture', true, 'Name', 'b319', $1) \
+             ON CONFLICT (type) DO UPDATE SET settings = EXCLUDED.settings",
+        )
+        .bind(&fields)
+        .execute(&app.db)
+        .await
+        .unwrap();
+        app.state
+            .content_types()
+            .replace("linky", "Linky", Some("B319 link fixture"), fields)
+            .await
+            .unwrap();
+        let item = app
+            .state
+            .items()
+            .create(
+                CreateItem {
+                    item_type: "linky".to_string(),
+                    title: "Town page".to_string(),
+                    author_id: Uuid::nil(),
+                    status: Some(1),
+                    promote: Some(0),
+                    sticky: Some(0),
+                    fields: Some(serde_json::json!({
+                        "homepage": {"uri": "https://example.com/barga", "title": "Visit Barga", "new_tab": true},
+                        "prefill": "Typed by hand"
+                    })),
+                    stage_id: Some(LIVE_STAGE_ID),
+                    language: Some("en".to_string()),
+                    log: Some("b319".to_string()),
+                },
+                &UserContext::administrator(Uuid::nil(), vec!["administer site".to_string()]),
+            )
+            .await
+            .unwrap()
+            .id;
+        remove_translation(&app, item).await;
+        let db = app.db.clone();
+        defer_cleanup(move || async move {
+            sqlx::query("DELETE FROM item WHERE id = $1")
+                .bind(item)
+                .execute(&db)
+                .await
+                .ok();
+        });
+
+        let who = editor(&app, &["access content", "translate content"]).await;
+        let (status, html) = submit(&app, &who, item, &[("title", "")], ACTION, None).await;
+        assert_eq!(status, StatusCode::OK, "{html}");
+        assert_eq!(field_value(&html, "homepage_title"), "[it] Visit Barga");
+        assert_eq!(field_value(&html, "title"), "[it] Town page");
+        assert!(
+            stored(&app, item).await.is_none(),
+            "the action saves nothing"
+        );
+
+        // Save the prefilled form: the link keeps its address and tab setting.
+        let typed = [
+            ("title", "[it] Town page"),
+            ("homepage_title", "[it] Visit Barga"),
+        ];
+        let (status, body) = submit(&app, &who, item, &typed, "op=Save", None).await;
+        assert!(
+            status == StatusCode::SEE_OTHER || status == StatusCode::OK,
+            "{status}: {body}"
+        );
+        let (_, fields, _) = stored(&app, item).await.expect("saved");
+        assert_eq!(
+            fields["homepage"],
+            serde_json::json!({"uri": "https://example.com/barga", "title": "[it] Visit Barga", "new_tab": true}),
+            "{fields}"
+        );
+
+        // A field named `prefill` is an ordinary box: saving it saves.
+        remove_translation(&app, item).await;
+        sqlx::query("DELETE FROM item_translation WHERE item_id = $1")
+            .bind(item)
+            .execute(&app.db)
+            .await
+            .unwrap();
+        let typed = [("title", "Pagina"), ("prefill", "Scritto a mano")];
+        let (status, body) = submit(&app, &who, item, &typed, "op=Save", None).await;
+        assert!(
+            status == StatusCode::SEE_OTHER || status == StatusCode::OK,
+            "{status}: {body}"
+        );
+        let (title, fields, machine) = stored(&app, item).await.expect("saved, not prefilled");
+        assert_eq!(title, "Pagina");
+        assert_eq!(fields["prefill"], "Scritto a mano", "{fields}");
+        assert!(!machine);
     });
 }
