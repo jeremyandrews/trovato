@@ -150,10 +150,12 @@ async fn fixture(app: &TestApp, closed_allows: Option<bool>) -> Fixture {
     let pool = app.db.clone();
     let all_items: Vec<Uuid> = ids.iter().map(|i| i.0).collect();
     defer_cleanup(move || async move {
-        let _ = sqlx::query("DELETE FROM security_audit_log WHERE kind = 'account.deleted' AND subject_hash = $1")
-            .bind(trovato_kernel::audit::hash_subject(&user.to_string()))
-            .execute(&pool)
-            .await;
+        let _ = sqlx::query(
+            "DELETE FROM security_audit_log WHERE kind = 'account.deleted' AND subject_hash = $1",
+        )
+        .bind(trovato_kernel::audit::hash_subject(&user.to_string()))
+        .execute(&pool)
+        .await;
         let _ = sqlx::query("DELETE FROM file_managed WHERE id = $1")
             .bind(file)
             .execute(&pool)
