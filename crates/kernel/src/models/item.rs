@@ -138,8 +138,14 @@ pub struct ModeratedItem {
     pub author_id: Uuid,
     /// When the latest revision was saved, a Unix timestamp.
     pub changed: i64,
-    /// The latest revision's state: `draft` or `archived`.
+    /// The latest revision's state: a state id of the workflow the item's
+    /// type uses, never a published one (`Item::list_moderated` excludes
+    /// those). Look it up in that type's workflow for a label; the id alone
+    /// does not say which workflow produced it.
     pub state: String,
+    /// The id of the workflow that read `state`; `None` when the caller named
+    /// no workflows (the legacy [`Item::list_moderated`]).
+    pub workflow: Option<String>,
     /// Whether the latest revision is a draft ahead of the published one.
     pub ahead: bool,
 }
@@ -959,19 +965,70 @@ impl Item {
     }
 
     /// The items of moderated types whose latest revision is not published,
-    /// newest change first: the moderated content list. `state` narrows it to
-    /// one state. A revision saved before its type was moderated reads its
-    /// state from its status, as `content::moderation::state_of` does.
+    /// newest change first: the moderated content list, for a caller that only
+    /// ever deals with the shipped editorial workflow's `published` state.
+    /// `state` narrows it to one state. A revision saved before its type was
+    /// moderated reads its state from its status, as
+    /// `content::moderation::ModerationWorkflow::state_of` does.
+    ///
+    /// A thin wrapper over [`Self::list_moderated_for_workflows`], which a
+    /// caller juggling more than one workflow's published states needs.
     pub async fn list_moderated(
         pool: &PgPool,
         state: Option<&str>,
         limit: i64,
     ) -> Result<Vec<ModeratedItem>> {
+        let only = state.map(|s| vec![s.to_string()]);
+        Self::list_moderated_for_workflows(
+            pool,
+            &[],
+            &["published".to_string()],
+            only.as_deref(),
+            None,
+            limit,
+        )
+        .await
+    }
+
+    /// [`Self::list_moderated`], excluding every state in `published_states`
+    /// rather than the literal `published`, and narrowed to `only` when given
+    /// (a single-state filter, or the dashboard's set of states a reviewer
+    /// should see): what a site with more than one moderation workflow in use
+    /// needs, since a workflow may name its published state something other
+    /// than `published`.
+    pub async fn list_moderated_for_workflows(
+        pool: &PgPool,
+        types: &[(String, crate::content::moderation::ModerationWorkflow)],
+        published_states: &[String],
+        only: Option<&[String]>,
+        workflow: Option<&str>,
+        limit: i64,
+    ) -> Result<Vec<ModeratedItem>> {
+        // Each moderated type's workflow, so a stored state its workflow no
+        // longer names (or none, from before the type was moderated) is read
+        // as the write path reads it: from the revision's status.
+        let resolved = serde_json::Value::Array(
+            types
+                .iter()
+                .map(|(item_type, w)| {
+                    serde_json::json!({
+                        "type": item_type,
+                        "wf": w.id,
+                        "known": w.states.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
+                        "pub": w.state_of(None, 1),
+                        "def": w.state_of(None, 0),
+                    })
+                })
+                .collect(),
+        );
         sqlx::query_as::<_, ModeratedItem>(AssertSqlSafe(format!(
-            "SELECT id, item_type, title, author_id, changed, state, ahead FROM ( \
+            "SELECT id, item_type, title, author_id, changed, state, workflow, ahead FROM ( \
                  SELECT i.id, i.type AS item_type, r.title, r.author_id, r.created AS changed, \
-                        COALESCE(r.moderation_state, \
-                                 CASE WHEN r.status = 1 THEN 'published' ELSE 'draft' END) AS state, \
+                        CASE WHEN m.type IS NULL THEN COALESCE(r.moderation_state, \
+                                 CASE WHEN r.status = 1 THEN 'published' ELSE 'draft' END) \
+                             WHEN r.moderation_state = ANY(m.known) THEN r.moderation_state \
+                             WHEN r.status = 1 THEN m.pub ELSE m.def END AS state, \
+                        m.wf AS workflow, \
                         (r.id IS DISTINCT FROM i.current_revision_id) AS ahead \
                  FROM item i \
                  JOIN item_type t ON t.type = i.type AND t.settings -> 'moderation' = 'true'::jsonb{tenant} \
@@ -980,14 +1037,20 @@ impl Item {
                      FROM ({newest}) w JOIN item_revision ir ON ir.id = w.rid \
                      ORDER BY w.at DESC, w.ord DESC LIMIT 1 \
                  ) r ON true \
+                 LEFT JOIN jsonb_to_recordset($4::jsonb) \
+                     AS m(type text, wf text, known text[], pub text, def text) ON m.type = i.type \
              ) latest \
-             WHERE state <> 'published' AND ($1::text IS NULL OR state = $1) \
-             ORDER BY changed DESC, id DESC LIMIT $2",
+             WHERE NOT (state = ANY($1)) AND ($2::text[] IS NULL OR state = ANY($2)) \
+             AND ($5::text IS NULL OR workflow = $5) \
+             ORDER BY changed DESC, id DESC LIMIT $3",
             newest = NEWEST_LIVE_HISTORY.replace("{item}", "i.id"),
             tenant = crate::tenant_scope::sql_filter("i.tenant_id")
         )))
-        .bind(state)
+        .bind(published_states)
+        .bind(only)
         .bind(limit)
+        .bind(resolved)
+        .bind(workflow)
         .fetch_all(pool)
         .await
         .context("failed to list moderated items")

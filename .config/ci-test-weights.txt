@@ -25,6 +25,8 @@
 # admin_record_view_test, which builds its own TestApp the same way, until a
 # CI run measures it. tenant_isolation_test (B458, with BG4f's part 4 cases)
 # is from 47453936835, where the drift gate found it unlisted.
+# moderation_workflows_test (B301) is estimated from content_moderation_test and
+# stage_workflow_test until a CI run measures it.
 # Every target in the tree at that run is listed; a later one runs at
 # @default. field_index_test is from 46748047179 alone: B396 seeds its fixture
 # once per run instead of once per test, which took it from 146 to 174 s to 71.
@@ -228,6 +230,7 @@ trovato-kernel::media_alt_text_test 4.0
 trovato-kernel::menu_admin_test 4.8
 trovato-kernel::menu_tree_test 8.1
 trovato-kernel::metrics_access_test 4.2
+trovato-kernel::moderation_workflows_test 8.0
 trovato-kernel::nav_landmarks_test 4.2
 trovato-kernel::one_administrator_test 4.1
 trovato-kernel::owned_vocabulary_test 9.6
