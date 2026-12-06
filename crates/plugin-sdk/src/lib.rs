@@ -10,6 +10,9 @@ pub mod host_errors;
 pub mod render;
 pub mod types;
 
+#[cfg(test)]
+mod ai_wire_tests;
+
 pub use render::escape_html;
 
 /// Failure strings for a queue worker exported with [`plugin_tap_result`].
