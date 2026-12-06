@@ -1010,9 +1010,9 @@ only wants to offer active accounts checks `user.status == "active"` itself,
 the same way the `load_users` example above does.
 
 ABI: `load-users` is in the existing `user-api` interface, with a new
-manifest capability, `user_directory` (B73, after 0.104.0). `find-user-by-name`
+manifest capability, `user_directory` (B73 in 0.105.0). `find-user-by-name`
 and `find-users-by-name-prefix` are two more functions in the same interface,
-sharing that capability (B179, after 0.104.0). No existing signature changed.
+sharing that capability (B179 in 0.105.0). No existing signature changed.
 
 ### Mailing a Member
 
@@ -1065,7 +1065,7 @@ worker idempotent, as every queue worker must be. Look recipients up with `host:
 100 first if the plugin needs their names or languages.
 
 ABI: a new function, `send-to-user`, in the existing `mail` interface and a
-new manifest capability, `mail_users` (B73, after 0.104.0). No existing
+new manifest capability, `mail_users` (B73 in 0.105.0). No existing
 signature changed.
 
 ### Signing a JWT
@@ -1123,7 +1123,7 @@ match host::crypto_sign_jwt_es256("apns_main", &header, &claims) {
 wrapper) that names a different `alg` is refused rather than overridden.
 
 ABI: a new function, `sign-jwt-es256`, in the existing `crypto-api` interface;
-no existing signature changed (B273, after 0.106.0).
+no existing signature changed (B273 in 0.106.0).
 
 ### Item Operations
 
@@ -1806,7 +1806,7 @@ serialized): the kernel draws it with the theme's element templates rather
 than showing the JSON, as it does for `tap_item_view` output.
 
 `ApiResponse::form`, `ApiResponse::with_form`, `ApiRequest::form_values` and
-`ApiRequest::form_value` were added after 0.105.0 (B83b). Each is optional,
+`ApiRequest::form_value` were added in 0.106.0 (B83b). Each is optional,
 so a plugin built before them is unchanged.
 
 ### Showing a Status Message
@@ -1835,7 +1835,7 @@ In the response JSON the field is `messages`, a list of `{"level", "text"}`;
 an unknown or missing level is `status`.
 
 `ApiResponse::messages`, `ApiResponse::with_message`, `StatusMessage` and
-`MessageLevel` were added after 0.105.0 (B85b). The field is optional, so a
+`MessageLevel` were added in 0.106.0 (B85b). The field is optional, so a
 plugin built before it is unchanged.
 
 ### Escaping HTML
@@ -1843,7 +1843,7 @@ plugin built before it is unchanged.
 Anything a visitor or an editor typed goes through `render::escape_html`
 (also `trovato_sdk::escape_html`) before it lands in HTML your plugin writes
 itself: the kernel does not sanitize a `tap_api` body or a view tap's string.
-It replaces `&`, `<`, `>`, `"` and `'`. Added after 0.105.0 (B83b); before it
+It replaces `&`, `<`, `>`, `"` and `'`. Added in 0.106.0 (B83b); before it
 each plugin carried its own copy.
 
 ---

@@ -62,9 +62,9 @@ supposed to follow.
 
 ### The publish workflow
 
-`.github/workflows/docker-publish.yml` reads the major and minor out of
-`Cargo.toml` in its first step and exports `BASE_VERSION`, which the nightly tag
-arithmetic then uses. The workflow carries no copy of the version.
+`.github/workflows/docker-publish.yml` computes its image version with
+`scripts/image-version.sh`, which reads the major and minor out of `Cargo.toml`
+for the nightly tag arithmetic. Neither carries a copy of the version.
 
 ### `scripts/sync-version.sh`
 

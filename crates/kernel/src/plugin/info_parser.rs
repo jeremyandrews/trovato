@@ -88,12 +88,12 @@ pub struct PluginInfo {
     pub slots: SlotsDecl,
 
     /// What `config export` and `config import` carry for this plugin
-    /// (added by B92, after 0.105.0). See [`PluginConfigDecl`].
+    /// (added by B92 in 0.105.0). See [`PluginConfigDecl`].
     #[serde(default)]
     pub config: PluginConfigDecl,
 
     /// The kinds of owner this plugin's vocabularies may belong to (added by
-    /// B108, after 0.104.0). See [`VocabularyOwnerDecl`].
+    /// B108 in 0.105.0). See [`VocabularyOwnerDecl`].
     #[serde(default)]
     pub vocabulary_owners: Vec<VocabularyOwnerDecl>,
 
@@ -561,7 +561,7 @@ pub const KNOWN_TAPS: &[&str] = &[
     "tap_comment_access",
     // Gather extensions
     "tap_gather_extend",
-    // Owned vocabularies (added by B108, after 0.104.0): resolve an owner
+    // Owned vocabularies (added by B108 in 0.105.0): resolve an owner
     // route's `{owner}` and decide who administers its terms.
     "tap_vocabulary_owner_access",
     // Groups (B298a): an item or a user joined, left, or changed state or
@@ -590,12 +590,12 @@ pub const KNOWN_HOST_INTERFACES: &[&str] = &[
     "http",
     "queue",
     "mail",
-    // Filter user text through a text format (added by B71, after 0.104.0).
+    // Filter user text through a text format (added by B71 in 0.105.0).
     "text-format",
     // Run a Gather definition for the request's viewer (added by B80, after
     // 0.105.0; docs/design/plugin-query-surface.md).
     "query",
-    // Create and list owned vocabularies (added by B108, after 0.104.0).
+    // Create and list owned vocabularies (added by B108 in 0.105.0).
     "vocabulary",
     // Set, cancel and read the plugin's own precise timers (added by B278).
     "timer",
