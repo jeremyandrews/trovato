@@ -11,7 +11,9 @@ use sqlx::{AssertSqlSafe, PgPool};
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
+use super::metadata::{self, MetadataPolicy};
 use super::storage::FileStorage;
+use crate::models::site_config::{FILE_METADATA_KEEP_LOCATION_KEY, FILE_METADATA_POLICY_KEY};
 
 /// Maximum file size (10 MB).
 pub const MAX_FILE_SIZE: usize = 10 * 1024 * 1024;
@@ -307,6 +309,17 @@ pub struct StoreFile<'a> {
     pub alt_text: Option<&'a str>,
     /// Tenant scoping for the storage URI.
     pub tenant_id: Option<Uuid>,
+    /// Which metadata policy applies to an image.
+    pub metadata: MetadataChoice,
+}
+
+/// How an upload chooses what happens to the metadata of an image.
+///
+/// One variant until the per upload choice exists: the site setting decides.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MetadataChoice {
+    /// The site setting (`file_metadata_policy`, `file_metadata_keep_location`).
+    SiteDefault,
 }
 
 /// File upload result.
@@ -405,8 +418,58 @@ impl FileService {
             status: FileStatus::Temporary,
             alt_text: None,
             tenant_id,
+            metadata: MetadataChoice::SiteDefault,
         })
         .await
+    }
+
+    /// The metadata policy in force for `choice`, from the site settings. Both
+    /// settings are read in one statement, once per store call, so an upload
+    /// sees the pair one save wrote. A failed read fails the upload: it never
+    /// falls back to a policy the site did not choose.
+    async fn metadata_policy(&self, choice: MetadataChoice) -> Result<MetadataPolicy> {
+        match choice {
+            MetadataChoice::SiteDefault => {
+                let rows = sqlx::query_as::<_, (String, serde_json::Value)>(
+                    "SELECT key, value FROM site_config WHERE tenant_id = $1 AND key = ANY($2)",
+                )
+                .bind(crate::models::tenant::DEFAULT_TENANT_ID)
+                .bind(vec![
+                    FILE_METADATA_POLICY_KEY.to_string(),
+                    FILE_METADATA_KEEP_LOCATION_KEY.to_string(),
+                ])
+                .fetch_all(&self.pool)
+                .await
+                .context("failed to read the image metadata settings")?;
+                let value = |key: &str| rows.iter().find(|(k, _)| k == key).map(|(_, v)| v);
+                let keep_location = value(FILE_METADATA_KEEP_LOCATION_KEY)
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                Ok(MetadataPolicy::from_settings(
+                    value(FILE_METADATA_POLICY_KEY).and_then(|v| v.as_str()),
+                    keep_location,
+                ))
+            }
+        }
+    }
+
+    /// The bytes of an image with its metadata removed as the policy says, or
+    /// `None` when `file` is not an image or the policy keeps the bytes as
+    /// they are. The result is checked again as the declared type: a stripper
+    /// that produced something else is a refusal, never a stored file.
+    async fn strip_metadata(&self, file: &StoreFile<'_>) -> Result<Option<Vec<u8>>> {
+        if !file.mime_type.starts_with("image/") {
+            return Ok(None);
+        }
+        let policy = self.metadata_policy(file.metadata).await?;
+        if policy == MetadataPolicy::KeepAll {
+            // Kept as uploaded, but a malformed image is still refused.
+            metadata::validate(file.mime_type, file.data)?;
+            return Ok(None);
+        }
+        let stripped = metadata::strip(file.mime_type, file.data, policy)?;
+        Self::validate_file(file.filename, file.mime_type, &stripped)?;
+        Ok(Some(stripped))
     }
 
     /// Check a file before it is stored: size, the type allowlist, the content's
@@ -455,6 +518,15 @@ impl FileService {
     /// it changed, so re-importing an unchanged config set changes nothing.
     pub async fn store(&self, file: StoreFile<'_>) -> Result<UploadResult> {
         Self::validate_file(file.filename, file.mime_type, file.data)?;
+
+        // The one place metadata is removed: whatever the caller, an image is
+        // stored as the site setting says. Everything below (the byte
+        // comparison, the write, the row's size) sees the stripped bytes.
+        let stripped = self.strip_metadata(&file).await?;
+        let file = StoreFile {
+            data: stripped.as_deref().unwrap_or(file.data),
+            ..file
+        };
 
         // Only this blog's own row counts: an id held by another blog's file
         // is neither read nor overwritten.

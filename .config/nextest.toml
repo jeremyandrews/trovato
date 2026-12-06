@@ -25,6 +25,7 @@ anonymous-role = { max-threads = 1 }
 cron-scheduler = { max-threads = 1 }
 timer-plugin = { max-threads = 1 }
 cli-cache-clear = { max-threads = 1 }
+file-metadata-setting = { max-threads = 1 }
 
 [[profile.default.overrides]]
 filter = "binary(cluster_test)"
@@ -77,3 +78,19 @@ binary(zz_operator_cli_test) and (
 )
 '''
 test-group = "cli-cache-clear"
+
+# The B380a tests that read or change the site's two image metadata settings
+# (`file_metadata_policy`, `file_metadata_keep_location`) or store an image
+# twice and expect the same bytes: two at once would see each other's policy.
+# Under libtest they are one binary's tests; under nextest every test is its own
+# process, so the serialization has to be here.
+[[profile.default.overrides]]
+filter = '''
+binary(admin_media_config_test)
+or (binary(image_metadata_test) and (
+  test(uploads_follow_the_site_setting)
+  or test(heic_and_malformed_uploads_are_refused)
+  or test(storing_the_same_id_twice_writes_nothing_the_second_time)
+))
+'''
+test-group = "file-metadata-setting"
