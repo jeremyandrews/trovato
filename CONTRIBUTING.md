@@ -178,6 +178,14 @@ Gate` job will not fail one until the project reaches 1.0.0. Until then it is
 held by review. If your change touches the SDK's public surface, say so in the
 pull request.
 
+When a comment or doc records which release added part of the contract, it
+names the release the addition ships in: "Added by B273 in 0.106.0". For a
+change you are making now that is the version `Cargo.toml` names, because
+`Cargo.toml` names the next release; never write "after" it.
+`scripts/provenance-check.sh` fails a line that names a release past
+`Cargo.toml`'s or one that was never tagged, in CI and in `scripts/pre-commit-check.sh`. See
+[docs/design/Versioning.md](docs/design/Versioning.md#saying-which-release-added-something).
+
 ## Versioning
 
 Trovato has one version number, and everything carries it: the kernel, the SDK,
