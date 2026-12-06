@@ -49,6 +49,7 @@ Everything is an item. A blog post, a page and a product listing are items. Each
 | [Plugin and tap system](Design-Plugin-System.md) | Loading, the sandbox, taps, the host boundary |
 | [Plugin SDK](Design-Plugin-SDK.md) | The types, macros and host functions a plugin builds against |
 | [Render tree, forms and themes](Design-Render-Theme.md) | Render elements, the Form API, theming |
+| [Display layer](display.md) | Spreads, lenses and looks: how gathers, items and fields are shown (design) |
 | [Web layer](Design-Web-Layer.md) | Routing, middleware, sessions, authentication |
 | [Infrastructure](Design-Infrastructure.md) | Files, cron, caching, error handling |
 | [Search architecture](search-architecture.md) | Full text search, the Pagefind export, the index pipeline |
