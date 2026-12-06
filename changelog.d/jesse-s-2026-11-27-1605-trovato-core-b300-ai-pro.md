@@ -24,3 +24,7 @@ to read its values into a plain object before sending JSON; `file-upload.js`,
 `admin-media-picker.js`, `media-picker.js`, and the block editor's image
 uploader all post `FormData` to routes that take `Multipart`, which is
 correct and unchanged.
+
+A browser check (`tests/admin-a11y/specs/ai-provider-test.spec.mjs`) now adds
+a provider, presses Test and asserts a result with a numeric latency, and a
+route test posts the urlencoded and the multipart body and checks each answer.

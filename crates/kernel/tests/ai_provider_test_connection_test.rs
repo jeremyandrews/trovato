@@ -26,15 +26,19 @@ mod common;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
-use common::{run_test, shared_app};
+use common::{TestApp, run_test, shared_app};
+use trovato_kernel::services::ai_provider::{
+    AiOperationType, AiProviderConfig, OperationModel, ProviderProtocol,
+};
+use uuid::Uuid;
 
-/// Pull the page's `_token` CSRF field out of its HTML, the way a form on
-/// the page would submit it. The session accepts any token it issued, from
-/// any page, so the add provider form's own token (rendered whether or not
-/// any provider row exists yet) works against the test route too.
-fn csrf_token(html: &str) -> String {
-    let needle = r#"name="_token" value=""#;
-    let at = html.find(needle).expect("a _token field on the page") + needle.len();
+/// The value of the hidden input `name` in `html`, as the browser submits it.
+fn hidden_value(html: &str, name: &str) -> String {
+    let needle = format!(r#"name="{name}" value=""#);
+    let at = html
+        .find(&needle)
+        .unwrap_or_else(|| panic!("a {name} field"))
+        + needle.len();
     html[at..at + html[at..].find('"').unwrap()].to_string()
 }
 
@@ -50,40 +54,79 @@ async fn body_json(response: axum::response::Response) -> serde_json::Value {
     })
 }
 
+/// Save a provider whose endpoint refuses connections, sign in an admin, and
+/// return the provider id, the login cookies and the list page's test form
+/// fields (`_token`, `_form_build_id`), as the script would submit them.
+async fn provider_and_form(app: &TestApp, tag: &str) -> (String, String, String, String) {
+    let name = common::username(tag);
+    let cookies = app
+        .create_and_login_admin(
+            &name,
+            "correct-horse-battery-staple",
+            &format!("{name}@test.local"),
+        )
+        .await;
+    let id = Uuid::new_v4().to_string();
+    let providers = app.state.ai_providers();
+    providers
+        .save_provider(AiProviderConfig {
+            id: id.clone(),
+            label: "B300 provider".to_string(),
+            protocol: ProviderProtocol::Anthropic,
+            base_url: "http://127.0.0.1:9/never-answers".to_string(),
+            api_key_env: "TROVATO_B300_TEST_KEY_UNSET".to_string(),
+            models: vec![OperationModel {
+                operation: AiOperationType::Chat,
+                model: "none".to_string(),
+            }],
+            rate_limit_rpm: 0,
+            enabled: true,
+        })
+        .await
+        .unwrap();
+    let cleanup_id = id.clone();
+    let state = app.state.clone();
+    common::defer_cleanup(move || async move {
+        let _ = state.ai_providers().delete_provider(&cleanup_id).await;
+    });
+
+    let page = app
+        .request_with_cookies(
+            Request::get("/admin/system/ai-providers")
+                .body(Body::empty())
+                .unwrap(),
+            &cookies,
+        )
+        .await;
+    assert_eq!(page.status(), StatusCode::OK);
+    let html = String::from_utf8_lossy(
+        &axum::body::to_bytes(page.into_body(), 5_000_000)
+            .await
+            .unwrap(),
+    )
+    .to_string();
+    (
+        id,
+        cookies,
+        hidden_value(&html, "_token"),
+        hidden_value(&html, "_form_build_id"),
+    )
+}
+
 #[test]
 fn a_urlencoded_post_the_fixed_script_now_sends_reaches_the_handler() {
     run_test(async {
         let app = shared_app().await;
-        let name = common::username("b300urlencoded");
-        let cookies = app
-            .create_and_login_admin(
-                &name,
-                "correct-horse-battery-staple",
-                &format!("{name}@test.local"),
-            )
-            .await;
+        let (id, cookies, token, build_id) = provider_and_form(app, "b300urlencoded").await;
 
-        let page = app
-            .request_with_cookies(
-                Request::get("/admin/system/ai-providers/add")
-                    .body(Body::empty())
-                    .unwrap(),
-                &cookies,
-            )
-            .await;
-        assert_eq!(page.status(), StatusCode::OK);
-        let html = String::from_utf8_lossy(
-            &axum::body::to_bytes(page.into_body(), 5_000_000)
-                .await
-                .unwrap(),
-        )
-        .to_string();
-        let token = csrf_token(&html);
-
-        let form = format!("_token={}", urlencoding::encode(&token));
+        let form = format!(
+            "_token={}&_form_build_id={}",
+            urlencoding::encode(&token),
+            urlencoding::encode(&build_id)
+        );
         let response = app
             .request_with_cookies(
-                Request::post("/admin/system/ai-providers/no-such-provider/test")
+                Request::post(format!("/admin/system/ai-providers/{id}/test"))
                     .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
                     .body(Body::from(form))
                     .unwrap(),
@@ -93,11 +136,18 @@ fn a_urlencoded_post_the_fixed_script_now_sends_reaches_the_handler() {
 
         assert_eq!(response.status(), StatusCode::OK);
         let json = body_json(response).await;
-        // Reaching the handler's provider lookup (rather than a CSRF or
-        // extractor refusal) proves the urlencoded body was read.
-        assert_eq!(json["success"], false);
-        assert_eq!(json["message"], "Provider not found.");
-        assert_eq!(json["latency_ms"], 0);
+        // The connection test ran against the unreachable endpoint: a real
+        // failure with a numeric latency, not a CSRF, lookup or extractor
+        // refusal.
+        assert_eq!(json["success"], false, "{json}");
+        let message = json["message"].as_str().unwrap_or_default();
+        assert!(
+            !message.starts_with("Invalid request")
+                && message != "Provider not found."
+                && message != "CSRF validation failed.",
+            "the handler should have run the test: {json}"
+        );
+        assert!(json["latency_ms"].is_number(), "{json}");
     });
 }
 
@@ -105,42 +155,25 @@ fn a_urlencoded_post_the_fixed_script_now_sends_reaches_the_handler() {
 fn a_multipart_post_the_old_script_sent_still_gets_the_json_failure_shape() {
     run_test(async {
         let app = shared_app().await;
-        let name = common::username("b300multipart");
-        let cookies = app
-            .create_and_login_admin(
-                &name,
-                "correct-horse-battery-staple",
-                &format!("{name}@test.local"),
-            )
-            .await;
-
-        let page = app
-            .request_with_cookies(
-                Request::get("/admin/system/ai-providers/add")
-                    .body(Body::empty())
-                    .unwrap(),
-                &cookies,
-            )
-            .await;
-        assert_eq!(page.status(), StatusCode::OK);
-        let html = String::from_utf8_lossy(
-            &axum::body::to_bytes(page.into_body(), 5_000_000)
-                .await
-                .unwrap(),
-        )
-        .to_string();
-        let token = csrf_token(&html);
+        let (id, cookies, token, build_id) = provider_and_form(app, "b300multipart").await;
 
         // Exactly what `new FormData(form)` produced before the fix: a
-        // multipart body carrying the same `_token` field.
+        // multipart body carrying the same fields.
         let boundary = "b300TestBoundary";
+        let part = |name: &str, value: &str| {
+            format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n"
+            )
+        };
         let multipart_body = format!(
-            "--{boundary}\r\nContent-Disposition: form-data; name=\"_token\"\r\n\r\n{token}\r\n--{boundary}--\r\n"
+            "{}{}--{boundary}--\r\n",
+            part("_token", &token),
+            part("_form_build_id", &build_id)
         );
 
         let response = app
             .request_with_cookies(
-                Request::post("/admin/system/ai-providers/no-such-provider/test")
+                Request::post(format!("/admin/system/ai-providers/{id}/test"))
                     .header(
                         header::CONTENT_TYPE,
                         format!("multipart/form-data; boundary={boundary}"),
@@ -157,15 +190,11 @@ fn a_multipart_post_the_old_script_sent_still_gets_the_json_failure_shape() {
         let json = body_json(response).await;
         assert_eq!(json["success"], false);
         assert!(
-            json["message"].as_str().is_some_and(|m| !m.is_empty()),
+            json["message"]
+                .as_str()
+                .is_some_and(|m| m.starts_with("Invalid request")),
             "a human readable message: {json}"
         );
-        assert!(
-            json["latency_ms"].is_number(),
-            "latency_ms must be a number, never missing: {json}"
-        );
-        // The rejection happens before the provider lookup: this is not the
-        // "Provider not found." branch.
-        assert_ne!(json["message"], "Provider not found.");
+        assert!(json["latency_ms"].is_number(), "{json}");
     });
 }
