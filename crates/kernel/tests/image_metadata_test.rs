@@ -576,13 +576,6 @@ fn keep_everything_stores_the_original_bytes() {
 }
 
 #[test]
-fn gif_drops_comments_and_unknown_applications_but_keeps_the_loop_block() {
-    let stripped = strip("image/gif", &gif_with_metadata(), MetadataPolicy::Strip).unwrap();
-    assert!(contains(&stripped, b"NETSCAPE2.0"));
-    assert!(!contains(&stripped, b"XMP Data"));
-}
-
-#[test]
 fn a_malformed_image_is_refused_as_a_type_error() {
     let truncated_jpeg = vec![0xFF, 0xD8, 0xFF, 0xE1, 0x7F, 0xFF, 1, 2, 3];
     let mut bad_png = png_with_metadata();
@@ -605,6 +598,153 @@ fn a_malformed_image_is_refused_as_a_type_error() {
             ),
             "{mime}: {err:#}"
         );
+    }
+}
+
+/// A JPEG with `extra` between its scan data and the end of image, as a
+/// multi scan file carries metadata between scans.
+fn jpeg_with_trailing_segments(extra: &[u8]) -> Vec<u8> {
+    let mut base = encode(image::ImageFormat::Jpeg);
+    let eoi = base.split_off(base.len() - 2);
+    assert_eq!(eoi, [0xFF, 0xD9]);
+    base.extend(extra);
+    base.extend(eoi);
+    base
+}
+
+#[test]
+fn jpeg_metadata_after_the_first_scan_is_removed_too() {
+    let mut exif = b"Exif\0\0".to_vec();
+    exif.extend(tiff(1));
+    let mut extra = jpeg_segment(0xE1, &exif);
+    extra.extend(jpeg_segment(0xFE, COMMENT.as_bytes()));
+    let original = jpeg_with_trailing_segments(&extra);
+    for policy in [MetadataPolicy::Strip, MetadataPolicy::KeepWithoutLocation] {
+        let out = strip("image/jpeg", &original, policy).unwrap();
+        assert!(!contains(&out, &LAT_SECONDS.to_le_bytes()), "{policy:?}");
+        assert_eq!(rgba(&out), rgba(&original), "{policy:?}: same pixels");
+    }
+    let stripped = strip("image/jpeg", &original, MetadataPolicy::Strip).unwrap();
+    assert!(!contains(&stripped, COMMENT.as_bytes()));
+    assert!(!contains(&stripped, MAKE.as_bytes()));
+}
+
+#[test]
+fn keeping_metadata_without_location_removes_the_less_obvious_copies_of_it() {
+    // A PNG XMP packet in an iTXt chunk, and a raw EXIF profile in a tEXt one.
+    let base = png_with_metadata();
+    let ihdr_end = 8 + 12 + 13;
+    let mut xmp = b"XML:com.adobe.xmp\0\0\0\0\0".to_vec();
+    xmp.extend(XMP.as_bytes());
+    let mut png = base[..ihdr_end].to_vec();
+    png.extend(png_chunk(b"iTXt", &xmp));
+    png.extend(png_chunk(b"tEXt", b"Raw profile type exif\0RAWPROFILE-GPS"));
+    png.extend(png_chunk(b"tEXt", b"Author\0plain-author-KEEPSAKE"));
+    png.extend(&base[ihdr_end..]);
+    let kept = strip("image/png", &png, MetadataPolicy::KeepWithoutLocation).unwrap();
+    assert!(!contains(&kept, b"exif:GPS") && !contains(&kept, b"RAWPROFILE"));
+    assert!(contains(&kept, b"plain-author-KEEPSAKE"), "other text kept");
+
+    // An IPTC dataset after an extended length one, an extended length
+    // location dataset, and the XMP and thumbnail resources of an APP13.
+    let mut sets = vec![0x1C, 2, 5, 0x80, 0x01, 0x04];
+    sets.extend(b"TITLE-KEEPSAKE".iter().take(4));
+    sets.extend([0x1C, 2, 90, 0x80, 0x02, 0, 6]);
+    sets.extend(b"Berlin");
+    sets.extend([0x1C, 2, 101, 0, 7]);
+    sets.extend(b"Germany");
+    let mut app13 = b"Photoshop 3.0\0".to_vec();
+    for (id, data) in [
+        (0x0404u16, sets),
+        (0x0424, XMP.as_bytes().to_vec()),
+        (0x0409, b"THUMB-RESOURCE".to_vec()),
+    ] {
+        app13.extend(b"8BIM");
+        app13.extend(id.to_be_bytes());
+        app13.extend([0, 0]);
+        app13.extend((data.len() as u32).to_be_bytes());
+        app13.extend(&data);
+        if data.len() % 2 == 1 {
+            app13.push(0);
+        }
+    }
+    let original = jpeg_with_trailing_segments(&jpeg_segment(0xED, &app13));
+    let kept = strip("image/jpeg", &original, MetadataPolicy::KeepWithoutLocation).unwrap();
+    for gone in ["Berlin", "Germany", "exif:GPS", "THUMB-RESOURCE"] {
+        assert!(!contains(&kept, gone.as_bytes()), "{gone} survived");
+    }
+    assert!(contains(&kept, b"TITL"), "the other dataset is kept");
+}
+
+#[test]
+fn a_thumbnail_loses_its_own_location_even_without_a_gps_pointer() {
+    // IFD0 holds one entry (Make), IFD1 a thumbnail that carries a location.
+    let mut tiff = b"II*\0\x08\0\0\0".to_vec();
+    tiff.extend([1, 0]);
+    tiff.extend([0x0F, 0x01, 2, 0, 4, 0, 0, 0]);
+    tiff.extend(b"abc\0");
+    tiff.extend(26u32.to_le_bytes()); // IFD1 at 26
+    tiff.extend([2, 0]);
+    tiff.extend([0x01, 0x02, 4, 0, 1, 0, 0, 0]);
+    tiff.extend(56u32.to_le_bytes()); // thumbnail at 56
+    tiff.extend([0x02, 0x02, 4, 0, 1, 0, 0, 0]);
+    tiff.extend(16u32.to_le_bytes());
+    tiff.extend(0u32.to_le_bytes());
+    assert_eq!(tiff.len(), 56);
+    tiff.extend(b"THUMB-GPS-SECRET");
+    let mut payload = b"Exif\0\0".to_vec();
+    payload.extend(tiff);
+    let original = jpeg_with_trailing_segments(&jpeg_segment(0xE1, &payload));
+    let kept = strip("image/jpeg", &original, MetadataPolicy::KeepWithoutLocation).unwrap();
+    assert!(!contains(&kept, b"THUMB-GPS-SECRET"));
+    assert!(contains(&kept, b"abc\0"), "the Make is kept");
+}
+
+#[test]
+fn a_gif_comment_is_kept_when_metadata_is_kept_but_its_xmp_and_unknown_extensions_never() {
+    let mut gif = gif_with_metadata();
+    // An animation extension outside the allowlist goes with the others.
+    let table = if gif[10] & 0x80 != 0 {
+        3usize << ((gif[10] & 7) + 1)
+    } else {
+        0
+    };
+    let at = 13 + table;
+    let mut extra = vec![0x21, 0xFF, 0x0B];
+    extra.extend(b"ANIMEXTS1.0");
+    extra.extend([3, 1, 0, 0, 0]);
+    gif.splice(at..at, extra);
+    let kept = strip("image/gif", &gif, MetadataPolicy::KeepWithoutLocation).unwrap();
+    assert!(contains(&kept, COMMENT.as_bytes()), "comment kept");
+    assert!(contains(&kept, b"NETSCAPE2.0"));
+    assert!(!contains(&kept, b"XMP Data") && !contains(&kept, b"ANIMEXTS1.0"));
+    let stripped = strip("image/gif", &gif, MetadataPolicy::Strip).unwrap();
+    assert!(!contains(&stripped, COMMENT.as_bytes()));
+    assert!(contains(&stripped, b"NETSCAPE2.0") && !contains(&stripped, b"ANIMEXTS1.0"));
+}
+
+#[test]
+fn a_malformed_image_is_refused_under_every_policy() {
+    let jpeg = vec![0xFF, 0xD8, 0xFF, 0xE1, 0x7F, 0xFF, 1, 2, 3];
+    let png = png_with_metadata();
+    // A PNG with a signature, an IHDR and an IEND but no image data.
+    let mut no_data = png[..8 + 12 + 13].to_vec();
+    no_data.extend(png_chunk(b"IEND", b""));
+    for policy in [
+        MetadataPolicy::Strip,
+        MetadataPolicy::KeepWithoutLocation,
+        MetadataPolicy::KeepAll,
+    ] {
+        for (mime, bytes) in [("image/jpeg", &jpeg), ("image/png", &no_data)] {
+            let err = strip(mime, bytes, policy).expect_err(mime);
+            assert!(
+                matches!(
+                    err.downcast_ref::<UploadRejected>(),
+                    Some(UploadRejected::Type(_))
+                ),
+                "{mime} {policy:?}: {err:#}"
+            );
+        }
     }
 }
 
@@ -712,8 +852,17 @@ async fn filesize_of(app: &common::TestApp, id: Uuid) -> i64 {
         .unwrap()
 }
 
+/// Held for the whole of a test that changes, or depends on, the site's image
+/// metadata settings: they are shared by every test of the binary, under
+/// libtest as well as under nextest (which also groups them).
+fn policy_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 #[test]
 fn uploads_follow_the_site_setting() {
+    let _policy = policy_lock();
     run_test(async {
         let app = shared_app().await;
         let name = common::username("b380a");
@@ -797,6 +946,7 @@ fn uploads_follow_the_site_setting() {
 
 #[test]
 fn storing_the_same_id_twice_writes_nothing_the_second_time() {
+    let _policy = policy_lock();
     run_test(async {
         use trovato_kernel::file::{FileStatus, MetadataChoice, StoreFile};
         let app = shared_app().await;
@@ -845,6 +995,7 @@ fn storing_the_same_id_twice_writes_nothing_the_second_time() {
 
 #[test]
 fn heic_and_malformed_uploads_are_refused() {
+    let _policy = policy_lock();
     run_test(async {
         let app = shared_app().await;
         let owner = Uuid::nil();

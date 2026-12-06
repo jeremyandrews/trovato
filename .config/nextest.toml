@@ -89,6 +89,7 @@ filter = '''
 binary(admin_media_config_test)
 or (binary(image_metadata_test) and (
   test(uploads_follow_the_site_setting)
+  or test(heic_and_malformed_uploads_are_refused)
   or test(storing_the_same_id_twice_writes_nothing_the_second_time)
 ))
 '''

@@ -16,7 +16,7 @@
 //! - WebP: `EXIF` and `XMP ` chunks, their `VP8X` flag bits cleared, the RIFF
 //!   size fixed.
 //! - GIF: comment extensions and application extensions other than
-//!   `NETSCAPE2.0` (animation looping) and `ANIMEXTS1.0`.
+//!   `NETSCAPE2.0` (animation looping).
 //!
 //! [`MetadataPolicy::KeepWithoutLocation`] keeps the rest but removes the GPS
 //! IFD and its pointer from EXIF, the IPTC location datasets, and the XMP
@@ -52,33 +52,35 @@ impl MetadataPolicy {
     }
 }
 
+type Parsed<T> = std::result::Result<T, &'static str>;
+
+/// A format's walker: bytes in, the bytes to store out.
+type Stripper = fn(&[u8], MetadataPolicy) -> Parsed<Vec<u8>>;
+
+/// The one mapping from a type to the code that strips it: [`strip`] runs it
+/// and [`has_stripper`] asks it, so a type cannot pass the guard without a
+/// parser.
+fn stripper_for(mime: &str) -> Option<Stripper> {
+    match mime {
+        "image/jpeg" => Some(jpeg),
+        "image/png" => Some(png),
+        "image/webp" => Some(webp),
+        "image/gif" => Some(gif),
+        _ => None,
+    }
+}
+
 /// Whether [`strip`] knows `mime`.
 ///
 /// A unit test requires this of every `image/*` entry of
 /// [`super::ALLOWED_MIME_TYPES`], so allowing a new image type fails the build
 /// until it gets a stripper.
 pub fn has_stripper(mime: &str) -> bool {
-    matches!(
-        mime,
-        "image/jpeg" | "image/png" | "image/webp" | "image/gif"
-    )
+    stripper_for(mime).is_some()
 }
 
-/// `bytes` of type `mime` with its metadata removed as `policy` says.
-///
-/// Lossless. A type with no stripper is returned unchanged (only images are
-/// ever asked); a malformed image is an [`UploadRejected::Type`] error.
-pub fn strip(mime: &str, bytes: &[u8], policy: MetadataPolicy) -> Result<Vec<u8>> {
-    if policy == MetadataPolicy::KeepAll || !has_stripper(mime) {
-        return Ok(bytes.to_vec());
-    }
-    let result = match mime {
-        "image/jpeg" => jpeg(bytes, policy),
-        "image/png" => png(bytes, policy),
-        "image/webp" => webp(bytes, policy),
-        _ => gif(bytes),
-    };
-    result.map_err(|reason| {
+fn run(stripper: Stripper, bytes: &[u8], policy: MetadataPolicy) -> Result<Vec<u8>> {
+    stripper(bytes, policy).map_err(|reason| {
         UploadRejected::Type(format!(
             "The image is malformed ({reason}) and was not stored"
         ))
@@ -86,7 +88,30 @@ pub fn strip(mime: &str, bytes: &[u8], policy: MetadataPolicy) -> Result<Vec<u8>
     })
 }
 
-type Parsed<T> = std::result::Result<T, &'static str>;
+/// `bytes` of type `mime` with its metadata removed as `policy` says.
+///
+/// Lossless. A type with no stripper is returned unchanged (only images are
+/// ever asked); a malformed image is an [`UploadRejected::Type`] error, under
+/// every policy: even bytes kept as uploaded are first walked to their end.
+pub fn strip(mime: &str, bytes: &[u8], policy: MetadataPolicy) -> Result<Vec<u8>> {
+    let Some(stripper) = stripper_for(mime) else {
+        return Ok(bytes.to_vec());
+    };
+    if policy == MetadataPolicy::KeepAll {
+        validate(mime, bytes)?;
+        return Ok(bytes.to_vec());
+    }
+    run(stripper, bytes, policy)
+}
+
+/// Walk `bytes` of type `mime` to their end, refusing a malformed image as an
+/// [`UploadRejected::Type`], without keeping the result.
+pub fn validate(mime: &str, bytes: &[u8]) -> Result<()> {
+    match stripper_for(mime) {
+        Some(stripper) => run(stripper, bytes, MetadataPolicy::Strip).map(drop),
+        None => Ok(()),
+    }
+}
 
 /// `len` bytes of `data` from `at`, or an error when they are not there.
 fn take(data: &[u8], at: usize, len: usize) -> Parsed<&[u8]> {
@@ -109,9 +134,13 @@ fn jpeg(data: &[u8], policy: MetadataPolicy) -> Parsed<Vec<u8>> {
     }
     let keep_metadata = policy == MetadataPolicy::KeepWithoutLocation;
     let mut orientation = None;
-    let mut segments: Vec<Vec<u8>> = Vec::new();
+    let mut out = Vec::with_capacity(data.len());
+    out.extend([0xFF, 0xD8]);
     let mut at = 2;
-    let scan_end = loop {
+    let mut saw_scan = false;
+    // Every marker is handled the same wherever it sits, so metadata between
+    // the scans of a progressive file goes as well.
+    loop {
         // Skip fill bytes.
         while data.get(at) == Some(&0xFF) && data.get(at + 1) == Some(&0xFF) {
             at += 1;
@@ -122,10 +151,18 @@ fn jpeg(data: &[u8], policy: MetadataPolicy) -> Parsed<Vec<u8>> {
         }
         let marker = head[1];
         match marker {
-            0xD9 | 0x00 => return Err("no image data"),
+            0xD9 => {
+                if !saw_scan {
+                    return Err("no image data");
+                }
+                // Anything after the end of image is not part of the image.
+                out.extend(head);
+                break;
+            }
+            0x00 => return Err("expected a marker"),
             // Standalone markers carry no length.
             0x01 | 0xD0..=0xD8 => {
-                segments.push(head.to_vec());
+                out.extend(head);
                 at += 2;
                 continue;
             }
@@ -139,35 +176,43 @@ fn jpeg(data: &[u8], policy: MetadataPolicy) -> Parsed<Vec<u8>> {
         let whole = take(data, at, 2 + len)?;
         at += 2 + len;
         if marker == 0xDA {
-            // Start of scan: the entropy coded data follows to the end of the file.
-            segments.push(whole.to_vec());
-            break at;
-        }
-        if matches!(marker, 0xE0..=0xEF | 0xFE) {
+            // Start of scan: the entropy coded data runs to the next marker.
+            out.extend(whole);
+            saw_scan = true;
+            let end = scan_end(data, at)?;
+            out.extend(&data[at..end]);
+            at = end;
+        } else if matches!(marker, 0xE0..=0xEF | 0xFE) {
             match jpeg_metadata_segment(marker, payload, keep_metadata, &mut orientation) {
                 Kept::Drop => {}
-                Kept::AsIs => segments.push(whole.to_vec()),
-                Kept::Replace(p) => segments.push(segment_bytes(marker, &p)?),
+                Kept::AsIs => out.extend(whole),
+                Kept::Replace(p) => out.extend(segment_bytes(marker, &p)?),
             }
         } else {
-            segments.push(whole.to_vec());
+            out.extend(whole);
         }
-    };
-    let tail = &data[scan_end..];
-    // The scan data must end in EOI, or the file is cut short.
-    if tail.len() < 2 || tail[tail.len() - 2..] != [0xFF, 0xD9] {
-        return Err("truncated image data");
     }
-    let mut out = vec![0xFF, 0xD8];
     // A minimal EXIF holding only a non-trivial Orientation, right after SOI.
     if !keep_metadata && let Some(o) = orientation.filter(|o| *o != 1) {
-        out.extend(segment_bytes(0xE1, &minimal_exif(o))?);
+        out.splice(2..2, segment_bytes(0xE1, &minimal_exif(o))?);
     }
-    for segment in &segments {
-        out.extend(segment);
-    }
-    out.extend(tail);
     Ok(out)
+}
+
+/// The offset of the marker that ends the entropy coded data starting at `at`.
+fn scan_end(data: &[u8], mut at: usize) -> Parsed<usize> {
+    while let Some(pos) = data[at..].iter().position(|b| *b == 0xFF) {
+        at += pos;
+        match data.get(at + 1) {
+            // A stuffed byte or a restart marker belongs to the scan.
+            Some(0x00 | 0xD0..=0xD7) => at += 2,
+            // Fill before a marker.
+            Some(0xFF) => at += 1,
+            Some(_) => return Ok(at),
+            None => break,
+        }
+    }
+    Err("truncated image data")
 }
 
 enum Kept {
@@ -272,6 +317,11 @@ fn iptc_without_location(payload: &[u8]) -> Option<Vec<u8>> {
         let data = payload.get(size_at + 4..size_at + 4 + size)?;
         let padded = size + (size & 1);
         let resource = payload.get(at..size_at + 4 + size)?;
+        if matches!(id, 0x0424 | 0x0409 | 0x040C) {
+            // XMP and the embedded thumbnails repeat what was removed elsewhere.
+            at = size_at + 4 + padded;
+            continue;
+        }
         if id == 0x0404 {
             let cleaned = iptc_datasets_without_location(data)?;
             out.extend(&resource[..size_at - at]);
@@ -301,12 +351,22 @@ fn iptc_datasets_without_location(data: &[u8]) -> Option<Vec<u8>> {
         let record = *data.get(at + 1)?;
         let dataset = *data.get(at + 2)?;
         let len_field = u16::from_be_bytes(data.get(at + 3..at + 5)?.try_into().ok()?);
-        if len_field & 0x8000 != 0 {
-            // An extended dataset: copy through to the end rather than guess.
-            out.extend(data.get(at..)?);
-            break;
-        }
-        let end = at + 5 + usize::from(len_field);
+        // An extended dataset keeps the byte count of its length in the low
+        // bits and the length itself after them.
+        let (head, len) = if len_field & 0x8000 != 0 {
+            let width = usize::from(len_field & 0x7FFF);
+            if width > 4 {
+                return None;
+            }
+            let bytes = data.get(at + 5..at + 5 + width)?;
+            let len = bytes
+                .iter()
+                .fold(0usize, |acc, b| (acc << 8) | usize::from(*b));
+            (5 + width, len)
+        } else {
+            (5, usize::from(len_field))
+        };
+        let end = at.checked_add(head)?.checked_add(len)?;
         let whole = data.get(at..end)?;
         if !(record == 2 && IPTC_LOCATION.contains(&dataset)) {
             out.extend(whole);
@@ -378,56 +438,54 @@ fn tiff_orientation(data: &[u8]) -> Option<u16> {
         .filter(|o| (1..=8).contains(o))
 }
 
-/// A TIFF block with the GPS IFD pointer (0x8825) removed from IFD0, and the
-/// GPS IFD itself zeroed so none of its bytes survive. Everything else is
-/// byte for byte as it was (offsets are untouched), so a reader finds the rest
-/// where it always was. `None` when the block cannot be walked.
+/// A TIFF block with the GPS IFD pointer (0x8825) removed from IFD0, the GPS
+/// IFD and the values it points at zeroed so none of its bytes survive, and the
+/// thumbnail (IFD1) zeroed with its link, because a thumbnail is a JPEG that may
+/// carry a location of its own. Everything else is byte for byte as it was
+/// (offsets are untouched), so a reader finds the rest where it always was.
+/// `None` when the block cannot be walked.
 fn tiff_without_gps(data: &[u8]) -> Option<Vec<u8>> {
     let tiff = Tiff::new(data)?;
     let ifd0 = tiff.u32(4)? as usize;
     let entries = tiff.entries(ifd0)?;
-    let mut out = data.to_vec();
-    let Some(&(gps_entry, _)) = entries.iter().find(|(_, tag)| *tag == 0x8825) else {
-        return Some(out);
-    };
-    let gps_at = tiff.u32(gps_entry + 8)? as usize;
-    // Zero the GPS IFD and the values its entries point at.
-    let gps_entries = tiff.entries(gps_at)?;
-    for (at, _) in &gps_entries {
-        let ty = tiff.u16(at + 2)?;
-        let count = tiff.u32(at + 4)? as usize;
-        let size = count.checked_mul(match ty {
-            1 | 2 | 6 | 7 => 1,
-            3 | 8 => 2,
-            4 | 9 | 11 => 4,
-            5 | 10 | 12 => 8,
-            _ => 1,
-        })?;
-        if size > 4 {
-            let value_at = tiff.u32(at + 8)? as usize;
-            out.get(value_at..value_at.checked_add(size)?)?;
-            out[value_at..value_at + size].fill(0);
-        }
-    }
-    let end = gps_at + 2 + gps_entries.len() * 12 + 4;
-    out[gps_at..end].fill(0);
-    // Remove the pointer entry: shift the later entries up, shrink the count.
     let count = entries.len();
-    let first = ifd0 + 2;
-    let tail_start = gps_entry + 12;
-    let tail_end = first + count * 12;
-    out.copy_within(tail_start..tail_end, gps_entry);
-    out[tail_end - 12..tail_end].fill(0);
-    let new_count = u16::try_from(count - 1).ok()?;
-    let bytes = if tiff.big {
-        new_count.to_be_bytes()
-    } else {
-        new_count.to_le_bytes()
-    };
-    out[ifd0..ifd0 + 2].copy_from_slice(&bytes);
-    // The thumbnail IFD (IFD1) goes with its JPEG: a thumbnail has EXIF of its
-    // own, which may hold a location. The next-IFD offset is cleared.
-    let next_ifd = tiff.u32(tail_end)? as usize;
+    let next_at = ifd0 + 2 + count * 12;
+    let next_ifd = tiff.u32(next_at)? as usize;
+    let mut out = data.to_vec();
+    // Ranges to zero. They may overlap, so they are merged before any is
+    // cleared: the work is bounded by the size of the block.
+    let mut clear: Vec<(usize, usize)> = Vec::new();
+    let mut link_start = next_at;
+    if let Some(&(gps_entry, _)) = entries.iter().find(|(_, tag)| *tag == 0x8825) {
+        let gps_at = tiff.u32(gps_entry + 8)? as usize;
+        let gps_entries = tiff.entries(gps_at)?;
+        for (at, _) in &gps_entries {
+            let ty = tiff.u16(at + 2)?;
+            let n = tiff.u32(at + 4)? as usize;
+            let size = n.checked_mul(match ty {
+                1 | 2 | 6 | 7 => 1,
+                3 | 8 => 2,
+                4 | 9 | 11 => 4,
+                5 | 10 | 12 => 8,
+                _ => 1,
+            })?;
+            if size > 4 {
+                let value_at = tiff.u32(at + 8)? as usize;
+                clear.push((value_at, value_at.checked_add(size)?));
+            }
+        }
+        clear.push((gps_at, gps_at + 2 + gps_entries.len() * 12 + 4));
+        // Remove the pointer entry: shift the later entries up, shrink the count.
+        out.copy_within(gps_entry + 12..next_at, gps_entry);
+        let new_count = u16::try_from(count - 1).ok()?;
+        let bytes = if tiff.big {
+            new_count.to_be_bytes()
+        } else {
+            new_count.to_le_bytes()
+        };
+        out[ifd0..ifd0 + 2].copy_from_slice(&bytes);
+        link_start = next_at - 12;
+    }
     if next_ifd != 0
         && let Some(thumb) = tiff.entries(next_ifd)
     {
@@ -439,12 +497,23 @@ fn tiff_without_gps(data: &[u8]) -> Option<Vec<u8>> {
                 .map(|v| v as usize)
         };
         if let (Some(start), Some(len)) = (value(0x0201), value(0x0202)) {
-            let end = start.checked_add(len)?;
-            out.get(start..end)?;
-            out[start..end].fill(0);
+            clear.push((start, start.checked_add(len)?));
         }
     }
-    out[tail_end - 12..tail_end + 4].fill(0);
+    // The vacated entry slot and the link to IFD1.
+    clear.push((link_start, next_at + 4));
+    clear.sort_unstable();
+    let mut merged: Vec<(usize, usize)> = Vec::new();
+    for (start, end) in clear {
+        match merged.last_mut() {
+            Some(last) if start <= last.1 => last.1 = last.1.max(end),
+            _ => merged.push((start, end)),
+        }
+    }
+    for (start, end) in merged {
+        out.get(start..end)?;
+        out[start..end].fill(0);
+    }
     Some(out)
 }
 
@@ -459,23 +528,41 @@ fn png(data: &[u8], policy: MetadataPolicy) -> Parsed<Vec<u8>> {
         return Err("not a PNG");
     }
     let keep = policy == MetadataPolicy::KeepWithoutLocation;
-    let mut out = PNG_SIGNATURE.to_vec();
+    let mut out = Vec::with_capacity(data.len());
+    out.extend(PNG_SIGNATURE);
     let mut at = 8;
     let mut first = true;
+    let mut saw_data = false;
     loop {
         let len = usize::try_from(u32::from_be_bytes(
             take(data, at, 4)?.try_into().map_err(|_| "truncated")?,
         ))
         .map_err(|_| "chunk too long")?;
-        let whole = take(data, at, 12 + len)?;
+        let whole = take(data, at, len.checked_add(12).ok_or("chunk too long")?)?;
         let kind: [u8; 4] = whole[4..8].try_into().map_err(|_| "truncated")?;
         if first && &kind != b"IHDR" {
             return Err("the first chunk is not IHDR");
         }
+        if first && len != 13 {
+            return Err("bad IHDR chunk");
+        }
         first = false;
         let body = &whole[8..8 + len];
+        // A critical chunk (upper case first letter) must have a valid CRC.
+        if kind[0] & 0x20 == 0 {
+            let crc = u32::from_be_bytes(whole[8 + len..].try_into().map_err(|_| "truncated")?);
+            if crc != crc32(&whole[4..8 + len]) {
+                return Err("bad chunk checksum");
+            }
+        }
         match &kind {
-            b"tEXt" | b"iTXt" | b"zTXt" | b"tIME" if !keep => {}
+            b"IDAT" => {
+                saw_data = true;
+                out.extend(whole);
+            }
+            b"tIME" | b"tEXt" | b"zTXt" | b"iTXt" if !keep => {}
+            // Text that carries a location: an XMP packet or a raw profile.
+            b"tEXt" | b"zTXt" | b"iTXt" if png_text_is_profile(body) => {}
             b"eXIf" => {
                 if keep {
                     match tiff_without_gps(body) {
@@ -494,7 +581,19 @@ fn png(data: &[u8], policy: MetadataPolicy) -> Parsed<Vec<u8>> {
     if at != data.len() {
         return Err("data after IEND");
     }
+    if !saw_data {
+        return Err("no image data");
+    }
     Ok(out)
+}
+
+/// Whether a PNG text chunk is an XMP packet (`XML:com.adobe.xmp`) or an
+/// ImageMagick style raw profile (`Raw profile type exif`, `iptc`, `xmp`),
+/// which repeat what an EXIF chunk holds, GPS included.
+fn png_text_is_profile(body: &[u8]) -> bool {
+    let keyword = body.split(|b| *b == 0).next().unwrap_or(&[]);
+    keyword.eq_ignore_ascii_case(b"XML:com.adobe.xmp")
+        || keyword.len() >= 16 && keyword[..16].eq_ignore_ascii_case(b"Raw profile type")
 }
 
 fn png_chunk(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
@@ -506,24 +605,33 @@ fn png_chunk(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
     out
 }
 
+const CRC_TABLE: [u32; 256] = {
+    let mut table = [0u32; 256];
+    let mut i = 0;
+    while i < 256 {
+        let mut c = i as u32;
+        let mut k = 0;
+        while k < 8 {
+            c = if c & 1 == 1 {
+                0xEDB8_8320 ^ (c >> 1)
+            } else {
+                c >> 1
+            };
+            k += 1;
+        }
+        table[i] = c;
+        i += 1;
+    }
+    table
+};
+
 fn crc32(data: &[u8]) -> u32 {
     let mut crc = !0u32;
     for byte in data {
-        crc ^= u32::from(*byte);
-        for _ in 0..8 {
-            crc = if crc & 1 == 1 {
-                (crc >> 1) ^ 0xEDB8_8320
-            } else {
-                crc >> 1
-            };
-        }
+        crc = CRC_TABLE[usize::from((crc as u8) ^ *byte)] ^ (crc >> 8);
     }
     !crc
 }
-
-// =============================================================================
-// WebP
-// =============================================================================
 
 fn webp(data: &[u8], policy: MetadataPolicy) -> Parsed<Vec<u8>> {
     if take(data, 0, 4)? != b"RIFF" || take(data, 8, 4)? != b"WEBP" {
@@ -538,7 +646,9 @@ fn webp(data: &[u8], policy: MetadataPolicy) -> Parsed<Vec<u8>> {
         return Err("RIFF size beyond the data");
     }
     let keep = policy == MetadataPolicy::KeepWithoutLocation;
-    let mut body = b"WEBP".to_vec();
+    // The RIFF size is not known until the chunks are in: it is patched in.
+    let mut out = Vec::with_capacity(end);
+    out.extend(b"RIFF\0\0\0\0WEBP");
     let mut at = 12;
     let mut removed_flags = 0u8;
     let mut saw_image = false;
@@ -564,7 +674,7 @@ fn webp(data: &[u8], policy: MetadataPolicy) -> Parsed<Vec<u8>> {
                         Some(clean) => {
                             let mut p = prefix.to_vec();
                             p.extend(clean);
-                            body.extend(riff_chunk(&kind, &p));
+                            out.extend(riff_chunk(&kind, &p));
                         }
                         None => return Err("unreadable EXIF"),
                     }
@@ -577,13 +687,13 @@ fn webp(data: &[u8], policy: MetadataPolicy) -> Parsed<Vec<u8>> {
                 if len < 10 || at != 12 {
                     return Err("bad VP8X chunk");
                 }
-                body.extend(whole);
+                out.extend(whole);
             }
             _ => {
                 if matches!(&kind, b"VP8 " | b"VP8L" | b"ANMF") {
                     saw_image = true;
                 }
-                body.extend(whole);
+                out.extend(whole);
             }
         }
         at += 8 + padded;
@@ -591,12 +701,11 @@ fn webp(data: &[u8], policy: MetadataPolicy) -> Parsed<Vec<u8>> {
     if !saw_image {
         return Err("no image data");
     }
-    if removed_flags != 0 && body.get(4..8) == Some(b"VP8X") {
-        body[12] &= !removed_flags;
+    if removed_flags != 0 && out.get(12..16) == Some(b"VP8X") {
+        out[20] &= !removed_flags;
     }
-    let mut out = b"RIFF".to_vec();
-    out.extend((body.len() as u32).to_le_bytes());
-    out.extend(body);
+    let size = u32::try_from(out.len() - 8).map_err(|_| "too long")?;
+    out[4..8].copy_from_slice(&size.to_le_bytes());
     Ok(out)
 }
 
@@ -614,7 +723,8 @@ fn riff_chunk(kind: &[u8; 4], payload: &[u8]) -> Vec<u8> {
 // GIF
 // =============================================================================
 
-fn gif(data: &[u8]) -> Parsed<Vec<u8>> {
+fn gif(data: &[u8], policy: MetadataPolicy) -> Parsed<Vec<u8>> {
+    let keep_comments = policy == MetadataPolicy::KeepWithoutLocation;
     let head = take(data, 0, 6)?;
     if head != b"GIF87a" && head != b"GIF89a" {
         return Err("not a GIF");
@@ -656,11 +766,11 @@ fn gif(data: &[u8]) -> Parsed<Vec<u8>> {
                 let block_at = at + 2;
                 let mut keep = true;
                 match label {
-                    0xFE => keep = false,
+                    0xFE => keep = keep_comments,
                     0xFF => {
                         let size = usize::from(*data.get(block_at).ok_or("truncated")?);
                         let id = take(data, block_at + 1, size)?;
-                        keep = id == b"NETSCAPE2.0" || id == b"ANIMEXTS1.0";
+                        keep = id == b"NETSCAPE2.0";
                     }
                     _ => {}
                 }

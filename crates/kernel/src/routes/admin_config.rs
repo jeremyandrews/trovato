@@ -1208,25 +1208,26 @@ async fn media_config_submit(
         };
 
     let pool = state.db();
-    if let Err(error) = SiteConfig::set(
-        pool,
-        crate::models::site_config::FILE_METADATA_POLICY_KEY,
-        serde_json::json!(values.policy),
-    )
-    .await
-    {
-        tracing::error!(%error, "failed to save file_metadata_policy");
-        return render_server_error("Failed to save file settings.");
-    }
-    if let Err(error) = SiteConfig::set(
-        pool,
-        crate::models::site_config::FILE_METADATA_KEEP_LOCATION_KEY,
+    // Two keys cannot be written in one statement, so the order keeps every
+    // state in between at most as permissive as the old or the new pair: the
+    // location is switched off before the policy can turn to keep, and
+    // switched on only after the policy has left it.
+    use crate::models::site_config::{FILE_METADATA_KEEP_LOCATION_KEY, FILE_METADATA_POLICY_KEY};
+    let policy = (FILE_METADATA_POLICY_KEY, serde_json::json!(values.policy));
+    let location = (
+        FILE_METADATA_KEEP_LOCATION_KEY,
         serde_json::json!(values.keep_location),
-    )
-    .await
-    {
-        tracing::error!(%error, "failed to save file_metadata_keep_location");
-        return render_server_error("Failed to save file settings.");
+    );
+    let writes = if values.keep_location {
+        [policy, location]
+    } else {
+        [location, policy]
+    };
+    for (key, value) in writes {
+        if let Err(error) = SiteConfig::set(pool, key, value).await {
+            tracing::error!(%error, key, "failed to save a file setting");
+            return render_server_error("Failed to save file settings.");
+        }
     }
 
     admin_form::submitted(&state, &user, &form_state, &posted).await;

@@ -127,7 +127,7 @@ are not changed.
 of a rotated photo that was generated before this release stays as it is until
 it is regenerated. To regenerate them all, delete the cache tree, which holds
 nothing but derivatives, and the image style route rebuilds each on its next
-request: `rm -r "$UPLOADS_DIR/styles"` on a local store, or remove the `styles/`
+request: `rm -r "${UPLOADS_DIR:?}/styles"` with `UPLOADS_DIR` set to the directory the server uses (the command refuses to run when it is empty), or remove the `styles/`
 prefix of the bucket on S3.
 
 ### A plugin's plain `Grant` no longer opens an unpublished item (behavior change)

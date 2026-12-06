@@ -13,7 +13,6 @@ use uuid::Uuid;
 
 use super::metadata::{self, MetadataPolicy};
 use super::storage::FileStorage;
-use crate::models::SiteConfig;
 use crate::models::site_config::{FILE_METADATA_KEEP_LOCATION_KEY, FILE_METADATA_POLICY_KEY};
 
 /// Maximum file size (10 MB).
@@ -424,25 +423,32 @@ impl FileService {
         .await
     }
 
-    /// The metadata policy in force for `choice`, from the site settings. Read
-    /// once per store call.
-    async fn metadata_policy(&self, choice: MetadataChoice) -> MetadataPolicy {
+    /// The metadata policy in force for `choice`, from the site settings. Both
+    /// settings are read in one statement, once per store call, so an upload
+    /// sees the pair one save wrote. A failed read fails the upload: it never
+    /// falls back to a policy the site did not choose.
+    async fn metadata_policy(&self, choice: MetadataChoice) -> Result<MetadataPolicy> {
         match choice {
             MetadataChoice::SiteDefault => {
-                let policy = SiteConfig::get(&self.pool, FILE_METADATA_POLICY_KEY)
-                    .await
-                    .ok()
-                    .flatten();
-                let keep_location = SiteConfig::get(&self.pool, FILE_METADATA_KEEP_LOCATION_KEY)
-                    .await
-                    .ok()
-                    .flatten()
+                let rows = sqlx::query_as::<_, (String, serde_json::Value)>(
+                    "SELECT key, value FROM site_config WHERE tenant_id = $1 AND key = ANY($2)",
+                )
+                .bind(crate::models::tenant::DEFAULT_TENANT_ID)
+                .bind(vec![
+                    FILE_METADATA_POLICY_KEY.to_string(),
+                    FILE_METADATA_KEEP_LOCATION_KEY.to_string(),
+                ])
+                .fetch_all(&self.pool)
+                .await
+                .context("failed to read the image metadata settings")?;
+                let value = |key: &str| rows.iter().find(|(k, _)| k == key).map(|(_, v)| v);
+                let keep_location = value(FILE_METADATA_KEEP_LOCATION_KEY)
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
-                MetadataPolicy::from_settings(
-                    policy.as_ref().and_then(|v| v.as_str()),
+                Ok(MetadataPolicy::from_settings(
+                    value(FILE_METADATA_POLICY_KEY).and_then(|v| v.as_str()),
                     keep_location,
-                )
+                ))
             }
         }
     }
@@ -455,8 +461,10 @@ impl FileService {
         if !file.mime_type.starts_with("image/") {
             return Ok(None);
         }
-        let policy = self.metadata_policy(file.metadata).await;
+        let policy = self.metadata_policy(file.metadata).await?;
         if policy == MetadataPolicy::KeepAll {
+            // Kept as uploaded, but a malformed image is still refused.
+            metadata::validate(file.mime_type, file.data)?;
             return Ok(None);
         }
         let stripped = metadata::strip(file.mime_type, file.data, policy)?;

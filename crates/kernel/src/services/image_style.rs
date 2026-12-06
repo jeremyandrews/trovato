@@ -185,9 +185,14 @@ fn load_upright(bytes: &[u8]) -> Result<DynamicImage> {
         .context("failed to read image")?
         .into_decoder()
         .context("failed to load image")?;
-    // `load_from_memory` applies the default limits; `into_decoder` does not.
+    // `load_from_memory` applies the default limits, and reserves the decoded
+    // buffer against them before decoding; `into_decoder` does neither.
+    let mut limits = image::Limits::default();
     decoder
-        .set_limits(image::Limits::default())
+        .set_limits(limits.clone())
+        .context("image too large")?;
+    limits
+        .reserve(decoder.total_bytes())
         .context("image too large")?;
     let orientation = decoder
         .orientation()
