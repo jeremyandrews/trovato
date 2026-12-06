@@ -125,6 +125,19 @@ impl PluginPermissionRegistry {
                     );
                     continue;
                 }
+                // `use <workflow> transition <transition>` is the shape the
+                // moderation workflows derive their permissions in; a plugin
+                // declaring one would be granted by, and grant, a transition.
+                if name.starts_with("use ") && name.contains(" transition ") {
+                    registry.reject(
+                        &plugin,
+                        &name,
+                        "names of the form `use <workflow> transition <transition>` are \
+                         reserved for moderation workflows"
+                            .to_string(),
+                    );
+                    continue;
+                }
                 if !seen.insert(name.clone()) {
                     registry.reject(
                         &plugin,

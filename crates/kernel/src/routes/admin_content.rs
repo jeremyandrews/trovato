@@ -418,11 +418,20 @@ async fn list_moderated(
     // in use labels each option "Workflow: State", so two workflows sharing a
     // state's meaning (the import rule in `moderation::problems`) are not
     // offered as if they were the same choice.
-    let workflows = state
-        .items()
-        .moderation_workflows_in_use()
-        .await
-        .unwrap_or_default();
+    let type_workflows = match state.items().moderation_type_workflows().await {
+        Ok(pairs) => pairs,
+        Err(e) => {
+            tracing::error!(error = %e, "failed to read the moderation workflows");
+            return render_server_error("Failed to load moderated content.");
+        }
+    };
+    let mut workflows: Vec<crate::content::moderation::ModerationWorkflow> = Vec::new();
+    for (_, w) in &type_workflows {
+        if !workflows.iter().any(|seen| seen.id == w.id) {
+            workflows.push(w.clone());
+        }
+    }
+    workflows.sort_by(|a, b| a.id.cmp(&b.id));
     let multiple_workflows = workflows.len() > 1;
     let mut published_states: std::collections::BTreeSet<String> =
         std::collections::BTreeSet::new();
@@ -432,13 +441,20 @@ async fn list_moderated(
         for s in &workflow.states {
             if s.published {
                 published_states.insert(s.id.clone());
-            } else if seen_states.insert(s.id.clone()) {
-                let label = if multiple_workflows {
-                    format!("{}: {}", workflow.label, s.label)
+            } else {
+                // With several workflows in use the option names its
+                // workflow too, so two workflows sharing a state id are
+                // two options, each narrowing to its own items.
+                let (value, label) = if multiple_workflows {
+                    (
+                        format!("{}:{}", workflow.id, s.id),
+                        format!("{}: {}", workflow.label, s.label),
+                    )
                 } else {
-                    s.label.clone()
+                    (s.id.clone(), s.label.clone())
                 };
-                filter_options.push((s.id.clone(), label));
+                seen_states.insert(value.clone());
+                filter_options.push((value, label));
             }
         }
     }
@@ -447,11 +463,18 @@ async fn list_moderated(
         .get("state")
         .filter(|s| seen_states.contains(s.as_str()))
         .cloned();
+    let (only_workflow, only_state) = match state_filter.as_deref().and_then(|s| s.split_once(':'))
+    {
+        Some((w, s)) => (Some(w.to_string()), Some(s.to_string())),
+        None => (None, state_filter.clone()),
+    };
 
     let rows = match crate::models::Item::list_moderated_for_workflows(
         state.db(),
+        &type_workflows,
         &published_states,
-        state_filter.as_ref().map(std::slice::from_ref),
+        only_state.as_ref().map(std::slice::from_ref),
+        only_workflow.as_deref(),
         200,
     )
     .await
@@ -497,23 +520,19 @@ async fn list_moderated(
         .collect();
     // The workflow of each distinct item type among the rows, for the
     // state's label: a row's `state` is a bare id, not tied to a workflow.
-    let mut type_workflows: std::collections::HashMap<
-        String,
-        crate::content::moderation::ModerationWorkflow,
-    > = std::collections::HashMap::new();
-    for r in &rows {
-        if !type_workflows.contains_key(&r.item_type)
-            && let Some(workflow) = state.items().moderation_workflow(&r.item_type).await
-        {
-            type_workflows.insert(r.item_type.clone(), workflow);
-        }
-    }
+    let workflow_of_type: std::collections::HashMap<
+        &str,
+        &crate::content::moderation::ModerationWorkflow,
+    > = type_workflows
+        .iter()
+        .map(|(t, w)| (t.as_str(), w))
+        .collect();
     let listed: Vec<serde_json::Value> = rows
         .iter()
         .filter(|r| visible.contains(&r.id))
         .map(|r| {
-            let state_label = type_workflows
-                .get(&r.item_type)
+            let state_label = workflow_of_type
+                .get(r.item_type.as_str())
                 .map(|w| w.label(&r.state))
                 .unwrap_or_else(|| r.state.clone());
             serde_json::json!({

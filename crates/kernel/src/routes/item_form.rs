@@ -364,15 +364,18 @@ pub(crate) async fn moderation_context(
         }
         Some(item) => {
             let viewer_stage = super::helpers::viewer_stage(state, user, session).await;
-            let found = match state.items().load_for_moderation(item, viewer_stage).await {
+            let found = match state
+                .items()
+                .load_for_moderation_with_workflow(item, viewer_stage)
+                .await
+            {
                 Ok(found) => found,
                 Err(e) => {
                     tracing::warn!(error = %e, item_id = %item.id, "loading the latest revision failed");
                     return None;
                 }
             };
-            let (state_id, working) = found?;
-            let workflow = state.items().moderation_workflow(&item.item_type).await?;
+            let (state_id, working, workflow) = found?;
             Some(ModerationContext {
                 state: state_id,
                 working: Some(working),

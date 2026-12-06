@@ -1861,6 +1861,16 @@ async fn validate_moderation_workflows(
         }
     }
 
+    // A batch with neither a workflow replacement nor a content type cannot
+    // change any assignment: skip the reads.
+    if incoming.is_none()
+        && parsed
+            .get(entity_types::ITEM_TYPE)
+            .is_none_or(Vec::is_empty)
+    {
+        return;
+    }
+
     let stored_value =
         match crate::models::SiteConfig::get(pool, crate::content::moderation::WORKFLOWS_KEY).await
         {
@@ -1908,13 +1918,17 @@ async fn validate_moderation_workflows(
     }
     if let Some(types) = parsed.get(entity_types::ITEM_TYPE) {
         for pe in types {
-            if let ConfigEntity::ItemType(t) = &pe.entity
-                && crate::content::moderation::is_moderated(&t.settings)
-            {
-                type_workflow.insert(
-                    t.type_name.clone(),
-                    crate::content::moderation::workflow_of(&t.settings),
-                );
+            if let ConfigEntity::ItemType(t) = &pe.entity {
+                if crate::content::moderation::is_moderated(&t.settings) {
+                    type_workflow.insert(
+                        t.type_name.clone(),
+                        crate::content::moderation::workflow_of(&t.settings),
+                    );
+                } else {
+                    // The incoming type replaces the stored one: it no
+                    // longer depends on any workflow.
+                    type_workflow.remove(&t.type_name);
+                }
             }
         }
     }

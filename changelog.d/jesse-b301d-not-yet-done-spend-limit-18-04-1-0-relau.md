@@ -20,7 +20,7 @@ derived the same way a stored text format's `use <format>` permission is:
 one `use <workflow id> transition <transition id>` per transition of every
 workflow a site has defined, listed on the permission grid and accepted by
 `config import`'s role validation. `config import` also validates a workflow
-value itself (an unreachable state, a workflow with no published state, a
+value itself (a transition naming a state the workflow lacks, a workflow with no published state, a
 state id that is not machine-name shaped, a type naming a workflow that does
 not exist, a workflow change that would orphan a state some stored
 revision still holds) before anything is written.

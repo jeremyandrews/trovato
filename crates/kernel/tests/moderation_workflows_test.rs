@@ -86,10 +86,12 @@ const WORKFLOWS_MERGE_LOCK: i64 = 0x0B30_1000_0000_0001;
 
 /// A five-state review workflow: `draft` (the default), `in_review`,
 /// `approved`, `published` (the only published, default-revision state) and
-/// `archived` (also a default-revision state, but not published). Four
-/// transitions: submit, approve, publish, archive. No "stay" or "restore"
-/// transitions: the tests below never need one, and this is not meant to be
-/// a complete workflow, only one that exercises every rule under test.
+/// `archived` (also a default-revision state, but not published). Five
+/// transitions: create_draft (the self move at the default state that
+/// creating an item is gated by), submit (also from published, which starts
+/// a forward review), approve, publish and archive. There is no restore
+/// transition: this is not a complete workflow, only one that exercises
+/// every rule under test.
 fn review_workflow_json(id: &str) -> serde_json::Value {
     json!({
         "id": id,
@@ -120,7 +122,7 @@ fn review_workflow_json(id: &str) -> serde_json::Value {
 /// no particular order.
 async fn current_workflows(pool: &PgPool) -> Vec<serde_json::Value> {
     let current: Option<serde_json::Value> =
-        sqlx::query_scalar("SELECT value FROM site_config WHERE key = $1")
+        sqlx::query_scalar("SELECT value FROM site_config WHERE key = $1 AND tenant_id = '0193a5a0-0001-7000-8000-000000000001'")
             .bind(moderation::WORKFLOWS_KEY)
             .fetch_optional(pool)
             .await
@@ -141,7 +143,7 @@ async fn merge_workflow(app: &TestApp, workflow: serde_json::Value) {
         .await
         .expect("take the workflow merge lock");
     let current: Option<serde_json::Value> =
-        sqlx::query_scalar("SELECT value FROM site_config WHERE key = $1")
+        sqlx::query_scalar("SELECT value FROM site_config WHERE key = $1 AND tenant_id = '0193a5a0-0001-7000-8000-000000000001'")
             .bind(moderation::WORKFLOWS_KEY)
             .fetch_optional(&mut *tx)
             .await
@@ -172,7 +174,7 @@ async fn merge_workflow(app: &TestApp, workflow: serde_json::Value) {
             .execute(&mut *tx)
             .await;
         let current: Option<serde_json::Value> =
-            sqlx::query_scalar("SELECT value FROM site_config WHERE key = $1")
+            sqlx::query_scalar("SELECT value FROM site_config WHERE key = $1 AND tenant_id = '0193a5a0-0001-7000-8000-000000000001'")
                 .bind(moderation::WORKFLOWS_KEY)
                 .fetch_optional(&mut *tx)
                 .await
@@ -183,7 +185,7 @@ async fn merge_workflow(app: &TestApp, workflow: serde_json::Value) {
                 .and_then(|w| w.as_array().cloned())
                 .unwrap_or_default();
             workflows.retain(|w| w.get("id").and_then(|v| v.as_str()) != Some(id.as_str()));
-            let _ = sqlx::query("UPDATE site_config SET value = $2 WHERE key = $1")
+            let _ = sqlx::query("UPDATE site_config SET value = $2 WHERE key = $1 AND tenant_id = '0193a5a0-0001-7000-8000-000000000001'")
                 .bind(moderation::WORKFLOWS_KEY)
                 .bind(serde_json::json!({ "workflows": workflows }))
                 .execute(&mut *tx)
@@ -486,7 +488,7 @@ fn importing_a_workflow_and_a_type_that_uses_it_succeeds() {
                 return;
             };
             let current: Option<serde_json::Value> =
-                sqlx::query_scalar("SELECT value FROM site_config WHERE key = $1")
+                sqlx::query_scalar("SELECT value FROM site_config WHERE key = $1 AND tenant_id = '0193a5a0-0001-7000-8000-000000000001'")
                     .bind(moderation::WORKFLOWS_KEY)
                     .fetch_optional(&mut *tx)
                     .await
@@ -499,7 +501,7 @@ fn importing_a_workflow_and_a_type_that_uses_it_succeeds() {
                 workflows.retain(|w| {
                     w.get("id").and_then(|v| v.as_str()) != Some(id_for_cleanup.as_str())
                 });
-                let _ = sqlx::query("UPDATE site_config SET value = $2 WHERE key = $1")
+                let _ = sqlx::query("UPDATE site_config SET value = $2 WHERE key = $1 AND tenant_id = '0193a5a0-0001-7000-8000-000000000001'")
                     .bind(moderation::WORKFLOWS_KEY)
                     .bind(serde_json::json!({ "workflows": workflows }))
                     .execute(&mut *tx)
@@ -853,6 +855,9 @@ fn the_moderated_list_and_revision_list_show_the_workflows_labels() {
         let app = shared_app().await;
         site_wide().await;
         let (ty, _wf) = setup(app, "list").await;
+        // A second moderated type on the shipped workflow, so two workflows are
+        // in use whatever else this database holds.
+        make_type(app, &format!("b301_ed_{}", unique()), "editorial").await;
         let ip = test_ip_for("b301list");
         let author = real(app, "b301listau", &[perm(&_wf, "create_draft")]).await;
         let (_, reviewer_cookies) = common::user_holding(
@@ -886,8 +891,8 @@ fn the_moderated_list_and_revision_list_show_the_workflows_labels() {
 
         let (status, html) = get(app, &reviewer_cookies, "/admin/content/moderated", &ip).await;
         assert_eq!(status, StatusCode::OK);
-        // More than one workflow is in use on this shared database (editorial
-        // always is, from other fixtures), so the filter must label each
+        // Two workflows are in use (the type above and the editorial
+        // one made for this test), so the filter must label each
         // option "Workflow: State" rather than the bare state label, which
         // the two workflows could otherwise mean differently.
         let state_filter_labels = select_option_labels(&html, "state");
@@ -974,15 +979,25 @@ fn config_export_then_import_into_a_clean_database_keeps_the_workflow_and_assign
         .expect("import the export into a clean database");
 
         let value: serde_json::Value =
-            sqlx::query_scalar("SELECT value FROM site_config WHERE key = $1")
+            sqlx::query_scalar("SELECT value FROM site_config WHERE key = $1 AND tenant_id = '0193a5a0-0001-7000-8000-000000000001'")
                 .bind(moderation::WORKFLOWS_KEY)
                 .fetch_one(target.pool())
                 .await
                 .expect("the workflows variable landed");
         let workflows = moderation::parse_workflows(&value).expect("parses as workflows");
-        assert!(
-            workflows.iter().any(|w| w.id == workflow_id),
-            "the workflow survived the roundtrip: {value}"
+        let original = review_workflow_json(&workflow_id);
+        let kept = workflows
+            .iter()
+            .find(|w| w.id == workflow_id)
+            .unwrap_or_else(|| panic!("the workflow survived the roundtrip: {value}"));
+        assert_eq!(
+            serde_json::to_value(kept).expect("serialize"),
+            serde_json::to_value(
+                moderation::parse_workflows(&json!({ "workflows": [original] })).expect("parse")[0]
+                    .clone()
+            )
+            .expect("serialize"),
+            "the workflow came through the roundtrip unchanged"
         );
 
         let settings: serde_json::Value =
@@ -1389,5 +1404,149 @@ fn a_stage_move_with_a_forward_draft_is_refused_on_the_default_workflow() {
             .await
             .unwrap();
         assert_eq!(stage_id, LIVE_STAGE_ID, "the item did not move");
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Edge cases of the status mapping, the list and the import
+// ---------------------------------------------------------------------------
+
+/// A two state workflow whose published state is not called `published`.
+fn live_workflow_json(id: &str) -> serde_json::Value {
+    json!({
+        "id": id,
+        "label": "Live",
+        "default_state": "draft",
+        "states": [
+            {"id": "draft", "label": "Draft", "published": false, "default_revision": false},
+            {"id": "live", "label": "Live", "published": true, "default_revision": true},
+        ],
+        "transitions": [
+            {"id": "create_draft", "label": "Create Draft", "from": ["draft"], "to": "draft"},
+            {"id": "go_live", "label": "Go live", "from": ["draft"], "to": "live"},
+            {"id": "unpublish", "label": "Unpublish", "from": ["live"], "to": "draft"},
+        ],
+    })
+}
+
+#[test]
+fn a_status_zero_save_falls_back_to_the_default_state_when_no_archive_is_reachable() {
+    run_test(async {
+        let app = shared_app().await;
+        site_wide().await;
+        let wf = format!("nr_{}", unique());
+        let ty = format!("b301_nr_{}", unique());
+        let mut workflow = live_workflow_json(&wf);
+        workflow["states"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"id": "archived", "label": "Archived", "published": false, "default_revision": true}));
+        workflow["transitions"].as_array_mut().unwrap().push(
+            json!({"id": "restore", "label": "Restore", "from": ["archived"], "to": "draft"}),
+        );
+        merge_workflow(app, workflow).await;
+        make_type(app, &ty, &wf).await;
+
+        let item = create(app, &ty, "No archive", &admin(), None)
+            .await
+            .expect("create");
+        moderate(app, item.id, &admin(), None, Some("live"))
+            .await
+            .expect("publish");
+        let mut unpublish = edit(None);
+        unpublish.status = Some(0);
+        app.state.items().invalidate(item.id);
+        app.state
+            .items()
+            .update_moderated(item.id, unpublish, None, &background())
+            .await
+            .expect("the reachable default state is used, not the unreachable archive");
+        assert_eq!(latest(app, item.id).await.1.as_deref(), Some("draft"));
+    });
+}
+
+#[test]
+fn the_moderated_list_reads_a_legacy_revision_by_its_workflow() {
+    run_test(async {
+        let app = shared_app().await;
+        site_wide().await;
+        let wf = format!("lv_{}", unique());
+        let ty = format!("b301_lv_{}", unique());
+        merge_workflow(app, live_workflow_json(&wf)).await;
+        make_type(app, &ty, &wf).await;
+
+        let item = create(app, &ty, "Legacy live", &admin(), None)
+            .await
+            .expect("create");
+        moderate(app, item.id, &admin(), None, Some("live"))
+            .await
+            .expect("publish");
+        // A newer published revision from before the type was moderated holds
+        // no state.
+        sqlx::query(
+            "INSERT INTO item_revision (id, item_id, author_id, title, status, fields, created, log) \
+             SELECT gen_random_uuid(), item_id, author_id, title, 1, fields, created + 5, 'legacy' \
+             FROM item_revision WHERE item_id = $1 ORDER BY created DESC LIMIT 1",
+        )
+            .bind(item.id)
+            .execute(&app.db)
+            .await
+            .unwrap();
+
+        let pairs = app
+            .state
+            .items()
+            .moderation_type_workflows()
+            .await
+            .expect("workflows");
+        let rows = Item::list_moderated_for_workflows(
+            &app.db,
+            &pairs,
+            &["live".to_string()],
+            None,
+            Some(&wf),
+            500,
+        )
+        .await
+        .expect("list");
+        assert!(
+            rows.iter().all(|r| r.id != item.id),
+            "a legacy published revision is published in its own workflow: {rows:?}"
+        );
+    });
+}
+
+#[test]
+fn one_import_may_turn_moderation_off_and_drop_the_workflow() {
+    run_test(async {
+        let app = shared_app().await;
+        site_wide().await;
+        let (ty, wf) = setup(app, "dropall").await;
+        let dir = TempConfigDir::new("dropall");
+        with_workflows_lock(&app.db, async {
+            let mut workflows = current_workflows(&app.db).await;
+            workflows.retain(|w| w.get("id").and_then(|v| v.as_str()) != Some(wf.as_str()));
+            dir.write(
+                "variable.dropall.yml",
+                &serde_yml::to_string(&json!({
+                    "key": moderation::WORKFLOWS_KEY,
+                    "value": { "workflows": workflows },
+                }))
+                .unwrap(),
+            );
+            dir.write(
+                &format!("item_type.{ty}.yml"),
+                &item_type_yaml(&ty, &wf).replace("moderation: true", "moderation: false"),
+            );
+            trovato_kernel::config_storage::yaml::import_config(
+                app.config_storage().as_ref(),
+                &app.db,
+                dir.path(),
+                false,
+            )
+            .await
+            .expect("the type no longer depends on the workflow it drops");
+        })
+        .await;
     });
 }

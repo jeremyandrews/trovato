@@ -220,8 +220,13 @@ impl ModerationWorkflow {
     /// holds every permission; the kernel's background principal acts for the
     /// site.
     pub fn may(&self, from: &str, to: &str, user: &UserContext) -> bool {
-        self.transition(from, to)
-            .is_some_and(|t| user.is_background() || user.can(&self.permission(&t.id)))
+        // Any transition between the two states may carry the grant, so two
+        // transitions with the same endpoints are each usable on their own.
+        self.transitions.iter().any(|t| {
+            t.to == to
+                && t.from.iter().any(|f| f == from)
+                && (user.is_background() || user.can(&self.permission(&t.id)))
+        })
     }
 
     /// The states `user` may move an item in state `from` to, in form order.
@@ -281,16 +286,6 @@ impl ModerationWorkflow {
         self.states
             .iter()
             .find(|s| s.published)
-            .map(|s| s.id.clone())
-    }
-
-    /// The first non-published, default-revision state, in workflow order,
-    /// whether or not `from` can reach it: [`Self::first_published_state`]'s
-    /// counterpart for a bare `status: 0` save from a published state.
-    pub fn first_archival_state(&self) -> Option<String> {
-        self.states
-            .iter()
-            .find(|s| !s.published && s.default_revision)
             .map(|s| s.id.clone())
     }
 
@@ -444,6 +439,13 @@ pub fn problems(value: &serde_json::Value) -> Vec<String> {
     let mut seen_state_flags: HashMap<String, (bool, bool)> = HashMap::new();
     let mut seen_workflow_ids = std::collections::HashSet::new();
     for workflow in &parsed.workflows {
+        if !valid_state_id(&workflow.id) {
+            problems.push(format!(
+                "workflow id '{}' must be at most 32 characters and match ^[a-z][a-z0-9_]*$ \
+                 (it is part of every transition permission name)",
+                workflow.id
+            ));
+        }
         if !seen_workflow_ids.insert(workflow.id.as_str()) {
             problems.push(format!("has two workflows named '{}'", workflow.id));
         }
@@ -500,6 +502,13 @@ pub fn problems(value: &serde_json::Value) -> Vec<String> {
             if !transition_ids.insert(t.id.as_str()) {
                 problems.push(format!(
                     "workflow '{}': has two transitions named '{}'",
+                    workflow.id, t.id
+                ));
+            }
+            if !valid_state_id(&t.id) {
+                problems.push(format!(
+                    "workflow '{}': transition id '{}' must be at most 32 characters and match \
+                     ^[a-z][a-z0-9_]*$ (it is part of the permission name)",
                     workflow.id, t.id
                 ));
             }
@@ -693,12 +702,29 @@ mod tests {
     }
 
     #[test]
-    fn the_seeded_json_parses_to_the_builtin_workflow() {
-        let value = json!({
-            "workflows": [builtin_editorial()],
+    fn either_of_two_transitions_with_the_same_endpoints_grants_the_move() {
+        let mut w = builtin_editorial();
+        w.transitions.push(Transition {
+            id: "also_publish".to_string(),
+            label: "Also publish".to_string(),
+            from: vec!["draft".to_string()],
+            to: "published".to_string(),
         });
-        let parsed = parse(&value).unwrap();
-        assert_eq!(parsed.workflows, vec![builtin_editorial()]);
+        let user = holding(EDITORIAL, &["also_publish"]);
+        assert!(w.may("draft", "published", &user));
+    }
+
+    #[test]
+    fn problems_refuses_ids_that_make_ambiguous_or_oversized_permissions() {
+        let mut w = builtin_editorial();
+        w.id = "a transition b".to_string();
+        assert!(!problems(&json!({"workflows": [w]})).is_empty());
+        let mut w = builtin_editorial();
+        w.transitions[0].id = "t".repeat(256);
+        assert!(!problems(&json!({"workflows": [w]})).is_empty());
+        let mut w = builtin_editorial();
+        w.transitions[0].id = "b transition c".to_string();
+        assert!(!problems(&json!({"workflows": [w]})).is_empty());
     }
 
     #[test]

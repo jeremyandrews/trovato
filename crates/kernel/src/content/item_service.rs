@@ -1288,24 +1288,41 @@ impl ItemService {
         Ok(moderation::all_stored(value.as_ref()))
     }
 
-    /// The resolved workflow of every moderated type, deduplicated by
+    /// The resolved workflow of every moderated type, as `(type, workflow)`
+    /// pairs: one read of the types and one of the variable, each workflow
+    /// parsed once however many types share it. What the moderated list and
+    /// the dashboard build from, so a request never reads per result type.
+    pub async fn moderation_type_workflows(&self) -> Result<Vec<(String, ModerationWorkflow)>> {
+        let types = crate::models::ItemType::list(&self.inner.pool).await?;
+        let value = SiteConfig::get(&self.inner.pool, moderation::WORKFLOWS_KEY).await?;
+        let mut by_id: std::collections::HashMap<String, ModerationWorkflow> =
+            std::collections::HashMap::new();
+        let mut pairs = Vec::new();
+        for t in types
+            .iter()
+            .filter(|t| moderation::is_moderated(&t.settings))
+        {
+            let id = moderation::workflow_of(&t.settings);
+            let workflow = by_id
+                .entry(id.clone())
+                .or_insert_with(|| moderation::resolve(value.as_ref(), &id))
+                .clone();
+            pairs.push((t.type_name.clone(), workflow));
+        }
+        Ok(pairs)
+    }
+
+    /// The distinct workflows [`Self::moderation_type_workflows`] finds, by
     /// workflow id: what the moderated content list's filter and the
     /// dashboard's review panel draw their states from, so a site with more
     /// than one workflow in use sees every one of its non-published states.
     pub async fn moderation_workflows_in_use(&self) -> Result<Vec<ModerationWorkflow>> {
-        let types = crate::models::ItemType::list(&self.inner.pool).await?;
-        let mut ids: Vec<String> = types
-            .iter()
-            .filter(|t| moderation::is_moderated(&t.settings))
-            .map(|t| moderation::workflow_of(&t.settings))
-            .collect();
-        ids.sort_unstable();
-        ids.dedup();
-        let value = SiteConfig::get(&self.inner.pool, moderation::WORKFLOWS_KEY).await?;
-        Ok(ids
-            .iter()
-            .map(|id| moderation::resolve(value.as_ref(), id))
-            .collect())
+        let mut by_id: std::collections::BTreeMap<String, ModerationWorkflow> =
+            std::collections::BTreeMap::new();
+        for (_, workflow) in self.moderation_type_workflows().await? {
+            by_id.entry(workflow.id.clone()).or_insert(workflow);
+        }
+        Ok(by_id.into_values().collect())
     }
 
     /// The moderation state of `item`: the state of its latest revision
@@ -1336,6 +1353,19 @@ impl ItemService {
         item: &Item,
         stage: Option<Uuid>,
     ) -> Result<Option<(String, Item)>> {
+        Ok(self
+            .load_for_moderation_with_workflow(item, stage)
+            .await?
+            .map(|(state, working, _)| (state, working)))
+    }
+
+    /// [`Self::load_for_moderation`] together with the workflow that read the
+    /// state, so a form labels and offers targets from the same snapshot.
+    pub async fn load_for_moderation_with_workflow(
+        &self,
+        item: &Item,
+        stage: Option<Uuid>,
+    ) -> Result<Option<(String, Item, ModerationWorkflow)>> {
         let Some(workflow) = self.moderation_workflow(&item.item_type).await else {
             return Ok(None);
         };
@@ -1349,7 +1379,7 @@ impl ItemService {
             working.title = latest.title;
             working.fields = latest.fields;
         }
-        Ok(Some((state, working)))
+        Ok(Some((state, working, workflow)))
     }
 
     /// The latest revision of `item` when it is a draft ahead of the published
@@ -2200,7 +2230,6 @@ impl ItemService {
                 } else if workflow.is_published(&from) {
                     workflow
                         .first_archival_target(&from)
-                        .or_else(|| workflow.first_archival_state())
                         .unwrap_or_else(|| workflow.default_state.clone())
                 } else {
                     workflow.default_state.clone()
