@@ -2584,7 +2584,7 @@ impl ItemService {
                 status,
                 input.fields,
                 input.log.as_deref(),
-                moderated_state,
+                moderated_state.as_deref(),
                 base,
                 locked.as_ref(),
             )
