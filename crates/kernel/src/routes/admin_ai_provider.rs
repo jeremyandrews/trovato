@@ -5,7 +5,7 @@
 //! list's Test buttons belong to.
 
 use super::flash;
-use axum::extract::{Path, State};
+use axum::extract::{FromRequest, Path, Request, State};
 use axum::response::{IntoResponse, Json, Redirect, Response};
 use axum::routing::{get, post};
 use axum::{Form, Router};
@@ -466,52 +466,69 @@ async fn list_providers(State(state): State<AppState>, session: Session) -> Resp
 ///
 /// POST /admin/system/ai-providers/{id}/test
 ///
-/// Returns JSON in all cases (success, auth failure, CSRF failure).
+/// Returns JSON in all cases (success, auth failure, CSRF failure, a body
+/// the form extractor itself rejects): `Form` is taken out by hand so a
+/// rejection (the client sent `multipart/form-data`, say) answers in the
+/// same JSON shape as every other failure here, rather than axum's plain
+/// text rejection body.
 async fn test_provider(
     State(state): State<AppState>,
     session: Session,
     Path(provider_id): Path<String>,
-    Form(pairs): Form<Vec<(String, String)>>,
+    request: Request,
 ) -> Response {
-    let posted = PostedForm(pairs);
     let user = match require_permission_json(&state, &session, "configure ai").await {
         Ok(user) => user,
         Err(refusal) => return refusal.into_response(),
     };
+    let pairs = match Form::<Vec<(String, String)>>::from_request(request, &state).await {
+        Ok(Form(pairs)) => pairs,
+        Err(rejection) => {
+            // Keep the rejection's status (415, 413, 422); only its body changes.
+            let mut response = Json(serde_json::json!({
+                "success": false,
+                "code": "invalid_request",
+                "message": "Invalid request.",
+                "latency_ms": 0
+            }))
+            .into_response();
+            *response.status_mut() = rejection.status();
+            return response;
+        }
+    };
+    let posted = PostedForm(pairs);
     let Ok(form_state) =
         admin_form::check(&state, &session, &user, &posted, TEST_FORM_ID, Vec::new()).await
     else {
-        return Json(serde_json::json!({
-            "success": false,
-            "message": "CSRF validation failed.",
-            "latency_ms": 0
-        }))
-        .into_response();
+        return test_reply(&session, false, "CSRF validation failed.", 0).await;
     };
 
     let config = match state.ai_providers().get_provider(&provider_id).await {
         Ok(Some(c)) => c,
-        Ok(None) => {
-            return Json(serde_json::json!({
-                "success": false,
-                "message": "Provider not found.",
-                "latency_ms": 0
-            }))
-            .into_response();
-        }
+        Ok(None) => return test_reply(&session, false, "Provider not found.", 0).await,
         Err(e) => {
-            return Json(serde_json::json!({
-                "success": false,
-                "message": format!("Failed to load provider: {e}"),
-                "latency_ms": 0
-            }))
-            .into_response();
+            let message = format!("Failed to load provider: {e}");
+            return test_reply(&session, false, &message, 0).await;
         }
     };
 
     let result = state.ai_providers().test_connection(&config).await;
     admin_form::submitted(&state, &user, &form_state, &posted).await;
-    Json(result).into_response()
+    test_reply(&session, result.success, &result.message, result.latency_ms).await
+}
+
+/// The Test route's JSON answer, with `csrf_token`: a fresh token for the
+/// list's one test form. Checking a form's token spends it, and the script
+/// posts that same form again for the next provider, so every answer hands
+/// the next click a token that verifies.
+async fn test_reply(session: &Session, success: bool, message: &str, latency_ms: u64) -> Response {
+    Json(serde_json::json!({
+        "success": success,
+        "message": message,
+        "latency_ms": latency_ms,
+        "csrf_token": crate::form::generate_csrf_token(session).await,
+    }))
+    .into_response()
 }
 
 /// Save default provider assignments.

@@ -25,6 +25,7 @@
 # admin_record_view_test, which builds its own TestApp the same way, until a
 # CI run measures it. tenant_isolation_test (B458, with BG4f's part 4 cases)
 # is from 47453936835, where the drift gate found it unlisted.
+# ai_provider_test_connection_test (B300) is estimated from its 4.4 s local run, twice, until a CI run measures it.
 # Every target in the tree at that run is listed; a later one runs at
 # @default. field_index_test is from 46748047179 alone: B396 seeds its fixture
 # once per run instead of once per test, which took it from 146 to 174 s to 71.
@@ -87,6 +88,7 @@ trovato-kernel::admin_translation_test 4.0
 trovato-kernel::ai_assistant_test 13.2
 trovato-kernel::ai_background_principal_test 0.9
 trovato-kernel::ai_cost_pricing_test 3.4
+trovato-kernel::ai_provider_test_connection_test 8.0
 trovato-kernel::ai_send_path_test 4.5
 trovato-kernel::ai_usage_budget_test 6.7
 trovato-kernel::alias_resolution_test 3.5
@@ -251,7 +253,7 @@ trovato-kernel::plugin_permissions_test 3.8
 trovato-kernel::plugin_query_test 3.6
 trovato-kernel::plugin_queue_v2_test 61.5
 trovato-kernel::plugin_surfaces_test 0.2
-trovato-kernel::plugin_test 13.2
+trovato-kernel::plugin_test 27.9
 trovato-kernel::plugin_view_render_test 1.3
 trovato-kernel::plugin_write_seam_test 6.2
 trovato-kernel::promote_test 3.8
