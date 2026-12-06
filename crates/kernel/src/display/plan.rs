@@ -8,7 +8,8 @@
 //! nor by anything this module calls: the item page dispatches it once,
 //! before the plan runs, and nothing else ever does.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::Arc;
 
 use serde::Serialize;
 use serde_json::{Map, Value};
@@ -159,8 +160,10 @@ pub struct Context {
     pub tenant: Uuid,
     /// The theme drawing it.
     pub theme: String,
-    /// The theme's settings version.
-    pub theme_settings_version: String,
+    /// The theme's resolved settings, shared, not copied: read only when a
+    /// fragment cache key is asked for ([`cache_key`]).
+    #[serde(skip)]
+    pub theme_settings: Option<Arc<crate::theme::settings::ThemeSettings>>,
     /// The stage the item is read from.
     pub stage: Option<Uuid>,
     /// The heading level of the place the lens is drawn (1 on an item page,
@@ -193,12 +196,25 @@ pub struct DisplayInput<'a> {
 /// no value, or a value its look cannot draw, is in it with nothing to draw.
 pub fn plan_display(input: &DisplayInput<'_>) -> DisplayTree {
     let lens = plan_lens(input);
-    let cache_key = cache_key(input);
-    let cache_tags = vec![lens_tag(&input.item.item_type, &input.lens.lens)];
+    let mut tags = BTreeSet::new();
+    collect_tags(&lens, &mut tags);
     DisplayTree {
         lens,
-        cache_key,
-        cache_tags,
+        cache_tags: tags.into_iter().collect(),
+    }
+}
+
+/// The lens tag of `node` and of every lens nested in it.
+fn collect_tags(node: &LensNode, tags: &mut BTreeSet<String>) {
+    tags.insert(lens_tag(&node.item_type, &node.lens));
+    for field in node.fields() {
+        if let Prepared::Targets { targets } = &field.values {
+            for target in targets {
+                if let Target::Lens { node } = target {
+                    collect_tags(node, tags);
+                }
+            }
+        }
     }
 }
 
@@ -673,19 +689,28 @@ fn prepare_sections(sections: &[Value]) -> Vec<Section> {
         .collect()
 }
 
-/// A key over every input the plan read: the item and its fields, the lens
-/// configuration and its version, the visibility, the locale, the loaded
-/// data the item's fields name, the path and the context (tenant, theme,
-/// theme settings version, stage, heading level). Two inputs that agree on
-/// all of it plan the same tree.
-fn cache_key(input: &DisplayInput<'_>) -> String {
+/// A key over every input the plan reads, for a fragment cache: the item
+/// and its fields, the lens configuration and its version, the visibility,
+/// the locale, the loaded data the item's fields name, the path, the
+/// context (tenant, theme, theme settings, stage, heading level) and the
+/// text formats the plan filters text through. Two inputs that agree on all
+/// of it plan the same tree. Computed only when asked for: the plan itself
+/// never builds it.
+pub fn cache_key(input: &DisplayInput<'_>) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(cache_key_material(input).to_string().as_bytes());
+    hex::encode(hasher.finalize())
+}
+
+/// What [`cache_key`] hashes.
+pub(crate) fn cache_key_material(input: &DisplayInput<'_>) -> Value {
     fn sorted<K: Ord + Serialize + Clone, V: Serialize + Clone>(
         map: impl Iterator<Item = (K, V)>,
     ) -> BTreeMap<K, V> {
         map.collect()
     }
     let support = input.support;
-    let key = serde_json::json!({
+    serde_json::json!({
         "item": input.item,
         "lens": {
             "name": input.lens.lens,
@@ -697,14 +722,13 @@ fn cache_key(input: &DisplayInput<'_>) -> String {
         "locale": input.locale,
         "path": input.path,
         "context": input.context,
+        "theme_settings": input.context.theme_settings.as_deref(),
+        "text_formats": &*crate::content::text_format::all(),
         "files": sorted(support.files.iter().map(|(k, v)| (*k, v.clone()))),
         "references": sorted(support.references.iter().map(|(k, v)| (k.clone(), v.clone()))),
         "items": sorted(support.items.iter().map(|(k, v)| (*k, v.clone()))),
         "lenses": sorted(support.lenses.iter().map(|((t, l), v)| (format!("{t}.{l}"), (v.version, v.config.clone())))),
         "link_aliases": sorted(support.link_aliases.iter().map(|(k, v)| (k.clone(), v.clone()))),
         "page_builder": sorted(support.page_builder.iter().map(|(k, v)| (k.clone(), v.clone()))),
-    });
-    let mut hasher = Sha256::new();
-    hasher.update(key.to_string().as_bytes());
-    hex::encode(hasher.finalize())
+    })
 }

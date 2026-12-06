@@ -718,9 +718,10 @@ fn check_templates_parse(files: &[(PathBuf, Option<String>)]) -> Result<(), Temp
 /// ([`crate::display::lint`]): a display template (`lens/`, `looks/`,
 /// `spreads/`) that prints anything but the tree's `html` or the sanitised
 /// plugin fragment unescaped is disabled with an error naming its file and
-/// line, and the page falls back to the next suggestion. Never a failed
-/// start. Any other template, and one that cannot be read (which the parse
-/// check reports), passes.
+/// line; so is one that does not parse. The template of that name it
+/// overrides is loaded in its place, or, with none, the page falls back to
+/// the next suggestion. Never a failed start. Any other template, and one
+/// that cannot be read (which the parse check reports), passes.
 fn lint_display_template(path: &Path, name: Option<&str>) -> bool {
     if !name.is_some_and(crate::display::lint::applies_to) {
         return true;
@@ -728,6 +729,15 @@ fn lint_display_template(path: &Path, name: Option<&str>) -> bool {
     let Ok(source) = std::fs::read_to_string(path) else {
         return true;
     };
+    let name = name.unwrap_or_default();
+    if let Err(e) = tera::Template::new(name, Some(path.display().to_string()), &source) {
+        tracing::error!(
+            template = %path.display(),
+            error = %tera_error_text(&e),
+            "display template does not parse; disabled"
+        );
+        return false;
+    }
     let problems = crate::display::lint::check(&source);
     if problems.is_empty() {
         return true;
@@ -879,24 +889,37 @@ impl ThemeEngine {
         // at construction time, and the whole engine falls back to empty, so
         // the site silently renders untemplated. One instance, names resolved
         // across all roots, is what makes an overlay usable at all.
-        let mut by_name: std::collections::HashMap<String, PathBuf> =
+        let mut by_name: std::collections::HashMap<String, Vec<PathBuf>> =
             std::collections::HashMap::new();
         let mut order: Vec<String> = Vec::new();
 
         for dir in template_dirs {
             for (path, name) in Self::collect_templates(dir) {
                 // A later root replaces an earlier template of the same name,
-                // which is how an app overrides a kernel template.
-                if by_name.insert(name.clone(), path).is_none() {
+                // which is how an app overrides a kernel template. Every
+                // candidate is kept, latest last.
+                let candidates = by_name.entry(name.clone()).or_default();
+                if candidates.is_empty() {
                     order.push(name);
                 }
+                candidates.push(path);
             }
         }
 
+        // The latest candidate of each name, except that a display template
+        // the lint refuses, or that does not parse, gives way to the one it
+        // overrides: a broken override never removes the stock template, and
+        // never stops a start.
         let files: Vec<(PathBuf, Option<String>)> = order
             .into_iter()
-            .filter_map(|name| by_name.get(&name).map(|p| (p.clone(), Some(name))))
-            .filter(|(path, name)| lint_display_template(path, name.as_deref()))
+            .filter_map(|name| {
+                let candidates = by_name.get(&name)?;
+                candidates
+                    .iter()
+                    .rev()
+                    .find(|path| lint_display_template(path, Some(&name)))
+                    .map(|path| (path.clone(), Some(name)))
+            })
             .collect();
 
         // A syntax error is named with its file and Tera's message (B138).
@@ -2995,6 +3018,33 @@ mod tests {
             .render("elements/item.html", &tera::Context::new())
             .expect("renders");
         assert_eq!(rendered, "APP", "the later root must win");
+
+        std::fs::remove_dir_all(&kernel).ok();
+        std::fs::remove_dir_all(&app).ok();
+    }
+
+    /// A display override the lint refuses, or that does not parse, gives
+    /// way to the stock template it overrides, and the engine still builds.
+    #[test]
+    fn a_broken_display_override_falls_back_to_the_stock_template() {
+        let kernel = scratch_root("kernel_lens_fallback");
+        let app = scratch_root("app_lens_fallback");
+
+        write_template(&kernel, "lens/full.html", "STOCK");
+        write_template(&app, "lens/full.html", "{{ item.title | safe }}");
+        write_template(&app, "lens/full--x.html", "{% if %}broken");
+
+        let engine = ThemeEngine::new(&[kernel.clone(), app.clone()], None, Default::default())
+            .expect("a broken display override never stops a start");
+        let rendered = engine
+            .tera
+            .render("lens/full.html", &tera::Context::new())
+            .expect("the stock template is still there");
+        assert_eq!(rendered, "STOCK");
+        assert!(
+            engine.tera.get_template("lens/full--x.html").is_err(),
+            "the override that does not parse is not loaded"
+        );
 
         std::fs::remove_dir_all(&kernel).ok();
         std::fs::remove_dir_all(&app).ok();

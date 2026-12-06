@@ -31,9 +31,10 @@
 //!
 //! Each item is saved through config import with a fixed id and creation
 //! time, so the snapshots name the same things on every run. The snapshot is
-//! the item template's `<article>`, the part the item renderer draws; the
-//! page around it (menus, the admin toolbar, the comment form) is not the
-//! renderer's and carries per run values.
+//! the item template's `<article>`, the part the item renderer draws, after
+//! the page builder stylesheets the page head lists (their order is the
+//! renderer's too); the rest of the page (menus, the admin toolbar, the
+//! comment form) is not the renderer's and carries per run values.
 //!
 //! `UPDATE_PARITY_SNAPSHOTS=1` rewrites the snapshots. Without it a changed
 //! byte fails the test, naming the snapshot.
@@ -238,7 +239,26 @@ fn snapshot_text(status: StatusCode, html: &str, files: &[(String, String)]) -> 
         let escaped = url.replace('/', "&#x2F;");
         body = body.replace(&escaped, label).replace(url.as_str(), label);
     }
-    format!("status: {}\n{body}\n", status.as_u16())
+    // The stylesheets the page builder fields declared, in the order the
+    // page head lists them: the item renderer decides that order too. The
+    // site and theme sheets, which carry the release and a theme hash, are
+    // not the renderer's.
+    let sheets: Vec<&str> = html
+        .lines()
+        .map(str::trim)
+        .filter(|line| line.starts_with("<link rel=\"stylesheet\""))
+        .filter(|line| {
+            !line.contains("?v=")
+                && !line.contains("&#x2F;_theme&#x2F;")
+                && !line.contains("\"/_theme/")
+        })
+        .collect();
+    let sheets = if sheets.is_empty() {
+        String::new()
+    } else {
+        format!("stylesheets:\n{}\n", sheets.join("\n"))
+    };
+    format!("status: {}\n{sheets}{body}\n", status.as_u16())
 }
 
 /// Compare `actual` with the golden snapshot `name`, or write it when

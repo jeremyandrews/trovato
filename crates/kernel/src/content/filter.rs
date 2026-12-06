@@ -859,7 +859,7 @@ static DISPLAY_BUILDER: std::sync::LazyLock<ammonia::Builder<'static>> =
         ]);
         builder.add_generic_attributes(DISPLAY_ARIA.iter().copied());
         builder.generic_attribute_prefixes(["data-"].into_iter().collect());
-        builder.id_prefix(Some("display-"));
+        builder.id_prefix(Some(DISPLAY_ID_PREFIX));
         builder.attribute_filter(|_element, attribute, value| match attribute {
             "rel" => {
                 let kept: Vec<&str> = value
@@ -879,10 +879,35 @@ static DISPLAY_BUILDER: std::sync::LazyLock<ammonia::Builder<'static>> =
             "tabindex" => {
                 matches!(value.trim(), "0" | "-1").then(|| value.trim().to_string().into())
             }
+            // Every id is prefixed, so whatever names one is too: a control
+            // and the panel it names still match after cleaning.
+            "aria-controls" | "aria-labelledby" | "aria-describedby" => Some(
+                value
+                    .split_whitespace()
+                    .map(display_id)
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .into(),
+            ),
+            "href" if value.len() > 1 && value.starts_with('#') => {
+                Some(format!("#{}", display_id(&value[1..])).into())
+            }
             _ => Some(value.into()),
         });
         builder
     });
+
+/// The prefix [`Policy::Display`] gives every `id`.
+const DISPLAY_ID_PREFIX: &str = "display-";
+
+/// `id` as [`Policy::Display`] leaves it: prefixed, once.
+fn display_id(id: &str) -> String {
+    if id.starts_with(DISPLAY_ID_PREFIX) {
+        id.to_string()
+    } else {
+        format!("{DISPLAY_ID_PREFIX}{id}")
+    }
+}
 
 /// [`Policy::Markdown`].
 ///

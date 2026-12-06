@@ -157,4 +157,18 @@ mod tests {
         let out = sanitize(r#"<iframe src="https://example.com/x"></iframe><p>y</p>"#);
         assert_eq!(out, "<p>y</p>");
     }
+
+    #[test]
+    fn a_control_still_names_its_panel_after_cleaning() {
+        let out = sanitize(
+            r##"<button type="button" aria-controls="panel" aria-describedby="hint display-note">Open</button><div id="panel">P</div><p id="hint">H</p><a href="#panel">to panel</a>"##,
+        );
+        assert!(out.contains(r#"aria-controls="display-panel""#), "{out}");
+        assert!(
+            out.contains(r#"aria-describedby="display-hint display-note""#),
+            "{out}"
+        );
+        assert!(out.contains(r#"<div id="display-panel">"#), "{out}");
+        assert!(out.contains(r##"<a href="#display-panel""##), "{out}");
+    }
 }

@@ -154,16 +154,21 @@ pub(crate) async fn render_preview(
     fields: &Map<String, Value>,
     page_path: &str,
 ) -> String {
+    let fields = Value::Object(fields.clone());
+    let language = state.default_language();
     let fields_html = super::item::render_item_fields(
         state,
         user,
-        None,
-        &content_type.machine_name,
-        &Value::Object(fields.clone()),
-        &content_type.fields,
-        &state.default_language(),
-        title,
-        None,
+        crate::display::load::Request {
+            id: None,
+            item_type: &content_type.machine_name,
+            title,
+            fields: &fields,
+            definitions: &content_type.fields,
+            lens: crate::display::lens::FULL,
+            language: &language,
+            stage: None,
+        },
     )
     .await
     .tree

@@ -891,54 +891,19 @@ async fn view_item(
 /// Render an item's fields as its page shows them, through the display plan
 /// and the `full` lens ([`crate::display::load::render`]): the fields in the
 /// lens's order (the type's field order unless a lens configuration says
-/// otherwise), each through its look.
+/// otherwise), each through its look, after resolving what its File and
+/// RecordReference fields point at for `viewer` ([`resolve_page`]).
 ///
-/// One body for the item page and the revision and form previews, so a past
-/// revision is shown exactly as it would have been. The caller hands in
-/// fields already cut to what the viewer may see. `id` is the item's id,
-/// `None` for an unsaved item. `language` is the language the page is
-/// rendered in: a Link to an item is shown at that language's alias when the
-/// target has one. `title` is the item's title, an image's alt text when
-/// its file record has none. `page` is what the File and RecordReference
-/// fields point at that `viewer` may see ([`resolve_page`]), when the caller
-/// has already resolved it; `None` resolves it here, and only when such a
-/// field has a value.
-#[allow(clippy::too_many_arguments)] // Each is one fact of the item drawn; a struct would only rename them.
+/// The revision pages and the form preview draw through this, so a past
+/// revision or an unsaved edit is shown exactly as the item page would show
+/// it. The caller hands in fields already cut to what the viewer may see.
 pub(crate) async fn render_item_fields(
     state: &AppState,
     viewer: &UserContext,
-    id: Option<Uuid>,
-    item_type: &str,
-    fields: &serde_json::Value,
-    content_type_fields: &[trovato_sdk::types::FieldDefinition],
-    language: &str,
-    title: &str,
-    page: Option<&PageResolution>,
+    request: crate::display::load::Request<'_>,
 ) -> crate::display::load::Rendered {
-    let resolved;
-    let page = match page {
-        Some(page) => page,
-        None => {
-            resolved = resolve_page(state, viewer, fields, content_type_fields).await;
-            &resolved
-        }
-    };
-    crate::display::load::render(
-        state,
-        viewer,
-        crate::display::load::Request {
-            id,
-            item_type,
-            title,
-            fields,
-            definitions: content_type_fields,
-            lens: crate::display::lens::FULL,
-            language,
-            stage: None,
-        },
-        page,
-    )
-    .await
+    let page = resolve_page(state, viewer, request.fields, request.definitions).await;
+    crate::display::load::render(state, viewer, request, &page).await
 }
 
 /// Every file a page's File fields name that its viewer may be served, keyed
@@ -2468,13 +2433,16 @@ async fn preview_revision(
     } = render_item_fields(
         &state,
         &viewer,
-        Some(item.id),
-        &item.item_type,
-        &revision.fields,
-        &content_type_fields,
-        &item.language,
-        &revision.title,
-        None,
+        crate::display::load::Request {
+            id: Some(item.id),
+            item_type: &item.item_type,
+            title: &revision.title,
+            fields: &revision.fields,
+            definitions: &content_type_fields,
+            lens: crate::display::lens::FULL,
+            language: &item.language,
+            stage: None,
+        },
     )
     .await;
     let fields_html = tree.lens.html();
@@ -2566,13 +2534,16 @@ async fn latest_version(
     } = render_item_fields(
         &state,
         &viewer,
-        Some(item.id),
-        &item.item_type,
-        &revision.fields,
-        &content_type_fields,
-        &item.language,
-        &revision.title,
-        None,
+        crate::display::load::Request {
+            id: Some(item.id),
+            item_type: &item.item_type,
+            title: &revision.title,
+            fields: &revision.fields,
+            definitions: &content_type_fields,
+            lens: crate::display::lens::FULL,
+            language: &item.language,
+            stage: None,
+        },
     )
     .await;
     let fields_html = tree.lens.html();

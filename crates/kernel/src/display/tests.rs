@@ -325,11 +325,74 @@ fn the_plan_is_deterministic_and_its_key_covers_its_inputs() {
     let second = plan(&one, &lens, &Support::default());
     assert_eq!(first, second);
     let two = item(Uuid::nil(), "t", json!({ "a": 2 }), defs);
-    assert_ne!(
-        first.cache_key,
-        plan(&two, &lens, &Support::default()).cache_key
-    );
+    let key = |item: &ItemData| {
+        let visibility = FieldVisibility::of_filtered(&item.fields);
+        let context = Context::default();
+        let support = Support::default();
+        plan::cache_key(&DisplayInput {
+            item,
+            lens: &lens,
+            visibility: &visibility,
+            locale: "en",
+            support: &support,
+            context: &context,
+            path: TraversalPath::starting_at(item.id),
+        })
+    };
+    assert_eq!(key(&one), key(&one));
+    assert_ne!(key(&one), key(&two));
     assert_eq!(first.cache_tags, ["lens:t.full"]);
+}
+
+#[test]
+fn the_key_covers_the_text_formats_the_plan_filters_through() {
+    let defs = vec![FieldDefinition::new("a", FieldType::TextLong)];
+    let one = item(
+        Uuid::nil(),
+        "t",
+        json!({ "a": { "value": "x", "format": "filtered_html" } }),
+        defs.clone(),
+    );
+    let lens = ResolvedLens::generated(lens::FULL, &defs);
+    let visibility = FieldVisibility::of_filtered(&one.fields);
+    let context = Context::default();
+    let support = Support::default();
+    let material = plan::cache_key_material(&DisplayInput {
+        item: &one,
+        lens: &lens,
+        visibility: &visibility,
+        locale: "en",
+        support: &support,
+        context: &context,
+        path: TraversalPath::starting_at(one.id),
+    });
+    assert_eq!(
+        material["text_formats"],
+        serde_json::to_value(&*crate::content::text_format::all()).unwrap()
+    );
+}
+
+#[test]
+fn a_nested_lens_adds_its_own_tag() {
+    let a = Uuid::now_v7();
+    let b = Uuid::now_v7();
+    let (_, config, mut support) = chain(&[a, b]);
+    // B is of another type, drawn through that type's own `full`.
+    let b_item = support.items.get_mut(&b).unwrap();
+    b_item.item_type = "other".into();
+    let other = support.lenses[&("node".to_string(), lens::FULL.to_string())].clone();
+    support
+        .lenses
+        .insert(("other".into(), lens::FULL.into()), other);
+    let lens = ResolvedLens {
+        lens: lens::FULL.into(),
+        config,
+        generated: false,
+        version: 1,
+    };
+    let root = support.items[&a].clone();
+    let tree = plan(&root, &lens, &support);
+    assert_eq!(tree.cache_tags, ["lens:node.full", "lens:other.full"]);
 }
 
 #[test]
@@ -445,4 +508,49 @@ fn an_unsaved_item_is_the_root_of_its_path() {
     assert_eq!(path.depth(), 0);
     let below = path.enter(super::plan::Step::Item(Uuid::nil()));
     assert_eq!(below.depth(), 1);
+}
+
+#[test]
+fn a_label_only_target_is_not_expanded() {
+    let lens_target = Uuid::now_v7();
+    let label_target = Uuid::now_v7();
+    let defs = vec![
+        FieldDefinition::new("deep", FieldType::RecordReference("node".into())),
+        FieldDefinition::new("shallow", FieldType::RecordReference("node".into())),
+    ];
+    let config: LensConfig = serde_json::from_value(json!({
+        "fields": [
+            { "field": "deep", "look": "reference_lens" },
+            { "field": "shallow", "look": "reference_label" }
+        ]
+    }))
+    .unwrap();
+    let resolved = ResolvedLens {
+        lens: lens::FULL.into(),
+        config,
+        generated: false,
+        version: 1,
+    };
+    let fields =
+        json!({ "deep": [lens_target.to_string()], "shallow": [label_target.to_string()] });
+    let wanted = load::targets_of(&resolved, &fields, &defs);
+    assert_eq!(
+        wanted,
+        [
+            load::Wanted {
+                id: lens_target,
+                lens: "full".into(),
+                through_lens: true
+            },
+            load::Wanted {
+                id: label_target,
+                lens: "full".into(),
+                through_lens: false
+            },
+        ]
+    );
+    // The generated default draws references through their template, so
+    // it loads nothing.
+    let generated = ResolvedLens::generated(lens::FULL, &defs);
+    assert!(load::targets_of(&generated, &fields, &defs).is_empty());
 }

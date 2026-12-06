@@ -19,11 +19,9 @@ use super::lens::{GroupKind, LabelPosition, Layout};
 pub struct DisplayTree {
     /// The lens node.
     pub lens: LensNode,
-    /// A key over every input the plan read, so a later fragment cache can
-    /// keep this tree's drawn HTML (`plan::cache_key`).
-    pub cache_key: String,
-    /// The edge cache tags the display configuration it used adds to a
-    /// response (`lens:<type>.<lens>`).
+    /// The edge cache tags of every lens configuration the tree was drawn
+    /// with (`lens:<type>.<lens>`), nested lenses included, sorted: a
+    /// change to any of them changes what this response shows.
     pub cache_tags: Vec<String>,
 }
 

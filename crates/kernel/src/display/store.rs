@@ -93,6 +93,27 @@ struct Row {
     changed: i64,
 }
 
+/// A stored row as this release reads it; `None`, with an error naming it,
+/// when its configuration no longer parses.
+fn parse(row: Row) -> Option<StoredLens> {
+    match serde_json::from_value::<LensConfig>(row.config) {
+        Ok(config) => Some(StoredLens {
+            item_type: row.item_type,
+            lens: row.lens,
+            config,
+            changed: row.changed,
+        }),
+        Err(e) => {
+            tracing::error!(
+                lens = %format!("lens.{}.{}", row.item_type, row.lens),
+                error = %e,
+                "stored lens configuration does not parse; disabled, the type draws its default"
+            );
+            None
+        }
+    }
+}
+
 /// Every stored configuration, by type and lens. A row whose configuration
 /// no longer parses is left out with an error naming it.
 pub async fn list(pool: &PgPool) -> Result<Vec<StoredLens>> {
@@ -102,33 +123,20 @@ pub async fn list(pool: &PgPool) -> Result<Vec<StoredLens>> {
     .fetch_all(pool)
     .await
     .context("failed to list lens configurations")?;
-    Ok(rows
-        .into_iter()
-        .filter_map(|row| match serde_json::from_value::<LensConfig>(row.config) {
-            Ok(config) => Some(StoredLens {
-                item_type: row.item_type,
-                lens: row.lens,
-                config,
-                changed: row.changed,
-            }),
-            Err(e) => {
-                tracing::error!(
-                    lens = %format!("lens.{}.{}", row.item_type, row.lens),
-                    error = %e,
-                    "stored lens configuration does not parse; disabled, the type draws its default"
-                );
-                None
-            }
-        })
-        .collect())
+    Ok(rows.into_iter().filter_map(parse).collect())
 }
 
-/// One stored configuration.
+/// One stored configuration, read by its key.
 pub async fn find(pool: &PgPool, item_type: &str, lens_name: &str) -> Result<Option<StoredLens>> {
-    Ok(list(pool)
-        .await?
-        .into_iter()
-        .find(|r| r.item_type == item_type && r.lens == lens_name))
+    let row: Option<Row> = sqlx::query_as(
+        "SELECT item_type, lens, config, changed FROM lens_config WHERE item_type = $1 AND lens = $2",
+    )
+    .bind(item_type)
+    .bind(lens_name)
+    .fetch_optional(pool)
+    .await
+    .context("failed to read the lens configuration")?;
+    Ok(row.and_then(parse))
 }
 
 /// Load the stored configurations into the registry. A database the

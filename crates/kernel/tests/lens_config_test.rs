@@ -242,3 +242,164 @@ fn a_stored_lens_that_no_longer_parses_is_disabled_and_the_default_draws() {
         );
     });
 }
+
+/// A chain of three types: `a` and `b` reference the next, `c` holds a file.
+const CHAIN_A: &str = "lens_cfg_chain_a";
+const CHAIN_B: &str = "lens_cfg_chain_b";
+const CHAIN_C: &str = "lens_cfg_chain_c";
+
+/// `name` with `fields`, removed with its items and lens when the test ends.
+async fn put_chain_type(app: &TestApp, name: &'static str, fields: Vec<FieldDefinition>) {
+    app.cleanup_content_type_on_exit(name);
+    let pool = app.db.clone();
+    common::defer_cleanup(move || async move {
+        let _ = sqlx::query("DELETE FROM item WHERE type = $1")
+            .bind(name)
+            .execute(&pool)
+            .await;
+        let _ = trovato_kernel::display::store::delete(&pool, name, "full").await;
+    });
+    let settings = serde_json::json!({ "fields": serde_json::to_value(fields).unwrap() });
+    app.state
+        .content_types()
+        .replace(name, "Lens chain", None, settings)
+        .await
+        .expect("create the content type");
+}
+
+/// A published item, deleted when the test ends.
+async fn put_chain_item(
+    app: &TestApp,
+    item_type: &str,
+    author_id: Uuid,
+    fields: serde_json::Value,
+) -> Item {
+    let item = Item::create(
+        &app.db,
+        CreateItem {
+            item_type: item_type.to_string(),
+            title: format!("{item_type} {}", Uuid::now_v7().simple()),
+            author_id,
+            status: Some(1),
+            promote: None,
+            sticky: None,
+            fields: Some(fields),
+            stage_id: None,
+            language: None,
+            log: None,
+        },
+    )
+    .await
+    .expect("create item");
+    let pool = app.db.clone();
+    let id = item.id;
+    common::defer_cleanup(move || async move {
+        let _ = Item::delete(&pool, id).await;
+    });
+    item
+}
+
+/// An item two references below the page, drawn through a lens, shows its
+/// file as on its own page: its files are resolved like the page's.
+#[test]
+fn a_file_two_lenses_down_is_drawn() {
+    run_test(async {
+        let app = shared_app().await;
+        put_chain_type(
+            app,
+            CHAIN_C,
+            vec![FieldDefinition::new("field_doc", FieldType::File).label("Doc")],
+        )
+        .await;
+        for (name, target) in [(CHAIN_B, CHAIN_C), (CHAIN_A, CHAIN_B)] {
+            put_chain_type(
+                app,
+                name,
+                vec![
+                    FieldDefinition::new("field_next", FieldType::RecordReference(target.into()))
+                        .label("Next"),
+                ],
+            )
+            .await;
+        }
+        let (author, _) = common::user_holding(app, "b478cc", &["access content"]).await;
+
+        let file = Uuid::now_v7();
+        let storage = app.state.config_storage().clone();
+        common::defer_cleanup(move || async move {
+            let _ = storage.delete("file", &file.to_string()).await;
+        });
+        app.state
+            .config_storage()
+            .save(&trovato_kernel::config_storage::ConfigEntity::File(
+                trovato_kernel::config_storage::ConfigFile {
+                    id: file,
+                    filename: "chain-guide.pdf".to_string(),
+                    filemime: "application/pdf".to_string(),
+                    alt_text: None,
+                    path: String::new(),
+                    data: Some(
+                        b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n1 0 obj<<>>endobj\ntrailer<<>>\n%%EOF\n"
+                            .to_vec(),
+                    ),
+                },
+            ))
+            .await
+            .expect("save the file");
+
+        // Saved as a config set saves it, which records the file it names.
+        let c_id = Uuid::now_v7();
+        let pool = app.db.clone();
+        common::defer_cleanup(move || async move {
+            let _ = Item::delete(&pool, c_id).await;
+        });
+        app.state
+            .config_storage()
+            .save(&trovato_kernel::config_storage::ConfigEntity::Item(
+                trovato_kernel::config_storage::ConfigItem {
+                    id: c_id,
+                    item_type: CHAIN_C.to_string(),
+                    title: "Chain end".to_string(),
+                    language: "en".to_string(),
+                    status: 1,
+                    fields: serde_json::json!({ "field_doc": file.to_string() }),
+                    promote: false,
+                    sticky: false,
+                    created: 1_773_480_413,
+                    changed: 1_773_480_413,
+                },
+            ))
+            .await
+            .expect("save the chain's last item");
+        let b = put_chain_item(
+            app,
+            CHAIN_B,
+            author,
+            serde_json::json!({ "field_next": [c_id.to_string()] }),
+        )
+        .await;
+        let a = put_chain_item(
+            app,
+            CHAIN_A,
+            author,
+            serde_json::json!({ "field_next": [b.id.to_string()] }),
+        )
+        .await;
+
+        let dir = TempConfigDir::new();
+        for name in [CHAIN_A, CHAIN_B] {
+            dir.write(
+                &format!("lens.{name}.full.yml"),
+                &format!(
+                    "item_type: {name}\nlens: full\nfields:\n  - field: field_next\n    look: reference_lens\n"
+                ),
+            );
+        }
+        import_config(app.state.config_storage().as_ref(), &app.db, &dir.0, false)
+            .await
+            .expect("import the lens configurations");
+
+        let (_, html) = drawn_fields(app, a.id).await;
+        assert!(html.contains("chain-guide.pdf</a>"), "{html}");
+    });
+}

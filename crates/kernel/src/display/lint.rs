@@ -21,91 +21,151 @@ pub fn applies_to(name: &str) -> bool {
     LINTED_PREFIXES.iter().any(|p| name.starts_with(p))
 }
 
-/// `X | safe`, with any spacing, inside `{{ }}` or a tag.
-static SAFE_USE: LazyLock<Option<regex::Regex>> =
-    LazyLock::new(|| regex::Regex::new(r"([A-Za-z0-9_.\[\]]+)\s*\|\s*safe\b").ok());
+/// Any use of the `safe` filter.
+static SAFE_ANYWHERE: LazyLock<Option<regex::Regex>> =
+    LazyLock::new(|| regex::Regex::new(r"\|\s*safe\b").ok());
+
+/// The one shape a `safe` print may take: a whole tag printing one plain
+/// path, `{{ path | safe }}`.
+static SAFE_PRINT: LazyLock<Option<regex::Regex>> = LazyLock::new(|| {
+    regex::Regex::new(
+        r"^\{\{-?\s*([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*)\s*\|\s*safe\s*-?\}\}$",
+    )
+    .ok()
+});
+
+/// A `for` loop and the path it walks.
+static FOR_LOOP: LazyLock<Option<regex::Regex>> = LazyLock::new(|| {
+    regex::Regex::new(r"^\{%-?\s*for\s+([A-Za-z_][A-Za-z0-9_]*)\s+in\s+([A-Za-z_][A-Za-z0-9_.]*)")
+        .ok()
+});
 
 /// What a template may not contain at all.
 static FORBIDDEN: LazyLock<Option<regex::Regex>> =
     LazyLock::new(|| regex::Regex::new(r"\{%-?\s*(autoescape\s+false|filter\s+safe)\b").ok());
 
 /// Whether `expression`, printed with `safe`, is one the tree vouches for:
-/// a field's, group's or row's `html`, or the sanitised plugin fragment.
-fn allowed(expression: &str) -> bool {
+/// the sanitised plugin fragment, or the `html` of a field, group or row
+/// reached through a loop variable that walks the display tree (`tree`
+/// holds those variables).
+fn allowed(expression: &str, tree: &std::collections::HashSet<String>) -> bool {
     if expression == "plugin_output" {
         return true;
     }
-    let mut parts = expression.rsplit('.');
-    let last = parts.next();
-    let owner = parts.next();
-    last == Some("html") && matches!(owner, Some("field" | "group" | "row"))
+    let parts: Vec<&str> = expression.split('.').collect();
+    match parts.as_slice() {
+        [root, "html"] => tree.contains(*root),
+        [root, "field" | "group" | "row", "html"] => tree.contains(*root),
+        _ => false,
+    }
 }
 
 /// The Tera tags of `source` (`{{ ... }}` and `{% ... %}`), each with the
 /// line it starts on, read as Tera reads them: a tag may span lines, a
 /// string literal inside it may hold `}}` or `{#`, and a `{# ... #}` comment
-/// outside any tag is skipped.
+/// outside any tag is skipped. Each byte is read once.
 fn tags(source: &str) -> Vec<(usize, &str)> {
-    let mut found = Vec::new();
     let bytes = source.as_bytes();
-    let mut at = 0;
-    while let Some(offset) = source[at..].find('{') {
-        let start = at + offset;
-        let close = match bytes.get(start + 1) {
-            Some(b'{') => "}}",
-            Some(b'%') => "%}",
-            Some(b'#') => {
-                at = source[start + 2..]
-                    .find("#}")
-                    .map_or(source.len(), |end| start + 2 + end + 2);
+    let mut found = Vec::new();
+    let mut line = 1;
+    let mut k = 0;
+    // Advance from `k` to `to`, counting the newlines passed.
+    let skip = |k: &mut usize, to: usize, line: &mut usize| {
+        *line += bytes[*k..to].iter().filter(|b| **b == b'\n').count();
+        *k = to;
+    };
+    while k < bytes.len() {
+        if bytes[k] != b'{' || k + 1 >= bytes.len() {
+            let to = k + 1;
+            skip(&mut k, to, &mut line);
+            continue;
+        }
+        let close: &[u8] = match bytes[k + 1] {
+            b'{' => b"}}",
+            b'%' => b"%}",
+            b'#' => {
+                let to = find(bytes, k + 2, b"#}").map_or(bytes.len(), |end| end + 2);
+                skip(&mut k, to, &mut line);
                 continue;
             }
             _ => {
-                at = start + 1;
+                let to = k + 1;
+                skip(&mut k, to, &mut line);
                 continue;
             }
         };
-        // Find the closing delimiter outside any string literal.
-        let mut end = None;
+        // The closing delimiter outside any string literal.
+        let start = k;
         let mut quote: Option<u8> = None;
-        let mut k = start + 2;
-        while k < bytes.len() {
-            let b = bytes[k];
+        let mut end = bytes.len();
+        let mut j = k + 2;
+        while j < bytes.len() {
+            let b = bytes[j];
             match quote {
                 Some(q) if b == q => quote = None,
                 Some(_) => {}
                 None if matches!(b, b'"' | b'\'' | b'`') => quote = Some(b),
-                None if source[k..].starts_with(close) => {
-                    end = Some(k + 2);
+                None if bytes[j..].starts_with(close) => {
+                    end = j + 2;
                     break;
                 }
                 None => {}
             }
-            k += 1;
+            j += 1;
         }
-        let end = end.unwrap_or(source.len());
-        let line = source[..start].matches('\n').count() + 1;
-        found.push((line, &source[start..end]));
-        at = end;
+        // Delimiters are ASCII, so `start` and `end` are char boundaries.
+        found.push((line, source.get(start..end).unwrap_or_default()));
+        skip(&mut k, end, &mut line);
     }
     found
+}
+
+/// The first `needle` in `bytes` at or after `from`.
+fn find(bytes: &[u8], from: usize, needle: &[u8]) -> Option<usize> {
+    bytes
+        .get(from..)?
+        .windows(needle.len())
+        .position(|w| w == needle)
+        .map(|i| from + i)
 }
 
 /// Every breach of the rule in `source`, as `line N: message`; empty when
 /// the template may be loaded. Comments are skipped; a tag that spans lines
 /// is read whole.
 pub fn check(source: &str) -> Vec<String> {
-    let (Some(safe_use), Some(forbidden)) = (SAFE_USE.as_ref(), FORBIDDEN.as_ref()) else {
+    let (Some(safe_anywhere), Some(safe_print), Some(for_loop), Some(forbidden)) = (
+        SAFE_ANYWHERE.as_ref(),
+        SAFE_PRINT.as_ref(),
+        FOR_LOOP.as_ref(),
+        FORBIDDEN.as_ref(),
+    ) else {
         return vec!["the template lint could not be built".to_string()];
     };
     let mut problems = Vec::new();
+    // Loop variables that walk the display tree: `display.…`, or a path
+    // under one of them.
+    let mut tree = std::collections::HashSet::new();
     for (number, tag) in tags(source) {
-        for capture in safe_use.captures_iter(tag) {
-            let expression = capture.get(1).map_or("", |m| m.as_str());
-            if !allowed(expression) {
-                problems.push(format!(
-                    "line {number}: `{expression} | safe`: only a field's, group's or row's `html` and `plugin_output` may be printed unescaped"
-                ));
+        if let Some(capture) = for_loop.captures(tag) {
+            let (var, path) = (&capture[1], &capture[2]);
+            let root = path.split('.').next().unwrap_or_default();
+            if root == "display" || tree.contains(root) {
+                tree.insert(var.to_string());
+            }
+        }
+        if safe_anywhere.is_match(tag) {
+            let expression = safe_print
+                .captures(tag)
+                .and_then(|c| c.get(1))
+                .map(|m| m.as_str());
+            match expression {
+                Some(expression) if allowed(expression, &tree) => {}
+                Some(expression) => problems.push(format!(
+                    "line {number}: `{expression} | safe`: only a field's, group's or row's `html` from the display tree and `plugin_output` may be printed unescaped"
+                )),
+                None => problems.push(format!(
+                    "line {number}: `safe` may only end a tag that prints one path, `{{{{ path | safe }}}}`"
+                )),
             }
         }
         if forbidden.is_match(tag) {
@@ -124,8 +184,33 @@ mod tests {
 
     #[test]
     fn the_tree_html_and_the_plugin_fragment_pass() {
-        let source = "{% for part in region.items %}{% if part.group %}{{ part.group.html | safe }}{% else %}{{ part.field.html|safe }}{% endif %}{% endfor %}{{ plugin_output | safe }} {# SAFE: anything | safe here is a comment #}";
+        let source = "{% for region in display.lens.regions %}{% for part in region.items %}{% if part.group %}{{ part.group.html | safe }}{% else %}{{ part.field.html|safe }}{% endif %}{% endfor %}{% endfor %}{{ plugin_output | safe }} {# SAFE: anything | safe here is a comment #}";
         assert!(check(source).is_empty(), "{:?}", check(source));
+    }
+
+    #[test]
+    fn html_from_anything_but_the_tree_is_refused() {
+        assert!(!check("{{ item.field.html | safe }}").is_empty());
+        assert!(
+            !check("{% for part in item.parts %}{{ part.field.html | safe }}{% endfor %}")
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_computed_value_printed_safe_is_refused() {
+        assert!(!check("{{ item.title | upper() | safe }}").is_empty());
+        assert!(!check("{{ get_html() | safe }}").is_empty());
+        assert!(!check("{{ \"<b>\" ~ x | safe }}").is_empty());
+    }
+
+    #[test]
+    fn a_multibyte_character_in_a_tag_does_not_panic() {
+        // A non-breaking space and an accented name, outside any string.
+        let source = "{{\u{a0}tìtolo\u{a0}}}\n{% if é %}{{ x | safe }}{% endif %}";
+        let problems = check(source);
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(problems[0].starts_with("line 2:"), "{problems:?}");
     }
 
     #[test]

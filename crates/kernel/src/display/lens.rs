@@ -602,6 +602,32 @@ mod tests {
         ]
     }
 
+    /// Every layout but `stack` draws wrappers, and the stock stylesheet
+    /// lays each out, so choosing one changes what the page looks like.
+    #[test]
+    fn the_stock_stylesheet_lays_out_every_layout_and_region() {
+        let css = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../static/css/base.css"),
+        )
+        .unwrap();
+        for layout in [
+            Layout::MediaLeft,
+            Layout::MediaTop,
+            Layout::Overlay,
+            Layout::TwoColumn,
+        ] {
+            let name = serde_json::to_value(layout).unwrap();
+            let name = name.as_str().unwrap();
+            assert!(css.contains(&format!(".lens-layout--{name} {{")), "{name}");
+            for region in layout.regions() {
+                assert!(
+                    css.contains(&format!(".lens-region--{region} {{")),
+                    "{name}: {region}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn the_schemas_parse() {
         SettingsSchema::parse(GROUP_SCHEMA).expect("the group schema parses");

@@ -832,8 +832,8 @@ and `plugin_output` is that fragment alone.
 
 The layer is `crates/kernel/src/display/`:
 
-- `tree.rs`: `DisplayTree` (the `LensNode`, its cache key and edge cache
-  tags), `RegionNode`, `Part` (a field or a group), `GroupNode`, `FieldNode`
+- `tree.rs`: `DisplayTree` (the `LensNode` and the edge cache tags of every
+  lens it was drawn with, nested ones included), `RegionNode`, `Part` (a field or a group), `GroupNode`, `FieldNode`
   and `Prepared`, each look's prepared values (formatted text, plain text,
   links, list labels, telephones, files, references, targets, blocks, page
   builder output, sections). `Target` is a nested `LensNode` or, past the
@@ -853,21 +853,31 @@ The layer is `crates/kernel/src/display/`:
   configurations, link aliases and page builder output, and the context:
   tenant, theme, theme settings version, stage and heading level) and
   `plan_display`. Nested lenses share one budget: depth 3, and an item
-  already on the path drawn as its linked label.
+  already on the path drawn as its linked label. `cache_key` is the
+  fragment cache key over every input, the theme's settings and the text
+  formats included; it is built only when asked for, so a page that keeps
+  no fragment pays nothing for it.
 - `draw.rs`: fills `field.html` and `group.html` through each look, the
   template looks through their `elements/` templates.
 - `load.rs`: loads the input in a fixed number of statements (the same ones
   the item page made), access checks every referenced item before it enters
-  the input, plans and draws, and records the `lens:<type>.<lens>` edge cache
-  tag through the request's tag collector.
+  the input, plans and draws, and records the tree's `lens:<type>.<lens>`
+  edge cache tags through the request's tag collector. A lens that uses a
+  reference look loads its targets a batch per depth; a target shown as its
+  linked label is loaded for its title only, and the files of the targets
+  drawn through a lens are resolved in one more lookup.
 - `store.rs`: the `lens_config` table and the registry every render reads
   without a query, reloaded through the `lenses` cache generation; a stored
   configuration that no longer parses is left out with an error in the log
   and the type draws its default. A save purges only its own tag.
 - `plugin_output.rs`: the plugin view output cleaner above.
 - `lint.rs`: the template lint, applied to `lens/`, `looks/` and `spreads/`
-  templates as they load; one that fails is disabled with an error naming it
-  and the page falls back to the next suggestion.
+  templates as they load. It reads whole tags as Tera does. `safe` may only
+  end a tag that prints one plain path, and only `plugin_output` or the
+  `html` of a field, group or row reached through a loop over `display`. A
+  template that fails, or does not parse, is disabled with an error naming it;
+  the template of the same name it overrides is loaded instead, or the page
+  falls back to the next suggestion.
 
 The config entity is `lens.<item_type>.<lens>` (`ConfigLens`), exported and
 imported by `trovato config` after the item types, saved through the same
@@ -875,8 +885,10 @@ validation. The item page renders `lens/full--<type>--<id>.html`,
 `lens/full--<type>.html` or `lens/full.html`; a theme's `elements/item*`
 template, the page's template before lenses, still comes first at each
 level, so no theme that overrides it changes (`item_template_suggestions`).
-The stock templates walk `display.lens.regions`; `children` and
-`plugin_output` keep their meanings.
+The stock templates walk `display.lens.regions` through one shared include,
+`lens/_regions.html`, and `static/css/base.css` lays out every layout but
+`stack`, which draws no wrapper; `children` and `plugin_output` keep their
+meanings.
 
 Departures from the text above:
 
@@ -887,13 +899,20 @@ Departures from the text above:
   a plugin's view output.
 - `Policy::Display` is stricter than the list above: no `iframe` (the page
   builder's), no `target` (so no `rel` to add beside it), and `id` kept only
-  with ammonia's `display-` prefix. `rel` also keeps `up`, which
+  with ammonia's `display-` prefix, which the id references
+  (`aria-controls`, `aria-labelledby`, `aria-describedby`, a `#` link) get
+  too, so they still name their element. `rel` also keeps `up`, which
   `trovato_book` writes.
 - The JSON-LD blocks follow the cleaned markup, printed with `<`, `>` and `&`
   as JSON escapes and their keys in the parsed value's order.
 - `tabs` and `accordion` groups are drawn as headed sections until the
   behaviours exist; pseudo fields and page builder gather references in the
-  shared budget come with spreads (B478e).
+  shared budget come with spreads (B478e). Until spreads, no gather draws an
+  item through a lens, so no traversal passes through a gather yet.
+- An item drawn through a nested lens draws its fields, links and files,
+  but not its own record reference template or page builder fields: those
+  need the item's own page resolution and gathers, which come with spreads
+  and the shared budget (B478e).
 - `lens_config` is not tenant scoped, as `text_format` is not.
 - The byte identity proof is a set of snapshots taken on the old renderer
   before any of this changed (`crates/kernel/tests/item_render_parity_test.rs`,

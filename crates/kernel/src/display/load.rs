@@ -12,10 +12,7 @@
 //! fields cut by its own field access filter, on every path: a target the
 //! viewer may not view contributes nothing, not even its label.
 
-use std::collections::HashMap;
-
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 use trovato_sdk::types::{FieldDefinition, FieldType};
 use uuid::Uuid;
 
@@ -101,14 +98,6 @@ fn walked<'a>(
         .collect()
 }
 
-/// The theme settings' version: a short hash of the resolved settings.
-fn settings_version(state: &AppState) -> String {
-    let settings = serde_json::to_string(&*state.theme().current_settings()).unwrap_or_default();
-    let mut hasher = Sha256::new();
-    hasher.update(settings.as_bytes());
-    hex::encode(&hasher.finalize()[..8])
-}
-
 /// Load, plan and draw `request` for `viewer`. `page` is what the item's
 /// File and RecordReference fields point at that the viewer may see
 /// ([`crate::routes::item::resolve_page`]).
@@ -182,7 +171,7 @@ pub(crate) async fn render(
 
     // Items drawn through a reference look: loaded only when the lens in use
     // has one, a batch per depth, each access checked before it is kept.
-    load_targets(state, viewer, &resolved, request, &walk, &mut support).await;
+    load_targets(state, viewer, &resolved, request, &mut support).await;
 
     let item = ItemData {
         id: request.id,
@@ -194,7 +183,7 @@ pub(crate) async fn render(
     let context = Context {
         tenant: crate::tenant_scope::tenant().unwrap_or(crate::models::tenant::DEFAULT_TENANT_ID),
         theme: state.theme().current_theme_name(),
-        theme_settings_version: settings_version(state),
+        theme_settings: Some(state.theme().current_settings()),
         stage: request.stage,
         heading_level: 1,
     };
@@ -219,42 +208,72 @@ pub(crate) async fn render(
     }
 }
 
+/// One item a reference look points at: its id, the lens it is drawn with,
+/// and whether it is drawn through that lens (`reference_lens`), so its own
+/// references are wanted too, or only as its linked label
+/// (`reference_label`), which needs its title and nothing below it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Wanted {
+    pub id: Uuid,
+    pub lens: String,
+    pub through_lens: bool,
+}
+
+/// The items the reference looks of `resolved` point at in `fields`, in the
+/// order walked.
+pub(crate) fn targets_of(
+    resolved: &ResolvedLens,
+    fields: &Value,
+    definitions: &[FieldDefinition],
+) -> Vec<Wanted> {
+    let mut wanted = Vec::new();
+    for (name, look) in walked(resolved, fields, definitions) {
+        let through_lens = match look.as_deref() {
+            Some("reference_lens") => true,
+            Some("reference_label") => false,
+            _ => continue,
+        };
+        let lens = resolved
+            .config
+            .fields
+            .iter()
+            .find(|f| f.field == name)
+            .and_then(|e| e.settings.get("lens"))
+            .and_then(Value::as_str)
+            .unwrap_or(super::lens::FULL)
+            .to_string();
+        for id in crate::content::file_refs::uuid_values(fields.get(&name)) {
+            wanted.push(Wanted {
+                id,
+                lens: lens.clone(),
+                through_lens,
+            });
+        }
+    }
+    wanted
+}
+
 /// Load the items the reference looks of `resolved` (and, below them, of the
 /// lenses those items are drawn with) point at, a batch per depth, to the
-/// depth the plan can reach. Nothing is loaded when no reference look is in
+/// depth the plan can reach, each access checked before it is kept. An item
+/// shown only as its linked label is loaded for its title and nothing below
+/// it is. The files of the items drawn through a lens that the page has not
+/// resolved yet are resolved in one more lookup, under the rule
+/// `/files/{path}` applies. Nothing is loaded when no reference look is in
 /// use, which is the generated default's case.
 async fn load_targets(
     state: &AppState,
     viewer: &UserContext,
     resolved: &ResolvedLens,
     request: Request<'_>,
-    walk: &[(String, Option<String>)],
     support: &mut Support,
 ) {
-    // (field value, lens the targets are drawn with) of this level.
-    let mut wanted: Vec<(Uuid, String)> = Vec::new();
-    let lens_of = |settings: Option<&serde_json::Map<String, Value>>| {
-        settings
-            .and_then(|s| s.get("lens"))
-            .and_then(Value::as_str)
-            .unwrap_or(super::lens::FULL)
-            .to_string()
-    };
-    for (name, look) in walk {
-        if !matches!(look.as_deref(), Some("reference_lens" | "reference_label")) {
-            continue;
-        }
-        let entry = resolved.config.fields.iter().find(|f| &f.field == name);
-        let lens = lens_of(entry.map(|e| &e.settings));
-        for id in crate::content::file_refs::uuid_values(request.fields.get(name)) {
-            wanted.push((id, lens.clone()));
-        }
-    }
-
+    let mut wanted = targets_of(resolved, request.fields, request.definitions);
+    let mut drawn: Vec<Uuid> = Vec::new();
     for _depth in 0..=MAX_DEPTH {
         let ids: Vec<Uuid> = wanted
             .iter()
-            .map(|(id, _)| *id)
+            .map(|w| w.id)
             .filter(|id| !support.items.contains_key(id))
             .collect();
         if ids.is_empty() {
@@ -267,32 +286,23 @@ async fn load_targets(
                 break;
             }
         };
-        let lens_for: HashMap<Uuid, String> = wanted.iter().cloned().collect();
-        let mut next: Vec<(Uuid, String)> = Vec::new();
+        let mut next: Vec<Wanted> = Vec::new();
         for item in loaded {
             let definitions = state
                 .content_types()
                 .get(&item.item_type)
                 .map(|ct| ct.fields.clone())
                 .unwrap_or_default();
-            let lens = lens_for
-                .get(&item.id)
-                .cloned()
-                .unwrap_or_else(|| super::lens::FULL.to_string());
-            let nested = support
-                .lenses
-                .entry((item.item_type.clone(), lens.clone()))
-                .or_insert_with(|| store::resolve(&item.item_type, &lens, &definitions))
-                .clone();
-            for (name, look) in walked(&nested, &item.fields, &definitions) {
-                if !matches!(look.as_deref(), Some("reference_lens" | "reference_label")) {
-                    continue;
-                }
-                let entry = nested.config.fields.iter().find(|f| f.field == name);
-                let target_lens = lens_of(entry.map(|e| &e.settings));
-                for id in crate::content::file_refs::uuid_values(item.fields.get(&name)) {
-                    next.push((id, target_lens.clone()));
-                }
+            // Drawn through a lens if any reference to it draws it so.
+            let through = wanted.iter().find(|w| w.id == item.id && w.through_lens);
+            if let Some(w) = through {
+                let nested = support
+                    .lenses
+                    .entry((item.item_type.clone(), w.lens.clone()))
+                    .or_insert_with(|| store::resolve(&item.item_type, &w.lens, &definitions))
+                    .clone();
+                next.extend(targets_of(&nested, &item.fields, &definitions));
+                drawn.push(item.id);
             }
             crate::edge_cache::tags::record_item(item.id);
             support.items.insert(
@@ -307,5 +317,32 @@ async fn load_targets(
             );
         }
         wanted = next;
+    }
+
+    // The files the items drawn through a lens show, not yet resolved.
+    let file_ids: Vec<Uuid> = drawn
+        .iter()
+        .filter_map(|id| support.items.get(id))
+        .flat_map(|item| {
+            item.definitions
+                .iter()
+                .filter(|d| matches!(d.field_type, FieldType::File))
+                .flat_map(|d| {
+                    crate::content::file_refs::file_field_values(item.fields.get(&d.field_name))
+                })
+                .collect::<Vec<_>>()
+        })
+        .filter(|id| !support.files.contains_key(id))
+        .collect();
+    if !file_ids.is_empty() {
+        let storage = state.files().storage();
+        match state
+            .items()
+            .servable_files_by_id(&file_ids, |uri| storage.public_url(uri), viewer)
+            .await
+        {
+            Ok(files) => support.files.extend(files),
+            Err(e) => tracing::warn!(error = %e, "failed to resolve referenced items' files"),
+        }
     }
 }

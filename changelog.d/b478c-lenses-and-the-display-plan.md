@@ -1,12 +1,15 @@
 The item page now draws through the display plan and the `full` lens. Fields
 appear in the item type's field order instead of the alphabetical order of
-their machine names, and that order is the only change to the HTML of any
-existing item page: every other byte is the same. A test pins the item pages
-of twelve items of six types, as a visitor and as an administrator, against
-snapshots taken on the previous renderer. An item with two page builder
-fields now takes its page root values and its stylesheet order from the one
-first in field order. Every item page also carries a new edge cache tag,
-`lens:<type>.full`, so saving that lens's configuration purges its pages.
+their machine names. Apart from that order, and from the cleaning of plugin
+view output below, the fields an item page draws are byte for byte what they
+were: a test pins the article and the page builder stylesheets of twelve
+items of six types, as a visitor and as an administrator, against snapshots
+taken on the previous renderer, with no view plugin loaded. An item with two
+page builder fields now takes its page root values and its stylesheet order
+from the one first in field order. Every item page also carries a new edge
+cache tag per lens it was drawn with, `lens:<type>.full` and the tag of any
+lens a referenced item is drawn through, so saving a lens's configuration
+purges the pages that show it.
 
 A plugin's `tap_item_view` answer that is a string of HTML is now cleaned
 before the page prints it, with a new sanitiser policy, `Policy::Display`: no
@@ -31,5 +34,8 @@ template still takes precedence at its level, so no theme override changes.
 Templates under `lens/`, `looks/` and `spreads/` are checked as they load: one
 that prints anything unescaped but the tree's markup or the cleaned plugin
 output is disabled with an error naming it, and the page uses the next
-template. `trovato cache clear --kind lenses` reloads the lens
+template; a theme's display template that fails that check, or does not
+parse, gives way to the template of the same name it overrides. The stock
+stylesheet lays out the `two_column`, `media_left`, `media_top` and
+`overlay` layouts. `trovato cache clear --kind lenses` reloads the lens
 configurations on every server.
