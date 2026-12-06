@@ -140,12 +140,12 @@ fn item_types(configs: &Configs, report: &mut ReportBuilder) -> Vec<ItemType> {
             continue;
         };
         let subject = format!("{entity}.{bundle}.{field}");
-        let drupal_type = text(data, "field_type").unwrap_or_default();
+        let source_type = text(data, "field_type").unwrap_or_default();
         if entity != "node" {
             report.unmapped(
                 "field_other_entity",
                 &format!("field on {entity} entities, not content types"),
-                &format!("{subject} ({drupal_type})"),
+                &format!("{subject} ({source_type})"),
             );
             continue;
         }
@@ -168,8 +168,8 @@ fn item_types(configs: &Configs, report: &mut ReportBuilder) -> Vec<ItemType> {
         let empty = PhpValue::Array(Vec::new());
         let storage_settings = storage.get("settings").unwrap_or(&empty);
         let field_settings = data.get("settings").unwrap_or(&empty);
-        let drupal_type = text(storage, "type").unwrap_or(drupal_type);
-        match map_field_type(&drupal_type, storage_settings, field_settings) {
+        let source_type = text(storage, "type").unwrap_or(source_type);
+        match map_field_type(&source_type, storage_settings, field_settings) {
             Outcome::Mapped {
                 field_type,
                 settings,
@@ -194,7 +194,7 @@ fn item_types(configs: &Configs, report: &mut ReportBuilder) -> Vec<ItemType> {
                 report.mapped("fields");
             }
             Outcome::Unmapped { kind, reason } => {
-                report.unmapped(kind, &reason, &format!("{subject} ({drupal_type})"));
+                report.unmapped(kind, &reason, &format!("{subject} ({source_type})"));
             }
         }
     }
