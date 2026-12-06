@@ -458,14 +458,14 @@ mod tests {
     /// Without group rules the sitemap's item query is the one it ran before
     /// groups (B298b).
     #[test]
-    fn without_group_rules_the_sitemap_query_is_unchanged() {
+    fn the_sitemap_query_leaves_out_no_page_types_and_adds_the_group_predicate() {
         assert_eq!(
             sitemap_items_sql(None),
-            "SELECT id, changed, type FROM item WHERE status = 1 AND stage_id = $1 ORDER BY changed DESC"
+            "SELECT id, changed FROM item WHERE status = 1 AND stage_id = $1 AND type <> ALL($2) ORDER BY changed DESC"
         );
         assert_eq!(
             sitemap_items_sql(Some("(G)")),
-            "SELECT id, changed, type FROM item WHERE status = 1 AND stage_id = $1 AND (G) ORDER BY changed DESC"
+            "SELECT id, changed FROM item WHERE status = 1 AND stage_id = $1 AND type <> ALL($2) AND (G) ORDER BY changed DESC"
         );
     }
 
