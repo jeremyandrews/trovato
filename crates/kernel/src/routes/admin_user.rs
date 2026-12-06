@@ -1300,6 +1300,17 @@ fn user_delete_form(user_id: uuid::Uuid, cancel: String) -> crate::form::Form {
     crate::form::Form::new(USER_DELETE_FORM_ID)
         .action(format!("/admin/people/{user_id}/delete"))
         .element(
+            "release_anonymous",
+            FormElement::checkbox()
+                .title("Keep this person's posts and comments on the site, without their name")
+                .description(
+                    "Leave this unticked to delete them with the account. Content whose type \
+                     does not allow release is deleted either way.",
+                )
+                .default_value(false)
+                .weight(0),
+        )
+        .element(
             "op",
             FormElement::submit("Delete")
                 .attribute("class", "button--danger")
@@ -1342,6 +1353,9 @@ async fn delete_user_form(
     let Ok(counts) = crate::services::user_erasure::preview(state.db(), user_id).await else {
         return render_server_error("Could not count the content affected by deletion.");
     };
+    if let Ok(release) = state.users().release_preview(user_id).await {
+        context.insert("release", &release);
+    }
     context.insert("impact", &counts);
     context.insert("account", &serde_json::json!({ "name": target_user.name }));
     context.insert("form", &form_html);
@@ -1396,11 +1410,18 @@ async fn delete_user(
     let user_ctx = admin_user_context(&state, &current_user).await;
     // Every session of the deleted account ends inside `delete`, as it does
     // for a self-service deletion (`routes::user_delete`).
-    match state
-        .users()
-        .delete(user_id, &user_ctx, state.session_registry())
-        .await
-    {
+    let deleted = if posted.get("release_anonymous").is_some() {
+        state
+            .users()
+            .delete_releasing(user_id, &user_ctx, state.session_registry())
+            .await
+    } else {
+        state
+            .users()
+            .delete(user_id, &user_ctx, state.session_registry())
+            .await
+    };
+    match deleted {
         Ok(true) => {
             admin_form::submitted(&state, &current_user, &form_state, &posted).await;
             tracing::info!(user_id = %user_id, "user deleted");
@@ -1712,6 +1733,7 @@ pub async fn cancel_account(
                     acting,
                     state.session_registry(),
                     method == CancelMethod::Reassign,
+                    false,
                 )
                 .await?;
         }
