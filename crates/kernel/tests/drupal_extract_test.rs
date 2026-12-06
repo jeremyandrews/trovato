@@ -298,3 +298,39 @@ async fn an_object_in_a_blob_is_refused_naming_the_config_key() {
         .to_string();
     assert!(err.contains("node.type.page"), "{err}");
 }
+
+/// Every blob the fixture holds parses, so the parser's coverage includes the
+/// exact bytes the extractor test reads.
+#[test]
+fn every_fixture_blob_parses() {
+    use trovato_kernel::drupal::php::{PhpValue, unserialize_config};
+    let mut seen = 0;
+    for line in FIXTURE.lines().filter(|l| l.starts_with("('', '")) {
+        let rest = &line["('', '".len()..];
+        let (name, rest) = rest.split_once("', '").unwrap();
+        let blob = rest.rsplit_once("'::bytea)").unwrap().0;
+        let value = unserialize_config(name, blob.as_bytes()).unwrap();
+        assert!(matches!(value, PhpValue::Array(_)), "{name}");
+        seen += 1;
+    }
+    assert!(seen > 80, "{seen}");
+}
+
+/// The multibyte content type name reads by bytes, not characters.
+#[test]
+fn fixture_multibyte_blob_reads_by_bytes() {
+    use trovato_kernel::drupal::php::unserialize;
+    let line = FIXTURE
+        .lines()
+        .find(|l| l.contains("node.type.event"))
+        .unwrap();
+    let blob = line
+        .split("', '")
+        .nth(1)
+        .unwrap()
+        .rsplit_once("'::bytea")
+        .unwrap()
+        .0;
+    let v = unserialize(blob.as_bytes()).unwrap();
+    assert_eq!(v.get("name").unwrap().as_str(), Some("Évènement 📅"));
+}

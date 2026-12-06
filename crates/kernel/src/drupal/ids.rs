@@ -18,16 +18,16 @@ impl IdSpace {
     pub fn new(site_key: &str) -> Self {
         let namespace = Uuid::new_v5(
             &Uuid::NAMESPACE_URL,
-            format!("trovato:drupal-migrator:{site_key}").as_bytes(),
+            format!("trovato:site-migrator:{site_key}").as_bytes(),
         );
         Self { namespace }
     }
 
-    /// The UUID of Drupal entity `drupal_id` of `entity_type`.
-    pub fn id(&self, entity_type: &str, drupal_id: &str) -> Uuid {
+    /// The UUID of Drupal entity `source_id` of `entity_type`.
+    pub fn id(&self, entity_type: &str, source_id: &str) -> Uuid {
         Uuid::new_v5(
             &self.namespace,
-            format!("{entity_type}:{drupal_id}").as_bytes(),
+            format!("{entity_type}:{source_id}").as_bytes(),
         )
     }
 }

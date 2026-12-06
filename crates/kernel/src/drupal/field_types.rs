@@ -129,11 +129,11 @@ fn scalar_text(value: &PhpValue) -> Option<String> {
 /// `storage_settings` is the field storage's `settings`; `field_settings` the
 /// bundle instance's.
 pub fn map_field_type(
-    drupal_type: &str,
+    source_type: &str,
     storage_settings: &PhpValue,
     field_settings: &PhpValue,
 ) -> Outcome {
-    match drupal_type {
+    match source_type {
         "string" => {
             let max = storage_settings
                 .get("max_length")
@@ -151,7 +151,7 @@ pub fn map_field_type(
                 .map(PhpValue::string_values)
                 .unwrap_or_default();
             let mut notes = Vec::new();
-            if drupal_type == "text_with_summary" {
+            if source_type == "text_with_summary" {
                 notes.push((
                     "text_summary_not_kept",
                     "the summary part of a text with summary has no Trovato field".to_string(),
@@ -183,7 +183,7 @@ pub fn map_field_type(
                 "datetime_type": storage_settings
                     .get("datetime_type")
                     .and_then(PhpValue::as_str)
-                    .unwrap_or(if drupal_type == "timestamp" { "timestamp" } else { "datetime" }),
+                    .unwrap_or(if source_type == "timestamp" { "timestamp" } else { "datetime" }),
             }),
             notes: Vec::new(),
         },
@@ -193,12 +193,12 @@ pub fn map_field_type(
         "list_string" | "list_integer" | "list_float" => Outcome::Mapped {
             field_type: FieldType::List,
             settings: json!({ "allowed_values": allowed_values(storage_settings) }),
-            notes: if drupal_type == "list_string" {
+            notes: if source_type == "list_string" {
                 Vec::new()
             } else {
                 vec![(
                     "list_numbers_as_keys",
-                    format!("a {drupal_type} field's numbers become text keys of a List"),
+                    format!("a {source_type} field's numbers become text keys of a List"),
                 )]
             },
         },
@@ -260,7 +260,7 @@ pub fn map_field_type(
                 )
             }
         }
-        other => unmapped("field_type_unmapped", format!("Drupal field type {other}")),
+        other => unmapped("field_type_unmapped", format!("source field type {other}")),
     }
 }
 
@@ -288,17 +288,17 @@ mod tests {
 
     #[test]
     fn every_table_row_maps_and_nothing_else_does_silently() {
-        for (drupal, _) in TABLE {
+        for (source, _) in TABLE {
             // Reference types need settings to map; the rest map on none.
-            if drupal.starts_with("entity_reference") {
+            if source.starts_with("entity_reference") {
                 continue;
             }
             assert!(
                 matches!(
-                    map_field_type(drupal, &empty(), &empty()),
+                    map_field_type(source, &empty(), &empty()),
                     Outcome::Mapped { .. }
                 ),
-                "{drupal}"
+                "{source}"
             );
         }
         for other in ["daterange", "comment", "geofield", "path"] {

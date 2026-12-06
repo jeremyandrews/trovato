@@ -529,3 +529,18 @@ every command. The design is in
 - **Output:** after its log lines, one summary line, `<total> files under <dir>: <n> copied, <n> already in
   s3://<bucket>[/<prefix>], <n> failed`, after a `failed: <key>: <reason>` line
   per failed file. Exits nonzero when any file failed.
+
+## `trovato drupal extract`
+
+```
+trovato drupal extract --source <postgres url> --out <dir> [--site-key <key>]
+```
+
+Reads a Drupal 10 or 11 site's content types, fields, vocabularies, roles and
+text formats from its `config` table and writes `<dir>/config/`, which
+`trovato config import <dir>/config` accepts, plus `<dir>/report.json` and
+`<dir>/report.md` listing everything that was not mapped, with counts. The
+source database is only read (every session is read only), and `DATABASE_URL`
+is never touched. Ids are derived from `--site-key` (default: the source
+database name), so a rerun writes identical files. What maps to what is in
+[`docs/design/drupal-migrator.md`](design/drupal-migrator.md).

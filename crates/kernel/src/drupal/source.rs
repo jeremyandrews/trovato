@@ -58,13 +58,13 @@ impl PgSource {
             .max_connections(2)
             .connect_with(options)
             .await
-            .context("could not connect to the Drupal database")?;
+            .context("could not connect to the source database")?;
         let state: String = sqlx::query_scalar("SHOW default_transaction_read_only")
             .fetch_one(&pool)
             .await
             .context("could not check the session is read only")?;
         if state != "on" {
-            bail!("the Drupal database did not accept a read only session; refusing to read it");
+            bail!("the source database did not accept a read only session; refusing to read it");
         }
         Ok(Self { pool, database })
     }
@@ -80,7 +80,7 @@ impl Source for PgSource {
         .bind(prefix)
         .fetch_all(&self.pool)
         .await
-        .context("could not read the Drupal config table")?;
+        .context("could not read the source config table")?;
         Ok(rows
             .into_iter()
             .map(|(name, data)| ConfigRow { name, data })

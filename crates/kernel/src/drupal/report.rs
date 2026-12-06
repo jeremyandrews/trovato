@@ -109,7 +109,7 @@ impl Report {
     /// The report as Markdown.
     pub fn to_markdown(&self) -> String {
         let mut out = String::new();
-        let _ = writeln!(out, "# Drupal extract report\n");
+        let _ = writeln!(out, "# Site extract report\n");
         let _ = writeln!(out, "Site key: `{}`\n", self.site_key);
         let _ = writeln!(out, "## Written\n");
         for (kind, count) in &self.mapped {
