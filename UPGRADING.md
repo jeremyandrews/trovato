@@ -98,6 +98,38 @@ applied, so `trovato migrate` finds nothing to do.
 
 ## v0.106.0 — 2026-12-06
 
+### Uploaded images lose their metadata by default (behavior change)
+
+**Behavior change.** **Who is affected:** every site that accepts image uploads
+(editors, plugin upload routes, config import). **Check before you upgrade:**
+nothing to look up; the default changes what is stored.
+
+**What changed.** Every JPEG, PNG, GIF and WebP stored through the file service
+now has its EXIF, GPS, XMP, IPTC, comment and text metadata removed, without
+re-encoding a pixel. The color profile, the rotation of a photo (as a minimal
+EXIF holding only Orientation) and the looping of an animated GIF are kept. So
+the bytes of an uploaded image, and its `file_managed.filesize`, differ from the
+upload's. A malformed image is refused with a 415 rather than stored unstripped.
+Image style derivatives never carry metadata, and are now rotated upright by the
+photo's EXIF orientation before the effects run, so a portrait phone photo is no
+longer served sideways.
+
+**What to do.** Nothing, to get the new default. To keep metadata, open
+`/admin/config/media` ("Files and uploads") and choose "Always keep it". Leave
+"Keep the location too" off to remove only the GPS position, the IPTC location
+fields and the XMP packet; turn it on to store files exactly as uploaded. The
+settings are the `site_config` keys `file_metadata_policy` (`strip`, the default
+when absent; `uploader_choice`, which for now behaves as `strip`; `keep`) and
+`file_metadata_keep_location` (a boolean, default false). Files already stored
+are not changed.
+
+**Cached derivatives.** The derivative cache key is unchanged, so a derivative
+of a rotated photo that was generated before this release stays as it is until
+it is regenerated. To regenerate them all, delete the cache tree, which holds
+nothing but derivatives, and the image style route rebuilds each on its next
+request: `rm -r "${UPLOADS_DIR:?}/styles"` with `UPLOADS_DIR` set to the directory the server uses (the command refuses to run when it is empty), or remove the `styles/`
+prefix of the bucket on S3.
+
 ### A plugin's plain `Grant` no longer opens an unpublished item (behavior change)
 
 **Behavior change.** **Who is affected:** a site running a plugin whose

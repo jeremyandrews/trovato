@@ -12,7 +12,7 @@ Columns: the path as registered; its methods; its group; the handler and where i
 - Appearance: 3 routes
 - People: 18 routes
 - Extend: 13 routes
-- Configuration: 28 routes
+- Configuration: 29 routes
 - Reports: 8 routes
 
 <!-- kernel routes -->
@@ -147,6 +147,7 @@ Columns: the path as registered; its methods; its group; the handler and where i
 | `/admin/config/performance` | GET,POST | Configuration | `GET: performance_page \| POST: clear_caches` (crates/kernel/src/routes/admin_performance.rs) | GET: admin/config/performance.html \| POST: redirect | require_any_permission("clear caches", "administer site"); CSRF on POST |
 | `/admin/config/search` | GET,POST | Configuration | `GET: show_form \| POST: save_form` (GET: crates/kernel/src/routes/admin_search.rs:638 \| POST: crates/kernel/src/routes/admin_search.rs:655) | GET: admin/config/search.html \| POST: redirect (re-renders admin/config/search.html on error) | require_permission("administer site") |
 | `/admin/config/search/embedding` | POST | Configuration | `save_embedding` (crates/kernel/src/routes/admin_embed.rs:123) | redirect | require_permission("administer site") |
+| `/admin/config/media` | GET,POST | Configuration | `GET: media_config_form \| POST: media_config_submit` (crates/kernel/src/routes/admin_config.rs) | GET: admin/config/media.html \| POST: redirect (re-renders admin/config/media.html on error) | require_permission("administer site") |
 | `/admin/config/site` | GET,POST | Configuration | `GET: site_config_form \| POST: site_config_submit` (GET: crates/kernel/src/routes/admin_config.rs:81 \| POST: crates/kernel/src/routes/admin_config.rs:168) | GET: admin/config/site.html \| POST: redirect (re-renders admin/config/site.html on error) | require_permission("administer site") |
 | `/admin/config/site/maintenance` | POST | Configuration | `maintenance_submit` (crates/kernel/src/routes/admin_config.rs:523) | redirect | require_permission("administer site") |
 | `/admin/config/site/test-email` | POST | Configuration | `test_email` (crates/kernel/src/routes/admin_config.rs:374) | redirect | require_permission("administer site") |
