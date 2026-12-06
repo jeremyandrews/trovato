@@ -959,6 +959,10 @@ workflow). The migration drops the check constraint and seeds the variable
 with exactly the old three states and five transitions under their old
 permission names (`use editorial transition publish`, and so on), so an
 existing site's roles, items and revisions are unaffected: nothing to do.
+One behaviour change: a save that asks for a stage move together with a draft
+over a published item used to be accepted with the move silently dropped; it is
+now refused with a message to save the move separately.
+
 See [docs/design/moderation-workflows.md](docs/design/moderation-workflows.md).
 
 To add a workflow, write a `variable.moderation_workflows.yml` naming
