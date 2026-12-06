@@ -182,7 +182,7 @@ starting. The display layer disables a broken definition instead (see
   plugin, which owns the `image_style` table, is enabled.
 - **Bug: AVIF and WebP sources point at files that are never made.** The
   `responsive_image` filter (`crates/kernel/src/theme/engine.rs:1226`) writes
-  `/files/styles/w{w}/{path}.avif` and `.webp` (`:1259`, `:1260`). The style
+  `/files/styles/w{w}/{path}.avif` and `.webp` (`:1261`, `:1262`). The style
   route takes everything after the style as the original's path, finds no
   original named `photo.jpg.avif`, and answers 404. A format is chosen only by
   a style's `output_format` effect (`resolve_output_format`,
