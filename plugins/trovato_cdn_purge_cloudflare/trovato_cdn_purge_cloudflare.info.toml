@@ -24,7 +24,7 @@ host_interfaces = ["http", "logging", "queue", "variables"]
 # and the token is treated as a secret by config export and import (B358).
 [config.settings.zone_id]
 label = "Zone ID"
-type = "string"
+type = "text"
 help = "The Cloudflare zone to purge."
 
 [config.settings.api_token]

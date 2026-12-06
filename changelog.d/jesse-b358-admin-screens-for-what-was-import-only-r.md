@@ -13,12 +13,14 @@ checkbox per AI crawler, generated from the kernel's own list so there is
 one source for it. The robots.txt route now reads its nine settings in a
 single query instead of nine.
 
-A plugin manifest declares a setting under `[config.settings]`, naming its
-label, type (a short string, a longer text, a checkbox, a whole number with
-an optional range, or a secret) and optional help text, and gets a screen at
+A plugin manifest declares a setting under `[config.settings]` through the
+kernel's shared settings schema, the one the page builder and the display layer
+use: its kinds are `text`, `integer`, `number`, `boolean`, `select`, `url`,
+`duration`, `email` and `secret`, with optional `advanced`, `section`, cross
+setting rules and a summary sentence. It gets a screen at
 `/admin/plugins/{plugin}/settings` with no other code: the kernel renders
 and validates exactly what the manifest declares, and reads or writes only
-those keys. A secret setting is never rendered once stored, only whether one
+those keys, and a posted key it does not declare is refused. A secret setting is never rendered once stored, only whether one
 is set, and is treated by config export and import the same way the
 kernel's own hardcoded secret keys are. `trovato_captcha` declares its
 Turnstile secret key this way, and the two CDN purge plugins declare their
