@@ -89,9 +89,21 @@ to the rule by `crates/kernel/tests/access_agreement_test.rs`.
    roles or more individual group roles is allowed whatever they were allowed
    before, with no exception. A membership raised to active is not one of
    these grants: an active member holds the insider roles and not the
-   outsider ones, and a type configures the two independently, so
-   `active_membership_can_deny` gives a page an outsider sees and an active
-   member does not.
+   outsider ones (beyond the anonymous floor of theorem 7), and a type
+   configures the two independently, so `active_membership_can_deny` gives a
+   page an outsider sees, through a role mapped from `authenticated user`,
+   and an active member does not.
+7. **Nobody sees less than the anonymous visitor** (B485a). In a type that is
+   not private, what its outsider roles mapped from `anonymous user` grant is
+   a floor every viewer holds (`anonymous_floor_has`). `role_floor`: whatever
+   group permission the anonymous visitor (not signed in, holding no site
+   role but `anonymous user`) holds in a type as a non member, every viewer
+   holds there whatever their standing. `group_floor`: where group rules
+   allow the anonymous visitor, a member of nothing, an operation on an item,
+   they never deny it to the viewer of the same facts, signed in or not and
+   whatever their standing in each group (not a member, pending, invited or
+   active). A private type has no floor, so `private_groups` and its
+   corollaries hold unchanged.
 
 Determinism and totality need no theorem: the model is a total Lean function
 with nothing partial in it.
@@ -115,8 +127,8 @@ Rust by testing, which shows agreement on the cases tried, not on every input:
   running the same `decide_item_access` the theorems are about.
 - `crates/kernel/tests/access_lean_differential_test.rs` generates facts with
   `proptest` (biased so private groups, Internal stages, a plugin Deny and
-  unpublished items each appear in at least a quarter of cases, and every step
-  decides some), streams them to `trovato_spec`, and compares each answer with
+  unpublished items each appear in at least a quarter of cases, the anonymous
+  floor is reached in at least a fifth, and every step decides some), streams them to `trovato_spec`, and compares each answer with
   the Rust function's. It also replays `crates/kernel/tests/fixtures/access_cases.json`.
 - Generated facts draw on small fixed pools (operations, item types,
   permissions, three user ids, at most three groups and three plugins), chosen

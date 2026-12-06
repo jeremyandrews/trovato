@@ -62,6 +62,17 @@ Every role belongs to one group type and has one scope:
 Permissions are additive; there are no deny rules. A role marked `admin`
 holds every group permission in its scope.
 
+**Nobody holds less than the anonymous visitor (B485a).** In a type that is
+not private, what the type's outsider roles mapped from `anonymous user` grant
+is a floor every viewer holds in every group of the type: a signed in user, a
+pending or invited member and an active member alike, whatever their other
+roles there. Signing in or joining never hides a group or its content that the
+anonymous visitor can see. The item check and every listing read the floor
+from the one rule (`anonymous_floor_has` in `crates/kernel/src/access/decide.rs`),
+and the Lean model proves it (`role_floor`, `group_floor`). A private type has
+no floor: its outsiders, the anonymous visitor included, get nothing, so there
+is nothing to lift its members or signed in users to.
+
 | Group permission | What it allows |
 |---|---|
 | `view group` | View the published group item |
@@ -251,7 +262,9 @@ predicate the size of one in one.
 
 An entry's key carries everything it was computed from:
 `group:grants:{user}:{type}:{hash}:{user epoch}:{type epoch}`. The hash
-covers the type's config and the viewer's site roles. The epochs are two
+covers the type's config, the viewer's site roles and the revision of the
+rule that computed the entry, so a release that changes what the grants mean
+never reads an entry the previous one wrote. The epochs are two
 small keys of their own:
 
 - the **user epoch** is replaced when that user joins, leaves, changes

@@ -1554,5 +1554,218 @@
       "allowed": true,
       "step": "published_fast_path"
     }
+  },
+  {
+    "name": "anonymous_floor_signed_in_non_member",
+    "why": "An outsider role mapped from anonymous user grants view content in a public trip type: a signed in non member sees the page too (B485a).",
+    "facts": {
+      "operation": "view",
+      "viewer": {
+        "id": "00000000-0000-7000-8000-000000000007",
+        "authenticated": true,
+        "admin": false,
+        "background": false,
+        "permissions": [],
+        "site_roles": []
+      },
+      "item": {
+        "id": "00000000-0000-7000-8000-000000000001",
+        "item_type": "page",
+        "author_id": "00000000-0000-7000-8000-000000000009",
+        "published": true
+      },
+      "stage": {
+        "kind": "found",
+        "machine_name": "live",
+        "visibility": "public"
+      },
+      "groups": {
+        "kind": "read",
+        "own_type": null,
+        "own_standing": {
+          "membership": "not_member",
+          "roles": []
+        },
+        "listed_as_content": true,
+        "groups": [
+          {
+            "group_type": {
+              "machine_name": "trip",
+              "private": false,
+              "governs": [
+                "view",
+                "update",
+                "delete"
+              ],
+              "roles": [
+                {
+                  "name": "public",
+                  "scope": "outsider",
+                  "site_roles": [
+                    "anonymous user"
+                  ],
+                  "admin": false,
+                  "permissions": [
+                    "view group",
+                    "view content"
+                  ]
+                }
+              ]
+            },
+            "standing": {
+              "membership": "not_member",
+              "roles": []
+            }
+          }
+        ]
+      },
+      "plugins": []
+    },
+    "expected": {
+      "allowed": true,
+      "step": "group_allow"
+    }
+  },
+  {
+    "name": "anonymous_floor_active_member_without_insider_role",
+    "why": "An active member whose site roles map no insider role still holds what anonymous holds (B485a).",
+    "facts": {
+      "operation": "view",
+      "viewer": {
+        "id": "00000000-0000-7000-8000-000000000007",
+        "authenticated": true,
+        "admin": false,
+        "background": false,
+        "permissions": [],
+        "site_roles": []
+      },
+      "item": {
+        "id": "00000000-0000-7000-8000-000000000001",
+        "item_type": "page",
+        "author_id": "00000000-0000-7000-8000-000000000009",
+        "published": true
+      },
+      "stage": {
+        "kind": "found",
+        "machine_name": "live",
+        "visibility": "public"
+      },
+      "groups": {
+        "kind": "read",
+        "own_type": null,
+        "own_standing": {
+          "membership": "not_member",
+          "roles": []
+        },
+        "listed_as_content": true,
+        "groups": [
+          {
+            "group_type": {
+              "machine_name": "trip",
+              "private": false,
+              "governs": [
+                "view",
+                "update",
+                "delete"
+              ],
+              "roles": [
+                {
+                  "name": "public",
+                  "scope": "outsider",
+                  "site_roles": [
+                    "anonymous user"
+                  ],
+                  "admin": false,
+                  "permissions": [
+                    "view group",
+                    "view content"
+                  ]
+                }
+              ]
+            },
+            "standing": {
+              "membership": "active",
+              "roles": []
+            }
+          }
+        ]
+      },
+      "plugins": []
+    },
+    "expected": {
+      "allowed": true,
+      "step": "group_allow"
+    }
+  },
+  {
+    "name": "anonymous_floor_none_in_a_private_type",
+    "why": "A private type has no anonymous floor: a signed in non member sees nothing there (B485a).",
+    "facts": {
+      "operation": "view",
+      "viewer": {
+        "id": "00000000-0000-7000-8000-000000000007",
+        "authenticated": true,
+        "admin": false,
+        "background": false,
+        "permissions": [],
+        "site_roles": []
+      },
+      "item": {
+        "id": "00000000-0000-7000-8000-000000000001",
+        "item_type": "page",
+        "author_id": "00000000-0000-7000-8000-000000000009",
+        "published": true
+      },
+      "stage": {
+        "kind": "found",
+        "machine_name": "live",
+        "visibility": "public"
+      },
+      "groups": {
+        "kind": "read",
+        "own_type": null,
+        "own_standing": {
+          "membership": "not_member",
+          "roles": []
+        },
+        "listed_as_content": true,
+        "groups": [
+          {
+            "group_type": {
+              "machine_name": "trip",
+              "private": true,
+              "governs": [
+                "view",
+                "update",
+                "delete"
+              ],
+              "roles": [
+                {
+                  "name": "public",
+                  "scope": "outsider",
+                  "site_roles": [
+                    "anonymous user"
+                  ],
+                  "admin": false,
+                  "permissions": [
+                    "view group",
+                    "view content"
+                  ]
+                }
+              ]
+            },
+            "standing": {
+              "membership": "not_member",
+              "roles": []
+            }
+          }
+        ]
+      },
+      "plugins": []
+    },
+    "expected": {
+      "allowed": false,
+      "step": "group_deny"
+    }
   }
 ]

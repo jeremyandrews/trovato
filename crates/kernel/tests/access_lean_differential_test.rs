@@ -30,6 +30,9 @@ use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use proptest::prelude::*;
 use proptest::test_runner::{Config, TestCaseError, TestRunner};
 use serde::Deserialize;
+use trovato_kernel::access::decide::{
+    anonymous_floor_has, holds_site_role, insider_has, role_grants, scope_has,
+};
 use trovato_kernel::access::{
     AccessDecision, AccessFacts, AccessStep, GroupAccessFacts, GroupRoleFacts, GroupStanding,
     GroupTypeFacts, ItemFacts, Membership, PluginVerdict, StageFacts, StageVisibilityFact,
@@ -273,18 +276,44 @@ fn group_role() -> impl Strategy<Value = GroupRoleFacts> {
         )
 }
 
+/// The outsider role a public type maps from `anonymous user` (B485a): it
+/// grants at least one group permission, so a signed in viewer or a member
+/// of such a type reaches the anonymous floor.
+fn anonymous_outsider_role() -> impl Strategy<Value = GroupRoleFacts> {
+    (
+        prop::sample::select(vec![
+            vec!["anonymous user"],
+            vec!["anonymous user", "editor"],
+        ]),
+        prop::collection::vec(prop::sample::select(GROUP_PERMISSIONS.to_vec()), 1..=3),
+    )
+        .prop_map(|(site_roles, permissions)| GroupRoleFacts {
+            name: "public".to_string(),
+            scope: RoleScope::Outsider,
+            site_roles: site_roles.into_iter().map(str::to_string).collect(),
+            admin: false,
+            permissions: permissions.into_iter().map(str::to_string).collect(),
+        })
+}
+
 fn group_type() -> impl Strategy<Value = GroupTypeFacts> {
     (
         prop::sample::select(vec!["club", "team"]),
         prop::bool::weighted(0.5),
         some_of(&GOVERNED, 3),
         prop::collection::vec(group_role(), 0..=3),
+        // Biased so the anonymous floor is reached in a quarter of cases
+        // or more (B485a).
+        prop::option::weighted(0.6, anonymous_outsider_role()),
     )
-        .prop_map(|(name, private, governs, roles)| GroupTypeFacts {
-            machine_name: name.to_string(),
-            private,
-            governs,
-            roles,
+        .prop_map(|(name, private, governs, mut roles, public)| {
+            roles.extend(public);
+            GroupTypeFacts {
+                machine_name: name.to_string(),
+                private,
+                governs,
+                roles,
+            }
         })
 }
 
@@ -411,6 +440,39 @@ struct Counts {
     /// A viewer holding `bypass group access`, neither the administrator
     /// nor the background principal.
     bypass_viewer: u64,
+    /// The anonymous floor reached (B485a): a signed in viewer or an active
+    /// member of a group whose type is not private and has an outsider role
+    /// mapped from `anonymous user` granting a group permission.
+    floor_reached: u64,
+    /// The floor decides a scope check: for a group in the facts and a
+    /// group permission, the viewer holds it only through the floor.
+    floor_decides: u64,
+}
+
+/// The scope check without the anonymous floor: the rule before B485a,
+/// written out here from the public helpers, so the count of cases the
+/// floor decides is read from the rule itself.
+fn scope_without_floor(
+    t: &GroupTypeFacts,
+    viewer: &ViewerFacts,
+    standing: &Standing,
+    permission: &str,
+) -> bool {
+    if standing.membership != Membership::Active {
+        return !t.private
+            && t.roles.iter().any(|r| {
+                r.scope == RoleScope::Outsider
+                    && r.site_roles.iter().any(|s| holds_site_role(viewer, s))
+                    && role_grants(r, permission)
+            });
+    }
+    insider_has(t, viewer, permission)
+        || standing.roles.iter().any(|name| {
+            t.roles
+                .iter()
+                .find(|r| r.name == *name)
+                .is_some_and(|r| r.scope == RoleScope::Individual && role_grants(r, permission))
+        })
 }
 
 impl Counts {
@@ -463,6 +525,33 @@ impl Counts {
                 .any(|p| p == "bypass group access")
         {
             self.bypass_viewer += 1;
+        }
+        if let GroupAccessFacts::Read {
+            own_type,
+            own_standing,
+            groups,
+            ..
+        } = &facts.groups
+        {
+            let standings: Vec<(&GroupTypeFacts, &Standing)> = own_type
+                .iter()
+                .map(|t| (t, own_standing))
+                .chain(groups.iter().map(|g| (&g.group_type, &g.standing)))
+                .collect();
+            let viewer = &facts.viewer;
+            if standings.iter().any(|(t, s)| {
+                (viewer.authenticated || s.membership == Membership::Active)
+                    && GROUP_PERMISSIONS.iter().any(|p| anonymous_floor_has(t, p))
+            }) {
+                self.floor_reached += 1;
+            }
+            if standings.iter().any(|(t, s)| {
+                GROUP_PERMISSIONS
+                    .iter()
+                    .any(|p| scope_has(t, viewer, s, p) && !scope_without_floor(t, viewer, s, p))
+            }) {
+                self.floor_decides += 1;
+            }
         }
     }
 }
@@ -570,6 +659,8 @@ fn the_rust_rule_and_the_lean_model_agree_on_generated_facts() {
             counts.nested_group_item,
         ),
         ("a bypass group access viewer", counts.bypass_viewer),
+        ("the anonymous floor reached", counts.floor_reached),
+        ("the anonymous floor deciding", counts.floor_decides),
     ] {
         println!("  {what:<24} {n:>9}  {:>5.1}%", pct(n));
         // Each is biased to a quarter of cases or more (B480).
