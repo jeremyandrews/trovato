@@ -994,7 +994,6 @@ From `KNOWN-ISSUES.md`, scoped to 0.104.0:
 - Security findings from private development are not independently verified.
   Open (BL-66), classed post: an independent review is welcome and does not
   block 1.0. This is the reason for this review.
-- Page builder components accept arbitrary inline CSS. Open (BL-67).
 - CSP `style-src` keeps `'unsafe-inline'` for 305 inline `style=` attributes
   across 44 templates, plus 22 `<style>` blocks. Open, 1.0.
 - `script-src` has no `'unsafe-inline'`, nonce or hash, and four stock templates

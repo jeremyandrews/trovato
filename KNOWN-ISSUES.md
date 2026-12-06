@@ -25,23 +25,12 @@ independent review of those findings is welcome; the brief written for one is
 [docs/security/REVIEW-BRIEF.md](docs/security/REVIEW-BRIEF.md). It does not
 block 1.0.
 
-### Page-builder components accept arbitrary inline CSS
-
-`crates/kernel/src/content/page_builder.rs:91` carries a TODO to restrict
-allowed CSS properties to an allowlist. The Ammonia sanitizer currently permits
-the `style` attribute wholesale, so a component's markup can carry any
-declaration it likes. HTML tags and non-style attributes are constrained; CSS
-properties are not.
-
-This is related to the item below and the two should be fixed together.
-
 ### Content-Security-Policy still allows inline styles
 
 `style-src` keeps `'unsafe-inline'`
 (`crates/kernel/src/middleware/security_headers.rs`) because the base template
 and the admin screens carry inline `style=` attributes, 305 of them across 44
-templates. Extracting the styles allows the directive to be tightened, which is
-also what makes the page-builder allowlist above worth having.
+templates. Extracting the styles allows the directive to be tightened.
 
 `script-src` does not carry `'unsafe-inline'`, but not because nothing needs it:
 four templates still depend on inline `<script>` blocks (account recovery,
@@ -59,9 +48,10 @@ dependency.
 Every wasmtime and cranelift advisory was **fixed rather than suppressed**:
 RUSTSEC-2026-0085 through -0096, -0114 and -0222 all cleared by upgrading the
 runtime to wasmtime 47.0.3, RUSTSEC-2026-0268 and -0269 by 47.0.4, and
-RUSTSEC-2026-0315, -0316, -0325, -0326 and -0327 by 49.0.2. The 14 December
-advisories affect every 49.x release and are fixed by 51.0.1. Nothing about the plugin sandbox is being carried on a
-justification.
+RUSTSEC-2026-0315, -0316, -0325, -0326 and -0327 by 49.0.2, and the 14
+December advisories (RUSTSEC-2026-0633 through -0643 and -0646 through -0648),
+which affect every 49.x release, by 51.0.1, the runtime the lock file holds.
+Nothing about the plugin sandbox is being carried on a justification.
 
 The last suppressions went with the sqlx 0.9.1 upgrade. RUSTSEC-2026-0459
 (libsqlite3-sys, never compiled because Trovato uses PostgreSQL only) cleared
@@ -86,39 +76,8 @@ telling someone where the directory is.
 an application can keep its plugins, templates and assets in its own repository
 rather than inside a Trovato checkout. That is the mechanism a package format
 would eventually build on. Each directory still has to be named in the search
-path by hand; a plugin's own `static/` and `templates/` subdirectories are not
-discovered automatically.
-
-### The committed reference plugin is a binary artifact
-
-`plugins/ritrovo_importer/ritrovo_importer.wasm` is a compiled binary in a source
-repository, which is something to resolve rather than keep. It is now at least
-**reproducible from public sources**, which it was not: the header of
-`crates/kernel/tests/ritrovo_paired_consumer_test.rs` records the sha256 (asserted by
-a test in that file), the Ritrovo commit it was built from, and the revision of *this*
-repository that commit pins its SDK at. The recipe there was run from a fresh clone
-and produced the artifact byte for byte.
-
-Two corrections to what this entry used to say. It claimed the artifact "is checked in
-so the tutorial works without a second repository", and that is not true in either
-half: the directory holds the `.wasm` and **no `.info.toml` and no migrations**, so the
-plugin loader skips it —
-
-```
-WARN trovato::plugin::runtime: no .info.toml file found, skipping
-     dir=…/trovato/plugins/ritrovo_importer
-```
-
-— and `docs/tutorial/part-02-ritrovo-importer.md` has been stale since Ritrovo moved to
-its own repository. It tells the reader to read the plugin's source (not here), to run
-`cargo build -p ritrovo_importer` (not a workspace member), and that the manifest
-declares `default_enabled = true` (there is no manifest here, and the real one says
-false). Rewriting that tutorial part is its own piece of work.
-
-What the artifact is actually for is the paired-consumer test: a real external plugin,
-built from public sources against the published SDK, loading on this kernel and running
-through the plugin-queue drain. That is worth having. Whether it is worth having as a
-committed binary, rather than fetched from a Ritrovo release, is the open question.
+path by hand. A plugin's own `static/` and `templates/` subdirectories are
+discovered automatically for every plugin enabled at startup.
 
 ### Languages are configuration import only, on purpose
 
@@ -224,30 +183,12 @@ success, which meant an entity that never arrived with nothing that said why.
 
 `tap_perm` is dispatched at boot and its result stored, so every plugin enabled
 at startup has its permissions in the grid and nameable in a `role.*.yml` file.
-Enabling a plugin from `/admin/plugins` also refreshes its declarations
-immediately, but only if that plugin's module was already compiled: the runtime
-loads the plugins that were enabled at boot and builds the tap registry from
-that set once, so a plugin enabled afterwards has nothing to dispatch to until
-the next restart. Its permissions then appear on the next start. This is the
-same restart boundary `plugin enable` on the CLI already documents and the one
-`tap_install` already waits for.
-
-### A plugin's permissions cannot be granted by config import (fixed)
-
-`tap_perm` was declared in the WIT and not dispatched, so the kernel had no list
-of a plugin's permissions. Three things followed at once: the permission grid
-could not show or grant one, `config import` refused to name one, and saving the
-grid **revoked** any that SQL or a migration had inserted, because the save
-rebuilt each role's whole set from the kernel's list and anything absent from
-that list looked deliberately unchecked.
-
-All three are fixed. The kernel dispatches `tap_perm` at boot and stores what it
-gets in `plugin_permission`, which is a cache of declarations and never a grant.
-The grid renders those beside the kernel's own with a column naming the plugin
-that declared each. `config import` accepts a declared permission, and still
-accepts one some role already holds, which covers a site whose plugin is
-currently disabled. The save now replaces only the permissions the form actually
-rendered, so a permission the grid did not show keeps whatever it had.
+Enabling a plugin from `/admin/plugins` changes only its stored status: the
+runtime loads the plugins that were enabled at boot and builds the tap registry
+from that set once, so a plugin enabled afterwards has nothing to dispatch to,
+and its permissions appear on the next start of every server. This is the same
+restart boundary `plugin enable` on the CLI documents and the one `tap_install`
+already waits for.
 
 ### Semantic search has no approximate index
 
@@ -269,7 +210,7 @@ a template change needs a restart in development and production alike.
 ### A revision's authorship can change, and nothing else about it can
 
 `item_revision` rows are immutable by database trigger: a revision is a snapshot,
-and a snapshot that can be edited is not a history. That invariant is now narrowed
+and a snapshot that can be edited is not a history. That invariant is narrowed
 by one case. When an account is deleted, its revisions' `author_id` is set to the
 anonymous author; every other column must be byte-identical or the trigger still
 refuses.
@@ -305,28 +246,19 @@ what a plugin would legitimately want to change, so a blanket deny-list is wrong
 too. `crates/kernel/tests/plugin_surfaces_test.rs` pins the current state, so this
 entry cannot drift out of date without a test failing.
 
-### A plugin's outgoing mail works only while serving a request
+### A plugin's mail goes only to the site's own contact address
 
 The `mail` host interface refuses to send anywhere except the site's own contact
 address, so it cannot be used to reach strangers.
 
-How *often* a plugin may send is now bounded on every path by the `mail`
-rate-limit bucket, checked inside the host function and keyed by plugin: 100
-messages an hour by default, configurable like every other bucket
-(`TROVATO_RATE_LIMIT_MAIL`, or the `rate_limit.mail` site config key). Keyed by
-plugin rather than by client because the mailbox being protected is the site's
-own, which a plugin in a loop floods regardless of who set it going. It is checked
-before the SMTP-handle test, so the answer does not depend on which path the call
-arrived on.
-
-What remains is the *delivery* half: background dispatch builds its services
-without the email handle (`RequestServices::for_background` in
-`crates/kernel/src/tap/request_state.rs`), so plugin mail from `tap_cron` or
-`tap_queue_worker` still fails with `ERR_MAIL_NOT_CONFIGURED` and logs that the
-site has no SMTP host, whether it has one or not. The limit that enabling
-background mail would need is therefore already in place and tested
-(`crates/kernel/tests/plugin_mail_rate_limit_test.rs`); enabling the delivery is
-BL-72 in [docs/BACKLOG.md](docs/BACKLOG.md).
+How *often* a plugin may send is bounded on every path, request, `tap_cron`,
+`tap_queue_worker` and `tap_install` alike, by the `mail` rate-limit bucket,
+checked inside the host function and keyed by plugin: 100 messages an hour by
+default, configurable like every other bucket (`TROVATO_RATE_LIMIT_MAIL`, or the
+`rate_limit.mail` site config key). Keyed by plugin rather than by client
+because the mailbox being protected is the site's own, which a plugin in a loop
+floods regardless of who set it going. The limit is tested in
+`crates/kernel/tests/plugin_mail_rate_limit_test.rs`.
 
 ### The display layer is only partly built
 
@@ -374,7 +306,7 @@ not a provenance check, and it is worth knowing which of the two it is.
 
 ### The local test gate is stronger than CI
 
-CI splits the integration tests across three shards with three separate
+CI splits the integration tests across four shards with four separate
 databases. A local `cargo test --all` runs every target against one database, so
 it catches cross-file interference through shared fixtures that CI can miss. The
 local run is the stronger gate; see CONTRIBUTING.md.
@@ -394,11 +326,9 @@ everything else is served in-process: `update_status_test` and
 it, which is why `RuntimeConfig::update_check_endpoint` is configurable at all.
 `embed_async_test` names `http://10.255.255.1`, which is deliberate and opens no
 socket — it is rejected by the SSRF guard inside `embed` before the request is
-made. An earlier version of this list named two tests in `argus_notify_test.rs`
-and `argus_pipeline_test.rs`; Argus has its own repository and those files are
-gone. There are therefore no `#[ignore]`d network tests either: the only two
-`#[ignore]`s in the tree are the volume benchmarks in
-`record_reference_bench.rs`.
+made. No `#[ignore]`d test needs the network either: the `#[ignore]`s in the tree
+are benchmarks and timings run by hand, a screenshot seeder, and the
+`plugin_access_input_test` tests held pending a ruling.
 
 **Two tests sleep, both bounded.** `url_alias_test` waits 10ms so that two
 aliases get different UUIDv7 milliseconds, which is a real ordering dependency on
