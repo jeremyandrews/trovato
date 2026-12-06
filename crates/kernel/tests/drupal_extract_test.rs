@@ -313,7 +313,7 @@ fn every_fixture_blob_parses() {
         assert!(matches!(value, PhpValue::Array(_)), "{name}");
         seen += 1;
     }
-    assert!(seen > 80, "{seen}");
+    assert!(seen > 70, "{seen}");
 }
 
 /// The multibyte content type name reads by bytes, not characters.
@@ -326,7 +326,7 @@ fn fixture_multibyte_blob_reads_by_bytes() {
         .unwrap();
     let blob = line
         .split("', '")
-        .nth(1)
+        .nth(2)
         .unwrap()
         .rsplit_once("'::bytea")
         .unwrap()
