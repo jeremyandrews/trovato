@@ -22,12 +22,14 @@ Two details fall outside that exemption today and are fixed by P2: plugin
 routes set it for anonymous visitors even when the page has no form, and it
 lasts 24 hours rather than ending with the browser session. The one thing a stock public page does that it
 should not is fetch its fonts from Google, which sends every visitor's address
-to a third party with no lawful basis; self hosting the fonts removes it.
+to a third party; a German court found no lawful basis for exactly that,
+since the fonts can be served locally (one regional judgment, section 4,
+R4). Self hosting the fonts removes it.
 
 So the default is: **no banner, a privacy notice reachable from every page, and
 nothing third party until the site adds it.** A banner appears on a blog only
 when that blog adds a script or embed that needs consent, and then it is a
-small built in one that offers reject as plainly as accept. Accounts rest on
+built in one that offers reject as plainly as accept. Accounts rest on
 contract, not consent, so registration gets a link to the notice, not an "I
 agree" checkbox. On a hosted network each blog is its own controller with its
 own notice and its own choices; the network operator owes processor terms and a
@@ -323,14 +325,22 @@ Garante's 2021 guidelines add specifics that a banner must meet
   page's footer (sections 7.1, 8.1).
 - A choice is not asked again for at least six months unless something
   changes (section 6.2).
-- Analytics count as technical, and so need no consent, when they are used
-  only for aggregate statistics about one site, at least the fourth part of the
-  IP address is masked, and the provider does not combine or pass on the data
-  (section 7.2).
+- Analytics count as technical, and so need no consent, when they cannot
+  single out a person and are used only for aggregate statistics about one
+  site, and the provider does not combine or pass on the data; masking at least
+  the fourth part of an IPv4 address is named as one such measure (section 7.2).
+- The notice must give at least the coding criteria of the identifiers, so a
+  reader can tell technical cookies from analytics and profiling ones
+  (section 8.2).
+- The banner must warn that closing it with the X keeps the defaults, must
+  interrupt browsing perceptibly, and the way back to the choices is a link
+  such as "Change your mind on cookies" (section 7.1).
 - A US analytics provider without transfer safeguards was found unlawful in
   2022 ([Garante, doc. web 9782890](https://www.garanteprivacy.it/home/docweb/-/docweb-display/docweb/9782890));
   the EU to US adequacy decision of 2023 has since changed the transfer
-  analysis, so this is a reason to prefer no third party analytics, not a ban.
+  analysis for recipients certified under the EU to US Data Privacy Framework
+  ([Commission Implementing Decision (EU) 2023/1795](https://eur-lex.europa.eu/eli/dec_impl/2023/1795/oj)),
+  so this is a reason to prefer no third party analytics, not a ban.
 
 ### 3.3 France: where the CNIL goes further on analytics
 
@@ -370,11 +380,18 @@ strictly necessary advertising, and a browser setting alone is not enough to
 show a person does not object
 ([ICO guidance on storage and access technologies, 2026](https://ico.org.uk/for-organisations/direct-marketing-and-privacy-and-electronic-communications/guidance-on-the-use-of-storage-and-access-technologies/)).
 UK GDPR transparency still applies to data processed under an exemption.
+Sites likely to be used by children in the UK are also under the ICO's age
+appropriate design code
+([Data Protection Act 2018 s. 123](https://www.legislation.gov.uk/ukpga/2018/12/section/123)).
 
-**The one difference that matters to Trovato:** under the UK statistics
-exemption a site must offer a way to object to its statistics. Search
-statistics need an objection switch for a site that targets the UK; the EU
-conditions (Italy, France) do not ask for one.
+**What this means for search statistics.** The UK exemption needs a simple
+way to object. In the EU the beacon makes the browser send what the visitor
+typed, which is "gaining access" under Art. 5(3) (2/2023 paras 33, 44); Italy
+and France treat minimised statistics as exempt, but WP194 does not (s. 4.3,
+which expects "a user friendly mechanism to opt out" for its low risk view),
+and since the statistics rest on legitimate interest the visitor may object
+under GDPR Art. 21(1). So every site gets the same "Don't count my searches"
+switch (P5).
 
 ### 3.5 United States: notice everywhere, opt out where data is sold or shared
 
@@ -402,8 +419,10 @@ There is no US rule like Article 5(3). What reaches a Trovato site:
   ([1798.120](https://leginfo.legislature.ca.gov/faces/codes_displaySection.xhtml?lawCode=CIV&sectionNum=1798.120),
   [1798.135](https://leginfo.legislature.ca.gov/faces/codes_displaySection.xhtml?lawCode=CIV&sectionNum=1798.135)),
   including an opt out preference signal such as Global Privacy Control, "for
-  that browser or device", and from 2026 must show whether it honoured it
-  ([11 CCR 7025(b), (c)(1), (c)(6)](https://cppa.ca.gov/regulations/pdf/ccpa_statute_eff_20260101.pdf)).
+  that browser or device" and, if known, for the consumer, overriding a stored
+  setting that allows sale or sharing, with a later absence of the signal not
+  counting as consent; from 2026 it must also show whether it honoured it
+  ([11 CCR 7025(b), (c)(1), (c)(3), (c)(5), (c)(6)](https://cppa.ca.gov/regulations/pdf/ccpa_statute_eff_20260101.pdf)).
   Letting third parties place tracking code was treated as a sale in the
   Attorney General's Sephora settlement
   ([press release, 2022](https://oag.ca.gov/news/press-releases/attorney-general-bonta-announces-settlement-sephora-part-ongoing-enforcement)).
@@ -431,10 +450,17 @@ There is no US rule like Article 5(3). What reaches a Trovato site:
   | Maryland ([14-4702](https://mgaleg.maryland.gov/mgawebsite/Laws/StatuteText?article=gcl&section=14-4702&enactments=false)) | 35,000, or 10,000 and a fifth of revenue from sale | Listed as a method; unsettled whether mandatory |
   | Utah, Iowa, Tennessee, Indiana, Kentucky, Rhode Island, Oklahoma (2027), Louisiana (2027), Alabama (2027), Vermont (2028) | Varied, mostly 100,000 or revenue tests | Not required in most; Louisiana as Texas; Vermont from 2028 |
 
-  Every one of these is about selling data, targeted advertising and
-  profiling. A site that does none of them has nothing to opt out of; a hosted
-  network counts consumers across all its blogs, so it can cross a threshold
-  that no single blog would.
+  Their opt out rights are about selling data, targeted advertising and
+  profiling, so a site that does none of them has nothing to opt out of. But a
+  controller above a threshold also owes access, correction, deletion and
+  portability on request, a privacy notice saying how to ask, and opt in for
+  sensitive data
+  ([Va. Code 59.1-577(A)](https://law.lis.virginia.gov/vacode/title59.1/chapter53/section59.1-577/),
+  [59.1-578](https://law.lis.virginia.gov/vacode/title59.1/chapter53/section59.1-578/));
+  Trovato's export, account editing and deletion already answer those
+  requests. A hosted network counts consumers across all its blogs, so it can
+  cross a threshold that no single blog would, and Texas has no volume
+  threshold at all.
 - **Children.** COPPA applies to a site "directed to children" under 13 or with
   actual knowledge it collects from one
   ([15 U.S.C. 6502(a)(1)](https://www.law.cornell.edu/uscode/text/15/6502)).
@@ -531,36 +557,39 @@ that never loads needs no opt out. What the default does not cover by itself:
 
 ### 4.1 The table
 
-One row per obligation. "Today" is `main` at `ddfc48d3`. P6, P7 and P8 each
-stand for a pair of prompts (P6a and P6b, and so on). Section 9 names the
+One row per obligation. "Today" is `main` at `ddfc48d3`. P3, P6, P7 and P8
+each stand for a pair of prompts (P3a and P3b, and so on). Section 9 names the
 prompt that closes each gap.
 
 | # | Obligation, in one line | Where and source | When it applies | Today | Gap and plan item |
 |---|---|---|---|---|---|
 | R1 | Nothing non essential is stored on or read from the device before consent | EU: ePD Art. 5(3), 2/2023; IT: art. 122; UK: PECR reg. 6; BR: ANPD guide; Quebec: s. 8.1; TR: KVKK guide; opt out only in CH (TCA art. 45c), JP (TBA art. 27-12), CA (OPC), US | Any cookie, storage key, pixel or third party script not strictly necessary | Met: only the session cookie | Keep it met as features arrive (P6, P7, the amended B305b and B317) |
-| R2 | Strictly necessary storage needs no consent and no banner, but is described in the notice | EU: Art. 5(3) second sentence; WP194 s. 5; Garante s. 7.1; UK: Sched. A1 para 4 and ICO | The session cookie, CSRF, login, security, load balancing, the consent choice itself, language | Met for consent; the notice text is the site's | P3 links the notice; section 2.1 is the table a notice can copy |
+| R2 | Strictly necessary storage needs no consent and no banner, but is described in the notice | Exemption: ePD Art. 5(3) second sentence; WP194 s. 5; UK Sched. A1 para 4. Notice: GDPR Art. 13 (the session cookie carries personal data); Garante s. 7.1 ("on the home page or else in the general information notice") | The session cookie, CSRF, login, security, load balancing, the consent choice itself, language | Met for consent; the notice text is the site's | P3 links the notice; section 2.1 is the table a notice can copy |
 | R3 | The session cookie is set only when strictly necessary, for no longer than needed | WP194 s. 3.1 (input cookies "expire when the session ends at the latest") and s. 5 ("for the duration of a session or persistent cookies limited to a few hours in some cases") | Anonymous visitors | **Partly.** Set on every plugin route GET, form or not; anonymous lifetime 24 hours while a CSRF token lives 1 hour | P2 |
 | R4 | No request that sends visitors' data to a third party without a basis | GDPR Art. 6, Art. 5(1)(c), Art. 25; 2/2023 paras 33, 34; Fashion ID; [LG München I, 3 O 17493/20, 20 January 2022](https://www.gesetze-bayern.de/Content/Document/Y-300-Z-BECKRS-B-2022-N-612) (Google Fonts loaded from Google without consent: no legitimate interest, since the fonts can be served locally; damages awarded) | Fonts, CDNs, embeds on public pages | **Not met:** Google Fonts on every stock page | P1 |
 | R5 | Third party embeds load only after the visitor asks (click to load), naming the provider | Fashion ID rulings 2 and 4; 2/2023 paras 33, 34, 51; 05/2020 para 44 | YouTube, Vimeo and every embed; maps; social posts | Not met in code, but every embed is blocked by the CSP today, so nothing loads | Amended B305b |
 | R6 | Where consent is used: prior, informed, granular, no pre ticked boxes, no scrolling, no wall, reject on the first layer as easy as accept, X means no | GDPR Art. 4(11), 7, Recitals 32, 42, 43; Planet49; 05/2020 paras 39 to 44, 79, 86; taskforce paras 7 to 18; Garante s. 6.1, 7.1; CNIL rec. para 31, 32; ICO | Only on a blog that adds a gated script or category | No banner exists; none is needed yet | P6, P7 |
-| R7 | Withdrawal as easy as giving, at any time, from every page | GDPR Art. 7(3); 05/2020 para 114; taskforce para 32; Garante s. 7.1 | Same | n/a | P7 ("Privacy choices" link) |
+| R7 | Withdrawal as easy as giving, at any time, from every page, and the visitor is told before consenting that they can withdraw | GDPR Art. 7(3); 05/2020 para 114; taskforce para 32; Garante s. 7.1 | Same | n/a | P7 ("Privacy choices" link) |
 | R8 | A recorded choice is not asked again for six months unless the processing changes | Garante s. 6.2; 05/2020 para 110, 111 | Same | n/a | P7 (six month choice, re-asked on a configuration version change) |
 | R9 | Consent can be demonstrated, with no more data than needed | GDPR Art. 7(1); 05/2020 paras 106 to 108; Garante s. 7.1 | Same | n/a | P6 (versioned configuration), P7 (choice and version in the browser), P8 (member's choice server side) |
-| R10 | A privacy notice with the Art. 13 contents, concise and easily accessible, linked from every page | GDPR Art. 12(1), 13, 14; WP260 paras 11, 35, 36; Garante s. 7.1, 8.1; US: CalOPPA 22575; Quebec s. 8.2; BR art. 9; CH art. 19; JP arts. 21, 32; KR art. 30; CN art. 17; IN s. 5; AU APP 1, 5; ZA s. 18 | Every site that processes personal data: every Trovato site with accounts, a contact form or server logs | **Not met:** no setting, no link, nothing on registration or contact forms | P3 |
-| R11 | The notice is given at the time data is collected | GDPR Art. 13(1); WP260 para 36 | Registration, contact, comment and external login forms | Not met | P3 |
+| R10 | A privacy notice with the Art. 13 contents, concise and easily accessible, linked from every page | GDPR Art. 12(1), 13, 14; WP260 paras 11, 35, 36; Garante s. 7.1, 8.1, 8.2; US: CalOPPA 22575; Quebec s. 8.2; BR art. 9; CH art. 19; JP arts. 21, 32; KR art. 30; CN art. 17; IN s. 5; AU APP 1, 5; ZA s. 18 | Every site that processes personal data: every Trovato site with accounts, a contact form or server logs | **Not met:** no setting, no link, nothing on registration or contact forms | P3 |
+| R11 | The notice is given at the time data is collected | GDPR Art. 13(1); WP260 para 36 | Registration, contact, comment and external login forms | Not met | P3a (kernel forms), P3b (contact form) |
 | R12 | Cookie information includes each cookie's duration and whether third parties can read it | Planet49 ruling 3 | Every site | Not met (no notice) | P3 points the notice at section 2.1; P7 shows it in the choices panel |
 | R13 | The account rests on contract; consent, where used, is never bundled with it | GDPR Art. 6(1)(b), 7(4), Recital 43; 05/2020 paras 26, 31, 121 to 123; 2/2019 paras 19, 20, 25; Meta C-252/21 para 98 | Registration | Met: no consent box exists | Drop B385a's required checkbox (section 8) |
 | R14 | Members can see and change their own choices on each blog, and the choice follows the account | GDPR Art. 7(1), 7(3); the per tenant ruling (section 6) | Signed in members on a blog with a banner | n/a | P8 |
 | R15 | Export and erasure include consent records, per blog | GDPR Art. 15, 17, 20 | Members | Export and deletion exist; no consent data yet | P8 extends B382b's object and the erasure registry |
 | R16 | Opt out preference signals are honoured as a refusal | US: 11 CCR 7025, C.R.S. 6-1-1306; EU: GDPR Art. 21(5) (unsettled) | Sites that sell or share (US); any optional category (EU default) | n/a | P7 |
-| R17 | Statistics gathered under the UK exemption can be objected to simply | UK Sched. A1 para 5(e); ICO | UK targeted sites with search statistics on | Not met: the only switch is the site setting | P5 (an objection switch on the search page) |
+| R17 | Visitors can object to search statistics simply | UK Sched. A1 para 5(e); WP194 s. 4.3; GDPR Art. 21(1); ePD Art. 5(3) where not exempt | Every site with search statistics on | Not met: the only switch is the site setting | P5 (an objection switch on the search page) |
 | R18 | Human checks process no more than needed and are named in the notice | GDPR Art. 6(1)(f), Recitals 47, 49; Art. 13(1)(e) | Forms that use a human check | n/a (no widget loads) | Amended B317a, B317b; unsettled, see 5.2 |
 | R19 | A hosting operator acting for each blog has an Art. 28 contract with it, lists its sub-processors and helps with requests and breaches | GDPR Art. 28, 33(2); 07/2020 para 40, 81 | A hosted network | Not written | Operator terms (section 7); no code |
 | R20 | Controller and processor roles are written down; joint controllers publish the essence of their arrangement | GDPR Art. 26, 28; 07/2020 paras 54, 56 | A hosted network | Not written | Section 7 gives the split; no code |
 | R21 | Records of processing are kept | GDPR Art. 30 | Every site and the operator | Not written | Section 7 gives the starting rows; no code |
 | R22 | Retention periods are stated and kept | GDPR Art. 5(1)(e), 13(2)(a) | Every site | Partly: cron prunes logs, mail, analytics, exports (section 7) | B385b (in flight) |
 | R23 | Data protection by design and default | GDPR Art. 25 | Every feature | Largely met: one cookie, no third parties but fonts, `CLIENT_IP_STORAGE`, no IP on comments | P1, P2 |
-| R24 | No tracking or profiled advertising aimed at minors; parental consent for children's data where consent is the basis | GDPR Art. 8; IT art. 2-quinquies; US COPPA; IN s. 9; BR Law 15.211 art. 22; DSA Art. 28 | Blogs likely used by children | Met by default: Trovato ships no tracking or ads | P3's site builder page says a blog likely used by minors must not add marketing or tracking scripts |
+| R24 | No tracking or profiled advertising aimed at minors; parental consent for children's data where consent is the basis | GDPR Art. 8; IT art. 2-quinquies; UK DPA 2018 s. 123 (children's code); US COPPA; IN s. 9; BR Law 15.211 art. 22; DSA Art. 28 | Blogs likely used by children | Met by default: Trovato ships no tracking or ads | P3's site builder page says a blog likely used by minors must not add marketing or tracking scripts |
+| R26 | Requests from people about their data are answered within a month: access, rectification, erasure, restriction, portability, objection; the right to object to legitimate interest processing is stated separately in the notice | GDPR Arts. 12(2) to (4), 15 to 18, 20, 21(1), 21(4); US state laws above their thresholds (Va. Code 59.1-577) | Every site | Largely met in code: data export (Art. 15, 20), account editing (Art. 16), account deletion (Art. 17). Restriction and objection to logs are handled by the controller by hand | P3b's site builder page says who answers and how; no code: the controller decides each request |
+| R27 | Transfers outside the EEA have a safeguard and are named in the notice | GDPR Arts. 13(1)(f), 28(3)(a), 44 to 46; Decision (EU) 2023/1795 | Any outside provider (AI, mail, CDN, human check) | Operator's choice of providers | Section 7 item 2; no code |
+| R28 | Marketing email needs prior consent, or for existing customers an easy opt out at collection and in every message, and never hides the sender | [ePD Art. 13(1), (2), (4)](https://eur-lex.europa.eu/legal-content/EN/TXT/?uri=CELEX:02002L0058-20091219); [UK PECR reg. 22](https://www.legislation.gov.uk/uksi/2003/2426/regulation/22); [US CAN-SPAM, 15 U.S.C. 7704](https://www.law.cornell.edu/uscode/text/15/7704) | Any plugin that sends marketing mail | Met for the opt out: every plugin mail to a user carries a per plugin unsubscribe (`user_mail_preference`, `ERR_MAIL_OPTED_OUT`). Trovato ships no marketing mail, so no consent prompt | None until a newsletter feature exists; it must ask opt in separately from registration |
 | R25 | A hosting network has points of contact, moderation terms, notice and action and statements of reasons | DSA Arts. 11, 12, 14, 16, 17 | A hosted network | Not privacy law; outside this plan | Section 7 item 9 names it; a separate design |
 
 ### 4.2 What a Trovato site must do, by jurisdiction
@@ -610,9 +639,10 @@ noise that trains visitors to click through, or misstates the lawful basis.
 | A "Do Not Sell or Share" link on every site | Only a CCPA business that sells or shares owes it; a site with no tracking has nothing to sell | Cal. Civ. Code 1798.135, 1798.140(d) |
 | A Data Protection Officer for every blog | Needed only where core activities are large scale regular monitoring or special categories | GDPR Art. 37(1) |
 | A network level consent banner on a hosted network | Each blog sets its own storage under its own host; the network host sets only the session cookie | Section 6 |
-| Consent for search statistics in the EU | No device storage, no visitor identifier, daily aggregates for one site: technical under the Garante's conditions and exempt under the CNIL's (the notice still mentions them, since a query can name someone) | Garante s. 7.2; CNIL 2020-091 art. 5 |
+| Consent for search statistics in Italy and France | No visitor identifier, daily aggregates for one site: technical under the Garante's conditions and exempt under the CNIL's. Elsewhere in the EU see 5.2; everywhere the visitor can object (P5) and the notice mentions them, since a query can name someone | Garante s. 7.2; CNIL 2020-091 art. 5 |
 | Blocking the page until the visitor chooses (a cookie wall) | Not merely unnecessary: it makes consent invalid | 05/2020 paras 39 to 41 |
-| Pre ticked categories, "legitimate interest" toggles for cookies, an Accept button bigger than Reject | Not merely unnecessary: each makes consent invalid | Planet49; taskforce paras 10, 17, 24 |
+| Pre ticked categories, or "legitimate interest" toggles for cookies | Not merely unnecessary: each makes consent invalid | Planet49 ruling 1; taskforce paras 10, 24 |
+| An Accept button more prominent than Reject | Judged case by case at EU level (taskforce paras 17, 18), but Italy and France want the same size, emphasis and format, so Trovato makes them equal | Garante s. 7.1; CNIL rec. para 32 |
 
 ### 5.2 Unsettled points and the default chosen
 
@@ -620,7 +650,8 @@ noise that trains visitors to click through, or misstates the lawful basis.
 |---|---|---|
 | A human check widget (Turnstile) on a form | Security processing is a legitimate interest (Recitals 47, 49), and user centric security cookies are exempt (WP194 s. 5), but no authority has ruled on a third party challenge widget under Art. 5(3) | Load the widget only on the forms that use it, only when the site turns it on, and name the provider in the notice. No consent gate. Prefer a provider that uses the data only for the check: Turnstile's own terms say it processes the IP address, TLS fingerprint and user agent to block bots as a processor, but also "to improve Turnstile" as a controller ([Turnstile privacy addendum, a vendor document](https://www.cloudflare.com/turnstile-privacy-policy/), sections 3 and 4), so a site's notice must name Cloudflare for that second purpose. Revisit if an authority rules on such widgets |
 | Global Privacy Control in the EU | Art. 21(5) and one non final German ruling on Do Not Track | Read it as a refusal of every optional category |
-| First party analytics across the EU | WP194 says not exempt; Italy and France exempt minimised analytics | Trovato ships only search statistics, which meet the Italian and French conditions; any other analytics is a gated script |
+| First party analytics across the EU | WP194 says not exempt; Italy and France exempt minimised analytics | Trovato ships only search statistics: no consent banner for them, but an objection switch for every visitor (P5) and a mention in the notice; any other analytics is a gated script. If an authority outside Italy and France asked for consent, the search beacon would become a gated category |
+| The Swiss reminder after an opt in | FDPIC s. 3.10.5 asks for a prominent notice on each visit; whether a footer link is prominent enough is untested | The "Privacy choices" footer link on every page (P7b) |
 | Reject on the first layer | A majority view of authorities, not a court ruling | Always on the first layer |
 | The Digital Omnibus proposal | Still in negotiation | Ignore until adopted |
 
@@ -653,7 +684,7 @@ consent on every blog. That is exactly the case the ruling rules out.
 | Gated scripts (name, `https` source, category) | Per blog | A table with `tenant_id`. Config export is network wide today (`trovato config export` has no blog argument), so per blog export is not built here |
 | Which consent categories are offered | Derived per blog: a category appears only when the blog has a gated script in it, or embeds for "external media" | Computed, not stored |
 | Banner texts | Per blog, translatable, with kernel defaults | `site_config` |
-| Banner configuration version | Per blog, bumped by any change to scripts, categories or texts | The configuration history table (P6) |
+| Banner configuration version | Per blog: every change is recorded; only a change to scripts, providers or categories asks visitors again (Garante s. 6.2) | The configuration history table (P6) |
 | Search statistics on or off | Network, as today: the search settings are the network's (`SearchSettings::load` reads the default tenant; [hosted-tenancy.md](hosted-tenancy.md), part 6) | Unchanged; the visitor's objection (P5) works on any blog |
 | The network's own notice location and version | Network only | `site_config` for the default tenant, network administrators only |
 | Consent provider | Network only, and only the built in banner for now | Section 8.1 explains why the slot waits |
@@ -735,7 +766,12 @@ The plan's P3 adds the one setting it needs (the network notice).
 2. **A list of sub-processors** with general written authorisation and notice
    of changes (Art. 28(2), 28(4)): the hosting and storage provider, the CDN,
    the mail provider, the AI provider if the network offers one, the human
-   check provider if one is turned on.
+   check provider if one is turned on. For each one outside the EEA, the
+   transfer safeguard (GDPR Arts. 44 to 46: an adequacy decision such as
+   [2023/1795](https://eur-lex.europa.eu/eli/dec_impl/2023/1795/oj) for a
+   certified US recipient, or standard contractual clauses), and transfers
+   only on the blog owner's documented instructions (Art. 28(3)(a)). The same
+   facts go into each notice (Art. 13(1)(f)).
 3. **Its own notice for the network account** (Art. 13): the operator is the
    controller of accounts, sessions, passkeys and the security log. It is
    linked from the network host and from every blog's registration, sign in
@@ -754,8 +790,12 @@ The plan's P3 adds the one setting it needs (the network notice).
    (90 days); search statistics (90 days, no identifiers); data export
    archives (168 hours); form state (6 hours). B385b's
    `docs/deployment/data-retention.md` becomes the authoritative list.
-6. **Breach notice to blog owners** without undue delay (Art. 33(2)), and
-   security appropriate to the risk (Art. 32).
+6. **Breaches.** As processor, tell blog owners without undue delay
+   (Art. 33(2)). As controller of the network accounts, tell the supervisory
+   authority within 72 hours (Art. 33(1)), tell the people affected when the
+   risk to them is high (Art. 34), and keep a register of every breach
+   (Art. 33(5)). Blog owners owe the same for their own data. And security
+   appropriate to the risk (Art. 32).
 7. **Help with requests**: a blog owner must be able to answer a member's
    access, export and erasure requests for their blog (Art. 28(3)(e)). The
    tenant scoped export and the erasure registry already do this (section 9.2).
@@ -771,9 +811,12 @@ The plan's P3 adds the one setting it needs (the network notice).
    and users (Arts. 11, 12), terms that explain content moderation (Art. 14), a
    notice and action mechanism (Art. 16) and statements of reasons (Art. 17).
    A micro or small enterprise is exempt from the platform section (Art. 19),
-   which includes the dark patterns ban (Art. 25, which in any case leaves
-   cookie banners to the GDPR and ePrivacy), advertising transparency (Art. 26)
-   and the ban on profiling based ads to minors (Art. 28).
+   which includes the dark patterns ban (Art. 25, which does not apply to
+   practices covered by the GDPR or the Unfair Commercial Practices Directive,
+   Art. 25(2)), advertising transparency (Art. 26) and the ban on profiling
+   based ads to minors (Art. 28). Every hosting service, small or not, must
+   report a suspected criminal offence threatening life or safety (Art. 18);
+   small enterprises are exempt from transparency reports (Art. 15(2)).
 10. **No device storage or third party script of its own on any blog** (6.5).
 
 What the operator does **not** owe: a banner on the network host (it sets only
@@ -820,9 +863,9 @@ meaning ("delete what I post after N days") and keeps it.
 
 ## 9. The plan
 
-Eleven kernel prompts, in order, each under two hours and one merged pull
+Twelve kernel prompts, in order, each under two hours and one merged pull
 request, plus amendments to four prompts already queued. P1 to P5 make every
-blog compliant with no banner; P6a to P8b are needed only once a blog adds a
+blog compliant with no banner (P3 means P3a and P3b); P6a to P8b are needed only once a blog adds a
 script that needs consent, and they are what B322 and B385a become. Below, "P6"
 means P6a and P6b together, and likewise for P7 and P8.
 
@@ -832,8 +875,9 @@ means P6a and P6b together, and likewise for P7 and P8.
 |---|---|---|---|
 | P1 | Fonts served by the site, Google gone from the CSP | nothing | R4, R23 |
 | P2 | The session cookie only where a form needs it, and only for the browser session | nothing | R3 |
-| P3 | A privacy notice per blog and one for the network, linked from every page and every form that collects data | nothing (BG4i for blog roles to edit it themselves) | R10, R11, R12, network item 3 |
-| P4 | "Our privacy notice changed", once per account and blog | P3 | WP260 paras 29 to 31 |
+| P3a | A privacy notice per blog and one for the network, linked from every page, registration and comments | nothing (BG4i for blog roles to edit it themselves) | R10, R11, R12, network item 3 |
+| P3b | The contact form's notice line, and the site builder page on what a notice must contain | P3a | R11 (contact), R24, R26, R27 guidance |
+| P4 | "Our privacy notice changed", once per account and blog | P3a | WP260 paras 29 to 31 |
 | P5 | "Don't count my searches" on the search page, honoured by the beacon and by sentiment classification | nothing | R17 |
 | P6a | Gated scripts per blog: storage, versioned history, permission, admin page | B317a | R9 (server half) |
 | P6b | Gated scripts rendered inert on public pages only, with per blog CSP sources | P6a, B364 | R1 |
@@ -884,14 +928,23 @@ tenancy parts (BG4 merged parts 1 to 6; BG4i blog roles).
 - Acceptance: `Set-Cookie` for `id` has no `Max-Age` or `Expires`; a session idle past 24 hours is still refused by the server (with `Expiry::OnSessionEnd` the store keeps a session two weeks and has no idle limit, so this needs a last seen check of its own); an anonymous plugin route request whose token the response does not use leaves the session empty, so no cookie is sent; an anonymous GET of a plugin route whose response holds no token (for example `/groups`) sends no `Set-Cookie`, and `/contact` still does and still submits; the edge cache tests that count cookies are updated with the reason; `performance_test` counts updated if they move.
 - Also: the login form's "Remember me" box does nothing today. If it is ever built, the box itself labelled "uses cookies" is the consent for the long lived cookie (WP194 s. 3.2); this prompt does not build it.
 
-**P3. A privacy notice per blog, and one for the network.**
+**P3a. A privacy notice per blog, and one for the network.**
 - Goal: every page of every blog links that blog's notice, and every form that collects personal data links the notices of whoever controls it.
 - Extends: `site_config` per tenant, read with `get_own_for_tenant` so a blog never inherits the default tenant's notice, written the way `theme/choice.rs` writes per blog keys; `BLOG_ROLE_KEYS`; the footer block of `templates/page.html`, with the link also in the page context for themes that override it; the registration form in `routes/auth.rs` (which external login prefills, so it is covered too); the comment form; the status report in `routes/admin_reports.rs`.
 - Settings: `privacy_notice` (a path on the blog or an `https` URL) and `privacy_notice_version` per blog; `network_privacy_notice` and its version for the default tenant, network administrators only. Empty means no link, exactly as today.
-- Shows: a "Privacy" footer link on every page when set; on registration, one line linking the blog's notice and, in host mode, the network's; on the comment form, the blog's; a status report warning for a blog with registration or a contact form and no notice. Plugin forms are covered by the footer link on the same page.
+- Shows: a "Privacy" footer link on every page when set; on registration, one line linking the blog's notice and, in host mode, the network's; on the comment form, the blog's; a status report warning for a blog with registration or a contact form and no notice. The contact form gets its own line in P3b.
 - Must not rebuild: menus (a blog may still add its own footer links), the settings storage, the forms pipeline.
 - Waits on: nothing. BG4i later lets blog roles write the two keys.
-- Acceptance: with nothing set, pages and forms are byte identical to before; with a blog notice set, the footer link and the registration line appear on that blog and not on another; in host mode the registration line also links the network notice; a blog with no notice of its own shows no link even when the default tenant has one; tenant isolation test rows for both keys; the docs page for site builders lists what the notice must contain (section 3.1, and for US visitors how Do Not Track and GPC are handled, CalOPPA 22575(b)(5)), links section 2.1's cookie table, and says a blog likely used by minors must not add marketing or tracking scripts (R24); `performance_test` counts updated if the page reads more.
+- Acceptance: with nothing set, pages and forms are byte identical to before; with a blog notice set, the footer link and the registration line appear on that blog and not on another; in host mode the registration line also links the network notice; a blog with no notice of its own shows no link even when the default tenant has one; tenant isolation test rows for both keys; `performance_test` counts updated if the page reads more.
+
+**P3b. The contact form's notice line, and the site builder page.**
+- Goal: the contact form shows the first layer of the notice where the visitor types (WP260 para 36), and site builders have one page that says what their notice must contain.
+- Shows: above the contact form, one line naming the blog as the recipient and the purpose ("to answer your message"), and linking the notice for the rest, including rights.
+- Extends: the plugin request context, with the blog's notice location as an additive field (the contract grows only by addition); `plugins/trovato_contact`.
+- Docs: a site builder page listing what the notice must contain: the Art. 13 items (section 3.1), the coding criteria of cookie names (Garante s. 8.2), the right to object stated separately (Art. 21(4)), who answers requests and within a month (Art. 12(3)), transfers and their safeguards, how Do Not Track and GPC are handled (CalOPPA 22575(b)(5)), section 2.1's cookie table and the network cookie table; and that a blog likely used by minors must not add marketing or tracking scripts (R24).
+- Must not rebuild: the contact form, the forms pipeline.
+- Waits on: P3a.
+- Acceptance: with a notice set, the contact page shows the line and the link, and without one it is unchanged; another blog's contact page shows its own notice; the plugin SDK change is additive and the plugin contract tests pass.
 
 **P4. "Our privacy notice changed", once.**
 - Goal: when a blog's or the network's notice version changes, each signed in account sees a short message with a link the next time it opens a page there, once (WP260 paras 29 to 31).
@@ -899,6 +952,7 @@ tenancy parts (BG4 merged parts 1 to 6; BG4i blog roles).
 - Stores: `(user_id, tenant_id, notice, version, seen_at)`, registered in `services/user_erasure.rs` and included in the export.
 - Must not rebuild: flash messages, the export builder, the registry.
 - Must not: block any page, ask for agreement, or show anything on a first visit.
+- Limits: this is the minimum. For a fundamental change (new recipients, new transfers) WP260 para 30 asks for notice well before the change takes effect by an effective channel; the site builder page (P3b) says to also mail members then, which the operator does with the existing mail tools.
 - Waits on: P3.
 - Acceptance: changing the version shows the message once per account and blog, not on another blog; a new account sees nothing; `user_data_coverage_test` passes with the new table; the export lists the versions seen; `performance_test` counts updated for the signed in page.
 
@@ -913,7 +967,7 @@ tenancy parts (BG4 merged parts 1 to 6; BG4i blog roles).
 
 **P6a. Gated scripts per blog: storage, history and the admin page.**
 - Goal: a blog's administrators can list third party scripts for the blog, and every change is kept as a numbered version.
-- Stores: a `gated_script` table with `tenant_id` (name, `https` source, category from `analytics`, `marketing`, `preferences`, optional `async`, `defer`), and a configuration history (`tenant_id`, version, the full configuration and banner texts as JSON, created). A save that changes nothing adds no version. A version is kept while any member's choice (P8a) refers to it and for six months after a newer one replaces it, the longest a visitor's stored choice can refer to it; older ones are pruned by cron. Per blog config export does not exist (`trovato config export` is network wide) and is not built here.
+- Stores: a `gated_script` table with `tenant_id` (name, `https` source, category from `analytics`, `marketing`, `preferences`, optional `async`, `defer`), and a configuration history (`tenant_id`, version, the full configuration and banner texts as JSON, created). A save that changes nothing adds no version. Each version also carries a consent revision, which only a change to scripts, providers or categories raises; text edits are recorded but do not ask visitors again (Garante s. 6.2). A version is kept while any member's choice (P8a) refers to it and for six months after a newer one replaces it, the longest a visitor's stored choice can refer to it; older ones are pruned by cron. Per blog config export does not exist (`trovato config export` is network wide) and is not built here.
 - Permission: `administer gated scripts`, a permission of its own, never part of a blog role by default. Until blog roles exist (BG4i) only network administrators hold it.
 - Extends: B317a's description validation for `https` URLs; the forms pipeline for one admin page; the cron task registry.
 - Must not rebuild: URL validation, the forms pipeline, config export.
@@ -930,17 +984,17 @@ tenancy parts (BG4 merged parts 1 to 6; BG4i blog roles).
 
 **P7a. The built in banner.**
 - Goal: on a blog with gated scripts, a banner that meets R6 to R9 and activates only what the visitor accepted. A blog with nothing to choose shows nothing; its notice (P3) carries the cookie information.
-- Banner: Accept all, Reject all and Choose on the first layer, equal in size and contrast; an X that rejects; categories off until switched on; text from per blog settings with kernel defaults, translated.
-- Choice: kept by the script in `localStorage` on the blog's origin, holding the accepted categories, the configuration version and the date; treated as absent after six months; a newer configuration version asks again. Not a cookie, so the edge cache is not split (6.3).
+- Banner: Accept all, Reject all and Choose on the first layer, equal in size and contrast; an X that rejects; categories off until switched on; large enough to interrupt browsing perceptibly. Its text says what each category is for, that closing with the X keeps only what is necessary, and that the choice can be changed at any time from the footer link (GDPR Art. 7(3); Garante s. 7.1). Texts are per blog settings with kernel defaults, translated.
+- Choice: kept by the script in `localStorage` on the blog's origin, holding the accepted categories, the configuration version and the date; treated as absent after six months; a newer consent revision asks again. Not a cookie, so the edge cache is not split (6.3).
 - Extends: P6b's inert scripts; interface translation.
 - Must not rebuild: the edge cache, interface translation.
 - Waits on: P6b.
-- Acceptance (browser tests): no banner on a blog with no gated script; on one with a script, accept loads it, reject and X do not, nothing loads before a choice; a stored choice older than six months asks again; a configuration change asks again; the HTML is byte identical before and after a choice; zero serious or critical axe violations; one static script file and no inline script or style.
+- Acceptance (browser tests): no banner on a blog with no gated script; on one with a script, accept loads it, reject and X do not, nothing loads before a choice; a stored choice older than six months asks again; a change of scripts or categories asks again and a text edit does not; the HTML is byte identical before and after a choice; zero serious or critical axe violations; one static script file and no inline script or style.
 
 **P7b. The "Privacy choices" panel and opt out signals.**
 - Goal: on a blog with gated scripts, a footer link on every page opens a panel that says what the blog stores and lets the visitor change their mind; GPC is honoured.
 - Panel: lists the kernel cookies (section 2.1), the network's extra cookies (one network setting for CDN cookies), the blog's gated scripts by provider, purpose and category, and the notice link. Changing a choice from accepted to refused reloads the page, because a script already running cannot be stopped any other way.
-- Signals: `Sec-GPC: 1` or `navigator.globalPrivacyControl` means reject all, no banner, and the panel says the signal was honoured (11 CCR 7025(c)(6)).
+- Signals: `Sec-GPC: 1` or `navigator.globalPrivacyControl` means reject all, no banner, and the panel says the signal was honoured (11 CCR 7025(c)(6)). The signal wins over a stored acceptance of the `marketing` category, including a signed in member's stored choice (7025(c)(1), (c)(3)); the visitor may still opt in to other categories from the panel, and a later visit without the signal does not count as consent (7025(c)(5)).
 - Extends: P7a's script and stored choice, P3's footer.
 - Must not rebuild: the banner, the settings storage.
 - Waits on: P7a. The "external media" category (accepting loads embeds without a click) waits on the amended B305b; whichever lands second adds it.
@@ -949,7 +1003,7 @@ tenancy parts (BG4 merged parts 1 to 6; BG4i blog roles).
 **P8a. A member's choices per blog: saved and restored.**
 - Goal: a signed in member's choice on a blog is kept against the account and that blog, and applies on another device and on a shared browser.
 - Stores: `consent_choice` (`user_id`, `tenant_id`, categories, configuration version, decided at), appended on each decision and never updated, so an earlier grant can still be shown after a later withdrawal (GDPR Art. 7(1); 05/2020 para 107). The rows are small and few per member and go when the account goes; the newest row per blog is the current choice. Registered in `services/user_erasure.rs`.
-- Sign in on a shared browser: the account's stored choice for the blog is authoritative. On sign in nothing gated is activated until the script has the account's choice; if the account has none, the banner asks whatever the browser holds, and the answer replaces it.
+- Sign in on a shared browser: the account's stored choice for the blog is authoritative, except that an opt out signal still wins over a stored `marketing` acceptance (P7b). On sign in nothing gated is activated until the script has the account's choice; if the account has none, the banner asks whatever the browser holds, and the answer replaces it.
 - Extends: P7a's script (a CSRF protected same origin call when signed in), the erasure registry.
 - Must not rebuild: the banner, the erasure path.
 - Must not write: `users.consent_given`, `consent_date`, `consent_version`.
