@@ -3223,7 +3223,7 @@ impl ItemService {
     /// [`Self::group_prefetch`]. An error reading the types answers `true`:
     /// the prefetch then denies what it must.
     pub(crate) async fn groups_may_apply(&self, user: &UserContext) -> bool {
-        if crate::group::bypasses(user) {
+        if crate::group::skips_group_facts(user) {
             return false;
         }
         self.inner
@@ -3256,7 +3256,7 @@ impl ItemService {
         operation: &str,
         user: &UserContext,
     ) -> GroupPrefetch {
-        if crate::group::bypasses(user) {
+        if crate::group::skips_group_facts(user) {
             return GroupPrefetch::Nothing;
         }
         let set = match self.inner.groups.types().await {
