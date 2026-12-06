@@ -828,6 +828,81 @@ The item template keeps both variables with their meanings today:
 `children` is the rendered fields followed by the sanitised plugin fragment,
 and `plugin_output` is that fragment alone.
 
+### Where it is (B478c)
+
+The layer is `crates/kernel/src/display/`:
+
+- `tree.rs`: `DisplayTree` (the `LensNode`, its cache key and edge cache
+  tags), `RegionNode`, `Part` (a field or a group), `GroupNode`, `FieldNode`
+  and `Prepared`, each look's prepared values (formatted text, plain text,
+  links, list labels, telephones, files, references, targets, blocks, page
+  builder output, sections). `Target` is a nested `LensNode` or, past the
+  budget or on a cycle, a linked label.
+- `lens.rs`: the kernel lenses (`full` only, this run), `Layout` (`stack`,
+  `media_left`, `media_top`, `overlay`, `two_column`, each with its
+  regions), `LensConfig` (`layout`, `fields`, `groups`), the generated
+  default (every field in the type's field order, each with the look the
+  item page drew it with), `validate` (strict, every refusal at once, group
+  entries and look settings through `SettingsSchema`) and `read_lenient`.
+- `looks.rs`: the kernel looks this run needs, each wrapping what the item
+  page drew: `text_plain`, `text_formatted`, `link`, `list_label`,
+  `contact_link`, `file_link`, `record_reference_template`,
+  `reference_label`, `reference_lens`, `blocks`, `page_builder`, `compound`.
+- `plan.rs`: `DisplayInput` (the item, the resolved lens, field visibility,
+  the locale, the support data: files, referenced items, nested lens
+  configurations, link aliases and page builder output, and the context:
+  tenant, theme, theme settings version, stage and heading level) and
+  `plan_display`. Nested lenses share one budget: depth 3, and an item
+  already on the path drawn as its linked label.
+- `draw.rs`: fills `field.html` and `group.html` through each look, the
+  template looks through their `elements/` templates.
+- `load.rs`: loads the input in a fixed number of statements (the same ones
+  the item page made), access checks every referenced item before it enters
+  the input, plans and draws, and records the `lens:<type>.<lens>` edge cache
+  tag through the request's tag collector.
+- `store.rs`: the `lens_config` table and the registry every render reads
+  without a query, reloaded through the `lenses` cache generation; a stored
+  configuration that no longer parses is left out with an error in the log
+  and the type draws its default. A save purges only its own tag.
+- `plugin_output.rs`: the plugin view output cleaner above.
+- `lint.rs`: the template lint, applied to `lens/`, `looks/` and `spreads/`
+  templates as they load; one that fails is disabled with an error naming it
+  and the page falls back to the next suggestion.
+
+The config entity is `lens.<item_type>.<lens>` (`ConfigLens`), exported and
+imported by `trovato config` after the item types, saved through the same
+validation. The item page renders `lens/full--<type>--<id>.html`,
+`lens/full--<type>.html` or `lens/full.html`; a theme's `elements/item*`
+template, the page's template before lenses, still comes first at each
+level, so no theme that overrides it changes (`item_template_suggestions`).
+The stock templates walk `display.lens.regions`; `children` and
+`plugin_output` keep their meanings.
+
+Departures from the text above:
+
+- Kernel look output is not passed through `Policy::Display` again: it is
+  built from escaped strings and text already filtered by its own format,
+  and running it through ammonia would reserialise it, which `full` being
+  byte identical forbids. `Policy::Display` cleans what is not the kernel's:
+  a plugin's view output.
+- `Policy::Display` is stricter than the list above: no `iframe` (the page
+  builder's), no `target` (so no `rel` to add beside it), and `id` kept only
+  with ammonia's `display-` prefix. `rel` also keeps `up`, which
+  `trovato_book` writes.
+- The JSON-LD blocks follow the cleaned markup, printed with `<`, `>` and `&`
+  as JSON escapes and their keys in the parsed value's order.
+- `tabs` and `accordion` groups are drawn as headed sections until the
+  behaviours exist; pseudo fields and page builder gather references in the
+  shared budget come with spreads (B478e).
+- `lens_config` is not tenant scoped, as `text_format` is not.
+- The byte identity proof is a set of snapshots taken on the old renderer
+  before any of this changed (`crates/kernel/tests/item_render_parity_test.rs`,
+  twelve items of six types, each as an anonymous visitor and as an
+  administrator), each snapshot that changed checked to hold the same field
+  blocks in the type's field order and every other byte the same, rather than
+  the old loop kept alive and run in type order.
+
+
 ---
 
 ## 7. Performance

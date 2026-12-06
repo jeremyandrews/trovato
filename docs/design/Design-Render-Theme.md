@@ -98,7 +98,7 @@ development is found.
 
 | Kind | Suggestions, most specific first |
 |---|---|
-| Item | `elements/item--{type}--{id}`, `elements/item--{type}`, `elements/item` |
+| Item | `elements/item--{type}--{id}`, `lens/full--{type}--{id}`, `elements/item--{type}`, `lens/full--{type}`, `elements/item`, `lens/full`: a theme's `elements/item*` override first at each level, the kernel shipping the `lens/full*` ones ([display.md](display.md)) |
 | Page | `page--{path}` with `/` written as `--`, then `page--admin` for an `/admin` path, then `page` |
 | Tile | `elements/tile--{type}--{machine_name}`, `elements/tile--{type}` |
 
@@ -235,7 +235,7 @@ through `inject_site_context`; an item template gets neither.
 An item template gets `author`, resolved through `UserService::author_views`,
 which reads the same user cache `/api/item`'s `include=author` uses, so a theme
 prints who wrote the page without hardcoding a name or printing
-`item.author_id`. The shipped `elements/item.html` and `elements/item--blog.html`
+`item.author_id`. The shipped `lens/full.html` and `lens/full--blog.html`
 print it:
 
 | Key | What it holds |

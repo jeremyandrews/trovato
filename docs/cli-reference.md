@@ -217,8 +217,9 @@ request instead of after the cache's time limit or a restart. With no `--kind`
 it clears every kind; `--kind` may be given more than once. The kinds are the
 fields of the Redis hash `cache:gen`: `permissions`, `users`, `items`,
 `field_access`, `content_types`, `categories`, `gather`, `redirects`,
-`locale`, `menus`, `text_formats`, `themes`, `site_config`, `languages` and
-`tenant_domains` (the host-to-blog map of hosted tenancy). Clearing
+`locale`, `menus`, `text_formats`, `themes`, `site_config`, `languages`,
+`tenant_domains` (the host-to-blog map of hosted tenancy), `group_types` and
+`lenses` (the stored lens configurations). Clearing
 `site_config` also drops the search settings' copy in Redis.
 
 It adds one to each kind's counter in `cache:gen`; every server reads the hash
