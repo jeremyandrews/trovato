@@ -599,9 +599,9 @@ pub fn bypasses_groups(viewer: &ViewerFacts) -> bool {
 /// - Skipped entirely by the site administrator and the background
 ///   principal, whom step 1 has already allowed.
 /// - For a holder of `bypass group access`, the answer any viewer would get
-///   with its Deny dropped ([`exempt`]): the permission exempts them from
+///   with its Deny dropped (`exempt`): the permission exempts them from
 ///   group rules but keeps what a group role grants them.
-/// - Everyone else gets [`governed_decision`].
+/// - Everyone else gets `governed_decision`.
 pub fn group_decision(facts: &AccessFacts) -> GroupDecision {
     if facts.viewer.admin || facts.viewer.background {
         return GroupDecision::Ungoverned;
@@ -624,7 +624,7 @@ pub fn group_decision(facts: &AccessFacts) -> GroupDecision {
 ///   denies ([`combine`]).
 /// - Grouped content is governed by every governing type that holds it, and
 ///   allowed when any of those groups grants the operation.
-pub fn governed_decision(facts: &AccessFacts) -> GroupDecision {
+fn governed_decision(facts: &AccessFacts) -> GroupDecision {
     let GroupAccessFacts::Read {
         own_type,
         own_standing,
@@ -661,7 +661,7 @@ pub fn governed_decision(facts: &AccessFacts) -> GroupDecision {
 
 /// An exemption from group rules: when `exempted`, a Deny becomes
 /// [`GroupDecision::Ungoverned`]; an Allow stays an Allow.
-pub fn exempt(exempted: bool, d: GroupDecision) -> GroupDecision {
+fn exempt(exempted: bool, d: GroupDecision) -> GroupDecision {
     if exempted && d == GroupDecision::Deny {
         GroupDecision::Ungoverned
     } else {
@@ -671,7 +671,7 @@ pub fn exempt(exempted: bool, d: GroupDecision) -> GroupDecision {
 
 /// Two group answers about one item: any Deny denies; otherwise any Allow
 /// allows; otherwise neither governs.
-pub fn combine(a: GroupDecision, b: GroupDecision) -> GroupDecision {
+fn combine(a: GroupDecision, b: GroupDecision) -> GroupDecision {
     match (a, b) {
         (GroupDecision::Deny, _) | (_, GroupDecision::Deny) => GroupDecision::Deny,
         (GroupDecision::Allow, _) | (_, GroupDecision::Allow) => GroupDecision::Allow,
@@ -682,11 +682,7 @@ pub fn combine(a: GroupDecision, b: GroupDecision) -> GroupDecision {
 /// What the groups an item is listed in say about `op` (normalized): Allow
 /// when a governing one grants it, Deny when some govern and none grants,
 /// Ungoverned when none governs.
-pub fn enclosing_decision(
-    facts: &AccessFacts,
-    groups: &[GroupStanding],
-    op: &str,
-) -> GroupDecision {
+fn enclosing_decision(facts: &AccessFacts, groups: &[GroupStanding], op: &str) -> GroupDecision {
     let mut governed = false;
     for g in groups.iter().filter(|g| governs(&g.group_type, op)) {
         governed = true;
@@ -703,7 +699,7 @@ pub fn enclosing_decision(
 
 /// What a group item's own type `t` says about `op` (normalized) for a viewer
 /// with `own_standing` in it: Ungoverned when `t` does not govern `op`.
-pub fn own_decision(
+fn own_decision(
     facts: &AccessFacts,
     t: &GroupTypeFacts,
     own_standing: &Standing,

@@ -58,8 +58,9 @@ to the rule by `crates/kernel/tests/access_agreement_test.rs`.
    decide, the answer is the plugin's Deny.
 5. **Private groups** (`private_groups`). One principle runs through group
    rules: an exemption from them drops a group's Deny but never its Allow, and
-   every private group an item is listed in hides it from outsiders, whether
-   or not the item is itself a group (B480). For a view of an item listed in
+   a private group an item is listed in hides it from its outsiders unless
+   another group it is in allows them, whether or not the item is itself a
+   group (B480). For a view of an item listed in
    at least one group whose type governs `view`, by a viewer who is not the
    administrator, not the background principal and does not hold `bypass
    group access`: the answer is an allow only when group rules allow it

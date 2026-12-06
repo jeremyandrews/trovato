@@ -35,7 +35,7 @@ use trovato_kernel::access::{
     GroupTypeFacts, ItemFacts, Membership, PluginVerdict, StageFacts, StageVisibilityFact,
     Standing, ViewerFacts, decide_item_access,
 };
-use trovato_kernel::group::RoleScope;
+use trovato_kernel::group::{RoleScope, normalize_operation};
 use uuid::Uuid;
 
 /// The oracle, started once per test.
@@ -334,16 +334,6 @@ fn plugins() -> impl Strategy<Value = Vec<PluginVerdict>> {
     prop::collection::vec(verdict, 0..=3)
 }
 
-/// The operation as group rules name it, when they can govern it.
-fn governed_op(op: &str) -> Option<&'static str> {
-    match op {
-        "view" => Some("view"),
-        "update" | "edit" => Some("update"),
-        "delete" => Some("delete"),
-        _ => None,
-    }
-}
-
 fn facts() -> impl Strategy<Value = AccessFacts> {
     (
         prop_oneof![
@@ -381,7 +371,7 @@ fn facts() -> impl Strategy<Value = AccessFacts> {
                         *own_type = Some(own);
                     }
                     *listed_as_content = true;
-                    if let Some(gop) = governed_op(op)
+                    if let Some(gop) = normalize_operation(op)
                         && !outer.governs.iter().any(|g| g == gop)
                     {
                         outer.governs.push(gop.to_string());
@@ -456,7 +446,7 @@ impl Counts {
             groups,
             ..
         } = &facts.groups
-            && governed_op(&facts.operation).is_some_and(|op| {
+            && normalize_operation(&facts.operation).is_some_and(|op| {
                 groups
                     .iter()
                     .any(|g| g.group_type.governs.iter().any(|x| x == op))

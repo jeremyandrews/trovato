@@ -14,8 +14,9 @@
 //! `view own unpublished content`, an administrator, `bypass group access`
 //! holders, group outsiders, pending and invited members, active members
 //! with and without a group role; B480 adds clubs, a group type listed as
-//! content of the private type, one of them in a private group, an active
-//! member of that club, and a `bypass group access` holder whose group role
+//! content of the private type that does not govern view, two of them in a
+//! private group, leagues (a listed group type that does govern view), an
+//! active member of one club, and a `bypass group access` holder whose group role
 //! grants unpublished items). For every viewer it computes `V`, the
 //! items the rule lets them view, from the facts `check_access` gathers, and
 //! runs every predicate over the same items.
@@ -44,7 +45,8 @@
 //!
 //! Written before any predicate is fixed, and not edited by the steps that
 //! fix them. Extended once, by B480, whose brief asked for cases covering its
-//! two changes: the clubs and the two viewers above, nothing else.
+//! two changes: the clubs, the leagues and the two viewers above, nothing
+//! else.
 //!
 //! Requires Postgres + Redis (the shared `TestApp`).
 
@@ -276,6 +278,7 @@ fn every_sql_visibility_predicate_agrees_with_the_access_rule() {
         let pub_t = format!("b401p{sfx}");
         let priv_t = format!("b401q{sfx}");
         let club_t = format!("b401c{sfx}");
+        let league_t = format!("b401d{sfx}");
         let made: Arc<Mutex<Vec<Uuid>>> = Arc::new(Mutex::new(Vec::new()));
         let stages_made: Arc<Mutex<Vec<Uuid>>> = Arc::new(Mutex::new(Vec::new()));
 
@@ -289,6 +292,7 @@ fn every_sql_visibility_predicate_agrees_with_the_access_rule() {
                 pub_t.clone(),
                 priv_t.clone(),
                 club_t.clone(),
+                league_t.clone(),
             ];
             let (marker, made, stages_made) = (marker.clone(), made.clone(), stages_made.clone());
             let groups = app.state.groups().clone();
@@ -453,7 +457,11 @@ fn every_sql_visibility_predicate_agrees_with_the_access_rule() {
         let mut club_type = GroupType::new(&club_t, "B480 club", GroupVisibility::Public);
         club_type.governs = vec!["update".to_string(), "delete".to_string()];
         club_type.roles = roles.clone();
-        for t in [&club_type, &public_type, &private_type] {
+        // A league type that does govern view (B480): a league in Q1 is
+        // decided by its own type and by Q1, so their answers can differ.
+        let mut league_type = GroupType::new(&league_t, "B480 league", GroupVisibility::Public);
+        league_type.roles = roles.clone();
+        for t in [&club_type, &league_type, &public_type, &private_type] {
             app.state
                 .groups()
                 .save_type(t)
@@ -470,7 +478,10 @@ fn every_sql_visibility_predicate_agrees_with_the_access_rule() {
              (config->'content_types') || $2::jsonb) WHERE machine_name = $1",
         )
         .bind(&priv_t)
-        .bind(serde_json::json!([{ "item_type": club_t, "cardinality": 1 }]))
+        .bind(serde_json::json!([
+            { "item_type": club_t, "cardinality": 1 },
+            { "item_type": league_t, "cardinality": 1 },
+        ]))
         .execute(&app.db)
         .await
         .expect("list the club type as content of the private type");
@@ -685,6 +696,12 @@ fn every_sql_visibility_predicate_agrees_with_the_access_rule() {
             ("club C1 in the private group Q1", &club_t, 1),
             ("club C2 in the private group Q1 (unpublished)", &club_t, 0),
             ("club C3 in no group", &club_t, 1),
+            ("league L1 in the private group Q1", &league_t, 1),
+            (
+                "league L2 in the private group Q1 (unpublished)",
+                &league_t,
+                0,
+            ),
         ] {
             let g = groups
                 .create_group(t, &format!("{marker} {key}"), status, &creator)
@@ -800,6 +817,8 @@ fn every_sql_visibility_predicate_agrees_with_the_access_rule() {
         for club in [
             "club C1 in the private group Q1",
             "club C2 in the private group Q1 (unpublished)",
+            "league L1 in the private group Q1",
+            "league L2 in the private group Q1 (unpublished)",
         ] {
             sqlx::query(
                 "INSERT INTO group_relationship \
@@ -926,6 +945,8 @@ fn every_sql_visibility_predicate_agrees_with_the_access_rule() {
                         "public group"
                     } else if key.starts_with("club") {
                         "club"
+                    } else if key.starts_with("league") {
+                        "league"
                     } else {
                         "private group"
                     }
@@ -967,6 +988,7 @@ fn every_sql_visibility_predicate_agrees_with_the_access_rule() {
             pub_t.clone(),
             priv_t.clone(),
             club_t.clone(),
+            league_t.clone(),
         ];
 
         // ---------------------------------------------------------------
@@ -1002,11 +1024,19 @@ fn every_sql_visibility_predicate_agrees_with_the_access_rule() {
             // from that group's Deny, and `bypass group access` keeps what a
             // group role grants.
             let pins: Vec<(&str, bool)> = match viewer.name.as_str() {
+                // L1's own type allows its outsiders `view group`; Q1's Deny
+                // still hides it.
                 "group outsider" => vec![
                     ("club C1 in the private group Q1", false),
                     ("club C2 in the private group Q1 (unpublished)", false),
                     ("club C3 in no group", true),
+                    ("league L1 in the private group Q1", false),
                 ],
+                // Q1's editor role allows the unpublished L2 as content;
+                // L2's own type, where they are an outsider, denies it.
+                "active private member with the editor role" => {
+                    vec![("league L2 in the private group Q1 (unpublished)", false)]
+                }
                 "active member of club C1 in the private group Q1" => {
                     vec![("club C1 in the private group Q1", true)]
                 }

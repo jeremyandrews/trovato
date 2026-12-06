@@ -184,8 +184,12 @@ impl GroupTypeSet {
         user: &UserContext,
         item_types: Option<&[String]>,
     ) -> Option<String> {
+        // `bypass group access` gets a predicate that refuses no row: a
+        // caller that only filters needs none.
+        if user.has_permission(BYPASS_GROUP_ACCESS) {
+            return None;
+        }
         self.predicate_expr_for(op, user, item_types)
-            .filter(|p| !p.admits_every_row())
             .map(|p| p.to_sql())
     }
 
@@ -389,14 +393,6 @@ impl GroupPredicate {
             governed_template: "TRUE".to_string(),
             governed_values: Vec::new(),
         }
-    }
-
-    /// Whether the predicate admits every row: what a holder of `bypass
-    /// group access` gets, whose rows a group decides only by allowing them
-    /// ([`Self::governed_sql`] names those). A caller that only filters by
-    /// the predicate needs none.
-    pub fn admits_every_row(&self) -> bool {
-        self.template == "TRUE"
     }
 
     /// Whether the predicate can admit an unpublished item: some group
@@ -1358,10 +1354,14 @@ impl GroupRules {
         user: &UserContext,
         item_types: Option<&[String]>,
     ) -> Result<Option<String>> {
+        // `bypass group access` gets a predicate that refuses no row: a
+        // caller that only filters needs none, and no grants are read for it.
+        if user.has_permission(BYPASS_GROUP_ACCESS) {
+            return Ok(None);
+        }
         Ok(self
             .predicate_expr(op, user, item_types)
             .await?
-            .filter(|p| !p.admits_every_row())
             .map(|p| p.to_sql()))
     }
 
@@ -1378,6 +1378,15 @@ impl GroupRules {
         if skips_group_facts(user) {
             return Ok(None);
         }
+        unless_exempt(user, self.build_predicate(op, user, item_types).await)
+    }
+
+    async fn build_predicate(
+        &self,
+        op: &'static str,
+        user: &UserContext,
+        item_types: Option<&[String]>,
+    ) -> Result<Option<GroupPredicate>> {
         let set = self.types().await?;
         // No group type governs what is listed: no predicate, and no grants
         // read, so such a listing costs what it did before groups.
@@ -1392,6 +1401,24 @@ impl GroupRules {
             &governing,
             grants.as_ref(),
         ))
+    }
+}
+
+/// A predicate that could not be built, for `user`: an error as for anyone,
+/// except that a holder of `bypass group access` is refused nothing by an
+/// unreadable rule source, as the item check refuses them nothing on
+/// unreadable group facts ([`rule::group_decision`]), so they get no
+/// predicate and the site rules decide.
+fn unless_exempt(
+    user: &UserContext,
+    built: Result<Option<GroupPredicate>>,
+) -> Result<Option<GroupPredicate>> {
+    match built {
+        Err(e) if user.has_permission(BYPASS_GROUP_ACCESS) => {
+            tracing::warn!(error = %e, "group rules could not be read; bypass group access lists by site rules");
+            Ok(None)
+        }
+        other => other,
     }
 }
 
@@ -1777,5 +1804,42 @@ mod tests {
         rules.clear();
         rules.store(third, Arc::new(set()));
         assert!(rules.inner.cached.read().unwrap().0.is_none());
+    }
+
+    /// A holder of `bypass group access` is refused nothing by group rules
+    /// that cannot be read, as the item check refuses them nothing on
+    /// unreadable group facts; anyone else's listing still fails.
+    #[test]
+    fn an_unreadable_rule_source_refuses_a_bypass_holder_nothing() {
+        let bypass = UserContext::authenticated(
+            Uuid::now_v7(),
+            vec!["access content".into(), BYPASS_GROUP_ACCESS.into()],
+        );
+        let plain = UserContext::authenticated(Uuid::now_v7(), vec!["access content".into()]);
+        let failed = || Err(anyhow::anyhow!("group types could not be read"));
+        assert_eq!(unless_exempt(&bypass, failed()).unwrap(), None);
+        assert!(unless_exempt(&plain, failed()).is_err());
+        let built = Ok(Some(GroupPredicate::nothing()));
+        assert_eq!(
+            unless_exempt(&bypass, built).unwrap(),
+            Some(GroupPredicate::nothing())
+        );
+    }
+
+    /// A filter-only caller gets no predicate for a holder of `bypass group
+    /// access`, whose predicate refuses no row; the expression form still
+    /// says which rows a group allows them.
+    #[test]
+    fn a_bypass_holder_needs_no_filter() {
+        let set = set();
+        let bypass = UserContext::authenticated(
+            Uuid::now_v7(),
+            vec!["access content".into(), BYPASS_GROUP_ACCESS.into()],
+        )
+        .with_roles(vec![AUTHENTICATED_ROLE_NAME.to_string()]);
+        assert_eq!(set.predicate_for("view", &bypass, None), None);
+        let expr = set.predicate_expr_for("view", &bypass, None).unwrap();
+        assert_eq!(expr.to_sql(), "TRUE");
+        assert_ne!(expr.governed_sql(), "TRUE");
     }
 }

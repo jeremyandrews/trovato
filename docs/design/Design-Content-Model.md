@@ -264,7 +264,8 @@ visitor never gets an item on an Internal stage; exactly which steps can show an
 unpublished item; a plugin's Deny beats every role grant unless the bypass, the
 stage, group rules or the published fast path decided first; private groups
 hide their content from outsiders, pending and invited members, a group listed
-in them included, unless the viewer is an active member of that group item;
+in them included, unless another group it is in allows them or the viewer is an
+active member of that group item;
 and more grants, `bypass group access` among them, never take access away. One
 principle holds across group rules: an exemption from them (the bypass
 permission, or active membership of a group item for the groups it is listed

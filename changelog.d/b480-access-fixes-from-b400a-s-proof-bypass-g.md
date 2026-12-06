@@ -9,7 +9,8 @@ allowed. Site administrators and background jobs are unchanged, and listings
 
 An item that is itself a group, listed as content in a private group, is now
 hidden from that group's outsiders, pending and invited members, as any other
-item in it is. It used to be decided by its own type alone, so a published
+item in it is: unless another group it is listed in allows them, or they hold
+`bypass group access`. It used to be decided by its own type alone, so a published
 group whose own type did not govern `view` was shown to anyone holding `access
 content`. Its own active members are exempt from the enclosing group's Deny.
 The kernel already refuses to save a group type that lists another group type
@@ -19,5 +20,7 @@ reads (`group-info`, `group-members`) follow the same decision.
 
 Both follow from one principle, which the Lean model of the access rule now
 proves: an exemption from group rules drops a group's Deny but never its Allow,
-and every private group an item is listed in hides it from outsiders. Adding a
-permission, `bypass group access` included, never takes access away.
+and a viewer no exemption reaches sees an item listed in governing groups only
+when one of them allows it (a private one only to its active members), or when
+the item is a group they are an active member of. Adding a permission, `bypass
+group access` included, never takes access away.
