@@ -761,7 +761,8 @@ world plugin {
     export tap-user-update: func(user-json: string) -> result<_, string>;
     export tap-user-delete: func(user-json: string) -> result<_, string>;
 
-    // GDPR user-data export (dispatch pending) — plugins return their
+    // GDPR user-data export: the account export job calls it on every enabled
+    // plugin that implements it, with {"user_id": "<uuid>"}. Plugins return their
     // per-user records as a JSON array of UserExportData.
     export tap-user-export: func(user-json: string) -> string;
 

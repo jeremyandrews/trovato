@@ -5934,6 +5934,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "test_user_export"
+version = "0.106.0"
+dependencies = [
+ "serde_json",
+ "trovato-sdk",
+]
+
+[[package]]
+name = "test_user_export_bad"
+version = "0.106.0"
+dependencies = [
+ "serde_json",
+ "trovato-sdk",
+]
+
+[[package]]
 name = "thin-slice"
 version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
