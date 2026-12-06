@@ -144,6 +144,9 @@ impl std::error::Error for ConvertError {}
 /// have no magic. Returns `None` for anything else.
 pub fn detect(bytes: &[u8], filename: &str) -> Option<DocKind> {
     let ext = filename
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or_default()
         .rsplit_once('.')
         .map(|(_, e)| e.to_ascii_lowercase())
         .unwrap_or_default();
@@ -164,10 +167,18 @@ pub fn detect(bytes: &[u8], filename: &str) -> Option<DocKind> {
     if t.starts_with("<!doctype html") || t.starts_with("<html") {
         return Some(DocKind::Html);
     }
-    if ext.is_empty() && !head.contains(&0) && std::str::from_utf8(head).is_ok() {
+    if ext.is_empty() && !head.contains(&0) && utf8_prefix_ok(head) {
         return Some(DocKind::PlainText);
     }
     None
+}
+
+/// Whether bytes are UTF-8, allowing a character cut off at the end.
+fn utf8_prefix_ok(b: &[u8]) -> bool {
+    match std::str::from_utf8(b) {
+        Ok(_) => true,
+        Err(e) => e.error_len().is_none(),
+    }
 }
 
 fn detect_zip(bytes: &[u8]) -> Option<DocKind> {
@@ -180,11 +191,11 @@ fn detect_zip(bytes: &[u8]) -> Option<DocKind> {
     if let Ok(f) = zip.by_name("mimetype") {
         use std::io::Read;
         let mut buf = Vec::new();
-        if f.take(256).read_to_end(&mut buf).is_ok()
-            && buf.starts_with(b"application/vnd.oasis.opendocument.text")
-        {
-            return Some(DocKind::Odt);
-        }
+        // A declared type decides: a spreadsheet or presentation also holds
+        // `content.xml` but is not text.
+        let ok = f.take(256).read_to_end(&mut buf).is_ok()
+            && buf.starts_with(b"application/vnd.oasis.opendocument.text");
+        return ok.then_some(DocKind::Odt);
     }
     if zip.index_for_name("content.xml").is_some() {
         return Some(DocKind::Odt);
@@ -204,13 +215,14 @@ pub fn convert(bytes: &[u8], kind: DocKind, limits: &Limits) -> Result<Conversio
     if bytes.len() as u64 > limits.max_input_bytes {
         return Err(ConvertError::TooLarge);
     }
-    let doc = match kind {
+    let mut doc = match kind {
         DocKind::Docx => docx::read(bytes, limits)?,
         DocKind::Odt => odt::read(bytes, limits)?,
         DocKind::Html => html::read(bytes)?,
         DocKind::PlainText => text::read(bytes),
         DocKind::Pdf => return Err(ConvertError::Unsupported(DocKind::Pdf)),
     };
+    doc.cap_tables();
     let markdown = model::render(&doc);
     let words = model::count_words(&markdown);
     Ok(Conversion {

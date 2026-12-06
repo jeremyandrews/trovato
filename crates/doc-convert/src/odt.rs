@@ -163,7 +163,16 @@ impl Walker<'_, '_> {
             self.doc.warn("an image with an unsafe path was dropped");
             return;
         }
-        match self.ar.read(&href) {
+        let known = self
+            .seen
+            .iter()
+            .find(|(s, _)| *s == href)
+            .map(|(_, n)| n.clone());
+        let read = match known {
+            Some(name) => Ok(Some(name.into_bytes())),
+            None => self.ar.read(&href),
+        };
+        match read {
             Ok(Some(bytes)) => {
                 let name = add_image(&mut self.doc.images, &mut self.seen, &href, bytes);
                 let alt = if f.desc.trim().is_empty() {

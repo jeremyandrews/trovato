@@ -3114,13 +3114,19 @@ fn convert_document(
     use trovato_doc_convert::{Limits, convert, detect};
 
     let limits = Limits::default();
-    // Read one byte past the cap so an oversized file is refused without
-    // reading all of it.
-    let meta = std::fs::metadata(file).map_err(|e| format!("{}: {e}", file.display()))?;
-    if meta.len() > limits.max_input_bytes {
+    // Read one byte past the cap, so an oversized file, a device or a file
+    // that grows is refused without reading all of it.
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    std::fs::File::open(file)
+        .and_then(|f| {
+            f.take(limits.max_input_bytes.saturating_add(1))
+                .read_to_end(&mut bytes)
+        })
+        .map_err(|e| format!("{}: {e}", file.display()))?;
+    if bytes.len() as u64 > limits.max_input_bytes {
         return Err(trovato_doc_convert::ConvertError::TooLarge.to_string());
     }
-    let bytes = std::fs::read(file).map_err(|e| format!("{}: {e}", file.display()))?;
     let name = file
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())

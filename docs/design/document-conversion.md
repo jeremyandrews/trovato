@@ -38,8 +38,7 @@ A ZIP over the entry, declared size or ratio limit is refused with `ZipBomb`
 before anything inflates. Every read also counts the bytes it inflates against
 what is left of `max_uncompressed_bytes`, so a header that lies about its size
 is caught too. Repeat counts in ODT tables are ignored and spacing runs are
-capped, so a few bytes of XML cannot ask for gigabytes of output. HTML nesting
-beyond 400 levels is dropped with a warning.
+capped, so a few bytes of XML cannot ask for gigabytes of output. An XML part may hold at most 8 million events, a table is cut to 128 columns and 20000 rows with a warning, block quotes nested past 8 levels lose their marks, and a footnote or image cited many times is stored once. HTML nested more than 512 levels (counted by a quick scan, because html5ever slows down with depth) is refused as `Malformed`.
 
 ## What each format keeps and loses
 

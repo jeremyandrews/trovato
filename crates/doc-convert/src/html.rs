@@ -304,7 +304,13 @@ fn is_block(t: &str) -> bool {
 struct Mapper {
     doc: Doc,
     deep: bool,
+    /// Open block quotes; nesting beyond [`MAX_QUOTES`] is flattened.
+    quotes: usize,
 }
+
+/// Block quotes nested deeper than this lose their `>` marks, since each
+/// level re-renders everything inside it.
+const MAX_QUOTES: usize = 8;
 
 type Fmt = (bool, bool);
 
@@ -368,10 +374,15 @@ impl Mapper {
                 }
             }
             "hr" => self.doc.blocks.push(Block::Raw("---".into())),
+            "blockquote" if self.quotes >= MAX_QUOTES => {
+                self.doc.warn("deeply nested block quotes were flattened");
+                self.flow(node, depth);
+            }
             "blockquote" => {
                 let mut inner = Mapper {
                     doc: Doc::default(),
                     deep: self.deep,
+                    quotes: self.quotes + 1,
                 };
                 inner.flow(node, depth);
                 for w in inner.doc.warnings {
@@ -639,6 +650,7 @@ pub(crate) fn read(bytes: &[u8]) -> Result<Doc, ConvertError> {
     let mut m = Mapper {
         doc: Doc::default(),
         deep: false,
+        quotes: 0,
     };
     m.flow(&root, 0);
     Ok(m.doc)
@@ -724,12 +736,7 @@ fn check_nesting(bytes: &[u8]) -> Result<(), ConvertError> {
         if closing {
             depth = depth.saturating_sub(1);
         } else {
-            // A self-closing tag (`<x/>`) is found by looking for `/>` before
-            // the next `>`.
-            let tag_end = rest.iter().position(|&b| b == b'>').unwrap_or(rest.len());
-            if rest.get(tag_end.wrapping_sub(1)) == Some(&b'/') {
-                continue;
-            }
+            // HTML ignores the slash of `<div/>`, so it opens an element too.
             depth += 1;
             if depth > MAX_NESTING {
                 return Err(ConvertError::Malformed(format!(

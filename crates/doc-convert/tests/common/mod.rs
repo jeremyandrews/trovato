@@ -58,6 +58,13 @@ fn row(cells: [&str; 3]) -> String {
 /// A DOCX with two heading levels, a three level nested list, a numbered
 /// list, a 3 by 3 table, a link, an image and a footnote.
 pub fn docx(method: CompressionMethod) -> Vec<u8> {
+    let parts = docx_parts();
+    let refs: Vec<(&str, &[u8])> = parts.iter().map(|(n, b)| (*n, b.as_slice())).collect();
+    zip(&refs, method)
+}
+
+/// The parts of [`docx`], so a test can change their bytes and rezip them.
+pub fn docx_parts() -> Vec<(&'static str, Vec<u8>)> {
     let body = format!(
         "<w:document {W}><w:body>\
 <w:p><w:pPr><w:pStyle w:val=\"Heading1\"/></w:pPr><w:r><w:t>Annual Report</w:t></w:r></w:p>\
@@ -106,18 +113,15 @@ pub fn docx(method: CompressionMethod) -> Vec<u8> {
 <w:footnote w:type=\"separator\" w:id=\"0\"><w:p><w:r><w:separator/></w:r></w:p></w:footnote>\
 <w:footnote w:id=\"2\"><w:p><w:r><w:t>See the appendix.</w:t></w:r></w:p></w:footnote></w:footnotes>"
     );
-    zip(
-        &[
-            ("[Content_Types].xml", b"<Types/>"),
-            ("word/document.xml", body.as_bytes()),
-            ("word/styles.xml", styles.as_bytes()),
-            ("word/numbering.xml", numbering.as_bytes()),
-            ("word/_rels/document.xml.rels", rels.as_bytes()),
-            ("word/footnotes.xml", notes.as_bytes()),
-            ("word/media/image1.png", PNG),
-        ],
-        method,
-    )
+    vec![
+        ("[Content_Types].xml", b"<Types/>".to_vec()),
+        ("word/document.xml", body.into_bytes()),
+        ("word/styles.xml", styles.into_bytes()),
+        ("word/numbering.xml", numbering.into_bytes()),
+        ("word/_rels/document.xml.rels", rels.as_bytes().to_vec()),
+        ("word/footnotes.xml", notes.into_bytes()),
+        ("word/media/image1.png", PNG.to_vec()),
+    ]
 }
 
 /// An ODT of the same shape as [`docx`].
