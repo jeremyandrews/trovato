@@ -230,17 +230,22 @@ xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\"";
     let body = format!(
         "<w:document {w}><w:body><w:p><w:r><a:blip r:embed=\"rId1\"/></w:r></w:p></w:body></w:document>"
     );
-    let rels = "<Relationships><Relationship Id=\"rId1\" Type=\"image\" Target=\"../../etc/passwd\"/></Relationships>";
+    let rels = "<Relationships><Relationship Id=\"rId1\" Type=\"image\" Target=\"../media/a.png\"/></Relationships>";
     let zip = common::zip(
         &[
             ("word/document.xml", body.as_bytes()),
             ("word/_rels/document.xml.rels", rels.as_bytes()),
+            // The entry the unsafe target would name exists, so only the
+            // path guard keeps it out.
+            ("word/../media/a.png", common::PNG),
+            ("media/a.png", common::PNG),
         ],
         Deflated,
     );
     let out = run(&zip, DocKind::Docx);
     assert!(out.images.is_empty());
     assert_eq!(out.report.warnings.len(), 1);
+    assert!(out.report.warnings[0].contains("unsafe path"));
 }
 
 #[test]
@@ -500,7 +505,215 @@ fn detect_handles_cut_characters_directories_and_other_odf() {
             ),
             ("content.xml", b"<x/>"),
         ],
-        Deflated,
+        // ODF stores `mimetype` uncompressed; detection reads only that form.
+        Stored,
     );
     assert_eq!(detect(&ods, "sheet.ods"), None);
+}
+
+// Regression tests for limits, text fidelity and format details.
+
+fn odt_with(body: &str, styles: &str) -> Vec<u8> {
+    let content = format!(
+        "<office:document-content xmlns:office=\"o\" xmlns:text=\"t\" xmlns:table=\"b\" \
+xmlns:style=\"s\" xmlns:draw=\"d\" xmlns:xlink=\"x\"><office:automatic-styles>{styles}\
+</office:automatic-styles><office:body><office:text>{body}</office:text></office:body>\
+</office:document-content>"
+    );
+    common::zip(&[("content.xml", content.as_bytes())], Deflated)
+}
+
+#[test]
+fn compression_ratio_boundary_is_exact() {
+    // 10_000 zero bytes inflate from a handful of packed bytes; a limit of
+    // exactly size / packed passes and one below it is refused.
+    let big = vec![b'a'; 10_000];
+    let doc = format!(
+        "<w:document {WNS}><w:body><w:p><w:r><w:t>{}</w:t></w:r></w:p></w:body></w:document>",
+        String::from_utf8_lossy(&big)
+    );
+    let zip = common::zip(&[("word/document.xml", doc.as_bytes())], Deflated);
+    let (size, packed) = {
+        let mut ar = zip::ZipArchive::new(std::io::Cursor::new(&zip)).expect("zip");
+        let f = ar.by_index_raw(0).expect("entry");
+        (f.size(), f.compressed_size())
+    };
+    assert!(size % packed != 0, "fixture must have a fractional ratio");
+    let limit = |r| Limits {
+        max_compression_ratio: r,
+        ..Limits::default()
+    };
+    // The floor of the ratio is below the true ratio, so it is refused.
+    assert_eq!(
+        convert(&zip, DocKind::Docx, &limit(size / packed)).expect_err("ratio"),
+        ConvertError::ZipBomb
+    );
+    assert!(convert(&zip, DocKind::Docx, &limit(size.div_ceil(packed))).is_ok());
+}
+
+#[test]
+fn plain_text_keeps_trailing_whitespace_and_blank_lines() {
+    let out = run(b"abc  \r\n\r\n", DocKind::PlainText);
+    assert_eq!(out.markdown, "abc  \n\n");
+    assert_eq!(run(b"abc", DocKind::PlainText).markdown, "abc");
+    assert_eq!(run(b"  \n", DocKind::PlainText).markdown, "  \n");
+    assert_eq!(run(b"a\rb", DocKind::PlainText).markdown, "a\nb");
+}
+
+#[test]
+fn a_literal_numbered_paragraph_escapes_the_delimiter() {
+    let out = run(
+        &docx_with("<w:p><w:r><w:t>1. Introduction</w:t></w:r></w:p>", &[]),
+        DocKind::Docx,
+    );
+    assert_eq!(out.markdown, "1\\. Introduction\n");
+}
+
+#[test]
+fn a_table_in_a_block_quote_is_capped_before_padding() {
+    let wide: String = (0..400).map(|i| format!("<td>c{i}</td>")).collect();
+    let rows: String = (0..50).map(|i| format!("<tr><td>r{i}</td></tr>")).collect();
+    let html = format!("<blockquote><table><tr>{wide}</tr>{rows}</table></blockquote>");
+    let out = run(html.as_bytes(), DocKind::Html);
+    let first = out.markdown.lines().next().expect("a line");
+    assert_eq!(first.matches('|').count(), 129, "{first}");
+    assert!(
+        out.report
+            .warnings
+            .iter()
+            .any(|w| w.contains("very large table"))
+    );
+}
+
+#[test]
+fn nesting_guard_follows_tokens_not_text() {
+    // Tag-shaped text inside a script or an attribute is not nesting.
+    let script = format!("<script>{}</script><p>ok</p>", "<div>".repeat(600));
+    assert!(
+        run(script.as_bytes(), DocKind::Html)
+            .markdown
+            .contains("ok")
+    );
+    let attr = format!("<a title=\"{}\">link</a>", "<div>".repeat(600));
+    assert!(
+        run(attr.as_bytes(), DocKind::Html)
+            .markdown
+            .contains("link")
+    );
+    // Unmatched closes do not offset real opens.
+    let html = format!("{}{}x", "</div>".repeat(1000), "<div>".repeat(600));
+    assert!(matches!(
+        convert(html.as_bytes(), DocKind::Html, &Limits::default()),
+        Err(ConvertError::Malformed(_))
+    ));
+}
+
+#[test]
+fn nested_odt_list_inherits_the_style_of_its_parent() {
+    let styles = "<text:list-style style:name=\"Mixed\">\
+<text:list-level-style-bullet text:level=\"1\"/>\
+<text:list-level-style-number text:level=\"2\"/></text:list-style>";
+    let body = "<text:list text:style-name=\"Mixed\"><text:list-item><text:p>Top</text:p>\
+<text:list><text:list-item><text:p>Child</text:p></text:list-item></text:list>\
+</text:list-item></text:list>";
+    let out = run(&odt_with(body, styles), DocKind::Odt);
+    assert_eq!(out.markdown, "- Top\n    1. Child\n");
+}
+
+#[test]
+fn an_odt_value_after_a_covered_cell_keeps_its_column() {
+    let body = "<table:table><table:table-row>\
+<table:table-cell table:number-columns-spanned=\"2\"><text:p>A</text:p></table:table-cell>\
+<table:covered-table-cell/><table:table-cell><text:p>B</text:p></table:table-cell>\
+</table:table-row></table:table>";
+    let out = run(&odt_with(body, ""), DocKind::Odt);
+    assert_eq!(out.markdown.lines().next(), Some("| A |  | B |"));
+}
+
+#[test]
+fn footnote_links_and_images_use_the_footnote_relationships() {
+    let notes = format!(
+        "<w:footnotes {WNS}><w:footnote w:id=\"1\"><w:p><w:r><a:blip r:embed=\"rId1\"/></w:r>\
+<w:hyperlink r:id=\"rId2\"><w:r><w:t>site</w:t></w:r></w:hyperlink></w:p></w:footnote></w:footnotes>"
+    );
+    let note_rels = "<Relationships>\
+<Relationship Id=\"rId1\" Type=\"image\" Target=\"media/note.png\"/>\
+<Relationship Id=\"rId2\" Type=\"hyperlink\" Target=\"https://note.example/\" TargetMode=\"External\"/>\
+</Relationships>";
+    let doc_rels = "<Relationships>\
+<Relationship Id=\"rId2\" Type=\"hyperlink\" Target=\"https://body.example/\" TargetMode=\"External\"/>\
+</Relationships>";
+    let body = "<w:p><w:r><w:t>text</w:t></w:r><w:r><w:footnoteReference w:id=\"1\"/></w:r></w:p>";
+    let zip = docx_with(
+        body,
+        &[
+            ("word/footnotes.xml", notes.as_bytes()),
+            ("word/_rels/footnotes.xml.rels", note_rels.as_bytes()),
+            ("word/_rels/document.xml.rels", doc_rels.as_bytes()),
+            ("word/media/note.png", common::PNG),
+        ],
+    );
+    let out = run(&zip, DocKind::Docx);
+    assert_eq!(out.images.len(), 1, "{:?}", out.report.warnings);
+    assert_eq!(out.images[0].bytes, common::PNG);
+    assert!(out.markdown.contains("note.example"), "{}", out.markdown);
+    assert!(!out.markdown.contains("body.example"));
+}
+
+#[test]
+fn many_images_sharing_a_basename_get_distinct_names_quickly() {
+    let start = std::time::Instant::now();
+    let mut rels = String::from("<Relationships>");
+    let mut refs = String::new();
+    let mut names: Vec<String> = Vec::new();
+    for i in 0..1500 {
+        rels.push_str(&format!(
+            "<Relationship Id=\"r{i}\" Type=\"image\" Target=\"d{i}/same.png\"/>"
+        ));
+        refs.push_str(&format!("<w:r><a:blip r:embed=\"r{i}\"/></w:r>"));
+        names.push(format!("word/d{i}/same.png"));
+    }
+    rels.push_str("</Relationships>");
+    let body = format!("<w:p>{refs}</w:p>");
+    let mut extra: Vec<(&str, &[u8])> = vec![("word/_rels/document.xml.rels", rels.as_bytes())];
+    for n in &names {
+        extra.push((n.as_str(), common::PNG));
+    }
+    let out = run(&docx_with(&body, &extra), DocKind::Docx);
+    let distinct: std::collections::HashSet<_> = out.images.iter().map(|i| &i.name).collect();
+    assert_eq!(out.images.len(), 1500);
+    assert_eq!(distinct.len(), 1500);
+    assert!(start.elapsed().as_secs() < 20);
+}
+
+#[test]
+fn a_corrupt_embedded_image_is_a_warning_not_a_crash() {
+    let rels = "<Relationships><Relationship Id=\"rId1\" Type=\"image\" Target=\"media/a.png\"/></Relationships>";
+    let body =
+        "<w:p><w:r><a:blip r:embed=\"rId1\"/></w:r><w:r><a:blip r:embed=\"rId1\"/></w:r></w:p>";
+    let doc = format!("<w:document {WNS}><w:body>{body}</w:body></w:document>");
+    let mut zip = common::zip(
+        &[
+            ("word/document.xml", doc.as_bytes()),
+            ("word/_rels/document.xml.rels", rels.as_bytes()),
+            ("word/media/a.png", &[7u8; 64]),
+        ],
+        Stored,
+    );
+    // Stored entry: flip a payload byte so the checksum fails on read.
+    let at = zip
+        .windows(64)
+        .position(|w| w.iter().all(|b| *b == 7))
+        .expect("payload");
+    zip[at + 10] ^= 0xFF;
+    let out = run(&zip, DocKind::Docx);
+    assert!(out.images.is_empty());
+    assert!(
+        out.report
+            .warnings
+            .iter()
+            .any(|w| w.contains("could not be read")),
+        "{:?}",
+        out.report.warnings
+    );
 }

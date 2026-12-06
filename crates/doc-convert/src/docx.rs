@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use crate::model::{Block, Doc, Inline, escape, escape_url, safe_url};
 use crate::xml::{Ev, events};
 use crate::zipread::Archive;
-use crate::{ConvertError, Limits, add_image};
+use crate::{ConvertError, ImageIndex, Limits, add_image};
 
 #[derive(Default)]
 struct Style {
@@ -111,9 +111,9 @@ fn parse_numbering(bytes: &[u8]) -> Result<Numbering, ConvertError> {
 }
 
 /// Relationship id to (target, external).
-fn parse_rels(bytes: &[u8]) -> Result<HashMap<String, (String, bool)>, ConvertError> {
+fn parse_rels(bytes: &[u8], part: &str) -> Result<Rels, ConvertError> {
     let mut out = HashMap::new();
-    for ev in events(bytes, "word/_rels/document.xml.rels")? {
+    for ev in events(bytes, part)? {
         if let Ev::Start { name, .. } = &ev
             && name == "Relationship"
             && let (Some(id), Some(target)) = (ev.attr("Id"), ev.attr("Target"))
@@ -125,10 +125,12 @@ fn parse_rels(bytes: &[u8]) -> Result<HashMap<String, (String, bool)>, ConvertEr
     Ok(out)
 }
 
+/// A part's relationships: id to (target, is external).
+type Rels = HashMap<String, (String, bool)>;
+
 struct Env {
     styles: HashMap<String, Style>,
     numbering: Numbering,
-    rels: HashMap<String, (String, bool)>,
     /// Footnote id to its text.
     notes: HashMap<String, String>,
 }
@@ -186,9 +188,15 @@ struct Table {
 
 struct Walker<'e, 'a> {
     env: &'e Env,
+    /// Relationships of the part being read.
+    rels: &'e Rels,
     ar: &'e mut Archive<'a>,
     doc: Doc,
-    seen_images: Vec<(String, String)>,
+    seen_images: ImageIndex,
+    /// An archive limit hit while reading an image; it fails the conversion.
+    fatal: Option<ConvertError>,
+    /// Footnote id and body, collected when reading `footnotes.xml`.
+    note_defs: Vec<(String, String)>,
     /// Footnote paragraphs when reading `footnotes.xml`.
     note_paras: Option<Vec<String>>,
     para: Option<Para>,
@@ -267,7 +275,7 @@ impl Walker<'_, '_> {
     }
 
     fn image(&mut self, rid: &str) {
-        let Some((target, external)) = self.env.rels.get(rid) else {
+        let Some((target, external)) = self.rels.get(rid) else {
             self.doc.warn("an image refers to a missing relationship");
             return;
         };
@@ -285,15 +293,17 @@ impl Walker<'_, '_> {
         }
         // An image used twice is read and stored once; `add_image` finds the
         // known name by its path and ignores the bytes.
-        let known = self.seen_images.iter().any(|(s, _)| *s == path);
-        let read = if known {
-            Ok(Some(Vec::new()))
-        } else {
-            self.ar.read(&path)
+        if self.fatal.is_some() || self.seen_images.has_failed(&path) {
+            return;
+        }
+        let read = match self.seen_images.name_of(&path) {
+            Some(name) => Ok(Some(name.to_string())),
+            None => self.ar.read(&path).map(|o| {
+                o.map(|bytes| add_image(&mut self.doc.images, &mut self.seen_images, &path, bytes))
+            }),
         };
         match read {
-            Ok(Some(bytes)) => {
-                let name = add_image(&mut self.doc.images, &mut self.seen_images, &path, bytes);
+            Ok(Some(name)) => {
                 let alt = escape(self.alt.trim());
                 if let Some(p) = self.para.as_mut()
                     && let Some((inl, _)) = p.stack.last_mut()
@@ -304,7 +314,11 @@ impl Walker<'_, '_> {
             Ok(None) => self
                 .doc
                 .warn("an embedded image is missing from the archive"),
-            Err(_) => self.doc.warn("an embedded image could not be read"),
+            Err(ConvertError::ZipBomb) => self.fatal = Some(ConvertError::ZipBomb),
+            Err(_) => {
+                self.seen_images.mark_failed(&path);
+                self.doc.warn("an embedded image could not be read");
+            }
         }
     }
 
@@ -415,7 +429,7 @@ impl Walker<'_, '_> {
                     "hyperlink" => {
                         let url = ev
                             .attr("id")
-                            .and_then(|id| self.env.rels.get(id))
+                            .and_then(|id| self.rels.get(id))
                             .filter(|(_, ext)| *ext)
                             .map(|(t, _)| t.clone())
                             .filter(|t| safe_url(t));
@@ -509,9 +523,7 @@ impl Walker<'_, '_> {
                     "footnote" if !is_main => {
                         let paras = self.note_paras.take().unwrap_or_default();
                         if let Some(id) = note_id.take() {
-                            self.doc
-                                .footnotes
-                                .push(format!("{}\u{0}{}", id, paras.join(" ")));
+                            self.note_defs.push((id, paras.join(" ")));
                         }
                     }
                     _ => {}
@@ -566,23 +578,32 @@ pub(crate) fn read(bytes: &[u8], limits: &Limits) -> Result<Doc, ConvertError> {
         None => Numbering::default(),
     };
     let rels = match ar.read("word/_rels/document.xml.rels")? {
-        Some(b) => parse_rels(&b)?,
+        Some(b) => parse_rels(&b, "word/_rels/document.xml.rels")?,
         None => HashMap::new(),
     };
     let note_xml = ar.read("word/footnotes.xml")?;
     let mut env = Env {
         styles,
         numbering,
-        rels,
         notes: HashMap::new(),
     };
+    // Images and warnings found in the footnotes carry into the document.
+    let mut doc = Doc::default();
+    let mut seen_images = ImageIndex::default();
     if let Some(b) = note_xml {
+        let note_rels = match ar.read("word/_rels/footnotes.xml.rels")? {
+            Some(r) => parse_rels(&r, "word/_rels/footnotes.xml.rels")?,
+            None => HashMap::new(),
+        };
         let evs = events(&b, "word/footnotes.xml")?;
         let mut w = Walker {
             env: &env,
+            rels: &note_rels,
             ar: &mut ar,
-            doc: Doc::default(),
-            seen_images: Vec::new(),
+            doc,
+            seen_images,
+            fatal: None,
+            note_defs: Vec::new(),
             note_paras: None,
             para: None,
             table: Table::default(),
@@ -591,20 +612,25 @@ pub(crate) fn read(bytes: &[u8], limits: &Limits) -> Result<Doc, ConvertError> {
             note_nums: HashMap::new(),
         };
         w.run(&evs, false);
-        let parsed: Vec<String> = std::mem::take(&mut w.doc.footnotes);
-        drop(w);
-        for entry in parsed {
-            if let Some((id, text)) = entry.split_once('\u{0}') {
-                env.notes.insert(id.to_string(), text.to_string());
-            }
+        if let Some(e) = w.fatal {
+            return Err(e);
+        }
+        let defs = std::mem::take(&mut w.note_defs);
+        doc = w.doc;
+        seen_images = w.seen_images;
+        for (id, text) in defs {
+            env.notes.insert(id, text);
         }
     }
     let evs = events(&body, "word/document.xml")?;
     let mut w = Walker {
         env: &env,
+        rels: &rels,
         ar: &mut ar,
-        doc: Doc::default(),
-        seen_images: Vec::new(),
+        doc,
+        seen_images,
+        fatal: None,
+        note_defs: Vec::new(),
         note_paras: None,
         para: None,
         table: Table::default(),
@@ -613,5 +639,8 @@ pub(crate) fn read(bytes: &[u8], limits: &Limits) -> Result<Doc, ConvertError> {
         note_nums: HashMap::new(),
     };
     w.run(&evs, true);
-    Ok(w.doc)
+    match w.fatal {
+        Some(e) => Err(e),
+        None => Ok(w.doc),
+    }
 }

@@ -182,17 +182,20 @@ fn utf8_prefix_ok(b: &[u8]) -> bool {
 }
 
 fn detect_zip(bytes: &[u8]) -> Option<DocKind> {
-    // Only the central directory is read here, never an entry's content,
-    // except the tiny `mimetype` entry capped at 256 bytes.
+    // Only the central directory and the stored `mimetype` entry are read,
+    // so nothing is inflated before `convert` checks the limits.
     let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes)).ok()?;
     if zip.index_for_name("word/document.xml").is_some() {
         return Some(DocKind::Docx);
     }
-    if let Ok(f) = zip.by_name("mimetype") {
+    if let Some(idx) = zip.index_for_name("mimetype")
+        && let Ok(f) = zip.by_index_raw(idx)
+        && f.compression() == zip::CompressionMethod::Stored
+    {
         use std::io::Read;
         let mut buf = Vec::new();
         // A declared type decides: a spreadsheet or presentation also holds
-        // `content.xml` but is not text.
+        // `content.xml` but is not text. ODF stores this entry uncompressed.
         let ok = f.take(256).read_to_end(&mut buf).is_ok()
             && buf.starts_with(b"application/vnd.oasis.opendocument.text");
         return ok.then_some(DocKind::Odt);
@@ -276,35 +279,71 @@ pub(crate) fn image_mime(name: &str) -> String {
     .to_string()
 }
 
+/// Which images a document has stored, indexed so that naming and finding a
+/// repeated source stay cheap however many images there are.
+#[derive(Default)]
+pub(crate) struct ImageIndex {
+    by_source: std::collections::HashMap<String, String>,
+    names: std::collections::HashSet<String>,
+    /// The last suffix tried for a clashing name, so the search resumes.
+    last_suffix: std::collections::HashMap<String, usize>,
+    /// Sources that failed to read, so a corrupt image is inflated once.
+    failed: std::collections::HashSet<String>,
+}
+
+impl ImageIndex {
+    /// The stored name for a source path, when it was already added.
+    pub(crate) fn name_of(&self, source: &str) -> Option<&str> {
+        self.by_source.get(source).map(String::as_str)
+    }
+
+    /// Whether a read of this source already failed.
+    pub(crate) fn has_failed(&self, source: &str) -> bool {
+        self.failed.contains(source)
+    }
+
+    /// Remember that a read of this source failed.
+    pub(crate) fn mark_failed(&mut self, source: &str) {
+        self.failed.insert(source.to_string());
+    }
+}
+
 /// Add an image to a list, returning the name the Markdown should use.
 /// The same source path is stored once; a clashing name gets a suffix.
 pub(crate) fn add_image(
     images: &mut Vec<ExtractedImage>,
-    seen: &mut Vec<(String, String)>,
+    index: &mut ImageIndex,
     source: &str,
     bytes: Vec<u8>,
 ) -> String {
-    if let Some((_, n)) = seen.iter().find(|(s, _)| s == source) {
-        return n.clone();
+    if let Some(n) = index.name_of(source) {
+        return n.to_string();
     }
-    let mut name = safe_name(source);
-    let mut n = 1;
-    while images.iter().any(|i| i.name == name) {
-        n += 1;
-        name = match name.rsplit_once('.') {
-            Some((stem, ext)) => format!(
-                "{}-{n}.{ext}",
-                stem.trim_end_matches(char::is_numeric)
-                    .trim_end_matches('-')
-            ),
-            None => format!("{name}-{n}"),
-        };
+    let base = safe_name(source);
+    let mut name = base.clone();
+    if index.names.contains(&name) {
+        let counter = index.last_suffix.entry(base.clone()).or_insert(1);
+        loop {
+            *counter += 1;
+            name = match base.rsplit_once('.') {
+                Some((stem, ext)) => format!(
+                    "{}-{counter}.{ext}",
+                    stem.trim_end_matches(char::is_numeric)
+                        .trim_end_matches('-')
+                ),
+                None => format!("{base}-{counter}"),
+            };
+            if !index.names.contains(&name) {
+                break;
+            }
+        }
     }
     images.push(ExtractedImage {
         mime: image_mime(&name),
         name: name.clone(),
         bytes,
     });
-    seen.push((source.to_string(), name.clone()));
+    index.names.insert(name.clone());
+    index.by_source.insert(source.to_string(), name.clone());
     name
 }

@@ -32,7 +32,9 @@ impl<'a> Archive<'a> {
                 return Err(ConvertError::ZipBomb);
             }
             let packed = f.compressed_size();
-            if size > 0 && (packed == 0 || size / packed > limits.max_compression_ratio) {
+            if size > 0
+                && (packed == 0 || size > packed.saturating_mul(limits.max_compression_ratio))
+            {
                 return Err(ConvertError::ZipBomb);
             }
         }

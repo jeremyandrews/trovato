@@ -38,16 +38,16 @@ A ZIP over the entry, declared size or ratio limit is refused with `ZipBomb`
 before anything inflates. Every read also counts the bytes it inflates against
 what is left of `max_uncompressed_bytes`, so a header that lies about its size
 is caught too. Repeat counts in ODT tables are ignored and spacing runs are
-capped, so a few bytes of XML cannot ask for gigabytes of output. An XML part may hold at most 8 million events, a table is cut to 128 columns and 20000 rows with a warning, block quotes nested past 8 levels lose their marks, and a footnote or image cited many times is stored once. HTML nested more than 512 levels (counted by a quick scan, because html5ever slows down with depth) is refused as `Malformed`.
+capped, so a few bytes of XML cannot ask for gigabytes of output. An XML part may hold at most 8 million events, a table is cut to 128 columns and 20000 rows with a warning, block quotes nested past 8 levels lose their marks, and a footnote or image cited many times is stored once. HTML nested more than 512 levels (counted by a quick token scan that skips comments, script text and quoted attributes, and ignores closing tags with no open element, because html5ever slows down with depth) is refused as `Malformed`.
 
 ## What each format keeps and loses
 
 - **DOCX**: headings (from the paragraph's or its style's outline level, or a
   `Heading N` or `Title` style name), paragraphs, bold, italic, bulleted and
-  numbered lists to any depth, tables, external links, footnotes, embedded
+  numbered lists (nesting past 8 levels is shown at level 8), tables, external links, footnotes, embedded
   images (as `![alt](name)`). Lost: colours, fonts, sizes, underline,
   strikethrough, comments, tracked changes (deleted text is dropped),
-  headers and footers, text boxes, fields, internal anchors, list start
+  headers and footers, text box layout (the text inside a box is kept as its own paragraph), fields, internal anchors, list start
   values. A merged or nested table is flattened (spanned cells become empty
   cells, a nested table's text joins its parent cell) with a warning.
 - **ODT**: `text:h`, `text:p`, `text:list` (ordered or not, from the list
@@ -60,7 +60,7 @@ capped, so a few bytes of XML cannot ask for gigabytes of output. An XML part ma
   `src`, `alt`, `colspan` and `rowspan`. `javascript:`, `vbscript:` and
   `data:` URLs are dropped. Images are never fetched; a warning says so.
 - **Plain text**: passed through with `\n` line endings and a byte order mark
-  removed. Invalid UTF-8 is replaced with U+FFFD and a warning.
+  removed; trailing spaces and blank lines are kept. A NUL becomes U+FFFD. Invalid UTF-8 is replaced with U+FFFD and a warning.
 
 Extracted image names are the last path component with anything outside
 letters, digits, `.`, `-` and `_` replaced, so a hostile name cannot write
@@ -70,7 +70,7 @@ outside the directory the caller chooses.
 
 `trovato doc convert <file> [--images-dir DIR] [--report]` prints the Markdown
 on stdout, writes images into `DIR`, prints the report as JSON on stderr, and
-exits nonzero with one line on any error. It is dispatched before the
+exits nonzero with one line on any error. It never replaces a file: an image whose name already exists in `DIR` (including the input itself or a symlink) is an error. It is dispatched before the
 database, Redis, configuration or logging are set up.
 
 ## Dependencies

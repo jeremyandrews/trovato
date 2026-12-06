@@ -3135,11 +3135,7 @@ fn convert_document(
         detect(&bytes, &name).ok_or_else(|| format!("{name}: unrecognised document type"))?;
     let out = convert(&bytes, kind, &limits).map_err(|e| e.to_string())?;
     if let Some(dir) = images_dir {
-        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-        for img in &out.images {
-            let path = dir.join(&img.name);
-            std::fs::write(&path, &img.bytes).map_err(|e| format!("{}: {e}", path.display()))?;
-        }
+        write_images(dir, &out.images)?;
     }
     let mut stdout = std::io::stdout().lock();
     stdout
@@ -3150,4 +3146,66 @@ fn convert_document(
         eprintln!("{json}");
     }
     Ok(())
+}
+
+/// Write extracted images into `dir`, never replacing or following anything
+/// already there: a name that exists (the input file, a symlink, an earlier
+/// file) is an error, so the archive cannot choose what gets overwritten.
+fn write_images(
+    dir: &std::path::Path,
+    images: &[trovato_doc_convert::ExtractedImage],
+) -> std::result::Result<(), String> {
+    use std::io::Write;
+    std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    for img in images {
+        let path = dir.join(&img.name);
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        f.write_all(&img.bytes)
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used)] // tests assert by panicking
+mod doc_cli_tests {
+    use super::write_images;
+    use trovato_doc_convert::ExtractedImage;
+
+    fn img(name: &str) -> ExtractedImage {
+        ExtractedImage {
+            name: name.to_string(),
+            mime: "image/png".to_string(),
+            bytes: b"new".to_vec(),
+        }
+    }
+
+    #[test]
+    fn existing_files_and_symlinks_keep_their_bytes() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let input = tmp.path().join("input.docx");
+        std::fs::write(&input, b"original").expect("write input");
+        let err = write_images(tmp.path(), &[img("input.docx")]).expect_err("refuses");
+        assert!(err.contains("input.docx"), "{err}");
+        assert_eq!(std::fs::read(&input).expect("read"), b"original");
+
+        #[cfg(unix)]
+        {
+            let target = tmp.path().join("target.txt");
+            std::fs::write(&target, b"keep").expect("write target");
+            std::os::unix::fs::symlink(&target, tmp.path().join("link.png")).expect("symlink");
+            assert!(write_images(tmp.path(), &[img("link.png")]).is_err());
+            assert_eq!(std::fs::read(&target).expect("read"), b"keep");
+        }
+
+        write_images(tmp.path(), &[img("fresh.png")]).expect("new name");
+        assert_eq!(
+            std::fs::read(tmp.path().join("fresh.png")).expect("read"),
+            b"new"
+        );
+    }
 }

@@ -385,6 +385,8 @@ impl Mapper {
                     quotes: self.quotes + 1,
                 };
                 inner.flow(node, depth);
+                // Cap before rendering: a quoted table is padded to its widest row.
+                inner.doc.cap_tables();
                 for w in inner.doc.warnings {
                     self.doc.warn(&w);
                 }
@@ -703,8 +705,15 @@ fn is_flat(name: &str) -> bool {
 }
 
 /// Refuse input whose element nesting is deeper than [`MAX_NESTING`].
+///
+/// A light tokenizer: it skips comments, the text of raw text elements such
+/// as `script` and quoted attribute values, and keeps a stack of open names
+/// so a closing tag with no matching open element changes nothing, as in the
+/// HTML tree builder.
 fn check_nesting(bytes: &[u8]) -> Result<(), ConvertError> {
-    let mut depth = 0usize;
+    let mut stack: Vec<String> = Vec::new();
+    // How many times each name is open, so an unmatched close is O(1).
+    let mut open: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] != b'<' {
@@ -713,7 +722,6 @@ fn check_nesting(bytes: &[u8]) -> Result<(), ConvertError> {
         }
         let rest = &bytes[i + 1..];
         if rest.starts_with(b"!--") {
-            // Skip the comment.
             match rest.windows(3).position(|w| w == b"-->") {
                 Some(end) => i += 1 + end + 3,
                 None => return Ok(()),
@@ -721,28 +729,68 @@ fn check_nesting(bytes: &[u8]) -> Result<(), ConvertError> {
             continue;
         }
         let closing = rest.first() == Some(&b'/');
-        let name_start = usize::from(closing);
         let name: String = rest
-            .get(name_start..)
+            .get(usize::from(closing)..)
             .unwrap_or_default()
             .iter()
             .take_while(|b| b.is_ascii_alphanumeric())
             .map(|b| b.to_ascii_lowercase() as char)
             .collect();
         i += 1;
-        if name.is_empty() || is_flat(&name) {
+        if name.is_empty() {
+            continue;
+        }
+        // Step over the rest of the tag, honouring quoted attribute values.
+        let mut j = i + usize::from(closing) + name.len();
+        let mut quote: Option<u8> = None;
+        while j < bytes.len() {
+            match (quote, bytes[j]) {
+                (None, b'>') => break,
+                (None, q @ (b'"' | b'\'')) => quote = Some(q),
+                (Some(q), c) if c == q => quote = None,
+                _ => {}
+            }
+            j += 1;
+        }
+        i = (j + 1).min(bytes.len());
+        if is_flat(&name) {
             continue;
         }
         if closing {
-            depth = depth.saturating_sub(1);
-        } else {
-            // HTML ignores the slash of `<div/>`, so it opens an element too.
-            depth += 1;
-            if depth > MAX_NESTING {
-                return Err(ConvertError::Malformed(format!(
-                    "HTML is nested deeper than {MAX_NESTING} levels"
-                )));
+            if open.get(&name).is_some_and(|c| *c > 0)
+                && let Some(pos) = stack.iter().rposition(|n| *n == name)
+            {
+                for gone in stack.drain(pos..) {
+                    if let Some(c) = open.get_mut(&gone) {
+                        *c -= 1;
+                    }
+                }
             }
+            continue;
+        }
+        let raw = matches!(
+            name.as_str(),
+            "script" | "style" | "textarea" | "title" | "xmp" | "iframe" | "noembed" | "noframes"
+        );
+        if raw {
+            // The text up to the matching close tag is not markup.
+            let close = format!("</{name}");
+            match bytes[i..]
+                .windows(close.len())
+                .position(|w| w.eq_ignore_ascii_case(close.as_bytes()))
+            {
+                Some(p) => i += p,
+                None => return Ok(()),
+            }
+            continue;
+        }
+        // HTML ignores the slash of `<div/>`, so it opens an element too.
+        *open.entry(name.clone()).or_insert(0) += 1;
+        stack.push(name);
+        if stack.len() > MAX_NESTING {
+            return Err(ConvertError::Malformed(format!(
+                "HTML is nested deeper than {MAX_NESTING} levels"
+            )));
         }
     }
     Ok(())

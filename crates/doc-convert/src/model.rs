@@ -30,6 +30,8 @@ pub(crate) struct Doc {
     pub footnotes: Vec<String>,
     pub images: Vec<ExtractedImage>,
     pub warnings: Vec<String>,
+    /// Text that is the Markdown as it stands (plain text), bypassing layout.
+    pub verbatim: Option<String>,
 }
 
 impl Doc {
@@ -180,14 +182,15 @@ pub(crate) fn squash(s: &str) -> String {
 /// Keep a line from being read as a block marker.
 fn escape_line_start(s: &str) -> String {
     let t = s.trim_start();
+    let lead = s.len() - t.len();
     let digits = t.chars().take_while(char::is_ascii_digit).count();
     let after = &t[digits..];
-    if t.starts_with('#')
-        || t.starts_with('+')
-        || t.starts_with('-')
-        || t.starts_with('=')
-        || (digits > 0 && (after.starts_with('.') || after.starts_with(')')))
-    {
+    if digits > 0 && (after.starts_with('.') || after.starts_with(')')) {
+        // Backslash escapes punctuation, so it goes before the delimiter.
+        let at = lead + digits;
+        return format!("{}\\{}", &s[..at], &s[at..]);
+    }
+    if t.starts_with('#') || t.starts_with('+') || t.starts_with('-') || t.starts_with('=') {
         format!("\\{s}")
     } else {
         s.to_string()
@@ -208,6 +211,9 @@ fn item_kind(b: &Block) -> Option<bool> {
 
 /// Render the document to Markdown.
 pub(crate) fn render(doc: &Doc) -> String {
+    if let Some(v) = &doc.verbatim {
+        return v.clone();
+    }
     let mut out = String::new();
     let mut counters: Vec<(bool, usize)> = Vec::new();
     let mut prev_item = false;

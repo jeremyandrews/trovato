@@ -1,6 +1,6 @@
 //! Plain text: normalised line endings and valid UTF-8.
 
-use crate::model::{Block, Doc};
+use crate::model::Doc;
 
 /// Read plain text. Invalid UTF-8 is replaced, with a warning.
 pub(crate) fn read(bytes: &[u8]) -> Doc {
@@ -14,8 +14,9 @@ pub(crate) fn read(bytes: &[u8]) -> Doc {
         }
     };
     let s = s.replace("\r\n", "\n").replace('\r', "\n");
+    // CommonMark reads a NUL as U+FFFD, so it is replaced here.
     let s = s.replace('\0', "\u{fffd}");
-    // Text is passed through as written, not re-escaped as Markdown.
-    doc.blocks.push(Block::Raw(s.trim_end().to_string()));
+    // Text is passed through as written: no trimming, no Markdown escaping.
+    doc.verbatim = Some(s);
     doc
 }

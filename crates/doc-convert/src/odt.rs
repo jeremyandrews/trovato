@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use crate::model::{Block, Doc, Inline, escape, escape_url, safe_url, squash};
 use crate::xml::{Ev, events};
 use crate::zipread::Archive;
-use crate::{ConvertError, Limits, add_image};
+use crate::{ConvertError, ImageIndex, Limits, add_image};
 
 /// Names of text styles that are bold or italic, and list styles with the
 /// ordered flag of each level.
@@ -81,7 +81,6 @@ struct Table {
     row: Vec<String>,
     cell: Vec<String>,
     in_cell: bool,
-    span: usize,
 }
 
 #[derive(Default)]
@@ -96,11 +95,14 @@ struct Walker<'a, 'b> {
     styles: &'a Styles,
     ar: &'a mut Archive<'b>,
     doc: Doc,
-    seen: Vec<(String, String)>,
+    seen: ImageIndex,
+    /// An archive limit hit while reading an image; it fails the conversion.
+    fatal: Option<ConvertError>,
     paras: Vec<Para>,
     /// Open notes: collected paragraph texts.
     notes: Vec<Vec<String>>,
-    lists: Vec<bool>,
+    /// Open lists: the style name in force (empty for none) and whether numbered.
+    lists: Vec<(String, bool)>,
     fmt: Vec<(bool, bool)>,
     table: Table,
     frame: Option<Frame>,
@@ -140,7 +142,7 @@ impl Walker<'_, '_> {
             self.table.cell.push(text);
         } else if let Kind::Heading(l) = p.kind {
             self.doc.blocks.push(Block::Heading(l, text));
-        } else if let Some(ordered) = self.lists.last().copied() {
+        } else if let Some(ordered) = self.lists.last().map(|(_, o)| *o) {
             self.doc.blocks.push(Block::Item {
                 depth: self.lists.len().saturating_sub(1).min(8),
                 ordered,
@@ -163,18 +165,17 @@ impl Walker<'_, '_> {
             self.doc.warn("an image with an unsafe path was dropped");
             return;
         }
-        let known = self
-            .seen
-            .iter()
-            .find(|(s, _)| *s == href)
-            .map(|(_, n)| n.clone());
-        let read = match known {
-            Some(name) => Ok(Some(name.into_bytes())),
-            None => self.ar.read(&href),
+        if self.fatal.is_some() || self.seen.has_failed(&href) {
+            return;
+        }
+        let read = match self.seen.name_of(&href) {
+            Some(name) => Ok(Some(name.to_string())),
+            None => self.ar.read(&href).map(|o| {
+                o.map(|bytes| add_image(&mut self.doc.images, &mut self.seen, &href, bytes))
+            }),
         };
         match read {
-            Ok(Some(bytes)) => {
-                let name = add_image(&mut self.doc.images, &mut self.seen, &href, bytes);
+            Ok(Some(name)) => {
                 let alt = if f.desc.trim().is_empty() {
                     if f.title.trim().is_empty() {
                         f.name
@@ -196,7 +197,11 @@ impl Walker<'_, '_> {
             Ok(None) => self
                 .doc
                 .warn("an embedded image is missing from the archive"),
-            Err(_) => self.doc.warn("an embedded image could not be read"),
+            Err(ConvertError::ZipBomb) => self.fatal = Some(ConvertError::ZipBomb),
+            Err(_) => {
+                self.seen.mark_failed(&href);
+                self.doc.warn("an embedded image could not be read");
+            }
         }
     }
 
@@ -231,17 +236,21 @@ impl Walker<'_, '_> {
                         stack: vec![(Inline::default(), None)],
                     }),
                     "list" => {
-                        let ordered = ev
+                        // A nested list without a style name keeps the style of its parent.
+                        let parent = self.lists.last();
+                        let style = ev
                             .attr("style-name")
-                            .and_then(|n| self.styles.lists.get(n))
-                            .map_or_else(
-                                || self.lists.last().copied().unwrap_or(false),
-                                |lv| {
-                                    let want = self.lists.len() + 1;
-                                    lv.iter().find(|(l, _)| *l == want).is_some_and(|(_, o)| *o)
-                                },
-                            );
-                        self.lists.push(ordered);
+                            .map(str::to_string)
+                            .or_else(|| parent.map(|(s, _)| s.clone()))
+                            .unwrap_or_default();
+                        let ordered = self.styles.lists.get(&style).map_or_else(
+                            || parent.is_some_and(|(_, o)| *o),
+                            |lv| {
+                                let want = self.lists.len() + 1;
+                                lv.iter().find(|(l, _)| *l == want).is_some_and(|(_, o)| *o)
+                            },
+                        );
+                        self.lists.push((style, ordered));
                     }
                     "span" => {
                         let own = ev
@@ -304,7 +313,6 @@ impl Walker<'_, '_> {
                             .and_then(|v| v.parse::<usize>().ok())
                             .unwrap_or(1)
                             .clamp(1, 64);
-                        self.table.span = span;
                         let rows = ev
                             .attr("number-rows-spanned")
                             .and_then(|v| v.parse::<usize>().ok())
@@ -370,9 +378,6 @@ impl Walker<'_, '_> {
                     "table-cell" | "covered-table-cell" if self.table.depth == 1 => {
                         let text = self.table.cell.join("<br>");
                         self.table.row.push(text);
-                        for _ in 1..self.table.span {
-                            self.table.row.push(String::new());
-                        }
                         self.table.in_cell = false;
                     }
                     "table-row" if self.table.depth == 1 => {
@@ -462,7 +467,8 @@ pub(crate) fn read(bytes: &[u8], limits: &Limits) -> Result<Doc, ConvertError> {
         styles: &styles,
         ar: &mut ar,
         doc: Doc::default(),
-        seen: Vec::new(),
+        seen: ImageIndex::default(),
+        fatal: None,
         paras: Vec::new(),
         notes: Vec::new(),
         lists: Vec::new(),
@@ -473,5 +479,8 @@ pub(crate) fn read(bytes: &[u8], limits: &Limits) -> Result<Doc, ConvertError> {
         in_desc: false,
     };
     w.run(&content_ev);
-    Ok(w.doc)
+    match w.fatal {
+        Some(e) => Err(e),
+        None => Ok(w.doc),
+    }
 }
