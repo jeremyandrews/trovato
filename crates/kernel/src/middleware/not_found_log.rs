@@ -24,7 +24,7 @@ use sqlx::PgPool;
 use tokio::sync::mpsc;
 
 use crate::middleware::language::ResolvedLanguage;
-use crate::middleware::redirect::is_system_path;
+use crate::middleware::redirect::skips_redirects;
 use crate::state::AppState;
 
 /// Rows waiting for the writer before the layer starts dropping them.
@@ -498,7 +498,7 @@ pub fn should_record(
     status == StatusCode::NOT_FOUND
         && matches!(*method, Method::GET | Method::HEAD)
         && settings.enabled
-        && !is_system_path(path)
+        && !skips_redirects(path)
         && !is_ignored(path, &settings.ignore)
 }
 

@@ -418,7 +418,7 @@ pub async fn indexable_documents_for(
         .context("failed to query items for pagefind index")?;
     let candidates: Vec<Item> = candidates
         .into_iter()
-        .filter(|item| switches_for(&item.item_type).include)
+        .filter(|item| switches_for(&item.item_type).include && has_page_for(&item.item_type))
         .collect();
 
     let page_size = candidates.len();

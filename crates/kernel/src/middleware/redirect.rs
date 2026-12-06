@@ -47,7 +47,7 @@ use crate::state::AppState;
 /// or alias source on an account route in the first place; this skip is the
 /// second half of that fix, for any row written before the refusal existed
 /// or by direct SQL.
-fn skips_redirects(path: &str) -> bool {
+pub(crate) fn skips_redirects(path: &str) -> bool {
     path.starts_with("/admin")
         || path.starts_with("/api")
         || path.starts_with("/static")
@@ -137,23 +137,6 @@ fn redirect_to(status: StatusCode, location: &str) -> Response {
         .filter(|c| *c != '\r' && *c != '\n')
         .collect();
     (status, [("Location", safe)]).into_response()
-}
-
-/// Paths neither a redirect lookup nor the 404 log need to check: admin, the
-/// API, static assets, files, the installer, OAuth, a health probe, and the
-/// site root (shared by [`check_redirect`] and
-/// [`crate::middleware::not_found_log::record_not_found`], so the two agree
-/// on what a redirect "could have matched").
-pub(crate) fn is_system_path(path: &str) -> bool {
-    path.starts_with("/admin")
-        || path.starts_with("/api")
-        || path.starts_with("/static")
-        || path.starts_with("/files")
-        || path.starts_with("/file")
-        || path.starts_with("/install")
-        || path.starts_with("/oauth")
-        || crate::routes::health::is_probe_path(path)
-        || path == "/"
 }
 
 /// The status a stored redirect answers with.
@@ -318,9 +301,9 @@ mod tests {
             "/oauth/authorize",
             "/",
         ] {
-            assert!(is_system_path(path), "{path}");
+            assert!(skips_redirects(path), "{path}");
         }
-        assert!(!is_system_path("/some/broken/link"));
+        assert!(!skips_redirects("/some/broken/link"));
     }
 
     #[test]
