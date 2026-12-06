@@ -1720,6 +1720,15 @@ async fn known_permissions(pool: &PgPool) -> std::result::Result<HashSet<String>
         .await
         .map_err(|e| format!("failed to read the text formats: {e:#}"))?;
     known.extend(formats.iter().filter_map(|f| f.permission()));
+    // `clone {type} content` for every registered content type (B306).
+    let types = crate::models::ItemType::list(pool)
+        .await
+        .map_err(|e| format!("failed to read the content types: {e:#}"))?;
+    known.extend(
+        types
+            .iter()
+            .map(|t| format!("clone {} content", t.type_name)),
+    );
     Ok(known)
 }
 
@@ -1839,6 +1848,16 @@ async fn validate_role_permissions(
         for pe in formats {
             if let ConfigEntity::TextFormat(format) = &pe.entity {
                 known.extend(format.permission());
+            }
+        }
+    }
+
+    // And `clone {type} content` for every content type the same import
+    // creates, so a role may be granted it in the import that adds the type.
+    if let Some(types) = parsed.get(entity_types::ITEM_TYPE) {
+        for pe in types {
+            if let ConfigEntity::ItemType(item_type) = &pe.entity {
+                known.insert(format!("clone {} content", item_type.type_name));
             }
         }
     }

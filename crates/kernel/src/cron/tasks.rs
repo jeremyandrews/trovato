@@ -213,6 +213,37 @@ impl CronTasks {
         crate::tools::proposals::expire(&self.pool).await
     }
 
+    /// Prune the 404 log to the smaller of its day and row caps, reading the
+    /// current settings fresh: a cron task is not the request path, so
+    /// reading them here (rather than keeping its own copy) keeps a changed
+    /// setting from waiting for the next deploy to take effect.
+    pub async fn cleanup_not_found_log(&self) -> Result<u64> {
+        let settings =
+            crate::middleware::not_found_log::NotFoundLogSettings::load(&self.pool).await;
+        crate::middleware::not_found_log::prune(
+            &self.pool,
+            settings.retention_days,
+            settings.max_rows,
+        )
+        .await
+        .context("failed to prune the 404 log")
+    }
+
+    /// Remove 404 log entries that a redirect, a URL alias or an item now
+    /// answers for.
+    pub async fn clear_resolved_not_found_log(&self) -> Result<u64> {
+        // Read the stored status each run, so a plugin switched on or off
+        // since the server started changes what this pass clears.
+        let redirects_enabled = crate::plugin::status::get_enabled_names(&self.pool)
+            .await
+            .context("failed to read the plugin status")?
+            .iter()
+            .any(|name| name == "trovato_redirects");
+        crate::middleware::not_found_log::clear_resolved(&self.pool, redirects_enabled)
+            .await
+            .context("failed to clear resolved 404 log entries")
+    }
+
     /// Cleanup temporary files older than 6 hours.
     ///
     /// Temporary files (status=0) are uploaded but not yet attached

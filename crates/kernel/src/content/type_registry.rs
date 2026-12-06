@@ -35,6 +35,14 @@ struct ContentTypeRegistryInner {
     pool: PgPool,
     types: Cache<String, ContentTypeDefinition>,
 
+    /// The types whose items have no page of their own: they do not answer at
+    /// their own URL, and are left out of the sitemap and of search (B306).
+    /// Kept apart from `types` rather than on [`ContentTypeDefinition`], which
+    /// is the plugin-facing SDK type this registry caches verbatim; updated at
+    /// the same points `types` is. A plain set, never a bounded cache: an
+    /// evicted entry would read as "has a page" and fail open.
+    no_page: parking_lot::RwLock<std::collections::HashSet<String>>,
+
     /// Serializes this server's writes with its reloads. A write holds it from
     /// its database write until its definition is cached; a reload holds it
     /// from reading the rows until it has applied them. Without it a reload
@@ -261,6 +269,15 @@ fn normalize_label(s: &str) -> Option<String> {
     }
 }
 
+/// Read a type's `has_page` setting out of its stored row. A missing key, or
+/// one that is not a boolean, reads as `true`.
+fn has_page_of(row: &ItemType) -> bool {
+    row.settings
+        .get("has_page")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(true)
+}
+
 impl ContentTypeRegistry {
     /// Create a new content type registry.
     pub fn new(pool: PgPool, ttl: Duration, metrics: Arc<Metrics>) -> Self {
@@ -271,6 +288,7 @@ impl ContentTypeRegistry {
                     .max_capacity(MAX_CAPACITY)
                     .time_to_live(ttl)
                     .build(),
+                no_page: parking_lot::RwLock::new(std::collections::HashSet::new()),
                 writes: tokio::sync::Mutex::new(()),
                 metrics,
             }),
@@ -442,9 +460,34 @@ impl ContentTypeRegistry {
         for name in self.type_names() {
             if !stored.contains(&name) {
                 self.inner.types.invalidate(&name);
+                self.inner.no_page.write().remove(&name);
             }
         }
         Ok(())
+    }
+
+    /// Whether items of `type_name` answer at their own URL, are in the
+    /// sitemap and in search. A type not cached (a name nobody asked about
+    /// yet, or one that does not exist) reads as `true`: a missing key is "on"
+    /// (B306).
+    pub fn has_page(&self, type_name: &str) -> bool {
+        !self.inner.no_page.read().contains(type_name)
+    }
+
+    /// The types whose items have no page of their own, for a query that
+    /// leaves them out.
+    pub fn no_page_types(&self) -> Vec<String> {
+        self.inner.no_page.read().iter().cloned().collect()
+    }
+
+    /// Record `row`'s `has_page` setting.
+    fn remember_has_page(&self, row: &ItemType) {
+        let mut no_page = self.inner.no_page.write();
+        if has_page_of(row) {
+            no_page.remove(&row.type_name);
+        } else {
+            no_page.insert(row.type_name.clone());
+        }
     }
 
     /// Get a content type by machine name (sync, cache-only).
@@ -465,6 +508,7 @@ impl ContentTypeRegistry {
         if let Some(db_type) = db_type {
             let def = self.definition_from_row(&db_type);
             self.inner.types.insert(type_name.to_string(), def.clone());
+            self.remember_has_page(&db_type);
             Ok(Some(def))
         } else {
             Ok(None)
@@ -502,6 +546,7 @@ impl ContentTypeRegistry {
         self.inner
             .types
             .insert(row.type_name.clone(), self.definition_from_row(row));
+        self.remember_has_page(row);
     }
 
     /// Cache the definition a write just returned, and tell every other
