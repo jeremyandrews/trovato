@@ -289,6 +289,11 @@ const RESPONSIVE_INNER_KINDS: &[&str] = &[
     "spacing",
     "aspect_ratio",
     "color",
+    "url",
+    "field",
+    "lens",
+    "look",
+    "image_set",
 ];
 
 /// Every key any field type takes; which ones a type accepts is checked in
@@ -455,6 +460,7 @@ impl RawField {
             // The inner kind's keys are checked when the inner kind is.
             "responsive" if display => &[
                 "of",
+                "types",
                 "max_length",
                 "min_length",
                 "min",

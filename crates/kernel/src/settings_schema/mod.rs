@@ -261,6 +261,20 @@ impl SettingsSchema {
                 .filter_map(|s| s.default.clone().map(|d| (s.name.clone(), d)))
                 .collect(),
         );
+        // The defaults keep every rule as they stand: a `forces` rule they
+        // trigger must already hold, not be made to by the save.
+        if let Value::Object(given) = &defaults
+            && let Some(constraint) = self.constraints.iter().find(|c| c.check(given).is_err())
+        {
+            let setting = constraint.reported_on().to_string();
+            return Err(fail(
+                &setting,
+                format!(
+                    "its default does not validate: {}",
+                    constraint.check(given).err().unwrap_or_default()
+                ),
+            ));
+        }
         if let Err(errors) = self.validate(&defaults, &ctx) {
             let first = &errors[0];
             let setting = first.setting().to_string();
@@ -285,13 +299,43 @@ impl SettingsSchema {
             .collect()
     }
 
+    /// Set every `forces` rule's setting where its trigger holds, so a
+    /// forced value is stored and read as forced whatever was submitted
+    /// (the form shows that control disabled, [`form::build_form`]). A
+    /// forced setting may trigger another rule, so this repeats until
+    /// nothing changes, at most once per rule.
+    fn apply_forces(&self, values: &mut Map<String, Value>) {
+        for _ in 0..=self.constraints.len() {
+            let mut changed = false;
+            for constraint in &self.constraints {
+                if let Constraint::Forces {
+                    when,
+                    is,
+                    then,
+                    value,
+                } = constraint
+                    && constraint::same(values.get(when), is)
+                    && !constraint::same(values.get(then), value)
+                {
+                    values.insert(then.clone(), value.clone());
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+    }
+
     /// Strict on write: check `values` (an object; `null` is an empty one)
     /// for a save, and return the settings to store, each absent setting's
     /// default filled in.
     ///
     /// Refused, all at once: a key that is not a setting, a value outside
     /// its kind's domain, a required setting with no value, and a broken
-    /// constraint (reported against the setting it constrains).
+    /// constraint (reported against the setting it constrains). A `forces`
+    /// rule whose trigger holds sets its setting first, so it is never
+    /// broken.
     pub fn validate(
         &self,
         values: &Value,
@@ -337,6 +381,7 @@ impl SettingsSchema {
                 .map(|(path, message)| SettingError::new(path, message)),
         );
         if errors.is_empty() {
+            self.apply_forces(&mut effective);
             for constraint in &self.constraints {
                 if let Err(message) = constraint.check(&effective) {
                     errors.push(SettingError::new(constraint.reported_on(), message));
@@ -410,6 +455,7 @@ impl SettingsSchema {
                 out.insert(setting.name.clone(), value);
             }
         }
+        self.apply_forces(&mut out);
         // Each pass resets at least one setting that was not at its
         // default (a rule whose settings are all at their defaults holds),
         // so this ends within one pass per setting.

@@ -337,7 +337,9 @@ The schema is `crates/kernel/src/settings_schema/`:
   which refuses the display kinds with the message it always gave for an
   unknown type, because the editor has no control for them yet. A
   `responsive` setting names its inner kind with `of` and takes that kind's
-  keys beside it (`type = "responsive"`, `of = "integer"`, `min = 1`).
+  keys beside it (`type = "responsive"`, `of = "integer"`, `min = 1`); the
+  inner kind is one that holds a single value (not `rich_text`, `image`,
+  `link`, `list`, `reference` or `responsive`).
 - `validate.rs`: `check_value`, the one value check, which the page builder's
   save check and `SettingsSchema` both call, and `check_shape`, the exact
   object shapes (an image's `src`, `alt` and `decorative` and nothing else)
@@ -347,7 +349,10 @@ The schema is `crates/kernel/src/settings_schema/`:
   image set registries; a registry that does not exist yet (`None`) accepts
   any well formed name.
 - `constraint.rs`: `requires` (also written `implies`), `forces`, `excludes`,
-  `min_le_max` and `requires_one_of`, as data.
+  `min_le_max` and `requires_one_of`, as data, numbers compared by value. A
+  `forces` rule sets its setting on save and on read, and the form draws
+  that control disabled showing the forced value while the stored trigger
+  holds; the defaults must keep it as they stand.
 - `mod.rs`: `SettingsSchema`. `new` refuses a schema whose defaults fail
   their kinds or constraints, naming the setting; `validate` is strict on
   write and returns the settings with defaults filled in; `read` is lenient
@@ -367,7 +372,11 @@ The theme declarations the token kinds read are `crates/kernel/src/theme/tokens.
 `surface`, `accent` and `muted`) in `theme.toml`, all optional, inherited
 along `base`. The gap token names are fixed for every theme, so a default
 that names one is valid in every theme; `static/css/base.css` defines
-`--gap-none` to `--gap-xl` as the stock widths times `--space-scale`.
+`--gap-none` to `--gap-xl` as the stock widths times `--space-scale`. A
+theme's own `[gap_scale]` widths are read and checked but not yet written
+into the per blog sheet (`theme::tokens::gap_custom_properties` is ready for
+it); until a later run compiles them, a theme that changes a width sets the
+custom property in its own stylesheet.
 
 Two departures from the text above. The aspect ratio list is the table's
 eight values, a superset of the six the B478b prompt named. A display

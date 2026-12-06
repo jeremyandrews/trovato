@@ -41,6 +41,16 @@ fn yes() -> Value {
     Value::Bool(true)
 }
 
+/// Whether `a` is `b`, numbers compared by value: JSON `1.0` and `1` are
+/// the same number setting, though `serde_json` tells them apart.
+pub fn same(a: Option<&Value>, b: &Value) -> bool {
+    match (a, b) {
+        (Some(x), y) if x.is_number() && y.is_number() => x.as_f64() == y.as_f64(),
+        (Some(x), y) => x == y,
+        (None, _) => false,
+    }
+}
+
 /// One declared rule between settings.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "rule", rename_all = "snake_case", deny_unknown_fields)]
@@ -59,9 +69,10 @@ pub enum Constraint {
         #[serde(default = "yes")]
         value: Value,
     },
-    /// As [`Constraint::Requires`], and the form shows `then`'s control as
-    /// set by `when`: carousel autoplay forces a visible pause control
-    /// (WCAG 2.2.2).
+    /// When `when` is `is`, `then` is set to `value`: a save stores the
+    /// forced value whatever was submitted, a read gives it, and the form
+    /// shows `then`'s control disabled while the stored `when` triggers it.
+    /// Carousel autoplay forces a visible pause control (WCAG 2.2.2).
     Forces {
         /// The setting whose value triggers the rule.
         when: String,
@@ -143,7 +154,7 @@ impl Constraint {
                 then,
                 value,
             } => {
-                if get(when) == Some(is) && get(then) != Some(value) {
+                if same(get(when), is) && !same(get(then), value) {
                     return Err(format!("must be {value} when {when} is {is}"));
                 }
             }
@@ -153,7 +164,7 @@ impl Constraint {
                 then,
                 value,
             } => {
-                if get(when) == Some(is) && get(then) == Some(value) {
+                if same(get(when), is) && same(get(then), value) {
                     return Err(format!("cannot be {value} when {when} is {is}"));
                 }
             }

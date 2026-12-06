@@ -71,18 +71,36 @@ pub fn build_form(
             .filter(|v| !v.is_null());
         let mut element = element_for(setting, &setting.kind, &setting.name, value, ctx, false);
         element.weight = i32::try_from(weight).unwrap_or(i32::MAX);
-        let forced: Vec<String> = schema
-            .constraints()
-            .iter()
-            .filter_map(|c| match c {
-                super::Constraint::Forces {
-                    when, then, value, ..
-                } if *then == setting.name => Some(format!("{when}={value}")),
-                _ => None,
-            })
-            .collect();
-        if !forced.is_empty() {
-            element = element.attribute("data-forced-by", forced.join(" "));
+        // A setting a `forces` rule sets while the shown values trigger it
+        // is drawn disabled, showing the forced value; the save sets it
+        // whatever is posted (`SettingsSchema::validate`).
+        let shown = |name: &str| {
+            values
+                .get(name)
+                .or(schema.setting(name).and_then(|s| s.default.as_ref()))
+        };
+        for constraint in schema.constraints() {
+            if let super::Constraint::Forces {
+                when,
+                is,
+                then,
+                value,
+            } = constraint
+                && *then == setting.name
+                && super::constraint::same(shown(when), is)
+            {
+                element = element_for(
+                    setting,
+                    &setting.kind,
+                    &setting.name,
+                    Some(value),
+                    ctx,
+                    false,
+                )
+                .disabled()
+                .attribute("data-forced-by", format!("{when}={is}"));
+                element.weight = i32::try_from(weight).unwrap_or(i32::MAX);
+            }
         }
         form = form.element(setting.name.clone(), element);
     }
@@ -323,7 +341,14 @@ fn element_for(
                     continue;
                 }
                 let key = breakpoint.as_str();
-                if let Some(text) = text_of(value.and_then(|v| v.get(key))) {
+                // Written as the visible control would post it: a duration
+                // in seconds, so it reads back as the same milliseconds.
+                let carried = value.and_then(|v| v.get(key));
+                let text = match (&**of, carried.and_then(Value::as_u64)) {
+                    (FieldKind::Duration { .. }, Some(ms)) => Some(seconds(ms)),
+                    _ => text_of(carried),
+                };
+                if let Some(text) = text {
                     e = e.child(
                         format!("{name}.{key}"),
                         FormElement::hidden().default_value(text),
@@ -501,12 +526,13 @@ fn decode(kind: &FieldKind, name: &str, posted: &PostedForm, optional_choice: bo
                         posted,
                         false,
                     );
-                    // An unticked checkbox alone does not make a row.
-                    if !value.is_null() && value != Value::Bool(false) {
+                    if !value.is_null() {
                         entry.insert(field.name.clone(), value);
                     }
                 }
-                if !entry.is_empty() {
+                // Unticked checkboxes alone (the empty row) do not make an
+                // entry; in an entry with anything else, unticked is false.
+                if entry.values().any(|v| *v != Value::Bool(false)) {
                     entries.push(Value::Object(entry));
                 }
             }

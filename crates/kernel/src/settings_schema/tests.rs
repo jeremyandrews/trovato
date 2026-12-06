@@ -762,11 +762,11 @@ fn strict_validation_refuses_unknown_keys_and_broken_constraints() {
     assert_eq!(errors[0].path, "css");
     assert!(errors[0].message.contains("not a setting"));
 
-    let errors = schema
+    // `forces`: autoplay on sets the pause control whatever was sent.
+    let values = schema
         .validate(&json!({ "autoplay": true, "pause_control": false }), &ctx)
-        .unwrap_err();
-    assert_eq!(errors.len(), 1);
-    assert_eq!(errors[0].path, "pause_control");
+        .unwrap();
+    assert_eq!(values["pause_control"], json!(true));
 
     let errors = schema
         .validate(&json!({ "min_cols": 5 }), &ctx)
@@ -811,9 +811,10 @@ fn lenient_read_drops_unknown_keys_and_repairs_broken_constraints() {
         "test",
     );
     assert!(!read.contains_key("css"));
-    // Both settings of the broken rule are read as their defaults.
-    assert_eq!(read["autoplay"], json!(false));
+    // A forced setting reads as forced.
+    assert_eq!(read["autoplay"], json!(true));
     assert_eq!(read["pause_control"], json!(true));
+    // Both settings of the broken rule are read as their defaults.
     assert_eq!(read["min_cols"], json!(1));
     assert_eq!(read["max_cols"], json!(4));
     assert_eq!(read["gap"], json!("md"));
@@ -1262,7 +1263,30 @@ fn the_form_renders_every_kind_and_submits_unchanged_as_the_defaults() {
         "a text field is not an image field"
     );
     assert!(html.contains("value=\"5\""), "the interval in seconds");
-    assert!(html.contains("data-forced-by=\"autoplay=true\""));
+    // Autoplay is off: the pause control is the author's to set.
+    assert!(!html.contains("data-forced-by"));
+
+    // Autoplay on: the pause control is shown forced, disabled and ticked.
+    let mut on = current.clone();
+    on.insert("autoplay".into(), json!(true));
+    let form = form::build_form(&schema, &on, &ctx, "f", "/admin/f");
+    let html = engine.render_form(&form).unwrap();
+    let control = html
+        .split("<input")
+        .find(|i| i.contains("name=\"pause_control\""))
+        .unwrap();
+    assert!(
+        control.contains(" disabled") && control.contains(" checked"),
+        "{control}"
+    );
+    assert!(
+        control.contains("data-forced-by=\"autoplay=true\""),
+        "{control}"
+    );
+    // Submitting it, the disabled control posts nothing, and the save
+    // still stores the forced value.
+    let (_, outcome, _) = form::render_and_submit(&engine, &schema, &on, &ctx, &[]).unwrap();
+    assert_eq!(outcome.unwrap()["pause_control"], json!(true));
 }
 
 #[test]
@@ -1403,7 +1427,8 @@ fn the_form_puts_each_refusal_beside_its_control() {
     )
     .unwrap();
     let paths: Vec<String> = outcome.unwrap_err().into_iter().map(|e| e.path).collect();
-    assert_eq!(paths, vec!["pause_control", "max_cols"]);
+    // The pause control is forced on, not refused.
+    assert_eq!(paths, vec!["max_cols"]);
     // A browser cannot post an option a select lacks.
     assert!(
         form::render_and_submit(&engine, &schema, &current, &ctx, &[("gap", Some("12px"))])
@@ -1423,4 +1448,71 @@ fn a_tampered_post_is_refused_by_the_same_validation() {
     let errors = form::values_from_post(&schema, &posted, &Map::new(), &ctx).unwrap_err();
     let paths: Vec<&str> = errors.iter().map(|e| e.path.as_str()).collect();
     assert_eq!(paths, vec!["gap", "ratio", "tone"]);
+}
+
+#[test]
+fn a_constraint_compares_numbers_by_value() {
+    let schema = SettingsSchema::parse(
+        "[[settings]]\nname = \"n\"\ntype = \"number\"\n[[settings]]\nname = \"flag\"\ntype = \"boolean\"\n\
+         [[constraints]]\nrule = \"requires\"\nwhen = \"n\"\nis = 1\nthen = \"flag\"\n",
+    )
+    .unwrap();
+    let ctx = ValidationContext::default();
+    for n in [json!(1), json!(1.0)] {
+        assert!(
+            schema
+                .validate(&json!({ "n": n, "flag": false }), &ctx)
+                .is_err(),
+            "{n}"
+        );
+    }
+    assert!(
+        schema
+            .validate(&json!({ "n": 1.5, "flag": false }), &ctx)
+            .is_ok()
+    );
+}
+
+#[test]
+fn a_carried_duration_on_an_undeclared_breakpoint_survives_a_save() {
+    let engine = engine();
+    let schema = SettingsSchema::parse(
+        "[[settings]]\nname = \"pause\"\ntype = \"responsive\"\nof = \"duration\"\ndefault = { base = 1000 }\n",
+    )
+    .unwrap();
+    let tokens = lake_tokens(); // no md
+    let ctx = ValidationContext::new(&tokens);
+    let current = obj(json!({ "pause": { "base": 1000, "md": 1500 } }));
+    for _ in 0..2 {
+        let (_, outcome, _) =
+            form::render_and_submit(&engine, &schema, &current, &ctx, &[]).unwrap();
+        assert_eq!(outcome.unwrap(), current);
+    }
+}
+
+#[test]
+fn an_unticked_required_checkbox_in_a_list_entry_is_false() {
+    let engine = engine();
+    let schema = SettingsSchema::parse(
+        "[[settings]]\nname = \"rows\"\ntype = \"list\"\n  [[settings.fields]]\n  name = \"t\"\n  type = \"text\"\n  \
+         [[settings.fields]]\n  name = \"on\"\n  type = \"boolean\"\n  required = true\n",
+    )
+    .unwrap();
+    let ctx = ValidationContext::default();
+    let (_, outcome, _) = form::render_and_submit(
+        &engine,
+        &schema,
+        &Map::new(),
+        &ctx,
+        &[("rows.0.t", Some("a"))],
+    )
+    .unwrap();
+    assert_eq!(
+        outcome.unwrap(),
+        obj(json!({ "rows": [{ "t": "a", "on": false }] }))
+    );
+    // The empty row alone makes no entry.
+    let (_, outcome, _) =
+        form::render_and_submit(&engine, &schema, &Map::new(), &ctx, &[]).unwrap();
+    assert_eq!(outcome.unwrap(), Map::new());
 }
