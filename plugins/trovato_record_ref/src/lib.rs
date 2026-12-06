@@ -98,6 +98,27 @@ pub fn tap_user_delete(_account: serde_json::Value) -> serde_json::Value {
     serde_json::json!({"erase_column": "record_event.author_id"})
 }
 
+/// Export this account's rows of `record_event` for the account's data archive.
+/// Only rows keyed to the asking account are read; at most the newest 500.
+#[plugin_tap]
+pub fn tap_user_export(account: serde_json::Value) -> Vec<trovato_sdk::types::UserExportData> {
+    let Some(user_id) = account.get("user_id").and_then(serde_json::Value::as_str) else {
+        return Vec::new();
+    };
+    let rows = trovato_sdk::host::query_raw(
+        "SELECT id, title, author_id, published, location, capacity, secret_notes, created, changed FROM record_event WHERE author_id = $1::uuid ORDER BY created DESC, id LIMIT 500",
+        &[serde_json::json!(user_id)],
+    )
+    .ok()
+    .and_then(|json| serde_json::from_str::<Vec<serde_json::Value>>(&json).ok())
+    .unwrap_or_default();
+    vec![trovato_sdk::types::UserExportData {
+        plugin_name: "trovato_record_ref".to_string(),
+        data_type: "event_record".to_string(),
+        records: rows,
+    }]
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {

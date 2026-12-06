@@ -50,9 +50,16 @@ pub async fn export_my_data(State(state): State<AppState>, session: Session) -> 
     let Ok(mut body) = tempfile::tempfile() else {
         return super::helpers::render_server_error("Failed to prepare the JSON download.");
     };
+    let base_url = state.base_url();
+    let context = crate::services::data_export::ExportContext {
+        base_url: &base_url,
+        dispatcher: state.tap_dispatcher(),
+        services: state.tap_services(),
+    };
     if let Err(e) = crate::services::data_export::write_document(
         &mut conn,
         state.session_registry(),
+        &context,
         &user,
         &mut body,
     )
