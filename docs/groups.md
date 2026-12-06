@@ -90,9 +90,12 @@ owns nothing.
   the others above.
 - In a **private** type, outsiders get nothing, whatever their mapped roles
   say, for the group item and for its content.
-- The site permission **`bypass group access`** skips group rules. A site
-  administrator holds it implicitly, and the migration grants it to every
-  role holding `administer site`.
+- The site permission **`bypass group access`** exempts its holder from
+  group rules: a group's Deny no longer refuses them, and the site rules
+  decide instead, but what a group role grants them still counts (B480). A
+  site administrator and the kernel's background principal skip group rules
+  altogether, and the migration grants the permission to every role holding
+  `administer site`.
 
 The kernel's edit form says `edit` for an update; group rules read it as
 `update`.

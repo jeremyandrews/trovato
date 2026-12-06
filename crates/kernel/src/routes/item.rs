@@ -1875,6 +1875,39 @@ enum Submitted {
     Refused(Response),
 }
 
+/// Give a plugin that owns an undeclared `fields` key (scheduled publishing's
+/// `field_publish_on`, for one) the same refusal on the JSON item API that
+/// `tap_form_validate` gives the HTML form, so the form is not the only guard.
+/// `item_id` is the item being updated, `None` on create.
+async fn validate_json_fields(
+    state: &AppState,
+    user: &UserContext,
+    content_type: &trovato_sdk::types::ContentTypeDefinition,
+    request: &ItemSubmission,
+    item_id: Option<Uuid>,
+) -> Result<(), AppError> {
+    let Some(fields) = request
+        .fields
+        .as_ref()
+        .and_then(serde_json::Value::as_object)
+    else {
+        return Ok(());
+    };
+    let errors = state
+        .forms()
+        .validate_fields(
+            &content_type.machine_name,
+            fields,
+            item_id,
+            &super::item_form::tap_state(state, user),
+        )
+        .await;
+    match errors.first() {
+        Some(first) => Err(AppError::bad_request(first.message.clone())),
+        None => Ok(()),
+    }
+}
+
 async fn submitted_fields(
     state: &AppState,
     session: &Session,
@@ -1889,6 +1922,7 @@ async fn submitted_fields(
             .await
             .map_err(|_| AppError::forbidden("Invalid or missing CSRF token"))?;
         check_json_fields(content_type, request.fields.as_ref(), item, user)?;
+        validate_json_fields(state, user, content_type, request, item.map(|i| i.id)).await?;
         return Ok(Submitted::Fields(request.fields.clone(), None));
     };
     match super::item_form::process(state, session, user, content_type, item, posted).await {
@@ -2392,6 +2426,9 @@ async fn update_item(
                 .unwrap_or(false)
         {
             check_json_fields(&content_type, request.fields.as_ref(), Some(&stored), &user)?;
+            // Same refusal a plugin's `tap_form_validate` gives the HTML form,
+            // for the field(s) it owns.
+            validate_json_fields(&state, &user, &content_type, &request, Some(id)).await?;
         }
         (request.fields.clone(), None)
     };

@@ -148,6 +148,18 @@ body limit (nginx defaults to 1 MB) must allow at least that on `/file/upload`
 and `/api/v1/block-editor/upload`, for example `client_max_body_size 11m;`, or
 editors get the proxy's error instead of the kernel's.
 
+### Image metadata
+
+Every JPEG, PNG, GIF and WebP stored through the file service has its EXIF,
+GPS, XMP, IPTC, comment and text metadata removed as it is stored, without
+changing a pixel, unless the site says otherwise. The choice is on
+`/admin/config/media` ("Files and uploads", permission `administer site`):
+always remove it (the default), always keep it, or (not yet in effect) let the
+uploader choose. When it keeps metadata, "Keep the location too" decides
+whether the GPS position, the IPTC location fields and the XMP packet go anyway;
+left off, they do. See "Uploaded images lose their metadata by default" in
+[UPGRADING.md](UPGRADING.md).
+
 ### Behind a reverse proxy
 
 Trovato takes the client address from the TCP connection. Behind a reverse

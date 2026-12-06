@@ -686,6 +686,18 @@ pub const LINKS: &[Link] = &[
         )
     },
     Link {
+        synonyms: &[
+            "uploads", "images", "photos", "exif", "gps", "privacy", "metadata",
+        ],
+        ..page(
+            Configuration,
+            "Files and uploads",
+            "/admin/config/media",
+            Permission("administer site"),
+            "What happens to the hidden details in uploaded images, such as the place a photo was taken.",
+        )
+    },
+    Link {
         synonyms: &["cache", "clear cache", "flush", "speed", "rebuild"],
         ..page(
             Configuration,

@@ -5,8 +5,8 @@ every plugin manifest, the plugin API tuple and the Docker tags all carry it,
 and they all move together.
 
 <!-- version:begin -->
-At 0.106.0 the plugin API is `(0, 106)` and every manifest declares
-`api_version = "0.106"`. At 1.0.0 the API becomes `(1, 0)` and every manifest
+At 0.107.0 the plugin API is `(0, 107)` and every manifest declares
+`api_version = "0.107"`. At 1.0.0 the API becomes `(1, 0)` and every manifest
 declares `"1.0"`. There is no case where one of these numbers moves and the
 others do not.
 <!-- version:end -->
@@ -24,7 +24,7 @@ The single source is `[workspace.package]` in the root `Cargo.toml`:
 <!-- version:begin -->
 ```toml
 [workspace.package]
-version = "0.106.0"
+version = "0.107.0"
 ```
 <!-- version:end -->
 
@@ -56,7 +56,7 @@ declared as `KERNEL_API_VERSION` in `crates/kernel/src/plugin/mod.rs`, where it
 is derived from the crate version rather than written out:
 
 <!-- version:begin -->
-`0.106.0` gives `(0, 106)`.
+`0.107.0` gives `(0, 107)`.
 <!-- version:end -->
 
 ## Compatibility rule
@@ -69,13 +69,13 @@ Plugin API MINOR <= Kernel API MINOR
 ```
 
 <!-- version:begin -->
-With a kernel at API 0.106:
+With a kernel at API 0.107:
 
 | Plugin API | Compatible? | Reason |
 |------------|-------------|--------|
-| 0.106 | Yes | Exact match |
+| 0.107 | Yes | Exact match |
 | 0.42 | Yes | Same major, older minor: the kernel provides everything it asks for |
-| 0.107 | No | Needs host functions this kernel may not export |
+| 0.108 | No | Needs host functions this kernel may not export |
 <!-- version:end -->
 
 A plugin built for a different major version is always refused.
@@ -105,18 +105,34 @@ starts with a zero does not make it negotiable.
 What the freeze permits is addition: a new optional field on a
 `#[non_exhaustive]` type that deserializes with a default, a new function in the
 SDK, a new tap a plugin may choose to implement. A plugin built before the
-addition keeps working unchanged. Additions since the last release tag:
+addition keeps working unchanged. Additions to the contract, each with the
+release it shipped in:
 
-| Since | Addition | Where |
+| In | Addition | Where |
 |---|---|---|
-| v0.105.0 | Queue workers can opt into permanent failure through the existing WIT error string. Plain returns still consume the job. | `trovato_sdk::QueueError`, [worker outcomes](../plugin-queue.md#telling-the-queue-why) |
-| v0.105.0 | The `ApiResponse::form` field and `ApiResponse::with_form`: a `tap_api` page hands the kernel a form to build, draw and check (B83b) | `trovato-sdk` `types.rs`; [plugin-development.md](../plugin-development.md#serving-a-form) |
-| v0.105.0 | The `ApiRequest::form_values` field and `ApiRequest::form_value`: the checked values of a submitted plugin form (B83b) | `trovato-sdk` `types.rs` |
-| v0.105.0 | `render::escape_html`, re-exported as `trovato_sdk::escape_html` (B83b) | `trovato-sdk` `render.rs` |
-| v0.105.0 | The `ApiResponse::messages` field, `ApiResponse::with_message`, `StatusMessage` and `MessageLevel`: status messages a `tap_api` answer leaves for the visitor's next page (B85b) | `trovato-sdk` `types.rs`; [plugin-development.md](../plugin-development.md#showing-a-status-message) |
+| v0.106.0 | Queue workers can opt into permanent failure through the existing WIT error string. Plain returns still consume the job. | `trovato_sdk::QueueError`, [worker outcomes](../plugin-queue.md#telling-the-queue-why) |
+| v0.106.0 | The `ApiResponse::form` field and `ApiResponse::with_form`: a `tap_api` page hands the kernel a form to build, draw and check (B83b) | `trovato-sdk` `types.rs`; [plugin-development.md](../plugin-development.md#serving-a-form) |
+| v0.106.0 | The `ApiRequest::form_values` field and `ApiRequest::form_value`: the checked values of a submitted plugin form (B83b) | `trovato-sdk` `types.rs` |
+| v0.106.0 | `render::escape_html`, re-exported as `trovato_sdk::escape_html` (B83b) | `trovato-sdk` `render.rs` |
+| v0.106.0 | The `ApiResponse::messages` field, `ApiResponse::with_message`, `StatusMessage` and `MessageLevel`: status messages a `tap_api` answer leaves for the visitor's next page (B85b) | `trovato-sdk` `types.rs`; [plugin-development.md](../plugin-development.md#showing-a-status-message) |
 
-These ship in the version `[workspace.package]` already names (0.106.0), which
-is ahead of the newest tag, so no version was raised for them.
+No version was raised for them: `[workspace.package]` already named 0.106.0
+when each one merged.
+
+### Saying which release added something
+
+A comment or doc that records when part of the contract arrived names the
+release it ships in, in one form: "Added by B273 in 0.106.0". Write the version
+`Cargo.toml` names when the change merges, which is the release `main` heads
+for, never the newest tag. The older form, "after 0.105.0", meant "after that
+release shipped", and authors filled it in from `Cargo.toml`, so it named the
+release the item shipped in rather than the one before it; every such line was
+rewritten in 0.107.0. `scripts/provenance-check.sh` holds the rule, in CI's
+`Version Step` job and in `scripts/pre-commit-check.sh`: every "in X.Y.Z" near
+a run id (`B273`) or the word "Added" names `Cargo.toml`'s version or an
+existing `v*` tag, and every "after X.Y.Z" names an existing `v*` tag older
+than `Cargo.toml`'s version. A comment wrapped between the word and the version
+is read as one line.
 
 ## Plugin manifests
 
@@ -126,8 +142,8 @@ Plugins declare both numbers in `.info.toml`:
 ```toml
 name = "my_plugin"
 description = "Example plugin"
-version = "0.106.0"
-api_version = "0.106"
+version = "0.107.0"
+api_version = "0.107"
 ```
 <!-- version:end -->
 
@@ -162,16 +178,21 @@ so it sorts below that release whichever is published first:
 version = MAJOR.MINOR.0-nightly.<commits since the previous v* tag>
 ```
 
-Once a `vMAJOR.MINOR.*` tag exists, a nightly is numbered from it:
+Once a `vMAJOR.MINOR.PATCH` tag exists, a nightly is a prerelease of the next
+patch:
 
 ```text
-version = MAJOR.MINOR.(PATCH + commits since that tag)
+version = MAJOR.MINOR.(PATCH + 1)-nightly.<commits since that tag>
 ```
 
-That second form carries no such guarantee. After `v0.105.0`, the first commit
-on `main` publishes `0.105.1` and the second `0.105.2`, so while `main` heads
-for a patch release a nightly can take that release's number, or pass it,
-before the tag is pushed. Heading for a new minor avoids it.
+After `v0.106.0` the next commits on `main` publish `0.106.1-nightly.1`,
+`0.106.1-nightly.2` and so on: each sorts above `0.106.0` and below `0.106.1`,
+so a nightly never takes a release's number or passes it. Before B486 this
+form published the plain `MAJOR.MINOR.(PATCH + commits since the tag)`, which
+looked like a patch release and outranked the real one.
+
+`scripts/image-version.sh` computes the number, and
+`scripts/release-scripts-test.sh` tests it.
 
 `MAJOR.MINOR` is read from `[workspace.package] version` in `Cargo.toml` by
 `.github/workflows/docker-publish.yml`; the workflow carries no copy of it. See

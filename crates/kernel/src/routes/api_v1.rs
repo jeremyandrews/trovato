@@ -584,11 +584,7 @@ async fn browse_media(
 /// plus each one's `source`: the editor's page settings form, after the
 /// built in title.
 async fn list_page_builder_components(State(state): State<AppState>) -> impl IntoResponse {
-    let registry = state.page_builder_components();
-    Json(serde_json::json!({
-        "data": registry.all(),
-        "root_fields": registry.root_fields(),
-    }))
+    Json(state.page_builder_components().api_response())
 }
 
 /// Body of `POST /api/v1/page-builder/preview`.

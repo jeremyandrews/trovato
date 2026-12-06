@@ -7,9 +7,12 @@
 # 46713247133 and 46720291922 on main and 46748047179 on the B396 pull request
 # (2026-12-01), from their test-timings-shard-N artifacts. group_test and
 # group_access_agreement_test, added after them, are from run 46771296832;
-# access_agreement_test (B401) is the median of 46896557247, 46902163328
+# access_agreement_test (B401) was the median of 46896557247, 46902163328
 # and 46902336599, where the drift gate (scripts/ci-time-budgets.sh) found
-# it unlisted. zz_stage_review_test (B429) is from 47040802514, where the
+# it unlisted; it is 48.5 s from 47638350858 (B480, which added clubs, two
+# viewers and bypass holders that now read group facts), where shard 4 went
+# over its budget twice. slots_test is 20.6 s from 47645812114, where the
+# drift gate found it unlisted. zz_stage_review_test (B429) is from 47040802514, where the
 # drift gate found it unlisted. redirect_account_routes_test (B426) is from
 # 47153847761, where the drift gate found it unlisted (12.0 s on main in
 # 47152070429, 17.4 s in 47140730100: it varies by runner). theme_choice_test
@@ -51,12 +54,16 @@
 # pass builds a median 182 s longer than shard 3's), which the other three do
 # inside their step. At 0, as it was before B396, the partition gave shard 4
 # three minutes more tests than the others, and it finished last in every run.
+# B480 raised shard 4's from 220 to 280: its first pass spent 535 and 651 s
+# building, linking and setting up in 47638350858 and 47652417625 (both cache
+# hits), and it went over its 1300 s budget at 1344, 1313 and 1332 s while
+# shard 1 finished at 971 to 1048 s.
 @shard1 280
 @shard2 252
 @shard3 148
-@shard4 220
+@shard4 280
 
-trovato-kernel::access_agreement_test 33.1
+trovato-kernel::access_agreement_test 48.5
 trovato-kernel::access_administration_pages_test 5.2
 trovato-kernel::access_denied_page_test 3.7
 trovato-kernel::access_rules_test 4.2
@@ -69,6 +76,7 @@ trovato-kernel::admin_anatomy_test 5.1
 trovato-kernel::admin_dashboard_test 5.0
 trovato-kernel::admin_forms_test 6.4
 trovato-kernel::admin_i18n_test 9.6
+trovato-kernel::admin_media_config_test 8.0
 trovato-kernel::admin_list_filters_test 3.4
 trovato-kernel::admin_lists_people_test 5.1
 trovato-kernel::admin_lists_scan_test 3.7
@@ -193,6 +201,7 @@ trovato-kernel::group_test 7.5
 trovato-kernel::i18n_plural_catalogue_test 3.1
 trovato-kernel::import_delete_test 16.5
 trovato-kernel::import_security_events_test 7.6
+trovato-kernel::image_metadata_test 12.0
 trovato-kernel::import_test 17.1
 trovato-kernel::integration_test 13.7
 trovato-kernel::interface_text_guard_test 0.4
@@ -310,6 +319,7 @@ trovato-kernel::site_operations_test 5.5
 trovato-kernel::site_queries_test 5.5
 trovato-kernel::site_url_ip_test 3.6
 trovato-kernel::sitemap_test 3.4
+trovato-kernel::slots_test 20.6
 trovato-kernel::smtp_config_source_test 9.0
 trovato-kernel::spam_moderation_test 2.0
 trovato-kernel::sqlx_listener_test 0.1

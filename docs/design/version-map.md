@@ -4,7 +4,7 @@ Trovato has one version number (see [Versioning.md](Versioning.md)). This page
 explains how that one number reaches everything that repeats it.
 
 <!-- version:begin -->
-Current version: **0.106.0**, plugin API **(0, 106)**.
+Current version: **0.107.0**, plugin API **(0, 107)**.
 <!-- version:end -->
 
 That line is generated. So is nearly everything below it: the only thing a
@@ -62,9 +62,9 @@ supposed to follow.
 
 ### The publish workflow
 
-`.github/workflows/docker-publish.yml` reads the major and minor out of
-`Cargo.toml` in its first step and exports `BASE_VERSION`, which the nightly tag
-arithmetic then uses. The workflow carries no copy of the version.
+`.github/workflows/docker-publish.yml` computes its image version with
+`scripts/image-version.sh`, which reads the major and minor out of `Cargo.toml`
+for the nightly tag arithmetic. Neither carries a copy of the version.
 
 ### `scripts/sync-version.sh`
 

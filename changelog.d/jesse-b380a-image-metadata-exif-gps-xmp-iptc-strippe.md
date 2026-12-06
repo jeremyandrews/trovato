@@ -1,0 +1,2 @@
+- **Behavior change:** uploaded JPEG, PNG, GIF and WebP images lose their EXIF, GPS, XMP, IPTC, comment and text metadata by default; the color profile, a photo's orientation and a GIF's looping are kept. Set the policy at `/admin/config/media` ("Files and uploads").
+- **Behavior change:** image style derivatives carry no metadata and are rotated upright by the EXIF orientation; see `UPGRADING.md` for clearing derivatives cached earlier.

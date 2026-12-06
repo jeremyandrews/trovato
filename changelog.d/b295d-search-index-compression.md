@@ -1,1 +1,0 @@
-The development profile now optimizes both flate2 compression backends. It previously optimized only miniz_oxide, while account data export enabled zlib-rs for the search index. On the same Mac Studio, the incremental search index test that compares random updates with a full build went from 41.08 seconds to 7.31 seconds, excluding compilation.

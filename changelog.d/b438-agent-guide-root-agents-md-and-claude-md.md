@@ -1,1 +1,0 @@
-Coding agents get a guide: `AGENTS.md` (imported by `CLAUDE.md`), two skills under `.agents/skills/`, and an `AGENTS.md` in every plugin `trovato plugin new` scaffolds, its facts generated from the source and every name it uses checked by `agent_guide_test`.

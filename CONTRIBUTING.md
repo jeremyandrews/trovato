@@ -1,7 +1,7 @@
 # Contributing to Trovato
 
 <!-- version:begin -->
-Trovato is at 0.106.0 and the work between here and 1.0 is happening in public.
+Trovato is at 0.107.0 and the work between here and 1.0 is happening in public.
 <!-- version:end -->
 [ROADMAP.md](ROADMAP.md) says what that work is, and the admin screens listed
 there are the most approachable place to start.
@@ -177,6 +177,14 @@ Note that the tooling cannot enforce this on its own right now. Under SemVer's
 Gate` job will not fail one until the project reaches 1.0.0. Until then it is
 held by review. If your change touches the SDK's public surface, say so in the
 pull request.
+
+When a comment or doc records which release added part of the contract, it
+names the release the addition ships in: "Added by B273 in 0.106.0". For a
+change you are making now that is the version `Cargo.toml` names, because
+`Cargo.toml` names the next release; never write "after" it.
+`scripts/provenance-check.sh` fails a line that names a release past
+`Cargo.toml`'s or one that was never tagged, in CI and in `scripts/pre-commit-check.sh`. See
+[docs/design/Versioning.md](docs/design/Versioning.md#saying-which-release-added-something).
 
 ## Versioning
 

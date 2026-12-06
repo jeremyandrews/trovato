@@ -96,7 +96,39 @@ accepts migrations it does not know unless one is marked incompatible.
 When the newer release is fixed, upgrade again. Its migrations are already
 applied, so `trovato migrate` finds nothing to do.
 
-## Unreleased
+## v0.106.0 — 2026-12-06
+
+### Uploaded images lose their metadata by default (behavior change)
+
+**Behavior change.** **Who is affected:** every site that accepts image uploads
+(editors, plugin upload routes, config import). **Check before you upgrade:**
+nothing to look up; the default changes what is stored.
+
+**What changed.** Every JPEG, PNG, GIF and WebP stored through the file service
+now has its EXIF, GPS, XMP, IPTC, comment and text metadata removed, without
+re-encoding a pixel. The color profile, the rotation of a photo (as a minimal
+EXIF holding only Orientation) and the looping of an animated GIF are kept. So
+the bytes of an uploaded image, and its `file_managed.filesize`, differ from the
+upload's. A malformed image is refused with a 415 rather than stored unstripped.
+Image style derivatives never carry metadata, and are now rotated upright by the
+photo's EXIF orientation before the effects run, so a portrait phone photo is no
+longer served sideways.
+
+**What to do.** Nothing, to get the new default. To keep metadata, open
+`/admin/config/media` ("Files and uploads") and choose "Always keep it". Leave
+"Keep the location too" off to remove only the GPS position, the IPTC location
+fields and the XMP packet; turn it on to store files exactly as uploaded. The
+settings are the `site_config` keys `file_metadata_policy` (`strip`, the default
+when absent; `uploader_choice`, which for now behaves as `strip`; `keep`) and
+`file_metadata_keep_location` (a boolean, default false). Files already stored
+are not changed.
+
+**Cached derivatives.** The derivative cache key is unchanged, so a derivative
+of a rotated photo that was generated before this release stays as it is until
+it is regenerated. To regenerate them all, delete the cache tree, which holds
+nothing but derivatives, and the image style route rebuilds each on its next
+request: `rm -r "${UPLOADS_DIR:?}/styles"` with `UPLOADS_DIR` set to the directory the server uses (the command refuses to run when it is empty), or remove the `styles/`
+prefix of the bucket on S3.
 
 ### A plugin's plain `Grant` no longer opens an unpublished item (behavior change)
 
@@ -896,6 +928,107 @@ so a database error never reads as an empty queue. The route still needs
 should watch `plugin_queue.ready` and `mail_outbox.queued` instead; to alert
 on work that will not be retried, watch `plugin_queue.dead` and
 `mail_outbox.failed`.
+
+### Deleting an account deletes its content; the data export is an archive (behavior change)
+
+**Behavior change.** **Who is affected:** every site that deletes accounts,
+and anything that links to or fetches `/user/data-export`.
+
+**What changed.** Deleting an account now removes the account's items, their
+revisions and every comment on them, its comments on items that survive, and
+the files it uploaded, even a file another person used in an item. A comment
+that has replies is left as an empty "Comment deleted" placeholder so the
+thread keeps its shape. The account's revisions of other people's items stay
+in their history under the anonymous author. Plugin audit records about the
+account are pseudonymized by default; **Site settings** has the choice. The
+confirmation, on the profile and on the people page, shows the counts first.
+[docs/privacy/account-deletion.md](docs/privacy/account-deletion.md) says it
+in full. `/user/data-export` now queues a private archive of the account's data
+and uploaded files, and the small JSON download moves to
+`/user/data-export.json`.
+
+Migrations `20261229000100_create_data_export_job` and
+`20261229000101_account_erasure` add the export job table, the queue of file
+removals storage has not confirmed yet, a `tombstone` column on `comment`, and
+the table that holds the site key for pseudonymized records. All are additive,
+so the previous release keeps working on the migrated database.
+
+**What to do.** Before deleting an account whose content should stay, move
+that content to another author first. Update any link or script that fetched
+the JSON from `/user/data-export` to use `/user/data-export.json`.
+
+### Staged copies become stage revisions when you migrate
+
+**Who is affected:** a site that uses stages and holds a change to a Live item
+in a stage.
+
+**What changed.** A change to a Live item made in a stage used to be held as a
+copy of the item on that stage. It is now a revision of the item that only the
+stage sees. Migrations `20261224000100` to `20261224000103` convert what is
+already stored. Each staged copy becomes a pending revision of its Live
+original in the same stage. The stage's aliases and menu links to the copy move
+to the original's path, and the copy's comments and file references move to
+the original. The copy's translations cannot become part of a revision, so
+they are kept in the `stage_retired_copy_translation` table rather than
+dropped. Two kinds of copy are set aside first. A copy its own stage deletes is
+removed, as that stage's publish would have removed it. A copy of another
+blog's item, which only imported data can hold, stays an item of its own.
+
+**What to do.** Run this release's migrations with the conversion's report
+let through to the log. It is a PostgreSQL notice, which the default log
+filter (`info,sqlx=warn`) drops:
+
+```sh
+RUST_LOG=info,sqlx=warn,sqlx::postgres::notice=info trovato migrate
+```
+
+Set the same `RUST_LOG` on the server instead if it migrates on start. The
+report says what was converted and what was set aside. Review a stage before
+publishing it after the upgrade, with `trovato stage review <stage>`.
+
+### The admin sort order needs PostgreSQL with ICU
+
+**Who is affected:** a site on a PostgreSQL server built without ICU support.
+
+**What changed.** Migration `20261218000001_trovato_natural_collation` creates
+the ICU collation `trovato_natural`, so the admin content and people lists
+sort "Post 2" before "Post 10". Migrations `20261218000002` and
+`20261218000003` build the indexes that serve those sorts, concurrently. The
+official PostgreSQL images and the usual packaged and hosted servers include
+ICU. A server built without it fails the first migration.
+
+**What to do.** Nothing on a packaged or hosted PostgreSQL. On a server built
+from source, confirm it was built with ICU before you upgrade.
+
+### New permissions, granted where the old behaviour came from
+
+**Who is affected:** a site that manages roles by hand.
+
+**What changed.** Three migrations add permissions and grant them so that
+nothing a role could do before is lost. `view timers` and `administer timers`
+(the timers report) and `publish stages` (review, publish and discard a stage)
+go to every role that holds `administer site`. With `trovato_contact` enabled,
+`access site-wide contact form` goes to the anonymous and authenticated roles,
+because the contact form was open to everybody before the permission existed.
+Each grant runs once, so a permission you later revoke stays revoked.
+
+**What to do.** Nothing, unless a role should not have one of them. Revoke it
+on the permissions page.
+
+### `access files` and `administer files` now serve every file
+
+**Who is affected:** a site that grants `access files` or `administer files`
+to a role other than the administrators.
+
+**What changed.** A holder of either permission is now served every file at
+`/files/`, whatever item holds it, as the admin file screens and the media
+browser already listed every file to them. Before, only an administrator was
+served a file that the item check would refuse, such as one on an unpublished
+item or in a private group's item.
+
+**What to do.** Before upgrading, check which roles hold these two permissions
+on the permissions page. Revoke them from any role that should not read the
+files on content it cannot otherwise see.
 
 ## v0.105.0 — 2026-11-25
 

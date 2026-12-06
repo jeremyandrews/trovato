@@ -1,7 +1,7 @@
 name = "trovato_cdn_purge_cloudflare"
 description = "Edge cache purge: Cloudflare's purge_cache API"
-version = "0.106.0"
-api_version = "0.106"
+version = "0.107.0"
+api_version = "0.107"
 default_enabled = false
 dependencies = []
 

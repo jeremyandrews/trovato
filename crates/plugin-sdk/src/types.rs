@@ -1335,7 +1335,7 @@ pub struct ApiRequest {
     /// `None` for every other request; [`Self::body`] still carries the raw
     /// body either way.
     ///
-    /// Added after 0.105.0 (B83b); `#[serde(default)]`, so a payload from a
+    /// Added in 0.106.0 (B83b); `#[serde(default)]`, so a payload from a
     /// kernel that does not send it deserializes with it `None`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub form_values: Option<serde_json::Map<String, serde_json::Value>>,
@@ -1468,7 +1468,7 @@ pub struct ApiResponse {
     ///
     /// An unthemed response carrying a form is served as HTML.
     ///
-    /// Added after 0.105.0 (B83b); `#[serde(default)]`, so a response from a
+    /// Added in 0.106.0 (B83b); `#[serde(default)]`, so a response from a
     /// plugin built before it deserializes with it `None`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub form: Option<serde_json::Value>,
@@ -1487,7 +1487,7 @@ pub struct ApiResponse {
     /// `Result<_, ApiResponse>` under clippy's `result_large_err` keeps
     /// building. Read it with `messages()`.
     ///
-    /// Added after 0.105.0 (B85b); `#[serde(default)]`, so a response from a
+    /// Added in 0.106.0 (B85b); `#[serde(default)]`, so a response from a
     /// plugin built before it deserializes with none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub messages: Option<Box<Vec<StatusMessage>>>,
@@ -1734,7 +1734,7 @@ pub struct QueueOptions {
 /// A precise timer to set (B278), for [`crate::host::timer_set`].
 ///
 /// Setting a name the plugin already holds replaces that timer. Added by
-/// B278, after 0.106.0.
+/// B278 in 0.106.0.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct TimerRequest {
     /// Unique among this plugin's timers.
@@ -1751,7 +1751,7 @@ pub struct TimerRequest {
 
 /// One of this plugin's timers, as [`crate::host::timer_get`] answers.
 ///
-/// Added by B278, after 0.106.0.
+/// Added by B278 in 0.106.0.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct TimerInfo {
     pub name: String,
@@ -1771,7 +1771,7 @@ pub struct TimerInfo {
 ///
 /// Return an object with an `error` string (or trap) to fail the attempt:
 /// it is retried with backoff, then left `failed` for an administrator.
-/// Added by B278, after 0.106.0.
+/// Added by B278 in 0.106.0.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct TimerInput {
     /// The timer's name.

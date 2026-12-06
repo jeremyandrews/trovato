@@ -866,6 +866,10 @@ pub fn router() -> Router<AppState> {
             "/admin/config/site",
             get(site_config_form).post(site_config_submit),
         )
+        .route(
+            "/admin/config/media",
+            get(media_config_form).post(media_config_submit),
+        )
         .route("/admin/config/site/test-email", post(test_email))
         .route("/admin/config/site/maintenance", post(maintenance_submit))
 }
@@ -1009,4 +1013,230 @@ async fn maintenance_submit(
     };
     flash::set(&session, flash::Level::Status, notice).await;
     Redirect::to("/admin/config/site#maintenance").into_response()
+}
+
+// =============================================================================
+// Files and uploads
+// =============================================================================
+
+/// The page's address.
+const MEDIA_PATH: &str = "/admin/config/media";
+
+/// The form id of the files and uploads form.
+const MEDIA_FORM_ID: &str = "media_settings_form";
+
+/// The settings the form shows: the saved ones, or what was just submitted.
+#[derive(Debug)]
+struct MediaValues {
+    /// `strip`, `uploader_choice` or `keep`.
+    policy: String,
+    keep_location: bool,
+}
+
+impl MediaValues {
+    async fn load(state: &AppState) -> Self {
+        let pool = state.db();
+        let policy = SiteConfig::get(pool, crate::models::site_config::FILE_METADATA_POLICY_KEY)
+            .await
+            .ok()
+            .flatten()
+            .and_then(|v| v.as_str().map(str::to_owned))
+            .filter(|p| MEDIA_POLICIES.contains(&p.as_str()))
+            .unwrap_or_else(|| "strip".to_string());
+        let keep_location = SiteConfig::get(
+            pool,
+            crate::models::site_config::FILE_METADATA_KEEP_LOCATION_KEY,
+        )
+        .await
+        .ok()
+        .flatten()
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+        Self {
+            policy,
+            keep_location,
+        }
+    }
+
+    fn posted(posted: &PostedForm) -> Self {
+        Self {
+            policy: posted
+                .get("file_metadata_policy")
+                .unwrap_or_default()
+                .to_string(),
+            keep_location: posted.contains("file_metadata_keep_location"),
+        }
+    }
+}
+
+/// The values `file_metadata_policy` may hold.
+const MEDIA_POLICIES: [&str; 3] = ["strip", "uploader_choice", "keep"];
+
+/// The files and uploads form.
+fn media_form(text: &AdminText, values: &MediaValues) -> crate::form::Form {
+    let options = vec![
+        (
+            "strip".to_string(),
+            "Always remove it: nothing is kept (recommended)".to_string(),
+        ),
+        (
+            "uploader_choice".to_string(),
+            "Let the uploader choose: until that choice exists on the upload forms, this removes it, as the first option does".to_string(),
+        ),
+        (
+            "keep".to_string(),
+            "Always keep it: the camera details, dates and other metadata stay in the stored image".to_string(),
+        ),
+    ];
+    crate::form::Form::new(MEDIA_FORM_ID)
+        .action(MEDIA_PATH)
+        .element(
+            "image_metadata",
+            FormElement::fieldset()
+                .title("Image metadata")
+                .weight(0)
+                .child(
+                    "metadata_help",
+                    FormElement::markup(format!(
+                        r#"<p class="description">{}</p>"#,
+                        text.html(
+                            "Photos carry hidden details: the GPS position they were taken at, the camera make, model and serial number, the time, a thumbnail and notes. Removing it deletes the EXIF, GPS, XMP, IPTC, comment and text data from JPEG, PNG, WebP and GIF files as they are uploaded, without changing a pixel. The color profile and the rotation of a photo are kept, and so is the looping of an animated GIF. Applies to every upload, and to files a config import brings in.",
+                            &[]
+                        )
+                    ))
+                    .weight(0),
+                )
+                .child(
+                    "file_metadata_policy",
+                    FormElement::radio(options)
+                        .title("Metadata in uploaded images")
+                        .default_value(values.policy.as_str())
+                        .weight(1),
+                )
+                .child(
+                    "file_metadata_keep_location",
+                    FormElement::checkbox()
+                        .title("Keep the location too")
+                        .description(
+                            "Only for \"always keep\". Off removes the GPS position, the IPTC city, state and country fields and the XMP packet (which often repeats the position) and keeps the rest. On stores the file exactly as uploaded, location included, and anyone who can open the file can read it.",
+                        )
+                        .default_value(values.keep_location)
+                        .weight(2),
+                ),
+        )
+        .element(
+            "effect",
+            FormElement::markup(format!(
+                r#"<p class="form__effect"><strong class="form__effect-label">{}</strong> {}</p>"#,
+                text.html("What this changes:", &[]),
+                text.html(
+                    "images uploaded from now on. Files already stored are not touched. Image styles never carry metadata, whatever is chosen here.",
+                    &[]
+                )
+            ))
+            .weight(9),
+        )
+        .element("op", FormElement::submit("Save settings").weight(10))
+}
+
+async fn render_media(
+    state: &AppState,
+    session: &Session,
+    user: &crate::models::User,
+    values: &MediaValues,
+    errors: &[ValidationError],
+) -> Response {
+    let viewer = super::helpers::user_context_for(state, user).await;
+    let text = AdminText::for_page(state, &viewer, MEDIA_PATH).await;
+    let form_html =
+        match admin_form::render(state, session, user, media_form(&text, values), errors).await {
+            Ok(html) => html,
+            Err(response) => return response,
+        };
+    let mut context = tera::Context::new();
+    context.insert("media_form", &form_html);
+    context.insert("path", MEDIA_PATH);
+    render_admin_template(
+        state,
+        &crate::routes::helpers::get_user_context(session, state).await,
+        "admin/config/media.html",
+        context,
+    )
+    .await
+}
+
+/// Render the files and uploads form.
+///
+/// GET /admin/config/media
+async fn media_config_form(State(state): State<AppState>, session: Session) -> Response {
+    let user = match require_permission(&state, &session, "administer site").await {
+        Ok(user) => user,
+        Err(redirect) => return redirect,
+    };
+    let values = MediaValues::load(&state).await;
+    render_media(&state, &session, &user, &values, &[]).await
+}
+
+/// Save the files and uploads settings.
+///
+/// POST /admin/config/media
+async fn media_config_submit(
+    State(state): State<AppState>,
+    session: Session,
+    Form(pairs): Form<Vec<(String, String)>>,
+) -> Response {
+    let posted = PostedForm(pairs);
+    let user = match require_permission(&state, &session, "administer site").await {
+        Ok(user) => user,
+        Err(redirect) => return redirect,
+    };
+    let values = MediaValues::posted(&posted);
+    let mut errors = Vec::new();
+    if !MEDIA_POLICIES.contains(&values.policy.as_str()) {
+        errors.push(ValidationError::field(
+            "file_metadata_policy",
+            "Choose what happens to the metadata of uploaded images.",
+        ));
+    }
+    let form_state =
+        match admin_form::check(&state, &session, &user, &posted, MEDIA_FORM_ID, errors).await {
+            Ok(form_state) => form_state,
+            Err(Ok(errors)) => {
+                return render_media(&state, &session, &user, &values, &errors).await;
+            }
+            Err(Err(response)) => return response,
+        };
+
+    let pool = state.db();
+    // Two keys cannot be written in one statement, so the order keeps every
+    // state in between at most as permissive as the old or the new pair: the
+    // location is switched off before the policy can turn to keep, and
+    // switched on only after the policy has left it.
+    use crate::models::site_config::{FILE_METADATA_KEEP_LOCATION_KEY, FILE_METADATA_POLICY_KEY};
+    let policy = (FILE_METADATA_POLICY_KEY, serde_json::json!(values.policy));
+    let location = (
+        FILE_METADATA_KEEP_LOCATION_KEY,
+        serde_json::json!(values.keep_location),
+    );
+    let writes = if values.keep_location {
+        [policy, location]
+    } else {
+        [location, policy]
+    };
+    for (key, value) in writes {
+        if let Err(error) = SiteConfig::set(pool, key, value).await {
+            tracing::error!(%error, key, "failed to save a file setting");
+            return render_server_error("Failed to save file settings.");
+        }
+    }
+
+    admin_form::submitted(&state, &user, &form_state, &posted).await;
+    flash::set(
+        &session,
+        flash::Level::Status,
+        "Settings saved successfully.",
+    )
+    .await;
+    tracing::info!("File settings updated");
+    Redirect::to(MEDIA_PATH).into_response()
 }
