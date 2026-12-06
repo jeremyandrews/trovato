@@ -768,9 +768,13 @@ fn scope_lists(
         .filter(|t| rule::outsider_has(t, viewer, permission))
         .map(|t| t.machine_name.clone())
         .collect();
+    // An active member holds the anonymous floor as well as the insider
+    // roles (B485a); a non member gets it through `outsider_has`.
     let insider: Vec<String> = facts
         .iter()
-        .filter(|t| rule::insider_has(t, viewer, permission))
+        .filter(|t| {
+            rule::insider_has(t, viewer, permission) || rule::anonymous_floor_has(t, permission)
+        })
         .map(|t| t.machine_name.clone())
         .collect();
     let individual: Vec<String> = types
@@ -806,10 +810,11 @@ pub struct PermissionLists {
     pub op: String,
     /// The group permission.
     pub permission: String,
-    /// The type's outsider roles grant it to the viewer.
+    /// The type's outsider roles, or its anonymous floor, grant it to the
+    /// viewer.
     pub outsider: bool,
-    /// The type's insider roles grant it, and the viewer is an active
-    /// member of a group of the type.
+    /// The type's insider roles or its anonymous floor grant it, and the
+    /// viewer is an active member of a group of the type.
     pub insider: bool,
     /// The `type/role` individual roles that grant it, among those the
     /// viewer holds in a group of the type.
@@ -864,7 +869,9 @@ impl TypeGrants {
                     op: op.to_string(),
                     permission: permission.to_string(),
                     outsider: rule::outsider_has(&facts, viewer, permission),
-                    insider: member && rule::insider_has(&facts, viewer, permission),
+                    insider: member
+                        && (rule::insider_has(&facts, viewer, permission)
+                            || rule::anonymous_floor_has(&facts, permission)),
                     individual: t
                         .roles
                         .iter()
@@ -947,12 +954,19 @@ impl GroupGrants {
     }
 }
 
-/// The digest of one type's config and the viewer's site roles: part of
-/// the key of their grants in that type, so a change to either is never
-/// answered from an old entry.
+/// The revision of the rule that computes a viewer's grants, part of every
+/// entry's hash: a release that changes what the grants mean (B485a's
+/// anonymous floor) moves every entry to a new key, so none computed by
+/// the old rule is read by the new one.
+const GRANTS_RULE_REVISION: &[u8] = b"B485a anonymous floor";
+
+/// The digest of one type's config, the viewer's site roles and the rule's
+/// revision: part of the key of their grants in that type, so a change to
+/// any of them is never answered from an old entry.
 fn type_hash(t: &GroupType, viewer: &Viewer) -> String {
     let roles = viewer.effective_site_roles();
     let mut hasher = Sha256::new();
+    hasher.update(GRANTS_RULE_REVISION);
     hasher.update(serde_json::to_string(t).unwrap_or_default());
     hasher.update([u8::from(viewer.authenticated)]);
     for role in roles {

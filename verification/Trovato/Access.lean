@@ -202,9 +202,19 @@ def mapped_has (t : GroupTypeFacts) (viewer : ViewerFacts) (scope : RoleScope)
   t.roles.any fun r =>
     r.scope == scope && r.site_roles.any (holds_site_role viewer) && role_grants r permission
 
-/-- `outsider_has`: nothing at all in a private type. -/
+/-- `anonymous_floor_has` (B485a): the type is not private and an outsider
+role mapped from `anonymous user` grants the permission. Every viewer holds
+it, whatever their standing. -/
+def anonymous_floor_has (t : GroupTypeFacts) (permission : String) : Bool :=
+  !t.«private» &&
+    t.roles.any fun r =>
+      r.scope == .Outsider && r.site_roles.any (· == ANONYMOUS_ROLE) && role_grants r permission
+
+/-- `outsider_has`: a mapped outsider role or the anonymous floor; nothing at
+all in a private type. -/
 def outsider_has (t : GroupTypeFacts) (viewer : ViewerFacts) (permission : String) : Bool :=
-  !t.«private» && mapped_has t viewer .Outsider permission
+  !t.«private» &&
+    (mapped_has t viewer .Outsider permission || anonymous_floor_has t permission)
 
 /-- `insider_has`. -/
 def insider_has (t : GroupTypeFacts) (viewer : ViewerFacts) (permission : String) : Bool :=
@@ -217,11 +227,13 @@ def individual_grants (t : GroupTypeFacts) (permission : String) (name : String)
   | some r => r.scope == .Individual && role_grants r permission
   | none => false
 
-/-- `scope_has`: an active member holds insider and individual roles; anyone
-else holds the outsider roles. -/
+/-- `scope_has`: every viewer holds the anonymous floor; beyond it, an active
+member holds insider and individual roles, and anyone else the outsider
+roles. -/
 def scope_has (t : GroupTypeFacts) (viewer : ViewerFacts) (standing : Standing)
     (permission : String) : Bool :=
-  if standing.membership != .Active then
+  if anonymous_floor_has t permission then true
+  else if standing.membership != .Active then
     outsider_has t viewer permission
   else
     insider_has t viewer permission || standing.roles.any (individual_grants t permission)

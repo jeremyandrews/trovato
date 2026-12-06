@@ -753,12 +753,18 @@ fn meets(facts: &AccessFacts, cond: Cond) -> bool {
 /// from their site roles and the individual roles assigned to them; anyone
 /// else (anonymous, a pending or invited member) holds the outsider roles
 /// mapped from their site roles, and nothing at all in a private type.
+/// Whatever their standing, every viewer holds the type's anonymous floor
+/// ([`anonymous_floor_has`]): nobody holds less than the anonymous visitor
+/// (B485a).
 pub fn scope_has(
     t: &GroupTypeFacts,
     viewer: &ViewerFacts,
     standing: &Standing,
     permission: &str,
 ) -> bool {
+    if anonymous_floor_has(t, permission) {
+        return true;
+    }
     if standing.membership != Membership::Active {
         return outsider_has(t, viewer, permission);
     }
@@ -771,10 +777,28 @@ pub fn scope_has(
         })
 }
 
+/// The anonymous floor of type `t` (B485a): whether `t` is not private and
+/// an outsider role of `t` mapped from `anonymous user` grants `permission`.
+/// What the anonymous visitor holds as an outsider, every viewer holds,
+/// signed in or not, member or not: signing in or joining never hides a
+/// group or its content. A private type has none: its outsiders, the
+/// anonymous visitor included, hold nothing.
+pub fn anonymous_floor_has(t: &GroupTypeFacts, permission: &str) -> bool {
+    !t.private
+        && t.roles.iter().any(|r| {
+            r.scope == RoleScope::Outsider
+                && r.site_roles.iter().any(|s| s == ANONYMOUS_ROLE)
+                && role_grants(r, permission)
+        })
+}
+
 /// Whether `viewer`, as an outsider of a group of type `t`, holds
-/// `permission` there.
+/// `permission` there: an outsider role mapped from one of their site roles
+/// grants it, or the type's anonymous floor does. Nothing in a private type.
 pub fn outsider_has(t: &GroupTypeFacts, viewer: &ViewerFacts, permission: &str) -> bool {
-    !t.private && mapped_has(t, viewer, RoleScope::Outsider, permission)
+    !t.private
+        && (mapped_has(t, viewer, RoleScope::Outsider, permission)
+            || anonymous_floor_has(t, permission))
 }
 
 /// Whether `viewer`, as an active member of a group of type `t`, holds
