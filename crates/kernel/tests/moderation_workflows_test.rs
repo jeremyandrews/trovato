@@ -153,7 +153,7 @@ async fn merge_workflow(app: &TestApp, workflow: serde_json::Value) {
     workflows.push(workflow);
     sqlx::query(
         "INSERT INTO site_config (key, value) VALUES ($1, $2) \
-         ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+         ON CONFLICT (tenant_id, key) DO UPDATE SET value = EXCLUDED.value",
     )
     .bind(moderation::WORKFLOWS_KEY)
     .bind(serde_json::json!({ "workflows": workflows }))
