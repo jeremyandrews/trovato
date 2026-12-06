@@ -49,7 +49,7 @@ async function main() {
   // page builder content, a translation) on the content list and open its
   // clone screen.
   await page.goto(`${BASE}/admin/content`);
-  const cloneLink = page.locator('a:has-text("Clone WasmCon 2027 Conference Hall")').first();
+  const cloneLink = page.locator('tr:has-text("WasmCon 2027 Conference Hall") a[href$="/clone"]').first();
   const cloneHref = await cloneLink.getAttribute('href');
   const seedItemId = cloneHref.match(/\/admin\/content\/([^/]+)\/clone/)[1];
   const seedItemPath = `/item/${seedItemId}`;
