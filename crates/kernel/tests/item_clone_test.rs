@@ -147,6 +147,31 @@ fn clone_copies_fields_and_file_reference_as_an_unpublished_draft() {
         let (actor_id, _) = user_holding(app, "b306cloneactor", &["administer content"]).await;
         let file_id = managed_file(app, source_author).await;
         let source_id = source_item(app, &item_type, source_author, file_id).await;
+        // No alias is copied from the source: give the source a real alias before
+        // the clone (this fixture type has no pathauto pattern, so it has none
+        // of its own) and check afterwards that no row names the clone's
+        // address as that alias's source.
+        let source_alias = format!("/b306clonealias-{}", Uuid::now_v7().simple());
+        sqlx::query(
+            "INSERT INTO url_alias (source, alias, language, stage_id, created) \
+             VALUES ($1, $2, 'en', $3, 0)",
+        )
+        .bind(format!("/item/{source_id}"))
+        .bind(&source_alias)
+        .bind(LIVE_STAGE_ID)
+        .execute(&app.db)
+        .await
+        .unwrap();
+        common::defer_cleanup({
+            let pool = app.db.clone();
+            let source_alias = source_alias.clone();
+            move || async move {
+                let _ = sqlx::query("DELETE FROM url_alias WHERE alias = $1")
+                    .bind(&source_alias)
+                    .execute(&pool)
+                    .await;
+            }
+        });
 
         let actor = admin(actor_id);
         let clone = app
@@ -192,32 +217,6 @@ fn clone_copies_fields_and_file_reference_as_an_unpublished_draft() {
                 .await
                 .unwrap();
         assert_eq!(managed_count, 1, "no new file_managed row is created");
-
-        // No alias is copied from the source: give the source a real alias
-        // directly (this fixture type has no pathauto pattern, so the create
-        // above did not give it one on its own) and check the clone has no
-        // row naming its own address as that alias's source.
-        let source_alias = format!("/b306clonealias-{}", Uuid::now_v7().simple());
-        sqlx::query(
-            "INSERT INTO url_alias (source, alias, language, stage_id, created) \
-             VALUES ($1, $2, 'en', $3, 0)",
-        )
-        .bind(format!("/item/{source_id}"))
-        .bind(&source_alias)
-        .bind(LIVE_STAGE_ID)
-        .execute(&app.db)
-        .await
-        .unwrap();
-        common::defer_cleanup({
-            let pool = app.db.clone();
-            let source_alias = source_alias.clone();
-            move || async move {
-                let _ = sqlx::query("DELETE FROM url_alias WHERE alias = $1")
-                    .bind(&source_alias)
-                    .execute(&pool)
-                    .await;
-            }
-        });
 
         let clone_has_same_alias: Option<String> =
             sqlx::query_scalar("SELECT alias FROM url_alias WHERE alias = $1 AND source = $2")

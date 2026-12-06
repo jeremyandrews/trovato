@@ -286,10 +286,10 @@ impl ContentTypeRegistry {
                     .max_capacity(MAX_CAPACITY)
                     .time_to_live(ttl)
                     .build(),
-                has_page: Cache::builder()
-                    .max_capacity(MAX_CAPACITY)
-                    .time_to_live(ttl)
-                    .build(),
+                // No time to live: a missing entry reads as "has a page", so an
+                // expiring one would fail open. Overwritten by every load and
+                // reload, dropped with its type.
+                has_page: Cache::builder().max_capacity(MAX_CAPACITY).build(),
                 writes: tokio::sync::Mutex::new(()),
                 metrics,
             }),
