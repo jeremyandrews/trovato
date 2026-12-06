@@ -15,10 +15,11 @@ use uuid::Uuid;
 
 const GOOD: &str = "test_user_export";
 const BAD: &str = "test_user_export_bad";
-const STOCK: [&str; 3] = [
+const STOCK: [&str; 4] = [
     "trovato_audit_log",
     "trovato_content_locking",
     "trovato_record_ref",
+    "trovato_oidc_login",
 ];
 
 fn plugins() -> Vec<&'static str> {
@@ -31,12 +32,39 @@ async fn app() -> TestApp {
     let pool = sqlx::PgPool::connect(&trovato_test_utils::env::database_url())
         .await
         .unwrap();
+    // Remember each plugin's status row, to put back exactly what was there.
+    let before: Vec<(String, i16, String)> =
+        sqlx::query_as("SELECT name, status, version FROM plugin_status WHERE name = ANY($1)")
+            .bind(plugins().into_iter().map(String::from).collect::<Vec<_>>())
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    let restore_pool = pool.clone();
+    common::defer_cleanup(move || async move {
+        for name in plugins() {
+            match before.iter().find(|(n, _, _)| n == name) {
+                Some((_, status, version)) => sqlx::query(
+                    "UPDATE plugin_status SET status = $2, version = $3 WHERE name = $1",
+                )
+                .bind(name)
+                .bind(status)
+                .bind(version)
+                .execute(&restore_pool)
+                .await
+                .unwrap(),
+                None => sqlx::query("DELETE FROM plugin_status WHERE name = $1")
+                    .bind(name)
+                    .execute(&restore_pool)
+                    .await
+                    .unwrap(),
+            };
+        }
+    });
     for plugin in plugins() {
         trovato_kernel::plugin::status::install_plugin(&pool, plugin, "1.0.0")
             .await
             .unwrap_or_else(|e| panic!("failed to install '{plugin}': {e:#}"));
     }
-    pool.close().await;
     let app = TestApp::with_config(|config| {
         if std::env::var_os("PLUGINS_DIR").is_none() {
             config.plugins_dirs = vec![common::project_root().join("plugins")];
@@ -46,15 +74,6 @@ async fn app() -> TestApp {
     for plugin in STOCK {
         common::ensure_plugin_tables(&app, plugin);
     }
-    let pool = app.db.clone();
-    common::defer_cleanup(move || async move {
-        // Put the plugins' status back so they do not load in other test binaries.
-        sqlx::query("UPDATE plugin_status SET status = 0 WHERE name = ANY($1)")
-            .bind(plugins().into_iter().map(String::from).collect::<Vec<_>>())
-            .execute(&pool)
-            .await
-            .unwrap();
-    });
     app
 }
 
@@ -76,6 +95,7 @@ async fn user(app: &TestApp, label: &str) -> Uuid {
             "DELETE FROM record_event WHERE author_id=$1",
             "DELETE FROM comment WHERE author_id=$1",
             "DELETE FROM item WHERE author_id=$1",
+            "DELETE FROM file_managed WHERE owner_id=$1",
             "DELETE FROM users WHERE id=$1",
         ] {
             sqlx::query(query).bind(id).execute(&pool).await.unwrap();
@@ -98,9 +118,16 @@ async fn seed_plugin_rows(app: &TestApp, owner: Uuid, label: &str) {
         .execute(&app.db)
         .await
         .unwrap();
-    sqlx::query("INSERT INTO record_event (id, title, author_id, created, changed) VALUES ($1, $2, $3, 1, 1)")
+    sqlx::query("INSERT INTO record_event (id, title, author_id, secret_notes, created, changed) VALUES ($1, $2, $3, 'hush-secret', 1, 1)")
         .bind(Uuid::now_v7())
         .bind(label)
+        .bind(owner)
+        .execute(&app.db)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO external_identity (tenant_id, provider, issuer, subject, user_id, refresh_ciphertext) VALUES ($1, 'probe', 'https://idp.example', $2, $3, '\\xdeadbeef')")
+        .bind(trovato_kernel::models::tenant::DEFAULT_TENANT_ID)
+        .bind(format!("{label}-{}", Uuid::now_v7()))
         .bind(owner)
         .execute(&app.db)
         .await
@@ -108,6 +135,11 @@ async fn seed_plugin_rows(app: &TestApp, owner: Uuid, label: &str) {
 }
 
 async fn export_of(app: &TestApp, owner: Uuid) -> Value {
+    export_with_names(app, owner).await.0
+}
+
+/// The export document and the name of every entry in the archive.
+async fn export_with_names(app: &TestApp, owner: Uuid) -> (Value, Vec<String>) {
     let storage = app.state.files().storage().clone();
     let worker = ArchiveWorker {
         pool: app.db.clone(),
@@ -163,7 +195,12 @@ async fn export_of(app: &TestApp, owner: Uuid) -> Value {
         }
     }
     let mut archive = zip::ZipArchive::new(std::io::Cursor::new(joined)).unwrap();
-    serde_json::from_reader(archive.by_name("export.json").unwrap()).unwrap()
+    let names: Vec<String> = archive
+        .file_names()
+        .map(|name| name.unwrap().to_string())
+        .collect();
+    let document = serde_json::from_reader(archive.by_name("export.json").unwrap()).unwrap();
+    (document, names)
 }
 
 fn rows_of(export: &Value, plugin: &str) -> Vec<Value> {
@@ -224,6 +261,17 @@ fn plugins_contribute_only_the_asking_accounts_rows() {
         let locks = rows_of(&export, "trovato_content_locking");
         assert_eq!(locks.len(), 1);
         assert!(locks[0]["entity_id"].as_str().unwrap().starts_with("mine-"));
+        let identities = rows_of(&export, "trovato_oidc_login");
+        assert_eq!(identities.len(), 1, "oidc: only the asking account's link");
+        assert_eq!(identities[0]["provider"], "probe");
+        assert!(
+            identities[0].get("refresh_ciphertext").is_none(),
+            "the stored refresh token is credential material"
+        );
+        assert!(
+            !export.to_string().contains("hush-secret"),
+            "a field that needs a permission the archive does not hold is left out"
+        );
         assert!(
             !export.to_string().contains(&other.to_string()),
             "another account's id must appear nowhere in the export"
@@ -339,5 +387,216 @@ fn the_export_is_valid_against_its_schema_and_as2() {
         assert_eq!(note(reply)["inReplyTo"], note(comment)["id"]);
         assert_eq!(note(comment)["attributedTo"], profile);
         assert!(note(comment)["published"].is_string());
+    });
+}
+
+#[test]
+fn large_sets_are_complete_and_a_failed_read_is_named() {
+    run_test(async {
+        let app = app().await;
+        let me = user(&app, "explarge").await;
+        // One more than a page, so a plugin that stops at its first page loses a row.
+        sqlx::query("INSERT INTO audit_log (action, entity_type, entity_id, user_id) SELECT 'probe', 'item', 'n' || n, $1 FROM generate_series(1, 501) n")
+            .bind(me)
+            .execute(&app.db)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO editing_lock (entity_type, entity_id, user_id, expires_at) SELECT 'item', 'n' || n, $1, 4102444800 FROM generate_series(1, 501) n")
+            .bind(me)
+            .execute(&app.db)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO record_event (id, title, author_id, created, changed) SELECT gen_random_uuid(), 'n' || n, $1, n, n FROM generate_series(1, 501) n")
+            .bind(me)
+            .execute(&app.db)
+            .await
+            .unwrap();
+        let export = export_of(&app, me).await;
+        for (plugin, key) in [
+            ("trovato_audit_log", "entity_id"),
+            ("trovato_content_locking", "entity_id"),
+            ("trovato_record_ref", "title"),
+        ] {
+            let rows = rows_of(&export, plugin);
+            let distinct: std::collections::HashSet<_> =
+                rows.iter().map(|r| r[key].to_string()).collect();
+            assert_eq!(rows.len(), 501, "{plugin}: every row is exported");
+            assert_eq!(distinct.len(), 501, "{plugin}: no row twice");
+        }
+
+        // A read that fails is a failure of that plugin's export, not an empty set.
+        let services = app.state.tap_services().clone();
+        for plugin in STOCK {
+            let state = trovato_kernel::tap::RequestState::new(
+                trovato_kernel::tap::UserContext::authenticated(me, Vec::new()),
+                services.clone(),
+            );
+            let outcome = app
+                .state
+                .tap_dispatcher()
+                .dispatch_to_plugin_outcome(
+                    "tap_user_export",
+                    &json!({"user_id": "not-a-uuid"}).to_string(),
+                    plugin,
+                    state,
+                )
+                .await;
+            assert!(
+                matches!(outcome, trovato_kernel::tap::DispatchOutcome::Failed(_)),
+                "{plugin}: a failed read must not look like an empty export"
+            );
+        }
+    });
+}
+
+#[test]
+fn attachments_are_the_referenced_files_the_archive_holds() {
+    run_test(async {
+        let app = app().await;
+        let id = user(&app, "expfiles").await;
+        app.ensure_conference_type().await;
+        let item = Uuid::now_v7();
+        let storage = app.state.files().storage().clone();
+        let (kept, mentioned, unreadable) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
+        let uri_of = |file: Uuid| format!("local://uploads/{file}.png");
+        storage.write(&uri_of(kept), b"kept").await.unwrap();
+        storage
+            .write(&uri_of(mentioned), b"mentioned")
+            .await
+            .unwrap();
+        let cleanup_storage = storage.clone();
+        common::defer_cleanup(move || async move {
+            for file in [kept, mentioned] {
+                let uri = uri_of(file);
+                if cleanup_storage.exists(&uri).await.unwrap() {
+                    cleanup_storage.delete(&uri).await.unwrap();
+                }
+            }
+        });
+        // A stock blog post keeps its text in `field_body`; the note mentions a
+        // file's id without referencing the file.
+        sqlx::query(
+            "INSERT INTO item (id, type, title, author_id, status, created, changed, promote, sticky, fields, language) \
+             VALUES ($1, 'conference', 'Files', $2, 1, 1700000000, 1700000100, 0, 0, $3, 'en')",
+        )
+        .bind(item)
+        .bind(id)
+        .bind(json!({
+            "field_body": {"value": "<p>Blog text</p>", "format": "filtered_html"},
+            "note": format!("see {mentioned}"),
+        }))
+        .execute(&app.db)
+        .await
+        .unwrap();
+        let revision = Uuid::now_v7();
+        sqlx::query("INSERT INTO item_revision (id, item_id, author_id, title, created) VALUES ($1, $2, $3, 'Files', 1)")
+            .bind(revision)
+            .bind(item)
+            .bind(id)
+            .execute(&app.db)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE item SET current_revision_id=$2 WHERE id=$1")
+            .bind(item)
+            .bind(revision)
+            .execute(&app.db)
+            .await
+            .unwrap();
+        for file in [kept, mentioned, unreadable] {
+            sqlx::query(
+                "INSERT INTO file_managed(id,owner_id,filename,uri,filemime,filesize,status,created,changed) \
+                 VALUES($1,$2,'photo.png',$3,'image/png',4,1,1,1)",
+            )
+            .bind(file)
+            .bind(id)
+            .bind(format!("local://uploads/{file}.png"))
+            .execute(&app.db)
+            .await
+            .unwrap();
+        }
+        for file in [kept, unreadable] {
+            sqlx::query("INSERT INTO file_reference (file_id, item_id, tenant_id) SELECT $1, id, tenant_id FROM item WHERE id=$2")
+                .bind(file)
+                .bind(item)
+                .execute(&app.db)
+                .await
+                .unwrap();
+        }
+
+        let (export, names) = export_with_names(&app, id).await;
+        let article = &export["items"][0];
+        assert!(article["content"].as_str().unwrap().contains("Blog text"));
+        assert_eq!(article["trovato:revision_id"], revision.to_string());
+        let attachments = article["attachment"].as_array().unwrap();
+        assert_eq!(
+            attachments.len(),
+            1,
+            "only a referenced file the archive holds is attached: {attachments:?}"
+        );
+        assert_eq!(attachments[0]["type"], "Image");
+        let url = attachments[0]["url"].as_str().unwrap();
+        assert_eq!(url, format!("files/{kept}/photo.png"));
+        assert!(
+            names.iter().any(|n| n == url),
+            "the link resolves in the archive"
+        );
+    });
+}
+
+#[test]
+fn a_type_without_a_title_field_exports_a_note() {
+    run_test(async {
+        let app = app().await;
+        let id = user(&app, "expnote").await;
+        let kind = format!("nt_{}", &Uuid::now_v7().simple().to_string()[20..]);
+        sqlx::query("INSERT INTO item_type (type, label, has_title, plugin) VALUES ($1, 'No title', FALSE, 'test_user_export')")
+            .bind(&kind)
+            .execute(&app.db)
+            .await
+            .unwrap();
+        let pool = app.db.clone();
+        let cleanup_kind = kind.clone();
+        common::defer_cleanup(move || async move {
+            sqlx::query("DELETE FROM item WHERE type=$1")
+                .bind(&cleanup_kind)
+                .execute(&pool)
+                .await
+                .unwrap();
+            sqlx::query("DELETE FROM item_type WHERE type=$1")
+                .bind(&cleanup_kind)
+                .execute(&pool)
+                .await
+                .unwrap();
+        });
+        app.ensure_conference_type().await;
+        for (kind, title) in [(kind.as_str(), ""), ("conference", "")] {
+            sqlx::query(
+                "INSERT INTO item (id, type, title, author_id, status, created, changed, promote, sticky, fields, language) \
+                 VALUES ($1, $2, $3, $4, 1, 1700000000, 1700000100, 0, 0, '{}', 'en')",
+            )
+            .bind(Uuid::now_v7())
+            .bind(kind)
+            .bind(title)
+            .bind(id)
+            .execute(&app.db)
+            .await
+            .unwrap();
+        }
+        let export = export_of(&app, id).await;
+        let kinds = |t: &str| {
+            export["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|i| i["trovato:type"] == t)
+                .unwrap()["type"]
+                .clone()
+        };
+        assert_eq!(kinds(&kind), "Note");
+        assert_eq!(
+            kinds("conference"),
+            "Article",
+            "an empty title is still a titled type"
+        );
     });
 }

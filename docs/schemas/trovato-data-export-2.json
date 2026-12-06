@@ -5,7 +5,14 @@
   "type": "object",
   "required": ["@context", "export_format", "site", "account", "consent", "roles", "sessions", "plugins", "plugin_errors", "items", "comments", "not_included"],
   "properties": {
-    "@context": {"type": "array", "minItems": 2},
+    "@context": {
+      "type": "array",
+      "minItems": 2,
+      "prefixItems": [
+        {"const": "https://www.w3.org/ns/activitystreams"},
+        {"const": {"trovato": "https://trovato.rs/ns#"}}
+      ]
+    },
     "export_format": {"const": "trovato-data-export-2"},
     "site": {
       "type": "object",

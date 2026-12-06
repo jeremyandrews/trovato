@@ -45,19 +45,21 @@ objects. Anything Trovato specific sits under a `trovato:` key.
 
 | Property | Item | Comment |
 |----------|------|---------|
-| `type` | `Article`, or `Note` for an item with no title | `Note` |
+| `type` | `Article`, or `Note` for an item of a content type that has no title field | `Note` |
 | `id` | the item's absolute address on the site | the item's address plus `#comment-<id>` |
 | `inReplyTo` | not set | the item's id, or the parent comment's id |
 | `attributedTo` | the account's profile address | the same |
 | `published`, `updated` | RFC 3339 | RFC 3339 |
 | `name` | the title | the subject, when there is one |
 | `content`, `mediaType` | the body field, filtered to HTML; `text/html` | the body, filtered to HTML; `text/html` |
-| `attachment` | `Image` or `Document` entries whose `url` is the file's path in the archive, for each uploaded file the item's fields refer to | not set |
-| `trovato:id`, `trovato:status`, `trovato:type`, `trovato:language`, `trovato:fields` | item id, status, content type, language, the raw field values | |
+| `attachment` | `Image` or `Document` entries whose `url` is the file's path in the archive, for each uploaded file the item references that the archive holds | not set |
+| `trovato:id`, `trovato:status`, `trovato:type`, `trovato:revision_id`, `trovato:language`, `trovato:fields` | item id, status, content type, current revision id, language, the raw field values | |
 | `trovato:id`, `trovato:item_id`, `trovato:parent_id`, `trovato:status` | | comment id, the item, the parent comment, the moderation state |
 
 An attachment path is the one `manifest.json` gives. When a stored file could
-not be read, the manifest marks it missing and the path leads nowhere.
+not be read, the manifest marks it missing and the item carries no attachment
+for it, so every attachment path resolves in the archive. Text that merely
+mentions a file's id is not a reference.
 
 ## Plugin data
 
@@ -71,23 +73,30 @@ list of data sets does not stop the export. It appears in `plugin_errors` with
 a short reason.
 
 The in tree plugins that hold per account rows contribute them: the audit log
-(`trovato_audit_log`, the newest 500 entries made by the account), content
-locking (`trovato_content_locking`) and the record reference plugin
-(`trovato_record_ref`, its event records).
+(`trovato_audit_log`, every entry made by the account), content locking
+(`trovato_content_locking`), the record reference plugin (`trovato_record_ref`,
+its event records) and external login (`trovato_oidc_login`, which provider,
+issuer and subject are linked, never the stored token).
 
 ### Contributing as a plugin
 
 List `tap_user_export` under `[taps] implements` in the manifest and export a
 function that receives `{"user_id": "<uuid>"}` and returns a list of
 `UserExportData`. Return only rows that belong to that account, and keep the
-answer within the host call output limit of 256 KiB; a larger answer is
-reported as an error. See `docs/plugin-development.md`.
+answer within the tap output limit of 8 MiB (`PLUGIN_IO_MAX_BYTES`); a larger
+answer is reported as an error. A host call that reads rows has its own,
+smaller limit, so read large sets a page at a time. Return an error rather
+than an empty list when a read fails, so the archive names the plugin under
+`plugin_errors`. Leave out a field that needs a permission the archive does
+not hold. See `docs/plugin-development.md`.
 
 ## Not included
 
 - Content the account only viewed: the site keeps no reading history.
 - Session tokens and credential material: they would let whoever holds the
   file act as the member.
+- Fields that need a permission the archive does not hold, such as the
+  `secret_notes` field of a record reference event.
 - Other members' data, even where it sits next to the member's own (a reply to
   the member's comment, for instance).
 
