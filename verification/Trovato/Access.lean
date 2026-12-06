@@ -276,10 +276,37 @@ def verdict (allowed : Bool) : GroupDecision :=
 def bypasses_groups (viewer : ViewerFacts) : Bool :=
   viewer.admin || viewer.background || has_permission viewer BYPASS_GROUP_ACCESS
 
-/-- `group_decision`. The Rust loop over the governing groups returns Allow
-at the first that grants; past the loop it is Deny when any governed. -/
-def group_decision (facts : AccessFacts) : GroupDecision :=
-  if bypasses_groups facts.viewer then .Ungoverned else
+/-- `exempt`: an exemption from group rules drops a Deny and keeps an Allow. -/
+def exempt (exempted : Bool) (d : GroupDecision) : GroupDecision :=
+  if exempted && d == .Deny then .Ungoverned else d
+
+/-- `combine`: any Deny denies; otherwise any Allow allows. -/
+def combine : GroupDecision → GroupDecision → GroupDecision
+  | .Deny, _ => .Deny
+  | _, .Deny => .Deny
+  | .Allow, _ => .Allow
+  | _, .Allow => .Allow
+  | .Ungoverned, .Ungoverned => .Ungoverned
+
+/-- `enclosing_decision`. The Rust loop over the governing groups returns
+Allow at the first that grants; past the loop it is Deny when any governed. -/
+def enclosing_decision (facts : AccessFacts) (groups : List GroupStanding) (op : String) :
+    GroupDecision :=
+  let governing := groups.filter fun g => governs g.group_type op
+  if governing.any (fun g => allowed_by facts g.group_type g.standing (content_clauses op))
+  then .Allow
+  else if governing.isEmpty then .Ungoverned
+  else .Deny
+
+/-- `own_decision`: a group item by its own type's group clauses. -/
+def own_decision (facts : AccessFacts) (t : GroupTypeFacts) (own_standing : Standing)
+    (op : String) : GroupDecision :=
+  if !governs t op then .Ungoverned
+  else verdict (allowed_by facts t own_standing (group_clauses op))
+
+/-- `governed_decision`: what group rules say, for a viewer no exemption
+reaches. -/
+def governed_decision (facts : AccessFacts) : GroupDecision :=
   match facts.groups with
   | .Unreadable => .Deny
   | .Read own_type own_standing listed_as_content groups =>
@@ -288,15 +315,17 @@ def group_decision (facts : AccessFacts) : GroupDecision :=
     | some op =>
       match own_type with
       | some t =>
-        if !governs t op then .Ungoverned
-        else verdict (allowed_by facts t own_standing (group_clauses op))
+        if !listed_as_content then own_decision facts t own_standing op
+        else combine (own_decision facts t own_standing op)
+          (exempt (own_standing.membership == .Active) (enclosing_decision facts groups op))
       | none =>
-        if !listed_as_content then .Ungoverned else
-        let governing := groups.filter fun g => governs g.group_type op
-        if governing.any (fun g => allowed_by facts g.group_type g.standing (content_clauses op))
-        then .Allow
-        else if governing.isEmpty then .Ungoverned
-        else .Deny
+        if !listed_as_content then .Ungoverned
+        else enclosing_decision facts groups op
+
+/-- `group_decision`. -/
+def group_decision (facts : AccessFacts) : GroupDecision :=
+  if facts.viewer.admin || facts.viewer.background then .Ungoverned
+  else exempt (has_permission facts.viewer BYPASS_GROUP_ACCESS) (governed_decision facts)
 
 /-! ## Role grants (`RolePattern`, `RoleGrant`, `ROLE_GRANTS`) -/
 

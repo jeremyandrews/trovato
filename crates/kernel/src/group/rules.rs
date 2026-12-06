@@ -21,14 +21,20 @@
 //! - Grouped content of a governing type is default deny: it is allowed when
 //!   at least one governing group it is in grants the operation to the user
 //!   in their scope there.
-//! - The group item itself is decided by its own type's rules.
+//! - The group item itself is decided by its own type's rules and, when a
+//!   governing type lists its type as content (which `save_type` refuses, so
+//!   only a write past it gives one), by the groups it is in as well: either
+//!   Deny denies, and its own active members are exempt from the enclosing
+//!   groups' Deny (B480).
 //! - A user's scope in one group: an active member holds the insider roles
 //!   mapped from their site roles, plus the individual roles assigned to
 //!   them in that group; anyone else (anonymous, a pending or invited
 //!   member) holds the outsider roles mapped from their site roles, and
 //!   nothing at all when the type is private.
-//! - `bypass group access`, the site administrator and the kernel's
-//!   background principal skip group rules entirely.
+//! - The site administrator and the kernel's background principal skip group
+//!   rules entirely. `bypass group access` drops a group's Deny and keeps its
+//!   Allow (B480): its holder is refused by no group, and allowed by one that
+//!   grants them the operation.
 //!
 //! Every list the predicate needs (governing types, the types whose outsider
 //! or insider roles grant a permission, the individual roles that grant it)
@@ -64,9 +70,19 @@ use crate::access::decide::{
 pub use crate::access::decide::{BYPASS_GROUP_ACCESS, GroupDecision};
 
 /// Whether `user` skips group rules: [`rule::bypasses_groups`] read straight
-/// from the context, so a caller can skip gathering group facts.
+/// from the context. Group management (memberships, roles) reads it; the
+/// item check does not skip group facts for it, since `bypass group access`
+/// keeps what a group grants ([`skips_group_facts`]).
 pub fn bypasses(user: &UserContext) -> bool {
     user.is_admin() || user.is_background() || user.has_permission(BYPASS_GROUP_ACCESS)
+}
+
+/// Whether group facts cannot change the item check for `user`: the site
+/// administrator and the background principal, whom its first step allows,
+/// so a caller can skip gathering them. A holder of `bypass group access`
+/// is not one: a group may still allow them what site rules do not.
+pub fn skips_group_facts(user: &UserContext) -> bool {
+    user.is_admin() || user.is_background()
 }
 
 /// The viewer as group roles see them.
@@ -169,6 +185,7 @@ impl GroupTypeSet {
         item_types: Option<&[String]>,
     ) -> Option<String> {
         self.predicate_expr_for(op, user, item_types)
+            .filter(|p| !p.admits_every_row())
             .map(|p| p.to_sql())
     }
 
@@ -180,7 +197,7 @@ impl GroupTypeSet {
         item_types: Option<&[String]>,
     ) -> Option<GroupPredicate> {
         let op = normalize_operation(op)?;
-        if bypasses(user) {
+        if skips_group_facts(user) {
             return None;
         }
         let governing = self.predicate_applies(op, item_types)?;
@@ -329,7 +346,7 @@ impl GroupFacts {
         let Some(op) = normalize_operation(op) else {
             return GroupAccessFacts::none();
         };
-        if bypasses(user) || !set.may_govern(&item.item_type, op) {
+        if skips_group_facts(user) || !set.may_govern(&item.item_type, op) {
             return GroupAccessFacts::none();
         }
         if !self.answer_for(item, op, user) {
@@ -372,6 +389,14 @@ impl GroupPredicate {
             governed_template: "TRUE".to_string(),
             governed_values: Vec::new(),
         }
+    }
+
+    /// Whether the predicate admits every row: what a holder of `bypass
+    /// group access` gets, whose rows a group decides only by allowing them
+    /// ([`Self::governed_sql`] names those). A caller that only filters by
+    /// the predicate needs none.
+    pub fn admits_every_row(&self) -> bool {
+        self.template == "TRUE"
     }
 
     /// Whether the predicate can admit an unpublished item: some group
@@ -519,6 +544,30 @@ impl Sql<'_> {
         (!parts.is_empty()).then(|| format!("({})", parts.join(" OR ")))
     }
 
+    /// Whether a group of a type in `governing_list` (bound names) the `item`
+    /// row is listed in grants the operation: the rule's
+    /// `enclosing_decision` allowing.
+    fn enclosing_allowed(&mut self, governing_list: &str, governing: &[&GroupType]) -> String {
+        let join = format!("{} ", self.member_join("gc.group_id"));
+        let allowed_by = self.clauses(content_clauses(self.op), governing);
+        format!(
+            "EXISTS (SELECT 1 {} AND {allowed_by})",
+            in_group(governing_list, &join)
+        )
+    }
+
+    /// Whether the `item` row is a group of one of `types` the viewer is an
+    /// active member of: the exemption from its enclosing groups' Deny.
+    fn self_active(&mut self, types: &[String]) -> String {
+        let list = self.params.list(types);
+        format!(
+            "(item.type IN {list} AND EXISTS (SELECT 1 FROM group_relationship sm \
+             WHERE sm.group_id = item.id AND sm.kind = 'member' AND sm.target_type = 'user' \
+             AND sm.target_id = {}::uuid AND sm.state = 'active'))",
+            self.uid
+        )
+    }
+
     /// The clauses: the rule's `allowed_by` as a predicate.
     fn clauses(&mut self, clauses: &[Clause], types: &[&GroupType]) -> String {
         let mut parts = Vec::new();
@@ -554,7 +603,10 @@ impl Sql<'_> {
 }
 
 /// The predicate for `op` (normalized) and `viewer` over the `item` row,
-/// given the types governing `op` ([`GroupTypeSet::predicate_applies`]).
+/// given the types governing `op` ([`GroupTypeSet::predicate_applies`]):
+/// [`rule::group_decision`] as SQL. The predicate is false exactly on the
+/// rows it denies, and the governed expression true exactly on the rows it
+/// allows or denies.
 fn predicate_sql(
     set: &GroupTypeSet,
     op: &str,
@@ -564,6 +616,15 @@ fn predicate_sql(
 ) -> Option<GroupPredicate> {
     let group_types: Vec<String> = governing.iter().map(|t| t.machine_name.clone()).collect();
     let content_types = set.content_types(op).to_vec();
+    // The group types a governing type lists as content: a group of one of
+    // these is decided by its own type and by the groups it is in, whose
+    // Deny its own active members are exempt from.
+    let mut nested: Vec<String> = content_types
+        .iter()
+        .filter(|t| set.get(t).is_some())
+        .cloned()
+        .collect();
+    nested.sort();
 
     let mut params = Params::default();
     let uid = params.bind(viewer.id);
@@ -580,20 +641,15 @@ fn predicate_sql(
     if !content_types.is_empty() {
         let listed = sql.params.list(&content_types);
         let governing_list = sql.params.list(&group_types);
-        let in_group = format!(
-            "FROM group_relationship gc JOIN item g ON g.id = gc.group_id {{join}}\
-             WHERE gc.kind = 'content' AND gc.target_type = 'item' AND gc.target_id = item.id \
-             AND g.type IN {governing_list}"
-        );
-        let ungoverned = format!("NOT EXISTS (SELECT 1 {})", in_group.replace("{join}", ""));
-        let join = format!("{} ", sql.member_join("gc.group_id"));
-        let allowed_by = sql.clauses(content_clauses(op), governing);
-        let allowed = format!(
-            "EXISTS (SELECT 1 {} AND {allowed_by})",
-            in_group.replace("{join}", &join)
-        );
+        let ungoverned = format!("NOT EXISTS (SELECT 1 {})", in_group(&governing_list, ""));
+        let allowed = sql.enclosing_allowed(&governing_list, governing);
+        let exempt = if nested.is_empty() {
+            String::new()
+        } else {
+            format!(" OR {}", sql.self_active(&nested))
+        };
         parts.push(format!(
-            "(item.type NOT IN {listed} OR {ungoverned} OR {allowed})"
+            "(item.type NOT IN {listed} OR {ungoverned} OR {allowed}{exempt})"
         ));
     }
     let governing_list = sql.params.list(&group_types);
@@ -603,29 +659,99 @@ fn predicate_sql(
         "(item.type NOT IN {governing_list} OR EXISTS (SELECT 1 FROM item g {join} \
          WHERE g.id = item.id AND {allowed_by}))"
     ));
-    // Whether the row is governed: the same membership tests as above,
-    // without the viewer.
-    let mut gparams = Params::default();
+    let template = format!("({})", parts.join(" AND "));
+    let values = sql.params.values;
+    let unpublished = sql.unpublished;
+
+    // Whether the row is governed: in a group whose type governs the
+    // operation, or a group item of such a type. The viewer is read only
+    // for a group listed as content, whose enclosing groups' Deny does not
+    // reach its own active members.
+    let mut g = Sql {
+        viewer,
+        uid: String::new(),
+        params: Params::default(),
+        unpublished: false,
+        op,
+        set,
+        grants,
+    };
     let mut governed = Vec::new();
     if !content_types.is_empty() {
-        let listed = gparams.list(&content_types);
-        let governing_list = gparams.list(&group_types);
+        let listed = g.params.list(&content_types);
+        let governing_list = g.params.list(&group_types);
+        let enclosed = format!("EXISTS (SELECT 1 {})", in_group(&governing_list, ""));
+        let not_exempt = if nested.is_empty() {
+            String::new()
+        } else {
+            g.uid = g.params.bind(viewer.id);
+            let self_active = g.self_active(&nested);
+            let allowed = g.enclosing_allowed(&governing_list, governing);
+            format!(" AND (NOT {self_active} OR {allowed})")
+        };
         governed.push(format!(
-            "(item.type IN {listed} AND EXISTS (SELECT 1 FROM group_relationship gc \
-             JOIN item g ON g.id = gc.group_id WHERE gc.kind = 'content' \
-             AND gc.target_type = 'item' AND gc.target_id = item.id \
-             AND g.type IN {governing_list}))"
+            "(item.type IN {listed} AND {enclosed}{not_exempt})"
         ));
     }
-    let governing_list = gparams.list(&group_types);
+    let governing_list = g.params.list(&group_types);
     governed.push(format!("item.type IN {governing_list}"));
+    let governed_template = format!("({})", governed.join(" OR "));
+    let governed_values = g.params.values;
+
+    if viewer.admin || viewer.background || !rule::has_permission(viewer, BYPASS_GROUP_ACCESS) {
+        return Some(GroupPredicate {
+            template,
+            values,
+            unpublished,
+            governed_template,
+            governed_values,
+        });
+    }
+    // `bypass group access` drops a group's Deny and keeps its Allow: no row
+    // is refused, and only the rows a group allows are governed.
+    let shifted = shift_placeholders(&template, governed_values.len());
+    let mut both = governed_values;
+    both.extend(values);
     Some(GroupPredicate {
-        template: format!("({})", parts.join(" AND ")),
-        values: sql.params.values,
-        unpublished: sql.unpublished,
-        governed_template: format!("({})", governed.join(" OR ")),
-        governed_values: gparams.values,
+        template: "TRUE".to_string(),
+        values: Vec::new(),
+        unpublished,
+        governed_template: format!("({governed_template} AND {shifted})"),
+        governed_values: both,
     })
+}
+
+/// The `FROM ... WHERE` of a subquery over the groups of a type in
+/// `governing_list` (bound names) the `item` row is listed in as content,
+/// `g` each group and `gc` the listing, with `join` after the group.
+fn in_group(governing_list: &str, join: &str) -> String {
+    format!(
+        "FROM group_relationship gc JOIN item g ON g.id = gc.group_id {join}\
+         WHERE gc.kind = 'content' AND gc.target_type = 'item' AND gc.target_id = item.id \
+         AND g.type IN {governing_list}"
+    )
+}
+
+/// `template` with every placeholder `$n` renumbered `$n + by`, so it can
+/// follow `by` other values. The templates here hold no `$` but their
+/// placeholders: every name is bound.
+fn shift_placeholders(template: &str, by: usize) -> String {
+    let mut out = String::with_capacity(template.len());
+    let mut chars = template.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '$' || !chars.peek().is_some_and(char::is_ascii_digit) {
+            out.push(c);
+            continue;
+        }
+        let mut n = 0usize;
+        while let Some(d) = chars.peek().and_then(|d| d.to_digit(10)) {
+            n = n * 10 + d as usize;
+            chars.next();
+        }
+        out.push('$');
+        out.push_str(&(n + by).to_string());
+    }
+    out
 }
 
 /// The types (outsider, insider) and `type/role` names (individual) that
@@ -1137,7 +1263,7 @@ impl GroupRules {
         let Some(op) = normalize_operation(op) else {
             return Ok(GroupAccessFacts::none());
         };
-        if bypasses(user) {
+        if skips_group_facts(user) {
             return Ok(GroupAccessFacts::none());
         }
         let set = self.types().await?;
@@ -1178,7 +1304,10 @@ impl GroupRules {
             facts.asked.insert(item.id);
             if set.get(&item.item_type).is_some() {
                 group_ids.push(item.id);
-            } else {
+            }
+            // A group listed as content is also decided by the groups it
+            // is in.
+            if set.governs_content(op, &item.item_type) {
                 content_ids.push(item.id);
             }
         }
@@ -1219,9 +1348,10 @@ impl GroupRules {
     }
 
     /// The SQL predicate for `op` and `user` over the `item` row, or `None`
-    /// when group rules cannot affect the result: the user bypasses them, no
-    /// group type governs `op`, or none governs any of `item_types` (`None`
-    /// meaning every type).
+    /// when it would refuse no row: the user is the administrator or the
+    /// background principal, or holds `bypass group access` (which no group
+    /// refuses), no group type governs `op`, or none governs any of
+    /// `item_types` (`None` meaning every type).
     pub async fn predicate(
         &self,
         op: &str,
@@ -1231,6 +1361,7 @@ impl GroupRules {
         Ok(self
             .predicate_expr(op, user, item_types)
             .await?
+            .filter(|p| !p.admits_every_row())
             .map(|p| p.to_sql()))
     }
 
@@ -1244,7 +1375,7 @@ impl GroupRules {
         let Some(op) = normalize_operation(op) else {
             return Ok(None);
         };
-        if bypasses(user) {
+        if skips_group_facts(user) {
             return Ok(None);
         }
         let set = self.types().await?;

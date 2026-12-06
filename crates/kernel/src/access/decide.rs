@@ -17,7 +17,10 @@
 //! 2. [`step_stage`]: an item whose stage cannot be found is denied, and an
 //!    item on an Internal stage is denied to the anonymous visitor.
 //! 3. [`step_groups`]: an item a group type governs for the operation is
-//!    decided by group rules alone ([`group_decision`]).
+//!    decided by group rules alone ([`group_decision`]). An exemption from
+//!    group rules (`bypass group access`; active membership of a group item,
+//!    for the groups it is listed in) drops a group's Deny and keeps its
+//!    Allow (B480).
 //! 4. [`step_published`]: viewing a published item on a stage that is not
 //!    Internal is allowed with `access content`. No plugin is asked (B411
 //!    measured asking them for a Deny here and left it out; see
@@ -236,7 +239,8 @@ pub enum GroupAccessFacts {
     /// The facts.
     Read {
         /// The item's own type, when it is a group type: the item is a
-        /// group, decided by its own type's rules.
+        /// group, decided by its own type's rules and, when listed as
+        /// content, by the groups it is in as well.
         own_type: Option<GroupTypeFacts>,
         /// The viewer's standing in the item itself, when it is a group.
         own_standing: Standing,
@@ -592,17 +596,35 @@ pub fn bypasses_groups(viewer: &ViewerFacts) -> bool {
 
 /// What group rules say about the operation on the item for the viewer.
 ///
-/// - Skipped entirely by a viewer who bypasses group rules.
+/// - Skipped entirely by the site administrator and the background
+///   principal, whom step 1 has already allowed.
+/// - For a holder of `bypass group access`, the answer any viewer would get
+///   with its Deny dropped ([`exempt`]): the permission exempts them from
+///   group rules but keeps what a group role grants them.
+/// - Everyone else gets [`governed_decision`].
+pub fn group_decision(facts: &AccessFacts) -> GroupDecision {
+    if facts.viewer.admin || facts.viewer.background {
+        return GroupDecision::Ungoverned;
+    }
+    exempt(
+        has_permission(&facts.viewer, BYPASS_GROUP_ACCESS),
+        governed_decision(facts),
+    )
+}
+
+/// What group rules say for a viewer no exemption reaches.
+///
 /// - Unreadable facts deny.
 /// - An operation group rules never govern (create, a plugin's own) and an
 ///   item no governing type claims are ungoverned.
-/// - A group item is decided by its own type's group clauses.
+/// - A group item is decided by its own type's group clauses
+///   ([`own_decision`]) and, when a governing type lists it as content, by
+///   the groups it is in as well ([`enclosing_decision`]), whose Deny an
+///   active member of the item group itself is exempt from. Either Deny
+///   denies ([`combine`]).
 /// - Grouped content is governed by every governing type that holds it, and
 ///   allowed when any of those groups grants the operation.
-pub fn group_decision(facts: &AccessFacts) -> GroupDecision {
-    if bypasses_groups(&facts.viewer) {
-        return GroupDecision::Ungoverned;
-    }
+pub fn governed_decision(facts: &AccessFacts) -> GroupDecision {
     let GroupAccessFacts::Read {
         own_type,
         own_standing,
@@ -615,17 +637,56 @@ pub fn group_decision(facts: &AccessFacts) -> GroupDecision {
     let Some(op) = normalize_operation(&facts.operation) else {
         return GroupDecision::Ungoverned;
     };
-
-    if let Some(t) = own_type {
-        if !governs(t, op) {
-            return GroupDecision::Ungoverned;
+    match own_type {
+        Some(t) => {
+            if !listed_as_content {
+                return own_decision(facts, t, own_standing, op);
+            }
+            combine(
+                own_decision(facts, t, own_standing, op),
+                exempt(
+                    own_standing.membership == Membership::Active,
+                    enclosing_decision(facts, groups, op),
+                ),
+            )
         }
-        return verdict(allowed_by(facts, t, own_standing, group_clauses(op)));
+        None => {
+            if !listed_as_content {
+                return GroupDecision::Ungoverned;
+            }
+            enclosing_decision(facts, groups, op)
+        }
     }
+}
 
-    if !listed_as_content {
-        return GroupDecision::Ungoverned;
+/// An exemption from group rules: when `exempted`, a Deny becomes
+/// [`GroupDecision::Ungoverned`]; an Allow stays an Allow.
+pub fn exempt(exempted: bool, d: GroupDecision) -> GroupDecision {
+    if exempted && d == GroupDecision::Deny {
+        GroupDecision::Ungoverned
+    } else {
+        d
     }
+}
+
+/// Two group answers about one item: any Deny denies; otherwise any Allow
+/// allows; otherwise neither governs.
+pub fn combine(a: GroupDecision, b: GroupDecision) -> GroupDecision {
+    match (a, b) {
+        (GroupDecision::Deny, _) | (_, GroupDecision::Deny) => GroupDecision::Deny,
+        (GroupDecision::Allow, _) | (_, GroupDecision::Allow) => GroupDecision::Allow,
+        (GroupDecision::Ungoverned, GroupDecision::Ungoverned) => GroupDecision::Ungoverned,
+    }
+}
+
+/// What the groups an item is listed in say about `op` (normalized): Allow
+/// when a governing one grants it, Deny when some govern and none grants,
+/// Ungoverned when none governs.
+pub fn enclosing_decision(
+    facts: &AccessFacts,
+    groups: &[GroupStanding],
+    op: &str,
+) -> GroupDecision {
     let mut governed = false;
     for g in groups.iter().filter(|g| governs(&g.group_type, op)) {
         governed = true;
@@ -638,6 +699,20 @@ pub fn group_decision(facts: &AccessFacts) -> GroupDecision {
     } else {
         GroupDecision::Ungoverned
     }
+}
+
+/// What a group item's own type `t` says about `op` (normalized) for a viewer
+/// with `own_standing` in it: Ungoverned when `t` does not govern `op`.
+pub fn own_decision(
+    facts: &AccessFacts,
+    t: &GroupTypeFacts,
+    own_standing: &Standing,
+    op: &str,
+) -> GroupDecision {
+    if !governs(t, op) {
+        return GroupDecision::Ungoverned;
+    }
+    verdict(allowed_by(facts, t, own_standing, group_clauses(op)))
 }
 
 fn verdict(allowed: bool) -> GroupDecision {

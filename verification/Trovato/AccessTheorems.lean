@@ -171,14 +171,107 @@ theorem allowed_iff_step (f : AccessFacts) :
   · rw [h]; rcases step_roles_cases f with ⟨h, _⟩ | ⟨h, _⟩ | ⟨h, _⟩ | ⟨h, _⟩ <;> rw [h] <;> rfl
 
 
+/-! ## Lemmas: group rules -/
+
+theorem exempt_false (d : GroupDecision) : exempt false d = d := by cases d <;> rfl
+
+theorem exempt_true_ne_deny (d : GroupDecision) : exempt true d ≠ .Deny := by
+  cases d <;> simp [exempt]
+
+theorem exempt_allow (e : Bool) : exempt e .Allow = .Allow := by cases e <;> rfl
+
+theorem exempt_ungoverned (e : Bool) : exempt e .Ungoverned = .Ungoverned := by cases e <;> rfl
+
+/-- The administrator and the background principal skip group rules. -/
+theorem group_decision_of_skip {f : AccessFacts}
+    (h : f.viewer.admin = true ∨ f.viewer.background = true) :
+    group_decision f = .Ungoverned := by
+  rcases h with h | h <;> simp [group_decision, h]
+
+theorem group_decision_eq {f : AccessFacts} (ha : f.viewer.admin = false)
+    (hb : f.viewer.background = false) :
+    group_decision f = exempt (has_permission f.viewer BYPASS_GROUP_ACCESS) (governed_decision f) := by
+  simp [group_decision, ha, hb]
+
+/-- A viewer no exemption reaches gets the governed answer itself. -/
+theorem group_decision_plain {f : AccessFacts} (h : bypasses_groups f.viewer = false) :
+    group_decision f = governed_decision f := by
+  simp only [bypasses_groups, Bool.or_eq_false_iff] at h
+  rw [group_decision_eq h.1.1 h.1.2, h.2, exempt_false]
+
+theorem group_decision_unreadable {f : AccessFacts} (hu : f.groups = .Unreadable)
+    (h : bypasses_groups f.viewer = false) : group_decision f = .Deny := by
+  rw [group_decision_plain h]; simp [governed_decision, hu]
+
+theorem group_decision_ne_deny_of_bypass {f : AccessFacts}
+    (h : has_permission f.viewer BYPASS_GROUP_ACCESS = true) : group_decision f ≠ .Deny := by
+  unfold group_decision; split
+  · simp
+  · rw [h]; exact exempt_true_ne_deny _
+
 theorem step_groups_none_iff {f} : step_groups f = none ↔ group_decision f = .Ungoverned := by
   refine ⟨step_groups_none, fun h => ?_⟩
   unfold step_groups
   cases hg : f.groups
   · cases hb : bypasses_groups f.viewer
-    · simp [group_decision, hb, hg] at h
+    · rw [group_decision_unreadable hg hb] at h; cases h
     · simp [GroupAccessFacts.is_unreadable, h]
   · simp [GroupAccessFacts.is_unreadable, h]
+
+theorem enclosing_allow {f : AccessFacts} {gs : List GroupStanding} {op : String} :
+    enclosing_decision f gs op = .Allow ↔
+      ∃ g ∈ gs, governs g.group_type op = true
+        ∧ allowed_by f g.group_type g.standing (content_clauses op) = true := by
+  unfold enclosing_decision
+  simp only [List.any_filter]
+  split
+  · rename_i h
+    simp only [List.any_eq_true, Bool.and_eq_true] at h
+    simp only [true_iff]
+    obtain ⟨g, hg, h1, h2⟩ := h; exact ⟨g, hg, h1, h2⟩
+  · rename_i h
+    simp only [List.any_eq_true, Bool.and_eq_true, not_exists, not_and] at h
+    constructor
+    · intro h'; split at h' <;> cases h'
+    · rintro ⟨g, hg, h1, h2⟩; exact absurd h2 (by simp [h g hg h1])
+
+theorem enclosing_ungoverned {f : AccessFacts} {gs : List GroupStanding} {op : String} :
+    enclosing_decision f gs op = .Ungoverned ↔ ∀ g ∈ gs, governs g.group_type op = false := by
+  constructor
+  · intro h g hg
+    cases hgov : governs g.group_type op
+    · rfl
+    · exfalso
+      have hne : (gs.filter fun g => governs g.group_type op).isEmpty = false := by
+        cases he : (gs.filter fun g => governs g.group_type op).isEmpty
+        · rfl
+        · simp only [List.isEmpty_iff, List.filter_eq_nil_iff] at he; simp [he g hg] at hgov
+      unfold enclosing_decision at h; dsimp only at h; rw [hne] at h
+      split at h <;> simp at h
+  · intro h
+    have hf : (gs.filter fun g => governs g.group_type op) = [] := by
+      simp only [List.filter_eq_nil_iff]; intro g hg; simp [h g hg]
+    simp [enclosing_decision, hf]
+
+/-- Where a governing group holds the item, the groups it is in allow or deny. -/
+theorem enclosing_governed {f : AccessFacts} {gs : List GroupStanding} {op : String}
+    (h : ∃ g ∈ gs, governs g.group_type op = true) :
+    enclosing_decision f gs op = .Allow ∨ enclosing_decision f gs op = .Deny := by
+  cases he : enclosing_decision f gs op
+  · obtain ⟨g, hg, hgov⟩ := h
+    rw [enclosing_ungoverned.mp he g hg] at hgov; cases hgov
+  · exact Or.inl rfl
+  · exact Or.inr rfl
+
+/-- A group allows content only to an active member or through a type that
+is not private. -/
+theorem allowed_by_scope {f : AccessFacts} {g : GroupStanding} {cs : List Clause}
+    (h : allowed_by f g.group_type g.standing cs = true) :
+    g.standing.membership = .Active ∨ g.group_type.«private» = false := by
+  simp only [allowed_by, List.any_eq_true, Bool.and_eq_true] at h
+  obtain ⟨c, _, _, hscope⟩ := h
+  unfold scope_has at hscope
+  cases hm : g.standing.membership <;> simp_all [outsider_has]
 
 theorem any_grant_view {f : AccessFacts} (h : f.operation = "view") :
     any_grant f = true ↔
@@ -344,12 +437,9 @@ theorem step_groups_of_allow {f : AccessFacts} (h : group_decision f = .Allow) :
   split
   · rename_i hu
     simp only [Bool.and_eq_true, Bool.not_eq_true'] at hu
-    have : group_decision f = .Deny := by
-      unfold group_decision
-      cases hfg : f.groups
-      · simp [hu.2]
-      · simp [hfg, GroupAccessFacts.is_unreadable] at hu
-    rw [this] at h; cases h
+    cases hfg : f.groups
+    · rw [group_decision_unreadable hfg hu.2] at h; cases h
+    · simp [hfg, GroupAccessFacts.is_unreadable] at hu
   · rw [h]
 
 /-- Viewing an unpublished item is allowed whenever the facts open one of the six ways in and no earlier step closes it: the converse of `unpublished_view`, read from the facts alone. -/
@@ -460,15 +550,13 @@ theorem plugin_deny_wins (f : AccessFacts) (deny_in : .Deny ∈ f.plugins) :
 
 /-! ## Theorem 5: private groups -/
 
-theorem group_decision_of_bypass {f : AccessFacts} (h : bypasses_groups f.viewer = true) :
-    group_decision f = .Ungoverned := by
-  simp [group_decision, h]
-
 theorem group_decision_no_groups (f : AccessFacts) :
     group_decision { f with groups := .none } = .Ungoverned := by
   unfold group_decision
-  cases bypasses_groups f.viewer <;> simp only [GroupAccessFacts.none, ite_true] <;>
-    cases normalize_operation f.operation <;> simp
+  split
+  · rfl
+  · simp only [governed_decision, GroupAccessFacts.none]
+    cases normalize_operation f.operation <;> simp [exempt_ungoverned]
 
 /-- Two facts that differ only in groups, where neither's groups decide,
 get the same answer. -/
@@ -480,131 +568,199 @@ theorem decide_without_groups {f : AccessFacts} (g : GroupAccessFacts)
 theorem filter_isEmpty {α} (l : List α) (p : α → Bool) : (l.filter p).isEmpty = !l.any p := by
   cases h : l.any p <;> simp_all [List.isEmpty_iff, List.filter_eq_nil_iff]
 
-/-- Private groups: a view of grouped content (an item that is not itself a group) by a viewer who does not skip group rules is allowed only by group rules, through a group where the viewer is an active member or whose type is not private; a type that does not govern view hides nothing, and a viewer who skips group rules is not affected by groups at all. An item that is itself a group is decided by its own type alone (`group_item_ignores_enclosing_groups`). -/
+/-- The governed answer on a view of an item listed in a governing group:
+the groups it is in, and for a group item its own type's answer too, the
+enclosing Deny dropped for its own active members. -/
+theorem governed_listed {f : AccessFacts} (view : f.operation = "view")
+    {own_type : Option GroupTypeFacts} {own_standing : Standing} {gs : List GroupStanding}
+    (facts : f.groups = .Read own_type own_standing true gs) :
+    governed_decision f = match own_type with
+      | some t => combine (own_decision f t own_standing "view")
+          (exempt (own_standing.membership == .Active) (enclosing_decision f gs "view"))
+      | none => enclosing_decision f gs "view" := by
+  have hop : normalize_operation f.operation = some "view" := by rw [view]; rfl
+  unfold governed_decision
+  simp only [facts, hop]
+  cases own_type <;> rfl
+
+/-- Private groups: a view of an item listed in a governing group, by a
+viewer no exemption reaches, is allowed only when a governing group it is
+in allows it to an active member or through a type that is not private,
+or when the item is a group the viewer is an active member of; otherwise
+it is group rules that allow it. This holds whether or not the item is
+itself a group. A type that does not govern view hides nothing, the
+administrator and the background principal skip group rules, and
+`bypass group access` keeps only what a group allows. -/
 theorem private_groups (f : AccessFacts) (view : f.operation = "view")
-    (own_standing : Standing) (listed : Bool) (gs : List GroupStanding)
-    (content : f.groups = .Read none own_standing listed gs) :
+    (own_type : Option GroupTypeFacts) (own_standing : Standing) (listed : Bool)
+    (gs : List GroupStanding)
+    (facts : f.groups = .Read own_type own_standing listed gs) :
     -- The rule.
     ((f.viewer.admin = false → f.viewer.background = false
         → has_permission f.viewer BYPASS_GROUP_ACCESS = false
         → listed = true → (∃ g ∈ gs, governs g.group_type "view" = true)
-        → ((decide_item_access f).allowed = true → (decide_item_access f).step = .GroupAllow)
+        → ((decide_item_access f).allowed = true →
+            ((decide_item_access f).step = .GroupAllow
+              ∧ ∃ g ∈ gs, governs g.group_type "view" = true
+                ∧ allowed_by f g.group_type g.standing (content_clauses "view") = true
+                ∧ (g.standing.membership = .Active ∨ g.group_type.«private» = false))
+            ∨ (own_type.isSome = true ∧ own_standing.membership = .Active))
           ∧ ∀ g ∈ gs, governs g.group_type "view" = true
             → allowed_by f g.group_type g.standing (content_clauses "view") = true
             → g.standing.membership = .Active ∨ g.group_type.«private» = false)
-    -- Limit 1: a type that does not govern `view` hides nothing.
-    ∧ ((∀ g ∈ gs, governs g.group_type "view" = false)
+    -- Limit 1: for an item that is not a group, a type that does not
+    -- govern `view` hides nothing.
+    ∧ (own_type = none → (∀ g ∈ gs, governs g.group_type "view" = false)
         → decide_item_access f = decide_item_access { f with groups := .none })
-    -- Limit 2: the administrator, the background principal and
-    -- `bypass group access` skip group rules.
-    ∧ ((f.viewer.admin = true ∨ f.viewer.background = true
-          ∨ has_permission f.viewer BYPASS_GROUP_ACCESS = true)
+    -- Limit 2: the administrator and the background principal skip group
+    -- rules.
+    ∧ ((f.viewer.admin = true ∨ f.viewer.background = true)
+        → decide_item_access f = decide_item_access { f with groups := .none })
+    -- Limit 3: `bypass group access` drops a group's Deny: unless a group
+    -- allows, the answer is the one without groups.
+    ∧ (has_permission f.viewer BYPASS_GROUP_ACCESS = true → group_decision f ≠ .Allow
         → decide_item_access f = decide_item_access { f with groups := .none })) := by
   have none_none : step_groups { f with groups := .none } = none :=
     step_groups_none_iff.mpr (group_decision_no_groups f)
-  refine ⟨?_, ?_, ?_⟩
-  · intro ha hb hbp hl ⟨g0, hg0, hgov0⟩
+  refine ⟨?_, ?_, ?_, ?_⟩
+  · intro ha hb hbp hl governed
+    subst hl
     have hbyp : bypasses_groups f.viewer = false := by simp [bypasses_groups, ha, hb, hbp]
-    have governed : group_decision f ≠ .Ungoverned := by
-      have hne : (gs.filter fun g => governs g.group_type "view").isEmpty = false := by
-        rw [filter_isEmpty]; simp only [Bool.not_eq_false', List.any_eq_true]; exact ⟨g0, hg0, hgov0⟩
-      simp only [group_decision, hbyp, content, view, normalize_operation, hl]
-      simp only [Bool.false_eq_true, ite_false, Bool.not_true, hne]
-      split <;> simp
-    have hgs : step_groups f ≠ none := fun h => governed (step_groups_none h)
-    refine ⟨fun hallowed => ?_, ?_⟩
-    · rcases decide_cases f with h | ⟨_, h⟩ | ⟨_, _, h⟩ | ⟨_, _, hn, _⟩ | ⟨_, _, hn, _⟩ | ⟨_, _, hn, _⟩
-      · have := (step_bypass_some h).2; simp_all
-      · rcases step_stage_some h with hd | hd <;> rw [hd] at hallowed <;> cases hallowed
-      · rcases step_groups_some h with hd | ⟨hd, _⟩ | ⟨hd, _⟩ <;> rw [hd] at hallowed ⊢
-        · cases hallowed
-        · rfl
-        · cases hallowed
-      all_goals exact absurd hn hgs
-    · intro g _ _ hallow
-      simp only [allowed_by, List.any_eq_true, Bool.and_eq_true] at hallow
-      obtain ⟨c, _, _, hscope⟩ := hallow
-      unfold scope_has at hscope
-      cases hm : g.standing.membership <;> simp_all [outsider_has]
-  · intro hnot
+    have hgd := group_decision_plain hbyp
+    rw [governed_listed view facts] at hgd
+    have henc := enclosing_governed (f := f) governed
+    refine ⟨fun hallowed => ?_, fun g _ _ hallow => allowed_by_scope hallow⟩
+    by_cases hact : own_type.isSome = true ∧ own_standing.membership = .Active
+    · exact Or.inr hact
+    left
+    -- Group rules govern: Allow only when the enclosing groups allow.
+    have key : (group_decision f = .Allow ∨ group_decision f = .Deny)
+        ∧ (group_decision f = .Allow → enclosing_decision f gs "view" = .Allow) := by
+      rw [hgd]
+      cases own_type with
+      | none => exact ⟨henc, id⟩
+      | some t =>
+        have hna : (own_standing.membership == .Active) = false := by
+          simp only [Option.isSome_some, true_and] at hact; simpa using hact
+        simp only [hna, exempt_false]
+        rcases henc with he | he <;> rw [he] <;>
+          cases own_decision f t own_standing "view" <;> simp [combine]
+    have hgs : step_groups f ≠ none := fun h => by
+      have := step_groups_none h; rcases key.1 with k | k <;> rw [k] at this <;> cases this
+    rcases decide_cases f with h | ⟨_, h⟩ | ⟨_, _, h⟩ | ⟨_, _, hn, _⟩ | ⟨_, _, hn, _⟩ | ⟨_, _, hn, _⟩
+    · have := (step_bypass_some h).2; simp_all
+    · rcases step_stage_some h with hd | hd <;> rw [hd] at hallowed <;> cases hallowed
+    · rcases step_groups_some h with hd | ⟨hd, hg⟩ | ⟨hd, _⟩ <;> rw [hd] at hallowed
+      · cases hallowed
+      · obtain ⟨g, hg', hgov, hallow⟩ := enclosing_allow.mp (key.2 hg)
+        exact ⟨by rw [hd]; rfl, g, hg', hgov, hallow, allowed_by_scope hallow⟩
+      · cases hallowed
+    all_goals exact absurd hn hgs
+  · intro hown hnot
     refine decide_without_groups _ (step_groups_none_iff.mpr ?_) none_none
+    subst hown
     unfold group_decision
-    cases hb : bypasses_groups f.viewer
-    · have hf : (gs.filter fun g => governs g.group_type "view") = [] := by
-        simp only [List.filter_eq_nil_iff]; intro g hg; simp [hnot g hg]
-      simp only [content, view, normalize_operation, Bool.false_eq_true, ite_false, hf]
-      cases listed <;> simp
+    split
     · rfl
-  · intro hbyp
-    have hb : bypasses_groups f.viewer = true := by
-      rcases hbyp with h | h | h <;> simp [bypasses_groups, h]
-    exact decide_without_groups _ (step_groups_none_iff.mpr (group_decision_of_bypass hb)) none_none
+    · have hop : normalize_operation f.operation = some "view" := by rw [view]; rfl
+      simp only [governed_decision, facts, hop]
+      cases listed
+      · simp [exempt_ungoverned]
+      · simp [enclosing_ungoverned.mpr hnot, exempt_ungoverned]
+  · intro hskip
+    exact decide_without_groups _ (step_groups_none_iff.mpr (group_decision_of_skip hskip)) none_none
+  · intro hbp hna
+    have hu : group_decision f = .Ungoverned := by
+      cases hg : group_decision f
+      · rfl
+      · exact absurd hg hna
+      · exact absurd hg (group_decision_ne_deny_of_bypass hbp)
+    exact decide_without_groups _ (step_groups_none_iff.mpr hu) none_none
 
-/-- When every governing group holding an item is private, an outsider, a pending member and an invited member never see it. -/
+/-- When every governing group holding an item is private, an outsider, a
+pending member and an invited member of each never see it, unless the item
+is a group they are an active member of: whether or not the item is itself
+a group. -/
 theorem private_group_content_hidden (f : AccessFacts) (view : f.operation = "view")
-    (own_standing : Standing) (gs : List GroupStanding)
-    (content : f.groups = .Read none own_standing true gs)
+    (own_type : Option GroupTypeFacts) (own_standing : Standing) (gs : List GroupStanding)
+    (facts : f.groups = .Read own_type own_standing true gs)
     (ha : f.viewer.admin = false) (hb : f.viewer.background = false)
     (hbp : has_permission f.viewer BYPASS_GROUP_ACCESS = false)
     (governed : ∃ g ∈ gs, governs g.group_type "view" = true)
     (all_private : ∀ g ∈ gs, governs g.group_type "view" = true →
       g.group_type.«private» = true
-      ∧ g.standing.membership ∈ [.NotMember, .Pending, .Invited]) :
+      ∧ g.standing.membership ∈ [.NotMember, .Pending, .Invited])
+    (not_own_member : own_type.isSome = true → own_standing.membership ≠ .Active) :
     (decide_item_access f).allowed = false := by
-  obtain ⟨rule, _, _⟩ := private_groups f view own_standing true gs content
-  obtain ⟨only_group, through⟩ := rule ha hb hbp rfl governed
+  obtain ⟨rule, _, _, _⟩ := private_groups f view own_type own_standing true gs facts
+  obtain ⟨only_group, _⟩ := rule ha hb hbp rfl governed
   cases hallowed : (decide_item_access f).allowed
   · rfl
-  · have hstep := only_group hallowed
-    -- Group rules allowed it, so some governing group allows it.
-    rcases decide_cases f with h | ⟨_, h⟩ | ⟨_, _, h⟩ | ⟨_, _, _, h⟩ | ⟨_, _, _, _, h⟩ | ⟨_, _, _, _, _, h⟩
-    · have := (step_bypass_some h).2; simp_all
-    · rcases step_stage_some h with hd | hd <;> rw [hd] at hstep <;> cases hstep
-    · rcases step_groups_some h with hd | ⟨_, hg⟩ | ⟨hd, _⟩
-      · rw [hd] at hstep; cases hstep
-      · have hbyp : bypasses_groups f.viewer = false := by simp [bypasses_groups, ha, hb, hbp]
-        simp only [group_decision, hbyp, content, view, normalize_operation, Bool.false_eq_true,
-          ite_false, Bool.not_true] at hg
-        split at hg
-        · rename_i hany
-          simp only [List.any_filter, List.any_eq_true, Bool.and_eq_true] at hany
-          obtain ⟨g, hg, hgov, hallow⟩ := hany
-          rcases through g hg hgov hallow with hact | hpub
-          · have := (all_private g hg hgov).2; simp_all
-          · have := (all_private g hg hgov).1; simp_all
-        · split at hg <;> cases hg
-      · rw [hd] at hstep; cases hstep
-    · rw [(step_published_some h).1] at hstep; cases hstep
-    · rcases step_plugins_some h with ⟨hd, _⟩ | ⟨hd, _⟩ <;> rw [hd] at hstep <;> cases hstep
-    · rw [h] at hstep
-      rcases step_roles_cases f with ⟨hr, _⟩ | ⟨hr, _⟩ | ⟨hr, _⟩ | ⟨hr, _⟩ <;> rw [hr] at hstep <;> cases hstep
+  · rcases only_group hallowed with ⟨_, g, hg, hgov, _, hact | hpub⟩ | ⟨hsome, hact⟩
+    · have := (all_private g hg hgov).2; simp_all
+    · have := (all_private g hg hgov).1; simp_all
+    · exact absurd hact (not_own_member hsome)
 
-/-- An item that is itself a group is decided by its own type's rules alone: which groups it is listed in, and whether it is listed as content, change nothing. -/
-theorem group_item_ignores_enclosing_groups (f : AccessFacts) (t : GroupTypeFacts)
-    (own_standing : Standing) (listed listed' : Bool) (gs gs' : List GroupStanding)
-    (group_item : f.groups = .Read (some t) own_standing listed gs) :
-    decide_item_access f
-      = decide_item_access { f with groups := .Read (some t) own_standing listed' gs' } := by
-  have hg : step_groups f
-      = step_groups { f with groups := .Read (some t) own_standing listed' gs' } := by
-    unfold step_groups group_decision
-    rw [group_item]; rfl
-  rw [decide_eq f, decide_eq { f with groups := .Read (some t) own_standing listed' gs' }, hg]; rfl
-
-/-- So a private group does not hide a group item listed in it: a published group whose own type does not govern `view` is seen by an outsider with `access content`. -/
-theorem private_group_does_not_hide_a_group_item :
+/-- A private group hides a group item listed in it: a published club, whose
+own type does not govern `view`, in a private team is not seen by an
+outsider of the team with `access content`. -/
+theorem private_group_hides_a_group_item :
     ∃ f : AccessFacts, f.operation = "view" ∧ bypasses_groups f.viewer = false
+      ∧ f.item.published = true ∧ has_permission f.viewer ACCESS_CONTENT = true
       ∧ (∃ s gs, f.groups = .Read (some
           { machine_name := "club", «private» := false, governs := [], roles := [] }) s true gs
         ∧ ∀ g ∈ gs, g.group_type.«private» = true ∧ governs g.group_type "view" = true
           ∧ g.standing.membership = .NotMember)
-      ∧ (decide_item_access f).allowed = true := by
+      ∧ decide_item_access f = deny .GroupDeny := by
   let team : GroupTypeFacts :=
     { machine_name := "team", «private» := true, governs := ["view"], roles := [] }
   let f : AccessFacts :=
     { operation := "view",
       viewer := { id := "u", authenticated := true, admin := false, background := false,
                   permissions := [ACCESS_CONTENT], site_roles := [] },
+      item := { id := "i", item_type := "club", author_id := "a", published := true },
+      stage := .Found "live" .Public,
+      groups := .Read (some { machine_name := "club", «private» := false, governs := [],
+                              roles := [] })
+        ⟨.NotMember, []⟩ true [⟨team, ⟨.NotMember, []⟩⟩],
+      plugins := [] }
+  exact ⟨f, rfl, by decide, rfl, by decide, ⟨_, _, rfl, by simp [team, governs]⟩, by decide⟩
+
+/-- `bypass group access` never gets a group's Deny, whatever the facts. -/
+theorem bypass_never_denies (f : AccessFacts)
+    (bypass : has_permission f.viewer BYPASS_GROUP_ACCESS = true) :
+    group_decision f ≠ .Deny ∧ (decide_item_access f).step ≠ .GroupDeny := by
+  refine ⟨group_decision_ne_deny_of_bypass bypass, fun hstep => ?_⟩
+  rcases decide_cases f with h | ⟨_, h⟩ | ⟨_, _, h⟩ | ⟨_, _, _, h⟩ | ⟨_, _, _, _, h⟩ | ⟨_, _, _, _, _, h⟩
+  · rw [(step_bypass_some h).1] at hstep; cases hstep
+  · rcases step_stage_some h with hd | hd <;> rw [hd] at hstep <;> cases hstep
+  · rcases step_groups_some h with hd | ⟨hd, _⟩ | ⟨_, hg⟩
+    · rw [hd] at hstep; cases hstep
+    · rw [hd] at hstep; cases hstep
+    · exact group_decision_ne_deny_of_bypass bypass hg
+  · rw [(step_published_some h).1] at hstep; cases hstep
+  · rcases step_plugins_some h with ⟨hd, _⟩ | ⟨hd, _⟩ <;> rw [hd] at hstep <;> cases hstep
+  · rw [h] at hstep
+    rcases step_roles_cases f with ⟨hr, _⟩ | ⟨hr, _⟩ | ⟨hr, _⟩ | ⟨hr, _⟩ <;> rw [hr] at hstep <;>
+      cases hstep
+
+/-- So `bypass group access` sees through a private group: the club in a
+private team of `private_group_hides_a_group_item`, which its outsider is
+denied, is shown to an outsider who also holds `bypass group access`. -/
+theorem bypass_sees_through_a_private_group :
+    ∃ f : AccessFacts, f.operation = "view"
+      ∧ has_permission f.viewer BYPASS_GROUP_ACCESS = true
+      ∧ (∃ s gs, f.groups = .Read (some
+          { machine_name := "club", «private» := false, governs := [], roles := [] }) s true gs
+        ∧ ∀ g ∈ gs, g.group_type.«private» = true ∧ governs g.group_type "view" = true
+          ∧ g.standing.membership = .NotMember)
+      ∧ decide_item_access f = allow .PublishedFastPath := by
+  let team : GroupTypeFacts :=
+    { machine_name := "team", «private» := true, governs := ["view"], roles := [] }
+  let f : AccessFacts :=
+    { operation := "view",
+      viewer := { id := "u", authenticated := true, admin := false, background := false,
+                  permissions := [ACCESS_CONTENT, BYPASS_GROUP_ACCESS], site_roles := [] },
       item := { id := "i", item_type := "club", author_id := "a", published := true },
       stage := .Found "live" .Public,
       groups := .Read (some { machine_name := "club", «private» := false, governs := [],
@@ -716,75 +872,134 @@ theorem MoreGrants.allowed_by_mono {t : GroupTypeFacts} {s s' : Standing} {cs : 
   obtain ⟨c, hc, hconds, hscope⟩ := h
   exact ⟨c, hc, fun x hx => by rw [m.meets_eq]; exact hconds x hx, m.scope_mono hs hscope⟩
 
-/-- Group rules, for viewers who both do or both do not skip them: more
-grants keep an Allow and never govern what was ungoverned. -/
-theorem MoreGrants.group_decision_mono
-    (hb : bypasses_groups f'.viewer = bypasses_groups f.viewer) :
-    (Trovato.Access.group_decision f = .Allow → Trovato.Access.group_decision f' = .Allow)
-    ∧ (Trovato.Access.group_decision f = .Ungoverned
-        → Trovato.Access.group_decision f' = .Ungoverned) := by
+/-- `b` keeps what `a` grants: an Allow stays an Allow and what was not
+denied is not denied. -/
+def GroupDecision.keeps (a b : GroupDecision) : Prop :=
+  (a = .Allow → b = .Allow) ∧ (a ≠ .Deny → b ≠ .Deny)
+
+omit m in
+theorem keeps_of {a b : GroupDecision} (h1 : a = .Allow → b = .Allow)
+    (h2 : a = .Ungoverned → b = .Ungoverned) : a.keeps b := by
+  refine ⟨h1, fun hn => ?_⟩
+  cases a
+  · rw [h2 rfl]; simp
+  · rw [h1 rfl]; simp
+  · exact absurd rfl hn
+
+omit m in
+theorem exempt_eq_allow {e : Bool} {d : GroupDecision} (h : exempt e d = .Allow) : d = .Allow := by
+  cases e <;> cases d <;> simp_all [exempt]
+
+theorem MoreGrants.own_mono (t : GroupTypeFacts) {s s' : Standing} (op : String) (hs : s.le s') :
+    (own_decision f t s op).keeps (own_decision f' t s' op) := by
+  unfold own_decision verdict
+  split
+  · simp [GroupDecision.keeps]
+  · apply keeps_of
+    · intro h; split at h
+      · rename_i ha; simp [m.allowed_by_mono hs ha]
+      · cases h
+    · intro h; split at h <;> cases h
+
+theorem MoreGrants.enclosing_mono {gs gs' : List GroupStanding} (op : String)
+    (hgs : Pointwise GroupStanding.le gs gs') :
+    (enclosing_decision f gs op).keeps (enclosing_decision f' gs' op) := by
+  apply keeps_of
+  · intro h
+    obtain ⟨g, hg, hgov, hallow⟩ := enclosing_allow.mp h
+    have hany : gs.any (fun g => governs g.group_type op
+        && allowed_by f g.group_type g.standing (content_clauses op)) = true :=
+      List.any_eq_true.mpr ⟨g, hg, by simp [hgov, hallow]⟩
+    have := forall2_any (q := fun (g : GroupStanding) => governs g.group_type op &&
+        allowed_by f' g.group_type g.standing (content_clauses op)) hgs
+      (fun a b hab hp => by
+        simp only [Bool.and_eq_true] at hp ⊢
+        rw [hab.1]; exact ⟨hp.1, m.allowed_by_mono hab.2 hp.2⟩) hany
+    obtain ⟨g', hg', hp'⟩ := List.any_eq_true.mp this
+    simp only [Bool.and_eq_true] at hp'
+    exact enclosing_allow.mpr ⟨g', hg', hp'.1, hp'.2⟩
+  · intro h
+    have e1 := forall2_any_eq (p := fun (g : GroupStanding) => governs g.group_type op)
+      (q := fun (g : GroupStanding) => governs g.group_type op) hgs (fun a b hab => by rw [hab.1])
+    have hn := enclosing_ungoverned.mp h
+    have hf : gs.any (fun g => governs g.group_type op) = false := by
+      simp only [List.any_eq_false]; intro g hg; simp [hn g hg]
+    rw [e1] at hf
+    exact enclosing_ungoverned.mpr fun g hg => by
+      simp only [List.any_eq_false] at hf; simpa using hf g hg
+
+omit m in
+theorem combine_keeps {a b a' b' : GroupDecision} (h1 : a.keeps a') (h2 : b.keeps b') :
+    (combine a b).keeps (combine a' b') := by
+  unfold GroupDecision.keeps at *
+  revert h1 h2
+  cases a <;> cases b <;> cases a' <;> cases b' <;> decide
+
+omit m in
+theorem exempt_keeps (e : Bool) {a b : GroupDecision} (h : a.keeps b) :
+    (exempt e a).keeps (exempt e b) := by
+  unfold GroupDecision.keeps at *
+  revert h
+  cases e <;> cases a <;> cases b <;> decide
+
+/-- Group rules for a viewer no exemption reaches: more grants keep an
+Allow and never govern what was ungoverned. -/
+theorem MoreGrants.governed_mono :
+    (governed_decision f).keeps (governed_decision f') := by
   have hg := m.groups
-  unfold Trovato.Access.group_decision
-  rw [hb, m.operation]
-  cases bypasses_groups f.viewer
-  · simp only [Bool.false_eq_true, ite_false]
-    cases hfg : f.groups <;> cases hfg' : f'.groups <;>
+  unfold governed_decision
+  rw [m.operation]
+  cases hfg : f.groups with
+  | Unreadable =>
+    cases hfg' : f'.groups with
+    | Unreadable => simp [GroupDecision.keeps]
+    | Read _ _ _ _ => simp [hfg, hfg', GroupAccessFacts.le] at hg
+  | Read ot os lc gs =>
+    cases hfg' : f'.groups with
+    | Unreadable => simp [hfg, hfg', GroupAccessFacts.le] at hg
+    | Read ot' os' lc' gs' =>
       simp only [hfg, hfg', GroupAccessFacts.le] at hg
-    · simp
-    · obtain ⟨hot, hos, hlc, hgs⟩ := hg
+      obtain ⟨hot, hos, hlc, hgs⟩ := hg
       subst hot hlc
       cases normalize_operation f.operation with
-      | none => simp
+      | none => simp [GroupDecision.keeps]
       | some op =>
         simp only
-        split
-        · rename_i t _
-          split
-          · simp
-          · simp only [verdict]
-            constructor
-            · intro h; split at h
-              · rename_i ha; simp [m.allowed_by_mono hos ha]
-              · cases h
-            · intro h; split at h <;> cases h
-        · split
-          · simp
-          · simp only [List.any_filter, filter_isEmpty]
-            have e1 := forall2_any_eq (p := fun (g : GroupStanding) => governs g.group_type op)
-              (q := fun (g : GroupStanding) => governs g.group_type op) hgs (fun a b hab => by rw [hab.1])
-            constructor
-            · intro h; split at h
-              · rename_i ha
-                have := forall2_any (q := fun (g : GroupStanding) => governs g.group_type op &&
-                    Trovato.Access.allowed_by f' g.group_type g.standing (content_clauses op)) hgs
-                  (fun a b hab hp => by
-                    simp only [Bool.and_eq_true] at hp ⊢
-                    rw [hab.1]; exact ⟨hp.1, m.allowed_by_mono hab.2 hp.2⟩) ha
-                simp [this]
-              · split at h <;> cases h
-            · intro h; split at h
-              · cases h
-              · rename_i hn; split at h
-                · rename_i he
-                  rw [e1] at he
-                  have : ¬ ((‹List GroupStanding›).any fun (g : GroupStanding) =>
-                      governs g.group_type op && Trovato.Access.allowed_by f' g.group_type
-                        g.standing (content_clauses op)) = true := by
-                    intro hc
-                    simp only [List.any_eq_true, Bool.and_eq_true] at hc
-                    obtain ⟨g, hgm, hgv, _⟩ := hc
-                    simp only [Bool.not_eq_true', List.any_eq_false] at he
-                    exact absurd hgv (by simp [he g hgm])
-                  simp [this, he]
-                · cases h
-  · simp
-theorem MoreGrants.bypasses_mono (h : bypasses_groups f.viewer = true) :
-    bypasses_groups f'.viewer = true := by
-  simp only [bypasses_groups, Bool.or_eq_true, m.admin, m.background] at h ⊢
-  rcases h with (h | h) | h
-  · exact Or.inl (Or.inl h)
-  · exact Or.inl (Or.inr h)
-  · exact Or.inr (m.has_mono h)
+        cases ot' with
+        | some t =>
+          cases lc'
+          · simpa using m.own_mono t op hos
+          · simp only [Bool.not_true, Bool.false_eq_true, ite_false]
+            rw [hos.1]
+            exact combine_keeps (m.own_mono t op hos) (exempt_keeps _ (m.enclosing_mono op hgs))
+        | none =>
+          cases lc'
+          · simp [GroupDecision.keeps]
+          · simpa using m.enclosing_mono op hgs
+
+/-- More grants keep a group's Allow. -/
+theorem MoreGrants.group_allow (h : group_decision f = .Allow) : group_decision f' = .Allow := by
+  cases ha : f.viewer.admin <;> cases hb : f.viewer.background
+  · rw [group_decision_eq ha hb] at h
+    rw [group_decision_eq (by rw [m.admin, ha]) (by rw [m.background, hb]),
+      m.governed_mono.1 (exempt_eq_allow h), exempt_allow]
+  all_goals (rw [group_decision_of_skip (by simp [ha, hb])] at h; cases h)
+
+/-- More grants never make a group deny what it left ungoverned: gaining
+`bypass group access` drops a Deny, and keeps an Allow. -/
+theorem MoreGrants.group_ungoverned (h : group_decision f = .Ungoverned) :
+    group_decision f' ≠ .Deny := by
+  cases ha : f.viewer.admin <;> cases hb : f.viewer.background
+  · rw [group_decision_eq ha hb] at h
+    rw [group_decision_eq (by rw [m.admin, ha]) (by rw [m.background, hb])]
+    cases hp : has_permission f.viewer BYPASS_GROUP_ACCESS
+    · rw [hp, exempt_false] at h
+      have := m.governed_mono.2 (by rw [h]; simp)
+      cases hp' : has_permission f'.viewer BYPASS_GROUP_ACCESS
+      · rw [exempt_false]; exact this
+      · exact exempt_true_ne_deny _
+    · rw [m.has_mono hp]; exact exempt_true_ne_deny _
+  all_goals (rw [group_decision_of_skip (by simp [m.admin, m.background, ha, hb])]; simp)
 
 theorem MoreGrants.bypass_eq : step_bypass f' = step_bypass f := by
   unfold step_bypass; rw [m.admin, m.background]
@@ -804,15 +1019,22 @@ theorem MoreGrants.published_mono {d} (h : step_published f = some d) :
   subst hd
   simp [step_published, m.operation, m.stage, m.item, hop, hint, hpub, hac']
 
-theorem MoreGrants.groups_none (h : step_groups f = none) : step_groups f' = none := by
-  apply step_groups_none_iff.mpr
-  cases hb' : bypasses_groups f'.viewer
-  · have hb : bypasses_groups f.viewer = false := by
-      cases hb : bypasses_groups f.viewer
-      · rfl
-      · rw [m.bypasses_mono hb] at hb'; cases hb'
-    exact (m.group_decision_mono (by rw [hb, hb'])).2 (step_groups_none h)
-  · exact group_decision_of_bypass hb'
+theorem MoreGrants.groups_allow (h : step_groups f = some (allow .GroupAllow)) :
+    step_groups f' = some (allow .GroupAllow) := by
+  rcases step_groups_some h with hd | ⟨_, hg⟩ | ⟨hd, _⟩
+  · simp [allow, deny] at hd
+  · exact step_groups_of_allow (m.group_allow hg)
+  · simp [allow, deny] at hd
+
+/-- Once group rules leave `f` to the later steps, they leave `f'` to them
+too, or allow it. -/
+theorem MoreGrants.groups_none (h : step_groups f = none) :
+    step_groups f' = none ∨ step_groups f' = some (allow .GroupAllow) := by
+  have hn := m.group_ungoverned (step_groups_none h)
+  cases hg' : group_decision f' with
+  | Ungoverned => exact Or.inl (step_groups_none_iff.mpr hg')
+  | Allow => exact Or.inr (step_groups_of_allow hg')
+  | Deny => exact absurd hg' hn
 
 theorem MoreGrants.any_grant_mono (h : any_grant f = true) : any_grant f' = true := by
   simp only [any_grant, List.any_eq_true, m.operation, m.item] at h ⊢
@@ -849,102 +1071,80 @@ theorem MoreGrants.roles_mono (h : (step_roles f).allowed = true) :
 
 end more
 
-/-- More grants never take access away: a viewer with more site permissions, site roles or group roles is allowed whatever they were allowed, except that gaining `bypass group access` skips group rules, so an item that only a group allowed may then be denied. -/
+/-- More grants never take access away: a viewer with more site permissions
+(`bypass group access` among them), site roles (and so more outsider and
+insider group roles) or individual group roles is allowed whatever they were
+allowed. -/
 theorem more_grants_never_deny (f f' : AccessFacts) (more : MoreGrants f f')
     (allowed : (decide_item_access f).allowed = true) :
-    (decide_item_access f').allowed = true
-    ∨ ((decide_item_access f).step = .GroupAllow
-        ∧ has_permission f.viewer BYPASS_GROUP_ACCESS = false
-        ∧ has_permission f'.viewer BYPASS_GROUP_ACCESS = true) := by
+    (decide_item_access f').allowed = true := by
   have m := more
-  -- Once `f` passes steps 1 to 3, so does `f'`; if the fast path then
-  -- allows `f'`, it is allowed.
+  -- Once `f` passes steps 1 to 3, `f'` passes steps 1 and 2 and group rules
+  -- either allow it or pass it on; if the fast path then allows `f'`, it is
+  -- allowed.
   have past_groups : step_bypass f = none → step_stage f = none → step_groups f = none →
-      (step_published f' = none → (decide_item_access f').allowed = true) →
+      (step_groups f' = none → step_published f' = none → (decide_item_access f').allowed = true) →
       (decide_item_access f').allowed = true := by
     intro hb hs hg k
-    cases hp' : step_published f'
-    · exact k hp'
-    · rename_i d'
-      have : decide_item_access f' = d' := by
-        rw [decide_eq, m.bypass_eq, hb, m.stage_eq, hs, m.groups_none hg, hp']
-      rw [this, (step_published_some hp').1]; rfl
+    rcases m.groups_none hg with hg' | hg'
+    · cases hp' : step_published f'
+      · exact k hg' hp'
+      · rename_i d'
+        have : decide_item_access f' = d' := by
+          rw [decide_eq, m.bypass_eq, hb, m.stage_eq, hs, hg', hp']
+        rw [this, (step_published_some hp').1]; rfl
+    · have : decide_item_access f' = allow .GroupAllow := by
+        rw [decide_eq, m.bypass_eq, hb, m.stage_eq, hs, hg']
+      rw [this]; rfl
   rcases decide_cases f with h | ⟨hb, h⟩ | ⟨hb, hs, h⟩ | ⟨hb, hs, hg, h⟩ | ⟨hb, hs, hg, hp, h⟩ | ⟨hb, hs, hg, hp, hpl, h⟩
-  · left
-    have : decide_item_access f' = decide_item_access f := by rw [decide_eq f', m.bypass_eq, h]
+  · have : decide_item_access f' = decide_item_access f := by rw [decide_eq f', m.bypass_eq, h]
     rw [this]; exact allowed
   · rcases step_stage_some h with hd | hd <;> rw [hd] at allowed <;> cases allowed
-  · rcases step_groups_some h with hd | ⟨hd, hgd⟩ | ⟨hd, _⟩
+  · rcases step_groups_some h with hd | ⟨hd, _⟩ | ⟨hd, _⟩
     · rw [hd] at allowed; cases allowed
-    · have hbf : bypasses_groups f.viewer = false := by
-        cases hbf : bypasses_groups f.viewer
-        · rfl
-        · rw [group_decision_of_bypass hbf] at hgd; cases hgd
-      cases hbf' : bypasses_groups f'.viewer
-      · left
-        have hgd' := (m.group_decision_mono (by rw [hbf, hbf'])).1 hgd
-        have hsg' : step_groups f' = some (allow .GroupAllow) := by
-          unfold step_groups
-          split
-          · rename_i hu
-            simp only [Bool.and_eq_true, Bool.not_eq_true'] at hu
-            have : group_decision f' = .Deny := by
-              unfold group_decision
-              cases hfg : f'.groups
-              · simp [hu.2]
-              · simp [hfg, GroupAccessFacts.is_unreadable] at hu
-            rw [this] at hgd'; cases hgd'
-          · rw [hgd']
-        have : decide_item_access f' = allow .GroupAllow := by
-          rw [decide_eq, m.bypass_eq, hb, m.stage_eq, hs, hsg']
-        rw [this]; rfl
-      · right
-        simp only [bypasses_groups, Bool.or_eq_false_iff, Bool.or_eq_true, m.admin,
-          m.background] at hbf hbf'
-        refine ⟨by rw [hd]; rfl, hbf.2, ?_⟩
-        rcases hbf' with (h1 | h1) | h1
-        · rw [hbf.1.1] at h1; cases h1
-        · rw [hbf.1.2] at h1; cases h1
-        · exact h1
+    · have hsg' := m.groups_allow (by rw [h, hd])
+      have : decide_item_access f' = allow .GroupAllow := by
+        rw [decide_eq, m.bypass_eq, hb, m.stage_eq, hs, hsg']
+      rw [this]; rfl
     · rw [hd] at allowed; cases allowed
-  · left
+  · refine past_groups hb hs hg fun _ hp' => ?_
+    rw [m.published_mono h] at hp'; cases hp'
+  · refine past_groups hb hs hg fun hg' hp' => ?_
     have : decide_item_access f' = decide_item_access f := by
-      rw [decide_eq f', m.bypass_eq, hb, m.stage_eq, hs, m.groups_none hg, m.published_mono h]
+      rw [decide_eq f', m.bypass_eq, hb, m.stage_eq, hs, hg', hp', m.plugins_eq, h]
     rw [this]; exact allowed
-  · left
-    refine past_groups hb hs hg fun hp' => ?_
-    have : decide_item_access f' = decide_item_access f := by
-      rw [decide_eq f', m.bypass_eq, hb, m.stage_eq, hs, m.groups_none hg, hp', m.plugins_eq, h]
-    rw [this]; exact allowed
-  · left
-    refine past_groups hb hs hg fun hp' => ?_
+  · refine past_groups hb hs hg fun hg' hp' => ?_
     have : decide_item_access f' = step_roles f' := by
-      rw [decide_eq f', m.bypass_eq, hb, m.stage_eq, hs, m.groups_none hg, hp', m.plugins_eq, hpl]
+      rw [decide_eq f', m.bypass_eq, hb, m.stage_eq, hs, hg', hp', m.plugins_eq, hpl]
     rw [this]; rw [h] at allowed; exact m.roles_mono allowed
 
-/-- The exception in `more_grants_never_deny` is real: gaining `bypass group access` can take away a view that only a group allowed. -/
-theorem bypass_group_access_can_deny :
-    ∃ f f', MoreGrants f f' ∧ (decide_item_access f).allowed = true
-      ∧ (decide_item_access f').allowed = false := by
-  let club : GroupTypeFacts :=
-    { machine_name := "club", «private» := false, governs := ["view"],
-      roles := [{ name := "visitor", scope := .Outsider, site_roles := [AUTHENTICATED_ROLE],
-                  admin := false, permissions := ["view content"] }] }
-  let g : GroupStanding := { group_type := club, standing := ⟨.NotMember, []⟩ }
+/-- A club type whose outsider role grants `view content` and which has no
+insider role. -/
+def outsider_club : GroupTypeFacts :=
+  { machine_name := "club", «private» := false, governs := ["view"],
+    roles := [{ name := "visitor", scope := .Outsider, site_roles := [AUTHENTICATED_ROLE],
+                admin := false, permissions := ["view content"] }] }
+
+/-- `MoreGrants` keeps each membership as it is: raising one to `Active` is
+not a grant the rule is monotone in. An outsider of a club whose outsider
+role grants `view content` and whose insider role grants nothing sees a
+page in it, and loses it on becoming an active member. (This holds before
+and after B480: the insider and outsider roles of a type are configured
+independently.) -/
+theorem active_membership_can_deny :
+    ∃ f : AccessFacts,
+      f.groups = .Read none ⟨.NotMember, []⟩ true [⟨outsider_club, ⟨.NotMember, []⟩⟩]
+      ∧ (decide_item_access f).allowed = true
+      ∧ (decide_item_access { f with groups := (.Read none ⟨.NotMember, []⟩ true
+          [⟨outsider_club, ⟨.Active, []⟩⟩]) }).allowed = false := by
   let f : AccessFacts :=
     { operation := "view",
       viewer := { id := "u", authenticated := true, admin := false, background := false,
                   permissions := [], site_roles := [] },
       item := { id := "i", item_type := "page", author_id := "a", published := true },
       stage := .Found "live" .Public,
-      groups := .Read none ⟨.NotMember, []⟩ true [g],
+      groups := .Read none ⟨.NotMember, []⟩ true [⟨outsider_club, ⟨.NotMember, []⟩⟩],
       plugins := [] }
-  let f' : AccessFacts :=
-    { f with viewer := { f.viewer with permissions := [BYPASS_GROUP_ACCESS] } }
-  refine ⟨f, f', ?_, by decide, by decide⟩
-  exact { operation := rfl, item := rfl, stage := rfl, plugins := rfl, id := rfl,
-          authenticated := rfl, admin := rfl, background := rfl,
-          permissions := by simp [f], site_roles := by simp [f],
-          groups := ⟨rfl, ⟨rfl, by simp⟩, rfl, .cons ⟨rfl, ⟨rfl, by simp [g]⟩⟩ .nil⟩ }
+  exact ⟨f, rfl, by decide, by decide⟩
 
 end Trovato.Access
