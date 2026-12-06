@@ -28,6 +28,11 @@ A plain glossary of Trovato's own terms.
 | Queue | A durable list of jobs waiting to be processed. |
 | Theme | The set of templates and assets that render a site's pages. |
 | Filter | A text format sanitizer that strips or escapes unsafe markup before rendering stored text as HTML. |
+| Spread | How a gather's results are laid out, such as a list, grid, table or carousel, with its own settings. See [display.md](display.md). |
+| Lens | How one item is seen in a context, such as `full`, `summary` or `card`: which fields, through which looks, in which layout. Configured per item type. |
+| Look | How one field value is shown, such as a date as relative time or a link as a button. Each field type has its looks. |
+| Image set | Several widths and formats of one image, built on image styles, drawn as a `<picture>` with `srcset`. |
+| Display plan | The pure step that decides what of a gather's rows and an item's fields reaches a template, ordered, visible to the viewer and sanitized. |
 
 ## Naming Convention Notes
 

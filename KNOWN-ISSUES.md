@@ -318,6 +318,31 @@ background mail would need is therefore already in place and tested
 (`crates/kernel/tests/plugin_mail_rate_limit_test.rs`); enabling the delivery is
 BL-72 in [docs/BACKLOG.md](docs/BACKLOG.md).
 
+### The display layer is not built
+
+Gathers render as a table, a fixed list or a raw fallback table, and items as
+one field dump; nothing shows an item as a card or a slide, and nothing lets a
+site builder choose. [docs/design/display.md](docs/design/display.md) designs
+the layer (spreads, lenses, looks) and says which run fixes each of these:
+
+- A gather in `grid` format, or a custom format with no template of its own,
+  shows a raw table of row keys: `templates/gather/query.html` prints a
+  `content` variable nothing provides, so rendering fails and falls back.
+  `trovato_media`'s grid gather hits it. Fixed by B478e.
+- The gather builder offers "Unformatted", which the display cannot parse, so
+  saving a gather with it fails. Fixed by B478e.
+- A gather's `header` and `footer` are stored and never printed. Fixed by B478e.
+- A gather's pager `style` (`full`, `mini`, `infinite`) is stored and never
+  read. Fixed by B478e.
+- An item page lists fields in alphabetical order of their machine names, not
+  in the item type's field order. Fixed by B478c.
+- A plugin's `tap_item_view` answer that is a string of HTML reaches the page
+  unsanitized. Fixed by B478c.
+- The `responsive_image` filter points its AVIF and WebP sources at files that
+  are never made; a derivative's content type is guessed from the original's
+  extension; derivatives are never refreshed after a style changes; and the
+  image styles admin page does not exist (BL-115). Fixed by B478h.
+
 ## Contract and versioning
 
 ### The frozen plugin contract is enforced by policy, not by tooling
