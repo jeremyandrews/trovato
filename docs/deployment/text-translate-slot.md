@@ -35,8 +35,11 @@ limits. A plugin may not declare the `db` or `mail` host interface.
 Item text leaves the site when an editor presses the button: to the AI provider
 the site is configured with, or to the vendor behind the chosen plugin. Only the
 text the editor may see is sent (an item they may not view is never sent, and a
-field the field access rules hide from them is left out). Leave the AI provider
-unconfigured, or remove `use ai` from editor roles, to turn the action off.
+field the field access rules hide from them is left out). With the built in provider, leave the AI
+provider unconfigured, or remove `use ai` from editor roles, to turn the action
+off. With a plugin chosen, those do not apply (the plugin is not the AI
+provider): remove `translate content` from the roles that should not send text
+out, or set `SLOT_TEXT_TRANSLATE` back to `builtin`.
 
 ## Requests and limits
 
