@@ -360,7 +360,7 @@ mod tests {
 
     #[test]
     fn string_may_contain_the_delimiters() {
-        assert_eq!(unserialize(b"s:5:\"a\";b\"c\";").unwrap(), s("a\";b\"c"));
+        assert_eq!(unserialize(b"s:6:\"a\";b\"c\";").unwrap(), s("a\";b\"c"));
     }
 
     #[test]
