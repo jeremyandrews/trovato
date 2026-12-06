@@ -309,7 +309,7 @@ fn creating_an_item_with_a_schedule_stores_it_and_sets_the_timer() {
         // accepts that default unless the submission actually carries it).
         let body = format!(
             "{}&title=New+via+add+form&body=x&_status_rendered=1&\
-             schedule_publish_on=2027-06-15T12%3A00",
+             schedule_publish_on=2037-06-15T12%3A00",
             form_tokens(&html)
         );
         let (status, text) = post_form(app, &cookies, &add_path, body).await;
@@ -338,8 +338,8 @@ fn creating_an_item_with_a_schedule_stores_it_and_sets_the_timer() {
         });
         assert_eq!(item_status(app, id).await, 0);
 
-        // 2027-06-15 12:00 UTC: this editor's zone is UTC, no conversion.
-        let expected: i64 = 1_813_060_800;
+        // 2037-06-15 12:00 UTC: this editor's zone is UTC, no conversion.
+        let expected: i64 = 2_128_680_000;
         assert_eq!(
             stored_fields(app, id).await["field_publish_on"],
             json!(expected)
@@ -353,8 +353,8 @@ fn creating_an_item_with_a_schedule_stores_it_and_sets_the_timer() {
 fn the_edit_form_shows_the_stored_schedule_in_the_viewers_zone() {
     run(|app| async move {
         let (uid, cookies) = editor(app, "b326reopen", "Europe/Rome").await;
-        // 2027-06-15 12:00 Europe/Rome (CEST, UTC+2) is 2027-06-15 10:00 UTC.
-        let publish_at: i64 = 1_813_053_600;
+        // 2037-06-15 12:00 Europe/Rome (CEST, UTC+2) is 2037-06-15 10:00 UTC.
+        let publish_at: i64 = 2_128_672_800;
         let id = seed_page(
             app,
             uid,
@@ -366,7 +366,7 @@ fn the_edit_form_shows_the_stored_schedule_in_the_viewers_zone() {
         let html = get_page(app, &cookies, &format!("/item/{id}/edit")).await;
         assert_eq!(
             input_value(&html, "schedule_publish_on").as_deref(),
-            Some("2027-06-15T12:00"),
+            Some("2037-06-15T12:00"),
             "the stored UTC instant must read back in the viewer's own zone: {html}"
         );
         assert!(
@@ -389,7 +389,7 @@ fn the_admin_content_form_prefills_and_saves_the_schedule_too() {
             app,
             uid,
             0,
-            json!({"body": "x", "field_publish_on": 1_813_053_600_i64}),
+            json!({"body": "x", "field_publish_on": 2_128_672_800_i64}),
         )
         .await;
 
@@ -397,19 +397,19 @@ fn the_admin_content_form_prefills_and_saves_the_schedule_too() {
         let html = get_page(app, &cookies, &edit_path).await;
         assert_eq!(
             input_value(&html, "schedule_publish_on").as_deref(),
-            Some("2027-06-15T12:00"),
+            Some("2037-06-15T12:00"),
             "the admin content form must prefill the stored schedule too: {html}"
         );
 
-        // 2027-12-15 12:00 CET (UTC+1) == 2027-12-15 11:00 UTC.
+        // 2037-12-15 12:00 CET (UTC+1) == 2037-12-15 11:00 UTC.
         let body = format!(
-            "{}&title=Schedule+probe&body=x&schedule_publish_on=2027-12-15T12%3A00",
+            "{}&title=Schedule+probe&body=x&schedule_publish_on=2037-12-15T12%3A00",
             form_tokens(&html)
         );
         let (status, text) = post_form(app, &cookies, &edit_path, body).await;
         assert!(!status.is_server_error(), "{status}: {text}");
 
-        let expected: i64 = 1_828_868_400;
+        let expected: i64 = 2_144_487_600;
         assert_eq!(
             stored_fields(app, id).await["field_publish_on"],
             json!(expected)
@@ -435,7 +435,7 @@ fn a_save_in_europe_rome_stores_utc_seconds_and_sets_the_timer() {
         // No `status`: the item stays unpublished, as seeded, the only state
         // a publish date can usefully arm a timer from.
         let body = format!(
-            "{}&title=Schedule+probe&body=x&schedule_publish_on=2027-06-15T12%3A00",
+            "{}&title=Schedule+probe&body=x&schedule_publish_on=2037-06-15T12%3A00",
             form_tokens(&html)
         );
         let (status, text) = post_form(app, &cookies, &edit_path, body).await;
@@ -444,8 +444,8 @@ fn a_save_in_europe_rome_stores_utc_seconds_and_sets_the_timer() {
             "a saved form lands on the item: {status}: {text}"
         );
 
-        // 2027-06-15 12:00 CEST (UTC+2) == 2027-06-15 10:00 UTC.
-        let expected: i64 = 1_813_053_600;
+        // 2037-06-15 12:00 CEST (UTC+2) == 2037-06-15 10:00 UTC.
+        let expected: i64 = 2_128_672_800;
         assert_eq!(
             stored_fields(app, id).await["field_publish_on"],
             json!(expected)
@@ -475,7 +475,7 @@ fn a_save_in_europe_rome_stores_an_unpublish_and_sets_its_timer() {
         // future unpublish instead.
         let body = format!(
             "{}&title=Schedule+probe&body=x&status=1&_status_rendered=1&\
-             schedule_unpublish_on=2027-09-15T12%3A00",
+             schedule_unpublish_on=2037-09-15T12%3A00",
             form_tokens(&html)
         );
         let (status, text) = post_form(app, &cookies, &edit_path, body).await;
@@ -484,8 +484,8 @@ fn a_save_in_europe_rome_stores_an_unpublish_and_sets_its_timer() {
             "a saved form lands on the item: {status}: {text}"
         );
 
-        // 2027-09-15 12:00 CEST (UTC+2) == 2027-09-15 10:00 UTC.
-        let expected: i64 = 1_821_002_400;
+        // 2037-09-15 12:00 CEST (UTC+2) == 2037-09-15 10:00 UTC.
+        let expected: i64 = 2_136_621_600;
         assert_eq!(
             stored_fields(app, id).await["field_unpublish_on"],
             json!(expected)
@@ -956,6 +956,25 @@ fn the_json_item_api_refuses_a_schedule_change_without_the_permission() {
             stored_fields(app, id).await["field_publish_on"],
             json!(future),
             "a refused save must not write"
+        );
+
+        // Leaving the stored date out of the body would drop it (and its
+        // timer), which is a change too, and is refused the same way.
+        let page = get_page(app, &cookies, &edit_path).await;
+        let csrf = input_value(&page, "_token").unwrap();
+        let (status, text) = post_json(
+            app,
+            &cookies,
+            &edit_path,
+            &csrf,
+            json!({"title": "Schedule probe", "fields": {"body": "x"}}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{text}");
+        assert_eq!(
+            stored_fields(app, id).await["field_publish_on"],
+            json!(future),
+            "an omitted date must not be dropped by a client without the permission"
         );
 
         // Saving the item's other fields, resending the same unchanged

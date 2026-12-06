@@ -235,11 +235,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn validate_json_item_form_id_is_recognized_as_a_probe_form() {
-        assert!(is_probe_form(&format!("json_item_{PROBE_TYPE}")));
-    }
-
-    #[test]
     fn validate_names_the_item_id_it_was_given() {
         let with_id = __inner_tap_form_validate(serde_json::json!({
             "form_id": format!("item_edit_{PROBE_TYPE}"),

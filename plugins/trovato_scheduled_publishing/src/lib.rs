@@ -417,18 +417,11 @@ pub fn tap_timer(input: TimerInput) -> serde_json::Value {
 const IN_PUBLISH: &str = "schedule_publish_on";
 const IN_UNPUBLISH: &str = "schedule_unpublish_on";
 
-/// Whether `form_id` is an item add or edit form, for any content type:
-/// `Some(true)` edit, `Some(false)` add, `None` anything else (including the
-/// JSON item API's synthetic `json_item_{type}`, checked separately where it
-/// applies).
-fn item_form_kind(form_id: &str) -> Option<bool> {
-    if form_id.starts_with("item_edit_") {
-        Some(true)
-    } else if form_id.starts_with("item_add_") {
-        Some(false)
-    } else {
-        None
-    }
+/// Whether `form_id` is an item add or edit form, for any content type (not
+/// the JSON item API's synthetic `json_item_{type}`, checked separately where
+/// it applies).
+fn is_item_form(form_id: &str) -> bool {
+    form_id.starts_with("item_edit_") || form_id.starts_with("item_add_")
 }
 
 /// A loose but sufficient UUID shape check: the hyphens at the fixed
@@ -519,12 +512,16 @@ fn viewer_zone() -> String {
 }
 
 /// `secs` (Unix seconds) as a `datetime-local` value in `zone`, the shape
-/// the input re-reads, `YYYY-MM-DDTHH:MM`. `None` on a host error: the SQL is
+/// the input re-reads, `YYYY-MM-DDTHH:MM`, or with `:SS` appended when the
+/// instant has nonzero seconds (a date set through the JSON item API), so a
+/// resave of the form keeps it exactly. `None` on a host error: the SQL is
 /// fixed and `secs` always ours, so this should not happen, but a form that
 /// cannot prefill a value shows it empty rather than refusing to render.
 fn utc_to_local(secs: i64, zone: &str) -> Option<String> {
     let json = host::query_raw(
-        "SELECT to_char(to_timestamp($1) AT TIME ZONE $2, 'YYYY-MM-DD\"T\"HH24:MI') AS local",
+        "SELECT to_char(t, 'YYYY-MM-DD\"T\"HH24:MI' || CASE WHEN date_part('second', t) = 0 \
+         THEN '' ELSE ':SS' END) AS local \
+         FROM (SELECT to_timestamp($1) AT TIME ZONE $2 AS t) AS x",
         &[serde_json::json!(secs), serde_json::json!(zone)],
     )
     .ok()?;
@@ -679,6 +676,16 @@ fn is_change(resolved: &Resolved, stored: Option<i64>) -> bool {
         Resolved::At(v) => Some(*v) != stored,
         Resolved::Clear => stored.is_some(),
         Resolved::Gap | Resolved::Unreadable => true,
+    }
+}
+
+/// [`is_change`] for a JSON item API write by a client without the permission:
+/// the body replaces `fields`, so leaving a stored date out removes it, which
+/// is a change too.
+fn is_json_write_change(resolved: &Resolved, stored: Option<i64>) -> bool {
+    match resolved {
+        Resolved::Unset => stored.is_some(),
+        other => is_change(other, stored),
     }
 }
 
@@ -838,6 +845,12 @@ fn schedule_fieldset(
     // form and the admin content form's own macro, which does the same
     // merge from its own `hint` parameter.
     let field = |label: &str, default: Option<i64>, weight: i32| {
+        let local = default
+            .and_then(|s| utc_to_local(s, zone))
+            .unwrap_or_default();
+        // A value with seconds needs a one second step, or a browser refuses
+        // to submit it as a step mismatch.
+        let step = if local.len() > 16 { "1" } else { "60" };
         serde_json::json!({
             "type": "input",
             "input_type": "datetime-local",
@@ -851,8 +864,8 @@ fn schedule_fieldset(
             "description": format!(
                 "Read and saved in your account's time zone, {zone}. Leave empty for none."
             ),
-            "default_value": default.and_then(|s| utc_to_local(s, zone)).unwrap_or_default(),
-            "attributes": {"step": "60"},
+            "default_value": local,
+            "attributes": {"step": step},
             "weight": weight,
         })
     };
@@ -914,7 +927,7 @@ pub fn tap_form_alter(mut form: serde_json::Value) -> serde_json::Value {
         .and_then(|v| v.as_str())
         .unwrap_or_default()
         .to_string();
-    if item_form_kind(&form_id).is_none() || !host::current_user_has_permission(PERM) {
+    if !is_item_form(&form_id) || !host::current_user_has_permission(PERM) {
         return form;
     }
     let action = form
@@ -964,7 +977,7 @@ pub fn tap_form_validate(input: serde_json::Value) -> serde_json::Value {
         .and_then(|v| v.as_str())
         .unwrap_or_default();
     let is_json = form_id.starts_with("json_item_");
-    if !is_json && item_form_kind(form_id).is_none() {
+    if !is_json && !is_item_form(form_id) {
         return serde_json::json!({});
     }
     // On the form path only a holder of the permission sees the group at
@@ -985,14 +998,18 @@ pub fn tap_form_validate(input: serde_json::Value) -> serde_json::Value {
     let values = input.get("values").cloned().unwrap_or_default();
     let raw_publish = values.get(publish_key).cloned();
     let raw_unpublish = values.get(unpublish_key).cloned();
-    if raw_publish.is_none() && raw_unpublish.is_none() {
+    let item_id = input.get("item_id").and_then(|v| v.as_str());
+    // A JSON update replaces `fields`, so a body that omits a stored date
+    // drops it (and its timer): for a client without the permission that is
+    // a change like any other, and needs the stored value read.
+    let restricted = is_json && !host::current_user_has_permission(PERM);
+    let restricted_update = restricted && item_id.is_some();
+    if raw_publish.is_none() && raw_unpublish.is_none() && !restricted_update {
         // Neither key was posted: nothing to check, and no need for the
         // item read below on what is, for most saves of most content types,
         // every single one.
         return serde_json::json!({});
     }
-
-    let item_id = input.get("item_id").and_then(|v| v.as_str());
     let existing = item_id.and_then(read_item);
     let current_status = existing.as_ref().map_or(0, |(_, status)| *status);
     let stored_publish = existing
@@ -1017,13 +1034,13 @@ pub fn tap_form_validate(input: serde_json::Value) -> serde_json::Value {
     // clearing a date that was never set) is not a change, so round-
     // tripping the whole `fields` object this API's own contract asks for
     // never refuses a client that never touches the schedule.
-    if is_json && !host::current_user_has_permission(PERM) {
+    if restricted {
         let out: Vec<serde_json::Value> = [
             (Which::Publish, &publish, stored_publish),
             (Which::Unpublish, &unpublish, stored_unpublish),
         ]
         .into_iter()
-        .filter(|(_, resolved, stored)| is_change(resolved, *stored))
+        .filter(|(_, resolved, stored)| is_json_write_change(resolved, *stored))
         .map(|(which, _, _)| {
             serde_json::json!({
                 "field": error_field(is_json, which),
@@ -1119,7 +1136,7 @@ pub fn tap_form_submit(input: serde_json::Value) -> serde_json::Value {
         .get("form_id")
         .and_then(|v| v.as_str())
         .unwrap_or_default();
-    if item_form_kind(form_id).is_none() || !host::current_user_has_permission(PERM) {
+    if !is_item_form(form_id) || !host::current_user_has_permission(PERM) {
         return serde_json::json!({});
     }
     let Some(item_id) = input.get("item_id").and_then(|v| v.as_str()) else {
@@ -1138,6 +1155,14 @@ pub fn tap_form_submit(input: serde_json::Value) -> serde_json::Value {
     let Some((mut fields, _status)) = read_item(item_id) else {
         return serde_json::json!({});
     };
+    // Nothing to write when the form carries what is already stored (every
+    // save of an item with empty or unchanged inputs): skip the second item
+    // update, with its revision, cache and timer work.
+    if !is_change(&publish, item_date(&fields, "field_publish_on"))
+        && !is_change(&unpublish, item_date(&fields, "field_unpublish_on"))
+    {
+        return serde_json::json!({});
+    }
     apply_resolved(&mut fields, "field_publish_on", &publish);
     apply_resolved(&mut fields, "field_unpublish_on", &unpublish);
 
@@ -1196,12 +1221,20 @@ mod tests {
     // =========================================================================
 
     #[test]
-    fn item_form_kind_recognizes_add_and_edit_of_any_type() {
-        assert_eq!(item_form_kind("item_add_blog"), Some(false));
-        assert_eq!(item_form_kind("item_edit_page"), Some(true));
-        assert_eq!(item_form_kind("item_edit_blog_post"), Some(true));
-        assert_eq!(item_form_kind("user_profile_form"), None);
-        assert_eq!(item_form_kind("json_item_blog"), None);
+    fn a_json_write_that_omits_a_stored_date_is_a_change() {
+        assert!(is_json_write_change(&Resolved::Unset, Some(5)));
+        assert!(!is_json_write_change(&Resolved::Unset, None));
+        assert!(!is_json_write_change(&Resolved::At(5), Some(5)));
+        assert!(is_json_write_change(&Resolved::Clear, Some(5)));
+    }
+
+    #[test]
+    fn is_item_form_recognizes_add_and_edit_of_any_type() {
+        assert!(is_item_form("item_add_blog"));
+        assert!(is_item_form("item_edit_page"));
+        assert!(is_item_form("item_edit_blog_post"));
+        assert!(!is_item_form("user_profile_form"));
+        assert!(!is_item_form("json_item_blog"));
     }
 
     #[test]
