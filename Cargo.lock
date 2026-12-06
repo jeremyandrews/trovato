@@ -5935,7 +5935,7 @@ dependencies = [
 
 [[package]]
 name = "test_user_export"
-version = "0.106.0"
+version = "0.107.0"
 dependencies = [
  "serde_json",
  "trovato-sdk",
@@ -5943,7 +5943,7 @@ dependencies = [
 
 [[package]]
 name = "test_user_export_bad"
-version = "0.106.0"
+version = "0.107.0"
 dependencies = [
  "serde_json",
  "trovato-sdk",
