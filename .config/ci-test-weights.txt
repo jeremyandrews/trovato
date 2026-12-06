@@ -68,6 +68,7 @@ trovato-kernel::admin_anatomy_test 5.1
 trovato-kernel::admin_dashboard_test 5.0
 trovato-kernel::admin_forms_test 6.4
 trovato-kernel::admin_i18n_test 9.6
+trovato-kernel::admin_media_config_test 8.0
 trovato-kernel::admin_list_filters_test 3.4
 trovato-kernel::admin_lists_people_test 5.1
 trovato-kernel::admin_lists_scan_test 3.7
@@ -191,6 +192,7 @@ trovato-kernel::group_test 7.5
 trovato-kernel::i18n_plural_catalogue_test 3.1
 trovato-kernel::import_delete_test 16.5
 trovato-kernel::import_security_events_test 7.6
+trovato-kernel::image_metadata_test 12.0
 trovato-kernel::import_test 17.1
 trovato-kernel::integration_test 13.7
 trovato-kernel::interface_text_guard_test 0.4
