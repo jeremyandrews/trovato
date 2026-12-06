@@ -9,7 +9,10 @@ all of this is a set of Tera templates that a theme can override.
 
 For the theme system itself (choosing a theme, settings, per blog stylesheets)
 see [themes.md](themes.md). This document covers the template engine, the render
-tree, the variables a template receives, and the Form API.
+tree, the variables a template receives, and the Form API. How items, fields and
+gather results are to be shown (spreads, lenses, looks and the display plan
+that replaces the field dump and the teaser code) is designed in
+[display.md](display.md).
 
 ---
 
@@ -318,6 +321,9 @@ front page has no trail. The kernel's `page.html` links every crumb but the
 last and marks the last `aria-current="page"`.
 
 ### Plugin Output on the Item Template
+
+A string answer from `tap_item_view` reaches the page unsanitized today; the
+display layer sanitizes it ([display.md](display.md#3-lenses)).
 
 An item template gets two strings of rendered HTML:
 

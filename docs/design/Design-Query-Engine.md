@@ -66,7 +66,8 @@ The `display` holds the `format` (`table`, `list`, `grid` or a custom
 template name), `items_per_page` (the site's setting when absent), the pager
 (`enabled`, `style`, `show_count`, `zero_based`), `empty_text`, `header`,
 `footer`, a `canonical_url`, route aliases such as `/topics/{slug}`, and an
-optional RSS and Atom `feed`.
+optional RSS and Atom `feed`. The display layer replaces `format` with a
+spread and a row lens or row fields ([display.md](display.md#4-spreads)).
 
 ## Building the query
 
@@ -155,6 +156,8 @@ A viewer reaches a stored gather in these places:
   render HTML. The renderer picks the first template that exists of
   `gather/query--{query_id}.html`, `gather/query--{format}.html` and
   `gather/query.html`, and falls back to plain HTML when the theme has none.
+  How rows are to be laid out and drawn, and the bugs in this path today, are
+  in [display.md](display.md).
 - `/api/v1/query/{query_id}/execute` returns JSON, `/api/v1/queries` lists the
   gathers the caller may run, and `POST /api/v1/gather/query` runs an unsaved
   definition for an administrator.
