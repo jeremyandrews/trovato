@@ -326,6 +326,57 @@ when the plan reads it.
 
 No plugin adds a setting kind before 1.0.
 
+### Where it is (B478b)
+
+The schema is `crates/kernel/src/settings_schema/`:
+
+- `kind.rs`: `FieldKind`, the kinds above, and `RawField`, the one TOML
+  reader. The page builder's eleven kinds moved here unchanged in name, keys
+  and serialized shape; `content::page_builder_components::schema` re-exports
+  them. A component or page root file is read with `Surface::PageBuilder`,
+  which refuses the display kinds with the message it always gave for an
+  unknown type, because the editor has no control for them yet. A
+  `responsive` setting names its inner kind with `of` and takes that kind's
+  keys beside it (`type = "responsive"`, `of = "integer"`, `min = 1`).
+- `validate.rs`: `check_value`, the one value check, which the page builder's
+  save check and `SettingsSchema` both call, and `check_shape`, the exact
+  object shapes (an image's `src`, `alt` and `decorative` and nothing else)
+  that only display settings require, since stored pages may carry keys an
+  older editor wrote. `ValidationContext` carries the theme's tokens, the
+  row's item type fields, the field type a look draws, and the lens, look and
+  image set registries; a registry that does not exist yet (`None`) accepts
+  any well formed name.
+- `constraint.rs`: `requires` (also written `implies`), `forces`, `excludes`,
+  `min_le_max` and `requires_one_of`, as data.
+- `mod.rs`: `SettingsSchema`. `new` refuses a schema whose defaults fail
+  their kinds or constraints, naming the setting; `validate` is strict on
+  write and returns the settings with defaults filled in; `read` is lenient
+  and logs each replacement once; `resolve_responsive` folds a breakpoint the
+  theme does not declare into the next smaller one; `resolve_heading_level`
+  makes a display's heading level relative.
+- `form.rs`: `build_form` and `values_from_post` on the Form API, inputs
+  named by path (`per_row.md`, `items.0.title`, `hero.alt`) so `form_errors`
+  places each refusal beside its control. A value for a breakpoint the theme
+  does not declare rides through the form as a hidden input. `render_and_submit`
+  is the test helper that renders a schema's form and posts it as a browser
+  would.
+
+The theme declarations the token kinds read are `crates/kernel/src/theme/tokens.rs`:
+`[breakpoints]` (`sm`, `md`, `lg`, `xl`, widths in pixels, any subset),
+`[gap_scale]` (rem per gap token) and `color_tokens` (names beside `text`,
+`surface`, `accent` and `muted`) in `theme.toml`, all optional, inherited
+along `base`. The gap token names are fixed for every theme, so a default
+that names one is valid in every theme; `static/css/base.css` defines
+`--gap-none` to `--gap-xl` as the stock widths times `--space-scale`.
+
+Two departures from the text above. The aspect ratio list is the table's
+eight values, a superset of the six the B478b prompt named. A display
+setting's `heading_level` is an offset only through `resolve_heading_level`,
+which the display plan (B478c) calls; the value stored is still 2 to 6, so
+one kind serves both page builder components (absolute) and displays
+(relative). Translatable display strings belong to the configuration
+entities that store them (B478c onward), not to the schema.
+
 ---
 
 ## 2. Looks

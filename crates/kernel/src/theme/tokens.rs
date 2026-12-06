@@ -120,7 +120,10 @@ impl Default for ThemeTokens {
                 .zip(STOCK_GAPS_REM)
                 .map(|(name, rem)| ((*name).to_string(), rem))
                 .collect(),
-            colors: STOCK_COLOR_TOKENS.iter().map(|c| (*c).to_string()).collect(),
+            colors: STOCK_COLOR_TOKENS
+                .iter()
+                .map(|c| (*c).to_string())
+                .collect(),
         }
     }
 }
@@ -250,7 +253,9 @@ impl ManifestTokens {
                 }
             }
             if tokens.gaps.windows(2).any(|w| w[1].1 < w[0].1) {
-                return Err("[gap_scale] each gap must be at least as wide as the one before".into());
+                return Err(
+                    "[gap_scale] each gap must be at least as wide as the one before".into(),
+                );
             }
         }
         if let Some(colors) = &self.color_tokens {

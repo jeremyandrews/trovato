@@ -613,7 +613,9 @@ impl RawField {
                 let ms = |v: Option<f64>, key: &str, fallback: u64| -> Result<u64> {
                     match v {
                         None => Ok(fallback),
-                        Some(v) if v.fract() == 0.0 && (0.0..=MAX_DURATION_MS as f64).contains(&v) => {
+                        Some(v)
+                            if v.fract() == 0.0 && (0.0..=MAX_DURATION_MS as f64).contains(&v) =>
+                        {
                             Ok(v as u64)
                         }
                         Some(v) => bail!(

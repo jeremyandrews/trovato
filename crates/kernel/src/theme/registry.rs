@@ -567,6 +567,51 @@ light = { page = "oklch(0.98 0.01 230)" }
         std::fs::remove_dir_all(&root).ok();
     }
 
+    /// B478b: `[breakpoints]`, `[gap_scale]` and `color_tokens` parse, a
+    /// child inherits what it does not declare, a theme declaring none has
+    /// the stock tokens, and a bad declaration refuses the theme.
+    #[test]
+    fn a_manifest_declares_display_tokens_and_a_child_inherits_them() {
+        use super::super::tokens::{Breakpoint, ThemeTokens};
+        let root = scratch("b478b_tokens");
+        theme(
+            &root,
+            "lake",
+            "name = \"Lake\"\ncolor_tokens = [\"brand\"]\n[breakpoints]\nsm = 600\nlg = 1100\n\
+             [gap_scale]\nxl = 3\n",
+        );
+        theme(
+            &root,
+            "pond",
+            "name = \"Pond\"\nbase = \"lake\"\ncolor_tokens = [\"reed\"]\n",
+        );
+        theme(
+            &root,
+            "shrinking",
+            "name = \"S\"\n[breakpoints]\nsm = 900\nmd = 700\n",
+        );
+        theme(&root, "plain", "name = \"Plain\"\n");
+        let (themes, refused) = discover_with_refusals(std::slice::from_ref(&root));
+        let get = |name: &str| themes.iter().find(|t| t.machine_name == name).unwrap();
+        let lake = &get("lake").schema.tokens;
+        assert_eq!(
+            lake.breakpoints,
+            vec![(Breakpoint::Sm, 600), (Breakpoint::Lg, 1100)]
+        );
+        assert_eq!(lake.gaps.last().unwrap(), &("xl".to_string(), 3.0));
+        let pond = &get("pond").schema.tokens;
+        assert_eq!(pond.breakpoints, lake.breakpoints, "inherited");
+        assert!(pond.has_color("brand") && pond.has_color("reed"));
+        assert_eq!(get("plain").schema.tokens, ThemeTokens::default());
+        assert!(
+            refused
+                .iter()
+                .any(|(t, r)| t.machine_name == "shrinking" && r.contains("wider")),
+            "{refused:?}"
+        );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
     /// A value outside the kernel enum, more than three structural values or
     /// a default outside its own list refuses the theme with its reason.
     #[test]

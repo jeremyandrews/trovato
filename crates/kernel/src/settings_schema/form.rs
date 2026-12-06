@@ -134,8 +134,8 @@ fn element_for(
         }
         FieldKind::RichText { .. } => FormElement::textarea(8),
         FieldKind::Number { min, max, integer } => {
-            let mut e = FormElement::input("number")
-                .attribute("step", if *integer { "1" } else { "any" });
+            let mut e =
+                FormElement::input("number").attribute("step", if *integer { "1" } else { "any" });
             if let Some(min) = min {
                 e = e.attribute("min", min.to_string());
             }
@@ -354,8 +354,7 @@ fn element_for(
     element.title = Some(title_of(setting));
     element.description = setting.help.clone();
     // A checkbox is never required: unchecked is its value.
-    element.required =
-        setting.required && !optional_choice && !matches!(kind, FieldKind::Boolean);
+    element.required = setting.required && !optional_choice && !matches!(kind, FieldKind::Boolean);
     element
 }
 
@@ -496,7 +495,12 @@ fn decode(kind: &FieldKind, name: &str, posted: &PostedForm, optional_choice: bo
             for i in rows {
                 let mut entry = Map::new();
                 for field in fields {
-                    let value = decode(&field.kind, &format!("{name}.{i}.{}", field.name), posted, false);
+                    let value = decode(
+                        &field.kind,
+                        &format!("{name}.{i}.{}", field.name),
+                        posted,
+                        false,
+                    );
                     // An unticked checkbox alone does not make a row.
                     if !value.is_null() && value != Value::Bool(false) {
                         entry.insert(field.name.clone(), value);
@@ -550,7 +554,11 @@ fn parse_seconds(text: &str) -> Option<u64> {
     {
         return None;
     }
-    let whole: u64 = if whole.is_empty() { 0 } else { whole.parse().ok()? };
+    let whole: u64 = if whole.is_empty() {
+        0
+    } else {
+        whole.parse().ok()?
+    };
     let frac: u64 = format!("{frac:0<3}").parse().ok()?;
     whole.checked_mul(1000)?.checked_add(frac)
 }
@@ -572,9 +580,8 @@ static ATTR_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"([a-zA-Z_:][-a-zA-Z0-9_:.]*)(?:\s*=\s*"([^"]*)")?"#).expect("hard-coded regex")
 });
 #[allow(clippy::expect_used)]
-static OPTION_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"<option\b([^>]*)>"#).expect("hard-coded regex")
-});
+static OPTION_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"<option\b([^>]*)>"#).expect("hard-coded regex"));
 
 /// Undo Tera's HTML escaping of an attribute or text value.
 fn unescape(text: &str) -> String {
@@ -620,8 +627,7 @@ fn controls(html: &str) -> Vec<Control> {
         let Some(Some(name)) = attributes.get("name") else {
             continue;
         };
-        if attributes.contains_key("disabled") || name.starts_with('_') || name == "form_build_id"
-        {
+        if attributes.contains_key("disabled") || name.starts_with('_') || name == "form_build_id" {
             continue;
         }
         let body = body.map_or("", |m| m.as_str());
@@ -659,14 +665,26 @@ fn controls(html: &str) -> Vec<Control> {
                 options: Vec::new(),
             },
             _ => {
-                let ty = attributes.get("type").cloned().flatten().unwrap_or_default();
+                let ty = attributes
+                    .get("type")
+                    .cloned()
+                    .flatten()
+                    .unwrap_or_default();
                 if ty == "submit" {
                     continue;
                 }
                 Control {
                     name: name.clone(),
-                    kind: if ty == "checkbox" { "checkbox" } else { "input" },
-                    value: attributes.get("value").cloned().flatten().unwrap_or_default(),
+                    kind: if ty == "checkbox" {
+                        "checkbox"
+                    } else {
+                        "input"
+                    },
+                    value: attributes
+                        .get("value")
+                        .cloned()
+                        .flatten()
+                        .unwrap_or_default(),
                     checked: attributes.contains_key("checked"),
                     options: Vec::new(),
                 }
@@ -682,10 +700,7 @@ fn controls(html: &str) -> Vec<Control> {
 /// any other control `Some(v)` sets its value (a select's must be one of its
 /// options). A change naming no control, or an option a select lacks, is an
 /// error: a browser could not post it.
-pub fn submission(
-    html: &str,
-    changes: &[(&str, Option<&str>)],
-) -> Result<PostedForm, String> {
+pub fn submission(html: &str, changes: &[(&str, Option<&str>)]) -> Result<PostedForm, String> {
     let mut controls = controls(html);
     for (name, change) in changes {
         let Some(control) = controls.iter_mut().find(|c| c.name == *name) else {
@@ -734,8 +749,18 @@ pub fn render_and_submit(
     current: &Map<String, Value>,
     ctx: &ValidationContext<'_>,
     changes: &[(&str, Option<&str>)],
-) -> anyhow::Result<(String, Result<Map<String, Value>, Vec<SettingError>>, Option<String>)> {
-    let form = build_form(schema, current, ctx, "settings_schema_test", "/admin/settings-test");
+) -> anyhow::Result<(
+    String,
+    Result<Map<String, Value>, Vec<SettingError>>,
+    Option<String>,
+)> {
+    let form = build_form(
+        schema,
+        current,
+        ctx,
+        "settings_schema_test",
+        "/admin/settings-test",
+    );
     let html = engine.render_form(&form)?;
     let posted = submission(&html, changes).map_err(anyhow::Error::msg)?;
     let outcome = values_from_post(schema, &posted, current, ctx);

@@ -51,8 +51,8 @@ impl std::fmt::Display for FieldError {
     }
 }
 
-pub use crate::settings_schema::validate::{is_gather_id, is_safe_url};
 use crate::settings_schema::validate::{Issues, ValidationContext};
+pub use crate::settings_schema::validate::{is_gather_id, is_safe_url};
 
 /// Accumulates errors for one component.
 pub(super) struct Checker<'a> {

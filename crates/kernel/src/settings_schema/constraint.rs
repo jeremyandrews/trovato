@@ -214,7 +214,11 @@ mod tests {
             then: "b".into(),
             value: json!("x"),
         };
-        assert!(excludes.check(&map(json!({ "a": true, "b": "x" }))).is_err());
+        assert!(
+            excludes
+                .check(&map(json!({ "a": true, "b": "x" })))
+                .is_err()
+        );
         assert!(excludes.check(&map(json!({ "a": true, "b": "y" }))).is_ok());
 
         let range = Constraint::MinLeMax {

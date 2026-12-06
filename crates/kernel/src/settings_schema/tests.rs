@@ -268,7 +268,11 @@ fn cases() -> Vec<Case> {
         Case {
             decl: "type = \"text\"\nmax_length = 5\nmin_length = 2",
             valid: vec![json!("abc"), json!("héllo")],
-            invalid: vec![(json!("a"), "at least"), (json!("toolong"), "at most"), (json!(3), "text")],
+            invalid: vec![
+                (json!("a"), "at least"),
+                (json!("toolong"), "at most"),
+                (json!(3), "text"),
+            ],
             default: json!("ok"),
         },
         Case {
@@ -280,7 +284,11 @@ fn cases() -> Vec<Case> {
         Case {
             decl: "type = \"number\"\nmin = 0\nmax = 1",
             valid: vec![json!(0), json!(0.5), json!(1)],
-            invalid: vec![(json!(1.5), "at most"), (json!(-0.1), "at least"), (json!("1"), "number")],
+            invalid: vec![
+                (json!(1.5), "at most"),
+                (json!(-0.1), "at least"),
+                (json!("1"), "number"),
+            ],
             default: json!(0.25),
         },
         Case {
@@ -315,13 +323,20 @@ fn cases() -> Vec<Case> {
         Case {
             decl: "type = \"heading_level\"",
             valid: vec![json!(2), json!(6)],
-            invalid: vec![(json!(1), "2 to 6"), (json!(7), "2 to 6"), (json!("h2"), "2 to 6")],
+            invalid: vec![
+                (json!(1), "2 to 6"),
+                (json!(7), "2 to 6"),
+                (json!("h2"), "2 to 6"),
+            ],
             default: json!(3),
         },
         Case {
             decl: "type = \"url\"",
             valid: vec![json!("/about"), json!("https://example.com")],
-            invalid: vec![(json!("javascript:alert(1)"), "relative URL"), (json!(1), "URL")],
+            invalid: vec![
+                (json!("javascript:alert(1)"), "relative URL"),
+                (json!(1), "URL"),
+            ],
             default: json!("/"),
         },
         Case {
@@ -334,7 +349,10 @@ fn cases() -> Vec<Case> {
                 (json!({ "src": "/a.jpg", "alt": "" }), "alt text"),
                 (json!({ "src": "javascript:x", "alt": "A" }), "relative URL"),
                 (json!({ "src": 5, "alt": "A" }), "wrong type"),
-                (json!({ "src": "/a.jpg", "alt": "A", "onload": "x" }), "not a part"),
+                (
+                    json!({ "src": "/a.jpg", "alt": "A", "onload": "x" }),
+                    "not a part",
+                ),
                 (json!({ "alt": "A" }), "required"),
                 (json!("a.jpg"), "image"),
             ],
@@ -342,11 +360,17 @@ fn cases() -> Vec<Case> {
         },
         Case {
             decl: "type = \"link\"",
-            valid: vec![json!({ "url": "/x", "label": "X" }), json!({ "url": "/x", "label": "X", "new_tab": true })],
+            valid: vec![
+                json!({ "url": "/x", "label": "X" }),
+                json!({ "url": "/x", "label": "X", "new_tab": true }),
+            ],
             invalid: vec![
                 (json!({ "url": "/x", "label": "" }), "label"),
                 (json!({ "url": "data:x", "label": "X" }), "relative URL"),
-                (json!({ "url": "/x", "label": "X", "new_tab": "yes" }), "true or false"),
+                (
+                    json!({ "url": "/x", "label": "X", "new_tab": "yes" }),
+                    "true or false",
+                ),
                 (json!({ "label": "X" }), "required"),
             ],
             default: json!({ "url": "/", "label": "Home" }),
@@ -360,14 +384,20 @@ fn cases() -> Vec<Case> {
         Case {
             decl: "type = \"boolean\"",
             valid: vec![json!(true), json!(false)],
-            invalid: vec![(json!("true"), "true or false"), (json!(1), "true or false")],
+            invalid: vec![
+                (json!("true"), "true or false"),
+                (json!(1), "true or false"),
+            ],
             default: json!(true),
         },
         Case {
             decl: "type = \"list\"\nmax_items = 2\nfields = [{ name = \"t\", type = \"text\", required = true }]",
             valid: vec![json!([{ "t": "a" }]), json!([])],
             invalid: vec![
-                (json!([{ "t": "a" }, { "t": "b" }, { "t": "c" }]), "at most 2"),
+                (
+                    json!([{ "t": "a" }, { "t": "b" }, { "t": "c" }]),
+                    "at most 2",
+                ),
                 (json!([{}]), "required"),
                 (json!(["x"]), "object"),
                 (json!([{ "t": "a", "z": 1 }]), "not a field"),
@@ -396,19 +426,28 @@ fn cases() -> Vec<Case> {
         Case {
             decl: "type = \"aspect_ratio\"",
             valid: vec![json!("auto"), json!("16:9"), json!("3:4")],
-            invalid: vec![(json!("5:4"), "aspect ratio"), (json!("16/9"), "aspect ratio")],
+            invalid: vec![
+                (json!("5:4"), "aspect ratio"),
+                (json!("16/9"), "aspect ratio"),
+            ],
             default: json!("1:1"),
         },
         Case {
             decl: "type = \"color\"",
             valid: vec![json!("accent"), json!("text")],
-            invalid: vec![(json!("#ff0000"), "colour token"), (json!("red"), "colour token")],
+            invalid: vec![
+                (json!("#ff0000"), "colour token"),
+                (json!("red"), "colour token"),
+            ],
             default: json!("muted"),
         },
         Case {
             decl: "type = \"field\"\ntypes = [\"file\"]",
             valid: vec![json!("any_field")],
-            invalid: vec![(json!("Bad Name"), "machine name"), (json!(1), "machine name")],
+            invalid: vec![
+                (json!("Bad Name"), "machine name"),
+                (json!(1), "machine name"),
+            ],
             default: json!("field_photo"),
         },
         Case {
@@ -426,7 +465,10 @@ fn cases() -> Vec<Case> {
         Case {
             decl: "type = \"image_set\"",
             valid: vec![json!("hero_wide")],
-            invalid: vec![(json!("a b"), "image set name"), (json!(7), "image set name")],
+            invalid: vec![
+                (json!("a b"), "image set name"),
+                (json!(7), "image set name"),
+            ],
             default: json!("hero_wide"),
         },
         Case {
@@ -544,13 +586,29 @@ fn context_decides_fields_looks_lenses_image_sets_tokens_and_breakpoints() {
     };
     let field = "type = \"field\"\ntypes = [\"file\"]";
     assert!(check(field, json!("field_photo")).is_ok());
-    assert!(check(field, json!("body")).unwrap_err().contains("text_long"));
-    assert!(check(field, json!("nope")).unwrap_err().contains("no field"));
+    assert!(
+        check(field, json!("body"))
+            .unwrap_err()
+            .contains("text_long")
+    );
+    assert!(
+        check(field, json!("nope"))
+            .unwrap_err()
+            .contains("no field")
+    );
     assert!(check("type = \"lens\"", json!("card")).is_ok());
-    assert!(check("type = \"lens\"", json!("gone")).unwrap_err().contains("no lens"));
+    assert!(
+        check("type = \"lens\"", json!("gone"))
+            .unwrap_err()
+            .contains("no lens")
+    );
     assert!(check("type = \"look\"", json!("date")).is_ok());
     assert!(check("type = \"look\"", json!("plain")).is_ok());
-    assert!(check("type = \"look\"", json!("gone")).unwrap_err().contains("no look"));
+    assert!(
+        check("type = \"look\"", json!("gone"))
+            .unwrap_err()
+            .contains("no look")
+    );
     assert!(check("type = \"image_set\"", json!("other")).is_err());
     assert!(check("type = \"color\"", json!("brand")).is_ok());
     // The stock theme has no `brand` token.
@@ -632,15 +690,42 @@ fn a_schema_is_refused_at_load_naming_the_setting() {
         assert!(err.to_string().contains(needle), "{text}: {err}");
     }
     for (text, needle) in [
-        ("[[settings]]\nname = \"a\"\ntype = \"colour\"\n", "unknown type 'colour'"),
-        ("[[settings]]\nname = \"a\"\ntype = \"integer\"\nstep = 0\n", "step"),
-        ("[[settings]]\nname = \"a\"\ntype = \"integer\"\nmin = 1.5\n", "whole"),
-        ("[[settings]]\nname = \"a\"\ntype = \"duration\"\nmax = 99999999999\n", "milliseconds"),
-        ("[[settings]]\nname = \"a\"\ntype = \"spacing\"\nmin = 1\n", "does not apply"),
-        ("[[settings]]\nname = \"a\"\ntype = \"responsive\"\n", "needs `of`"),
-        ("[[settings]]\nname = \"a\"\ntype = \"responsive\"\nof = \"list\"\n", "must be one of"),
-        ("[[settings]]\nname = \"a\"\ntype = \"responsive\"\nof = \"integer\"\noptions = []\n", "does not apply to a integer"),
-        ("[[settings]]\nname = \"a\"\ntype = \"field\"\ntypes = [\"Bad\"]\n", "field type name"),
+        (
+            "[[settings]]\nname = \"a\"\ntype = \"colour\"\n",
+            "unknown type 'colour'",
+        ),
+        (
+            "[[settings]]\nname = \"a\"\ntype = \"integer\"\nstep = 0\n",
+            "step",
+        ),
+        (
+            "[[settings]]\nname = \"a\"\ntype = \"integer\"\nmin = 1.5\n",
+            "whole",
+        ),
+        (
+            "[[settings]]\nname = \"a\"\ntype = \"duration\"\nmax = 99999999999\n",
+            "milliseconds",
+        ),
+        (
+            "[[settings]]\nname = \"a\"\ntype = \"spacing\"\nmin = 1\n",
+            "does not apply",
+        ),
+        (
+            "[[settings]]\nname = \"a\"\ntype = \"responsive\"\n",
+            "needs `of`",
+        ),
+        (
+            "[[settings]]\nname = \"a\"\ntype = \"responsive\"\nof = \"list\"\n",
+            "must be one of",
+        ),
+        (
+            "[[settings]]\nname = \"a\"\ntype = \"responsive\"\nof = \"integer\"\noptions = []\n",
+            "does not apply to a integer",
+        ),
+        (
+            "[[settings]]\nname = \"a\"\ntype = \"field\"\ntypes = [\"Bad\"]\n",
+            "field type name",
+        ),
         ("css = \"x\"\n", "unknown field"),
         ("[[constraints]]\nrule = \"when_dark\"\n", "unknown variant"),
     ] {
@@ -697,8 +782,16 @@ fn strict_validation_refuses_unknown_keys_and_broken_constraints() {
         "[[settings]]\nname = \"a\"\ntype = \"boolean\"\n[[settings]]\nname = \"b\"\ntype = \"select\"\noptions = [{ value = \"x\" }, { value = \"y\" }]\n[[constraints]]\nrule = \"excludes\"\nwhen = \"a\"\nthen = \"b\"\nvalue = \"x\"\n",
     )
     .unwrap();
-    assert!(excludes.validate(&json!({ "a": true, "b": "x" }), &ctx).is_err());
-    assert!(excludes.validate(&json!({ "a": true, "b": "y" }), &ctx).is_ok());
+    assert!(
+        excludes
+            .validate(&json!({ "a": true, "b": "x" }), &ctx)
+            .is_err()
+    );
+    assert!(
+        excludes
+            .validate(&json!({ "a": true, "b": "y" }), &ctx)
+            .is_ok()
+    );
 }
 
 #[test]
@@ -762,6 +855,15 @@ fn responsive_values_resolve_to_the_declared_breakpoints() {
     assert!(resolve_responsive(&json!(3), &stock).is_empty());
 }
 
+#[test]
+fn display_heading_levels_are_relative_and_clamped() {
+    assert_eq!(resolve_heading_level(2, 1), 2, "a spread on a page");
+    assert_eq!(resolve_heading_level(2, 3), 4, "in a tile under an h3");
+    assert_eq!(resolve_heading_level(3, 5), 6);
+    assert_eq!(resolve_heading_level(6, 6), 6, "never past h6");
+    assert_eq!(resolve_heading_level(0, 1), 2);
+}
+
 // ---------------------------------------------------------------------------
 // Properties
 // ---------------------------------------------------------------------------
@@ -782,7 +884,9 @@ fn in_domain(kind: &FieldKind, v: &Value, ctx: &ValidationContext<'_>) -> bool {
             .as_str()
             .is_some_and(|s| max_length.is_none_or(|m| chars(s) <= m)),
         FieldKind::Number { min, max, integer } => v.as_f64().is_some_and(|n| {
-            min.is_none_or(|m| n >= m) && max.is_none_or(|m| n <= m) && (!integer || n.fract() == 0.0)
+            min.is_none_or(|m| n >= m)
+                && max.is_none_or(|m| n <= m)
+                && (!integer || n.fract() == 0.0)
         }),
         FieldKind::Integer { min, max, step } => {
             v.is_i64()
@@ -798,9 +902,13 @@ fn in_domain(kind: &FieldKind, v: &Value, ctx: &ValidationContext<'_>) -> bool {
         FieldKind::HeadingLevel => v.as_u64().is_some_and(|l| (2..=6).contains(&l)),
         FieldKind::Url => v.as_str().is_some_and(is_safe_url),
         FieldKind::Image { alt_max_length } => v.as_object().is_some_and(|o| {
-            o.keys().all(|k| ["src", "alt", "decorative"].contains(&k.as_str()))
-                && o.get("src").and_then(Value::as_str).is_some_and(|s| !s.is_empty() && is_safe_url(s))
-                && o.get("decorative").is_none_or(|d| d.is_boolean() || d.is_null())
+            o.keys()
+                .all(|k| ["src", "alt", "decorative"].contains(&k.as_str()))
+                && o.get("src")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.is_empty() && is_safe_url(s))
+                && o.get("decorative")
+                    .is_none_or(|d| d.is_boolean() || d.is_null())
                 && o.get("alt").is_none_or(|a| a.is_string() || a.is_null())
                 && {
                     let alt = o.get("alt").and_then(Value::as_str).unwrap_or("");
@@ -809,11 +917,14 @@ fn in_domain(kind: &FieldKind, v: &Value, ctx: &ValidationContext<'_>) -> bool {
                 }
         }),
         FieldKind::Link { label_max_length } => v.as_object().is_some_and(|o| {
-            o.keys().all(|k| ["url", "label", "new_tab"].contains(&k.as_str()))
-                && o.get("url").and_then(Value::as_str).is_some_and(|s| !s.is_empty() && is_safe_url(s))
-                && o.get("new_tab").is_none_or(|d| d.is_boolean() || d.is_null())
-                && o
-                    .get("label")
+            o.keys()
+                .all(|k| ["url", "label", "new_tab"].contains(&k.as_str()))
+                && o.get("url")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.is_empty() && is_safe_url(s))
+                && o.get("new_tab")
+                    .is_none_or(|d| d.is_boolean() || d.is_null())
+                && o.get("label")
                     .and_then(Value::as_str)
                     .is_some_and(|l| !l.trim().is_empty() && chars(l) <= *label_max_length)
         }),
@@ -850,7 +961,9 @@ fn in_domain(kind: &FieldKind, v: &Value, ctx: &ValidationContext<'_>) -> bool {
         FieldKind::AspectRatio => v
             .as_str()
             .is_some_and(|s| crate::theme::tokens::ASPECT_RATIOS.contains(&s)),
-        FieldKind::Color => v.as_str().is_some_and(|s| ctx.tokens.colors.iter().any(|c| c == s)),
+        FieldKind::Color => v
+            .as_str()
+            .is_some_and(|s| ctx.tokens.colors.iter().any(|c| c == s)),
         FieldKind::Field { types } => v.as_str().is_some_and(|s| {
             is_machine_name(s)
                 && ctx.item_fields.is_none_or(|fields| {
@@ -870,12 +983,15 @@ fn in_domain(kind: &FieldKind, v: &Value, ctx: &ValidationContext<'_>) -> bool {
                 && ctx.looks.is_none_or(|looks| {
                     looks.get(s).is_some_and(|accepts| {
                         accepts.is_empty()
-                            || ctx.field_type.is_none_or(|t| accepts.iter().any(|a| a == t))
+                            || ctx
+                                .field_type
+                                .is_none_or(|t| accepts.iter().any(|a| a == t))
                     })
                 })
         }),
         FieldKind::Responsive { of } => v.as_object().is_some_and(|o| {
-            o.keys().all(|k| ["base", "sm", "md", "lg", "xl"].contains(&k.as_str()))
+            o.keys()
+                .all(|k| ["base", "sm", "md", "lg", "xl"].contains(&k.as_str()))
                 && o.get("base").is_some_and(|b| !is_empty(b))
                 && o.values().all(|x| is_empty(x) || in_domain(of, x, ctx))
         }),
@@ -968,8 +1084,18 @@ fn arb_json() -> impl Strategy<Value = Value> {
             prop::collection::vec(inner.clone(), 0..4).prop_map(Value::Array),
             prop::collection::btree_map(
                 prop::sample::select(vec![
-                    "src", "alt", "decorative", "url", "label", "new_tab", "base", "sm", "md",
-                    "lg", "xl", "zz",
+                    "src",
+                    "alt",
+                    "decorative",
+                    "url",
+                    "label",
+                    "new_tab",
+                    "base",
+                    "sm",
+                    "md",
+                    "lg",
+                    "xl",
+                    "zz",
                 ]),
                 inner,
                 0..4
@@ -1077,25 +1203,64 @@ fn the_form_renders_every_kind_and_submits_unchanged_as_the_defaults() {
     // One control (or fieldset) per setting, the breakpoints the theme
     // declares, token pickers listing the theme's names.
     for name in [
-        "title", "intro", "scale", "even", "interval", "heading", "more_url", "hero.src",
-        "hero.alt", "hero.decorative", "cta.url", "cta.label", "cta.new_tab", "style",
-        "autoplay", "pause_control", "items.0.label", "items.0.url", "source", "featured",
-        "gap", "ratio", "tone", "image_field", "row_lens", "date_look", "images",
-        "per_row.base", "per_row.sm", "per_row.lg", "row_gap.base", "stacked.base",
+        "title",
+        "intro",
+        "scale",
+        "even",
+        "interval",
+        "heading",
+        "more_url",
+        "hero.src",
+        "hero.alt",
+        "hero.decorative",
+        "cta.url",
+        "cta.label",
+        "cta.new_tab",
+        "style",
+        "autoplay",
+        "pause_control",
+        "items.0.label",
+        "items.0.url",
+        "source",
+        "featured",
+        "gap",
+        "ratio",
+        "tone",
+        "image_field",
+        "row_lens",
+        "date_look",
+        "images",
+        "per_row.base",
+        "per_row.sm",
+        "per_row.lg",
+        "row_gap.base",
+        "stacked.base",
         "stacked.lg",
     ] {
-        assert!(html.contains(&format!("name=\"{name}\"")), "no control {name}");
+        assert!(
+            html.contains(&format!("name=\"{name}\"")),
+            "no control {name}"
+        );
     }
     // md is not declared: its stored value is carried, not shown.
     assert!(
         html.contains("<input type=\"hidden\" id=\"per_row.md\" name=\"per_row.md\" value=\"2\">"),
         "{html}"
     );
-    assert!(!html.contains("for=\"per_row.md\""), "md has no visible control");
-    assert!(html.contains("<option value=\"brand\""), "the theme's colour token");
+    assert!(
+        !html.contains("for=\"per_row.md\""),
+        "md has no visible control"
+    );
+    assert!(
+        html.contains("<option value=\"brand\""),
+        "the theme's colour token"
+    );
     assert!(html.contains("<option value=\"16:9\" selected"), "{html}");
     assert!(html.contains("<option value=\"field_photo\""));
-    assert!(!html.contains("<option value=\"body\""), "a text field is not an image field");
+    assert!(
+        !html.contains("<option value=\"body\""),
+        "a text field is not an image field"
+    );
     assert!(html.contains("value=\"5\""), "the interval in seconds");
     assert!(html.contains("data-forced-by=\"autoplay=true\""));
 }
@@ -1230,7 +1395,11 @@ fn the_form_puts_each_refusal_beside_its_control() {
         &schema,
         &current,
         &ctx,
-        &[("autoplay", Some("1")), ("pause_control", None), ("min_cols", Some("5"))],
+        &[
+            ("autoplay", Some("1")),
+            ("pause_control", None),
+            ("min_cols", Some("5")),
+        ],
     )
     .unwrap();
     let paths: Vec<String> = outcome.unwrap_err().into_iter().map(|e| e.path).collect();

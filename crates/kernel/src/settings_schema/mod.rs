@@ -22,6 +22,7 @@
 //!   whose defaults fail their own kinds or constraints, naming the setting;
 //! - **responsive values** resolved per the theme's breakpoints
 //!   ([`resolve_responsive`]);
+//! - **relative heading levels** for displays ([`resolve_heading_level`]);
 //! - **the admin form** generated on the server with the Form API
 //!   ([`form`]).
 //!
@@ -40,8 +41,8 @@ use serde_json::{Map, Value};
 pub use constraint::Constraint;
 pub use kind::{
     DEFAULT_ALT_MAX_LENGTH, DEFAULT_GATHER_LIMIT, DEFAULT_LABEL_MAX_LENGTH, FieldDefinition,
-    FieldKind, MAX_DURATION_MS, MAX_GATHER_LIMIT, RawField, ReferenceTarget, SelectOption,
-    Surface, is_machine_name, is_prop_name,
+    FieldKind, MAX_DURATION_MS, MAX_GATHER_LIMIT, RawField, ReferenceTarget, SelectOption, Surface,
+    is_machine_name, is_prop_name,
 };
 pub use validate::{ItemField, ValidationContext, is_empty, is_gather_id, is_safe_url};
 
@@ -223,7 +224,9 @@ impl SettingsSchema {
                         if !kind.is_some_and(|k| validate::is_valid(k, v, &ctx)) {
                             return Err(fail(
                                 name,
-                                format!("a constraint compares it with {v}, not a value it can hold"),
+                                format!(
+                                    "a constraint compares it with {v}, not a value it can hold"
+                                ),
                             ));
                         }
                     }
@@ -369,7 +372,11 @@ impl SettingsSchema {
             Value::Object(obj) => obj,
             Value::Null => &empty,
             _ => {
-                log_once(owner, "", "stored settings are not an object; using defaults");
+                log_once(
+                    owner,
+                    "",
+                    "stored settings are not an object; using defaults",
+                );
                 &empty
             }
         };
@@ -390,7 +397,11 @@ impl SettingsSchema {
             let value = match stored {
                 Some(v) if validate::is_valid(&setting.kind, v, ctx) => Some(v.clone()),
                 Some(_) => {
-                    log_once(owner, &setting.name, "is out of its domain; read as its default");
+                    log_once(
+                        owner,
+                        &setting.name,
+                        "is out of its domain; read as its default",
+                    );
                     default_in(setting)
                 }
                 None => default_in(setting),
@@ -471,6 +482,18 @@ pub fn resolve_responsive(value: &Value, tokens: &ThemeTokens) -> Vec<(Breakpoin
         }
     }
     resolved.into_iter().map(|(b, (v, _))| (b, v)).collect()
+}
+
+/// The heading level a display's `heading_level` setting draws at, where
+/// the place it is drawn has a heading at `context` (`1` on a page under its
+/// `h1`, `3` in a tile under an `h3` title): the setting is an offset, `2`
+/// meaning one level below, and the result is clamped at 6 so an outline is
+/// never broken (WCAG 1.3.1). Page builder components keep their absolute
+/// levels.
+pub fn resolve_heading_level(setting: u64, context: u8) -> u8 {
+    let offset = setting.clamp(2, 6) - 1;
+    let level = u64::from(context.clamp(1, 6)) + offset;
+    u8::try_from(level.min(6)).unwrap_or(6)
 }
 
 #[cfg(test)]

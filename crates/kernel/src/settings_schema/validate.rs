@@ -203,7 +203,11 @@ pub fn check_shape(kind: &FieldKind, value: &Value, path: &str, out: &mut Issues
                 push(out, &format!("{path}.{key}"), "has the wrong type");
             }
         }
-        if obj.get(required).and_then(Value::as_str).is_none_or(str::is_empty) {
+        if obj
+            .get(required)
+            .and_then(Value::as_str)
+            .is_none_or(str::is_empty)
+        {
             push(out, &format!("{path}.{required}"), "is required");
         }
     };
@@ -237,7 +241,11 @@ pub fn check_shape(kind: &FieldKind, value: &Value, path: &str, out: &mut Issues
                 let entry_path = format!("{path}[{i}]");
                 for key in entry.keys() {
                     if !fields.iter().any(|f| f.name == *key) {
-                        push(out, &format!("{entry_path}.{key}"), "is not a field of this list");
+                        push(
+                            out,
+                            &format!("{entry_path}.{key}"),
+                            "is not a field of this list",
+                        );
                     }
                 }
                 for field in fields {
@@ -526,7 +534,11 @@ fn check_kind(
                 );
             }
             if ms > *max {
-                push(out, path, format!("must be at most {} seconds", seconds(*max)));
+                push(
+                    out,
+                    path,
+                    format!("must be at most {} seconds", seconds(*max)),
+                );
             }
         }
         FieldKind::Spacing => match value.as_str() {
