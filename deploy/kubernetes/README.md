@@ -11,7 +11,7 @@ there is a complete, maintained set instead: [deploy/aws/README.md](../aws/READM
 Its site manifests connect to Postgres with `sslmode=verify-full` and to Redis
 with `rediss://`, which these examples work with too.
 
-The image tag `0.105.0` is a placeholder: replace it with the release you
+The image tag `0.106.0` is a placeholder: replace it with the release you
 deploy, in both files.
 
 What you supply:

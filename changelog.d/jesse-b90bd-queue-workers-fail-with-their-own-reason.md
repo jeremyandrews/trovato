@@ -1,1 +1,0 @@
-The dispatcher dropped the worker's error text and the queue had no way to distinguish a permanent failure. Queue workers can now report a reason for a retry or send a job directly to the dead letter list with that reason.
