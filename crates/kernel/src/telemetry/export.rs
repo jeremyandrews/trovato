@@ -1,8 +1,9 @@
 //! Sending telemetry spans to an OpenTelemetry backend over OTLP.
 //!
-//! Off unless `TRACING_EXPORT=otlp`. Off, nothing here is installed: no layer
-//! is interested in the `trovato::telemetry` target, so every telemetry span stays disabled
-//! and costs one atomic load. On, the spans go through
+//! Off unless `TRACING_EXPORT=otlp`. Off, nothing here is installed: unless a
+//! `RUST_LOG` directive names the `trovato::telemetry` target, no layer is
+//! interested in it, so every telemetry span stays disabled and costs one
+//! atomic load. On, the spans go through
 //! `tracing-opentelemetry` and a batch processor (its own thread, so a request
 //! never waits on the exporter) to the OTLP/HTTP endpoint the standard
 //! `OTEL_EXPORTER_OTLP_ENDPOINT` names. See "5. Export" in

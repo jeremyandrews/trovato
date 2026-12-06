@@ -47,8 +47,8 @@ Each fact in the brief was checked against `99f7a68`:
 3. `docs/BACKLOG.md` records `G-NO-REQUEST-PROFILER` as written. **Changed:**
    not three but seven design documents name this feature under its old design name. What they intended:
    - `docs/design/Design-Web-Layer.md`: "We wrap the entire application in a
-     custom profiling middleware (under the old design name)", logging with
-     `target: "trovato::telemetry"`; the profiler "logs detailed JSON traces for slow
+     custom profiling middleware (under the old design name)", logging under
+     a dedicated tracing target; the profiler "logs detailed JSON traces for slow
      requests, including breakdown of DB query duration, WASM tap invocation
      duration, and template rendering duration ... structured for ingestion by
      tools like Jaeger or Honeycomb".
@@ -165,7 +165,7 @@ variable) or span export.
 ### 3. Spans
 
 All spans use the tracing target `trovato::telemetry` at `TRACE` level. With export off
-no layer is interested in that target, every callsite is disabled once and
+and no `RUST_LOG` directive naming that target, no layer is interested in it, every callsite is disabled once and
 for all, and a span costs one relaxed atomic load: no allocation, no clock
 read. `RUST_LOG` defaults never enable `trace`, so the log does not change.
 

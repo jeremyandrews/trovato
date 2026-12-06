@@ -359,6 +359,10 @@ fn no_secret_reaches_any_telemetry() {
             "no exported span for the invented method"
         );
 
+        // The target is part of the public contract (collector rules match
+        // it exactly); the prefix filter above would accept a longer name.
+        assert_eq!(trovato_kernel::telemetry::TARGET, "trovato::telemetry");
+
         // The capture is not vacuous: it saw the request spans, the slow
         // request lines with their breakdown, and real counts.
         assert!(

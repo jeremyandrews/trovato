@@ -103,7 +103,8 @@ What changed since Part 2:
   Part 2.
 - **`RUST_LOG`** sets what the container's log shows. Without it the kernel logs
   a debug line for every request, and `docker logs` is hard to read. This is the
-  value Ritrovo's own demo uses.
+  value Ritrovo's own demo uses. To log Trovato's telemetry spans as well, add
+  `trovato::telemetry=trace` to it.
 
 Wait a few seconds and check that the secrets took:
 
