@@ -185,6 +185,7 @@ impl GroupTypeSet {
         item_types: Option<&[String]>,
     ) -> Option<String> {
         self.predicate_expr_for(op, user, item_types)
+            .filter(|p| !p.admits_every_row())
             .map(|p| p.to_sql())
     }
 
@@ -388,6 +389,14 @@ impl GroupPredicate {
             governed_template: "TRUE".to_string(),
             governed_values: Vec::new(),
         }
+    }
+
+    /// Whether the predicate admits every row: what a holder of `bypass
+    /// group access` gets, whose rows a group decides only by allowing them
+    /// ([`Self::governed_sql`] names those). A caller that only filters by
+    /// the predicate needs none.
+    pub fn admits_every_row(&self) -> bool {
+        self.template == "TRUE"
     }
 
     /// Whether the predicate can admit an unpublished item: some group
@@ -1339,9 +1348,10 @@ impl GroupRules {
     }
 
     /// The SQL predicate for `op` and `user` over the `item` row, or `None`
-    /// when group rules cannot affect the result: the user bypasses them, no
-    /// group type governs `op`, or none governs any of `item_types` (`None`
-    /// meaning every type).
+    /// when it would refuse no row: the user is the administrator or the
+    /// background principal, or holds `bypass group access` (which no group
+    /// refuses), no group type governs `op`, or none governs any of
+    /// `item_types` (`None` meaning every type).
     pub async fn predicate(
         &self,
         op: &str,
@@ -1351,6 +1361,7 @@ impl GroupRules {
         Ok(self
             .predicate_expr(op, user, item_types)
             .await?
+            .filter(|p| !p.admits_every_row())
             .map(|p| p.to_sql()))
     }
 
