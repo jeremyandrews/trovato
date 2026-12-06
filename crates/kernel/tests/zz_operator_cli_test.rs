@@ -2684,15 +2684,6 @@ async fn install_with_a_malformed_admin_mail_creates_nothing() {
     assert!(!installed(db.pool()).await);
     assert_eq!(admin_count(db.pool()).await, 0);
     assert!(account(db.pool(), "b413_cli_bad").await.is_none());
-    assert_eq!(user_count_named(db.pool(), "b413_cli_bad").await, 0);
-}
-
-async fn user_count_named(pool: &PgPool, name: &str) -> i64 {
-    sqlx::query_scalar("SELECT count(*) FROM users WHERE name = $1")
-        .bind(name)
-        .fetch_one(pool)
-        .await
-        .unwrap()
 }
 
 /// The hidden `_token` and `_form_build_id` of the form `form_id` on `page`.
@@ -2836,11 +2827,10 @@ async fn an_installer_admin_and_a_cli_account_with_no_mail_coexist_and_stay_empt
 // B413: trovato item delete
 // =============================================================================
 
-/// The witness plugin that logs every item write tap to `tiw_log`
-/// (`plugins/test_item_writer`), copied into `work`'s plugins directory and
-/// stored as enabled in `pool`, with its log table created.
-async fn with_tap_witness(pool: &PgPool, work: &TempDir) {
-    let name = "test_item_writer";
+/// The in tree plugin `name`, copied into `work`'s plugins directory (its
+/// manifest and the module `scripts/ci-build-plugins.sh` put beside it) and
+/// stored as enabled in `pool`.
+async fn with_plugin(pool: &PgPool, work: &TempDir, name: &str) {
     let source = repo_root().join("plugins").join(name);
     let wasm = source.join(format!("{name}.wasm"));
     assert!(
@@ -2863,6 +2853,13 @@ async fn with_tap_witness(pool: &PgPool, work: &TempDir) {
     )
     .await
     .unwrap();
+}
+
+/// The witness plugin that logs every item write tap to `tiw_log`
+/// (`plugins/test_item_writer`), enabled for `work`, with its log table
+/// created.
+async fn with_tap_witness(pool: &PgPool, work: &TempDir) {
+    with_plugin(pool, work, "test_item_writer").await;
     sqlx::query(
         "CREATE TABLE tiw_log (id BIGSERIAL PRIMARY KEY, tap TEXT NOT NULL, \
          item_id TEXT NOT NULL, title TEXT NOT NULL, note TEXT NOT NULL)",
@@ -2991,6 +2988,14 @@ async fn item_delete_removes_the_item_and_what_hangs_off_it() {
         "{}",
         ran.all()
     );
+    // Running servers were told before the command exited: the generation
+    // bump was sent and answered, not left to a task the exit drops.
+    assert!(
+        ran.stdout
+            .contains("Running servers have dropped their cached copies"),
+        "{}",
+        ran.all()
+    );
 
     assert_eq!(
         rows_for_item(db.pool(), id).await,
@@ -3115,4 +3120,97 @@ async fn item_delete_reports_each_id_and_fails_on_an_unknown_one() {
         ran.all()
     );
     assert_eq!(count().await, 0);
+}
+
+/// A blog other than the default, for the hosted tests below.
+async fn second_blog(pool: &PgPool) -> Uuid {
+    let id = Uuid::now_v7();
+    sqlx::query("INSERT INTO tenant (id, name, machine_name) VALUES ($1, 'B413 blog', $2)")
+        .bind(id)
+        .bind(format!("b413_{}", id.simple()))
+        .execute(pool)
+        .await
+        .unwrap();
+    id
+}
+
+/// A menu link at `path` in `tenant`'s main menu.
+async fn menu_link_at(pool: &PgPool, tenant: Uuid, path: &str) -> Uuid {
+    let id = Uuid::now_v7();
+    let now = chrono::Utc::now().timestamp();
+    sqlx::query(
+        "INSERT INTO menu_link (id, path, title, created, changed, tenant_id) \
+         VALUES ($1, $2, 'B413 link', $3, $3, $4)",
+    )
+    .bind(id)
+    .bind(path)
+    .bind(now)
+    .bind(tenant)
+    .execute(pool)
+    .await
+    .unwrap();
+    id
+}
+
+/// Deleting one blog's item takes that blog's menu link to the item's alias
+/// with it, and leaves another blog's link at the same path: the delete runs
+/// in the scope of the item's own blog, as a request on that blog would.
+#[tokio::test]
+async fn item_delete_leaves_another_blogs_menu_link_at_the_same_path() {
+    let _serial = CLEARING.lock().await;
+    let db = migrated("b413_item_delete_blogs").await;
+    let work = TempDir::new("b413-item-delete-blogs");
+    let other = second_blog(db.pool()).await;
+    let id = seed_page_with_everything(db.pool(), "B413 blog item").await;
+    let path = format!("/b413-{}", id.simple());
+    let own = menu_link_at(
+        db.pool(),
+        trovato_kernel::models::tenant::DEFAULT_TENANT_ID,
+        &path,
+    )
+    .await;
+    let others = menu_link_at(db.pool(), other, &path).await;
+
+    let ran = run_in(&db.url(), &work, &["item", "delete", &id.to_string()]).await;
+    assert_eq!(ran.code, Some(0), "{}", ran.all());
+
+    let left: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM menu_link WHERE path = $1")
+        .bind(&path)
+        .fetch_all(db.pool())
+        .await
+        .unwrap();
+    assert!(
+        !left.contains(&own),
+        "the item's own blog's link went with it"
+    );
+    assert_eq!(left, vec![others], "the other blog's link is untouched");
+}
+
+/// The edge cache purge a delete records is handed to the enabled purge
+/// plugin before the command exits (the HTTP purge plugin queues it), not
+/// left in a pending set that dies with the process.
+#[tokio::test]
+async fn item_delete_hands_the_edge_cache_purge_to_a_purge_plugin() {
+    let _serial = CLEARING.lock().await;
+    let db = migrated("b413_item_delete_purge").await;
+    let work = TempDir::new("b413-item-delete-purge");
+    with_plugin(db.pool(), &work, "trovato_cdn_purge_http").await;
+    let id = seed_page(db.pool(), "B413 purged").await;
+
+    let ran = run_in(&db.url(), &work, &["item", "delete", &id.to_string()]).await;
+    assert_eq!(ran.code, Some(0), "{}", ran.all());
+
+    let queued: Vec<String> = sqlx::query_scalar(
+        "SELECT payload::text FROM plugin_queue WHERE plugin_name = 'trovato_cdn_purge_http'",
+    )
+    .fetch_all(db.pool())
+    .await
+    .unwrap();
+    assert!(
+        queued
+            .iter()
+            .any(|payload| payload.contains(&format!("item:{id}"))),
+        "the item's tag reached the purge plugin: {queued:?}\n{}",
+        ran.all()
+    );
 }

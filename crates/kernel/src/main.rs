@@ -2436,9 +2436,11 @@ async fn run_item_command(action: ItemAction) -> Result<()> {
             // The same operator bypass as `revision-delete` above.
             let operator = tap::UserContext::administrator(Uuid::nil(), Vec::new());
             let mut failed = 0usize;
+            let mut deleted = 0usize;
             for id in &ids {
-                match state.items().delete(*id, &operator).await {
+                match delete_item_in_its_blog(&state, *id, &operator).await {
                     Ok(true) => {
+                        deleted += 1;
                         let id_text = id.to_string();
                         system_log::record_info(
                             state.db(),
@@ -2459,6 +2461,24 @@ async fn run_item_command(action: ItemAction) -> Result<()> {
                     }
                 }
             }
+            if deleted > 0 {
+                // The deletes left their cache invalidations to this process:
+                // the generation bumps are sent in the background and the
+                // edge cache purge waits for a drain, and both would be lost
+                // when the command exits. Send them now and wait for both.
+                println!(
+                    "{}",
+                    bump_from_cli(&config, &[CacheKind::Items, CacheKind::Menus]).await
+                );
+                if crate::edge_cache::drain_now(&state).await
+                    == crate::edge_cache::DrainOutcome::Failed
+                {
+                    eprintln!(
+                        "A purge plugin could not take the edge cache purge; a CDN may serve \
+                         the deleted items until their pages expire."
+                    );
+                }
+            }
             if failed > 0 {
                 anyhow::bail!("{failed} of {} item(s) not deleted.", ids.len());
             }
@@ -2466,6 +2486,26 @@ async fn run_item_command(action: ItemAction) -> Result<()> {
     }
 
     Ok(())
+}
+
+/// Delete item `id` through `ItemService::delete` inside the scope of the
+/// blog the item belongs to, as a request on that blog's own host would: the
+/// menu links and aliases the delete takes with it are then that blog's
+/// only, never another blog's link at the same path. `Ok(false)` when there
+/// is no such item.
+async fn delete_item_in_its_blog(
+    state: &AppState,
+    id: Uuid,
+    operator: &tap::UserContext,
+) -> Result<bool> {
+    let Some((_, tenant)) = models::Item::find_by_id_with_tenant(state.db(), id).await? else {
+        return Ok(false);
+    };
+    let scope = tenant_scope::Scope {
+        tenant,
+        network_host: tenant == models::tenant::DEFAULT_TENANT_ID,
+    };
+    tenant_scope::scope(scope, state.items().delete(id, operator)).await
 }
 
 /// Run a `trovato stage` command through `StageService`, as the operator

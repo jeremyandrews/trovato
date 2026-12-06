@@ -379,8 +379,15 @@ Item '0193b0c4-1f2e-7a00-8000-000000000001' deleted.
 Item '0193b0c4-1f2e-7a00-8000-000000000002' deleted.
 ```
 
-Deleting many items by type or by query is not offered; an import file's
-`delete` records do that (`docs/design/import.md`, "Delete").
+Before it exits it tells running servers to drop their cached copies (the
+`Items` and `Menus` cache generations, waiting for Redis to answer) and hands
+the edge cache purge to any enabled purge plugin. On a hosted network each
+item is deleted in the scope of its own blog, so the menu links it takes with
+it are that blog's only.
+
+There is no delete by type or by query. To delete many items, list their ids
+here, or give an import file one `delete` record per id
+(`docs/design/import.md`, "Delete").
 
 ## `trovato item revision-delete`
 
