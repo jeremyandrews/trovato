@@ -805,7 +805,7 @@ async fn save_page_not_found_settings(
         .trim()
         .parse::<i64>()
         .ok()
-        .filter(|n| *n > 0);
+        .filter(|n| (1..=crate::middleware::not_found_log::MAX_RETENTION_DAYS).contains(n));
     let max_rows = posted
         .get("max_rows")
         .unwrap_or_default()
@@ -817,7 +817,7 @@ async fn save_page_not_found_settings(
     if retention_days.is_none() {
         field_errors.push(ValidationError::field(
             "retention_days",
-            "Enter a whole number of days, 1 or more.",
+            "Enter a whole number of days, from 1 to 365000.",
         ));
     }
     if max_rows.is_none() {
@@ -826,6 +826,22 @@ async fn save_page_not_found_settings(
             "Enter a whole number of rows, 1 or more.",
         ));
     }
+
+    // The posted values as settings: what a refused form shows again and what
+    // an accepted one saves.
+    let submitted = crate::middleware::not_found_log::NotFoundLogSettings {
+        enabled: posted.contains("enabled"),
+        retention_days: retention_days
+            .unwrap_or(crate::middleware::not_found_log::DEFAULT_RETENTION_DAYS),
+        max_rows: max_rows.unwrap_or(crate::middleware::not_found_log::DEFAULT_MAX_ROWS),
+        ignore: posted
+            .get("ignore")
+            .unwrap_or_default()
+            .lines()
+            .map(|l| l.trim().to_string())
+            .filter(|l| !l.is_empty())
+            .collect(),
+    };
 
     let form_state = match super::admin_form::check(
         &state,
@@ -839,37 +855,12 @@ async fn save_page_not_found_settings(
     {
         Ok(form_state) => form_state,
         Err(Ok(errors)) => {
-            let current = crate::middleware::not_found_log::NotFoundLogSettings {
-                enabled: posted.contains("enabled"),
-                retention_days: retention_days
-                    .unwrap_or(crate::middleware::not_found_log::DEFAULT_RETENTION_DAYS),
-                max_rows: max_rows.unwrap_or(crate::middleware::not_found_log::DEFAULT_MAX_ROWS),
-                ignore: posted
-                    .get("ignore")
-                    .unwrap_or_default()
-                    .lines()
-                    .map(|l| l.trim().to_string())
-                    .filter(|l| !l.is_empty())
-                    .collect(),
-            };
-            return render_not_found_settings(&state, &session, &user, &current, &errors).await;
+            return render_not_found_settings(&state, &session, &user, &submitted, &errors).await;
         }
         Err(Err(response)) => return response,
     };
 
-    let settings = crate::middleware::not_found_log::NotFoundLogSettings {
-        enabled: posted.contains("enabled"),
-        retention_days: retention_days
-            .unwrap_or(crate::middleware::not_found_log::DEFAULT_RETENTION_DAYS),
-        max_rows: max_rows.unwrap_or(crate::middleware::not_found_log::DEFAULT_MAX_ROWS),
-        ignore: posted
-            .get("ignore")
-            .unwrap_or_default()
-            .lines()
-            .map(|l| l.trim().to_string())
-            .filter(|l| !l.is_empty())
-            .collect(),
-    };
+    let settings = submitted;
 
     if let Err(e) = SiteConfig::set(
         state.db(),

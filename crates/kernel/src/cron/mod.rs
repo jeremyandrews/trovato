@@ -1439,12 +1439,6 @@ impl CronService {
         self.pagefind_enabled = enabled;
     }
 
-    /// Whether the redirects plugin is enabled, for the 404 log's clearing
-    /// pass ([`CronTasks::clear_resolved_not_found_log`]).
-    pub fn set_redirects_enabled(&mut self, enabled: bool) {
-        self.tasks.set_redirects_enabled(enabled);
-    }
-
     /// Apply the configuration the cron tasks used to read from the environment.
     ///
     /// The Pagefind index needs one destination: `PAGEFIND_OUTPUT_DIR`, which

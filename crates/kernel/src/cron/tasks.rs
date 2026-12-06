@@ -85,7 +85,6 @@ impl CronTasks {
             ),
             erasure_ledger_retention_days:
                 crate::services::user_erasure::DEFAULT_LEDGER_RETENTION_DAYS,
-            redirects_enabled: false,
             update_check: None,
             archive_worker: None,
         }
@@ -106,7 +105,6 @@ impl CronTasks {
             ),
             erasure_ledger_retention_days:
                 crate::services::user_erasure::DEFAULT_LEDGER_RETENTION_DAYS,
-            redirects_enabled: false,
             update_check: None,
             archive_worker: None,
         }
@@ -243,11 +241,6 @@ impl CronTasks {
         crate::tools::proposals::expire(&self.pool).await
     }
 
-    /// Whether the redirects plugin is enabled, for the clearing pass.
-    pub fn set_redirects_enabled(&mut self, enabled: bool) {
-        self.redirects_enabled = enabled;
-    }
-
     /// Prune the 404 log to the smaller of its day and row caps, reading the
     /// current settings fresh: a cron task is not the request path, so
     /// reading them here (rather than keeping its own copy) keeps a changed
@@ -267,7 +260,14 @@ impl CronTasks {
     /// Remove 404 log entries that a redirect, a URL alias or an item now
     /// answers for.
     pub async fn clear_resolved_not_found_log(&self) -> Result<u64> {
-        crate::middleware::not_found_log::clear_resolved(&self.pool, self.redirects_enabled)
+        // Read the stored status each run, so a plugin switched on or off
+        // since the server started changes what this pass clears.
+        let redirects_enabled = crate::plugin::status::get_enabled_names(&self.pool)
+            .await
+            .context("failed to read the plugin status")?
+            .iter()
+            .any(|name| name == "trovato_redirects");
+        crate::middleware::not_found_log::clear_resolved(&self.pool, redirects_enabled)
             .await
             .context("failed to clear resolved 404 log entries")
     }

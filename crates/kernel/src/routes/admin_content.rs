@@ -203,8 +203,10 @@ async fn list_content(
                 .then_some(if admitted { "admin" } else { "item" })
         };
         let delete = deleter || allowed(&state, &item, "delete", &viewer).await;
-        let clone = viewer.can(&format!("clone {} content", item.item_type))
-            || viewer.can(crate::content::ADMINISTER_CONTENT);
+        // The confirmation screen needs `view` on the source, which an editor's
+        // row is not checked for above, so the link is offered on both.
+        let clone =
+            may_clone(&viewer, &item.item_type) && allowed(&state, &item, "view", &viewer).await;
         operations.insert(
             item.id.to_string(),
             serde_json::json!({ "edit": edit, "translate": editor, "delete": delete, "clone": clone }),
@@ -836,11 +838,19 @@ async fn render_content_form_page(
                 "/admin/content/:id",
                 &path,
                 Some(&item_id.to_string()),
-                vec![
-                    serde_json::json!({"title": "View", "path": format!("/item/{item_id}"), "active": false}),
-                    serde_json::json!({"title": "Edit", "path": &path, "active": true}),
-                    serde_json::json!({"title": "Revisions", "path": format!("/item/{item_id}/revisions"), "active": false}),
-                ],
+                {
+                    let mut tabs = vec![
+                        serde_json::json!({"title": "View", "path": format!("/item/{item_id}"), "active": false}),
+                        serde_json::json!({"title": "Edit", "path": &path, "active": true}),
+                        serde_json::json!({"title": "Revisions", "path": format!("/item/{item_id}/revisions"), "active": false}),
+                    ];
+                    if may_clone(user_ctx, &item.item_type)
+                        && allowed(state, item, "view", user_ctx).await
+                    {
+                        tabs.push(serde_json::json!({"title": "Clone", "path": format!("/admin/content/{item_id}/clone"), "active": false}));
+                    }
+                    tabs
+                },
             ),
         );
     }
@@ -1601,8 +1611,7 @@ const CLONE_FORM_ID: &str = "clone_content_form";
 /// administrator and by `administer content`, as the permission grid lists it
 /// (B306).
 fn may_clone(viewer: &crate::tap::UserContext, item_type: &str) -> bool {
-    viewer.can(&format!("clone {item_type} content"))
-        || viewer.can(crate::content::ADMINISTER_CONTENT)
+    crate::content::ItemService::may_clone(viewer, item_type)
 }
 
 /// The clone confirmation form: a checkbox for translations, shown only when
@@ -1709,7 +1718,12 @@ async fn clone_content_submit(
     let with_translations = posted.contains("with_translations");
     match state
         .items()
-        .clone_item(item_id, &viewer, with_translations)
+        .clone_item_localized(
+            item_id,
+            &viewer,
+            with_translations,
+            state.locale().map(|l| l.as_ref()),
+        )
         .await
     {
         Ok(new_item) => {
@@ -1721,9 +1735,21 @@ async fn clone_content_submit(
                 "The item was cloned as a new draft.",
             )
             .await;
-            Redirect::to(&format!("/admin/content/{}/edit", new_item.id)).into_response()
+            // The admin edit form needs `edit any content`; an editor without
+            // it edits through the item page's own form, decided per item.
+            let destination = if viewer.can(EDIT_ANY_CONTENT) {
+                format!("/admin/content/{}/edit", new_item.id)
+            } else {
+                format!("/item/{}/edit", new_item.id)
+            };
+            Redirect::to(&destination).into_response()
         }
         Err(e) => {
+            // A refusal the person can read: a field, publish or file gate, or
+            // a value the field check rejects.
+            if let Some(errors) = write_refusal(&e) {
+                return render_clone_form(&state, &session, &user, &item, &errors).await;
+            }
             if e.to_string().contains("access denied") {
                 return render_forbidden("You may not clone this item.");
             }

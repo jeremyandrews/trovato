@@ -1024,8 +1024,10 @@ needed to keep a site answering exactly as it did before.
 
 **What changed.**
 
-A new table, `not_found_log`, records every address a visitor requested that
-the site could not find, aggregated per path and language. It is on by
+A new table, `not_found_log`, records the addresses a visitor requested with a
+`GET` or `HEAD` that the site could not find, aggregated per blog, path and
+language (system paths and the ignore list below are skipped, and a hit is
+dropped rather than waited for when the write queue is full). It is on by
 default, keeps 90 days or 10,000 rows (whichever is smaller), and ignores a
 short list of paths common to a scan for another CMS's files
 (`wp-admin`, `wp-login`, `wp-content`, `wp-includes`, `xmlrpc`, `.php`, `.asp`,
