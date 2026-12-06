@@ -10,6 +10,7 @@ pub mod registry;
 mod render;
 pub mod settings;
 pub mod sheet;
+pub mod tokens;
 mod viewer;
 
 pub use engine::{

@@ -22,8 +22,10 @@
 //! extends (templates and static files fall back along the chain to stock,
 //! at most [`MAX_DEPTH`] deep, resolved through the discovered list only),
 //! `extra_only`, a font budget, and the settings it offers (`[options]`,
-//! `[defaults]`, `[[palettes]]`, checked against `theme::settings`). Every
-//! key is optional, so a theme written before still loads unchanged.
+//! `[defaults]`, `[[palettes]]`, checked against `theme::settings`), and
+//! since B478b the display tokens (`[breakpoints]`, `[gap_scale]`,
+//! `color_tokens`, checked by `theme::tokens`). Every key is optional, so a
+//! theme written before still loads unchanged.
 //!
 //! Which theme each blog uses is stored in `site_config` (`theme_default`
 //! per blog, `theme_admin` for the network; see `theme::choice`), read at
@@ -176,6 +178,9 @@ struct Manifest {
     defaults: super::settings::SettingsInput,
     #[serde(default)]
     palettes: Vec<super::settings::Palette>,
+    /// `[breakpoints]`, `[gap_scale]` and `color_tokens` (B478b).
+    #[serde(flatten)]
+    tokens: super::tokens::ManifestTokens,
 }
 
 impl Manifest {
@@ -187,6 +192,7 @@ impl Manifest {
             font_budget_kb: self.font_budget_kb,
             font_budget_reason: self.font_budget_reason.clone(),
             font_code: self.font_code,
+            tokens: self.tokens.clone(),
         }
     }
 }
@@ -558,6 +564,51 @@ light = { page = "oklch(0.98 0.01 230)" }
         assert!(!plain.extra_only);
         assert_eq!(plain.schema, ThemeSchema::default(), "the stock schema");
         assert_eq!(plain.chain, vec![root.join("plain")]);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// B478b: `[breakpoints]`, `[gap_scale]` and `color_tokens` parse, a
+    /// child inherits what it does not declare, a theme declaring none has
+    /// the stock tokens, and a bad declaration refuses the theme.
+    #[test]
+    fn a_manifest_declares_display_tokens_and_a_child_inherits_them() {
+        use super::super::tokens::{Breakpoint, ThemeTokens};
+        let root = scratch("b478b_tokens");
+        theme(
+            &root,
+            "lake",
+            "name = \"Lake\"\ncolor_tokens = [\"brand\"]\n[breakpoints]\nsm = 600\nlg = 1100\n\
+             [gap_scale]\nxl = 3\n",
+        );
+        theme(
+            &root,
+            "pond",
+            "name = \"Pond\"\nbase = \"lake\"\ncolor_tokens = [\"reed\"]\n",
+        );
+        theme(
+            &root,
+            "shrinking",
+            "name = \"S\"\n[breakpoints]\nsm = 900\nmd = 700\n",
+        );
+        theme(&root, "plain", "name = \"Plain\"\n");
+        let (themes, refused) = discover_with_refusals(std::slice::from_ref(&root));
+        let get = |name: &str| themes.iter().find(|t| t.machine_name == name).unwrap();
+        let lake = &get("lake").schema.tokens;
+        assert_eq!(
+            lake.breakpoints,
+            vec![(Breakpoint::Sm, 600), (Breakpoint::Lg, 1100)]
+        );
+        assert_eq!(lake.gaps.last().unwrap(), &("xl".to_string(), 3.0));
+        let pond = &get("pond").schema.tokens;
+        assert_eq!(pond.breakpoints, lake.breakpoints, "inherited");
+        assert!(pond.has_color("brand") && pond.has_color("reed"));
+        assert_eq!(get("plain").schema.tokens, ThemeTokens::default());
+        assert!(
+            refused
+                .iter()
+                .any(|(t, r)| t.machine_name == "shrinking" && r.contains("wider")),
+            "{refused:?}"
+        );
         std::fs::remove_dir_all(&root).ok();
     }
 

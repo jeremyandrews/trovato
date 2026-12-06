@@ -265,6 +265,17 @@ impl ComponentRegistry {
         &self.root_fields
     }
 
+    /// The answer of `GET /api/v1/page-builder/components`: `data`, the
+    /// components in the editor's order, and `root_fields`, the declared
+    /// page root fields. The route serves exactly this, and the editor's
+    /// fixture and the component round trip test pin it.
+    pub fn api_response(&self) -> serde_json::Value {
+        serde_json::json!({
+            "data": self.all(),
+            "root_fields": self.root_fields(),
+        })
+    }
+
     /// The declared page root fields' definitions, in load order.
     pub fn root_field_definitions(&self) -> &[FieldDefinition] {
         &self.root_field_defs
@@ -1028,10 +1039,7 @@ max_length = 20
             "../../plugins/trovato_page_builder/editor/src/__fixtures__/standard-registry.json",
         );
         let registry = ComponentRegistry::new();
-        let mut current = serde_json::to_string_pretty(
-            &json!({ "data": registry.all(), "root_fields": registry.root_fields() }),
-        )
-        .unwrap();
+        let mut current = serde_json::to_string_pretty(&registry.api_response()).unwrap();
         current.push('\n');
         if std::env::var_os("TROVATO_UPDATE_FIXTURES").is_some() {
             std::fs::write(&path, &current).unwrap();

@@ -94,6 +94,15 @@
     --font-heading: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
     --font-body: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
     --font-code: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    /* The gap scale a display's `spacing` setting names (theme::tokens,
+       docs/design/display.md, "1. Settings schema, one mechanism"): the
+       stock widths, scaled by the density's --space-scale. */
+    --gap-lg: calc(1.5rem * var(--space-scale, 1));
+    --gap-md: calc(1rem * var(--space-scale, 1));
+    --gap-none: calc(0rem * var(--space-scale, 1));
+    --gap-sm: calc(0.5rem * var(--space-scale, 1));
+    --gap-xl: calc(2.5rem * var(--space-scale, 1));
+    --gap-xs: calc(0.25rem * var(--space-scale, 1));
 }
 
 * {

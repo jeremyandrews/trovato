@@ -260,6 +260,7 @@ mod tests {
             font_budget_kb: Some(250),
             font_budget_reason: "a test".into(),
             font_code: None,
+            tokens: Default::default(),
         }
         .apply(&ThemeSchema::default(), true)
         .unwrap()
