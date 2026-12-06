@@ -18,3 +18,8 @@ pub use decide::{
     GroupStanding, GroupTypeFacts, ItemFacts, Membership, PluginVerdict, StageFacts,
     StageVisibilityFact, Standing, ViewerFacts, decide_item_access,
 };
+
+#[cfg(test)]
+// Test code: a failed expectation is the test failing.
+#[allow(clippy::expect_used)]
+mod lean_schema_test;
