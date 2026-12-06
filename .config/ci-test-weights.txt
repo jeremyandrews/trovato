@@ -53,10 +53,14 @@
 # pass builds a median 182 s longer than shard 3's), which the other three do
 # inside their step. At 0, as it was before B396, the partition gave shard 4
 # three minutes more tests than the others, and it finished last in every run.
+# B480 raised shard 4's from 220 to 280: its first pass spent 535 and 651 s
+# building, linking and setting up in 47638350858 and 47652417625 (both cache
+# hits), and it went over its 1300 s budget at 1344, 1313 and 1332 s while
+# shard 1 finished at 971 to 1048 s.
 @shard1 280
 @shard2 252
 @shard3 148
-@shard4 220
+@shard4 280
 
 trovato-kernel::access_agreement_test 48.5
 trovato-kernel::access_administration_pages_test 5.2
