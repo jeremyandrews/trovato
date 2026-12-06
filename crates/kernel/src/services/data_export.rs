@@ -152,10 +152,13 @@ pub(crate) async fn plugin_data(
             crate::tap::UserContext::authenticated(user_id, Vec::new()),
             context.services.clone(),
         );
-        let outcome = context
-            .dispatcher
-            .dispatch_to_plugin_outcome("tap_user_export", &input, &plugin, state)
-            .await;
+        let outcome = Box::pin(context.dispatcher.dispatch_to_plugin_outcome(
+            "tap_user_export",
+            &input,
+            &plugin,
+            state,
+        ))
+        .await;
         let reason = match outcome {
             DispatchOutcome::Ok(result) => {
                 match serde_json::from_str::<Vec<trovato_sdk::types::UserExportData>>(
@@ -211,7 +214,7 @@ pub(crate) async fn write_document(
             })
         })
         .collect();
-    let (plugins, plugin_errors) = plugin_data(context, user.id).await;
+    let (plugins, plugin_errors) = Box::pin(plugin_data(context, user.id)).await;
     let base = context.base_url.trim_end_matches('/');
     let profile = format!("{base}/user/{}", user.id);
     let files: OwnedFiles = sqlx::query_as::<_, (Uuid, String, String)>(
@@ -393,7 +396,7 @@ impl ArchiveWorker {
             .fetch_optional(&mut *tx)
             .await?
             .context("export owner disappeared")?;
-        let archive = self.build(&mut tx, &user).await;
+        let archive = Box::pin(self.build(&mut tx, &user)).await;
         let (file, missing) = match archive {
             Ok(archive) => archive,
             Err(e) => {
@@ -534,7 +537,14 @@ impl ArchiveWorker {
             dispatcher: &self.dispatcher,
             services: &self.tap_services,
         };
-        write_document(&mut *conn, &self.sessions, &context, user, &mut zip).await?;
+        Box::pin(write_document(
+            &mut *conn,
+            &self.sessions,
+            &context,
+            user,
+            &mut zip,
+        ))
+        .await?;
         let mut rows=sqlx::query_as::<_,(Uuid,String,String,String,i64)>(
             "SELECT id,filename,uri,filemime,filesize FROM file_managed WHERE owner_id=$1 AND ($2::uuid
              IS NULL OR tenant_id=$2) ORDER BY id",
