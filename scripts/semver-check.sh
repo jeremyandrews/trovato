@@ -7,6 +7,7 @@
 #   scripts/semver-check.sh                         # against the newest v* tag reachable from HEAD
 #   scripts/semver-check.sh <base-rev>              # against the newest v* tag reachable from <base-rev>
 #   scripts/semver-check.sh --baseline-rev <rev>    # against <rev> itself (a tag, a SHA)
+#   scripts/semver-check.sh --print-baseline [<base-rev>]  # print the baseline it would use, and stop
 #
 # What is checked: `trovato-sdk` and `trovato-sdk-macros`, the two crates a
 # plugin compiles against, with `cargo semver-checks check-release`.
@@ -59,18 +60,30 @@ cd "$root"
 
 baseline=""
 base=""
-case "${1:-}" in
-    --baseline-rev)
-        baseline="${2:?--baseline-rev needs a revision}"
-        ;;
-    -h | --help)
-        sed -n '2,25p' "$0"
-        exit 0
-        ;;
-    *)
-        base="${1:-HEAD}"
-        ;;
-esac
+print_only=""
+if [ "${1:-}" = "--print-baseline" ]; then
+    print_only=1
+    shift
+fi
+# No argument means HEAD. An argument that is given but empty is a CI event
+# with no base, and takes the HEAD~1 fallback below, so it never compares HEAD
+# with itself.
+if [ "$#" -eq 0 ]; then
+    base=HEAD
+else
+    case "$1" in
+        --baseline-rev)
+            baseline="${2:?--baseline-rev needs a revision}"
+            ;;
+        -h | --help)
+            sed -n '2,26p' "$0"
+            exit 0
+            ;;
+        *)
+            base="$1"
+            ;;
+    esac
+fi
 
 if [ -z "$baseline" ]; then
     if [ -z "$base" ] || [ "$base" = "0000000000000000000000000000000000000000" ] ||
@@ -80,12 +93,18 @@ if [ -z "$baseline" ]; then
             exit 0
         fi
     fi
+    base="$(git rev-parse --verify "${base}^{commit}")"
     if release="$(git describe --tags --abbrev=0 --match 'v[0-9]*' "$base" 2> /dev/null)"; then
         baseline="$release"
     else
         echo "No released v* tag reachable from $base; comparing against $base itself."
         baseline="$base"
     fi
+fi
+
+if [ -n "$print_only" ]; then
+    echo "$baseline"
+    exit 0
 fi
 
 if ! cargo semver-checks --version > /dev/null 2>&1; then

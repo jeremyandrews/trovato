@@ -128,9 +128,11 @@ for, never the newest tag. The older form, "after 0.105.0", meant "after that
 release shipped", and authors filled it in from `Cargo.toml`, so it named the
 release the item shipped in rather than the one before it; every such line was
 rewritten in 0.107.0. `scripts/provenance-check.sh` holds the rule, in CI's
-`Version Step` job and in `scripts/pre-commit-check.sh`: every "in X.Y.Z" next
-to a run id (`B273`) names a version no newer than `Cargo.toml`'s, and every
-"after X.Y.Z" names an existing `v*` tag older than it.
+`Version Step` job and in `scripts/pre-commit-check.sh`: every "in X.Y.Z" near
+a run id (`B273`) or the word "Added" names `Cargo.toml`'s version or an
+existing `v*` tag, and every "after X.Y.Z" names an existing `v*` tag older
+than `Cargo.toml`'s version. A comment wrapped between the word and the version
+is read as one line.
 
 ## Plugin manifests
 

@@ -203,6 +203,28 @@ provenance "\"after\" the version Cargo.toml names fails" 1 "Added by B12, after
 provenance "\"after\" a version with no tag fails" 1 "Added after 2.3.0 (B12b)."
 provenance "a wrapped line with the run id passes" 0 "B12.2 in 2.5.0: a new function."
 provenance "a version with no run id is not provenance" 0 "The fix is in 9.9.9 upstream."
+provenance "\"in\" an older version that was never tagged fails" 1 "Added by B12 in 2.3.0."
+# A comment wrapped between the word and the version is read as one line.
+printf '    // Thing (added by B12, after\n    // 2.6.0; see the design note).\n' > crates/k/notes.rs
+git_q add -A
+expect "provenance: \"after\" wrapped onto the next line is still checked" 1 ./scripts/provenance-check.sh
+printf '/// Added by B12 in\n/// 2.5.0, wrapped.\n' > crates/k/notes.rs
+git_q add -A
+expect "provenance: a valid wrapped \"in\" passes" 0 ./scripts/provenance-check.sh
+# A file whose first bytes hold a NUL is binary and is not read as text.
+printf '\211PNG\r\n\032\n\000\nAdded by B12 in 9.9.9.\n' > crates/k/image.png
+printf '/// fine\n' > crates/k/notes.rs
+git_q add -A
+expect "provenance: a binary file is not checked" 0 ./scripts/provenance-check.sh
+git_q rm -q --cached crates/k/image.png && rm crates/k/image.png
+# A tracked path is only ever a file name: Perl's two argument open would run
+# "touch pwned |" as a command.
+printf 'x\n' > "touch pwned |"
+git_q add -A
+expect "provenance: a path that looks like a command passes" 0 ./scripts/provenance-check.sh
+if [ -e pwned ]; then fail "provenance: a path that looks like a command is not run"; else
+    pass "provenance: a path that looks like a command is not run"; fi
+git_q rm -q --cached "touch pwned |" && rm "touch pwned |"
 # The bug B486 fixed: Cargo.toml still names the release being prepared, and
 # the comment names that same number as the one the item followed.
 set_version 2.4.0
@@ -214,14 +236,43 @@ printf 'Added by B12 in 9.0.0.\n' >> CHANGELOG.md
 git_q add -A
 expect "provenance: CHANGELOG.md and UPGRADING.md are not checked" 0 ./scripts/provenance-check.sh
 
+# ── semver-check.sh's baseline ───────────────────────────────────────────────
+
+# Only the choice of baseline; running cargo-semver-checks needs a build.
+dir="$WORK/semver"
+rm -rf "$dir" && mkdir -p "$dir/scripts" && cd "$dir"
+cp "$ROOT/scripts/semver-check.sh" scripts/
+git_q init -q -b main
+echo one > f && commit_all "first"
+echo two > f && commit_all "second"
+head=$(git rev-parse HEAD)
+parent=$(git rev-parse HEAD~1)
+baseline() { # baseline <name> <want> [<arg>...]
+    local name=$1 want=$2 got
+    shift 2
+    got=$(./scripts/semver-check.sh --print-baseline "$@" 2>/dev/null | tail -1)
+    if [ "$got" = "$want" ]; then pass "semver: $name"; else fail "semver: $name"; echo "     wanted $want, got $got"; fi
+}
+baseline "no argument and no tag compares against HEAD" "$head"
+baseline "an empty base (an event with none) falls back to HEAD~1" "$parent" ""
+baseline "an all zero base falls back to HEAD~1" "$parent" 0000000000000000000000000000000000000000
+git_q tag -a v1.0.0 -m "Trovato 1.0.0" "$parent"
+echo three > f && commit_all "third"
+baseline "the newest v* tag reachable from the base" v1.0.0 "$head"
+baseline "--baseline-rev is used as given" v0.9.9 --baseline-rev v0.9.9
+
 # ── image-version.sh ─────────────────────────────────────────────────────────
 
 # image <name> <ref> <want version> <want is_release>
 image() {
     local name=$1 ref=$2 want="version=$3
 is_release=$4" got
-    got=$(./scripts/image-version.sh "$ref" 2>&1) || true
-    if [ "$got" = "$want" ]; then pass "image: $name ($3)"; else
+    local status=0
+    got=$(./scripts/image-version.sh "$ref" 2>&1) || status=$?
+    # The workflow pipes the script into $GITHUB_OUTPUT under pipefail, so a
+    # nonzero exit fails the publish even when the lines are right.
+    if [ "$status" -eq 0 ] && [ "$got" = "$want" ]; then pass "image: $name ($3)"; else
+        echo "     exit status: $status"
         fail "image: $name"
         echo "     wanted: $want" | tr '\n' ' '; echo
         echo "     got:    $got" | tr '\n' ' '; echo

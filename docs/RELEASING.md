@@ -84,15 +84,18 @@ land in different shards and never meet. Run the whole suite locally before
 tagging.
 
 `scripts/semver-check.sh` is the one that matters most. The plugin contract is
-frozen: a kernel change must not move the SDK's public surface, and this check is
-the proof rather than the claim. It is the command CI's `SDK Semver Gate` job
+frozen: a kernel change must not move the SDK's public surface, and within a
+minor this check is the proof rather than the claim. It is the command CI's `SDK Semver Gate` job
 runs, with the same baseline (the newest `v*` tag reachable from the commit),
 the same two packages (`trovato-sdk` and `trovato-sdk-macros`) and the same
 pinned nightly toolchain; it needs `cargo install cargo-semver-checks --locked`,
 and `scripts/semver-check.sh --baseline-rev v0.105.0` compares against an older
 release. Across a 0.x minor bump (0.106.0 to 0.107.0) the tool treats the bump
-as major and skips its checks, so it passes whatever changed; the frozen
-contract is then held by `#[non_exhaustive]` on the SDK's types and by review.
+as major and skips its checks, so it passes whatever changed and proves
+nothing; for such a release the frozen contract is held by `#[non_exhaustive]`
+on the SDK's types and by review, so read the SDK's diff since the last tag
+(`git diff v<last>.. -- crates/plugin-sdk crates/plugin-sdk-macros crates/wit`)
+before tagging.
 
 ## 4. The tag
 

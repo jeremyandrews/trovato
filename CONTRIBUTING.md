@@ -183,7 +183,7 @@ names the release the addition ships in: "Added by B273 in 0.106.0". For a
 change you are making now that is the version `Cargo.toml` names, because
 `Cargo.toml` names the next release; never write "after" it.
 `scripts/provenance-check.sh` fails a line that names a release past
-`Cargo.toml`'s, in CI and in `scripts/pre-commit-check.sh`. See
+`Cargo.toml`'s or one that was never tagged, in CI and in `scripts/pre-commit-check.sh`. See
 [docs/design/Versioning.md](docs/design/Versioning.md#saying-which-release-added-something).
 
 ## Versioning
