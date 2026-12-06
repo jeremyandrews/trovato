@@ -8,6 +8,11 @@ use quick_xml::reader::Reader;
 
 use crate::ConvertError;
 
+/// Most events kept for one part. The events are held in memory, about 80
+/// bytes each, so this bounds what a part inflated to the size limit can ask
+/// for with a flood of tiny elements.
+const MAX_EVENTS: usize = 8_000_000;
+
 /// One simplified XML event.
 #[derive(Debug)]
 pub(crate) enum Ev {
@@ -94,6 +99,11 @@ pub(crate) fn events(bytes: &[u8], part: &str) -> Result<Vec<Ev>, ConvertError> 
             }
             Event::Eof => break,
             _ => {}
+        }
+        if out.len() > MAX_EVENTS {
+            return Err(ConvertError::Malformed(format!(
+                "{part}: too many elements"
+            )));
         }
     }
     Ok(out)

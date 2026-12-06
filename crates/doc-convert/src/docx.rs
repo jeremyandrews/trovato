@@ -46,7 +46,10 @@ fn parse_styles(bytes: &[u8]) -> Result<HashMap<String, Style>, ConvertError> {
                 }
                 "outlineLvl" => {
                     if let Some((_, s)) = cur.as_mut() {
-                        s.outline = ev.attr("val").and_then(|v| v.parse::<u8>().ok());
+                        s.outline = ev
+                            .attr("val")
+                            .and_then(|v| v.parse::<u8>().ok())
+                            .filter(|l| *l < 9);
                     }
                 }
                 "numId" => {
@@ -191,13 +194,22 @@ struct Walker<'e, 'a> {
     para: Option<Para>,
     table: Table,
     alt: String,
+    /// Paragraphs interrupted by a nested one (a text box).
+    saved: Vec<Para>,
+    /// Footnote id to its number, so a note cited twice is stored once.
+    note_nums: HashMap<String, usize>,
 }
 
 impl Walker<'_, '_> {
     fn finish_para(&mut self) {
-        let Some(mut p) = self.para.take() else {
-            return;
-        };
+        if let Some(p) = self.para.take() {
+            self.finish_one(p);
+        }
+        // Resume the paragraph a nested one interrupted.
+        self.para = self.saved.pop();
+    }
+
+    fn finish_one(&mut self, mut p: Para) {
         while p.stack.len() > 1 {
             if let Some((inl, _)) = p.stack.pop()
                 && let Some((parent, _)) = p.stack.last_mut()
@@ -271,7 +283,15 @@ impl Walker<'_, '_> {
             self.doc.warn("an image with an unsafe path was dropped");
             return;
         }
-        match self.ar.read(&path) {
+        // An image used twice is read and stored once; `add_image` finds the
+        // known name by its path and ignores the bytes.
+        let known = self.seen_images.iter().any(|(s, _)| *s == path);
+        let read = if known {
+            Ok(Some(Vec::new()))
+        } else {
+            self.ar.read(&path)
+        };
+        match read {
             Ok(Some(bytes)) => {
                 let name = add_image(&mut self.doc.images, &mut self.seen_images, &path, bytes);
                 let alt = escape(self.alt.trim());
@@ -345,6 +365,9 @@ impl Walker<'_, '_> {
                             .warn("merged table cells were flattened into separate cells");
                     }
                     "p" => {
+                        if let Some(outer) = self.para.take() {
+                            self.saved.push(outer);
+                        }
                         self.para = Some(Para {
                             stack: vec![(Inline::default(), None)],
                             ..Para::default()
@@ -359,7 +382,10 @@ impl Walker<'_, '_> {
                     }
                     "outlineLvl" if in_ppr => {
                         if let Some(p) = self.para.as_mut() {
-                            p.outline = ev.attr("val").and_then(|v| v.parse::<u8>().ok());
+                            p.outline = ev
+                                .attr("val")
+                                .and_then(|v| v.parse::<u8>().ok())
+                                .filter(|l| *l < 9);
                         }
                     }
                     "numId" if in_ppr => {
@@ -421,8 +447,15 @@ impl Walker<'_, '_> {
                         let id = ev.attr("id").unwrap_or_default();
                         match self.env.notes.get(id) {
                             Some(body) => {
-                                self.doc.footnotes.push(body.clone());
-                                let n = self.doc.footnotes.len();
+                                let n = match self.note_nums.get(id) {
+                                    Some(n) => *n,
+                                    None => {
+                                        self.doc.footnotes.push(body.clone());
+                                        let n = self.doc.footnotes.len();
+                                        self.note_nums.insert(id.to_string(), n);
+                                        n
+                                    }
+                                };
                                 self.add_raw(&format!("[^{n}]"));
                             }
                             None => self.doc.warn("a footnote reference has no footnote"),
@@ -491,7 +524,9 @@ impl Walker<'_, '_> {
             }
         }
         // A part that ends inside a paragraph still yields its text.
-        self.finish_para();
+        while self.para.is_some() {
+            self.finish_para();
+        }
     }
 
     fn add_text(&mut self, text: &str, bold: bool, italic: bool) {
@@ -552,6 +587,8 @@ pub(crate) fn read(bytes: &[u8], limits: &Limits) -> Result<Doc, ConvertError> {
             para: None,
             table: Table::default(),
             alt: String::new(),
+            saved: Vec::new(),
+            note_nums: HashMap::new(),
         };
         w.run(&evs, false);
         let parsed: Vec<String> = std::mem::take(&mut w.doc.footnotes);
@@ -572,6 +609,8 @@ pub(crate) fn read(bytes: &[u8], limits: &Limits) -> Result<Doc, ConvertError> {
         para: None,
         table: Table::default(),
         alt: String::new(),
+        saved: Vec::new(),
+        note_nums: HashMap::new(),
     };
     w.run(&evs, true);
     Ok(w.doc)

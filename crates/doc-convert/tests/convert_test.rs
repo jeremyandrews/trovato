@@ -41,7 +41,7 @@ fn docx_matches_golden() {
     assert_eq!(out.images[0].mime, "image/png");
     assert_eq!(out.images[0].bytes, common::PNG);
     assert!(out.report.warnings.is_empty(), "{:?}", out.report.warnings);
-    assert!(out.report.words > 20);
+    assert_eq!(out.report.words, 40);
 }
 
 #[test]
@@ -50,6 +50,7 @@ fn odt_matches_golden() {
     golden("odt.md", &out.markdown);
     assert_eq!(out.images.len(), 1);
     assert_eq!(out.images[0].bytes, common::PNG);
+    assert_eq!(out.report.words, 40);
     assert!(out.report.warnings.is_empty(), "{:?}", out.report.warnings);
 }
 
@@ -196,6 +197,9 @@ fn a_lying_header_is_caught_while_inflating() {
         ..Limits::default()
     };
     match convert(&bytes, DocKind::Docx, &limits) {
+        // The zip crate refuses a size that disagrees with the stream as
+        // well (`Malformed`); the converter's own byte count is the second
+        // layer. Either way the lie must not be converted.
         Err(ConvertError::ZipBomb | ConvertError::Malformed(_)) => {}
         other => panic!("expected the lie to be refused, got {other:?}"),
     }
@@ -268,27 +272,32 @@ xmlns:office=\"o\" xmlns:text=\"t\" xmlns:table=\"b\"><office:body><office:text>
     assert!(out.markdown.contains("done"));
 }
 
-/// Flip, insert, delete and truncate bytes of `base` with a fixed seed.
+/// Flip, insert, delete or truncate a few bytes.
+fn mutate_bytes(rng: &mut StdRng, b: &mut Vec<u8>) {
+    for _ in 0..rng.gen_range(1..=8) {
+        if b.is_empty() {
+            break;
+        }
+        let i = rng.gen_range(0..b.len());
+        match rng.gen_range(0..4) {
+            0 => b[i] = rng.r#gen(),
+            1 => b.insert(i, rng.r#gen()),
+            2 => {
+                b.remove(i);
+            }
+            _ => b.truncate(i),
+        }
+    }
+}
+
+/// 500 mutations of the whole archive with a fixed seed. Ok or Err are both
+/// fine; a panic fails the test.
 fn mutate_many(base: &[u8], seed: u64, kind: DocKind) {
     let mut rng = StdRng::seed_from_u64(seed);
     let limits = Limits::default();
     for _ in 0..500 {
         let mut b = base.to_vec();
-        for _ in 0..rng.gen_range(1..=8) {
-            if b.is_empty() {
-                break;
-            }
-            let i = rng.gen_range(0..b.len());
-            match rng.gen_range(0..4) {
-                0 => b[i] = rng.r#gen(),
-                1 => b.insert(i, rng.r#gen()),
-                2 => {
-                    b.remove(i);
-                }
-                _ => b.truncate(i),
-            }
-        }
-        // Ok or Err are both fine; a panic fails the test.
+        mutate_bytes(&mut rng, &mut b);
         let _ = convert(&b, kind, &limits);
     }
 }
@@ -296,13 +305,33 @@ fn mutate_many(base: &[u8], seed: u64, kind: DocKind) {
 #[test]
 fn mutated_docx_never_panics() {
     mutate_many(&common::docx(Deflated), 0x00B2_97AB, DocKind::Docx);
-    // Stored entries keep the XML readable, so the mutations reach the parser.
-    mutate_many(&common::docx(Stored), 0x00B2_97AC, DocKind::Docx);
+}
+
+/// The archive CRC rejects most whole archive mutations before the XML is
+/// read, so also mutate one part at a time and rezip it with a fresh CRC.
+#[test]
+fn mutated_docx_parts_reach_the_parsers_and_never_panic() {
+    let mut rng = StdRng::seed_from_u64(0x00B2_97AC);
+    let limits = Limits::default();
+    let base = common::docx_parts();
+    let (mut ok, mut err) = (0, 0);
+    for _ in 0..500 {
+        let mut parts = base.clone();
+        let i = rng.gen_range(0..parts.len() - 1);
+        mutate_bytes(&mut rng, &mut parts[i].1);
+        let refs: Vec<(&str, &[u8])> = parts.iter().map(|(n, b)| (*n, b.as_slice())).collect();
+        match convert(&common::zip(&refs, Stored), DocKind::Docx, &limits) {
+            Ok(_) => ok += 1,
+            Err(_) => err += 1,
+        }
+    }
+    // Some mutations survive and some are refused: both paths ran.
+    assert!(ok > 0 && err > 0, "ok {ok}, err {err}");
 }
 
 #[test]
 fn mutated_odt_and_html_never_panic() {
-    mutate_many(&common::odt(Stored), 0x00B2_97AD, DocKind::Odt);
+    mutate_many(&common::odt(Deflated), 0x00B2_97AD, DocKind::Odt);
     let html = std::fs::read(dir("fixtures").join("sample.html")).expect("fixture");
     mutate_many(&html, 0x00B2_97AE, DocKind::Html);
 }
@@ -320,4 +349,158 @@ fn write_fixtures_when_asked() {
     std::fs::write(d.join("fixture.odt"), common::odt(Deflated)).expect("write");
     std::fs::write(d.join("truncated.docx"), common::truncated_docx()).expect("write");
     std::fs::write(d.join("bomb.docx"), common::bomb()).expect("write");
+}
+
+const WNS: &str = "xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\" \
+xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\" \
+xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\"";
+
+fn docx_with(body: &str, extra: &[(&str, &[u8])]) -> Vec<u8> {
+    let doc = format!("<w:document {WNS}><w:body>{body}</w:body></w:document>");
+    let mut parts: Vec<(&str, &[u8])> = vec![("word/document.xml", doc.as_bytes())];
+    parts.extend_from_slice(extra);
+    common::zip(&parts, Deflated)
+}
+
+#[test]
+fn links_with_hidden_scheme_characters_are_dropped() {
+    let out = run(
+        b"<p><a href=\"java&#10;script:alert(1)\">x</a> <a href=\"da&#9;ta:text/html,y\">y</a></p>",
+        DocKind::Html,
+    );
+    assert!(!out.markdown.contains("script:"), "{}", out.markdown);
+    assert!(!out.markdown.contains("ta:text"), "{}", out.markdown);
+    assert!(out.markdown.contains('x') && out.markdown.contains('y'));
+}
+
+#[test]
+fn text_box_paragraph_does_not_swallow_the_outer_paragraph() {
+    let body = "<w:p><w:r><w:t>Hello </w:t></w:r><w:r><w:pict><w:txbxContent>\
+<w:p><w:r><w:t>Boxed</w:t></w:r></w:p></w:txbxContent></w:pict></w:r>\
+<w:r><w:t>World</w:t></w:r></w:p>";
+    let out = run(&docx_with(body, &[]), DocKind::Docx);
+    assert!(out.markdown.contains("Boxed"), "{}", out.markdown);
+    assert!(out.markdown.contains("Hello"), "{}", out.markdown);
+    assert!(out.markdown.contains("World"), "{}", out.markdown);
+}
+
+#[test]
+fn a_footnote_cited_twice_is_stored_once() {
+    let body = "<w:p><w:r><w:t>A</w:t></w:r><w:r><w:footnoteReference w:id=\"2\"/></w:r>\
+<w:r><w:t>B</w:t></w:r><w:r><w:footnoteReference w:id=\"2\"/></w:r></w:p>";
+    let notes = format!(
+        "<w:footnotes {WNS}><w:footnote w:id=\"2\"><w:p><w:r><w:t>Once</w:t></w:r></w:p></w:footnote></w:footnotes>"
+    );
+    let out = run(
+        &docx_with(body, &[("word/footnotes.xml", notes.as_bytes())]),
+        DocKind::Docx,
+    );
+    assert_eq!(out.markdown.matches("[^1]: Once").count(), 1);
+    assert!(!out.markdown.contains("[^2]"), "{}", out.markdown);
+}
+
+#[test]
+fn an_image_used_twice_is_extracted_once_and_both_references_stay() {
+    let body =
+        "<w:p><w:r><a:blip r:embed=\"rId1\"/></w:r><w:r><a:blip r:embed=\"rId1\"/></w:r></w:p>";
+    let rels = "<Relationships><Relationship Id=\"rId1\" Type=\"image\" Target=\"media/a.png\"/></Relationships>";
+    let out = run(
+        &docx_with(
+            body,
+            &[
+                ("word/_rels/document.xml.rels", rels.as_bytes()),
+                ("word/media/a.png", common::PNG),
+            ],
+        ),
+        DocKind::Docx,
+    );
+    assert_eq!(out.images.len(), 1);
+    assert_eq!(out.markdown.matches("![").count(), 2, "{}", out.markdown);
+    assert_eq!(out.images[0].bytes, common::PNG);
+}
+
+#[test]
+fn outline_level_nine_is_body_text() {
+    let body = "<w:p><w:pPr><w:outlineLvl w:val=\"9\"/></w:pPr><w:r><w:t>Body</w:t></w:r></w:p>";
+    let out = run(&docx_with(body, &[]), DocKind::Docx);
+    assert_eq!(out.markdown, "Body\n");
+}
+
+#[test]
+fn a_pipe_in_a_cell_is_escaped_once() {
+    let out = run(
+        b"<table><tr><td>a|b</td><td>c</td></tr></table>",
+        DocKind::Html,
+    );
+    assert!(out.markdown.contains("| a\\|b | c |"), "{}", out.markdown);
+}
+
+#[test]
+fn a_very_wide_table_is_cut_with_a_warning() {
+    // Distinct cell text keeps the XML from compressing past the ratio limit.
+    let cells: String = (0..1000)
+        .map(|i| {
+            format!(
+                "<w:tc><w:p><w:r><w:t>c{i}x{}</w:t></w:r></w:p></w:tc>",
+                i * 7919
+            )
+        })
+        .collect();
+    let body = format!("<w:tbl><w:tr>{cells}</w:tr><w:tr>{cells}</w:tr></w:tbl>");
+    let out = run(&docx_with(&body, &[]), DocKind::Docx);
+    assert_eq!(
+        out.markdown.lines().next().map(|l| l.matches('|').count()),
+        Some(129)
+    );
+    assert_eq!(out.report.warnings.len(), 1);
+}
+
+#[test]
+fn html_that_would_stall_the_parser_is_refused_fast() {
+    let start = std::time::Instant::now();
+    // Unterminated tags must not make the nesting scan quadratic.
+    let open = "<b".repeat(2_000_000);
+    let _ = convert(open.as_bytes(), DocKind::Html, &Limits::default());
+    // Self-closing slashes do not stop a div from opening in HTML.
+    let slashed = "<div/>".repeat(100_000);
+    let err = convert(slashed.as_bytes(), DocKind::Html, &Limits::default()).expect_err("deep");
+    assert!(matches!(err, ConvertError::Malformed(_)));
+    assert!(start.elapsed().as_secs() < 30);
+}
+
+#[test]
+fn nested_block_quotes_do_not_multiply_output() {
+    let html = format!(
+        "{}{}{}",
+        "<blockquote>".repeat(100),
+        "<p>a</p>".repeat(1000),
+        "</blockquote>".repeat(100)
+    );
+    let out = run(html.as_bytes(), DocKind::Html);
+    assert!(out.markdown.len() < 100_000, "{}", out.markdown.len());
+    assert!(
+        out.report
+            .warnings
+            .iter()
+            .any(|w| w.contains("block quotes"))
+    );
+}
+
+#[test]
+fn detect_handles_cut_characters_directories_and_other_odf() {
+    let mut text = vec![b'a'; 2047];
+    text.extend_from_slice("é".as_bytes());
+    assert_eq!(detect(&text, "notes"), Some(DocKind::PlainText));
+    assert_eq!(detect(b"hello", "v1.2/notes"), Some(DocKind::PlainText));
+    let ods = common::zip(
+        &[
+            (
+                "mimetype",
+                b"application/vnd.oasis.opendocument.spreadsheet",
+            ),
+            ("content.xml", b"<x/>"),
+        ],
+        Deflated,
+    );
+    assert_eq!(detect(&ods, "sheet.ods"), None);
 }

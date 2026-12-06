@@ -75,7 +75,13 @@ pub(crate) fn escape_url(url: &str) -> String {
 
 /// Whether a link destination uses a scheme that is safe to keep.
 pub(crate) fn safe_url(url: &str) -> bool {
-    let u = url.trim().to_ascii_lowercase();
+    // Browsers ignore tabs, newlines and control characters inside a scheme,
+    // and `escape_url` drops them, so compare without them.
+    let u: String = url
+        .chars()
+        .filter(|c| !c.is_whitespace() && !c.is_control())
+        .collect::<String>()
+        .to_ascii_lowercase();
     !(u.starts_with("javascript:") || u.starts_with("vbscript:") || u.starts_with("data:"))
 }
 
@@ -188,15 +194,34 @@ fn escape_line_start(s: &str) -> String {
     }
 }
 
+/// Whether an item is numbered, for the top level only; nested items follow
+/// their parent and never start a new list.
+fn item_kind(b: &Block) -> Option<bool> {
+    match b {
+        Block::Item {
+            depth: 0, ordered, ..
+        } => Some(*ordered),
+        Block::Item { .. } => None,
+        _ => None,
+    }
+}
+
 /// Render the document to Markdown.
 pub(crate) fn render(doc: &Doc) -> String {
     let mut out = String::new();
     let mut counters: Vec<(bool, usize)> = Vec::new();
     let mut prev_item = false;
+    let mut prev_ordered = false;
     for b in &doc.blocks {
         let is_item = matches!(b, Block::Item { .. });
         if !out.is_empty() {
-            out.push_str(if is_item && prev_item { "\n" } else { "\n\n" });
+            out.push_str(
+                if is_item && prev_item && item_kind(b).is_none_or(|o| o == prev_ordered) {
+                    "\n"
+                } else {
+                    "\n\n"
+                },
+            );
         }
         match b {
             Block::Heading(l, t) => {
@@ -238,6 +263,9 @@ pub(crate) fn render(doc: &Doc) -> String {
             Block::Raw(t) => out.push_str(t),
         }
         prev_item = is_item;
+        if let Some(o) = item_kind(b) {
+            prev_ordered = o;
+        }
     }
     if !doc.footnotes.is_empty() {
         out.push_str("\n\n");
@@ -261,7 +289,7 @@ fn render_table(rows: &[Vec<String>]) -> String {
     if cols == 0 {
         return String::new();
     }
-    let cell = |s: &str| squash(s).replace('|', "\\|");
+    let cell = |s: &str| escape_pipes(&squash(s));
     let line = |r: &[String]| {
         let mut cells: Vec<String> = r.iter().map(|c| cell(c)).collect();
         cells.resize(cols, String::new());
@@ -277,9 +305,53 @@ fn render_table(rows: &[Vec<String>]) -> String {
     lines.join("\n")
 }
 
+/// Escape the `|` characters that are not already escaped.
+fn escape_pipes(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut escaped = false;
+    for c in s.chars() {
+        if c == '|' && !escaped {
+            out.push('\\');
+        }
+        escaped = c == '\\' && !escaped;
+        out.push(c);
+    }
+    out
+}
+
 /// Count words: whitespace separated tokens with a letter or digit.
 pub(crate) fn count_words(md: &str) -> u64 {
     md.split_whitespace()
         .filter(|t| t.chars().any(char::is_alphanumeric))
         .count() as u64
+}
+
+/// Most columns and rows a rendered table keeps. Every row is padded to the
+/// widest row, so without a cap one wide row beside many short ones would
+/// square the output.
+const MAX_TABLE_COLS: usize = 128;
+const MAX_TABLE_ROWS: usize = 20_000;
+
+impl Doc {
+    /// Cut tables down to the render caps, with a warning when one is cut.
+    pub(crate) fn cap_tables(&mut self) {
+        let mut cut = false;
+        for b in &mut self.blocks {
+            if let Block::Table(rows) = b {
+                if rows.len() > MAX_TABLE_ROWS {
+                    rows.truncate(MAX_TABLE_ROWS);
+                    cut = true;
+                }
+                for r in rows.iter_mut() {
+                    if r.len() > MAX_TABLE_COLS {
+                        r.truncate(MAX_TABLE_COLS);
+                        cut = true;
+                    }
+                }
+            }
+        }
+        if cut {
+            self.warn("a very large table was cut to 128 columns and 20000 rows");
+        }
+    }
 }
