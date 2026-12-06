@@ -466,19 +466,27 @@ async fn browse_media(
     Query(params): Query<HashMap<String, String>>,
     Query(paging): Query<PageParams>,
 ) -> impl IntoResponse {
-    // Require authentication
-    let user_id = match crate::routes::helpers::require_login_json(&state, &session).await {
-        Ok(user) => user.id,
+    // Require authentication. The rule below is decided for the user the
+    // gate let in, not for a second lookup of the session.
+    let user = match crate::routes::helpers::require_login_json(&state, &session).await {
+        Ok(user) => user,
         Err(refusal) => return refusal.into_response(),
     };
 
     // File administrators browse every file, as on the admin file screens;
-    // everyone else sees their own uploads and files on published live items.
-    let viewer = crate::routes::item::get_user_context(&session, &state).await;
-    let scope = if viewer.can("access files") || viewer.can("administer files") {
+    // everyone else sees their own uploads and the files an item they may
+    // view references, on the stages the request reads (B437).
+    let viewer = crate::routes::helpers::user_context_for(&state, &user).await;
+    let scope = if crate::file::administers_files(&viewer) {
         MediaScope::All
     } else {
-        MediaScope::VisibleTo(user_id)
+        let stages = crate::routes::helpers::read_stages(
+            &state,
+            &viewer,
+            crate::routes::helpers::session_stage(&session).await,
+        )
+        .await;
+        MediaScope::VisibleTo(state.items().media_viewer(&viewer, &stages).await)
     };
 
     let window = paging.window(24, 100);
@@ -494,7 +502,7 @@ async fn browse_media(
 
     let total = match state
         .files()
-        .count_filtered_media(Some(FileStatus::Permanent), mime_prefix, search, scope)
+        .count_filtered_media(Some(FileStatus::Permanent), mime_prefix, search, &scope)
         .await
     {
         Ok(t) => t,
@@ -514,7 +522,7 @@ async fn browse_media(
             Some(FileStatus::Permanent),
             mime_prefix,
             search,
-            scope,
+            &scope,
             sort,
             window.per_page,
             window.offset,

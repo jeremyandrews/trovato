@@ -850,7 +850,10 @@ GET /api/v1/media/browse?page=1&per_page=24&type=image&q=logo&sort=newest
 ```
 
 A page of the media library: `id`, `filename`, `mime_type`, `size`, `url`,
-`thumbnail_url`, `created`. Requires a signed-in caller.
+`thumbnail_url`, `created`. Requires a signed-in caller. A holder of `access
+files` or `administer files` gets every file; anyone else gets the files they
+uploaded and the files an item they may view references, on the stages the
+request reads.
 
 ---
 

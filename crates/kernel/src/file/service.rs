@@ -12,7 +12,6 @@ use tracing::{debug, info, warn};
 use uuid::Uuid;
 
 use super::storage::FileStorage;
-use crate::models::stage::LIVE_STAGE_ID;
 
 /// Maximum file size (10 MB).
 pub const MAX_FILE_SIZE: usize = 10 * 1024 * 1024;
@@ -115,26 +114,100 @@ pub const ALLOWED_MIME_TYPES: &[&str] = &[
     "application/gzip",
 ];
 
-/// Which files a media listing may include.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MediaScope {
-    /// Every file: for viewers who administer files.
-    All,
-    /// Files this user uploaded, plus files referenced by at least one
-    /// published item on the live stage.
-    VisibleTo(Uuid),
+/// Whether `viewer` administers files: an administrator, or a holder of
+/// `access files` or `administer files`. Such a viewer lists every file
+/// ([`MediaScope::All`]) and is served every file
+/// ([`crate::content::ItemService::file_access`]), as the admin file screens
+/// already show them every file (B437).
+pub fn administers_files(viewer: &crate::tap::UserContext) -> bool {
+    viewer.is_admin() || viewer.can("access files") || viewer.can("administer files")
 }
 
-/// The SQL predicate for [`MediaScope::VisibleTo`], binding the viewer's id at
-/// `$first` and the live stage id at `$first + 1`.
-fn media_scope_clause(first: u8) -> String {
-    let stage = first + 1;
-    format!(
-        " AND (owner_id = ${first} OR EXISTS (\
-         SELECT 1 FROM file_reference fr JOIN item i ON i.id = fr.item_id \
-         WHERE fr.file_id = file_managed.id AND i.tenant_id = file_managed.tenant_id \
-         AND i.status = 1 AND i.stage_id = ${stage}))"
-    )
+/// Which files a media listing may include.
+#[derive(Debug, Clone)]
+pub enum MediaScope {
+    /// Every file: for viewers who administer files, and administrators.
+    All,
+    /// What one viewer may see (B437): the files they uploaded, and the files
+    /// at least one item they may view references, decided by the rule the
+    /// item check and search use ([`crate::access::sql::site_rule_sql`], the
+    /// group predicate, and the plugins' `tap_item_access` answers on the
+    /// rows they may decide) over the request's stages.
+    ///
+    /// The plugins are asked about at most
+    /// [`crate::search::PLUGIN_REGION_LIMIT`] rows per request. Past that, a
+    /// file whose only visible item is one a plugin decides is left out of
+    /// the listing, though it is still served
+    /// ([`crate::content::ItemService::file_access`] asks the plugins per
+    /// file).
+    VisibleTo(MediaViewer),
+}
+
+/// What [`MediaScope::VisibleTo`] needs, built once per request by
+/// [`crate::content::ItemService::media_viewer`].
+#[derive(Debug, Clone)]
+pub struct MediaViewer {
+    /// The viewer's id, bound at `$1`.
+    viewer_id: Uuid,
+    /// The stages a referencing item may be on, bound at `$2`.
+    stage_ids: Vec<Uuid>,
+    /// The item check's answer over the `item` row: the query builder's
+    /// escaped output, reading the viewer's id at `$1` when it reads it.
+    item_rule: String,
+}
+
+impl MediaViewer {
+    /// The media rule for `viewer_id` on `stage_ids`, given the item rule
+    /// search would use for them, which must read the viewer's id at `$1`.
+    pub(crate) fn new(viewer_id: Uuid, stage_ids: Vec<Uuid>, item_rule: String) -> Self {
+        Self {
+            viewer_id,
+            stage_ids,
+            item_rule,
+        }
+    }
+
+    /// The predicate over `file_managed`, binding the viewer's id at `$1` and
+    /// the stage list at `$2`.
+    fn clause(&self) -> String {
+        format!(
+            " AND (file_managed.owner_id = $1 OR EXISTS (\
+             SELECT 1 FROM file_reference fr JOIN item ON item.id = fr.item_id \
+             WHERE fr.file_id = file_managed.id AND item.tenant_id = file_managed.tenant_id \
+             AND item.stage_id = ANY($2) AND {}))",
+            self.item_rule
+        )
+    }
+}
+
+/// The `WHERE` of the media statements after `/*TENANT*/`, and the next free
+/// placeholder. A [`MediaScope::VisibleTo`] binds `$1` and `$2` before the
+/// filters.
+fn media_filters(
+    status: bool,
+    mime_prefix: bool,
+    search: bool,
+    scope: &MediaScope,
+) -> (String, u8) {
+    let mut sql = String::new();
+    let mut param_idx: u8 = 1;
+    if let MediaScope::VisibleTo(viewer) = scope {
+        sql.push_str(&viewer.clause());
+        param_idx = 3;
+    }
+    if status {
+        sql.push_str(&format!(" AND status = ${param_idx}"));
+        param_idx += 1;
+    }
+    if mime_prefix {
+        sql.push_str(&format!(" AND filemime LIKE ${param_idx}"));
+        param_idx += 1;
+    }
+    if search {
+        sql.push_str(&format!(" AND filename ILIKE ${param_idx}"));
+        param_idx += 1;
+    }
+    (sql, param_idx)
 }
 
 /// File status.
@@ -689,35 +762,24 @@ impl FileService {
         status: Option<FileStatus>,
         mime_prefix: Option<&str>,
         search: Option<&str>,
-        scope: MediaScope,
+        scope: &MediaScope,
         sort: &str,
         limit: i64,
         offset: i64,
     ) -> Result<Vec<FileInfo>> {
-        // Build the query dynamically based on filters.
-        // All user-supplied values are bound as parameters (never interpolated).
-        let sql = String::from(
+        // Build the query dynamically based on filters. All user-supplied
+        // values are bound as parameters (never interpolated); the scope's
+        // item rule is the query builder's escaped output.
+        let mut sql = tenant_scoped(
             "SELECT id, owner_id, filename, uri, filemime, filesize, status, created, changed, alt_text FROM file_managed WHERE 1=1/*TENANT*/",
         );
-        let mut sql = tenant_scoped(&sql);
-        let mut param_idx: u8 = 1;
-
-        if status.is_some() {
-            sql.push_str(&format!(" AND status = ${param_idx}"));
-            param_idx += 1;
-        }
-        if mime_prefix.is_some() {
-            sql.push_str(&format!(" AND filemime LIKE ${param_idx}"));
-            param_idx += 1;
-        }
-        if search.is_some() {
-            sql.push_str(&format!(" AND filename ILIKE ${param_idx}"));
-            param_idx += 1;
-        }
-        if matches!(scope, MediaScope::VisibleTo(_)) {
-            sql.push_str(&media_scope_clause(param_idx));
-            param_idx += 2;
-        }
+        let (filters, mut param_idx) = media_filters(
+            status.is_some(),
+            mime_prefix.is_some(),
+            search.is_some(),
+            scope,
+        );
+        sql.push_str(&filters);
 
         let order = match sort {
             "oldest" => "ORDER BY created ASC",
@@ -731,6 +793,9 @@ impl FileService {
 
         let mut query = sqlx::query_as::<_, FileRow>(AssertSqlSafe(sql));
 
+        if let MediaScope::VisibleTo(viewer) = scope {
+            query = query.bind(viewer.viewer_id).bind(&viewer.stage_ids);
+        }
         if let Some(s) = status {
             query = query.bind(s as i16);
         }
@@ -741,9 +806,6 @@ impl FileService {
         if let Some(q) = search {
             let like_pattern = format!("%{}%", q.replace('%', "\\%").replace('_', "\\_"));
             query = query.bind(like_pattern);
-        }
-        if let MediaScope::VisibleTo(viewer_id) = scope {
-            query = query.bind(viewer_id).bind(LIVE_STAGE_ID);
         }
         query = query.bind(limit).bind(offset);
 
@@ -763,29 +825,22 @@ impl FileService {
         status: Option<FileStatus>,
         mime_prefix: Option<&str>,
         search: Option<&str>,
-        scope: MediaScope,
+        scope: &MediaScope,
     ) -> Result<i64> {
         let mut sql = tenant_scoped("SELECT COUNT(*) FROM file_managed WHERE 1=1/*TENANT*/");
-        let mut param_idx: u8 = 1;
-
-        if status.is_some() {
-            sql.push_str(&format!(" AND status = ${param_idx}"));
-            param_idx += 1;
-        }
-        if mime_prefix.is_some() {
-            sql.push_str(&format!(" AND filemime LIKE ${param_idx}"));
-            param_idx += 1;
-        }
-        if search.is_some() {
-            sql.push_str(&format!(" AND filename ILIKE ${param_idx}"));
-            param_idx += 1;
-        }
-        if matches!(scope, MediaScope::VisibleTo(_)) {
-            sql.push_str(&media_scope_clause(param_idx));
-        }
+        let (filters, _) = media_filters(
+            status.is_some(),
+            mime_prefix.is_some(),
+            search.is_some(),
+            scope,
+        );
+        sql.push_str(&filters);
 
         let mut query = sqlx::query_scalar::<_, i64>(AssertSqlSafe(sql));
 
+        if let MediaScope::VisibleTo(viewer) = scope {
+            query = query.bind(viewer.viewer_id).bind(&viewer.stage_ids);
+        }
         if let Some(s) = status {
             query = query.bind(s as i16);
         }
@@ -796,9 +851,6 @@ impl FileService {
         if let Some(q) = search {
             let like_pattern = format!("%{}%", q.replace('%', "\\%").replace('_', "\\_"));
             query = query.bind(like_pattern);
-        }
-        if let MediaScope::VisibleTo(viewer_id) = scope {
-            query = query.bind(viewer_id).bind(LIVE_STAGE_ID);
         }
 
         let count = query

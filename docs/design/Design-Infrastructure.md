@@ -45,7 +45,13 @@ Deleting an item removes its `file_reference` rows. The file stays until someone
 
 ### Serving
 
-Every file goes through the kernel. `GET /files/{*path}` checks access first: a file is served when any item that references it is viewable by the visitor. A file no item references is served only to its uploader and to administrators. A denied file answers 404, so existence does not leak. Image style derivatives come from `GET /files/styles/{style}/{*path}`.
+Every file goes through the kernel. `GET /files/{*path}` checks access first (`ItemService::file_access`): a file is served to an administrator or a holder of `access files` or `administer files`, and to anyone who may view at least one item that references it, by the item check itself. A file no item references is served to its uploader too. A denied file answers 404, so existence does not leak. Image style derivatives come from `GET /files/styles/{style}/{*path}` and are checked against their original.
+
+### Listing
+
+The media browser (`GET /api/v1/media/browse`) lists by the same rule as serving. A file administrator or an administrator lists every file. Anyone else lists the files they uploaded and the files an item they may view references, on the stages the request reads: Live, or the session's stage with Live beneath it for a holder of `use stages`. "May view" is decided in SQL by the rule search uses, built once per request by `ItemService::media_viewer`: the stage list, the site rule from `access::sql` and the group predicate, so a file in a private group's item is listed only to those the group lets view it, a viewer without `access content` sees no published file through an item, and an author with `view own unpublished content` sees the files on their own drafts. When a plugin answers `tap_item_access`, the plugins are asked once per request about the rows they may decide among items that reference a file, as search asks them, and their answers go into the rule: a row a plugin denies is taken out, one a plugin grants is added. The count applies the same rule as the page; the two are separate reads, so a file added or removed between them can make them differ by that file.
+
+Two cases differ from serving. When more rows than the plugin limit (1,000) are for the plugins to decide, the listing leaves all of those rows out, while serving still asks the plugins per file. A file its uploader may no longer open through any item is listed to them but not served: serving decides a referenced file by its items alone (D-29), and the listing shows a user their own uploads.
 
 The uploads directory holds every original and every derivative in one tree, so no web server, CDN origin or proxy may serve it directly. A shared cache may keep only the responses the kernel marks `public`, which it does when an anonymous visitor would be allowed the same file. See [production-hosting.md](production-hosting.md) and [../deployment/cdn.md](../deployment/cdn.md).
 

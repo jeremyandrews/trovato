@@ -3456,18 +3456,19 @@ fn a_write_from_outside_a_blog_keeps_each_row_on_its_blog() {
             .execute(&app.db)
             .await
             .expect("a cross-blog reference");
-        let listed = tenant_scope::scope(
-            scope_of(tenant_b),
-            app.state.files().list_filtered_media(
-                None,
-                None,
-                None,
-                trovato_kernel::file::MediaScope::VisibleTo(Uuid::now_v7()),
-                "newest",
-                1000,
-                0,
-            ),
-        )
+        let someone = UserContext::authenticated(Uuid::now_v7(), vec!["access content".into()]);
+        let listed = tenant_scope::scope(scope_of(tenant_b), async {
+            let scope = trovato_kernel::file::MediaScope::VisibleTo(
+                app.state
+                    .items()
+                    .media_viewer(&someone, &[LIVE_STAGE_ID])
+                    .await,
+            );
+            app.state
+                .files()
+                .list_filtered_media(None, None, None, &scope, "newest", 1000, 0)
+                .await
+        })
         .await
         .expect("B's media listing");
         if listed.iter().any(|f| f.id == file_b2.id) {
