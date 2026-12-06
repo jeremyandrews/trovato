@@ -747,6 +747,7 @@ static PAGE_BUILDER_BUILDER: std::sync::LazyLock<ammonia::Builder<'static>> =
 pub(crate) const DISPLAY_REL_ALLOWED: &[&str] = &[
     "prev",
     "next",
+    "up",
     "nofollow",
     "noopener",
     "noreferrer",
@@ -775,13 +776,14 @@ const DISPLAY_ARIA: &[&str] = &[
 
 /// [`Policy::Display`].
 ///
-/// Built on the page builder's allowlist. Two departures from the design
-/// record's list, both stricter: `target` is not kept (a `_blank` link needs
-/// `noopener` beside it, which an attribute filter cannot see to add, and
-/// every current browser opens such a link without an opener anyway, so
-/// the attribute is dropped rather than half checked), and an `id` is kept
-/// only with the `display-` prefix ammonia adds, so no fragment can claim an
-/// id the page itself uses.
+/// Built on the page builder's allowlist, without its `iframe`: a plugin's
+/// view output may not frame another site on every item page. Two
+/// departures from the design record's list, both stricter: `target` is not
+/// kept (a `_blank` link needs `noopener` beside it, which an attribute
+/// filter cannot see to add, and every current browser opens such a link
+/// without an opener anyway, so the attribute is dropped rather than half
+/// checked), and an `id` is kept only with the `display-` prefix ammonia
+/// adds, so no fragment can claim an id the page itself uses.
 static DISPLAY_BUILDER: std::sync::LazyLock<ammonia::Builder<'static>> =
     std::sync::LazyLock::new(|| {
         let mut builder = ammonia::Builder::default();
@@ -795,7 +797,6 @@ static DISPLAY_BUILDER: std::sync::LazyLock<ammonia::Builder<'static>> =
             "figure",
             "figcaption",
             "nav",
-            "iframe",
             "picture",
             "source",
             "button",
@@ -807,17 +808,6 @@ static DISPLAY_BUILDER: std::sync::LazyLock<ammonia::Builder<'static>> =
             "header",
             "footer",
         ]);
-        builder.add_tag_attributes(
-            "iframe",
-            [
-                "src",
-                "title",
-                "frameborder",
-                "allow",
-                "allowfullscreen",
-                "loading",
-            ],
-        );
         builder.add_tag_attributes(
             "img",
             [

@@ -272,13 +272,11 @@ const GROUP_SCHEMA: &str = r#"
 [[settings]]
 name = "name"
 type = "text"
-required = true
 max_length = 64
 
 [[settings]]
 name = "type"
 type = "select"
-required = true
 options = [
   { value = "section", label = "Section" },
   { value = "details", label = "Details" },
@@ -289,7 +287,6 @@ options = [
 [[settings]]
 name = "label"
 type = "text"
-required = true
 max_length = 200
 
 [[settings]]
@@ -309,7 +306,6 @@ const FIELD_SCHEMA: &str = r#"
 [[settings]]
 name = "field"
 type = "field"
-required = true
 
 [[settings]]
 name = "look"
@@ -407,6 +403,9 @@ pub fn validate(lens: &str, config: &LensConfig, fields: &[FieldDefinition]) -> 
                     fail(format!("{path}.{}", problem.path), problem.message);
                 }
             }
+        }
+        if group.label.trim().is_empty() {
+            fail(format!("{path}.label"), "is required".into());
         }
         if !is_lens_name(&group.name) {
             fail(
@@ -601,8 +600,8 @@ mod tests {
 
     #[test]
     fn the_schemas_parse() {
-        assert!(GROUP.is_some());
-        assert!(FIELD.is_some());
+        SettingsSchema::parse(GROUP_SCHEMA).expect("the group schema parses");
+        SettingsSchema::parse(FIELD_SCHEMA).expect("the field schema parses");
     }
 
     #[test]

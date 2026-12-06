@@ -96,7 +96,7 @@ mod tests {
         );
         assert_eq!(
             out,
-            r#"<p>x</p><script type="application/ld+json">{"headline":"a <b> & c"}</script>"#
+            r#"<p>x</p><script type="application/ld+json">{"headline":"a \u003cb\u003e \u0026 c"}</script>"#
         );
     }
 
@@ -122,5 +122,39 @@ mod tests {
         assert!(out.contains("aria-expanded=\"false\""), "{out}");
         assert!(out.contains("data-behaviour=\"tabs\""), "{out}");
         assert!(out.contains("<time datetime=\"2026-01-01\">"), "{out}");
+    }
+
+    /// The view output of the plugins in this tree that answer with a
+    /// string, as they write it: every tag, class, link and relation kept.
+    #[test]
+    fn the_in_tree_plugins_output_keeps_its_markup() {
+        let book = "<nav class=\"book-nav\" aria-label=\"Book\">\n<ol class=\"book-nav__trail\">\n<li><a href=\"/item/1\">Root</a></li>\n</ol>\n<ul class=\"book-nav__links\">\n<li class=\"book-nav__prev\"><a rel=\"prev\" href=\"/item/2\">&larr; Back</a></li>\n<li class=\"book-nav__up\"><a rel=\"up\" href=\"/item/1\">&uarr; Root</a></li>\n<li class=\"book-nav__next\"><a rel=\"next\" href=\"/item/3\">On &rarr;</a></li>\n</ul>\n</nav>\n";
+        let out = sanitize(book);
+        for kept in [
+            "<nav class=\"book-nav\" aria-label=\"Book\">",
+            "<ol class=\"book-nav__trail\">",
+            "<a href=\"/item/1\">Root</a>",
+            "<a rel=\"prev\" href=\"/item/2\">",
+            "<a rel=\"up\" href=\"/item/1\">",
+            "<a rel=\"next\" href=\"/item/3\">",
+        ] {
+            assert!(out.contains(kept), "{kept} in {out}");
+        }
+
+        let series = "<nav class=\"series-nav\" aria-label=\"Series navigation\"><p class=\"series-nav__position\">Part 1 of 2 in the series <strong class=\"series-nav__title\">S</strong></p><ul class=\"series-nav__links\"><li class=\"series-nav__item\"><a href=\"/item/2\">Two</a></li></ul></nav>";
+        assert_eq!(sanitize(series), series);
+
+        let seo = r#"<div class="seo-metadata" hidden data-description="A &amp; B" data-og-type="article"></div><script type="application/ld+json">{"@context":"https://schema.org","@type":"Article","headline":"T"}</script>"#;
+        let out = sanitize(seo);
+        assert!(out.contains(r#"data-description="A &amp; B""#), "{out}");
+        assert!(out.contains(r#"data-og-type="article""#), "{out}");
+        assert!(out.contains(r#""@type":"Article""#), "{out}");
+        assert!(out.contains(r#""headline":"T""#), "{out}");
+    }
+
+    #[test]
+    fn an_iframe_is_removed() {
+        let out = sanitize(r#"<iframe src="https://example.com/x"></iframe><p>y</p>"#);
+        assert_eq!(out, "<p>y</p>");
     }
 }
