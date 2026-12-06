@@ -331,7 +331,9 @@ the layer (spreads, lenses, looks) and says which run fixes each of these:
   `trovato_media`'s grid gather hits it. Fixed by B478e.
 - The gather builder offers "Unformatted", which the display cannot parse, so
   saving a gather with it fails. Fixed by B478e.
-- A gather's `header` and `footer` are stored and never printed. Fixed by B478e.
+- A gather's `header` and `footer` are stored and never printed, and its
+  `empty_text` is ignored by the stock list, table and blog listing templates,
+  which print fixed text. Fixed by B478e.
 - A gather's pager `style` (`full`, `mini`, `infinite`) is stored and never
   read. Fixed by B478e.
 - An item page lists fields in alphabetical order of their machine names, not

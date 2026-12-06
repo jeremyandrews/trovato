@@ -41,7 +41,7 @@ settings, palettes and tokens see [themes.md](themes.md).
 - *Layout*: kept for the regions inside a lens, where it means what a designer
   expects.
 - *Presentation*: an ARIA role (`role="presentation"`), which spread templates
-  use; one word for two things would make the accessibility rules unreadable.
+  will use; one word for two things would make the accessibility rules unreadable.
 - *Arrangement*: the runner up; accurate, but long in a form label and a file
   name.
 - *Visualization*: implies charts. Charts are a plugin spread, not the core
@@ -84,13 +84,17 @@ the plan item that fixes them.
   Denied fields are dropped by `apply_field_filtering` (`:2531`), one
   `tap_field_access` dispatch per distinct item type, through
   `ItemService::field_access_decisions`
-  (`crates/kernel/src/content/item_service.rs:3727`).
+  (`crates/kernel/src/content/item_service.rs:3727`). `includes` add keys too
+  (`execute_includes`, `crates/kernel/src/gather/gather_service.rs:3357`).
+- A gather that names its fields returns rows keyed by each field's result
+  key (`QueryField::result_key`, `crates/kernel/src/gather/types.rs:418`),
+  without a `fields` object, and without `id` or `type` unless it selects them.
 - The gather page asks `render_gather_with_theme`
   (`crates/kernel/src/routes/gather.rs:850`) for the first template of
   `gather/query--{query_id}.html`, `gather/query--{format}.html`,
-  `gather/query.html` (`:861` to `:865`). When rendering fails it falls back to
-  `render_gather_content_html` (`:1411`), which prints a raw table of the first
-  row's keys (`:1446`).
+  `gather/query.html` (`:861` to `:865`). When none resolves (`:868`) or
+  rendering fails, it falls back to `render_gather_content_html` (`:1411`),
+  which prints a raw table of the first row's keys (`:1446`).
 - **Bug: grid and unknown custom formats print a raw table.** There is no
   `gather/query--grid.html`, so `grid`, and any custom name without its own
   template, resolve to `templates/gather/query.html`, which prints `content`
@@ -104,7 +108,13 @@ the plan item that fixes them.
   (`crates/kernel/src/routes/gather_admin.rs:454` to `:458`).
 - **Bug: header and footer are never printed.** They are kept on save
   (`display_over_stored`, `crates/kernel/src/routes/gather_admin.rs:847`) and no
-  template or renderer reads them.
+  stock template or renderer reads them (a theme could, through `query`).
+- **Bug: empty text is ignored by the stock templates.** They print a fixed
+  "No results found." (`templates/gather/query--list.html:13`,
+  `templates/gather/query--table.html:28`) or "No blog posts yet."
+  (`templates/gather/query--blog_listing.html:9`); only the fallback and the
+  gather tile (`templates/elements/tile--gather_query.html:22`) use
+  `empty_text`.
 - The gather tile (`render_gather_tile`,
   `crates/kernel/src/services/tile.rs:222`) renders
   `elements/tile--gather_query.html` and ignores the gather's format. Tile
@@ -125,7 +135,7 @@ the plan item that fixes them.
   Boolean, RecordReference, File, Date, Email, Compound, Blocks, PageBuilder,
   CategoryReference, Link, List, Telephone. There is no image type: an image is
   a File value whose file is `image/*`.
-- Teasers are built four separate ways:
+- Teasers are built four separate ways today:
   - the promoted listing on the front page, `render_promoted_listing`
     (`crates/kernel/src/routes/front.rs:359`), cutting plain text at 200
     characters mid word (`TEASER_CHARS`, `:437`; `teaser`, `:442`);
@@ -134,10 +144,29 @@ the plan item that fixes them.
   - feeds, `row_summary` (`crates/kernel/src/routes/feed.rs:1346`), reading the
     first of `SUMMARY_FIELDS` (`:145`) or cutting the body at a word boundary
     within 300 bytes (`SUMMARY_MAX_LEN`, `:137`);
-  - the theme option `post_list` (`crates/kernel/src/theme/settings.rs:112`:
-    `log`, `cards`, `full`, `dense`, `titles`, `sections`, `grid`), which
-    [themes.md](themes.md) specifies as "the kernel picks the item shape",
-    one shared teaser.
+  - the generic row template, title link, date, author and `row.summary`
+    (`templates/gather/row.html:6`), used by `query--list.html`.
+
+  A fifth is specified and not built: the theme option `post_list`
+  (`crates/kernel/src/theme/settings.rs:112`: `log`, `cards`, `full`,
+  `dense`, `titles`, `sections`, `grid`) is validated and stored, nothing
+  reads it, and [themes.md](themes.md) says "the kernel picks the item shape",
+  one shared teaser.
+- Other renderers of items and rows:
+  - `render_item_fields` has four callers: the item page
+    (`crates/kernel/src/routes/item.rs:561`), the revision preview (`:2944`),
+    the latest version view (`:3035`) and the form preview
+    (`crates/kernel/src/routes/item_form.rs:157`);
+  - a RecordReference field is drawn by `render_reference_field`
+    (`crates/kernel/src/routes/item.rs:1457`) through
+    `elements/field--record-reference.html`, with an image style named in the
+    field definition's `settings.image_style` (`:1479`), a look setting
+    stored on the field today;
+  - a page builder gather reference hands raw rows to its component template
+    (`crates/kernel/src/routes/helpers.rs:1798`);
+  - the search page draws its own results (`templates/search.html:33`), and
+    when JavaScript runs the client side search in `static/js/scolta.js`
+    replaces that list with its own markup.
 - **Bug: raw plugin view output.** A `tap_item_view` answer that is a JSON
   string, or an object with an `html` key, is decoded to raw HTML
   (`decode_view_output`, `crates/kernel/src/content/item_service.rs:64` to
@@ -159,7 +188,7 @@ looks and lenses need:
   `image`, `link`, `select { options }`, `boolean`, `list` and
   `reference { item | gather }`;
 - a file format, `<name>.component.toml`, read with `deny_unknown_fields`
-  (`RawComponent`, `crates/kernel/src/content/page_builder_components/schema.rs:235`);
+  (`RawComponent`, `crates/kernel/src/content/page_builder_components/schema.rs:236`);
 - kernel and plugin sources, loaded once at startup, duplicates refused naming
   both sources (`ComponentRegistry::load`,
   `crates/kernel/src/content/page_builder_components.rs:169`);
@@ -189,8 +218,15 @@ starting. The display layer disables a broken definition instead (see
   `crates/kernel/src/services/image_style.rs:215`).
 - **Bug: wrong content type.** A derivative's `Content-Type` is guessed from the
   original's extension (`crates/kernel/src/routes/image_style.rs:143`,
-  `guess_content_type` at `:305`), so a style that writes WebP from a JPEG is
-  served as `image/jpeg`.
+  `guess_content_type` at `:305`), while the bytes are JPEG unless an effect
+  names another format (`resolve_output_format` defaults to JPEG). A PNG's
+  derivative is JPEG served as `image/png`; a style that writes WebP from a
+  JPEG is served as `image/jpeg`.
+- `w<width>` styles need no stored row: they are synthesised
+  (`synthesize_width_style`, `crates/kernel/src/routes/image_style.rs:287`).
+  The `image_style_url` template function names a derivative of a resolved
+  file. No stock template uses `responsive_image`, so its bug reaches only
+  themes that do.
 - **Bug: stale derivatives.** A derivative is stored beside the originals
   (`derivative_uri`, `crates/kernel/src/services/image_style.rs:58`) and reused
   forever; nothing removes it when its style's effects change.
@@ -231,9 +267,9 @@ one form generator, one proof.
 |---|---|---|
 | `integer { min, max, step }` | whole number | `number { integer = true }` stays valid and means the same with `step = 1`. |
 | `duration` | milliseconds, stored as an integer | Shown and entered in seconds. |
-| `spacing` | a token of the theme's gap scale (`none`, `xs`, `sm`, `md`, `lg`, `xl`) | Compiles to the theme's spacing variables, scaled by its `density`. Never a length. |
+| `spacing` | a token of the gap scale (`none`, `xs`, `sm`, `md`, `lg`, `xl`) | Compiles to `--gap-xs` to `--gap-xl`, which B478b adds to the stock stylesheet as multiples of the existing `--space-scale` (`crates/kernel/src/theme/compile.rs:165`), so a theme's `density` scales them. Never a length. |
 | `aspect_ratio` | one of `auto`, `1:1`, `4:3`, `3:2`, `16:9`, `21:9`, `2:3`, `3:4` | A fixed list. |
-| `color` | a theme colour token name (`text`, `surface`, `accent`, `muted`, and whatever else the theme's palette defines) | Never a colour value. The palette, light or dark, decides the colour. |
+| `color` | a theme colour token name (`text`, `surface`, `accent`, `muted`, and whatever else the theme's palette defines) | Never a colour value. The palette, light or dark, decides the colour. Palette token sets are themes part (d), not built yet (`crates/kernel/src/theme/settings.rs:246`); until then the stock tokens are the only names. |
 | `field { types }` | a field machine name of the row's item type, of one of the listed field types | Checked against the type when the configuration is saved. |
 | `lens` | a lens name | Must exist. |
 | `look` | a look name | Must exist and accept the field's type. |
@@ -254,9 +290,13 @@ when the plan reads it.
 - *Strict on write, lenient on read.* A save (admin form, config import,
   stage publish) refuses any invalid value or unknown key, naming it. A stored
   value that has stopped being valid (a theme changed, a look removed) is read
-  as its default with a logged warning, never as an error page.
-- *Every default validates.* A definition whose default fails its own schema
-  is refused when the definition is loaded.
+  as its default with a logged warning, never as an error page. When that
+  replacement leaves a declared constraint broken, every setting the
+  constraint names is reset to its default, which satisfies it by the rule
+  below.
+- *Every default validates.* A definition whose defaults fail their own schema,
+  or do not satisfy its constraints together, is refused when the definition
+  is loaded.
 - *Unknown keys never reach a template.* Normalisation builds the template's
   settings from the schema, not from the stored object, as `normalize_props`
   does today.
@@ -266,6 +306,15 @@ when the plan reads it.
   control is disabled), `excludes`, and `min_le_max`. Carousel autoplay
   `forces` a visible pause control (WCAG 2.2.2, Pause, Stop, Hide); the file
   look's autoplay `requires` muted.
+- *Heading levels are relative.* A `heading_level` setting in a spread, lens
+  or group is an offset from the heading level of the place it is drawn: on
+  a page under its `h1` a spread starts at `h2`, in a tile under an `h3` title
+  at `h4`, inside a referenced item one below its parent. The plan resolves it
+  and clamps at `h6`, so an outline is never broken (WCAG 1.3.1).
+- *Display strings are translatable.* Labels, empty text, header, footer, tab
+  and group labels and custom "Read more" text in display configuration carry
+  per language values beside the source text (`translations.<lang>.<key>`) and
+  fall back to it. Text a template ships goes through `t()` as today.
 - *Forms are generated on the server* with the Form API
   ([forms-pipeline.md](forms-pipeline.md)), one element per setting, so they
   carry CSRF, validation messages, `tap_form_alter` and the admin form
@@ -306,10 +355,31 @@ look implements them:
 | Link | `link`, `link_button`, `link_url` | Title or URL as text, trim, `rel` (`nofollow`, `noopener`, `sponsored`, `ugc`), new tab (adds `noopener` and a visually hidden "opens in a new tab"); as a button styled link; the URL only. |
 | List | `list_label`, `list_key`, `list_chips` | The allowed value's label, its key, or chips. |
 | File | `file_link`, `file_table`, `media_player` | Link with size and type; a table of files; an `<audio>` or `<video>` player with controls, autoplay only when muted, captions from a sibling file when present. |
+| File (image), several values | `image_carousel`, `image_gallery` | The `carousel` and `gallery` spreads drawn over one field's values, with their settings and behaviours. |
 | File (image) | `image`, `image_background`, `image_url` | Image set; link to the item, the file or a lightbox; `loading` lazy or eager; `fetchpriority`; caption from a chosen field; as a background (with the image's alt text as a visually hidden caption when not decorative); the URL only. |
 | RecordReference | `reference_label`, `reference_lens`, `reference_id`, `reference_chips` | Linked or plain label; rendered through a chosen lens; the id; chips. |
 | CategoryReference | `category_label`, `category_link`, `category_chip`, `category_trail` | Label, linked label, chip, the hierarchy trail from the root. |
 | Compound, Blocks, PageBuilder | `compound`, `blocks`, `page_builder` | Today's renderers (in `render_item_fields` and `render_page_builder_field`, `crates/kernel/src/routes/helpers.rs:1697`), wrapped as looks with no settings in 1.0. |
+
+**Behaviours.** A look or a lens group that needs script (the image lightbox,
+`tabs` and `accordion` groups, `image_carousel`) names a kernel behaviour, one
+of a closed set of same origin ES modules the kernel ships: `lightbox`,
+`tabs`, `accordion`, `carousel`, `load_more`, `show_more`. Looks and lens
+layouts ship no module of their own; a spread may ship one (section 4). Each
+behaviour is attached once per page, only where used.
+
+**Records and computed columns.** A gather can return records, kernel
+columns and aggregates as well as items. The plan types every column from the
+gather definition: an item field by its item type, a record field by its
+record type, a kernel column (`title`, `created`, `status`, a user's `name`)
+from a fixed table, `count` as Integer, `min`, `max` and `group_by` keys as
+the column they read, `sum` and `avg` as Float. A column with no known type
+can only use `text_plain`. The `field` setting kind resolves against this row
+schema, not only against an item type.
+
+**Migrating field settings.** A RecordReference field's `settings.image_style`
+becomes the lens configuration of that field in `full`: `reference_lens` with
+the image look on the named style. The setting is still read for one release.
 
 **Reference depth.** A look that renders a referenced item through a lens
 (`reference_lens`, and a compound or block that contains one) counts depth.
@@ -338,8 +408,8 @@ A lens configuration holds:
   groups that share a container);
 - `layout`: one of `stack`, `media_left`, `media_top`, `overlay`,
   `two_column`, each a template under `lens/layouts/` with named regions
-  (`media`, `header`, `body`, `aside`, `footer`). On narrow screens every
-  layout falls back to `stack`.
+  (`media`, `header`, `body`, `aside`, `footer`). Below the theme's `md`
+  breakpoint every layout falls back to `stack`.
 
 **Core lenses**, with the default the kernel generates for a type:
 
@@ -352,7 +422,7 @@ A lens configuration holds:
 | `hero` | First image as background, eager and `fetchpriority="high"`, title and summary overlaid. | A first row, a page builder hero. |
 | `embed` | Title, first image, summary, in a bordered box. | An item referenced inside another. |
 | `feed` | Title, summary; the body too when the feed asks for full content. | RSS and Atom. |
-| `search_result` | Title linked, highlighted excerpt, type, date. | Search results. |
+| `search_result` | Title linked, highlighted excerpt, type, date. | The server drawn search page. The client side results are built in the browser from the static index, so they follow this lens only when B478d writes its markup into the index as each item's result fragment. |
 
 Site builders add lens names in the admin (for example `sidebar_teaser`); a
 new name starts with the `summary` default for every type.
@@ -364,9 +434,9 @@ new name starts with the `summary` default for every type.
 around the `full` lens, so no theme override breaks.
 
 **Moving what exists.** The front page promoted list, the blog listing
-template and the theme `post_list` shapes move onto `summary` (and `card`,
-`compact` as the shape asks); feeds move onto `feed`. The four teaser cuts
-listed under "What exists today" become one: the `text_summary_or_trimmed`
+template, the generic row template and the theme `post_list` shapes move onto
+`summary` (and `card`, `compact` as the shape asks); feeds move onto `feed`.
+The teaser cuts listed under "What exists today" become one: the `text_summary_or_trimmed`
 look. The item page renders through `full`.
 
 **`full` is byte identical, in field order.** The B478c test renders every
@@ -375,11 +445,24 @@ taken in the type's field order and through `full`, and requires the same
 bytes. Order is the one intended change: today's alphabetical order is the
 field order bug, not a contract.
 
-**Plugin view output.** `tap_item_view` stays on the item page only, never per
-row of a spread. Its output keeps reaching the page, but a string answer is
-sanitised with `Policy::PageBuilder` before it is printed, the same policy as
-component output, and a render element is drawn as today. This closes the gap
-with "no opaque strings" without breaking a plugin that returns markup.
+**Plugin view output.** `tap_item_view` stays where it is: dispatched once by
+the item page, before the plan runs, never per row of a spread and never by
+the plan. Its output keeps reaching the page, but a string answer is
+sanitised with `Policy::Display` (section 6) before it is printed, and a
+render element is drawn as today. Markup the policy does not allow (a form,
+an inline handler, a `style`, a script other than structured data) is removed;
+a plugin that needs a form uses the Form API. This covers both `children` and
+`plugin_output` (`crates/kernel/src/routes/item.rs:703`), and every caller of
+the item field renderer moves onto `full`: the item page, the revision
+preview, the latest version view and the form preview. This closes the gap
+with "no opaque strings".
+
+**The undispatched view taps.** `tap-item-view-alter`, `tap-preprocess-item`
+and `tap-theme` stay declared and undispatched in 1.0: the contract is frozen,
+so they are not removed, and the display layer gives their use cases a
+declared form instead (lens presets, layouts and template overrides). Any
+later dispatch happens outside the plan, so "no tap is called by the plan"
+stays true.
 
 ---
 
@@ -408,7 +491,18 @@ A spread is declared in `<name>.spread.toml`:
 }
 ```
 
-or `"row": { "fields": [ { "field": "fields.price", "look": "currency",
+A row may change lens for the first rows: `"row": { "lens": "summary",
+"first": { "count": 1, "lens": "hero" } }`, the lead story of a news front
+page. A gather tile or page builder reference may set an `offset` to skip
+rows another spread on the page already shows (the gather definition gains
+`offset` by addition).
+
+With `row.lens`, the gather service always selects `id` and `type`, whatever
+fields the gather names, and the visible fields of the rows' items are loaded
+in one batched statement (counted in section 7), so a lens is never drawn
+from a partial row.
+
+Rows may instead be fields: `"row": { "fields": [ { "field": "fields.price", "look": "currency",
 "settings": { "code": "EUR" }, "label": "Price" } ] }`.
 
 `format` keeps working for one release and is read as a spread: `table` as
@@ -424,14 +518,24 @@ contracted in the following release
 gather's spread by default and may override it (spread, settings, lens) in
 their own config. The theme `post_list` option becomes a choice of spread and
 lens pairs: `log` and `full` a `list`, `cards` and `grid` a `grid` with
-`card`, `dense` and `titles` a `list` with `compact` (`titles` grouped by
-year), `sections` a `list` grouped by category.
+`card`, `dense` and `titles` a `list` with `compact` (`titles` grouped by year),
+`sections` a `list` with `summary` grouped by category, groups ordered by
+their newest row and limited to four. The `summary` and `card` defaults carry
+the first image field, and the theme's `featured_images = off` class hides it
+in lists, as [themes.md](themes.md) specifies today; no per theme lens is
+needed.
 
 **The kernel wrapper**, drawn around every spread so none implements it:
 
 - grouping by one or more fields in order, each with a transform (`none`,
-  `first_letter`, `year`, `month`, `day`) and a heading level;
-- `header` and `footer`, through `filtered_html`;
+  `first_letter`, `year`, `month`, `day`), a relative heading level, an order
+  (by key, or by the group's newest row) and an optional limit on the number
+  of groups; a group split across pages repeats its heading;
+- `header` and `footer`, through `filtered_html`, and a title, each able to
+  use a closed set of tokens: `{term.label}`, `{term.description}`,
+  `{argument}`, `{total}` ("Posts in Sport");
+- the exposed filter form, above the results or placed in a tile, with a
+  reset link, and the exposed sorts below;
 - a result summary ("Showing 21 to 40 of 312"), as a live region only when the
   results change in place;
 - empty behaviour: `empty_text`, or hide the whole spread;
@@ -447,30 +551,78 @@ year), `sections` a `list` grouped by category.
 |---|---|---|
 | `list` | lens or fields | `ul`, `ol` or plain `div`s; separator. |
 | `grid` | lens | Columns per breakpoint, gap, aspect ratio for media, equal heights, alignment. |
-| `table` | fields | Sortable columns (links that re-run the gather's sort, with `aria-sort`), default sort, sticky header, caption (required, may be visually hidden), stack into cards below a breakpoint, column priority (low priority columns hide first). |
-| `carousel` | lens | Loop, arrows, dots, slides per view per breakpoint, slides per move, slide or fade, peek, autoplay (off by default) with interval, pause on hover and focus, a visible pause button forced by autoplay, count ("3 of 12"). |
+| `table` | fields | Sortable columns (links to the exposed sort, with `aria-sort` on the sorted header), default sort, sticky header, caption (required, may be visually hidden), stack into cards below a breakpoint, column priority (low priority columns hide first). |
+| `carousel` | lens | Loop, arrows, dots, slides per view per breakpoint, slides per move, slide or fade, peek, autoplay (off by default) with interval, always stopped on hover and focus (below), a visible rotation control forced by autoplay, count ("3 of 12"). |
 | `gallery` | lens or image field | Thumbnail grid with a lightbox dialog: keyboard, swipe, captions, focus trap, counter, loop. |
 | `accordion` | lens | Heading field, heading level, one or many open, first open. |
 | `tabs` | lens | Tab label field, automatic or manual activation, vertical below a breakpoint. |
 | `masonry` | lens | Columns per breakpoint, gap; CSS columns, reading order kept top to bottom. |
-| `calendar` | lens | Month, week or agenda; start and end date fields; first day of week; previous and next as links. |
+| `calendar` | lens | Month, week or agenda; start and end date fields; first day of week; previous and next as links. Pages by date window, not by count (below). |
 | `timeline` | lens | Date field, alternate sides, group by year. |
 | `a_to_z` | lens | Letter field, letter bar linking to groups, empty letters shown disabled. |
 
-Map, kanban and chart spreads are plugins.
+**Exposed sorts.** The gather definition gains `exposed_sorts` by addition: an
+allowlist of fields, each with its allowed directions and label. The visitor's
+choice travels as `sort` and `order` query parameters, is validated against
+the allowlist (anything else is the default sort), and is part of the URL, so
+the edge cache keys it already. The table's sortable headers and a "Sort by"
+select in the exposed form both use it.
 
-**Accessibility, every interactive spread.**
+**Paging by window.** A spread may declare `paging = "date_window"` (calendar)
+or `paging = "letter"` (A to Z with a letter per page). The wrapper then
+replaces the pager: the window is a URL argument (`?month=2026-12`,
+`?letter=m`), added to the gather as a filter on the declared field(s), and
+every row in the window is shown up to a cap (500), with a notice when the
+cap is hit. An item spanning several days appears on each day between its
+start and end, clipped to the window. The letter bar's enabled letters come
+from one extra statement, the distinct first letters of the filtered set.
+Each costs a constant number of statements, whatever N is.
 
-- Follows its WAI ARIA Authoring Practices pattern: carousel (the "basic" pattern,
-  `aria-roledescription="carousel"` and `"slide"`, a rotation control first in
-  reading order), tabs, accordion (buttons in headings, `aria-expanded`,
-  `aria-controls`), dialog (modal, `aria-modal`, focus returned to the opener)
-  for the gallery lightbox.
+Map, kanban and chart spreads are plugins, within the same walls: a chart is
+drawn as SVG from data by its module, and a map whose tiles come from another
+origin needs that origin allowed in the site's Content Security Policy by the
+site owner; the plugin cannot widen it.
+
+**Accessibility, every interactive spread.** Each follows its WAI ARIA
+Authoring Practices pattern:
+
+- *Carousel.* The container is a `section` with
+  `aria-roledescription="carousel"` and a label; each slide a `role="group"`
+  with `aria-roledescription="slide"` and a label "N of M". With dots it is
+  the tabbed carousel pattern (dots are tabs, slides tab panels); without,
+  the basic pattern with previous and next buttons. With autoplay, the
+  rotation control (a button, "Stop slide rotation" and "Start slide
+  rotation") is the first focusable element; rotation stops whenever focus
+  enters the carousel or the pointer is over it, and after focus has entered,
+  stays stopped until the visitor presses the control. The slide container
+  has `aria-live="off"` while rotating and `"polite"` otherwise. With several
+  slides in view the count reads "Slides 4 to 6 of 12".
+- *Tabs.* `tablist`, `tab`, `tabpanel` with `aria-selected` and
+  `aria-controls`; one tab in the tab order (roving `tabindex`); Left and Right
+  (Up and Down with `aria-orientation="vertical"`), Home and End; arrows
+  reverse on right to left pages; manual activation by default. Below a
+  declared breakpoint, tabs become an accordion rather than a vertical list.
+- *Accordion.* Each header a `button` with `aria-expanded` and
+  `aria-controls` inside a real heading; a panel is a `region` labelled by
+  its header only when there are six or fewer; when only one may be open, the
+  open header's button carries `aria-disabled="true"` if it cannot be
+  collapsed.
+- *Dialog* (the lightbox). A native `dialog` opened with `showModal()`:
+  `aria-labelledby` the caption or "Image N of M", focus moves to the close
+  button, Tab wraps inside, the page behind is inert, Escape closes, focus
+  returns to the opener.
 - Keyboard complete; focus always visible; no focus trap outside a modal.
 - Honours `prefers-reduced-motion`: moves are instant, autoplay does not start.
-- Works without JavaScript: the carousel is a scroll snap row, accordion and
-  tabs are `details` and headed sections, the gallery links to the images.
+- Works without JavaScript: the carousel is a scroll snap row in a focusable,
+  labelled region (`tabindex="0"`, `role="region"`); tabs are headed
+  sections; the accordion is headed sections that the behaviour turns into
+  buttons (not `details`, whose `summary` hides the heading from some screen
+  readers); the gallery links to the images.
 - Right to left pages reverse arrow direction and swipe sense.
+
+**Deferred, not in 1.0:** a tree (nested list) spread, previous and next
+pseudo fields and an on page table of contents, which documentation sites
+want, are left to a plugin or a later release.
 
 **Carousel looping.** Looping uses inert clones: the module adds clones of the
 first and last slides with `inert` and `aria-hidden="true"`, moves by buttons,
@@ -483,10 +635,21 @@ slide's index plus one. Without a loop, arrows are disabled at the ends.
 ## 5. Image sets
 
 An image set is a named list of widths (say 320, 640, 960, 1280, 1920) and
-formats (`avif`, `webp`, and the original's), built on image styles: each
-width and format pair is a style the kernel derives, so the access check, the
-derivative store and the route stay as they are. Image sets are config
-entities, edited in the admin screen the image styles plugin gains.
+formats (`avif`, `webp`, and the original's), with a ratio (`original` or an
+`aspect_ratio` token) and a fit (`scale`, or `crop` to the ratio around the
+file's focal point, a file field B478h adds, or its centre when it has none). Each width, format and ratio
+is an image style the kernel synthesises in memory, as it already does for
+`w<width>` styles (`synthesize_width_style`,
+`crates/kernel/src/routes/image_style.rs:287`), so nothing writes to the
+`trovato_image_styles` plugin's table and the access check, the derivative
+store and the route stay as they are. Sets are stored and edited by that
+plugin, in the admin screen it gains. The core sets are `card`, `hero`,
+`thumbnail` and `content`; a lens or look naming a set that does not exist
+uses `content`.
+
+**Without the image styles plugin** the `image` look draws the original file
+alone, with `width`, `height`, `alt` and the loading rules below, and no
+`srcset`. Every lens and spread still works.
 
 The `image` look emits:
 
@@ -518,13 +681,20 @@ cron; and the admin screen is built.
 ## 6. The display plan
 
 ```text
-plan_display(rows, gather_display, lens_configs, look_registry,
-             field_visibility, locale) -> DisplayTree
+plan_display(input: DisplayInput) -> DisplayTree
 ```
 
-One pure function: no database, no cache, no plugin, no clock (the request
-time comes in with the locale, for relative dates). Its inputs are loaded
-first, in batches (section 7). It returns a typed tree: the wrapper, groups,
+`DisplayInput` holds everything the plan reads: the rows and their row
+schema; the supporting data loaded for them (files, aliases, authors,
+referenced items and categories); the gather display and its version; the
+lens configurations, spread, look and layout definitions and image sets, with
+their versions; the theme's breakpoints, tokens and settings version; field
+visibility; the locale and time zone; the request time; the stage; the tenant;
+the context heading level; whether this is the first spread on the page; and
+the pager state and total.
+
+One pure function: no database, no cache, no plugin, no clock. Its inputs are
+loaded first, in batches (section 7). It returns a typed tree: the wrapper, groups,
 rows, each row's lens layout, regions, field groups and fields, each field's
 look, label and prepared values. Tera draws that tree and decides nothing.
 
@@ -534,9 +704,38 @@ look, label and prepared values. Tera draws that tree and decides nothing.
   to each referenced item at every depth.
 - Settings in the tree are normalised values; no stored key that the schema
   does not declare appears.
-- Raw HTML appears only in three node kinds the plan produces after
-  sanitising: `row.html`, `field.html`, `group.html`.
-- The tree carries its cache key (section 7).
+- Raw HTML appears only in three node kinds the plan produces: `field.html`,
+  `row.html` and `group.html`. Each holds either a text field's output from
+  its own text format (already filtered by that format, as the item page
+  prints it today, and not filtered again, so `full` stays byte identical) or
+  look, group and lens template output after `Policy::Display`.
+- The tree carries its cache keys (section 7).
+
+**`Policy::Display`**, a new sanitiser policy in
+`crates/kernel/src/content/filter.rs`, is `Policy::PageBuilder` plus what
+display markup needs and nothing that runs or styles: `picture`, `source`
+(`srcset`, `sizes`, `type`, `media`, `width`, `height`); on `img`, `srcset`,
+`sizes`, `width`, `height`, `decoding`, `fetchpriority`; `button` (`type`),
+`dialog`, `time` (`datetime`), `audio`, `video` and `track` with their
+playback attributes; `id` (plan generated, prefixed); `tabindex` of `0` or
+`-1`; `hidden`; `inert`; `aria-expanded`, `aria-controls`, `aria-current`,
+`aria-sort`, `aria-selected`, `aria-orientation`, `aria-roledescription`,
+`aria-live`, `aria-hidden`, `aria-labelledby`, `aria-describedby`,
+`aria-disabled`, `aria-modal`; `data-*` attributes (inert data, and
+`data-behaviour` naming a kernel behaviour); and `rel` from an allowlist
+(`prev`, `next`, `nofollow`, `noopener`, `noreferrer`, `sponsored`, `ugc`,
+`tag`, `author`), with `noopener` added to a `target="_blank"` link rather
+than every `rel` being replaced. Still no `style`, no event handler
+attribute, no `script`, no `form`.
+
+**Structured data from plugins.** `trovato_seo` returns JSON-LD in a
+`<script type="application/ld+json">` from `tap_item_view`
+(`plugins/trovato_seo/src/lib.rs:93`). Before sanitising a plugin's string
+output, the kernel takes out each such block, parses it as JSON (a block that
+does not parse is dropped with a warning), and prints it again from the
+parsed value with `<` escaped, so it survives and cannot close its element.
+The same sanitised string is what the item template receives as both
+`children` and `plugin_output`.
 
 ---
 
@@ -544,18 +743,37 @@ look, label and prepared values. Tera draws that tree and decides nothing.
 
 - A spread of N rows costs the gather query, one batched load of the visible
   fields' supporting data (files, aliases, authors), and one batched load per
-  reference kind (items, categories), whatever N is. `performance_test` gains
-  a page with 5 rows and the same page with 20, and asserts equal counts.
-- Zero plugin calls at render time. Field access is decided per item type
-  before the plan runs; `tap_item_view` runs on the item page only.
+  reference kind (items, categories) per reference depth, at most three
+  depths, plus the constant extras a spread declares (the letter bar),
+  whatever N is. `performance_test` gains a page with 5 rows and the same
+  page with 20 rows of the same item types, and asserts equal counts.
+- Running the gather is unchanged: its access pass checks each candidate row
+  (`crates/kernel/src/gather/gather_service.rs:2409`), and a row the group
+  and published steps leave undecided dispatches `tap_item_access`. The 5 and
+  20 row test uses published items on the live stage, which the fast path
+  decides, so it measures the display layer alone.
+- Zero plugin calls in the plan and per row. Field access is decided per
+  item type before the plan runs (one cached `tap_field_access` dispatch per
+  distinct type, including types first met through a reference);
+  `tap_item_view` is dispatched once by the item page, as today.
 - A spread's stylesheets and module are attached once per page, and only on
   pages that use the spread, as component stylesheets are today.
 - No render cache in 1.0. The plan is keyed so a fragment cache can be added
-  later without changing it: (item revision, lens configuration version,
-  field visibility signature, locale, stage, theme and its settings
-  version, tenant). Theme and tenant are in the key because
-  [themes.md](themes.md) requires every in-process render cache to be keyed by
-  tenant, and theme settings change the markup.
+  later without changing it. A row's key is a hash of every input its
+  fragment reads: the item revision; the revisions and labels of what it
+  references, to depth 3; the lens configuration version; the versions of
+  the looks, layout and image sets it uses; the field visibility signature;
+  the locale and time zone; the request time rounded to the coarsest
+  relative date granularity it shows; the stage; the theme and its settings
+  version; the tenant; and whether its images are eager. A spread's key adds
+  the gather display version, the spread definition version, the row keys in
+  order, and the pager state and total. Theme and tenant are in both because
+  [themes.md](themes.md) requires every in-process render cache to be keyed
+  by tenant, and theme settings change the markup.
+- Saving any display configuration (a lens, a gather display, an image set)
+  purges the edge cache tag `site`, which every public page carries
+  (`crates/kernel/src/edge_cache/tags.rs`), so a CDN never keeps a page drawn
+  with the old configuration. Coarse, and correct; finer tags can follow.
 
 ---
 
@@ -587,14 +805,18 @@ would change stored page content, a broken spread only a layout.
 **A plugin may not:**
 
 - run code at render time (no tap is called by the plan);
-- turn autoescaping off, or use `safe` on anything but the plan's sanitised
+- turn autoescaping off, or use `safe` on anything but the plan's
   `row.html`, `field.html` and `group.html`; a load time lint refuses any other
-  `safe`, and spread output goes through the page builder sanitiser as well;
+  `safe`, and spread output goes through `Policy::Display` as well;
 - emit free CSS: no `style` attributes, no colours or lengths in settings;
   only tokens and its declared classes;
-- ship inline script, a module from another origin, or anything that needs the
-  Content Security Policy loosened (`script-src 'self'`,
-  `crates/kernel/src/middleware/security_headers.rs:46`);
+- ship a module for a look or a layout (they use kernel behaviours), inline
+  script, a module from another origin, or anything that needs the
+  Content Security Policy loosened. Display modules are served from the site
+  itself (`'self'`), stricter than the policy's
+  `script-src 'self' 'wasm-unsafe-eval' https://cdn.jsdelivr.net`
+  (`crates/kernel/src/middleware/security_headers.rs:46`), which allows a CDN
+  for other uses;
 - add setting kinds before 1.0;
 - redefine a kernel spread, look, lens or layout name. A theme may restyle and
   override their templates.
@@ -604,21 +826,28 @@ would change stored page content, a broken spread only a layout.
 ## 9. What is proved, and what is not
 
 **Proved in Lean (B400g)**, over a model of the display plan that imports the
-access model of B400a and the part of gather it needs (B400g builds that
-part; no Lean gather model exists yet):
+item access model of B400a. B400g builds what does not exist yet: the part of
+gather it needs and a model of field access (the per type, deny wins
+`tap_field_access` aggregation), from which `field_visibility` is derived; no
+Lean gather or field access model exists today.
 
-- **No denied field reaches a template**: a field the viewer may not see is in
-  no node of the tree, including through references and nesting.
+- **No denied field reaches a template**: a field that `field_visibility`
+  denies is in no node of the tree, including through references and
+  nesting; and `field_visibility` denies every field the field access model
+  denies.
 - **Settings soundness**: every default validates; a validated value is in its
   kind's domain; declared constraints hold after normalisation; an undeclared
   key never reaches the tree.
-- **The escaping boundary**: the only raw nodes are those the plan produced
-  from sanitiser output. The template lint is the stated bridge from the
+- **The escaping boundary**: the only raw nodes are text format output and
+  `Policy::Display` output, both produced by the plan. The template lint is the stated bridge from the
   model to Tera.
-- **Cache key completeness and determinism**: two inputs with equal keys give
-  equal trees; the plan reads nothing outside its key.
+- **Cache key completeness and determinism**: the plan is a function of
+  `DisplayInput`; two inputs that agree on everything a row's key covers give
+  that row the same subtree, and likewise for a spread's key.
 - **Termination**: nested references end, by the depth limit and the cycle
   check.
+- **Heading outline**: no heading in the tree is more than one level below
+  its context, and none is below `h6`.
 - **Carousel navigation**: with loop, next and previous are bijections on the
   slides and inverse to each other; without loop they clamp at the ends; the
   shown count equals the index plus one.
@@ -638,12 +867,12 @@ screenshots in each core theme.
 | Run | Delivers |
 |---|---|
 | B478b | The shared settings schema: new kinds, constraints, responsive values, theme breakpoints, generated forms; page builder moved onto it with no change to stored pages. |
-| B478c | Lenses and the display plan: the `lens` config entity, generated defaults, `plan_display`, the item page through `full` (byte identical in field order), plugin view output sanitised. Fixes the field order and raw plugin output bugs. |
-| B478d | The looks catalogue and the core lenses; teasers, feeds and the theme `post_list` shapes moved onto `summary`, `card`, `compact` and `feed`. |
-| B478e | Spreads core: `list`, `grid`, `table`, the wrapper (grouping, header, footer, summary, empty), pagers, `format` read as a spread, tiles and page builder references. Fixes the grid fallback, Unformatted, header and footer, and pager style bugs. |
+| B478c | Lenses and the display plan: the `lens` config entity, generated defaults, `plan_display`, `Policy::Display`, the template lint (from the first template on), the item page through `full` (byte identical in field order), plugin view output sanitised. Fixes the field order and raw plugin output bugs. |
+| B478d | The looks catalogue, kernel behaviours, the core lenses; teasers, feeds and the theme `post_list` shapes moved onto `summary`, `card`, `compact` and `feed`. The image look draws the original (the no plugin path) until B478h. |
+| B478e | Spreads core: `list`, `grid`, `table`, the wrapper (grouping, header, footer, tokens, summary, empty, exposed form), pagers, exposed sorts, `offset`, first rows lens, `format` read as a spread, tiles and page builder references. Fixes the grid fallback, Unformatted, header and footer, empty text and pager style bugs. |
 | B478f | `carousel`, `gallery`, `accordion`, `tabs`. |
-| B478g | `masonry`, `calendar`, `timeline`, `a_to_z`. |
-| B478h | Image sets and the image style bugs (AVIF and WebP URLs, content type, stale derivatives, admin screen). |
-| B478i | Plugin spreads, looks, lens presets and layouts; the template lint; the 5 and 20 row performance proof. |
+| B478g | `masonry`, `calendar`, `timeline`, `a_to_z`, and paging by window. |
+| B478h | Image sets (`srcset`, `sizes` from `cell_width`, ratio and crop) and the image style bugs (AVIF and WebP URLs, content type, stale derivatives, admin screen). |
+| B478i | Plugin spreads, looks, lens presets and layouts, with the lint applied to plugin templates; the 5 and 20 row performance proof. |
 | B478j | The no code admin: spread, lens and look choice with a live preview. |
 | B400g | The Lean proof and its differential test. |
