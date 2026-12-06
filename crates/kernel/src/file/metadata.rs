@@ -392,28 +392,25 @@ fn tiff_without_gps(data: &[u8]) -> Option<Vec<u8>> {
     };
     let gps_at = tiff.u32(gps_entry + 8)? as usize;
     // Zero the GPS IFD and the values its entries point at.
-    if let Some(gps_entries) = tiff.entries(gps_at) {
-        for (at, _) in &gps_entries {
-            let ty = tiff.u16(at + 2)?;
-            let count = tiff.u32(at + 4)? as usize;
-            let size = count.checked_mul(match ty {
-                1 | 2 | 6 | 7 => 1,
-                3 | 8 => 2,
-                4 | 9 | 11 => 4,
-                5 | 10 | 12 => 8,
-                _ => 1,
-            })?;
-            if size > 4 {
-                let value_at = tiff.u32(at + 8)? as usize;
-                out.get(value_at..value_at.checked_add(size)?)?;
-                out[value_at..value_at + size].fill(0);
-            }
+    let gps_entries = tiff.entries(gps_at)?;
+    for (at, _) in &gps_entries {
+        let ty = tiff.u16(at + 2)?;
+        let count = tiff.u32(at + 4)? as usize;
+        let size = count.checked_mul(match ty {
+            1 | 2 | 6 | 7 => 1,
+            3 | 8 => 2,
+            4 | 9 | 11 => 4,
+            5 | 10 | 12 => 8,
+            _ => 1,
+        })?;
+        if size > 4 {
+            let value_at = tiff.u32(at + 8)? as usize;
+            out.get(value_at..value_at.checked_add(size)?)?;
+            out[value_at..value_at + size].fill(0);
         }
-        let end = gps_at + 2 + gps_entries.len() * 12 + 4;
-        out[gps_at..end].fill(0);
-    } else {
-        return None;
     }
+    let end = gps_at + 2 + gps_entries.len() * 12 + 4;
+    out[gps_at..end].fill(0);
     // Remove the pointer entry: shift the later entries up, shrink the count.
     let count = entries.len();
     let first = ifd0 + 2;

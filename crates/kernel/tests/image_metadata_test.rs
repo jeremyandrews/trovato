@@ -481,13 +481,8 @@ fn strip_keeps_the_orientation_of_a_jpeg_and_nothing_else_of_its_exif() {
         "the minimal EXIF holds only Orientation"
     );
     // No orientation (or 1) means no EXIF at all.
-    for o in [1u16] {
-        let plain = strip("image/jpeg", &jpeg_with_metadata(o), MetadataPolicy::Strip).unwrap();
-        assert!(
-            jpeg_tiff(&plain).is_none(),
-            "orientation {o} writes no EXIF"
-        );
-    }
+    let plain = strip("image/jpeg", &jpeg_with_metadata(1), MetadataPolicy::Strip).unwrap();
+    assert!(jpeg_tiff(&plain).is_none(), "orientation 1 writes no EXIF");
 }
 
 #[test]
