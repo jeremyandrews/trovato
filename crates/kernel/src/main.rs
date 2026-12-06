@@ -19,6 +19,7 @@ mod config_storage;
 mod content;
 mod cron;
 mod db;
+mod drupal;
 mod edge_cache;
 mod error;
 mod external_identity;
@@ -174,6 +175,11 @@ enum Commands {
     Item {
         #[command(subcommand)]
         action: ItemAction,
+    },
+    /// Read a Drupal 10 or 11 site and write what Trovato can load.
+    Drupal {
+        #[command(subcommand)]
+        action: DrupalAction,
     },
     /// Review, publish and discard stage content (B429): see what publishing a
     /// stage will change, then publish exactly that.
@@ -533,6 +539,32 @@ enum UserAction {
 }
 
 #[derive(Subcommand)]
+enum DrupalAction {
+    /// Extract the structure of a Drupal site (content types, fields,
+    /// vocabularies, roles and text formats) into config files that
+    /// `trovato config import <out>/config` accepts, and write `report.json`
+    /// and `report.md` listing everything that was not mapped.
+    ///
+    /// The Drupal database is only read: every session is read only and no
+    /// write statement is issued. DATABASE_URL is never touched. The same
+    /// source and site key always write the same files, so a rerun changes
+    /// nothing.
+    Extract {
+        /// PostgreSQL URL of the Drupal database. It may carry a password, so
+        /// prefer a read only database role.
+        #[arg(long, value_name = "URL")]
+        source: String,
+        /// Directory to write into (`config/`, `report.json`, `report.md`).
+        #[arg(long, value_name = "DIR")]
+        out: std::path::PathBuf,
+        /// Names the id space: the same key gives the same ids on every run.
+        /// Defaults to the source database name.
+        #[arg(long, value_name = "KEY")]
+        site_key: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
 enum StageAction {
     /// List the stages, with whether each has changes to publish.
     List,
@@ -695,6 +727,7 @@ async fn main() -> Result<()> {
         Some(Commands::Search { action }) => run_search_command(action).await,
         Some(Commands::Item { action }) => run_item_command(action).await,
         Some(Commands::Stage { action }) => run_stage_command(action).await,
+        Some(Commands::Drupal { action }) => run_drupal_command(action).await,
         Some(Commands::Import {
             file,
             dry_run,
@@ -3082,5 +3115,34 @@ async fn warn_missing_field_indexes(state: &AppState) {
             }
         }
         Err(e) => warn!(error = %e, "could not check item field indexes"),
+    }
+}
+
+/// `trovato drupal ...`: read a Drupal database, write Trovato files. Never
+/// opens DATABASE_URL.
+async fn run_drupal_command(action: DrupalAction) -> Result<()> {
+    match action {
+        DrupalAction::Extract {
+            source,
+            out,
+            site_key,
+        } => {
+            let source = crate::drupal::PgSource::connect(&source).await?;
+            let site_key = site_key
+                .filter(|k| !k.is_empty())
+                .unwrap_or_else(|| crate::drupal::Source::database_name(&source));
+            let report = crate::drupal::extract(&source, &out, &site_key).await?;
+            println!("Wrote {}", out.join("config").display());
+            for (kind, count) in &report.mapped {
+                println!("  {kind}: {count}");
+            }
+            let unmapped: usize = report.unmapped.iter().map(|e| e.count).sum();
+            println!(
+                "{unmapped} thing(s) not mapped, {} note(s); see {}",
+                report.notes.len(),
+                out.join("report.md").display()
+            );
+            Ok(())
+        }
     }
 }
