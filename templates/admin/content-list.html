@@ -70,7 +70,7 @@
                         {{ list::row_action(href="/item/" ~ item.id ~ "/revisions", text=t(s="Revisions", ctx="row action"), id="act-revisions-" ~ item.id, row_id="row-" ~ item.id) }}
                         {% endif %}
                         {% if ops.clone %}
-                        <a href="/admin/content/{{ item.id }}/clone">{{ t(s="Clone {title}", title=item.title) }}</a>
+                        {{ list::row_action(href="/admin/content/" ~ item.id ~ "/clone", text=t(s="Clone", ctx="row action"), id="act-clone-" ~ item.id, row_id="row-" ~ item.id) }}
                         {% endif %}
                         {% if ops.delete %}
                         {{ list::delete_link(href="/admin/content/" ~ item.id ~ "/delete", text=t(s="Delete", ctx="row action"), id="act-delete-" ~ item.id, row_id="row-" ~ item.id) }}
