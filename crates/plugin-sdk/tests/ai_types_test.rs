@@ -93,3 +93,34 @@ fn a_plugin_matches_ai_enums_with_a_wildcard() {
     assert!(allowed(&AiRequestDecision::AllowModified));
     assert!(!allowed(&AiRequestDecision::Deny("no".to_string())));
 }
+
+#[test]
+fn a_plugin_matches_access_verdicts_with_a_wildcard() {
+    use trovato_sdk::types::{AccessResult, FieldAccessResult};
+    // A plugin returns the variants as before, and a match on them outside the
+    // SDK needs a wildcard arm.
+    fn grants(result: &AccessResult) -> bool {
+        match result {
+            AccessResult::Grant | AccessResult::GrantUnpublished => true,
+            AccessResult::Deny | AccessResult::Neutral => false,
+            _ => false,
+        }
+    }
+    assert!(grants(&AccessResult::Grant));
+    assert!(!grants(&AccessResult::Neutral));
+    assert_eq!(
+        json(&AccessResult::GrantUnpublished),
+        "\"GrantUnpublished\""
+    );
+
+    fn hides(result: &FieldAccessResult) -> bool {
+        match result {
+            FieldAccessResult::Deny => true,
+            FieldAccessResult::Allow | FieldAccessResult::NoOpinion => false,
+            _ => true,
+        }
+    }
+    assert!(hides(&FieldAccessResult::Deny));
+    assert!(!hides(&FieldAccessResult::NoOpinion));
+    assert_eq!(json(&FieldAccessResult::NoOpinion), "\"NoOpinion\"");
+}

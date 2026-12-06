@@ -382,10 +382,24 @@ fn aggregate_field_decisions(fields: &[String], results: &[TapResult]) -> HashMa
         // so the aggregated boolean reduces to "no plugin said Deny".
         let denied = parsed
             .iter()
-            .any(|p| matches!(p.decisions.get(field), Some(FieldAccessResult::Deny)));
+            .any(|p| p.decisions.get(field).is_some_and(field_access_denies));
         out.insert(field.clone(), !denied);
     }
     out
+}
+
+/// Whether one plugin's `tap_field_access` vote hides the field.
+///
+/// Fails closed: a verdict this kernel does not map, one a newer SDK added,
+/// hides the field exactly as [`FieldAccessResult::Deny`] does. Access never
+/// opens by accident. `field_access_result_mapping_names_every_variant` fails
+/// when the SDK gains a variant, so a new one gets a deliberate mapping here.
+fn field_access_denies(vote: &FieldAccessResult) -> bool {
+    match vote {
+        FieldAccessResult::Allow | FieldAccessResult::NoOpinion => false,
+        FieldAccessResult::Deny => true,
+        _ => true,
+    }
 }
 
 /// Remove from a `fields` JSON object every key whose decision is `false`
@@ -4861,19 +4875,36 @@ fn plugin_verdict(
     grant_counts: bool,
     operation: &str,
 ) -> crate::access::PluginVerdict {
+    let verdict = access_result_verdict(&a);
+    if matches!(
+        verdict,
+        crate::access::PluginVerdict::Grant | crate::access::PluginVerdict::GrantUnpublished
+    ) && !grant_counts
+    {
+        let _ = warn_ignored_grant(&r.plugin_name, operation);
+    }
+    verdict
+}
+
+/// The kernel verdict a plugin's [`AccessResult`] maps to.
+///
+/// Fails closed: a verdict this kernel does not map, one a newer SDK added,
+/// is [`crate::access::PluginVerdict::Deny`], never a grant. Access never opens
+/// by accident. `access_result_mapping_names_every_variant` fails when the SDK
+/// gains a variant, so a new one gets a deliberate mapping here.
+fn access_result_verdict(a: &AccessResult) -> crate::access::PluginVerdict {
     match a {
-        AccessResult::Grant | AccessResult::GrantUnpublished => {
-            if !grant_counts {
-                let _ = warn_ignored_grant(&r.plugin_name, operation);
-            }
-            if a == AccessResult::Grant {
-                crate::access::PluginVerdict::Grant
-            } else {
-                crate::access::PluginVerdict::GrantUnpublished
-            }
-        }
+        AccessResult::Grant => crate::access::PluginVerdict::Grant,
+        AccessResult::GrantUnpublished => crate::access::PluginVerdict::GrantUnpublished,
         AccessResult::Deny => crate::access::PluginVerdict::Deny,
         AccessResult::Neutral => crate::access::PluginVerdict::Neutral,
+        other => {
+            tracing::warn!(
+                verdict = ?other,
+                "tap_item_access returned a verdict this kernel does not map; denying"
+            );
+            crate::access::PluginVerdict::Deny
+        }
     }
 }
 
@@ -4921,6 +4952,94 @@ fn log_ignored_grant(seen: &IgnoredGrants, plugin: &str, operation: &str) -> boo
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    /// The variant names, sorted, of `pub enum {name}` in the SDK's `types.rs`, read
+    /// from its source so a variant added there without a mapping update here
+    /// fails the mapping tests below.
+    fn sdk_enum_variants(name: &str) -> Vec<String> {
+        let source = include_str!("../../../plugin-sdk/src/types.rs");
+        let start = source
+            .find(&format!("pub enum {name} {{"))
+            .unwrap_or_else(|| panic!("pub enum {name} in the SDK"));
+        let body = &source[start..];
+        let body = &body[body.find('{').unwrap() + 1..body.find("\n}").unwrap()];
+        body.lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && !l.starts_with("//") && !l.starts_with('#'))
+            .map(|l| {
+                l.trim_end_matches(',')
+                    .split(|c: char| !c.is_alphanumeric() && c != '_')
+                    .next()
+                    .unwrap()
+                    .to_string()
+            })
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect()
+    }
+
+    /// Every current `AccessResult` variant, named, with the verdict it maps
+    /// to; and the list is the SDK's whole list, so a new variant fails here
+    /// until it is mapped on purpose rather than silently denying.
+    #[test]
+    fn access_result_mapping_names_every_variant() {
+        use crate::access::PluginVerdict;
+        let mapping = [
+            ("Grant", AccessResult::Grant, PluginVerdict::Grant),
+            (
+                "GrantUnpublished",
+                AccessResult::GrantUnpublished,
+                PluginVerdict::GrantUnpublished,
+            ),
+            ("Deny", AccessResult::Deny, PluginVerdict::Deny),
+            ("Neutral", AccessResult::Neutral, PluginVerdict::Neutral),
+        ];
+        assert_eq!(
+            sdk_enum_variants("AccessResult"),
+            mapping
+                .iter()
+                .map(|(n, ..)| n.to_string())
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
+                .collect::<Vec<_>>(),
+            "AccessResult gained or lost a variant: map it in access_result_verdict"
+        );
+        for (name, result, verdict) in mapping {
+            assert_eq!(
+                serde_json::to_string(&result).unwrap(),
+                format!("\"{name}\"")
+            );
+            assert_eq!(access_result_verdict(&result), verdict, "{name}");
+        }
+    }
+
+    /// Every current `FieldAccessResult` variant, named, with whether it
+    /// hides the field; and the list is the SDK's whole list.
+    #[test]
+    fn field_access_result_mapping_names_every_variant() {
+        let mapping = [
+            ("Allow", FieldAccessResult::Allow, false),
+            ("Deny", FieldAccessResult::Deny, true),
+            ("NoOpinion", FieldAccessResult::NoOpinion, false),
+        ];
+        assert_eq!(
+            sdk_enum_variants("FieldAccessResult"),
+            mapping
+                .iter()
+                .map(|(n, ..)| n.to_string())
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
+                .collect::<Vec<_>>(),
+            "FieldAccessResult gained or lost a variant: map it in field_access_denies"
+        );
+        for (name, result, hides) in mapping {
+            assert_eq!(
+                serde_json::to_string(&result).unwrap(),
+                format!("\"{name}\"")
+            );
+            assert_eq!(field_access_denies(&result), hides, "{name}");
+        }
+    }
 
     /// Each plugin is sent the fields it declared for the item's type and no
     /// other: two plugins declaring different fields of one type get two

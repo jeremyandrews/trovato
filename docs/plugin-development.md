@@ -1311,6 +1311,13 @@ let response = host::ai_request(&request)?;
 The kernel serves `Chat` and `Embedding` (`AiRequest::embedding(text)`) and
 refuses any other operation with `ERR_AI_OPERATION_UNSUPPORTED`.
 
+The access verdicts `AccessResult` and `FieldAccessResult` are
+`#[non_exhaustive]` for the same reason: return their variants as before and
+match them with a wildcard arm. The kernel fails closed on a verdict it does not
+map, the opposite of the AI rule: an unknown `AccessResult` denies the item and
+an unknown `FieldAccessResult` hides the field, so access never opens by
+accident.
+
 ### Reaching private addresses from plugins
 
 A plugin's outbound HTTP (`request` and the streaming `http-open`) refuses a

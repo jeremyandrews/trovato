@@ -1,4 +1,5 @@
-//! Wire compatibility of the AI types built through their constructors.
+//! Wire compatibility of the AI types built through their constructors, and
+//! of the access verdict enums.
 //!
 //! Every AI type a plugin builds is `#[non_exhaustive]`, so a plugin can only
 //! build it through the constructors and setters. These tests build each type
@@ -234,5 +235,30 @@ fn ai_request_decision_wire_format() {
         ),
     ] {
         assert_wire(&decision, &decision, pinned);
+    }
+}
+
+#[test]
+fn access_result_wire_format() {
+    use crate::types::AccessResult;
+    for (result, pinned) in [
+        (AccessResult::Grant, "\"Grant\""),
+        (AccessResult::Deny, "\"Deny\""),
+        (AccessResult::Neutral, "\"Neutral\""),
+        (AccessResult::GrantUnpublished, "\"GrantUnpublished\""),
+    ] {
+        assert_wire(&result, &result, pinned);
+    }
+}
+
+#[test]
+fn field_access_result_wire_format() {
+    use crate::types::FieldAccessResult;
+    for (result, pinned) in [
+        (FieldAccessResult::Allow, "\"Allow\""),
+        (FieldAccessResult::Deny, "\"Deny\""),
+        (FieldAccessResult::NoOpinion, "\"NoOpinion\""),
+    ] {
+        assert_wire(&result, &result, pinned);
     }
 }

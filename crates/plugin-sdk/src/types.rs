@@ -517,7 +517,14 @@ impl ItemAccessInput {
 /// (`user_authenticated == false`) is ignored: the kernel counts it as
 /// Neutral and logs a warning naming the plugin. The anonymous user is
 /// never an item's author.
+///
+/// `#[non_exhaustive]`: a future minor release may add a verdict, so a plugin
+/// returns these variants as now and matches them with a wildcard arm. The
+/// kernel fails closed on a verdict it does not map: it counts as Deny, never
+/// as a grant. Applied at the 1.0 freeze boundary so post-1.0 additions stay
+/// minor under cargo-semver-checks.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub enum AccessResult {
     /// Grant access to a published item. On an unpublished item it counts as
     /// Neutral. To a user who is not signed in, only a grant of `view`
@@ -539,7 +546,14 @@ pub enum AccessResult {
 ///
 /// Plugins return this to control per-field visibility. `Deny` wins
 /// across all plugins (same aggregation as `AccessResult` for items).
+///
+/// `#[non_exhaustive]`: a future minor release may add a verdict, so a plugin
+/// returns these variants as now and matches them with a wildcard arm. The
+/// kernel fails closed on a verdict it does not map: it hides the field, as
+/// for Deny. Applied at the 1.0 freeze boundary so post-1.0 additions stay
+/// minor under cargo-semver-checks.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub enum FieldAccessResult {
     /// Allow access to this field.
     Allow,

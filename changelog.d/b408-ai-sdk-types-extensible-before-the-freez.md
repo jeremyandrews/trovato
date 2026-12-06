@@ -17,3 +17,12 @@ request. The kernel's aggregation of `tap_ai_request` answers, ready for when
 dispatch lands, lets a deny win, counts `AllowModified` as allow, and counts a
 decision it does not know, from a plugin built against a newer SDK, as allow
 with a warning rather than a deny or a panic.
+
+The access verdicts `AccessResult` and `FieldAccessResult` are
+`#[non_exhaustive]` too, with their variants and JSON unchanged: a plugin returns
+them as before and matches them with a wildcard arm. The kernel fails closed on a
+verdict it does not map, the opposite of the AI rule on purpose: an unknown
+`AccessResult` from `tap_item_access` or `tap_comment_access` counts as Deny, and
+an unknown `FieldAccessResult` hides the field. A kernel test names every current
+variant of both enums and checks it against the SDK's declaration, so a variant
+added later fails a test until it is mapped on purpose.
