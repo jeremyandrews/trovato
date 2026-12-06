@@ -221,7 +221,11 @@ impl Walker<'_, '_> {
             return;
         }
         let (style_level, style_num) = self.env.resolve(p.style.as_deref());
-        if let Some(level) = p.outline.map(|o| o.saturating_add(1).clamp(1, 6)).or(style_level) {
+        if let Some(level) = p
+            .outline
+            .map(|o| o.saturating_add(1).clamp(1, 6))
+            .or(style_level)
+        {
             self.doc.blocks.push(Block::Heading(level, text));
             return;
         }
@@ -277,7 +281,9 @@ impl Walker<'_, '_> {
                     inl.raw(&format!("![{alt}]({})", escape_url(&name)));
                 }
             }
-            Ok(None) => self.doc.warn("an embedded image is missing from the archive"),
+            Ok(None) => self
+                .doc
+                .warn("an embedded image is missing from the archive"),
             Err(_) => self.doc.warn("an embedded image could not be read"),
         }
     }
@@ -470,7 +476,9 @@ impl Walker<'_, '_> {
                     "footnote" if !is_main => {
                         let paras = self.note_paras.take().unwrap_or_default();
                         if let Some(id) = note_id.take() {
-                            self.doc.footnotes.push(format!("{}\u{0}{}", id, paras.join(" ")));
+                            self.doc
+                                .footnotes
+                                .push(format!("{}\u{0}{}", id, paras.join(" ")));
                         }
                     }
                     _ => {}

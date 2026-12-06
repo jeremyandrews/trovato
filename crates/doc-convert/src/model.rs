@@ -80,7 +80,11 @@ pub(crate) fn safe_url(url: &str) -> bool {
 }
 
 enum Piece {
-    Run { bold: bool, italic: bool, text: String },
+    Run {
+        bold: bool,
+        italic: bool,
+        text: String,
+    },
     Raw(String),
 }
 
@@ -187,7 +191,7 @@ fn escape_line_start(s: &str) -> String {
 /// Render the document to Markdown.
 pub(crate) fn render(doc: &Doc) -> String {
     let mut out = String::new();
-    let mut counters: Vec<usize> = Vec::new();
+    let mut counters: Vec<(bool, usize)> = Vec::new();
     let mut prev_item = false;
     for b in &doc.blocks {
         let is_item = matches!(b, Block::Item { .. });
@@ -215,12 +219,16 @@ pub(crate) fn render(doc: &Doc) -> String {
                 }
                 counters.truncate(depth + 1);
                 while counters.len() <= *depth {
-                    counters.push(0);
+                    counters.push((*ordered, 0));
                 }
-                counters[*depth] += 1;
+                // A different kind of list at the same depth starts over.
+                if counters[*depth].0 != *ordered {
+                    counters[*depth] = (*ordered, 0);
+                }
+                counters[*depth].1 += 1;
                 out.push_str(&"    ".repeat(*depth));
                 if *ordered {
-                    out.push_str(&format!("{}. ", counters[*depth]));
+                    out.push_str(&format!("{}. ", counters[*depth].1));
                 } else {
                     out.push_str("- ");
                 }

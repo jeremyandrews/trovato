@@ -272,6 +272,26 @@ enum Commands {
         #[command(subcommand)]
         action: BlogAction,
     },
+    /// Document commands: no database, Redis or config needed.
+    Doc {
+        #[command(subcommand)]
+        action: DocAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum DocAction {
+    /// Convert a DOCX, ODT, HTML or text file to Markdown on stdout.
+    Convert {
+        /// The document to convert.
+        file: std::path::PathBuf,
+        /// Write the extracted images into this directory.
+        #[arg(long)]
+        images_dir: Option<std::path::PathBuf>,
+        /// Print the quality report as JSON on stderr.
+        #[arg(long)]
+        report: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -680,6 +700,11 @@ async fn main() -> Result<()> {
     // Initialize tracing. The site log's rows wait in a channel until the
     // server has a database pool to write them to.
     let cli = Cli::parse();
+    // `trovato doc` reads one file and needs no database, Redis, config or
+    // logging, so it runs before any of them is set up.
+    if let Some(Commands::Doc { action }) = &cli.command {
+        std::process::exit(run_doc_command(action));
+    }
     // `trovato stage` prints reviews and outcomes (`--json` among them) on
     // stdout for a script to read, so its log lines go to stderr. Every
     // other command logs where it always has.
@@ -747,6 +772,9 @@ async fn main() -> Result<()> {
             };
             run_generate_command(options, &admin_password).await
         }
+        // Handled before this match, with no logging or services; kept so the
+        // match stays exhaustive.
+        Some(Commands::Doc { action }) => std::process::exit(run_doc_command(&action)),
         Some(Commands::Files { action }) => run_files_command(action).await,
         Some(Commands::Blog { action }) => run_blog_command(action).await,
     };
@@ -3055,4 +3083,65 @@ async fn run_drupal_command(action: DrupalAction) -> Result<()> {
             Ok(())
         }
     }
+}
+
+/// Run `trovato doc`, returning the process exit code. A failure prints one
+/// line to stderr.
+fn run_doc_command(action: &DocAction) -> i32 {
+    match action {
+        DocAction::Convert {
+            file,
+            images_dir,
+            report,
+        } => match convert_document(file, images_dir.as_deref(), *report) {
+            Ok(()) => 0,
+            Err(reason) => {
+                eprintln!("error: {reason}");
+                1
+            }
+        },
+    }
+}
+
+/// Convert one file, write the Markdown to stdout, and the images and the
+/// report where asked.
+fn convert_document(
+    file: &std::path::Path,
+    images_dir: Option<&std::path::Path>,
+    report: bool,
+) -> std::result::Result<(), String> {
+    use std::io::Write;
+    use trovato_doc_convert::{Limits, convert, detect};
+
+    let limits = Limits::default();
+    // Read one byte past the cap so an oversized file is refused without
+    // reading all of it.
+    let meta = std::fs::metadata(file).map_err(|e| format!("{}: {e}", file.display()))?;
+    if meta.len() > limits.max_input_bytes {
+        return Err(trovato_doc_convert::ConvertError::TooLarge.to_string());
+    }
+    let bytes = std::fs::read(file).map_err(|e| format!("{}: {e}", file.display()))?;
+    let name = file
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let kind =
+        detect(&bytes, &name).ok_or_else(|| format!("{name}: unrecognised document type"))?;
+    let out = convert(&bytes, kind, &limits).map_err(|e| e.to_string())?;
+    if let Some(dir) = images_dir {
+        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        for img in &out.images {
+            let path = dir.join(&img.name);
+            std::fs::write(&path, &img.bytes).map_err(|e| format!("{}: {e}", path.display()))?;
+        }
+    }
+    let mut stdout = std::io::stdout().lock();
+    stdout
+        .write_all(out.markdown.as_bytes())
+        .map_err(|e| format!("stdout: {e}"))?;
+    if report {
+        let json = serde_json::to_string(&out.report).map_err(|e| e.to_string())?;
+        eprintln!("{json}");
+    }
+    Ok(())
 }

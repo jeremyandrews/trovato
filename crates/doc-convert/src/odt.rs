@@ -24,9 +24,9 @@ fn parse_styles(evs: &[Ev], out: &mut Styles) {
                 "style" => cur_style = ev.attr("name").map(str::to_string),
                 "text-properties" => {
                     if let Some(n) = cur_style.as_ref() {
-                        let bold = ev
-                            .attr("font-weight")
-                            .is_some_and(|w| w == "bold" || w.parse::<u32>().is_ok_and(|n| n >= 600));
+                        let bold = ev.attr("font-weight").is_some_and(|w| {
+                            w == "bold" || w.parse::<u32>().is_ok_and(|n| n >= 600)
+                        });
                         let italic = ev
                             .attr("font-style")
                             .is_some_and(|s| s == "italic" || s == "oblique");
@@ -41,7 +41,9 @@ fn parse_styles(evs: &[Ev], out: &mut Styles) {
                         out.lists.entry(n.clone()).or_default();
                     }
                 }
-                "list-level-style-number" | "list-level-style-bullet" | "list-level-style-image" => {
+                "list-level-style-number"
+                | "list-level-style-bullet"
+                | "list-level-style-image" => {
                     if let Some(n) = cur_list.as_ref() {
                         let lvl = ev.attr("level").and_then(|v| v.parse().ok()).unwrap_or(1);
                         out.lists
@@ -165,16 +167,26 @@ impl Walker<'_, '_> {
             Ok(Some(bytes)) => {
                 let name = add_image(&mut self.doc.images, &mut self.seen, &href, bytes);
                 let alt = if f.desc.trim().is_empty() {
-                    if f.title.trim().is_empty() { f.name } else { f.title }
+                    if f.title.trim().is_empty() {
+                        f.name
+                    } else {
+                        f.title
+                    }
                 } else {
                     f.desc
                 };
-                let md = format!("![{}]({})", escape(squash(&alt).as_str()), escape_url(&name));
+                let md = format!(
+                    "![{}]({})",
+                    escape(squash(&alt).as_str()),
+                    escape_url(&name)
+                );
                 if let Some(i) = self.top() {
                     i.raw(&md);
                 }
             }
-            Ok(None) => self.doc.warn("an embedded image is missing from the archive"),
+            Ok(None) => self
+                .doc
+                .warn("an embedded image is missing from the archive"),
             Err(_) => self.doc.warn("an embedded image could not be read"),
         }
     }

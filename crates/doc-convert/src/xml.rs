@@ -65,9 +65,7 @@ pub(crate) fn events(bytes: &[u8], part: &str) -> Result<Vec<Ev>, ConvertError> 
                 out.push(Ev::Start { name, attrs });
             }
             Event::End(e) => {
-                out.push(Ev::End(
-                    e.local_name().as_ref().to_string(),
-                ));
+                out.push(Ev::End(e.local_name().as_ref().to_string()));
             }
             Event::Text(t) => {
                 let s = t.xml_content(XmlVersion::Implicit1_0);

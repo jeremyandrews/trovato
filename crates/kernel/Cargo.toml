@@ -15,6 +15,7 @@ path = "src/main.rs"
 
 [dependencies]
 zip = { version = "9.3", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+trovato-doc-convert = { path = "../doc-convert" }
 tempfile = "3"
 axum = { workspace = true }
 tokio = { workspace = true }
