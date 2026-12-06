@@ -200,11 +200,7 @@ fn detect_zip(bytes: &[u8]) -> Option<DocKind> {
 /// (checked before any parsing), [`ConvertError::ZipBomb`] when a ZIP
 /// container breaks its limits, [`ConvertError::Malformed`] when the bytes
 /// are not a valid document, and [`ConvertError::Unsupported`] for PDF.
-pub fn convert(
-    bytes: &[u8],
-    kind: DocKind,
-    limits: &Limits,
-) -> Result<Conversion, ConvertError> {
+pub fn convert(bytes: &[u8], kind: DocKind, limits: &Limits) -> Result<Conversion, ConvertError> {
     if bytes.len() as u64 > limits.max_input_bytes {
         return Err(ConvertError::TooLarge);
     }
@@ -284,7 +280,11 @@ pub(crate) fn add_image(
     while images.iter().any(|i| i.name == name) {
         n += 1;
         name = match name.rsplit_once('.') {
-            Some((stem, ext)) => format!("{}-{n}.{ext}", stem.trim_end_matches(char::is_numeric).trim_end_matches('-')),
+            Some((stem, ext)) => format!(
+                "{}-{n}.{ext}",
+                stem.trim_end_matches(char::is_numeric)
+                    .trim_end_matches('-')
+            ),
             None => format!("{name}-{n}"),
         };
     }

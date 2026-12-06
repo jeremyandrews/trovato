@@ -103,7 +103,12 @@ impl TreeSink for Sink {
         target.name.expanded()
     }
 
-    fn create_element(&self, name: QualName, attrs: Vec<Attribute>, _flags: ElementFlags) -> Rc<Node> {
+    fn create_element(
+        &self,
+        name: QualName,
+        attrs: Vec<Attribute>,
+        _flags: ElementFlags,
+    ) -> Rc<Node> {
         let attrs = attrs
             .into_iter()
             .map(|a| (a.name.local.to_string(), a.value.to_string()))
@@ -143,7 +148,13 @@ impl TreeSink for Sink {
         }
     }
 
-    fn append_doctype_to_document(&self, _name: StrTendril, _public: StrTendril, _system: StrTendril) {}
+    fn append_doctype_to_document(
+        &self,
+        _name: StrTendril,
+        _public: StrTendril,
+        _system: StrTendril,
+    ) {
+    }
 
     fn get_template_contents(&self, target: &Rc<Node>) -> Rc<Node> {
         target.clone()
@@ -321,7 +332,8 @@ impl Mapper {
     fn note_deep(&mut self) {
         if !self.deep {
             self.deep = true;
-            self.doc.warn("markup nested too deeply; the deepest content was dropped");
+            self.doc
+                .warn("markup nested too deeply; the deepest content was dropped");
         }
     }
 
@@ -372,7 +384,13 @@ impl Mapper {
                 let quoted: Vec<String> = md
                     .trim_end()
                     .lines()
-                    .map(|l| if l.is_empty() { ">".into() } else { format!("> {l}") })
+                    .map(|l| {
+                        if l.is_empty() {
+                            ">".into()
+                        } else {
+                            format!("> {l}")
+                        }
+                    })
                     .collect();
                 if !quoted.is_empty() {
                     self.doc.blocks.push(Block::Raw(quoted.join("\n")));
@@ -530,10 +548,17 @@ impl Mapper {
                     }
                     "br" => buf.raw("  \n"),
                     "img" => {
-                        if let Some(src) = attr(node, "src").filter(|s| safe_url(s) && !s.trim().is_empty()) {
+                        if let Some(src) =
+                            attr(node, "src").filter(|s| safe_url(s) && !s.trim().is_empty())
+                        {
                             let alt = attr(node, "alt").unwrap_or_default();
-                            buf.raw(&format!("![{}]({})", escape(&squash(&alt)), escape_url(src.trim())));
-                            self.doc.warn("images are referenced by URL and were not fetched");
+                            buf.raw(&format!(
+                                "![{}]({})",
+                                escape(&squash(&alt)),
+                                escape_url(src.trim())
+                            ));
+                            self.doc
+                                .warn("images are referenced by URL and were not fetched");
                         }
                     }
                     "a" => {
@@ -604,6 +629,7 @@ fn text_of(node: &Rc<Node>) -> String {
 
 /// Convert HTML to the intermediate model.
 pub(crate) fn read(bytes: &[u8]) -> Result<Doc, ConvertError> {
+    check_nesting(bytes)?;
     let sink = Sink {
         document: new_node(Data::Document, blank_name()),
     };
@@ -616,4 +642,101 @@ pub(crate) fn read(bytes: &[u8]) -> Result<Doc, ConvertError> {
     };
     m.flow(&root, 0);
     Ok(m.doc)
+}
+
+/// The deepest element nesting accepted. html5ever scans its stack of open
+/// elements for many tags, so its cost grows with depth times tag count; a
+/// 10 MiB file of `<div>` would run for hours. Counting depth first with a
+/// cheap scan refuses that input before the parser sees it.
+const MAX_NESTING: usize = 512;
+
+/// Elements that never hold children or close themselves implicitly, so they
+/// do not deepen the nesting.
+fn is_flat(name: &str) -> bool {
+    matches!(
+        name,
+        "area"
+            | "base"
+            | "br"
+            | "col"
+            | "embed"
+            | "hr"
+            | "img"
+            | "input"
+            | "link"
+            | "meta"
+            | "source"
+            | "track"
+            | "wbr"
+            | "p"
+            | "li"
+            | "dt"
+            | "dd"
+            | "tr"
+            | "td"
+            | "th"
+            | "thead"
+            | "tbody"
+            | "tfoot"
+            | "option"
+            | "optgroup"
+            | "colgroup"
+            | "caption"
+            | "rt"
+            | "rp"
+            | "html"
+            | "head"
+            | "body"
+    )
+}
+
+/// Refuse input whose element nesting is deeper than [`MAX_NESTING`].
+fn check_nesting(bytes: &[u8]) -> Result<(), ConvertError> {
+    let mut depth = 0usize;
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != b'<' {
+            i += 1;
+            continue;
+        }
+        let rest = &bytes[i + 1..];
+        if rest.starts_with(b"!--") {
+            // Skip the comment.
+            match rest.windows(3).position(|w| w == b"-->") {
+                Some(end) => i += 1 + end + 3,
+                None => return Ok(()),
+            }
+            continue;
+        }
+        let closing = rest.first() == Some(&b'/');
+        let name_start = usize::from(closing);
+        let name: String = rest
+            .get(name_start..)
+            .unwrap_or_default()
+            .iter()
+            .take_while(|b| b.is_ascii_alphanumeric())
+            .map(|b| b.to_ascii_lowercase() as char)
+            .collect();
+        i += 1;
+        if name.is_empty() || is_flat(&name) {
+            continue;
+        }
+        if closing {
+            depth = depth.saturating_sub(1);
+        } else {
+            // A self-closing tag (`<x/>`) is found by looking for `/>` before
+            // the next `>`.
+            let tag_end = rest.iter().position(|&b| b == b'>').unwrap_or(rest.len());
+            if rest.get(tag_end.wrapping_sub(1)) == Some(&b'/') {
+                continue;
+            }
+            depth += 1;
+            if depth > MAX_NESTING {
+                return Err(ConvertError::Malformed(format!(
+                    "HTML is nested deeper than {MAX_NESTING} levels"
+                )));
+            }
+        }
+    }
+    Ok(())
 }

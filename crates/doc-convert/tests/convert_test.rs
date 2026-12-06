@@ -1,0 +1,322 @@
+//! Golden, limit and malformed input tests for the converter.
+
+mod common;
+
+use std::path::PathBuf;
+
+use rand::rngs::StdRng;
+use rand::{Rng, SeedableRng};
+use trovato_doc_convert::{ConvertError, DocKind, Limits, convert, detect};
+use zip::CompressionMethod::{Deflated, Stored};
+
+fn dir(sub: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join(sub)
+}
+
+/// Compare to `tests/golden/<name>`, or rewrite it when `UPDATE_GOLDEN=1`.
+fn golden(name: &str, actual: &str) {
+    let path = dir("golden").join(name);
+    if std::env::var("UPDATE_GOLDEN").as_deref() == Ok("1") {
+        std::fs::write(&path, actual).expect("write golden");
+        return;
+    }
+    let want = std::fs::read_to_string(&path)
+        .unwrap_or_else(|e| panic!("{}: {e} (run with UPDATE_GOLDEN=1)", path.display()));
+    assert_eq!(actual, want, "golden mismatch for {name}");
+}
+
+fn run(bytes: &[u8], kind: DocKind) -> trovato_doc_convert::Conversion {
+    convert(bytes, kind, &Limits::default()).expect("conversion succeeds")
+}
+
+#[test]
+fn docx_matches_golden() {
+    let out = run(&common::docx(Deflated), DocKind::Docx);
+    golden("docx.md", &out.markdown);
+    assert_eq!(out.images.len(), 1);
+    assert_eq!(out.images[0].name, "image1.png");
+    assert_eq!(out.images[0].mime, "image/png");
+    assert_eq!(out.images[0].bytes, common::PNG);
+    assert!(out.report.warnings.is_empty(), "{:?}", out.report.warnings);
+    assert!(out.report.words > 20);
+}
+
+#[test]
+fn odt_matches_golden() {
+    let out = run(&common::odt(Deflated), DocKind::Odt);
+    golden("odt.md", &out.markdown);
+    assert_eq!(out.images.len(), 1);
+    assert_eq!(out.images[0].bytes, common::PNG);
+    assert!(out.report.warnings.is_empty(), "{:?}", out.report.warnings);
+}
+
+#[test]
+fn docx_and_odt_agree_on_structure() {
+    // The two fixtures have the same shape, so their Markdown is the same
+    // except for the image name.
+    let a = run(&common::docx(Deflated), DocKind::Docx).markdown;
+    let b = run(&common::odt(Deflated), DocKind::Odt).markdown;
+    assert_eq!(a, b);
+}
+
+#[test]
+fn html_matches_golden() {
+    let bytes = std::fs::read(dir("fixtures").join("sample.html")).expect("fixture");
+    let out = run(&bytes, DocKind::Html);
+    golden("html.md", &out.markdown);
+    let md = &out.markdown;
+    for banned in [
+        "alert",
+        "color: red",
+        "evil",
+        "iframe",
+        "<form",
+        "javascript",
+    ] {
+        assert!(!md.contains(banned), "{banned} leaked into {md}");
+    }
+    assert!(out.images.is_empty());
+}
+
+#[test]
+fn plain_text_matches_golden() {
+    let bytes = std::fs::read(dir("fixtures").join("sample.txt")).expect("fixture");
+    let out = run(&bytes, DocKind::PlainText);
+    golden("text.md", &out.markdown);
+    assert!(!out.markdown.contains('\r'));
+}
+
+#[test]
+fn plain_text_replaces_invalid_utf8_with_a_warning() {
+    let out = run(b"ok \xff\xfe bytes\n", DocKind::PlainText);
+    assert!(out.markdown.contains('\u{fffd}'));
+    assert_eq!(out.report.warnings.len(), 1);
+}
+
+#[test]
+fn merged_and_nested_tables_warn() {
+    let w = "xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"";
+    let body = format!(
+        "<w:document {w}><w:body><w:tbl><w:tr>\
+<w:tc><w:tcPr><w:gridSpan w:val=\"2\"/></w:tcPr><w:p><w:r><w:t>Wide</w:t></w:r></w:p></w:tc>\
+<w:tc><w:tbl><w:tr><w:tc><w:p><w:r><w:t>Inner</w:t></w:r></w:p></w:tc></w:tr></w:tbl></w:tc>\
+</w:tr></w:tbl></w:body></w:document>"
+    );
+    let zip = common::zip(&[("word/document.xml", body.as_bytes())], Deflated);
+    let out = run(&zip, DocKind::Docx);
+    assert!(out.markdown.contains("| Wide |"), "{}", out.markdown);
+    assert!(out.markdown.contains("Inner"));
+    assert_eq!(out.report.warnings.len(), 2, "{:?}", out.report.warnings);
+}
+
+#[test]
+fn detect_uses_magic_and_extension() {
+    assert_eq!(
+        detect(&common::docx(Deflated), "x.bin"),
+        Some(DocKind::Docx)
+    );
+    assert_eq!(detect(&common::odt(Stored), "x.docx"), Some(DocKind::Odt));
+    assert_eq!(detect(b"%PDF-1.7 ...", "x.txt"), Some(DocKind::Pdf));
+    assert_eq!(detect(b"<p>hi</p>", "page.HTM"), Some(DocKind::Html));
+    assert_eq!(detect(b"<!DOCTYPE html><p>", "page"), Some(DocKind::Html));
+    assert_eq!(detect(b"hello", "notes.txt"), Some(DocKind::PlainText));
+    assert_eq!(detect(&[0, 1, 2, 3], "x.dat"), None);
+    // A ZIP that is neither format.
+    let other = common::zip(&[("a.txt", b"a")], Deflated);
+    assert_eq!(detect(&other, "a.zip"), None);
+}
+
+#[test]
+fn pdf_is_unsupported_here() {
+    let err = convert(b"%PDF-1.7", DocKind::Pdf, &Limits::default()).expect_err("unsupported");
+    assert_eq!(err, ConvertError::Unsupported(DocKind::Pdf));
+}
+
+#[test]
+fn oversized_input_is_refused_before_parsing() {
+    let limits = Limits {
+        max_input_bytes: 10,
+        ..Limits::default()
+    };
+    let err = convert(&[b'a'; 11], DocKind::PlainText, &limits).expect_err("too large");
+    assert_eq!(err, ConvertError::TooLarge);
+}
+
+#[test]
+fn truncated_docx_is_malformed() {
+    let err = convert(&common::truncated_docx(), DocKind::Docx, &Limits::default())
+        .expect_err("malformed");
+    assert!(matches!(err, ConvertError::Malformed(_)), "{err:?}");
+}
+
+#[test]
+fn compression_bomb_is_refused() {
+    let err = convert(&common::bomb(), DocKind::Docx, &Limits::default()).expect_err("bomb");
+    assert_eq!(err, ConvertError::ZipBomb);
+}
+
+#[test]
+fn too_many_entries_is_refused() {
+    let err =
+        convert(&common::many_entries(), DocKind::Docx, &Limits::default()).expect_err("too many");
+    assert_eq!(err, ConvertError::ZipBomb);
+}
+
+#[test]
+fn declared_total_over_the_limit_is_refused_before_inflating() {
+    let limits = Limits {
+        max_uncompressed_bytes: 1000,
+        ..Limits::default()
+    };
+    let err = convert(&common::docx(Stored), DocKind::Docx, &limits).expect_err("too big");
+    assert_eq!(err, ConvertError::ZipBomb);
+}
+
+#[test]
+fn a_lying_header_is_caught_while_inflating() {
+    // Declare 100 bytes in both headers for an entry that inflates to 1 MB,
+    // with the ratio check relaxed so only the byte count can catch it.
+    let mut bytes = common::bomb();
+    let real = 1_000_000u32.to_le_bytes();
+    let fake = 100u32.to_le_bytes();
+    let mut patched = 0;
+    for i in 0..bytes.len().saturating_sub(4) {
+        if bytes[i..i + 4] == real {
+            bytes[i..i + 4].copy_from_slice(&fake);
+            patched += 1;
+        }
+    }
+    assert_eq!(patched, 2, "local and central header");
+    let limits = Limits {
+        max_uncompressed_bytes: 10_000,
+        max_compression_ratio: u64::MAX,
+        ..Limits::default()
+    };
+    match convert(&bytes, DocKind::Docx, &limits) {
+        Err(ConvertError::ZipBomb | ConvertError::Malformed(_)) => {}
+        other => panic!("expected the lie to be refused, got {other:?}"),
+    }
+}
+
+#[test]
+fn bad_xml_is_malformed_not_a_panic() {
+    let zip = common::zip(
+        &[("word/document.xml", b"<w:document><w:body></w:document>")],
+        Deflated,
+    );
+    let err = convert(&zip, DocKind::Docx, &Limits::default()).expect_err("bad xml");
+    assert!(matches!(err, ConvertError::Malformed(_)), "{err:?}");
+    let zip = common::zip(&[("content.xml", b"not xml <<")], Deflated);
+    assert!(convert(&zip, DocKind::Odt, &Limits::default()).is_err());
+    let zip = common::zip(&[("a", b"a")], Deflated);
+    assert!(matches!(
+        convert(&zip, DocKind::Docx, &Limits::default()),
+        Err(ConvertError::Malformed(_))
+    ));
+}
+
+#[test]
+fn image_path_traversal_is_dropped() {
+    let w = "xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\" \
+xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\" \
+xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\"";
+    let body = format!(
+        "<w:document {w}><w:body><w:p><w:r><a:blip r:embed=\"rId1\"/></w:r></w:p></w:body></w:document>"
+    );
+    let rels = "<Relationships><Relationship Id=\"rId1\" Type=\"image\" Target=\"../../etc/passwd\"/></Relationships>";
+    let zip = common::zip(
+        &[
+            ("word/document.xml", body.as_bytes()),
+            ("word/_rels/document.xml.rels", rels.as_bytes()),
+        ],
+        Deflated,
+    );
+    let out = run(&zip, DocKind::Docx);
+    assert!(out.images.is_empty());
+    assert_eq!(out.report.warnings.len(), 1);
+}
+
+#[test]
+fn deeply_nested_html_is_refused_quickly() {
+    let html = format!("{}x{}", "<div>".repeat(200_000), "</div>".repeat(200_000));
+    let err = convert(html.as_bytes(), DocKind::Html, &Limits::default()).expect_err("too deep");
+    assert!(matches!(err, ConvertError::Malformed(_)), "{err:?}");
+}
+
+#[test]
+fn moderately_nested_html_converts() {
+    let html = format!("{}deep{}", "<div>".repeat(300), "</div>".repeat(300));
+    let out = run(html.as_bytes(), DocKind::Html);
+    assert!(out.markdown.contains("deep"));
+    // Unclosed paragraphs and list items do not count as nesting.
+    let sloppy = "<li>x".repeat(5000);
+    assert!(convert(sloppy.as_bytes(), DocKind::Html, &Limits::default()).is_ok());
+}
+
+#[test]
+fn repeated_table_cells_in_odt_do_not_expand() {
+    let content = "<office:document-content \
+xmlns:office=\"o\" xmlns:text=\"t\" xmlns:table=\"b\"><office:body><office:text>\
+<table:table><table:table-row table:number-rows-repeated=\"1000000000\">\
+<table:table-cell table:number-columns-repeated=\"1000000000\"/></table:table-row></table:table>\
+<text:p><text:s text:c=\"1000000000\"/>done</text:p></office:text></office:body></office:document-content>";
+    let zip = common::zip(&[("content.xml", content.as_bytes())], Deflated);
+    let out = run(&zip, DocKind::Odt);
+    assert!(out.markdown.contains("done"));
+}
+
+/// Flip, insert, delete and truncate bytes of `base` with a fixed seed.
+fn mutate_many(base: &[u8], seed: u64, kind: DocKind) {
+    let mut rng = StdRng::seed_from_u64(seed);
+    let limits = Limits::default();
+    for _ in 0..500 {
+        let mut b = base.to_vec();
+        for _ in 0..rng.gen_range(1..=8) {
+            if b.is_empty() {
+                break;
+            }
+            let i = rng.gen_range(0..b.len());
+            match rng.gen_range(0..4) {
+                0 => b[i] = rng.r#gen(),
+                1 => b.insert(i, rng.r#gen()),
+                2 => {
+                    b.remove(i);
+                }
+                _ => b.truncate(i),
+            }
+        }
+        // Ok or Err are both fine; a panic fails the test.
+        let _ = convert(&b, kind, &limits);
+    }
+}
+
+#[test]
+fn mutated_docx_never_panics() {
+    mutate_many(&common::docx(Deflated), 0x00B2_97AB, DocKind::Docx);
+    // Stored entries keep the XML readable, so the mutations reach the parser.
+    mutate_many(&common::docx(Stored), 0x00B2_97AC, DocKind::Docx);
+}
+
+#[test]
+fn mutated_odt_and_html_never_panic() {
+    mutate_many(&common::odt(Stored), 0x00B2_97AD, DocKind::Odt);
+    let html = std::fs::read(dir("fixtures").join("sample.html")).expect("fixture");
+    mutate_many(&html, 0x00B2_97AE, DocKind::Html);
+}
+
+/// With `DOC_CONVERT_FIXTURE_DIR` set, write the generated fixtures there so
+/// the CLI can be pointed at them.
+#[test]
+fn write_fixtures_when_asked() {
+    let Ok(d) = std::env::var("DOC_CONVERT_FIXTURE_DIR") else {
+        return;
+    };
+    std::fs::create_dir_all(&d).expect("create dir");
+    let d = PathBuf::from(d);
+    std::fs::write(d.join("fixture.docx"), common::docx(Deflated)).expect("write");
+    std::fs::write(d.join("fixture.odt"), common::odt(Deflated)).expect("write");
+    std::fs::write(d.join("truncated.docx"), common::truncated_docx()).expect("write");
+    std::fs::write(d.join("bomb.docx"), common::bomb()).expect("write");
+}

@@ -6514,6 +6514,7 @@ dependencies = [
  "tracing",
  "tracing-opentelemetry",
  "tracing-subscriber",
+ "trovato-doc-convert",
  "trovato-kernel-test-common",
  "trovato-sdk",
  "trovato-search-index",
