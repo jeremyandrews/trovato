@@ -78,7 +78,13 @@ async fn extract_writes_config_that_imports_and_reports_the_rest() {
     let write = sqlx::query("DELETE FROM config")
         .execute(source.pool())
         .await;
-    assert!(write.is_err(), "the extractor's session must be read only");
+    let err = write.expect_err("the extractor's session must be read only");
+    // 25006 is read_only_sql_transaction, not a privilege or connection error.
+    assert_eq!(
+        err.as_database_error().and_then(|e| e.code()).as_deref(),
+        Some("25006"),
+        "{err}"
+    );
     assert_eq!(snapshot(drupal.pool()).await, before);
 
     assert_eq!(report.mapped["item_types"], 3);
@@ -116,6 +122,12 @@ async fn extract_writes_config_that_imports_and_reports_the_rest() {
         entry(&report, "filter_unmapped", "filter_htmlcorrector").count,
         1
     );
+    let attachment = report
+        .notes
+        .iter()
+        .find(|n| n.kind == "file_restriction_not_kept" && n.reason.contains("txt pdf"))
+        .expect("the attachment extension restriction is reported");
+    assert_eq!(attachment.subjects, vec!["node.page.field_attachment"]);
     let decimal = report
         .notes
         .iter()
@@ -256,8 +268,11 @@ async fn a_rerun_writes_byte_identical_files_and_site_key_changes_ids() {
 
     // Into the same directory again: stale files go, the rest is identical.
     std::fs::write(first.path().join("config/role.stale.yml"), "x").unwrap();
+    std::fs::write(first.path().join("config/mine.yml"), "keep").unwrap();
     extract(&source, first.path(), "k").await.unwrap();
-    assert_eq!(a, read_tree(first.path()));
+    let mut again = read_tree(first.path());
+    assert_eq!(again.remove("config/mine.yml"), Some(b"keep".to_vec()));
+    assert_eq!(a, again);
 
     // Another site key changes the derived role ids and nothing else.
     let other = tempfile::tempdir().unwrap();
@@ -333,4 +348,31 @@ fn fixture_multibyte_blob_reads_by_bytes() {
         .0;
     let v = unserialize(blob.as_bytes()).unwrap();
     assert_eq!(v.get("name").unwrap().as_str(), Some("Évènement 📅"));
+}
+
+/// The command with no `--site-key` and an unusable `DATABASE_URL`: the key is
+/// the database the server reports, and the Trovato database is never opened.
+#[tokio::test]
+async fn the_command_defaults_the_site_key_and_ignores_database_url() {
+    let drupal = drupal_db("drupal_cmd").await;
+    let out = tempfile::tempdir().unwrap();
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_trovato"))
+        .args(["drupal", "extract", "--source", &drupal.url(), "--out"])
+        .arg(out.path())
+        .env("DATABASE_URL", "postgres://nobody@127.0.0.1:1/none")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let json: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(out.path().join("report.json")).unwrap()).unwrap();
+    let expected: String = sqlx::query_scalar("SELECT current_database()::text")
+        .fetch_one(drupal.pool())
+        .await
+        .unwrap();
+    assert!(!expected.is_empty());
+    assert_eq!(json["site_key"], expected);
 }

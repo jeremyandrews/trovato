@@ -29,9 +29,10 @@ pub struct ConfigRow {
 /// A read only view of a Drupal database.
 #[async_trait]
 pub trait Source: Send + Sync {
-    /// Every row of the default collection whose name starts with `prefix`,
-    /// ordered by name.
-    async fn config_rows(&self, prefix: &str) -> Result<Vec<ConfigRow>>;
+    /// Every row of the default collection whose name starts with one of
+    /// `prefixes`, ordered by name, read as one statement so the rows are one
+    /// snapshot of the source.
+    async fn config_rows(&self, prefixes: &[&str]) -> Result<Vec<ConfigRow>>;
 
     /// The name of the database, which is the default `--site-key`.
     fn database_name(&self) -> String;
@@ -50,10 +51,6 @@ impl PgSource {
         let options = PgConnectOptions::from_str(url)
             .context("--source is not a valid PostgreSQL URL")?
             .options([("default_transaction_read_only", "on")]);
-        let database = options
-            .get_database()
-            .map(str::to_string)
-            .unwrap_or_default();
         let pool = PgPoolOptions::new()
             .max_connections(2)
             .connect_with(options)
@@ -66,18 +63,26 @@ impl PgSource {
         if state != "on" {
             bail!("the source database did not accept a read only session; refusing to read it");
         }
+        // Ask the server, since a URL without a database connects to the
+        // login role's default one.
+        let database: String = sqlx::query_scalar("SELECT current_database()::text")
+            .fetch_one(&pool)
+            .await
+            .context("could not read the source database name")?;
         Ok(Self { pool, database })
     }
 }
 
 #[async_trait]
 impl Source for PgSource {
-    async fn config_rows(&self, prefix: &str) -> Result<Vec<ConfigRow>> {
+    async fn config_rows(&self, prefixes: &[&str]) -> Result<Vec<ConfigRow>> {
+        let prefixes: Vec<String> = prefixes.iter().map(|p| (*p).to_string()).collect();
         let rows: Vec<(String, Vec<u8>)> = sqlx::query_as(
             "SELECT name::text, COALESCE(data, ''::bytea) FROM config \
-             WHERE collection = '' AND left(name, length($1)) = $1 ORDER BY name",
+             WHERE collection = '' AND EXISTS \
+             (SELECT 1 FROM unnest($1::text[]) AS p WHERE starts_with(name::text, p)) ORDER BY name",
         )
-        .bind(prefix)
+        .bind(&prefixes)
         .fetch_all(&self.pool)
         .await
         .context("could not read the source config table")?;

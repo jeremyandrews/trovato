@@ -201,7 +201,7 @@ impl Parser<'_> {
         std::str::from_utf8(raw)
             .ok()
             .and_then(|s| s.parse::<i64>().ok())
-            .ok_or(PhpError {
+            .ok_or_else(|| PhpError {
                 offset: at,
                 message: "not an integer".to_string(),
             })

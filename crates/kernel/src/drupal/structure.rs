@@ -64,11 +64,7 @@ fn suffix<'a>(name: &'a str, prefix: &str) -> Option<&'a str> {
 /// Build everything. Anything not carried over goes in `report`.
 pub fn build(configs: &Configs, ids: &IdSpace, report: &mut ReportBuilder) -> Structure {
     let text_formats = text_formats(configs, report);
-    let format_names: BTreeSet<String> = text_formats
-        .iter()
-        .map(|f| f.format.clone())
-        .chain(built_in().into_iter().map(|f| f.format))
-        .collect();
+    let format_names: BTreeSet<String> = text_formats.iter().map(|f| f.format.clone()).collect();
     let item_types = item_types(configs, report);
     let categories = categories(configs, report);
     let roles = roles(configs, ids, &format_names, report);
@@ -289,7 +285,7 @@ fn roles(
                     report.unmapped(
                         "permission_unmapped",
                         &format!(
-                            "permission names a text format that does not exist: {permission}"
+                            "permission names a text format that was not carried over or does not exist: {permission}"
                         ),
                         &id,
                     );
@@ -376,7 +372,16 @@ pub fn parse_allowed_html(
         tags.insert(tag.clone());
         for token in &tokens[1..] {
             let attr = token.split('=').next().unwrap_or("").to_ascii_lowercase();
-            if is_name(&attr) {
+            if token.contains('=') {
+                // Trovato allows an attribute by name only, so a value
+                // restriction cannot be kept; the attribute is left out
+                // rather than widened to every value.
+                problems.push(format!(
+                    "attribute {attr:?} of <{tag}> is restricted to values, which Trovato cannot express"
+                ));
+            } else if tag == "a" && attr == "rel" {
+                problems.push("attribute \"rel\" of <a> is set by the filter itself".to_string());
+            } else if is_name(&attr) {
                 attributes.entry(tag.clone()).or_default().insert(attr);
             } else {
                 problems.push(format!("attribute {attr:?} of <{tag}> is not accepted"));
@@ -393,6 +398,25 @@ pub fn parse_allowed_html(
     )
 }
 
+/// Filters Trovato handles itself.
+const KNOWN_FILTERS: &[&str] = &[
+    "filter_html",
+    "filter_html_escape",
+    "filter_url",
+    "filter_autop",
+];
+
+/// Filters that only tidy or decorate markup, so a format that has them and
+/// no sanitizer is a format without restrictions in the source too.
+const BENIGN_FILTERS: &[&str] = &[
+    "filter_htmlcorrector",
+    "filter_align",
+    "filter_caption",
+    "filter_image_lazy_load",
+    "editor_file_reference",
+    "media_embed",
+];
+
 fn text_formats(configs: &Configs, report: &mut ReportBuilder) -> Vec<TextFormat> {
     let shipped = built_in();
     let mut out = Vec::new();
@@ -401,6 +425,14 @@ fn text_formats(configs: &Configs, report: &mut ReportBuilder) -> Vec<TextFormat
             continue;
         };
         let id = text(data, "format").unwrap_or_else(|| fallback.to_string());
+        if data.get("status").and_then(PhpValue::as_bool) == Some(false) {
+            report.unmapped(
+                "text_format_unmapped",
+                "text format is disabled in the source",
+                &id,
+            );
+            continue;
+        }
         let empty = PhpValue::Array(Vec::new());
         let filters = data.get("filters").unwrap_or(&empty);
         let enabled: BTreeMap<String, &PhpValue> = filters
@@ -432,6 +464,30 @@ fn text_formats(configs: &Configs, report: &mut ReportBuilder) -> Vec<TextFormat
         } else if enabled.contains_key("filter_html_escape") {
             FilterKind::Escape
         } else {
+            // No recognized sanitizer. Filters that only tidy markup are
+            // harmless; any other may be what restricts the markup, and a
+            // trusted format must not stand in for it.
+            let unknown: Vec<&String> = enabled
+                .keys()
+                .filter(|k| {
+                    !BENIGN_FILTERS.contains(&k.as_str()) && !KNOWN_FILTERS.contains(&k.as_str())
+                })
+                .collect();
+            if !unknown.is_empty() {
+                report.unmapped(
+                    "text_format_unmapped",
+                    "format has no recognized HTML filter and an unrecognized filter that may restrict markup",
+                    &id,
+                );
+                for filter_id in unknown {
+                    report.unmapped(
+                        "filter_unmapped",
+                        &format!("filter {filter_id} has no Trovato equivalent"),
+                        &id,
+                    );
+                }
+                continue;
+            }
             FilterKind::None
         };
         if filter == FilterKind::Html && allowed_tags.is_empty() {
@@ -490,14 +546,150 @@ fn text_formats(configs: &Configs, report: &mut ReportBuilder) -> Vec<TextFormat
 mod tests {
     use super::*;
 
+    use crate::drupal::php::unserialize;
+
     #[test]
     fn allowed_html_with_attributes_and_quotes() {
         let (tags, attrs, problems) = parse_allowed_html(
-            "<a href hreflang> <em> <p class=\"a b\" id> <* class> <script src> <H2>",
+            "<a href hreflang rel> <em> <p class=\"a b\" id> <* class> <script src> <H2>",
         );
         assert_eq!(tags, vec!["a", "em", "h2", "p"]);
         assert_eq!(attrs["a"], vec!["href", "hreflang"]);
-        assert_eq!(attrs["p"], vec!["class", "id"]);
-        assert_eq!(problems.len(), 2, "{problems:?}");
+        // A value restricted attribute is left out, never widened to any value.
+        assert_eq!(attrs["p"], vec!["id"]);
+        // The wildcard, script, the class value restriction and a link rel.
+        assert_eq!(problems.len(), 4, "{problems:?}");
+    }
+
+    fn s(v: &str) -> String {
+        format!("s:{}:\"{v}\";", v.len())
+    }
+
+    fn arr(pairs: &[(&str, String)]) -> String {
+        let body: String = pairs.iter().map(|(k, v)| format!("{}{v}", s(k))).collect();
+        format!("a:{}:{{{body}}}", pairs.len())
+    }
+
+    fn filter(status: bool, settings: String) -> String {
+        arr(&[
+            ("status", format!("b:{};", u8::from(status))),
+            ("settings", settings),
+        ])
+    }
+
+    fn format_config(id: &str, status: bool, filters: &[(&str, String)]) -> PhpValue {
+        let blob = arr(&[
+            ("format", s(id)),
+            ("name", s(id)),
+            ("status", format!("b:{};", u8::from(status))),
+            ("weight", "i:0;".to_string()),
+            ("filters", arr(filters)),
+        ]);
+        unserialize(blob.as_bytes()).unwrap()
+    }
+
+    fn role_config(id: &str, permissions: &[&str]) -> PhpValue {
+        let list: Vec<(String, String)> = permissions
+            .iter()
+            .enumerate()
+            .map(|(i, p)| (i.to_string(), s(p)))
+            .collect();
+        let body: String = list.iter().map(|(i, v)| format!("i:{i};{v}")).collect();
+        let blob = arr(&[
+            ("id", s(id)),
+            ("label", s(id)),
+            ("permissions", format!("a:{}:{{{body}}}", list.len())),
+        ]);
+        unserialize(blob.as_bytes()).unwrap()
+    }
+
+    fn built(configs: &Configs) -> (Structure, crate::drupal::report::Report) {
+        let mut report = ReportBuilder::default();
+        let out = build(configs, &IdSpace::new("k"), &mut report);
+        (out, report.build("k"))
+    }
+
+    #[test]
+    fn withheld_formats_grant_no_permission() {
+        let mut configs = Configs::new();
+        let sanitizer = filter(true, "a:0:{}".to_string());
+        // A restricted full_html cannot become Trovato's trusted full_html.
+        configs.insert(
+            "filter.format.full_html".to_string(),
+            format_config(
+                "full_html",
+                true,
+                &[(
+                    "filter_html",
+                    filter(true, arr(&[("allowed_html", s("<p>"))])),
+                )],
+            ),
+        );
+        // Only an unrecognized filter stands between the markup and the page.
+        configs.insert(
+            "filter.format.custom".to_string(),
+            format_config("custom", true, &[("my_sanitizer", sanitizer.clone())]),
+        );
+        // Disabled in the source.
+        configs.insert(
+            "filter.format.old".to_string(),
+            format_config("old", false, &[("filter_autop", sanitizer)]),
+        );
+        configs.insert(
+            "user.role.writer".to_string(),
+            role_config(
+                "writer",
+                &[
+                    "use text format full_html",
+                    "use text format custom",
+                    "use text format old",
+                ],
+            ),
+        );
+        let (out, report) = built(&configs);
+        let names: Vec<&str> = out.text_formats.iter().map(|f| f.format.as_str()).collect();
+        assert_eq!(names, Vec::<&str>::new());
+        assert_eq!(out.roles.len(), 1);
+        assert!(out.roles[0].permissions.is_empty(), "{:?}", out.roles[0]);
+        assert_eq!(
+            report
+                .unmapped
+                .iter()
+                .filter(|e| e.kind == "permission_unmapped")
+                .map(|e| e.count)
+                .sum::<usize>(),
+            3
+        );
+    }
+
+    #[test]
+    fn an_allowed_link_rel_does_not_break_validation() {
+        let mut configs = Configs::new();
+        configs.insert(
+            "filter.format.basic_html".to_string(),
+            format_config(
+                "basic_html",
+                true,
+                &[(
+                    "filter_html",
+                    filter(
+                        true,
+                        arr(&[("allowed_html", s("<a href rel> <p class=\"x\">"))]),
+                    ),
+                )],
+            ),
+        );
+        let (out, _) = built(&configs);
+        let format = &out.text_formats[0];
+        assert!(crate::content::text_format::validate(format, None).is_empty());
+        assert!(!format.allowed_attributes.contains_key("p"));
+    }
+
+    #[test]
+    fn an_unsafe_id_is_refused_before_any_write() {
+        assert!(crate::drupal::render_yaml("role", "../x", &1).is_err());
+        assert!(crate::drupal::render_yaml("role", "a/b", &1).is_err());
+        assert!(crate::drupal::render_yaml("role", "", &1).is_err());
+        assert!(crate::drupal::render_yaml("role", "ok_name-1", &1).is_ok());
     }
 }

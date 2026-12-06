@@ -32,7 +32,7 @@ Each line below is the thing, what Drupal stores, and the file and lines cited.
 - Text format: `filter.format.<id>`: `name`, `format`, `weight`, `filters` (by filter id, each with `status`, `weight`, `settings`). Cite: `modules/filter/config/schema/filter.schema.yml:22-51`
 - Comment type: `comment.type.<id>`. Cite: `modules/comment/config/schema/comment.schema.yml:27`
 - Media type: `media.type.<id>`. Cite: `modules/media/config/schema/media.schema.yml:19`
-- Paragraph type: `paragraphs.paragraphs_type.<id>`, from the paragraphs module, which was not cloned; the extractor reads only the names. Cite: not read
+- Paragraph type: `paragraphs.paragraphs_type.<id>`, from the paragraphs module (`https://git.drupalcode.org/project/paragraphs`, branch `8.x-1.x`, commit `67e43f8`); the extractor reads only the names. Cite: `config/schema/paragraphs_type.schema.yml:1-24`
 
 Per field type settings: `string` `max_length`
 (`config/schema/core.data_types.schema.yml:655-660`), `decimal` `precision` and
@@ -123,7 +123,7 @@ the same bytes.
 ## Read only
 
 Every connection sets `default_transaction_read_only = on` and the extractor
-refuses to go on if the server did not take it. The code issues one `SELECT`.
+refuses to go on if the server did not take it. The code issues one `SELECT` for all config prefixes, so every object comes from one snapshot, plus a `SHOW` and a `SELECT current_database()` at connect time.
 `DATABASE_URL` is never read.
 
 ## Where the code lives

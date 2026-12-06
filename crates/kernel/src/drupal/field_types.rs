@@ -187,7 +187,26 @@ pub fn map_field_type(
             }),
             notes: Vec::new(),
         },
-        "image" | "file" => mapped(FieldType::File),
+        "image" | "file" => {
+            let extensions = field_settings
+                .get("file_extensions")
+                .and_then(PhpValue::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let mut notes = Vec::new();
+            if !extensions.is_empty() {
+                notes.push((
+                    "file_restriction_not_kept",
+                    format!("the allowed file extensions ({extensions}) are not kept on the field"),
+                ));
+            }
+            Outcome::Mapped {
+                field_type: FieldType::File,
+                settings: json!({}),
+                notes,
+            }
+        }
         "link" => mapped(FieldType::Link),
         "telephone" => mapped(FieldType::Telephone),
         "list_string" | "list_integer" | "list_float" => Outcome::Mapped {
@@ -287,18 +306,28 @@ mod tests {
     }
 
     #[test]
-    fn every_table_row_maps_and_nothing_else_does_silently() {
-        for (source, _) in TABLE {
-            // Reference types need settings to map; the rest map on none.
-            if source.starts_with("entity_reference") {
-                continue;
-            }
+    fn every_table_row_maps_to_its_stated_target() {
+        let term = php("a:1:{s:11:\"target_type\";s:13:\"taxonomy_term\";}");
+        let paragraph = php("a:1:{s:11:\"target_type\";s:9:\"paragraph\";}");
+        let one = php(
+            "a:1:{s:16:\"handler_settings\";a:1:{s:14:\"target_bundles\";a:1:{s:4:\"tags\";s:4:\"tags\";}}}",
+        );
+        for (source, target) in TABLE {
+            let outcome = match *source {
+                "entity_reference" => map_field_type(source, &term, &one),
+                "entity_reference_revisions" => map_field_type(source, &paragraph, &one),
+                _ => map_field_type(source, &empty(), &empty()),
+            };
+            let kind = format!("{:?}", field_type(outcome));
+            let variant: String = kind.chars().take_while(|c| c.is_alphanumeric()).collect();
             assert!(
-                matches!(
-                    map_field_type(source, &empty(), &empty()),
-                    Outcome::Mapped { .. }
-                ),
-                "{source}"
+                target
+                    .chars()
+                    .take_while(|c| c.is_alphanumeric())
+                    .collect::<String>()
+                    == variant
+                    || target.contains(&format!("{variant}(")),
+                "{source} maps to {kind} but the table says {target}"
             );
         }
         for other in ["daterange", "comment", "geofield", "path"] {
