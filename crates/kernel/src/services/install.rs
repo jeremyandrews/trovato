@@ -15,11 +15,16 @@ use crate::routes::helpers::{is_valid_email, validate_password, validate_usernam
 use crate::state::AppState;
 use crate::tap::UserContext;
 
+/// What the installer and `trovato install` say about an address given but
+/// malformed.
+pub const INVALID_EMAIL: &str = "Enter a valid email address, or leave it empty.";
+
 /// Why [`create_admin`] refused to create the account.
 pub enum CreateAdminError {
     /// The username fails [`validate_username`]; the text names what is wrong.
     Username(&'static str),
-    /// The email is missing or fails [`is_valid_email`].
+    /// The email is given but fails [`is_valid_email`]. An empty email is
+    /// not an error: the administrator then has no address (B413).
     Email(&'static str),
     /// The password fails [`validate_password`]; the text names what is wrong.
     Password(String),
@@ -76,8 +81,10 @@ pub async fn create_admin(
     let email = email.trim();
 
     validate_username(username).map_err(CreateAdminError::Username)?;
-    if email.is_empty() || !is_valid_email(email) {
-        return Err(CreateAdminError::Email("Valid email is required"));
+    // No address is allowed, as for any other account (B309): the account
+    // then gets no mail and cannot reset its password by email.
+    if !email.is_empty() && !is_valid_email(email) {
+        return Err(CreateAdminError::Email(INVALID_EMAIL));
     }
     validate_password(state, &password)
         .await
@@ -107,7 +114,9 @@ pub async fn create_admin(
     if let Ok(Some(_)) = state.users().find_by_name(username).await {
         return Err(CreateAdminError::UsernameTaken);
     }
-    if let Ok(Some(_)) = state.users().find_by_mail(email).await {
+    if !email.is_empty()
+        && let Ok(Some(_)) = state.users().find_by_mail(email).await
+    {
         return Err(CreateAdminError::EmailTaken);
     }
 
