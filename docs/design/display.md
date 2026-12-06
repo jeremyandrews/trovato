@@ -86,9 +86,12 @@ the plan item that fixes them.
   `ItemService::field_access_decisions`
   (`crates/kernel/src/content/item_service.rs:3727`). `includes` add keys too
   (`execute_includes`, `crates/kernel/src/gather/gather_service.rs:3357`).
-- A gather that names its fields returns rows keyed by each field's result
-  key (`QueryField::result_key`, `crates/kernel/src/gather/types.rs:418`),
-  without a `fields` object, and without `id` or `type` unless it selects them.
+- A gather that names individual fields (`fields.body`) returns rows keyed by
+  each field's result key (`QueryField::result_key`,
+  `crates/kernel/src/gather/types.rs:418`), and without `id` or `type` unless
+  it selects them. Only a projection of the whole `fields` column keeps a
+  `fields` object, its denied keys removed (`apply_field_filtering`,
+  `crates/kernel/src/gather/gather_service.rs:2531`).
 - The gather page asks `render_gather_with_theme`
   (`crates/kernel/src/routes/gather.rs:850`) for the first template of
   `gather/query--{query_id}.html`, `gather/query--{format}.html`,
@@ -381,11 +384,24 @@ schema, not only against an item type.
 becomes the lens configuration of that field in `full`: `reference_lens` with
 the image look on the named style. The setting is still read for one release.
 
-**Reference depth.** A look that renders a referenced item through a lens
-(`reference_lens`, and a compound or block that contains one) counts depth.
-At depth 3 a further reference renders with `reference_label`. An item already
-on the current path is a cycle and renders with `reference_label` too. Both
-are decided in the plan, so a template can never recurse.
+**Referenced items are access checked first.** A referenced item reaches
+`DisplayInput` only after the viewer's item access allows viewing it, the
+check `render_item_fields` makes today through `filter_viewable`
+(`crates/kernel/src/routes/item.rs:1314`). A target the viewer may not view
+contributes nothing: no label, id, image or lens, in every look and on every
+fallback path, as if the reference were empty. Field visibility then applies
+to the targets that remain.
+
+**One traversal budget.** Every way one item's display reaches another counts
+against one depth and one path: a reference drawn through a lens
+(`reference_lens`, and a compound or block that contains one), and a page
+builder gather reference, whose rows are drawn through a lens. The path holds
+the items and the gathers on it. At depth 3, or when the next step is an item
+or gather already on the path, a reference to an item renders with
+`reference_label` (if the target is viewable) and a gather reference renders
+nothing. Each gather runs at most once per request for a given definition and
+page; a second use reads the first result. All of it is decided while
+`DisplayInput` is loaded and in the plan, so a template can never recurse.
 
 ---
 
@@ -422,7 +438,7 @@ A lens configuration holds:
 | `hero` | First image as background, eager and `fetchpriority="high"`, title and summary overlaid. | A first row, a page builder hero. |
 | `embed` | Title, first image, summary, in a bordered box. | An item referenced inside another. |
 | `feed` | Title, summary; the body too when the feed asks for full content. | RSS and Atom. |
-| `search_result` | Title linked, highlighted excerpt, type, date. | The server drawn search page. The client side results are built in the browser from the static index, so they follow this lens only when B478d writes its markup into the index as each item's result fragment. |
+| `search_result` | Title linked, highlighted excerpt, type, date. | The server drawn search page, and the client side results. The excerpt and its highlighting depend on the search terms, so they stay query time work (the server's snippet renderer, Pagefind's excerpt in the browser). What the lens decides beyond them (which fields show, their looks' text, such as the formatted date and the type label) is written into the index as each item's result metadata by B478d, and the client draws title, metadata and the query time excerpt in the lens's order. No rendered markup is stored in the index. |
 
 Site builders add lens names in the admin (for example `sidebar_teaser`); a
 new name starts with the `summary` default for every type.
@@ -507,7 +523,10 @@ Rows may instead be fields: `"row": { "fields": [ { "field": "fields.price", "lo
 
 `format` keeps working for one release and is read as a spread: `table` as
 `table` with `fields` rows from the gather's fields, `list` as `list` with the
-`summary` lens, `grid` as `grid` with the `card` lens, and `custom` as a
+`summary` lens when the rows are items (the base table is `item` and the
+gather has no `group_by` or aggregate), and otherwise as `list` with `fields`
+rows over the projected columns, so record and aggregate lists keep their
+values, grouping and row count, `grid` as `grid` with the `card` lens, and `custom` as a
 `legacy_template` spread that renders the named template with today's
 context. The gather builder offers spreads instead of formats and writes
 `spread`; `Unformatted` becomes `list` with style `plain`. `format` is
@@ -555,7 +574,7 @@ needed.
 | `carousel` | lens | Loop, arrows, dots, slides per view per breakpoint, slides per move, slide or fade, peek, autoplay (off by default) with interval, always stopped on hover and focus (below), a visible rotation control forced by autoplay, count ("3 of 12"). |
 | `gallery` | lens or image field | Thumbnail grid with a lightbox dialog: keyboard, swipe, captions, focus trap, counter, loop. |
 | `accordion` | lens | Heading field, heading level, one or many open, first open. |
-| `tabs` | lens | Tab label field, automatic or manual activation, vertical below a breakpoint. |
+| `tabs` | lens | Tab label field, automatic or manual activation, horizontal or vertical orientation, the breakpoint below which tabs become an accordion. |
 | `masonry` | lens | Columns per breakpoint, gap; CSS columns, reading order kept top to bottom. |
 | `calendar` | lens | Month, week or agenda; start and end date fields; first day of week; previous and next as links. Pages by date window, not by count (below). |
 | `timeline` | lens | Date field, alternate sides, group by year. |
@@ -600,8 +619,10 @@ Authoring Practices pattern:
 - *Tabs.* `tablist`, `tab`, `tabpanel` with `aria-selected` and
   `aria-controls`; one tab in the tab order (roving `tabindex`); Left and Right
   (Up and Down with `aria-orientation="vertical"`), Home and End; arrows
-  reverse on right to left pages; manual activation by default. Below a
-  declared breakpoint, tabs become an accordion rather than a vertical list.
+  reverse on right to left pages; manual activation by default. Orientation is
+  its own setting; on narrow screens the one behaviour is the accordion: below
+  the spread's chosen breakpoint (`md` by default), tabs are drawn as the
+  accordion below.
 - *Accordion.* Each header a `button` with `aria-expanded` and
   `aria-controls` inside a real heading; a panel is a `region` labelled by
   its header only when there are six or fewer; when only one may be open, the
@@ -669,12 +690,17 @@ The `image` look emits:
 - Loading is lazy, except the first image of the first spread on a page and
   every `hero` image, which are eager with `fetchpriority="high"`.
 
-Plan item B478h also fixes the four image style bugs: derivative
-URLs name the format in the style (`/files/styles/<set>_<width>_<format>/<path>`)
-so the route finds the original; the content type comes from the format the
-derivative was written in; a derivative is keyed by a hash of its style's
-effects, so an edited style makes new files and the old ones are removed by
-cron; and the admin screen is built.
+Plan item B478h also fixes the four image style bugs: derivative URLs name
+the format and a short hash of the style's effects in the style segment
+(`/files/styles/<set>_<width>_<format>_<hash>/<path>`), so the route finds the
+original; the content type comes from the format the derivative was written
+in; the derivative is stored under that same versioned name, so an edited
+style makes new files at new URLs, which the image look emits from then on.
+Derivatives are served with a one year public lifetime
+(`PUBLIC_MAX_AGE`, `crates/kernel/src/routes/image_style.rs:21`), so the
+version in the URL, not revalidation, is what makes a browser or a CDN fetch
+the new bytes; a request for an old hash answers with a redirect to the
+current one, and cron removes the old files. The admin screen is built.
 
 ---
 
@@ -734,8 +760,9 @@ attribute, no `script`, no `form`.
 output, the kernel takes out each such block, parses it as JSON (a block that
 does not parse is dropped with a warning), and prints it again from the
 parsed value with `<` escaped, so it survives and cannot close its element.
-The same sanitised string is what the item template receives as both
-`children` and `plugin_output`.
+The item template keeps both variables with their meanings today:
+`children` is the rendered fields followed by the sanitised plugin fragment,
+and `plugin_output` is that fragment alone.
 
 ---
 
@@ -745,8 +772,16 @@ The same sanitised string is what the item template receives as both
   fields' supporting data (files, aliases, authors), and one batched load per
   reference kind (items, categories) per reference depth, at most three
   depths, plus the constant extras a spread declares (the letter bar),
-  whatever N is. `performance_test` gains a page with 5 rows and the same
-  page with 20 rows of the same item types, and asserts equal counts.
+  whatever N is. `performance_test` pins this two ways. It pins absolute
+  counts, as it does for every page (`crates/kernel/tests/fixtures/performance_counts.toml`):
+  each display page's statements, cache lookups and plugin calls are recorded
+  exactly, and the expected display share (the batched loads above, zero
+  plugin calls beyond the gather's own access pass) is written beside them.
+  And it pins independence from N: the same page with 5 and with 20 rows of
+  the same item types gives equal counts. The fixtures exercise the paths the
+  budget claims: a grid of cards with an image field, rows that reference
+  items and categories to depth 3, and a page builder gather reference whose
+  rows include the containing item (the cycle).
 - Running the gather is unchanged: its access pass checks each candidate row
   (`crates/kernel/src/gather/gather_service.rs:2409`), and a row the group
   and published steps leave undecided dispatches `tap_item_access`. The 5 and
@@ -763,17 +798,23 @@ The same sanitised string is what the item template receives as both
   fragment reads: the item revision; the revisions and labels of what it
   references, to depth 3; the lens configuration version; the versions of
   the looks, layout and image sets it uses; the field visibility signature;
-  the locale and time zone; the request time rounded to the coarsest
-  relative date granularity it shows; the stage; the theme and its settings
-  version; the tenant; and whether its images are eager. A spread's key adds
+  the locale and time zone; the request time rounded to the finest relative
+  date granularity it shows (a row with both a "days ago" and a "minutes ago"
+  date is keyed to the minute); the resolved heading level it starts at; the
+  `sizes` value its images receive from the enclosing spread's `cell_width`;
+  the stage; the theme and its settings version; the tenant; and whether its
+  images are eager. A spread's key adds
   the gather display version, the spread definition version, the row keys in
   order, and the pager state and total. Theme and tenant are in both because
   [themes.md](themes.md) requires every in-process render cache to be keyed
   by tenant, and theme settings change the markup.
-- Saving any display configuration (a lens, a gather display, an image set)
-  purges the edge cache tag `site`, which every public page carries
-  (`crates/kernel/src/edge_cache/tags.rs`), so a CDN never keeps a page drawn
-  with the old configuration. Coarse, and correct; finer tags can follow.
+- The plan records, through the request's edge cache tag collector
+  (`crates/kernel/src/edge_cache/tags.rs`, which today knows `site`, `items`
+  and `item:<id>`), a tag for each piece of display configuration a response
+  used: `lens:<item_type>.<lens>`, `gather_display:<query_id>`,
+  `spread:<name>`, `look:<name>`, `image_set:<name>`. Saving one purges its
+  tag, so only the pages drawn with it are fetched again. What every page
+  uses (the theme's breakpoints and tokens) is already under `site`.
 
 ---
 
@@ -833,8 +874,9 @@ Lean gather or field access model exists today.
 
 - **No denied field reaches a template**: a field that `field_visibility`
   denies is in no node of the tree, including through references and
-  nesting; and `field_visibility` denies every field the field access model
-  denies.
+  nesting; `field_visibility` denies every field the field access model
+  denies; and no part of a referenced item the access model denies to the
+  viewer (label, id, image, lens) is in the tree.
 - **Settings soundness**: every default validates; a validated value is in its
   kind's domain; declared constraints hold after normalisation; an undeclared
   key never reaches the tree.
@@ -844,8 +886,9 @@ Lean gather or field access model exists today.
 - **Cache key completeness and determinism**: the plan is a function of
   `DisplayInput`; two inputs that agree on everything a row's key covers give
   that row the same subtree, and likewise for a spread's key.
-- **Termination**: nested references end, by the depth limit and the cycle
-  check.
+- **Termination**: nested references and page builder gather references
+  end, by the shared depth limit and the cycle check over items and gathers
+  on the path.
 - **Heading outline**: no heading in the tree is more than one level below
   its context, and none is below `h6`.
 - **Carousel navigation**: with loop, next and previous are bijections on the
