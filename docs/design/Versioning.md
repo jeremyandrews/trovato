@@ -105,7 +105,8 @@ starts with a zero does not make it negotiable.
 What the freeze permits is addition: a new optional field on a
 `#[non_exhaustive]` type that deserializes with a default, a new function in the
 SDK, a new tap a plugin may choose to implement. A plugin built before the
-addition keeps working unchanged. Additions since the last release tag:
+addition keeps working unchanged. Additions to the contract, each with the
+release tag it followed:
 
 | Since | Addition | Where |
 |---|---|---|
@@ -115,8 +116,9 @@ addition keeps working unchanged. Additions since the last release tag:
 | v0.105.0 | `render::escape_html`, re-exported as `trovato_sdk::escape_html` (B83b) | `trovato-sdk` `render.rs` |
 | v0.105.0 | The `ApiResponse::messages` field, `ApiResponse::with_message`, `StatusMessage` and `MessageLevel`: status messages a `tap_api` answer leaves for the visitor's next page (B85b) | `trovato-sdk` `types.rs`; [plugin-development.md](../plugin-development.md#showing-a-status-message) |
 
-These ship in the version `[workspace.package]` already names (0.106.0), which
-is ahead of the newest tag, so no version was raised for them.
+Each row ships in the release after the tag it names, so these shipped in
+v0.106.0. No version was raised for them: `[workspace.package]` already named
+0.106.0 when each one merged.
 
 ## Plugin manifests
 
