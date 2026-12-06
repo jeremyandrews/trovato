@@ -272,9 +272,10 @@ mod tests {
     fn notice_enabled(filter: tracing_subscriber::EnvFilter) -> bool {
         use tracing_subscriber::layer::SubscriberExt;
         let subscriber = tracing_subscriber::registry().with(filter);
-        tracing::subscriber::with_default(subscriber, || {
-            tracing::event_enabled!(target: "sqlx::postgres::notice", tracing::Level::INFO)
-        })
+        tracing::subscriber::with_default(
+            subscriber,
+            || tracing::event_enabled!(target: "sqlx::postgres::notice", tracing::Level::INFO),
+        )
     }
 
     #[test]
