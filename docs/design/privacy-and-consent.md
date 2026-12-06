@@ -48,7 +48,7 @@ headless browser (section 2.4 says how).
 
 | Name | Purpose | Lifetime | Attributes | Set for whom, and when |
 |---|---|---|---|---|
-| `id` | The session: signed in user, CSRF tokens, flash messages, stage, passkey and recovery ceremonies, external login state (`crates/kernel/src/session.rs:1-25`) | 24 hours after the last request (`Max-Age=86400`, renewed on use; `DEFAULT_SESSION_EXPIRY_HOURS`) | `HttpOnly`; `Secure` unless `COOKIE_SECURE=never`; `SameSite=Strict` unless `COOKIE_SAME_SITE` relaxes it; no `Domain`, so host only | **Signed in and admin:** always. **Anonymous:** only on a page that mints a CSRF token: the login, registration, password reset and recovery pages, a 403 page (it embeds the login form), any page that draws the login tile, the unsubscribe page, every request to a plugin route (for example `/contact`, `/groups`) and the start of a passkey or external login. Never on an ordinary item, listing, search or 404 page. |
+| `id` | The session: signed in user, CSRF tokens, flash messages, stage, passkey and recovery ceremonies, external login state, a language override, the device id for the devices list, and a signed in member's AI chat turns (the `SESSION_*` keys in `routes/auth.rs`, `services/session_registry.rs`, `routes/api_chat.rs` and others; `crates/kernel/src/session.rs:1-25`) | 24 hours after the last request (`Max-Age=86400`, renewed on use; `DEFAULT_SESSION_EXPIRY_HOURS`) | `HttpOnly`; `Secure` unless `COOKIE_SECURE=never`; `SameSite=Strict` unless `COOKIE_SAME_SITE` relaxes it; no `Domain`, so host only | **Signed in and admin:** always. **Anonymous:** only on a page that mints a CSRF token: the login, registration, password reset and recovery pages, a 403 page (it embeds the login form), any page that draws the login tile, the unsubscribe page, every request to a plugin route (for example `/contact`, `/groups`) and the start of a passkey or external login. Never on an ordinary item, listing, search or 404 page. |
 
 There is no other cookie. Plugins cannot set one (the kernel sets only
 `Content-Type` on a plugin's response, `crates/kernel/src/routes/plugin_api.rs`),
@@ -763,7 +763,7 @@ The plan's P3 adds the one setting it needs (the network notice).
    subject and duration, the nature and purpose, the types of data and of
    people, and the processor's duties listed in section 3.1. A standard
    take it or leave it agreement inside the terms of service is fine for a
-   standardised hosting service (07/2020, the cloud example).
+   standardised hosting service, provided its terms still meet Art. 28(3) and leave the blog owner's own instructions on retention and deletion intact (07/2020 paras 108, 109 and the cloud service provider example).
 2. **A list of sub-processors** with general written authorisation and notice
    of changes (Art. 28(2), 28(4)): the hosting and storage provider, the CDN,
    the mail provider, the AI provider if the network offers one, the human
