@@ -1570,7 +1570,7 @@ impl GatherService {
         context: &QueryContext,
         scope: &RunScope<'_>,
     ) -> Result<GatherResult> {
-        // Gander's gather choke point: every `execute*` lands here.
+        // The telemetry gather choke point: every `execute*` lands here.
         crate::telemetry::profile::count_gather();
         crate::edge_cache::tags::record_items();
         let span = tracing::trace_span!(

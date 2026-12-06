@@ -20,7 +20,7 @@ Everything is an item. A blog post, a page and a product listing are items. Each
 | Templates | Tera | Renders the render tree, with theme templates layered over the kernel's |
 | Files | Local disk or S3 compatible storage | Chosen by configuration behind one storage trait |
 | Identifiers | UUIDv7 | Time ordered primary keys |
-| Observability | Gander request telemetry, Prometheus metrics, tracing | Per request spans, `/metrics`, structured logs |
+| Observability | Request telemetry, Prometheus metrics, tracing | Per request spans, `/metrics`, structured logs |
 
 ## Design rules
 

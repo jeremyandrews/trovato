@@ -448,7 +448,7 @@ it.
 | Expand and contract migration rule | developer | `crates/kernel/src/migration_rule.rs` | no | P8.5 |
 | Health endpoints (`/health`, live, ready, `HEALTH_TOKEN`) and graceful drain | operator | `crates/kernel/src/routes/health.rs` | yes: scripts/serve-demo.sh | P1.1; P8.3 (the endpoints and `HEALTH_TOKEN`); graceful drain not taught: the reader never stops a server under load |
 | `/metrics` (Prometheus, `METRICS_TOKEN`, cache and HTTP series) | operator | `crates/kernel/src/routes/metrics.rs` | no | P8.3 |
-| OTLP trace export (`TRACING_EXPORT=otlp`, Gander spans) | operator | `crates/kernel/src/telemetry/export.rs` | no | not taught: Ritrovo runs no trace collector; tracing.md covers it |
+| OTLP trace export (`TRACING_EXPORT=otlp`, telemetry spans) | operator | `crates/kernel/src/telemetry/export.rs` | no | not taught: Ritrovo runs no trace collector; tracing.md covers it |
 | Site log (system_log, retention) | admin/operator | `crates/kernel/src/system_log.rs` | no | P4.6; P8.3 |
 | Status report (versions, DB, Redis, cron, uploads, S3 row) | admin | `crates/kernel/src/routes/admin_reports.rs` | no | P8.3 |
 | Release and security update check | admin/operator | `crates/kernel/src/update_status.rs` | no | not taught: a nightly image has no release to compare with |

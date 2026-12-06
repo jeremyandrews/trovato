@@ -1,4 +1,4 @@
-//! Gander: what one request (or one queue job) did, and how long it took.
+//! Telemetry: what one request (or one queue job) did, and how long it took.
 //!
 //! See `docs/design/tracing-and-performance-tests.md`. Three pieces:
 //!
@@ -20,8 +20,8 @@ pub mod query_listener;
 
 pub use profile::{RequestProfile, RequestProfileSnapshot};
 
-/// The tracing target every Gander span uses (`Design-Web-Layer.md` named it).
-pub const TARGET: &str = "gander";
+/// The tracing target every telemetry span uses (`Design-Web-Layer.md` named it).
+pub const TARGET: &str = "trovato::telemetry";
 
 /// The log filter when `RUST_LOG` is not set.
 pub const DEFAULT_LOG_FILTER: &str = "info,sqlx=warn";
@@ -40,7 +40,7 @@ pub fn log_filter(rust_log: Option<&str>) -> tracing_subscriber::EnvFilter {
 
 /// The server's `tracing` subscriber: the `fmt` log under `filter`, the query
 /// listener, the site log (`log`, at `INFO` and above), and, when `export`
-/// holds a provider, the layer that exports Gander spans through it.
+/// holds a provider, the layer that exports telemetry spans through it.
 ///
 /// Built as two different stacks rather than one with an optional layer: an
 /// absent `Option` layer still changes how callsite interest is combined, and
@@ -141,7 +141,7 @@ pub async fn send_with(
     response
 }
 
-/// The method as telemetry names it, in the request spans (Gander's and the
+/// The method as telemetry names it, in the request spans (telemetry's and the
 /// log's) and the `method` label of the request metrics: one of the standard
 /// methods, or `_OTHER` (the OpenTelemetry convention). An invented method is
 /// text the client chose, so it must not reach a span, a log line or a metric,

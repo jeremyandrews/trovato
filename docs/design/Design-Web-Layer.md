@@ -36,30 +36,27 @@ names. The entry lives for `CACHE_TTL_PERMISSIONS` seconds (default: the global
 `CACHE_TTL`, 60) and is also invalidated by `RoleService` on every role or
 permission change.
 
-### Gander: request timing
+### Telemetry: request timing
 
 `track_request_timing` (`middleware/query_profiler.rs`) is the outermost
 middleware besides the trace layer, so it measures the whole request. It runs
 the request inside a `RequestProfile` (`telemetry/profile.rs`), a set of
 counters in a task local scope. Every database statement, cache call, plugin
 call, host function call, gather, template render and outgoing HTTP request
-the request makes on its own task passes through a small number of choke
-points that bump those counters. No call site wraps itself.
+the request makes passes through a small number of choke points that bump
+those counters, so no call site wraps itself.
 
-When the request ends the middleware:
+When the request ends the middleware adds a `Server-Timing` header (the counts
+go only to whoever `SERVER_TIMING` allows), counts the request into the HTTP
+metrics by route template, logs a slow request at WARN or ERROR with its
+breakdown, and leaves a `RequestProfileSnapshot` in the response extensions,
+which the performance tests read.
 
-- adds a `Server-Timing` header. Everyone gets `total;dur=N`. The counts and
-  durations go only to whoever `SERVER_TIMING` allows (`admin` by default,
-  `all` or `off` otherwise), because per request counts are a timing oracle;
-- counts the request into the HTTP metrics by route template;
-- logs a request over `QUERY_SLOW_THRESHOLD_MS` (default 100) at WARN with its
-  breakdown, and one over five times that at ERROR;
-- leaves a `RequestProfileSnapshot` in the response extensions, which is how
-  the performance tests read a request's numbers.
-
-Spans use the tracing target `gander` and can be exported over OTLP. With
-export off those callsites are disabled and cost an atomic load. The design of
-the counters, the export and the performance tests is in
+The same choke points open spans under the tracing target `trovato::telemetry`
+(`telemetry/mod.rs`). With export off they are disabled and cost an atomic
+load; with `TRACING_EXPORT=otlp` the export layer (`telemetry/export.rs`) sends
+them over OTLP. What is traced, how to export it and how to read a trace is in
+[docs/tracing.md](../tracing.md); the design is in
 [tracing-and-performance-tests.md](tracing-and-performance-tests.md).
 
 ### The middleware stack

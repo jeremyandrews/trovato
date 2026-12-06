@@ -593,7 +593,7 @@ async fn run_queue_job(
     job: ClaimedJob,
     invocation_sink: Arc<AtomicU64>,
 ) -> Result<JobOutcome> {
-    // Gander's queue choke point: a job is traced like a request. It has no
+    // The telemetry queue choke point: a job is traced like a request. It has no
     // request profile: nothing would read its counts.
     let span = tracing::trace_span!(
         target: crate::telemetry::TARGET,

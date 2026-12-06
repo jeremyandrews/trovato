@@ -96,6 +96,20 @@ accepts migrations it does not know unless one is marked incompatible.
 When the newer release is fixed, upgrade again. Its migrations are already
 applied, so `trovato migrate` finds nothing to do.
 
+## v0.107.0
+
+### The tracing target is now `trovato::telemetry`
+
+**Who is affected:** an operator whose `RUST_LOG` or `EnvFilter` directive, or
+whose log or collector rule, names the old target (the old design name).
+**Check before you upgrade:** search your configuration for that old target.
+
+**What changed.** The kernel's telemetry spans use the tracing target
+`trovato::telemetry` instead. Change `RUST_LOG=<old target>=trace` to
+`RUST_LOG=trovato::telemetry=trace`, and any collector rule that matched the
+old target the same way. A rule left on the old target matches nothing and
+fails silently. See [docs/tracing.md](docs/tracing.md).
+
 ## v0.106.0 — 2026-12-06
 
 ### Uploaded images lose their metadata by default (behavior change)
