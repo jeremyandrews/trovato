@@ -20,15 +20,16 @@ cookie, the session cookie. For a signed in member and on a page with a form
 it is strictly necessary and exempt from consent everywhere this page looked.
 Two details fall outside that exemption today and are fixed by P2: plugin
 routes set it for anonymous visitors even when the page has no form, and it
-lasts 24 hours rather than ending with the browser session. The one thing a stock public page does that it
-should not is fetch its fonts from Google, which sends every visitor's address
+lasts 24 hours rather than ending with the browser session. The one thing a
+stock public page does that it should not is fetch its fonts from Google, which sends every visitor's address
 to a third party; a German court found no lawful basis for exactly that,
 since the fonts can be served locally (one regional judgment, section 4,
 R4). Self hosting the fonts removes it.
 
-So the default is: **no banner, a privacy notice reachable from every page, and
-nothing third party until the site adds it.** A banner appears on a blog only
-when that blog adds a script or embed that needs consent, and then it is a
+So the default is: **no banner, a privacy notice reachable from every page, a
+"Don't count my searches" switch on the search page, and nothing third party
+until the site adds it.** Embedded videos wait for a click. A banner appears on
+a blog only when that blog adds a script that needs consent, and then it is a
 built in one that offers reject as plainly as accept. Accounts rest on
 contract, not consent, so registration gets a link to the notice, not an "I
 agree" checkbox. On a hosted network each blog is its own controller with its
@@ -600,7 +601,7 @@ is what each jurisdiction checks.
 | Jurisdiction | The handful of things |
 |---|---|
 | EU and EEA (Italy, France) | Notice linked from every page and at each form (Art. 13); nothing optional before opt in; a banner that meets section 3.1 only if the blog adds a gated script or auto loading embed; contract for accounts; Art. 30 records; processor terms on a network |
-| United Kingdom | As the EU, plus an objection switch for search statistics (P5) |
+| United Kingdom | As the EU (the search statistics objection switch, P5, is on every site); a children's code for sites likely used by children |
 | Switzerland | Notice (FADP art. 19); a way to refuse (met by the opt in); a visible "Privacy choices" link after an opt in (P7) |
 | United States | A posted privacy policy saying how Do Not Track is handled (CalOPPA); honour GPC as a refusal (P7); nothing to sell or share by default, so no "Do Not Sell" link; no third party scripts before consent (wiretap risk); nothing aimed at children under 13 without COPPA work |
 | Canada and Quebec | A published confidentiality policy (Quebec s. 8.2); identifying or profiling functions off until turned on (met by the opt in) |
