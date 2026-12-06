@@ -145,6 +145,7 @@ impl SettingsSchema {
             settings,
             constraints,
         };
+        schema.check_structure()?;
         schema.check()?;
         Ok(schema)
     }
@@ -182,6 +183,72 @@ impl SettingsSchema {
     /// The setting named `name`.
     pub fn setting(&self, name: &str) -> Option<&FieldDefinition> {
         self.settings.iter().find(|s| s.name == name)
+    }
+
+    /// What the TOML reader checks of each setting, checked again for a
+    /// schema built from definitions in code: names that are names and
+    /// unique, and kind limits that make sense.
+    fn check_structure(&self) -> Result<(), SchemaError> {
+        fn walk(fields: &[FieldDefinition], depth: usize) -> Result<(), SchemaError> {
+            let fail = |setting: &str, message: &str| SchemaError {
+                setting: setting.to_string(),
+                message: message.to_string(),
+            };
+            let mut seen = std::collections::HashSet::new();
+            for field in fields {
+                let name = field.name.as_str();
+                if !is_prop_name(name) {
+                    return Err(fail(name, "is not a setting name"));
+                }
+                if !seen.insert(name) {
+                    return Err(fail(name, "is declared twice"));
+                }
+                check_kind_limits(&field.kind, depth).map_err(|m| fail(name, m))?;
+                if let FieldKind::List { fields, .. } = &field.kind {
+                    walk(fields, depth + 1)?;
+                }
+            }
+            Ok(())
+        }
+        fn check_kind_limits(kind: &FieldKind, depth: usize) -> Result<(), &'static str> {
+            match kind {
+                FieldKind::Text {
+                    min_length: Some(lo),
+                    max_length: Some(hi),
+                    ..
+                } if lo > hi => Err("min_length is more than max_length"),
+                FieldKind::Number {
+                    min: Some(lo),
+                    max: Some(hi),
+                    ..
+                } if lo > hi => Err("min is more than max"),
+                FieldKind::Integer { step, .. } if *step < 1 => Err("step must be at least 1"),
+                FieldKind::Integer {
+                    min: Some(lo),
+                    max: Some(hi),
+                    ..
+                } if lo > hi => Err("min is more than max"),
+                FieldKind::Duration { min, max } if min > max || *max > MAX_DURATION_MS => {
+                    Err("duration limits are out of order or over a day")
+                }
+                FieldKind::List { .. } if depth > 0 => Err("a list entry cannot hold another list"),
+                FieldKind::List {
+                    min_items: Some(lo),
+                    max_items: Some(hi),
+                    ..
+                } if lo > hi => Err("min_items is more than max_items"),
+                FieldKind::Select { options } if options.is_empty() => Err("declares no options"),
+                FieldKind::Responsive { of } => match **of {
+                    FieldKind::Responsive { .. }
+                    | FieldKind::List { .. }
+                    | FieldKind::Image { .. }
+                    | FieldKind::Link { .. } => Err("a responsive value holds single values"),
+                    ref inner => check_kind_limits(inner, depth),
+                },
+                _ => Ok(()),
+            }
+        }
+        walk(&self.settings, 0)
     }
 
     fn check(&self) -> Result<(), SchemaError> {
@@ -255,6 +322,38 @@ impl SettingsSchema {
                 }
             }
         }
+        // A list's `default_item` and its fields' own defaults are what a
+        // new entry starts with, so they must make a valid entry.
+        for setting in &self.settings {
+            if let FieldKind::List {
+                fields,
+                default_item,
+                ..
+            } = &setting.kind
+            {
+                let mut issues = validate::Issues::new();
+                for field in fields {
+                    if let Some(d) = field.default.as_ref().filter(|d| !is_empty(d)) {
+                        let path = format!("{}.{}", setting.name, field.name);
+                        validate::check_value(field, d, &path, &ctx, &mut issues);
+                        validate::check_shape(&field.kind, d, &path, &mut issues);
+                    }
+                }
+                if let Some(item) = default_item {
+                    let entry = Value::Array(vec![item.clone()]);
+                    let mut as_list = setting.clone();
+                    as_list.required = false;
+                    validate::check_value(&as_list, &entry, &setting.name, &ctx, &mut issues);
+                    validate::check_shape(&setting.kind, &entry, &setting.name, &mut issues);
+                }
+                if let Some((path, message)) = issues.into_iter().next() {
+                    return Err(fail(
+                        &setting.name,
+                        format!("its entry default does not validate: {path}: {message}"),
+                    ));
+                }
+            }
+        }
         let defaults = Value::Object(
             self.settings
                 .iter()
@@ -304,7 +403,10 @@ impl SettingsSchema {
     /// (the form shows that control disabled, [`form::build_form`]). A
     /// forced setting may trigger another rule, so this repeats until
     /// nothing changes, at most once per rule.
-    fn apply_forces(&self, values: &mut Map<String, Value>) {
+    /// A forced value outside `ctx`'s domain (a lens this site lacks) is not
+    /// applied: the rule then stands broken, so a save is refused on the
+    /// forced setting and a read resets the rule's settings.
+    fn apply_forces(&self, values: &mut Map<String, Value>, ctx: &ValidationContext<'_>) {
         for _ in 0..=self.constraints.len() {
             let mut changed = false;
             for constraint in &self.constraints {
@@ -316,6 +418,9 @@ impl SettingsSchema {
                 } = constraint
                     && constraint::same(values.get(when), is)
                     && !constraint::same(values.get(then), value)
+                    && self
+                        .setting(then)
+                        .is_some_and(|s| validate::is_valid(&s.kind, value, ctx))
                 {
                     values.insert(then.clone(), value.clone());
                     changed = true;
@@ -328,8 +433,8 @@ impl SettingsSchema {
     }
 
     /// Strict on write: check `values` (an object; `null` is an empty one)
-    /// for a save, and return the settings to store, each absent setting's
-    /// default filled in.
+    /// for a save, and return the settings to store, each absent optional
+    /// setting's default filled in. A required setting must be given.
     ///
     /// Refused, all at once: a key that is not a setting, a value outside
     /// its kind's domain, a required setting with no value, and a broken
@@ -362,7 +467,13 @@ impl SettingsSchema {
         let mut effective = Map::new();
         for setting in &self.settings {
             let given = obj.get(&setting.name).filter(|v| !is_empty(v));
-            let value = given.or(setting.default.as_ref().filter(|d| !is_empty(d)));
+            // A required setting must be given; an optional one left out
+            // takes its default.
+            let value = if setting.required {
+                given
+            } else {
+                given.or(setting.default.as_ref().filter(|d| !is_empty(d)))
+            };
             validate::check_value(
                 setting,
                 value.unwrap_or(&Value::Null),
@@ -381,7 +492,7 @@ impl SettingsSchema {
                 .map(|(path, message)| SettingError::new(path, message)),
         );
         if errors.is_empty() {
-            self.apply_forces(&mut effective);
+            self.apply_forces(&mut effective, ctx);
             for constraint in &self.constraints {
                 if let Err(message) = constraint.check(&effective) {
                     errors.push(SettingError::new(constraint.reported_on(), message));
@@ -455,7 +566,7 @@ impl SettingsSchema {
                 out.insert(setting.name.clone(), value);
             }
         }
-        self.apply_forces(&mut out);
+        self.apply_forces(&mut out, ctx);
         // Each pass resets at least one setting that was not at its
         // default (a rule whose settings are all at their defaults holds),
         // so this ends within one pass per setting.
@@ -489,11 +600,30 @@ impl SettingsSchema {
     }
 }
 
+/// The most distinct lenient read warnings remembered, so each is logged
+/// once; kept apart from the theme settings' own memory so neither crowds
+/// out the other.
+const LOGGED_CAP: usize = 4096;
+
+/// The longest owner or setting name a remembered warning keeps; a stored
+/// key is anything a stored object held, so it is cut before it is kept.
+const LOGGED_NAME_CHARS: usize = 64;
+
+static LOGGED: std::sync::LazyLock<parking_lot::Mutex<std::collections::HashSet<String>>> =
+    std::sync::LazyLock::new(Default::default);
+
 /// Log a lenient read's replacement once per owner, setting and message.
+/// Past [`LOGGED_CAP`] distinct warnings no new one is logged.
 fn log_once(owner: &str, setting: &str, message: &str) {
-    let key = format!("settings {owner} {setting}: {message}");
-    if crate::theme::settings::first_time(&key) {
-        tracing::warn!(display = owner, setting, "{message}");
+    let cut = |s: &str| s.chars().take(LOGGED_NAME_CHARS).collect::<String>();
+    let (owner, setting) = (cut(owner), cut(setting));
+    let key = format!("{owner}\u{0}{setting}\u{0}{message}");
+    let first = {
+        let mut seen = LOGGED.lock();
+        seen.len() < LOGGED_CAP && seen.insert(key)
+    };
+    if first {
+        tracing::warn!(display = %owner, setting = %setting, "{message}");
     }
 }
 

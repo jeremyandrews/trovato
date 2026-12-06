@@ -644,6 +644,14 @@ fn check_kind(
                 if is_empty(inner) {
                     if breakpoint == Breakpoint::Base {
                         push(out, &inner_path, "is required");
+                    } else if obj.contains_key(key) {
+                        // Stored as written, an empty entry would reach a
+                        // template; inheriting is leaving the key out.
+                        push(
+                            out,
+                            &inner_path,
+                            "is empty; leave the breakpoint out to inherit",
+                        );
                     }
                     continue;
                 }

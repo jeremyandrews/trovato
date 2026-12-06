@@ -1609,10 +1609,7 @@ limit = 3
         // Each run below is the probe at the same position in this list.
         let mut out = serde_json::Map::new();
         out.insert("(probes)".into(), json!(probes));
-        out.insert(
-            "registry".into(),
-            json!({ "data": registry.all(), "root_fields": registry.root_fields() }),
-        );
+        out.insert("registry".into(), registry.api_response());
         for def in registry.all() {
             let mut per_field = serde_json::Map::new();
             for field in &def.fields {

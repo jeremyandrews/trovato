@@ -52,7 +52,7 @@ pub fn form_errors(errors: &[SettingError]) -> Vec<ValidationError> {
 /// The form for `schema`, showing `values` (the stored settings, read
 /// leniently; an absent setting shows its default). Hidden settings are
 /// left out and keep their stored value on submission. The caller adds
-/// the submit button and finishes it with `FormService::build`.
+/// the submit button, named `op`, and finishes it with `FormService::build`.
 pub fn build_form(
     schema: &SettingsSchema,
     values: &Map<String, Value>,
@@ -246,6 +246,15 @@ fn element_for(
                 let mut row = FormElement::fieldset()
                     .title(format!("Entry {}", i + 1))
                     .weight(i32::try_from(i).unwrap_or(i32::MAX));
+                // A stored entry says so, so one whose only values are
+                // unticked checkboxes is kept; the empty row added for a
+                // new entry carries no mark.
+                if entry.is_some() {
+                    row = row.child(
+                        format!("{name}.{i}.{ENTRY_MARK}"),
+                        FormElement::hidden().default_value("1"),
+                    );
+                }
                 for (j, field) in fields.iter().enumerate() {
                     let child_name = format!("{name}.{i}.{}", field.name);
                     let mut child = element_for(
@@ -257,6 +266,11 @@ fn element_for(
                         false,
                     );
                     child.weight = i32::try_from(j).unwrap_or(i32::MAX);
+                    // The empty row may be left empty: a browser must not
+                    // demand its fields. The save checks an entry made.
+                    if entry.is_none() {
+                        child.required = false;
+                    }
                     row = row.child(child_name, child);
                 }
                 e = e.child(format!("{name}.{i}"), row);
@@ -329,7 +343,8 @@ fn element_for(
                     format!("{width}px and wider")
                 });
                 child.description = None;
-                child.required = base && setting.required;
+                // A checkbox is never required: unticked is its value.
+                child.required = base && setting.required && !matches!(**of, FieldKind::Boolean);
                 child.weight = i32::try_from(i).unwrap_or(i32::MAX);
                 e = e.child(child_name, child);
             }
@@ -403,13 +418,43 @@ fn names_or_text(names: Option<Vec<String>>) -> FormElement {
 
 /// The settings a submission of [`build_form`]'s form gives, checked
 /// strictly ([`SettingsSchema::validate`]). `current` supplies the values of
-/// hidden settings, which the form does not show.
+/// hidden settings, which the form does not show. A posted name that is not
+/// an input of the form (an unknown setting, `gap.xxl`, a list field the
+/// entry does not declare) is refused, naming it; the Form API's own inputs
+/// (`_token`, `_form_build_id`) and a submit button named `op` are not
+/// settings and pass.
 pub fn values_from_post(
     schema: &SettingsSchema,
     posted: &PostedForm,
     current: &Map<String, Value>,
     ctx: &ValidationContext<'_>,
 ) -> Result<Map<String, Value>, Vec<SettingError>> {
+    let mut unknown = Vec::new();
+    for (posted_name, _) in &posted.0 {
+        // The Form API's own inputs (`_token`, `_form_build_id`) and the
+        // submit button, which a settings form names `op`.
+        if posted_name.starts_with('_')
+            || posted_name == "op"
+            || unknown
+                .iter()
+                .any(|e: &SettingError| e.path == *posted_name)
+        {
+            continue;
+        }
+        let mut parts = posted_name.split('.');
+        let head = parts.next().unwrap_or("");
+        let rest: Vec<&str> = parts.collect();
+        let known = schema
+            .setting(head)
+            .filter(|s| !s.hidden)
+            .is_some_and(|s| is_input_of(&s.kind, &rest));
+        if !known {
+            unknown.push(SettingError {
+                path: posted_name.clone(),
+                message: "is not a setting of this form".into(),
+            });
+        }
+    }
     let mut values = Map::new();
     for setting in schema.settings() {
         let value = if setting.hidden {
@@ -421,7 +466,43 @@ pub fn values_from_post(
             values.insert(setting.name.clone(), value);
         }
     }
-    schema.validate(&Value::Object(values), ctx)
+    match schema.validate(&Value::Object(values), ctx) {
+        Ok(values) if unknown.is_empty() => Ok(values),
+        Ok(_) => Err(unknown),
+        Err(errors) => {
+            unknown.extend(errors);
+            Err(unknown)
+        }
+    }
+}
+
+/// The hidden input that marks a list row as a stored entry.
+const ENTRY_MARK: &str = "_entry";
+
+/// Whether `rest` (an input name's parts after the setting's name) names an
+/// input [`build_form`] draws for a value of `kind`: nothing for a single
+/// value, a part of an image or link, a breakpoint, or a list row's field
+/// or mark.
+fn is_input_of(kind: &FieldKind, rest: &[&str]) -> bool {
+    match kind {
+        FieldKind::Image { .. } => matches!(rest, ["src" | "alt" | "decorative"]),
+        FieldKind::Link { .. } => matches!(rest, ["url" | "label" | "new_tab"]),
+        FieldKind::Responsive { .. } => {
+            matches!(rest, [key] if Breakpoint::parse(key).is_some())
+        }
+        FieldKind::List { fields, .. } => match rest {
+            [row, tail @ ..] if row.parse::<usize>().is_ok() => match tail {
+                [mark] if *mark == ENTRY_MARK => true,
+                [field, more @ ..] => fields
+                    .iter()
+                    .find(|f| f.name == *field)
+                    .is_some_and(|f| is_input_of(&f.kind, more)),
+                [] => false,
+            },
+            _ => false,
+        },
+        _ => rest.is_empty(),
+    }
 }
 
 /// What the inputs named for a `kind` value at `name` posted, as the JSON
@@ -530,9 +611,11 @@ fn decode(kind: &FieldKind, name: &str, posted: &PostedForm, optional_choice: bo
                         entry.insert(field.name.clone(), value);
                     }
                 }
-                // Unticked checkboxes alone (the empty row) do not make an
-                // entry; in an entry with anything else, unticked is false.
-                if entry.values().any(|v| *v != Value::Bool(false)) {
+                // A stored entry is kept as posted. A new row's unticked
+                // checkboxes alone (the empty row) make no entry; in a row
+                // with anything else, unticked is false.
+                let stored = posted.contains(&format!("{name}.{i}.{ENTRY_MARK}"));
+                if stored || entry.values().any(|v| *v != Value::Bool(false)) {
                     entries.push(Value::Object(entry));
                 }
             }

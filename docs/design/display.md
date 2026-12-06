@@ -354,15 +354,19 @@ The schema is `crates/kernel/src/settings_schema/`:
   that control disabled showing the forced value while the stored trigger
   holds; the defaults must keep it as they stand.
 - `mod.rs`: `SettingsSchema`. `new` refuses a schema whose defaults fail
-  their kinds or constraints, naming the setting; `validate` is strict on
-  write and returns the settings with defaults filled in; `read` is lenient
+  their kinds or constraints (a list's entry defaults included), naming the
+  setting; `validate` is strict on write, requires every required setting
+  to be given, and returns the settings with optional defaults filled in; `read` is lenient
   and logs each replacement once; `resolve_responsive` folds a breakpoint the
   theme does not declare into the next smaller one; `resolve_heading_level`
   makes a display's heading level relative.
 - `form.rs`: `build_form` and `values_from_post` on the Form API, inputs
   named by path (`per_row.md`, `items.0.title`, `hero.alt`) so `form_errors`
-  places each refusal beside its control. A value for a breakpoint the theme
-  does not declare rides through the form as a hidden input. `render_and_submit`
+  places each refusal beside its control; a posted name that is not one of
+  the form's inputs is refused, naming it. A value for a breakpoint the theme
+  does not declare rides through the form as a hidden input, and a stored
+  list entry carries a hidden mark so an entry of unticked checkboxes is
+  kept while the empty new row is not. `render_and_submit`
   is the test helper that renders a schema's form and posts it as a browser
   would.
 

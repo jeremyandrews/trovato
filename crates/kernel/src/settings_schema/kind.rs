@@ -461,6 +461,7 @@ impl RawField {
             "responsive" if display => &[
                 "of",
                 "types",
+                "multiline",
                 "max_length",
                 "min_length",
                 "min",

@@ -9,6 +9,8 @@
 //! inherits each declaration its base made unless it makes its own.
 //!
 //! ```toml
+//! color_tokens = ["highlight", "brand"]   # beside text, surface, accent, muted
+//!
 //! [breakpoints]          # widths in CSS pixels; `base` is always there
 //! sm = 640
 //! md = 768
@@ -18,9 +20,9 @@
 //! [gap_scale]            # rem per gap token; `none` is always 0
 //! xs = 0.25
 //! sm = 0.5
-//!
-//! color_tokens = ["highlight", "brand"]   # beside text, surface, accent, muted
 //! ```
+//!
+//! `color_tokens` is a top level key, so it comes before the first table.
 
 use std::collections::BTreeMap;
 
@@ -301,6 +303,25 @@ mod tests {
 
     fn manifest(text: &str) -> ManifestTokens {
         toml::from_str(text).unwrap()
+    }
+
+    /// The example in this module's documentation parses as written.
+    #[test]
+    fn the_documented_example_parses() {
+        let source = include_str!("tokens.rs");
+        let example: String = source
+            .lines()
+            .skip_while(|l| *l != "//! ```toml")
+            .skip(1)
+            .take_while(|l| *l != "//! ```")
+            .map(|l| format!("{}\n", l.trim_start_matches("//!").trim_start()))
+            .collect();
+        let tokens = toml::from_str::<ManifestTokens>(&example)
+            .unwrap()
+            .apply(&ThemeTokens::default())
+            .unwrap();
+        assert!(tokens.has_color("brand") && tokens.has_color("highlight"));
+        assert_eq!(tokens.gaps[1], ("xs".to_string(), 0.25));
     }
 
     #[test]

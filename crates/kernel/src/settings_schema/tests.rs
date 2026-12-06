@@ -526,14 +526,30 @@ fn every_kind_fills_in_its_default_and_refuses_an_empty_required_value() {
     for case in cases() {
         let schema = case_schema(&case);
         let ctx = ValidationContext::default();
+        assert_eq!(schema.defaults(), obj(json!({ "s": case.default })));
+        // Required: left out, null or empty, it is refused, never filled.
+        for given in [json!({}), json!({ "s": null }), json!({ "s": "" })] {
+            let errors = schema.validate(&given, &ctx).unwrap_err();
+            assert_eq!(errors.len(), 1, "{}: {given}", case.decl);
+            assert_eq!(errors[0].path, "s");
+            assert_eq!(errors[0].message, "is required");
+        }
+        // Optional: left out, it takes its default.
+        let optional = SettingsSchema::new(
+            vec![FieldDefinition {
+                required: false,
+                ..schema.settings()[0].clone()
+            }],
+            vec![],
+        )
+        .unwrap();
         assert_eq!(
-            schema.validate(&json!({}), &ctx),
+            optional.validate(&json!({}), &ctx),
             Ok(obj(json!({ "s": case.default }))),
             "{}",
             case.decl
         );
-        assert_eq!(schema.defaults(), obj(json!({ "s": case.default })));
-        // Without a default, a required setting left empty is refused.
+        // Optional with no default: left out, it is absent.
         let bare = SettingsSchema::new(
             vec![FieldDefinition {
                 required: false,
@@ -1515,4 +1531,236 @@ fn an_unticked_required_checkbox_in_a_list_entry_is_false() {
     let (_, outcome, _) =
         form::render_and_submit(&engine, &schema, &Map::new(), &ctx, &[]).unwrap();
     assert_eq!(outcome.unwrap(), Map::new());
+}
+
+#[test]
+fn a_forced_value_the_context_lacks_is_refused_and_never_read() {
+    // `card` is a well formed lens name, so the rule loads; this site's
+    // lenses lack it.
+    let schema = SettingsSchema::parse(
+        "[[settings]]\nname = \"compact\"\ntype = \"boolean\"\ndefault = false\n\
+         [[settings]]\nname = \"row_lens\"\ntype = \"lens\"\n\
+         [[constraints]]\nrule = \"forces\"\nwhen = \"compact\"\nthen = \"row_lens\"\nvalue = \"card\"\n",
+    )
+    .unwrap();
+    let tokens = ThemeTokens::default();
+    let lenses: BTreeSet<String> = ["teaser".to_string()].into_iter().collect();
+    let ctx = ValidationContext {
+        lenses: Some(&lenses),
+        ..ValidationContext::new(&tokens)
+    };
+    let errors = schema
+        .validate(&json!({ "compact": true, "row_lens": "teaser" }), &ctx)
+        .unwrap_err();
+    assert_eq!(errors[0].path, "row_lens");
+    let read = schema.read(
+        &json!({ "compact": true, "row_lens": "teaser" }),
+        &ctx,
+        "test",
+    );
+    assert_ne!(read.get("row_lens"), Some(&json!("card")));
+    assert!(schema.validate(&Value::Object(read), &ctx).is_ok());
+}
+
+#[test]
+fn integers_past_two_to_the_53_compare_exactly() {
+    let schema = SettingsSchema::parse(
+        "[[settings]]\nname = \"lo\"\ntype = \"integer\"\n[[settings]]\nname = \"hi\"\ntype = \"integer\"\n\
+         [[settings]]\nname = \"flag\"\ntype = \"boolean\"\n\
+         [[constraints]]\nrule = \"min_le_max\"\nmin = \"lo\"\nmax = \"hi\"\n\
+         [[constraints]]\nrule = \"requires\"\nwhen = \"lo\"\nis = 9007199254740993\nthen = \"flag\"\n",
+    )
+    .unwrap();
+    let ctx = ValidationContext::default();
+    let errors = schema
+        .validate(
+            &json!({ "lo": 9_007_199_254_740_993_i64, "hi": 9_007_199_254_740_992_i64, "flag": true }),
+            &ctx,
+        )
+        .unwrap_err();
+    assert_eq!(errors[0].path, "hi");
+    // 2^53 itself does not trigger a rule on 2^53 + 1.
+    assert!(
+        schema
+            .validate(
+                &json!({ "lo": 9_007_199_254_740_992_i64, "hi": 9_007_199_254_740_992_i64 }),
+                &ctx
+            )
+            .is_ok()
+    );
+}
+
+#[test]
+fn an_empty_breakpoint_entry_is_refused_not_stored() {
+    let schema = SettingsSchema::parse(
+        "[[settings]]\nname = \"n\"\ntype = \"responsive\"\nof = \"integer\"\n",
+    )
+    .unwrap();
+    let ctx = ValidationContext::default();
+    for v in [
+        json!({ "base": 1, "md": "" }),
+        json!({ "base": 1, "md": null }),
+    ] {
+        let errors = schema.validate(&json!({ "n": v }), &ctx).unwrap_err();
+        assert_eq!(errors[0].path, "n.md", "{v}");
+    }
+    assert_eq!(
+        schema.read(&json!({ "n": { "base": 1, "md": null } }), &ctx, "test"),
+        Map::new()
+    );
+}
+
+#[test]
+fn list_entry_defaults_are_checked_when_the_schema_loads() {
+    for (text, needle) in [
+        (
+            "[[settings]]\nname = \"rows\"\ntype = \"list\"\ndefault_item = { n = \"bad\" }\n  \
+             [[settings.fields]]\n  name = \"n\"\n  type = \"integer\"\n",
+            "rows[0].n",
+        ),
+        (
+            "[[settings]]\nname = \"rows\"\ntype = \"list\"\n  [[settings.fields]]\n  name = \"n\"\n  \
+             type = \"integer\"\n  default = \"bad\"\n",
+            "rows.n",
+        ),
+    ] {
+        let err = SettingsSchema::parse(text).unwrap_err();
+        assert_eq!(err.setting, "rows");
+        assert!(err.message.contains(needle), "{err}");
+    }
+}
+
+#[test]
+fn a_schema_built_in_code_gets_the_reader_s_structural_checks() {
+    let int = |name: &str, step: i64| FieldDefinition {
+        name: name.into(),
+        label: None,
+        help: None,
+        required: false,
+        default: None,
+        hidden: false,
+        deprecated: None,
+        kind: FieldKind::Integer {
+            min: None,
+            max: None,
+            step,
+        },
+    };
+    let err = SettingsSchema::new(vec![int("a", 1), int("a", 1)], vec![]).unwrap_err();
+    assert!(err.to_string().contains("declared twice"), "{err}");
+    let err = SettingsSchema::new(vec![int("a", 0)], vec![]).unwrap_err();
+    assert!(err.to_string().contains("step"), "{err}");
+    let err = SettingsSchema::new(vec![int("Bad name", 1)], vec![]).unwrap_err();
+    assert!(err.to_string().contains("not a setting name"), "{err}");
+}
+
+#[test]
+fn lenient_read_warnings_are_bounded_and_cut() {
+    let schema = SettingsSchema::parse("[[settings]]\nname = \"a\"\ntype = \"boolean\"\n").unwrap();
+    let ctx = ValidationContext::default();
+    let mut stored = Map::new();
+    for i in 0..(super::LOGGED_CAP + 50) {
+        stored.insert(format!("{}{i}", "k".repeat(500)), json!(1));
+    }
+    schema.read(&Value::Object(stored), &ctx, "bounded");
+    let seen = super::LOGGED.lock();
+    assert!(seen.len() <= super::LOGGED_CAP);
+    assert!(
+        seen.iter().all(|k| k.chars().count() < 64 * 2 + 200),
+        "names are cut"
+    );
+}
+
+#[test]
+fn a_stored_entry_of_unticked_checkboxes_survives_a_save() {
+    let engine = engine();
+    let schema = SettingsSchema::parse(
+        "[[settings]]\nname = \"rows\"\ntype = \"list\"\n  [[settings.fields]]\n  name = \"enabled\"\n  type = \"boolean\"\n",
+    )
+    .unwrap();
+    let ctx = ValidationContext::default();
+    let current = obj(json!({ "rows": [{ "enabled": false }] }));
+    let (_, outcome, _) = form::render_and_submit(&engine, &schema, &current, &ctx, &[]).unwrap();
+    assert_eq!(outcome.unwrap(), current);
+}
+
+#[test]
+fn the_new_entry_row_and_a_responsive_checkbox_are_never_browser_required() {
+    let engine = engine();
+    let schema = SettingsSchema::parse(
+        "[[settings]]\nname = \"rows\"\ntype = \"list\"\n  [[settings.fields]]\n  name = \"t\"\n  type = \"text\"\n  required = true\n\
+         [[settings]]\nname = \"stack\"\ntype = \"responsive\"\nof = \"boolean\"\nrequired = true\ndefault = { base = true }\n",
+    )
+    .unwrap();
+    let ctx = ValidationContext::default();
+    let current = obj(json!({ "rows": [{ "t": "a" }], "stack": { "base": true } }));
+    let form = form::build_form(&schema, &current, &ctx, "f", "/admin/f");
+    let html = engine.render_form(&form).unwrap();
+    let input = |name: &str| {
+        html.split('<')
+            .find(|t| t.contains(&format!("name=\"{name}\"")))
+            .unwrap()
+            .to_string()
+    };
+    assert!(
+        input("rows.0.t").contains(" required"),
+        "a stored entry's field"
+    );
+    assert!(
+        !input("rows.1.t").contains(" required"),
+        "{}",
+        input("rows.1.t")
+    );
+    assert!(
+        !input("stack.base").contains(" required"),
+        "{}",
+        input("stack.base")
+    );
+    // Unticking the base saves false.
+    let (_, outcome, _) =
+        form::render_and_submit(&engine, &schema, &current, &ctx, &[("stack.base", None)]).unwrap();
+    assert_eq!(outcome.unwrap()["stack"], json!({ "base": false }));
+    // A half filled new row is still refused for its missing field.
+    let schema2 = SettingsSchema::parse(
+        "[[settings]]\nname = \"rows\"\ntype = \"list\"\n  [[settings.fields]]\n  name = \"t\"\n  type = \"text\"\n  required = true\n  \
+         [[settings.fields]]\n  name = \"u\"\n  type = \"url\"\n",
+    )
+    .unwrap();
+    let (_, outcome, _) = form::render_and_submit(
+        &engine,
+        &schema2,
+        &Map::new(),
+        &ctx,
+        &[("rows.0.u", Some("/x"))],
+    )
+    .unwrap();
+    assert_eq!(outcome.unwrap_err()[0].path, "rows[0].t");
+}
+
+#[test]
+fn a_post_naming_an_input_the_form_lacks_is_refused() {
+    let schema = every_kind();
+    let ctx = ValidationContext::default();
+    for name in [
+        "css",
+        "gap.xxl",
+        "per_row.huge",
+        "items.0.bogus",
+        "hero.onload",
+        "title.x",
+    ] {
+        let posted = crate::content::submission::PostedForm(vec![
+            ("_token".into(), "t".into()),
+            ("_form_build_id".into(), "b".into()),
+            ("op".into(), "Save".into()),
+            (name.into(), "1".into()),
+        ]);
+        let errors = form::values_from_post(&schema, &posted, &Map::new(), &ctx).unwrap_err();
+        assert_eq!(errors[0].path, name, "{errors:?}");
+    }
+    let posted = crate::content::submission::PostedForm(vec![
+        ("_token".into(), "t".into()),
+        ("op".into(), "Save".into()),
+    ]);
+    assert!(form::values_from_post(&schema, &posted, &Map::new(), &ctx).is_ok());
 }

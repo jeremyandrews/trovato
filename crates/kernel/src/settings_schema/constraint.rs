@@ -45,9 +45,26 @@ fn yes() -> Value {
 /// the same number setting, though `serde_json` tells them apart.
 pub fn same(a: Option<&Value>, b: &Value) -> bool {
     match (a, b) {
-        (Some(x), y) if x.is_number() && y.is_number() => x.as_f64() == y.as_f64(),
+        (Some(x), y) if x.is_number() && y.is_number() => {
+            compare(x, y) == Some(std::cmp::Ordering::Equal)
+        }
         (Some(x), y) => x == y,
         (None, _) => false,
+    }
+}
+
+/// Two JSON numbers in order: exactly when both are whole numbers (so two
+/// integers past 2^53 that a float cannot tell apart still compare
+/// correctly), as floats otherwise. `None` for anything else.
+pub fn compare(a: &Value, b: &Value) -> Option<std::cmp::Ordering> {
+    let whole = |v: &Value| -> Option<i128> {
+        v.as_i64()
+            .map(i128::from)
+            .or_else(|| v.as_u64().map(i128::from))
+    };
+    match (whole(a), whole(b)) {
+        (Some(x), Some(y)) => Some(x.cmp(&y)),
+        _ => a.as_f64()?.partial_cmp(&b.as_f64()?),
     }
 }
 
@@ -169,10 +186,8 @@ impl Constraint {
                 }
             }
             Self::MinLeMax { min, max } => {
-                if let (Some(lo), Some(hi)) = (
-                    get(min).and_then(Value::as_f64),
-                    get(max).and_then(Value::as_f64),
-                ) && lo > hi
+                if let (Some(lo), Some(hi)) = (get(min), get(max))
+                    && compare(lo, hi) == Some(std::cmp::Ordering::Greater)
                 {
                     return Err(format!("must be at least {min} ({lo})"));
                 }
