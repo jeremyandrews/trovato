@@ -1702,6 +1702,8 @@ impl AppState {
         cron.set_email_service(email.clone());
         cron.set_message_service(message.clone());
         cron.set_archive_worker(services::data_export::ArchiveWorker {
+            dispatcher: tap_dispatcher.clone(),
+            tap_services: tap_services.clone(),
             pool: db.clone(),
             storage: files.storage().clone(),
             sessions: session_registry.clone(),

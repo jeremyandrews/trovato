@@ -21,10 +21,175 @@ use tokio_stream::StreamExt;
 use uuid::Uuid;
 use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
 
-/// Write the version one document, fetching authored content one row at a time.
+/// What the document needs besides the database: the site's absolute address
+/// for ids, and the plugin dispatch for `tap_user_export`.
+pub(crate) struct ExportContext<'a> {
+    /// Absolute site address.
+    pub base_url: &'a str,
+    /// Dispatcher for `tap_user_export`.
+    pub dispatcher: &'a crate::tap::TapDispatcher,
+    /// Host services a plugin's export call reaches.
+    pub services: &'a crate::tap::RequestServices,
+}
+
+/// The path an uploaded file takes in the archive.
+pub(crate) fn archive_path(id: Uuid, name: &str) -> String {
+    let safe = crate::file::service::sanitize_filename(name);
+    let safe = safe.trim_matches('.');
+    format!("files/{id}/{}", if safe.is_empty() { "file" } else { safe })
+}
+
+fn stamp(row: &Value, key: &str) -> Option<String> {
+    row[key]
+        .as_i64()
+        .and_then(|t| chrono::DateTime::from_timestamp(t, 0))
+        .map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+}
+
+fn render(value: &Value, default_format: &str) -> String {
+    let (text, format) = match value {
+        Value::Object(o) => (
+            o.get("value").and_then(Value::as_str),
+            o.get("format")
+                .and_then(Value::as_str)
+                .unwrap_or(default_format),
+        ),
+        Value::String(s) => (Some(s.as_str()), default_format),
+        _ => (None, default_format),
+    };
+    text.map(|t| crate::content::FilterPipeline::for_format(format).process(t))
+        .unwrap_or_default()
+}
+
+type OwnedFiles = std::collections::HashMap<Uuid, (String, String)>;
+
+/// Shape one authored item as an ActivityStreams 2.0 object.
+fn item_object(row: &Value, base: &str, profile: &str, files: &OwnedFiles) -> Value {
+    let id = row["id"].as_str().unwrap_or_default();
+    let title = row["title"].as_str().unwrap_or_default();
+    let fields = &row["fields"];
+    let text = fields.to_string();
+    let mut attachments: Vec<_> = files
+        .iter()
+        .filter(|(file, _)| text.contains(&file.to_string()))
+        .map(|(file, (name, mime))| {
+            let kind = if mime.starts_with("image/") {
+                "Image"
+            } else {
+                "Document"
+            };
+            json!({"type": kind, "name": name, "mediaType": mime, "url": archive_path(*file, name)})
+        })
+        .collect();
+    attachments.sort_by_key(|a| a["url"].as_str().map(str::to_owned));
+    let mut object = json!({
+        "type": if title.is_empty() { "Note" } else { "Article" },
+        "id": format!("{base}/item/{id}"),
+        "attributedTo": profile,
+        "published": stamp(row, "created"),
+        "updated": stamp(row, "changed"),
+        "content": fields.get("body").map(|b| render(b, "plain_text")).unwrap_or_default(),
+        "mediaType": "text/html",
+        "trovato:id": id,
+        "trovato:type": row["type"],
+        "trovato:status": row["status"],
+        "trovato:language": row["language"],
+        "trovato:fields": fields,
+    });
+    if !title.is_empty() {
+        object["name"] = json!(title);
+    }
+    if !attachments.is_empty() {
+        object["attachment"] = json!(attachments);
+    }
+    object
+}
+
+/// Shape one authored comment as an ActivityStreams 2.0 `Note`.
+fn comment_object(row: &Value, base: &str, profile: &str) -> Value {
+    let id = row["id"].as_str().unwrap_or_default();
+    let item = row["item_id"].as_str().unwrap_or_default();
+    let reply = match row["parent_id"].as_str() {
+        Some(parent) => format!("{base}/item/{item}#comment-{parent}"),
+        None => format!("{base}/item/{item}"),
+    };
+    let mut object = json!({
+        "type": "Note",
+        "id": format!("{base}/item/{item}#comment-{id}"),
+        "inReplyTo": reply,
+        "attributedTo": profile,
+        "published": stamp(row, "created"),
+        "updated": stamp(row, "changed"),
+        "content": render(&row["body"], row["body_format"].as_str().unwrap_or("filtered_html")),
+        "mediaType": "text/html",
+        "trovato:id": id,
+        "trovato:item_id": item,
+        "trovato:parent_id": row["parent_id"],
+        "trovato:status": row["status"],
+    });
+    if let Some(subject) = row["subject"].as_str().filter(|s| !s.is_empty()) {
+        object["name"] = json!(subject);
+    }
+    object
+}
+
+/// Ask every plugin that implements `tap_user_export` for the account's data.
+///
+/// Each answer lands under its own plugin's name, whatever name the answer
+/// claims, so one plugin cannot overwrite another's key. A plugin that fails,
+/// or answers with something that is not a list of data sets, is named in the
+/// second value instead and the export carries on.
+pub(crate) async fn plugin_data(
+    context: &ExportContext<'_>,
+    user_id: Uuid,
+) -> (serde_json::Map<String, Value>, Vec<Value>) {
+    use crate::tap::DispatchOutcome;
+    let input = json!({"user_id": user_id.to_string()}).to_string();
+    let mut data = serde_json::Map::new();
+    let mut errors = Vec::new();
+    for plugin in context.dispatcher.handler_plugins("tap_user_export") {
+        let state = crate::tap::RequestState::new(
+            crate::tap::UserContext::authenticated(user_id, Vec::new()),
+            context.services.clone(),
+        );
+        let outcome = context
+            .dispatcher
+            .dispatch_to_plugin_outcome("tap_user_export", &input, &plugin, state)
+            .await;
+        let reason = match outcome {
+            DispatchOutcome::Ok(result) => {
+                match serde_json::from_str::<Vec<trovato_sdk::types::UserExportData>>(
+                    &result.output,
+                ) {
+                    Ok(sets) => {
+                        data.insert(
+                            plugin,
+                            sets.into_iter()
+                                .map(|set| {
+                                    json!({"data_type": set.data_type, "records": set.records})
+                                })
+                                .collect(),
+                        );
+                        continue;
+                    }
+                    Err(_) => "invalid JSON: expected a list of data sets",
+                }
+            }
+            DispatchOutcome::NoHandler => continue,
+            DispatchOutcome::CpuExhausted => "used its whole CPU budget",
+            DispatchOutcome::WallClockExceeded => "timed out",
+            DispatchOutcome::Failed(_) => "the call failed",
+        };
+        errors.push(json!({"plugin": plugin, "error": reason}));
+    }
+    (data, errors)
+}
+
+/// Write the version two document, fetching authored content one row at a time.
 pub(crate) async fn write_document(
     conn: &mut sqlx::PgConnection,
     sessions: &SessionRegistry,
+    context: &ExportContext<'_>,
     user: &User,
     out: &mut (impl Write + Send),
 ) -> Result<()> {
@@ -46,19 +211,41 @@ pub(crate) async fn write_document(
             })
         })
         .collect();
+    let (plugins, plugin_errors) = plugin_data(context, user.id).await;
+    let base = context.base_url.trim_end_matches('/');
+    let profile = format!("{base}/user/{}", user.id);
+    let files: OwnedFiles = sqlx::query_as::<_, (Uuid, String, String)>(
+        "SELECT id,filename,filemime FROM file_managed WHERE owner_id=$1 AND ($2::uuid IS NULL OR tenant_id=$2)",
+    )
+    .bind(user.id)
+    .bind(crate::tenant_scope::tenant())
+    .fetch_all(&mut *conn)
+    .await?
+    .into_iter()
+    .map(|(id, name, mime)| (id, (name, mime)))
+    .collect();
     let head = json!({
-        "export_format": "trovato-data-export-1",
+        "@context": ["https://www.w3.org/ns/activitystreams", {"trovato": "https://trovato.rs/ns#"}],
+        "export_format": "trovato-data-export-2",
         "site": {
             "name": SiteConfig::site_name(&mut *conn).await.unwrap_or_else(|_| "Trovato".into()),
             "exported_at": chrono::Utc::now().timestamp()
         },
         "account": {
-            "id": user.id, "username": user.name, "email": user.mail,
+            "id": user.id, "username": user.name, "email": user.mail, "url": profile,
             "created": user.created.timestamp(), "last_login": user.login.map(|t| t.timestamp()),
             "status": user.status, "is_admin": user.is_admin
         },
+        "consent": {
+            "given": user.consent_given,
+            "date": user.consent_date.map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)),
+            "policy_version": user.consent_version,
+            "data_retention_days": user.data_retention_days
+        },
         "roles": roles,
         "sessions": sessions,
+        "plugins": plugins,
+        "plugin_errors": plugin_errors,
         "not_included": [
             "Content you only viewed: this site keeps no reading history.",
             "Session tokens and credential material."
@@ -74,7 +261,7 @@ pub(crate) async fn write_document(
         ),
         (
             "comments",
-            "SELECT to_jsonb(entry) FROM (SELECT id,item_id,parent_id,subject,body,CASE status WHEN 0 THEN 'Unpublished' WHEN 1 THEN 'Published' WHEN 2 THEN 'Pending review' WHEN 3 THEN 'Spam' ELSE 'unknown ('||status||')' END AS status,created,changed FROM comment WHERE author_id=$1 AND ($2::uuid IS NULL OR tenant_id=$2) ORDER BY created DESC,id) entry",
+            "SELECT to_jsonb(entry) FROM (SELECT id,item_id,parent_id,subject,body,body_format,CASE status WHEN 0 THEN 'Unpublished' WHEN 1 THEN 'Published' WHEN 2 THEN 'Pending review' WHEN 3 THEN 'Spam' ELSE 'unknown ('||status||')' END AS status,created,changed FROM comment WHERE author_id=$1 AND ($2::uuid IS NULL OR tenant_id=$2) ORDER BY created DESC,id) entry",
         ),
         (
             "votes",
@@ -95,7 +282,13 @@ pub(crate) async fn write_document(
             if !first {
                 out.write_all(b",")?;
             }
-            serde_json::to_writer(&mut *out, &row?)?;
+            let row = row?;
+            let object = if field == "items" {
+                item_object(&row, base, &profile, &files)
+            } else {
+                comment_object(&row, base, &profile)
+            };
+            serde_json::to_writer(&mut *out, &object)?;
             first = false;
         }
         out.write_all(b"]")?;
@@ -129,6 +322,10 @@ pub struct ArchiveWorker {
     pub part_max: usize,
     /// Lifetime of a completed archive.
     pub retention_hours: u32,
+    /// Dispatcher for `tap_user_export`.
+    pub dispatcher: Arc<crate::tap::TapDispatcher>,
+    /// Host services a plugin's export call reaches.
+    pub tap_services: crate::tap::RequestServices,
 }
 
 impl ArchiveWorker {
@@ -330,7 +527,14 @@ impl ArchiveWorker {
             .large_file(true)
             .compression_method(CompressionMethod::Stored);
         zip.start_file("export.json", deflate)?;
-        write_document(&mut *conn, &self.sessions, user, &mut zip).await?;
+        let address = crate::tenant_scope::tenant().and_then(|id| self.domains.address_of(id));
+        let base = crate::tenant_scope::base_url_for(&self.site_url, address.as_deref());
+        let context = ExportContext {
+            base_url: &base,
+            dispatcher: &self.dispatcher,
+            services: &self.tap_services,
+        };
+        write_document(&mut *conn, &self.sessions, &context, user, &mut zip).await?;
         let mut rows=sqlx::query_as::<_,(Uuid,String,String,String,i64)>(
             "SELECT id,filename,uri,filemime,filesize FROM file_managed WHERE owner_id=$1 AND ($2::uuid
              IS NULL OR tenant_id=$2) ORDER BY id",
@@ -341,9 +545,7 @@ impl ArchiveWorker {
         let mut missing = 0;
         while let Some(row) = rows.next().await {
             let (id, name, uri, mime, size) = row?;
-            let safe = crate::file::service::sanitize_filename(&name);
-            let safe = safe.trim_matches('.');
-            let path = format!("files/{id}/{}", if safe.is_empty() { "file" } else { safe });
+            let path = archive_path(id, &name);
             let mut entry = json!({"id":id,"original_name":name,"mime_type":mime,"size":size,"path":null,"part":null,"sha256":null});
             if let Ok(mut source) = self.storage.read_stream(&uri, None).await {
                 zip.start_file(&path, stored)?;
