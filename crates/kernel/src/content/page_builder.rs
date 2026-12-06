@@ -1492,4 +1492,169 @@ limit = 3
         assert!(!html.contains("A plain page"), "{html}");
         assert_eq!(html.matches("Recent posts").count(), 2, "{html}");
     }
+
+    /// Every shipped component file (the kernel's and every in tree
+    /// plugin's) parses, normalises and validates exactly as the fixture
+    /// recorded before the settings schema took over the field kinds (B478b).
+    /// Each field of each component and page root file is given a fixed set
+    /// of probe values; the definitions as the API serves them, the
+    /// template's view of each probe and the save's errors for it are all
+    /// compared. Regenerate (only for an intended change) with
+    /// `TROVATO_UPDATE_FIXTURES=1 cargo test -p trovato-kernel --lib component_round_trip`.
+    #[test]
+    fn component_round_trip_is_unchanged() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let mut plugins = Vec::new();
+        for entry in std::fs::read_dir(root.join("plugins")).unwrap() {
+            let dir = entry.unwrap().path();
+            if dir.join("components").is_dir() {
+                plugins.push(
+                    crate::content::page_builder_components::PluginComponentSource {
+                        name: dir.file_name().unwrap().to_string_lossy().into_owned(),
+                        dir,
+                    },
+                );
+            }
+        }
+        let registry = ComponentRegistry::load(&plugins).unwrap();
+
+        let item_id = "6f1c2a52-8a4e-4f53-9a43-0d5c1c3f6a10";
+        let mut references = ResolvedReferences::default();
+        references.insert(
+            &ReferenceKey {
+                target: ReferenceTarget::Item,
+                id: item_id.into(),
+                limit: 10,
+            },
+            json!({ "type": "page", "title": "Resolved" }),
+        );
+        references.insert(
+            &ReferenceKey {
+                target: ReferenceTarget::Gather,
+                id: "recent_posts".into(),
+                limit: 10,
+            },
+            json!({ "rows": [] }),
+        );
+
+        let long = "x".repeat(300);
+        let mut probes = vec![
+            json!(null),
+            json!(""),
+            json!("text"),
+            json!(long),
+            json!(0),
+            json!(1),
+            json!(2),
+            json!(3),
+            json!(7),
+            json!(-1),
+            json!(2.5),
+            json!(1000000),
+            json!(true),
+            json!(false),
+            json!("/about"),
+            json!("https://example.com/a"),
+            json!("javascript:alert(1)"),
+            json!("# Heading\n\nSome *text*."),
+            json!({ "src": "/files/a.jpg", "alt": "A" }),
+            json!({ "src": "/files/a.jpg", "alt": "", "decorative": true }),
+            json!({ "src": "/files/a.jpg", "alt": "" }),
+            json!({ "src": "javascript:x", "alt": "A" }),
+            json!({ "url": "/x", "label": "X" }),
+            json!({ "url": "/x", "label": "", "new_tab": true }),
+            json!({ "url": "/x", "label": "X", "new_tab": "yes" }),
+            json!({ "url": "data:x", "label": "X" }),
+            json!([]),
+            json!([{}]),
+            json!([{ "title": "A", "text": "B", "label": "C", "url": "/u" }, "x"]),
+            json!(item_id),
+            json!("recent_posts"),
+            json!("Not An Id"),
+            json!({ "anything": 1 }),
+        ];
+        let mut options = Vec::new();
+        let defs: Vec<&FieldDefinition> = registry
+            .all()
+            .into_iter()
+            .flat_map(|d| d.fields.iter())
+            .chain(registry.root_field_definitions().iter())
+            .collect();
+        for field in &defs {
+            if let FieldKind::Select { options: opts } = &field.kind {
+                for o in opts {
+                    options.push(json!(o.value));
+                }
+            }
+        }
+        probes.extend(options);
+
+        // Each run below is the probe at the same position in this list.
+        let mut out = serde_json::Map::new();
+        out.insert("(probes)".into(), json!(probes));
+        out.insert(
+            "registry".into(),
+            json!({ "data": registry.all(), "root_fields": registry.root_fields() }),
+        );
+        for def in registry.all() {
+            let mut per_field = serde_json::Map::new();
+            for field in &def.fields {
+                let mut runs = Vec::new();
+                for probe in &probes {
+                    let props = json!({ field.name.clone(): probe });
+                    let page = json!({ "content": [{ "type": def.type_name, "props": props }] });
+                    let errors: Vec<String> = registry
+                        .validate_page(&page)
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect();
+                    runs.push(json!({
+                        "normalised": normalize_props(&def.fields, &props, &references),
+                        "classes": variant_classes(def, &props),
+                        "errors": errors,
+                    }));
+                }
+                per_field.insert(field.name.clone(), serde_json::Value::Array(runs));
+            }
+            out.insert(def.type_name.clone(), serde_json::Value::Object(per_field));
+        }
+        let mut root_runs = serde_json::Map::new();
+        for field in registry.root_field_definitions() {
+            let mut runs = Vec::new();
+            for probe in &probes {
+                let page = json!({ "content": [], "root": { field.name.clone(): probe } });
+                let parsed: PuckPage = serde_json::from_value(page.clone()).unwrap();
+                let errors: Vec<String> = registry
+                    .validate_page(&page)
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect();
+                runs.push(json!({
+                    "values": page_root_values(parsed.root.as_ref(), &registry, &references),
+                    "errors": errors,
+                }));
+            }
+            root_runs.insert(field.name.clone(), serde_json::Value::Array(runs));
+        }
+        out.insert("(root)".into(), serde_json::Value::Object(root_runs));
+
+        // One line per component, compact, so a change shows as the lines
+        // of the components it touches.
+        let mut current = String::new();
+        for (key, value) in &out {
+            current.push_str(&serde_json::to_string(&json!({ key.clone(): value })).unwrap());
+            current.push('\n');
+        }
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/page_builder/component-round-trip.json");
+        if std::env::var_os("TROVATO_UPDATE_FIXTURES").is_some() {
+            std::fs::write(&path, &current).unwrap();
+        }
+        let committed = std::fs::read_to_string(&path).unwrap_or_default();
+        assert!(
+            committed == current,
+            "{} differs from what the component files now give",
+            path.display()
+        );
+    }
 }
