@@ -53,6 +53,7 @@ Everything is an item. A blog post, a page and a product listing are items. Each
 | [Infrastructure](Design-Infrastructure.md) | Files, cron, caching, error handling |
 | [Search architecture](search-architecture.md) | Full text search, the Pagefind export, the index pipeline |
 | [AI integration](ai-integration.md) | Providers, budgets, the request tap, assistant features |
+| [Privacy and consent](privacy-and-consent.md) | Cookies, consent, privacy notices and user rights for a site and a hosted network, from primary legal sources, and the plan that builds them |
 | [Versioning](Versioning.md) | One version for everything, the compatibility rule |
 | [Terminology](Terminology.md) | The glossary of Trovato's words |
 

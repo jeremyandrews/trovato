@@ -171,7 +171,11 @@ Candidates, none built yet:
 - `geo.geocode` (`chain`): address to coordinates, results cached.
 - `file.scan` (`all`): malware scanning on upload; any "infected" refuses.
 - `privacy.consent` (`one`): the consent banner and the scripts it gates,
-  described as data like the human check.
+  described as data like the human check. Waiting: the research in
+  [privacy-and-consent.md](privacy-and-consent.md) found no requirement for an
+  outside consent manager, and a slot is chosen for the whole install while a
+  banner provider would be per blog, so the built in banner comes first and
+  this slot is designed when a site needs a certified consent manager.
 - `media.embed` (`chain`): resolving remote media beyond the built in providers.
 
 ## Decided against
