@@ -1,7 +1,7 @@
 name = "test_item_grant"
 description = "B378 fixture: answers tap_item_access with Grant on items of its own test types"
-version = "0.106.0"
-api_version = "0.106"
+version = "0.107.0"
+api_version = "0.107"
 default_enabled = false
 dependencies = []
 

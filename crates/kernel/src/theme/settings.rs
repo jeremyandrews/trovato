@@ -316,6 +316,9 @@ pub struct ThemeSchema {
     pub font_budget_kb: u32,
     /// The theme's code face, when it is a web font (`font_code`).
     pub font_code: Option<FontId>,
+    /// Its breakpoints, gap scale and colour tokens, which display settings
+    /// are checked against (`theme::tokens`).
+    pub tokens: super::tokens::ThemeTokens,
 }
 
 impl Default for ThemeSchema {
@@ -328,6 +331,7 @@ impl Default for ThemeSchema {
             defaults: ThemeSettings::kernel_defaults(),
             font_budget_kb: DEFAULT_FONT_BUDGET_KB,
             font_code: None,
+            tokens: super::tokens::ThemeTokens::default(),
         }
     }
 }
@@ -807,6 +811,8 @@ pub struct ManifestSettings {
     pub font_budget_kb: Option<u32>,
     pub font_budget_reason: String,
     pub font_code: Option<FontId>,
+    /// `[breakpoints]`, `[gap_scale]` and `color_tokens`.
+    pub tokens: super::tokens::ManifestTokens,
 }
 
 impl ManifestSettings {
@@ -960,12 +966,14 @@ impl ManifestSettings {
             featured_images: first_or_keep(inherited.featured_images, &options.featured_images),
             ..inherited.clone()
         };
+        let tokens = self.tokens.apply(&base.tokens)?;
         let schema = ThemeSchema {
             options,
             palettes,
             defaults: defaults.clone(),
             font_budget_kb,
             font_code,
+            tokens,
         };
         // The manifest's own defaults, each within its own lists.
         defaults = ThemeSettings::from_input(&schema, &self.defaults, &defaults)
@@ -1055,6 +1063,7 @@ mod tests {
             font_budget_kb: Some(250),
             font_budget_reason: "Literata roman and italic".into(),
             font_code: None,
+            tokens: Default::default(),
         };
         manifest.apply(&ThemeSchema::default(), true).unwrap()
     }

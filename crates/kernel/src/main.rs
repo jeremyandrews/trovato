@@ -49,6 +49,7 @@ mod routes;
 mod search;
 mod services;
 mod session;
+mod settings_schema;
 mod slots;
 mod stage;
 mod state;

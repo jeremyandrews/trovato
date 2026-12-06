@@ -1,7 +1,7 @@
 name = "trovato_oidc_login"
 description = "Log in with an external identity provider"
-version = "0.106.0"
-api_version = "0.106"
+version = "0.107.0"
+api_version = "0.107"
 dependencies = []
 default_enabled = false
 
