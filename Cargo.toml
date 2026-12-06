@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/kernel",
+    "crates/doc-convert",
     "crates/mcp-server",
     "crates/plugin-sdk",
     "crates/plugin-sdk-macros",
@@ -132,6 +133,7 @@ exclude = ["crates/pagefind-harness"]
 # Plugin cdylibs (goose) excluded — build with --target wasm32-wasip1
 default-members = [
     "crates/kernel",
+    "crates/doc-convert",
     "crates/mcp-server",
     "crates/plugin-sdk",
     "crates/plugin-sdk-macros",

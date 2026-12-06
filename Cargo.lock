@@ -6412,6 +6412,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "trovato-doc-convert"
+version = "0.107.0"
+dependencies = [
+ "html5ever",
+ "quick-xml 0.42.0",
+ "rand 0.8.8",
+ "serde",
+ "serde_json",
+ "zip",
+]
+
+[[package]]
 name = "trovato-field-bench"
 version = "0.107.0"
 dependencies = [
