@@ -702,6 +702,23 @@ fn normalize_props(
                     None => true,
                 })
                 .cloned(),
+            // The display kinds, which a component file cannot declare
+            // (`Surface::PageBuilder`): a value in its domain, or nothing.
+            FieldKind::Integer { .. }
+            | FieldKind::Duration { .. }
+            | FieldKind::Spacing
+            | FieldKind::AspectRatio
+            | FieldKind::Color
+            | FieldKind::Field { .. }
+            | FieldKind::Lens
+            | FieldKind::Look
+            | FieldKind::ImageSet
+            | FieldKind::Responsive { .. } => crate::settings_schema::validate::is_valid(
+                &field.kind,
+                value,
+                &crate::settings_schema::ValidationContext::default(),
+            )
+            .then(|| value.clone()),
         };
         if let Some(v) = normalized {
             out.insert(field.name.clone(), v);

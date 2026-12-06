@@ -22,8 +22,10 @@
 //! extends (templates and static files fall back along the chain to stock,
 //! at most [`MAX_DEPTH`] deep, resolved through the discovered list only),
 //! `extra_only`, a font budget, and the settings it offers (`[options]`,
-//! `[defaults]`, `[[palettes]]`, checked against `theme::settings`). Every
-//! key is optional, so a theme written before still loads unchanged.
+//! `[defaults]`, `[[palettes]]`, checked against `theme::settings`), and
+//! since B478b the display tokens (`[breakpoints]`, `[gap_scale]`,
+//! `color_tokens`, checked by `theme::tokens`). Every key is optional, so a
+//! theme written before still loads unchanged.
 //!
 //! Which theme each blog uses is stored in `site_config` (`theme_default`
 //! per blog, `theme_admin` for the network; see `theme::choice`), read at
@@ -176,6 +178,9 @@ struct Manifest {
     defaults: super::settings::SettingsInput,
     #[serde(default)]
     palettes: Vec<super::settings::Palette>,
+    /// `[breakpoints]`, `[gap_scale]` and `color_tokens` (B478b).
+    #[serde(flatten)]
+    tokens: super::tokens::ManifestTokens,
 }
 
 impl Manifest {
@@ -187,6 +192,7 @@ impl Manifest {
             font_budget_kb: self.font_budget_kb,
             font_budget_reason: self.font_budget_reason.clone(),
             font_code: self.font_code,
+            tokens: self.tokens.clone(),
         }
     }
 }
