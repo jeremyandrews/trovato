@@ -315,6 +315,21 @@ fn element_for(
                 child.weight = i32::try_from(i).unwrap_or(i32::MAX);
                 e = e.child(child_name, child);
             }
+            // A value for a breakpoint this theme does not declare is kept
+            // (another theme may), carried through the form unseen.
+            let declared = ctx.tokens.declared();
+            for breakpoint in Breakpoint::ALL {
+                if declared.contains(&breakpoint) {
+                    continue;
+                }
+                let key = breakpoint.as_str();
+                if let Some(text) = text_of(value.and_then(|v| v.get(key))) {
+                    e = e.child(
+                        format!("{name}.{key}"),
+                        FormElement::hidden().default_value(text),
+                    );
+                }
+            }
             e
         }
     };
@@ -547,8 +562,10 @@ fn parse_seconds(text: &str) -> Option<u64> {
 // Infallible: hard-coded valid regex patterns.
 #[allow(clippy::expect_used)]
 static CONTROL_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?s)<(input|select|textarea)\b([^>]*)>(?:(.*?)</(?:select|textarea)>)?"#)
-        .expect("hard-coded regex")
+    Regex::new(
+        r#"(?s)<(?:(input)\b([^>]*)>|(select|textarea)\b([^>]*)>(.*?)</(?:select|textarea)>)"#,
+    )
+    .expect("hard-coded regex")
 });
 #[allow(clippy::expect_used)]
 static ATTR_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -591,7 +608,15 @@ struct Control {
 fn controls(html: &str) -> Vec<Control> {
     let mut out = Vec::new();
     for cap in CONTROL_RE.captures_iter(html) {
-        let attributes = attrs(&cap[2]);
+        let (tag, attr_text, body) = match cap.get(1) {
+            Some(input) => (input.as_str(), cap.get(2), None),
+            None => (
+                cap.get(3).map_or("", |m| m.as_str()),
+                cap.get(4),
+                cap.get(5),
+            ),
+        };
+        let attributes = attrs(attr_text.map_or("", |m| m.as_str()));
         let Some(Some(name)) = attributes.get("name") else {
             continue;
         };
@@ -599,8 +624,8 @@ fn controls(html: &str) -> Vec<Control> {
         {
             continue;
         }
-        let body = cap.get(3).map_or("", |m| m.as_str());
-        let control = match &cap[1] {
+        let body = body.map_or("", |m| m.as_str());
+        let control = match tag {
             "select" => {
                 let options: Vec<(String, bool)> = OPTION_RE
                     .captures_iter(body)

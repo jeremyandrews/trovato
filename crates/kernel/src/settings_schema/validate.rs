@@ -165,14 +165,90 @@ pub fn check_value(
     check_kind(&field.kind, field.required, value, path, ctx, out);
 }
 
-/// Whether `value`, not empty, is within `kind`'s domain.
+/// Whether `value`, not empty, is within `kind`'s domain: [`check_kind`]
+/// and [`check_shape`] both find nothing.
 pub fn is_valid(kind: &FieldKind, value: &Value, ctx: &ValidationContext<'_>) -> bool {
     if is_empty(value) {
         return false;
     }
     let mut out = Issues::new();
     check_kind(kind, false, value, "", ctx, &mut out);
+    check_shape(kind, value, "", &mut out);
     out.is_empty()
+}
+
+/// The exact shape a settings schema requires of an object value, beyond
+/// what the page builder's save check has always asked (`check_value`): an
+/// image is `{ src, alt?, decorative? }` with a non empty `src` and no other
+/// key, a link `{ url, label?, new_tab? }` with a non empty `url`, every
+/// part its type; a list entry holds only its declared fields, each in
+/// shape. The page builder keeps its own looser rule (a stored page may
+/// carry keys an older editor wrote, and its renderer drops them), so only
+/// [`super::SettingsSchema`] and [`is_valid`] apply this.
+pub fn check_shape(kind: &FieldKind, value: &Value, path: &str, out: &mut Issues) {
+    let object_shape = |out: &mut Issues, required: &str, parts: &[(&str, fn(&Value) -> bool)]| {
+        let Some(obj) = value.as_object() else {
+            return;
+        };
+        for key in obj.keys() {
+            if !parts.iter().any(|(k, _)| k == key) {
+                push(out, &format!("{path}.{key}"), "is not a part of this value");
+            }
+        }
+        for (key, ok) in parts {
+            if let Some(v) = obj.get(*key)
+                && !v.is_null()
+                && !ok(v)
+            {
+                push(out, &format!("{path}.{key}"), "has the wrong type");
+            }
+        }
+        if obj.get(required).and_then(Value::as_str).is_none_or(str::is_empty) {
+            push(out, &format!("{path}.{required}"), "is required");
+        }
+    };
+    match kind {
+        FieldKind::Image { .. } => object_shape(
+            out,
+            "src",
+            &[
+                ("src", Value::is_string),
+                ("alt", Value::is_string),
+                ("decorative", Value::is_boolean),
+            ],
+        ),
+        FieldKind::Link { .. } => object_shape(
+            out,
+            "url",
+            &[
+                ("url", Value::is_string),
+                ("label", Value::is_string),
+                ("new_tab", Value::is_boolean),
+            ],
+        ),
+        FieldKind::List { fields, .. } => {
+            let Some(items) = value.as_array() else {
+                return;
+            };
+            for (i, item) in items.iter().enumerate() {
+                let Some(entry) = item.as_object() else {
+                    continue;
+                };
+                let entry_path = format!("{path}[{i}]");
+                for key in entry.keys() {
+                    if !fields.iter().any(|f| f.name == *key) {
+                        push(out, &format!("{entry_path}.{key}"), "is not a field of this list");
+                    }
+                }
+                for field in fields {
+                    if let Some(v) = entry.get(&field.name).filter(|v| !is_empty(v)) {
+                        check_shape(&field.kind, v, &format!("{entry_path}.{}", field.name), out);
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
 }
 
 /// Check a non empty value against `kind`. `required` matters to the image

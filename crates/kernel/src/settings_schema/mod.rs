@@ -324,6 +324,7 @@ impl SettingsSchema {
                 &mut issues,
             );
             if let Some(value) = value {
+                validate::check_shape(&setting.kind, value, &setting.name, &mut issues);
                 effective.insert(setting.name.clone(), value.clone());
             }
         }
