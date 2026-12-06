@@ -55,7 +55,14 @@ impl ReservedPort {
                 tokio::select! {
                     biased;
                     _ = &mut stopped => return listener,
-                    accepted = listener.accept() => drop(accepted),
+                    accepted = listener.accept() => {
+                        // An error that persists (out of file descriptors)
+                        // leaves the connection queued; without a pause the
+                        // loop would spin on it.
+                        if accepted.is_err() {
+                            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                        }
+                    }
                 }
             }
         });

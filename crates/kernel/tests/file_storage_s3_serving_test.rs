@@ -599,7 +599,12 @@ fn a_file_whose_bytes_cannot_be_deleted_keeps_its_row() {
         );
         assert!(files.get(up.id).await.unwrap().is_some(), "the row is kept");
 
-        sqlx::query("UPDATE file_managed SET created = 0 WHERE id = $1")
+        // A minute old: past this cleanup's one second cutoff, and younger
+        // than any other cleanup's, so another test's sweep (or cron, with
+        // real storage) cannot delete the row this test expects to keep.
+        sqlx::query(
+            "UPDATE file_managed SET created = EXTRACT(EPOCH FROM now())::bigint - 60 WHERE id = $1",
+        )
             .bind(up.id)
             .execute(&app.db)
             .await

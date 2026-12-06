@@ -284,10 +284,7 @@ impl Switchable {
 }
 
 struct SmtpBackend {
-    /// The live sink's port, held from `new` until the sink starts on it in
-    /// `arrange`, so no other test can take it in between.
-    reserved: Mutex<Option<ReservedPort>>,
-    sink: tokio::sync::OnceCell<SmtpSink>,
+    sink: SmtpSink,
     transport: Arc<Switchable>,
     /// Held for the backend's life: a port that closes every connection.
     _dead: ReservedPort,
@@ -295,16 +292,15 @@ struct SmtpBackend {
 
 impl SmtpBackend {
     async fn new() -> Self {
-        let reserved = ReservedPort::new();
+        let sink = SmtpSink::start().await;
         let dead = ReservedPort::new();
         Self {
             transport: Arc::new(Switchable {
-                live: SmtpTransport::new("127.0.0.1", reserved.port(), None, None, "none").unwrap(),
+                live: SmtpTransport::new("127.0.0.1", sink.port, None, None, "none").unwrap(),
                 dead: SmtpTransport::new("127.0.0.1", dead.port(), None, None, "none").unwrap(),
                 down: std::sync::atomic::AtomicBool::new(false),
             }),
-            reserved: Mutex::new(Some(reserved)),
-            sink: tokio::sync::OnceCell::new(),
+            sink,
             _dead: dead,
         }
     }
@@ -326,17 +322,6 @@ impl Backend for SmtpBackend {
             outcome == Outcome::Temporary,
             std::sync::atomic::Ordering::SeqCst,
         );
-        self.sink
-            .get_or_init(|| {
-                let reserved = self
-                    .reserved
-                    .lock()
-                    .unwrap()
-                    .take()
-                    .expect("the sink's port is reserved until it starts");
-                SmtpSink::start_on(reserved)
-            })
-            .await;
         let tag = Uuid::now_v7().simple();
         match outcome {
             Outcome::Permanent => format!("bounce-{tag}@b315.example.test"),
@@ -345,9 +330,7 @@ impl Backend for SmtpBackend {
     }
     fn seen(&self, recipient: &str) -> Vec<Seen> {
         self.sink
-            .get()
-            .map(SmtpSink::messages)
-            .unwrap_or_default()
+            .messages()
             .into_iter()
             .filter(|m| m.recipients.iter().any(|r| r == recipient))
             .map(|m| Seen {

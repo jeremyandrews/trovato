@@ -52,14 +52,15 @@ fn kernel_migration_count() -> i64 {
         .count() as i64
 }
 
-/// A port for a `trovato serve` child to bind as `PORT`: bound, read, released.
+/// A port for a `trovato serve` child the test must reach: bound, read,
+/// released.
 ///
 /// Released because the child binds it itself, and a socket the test kept
 /// bound would make the child's `listen` fail on Linux, `SO_REUSEADDR` or not.
 /// Between the release and the child's bind another process can take the
 /// port; closing that window needs `serve` to accept a listening socket or to
-/// report the port it bound to `PORT=0`. A port that must stay down is a
-/// [`ReservedPort`] instead.
+/// report the port it bound to `PORT=0`. A child the test never connects to
+/// gets `PORT=0`, and a port that must stay down is a [`ReservedPort`].
 fn free_port() -> u16 {
     StdListener::bind("127.0.0.1:0")
         .unwrap()
@@ -1426,7 +1427,7 @@ async fn binary_refuses_a_newer_incompatible_migration() {
         Duration::from_secs(60),
         command(&this_bin(), &url, &work)
             .arg("serve")
-            .env("PORT", free_port().to_string())
+            .env("PORT", "0")
             .env("MIGRATE_ON_START", "true")
             .output(),
     )
@@ -2220,7 +2221,7 @@ async fn previous_release_serves_on_this_schema() {
             Duration::from_secs(120),
             command(&previous, &url, &work)
                 .arg("serve")
-                .env("PORT", free_port().to_string())
+                .env("PORT", "0")
                 .env("MIGRATE_ON_START", "true")
                 .env("TEMPLATES_DIR", &templates)
                 .env("STATIC_DIR", &statics)
