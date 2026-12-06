@@ -8,8 +8,8 @@
 mod common;
 
 use common::{TestApp, run_test};
-use futures::StreamExt;
 use serde_json::{Value, json};
+use tokio_stream::StreamExt;
 use trovato_kernel::services::data_export::ArchiveWorker;
 use uuid::Uuid;
 
