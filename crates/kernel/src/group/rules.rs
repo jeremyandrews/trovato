@@ -21,14 +21,20 @@
 //! - Grouped content of a governing type is default deny: it is allowed when
 //!   at least one governing group it is in grants the operation to the user
 //!   in their scope there.
-//! - The group item itself is decided by its own type's rules.
+//! - The group item itself is decided by its own type's rules and, when a
+//!   governing type lists its type as content (which `save_type` refuses, so
+//!   only a write past it gives one), by the groups it is in as well: either
+//!   Deny denies, and its own active members are exempt from the enclosing
+//!   groups' Deny (B480).
 //! - A user's scope in one group: an active member holds the insider roles
 //!   mapped from their site roles, plus the individual roles assigned to
 //!   them in that group; anyone else (anonymous, a pending or invited
 //!   member) holds the outsider roles mapped from their site roles, and
 //!   nothing at all when the type is private.
-//! - `bypass group access`, the site administrator and the kernel's
-//!   background principal skip group rules entirely.
+//! - The site administrator and the kernel's background principal skip group
+//!   rules entirely. `bypass group access` drops a group's Deny and keeps its
+//!   Allow (B480): its holder is refused by no group, and allowed by one that
+//!   grants them the operation.
 //!
 //! Every list the predicate needs (governing types, the types whose outsider
 //! or insider roles grant a permission, the individual roles that grant it)

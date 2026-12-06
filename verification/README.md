@@ -56,29 +56,41 @@ to the rule by `crates/kernel/tests/access_agreement_test.rs`.
    gives: the bypass, the stage step, group rules on a governed item (unreadable
    group facts included), and the published fast path. On an item none of those
    decide, the answer is the plugin's Deny.
-5. **Private groups** (`private_groups`). For a view of an item that is content
-   in at least one group whose type governs `view`, by a viewer who is not the
-   administrator, not the background principal and does not hold `bypass group
-   access`: the answer is an allow only through group rules, and every group
-   that allows it is one where the viewer is an active member or whose type is
-   not private. Its two limits are part of the theorem: a group whose type does
-   not govern `view` hides nothing (the answer is what it would be with no
-   groups at all), and the administrator, the background principal and `bypass
-   group access` skip group rules (likewise). Its corollary
-   (`private_group_content_hidden`): when every governing group holding an item
-   is private, an outsider, a pending member and an invited member never see
-   it. The theorem is about content, an item that is not itself a group. An
-   item that is itself a group is decided by its own type's rules alone
-   (`group_item_ignores_enclosing_groups`): the groups it is listed in change
-   nothing, so a private group does not hide a group item listed in it when the
-   item's own type does not govern `view`
-   (`private_group_does_not_hide_a_group_item` gives such a case).
+5. **Private groups** (`private_groups`). One principle runs through group
+   rules: an exemption from them drops a group's Deny but never its Allow, and
+   every private group an item is listed in hides it from outsiders, whether
+   or not the item is itself a group (B480). For a view of an item listed in
+   at least one group whose type governs `view`, by a viewer who is not the
+   administrator, not the background principal and does not hold `bypass
+   group access`: the answer is an allow only when group rules allow it
+   through a governing group the item is in, where the viewer is an active
+   member or whose type is not private, or when the item is itself a group
+   the viewer is an active member of (whose enclosing groups' Deny does not
+   reach them). The theorem also states its limits: for an item that is not
+   a group, a group whose type does not govern `view` hides nothing; the
+   administrator and the background principal skip group rules (the answer is
+   what it would be with no groups at all); and `bypass group access` gives
+   the answer without groups unless a group allows. Its corollary
+   (`private_group_content_hidden`): when every governing group holding an
+   item is private, an outsider, a pending member and an invited member of
+   each never see it, unless the item is a group they are an active member
+   of. `private_group_hides_a_group_item` gives a club in a private team,
+   hidden from the team's outsiders though the club's own type governs
+   nothing, and `bypass_sees_through_a_private_group` shows that the same
+   club is shown to an outsider who holds `bypass group access`: the
+   permission drops the team's Deny. `bypass_never_denies`: whatever the
+   facts, holding `bypass group access` never gives `GroupDeny`. (The kernel
+   refuses to save a group type that lists another group type as content, so
+   a group listed in a group arises only from a write past that check; the
+   rule hides it all the same.)
 6. **More grants never take access away** (`more_grants_never_deny`). A viewer
-   with more site permissions, more site roles or more individual group roles
-   is allowed whatever they were allowed before, with one exception, proven
-   exactly: gaining `bypass group access` skips group rules, so an item that
-   only a group allowed may then be denied. `bypass_group_access_can_deny` shows
-   the exception happens.
+   with more site permissions (`bypass group access` among them), more site
+   roles or more individual group roles is allowed whatever they were allowed
+   before, with no exception. A membership raised to active is not one of
+   these grants: an active member holds the insider roles and not the
+   outsider ones, and a type configures the two independently, so
+   `active_membership_can_deny` gives a page an outsider sees and an active
+   member does not.
 
 Determinism and totality need no theorem: the model is a total Lean function
 with nothing partial in it.

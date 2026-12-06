@@ -17,7 +17,10 @@
 //! 2. [`step_stage`]: an item whose stage cannot be found is denied, and an
 //!    item on an Internal stage is denied to the anonymous visitor.
 //! 3. [`step_groups`]: an item a group type governs for the operation is
-//!    decided by group rules alone ([`group_decision`]).
+//!    decided by group rules alone ([`group_decision`]). An exemption from
+//!    group rules (`bypass group access`; active membership of a group item,
+//!    for the groups it is listed in) drops a group's Deny and keeps its
+//!    Allow (B480).
 //! 4. [`step_published`]: viewing a published item on a stage that is not
 //!    Internal is allowed with `access content`. No plugin is asked (B411
 //!    measured asking them for a Deny here and left it out; see
@@ -236,7 +239,8 @@ pub enum GroupAccessFacts {
     /// The facts.
     Read {
         /// The item's own type, when it is a group type: the item is a
-        /// group, decided by its own type's rules.
+        /// group, decided by its own type's rules and, when listed as
+        /// content, by the groups it is in as well.
         own_type: Option<GroupTypeFacts>,
         /// The viewer's standing in the item itself, when it is a group.
         own_standing: Standing,
@@ -678,7 +682,11 @@ pub fn combine(a: GroupDecision, b: GroupDecision) -> GroupDecision {
 /// What the groups an item is listed in say about `op` (normalized): Allow
 /// when a governing one grants it, Deny when some govern and none grants,
 /// Ungoverned when none governs.
-pub fn enclosing_decision(facts: &AccessFacts, groups: &[GroupStanding], op: &str) -> GroupDecision {
+pub fn enclosing_decision(
+    facts: &AccessFacts,
+    groups: &[GroupStanding],
+    op: &str,
+) -> GroupDecision {
     let mut governed = false;
     for g in groups.iter().filter(|g| governs(&g.group_type, op)) {
         governed = true;
