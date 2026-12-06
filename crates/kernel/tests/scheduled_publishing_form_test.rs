@@ -963,10 +963,7 @@ fn the_json_item_api_refuses_a_schedule_change_without_the_permission() {
             }),
         )
         .await;
-        assert!(
-            status.is_success(),
-            "{status}: {text}"
-        );
+        assert!(status.is_success(), "{status}: {text}");
         assert_eq!(stored_fields(app, id).await["body"], json!("y"));
         assert_eq!(
             stored_fields(app, id).await["field_publish_on"],
