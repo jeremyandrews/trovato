@@ -10,7 +10,7 @@
 <p>{{ t(s="Still deleted, because their content type does not allow release as anonymous:") }}</p>
 <ul>
     {% for r in release.refusals %}
-    <li>{{ t(s="{name}: {items} items and {comments} comments.", name=r.label, items=r.items, comments=r.comments) }}</li>
+    <li>{{ t(s="{name}: items {items}, comments {comments}.", name=r.label, items=r.items, comments=r.comments) }}</li>
     {% endfor %}
 </ul>
 {% endif %}
