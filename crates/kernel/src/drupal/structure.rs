@@ -63,17 +63,15 @@ fn suffix<'a>(name: &'a str, prefix: &str) -> Option<&'a str> {
 
 /// Build everything. Anything not carried over goes in `report`.
 pub fn build(configs: &Configs, ids: &IdSpace, report: &mut ReportBuilder) -> Structure {
-    let mut out = Structure::default();
-    out.text_formats = text_formats(configs, report);
-    let format_names: BTreeSet<String> = out
-        .text_formats
+    let text_formats = text_formats(configs, report);
+    let format_names: BTreeSet<String> = text_formats
         .iter()
         .map(|f| f.format.clone())
         .chain(built_in().into_iter().map(|f| f.format))
         .collect();
-    out.item_types = item_types(configs, report);
-    out.categories = categories(configs, report);
-    out.roles = roles(configs, ids, &format_names, report);
+    let item_types = item_types(configs, report);
+    let categories = categories(configs, report);
+    let roles = roles(configs, ids, &format_names, report);
     // Drupal config objects the extractor has no Trovato home for yet.
     for (prefix, label) in [
         ("comment.type.", "comment type"),
@@ -90,7 +88,12 @@ pub fn build(configs: &Configs, ids: &IdSpace, report: &mut ReportBuilder) -> St
             report.unmapped("config_unmapped", &reason, name);
         }
     }
-    out
+    Structure {
+        item_types,
+        categories,
+        roles,
+        text_formats,
+    }
 }
 
 fn item_types(configs: &Configs, report: &mut ReportBuilder) -> Vec<ItemType> {

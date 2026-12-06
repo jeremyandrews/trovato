@@ -421,9 +421,7 @@ mod tests {
             blob.extend_from_slice(b"a:1:{i:0;");
         }
         blob.extend_from_slice(b"N;");
-        for _ in 0..200 {
-            blob.push(b'}');
-        }
+        blob.extend(std::iter::repeat_n(b'}', 200));
         assert!(unserialize(&blob).unwrap_err().message.contains("deeply"));
     }
 
