@@ -4738,7 +4738,7 @@ impl ItemService {
     /// background principal so taps, aliases, the search index, embeddings and
     /// caches behave as for a manual delete, then expired past revisions. An
     /// item's current revision is never deleted by this. At most
-    /// [`RETENTION_ROUNDS`] batches of [`RETENTION_BATCH`] items and one batch of
+    /// `RETENTION_ROUNDS` batches of `RETENTION_BATCH` items and one batch of
     /// revisions per call; the cron task runs again.
     ///
     /// # Errors
