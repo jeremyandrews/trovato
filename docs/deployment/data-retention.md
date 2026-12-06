@@ -4,9 +4,10 @@ This page states how long Trovato keeps each kind of personal data, which
 setting changes that, and what deleting an account does to it. It is the
 operator's reference for a privacy notice and for questions about backups.
 
-Every default below is read from the code. A number you change in the
-environment or in the admin screens takes effect on the next cron run, and
-cron runs by itself every five minutes ([INSTALL.md](../../INSTALL.md#cron)).
+Every default below is read from the code. A number you set in the
+environment is read when the server starts, so restart it after a change; a number
+you change in the admin screens is read by cron on its next run. Cron runs by itself
+every five minutes ([INSTALL.md](../../INSTALL.md#cron)).
 
 ## What is kept, for how long
 
@@ -21,8 +22,8 @@ cron runs by itself every five minutes ([INSTALL.md](../../INSTALL.md#cron)).
 | Security audit log | Kernel security events: sign ins, password and role changes, account deletion | 365 days | `SECURITY_AUDIT_RETENTION_DAYS` | The account's id is cleared from its rows. The deletion event itself is kept under a hashed subject. |
 | System log | The site log at `/admin/reports/log`: warnings, errors, sign ins, plugin and config changes | 30 days, and at most 100,000 rows | `SYSTEM_LOG_RETENTION_DAYS` and `SYSTEM_LOG_MAX_ROWS` | Not changed. Rows are not tied to an account by id and age out on their own. |
 | Kernel audit log | Content audit events written by the audit log plugin | 90 days | None. The 90 days is fixed in cron. | Pseudonymized by default, or erased, as the network administrator chooses under Site settings, Plugin audit records after account deletion. |
-| Mail outbox bodies | The text, HTML and attachments of finished messages | 7 days after the message finished | `MAIL_BODY_RETENTION_DAYS` | Messages addressed to the account's email address are deleted. |
-| Mail log | The outbox rows: recipient, subject, status | 90 days after the message finished | `MAIL_LOG_RETENTION_DAYS` | Rows for the account's address are deleted. |
+| Mail outbox bodies | The text, HTML and attachments of finished messages | 7 days after the message finished | `MAIL_BODY_RETENTION_DAYS` | Messages still waiting to be sent to the account's email address are deleted. Finished messages keep their body until the window ends. |
+| Mail log | The outbox rows: recipient, subject, status | 90 days after the message finished | `MAIL_LOG_RETENTION_DAYS` | Rows of messages still waiting are deleted. Finished rows stay until the window ends. |
 | Mail suppression list | Addresses that hard bounced, complained, or an administrator blocked | Until an administrator removes the address | `trovato mail unsuppress` | Kept: it exists to stop further delivery to that address. |
 | Search analytics | Daily counts of searches and terms, with no account id | 90 days | `analytics_retention_days` in the search settings | Nothing to delete: the counts name no account. |
 | AI usage log | Token and cost records per request, with the account id | No automatic expiry | None | The account's rows are deleted. |
@@ -68,12 +69,22 @@ outside what the kernel can delete from.
   backup's copy, which lacks every account deleted since. Before restoring over
   a live database, save its `erased_account` table with your database's own
   dump tool, and load it back after the restore, before you run the command.
+  If the live database is already lost, no copy of the later entries exists:
+  take a separate, frequent dump of only the `erased_account` table (it holds
+  bare ids, so it is small and holds no personal data) and keep it as long as
+  your oldest backup, so a disaster restore still has the ledger.
   Keep `ERASURE_LEDGER_RETENTION_DAYS` longer than the age of your oldest backup.
   The default is 400 days. An id older than that is dropped by cron and cannot
   be replayed.
 - Items and revisions deleted by a retention window are not in the ledger.
-  A restore brings them back until cron runs and finds them expired again,
-  which it does on its next run.
+  A restore brings them back until cron finds them expired again. Each cron run
+  deletes a bounded number of items and past revisions, so a large restore
+  may take several runs to clear.
+
+Replay deletes the restored account together with its content, whether the
+account was originally deleted with its content or an administrator chose to
+reassign it: the ledger holds only the id, and the person's erasure covers
+what the restored database holds under that account.
 
 ## Related
 

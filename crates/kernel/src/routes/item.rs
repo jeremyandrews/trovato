@@ -1981,7 +1981,17 @@ async fn update_item(
     let moves = input.stage_id.is_some_and(|to| to != row_stage);
     // The window is on the item row, so a stage's own edit of a Live item
     // leaves it. Set before the save, so its new revision carries it.
-    if let Some(days) = request.retention()?
+    let requested_retention = request.retention()?;
+    if let Some(days) = requested_retention
+        && stage.is_some_and(|s| s != crate::models::stage::LIVE_STAGE_ID)
+        && let Ok(Some(stored)) = state.items().load(id).await
+        && stored.retention_days != days
+    {
+        return Err(AppError::bad_request(
+            "The retention window can only be changed on the live site, not in a stage.",
+        ));
+    }
+    if let Some(days) = requested_retention
         && stage.is_none_or(|s| s == crate::models::stage::LIVE_STAGE_ID)
     {
         state

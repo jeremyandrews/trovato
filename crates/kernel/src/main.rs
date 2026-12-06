@@ -2258,19 +2258,20 @@ async fn run_user_command(action: UserAction) -> Result<()> {
             let state = AppState::new(&config)
                 .await
                 .context("failed to initialize application state")?;
-            let deleted = services::user_erasure::replay_erasures(
+            println!("Deleting the accounts the ledger lists:");
+            // Each id prints once its deletion has committed, so a failure
+            // partway still shows what was deleted before it.
+            let count = services::user_erasure::replay_erasures(
                 &pool,
                 state.users(),
                 state.session_registry(),
+                |id| println!("  {id}"),
             )
             .await?;
-            if deleted.is_empty() {
+            if count == 0 {
                 println!("No erased account exists in this database.");
             } else {
-                println!("Deleted {} account(s) the ledger lists:", deleted.len());
-                for id in deleted {
-                    println!("  {id}");
-                }
+                println!("Deleted {count} account(s).");
             }
         }
         UserAction::Roles { username } => {

@@ -624,10 +624,12 @@ fn deleting_an_account_writes_the_ledger_and_a_restore_is_erased_again() {
         .await
         .unwrap();
 
-        let deleted = trovato_kernel::services::user_erasure::replay_erasures(
+        let mut deleted = Vec::new();
+        trovato_kernel::services::user_erasure::replay_erasures(
             &app.db,
             app.state.users(),
             app.state.session_registry(),
+            |id| deleted.push(id),
         )
         .await
         .unwrap();
@@ -677,5 +679,83 @@ fn the_ledger_prunes_after_its_window() {
                 .await
                 .unwrap();
         assert_eq!(left, vec![recent], "only the entry past its window goes");
+    });
+}
+
+#[test]
+fn the_expiry_is_read_again_and_a_failed_id_is_left_out_of_the_next_batch() {
+    run_test(async {
+        common::hold_until_cleanup(ENFORCE.lock().await);
+        let app = shared_app().await;
+        let (author, _) = account(app, "retrecheck").await;
+        let now = chrono::Utc::now().timestamp();
+        let id = item_created_at(app, author, "expiring", Some(7), now - 10 * DAY).await;
+
+        let listed = trovato_kernel::models::Item::expired_ids(&app.db, now, 1000, &[])
+            .await
+            .unwrap();
+        assert!(listed.iter().any(|(listed_id, _)| *listed_id == id));
+        let skipped = trovato_kernel::models::Item::expired_ids(&app.db, now, 1000, &[id])
+            .await
+            .unwrap();
+        assert!(
+            skipped.iter().all(|(listed_id, _)| *listed_id != id),
+            "an id named in skip is not listed again"
+        );
+        assert!(
+            trovato_kernel::models::Item::is_expired(&app.db, id, now)
+                .await
+                .unwrap()
+        );
+
+        // An editor clears the window after the batch was chosen.
+        sqlx::query("UPDATE item SET retention_days = NULL WHERE id = $1")
+            .bind(id)
+            .execute(&app.db)
+            .await
+            .unwrap();
+        assert!(
+            !trovato_kernel::models::Item::is_expired(&app.db, id, now)
+                .await
+                .unwrap(),
+            "a cleared window is not expired"
+        );
+        app.state.items().enforce_retention(now).await.unwrap();
+        assert!(exists(app, id).await, "a cleared window keeps the item");
+    });
+}
+
+#[test]
+fn a_ledger_window_too_long_for_a_date_prunes_nothing() {
+    run_test(async {
+        let app = shared_app().await;
+        let id = Uuid::now_v7();
+        let pool = app.db.clone();
+        defer_cleanup(move || async move {
+            let _ = sqlx::query("DELETE FROM erased_account WHERE user_id = $1")
+                .bind(id)
+                .execute(&pool)
+                .await;
+        });
+        sqlx::query("INSERT INTO erased_account (user_id) VALUES ($1)")
+            .bind(id)
+            .execute(&app.db)
+            .await
+            .unwrap();
+        let pruned = trovato_kernel::services::user_erasure::prune_ledger(
+            &app.db,
+            i64::MAX,
+            chrono::Utc::now(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(pruned, 0);
+        let kept: bool =
+            sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM erased_account WHERE user_id = $1)")
+                .bind(id)
+                .fetch_one(&app.db)
+                .await
+                .unwrap();
+        assert!(kept);
     });
 }

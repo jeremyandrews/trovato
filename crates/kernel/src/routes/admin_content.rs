@@ -1246,6 +1246,27 @@ async fn edit_content_submit(
     let moves = input.stage_id.is_some_and(|to| to != row_stage);
     // On the item row, so a stage's own edit of a Live item leaves it. Set
     // before the save, so the new revision carries it.
+    // The window is on the item row, not in a stage: a different one posted
+    // from a stage is refused rather than dropped.
+    let off_live = stage.is_some_and(|s| s != crate::models::stage::LIVE_STAGE_ID);
+    if off_live
+        && let Some(days) = publishing.retention
+        && days != item.retention_days
+    {
+        return render_content_form(
+            &state,
+            &session,
+            &user_ctx,
+            &content_type,
+            Some(&item),
+            Some(&posted),
+            &[crate::form::ValidationError::field(
+                super::item_form::RETENTION_FIELD,
+                "The retention window can only be changed on the live site, not in a stage.",
+            )],
+        )
+        .await;
+    }
     if let Some(days) = publishing.retention
         && stage.is_none_or(|s| s == crate::models::stage::LIVE_STAGE_ID)
         && let Err(e) = state.items().set_retention(item_id, days, &user_ctx).await

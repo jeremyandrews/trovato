@@ -581,7 +581,17 @@ pub async fn record_erasure(conn: &mut sqlx::PgConnection, id: uuid::Uuid) -> an
     Ok(())
 }
 
+/// Ledger entries one pruning statement removes at most, so a backlog is
+/// worked off in small committed steps rather than one transaction.
+const PRUNE_BATCH: i64 = 1000;
+
+/// Ledger entries read at once by [`replay_erasures`].
+const REPLAY_BATCH: i64 = 200;
+
 /// Drop ledger entries erased more than `days` before `now`. Returns how many.
+/// Deletes in batches, each committed, so a backlog larger than one cron
+/// timeout still shrinks tick by tick. A window too long to name a date
+/// (nothing is that old) prunes nothing.
 ///
 /// # Errors
 ///
@@ -591,39 +601,64 @@ pub async fn prune_ledger(
     days: i64,
     now: chrono::DateTime<chrono::Utc>,
 ) -> anyhow::Result<u64> {
-    let cutoff = now - chrono::Duration::days(days);
-    let result = sqlx::query("DELETE FROM erased_account WHERE erased_at < $1")
+    let Some(cutoff) = chrono::Duration::try_days(days).and_then(|d| now.checked_sub_signed(d))
+    else {
+        return Ok(0);
+    };
+    let mut total = 0;
+    loop {
+        let result = sqlx::query(
+            "DELETE FROM erased_account WHERE user_id IN \
+             (SELECT user_id FROM erased_account WHERE erased_at < $1 LIMIT $2)",
+        )
         .bind(cutoff)
+        .bind(PRUNE_BATCH)
         .execute(pool)
         .await?;
-    Ok(result.rows_affected())
+        total += result.rows_affected();
+        if (result.rows_affected() as i64) < PRUNE_BATCH {
+            return Ok(total);
+        }
+    }
 }
 
 /// Erase again every ledger account that exists in the database, as after a
 /// restore from a backup taken before the account was deleted. Each goes
-/// through the ordinary account deletion. Returns the ids deleted.
+/// through the ordinary account deletion. `deleted` is called with each id
+/// once its deletion has committed, so a caller can report progress even when
+/// a later account fails. Returns how many were deleted.
 ///
 /// # Errors
 ///
 /// Fails on the first account whose deletion fails; the ones before it stay
-/// deleted and a second run continues with the rest.
+/// deleted (and were reported) and a second run continues with the rest.
 pub async fn replay_erasures(
     pool: &sqlx::PgPool,
     users: &super::user::UserService,
     sessions: &super::session_registry::SessionRegistry,
-) -> anyhow::Result<Vec<uuid::Uuid>> {
-    let ids: Vec<uuid::Uuid> = sqlx::query_scalar(
-        "SELECT e.user_id FROM erased_account e JOIN users u ON u.id = e.user_id \
-         ORDER BY e.erased_at, e.user_id",
-    )
-    .fetch_all(pool)
-    .await?;
+    mut deleted: impl FnMut(uuid::Uuid),
+) -> anyhow::Result<usize> {
     let actor = crate::tap::UserContext::background();
-    let mut deleted = Vec::new();
-    for id in ids {
-        if users.delete(id, &actor, sessions).await? {
-            deleted.push(id);
+    let mut count = 0;
+    let mut after = uuid::Uuid::nil();
+    loop {
+        let ids: Vec<uuid::Uuid> = sqlx::query_scalar(
+            "SELECT e.user_id FROM erased_account e JOIN users u ON u.id = e.user_id \
+             WHERE e.user_id > $1 ORDER BY e.user_id LIMIT $2",
+        )
+        .bind(after)
+        .bind(REPLAY_BATCH)
+        .fetch_all(pool)
+        .await?;
+        let Some(last) = ids.last().copied() else {
+            return Ok(count);
+        };
+        for id in ids {
+            if users.delete(id, &actor, sessions).await? {
+                count += 1;
+                deleted(id);
+            }
         }
+        after = last;
     }
-    Ok(deleted)
 }

@@ -757,31 +757,57 @@ impl Item {
         Ok(result.rows_affected() > 0)
     }
 
-    /// Ids of items whose retention window has passed at `now` (a Unix
-    /// timestamp), oldest expiry first, at most `limit`. An item with no
+    /// Whether `id` is still past its retention window at `now`: read again
+    /// just before a delete, so an edit that cleared or extended the window
+    /// since the batch was selected keeps the item.
+    pub async fn is_expired(pool: &PgPool, id: Uuid, now: i64) -> Result<bool> {
+        let expired: Option<bool> = sqlx::query_scalar(
+            "SELECT retention_days IS NOT NULL \
+                    AND created + retention_days::bigint * 86400 <= $2 \
+             FROM item WHERE id = $1",
+        )
+        .bind(id)
+        .bind(now)
+        .fetch_optional(pool)
+        .await
+        .context("failed to recheck the item's expiry")?;
+        Ok(expired.unwrap_or(false))
+    }
+
+    /// `(id, tenant id)` of items whose retention window has passed at `now`
+    /// (a Unix timestamp), oldest expiry first, at most `limit`, leaving out
+    /// the ids in `skip` (ones this run could not delete). An item with no
     /// `retention_days` is never listed. Reads the partial index on the expiry.
-    pub async fn expired_ids(pool: &PgPool, now: i64, limit: i64) -> Result<Vec<Uuid>> {
-        sqlx::query_scalar(
-            "SELECT id FROM item \
+    pub async fn expired_ids(
+        pool: &PgPool,
+        now: i64,
+        limit: i64,
+        skip: &[Uuid],
+    ) -> Result<Vec<(Uuid, Uuid)>> {
+        sqlx::query_as(
+            "SELECT id, tenant_id FROM item \
              WHERE retention_days IS NOT NULL \
                AND created + retention_days::bigint * 86400 <= $1 \
+               AND id <> ALL($3) \
              ORDER BY created + retention_days::bigint * 86400, id \
              LIMIT $2",
         )
         .bind(now)
         .bind(limit)
+        .bind(skip)
         .fetch_all(pool)
         .await
         .context("failed to find expired items")
     }
 
     /// `(item id, revision id)` of past revisions whose own retention window
-    /// has passed at `now`, at most `limit`. A revision that is its item's
+    /// has passed at `now`, at most `limit`, leaving out `skip`. A revision that is its item's
     /// current one, or a stage's pending one, is never listed.
     pub async fn expired_revisions(
         pool: &PgPool,
         now: i64,
         limit: i64,
+        skip: &[Uuid],
     ) -> Result<Vec<(Uuid, Uuid)>> {
         sqlx::query_as(
             "SELECT r.item_id, r.id FROM item_revision r \
@@ -790,11 +816,13 @@ impl Item {
                AND r.created + r.retention_days::bigint * 86400 <= $1 \
                AND r.id IS DISTINCT FROM i.current_revision_id \
                AND NOT EXISTS (SELECT 1 FROM stage_item_revision s WHERE s.revision_id = r.id) \
+               AND r.id <> ALL($3) \
              ORDER BY r.created + r.retention_days::bigint * 86400, r.id \
              LIMIT $2",
         )
         .bind(now)
         .bind(limit)
+        .bind(skip)
         .fetch_all(pool)
         .await
         .context("failed to find expired revisions")

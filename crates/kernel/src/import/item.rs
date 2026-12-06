@@ -306,7 +306,9 @@ pub(crate) async fn import_item(run: &mut Run<'_>, r: ItemRecord) -> Result<Outc
     let log_default;
     sqlx::query(
         "INSERT INTO item_revision (id, item_id, author_id, title, status, fields, created, log, \
-         tenant_id) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+         tenant_id, retention_days) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, \
+                 (SELECT retention_days FROM item WHERE id = $2))",
     )
     .bind(revision_id)
     .bind(r.id)
@@ -430,8 +432,8 @@ async fn import_pending_revision(
     };
     sqlx::query(
         "INSERT INTO item_revision (id, item_id, author_id, title, status, fields, created, log, \
-         tenant_id, stage_id) \
-         SELECT $1, $2, $3, $4, $5, $6, $7, $8, tenant_id, $9 FROM item WHERE id = $2",
+         tenant_id, stage_id, retention_days) \
+         SELECT $1, $2, $3, $4, $5, $6, $7, $8, tenant_id, $9, retention_days FROM item WHERE id = $2",
     )
     .bind(revision_id)
     .bind(stored.id)

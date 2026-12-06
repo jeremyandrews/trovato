@@ -4738,7 +4738,7 @@ impl ItemService {
     /// background principal so taps, aliases, the search index, embeddings and
     /// caches behave as for a manual delete, then expired past revisions. An
     /// item's current revision is never deleted by this. At most
-    /// `RETENTION_ROUNDS` batches of `RETENTION_BATCH` items and one batch of
+    /// `RETENTION_ROUNDS` batches of `RETENTION_BATCH` items and as many batches of
     /// revisions per call; the cron task runs again.
     ///
     /// # Errors
@@ -4748,40 +4748,71 @@ impl ItemService {
     pub async fn enforce_retention(&self, now: i64) -> Result<RetentionOutcome> {
         let background = UserContext::background();
         let mut outcome = RetentionOutcome::default();
-        // A few batches a run, stopping early when one deletes nothing, so an
-        // item that cannot be deleted does not hold the rest back.
+        // A few batches a run. What could not be deleted is left out of the
+        // next batch, so an item that cannot be deleted does not hold the
+        // rest back.
+        let mut failed: Vec<Uuid> = Vec::new();
         for _ in 0..RETENTION_ROUNDS {
-            let ids = Item::expired_ids(&self.inner.pool, now, RETENTION_BATCH).await?;
-            let before = outcome.items;
-            for id in &ids {
-                match self.delete(*id, &background).await {
-                    Ok(true) => outcome.items += 1,
-                    Ok(false) => {}
-                    Err(error) => warn!(item_id = %id, %error, "retention: item not deleted"),
-                }
-            }
-            if outcome.items == before {
+            let batch = Item::expired_ids(&self.inner.pool, now, RETENTION_BATCH, &failed).await?;
+            if batch.is_empty() {
                 break;
             }
-        }
-        for (item_id, revision_id) in
-            Item::expired_revisions(&self.inner.pool, now, RETENTION_BATCH).await?
-        {
-            match Item::delete_revision(&self.inner.pool, item_id, revision_id).await {
-                Ok(true) => {
-                    outcome.revisions += 1;
-                    self.invalidate(item_id);
-                    self.audit(
-                        "delete_revision",
-                        item_id,
-                        Some(&background),
-                        serde_json::json!({ "revision_id": revision_id, "reason": "retention" }),
-                    )
-                    .await;
+            for (id, tenant) in batch {
+                // Read the expiry again: an edit since the batch was chosen
+                // may have cleared or extended the window.
+                match Item::is_expired(&self.inner.pool, id, now).await {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        failed.push(id);
+                        continue;
+                    }
+                    Err(error) => {
+                        warn!(item_id = %id, %error, "retention: item not rechecked");
+                        failed.push(id);
+                        continue;
+                    }
                 }
-                Ok(false) => {}
-                Err(error) => {
-                    warn!(%item_id, %revision_id, %error, "retention: revision not deleted");
+                // In the item's own blog, so what the delete takes with it
+                // (menu links by path) stays that blog's.
+                let blog = Some(tenant).filter(|t| *t != crate::models::tenant::DEFAULT_TENANT_ID);
+                let deleted =
+                    crate::tenant_scope::for_job(blog, self.delete(id, &background)).await;
+                match deleted {
+                    Ok(true) => outcome.items += 1,
+                    Ok(false) => failed.push(id),
+                    Err(error) => {
+                        warn!(item_id = %id, %error, "retention: item not deleted");
+                        failed.push(id);
+                    }
+                }
+            }
+        }
+        let mut failed_revisions: Vec<Uuid> = Vec::new();
+        for _ in 0..RETENTION_ROUNDS {
+            let batch =
+                Item::expired_revisions(&self.inner.pool, now, RETENTION_BATCH, &failed_revisions)
+                    .await?;
+            if batch.is_empty() {
+                break;
+            }
+            for (item_id, revision_id) in batch {
+                match Item::delete_revision(&self.inner.pool, item_id, revision_id).await {
+                    Ok(true) => {
+                        outcome.revisions += 1;
+                        self.invalidate(item_id);
+                        self.audit(
+                            "delete_revision",
+                            item_id,
+                            Some(&background),
+                            serde_json::json!({ "revision_id": revision_id, "reason": "retention" }),
+                        )
+                        .await;
+                    }
+                    Ok(false) => failed_revisions.push(revision_id),
+                    Err(error) => {
+                        warn!(%item_id, %revision_id, %error, "retention: revision not deleted");
+                        failed_revisions.push(revision_id);
+                    }
                 }
             }
         }
