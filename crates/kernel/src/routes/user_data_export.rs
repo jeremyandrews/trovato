@@ -44,9 +44,6 @@ pub async fn export_my_data(State(state): State<AppState>, session: Session) -> 
         return response;
     }
 
-    let Ok(mut conn) = state.db().acquire().await else {
-        return super::helpers::render_server_error("Failed to read account content.");
-    };
     let Ok(mut body) = tempfile::tempfile() else {
         return super::helpers::render_server_error("Failed to prepare the JSON download.");
     };
@@ -56,10 +53,18 @@ pub async fn export_my_data(State(state): State<AppState>, session: Session) -> 
         dispatcher: state.tap_dispatcher(),
         services: state.tap_services(),
     };
+    // Plugins answer before a connection is taken, so a slow one never holds
+    // a pooled connection.
+    let plugins = Box::pin(crate::services::data_export::plugin_data(&context, user.id)).await;
+    let Ok(mut conn) = state.db().acquire().await else {
+        return super::helpers::render_server_error("Failed to read account content.");
+    };
     if let Err(e) = crate::services::data_export::write_document(
         &mut conn,
         state.session_registry(),
-        &context,
+        &base_url,
+        plugins,
+        &Default::default(),
         &user,
         &mut body,
     )

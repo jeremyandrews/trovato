@@ -64,14 +64,32 @@ fn render(value: &Value, default_format: &str) -> String {
 type OwnedFiles = std::collections::HashMap<Uuid, (String, String)>;
 
 /// Shape one authored item as an ActivityStreams 2.0 object.
-fn item_object(row: &Value, base: &str, profile: &str, files: &OwnedFiles) -> Value {
+///
+/// An attachment is a file the item references in the `file_reference` index
+/// that the archive actually holds: `files` is the owner's uploads and
+/// `unavailable` the ones whose bytes could not be read into the archive.
+fn item_object(
+    row: &Value,
+    base: &str,
+    profile: &str,
+    files: &OwnedFiles,
+    unavailable: &std::collections::HashSet<Uuid>,
+) -> Value {
     let id = row["id"].as_str().unwrap_or_default();
     let title = row["title"].as_str().unwrap_or_default();
     let fields = &row["fields"];
-    let text = fields.to_string();
-    let mut attachments: Vec<_> = files
+    let mut referenced: Vec<Uuid> = row["file_ids"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|v| v.as_str()?.parse().ok())
+        .filter(|file| !unavailable.contains(file))
+        .collect();
+    referenced.sort();
+    referenced.dedup();
+    let mut attachments: Vec<_> = referenced
         .iter()
-        .filter(|(file, _)| text.contains(&file.to_string()))
+        .filter_map(|file| files.get(file).map(|owned| (file, owned)))
         .map(|(file, (name, mime))| {
             let kind = if mime.starts_with("image/") {
                 "Image"
@@ -83,15 +101,20 @@ fn item_object(row: &Value, base: &str, profile: &str, files: &OwnedFiles) -> Va
         .collect();
     attachments.sort_by_key(|a| a["url"].as_str().map(str::to_owned));
     let mut object = json!({
-        "type": if title.is_empty() { "Note" } else { "Article" },
+        "type": if row["has_title"].as_bool().unwrap_or(true) { "Article" } else { "Note" },
         "id": format!("{base}/item/{id}"),
         "attributedTo": profile,
         "published": stamp(row, "created"),
         "updated": stamp(row, "changed"),
-        "content": fields.get("body").map(|b| render(b, "plain_text")).unwrap_or_default(),
+        "content": fields
+            .get("body")
+            .or_else(|| fields.get("field_body"))
+            .map(|b| render(b, "plain_text"))
+            .unwrap_or_default(),
         "mediaType": "text/html",
         "trovato:id": id,
         "trovato:type": row["type"],
+        "trovato:revision_id": row["current_revision_id"],
         "trovato:status": row["status"],
         "trovato:language": row["language"],
         "trovato:fields": fields,
@@ -133,16 +156,16 @@ fn comment_object(row: &Value, base: &str, profile: &str) -> Value {
     object
 }
 
+/// What the plugins answered: data by plugin name, and the plugins that failed.
+pub(crate) type PluginData = (serde_json::Map<String, Value>, Vec<Value>);
+
 /// Ask every plugin that implements `tap_user_export` for the account's data.
 ///
 /// Each answer lands under its own plugin's name, whatever name the answer
 /// claims, so one plugin cannot overwrite another's key. A plugin that fails,
 /// or answers with something that is not a list of data sets, is named in the
 /// second value instead and the export carries on.
-pub(crate) async fn plugin_data(
-    context: &ExportContext<'_>,
-    user_id: Uuid,
-) -> (serde_json::Map<String, Value>, Vec<Value>) {
+pub(crate) async fn plugin_data(context: &ExportContext<'_>, user_id: Uuid) -> PluginData {
     use crate::tap::DispatchOutcome;
     let input = json!({"user_id": user_id.to_string()}).to_string();
     let mut data = serde_json::Map::new();
@@ -192,7 +215,9 @@ pub(crate) async fn plugin_data(
 pub(crate) async fn write_document(
     conn: &mut sqlx::PgConnection,
     sessions: &SessionRegistry,
-    context: &ExportContext<'_>,
+    base_url: &str,
+    plugins: PluginData,
+    unavailable: &std::collections::HashSet<Uuid>,
     user: &User,
     out: &mut (impl Write + Send),
 ) -> Result<()> {
@@ -214,8 +239,8 @@ pub(crate) async fn write_document(
             })
         })
         .collect();
-    let (plugins, plugin_errors) = Box::pin(plugin_data(context, user.id)).await;
-    let base = context.base_url.trim_end_matches('/');
+    let (plugins, plugin_errors) = plugins;
+    let base = base_url.trim_end_matches('/');
     let profile = format!("{base}/user/{}", user.id);
     let files: OwnedFiles = sqlx::query_as::<_, (Uuid, String, String)>(
         "SELECT id,filename,filemime FROM file_managed WHERE owner_id=$1 AND ($2::uuid IS NULL OR tenant_id=$2)",
@@ -260,7 +285,7 @@ pub(crate) async fn write_document(
     for (field, query) in [
         (
             "items",
-            "SELECT to_jsonb(entry) FROM (SELECT id,type,title,status,created,changed,language,fields FROM item WHERE author_id=$1 AND ($2::uuid IS NULL OR tenant_id=$2) ORDER BY created DESC,id) entry",
+            "SELECT to_jsonb(entry) FROM (SELECT id,current_revision_id,type,title,status,created,changed,language,fields,COALESCE((SELECT t.has_title FROM item_type t WHERE t.type=item.type),true) AS has_title,COALESCE((SELECT jsonb_agg(r.file_id) FROM file_reference r WHERE r.item_id=item.id),'[]'::jsonb) AS file_ids FROM item WHERE author_id=$1 AND ($2::uuid IS NULL OR tenant_id=$2) ORDER BY created DESC,id) entry",
         ),
         (
             "comments",
@@ -279,7 +304,7 @@ pub(crate) async fn write_document(
             }
             let row = row?;
             let object = if field == "items" {
-                item_object(&row, base, &profile, &files)
+                item_object(&row, base, &profile, &files, unavailable)
             } else {
                 comment_object(&row, base, &profile)
             };
@@ -513,15 +538,12 @@ impl ArchiveWorker {
         conn: &mut sqlx::PgConnection,
         user: &User,
     ) -> Result<(std::fs::File, i64)> {
-        let file = tempfile::tempfile()?;
-        let mut zip = ZipWriter::new(file);
         let deflate = SimpleFileOptions::default()
             .large_file(true)
             .compression_method(CompressionMethod::Deflated);
         let stored = SimpleFileOptions::default()
             .large_file(true)
             .compression_method(CompressionMethod::Stored);
-        zip.start_file("export.json", deflate)?;
         let address = crate::tenant_scope::tenant().and_then(|id| self.domains.address_of(id));
         let base = crate::tenant_scope::base_url_for(&self.site_url, address.as_deref());
         let context = ExportContext {
@@ -529,22 +551,16 @@ impl ArchiveWorker {
             dispatcher: &self.dispatcher,
             services: &self.tap_services,
         };
-        Box::pin(write_document(
-            &mut *conn,
-            &self.sessions,
-            &context,
-            user,
-            &mut zip,
-        ))
-        .await?;
+        let plugins = Box::pin(plugin_data(&context, user.id)).await;
+        // The uploads go into the archive first, so the document can link
+        // only to files it really holds.
         let mut rows=sqlx::query_as::<_,(Uuid,String,String,String,i64)>(
             "SELECT id,filename,uri,filemime,filesize FROM file_managed WHERE owner_id=$1 AND ($2::uuid
              IS NULL OR tenant_id=$2) ORDER BY id",
         ).bind(user.id).bind(crate::tenant_scope::tenant()).fetch(&mut *conn);
-        let document = zip.finish_into_readable()?;
         let mut zip = ZipWriter::new(tempfile::tempfile()?);
         let mut manifest = tempfile::tempfile()?;
-        let mut missing = 0;
+        let mut unavailable = std::collections::HashSet::new();
         while let Some(row) = rows.next().await {
             let (id, name, uri, mime, size) = row?;
             let path = archive_path(id, &name);
@@ -573,11 +589,26 @@ impl ArchiveWorker {
             }
             if entry["path"].is_null() {
                 entry["missing"] = json!(true);
-                missing += 1;
+                unavailable.insert(id);
             }
             serde_json::to_writer(&mut manifest, &entry)?;
             manifest.write_all(b"\n")?;
         }
+        drop(rows);
+        let missing = unavailable.len() as i64;
+        let mut document = ZipWriter::new(tempfile::tempfile()?);
+        document.start_file("export.json", deflate)?;
+        Box::pin(write_document(
+            &mut *conn,
+            &self.sessions,
+            &base,
+            plugins,
+            &unavailable,
+            user,
+            &mut document,
+        ))
+        .await?;
+        let document = document.finish_into_readable()?;
         let cap = self.part_max.max(1) as u64;
         // Final assembly copies every stored upload. Run that disk I/O off
         // the async executor so serving requests continues during a large job.

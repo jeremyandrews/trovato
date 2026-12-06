@@ -6,11 +6,13 @@ dependencies = []
 default_enabled = false
 
 [taps]
-implements = ["tap_menu", "tap_perm", "tap_api"]
+implements = ["tap_menu", "tap_perm", "tap_api", "tap_user_export"]
 weight = 0
 
 [capabilities]
-host_interfaces = ["logging", "variables"]
+host_interfaces = ["logging", "variables", "db"]
+db_tables = ["external_identity"]
+raw_sql = true
 
 [migrations]
 files = ["migrations/001_external_identity.sql"]

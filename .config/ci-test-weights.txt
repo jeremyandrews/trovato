@@ -251,7 +251,7 @@ trovato-kernel::plugin_permissions_test 3.8
 trovato-kernel::plugin_query_test 3.6
 trovato-kernel::plugin_queue_v2_test 61.5
 trovato-kernel::plugin_surfaces_test 0.2
-trovato-kernel::plugin_test 27.4
+trovato-kernel::plugin_test 13.2
 trovato-kernel::plugin_view_render_test 1.3
 trovato-kernel::plugin_write_seam_test 6.2
 trovato-kernel::promote_test 3.8
@@ -308,7 +308,6 @@ trovato-kernel::site_operations_test 5.5
 trovato-kernel::site_queries_test 5.5
 trovato-kernel::site_url_ip_test 3.6
 trovato-kernel::sitemap_test 3.4
-trovato-kernel::slots_test 21.1
 trovato-kernel::smtp_config_source_test 9.0
 trovato-kernel::spam_moderation_test 2.0
 trovato-kernel::sqlx_listener_test 0.1
