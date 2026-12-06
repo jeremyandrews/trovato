@@ -6831,7 +6831,7 @@ dependencies = [
 
 [[package]]
 name = "trovato-kernel"
-version = "0.106.0"
+version = "0.107.0"
 dependencies = [
  "ammonia",
  "anyhow",
@@ -6927,7 +6927,7 @@ dependencies = [
 
 [[package]]
 name = "trovato-sdk"
-version = "0.106.0"
+version = "0.107.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -6937,7 +6937,7 @@ dependencies = [
 
 [[package]]
 name = "trovato-sdk-macros"
-version = "0.106.0"
+version = "0.107.0"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -6946,7 +6946,7 @@ dependencies = [
 
 [[package]]
 name = "trovato-search-index"
-version = "0.106.0"
+version = "0.107.0"
 dependencies = [
  "anyhow",
  "convert_case 0.6.0",
