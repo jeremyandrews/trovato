@@ -93,6 +93,14 @@ pub fn ensure_reserved_paths_unclaimed(menus: &[MenuDefinition]) -> anyhow::Resu
 struct SitemapRow {
     id: uuid::Uuid,
     changed: i64,
+}
+
+/// A sitemap candidate with its type, so a type with no standalone page can
+/// be left out.
+#[derive(sqlx::FromRow)]
+struct SitemapCandidate {
+    id: uuid::Uuid,
+    changed: i64,
     #[sqlx(rename = "type")]
     item_type: String,
 }
@@ -162,11 +170,11 @@ fn sitemap_items_sql(group: Option<&str>) -> String {
     let tenant = crate::tenant_scope::sql_filter("tenant_id");
     match group {
         None => format!(
-            "SELECT id, changed FROM item WHERE status = 1 AND stage_id = $1{tenant} \
+            "SELECT id, changed, type FROM item WHERE status = 1 AND stage_id = $1{tenant} \
              ORDER BY changed DESC"
         ),
         Some(g) => format!(
-            "SELECT id, changed FROM item WHERE status = 1 AND stage_id = $1{tenant} AND {g} \
+            "SELECT id, changed, type FROM item WHERE status = 1 AND stage_id = $1{tenant} AND {g} \
              ORDER BY changed DESC"
         ),
     }
@@ -211,11 +219,17 @@ pub async fn sitemap_item_rows_in_chunks(
         .map(|p| p.to_sql());
     // A fixed statement and the group predicate, whose names the query
     // builder escaped: no request input reaches the text.
-    let rows =
-        sqlx::query_as::<_, SitemapRow>(sqlx::AssertSqlSafe(sitemap_items_sql(group.as_deref())))
-            .bind(LIVE_STAGE_ID)
-            .fetch_all(state.db())
-            .await?;
+    let rows = sqlx::query_as::<_, SitemapCandidate>(sqlx::AssertSqlSafe(sitemap_items_sql(
+        group.as_deref(),
+    )))
+    .bind(LIVE_STAGE_ID)
+    .fetch_all(state.db())
+    .await?;
+    // A type with no standalone page is not an address to list (B306).
+    let rows: Vec<SitemapCandidate> = rows
+        .into_iter()
+        .filter(|r| state.content_types().has_page(&r.item_type))
+        .collect();
     if anonymous.is_admin() || anonymous.has_permission("access content") {
         return Ok(rows.into_iter().map(|r| (r.id, r.changed)).collect());
     }
@@ -261,11 +275,6 @@ async fn sitemap_xml(State(state): State<AppState>) -> Response {
                 .into_response();
         }
     };
-    // A type with no standalone page is not an address to list (B306).
-    let items: Vec<SitemapRow> = items
-        .into_iter()
-        .filter(|row| state.content_types().has_page(&row.item_type))
-        .collect();
 
     // Bulk-load URL aliases for item sources so we can emit friendly URLs.
     // The blog's own aliases only (hosted tenancy part 5): another blog's
@@ -464,11 +473,11 @@ mod tests {
     fn without_group_rules_the_sitemap_query_is_unchanged() {
         assert_eq!(
             sitemap_items_sql(None),
-            "SELECT id, changed FROM item WHERE status = 1 AND stage_id = $1 ORDER BY changed DESC"
+            "SELECT id, changed, type FROM item WHERE status = 1 AND stage_id = $1 ORDER BY changed DESC"
         );
         assert_eq!(
             sitemap_items_sql(Some("(G)")),
-            "SELECT id, changed FROM item WHERE status = 1 AND stage_id = $1 AND (G) ORDER BY changed DESC"
+            "SELECT id, changed, type FROM item WHERE status = 1 AND stage_id = $1 AND (G) ORDER BY changed DESC"
         );
     }
 
