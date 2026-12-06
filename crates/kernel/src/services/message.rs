@@ -206,7 +206,7 @@ impl MessageTransport for PluginMessageTransport {
             .breaker
             .call(|| async {
                 match self.call(&input).await? {
-                    MessageSendResponse::Accepted { reference } => Ok(Ok(Delivered {
+                    MessageSendResponse::Accepted { reference, .. } => Ok(Ok(Delivered {
                         provider: self.sender_name(),
                         reference,
                     })),
@@ -428,7 +428,7 @@ impl MessageService {
         self.transport.is_some()
     }
 
-    /// The providers' circuit breaker state, for `/metrics` and `/health`.
+    /// The providers' circuit breaker state, for the health report.
     pub fn breaker_state(&self) -> Option<&'static str> {
         self.transport.as_ref().and_then(|t| t.breaker_state())
     }
@@ -479,18 +479,23 @@ impl MessageService {
         let storage = |e: sqlx::Error| MessageError::Storage(e.to_string());
 
         let mut tx = self.pool.begin().await.map_err(storage)?;
-        // One queue write per blog at a time, until commit.
-        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
-            .bind(format!("message_outbox:{tenant}"))
-            .execute(&mut *tx)
-            .await
-            .map_err(storage)?;
+        // One queue write per blog at a time, until commit; with both caps
+        // off there is nothing to serialise.
+        if self.config.daily_limit > 0 || self.config.recipient_hourly_limit > 0 {
+            sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+                .bind(format!("message_outbox:{tenant}"))
+                .execute(&mut *tx)
+                .await
+                .map_err(storage)?;
+        }
         if self.config.daily_limit > 0 {
             let today: i64 = sqlx::query_scalar(
-                "SELECT count(*) FROM message_outbox
-                 WHERE tenant_id = $1 AND created_at > now() - interval '24 hours'",
+                "SELECT count(*) FROM (SELECT 1 FROM message_outbox
+                 WHERE tenant_id = $1 AND created_at > now() - interval '24 hours'
+                 LIMIT $2) c",
             )
             .bind(tenant)
+            .bind(self.config.daily_limit)
             .fetch_one(&mut *tx)
             .await
             .map_err(storage)?;
@@ -505,12 +510,14 @@ impl MessageService {
         }
         if self.config.recipient_hourly_limit > 0 {
             let recent: i64 = sqlx::query_scalar(
-                "SELECT count(*) FROM message_outbox
+                "SELECT count(*) FROM (SELECT 1 FROM message_outbox
                  WHERE tenant_id = $1 AND recipient = $2
-                   AND created_at > now() - interval '1 hour'",
+                   AND created_at > now() - interval '1 hour'
+                 LIMIT $3) c",
             )
             .bind(tenant)
             .bind(&recipient)
+            .bind(self.config.recipient_hourly_limit)
             .fetch_one(&mut *tx)
             .await
             .map_err(storage)?;
@@ -1002,12 +1009,16 @@ mod tests {
     fn answers_parse_and_unknown_results_are_errors() {
         assert_eq!(
             parse_response(r#"{"result":"accepted"}"#).unwrap(),
-            MessageSendResponse::Accepted { reference: None }
+            MessageSendResponse::Accepted {
+                reference: None,
+                message: None
+            }
         );
         assert_eq!(
             parse_response(r#"{"result":"accepted","reference":"SM1"}"#).unwrap(),
             MessageSendResponse::Accepted {
-                reference: Some("SM1".into())
+                reference: Some("SM1".into()),
+                message: None
             }
         );
         assert!(parse_response(r#"{"result":"temporary","message":"m"}"#).is_ok());

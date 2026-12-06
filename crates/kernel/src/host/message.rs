@@ -22,6 +22,13 @@ use crate::models::DEFAULT_TENANT_ID;
 use crate::plugin::{PluginState, WasmtimeExt};
 use trovato_sdk::host_errors;
 
+/// The longest recipient string read from a guest: far above any E.164 number.
+const MAX_TO_BYTES: i32 = 256;
+/// The longest body read from a guest: 1600 characters at four bytes each.
+const MAX_BODY_BYTES: i32 = 6400;
+/// The smallest id buffer: `msg-` and the 19 digits of an `i64`.
+const MIN_ID_BUF: i32 = 24;
+
 /// Register the message host function.
 ///
 /// # Errors
@@ -47,6 +54,23 @@ pub fn register_message_functions(linker: &mut Linker<PluginState>) -> Result<()
                     let Some(wasmtime::Extern::Memory(memory)) = caller.get_export("memory") else {
                         return host_errors::ERR_MEMORY_MISSING;
                     };
+                    // Bound the guest slices before copying them, and check the id's
+                    // destination before queueing: once the row is written a failure
+                    // here would invite a retry that queues a second billable message.
+                    if !(0..=MAX_TO_BYTES).contains(&to_len) {
+                        return host_errors::ERR_MESSAGE_INVALID_RECIPIENT;
+                    }
+                    if !(0..=MAX_BODY_BYTES).contains(&body_len) {
+                        return host_errors::ERR_MESSAGE_INVALID_BODY;
+                    }
+                    let out_fits = out_ptr >= 0
+                        && out_max_len >= MIN_ID_BUF
+                        && (out_ptr as usize)
+                            .checked_add(out_max_len as usize)
+                            .is_some_and(|end| end <= memory.data_size(&caller));
+                    if !out_fits {
+                        return host_errors::ERR_PARAM2_OR_OUTPUT;
+                    }
                     let Ok(to) = read_string_from_memory(&memory, &caller, to_ptr, to_len) else {
                         return host_errors::ERR_PARAM1_READ;
                     };

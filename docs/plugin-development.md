@@ -2076,7 +2076,7 @@ pub fn tap_slot_message_send(request: MessageSendRequest) -> MessageSendResponse
     // request.to is E.164, request.body is plain text of at most 1600
     // characters, request.message_id is stable across retries (deduplicate on
     // it if the vendor can), request.sender is the operator's sender id.
-    MessageSendResponse::Accepted { reference: None }
+    MessageSendResponse::Accepted { reference: None, message: None }
 }
 ```
 
@@ -2101,7 +2101,7 @@ retries, and delivery is not reported back. A refusal is one of
 `ERR_MESSAGE_INVALID_BODY`, `ERR_MESSAGE_DAILY_LIMIT` or
 `ERR_MESSAGE_RECIPIENT_LIMIT` ([plugin-error-codes.md](plugin-error-codes.md));
 nothing is queued, and a retry loop on a refusal only fills the log. A provider
-plugin must not declare `message`. The number and the body go to the vendor the
+plugin must not declare `message`. A recipient over 256 bytes or a body over 6400 bytes is refused before it is read, and the id buffer must hold 24 bytes (`msg-` and up to 19 digits) and lie inside the plugin's memory, checked before anything is queued. The number and the body go to the vendor the
 operator chose.
 
 ---

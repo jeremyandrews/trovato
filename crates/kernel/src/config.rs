@@ -710,11 +710,17 @@ impl Default for MessageConfig {
 impl MessageConfig {
     /// Resolve from `lookup`, with the documented defaults.
     pub(crate) fn from_lookup(lookup: Lookup<'_>) -> Self {
-        let count = |name: &str, default: i64| parse_or(lookup, name, default).max(0);
+        // A negative cap is a typo, not an opt-out (zero is the documented one):
+        // it falls back to the default rather than disabling the cap.
+        let count = |name: &str, default: i64| {
+            let v = parse_or(lookup, name, default);
+            if v < 0 { default } else { v }
+        };
         Self {
             daily_limit: count("MESSAGE_DAILY_LIMIT", 200),
             recipient_hourly_limit: count("MESSAGE_RECIPIENT_HOURLY_LIMIT", 5),
-            max_attempts: parse_positive_or(lookup, "MESSAGE_MAX_ATTEMPTS", 12) as i32,
+            max_attempts: i32::try_from(parse_positive_or(lookup, "MESSAGE_MAX_ATTEMPTS", 12))
+                .unwrap_or(12),
             sender: lookup("MESSAGE_SENDER")
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty() && !s.chars().any(char::is_control)),
@@ -1320,7 +1326,16 @@ mod config_tests {
         ])
         .message;
         assert_eq!(c.daily_limit, 0);
-        assert_eq!(c.recipient_hourly_limit, 0, "a negative limit is none");
+        assert_eq!(
+            c.recipient_hourly_limit, 5,
+            "a negative limit is the default"
+        );
+        assert_eq!(
+            with_db(&[("MESSAGE_MAX_ATTEMPTS", "2147483648")])
+                .message
+                .max_attempts,
+            12
+        );
         assert_eq!(c.sender.as_deref(), Some("MyBlog"));
         assert_eq!(with_db(&[("MESSAGE_SENDER", "a\nb")]).message.sender, None);
     }

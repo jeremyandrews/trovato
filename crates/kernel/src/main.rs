@@ -2844,18 +2844,33 @@ async fn run_message_command(action: MessageAction) -> Result<()> {
             let transport = chosen.then(|| {
                 std::sync::Arc::new(BuiltinMessageTransport) as std::sync::Arc<dyn MessageTransport>
             });
-            let service = MessageService::new(pool, transport, config.message.clone());
+            let service = MessageService::new(pool.clone(), transport, config.message.clone());
             let id = service
                 .queue(models::DEFAULT_TENANT_ID, &to, &body, "cli")
                 .await
                 .map_err(|e| anyhow::anyhow!("{e}"))?;
             let via: Vec<String> = providers.iter().map(slots::Provider::label).collect();
             println!(
-                "Queued {} for {}. The server sends it through {}.",
+                "Queued {} for {}. A running server sends it, using the providers this \
+                 command's SLOT_MESSAGE_SEND names ({}); the server must have the same setting.",
                 service.message_id(id),
                 to.trim(),
                 via.join(", ")
             );
+            // The queue only checks that a provider is named; say when a named
+            // plugin is not enabled here, so the row would wait.
+            let enabled = plugin::status::get_enabled_names(&pool)
+                .await
+                .unwrap_or_default();
+            for p in providers {
+                if let slots::Provider::Plugin(name) = p
+                    && !enabled.contains(name)
+                {
+                    eprintln!(
+                        "Warning: plugin {name} is not enabled, so it cannot send this message."
+                    );
+                }
+            }
         }
     }
     Ok(())

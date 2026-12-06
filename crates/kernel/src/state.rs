@@ -788,6 +788,7 @@ impl AppState {
             let tap_install_dispatcher = tap_dispatcher.clone();
             let tap_install_limiter = rate_limiter.clone();
             let tap_install_email = email.clone();
+            let tap_install_message = message.clone();
             let tap_install_http_allow = plugin_http_allow.clone();
             tokio::spawn(async move {
                 let http = crate::host::http::build_outbound_client();
@@ -833,6 +834,7 @@ impl AppState {
                     if let Some(ref email) = tap_install_email {
                         install_services = install_services.with_email(email.clone());
                     }
+                    install_services = install_services.with_message(tap_install_message.clone());
                     install_services.set_item_service(&items);
                     install_services.set_gather_service(&gather);
                     let install_state =
@@ -2479,6 +2481,15 @@ impl AppState {
         {
             circuit_breakers.push((
                 "email_smtp".to_string(),
+                CircuitBreakerHealth {
+                    state: state.to_string(),
+                },
+            ));
+        }
+
+        if let Some(state) = self.inner.message.breaker_state() {
+            circuit_breakers.push((
+                "message_send".to_string(),
                 CircuitBreakerHealth {
                     state: state.to_string(),
                 },

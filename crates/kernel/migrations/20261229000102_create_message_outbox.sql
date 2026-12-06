@@ -41,3 +41,10 @@ CREATE INDEX message_outbox_due
 CREATE INDEX message_outbox_tenant_created ON message_outbox (tenant_id, created_at);
 CREATE INDEX message_outbox_recipient_created
     ON message_outbox (tenant_id, recipient, created_at);
+
+-- Retention finds finished rows by age: one index per query, so a pass with
+-- nothing eligible reads the index, not the table.
+CREATE INDEX message_outbox_finished ON message_outbox (finished_at)
+    WHERE finished_at IS NOT NULL;
+CREATE INDEX message_outbox_body_unpurged ON message_outbox (finished_at)
+    WHERE finished_at IS NOT NULL AND body_purged_at IS NULL;

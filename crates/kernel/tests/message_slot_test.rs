@@ -563,7 +563,7 @@ fn an_ambiguous_failure_is_retried_from_the_top_and_never_falls_over() {
         let app = shared_app().await;
         let db = &app.db;
         let mock = twilio_backend(db).await;
-        // A 200 that is not a Twilio answer is not certain, nor is a dead port:
+        // A dead port is not a certain refusal:
         // the message may have been taken. Point at a port nothing listens on.
         let dead = {
             let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -588,6 +588,61 @@ fn an_ambiguous_failure_is_retried_from_the_top_and_never_falls_over() {
         assert_eq!(r.status, "queued");
         assert!(r.wait > 0.0);
         assert!(mock.seen().is_empty());
+    });
+}
+
+#[test]
+fn an_ambiguous_chain_row_resumes_from_the_first_provider_when_due_again() {
+    run_test(async {
+        let app = shared_app().await;
+        let db = &app.db;
+        let tenant = blog(db).await;
+        let first = Scripted::new("plugin:first", Err(TransportError::temporary("unsure")));
+        let second = Scripted::accepting("plugin:second");
+        let chain = ChainMessageTransport::new(vec![
+            Arc::clone(&first) as Arc<dyn MessageTransport>,
+            Arc::clone(&second) as Arc<dyn MessageTransport>,
+        ]);
+        let svc = service(db, Some(Arc::new(chain)), config(200, 50));
+        let worker = MessageWorker::new(&svc, DrainScope::Tenant(tenant));
+        let id = svc.queue(tenant, &number(), "Top", "cli").await.unwrap();
+        assert_eq!(worker.drain().await.unwrap().retried, 1);
+        assert_eq!((first.calls(), second.calls()), (1, 0));
+        // Due again, and the first provider now refuses for certain: the
+        // attempt starts at the first provider, then falls over to the second.
+        *first.answer.lock().unwrap() = Err(TransportError::temporary_not_accepted("no"));
+        sqlx::query("UPDATE message_outbox SET next_attempt_at = now() WHERE id = $1")
+            .bind(id)
+            .execute(db)
+            .await
+            .unwrap();
+        assert_eq!(worker.drain().await.unwrap().sent, 1);
+        assert_eq!((first.calls(), second.calls()), (2, 1));
+        let r = row(db, id).await;
+        assert_eq!(r.status, "sent");
+        assert_eq!(r.sent_via.as_deref(), Some("plugin:second"));
+    });
+}
+
+#[test]
+fn a_gateway_timeout_may_have_reached_twilio_so_it_never_falls_over() {
+    run_test(async {
+        let app = shared_app().await;
+        let db = &app.db;
+        let mock = twilio_backend(db).await;
+        mock.answer_with(504, "");
+        let tenant = blog(db).await;
+        let second = Scripted::accepting("plugin:second");
+        let chain = ChainMessageTransport::new(vec![
+            twilio_transport(db) as Arc<dyn MessageTransport>,
+            Arc::clone(&second) as Arc<dyn MessageTransport>,
+        ]);
+        let svc = service(db, Some(Arc::new(chain)), config(200, 50));
+        let worker = MessageWorker::new(&svc, DrainScope::Tenant(tenant));
+        let id = svc.queue(tenant, &number(), "Slow", "cli").await.unwrap();
+        assert_eq!(worker.drain().await.unwrap().retried, 1);
+        assert_eq!(second.calls(), 0, "a 504 is not a certain refusal");
+        assert_eq!(row(db, id).await.status, "queued");
     });
 }
 
@@ -905,6 +960,25 @@ fn a_plugin_with_the_interface_queues_a_message_and_gets_its_id() {
         )
         .await;
         assert_eq!(out["code"], -120, "{out}");
+        let n: i64 = sqlx::query_scalar("SELECT count(*) FROM message_outbox WHERE recipient = $1")
+            .bind(&to)
+            .fetch_one(db)
+            .await
+            .unwrap();
+        assert_eq!(n, 0);
+
+        // A body no valid message could have is refused before it is copied
+        // or queued.
+        let big = "x".repeat(7000);
+        let to = number();
+        let out = fixture_send(
+            &dispatcher,
+            background_services(db, &dispatcher).with_message(Arc::clone(&svc)),
+            &to,
+            &big,
+        )
+        .await;
+        assert_eq!(out["code"], -122, "{out}");
         let n: i64 = sqlx::query_scalar("SELECT count(*) FROM message_outbox WHERE recipient = $1")
             .bind(&to)
             .fetch_one(db)

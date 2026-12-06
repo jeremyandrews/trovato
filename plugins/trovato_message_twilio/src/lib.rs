@@ -23,7 +23,8 @@
 //! The answer follows the slot contract. `temporary` means the message was
 //! **not accepted** (Twilio answered and refused it, or nothing was sent), so
 //! the kernel may offer it to the next provider. When the HTTP call itself
-//! fails, or a 2xx answer cannot be read as one, the message may have reached
+//! fails, or a gateway times out (504, which can fire after Twilio took the
+//! message), the message may have reached
 //! Twilio, so the plugin returns an unreadable answer: the kernel counts it as a
 //! failure, retries later from the top of the chain and does not fall over, so
 //! one attempt never reaches two providers.
@@ -131,7 +132,10 @@ pub fn map_response(status: u16, body: &str) -> MessageSendResponse {
             .ok()
             .and_then(|m| m.sid)
             .filter(|s| !s.is_empty());
-        return MessageSendResponse::Accepted { reference };
+        return MessageSendResponse::Accepted {
+            reference,
+            message: None,
+        };
     }
     let answer: Option<TwilioError> = serde_json::from_str(body).ok();
     let code = answer.as_ref().and_then(|a| a.code);
@@ -190,6 +194,10 @@ fn send(request: &MessageSendRequest) -> Result<MessageSendResponse, String> {
         .header("Authorization", basic_auth(&sid, &token))
         .timeout(20_000);
     match host::http_request(&http) {
+        // A gateway timeout may be generated after Twilio took the message.
+        Ok(response) if response.status == 504 => {
+            Err("HTTP 504: the gateway timed out, the outcome is unknown".to_string())
+        }
         Ok(response) => Ok(map_response(response.status, &response.body)),
         // The request may have reached Twilio before the failure, so the
         // message may have been taken: not a certain refusal.
@@ -277,12 +285,16 @@ mod tests {
         assert_eq!(
             map_response(201, r#"{"sid":"SM123","status":"queued"}"#),
             MessageSendResponse::Accepted {
-                reference: Some("SM123".into())
+                reference: Some("SM123".into()),
+                message: None
             }
         );
         assert_eq!(
             map_response(200, "not json"),
-            MessageSendResponse::Accepted { reference: None }
+            MessageSendResponse::Accepted {
+                reference: None,
+                message: None
+            }
         );
     }
 

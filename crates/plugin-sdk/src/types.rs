@@ -929,6 +929,9 @@ pub enum MessageSendResponse {
         /// The provider's own id for the message, kept on the queued row.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reference: Option<String>,
+        /// An optional note from the provider, ignored by the kernel.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message: Option<String>,
     },
     /// Not accepted, and trying again later may work.
     Temporary {

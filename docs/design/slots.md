@@ -171,7 +171,7 @@ with "no message provider configured" and nothing is queued.
 retries, so a provider can deduplicate), `to` (E.164), `body` (plain text, at
 most 1600 characters, the common concatenated SMS ceiling) and `sender` (the
 operator's sender id, `MESSAGE_SENDER`, optional). The response is
-`{"result":"accepted","reference":...}` (the reference is the provider's own id,
+`{"result":"accepted","reference":...,"message":...}` (the reference is the provider's own id and the message a note the kernel ignores,
 optional), `{"result":"temporary","message":...}` (certain the message was not
 accepted) or `{"result":"permanent","message":...}`. Anything else (a trap, a
 timeout, unreadable output) is ambiguous, as for mail.
