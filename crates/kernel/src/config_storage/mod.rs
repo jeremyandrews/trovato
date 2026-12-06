@@ -115,11 +115,9 @@ pub fn is_secret_variable_key(storage: &dyn ConfigStorage, key: &str) -> bool {
     };
     match storage.plugins().and_then(|plugins| plugins.info(plugin)) {
         // The manifest is at hand: what it says is final, declared or not.
-        Some(info) => info
-            .config
-            .settings
-            .get(setting)
-            .is_some_and(|decl| decl.kind() == Some(crate::plugin::SettingType::Secret)),
+        Some(info) => info.config.settings.setting(setting).is_some_and(|decl| {
+            matches!(decl.kind, crate::settings_schema::FieldKind::Secret { .. })
+        }),
         // No manifest to read: fall back on the name.
         None => plugin_config::looks_like_credential(setting),
     }
@@ -940,7 +938,7 @@ mod tests {
         let storage = storage_with_one_plugin(
             "name = \"demo\"\ndescription = \"d\"\nversion = \"1.0.0\"\n\
              [config.settings.endpoint]\nlabel = \"Endpoint\"\ntype = \"secret\"\n\
-             [config.settings.greeting]\nlabel = \"Greeting\"\ntype = \"string\"\n",
+             [config.settings.greeting]\nlabel = \"Greeting\"\ntype = \"text\"\n",
         );
         assert!(is_secret_variable_key(&storage, "plugin.demo.endpoint"));
         assert!(!is_secret_variable_key(&storage, "plugin.demo.greeting"));

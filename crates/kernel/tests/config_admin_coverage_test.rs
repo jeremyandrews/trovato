@@ -417,7 +417,7 @@ fn every_stock_plugin_declaring_settings_has_a_working_screen() {
         let discovered = PluginRuntime::discover_plugins(app.state.plugins_dirs()).await;
         let declaring: Vec<&String> = discovered
             .iter()
-            .filter(|(_, (info, _))| !info.config.settings.is_empty())
+            .filter(|(_, (info, _))| info.config.declares_settings())
             .map(|(name, _)| name)
             .collect();
         assert!(

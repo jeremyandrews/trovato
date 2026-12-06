@@ -14,23 +14,23 @@
 //! whether one is set; submitting it empty keeps the stored value, and a
 //! "Clear" checkbox removes it. See [`crate::plugin::PluginSettingDecl`].
 
-use std::collections::HashMap;
-
 use super::flash;
 use axum::extract::{Path, State};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use axum::{Form, Router};
 use serde::Serialize;
+use serde_json::{Map, Value};
 use tower_sessions::Session;
 
-use crate::config_storage::plugin_config;
 use crate::content::submission::PostedForm;
 use crate::form::{FormElement, ValidationError};
 use crate::models::{SiteConfig, User};
+use crate::plugin::PluginInfo;
 use crate::plugin::runtime::PluginRuntime;
 use crate::plugin::status::{self, STATUS_DISABLED, STATUS_ENABLED};
-use crate::plugin::{PluginInfo, PluginSettingDecl, SettingType};
+use crate::settings_schema::form::{build_form, form_errors, posted_values, values_from_post};
+use crate::settings_schema::{FieldKind, SettingsSchema, ValidationContext};
 use crate::state::AppState;
 
 use super::admin_form;
@@ -397,11 +397,6 @@ fn setting_key(plugin: &str, name: &str) -> String {
     format!("plugin.{plugin}.{name}")
 }
 
-/// The posted field name of a `secret` setting's "Clear" checkbox.
-fn clear_field_name(name: &str) -> String {
-    format!("{name}__clear")
-}
-
 /// `name`'s running plugin, only when it is enabled on this server and
 /// declares at least one setting; `None` either way is the screen's 404, and
 /// the listing shows its "Settings" link on exactly the same answer.
@@ -418,198 +413,112 @@ fn enabled_plugin_with_settings(
     state
         .plugin_runtime()
         .get_plugin(name)
-        .filter(|p| !p.info.config.settings.is_empty())
+        .filter(|p| p.info.config.declares_settings())
 }
 
-/// The stored value of every setting `settings` declares, keyed by its own
-/// name (not the namespaced `site_config` key), in one query.
+/// A stored value as its setting's kind reads it. `host::variables_set`
+/// stores every value as a JSON string, so a `"true"` or `"5"` a plugin wrote
+/// is read as the boolean or number it says; a value this screen wrote is
+/// already one.
+fn coerce_stored(kind: &FieldKind, value: &Value) -> Value {
+    let Value::String(text) = value else {
+        return value.clone();
+    };
+    let parsed = match kind {
+        FieldKind::Boolean => text.trim().parse::<bool>().ok().map(Value::from),
+        FieldKind::Integer { .. } | FieldKind::Duration { .. } => {
+            text.trim().parse::<i64>().ok().map(Value::from)
+        }
+        FieldKind::Number { .. } => text
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .and_then(serde_json::Number::from_f64)
+            .map(Value::Number),
+        _ => None,
+    };
+    parsed.unwrap_or_else(|| value.clone())
+}
+
+/// What is stored for the declared settings only, by setting name, in one
+/// query for those names and no others.
 ///
 /// A failed read is returned as an error rather than an empty map: an empty
 /// map reads as "nothing stored", which would show a secret as unset and let
-/// a Clear submission report success without actually deleting anything.
-async fn load_setting_values(
+/// a Clear submission report success without deleting anything.
+async fn load_stored(
     pool: &sqlx::PgPool,
     plugin: &str,
-    settings: &std::collections::BTreeMap<String, PluginSettingDecl>,
-) -> anyhow::Result<HashMap<String, serde_json::Value>> {
-    let keys: Vec<String> = settings
-        .keys()
-        .map(|name| setting_key(plugin, name))
+    schema: &SettingsSchema,
+) -> anyhow::Result<Map<String, Value>> {
+    let keys: Vec<String> = schema
+        .settings()
+        .iter()
+        .map(|s| setting_key(plugin, &s.name))
         .collect();
     let key_refs: Vec<&str> = keys.iter().map(String::as_str).collect();
     let stored = SiteConfig::get_many(pool, &key_refs).await?;
-    Ok(settings
-        .keys()
-        .filter_map(|name| {
+    Ok(schema
+        .settings()
+        .iter()
+        .filter_map(|s| {
             stored
-                .get(&setting_key(plugin, name))
-                .map(|value| (name.clone(), value.clone()))
+                .get(&setting_key(plugin, &s.name))
+                .map(|v| (s.name.clone(), coerce_stored(&s.kind, v)))
         })
         .collect())
 }
 
-/// A stored boolean. `host::variables_set` stores every value as a JSON string,
-/// so `"true"` and `"false"` read the same as the JSON booleans this screen
-/// writes.
-fn stored_bool(value: Option<&serde_json::Value>) -> Option<bool> {
-    match value? {
-        serde_json::Value::Bool(b) => Some(*b),
-        serde_json::Value::String(s) => s.trim().parse().ok(),
-        _ => None,
-    }
+/// The stored values read leniently: what the form shows and what a save is
+/// compared with.
+fn read_current(
+    plugin: &str,
+    schema: &SettingsSchema,
+    stored: &Map<String, Value>,
+) -> Map<String, Value> {
+    schema.read(
+        &Value::Object(stored.clone()),
+        &ValidationContext::default(),
+        &format!("plugin {plugin}"),
+    )
 }
 
-/// A stored whole number, from a JSON number or a numeric JSON string (see
-/// [`stored_bool`]).
-fn stored_i64(value: Option<&serde_json::Value>) -> Option<i64> {
-    match value? {
-        serde_json::Value::Number(n) => n.as_i64(),
-        serde_json::Value::String(s) => s.trim().parse().ok(),
-        _ => None,
-    }
-}
-
-/// A `bool` setting's effective value: what is stored, or the manifest's
-/// `default` when nothing is, or `false` when neither says. The GET form and
-/// the save comparison both call this, so a setting whose default is `true`
-/// and has never been saved reads the same both places: checked on the form,
-/// and "on" for the purpose of noticing a submission that unchecks it.
-fn effective_bool(value: Option<&serde_json::Value>, decl: &PluginSettingDecl) -> bool {
-    stored_bool(value)
-        .or_else(|| decl.default.as_ref().and_then(|d| d.as_bool()))
-        .unwrap_or(false)
-}
-
-/// What one setting's field shows: `stored` is this plugin's settings by
-/// name (as [`load_setting_values`] returns), `posted` is `Some` only when
-/// redisplaying a submission that failed validation.
-///
-/// A `secret` setting ignores `posted` even then: its "set" status always
-/// reflects what is stored, because nothing was saved, and its password
-/// input is always left blank so a typed secret is never echoed back into
-/// the page.
-fn build_setting_element(
-    name: &str,
-    decl: &PluginSettingDecl,
-    stored: &HashMap<String, serde_json::Value>,
-    posted: Option<&PostedForm>,
-) -> FormElement {
-    let value = stored.get(name);
-    let element = match decl.kind() {
-        Some(SettingType::Bool) => {
-            let checked = match posted {
-                Some(p) => p.contains(name),
-                None => effective_bool(value, decl),
-            };
-            FormElement::checkbox().default_value(checked)
-        }
-        Some(SettingType::Integer) => {
-            let text = match posted {
-                Some(p) => p.get(name).unwrap_or_default().to_string(),
-                None => stored_i64(value)
-                    .or_else(|| decl.default.as_ref().and_then(|d| d.as_integer()))
-                    .map(|n| n.to_string())
-                    .unwrap_or_default(),
-            };
-            let mut el = FormElement::input("number").default_value(text);
-            if let Some(min) = decl.min {
-                el = el.attribute("min", min.to_string());
-            }
-            if let Some(max) = decl.max {
-                el = el.attribute("max", max.to_string());
-            }
-            el
-        }
-        Some(SettingType::Text) => {
-            let text = match posted {
-                Some(p) => p.get(name).unwrap_or_default().to_string(),
-                None => value
-                    .and_then(|v| v.as_str())
-                    .or_else(|| decl.default.as_ref().and_then(|d| d.as_str()))
-                    .unwrap_or_default()
-                    .to_string(),
-            };
-            FormElement::textarea(6).default_value(text)
-        }
-        Some(SettingType::Secret) => {
-            let set = !plugin_config::is_empty_secret(value);
-            let status = if set {
-                "Currently set."
-            } else {
-                "Not currently set."
-            };
-            FormElement::fieldset()
-                .child(
-                    format!("{name}__status"),
-                    FormElement::markup(format!(r#"<p class="description">{status}</p>"#)),
-                )
-                .child(name, {
-                    let mut password = FormElement::password()
-                        .title("New value")
-                        .description("Leave blank to keep the current value.");
-                    if let Some(max_length) = decl.effective_max_length() {
-                        password = password.attribute("maxlength", max_length.to_string());
-                    }
-                    password
-                })
-                .child(
-                    clear_field_name(name),
-                    FormElement::checkbox()
-                        .title("Clear")
-                        .description("Remove the stored value."),
-                )
-        }
-        // "string" and any other value `kind()` has already refused at
-        // manifest parse; only `string` reaches here in practice.
-        None | Some(SettingType::String) => {
-            let text = match posted {
-                Some(p) => p.get(name).unwrap_or_default().to_string(),
-                None => value
-                    .and_then(|v| v.as_str())
-                    .or_else(|| decl.default.as_ref().and_then(|d| d.as_str()))
-                    .unwrap_or_default()
-                    .to_string(),
-            };
-            let mut el = FormElement::textfield().default_value(text);
-            if let Some(max_length) = decl.effective_max_length() {
-                el = el.attribute("maxlength", max_length.to_string());
-            }
-            el
-        }
-    };
-    let element = element.title(decl.label.clone());
-    match &decl.help {
-        Some(help) => element.description(help.clone()),
-        None => element,
-    }
-}
-
-/// Build the settings form for `plugin`'s declared settings.
-fn settings_form(plugin: &str, info: &PluginInfo, values: &SettingsDisplay) -> crate::form::Form {
-    let mut form = crate::form::Form::new(settings_form_id(plugin))
-        .action(format!("/admin/plugins/{plugin}/settings"));
-    for (weight, (name, decl)) in info.config.settings.iter().enumerate() {
-        let element =
-            build_setting_element(name, decl, &values.stored, values.posted).weight(weight as i32);
-        form = form.element(name.clone(), element);
+/// The settings form: the declared settings drawn by the shared schema, the
+/// plugin's summary sentence, and the submit button.
+fn settings_form(
+    plugin: &str,
+    info: &PluginInfo,
+    values: &Map<String, Value>,
+) -> crate::form::Form {
+    let mut form = build_form(
+        &info.config.settings,
+        values,
+        &ValidationContext::default(),
+        &settings_form_id(plugin),
+        &format!("/admin/plugins/{plugin}/settings"),
+    );
+    if let Some(summary) = &info.config.settings_summary {
+        form = form.element(
+            "settings_summary",
+            FormElement::markup(format!(
+                r#"<p class="form-item__description">{}</p>"#,
+                crate::routes::helpers::html_escape(summary)
+            ))
+            .weight(999),
+        );
     }
     form.element("op", FormElement::submit("Save settings").weight(1000))
 }
 
-/// What [`build_setting_element`] needs for every declared setting at once.
-struct SettingsDisplay<'a> {
-    stored: HashMap<String, serde_json::Value>,
-    posted: Option<&'a PostedForm>,
-}
-
-/// Render the settings screen: the form, with `errors` beside it.
+/// Render the settings screen: the form showing `values`, with `errors`
+/// beside it.
 async fn render_settings(
     state: &AppState,
     session: &Session,
     user: &User,
     plugin: &str,
     info: &PluginInfo,
-    values: &SettingsDisplay<'_>,
+    values: &Map<String, Value>,
     errors: &[ValidationError],
 ) -> Response {
     let form = settings_form(plugin, info, values);
@@ -647,7 +556,7 @@ async fn plugin_settings_form(
         return render_not_found();
     };
     let info = &compiled.info;
-    let stored = match load_setting_values(state.db(), &name, &info.config.settings).await {
+    let stored = match load_stored(state.db(), &name, &info.config.settings).await {
         Ok(stored) => stored,
         Err(e) => {
             tracing::error!(error = %e, plugin = %name, "failed to read plugin settings");
@@ -656,63 +565,8 @@ async fn plugin_settings_form(
             );
         }
     };
-    let values = SettingsDisplay {
-        stored,
-        posted: None,
-    };
-    render_settings(&state, &session, &user, &name, info, &values, &[]).await
-}
-
-/// Check what was posted for `info`'s declared settings: each `string`,
-/// `text` and `secret` against its `max_length`, each `integer` as a whole
-/// number inside its `min`/`max`. An undeclared posted field is never looked
-/// at, because this walks the declarations, not the post body.
-fn validate_settings(info: &PluginInfo, posted: &PostedForm) -> Vec<ValidationError> {
-    let mut errors = Vec::new();
-    for (name, decl) in &info.config.settings {
-        match decl.kind() {
-            Some(SettingType::Integer) => {
-                let raw = posted.get(name).unwrap_or_default().trim();
-                if raw.is_empty() {
-                    continue;
-                }
-                match raw.parse::<i64>() {
-                    Ok(n) => {
-                        if decl.min.is_some_and(|min| n < min)
-                            || decl.max.is_some_and(|max| n > max)
-                        {
-                            errors.push(ValidationError::field(
-                                name.clone(),
-                                format!(
-                                    "{} must be a whole number between {} and {}.",
-                                    decl.label,
-                                    decl.min.map(|m| m.to_string()).unwrap_or_default(),
-                                    decl.max.map(|m| m.to_string()).unwrap_or_default()
-                                ),
-                            ));
-                        }
-                    }
-                    Err(_) => errors.push(ValidationError::field(
-                        name.clone(),
-                        format!("{} must be a whole number.", decl.label),
-                    )),
-                }
-            }
-            Some(SettingType::String | SettingType::Text | SettingType::Secret) => {
-                let raw = posted.get(name).unwrap_or_default();
-                if let Some(limit) = decl.effective_max_length()
-                    && raw.chars().count() > limit as usize
-                {
-                    errors.push(ValidationError::field(
-                        name.clone(),
-                        format!("{} must be at most {limit} characters.", decl.label),
-                    ));
-                }
-            }
-            Some(SettingType::Bool) | None => {}
-        }
-    }
-    errors
+    let current = read_current(&name, &info.config.settings, &stored);
+    render_settings(&state, &session, &user, &name, info, &current, &[]).await
 }
 
 /// What [`save_settings`] did.
@@ -725,8 +579,8 @@ struct SaveOutcome {
     wrote: bool,
 }
 
-/// Save the submission: only the keys `info` declares, by their declared
-/// type.
+/// Save `new`, the validated values: a value is written when it differs from
+/// what is stored, a setting left without a value has its row removed.
 ///
 /// Every write runs on one transaction, committed only once every declared
 /// setting has been written: a submission that changes several settings at
@@ -734,108 +588,44 @@ struct SaveOutcome {
 /// nor let the audit log name a change that a later write in the same
 /// submission then failed to make.
 ///
-/// A `bool` with no stored row is written even when the submission leaves it
-/// at the form's default: `host::variables_get` answers a missing row with
-/// the plugin's own fallback and never reads the manifest's `default`, so the
-/// value the administrator saw has to be stored for the plugin to read it.
+/// A value no row holds is written even when it equals what the form showed
+/// (a boolean left at its default): `host::variables_get` answers a missing
+/// row with the plugin's own fallback and never reads the manifest's
+/// default, so the value the administrator saw has to be stored for the
+/// plugin to read it.
 async fn save_settings(
     pool: &sqlx::PgPool,
     plugin: &str,
-    info: &PluginInfo,
-    posted: &PostedForm,
-    stored: &HashMap<String, serde_json::Value>,
+    schema: &SettingsSchema,
+    new: &Map<String, Value>,
+    stored: &Map<String, Value>,
+    current: &Map<String, Value>,
 ) -> anyhow::Result<SaveOutcome> {
     use crate::models::tenant::DEFAULT_TENANT_ID;
     let mut changed = Vec::new();
     let mut written = Vec::new();
-    // One pass over the post body, so each setting looks its value up in a
-    // map rather than scanning every posted pair.
-    let mut index: HashMap<&str, &str> = HashMap::new();
-    for (k, v) in &posted.0 {
-        index.entry(k.as_str()).or_insert(v.as_str());
-    }
     let mut tx = pool.begin().await?;
-    for (name, decl) in &info.config.settings {
+    for setting in schema.settings() {
+        let name = &setting.name;
         let full_key = setting_key(plugin, name);
-        match decl.kind() {
-            Some(SettingType::Bool) => {
-                let new = index.contains_key(name.as_str());
-                let old = effective_bool(stored.get(name), decl);
-                if new != old || !stored.contains_key(name) {
-                    SiteConfig::set_in(
-                        &mut *tx,
-                        &full_key,
-                        serde_json::json!(new),
-                        DEFAULT_TENANT_ID,
-                    )
-                    .await?;
+        match new.get(name) {
+            Some(value) => {
+                if stored.get(name) != Some(value) {
+                    SiteConfig::set_in(&mut *tx, &full_key, value.clone(), DEFAULT_TENANT_ID)
+                        .await?;
                     written.push(full_key);
-                    if new != old {
-                        changed.push(name.clone());
-                    }
+                }
+                if current.get(name) != Some(value) {
+                    changed.push(name.clone());
                 }
             }
-            Some(SettingType::Integer) => {
-                let raw = index.get(name.as_str()).copied().unwrap_or_default().trim();
-                if raw.is_empty() {
-                    if stored.contains_key(name) {
-                        SiteConfig::delete_in(&mut *tx, &full_key).await?;
-                        written.push(full_key);
-                        changed.push(name.clone());
-                    }
-                } else if let Ok(n) = raw.parse::<i64>()
-                    && stored_i64(stored.get(name)) != Some(n)
-                {
-                    SiteConfig::set_in(
-                        &mut *tx,
-                        &full_key,
-                        serde_json::json!(n),
-                        DEFAULT_TENANT_ID,
-                    )
-                    .await?;
+            None => {
+                if stored.contains_key(name) {
+                    SiteConfig::delete_in(&mut *tx, &full_key).await?;
                     written.push(full_key);
                     changed.push(name.clone());
                 }
             }
-            Some(SettingType::String | SettingType::Text) => {
-                let raw = index.get(name.as_str()).copied().unwrap_or_default();
-                if stored.get(name).and_then(|v| v.as_str()) != Some(raw) {
-                    SiteConfig::set_in(
-                        &mut *tx,
-                        &full_key,
-                        serde_json::json!(raw),
-                        DEFAULT_TENANT_ID,
-                    )
-                    .await?;
-                    written.push(full_key);
-                    changed.push(name.clone());
-                }
-            }
-            Some(SettingType::Secret) => {
-                let clear = index.contains_key(clear_field_name(name).as_str());
-                let raw = index.get(name.as_str()).copied().unwrap_or_default();
-                if clear {
-                    if stored.contains_key(name) {
-                        SiteConfig::delete_in(&mut *tx, &full_key).await?;
-                        written.push(full_key);
-                        changed.push(name.clone());
-                    }
-                } else if !raw.is_empty() && stored.get(name).and_then(|v| v.as_str()) != Some(raw)
-                {
-                    SiteConfig::set_in(
-                        &mut *tx,
-                        &full_key,
-                        serde_json::json!(raw),
-                        DEFAULT_TENANT_ID,
-                    )
-                    .await?;
-                    written.push(full_key);
-                    changed.push(name.clone());
-                }
-                // Posted empty with no Clear, or the value already stored:
-                // nothing to do.
-            }
-            None => {}
         }
     }
     tx.commit().await?;
@@ -869,7 +659,8 @@ async fn plugin_settings_submit(
         return render_not_found();
     };
     let info = &compiled.info;
-    let stored = match load_setting_values(state.db(), &name, &info.config.settings).await {
+    let schema = &info.config.settings;
+    let stored = match load_stored(state.db(), &name, schema).await {
         Ok(stored) => stored,
         Err(e) => {
             tracing::error!(error = %e, plugin = %name, "failed to read plugin settings");
@@ -878,23 +669,25 @@ async fn plugin_settings_submit(
             );
         }
     };
-    let errors = validate_settings(info, &posted);
+    let current = read_current(&name, schema, &stored);
+    let (new, errors) =
+        match values_from_post(schema, &posted, &current, &ValidationContext::default()) {
+            Ok(new) => (new, Vec::new()),
+            Err(errors) => (Map::new(), form_errors(&errors)),
+        };
     let form_id = settings_form_id(&name);
     let form_state = match admin_form::check(&state, &session, &user, &posted, &form_id, errors)
         .await
     {
         Ok(form_state) => form_state,
         Err(Ok(errors)) => {
-            let values = SettingsDisplay {
-                stored,
-                posted: Some(&posted),
-            };
-            return render_settings(&state, &session, &user, &name, info, &values, &errors).await;
+            let shown = posted_values(schema, &posted, &current);
+            return render_settings(&state, &session, &user, &name, info, &shown, &errors).await;
         }
         Err(Err(response)) => return response,
     };
 
-    let outcome = match save_settings(state.db(), &name, info, &posted, &stored).await {
+    let outcome = match save_settings(state.db(), &name, schema, &new, &stored, &current).await {
         Ok(outcome) => outcome,
         Err(e) => {
             tracing::error!(error = %e, plugin = %name, "failed to save plugin settings");
@@ -937,94 +730,31 @@ async fn plugin_settings_submit(
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
-    use std::path::Path as FsPath;
-
-    fn info(settings: &str) -> PluginInfo {
-        PluginInfo::parse_str(
-            &format!("name = \"demo\"\ndescription = \"d\"\nversion = \"1.0.0\"\n{settings}"),
-            FsPath::new("demo.info.toml"),
-        )
-        .expect("manifest parses")
-    }
-
-    fn posted(pairs: &[(&str, &str)]) -> PostedForm {
-        PostedForm(
-            pairs
-                .iter()
-                .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
-                .collect(),
-        )
-    }
-
-    fn errored(errors: &[ValidationError]) -> Vec<String> {
-        errors.iter().map(|e| format!("{e:?}")).collect()
-    }
-
-    /// Each declared type is checked on the server by its own rule, and a
-    /// field that is not declared is never looked at.
-    #[test]
-    fn validation_follows_the_declared_type() {
-        let info = info(
-            "[config.settings.count]\nlabel = \"Count\"\ntype = \"integer\"\nmin = 1\nmax = 10\n\
-             [config.settings.name]\nlabel = \"Name\"\ntype = \"string\"\nmax_length = 5\n\
-             [config.settings.notes]\nlabel = \"Notes\"\ntype = \"text\"\nmax_length = 8\n\
-             [config.settings.token]\nlabel = \"Token\"\ntype = \"secret\"\nmax_length = 4\n\
-             [config.settings.flag]\nlabel = \"Flag\"\ntype = \"bool\"\n",
-        );
-        let ok = posted(&[
-            ("count", "10"),
-            ("name", "abcde"),
-            ("notes", "12345678"),
-            ("token", "abcd"),
-            ("undeclared", "anything at all, however long"),
-        ]);
-        assert!(validate_settings(&info, &ok).is_empty());
-        for (field, value) in [
-            ("count", "0"),
-            ("count", "11"),
-            ("count", "ten"),
-            ("count", "1.5"),
-            ("name", "abcdef"),
-            ("notes", "123456789"),
-            ("token", "abcde"),
-        ] {
-            let errors = validate_settings(&info, &posted(&[(field, value)]));
-            assert_eq!(
-                errors.len(),
-                1,
-                "{field}={value} must be refused: {:?}",
-                errored(&errors)
-            );
-        }
-        // An empty integer is allowed: it removes the stored value.
-        assert!(validate_settings(&info, &posted(&[("count", "")])).is_empty());
-    }
+    use serde_json::json;
 
     /// `host::variables_set` stores every value as a JSON string, so the
-    /// screen reads `"true"` and `"5"` as the boolean and the number they say.
+    /// screen reads `"true"` and `"5"` as the boolean and the number they say,
+    /// and leaves text alone.
     #[test]
     fn stored_values_written_as_strings_read_back() {
-        use serde_json::json;
-        assert_eq!(stored_bool(Some(&json!(true))), Some(true));
-        assert_eq!(stored_bool(Some(&json!("true"))), Some(true));
-        assert_eq!(stored_bool(Some(&json!("false"))), Some(false));
-        assert_eq!(stored_bool(Some(&json!("maybe"))), None);
-        assert_eq!(stored_bool(None), None);
-        assert_eq!(stored_i64(Some(&json!(5))), Some(5));
-        assert_eq!(stored_i64(Some(&json!("5"))), Some(5));
-        assert_eq!(stored_i64(Some(&json!("five"))), None);
-    }
-
-    /// A boolean with nothing stored is shown as its manifest default, and a
-    /// stored string `"false"` wins over a default of true.
-    #[test]
-    fn effective_bool_prefers_the_stored_value_then_the_default() {
-        use serde_json::json;
-        let info =
-            info("[config.settings.flag]\nlabel = \"Flag\"\ntype = \"bool\"\ndefault = true\n");
-        let decl = &info.config.settings["flag"];
-        assert!(effective_bool(None, decl));
-        assert!(!effective_bool(Some(&json!("false")), decl));
-        assert!(effective_bool(Some(&json!("true")), decl));
+        let boolean = FieldKind::Boolean;
+        assert_eq!(coerce_stored(&boolean, &json!("true")), json!(true));
+        assert_eq!(coerce_stored(&boolean, &json!("false")), json!(false));
+        assert_eq!(coerce_stored(&boolean, &json!(true)), json!(true));
+        assert_eq!(coerce_stored(&boolean, &json!("maybe")), json!("maybe"));
+        let integer = FieldKind::Integer {
+            min: None,
+            max: None,
+            step: 1,
+        };
+        assert_eq!(coerce_stored(&integer, &json!("5")), json!(5));
+        assert_eq!(coerce_stored(&integer, &json!(5)), json!(5));
+        assert_eq!(coerce_stored(&integer, &json!("five")), json!("five"));
+        let text = FieldKind::Text {
+            max_length: None,
+            min_length: None,
+            multiline: false,
+        };
+        assert_eq!(coerce_stored(&text, &json!("5")), json!("5"));
     }
 }

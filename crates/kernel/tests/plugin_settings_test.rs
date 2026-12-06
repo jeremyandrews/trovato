@@ -212,7 +212,7 @@ fn a_secret_setting_never_renders_its_value() {
             "the stored secret must never appear in the settings screen"
         );
         assert!(
-            html.contains("Currently set"),
+            html.contains(r#"<p class="description">Set</p>"#),
             "the screen must say the secret is set, got {html}"
         );
     });
@@ -272,36 +272,47 @@ fn empty_keeps_clear_removes_a_value_sets() {
             app,
             &cookies,
             PATH,
-            format!("{pairs}&turnstile_secret_key=&turnstile_secret_key__clear=1"),
+            format!("{pairs}&turnstile_secret_key=&turnstile_secret_key.clear=1"),
         )
         .await;
         assert_eq!(stored_secret(app).await, None, "Clear must remove it");
     });
 }
 
-/// An undeclared key in the posted body is ignored: only
-/// `plugin.trovato_captcha.turnstile_secret_key` is ever read or written by
-/// this screen.
+/// An undeclared key in the posted body is refused and nothing is written:
+/// only `plugin.trovato_captcha.turnstile_secret_key` is ever read or written
+/// by this screen.
 #[test]
-fn an_undeclared_posted_key_is_ignored() {
+fn an_undeclared_posted_key_is_refused_and_nothing_written() {
     run_test(async {
         hold_until_cleanup(SERIAL.lock().await);
         let app = settings_app();
         clear_secret_on_exit(app).await;
         app.ensure_plugin_enabled("trovato_captcha").await;
         let cookies = admin(app, "b358capundeclared").await;
+        SiteConfig::delete(&app.db, SECRET_KEY).await.unwrap();
 
         let html = body_string(get(app, &cookies, PATH).await).await;
         let pairs = csrf_pairs(&html);
-        post_form(
+        let response = post_form(
             app,
             &cookies,
             PATH,
             format!(
-                "{pairs}&turnstile_secret_key=&not_a_declared_setting=sneaky&plugin.trovato_captcha.other=sneaky2"
+                "{pairs}&turnstile_secret_key=newvalue&not_a_declared_setting=sneaky&plugin.trovato_captcha.other=sneaky2"
             ),
         )
         .await;
+        assert_eq!(
+            response.status(),
+            StatusCode::OK,
+            "an undeclared key redisplays the form with an error"
+        );
+        assert_eq!(
+            stored_secret(app).await,
+            None,
+            "nothing is written when the submission is refused"
+        );
 
         let undeclared: Option<serde_json::Value> = sqlx::query_scalar(
             "SELECT value FROM site_config WHERE key = 'plugin.trovato_captcha.other'",
@@ -335,11 +346,11 @@ async fn restore_zone_on_exit(app: &TestApp) {
     });
 }
 
-/// A `string` setting is checked on the server against its length (255 by
+/// A `text` setting is checked on the server against its length (255 by
 /// default) whatever the client sends: a refused value redisplays the form
 /// with a field error and saves nothing; a valid one saves.
 #[test]
-fn a_string_setting_is_validated_on_the_server() {
+fn a_text_setting_is_validated_on_the_server() {
     run_test(async {
         hold_until_cleanup(SERIAL.lock().await);
         let app = settings_app();
