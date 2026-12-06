@@ -1,0 +1,1 @@
+New `trovato drupal extract` reads a Drupal 10 or 11 database, read only, and writes content types, fields, vocabularies, roles and text formats as config files `trovato config import` accepts, with a report of what it did not map.
