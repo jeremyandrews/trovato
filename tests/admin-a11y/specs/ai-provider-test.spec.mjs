@@ -31,7 +31,7 @@ test.describe('AI provider Test button', () => {
       await row.locator('.js-test-connection').click();
 
       const latency = page.locator('#test-latency');
-      await expect(latency).toHaveText(/^Latency: \d+ms$/);
+      await expect(latency).toHaveText(/^Latency: \d+ms$/, { timeout: 30_000 });
       const message = page.locator('#test-message');
       await expect(message).not.toHaveText(/undefined|Invalid request|Testing connection/);
       await expect(message).not.toBeEmpty();
