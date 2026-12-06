@@ -11,7 +11,8 @@
 # and 46902336599, where the drift gate (scripts/ci-time-budgets.sh) found
 # it unlisted; it is 48.5 s from 47638350858 (B480, which added clubs, two
 # viewers and bypass holders that now read group facts), where shard 4 went
-# over its budget twice. zz_stage_review_test (B429) is from 47040802514, where the
+# over its budget twice. slots_test is 20.6 s from 47645812114, where the
+# drift gate found it unlisted. zz_stage_review_test (B429) is from 47040802514, where the
 # drift gate found it unlisted. redirect_account_routes_test (B426) is from
 # 47153847761, where the drift gate found it unlisted (12.0 s on main in
 # 47152070429, 17.4 s in 47140730100: it varies by runner). theme_choice_test
@@ -312,6 +313,7 @@ trovato-kernel::site_operations_test 5.5
 trovato-kernel::site_queries_test 5.5
 trovato-kernel::site_url_ip_test 3.6
 trovato-kernel::sitemap_test 3.4
+trovato-kernel::slots_test 20.6
 trovato-kernel::smtp_config_source_test 9.0
 trovato-kernel::spam_moderation_test 2.0
 trovato-kernel::sqlx_listener_test 0.1
