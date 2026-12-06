@@ -3411,3 +3411,69 @@ mod tests {
         );
     }
 }
+
+// ---- Provider slot `text.translate` (`tap_slot_text_translate`, B319) --------
+//
+// A plugin the operator chose for the `text.translate` slot receives one batch
+// of an editor's texts per call and answers with the same number of
+// translations, in the same order.
+//
+//   #[plugin_tap]
+//   pub fn tap_slot_text_translate(request: TextTranslateRequest) -> TextTranslateResponse { … }
+//
+// The built in provider (the site's AI provider) is held to the same contract.
+
+/// Wire version of the `text.translate` request.
+pub const TEXT_TRANSLATE_REQUEST_VERSION: u32 = 1;
+
+/// The most texts one `text.translate` request holds.
+pub const TEXT_TRANSLATE_MAX_TEXTS: usize = 50;
+
+/// The most bytes of text one `text.translate` request holds, summed over its
+/// texts. A larger item is sent in several requests.
+pub const TEXT_TRANSLATE_MAX_BYTES: usize = 128 * 1024;
+
+/// One text of a [`TextTranslateRequest`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TextTranslateText {
+    /// The text to translate.
+    pub text: String,
+    /// `plain` or `html`. In `html` the tags and attributes stay exactly as
+    /// given and only the text between them is translated.
+    pub format: String,
+}
+
+/// Input to `tap_slot_text_translate`: a batch of texts, all from one item the
+/// editor may see.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TextTranslateRequest {
+    /// Wire version, `1`.
+    pub v: u32,
+    /// Language code the texts are written in.
+    pub source: String,
+    /// Language code to translate into.
+    pub target: String,
+    /// The texts, in order; at most 50 and 128 KiB in all.
+    pub texts: Vec<TextTranslateText>,
+}
+
+/// Output of `tap_slot_text_translate`, discriminated by `result`.
+///
+/// `translated` carries exactly one string per requested text, in the same
+/// order. Any other length is treated as a failure: the kernel never fills a
+/// form from part of an answer. Nothing is saved on a failure; the editor sees
+/// an error and tries again.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "result", rename_all = "snake_case")]
+pub enum TextTranslateResponse {
+    /// The translated texts.
+    Translated {
+        /// One translation per requested text, in order.
+        texts: Vec<String>,
+    },
+    /// The provider could not translate.
+    Error {
+        /// What went wrong, for the log; the editor sees a generic message.
+        message: String,
+    },
+}

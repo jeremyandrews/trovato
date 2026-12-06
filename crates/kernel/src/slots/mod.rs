@@ -57,6 +57,9 @@ pub const MAIL_TRANSPORT: &str = "mail.transport";
 /// The transport for bulk mail (a message with an unsubscribe address).
 pub const MAIL_TRANSPORT_BULK: &str = "mail.transport.bulk";
 
+/// Machine translation of an item's text for an editor.
+pub const TEXT_TRANSLATE: &str = "text.translate";
+
 /// The mail slots' failure rule: fall over only when the provider is certain it
 /// did not accept the message.
 const MAIL_FAILURE_RULE: &str = "services::mail_slot::ChainMailTransport::deliver";
@@ -82,6 +85,18 @@ pub const SLOTS: &[SlotDef] = &[
         failure_rule: MAIL_FAILURE_RULE,
         forbidden_interfaces: &["mail"],
         default_from: Some(MAIL_TRANSPORT),
+    },
+    SlotDef {
+        id: TEXT_TRANSLATE,
+        tap: "tap_slot_text_translate",
+        builtin: "builtin",
+        mode: Mode::One,
+        // A translator that could read the database or send mail through the
+        // kernel would reach past the texts it was handed. A failure is shown
+        // to the editor and nothing is saved, so there is no fall over.
+        failure_rule: "services::text_translate::translate",
+        forbidden_interfaces: &["db", "mail"],
+        default_from: None,
     },
 ];
 
@@ -446,6 +461,24 @@ mod tests {
         let e = parse_selection(MAIL_TRANSPORT, "builtin,builtin").unwrap_err();
         assert!(e.0.contains("named twice"), "{e}");
         assert!(parse_selection(MAIL_TRANSPORT, "plugin:a,plugin:a").is_err());
+    }
+
+    #[test]
+    fn text_translate_is_a_one_slot_that_may_not_reach_the_database_or_mail() {
+        let def = slot(TEXT_TRANSLATE).unwrap();
+        assert_eq!(def.mode, Mode::One);
+        assert_eq!(def.setting(), "SLOT_TEXT_TRANSLATE");
+        assert_eq!(def.tap, "tap_slot_text_translate");
+        assert_eq!(def.forbidden_interfaces, &["db", "mail"]);
+        assert_eq!(
+            parse_selection(TEXT_TRANSLATE, "plugin:a_b").unwrap(),
+            vec![plugin("a_b")]
+        );
+        assert!(parse_selection(TEXT_TRANSLATE, "plugin:a,builtin").is_err());
+        assert_eq!(
+            SlotChoices::default().providers(TEXT_TRANSLATE),
+            &[Provider::Builtin]
+        );
     }
 
     #[test]

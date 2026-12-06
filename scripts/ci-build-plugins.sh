@@ -74,6 +74,7 @@ PLUGINS=(
   trovato_groups
   trovato_mail_postmark
   test_mail_slot_faulty
+  test_text_translate
 )
 
 if [ "${1:-}" = "--list" ]; then
