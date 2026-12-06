@@ -82,6 +82,9 @@ run_check "No SQL in user docs" ./scripts/docs-no-sql-check.sh
 run_check "No Drupal in docs" ./scripts/docs-no-drupal-check.sh
 # The version and changelog gates (mirrors CI: the Version Step job).
 run_check "Release gate scripts" ./scripts/release-scripts-test.sh
+# A provenance comment names a release that has shipped or is next, "Added by
+# B<n> in X.Y.Z" (mirrors CI: the Version Step job; B486).
+run_check "Provenance comments" ./scripts/provenance-check.sh
 # deploy/aws (mirrors CI: the Infrastructure job). Needs tofu, kubeconform,
 # shellcheck and Docker; said and skipped without them.
 if command -v tofu >/dev/null && command -v kubeconform >/dev/null && command -v shellcheck >/dev/null && docker info >/dev/null 2>&1; then

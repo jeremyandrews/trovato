@@ -923,33 +923,11 @@ jobs:
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
-      # rustdoc JSON (cargo-semver-checks' input) is nightly-gated; nightly is
-      # used ONLY to extract the API surface — the crates still target stable.
-      #
-      # PINNED, and it must stay pinned. rustdoc's JSON format version is
-      # unstable and bumps without notice; cargo-semver-checks only reads the
-      # formats a released version knows. A floating `nightly` therefore breaks
-      # this job the day rustc bumps the format, on a commit that changed
-      # nothing — which is exactly what happened between 2026-07-27 (last green,
-      # run 30304475649) and 2026-07-31 (run 30615091502), with
-      #   error: unsupported rustdoc format v61 (supported formats are v56, v57, v60)
-      # Measured, both directions: nightly-2026-07-27 emits format_version 60,
-      # today's nightly emits 61, and the newest released cargo-semver-checks
-      # (v0.49.0, 2026-07-18) supports 56/57/60. No tool upgrade fixes it; only
-      # the toolchain pin does.
-      #
-      # UNPIN PROTOCOL: when a cargo-semver-checks release supports the format
-      # a newer nightly emits, move this pin forward to a nightly of that era
-      # and record the new (toolchain date, format version, tool version) triple
-      # here. Verify before pushing with:
-      #   cargo +<nightly> rustdoc -p trovato-sdk -Z unstable-options \
-      #     --output-format json && jq .format_version target/doc/trovato_sdk.json
-      # `cargo-semver-checks` itself is deliberately left floating, so a release
-      # that adds the newer format arrives on its own and makes the unpin
-      # possible without a second change here.
-      - uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: nightly-2026-07-27
+      # The baseline, the packages and the pinned nightly toolchain live in
+      # scripts/semver-check.sh, which docs/RELEASING.md runs too, so a release
+      # manager's check and this one cannot drift apart (B486). The script
+      # installs the pinned nightly itself; see its header for the pin and the
+      # unpin protocol.
       - uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -959,37 +937,9 @@ jobs:
         with:
           tool: cargo-semver-checks
       - name: Check SDK contract stability (fails on an unbumped SDK break)
-        env:
-          # Override the repo's pinned stable (rust-toolchain.toml) for this step
-          # so cargo-semver-checks can emit rustdoc JSON. Pinned; see above.
-          RUSTUP_TOOLCHAIN: nightly-2026-07-27
-        run: |
-          BASE="${{ github.event.pull_request.base.sha }}"
-          [ -z "$BASE" ] && BASE="${{ github.event.before }}"
-          if [ -z "$BASE" ] || [ "$BASE" = "0000000000000000000000000000000000000000" ] \
-             || ! git cat-file -e "${BASE}^{commit}" 2>/dev/null; then
-            # No usable event baseline. Fall back to the previous commit, but the
-            # root commit has none: on the initial commit of the repository there
-            # is no earlier SDK to compare against, so there is nothing this gate
-            # can check and it passes rather than erroring on `HEAD~1`.
-            if ! BASE="$(git rev-parse --verify --quiet HEAD~1)"; then
-              echo "No baseline commit (root commit); nothing to compare. Skipping."
-              exit 0
-            fi
-          fi
-          # The latest release reachable from the base, not the base itself:
-          # see the job comment. `fetch-depth: 0` brings the tags.
-          if RELEASE="$(git describe --tags --abbrev=0 --match 'v[0-9]*' "$BASE" 2>/dev/null)"; then
-            BASELINE="$RELEASE"
-          else
-            echo "No released v* tag reachable from $BASE; comparing against $BASE itself."
-            BASELINE="$BASE"
-          fi
-          echo "cargo-semver-checks baseline rev: $BASELINE (base $BASE)"
-          cargo semver-checks check-release \
-            --baseline-rev "$BASELINE" \
-            --package trovato-sdk \
-            --package trovato-sdk-macros
+        # The pull request's base, or the push's previous commit; the script
+        # compares against the newest v* tag reachable from it.
+        run: ./scripts/semver-check.sh "${{ github.event.pull_request.base.sha || github.event.before }}"
 
   sql-guard:
     name: SQL Custom-Expr Guard
@@ -1603,6 +1553,12 @@ jobs:
           fetch-tags: true
       - name: Require the version to be at most one release step past the newest tag
         run: ./scripts/version-check.sh "${{ github.event.pull_request.base.sha }}"
-      # This gate and the changelog gate, each against throwaway repositories.
+      # A comment saying which release added something ("Added by B273 in
+      # 0.106.0") names one that has shipped or is next (B486). Needs the tags,
+      # which this job fetches. See docs/design/Versioning.md.
+      - name: Provenance comments name a shipped or the next release
+        run: ./scripts/provenance-check.sh
+      # These gates, the provenance check and the Docker image version script,
+      # each against throwaway repositories.
       - name: Test the release gates
         run: ./scripts/release-scripts-test.sh
