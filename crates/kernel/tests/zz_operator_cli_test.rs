@@ -2447,3 +2447,672 @@ async fn import_runs_inside_a_running_server_and_in_process_without_one() {
 
     server.stop().await;
 }
+
+// =============================================================================
+// B413: a first administrator with no email address
+// =============================================================================
+
+/// The full server state, in this process, against `db`: what the installer
+/// routes and `trovato install` both hand to `create_admin`. No plugins.
+async fn state_for(db: &ScratchDb, plugins: &TempDir) -> trovato_kernel::state::AppState {
+    trovato_test_utils::env::load_dotenv();
+    let mut config = trovato_kernel::config::Config::from_env().expect("load the config");
+    config.database_url = db.url();
+    config.plugins_dirs = vec![plugins.0.clone()];
+    config.templates_dirs = vec![repo_root().join("templates")];
+    trovato_kernel::state::AppState::new(&config)
+        .await
+        .expect("start the server state")
+}
+
+/// **Red before B413: `create_admin` refused an empty address with "Valid
+/// email is required".** An empty address creates the administrator with
+/// `mail = ''`, as the admin "Add user" form and `trovato user create` already
+/// do; a malformed one is still refused and creates nothing.
+#[tokio::test]
+async fn create_admin_allows_an_empty_address_and_refuses_a_malformed_one() {
+    use trovato_kernel::services::install::{CreateAdminError, create_admin};
+    let db = migrated("b413_create_admin").await;
+    let plugins = TempDir::new("b413-create-admin-plugins");
+    let state = state_for(&db, &plugins).await;
+
+    let refused = create_admin(
+        &state,
+        "b413_malformed",
+        "not-an-address",
+        INSTALL_PASSWORD.to_string(),
+        "installer",
+    )
+    .await;
+    assert!(
+        matches!(refused, Err(CreateAdminError::Email(_))),
+        "a malformed address is refused as an email problem"
+    );
+    assert_eq!(admin_count(db.pool()).await, 0, "nothing was created");
+    assert!(account(db.pool(), "b413_malformed").await.is_none());
+
+    let created = create_admin(
+        &state,
+        "b413_no_mail",
+        "",
+        INSTALL_PASSWORD.to_string(),
+        "installer",
+    )
+    .await;
+    let user = match created {
+        Ok(user) => user,
+        Err(CreateAdminError::Email(msg)) => panic!("an empty address was refused: {msg}"),
+        Err(_) => panic!("create_admin failed for an empty address"),
+    };
+    assert_eq!(user.mail, "");
+    let stored = account(db.pool(), "b413_no_mail")
+        .await
+        .expect("the administrator exists");
+    assert_eq!(stored.mail.as_deref(), Some(""), "stored with no address");
+    assert!(stored.is_admin);
+    assert_eq!(admin_count(db.pool()).await, 1);
+    assert!(password_verifies(db.pool(), "b413_no_mail", INSTALL_PASSWORD).await);
+}
+
+/// The element of `page` whose `id` is `id`, from its `<` to its `>`.
+fn element_with_id<'a>(page: &'a str, id: &str) -> &'a str {
+    let marker = format!(r#"id="{id}""#);
+    let at = page
+        .find(&marker)
+        .unwrap_or_else(|| panic!("no element {id} on the page:\n{page}"));
+    let start = page[..at].rfind('<').unwrap();
+    let end = at + page[at..].find('>').unwrap();
+    &page[start..=end]
+}
+
+/// **Red before B413: the installer's admin step refused an empty email
+/// field.** The field is optional and says what an account without an address
+/// gives up; an empty one creates the administrator with no address and the
+/// next step, the site step, loads for the same browser. A malformed address
+/// is still refused, the message on the email field.
+#[tokio::test]
+async fn installer_admin_step_accepts_an_empty_email() {
+    let db = migrated("b413_installer_no_mail").await;
+    let server = Server::start(&db.url()).await;
+
+    let (hidden, cookies) = server.form("/install/admin", "").await;
+    let (_, page) = server.get("/install/admin").await.unwrap();
+    let email = element_with_id(&page, "email");
+    assert!(
+        !email.contains("required"),
+        "the email field is optional: {email}"
+    );
+    assert!(
+        page.contains("Without an address this account cannot reset its password by email."),
+        "the field says what an empty address means:\n{page}"
+    );
+
+    // Malformed: refused, on the email field, nothing written.
+    let (status, page) = server
+        .submit_page(
+            "/install/admin",
+            &cookies,
+            &hidden,
+            &[
+                ("username", "b413_installer"),
+                ("email", "not-an-address"),
+                ("password", PASSWORD),
+                ("password_confirm", PASSWORD),
+            ],
+        )
+        .await;
+    assert_eq!(status, 200, "the form is shown again with its error");
+    assert!(
+        element_with_id(&page, "email").contains(r#"aria-invalid="true""#),
+        "the email field is marked invalid:\n{page}"
+    );
+    assert!(
+        page.contains("Enter a valid email address, or leave it empty."),
+        "{page}"
+    );
+    assert!(account(db.pool(), "b413_installer").await.is_none());
+
+    // Empty: accepted.
+    let (hidden, cookies) = server.form("/install/admin", &cookies).await;
+    let (status, page) = server
+        .submit_page(
+            "/install/admin",
+            &cookies,
+            &hidden,
+            &[
+                ("username", "b413_installer"),
+                ("email", ""),
+                ("password", PASSWORD),
+                ("password_confirm", PASSWORD),
+            ],
+        )
+        .await;
+    assert_eq!(status, 303, "an empty email is accepted:\n{page}");
+    let admin = account(db.pool(), "b413_installer")
+        .await
+        .expect("the administrator exists");
+    assert_eq!(admin.mail.as_deref(), Some(""));
+    assert!(admin.is_admin);
+
+    // The next step loads for this browser, with no sign in asked.
+    let site = http()
+        .get(format!("{}/install/site", server.base))
+        .header("cookie", &cookies)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(site.status().as_u16(), 200);
+    let site = site.text().await.unwrap();
+    assert!(site.contains(r#"name="site_name""#), "{site}");
+    assert!(
+        !site.contains(r#"name="admin_name""#),
+        "the administrator's own session is not asked to sign in:\n{site}"
+    );
+
+    server.stop().await;
+}
+
+/// **Red before B413: `trovato install` with no `--admin-mail` (and no
+/// TROVATO_INSTALL_ADMIN_MAIL) exited 1, saying the address was required.**
+/// It installs the site with an administrator who has no address, and says
+/// so on one line.
+#[tokio::test]
+async fn install_without_an_admin_mail_creates_an_administrator_with_none() {
+    let _serial = CLEARING.lock().await;
+    let db = migrated("b413_install_no_mail").await;
+
+    let ran = run(
+        &db.url(),
+        &[
+            "install",
+            "--admin-user",
+            "b413_cli_admin",
+            "--admin-password-stdin",
+            "--site-name",
+            "No Mail Site",
+        ],
+        &format!("{INSTALL_PASSWORD}\n"),
+    )
+    .await;
+    assert_eq!(ran.code, Some(0), "{}", ran.all());
+    assert!(installed(db.pool()).await, "the site is marked installed");
+    let admin = account(db.pool(), "b413_cli_admin")
+        .await
+        .expect("the administrator exists");
+    assert_eq!(admin.mail.as_deref(), Some(""));
+    assert!(admin.is_admin);
+    assert!(password_verifies(db.pool(), "b413_cli_admin", INSTALL_PASSWORD).await);
+    assert_eq!(
+        ran.stdout
+            .lines()
+            .filter(|line| line.contains("no email address"))
+            .count(),
+        1,
+        "one line says the administrator has no address:\n{}",
+        ran.all()
+    );
+    assert!(
+        ran.stdout.contains("no password reset by email"),
+        "{}",
+        ran.all()
+    );
+}
+
+/// A malformed `--admin-mail` exits nonzero and creates nothing: no account,
+/// and the site is not installed.
+#[tokio::test]
+async fn install_with_a_malformed_admin_mail_creates_nothing() {
+    let _serial = CLEARING.lock().await;
+    let db = migrated("b413_install_bad_mail").await;
+
+    let ran = run(
+        &db.url(),
+        &[
+            "install",
+            "--admin-user",
+            "b413_cli_bad",
+            "--admin-mail",
+            "not-an-address",
+            "--admin-password-stdin",
+            "--site-name",
+            "Bad Mail Site",
+        ],
+        &format!("{INSTALL_PASSWORD}\n"),
+    )
+    .await;
+    assert_ne!(ran.code, Some(0), "{}", ran.all());
+    assert!(!installed(db.pool()).await);
+    assert_eq!(admin_count(db.pool()).await, 0);
+    assert!(account(db.pool(), "b413_cli_bad").await.is_none());
+    assert_eq!(user_count_named(db.pool(), "b413_cli_bad").await, 0);
+}
+
+async fn user_count_named(pool: &PgPool, name: &str) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM users WHERE name = $1")
+        .bind(name)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+/// The hidden `_token` and `_form_build_id` of the form `form_id` on `page`.
+fn hidden_fields_of(page: &str, form_id: &str) -> Vec<(String, String)> {
+    let start = page
+        .find(&format!(r#"<form id="{form_id}""#))
+        .unwrap_or_else(|| panic!("no form {form_id} on the page:\n{page}"));
+    let form = &page[start..start + page[start..].find("</form>").unwrap()];
+    ["_token", "_form_build_id"]
+        .into_iter()
+        .filter_map(|name| {
+            let marker = format!(r#"name="{name}" value=""#);
+            let value = form
+                .find(&marker)
+                .map(|at| &form[at + marker.len()..])
+                .and_then(|rest| rest.split('"').next())?;
+            Some((name.to_string(), value.to_string()))
+        })
+        .collect()
+}
+
+/// Sign in as `name` through the JSON login, returning the session cookie.
+async fn sign_in(server: &Server, name: &str, password: &str) -> String {
+    let answer = http()
+        .post(format!("{}/user/login/json", server.base))
+        .json(&serde_json::json!({ "username": name, "password": password }))
+        .send()
+        .await
+        .unwrap();
+    let cookies: Vec<String> = answer
+        .headers()
+        .get_all("set-cookie")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .filter_map(|v| v.split(';').next())
+        .map(str::to_string)
+        .collect();
+    let status = answer.status();
+    assert!(
+        status.is_success(),
+        "sign in as {name}: {status} {}",
+        answer.text().await.unwrap_or_default()
+    );
+    cookies.join("; ")
+}
+
+/// Save `user_id` through the admin edit form with its email field empty.
+async fn edit_with_no_mail(server: &Server, cookies: &str, user_id: Uuid, fields: &[(&str, &str)]) {
+    let path = format!("/admin/people/{user_id}/edit");
+    let page = http()
+        .get(format!("{}{path}", server.base))
+        .header("cookie", cookies)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(page.status().as_u16(), 200, "GET {path}");
+    let page = page.text().await.unwrap();
+    let hidden = hidden_fields_of(&page, "user_form");
+    let (status, answer) = server.submit_page(&path, cookies, &hidden, fields).await;
+    assert_eq!(status, 303, "the edit is saved:\n{answer}");
+}
+
+/// Two accounts with no address coexist, the administrator `trovato install`
+/// made and one `trovato user create` made, and saving either through the
+/// admin edit form keeps its address empty.
+#[tokio::test]
+async fn an_installer_admin_and_a_cli_account_with_no_mail_coexist_and_stay_empty_on_edit() {
+    let _serial = CLEARING.lock().await;
+    let db = migrated("b413_two_no_mail").await;
+
+    let ran = run(
+        &db.url(),
+        &[
+            "install",
+            "--admin-user",
+            "b413_first",
+            "--admin-password-stdin",
+            "--site-name",
+            "Two Accounts",
+        ],
+        &format!("{INSTALL_PASSWORD}\n"),
+    )
+    .await;
+    assert_eq!(ran.code, Some(0), "{}", ran.all());
+    let ran = run(
+        &db.url(),
+        &["user", "create", "b413_second"],
+        &format!("{PASSWORD}\n"),
+    )
+    .await;
+    assert_eq!(ran.code, Some(0), "{}", ran.all());
+
+    let first = account(db.pool(), "b413_first")
+        .await
+        .expect("installed admin");
+    let second = account(db.pool(), "b413_second")
+        .await
+        .expect("cli account");
+    assert_eq!(first.mail.as_deref(), Some(""));
+    assert_eq!(second.mail.as_deref(), Some(""));
+
+    let server = Server::start(&db.url()).await;
+    let cookies = sign_in(&server, "b413_first", INSTALL_PASSWORD).await;
+    edit_with_no_mail(
+        &server,
+        &cookies,
+        second.id,
+        &[("name", "b413_second"), ("mail", ""), ("status", "1")],
+    )
+    .await;
+    edit_with_no_mail(
+        &server,
+        &cookies,
+        first.id,
+        &[
+            ("name", "b413_first"),
+            ("mail", ""),
+            ("status", "1"),
+            ("is_admin", "1"),
+        ],
+    )
+    .await;
+    server.stop().await;
+
+    let first = account(db.pool(), "b413_first").await.unwrap();
+    let second = account(db.pool(), "b413_second").await.unwrap();
+    assert_eq!(
+        first.mail.as_deref(),
+        Some(""),
+        "the admin's address stays empty"
+    );
+    assert_eq!(
+        second.mail.as_deref(),
+        Some(""),
+        "the account's address stays empty"
+    );
+    assert!(first.is_admin, "the administrator is still one");
+}
+
+// =============================================================================
+// B413: trovato item delete
+// =============================================================================
+
+/// The witness plugin that logs every item write tap to `tiw_log`
+/// (`plugins/test_item_writer`), copied into `work`'s plugins directory and
+/// stored as enabled in `pool`, with its log table created.
+async fn with_tap_witness(pool: &PgPool, work: &TempDir) {
+    let name = "test_item_writer";
+    let source = repo_root().join("plugins").join(name);
+    let wasm = source.join(format!("{name}.wasm"));
+    assert!(
+        wasm.exists(),
+        "build the fixture first: cargo build -p {name} --target wasm32-wasip1 --release \
+         && cp target/wasm32-wasip1/release/{name}.wasm plugins/{name}/"
+    );
+    let dir = work.0.join("plugins").join(name);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::copy(&wasm, dir.join(format!("{name}.wasm"))).unwrap();
+    let info = format!("{name}.info.toml");
+    std::fs::copy(source.join(&info), dir.join(&info)).unwrap();
+    trovato_kernel::plugin::status::install_plugin(pool, name, env!("CARGO_PKG_VERSION"))
+        .await
+        .unwrap();
+    trovato_kernel::plugin::status::set_status(
+        pool,
+        name,
+        trovato_kernel::plugin::status::STATUS_ENABLED,
+    )
+    .await
+    .unwrap();
+    sqlx::query(
+        "CREATE TABLE tiw_log (id BIGSERIAL PRIMARY KEY, tap TEXT NOT NULL, \
+         item_id TEXT NOT NULL, title TEXT NOT NULL, note TEXT NOT NULL)",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+/// [`run`], in `work` (whose plugins directory the command loads).
+async fn run_in(database_url: &str, work: &TempDir, args: &[&str]) -> Ran {
+    let out = command(database_url, work)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .await
+        .expect("run trovato");
+    Ran {
+        code: out.status.code(),
+        stdout: String::from_utf8_lossy(&out.stdout).to_string(),
+        stderr: String::from_utf8_lossy(&out.stderr).to_string(),
+    }
+}
+
+/// A page with a second revision, a comment and a URL alias, as the admin
+/// would leave one: everything `trovato item delete` must take with it.
+async fn seed_page_with_everything(pool: &PgPool, title: &str) -> Uuid {
+    let id = seed_page(pool, title).await;
+    let now = chrono::Utc::now().timestamp();
+    let revision = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO item_revision (id, item_id, title, author_id, status, created, fields, log) \
+         VALUES ($1, $2, $3, '00000000-0000-0000-0000-000000000000', 1, $4, '{}'::jsonb, 'second')",
+    )
+    .bind(revision)
+    .bind(id)
+    .bind(title)
+    .bind(now + 1)
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE item SET current_revision_id = $2 WHERE id = $1")
+        .bind(id)
+        .bind(revision)
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO comment (id, item_id, author_id, body, created, changed) \
+         VALUES ($1, $2, '00000000-0000-0000-0000-000000000000', 'a comment', $3, $3)",
+    )
+    .bind(Uuid::now_v7())
+    .bind(id)
+    .bind(now)
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO url_alias (source, alias, created) VALUES ($1, $2, $3)")
+        .bind(format!("/item/{id}"))
+        .bind(format!("/b413-{}", id.simple()))
+        .bind(now)
+        .execute(pool)
+        .await
+        .unwrap();
+    id
+}
+
+/// Rows anything still holds for item `id`, by table.
+async fn rows_for_item(pool: &PgPool, id: Uuid) -> Vec<(&'static str, i64)> {
+    let mut rows = Vec::new();
+    for (table, sql) in [
+        ("item", "SELECT count(*) FROM item WHERE id = $1"),
+        (
+            "item_revision",
+            "SELECT count(*) FROM item_revision WHERE item_id = $1",
+        ),
+        ("comment", "SELECT count(*) FROM comment WHERE item_id = $1"),
+    ] {
+        let n: i64 = sqlx::query_scalar(sql)
+            .bind(id)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+        rows.push((table, n));
+    }
+    let aliases: i64 = sqlx::query_scalar("SELECT count(*) FROM url_alias WHERE source = $1")
+        .bind(format!("/item/{id}"))
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    rows.push(("url_alias", aliases));
+    rows
+}
+
+/// **Red before B413: there was no `trovato item delete`.** It removes the
+/// item, its revisions, comments and URL aliases, queues the removal of its
+/// search index entry, fires `tap_item_delete` (the tap the admin delete
+/// button fires, seen by a witness plugin), writes a site log entry, and
+/// exits 0.
+#[tokio::test]
+async fn item_delete_removes_the_item_and_what_hangs_off_it() {
+    let _serial = CLEARING.lock().await;
+    let db = migrated("b413_item_delete").await;
+    let work = TempDir::new("b413-item-delete");
+    with_tap_witness(db.pool(), &work).await;
+    let id = seed_page_with_everything(db.pool(), "B413 doomed").await;
+    let kept = seed_page_with_everything(db.pool(), "B413 kept").await;
+    assert!(
+        rows_for_item(db.pool(), id)
+            .await
+            .iter()
+            .all(|(_, n)| *n > 0),
+        "the fixture has something in every table"
+    );
+    sqlx::query("DELETE FROM search_index_queue")
+        .execute(db.pool())
+        .await
+        .unwrap();
+
+    let ran = run_in(&db.url(), &work, &["item", "delete", &id.to_string()]).await;
+    assert_eq!(ran.code, Some(0), "{}", ran.all());
+    assert!(
+        ran.stdout.contains(&format!("Item '{id}' deleted.")),
+        "{}",
+        ran.all()
+    );
+
+    assert_eq!(
+        rows_for_item(db.pool(), id).await,
+        vec![
+            ("item", 0),
+            ("item_revision", 0),
+            ("comment", 0),
+            ("url_alias", 0)
+        ],
+        "nothing is left of the item"
+    );
+    assert!(
+        rows_for_item(db.pool(), kept)
+            .await
+            .iter()
+            .all(|(_, n)| *n > 0),
+        "another item is untouched"
+    );
+
+    // Its search index entry: queued for the index drain, which removes the
+    // page of an item that no longer exists whichever op the last trigger
+    // wrote (the cascaded comment and alias deletes queue an upsert after
+    // the item's own delete). Drained before the command, so this row is the
+    // command's.
+    let op: Option<i16> =
+        sqlx::query_scalar("SELECT op FROM search_index_queue WHERE item_id = $1")
+            .bind(id)
+            .fetch_optional(db.pool())
+            .await
+            .unwrap();
+    assert!(op.is_some(), "the search index entry's removal is queued");
+
+    // The tap the admin delete button fires.
+    let taps: Vec<String> = sqlx::query_scalar("SELECT tap FROM tiw_log WHERE item_id = $1")
+        .bind(id.to_string())
+        .fetch_all(db.pool())
+        .await
+        .unwrap();
+    assert_eq!(
+        taps,
+        vec!["delete".to_string()],
+        "tap_item_delete fired once"
+    );
+
+    // The site log.
+    let logged: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM system_log WHERE log_type = 'content' \
+         AND message = 'item deleted from the CLI' AND context->>'item_id' = $1",
+    )
+    .bind(id.to_string())
+    .fetch_one(db.pool())
+    .await
+    .unwrap();
+    assert_eq!(logged, 1, "one site log entry names the item");
+}
+
+/// An unknown id exits nonzero and changes nothing; several ids in one call
+/// are each deleted and each reported; a call naming one unknown id among
+/// known ones deletes the known ones, reports each, and exits nonzero.
+#[tokio::test]
+async fn item_delete_reports_each_id_and_fails_on_an_unknown_one() {
+    let _serial = CLEARING.lock().await;
+    let db = migrated("b413_item_delete_many").await;
+    let work = TempDir::new("b413-item-delete-many");
+    let items: i64 = sqlx::query_scalar("SELECT count(*) FROM item")
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+    assert_eq!(items, 0, "a fresh scratch database");
+    let a = seed_page(db.pool(), "B413 a").await;
+    let b = seed_page(db.pool(), "B413 b").await;
+    let c = seed_page(db.pool(), "B413 c").await;
+    let unknown = Uuid::now_v7();
+    let count = || async {
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM item")
+            .fetch_one(db.pool())
+            .await
+            .unwrap()
+    };
+
+    let ran = run_in(&db.url(), &work, &["item", "delete", &unknown.to_string()]).await;
+    assert_ne!(ran.code, Some(0), "{}", ran.all());
+    assert!(
+        ran.all().contains(&format!("Item '{unknown}' not found.")),
+        "{}",
+        ran.all()
+    );
+    assert_eq!(count().await, 3, "nothing changed");
+
+    let ran = run_in(
+        &db.url(),
+        &work,
+        &["item", "delete", &a.to_string(), &b.to_string()],
+    )
+    .await;
+    assert_eq!(ran.code, Some(0), "{}", ran.all());
+    for id in [a, b] {
+        assert!(
+            ran.stdout.contains(&format!("Item '{id}' deleted.")),
+            "{}",
+            ran.all()
+        );
+        assert_eq!(rows_for_item(db.pool(), id).await[0], ("item", 0));
+    }
+    assert_eq!(count().await, 1);
+
+    let ran = run_in(
+        &db.url(),
+        &work,
+        &["item", "delete", &unknown.to_string(), &c.to_string()],
+    )
+    .await;
+    assert_ne!(ran.code, Some(0), "one id failed: {}", ran.all());
+    assert!(
+        ran.all().contains(&format!("Item '{unknown}' not found.")),
+        "{}",
+        ran.all()
+    );
+    assert!(
+        ran.stdout.contains(&format!("Item '{c}' deleted.")),
+        "an id after a failed one is still deleted: {}",
+        ran.all()
+    );
+    assert_eq!(count().await, 0);
+}
