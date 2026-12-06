@@ -1161,5 +1161,398 @@
       "allowed": true,
       "step": "published_fast_path"
     }
+  },
+  {
+    "name": "bypass_group_access_keeps_a_group_grant",
+    "why": "bypass group access drops a group's Deny but keeps its Allow: an active member whose insider role grants view unpublished content still sees the unpublished item (B480).",
+    "facts": {
+      "operation": "view",
+      "viewer": {
+        "id": "00000000-0000-7000-8000-000000000007",
+        "authenticated": true,
+        "admin": false,
+        "background": false,
+        "permissions": [
+          "access content",
+          "bypass group access"
+        ],
+        "site_roles": []
+      },
+      "item": {
+        "id": "00000000-0000-7000-8000-000000000001",
+        "item_type": "page",
+        "author_id": "00000000-0000-7000-8000-000000000009",
+        "published": false
+      },
+      "stage": {
+        "kind": "found",
+        "machine_name": "live",
+        "visibility": "public"
+      },
+      "groups": {
+        "kind": "read",
+        "own_type": null,
+        "own_standing": {
+          "membership": "not_member",
+          "roles": []
+        },
+        "listed_as_content": true,
+        "groups": [
+          {
+            "group_type": {
+              "machine_name": "team",
+              "private": true,
+              "governs": [
+                "view",
+                "update",
+                "delete"
+              ],
+              "roles": [
+                {
+                  "name": "outsider_view",
+                  "scope": "outsider",
+                  "site_roles": [
+                    "authenticated user"
+                  ],
+                  "admin": false,
+                  "permissions": [
+                    "view content"
+                  ]
+                },
+                {
+                  "name": "member",
+                  "scope": "insider",
+                  "site_roles": [
+                    "authenticated user"
+                  ],
+                  "admin": false,
+                  "permissions": [
+                    "view content",
+                    "view unpublished content"
+                  ]
+                },
+                {
+                  "name": "editor",
+                  "scope": "individual",
+                  "site_roles": [],
+                  "admin": false,
+                  "permissions": [
+                    "view unpublished content",
+                    "update any content"
+                  ]
+                }
+              ]
+            },
+            "standing": {
+              "membership": "active",
+              "roles": []
+            }
+          }
+        ]
+      },
+      "plugins": []
+    },
+    "expected": {
+      "allowed": true,
+      "step": "group_allow"
+    }
+  },
+  {
+    "name": "private_group_hides_a_group_item",
+    "why": "A club listed in a private team is hidden from the team's outsiders, though the club's own type governs nothing (B480).",
+    "facts": {
+      "operation": "view",
+      "viewer": {
+        "id": "00000000-0000-7000-8000-000000000007",
+        "authenticated": true,
+        "admin": false,
+        "background": false,
+        "permissions": [
+          "access content"
+        ],
+        "site_roles": []
+      },
+      "item": {
+        "id": "00000000-0000-7000-8000-000000000001",
+        "item_type": "club",
+        "author_id": "00000000-0000-7000-8000-000000000009",
+        "published": true
+      },
+      "stage": {
+        "kind": "found",
+        "machine_name": "live",
+        "visibility": "public"
+      },
+      "groups": {
+        "kind": "read",
+        "own_type": {
+          "machine_name": "club",
+          "private": false,
+          "governs": [],
+          "roles": []
+        },
+        "own_standing": {
+          "membership": "not_member",
+          "roles": []
+        },
+        "listed_as_content": true,
+        "groups": [
+          {
+            "group_type": {
+              "machine_name": "team",
+              "private": true,
+              "governs": [
+                "view",
+                "update",
+                "delete"
+              ],
+              "roles": [
+                {
+                  "name": "outsider_view",
+                  "scope": "outsider",
+                  "site_roles": [
+                    "authenticated user"
+                  ],
+                  "admin": false,
+                  "permissions": [
+                    "view content"
+                  ]
+                },
+                {
+                  "name": "member",
+                  "scope": "insider",
+                  "site_roles": [
+                    "authenticated user"
+                  ],
+                  "admin": false,
+                  "permissions": [
+                    "view content",
+                    "view own unpublished content"
+                  ]
+                },
+                {
+                  "name": "editor",
+                  "scope": "individual",
+                  "site_roles": [],
+                  "admin": false,
+                  "permissions": [
+                    "view unpublished content",
+                    "update any content"
+                  ]
+                }
+              ]
+            },
+            "standing": {
+              "membership": "not_member",
+              "roles": []
+            }
+          }
+        ]
+      },
+      "plugins": []
+    },
+    "expected": {
+      "allowed": false,
+      "step": "group_deny"
+    }
+  },
+  {
+    "name": "group_item_active_member_exempt_from_enclosing_deny",
+    "why": "An active member of the club itself is exempt from its enclosing team's Deny; the site rules then decide (B480).",
+    "facts": {
+      "operation": "view",
+      "viewer": {
+        "id": "00000000-0000-7000-8000-000000000007",
+        "authenticated": true,
+        "admin": false,
+        "background": false,
+        "permissions": [
+          "access content"
+        ],
+        "site_roles": []
+      },
+      "item": {
+        "id": "00000000-0000-7000-8000-000000000001",
+        "item_type": "club",
+        "author_id": "00000000-0000-7000-8000-000000000009",
+        "published": true
+      },
+      "stage": {
+        "kind": "found",
+        "machine_name": "live",
+        "visibility": "public"
+      },
+      "groups": {
+        "kind": "read",
+        "own_type": {
+          "machine_name": "club",
+          "private": false,
+          "governs": [],
+          "roles": []
+        },
+        "own_standing": {
+          "membership": "active",
+          "roles": []
+        },
+        "listed_as_content": true,
+        "groups": [
+          {
+            "group_type": {
+              "machine_name": "team",
+              "private": true,
+              "governs": [
+                "view",
+                "update",
+                "delete"
+              ],
+              "roles": [
+                {
+                  "name": "outsider_view",
+                  "scope": "outsider",
+                  "site_roles": [
+                    "authenticated user"
+                  ],
+                  "admin": false,
+                  "permissions": [
+                    "view content"
+                  ]
+                },
+                {
+                  "name": "member",
+                  "scope": "insider",
+                  "site_roles": [
+                    "authenticated user"
+                  ],
+                  "admin": false,
+                  "permissions": [
+                    "view content",
+                    "view own unpublished content"
+                  ]
+                },
+                {
+                  "name": "editor",
+                  "scope": "individual",
+                  "site_roles": [],
+                  "admin": false,
+                  "permissions": [
+                    "view unpublished content",
+                    "update any content"
+                  ]
+                }
+              ]
+            },
+            "standing": {
+              "membership": "not_member",
+              "roles": []
+            }
+          }
+        ]
+      },
+      "plugins": []
+    },
+    "expected": {
+      "allowed": true,
+      "step": "published_fast_path"
+    }
+  },
+  {
+    "name": "bypass_group_access_group_item_in_private_group",
+    "why": "bypass group access drops the enclosing private team's Deny on a club; the site rules then decide (B480).",
+    "facts": {
+      "operation": "view",
+      "viewer": {
+        "id": "00000000-0000-7000-8000-000000000007",
+        "authenticated": true,
+        "admin": false,
+        "background": false,
+        "permissions": [
+          "access content",
+          "bypass group access"
+        ],
+        "site_roles": []
+      },
+      "item": {
+        "id": "00000000-0000-7000-8000-000000000001",
+        "item_type": "club",
+        "author_id": "00000000-0000-7000-8000-000000000009",
+        "published": true
+      },
+      "stage": {
+        "kind": "found",
+        "machine_name": "live",
+        "visibility": "public"
+      },
+      "groups": {
+        "kind": "read",
+        "own_type": {
+          "machine_name": "club",
+          "private": false,
+          "governs": [],
+          "roles": []
+        },
+        "own_standing": {
+          "membership": "not_member",
+          "roles": []
+        },
+        "listed_as_content": true,
+        "groups": [
+          {
+            "group_type": {
+              "machine_name": "team",
+              "private": true,
+              "governs": [
+                "view",
+                "update",
+                "delete"
+              ],
+              "roles": [
+                {
+                  "name": "outsider_view",
+                  "scope": "outsider",
+                  "site_roles": [
+                    "authenticated user"
+                  ],
+                  "admin": false,
+                  "permissions": [
+                    "view content"
+                  ]
+                },
+                {
+                  "name": "member",
+                  "scope": "insider",
+                  "site_roles": [
+                    "authenticated user"
+                  ],
+                  "admin": false,
+                  "permissions": [
+                    "view content",
+                    "view own unpublished content"
+                  ]
+                },
+                {
+                  "name": "editor",
+                  "scope": "individual",
+                  "site_roles": [],
+                  "admin": false,
+                  "permissions": [
+                    "view unpublished content",
+                    "update any content"
+                  ]
+                }
+              ]
+            },
+            "standing": {
+              "membership": "not_member",
+              "roles": []
+            }
+          }
+        ]
+      },
+      "plugins": []
+    },
+    "expected": {
+      "allowed": true,
+      "step": "published_fast_path"
+    }
   }
 ]

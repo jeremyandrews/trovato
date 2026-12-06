@@ -35,7 +35,7 @@ use trovato_kernel::access::{
     GroupTypeFacts, ItemFacts, Membership, PluginVerdict, StageFacts, StageVisibilityFact,
     Standing, ViewerFacts, decide_item_access,
 };
-use trovato_kernel::group::RoleScope;
+use trovato_kernel::group::{RoleScope, normalize_operation};
 use uuid::Uuid;
 
 /// The oracle, started once per test.
@@ -174,7 +174,9 @@ fn viewer() -> impl Strategy<Value = ViewerFacts> {
         prop::bool::weighted(0.05),
         perms,
         prop::bool::weighted(0.5),
-        prop::bool::weighted(0.15),
+        // A quarter of viewers who are not the administrator or the
+        // background principal hold `bypass group access` (B480).
+        prop::bool::weighted(0.27),
         prop::bool::weighted(0.2),
         some_of(&SITE_ROLES, 2),
     )
@@ -344,21 +346,51 @@ fn facts() -> impl Strategy<Value = AccessFacts> {
         groups(),
         plugins(),
         prop::bool::weighted(0.3),
+        // A group item listed in a group governing the operation (B480): a
+        // third of draws, so a quarter of cases once the Unreadable facts and
+        // the operations no group governs are left out.
+        prop::bool::weighted(0.33),
+        (group_type(), group_type(), standing()),
     )
-        .prop_map(|(op, viewer, mut item, stage, groups, plugins, own)| {
-            // The viewer's own item, more often than three ids would give.
-            if own {
-                item.author_id = viewer.id;
-            }
-            AccessFacts {
-                operation: op.to_string(),
-                viewer,
-                item,
-                stage,
-                groups,
-                plugins,
-            }
-        })
+        .prop_map(
+            |(op, viewer, mut item, stage, mut groups, plugins, own, nested, extra)| {
+                // The viewer's own item, more often than three ids would give.
+                if own {
+                    item.author_id = viewer.id;
+                }
+                if nested
+                    && let GroupAccessFacts::Read {
+                        own_type,
+                        listed_as_content,
+                        groups: enclosing,
+                        ..
+                    } = &mut groups
+                {
+                    let (own, mut outer, standing) = extra;
+                    if own_type.is_none() {
+                        *own_type = Some(own);
+                    }
+                    *listed_as_content = true;
+                    if let Some(gop) = normalize_operation(op)
+                        && !outer.governs.iter().any(|g| g == gop)
+                    {
+                        outer.governs.push(gop.to_string());
+                    }
+                    enclosing.push(GroupStanding {
+                        group_type: outer,
+                        standing,
+                    });
+                }
+                AccessFacts {
+                    operation: op.to_string(),
+                    viewer,
+                    item,
+                    stage,
+                    groups,
+                    plugins,
+                }
+            },
+        )
 }
 
 // ---------------------------------------------------------------------------
@@ -374,6 +406,11 @@ struct Counts {
     internal_stage: u64,
     plugin_deny: u64,
     unpublished: u64,
+    /// A group item listed in a group whose type governs the operation.
+    nested_group_item: u64,
+    /// A viewer holding `bypass group access`, neither the administrator
+    /// nor the background principal.
+    bypass_viewer: u64,
 }
 
 impl Counts {
@@ -402,6 +439,30 @@ impl Counts {
         }
         if !facts.item.published {
             self.unpublished += 1;
+        }
+        if let GroupAccessFacts::Read {
+            own_type: Some(_),
+            listed_as_content: true,
+            groups,
+            ..
+        } = &facts.groups
+            && normalize_operation(&facts.operation).is_some_and(|op| {
+                groups
+                    .iter()
+                    .any(|g| g.group_type.governs.iter().any(|x| x == op))
+            })
+        {
+            self.nested_group_item += 1;
+        }
+        if !facts.viewer.admin
+            && !facts.viewer.background
+            && facts
+                .viewer
+                .permissions
+                .iter()
+                .any(|p| p == "bypass group access")
+        {
+            self.bypass_viewer += 1;
         }
     }
 }
@@ -499,6 +560,21 @@ fn the_rust_rule_and_the_lean_model_agree_on_generated_facts() {
         // thousand cases is not chance but a generator that stopped making it.
         assert!(
             counts.cases < 1000 || pct(n) >= 25.0,
+            "the generator should give {what} in a quarter of cases, not {:.1}%",
+            pct(n)
+        );
+    }
+    for (what, n) in [
+        (
+            "a group item in a governing group",
+            counts.nested_group_item,
+        ),
+        ("a bypass group access viewer", counts.bypass_viewer),
+    ] {
+        println!("  {what:<24} {n:>9}  {:>5.1}%", pct(n));
+        // Each is biased to a quarter of cases or more (B480).
+        assert!(
+            counts.cases < 1000 || pct(n) >= 20.0,
             "the generator should give {what} in a quarter of cases, not {:.1}%",
             pct(n)
         );

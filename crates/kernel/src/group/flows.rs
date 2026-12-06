@@ -222,6 +222,13 @@ impl GroupService {
         let Ok((item, _)) = self.group_and_type(group_id).await else {
             return Ok(false);
         };
+        // The item check's group step decides first: a group listed in a
+        // private group is hidden from that group's outsiders (B480).
+        match self.rules().decide(&item, "view", user).await? {
+            super::GroupDecision::Allow => return Ok(true),
+            super::GroupDecision::Deny => return Ok(false),
+            super::GroupDecision::Ungoverned => {}
+        }
         let permission = if item.is_published() {
             "view group"
         } else {
