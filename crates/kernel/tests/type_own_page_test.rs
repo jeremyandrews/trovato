@@ -338,7 +338,7 @@ fn saving_has_page_off_recomputes_vectors_and_queues_pagefind() {
         );
 
         let queued: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM search_index_queue WHERE item_id = $1 AND reason = 'type_settings'",
+            "SELECT COUNT(*) FROM search_index_queue WHERE item_id = $1 AND reason = 'reindex'",
         )
         .bind(item_id)
         .fetch_one(&app.db)
@@ -445,8 +445,13 @@ fn gather_and_a_referring_item_still_show_a_no_page_item() {
             item_type: Some(item_type.clone()),
             ..Default::default()
         };
+        // An ordinary visitor, who has none of the administrator's exemption
+        // from the no-page 404.
         let context = QueryContext {
-            viewer: Some(admin()),
+            viewer: Some(trovato_kernel::tap::UserContext::authenticated(
+                Uuid::now_v7(),
+                vec!["access content".to_string()],
+            )),
             ..QueryContext::default()
         };
         let result = app

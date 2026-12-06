@@ -2,8 +2,9 @@ A site builder moving off Drupal gets three things that did not exist before:
 a 404 log, cloning an item into a draft, and a per content type switch for
 items that should never answer at their own address.
 
-Every address a visitor requested that the site could not find is now
-recorded, aggregated per path and language rather than one row per hit, with a
+The addresses a visitor requested that the site could not find (a `GET` or
+`HEAD` that ended in a 404, outside the system paths and the ignore list) are now
+recorded, aggregated per blog, path and language rather than one row per hit, with a
 report at `/admin/reports/page-not-found` that turns an entry straight into a
 redirect. The log never waits on the database on the request path: a hit is
 handed to a bounded channel and dropped if the channel is full, the same

@@ -339,7 +339,8 @@ Permissions** and tick these boxes, then click **Save permissions**:
 version visitors see, and `view latest version` lets it read a draft that is
 ahead of the published version.
 
-The same edit screen's **Visibility** fieldset holds one more box, **Items of
+Separately, the content type's own edit screen (**Structure**, **Content
+types**, then the type) has a **Visibility** fieldset with one more box, **Items of
 this type have their own page**, on by default. A type exists whose items are
 never meant to answer at their own address, only to be embedded in another
 page, referenced from one, or listed in a Gather: a speaker's bio, say, shown

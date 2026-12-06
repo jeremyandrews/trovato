@@ -1852,6 +1852,16 @@ async fn validate_role_permissions(
         }
     }
 
+    // And `clone {type} content` for every content type the same import
+    // creates, so a role may be granted it in the import that adds the type.
+    if let Some(types) = parsed.get(entity_types::ITEM_TYPE) {
+        for pe in types {
+            if let ConfigEntity::ItemType(item_type) = &pe.entity {
+                known.insert(format!("clone {} content", item_type.type_name));
+            }
+        }
+    }
+
     for pe in roles {
         let Some(permissions) = pe.role_permissions.as_ref() else {
             continue;

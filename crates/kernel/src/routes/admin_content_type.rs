@@ -772,6 +772,7 @@ async fn edit_content_type_submit(
 
     // Update the content type
     let settings = form.settings();
+    let had_page = state.content_types().has_page(&type_name);
 
     match state
         .content_types()
@@ -786,17 +787,15 @@ async fn edit_content_type_submit(
         Ok(_) => {
             admin_form::submitted(&state, &user, &form_state, &posted).await;
             tracing::info!(machine_name = %type_name, "content type updated");
-            // `has_page` can take a type's items out of search and the
-            // sitemap (or back in): recompute its vectors and queue it for
-            // the Pagefind index now, exactly as a search switches save does.
-            if let Err(e) = state.search().reindex_bundle(&type_name).await {
-                tracing::error!(error = %e, content_type = %type_name, "failed to reindex after content type save");
-            }
-            if let Err(e) =
-                crate::search::index_queue::enqueue_type(state.db(), &type_name, "type_settings")
-                    .await
+            // `has_page` takes a type's items out of search and the sitemap
+            // (or back in): only when it changed, recompute the type's vectors
+            // and queue it for the Pagefind index (`reindex_bundle` does both),
+            // as a search switches save does. Any other edit leaves the index
+            // alone.
+            if had_page != form.has_page.is_some()
+                && let Err(e) = state.search().reindex_bundle(&type_name).await
             {
-                tracing::error!(error = %e, content_type = %type_name, "failed to queue the type for the search index");
+                tracing::error!(error = %e, content_type = %type_name, "failed to reindex after content type save");
             }
             Redirect::to("/admin/structure/types").into_response()
         }

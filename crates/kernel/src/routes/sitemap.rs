@@ -95,16 +95,6 @@ struct SitemapRow {
     changed: i64,
 }
 
-/// A sitemap candidate with its type, so a type with no standalone page can
-/// be left out.
-#[derive(sqlx::FromRow)]
-struct SitemapCandidate {
-    id: uuid::Uuid,
-    changed: i64,
-    #[sqlx(rename = "type")]
-    item_type: String,
-}
-
 /// Row type for URL alias lookup.
 #[derive(sqlx::FromRow)]
 struct AliasRow {
@@ -170,12 +160,12 @@ fn sitemap_items_sql(group: Option<&str>) -> String {
     let tenant = crate::tenant_scope::sql_filter("tenant_id");
     match group {
         None => format!(
-            "SELECT id, changed, type FROM item WHERE status = 1 AND stage_id = $1{tenant} \
-             ORDER BY changed DESC"
+            "SELECT id, changed FROM item WHERE status = 1 AND stage_id = $1{tenant} \
+             AND type <> ALL($2) ORDER BY changed DESC"
         ),
         Some(g) => format!(
-            "SELECT id, changed, type FROM item WHERE status = 1 AND stage_id = $1{tenant} AND {g} \
-             ORDER BY changed DESC"
+            "SELECT id, changed FROM item WHERE status = 1 AND stage_id = $1{tenant} \
+             AND type <> ALL($2) AND {g} ORDER BY changed DESC"
         ),
     }
 }
@@ -219,17 +209,15 @@ pub async fn sitemap_item_rows_in_chunks(
         .map(|p| p.to_sql());
     // A fixed statement and the group predicate, whose names the query
     // builder escaped: no request input reaches the text.
-    let rows = sqlx::query_as::<_, SitemapCandidate>(sqlx::AssertSqlSafe(sitemap_items_sql(
+    let rows = sqlx::query_as::<_, SitemapRow>(sqlx::AssertSqlSafe(sitemap_items_sql(
         group.as_deref(),
     )))
     .bind(LIVE_STAGE_ID)
+    // A type with no standalone page is not an address to list (B306): left
+    // out in the query, so none of its items is fetched.
+    .bind(state.content_types().no_page_types())
     .fetch_all(state.db())
     .await?;
-    // A type with no standalone page is not an address to list (B306).
-    let rows: Vec<SitemapCandidate> = rows
-        .into_iter()
-        .filter(|r| state.content_types().has_page(&r.item_type))
-        .collect();
     if anonymous.is_admin() || anonymous.has_permission("access content") {
         return Ok(rows.into_iter().map(|r| (r.id, r.changed)).collect());
     }

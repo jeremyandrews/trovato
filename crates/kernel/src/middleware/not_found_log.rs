@@ -42,6 +42,11 @@ pub const SETTINGS_KEY: &str = "not_found_log";
 /// Default retention window, in days.
 pub const DEFAULT_RETENTION_DAYS: i64 = 90;
 
+/// The longest retention the settings accept, in days (a thousand years): far
+/// past any real window, and small enough that the cutoff arithmetic cannot
+/// overflow.
+pub const MAX_RETENTION_DAYS: i64 = 365_000;
+
 /// Default row cap.
 pub const DEFAULT_MAX_ROWS: i64 = 10_000;
 
@@ -70,6 +75,8 @@ fn truncate(mut s: String, max: usize) -> String {
 /// A single 404, as the layer records it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NotFoundHit {
+    /// The blog the request was for (the default tenant on a single site).
+    pub tenant: uuid::Uuid,
     pub path: String,
     pub language: String,
     pub referrer: Option<String>,
@@ -79,6 +86,7 @@ pub struct NotFoundHit {
 /// One row the writer upserts, after coalescing a batch by `(path, language)`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CoalescedHit {
+    pub tenant: uuid::Uuid,
     pub path: String,
     pub language: String,
     pub referrer: Option<String>,
@@ -123,7 +131,7 @@ impl NotFoundLogSettings {
         let retention_days = value
             .get("retention_days")
             .and_then(serde_json::Value::as_i64)
-            .filter(|n| *n > 0)
+            .filter(|n| (1..=MAX_RETENTION_DAYS).contains(n))
             .unwrap_or(defaults.retention_days);
         let max_rows = value
             .get("max_rows")
@@ -172,10 +180,15 @@ impl NotFoundLogSettings {
 
 /// Whether `path` matches one of `ignore`'s case-insensitive substrings.
 pub fn is_ignored(path: &str, ignore: &[String]) -> bool {
-    let lower = path.to_ascii_lowercase();
-    ignore
-        .iter()
-        .any(|pattern| !pattern.is_empty() && lower.contains(&pattern.to_ascii_lowercase()))
+    // No allocation: this runs on every candidate 404.
+    let path = path.as_bytes();
+    ignore.iter().any(|pattern| {
+        let pattern = pattern.as_bytes();
+        !pattern.is_empty()
+            && path
+                .windows(pattern.len())
+                .any(|window| window.eq_ignore_ascii_case(pattern))
+    })
 }
 
 /// `referrer` with its query string and fragment cut, truncated to
@@ -198,22 +211,23 @@ pub fn clean_referrer(referrer: &str) -> Option<String> {
 
 /// Coalesce a batch of hits by `(path, language)`: one row per key, with
 /// `hits` the count, `first_seen`/`last_seen` the earliest/latest `when`, and
-/// `referrer` the one on the hit with the latest `when` (ties keep the first
-/// one seen, which is the order the channel delivered them in).
+/// `referrer` the one on the hit with the latest `when` (a tie goes to the
+/// later hit in channel order, as the upsert's `>=` does across batches).
 pub fn coalesce(hits: &[NotFoundHit]) -> Vec<CoalescedHit> {
-    let mut rows: BTreeMap<(String, String), CoalescedHit> = BTreeMap::new();
+    let mut rows: BTreeMap<(uuid::Uuid, String, String), CoalescedHit> = BTreeMap::new();
     for hit in hits {
-        let key = (hit.path.clone(), hit.language.clone());
+        let key = (hit.tenant, hit.path.clone(), hit.language.clone());
         rows.entry(key)
             .and_modify(|row| {
                 row.hits += 1;
                 row.first_seen = row.first_seen.min(hit.when);
-                if hit.when > row.last_seen {
+                if hit.when >= row.last_seen {
                     row.last_seen = hit.when;
                     row.referrer = hit.referrer.clone();
                 }
             })
             .or_insert_with(|| CoalescedHit {
+                tenant: hit.tenant,
                 path: hit.path.clone(),
                 language: hit.language.clone(),
                 referrer: hit.referrer.clone(),
@@ -232,6 +246,7 @@ pub async fn insert_batch(pool: &PgPool, rows: &[CoalescedHit]) -> Result<(), sq
     if rows.is_empty() {
         return Ok(());
     }
+    let mut tenants = Vec::with_capacity(rows.len());
     let mut paths = Vec::with_capacity(rows.len());
     let mut languages = Vec::with_capacity(rows.len());
     let mut referrers = Vec::with_capacity(rows.len());
@@ -239,6 +254,7 @@ pub async fn insert_batch(pool: &PgPool, rows: &[CoalescedHit]) -> Result<(), sq
     let mut first_seens = Vec::with_capacity(rows.len());
     let mut last_seens = Vec::with_capacity(rows.len());
     for row in rows {
+        tenants.push(row.tenant);
         paths.push(row.path.clone());
         languages.push(row.language.clone());
         referrers.push(row.referrer.clone());
@@ -247,16 +263,17 @@ pub async fn insert_batch(pool: &PgPool, rows: &[CoalescedHit]) -> Result<(), sq
         last_seens.push(row.last_seen);
     }
     sqlx::query(
-        "INSERT INTO not_found_log (path, language, referrer, hits, first_seen, last_seen) \
-         SELECT * FROM UNNEST($1::varchar[], $2::varchar[], $3::varchar[], $4::bigint[], \
-         $5::bigint[], $6::bigint[]) \
-         ON CONFLICT (path, language) DO UPDATE SET \
+        "INSERT INTO not_found_log (tenant_id, path, language, referrer, hits, first_seen, last_seen) \
+         SELECT * FROM UNNEST($1::uuid[], $2::varchar[], $3::varchar[], $4::varchar[], \
+         $5::bigint[], $6::bigint[], $7::bigint[]) \
+         ON CONFLICT (tenant_id, path, language) DO UPDATE SET \
             hits = not_found_log.hits + EXCLUDED.hits, \
             last_seen = GREATEST(not_found_log.last_seen, EXCLUDED.last_seen), \
             referrer = CASE WHEN EXCLUDED.last_seen >= not_found_log.last_seen \
                             THEN EXCLUDED.referrer ELSE not_found_log.referrer END, \
             first_seen = LEAST(not_found_log.first_seen, EXCLUDED.first_seen)",
     )
+    .bind(&tenants)
     .bind(&paths)
     .bind(&languages)
     .bind(&referrers)
@@ -271,7 +288,9 @@ pub async fn insert_batch(pool: &PgPool, rows: &[CoalescedHit]) -> Result<(), sq
 /// Delete rows older than `days` (by `last_seen`), then all but the `max_rows`
 /// highest by hits. Returns how many rows went.
 pub async fn prune(pool: &PgPool, days: i64, max_rows: i64) -> Result<u64, sqlx::Error> {
-    let cutoff = chrono::Utc::now().timestamp() - days.max(0) * 86_400;
+    let cutoff = chrono::Utc::now()
+        .timestamp()
+        .saturating_sub(days.clamp(0, MAX_RETENTION_DAYS) * 86_400);
     let by_age = sqlx::query("DELETE FROM not_found_log WHERE last_seen < $1")
         .bind(cutoff)
         .execute(pool)
@@ -295,7 +314,8 @@ pub async fn clear_resolved(pool: &PgPool, redirects_enabled: bool) -> Result<u6
     let mut removed = sqlx::query(
         "DELETE FROM not_found_log n WHERE EXISTS ( \
             SELECT 1 FROM url_alias a \
-            WHERE a.stage_id = $1 AND a.alias = n.path AND a.language = n.language)",
+            WHERE a.stage_id = $1 AND a.alias = n.path AND a.language = n.language \
+              AND a.tenant_id = n.tenant_id)",
     )
     .bind(crate::models::stage::LIVE_STAGE_ID)
     .execute(pool)
@@ -303,8 +323,11 @@ pub async fn clear_resolved(pool: &PgPool, redirects_enabled: bool) -> Result<u6
     .rows_affected();
 
     removed += sqlx::query(
-        "DELETE FROM not_found_log n WHERE n.path ~ '^/item/[0-9a-fA-F-]{36}$' AND EXISTS ( \
-            SELECT 1 FROM item i WHERE i.id::text = substring(n.path from 7))",
+        "DELETE FROM not_found_log n WHERE n.path ~* '^/item/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' \
+            AND EXISTS ( \
+            SELECT 1 FROM item i WHERE i.tenant_id = n.tenant_id AND i.id = \
+                CASE WHEN n.path ~* '^/item/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' \
+                     THEN substring(n.path from 7)::uuid END)",
     )
     .execute(pool)
     .await?
@@ -313,7 +336,8 @@ pub async fn clear_resolved(pool: &PgPool, redirects_enabled: bool) -> Result<u6
     if redirects_enabled {
         removed += sqlx::query(
             "DELETE FROM not_found_log n WHERE EXISTS ( \
-                SELECT 1 FROM redirect r WHERE r.source = n.path AND r.language = n.language)",
+                SELECT 1 FROM redirect r WHERE r.source = n.path AND r.tenant_id = n.tenant_id \
+                  AND (r.language = n.language OR r.language = ''))",
         )
         .execute(pool)
         .await?
@@ -334,40 +358,69 @@ pub struct NotFoundLogEntry {
     pub last_seen: i64,
 }
 
-/// One page of entries and the total row count, sorted by hits descending
-/// unless `order_by` says otherwise. `order_by` must come from the report's
-/// own allowed columns, never from a request.
+/// The statement for one report ordering: a fixed text per allowed column and
+/// direction, so no caller can pass SQL through. Anything else sorts by hits,
+/// most first.
+fn list_statement(order_by: Option<&str>) -> &'static str {
+    macro_rules! statement {
+        ($order:literal) => {
+            concat!(
+                "SELECT path, language, referrer, hits, first_seen, last_seen FROM not_found_log \
+                 WHERE true{tenant} ORDER BY ",
+                $order,
+                ", last_seen DESC LIMIT $1 OFFSET $2"
+            )
+        };
+    }
+    match order_by {
+        Some("hits ASC") => statement!("hits ASC"),
+        Some("first_seen ASC") => statement!("first_seen ASC"),
+        Some("first_seen DESC") => statement!("first_seen DESC"),
+        Some("last_seen ASC") => statement!("last_seen ASC"),
+        Some("last_seen DESC") => statement!("last_seen DESC"),
+        _ => statement!("hits DESC"),
+    }
+}
+
+/// One page of the current blog's entries and its total row count, sorted by
+/// hits descending unless `order_by` names one of the report's orderings
+/// (`hits`, `first_seen` or `last_seen`, then `ASC` or `DESC`).
 pub async fn list(
     pool: &PgPool,
     order_by: Option<&str>,
     limit: i64,
     offset: i64,
 ) -> Result<(Vec<NotFoundLogEntry>, i64), sqlx::Error> {
-    let order_by = order_by.unwrap_or("hits DESC");
-    let list_sql = format!(
-        "SELECT path, language, referrer, hits, first_seen, last_seen FROM not_found_log \
-         ORDER BY {order_by}, last_seen DESC LIMIT $1 OFFSET $2"
-    );
+    let tenant = crate::tenant_scope::sql_filter("tenant_id");
+    // SAFETY of the assertion: the template is one of the fixed statements
+    // above and `tenant` is a hyphenated UUID or empty.
+    let list_sql = list_statement(order_by).replace("{tenant}", &tenant);
     let entries = sqlx::query_as::<_, NotFoundLogEntry>(sqlx::AssertSqlSafe(list_sql))
         .bind(limit)
         .bind(offset)
         .fetch_all(pool)
         .await?;
-    let total: i64 = sqlx::query_scalar("SELECT count(*) FROM not_found_log")
+    let count_sql = format!("SELECT count(*) FROM not_found_log WHERE true{tenant}");
+    let total: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(count_sql))
         .fetch_one(pool)
         .await?;
     Ok((entries, total))
 }
 
-/// Delete the entry for one source and language: called after a redirect is
+/// Delete the current blog's entry for one source and language (every
+/// language when `language` is empty, a redirect for all languages): called after a redirect is
 /// created or updated for it, so the report does not keep showing an address
 /// that already has a redirect.
 pub async fn delete_one(pool: &PgPool, path: &str, language: &str) -> Result<(), sqlx::Error> {
-    sqlx::query("DELETE FROM not_found_log WHERE path = $1 AND language = $2")
-        .bind(path)
-        .bind(language)
-        .execute(pool)
-        .await?;
+    sqlx::query(
+        "DELETE FROM not_found_log WHERE tenant_id = $1 AND path = $2 \
+         AND ($3::text = '' OR language = $3)",
+    )
+    .bind(crate::tenant_scope::write_tenant())
+    .bind(path)
+    .bind(language)
+    .execute(pool)
+    .await?;
     Ok(())
 }
 
@@ -458,27 +511,33 @@ pub async fn record_not_found(
     request: Request<Body>,
     next: Next,
 ) -> Response {
-    let method = request.method().clone();
+    // Decide from the method and path alone, before the response exists, so
+    // a request that cannot be recorded (the log off, a system or ignored
+    // path, a method other than GET or HEAD) copies nothing.
+    let settings = state.not_found_log().settings();
+    if !is_candidate(request.method(), request.uri().path(), &settings) {
+        return next.run(request).await;
+    }
+
     let path = request.uri().path().to_string();
     let language = request
         .extensions()
         .get::<ResolvedLanguage>()
         .map(|l| l.0.clone());
-    let referrer = request
-        .headers()
-        .get(header::REFERER)
-        .and_then(|v| v.to_str().ok())
-        .and_then(clean_referrer);
+    let referrer = request.headers().get(header::REFERER).cloned();
 
     let response = next.run(request).await;
-    let settings = state.not_found_log().settings();
 
-    if should_record(response.status(), &method, &path, &settings) {
+    if response.status() == StatusCode::NOT_FOUND {
         let language = language.unwrap_or_else(|| state.default_language());
         state.not_found_log().record(NotFoundHit {
+            tenant: crate::tenant_scope::write_tenant(),
             path: truncate(path, MAX_LENGTH),
             language,
-            referrer,
+            referrer: referrer
+                .as_ref()
+                .and_then(|v| v.to_str().ok())
+                .and_then(clean_referrer),
             when: chrono::Utc::now().timestamp(),
         });
     }
@@ -495,9 +554,14 @@ pub fn should_record(
     path: &str,
     settings: &NotFoundLogSettings,
 ) -> bool {
-    status == StatusCode::NOT_FOUND
+    status == StatusCode::NOT_FOUND && is_candidate(method, path, settings)
+}
+
+/// Whether a request could be recorded if it ends in a 404: the log on, a
+/// `GET` or `HEAD`, the path neither a system path nor on the ignore list.
+fn is_candidate(method: &Method, path: &str, settings: &NotFoundLogSettings) -> bool {
+    settings.enabled
         && matches!(*method, Method::GET | Method::HEAD)
-        && settings.enabled
         && !skips_redirects(path)
         && !is_ignored(path, &settings.ignore)
 }
@@ -509,6 +573,7 @@ mod tests {
 
     fn hit(path: &str, language: &str, referrer: Option<&str>, when: i64) -> NotFoundHit {
         NotFoundHit {
+            tenant: uuid::Uuid::nil(),
             path: path.to_string(),
             language: language.to_string(),
             referrer: referrer.map(str::to_string),

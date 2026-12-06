@@ -1548,7 +1548,6 @@ impl AppState {
         cron.set_vector_store(vector_store.clone());
         cron.set_search_service(search.clone());
         cron.set_pagefind_enabled(enabled_set.contains("trovato_search"));
-        cron.set_redirects_enabled(enabled_set.contains("trovato_redirects"));
         // The security-audit retention window and the Pagefind index destination
         // used to be read from the environment inside the tasks themselves.
         cron.apply_runtime_config(&config.runtime);

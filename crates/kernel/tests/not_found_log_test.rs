@@ -226,6 +226,7 @@ fn a_full_channel_drops_a_hit_rather_than_blocking() {
         let sent = 4000;
         for i in 0..sent {
             state.record(not_found_log::NotFoundHit {
+                tenant: trovato_kernel::models::tenant::DEFAULT_TENANT_ID,
                 path: format!("/b306overflow-{i}"),
                 language: "en".to_string(),
                 referrer: None,
@@ -269,6 +270,7 @@ fn the_report_lists_entries_and_is_gated() {
             &not_found_log::coalesce(
                 &(0..5)
                     .map(|_| not_found_log::NotFoundHit {
+                        tenant: trovato_kernel::models::tenant::DEFAULT_TENANT_ID,
                         path: popular_path.clone(),
                         language: "en".to_string(),
                         referrer: None,
@@ -422,6 +424,7 @@ fn creating_a_redirect_clears_the_matching_404_entry() {
         not_found_log::insert_batch(
             &app.db,
             &not_found_log::coalesce(&[not_found_log::NotFoundHit {
+                tenant: trovato_kernel::models::tenant::DEFAULT_TENANT_ID,
                 path: path.clone(),
                 language: "en".to_string(),
                 referrer: None,
@@ -468,6 +471,7 @@ fn clear_resolved_removes_entries_a_live_alias_or_item_now_answers_for() {
         not_found_log::insert_batch(
             &app.db,
             &not_found_log::coalesce(&[not_found_log::NotFoundHit {
+                tenant: trovato_kernel::models::tenant::DEFAULT_TENANT_ID,
                 path: alias_path.clone(),
                 language: "en".to_string(),
                 referrer: None,
@@ -548,6 +552,7 @@ fn clear_resolved_removes_an_entry_an_existing_items_item_uuid_now_answers_for()
         not_found_log::insert_batch(
             &app.db,
             &not_found_log::coalesce(&[not_found_log::NotFoundHit {
+                tenant: trovato_kernel::models::tenant::DEFAULT_TENANT_ID,
                 path: item_path.clone(),
                 language: "en".to_string(),
                 referrer: None,
@@ -601,5 +606,177 @@ fn prune_keeps_the_smaller_of_its_day_and_row_caps() {
             "older than retention"
         );
         assert!(row(app, &new_path, "en").await.is_some(), "kept");
+    });
+}
+
+fn hit_for(
+    tenant: Uuid,
+    path: &str,
+    language: &str,
+    referrer: &str,
+    when: i64,
+) -> not_found_log::NotFoundHit {
+    not_found_log::NotFoundHit {
+        tenant,
+        path: path.to_string(),
+        language: language.to_string(),
+        referrer: Some(referrer.to_string()),
+        when,
+    }
+}
+
+async fn tenant_row(app: &TestApp, tenant: Uuid, path: &str) -> Option<(i64, Option<String>)> {
+    sqlx::query_as::<_, (i64, Option<String>)>(
+        "SELECT hits, referrer FROM not_found_log \
+         WHERE tenant_id = $1 AND path = $2 AND language = 'en'",
+    )
+    .bind(tenant)
+    .bind(path)
+    .fetch_optional(&app.db)
+    .await
+    .unwrap()
+}
+
+/// Two blogs requesting the same missing path keep their own counters and
+/// referrers, and clearing one blog's entry leaves the other's.
+#[test]
+fn two_blogs_keep_separate_entries_for_the_same_path() {
+    run_test(async {
+        let app = shared_app().await;
+        let path = unique_path("b306tenant");
+        let default = trovato_kernel::models::tenant::DEFAULT_TENANT_ID;
+        let other = Uuid::now_v7();
+        forget(app, &path, "en");
+        let now = chrono::Utc::now().timestamp();
+        not_found_log::insert_batch(
+            &app.db,
+            &not_found_log::coalesce(&[
+                hit_for(default, &path, "en", "https://a.example/one", now),
+                hit_for(other, &path, "en", "https://b.example/two", now),
+                hit_for(other, &path, "en", "https://b.example/two", now),
+            ]),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            tenant_row(app, default, &path).await,
+            Some((1, Some("https://a.example/one".to_string())))
+        );
+        assert_eq!(
+            tenant_row(app, other, &path).await,
+            Some((2, Some("https://b.example/two".to_string())))
+        );
+
+        // A redirect written outside a blog scope clears the default
+        // tenant's entry only.
+        not_found_log::delete_one(&app.db, &path, "en")
+            .await
+            .unwrap();
+        assert!(tenant_row(app, default, &path).await.is_none());
+        assert!(tenant_row(app, other, &path).await.is_some());
+    });
+}
+
+/// Hits with the same whole second keep the later one's referrer, inside one
+/// batch and across two.
+#[test]
+fn a_tie_on_the_second_keeps_the_later_referrer() {
+    run_test(async {
+        let app = shared_app().await;
+        let default = trovato_kernel::models::tenant::DEFAULT_TENANT_ID;
+        let now = chrono::Utc::now().timestamp();
+
+        let in_batch = unique_path("b306tiebatch");
+        forget(app, &in_batch, "en");
+        not_found_log::insert_batch(
+            &app.db,
+            &not_found_log::coalesce(&[
+                hit_for(default, &in_batch, "en", "https://x.example/first", now),
+                hit_for(default, &in_batch, "en", "https://x.example/second", now),
+            ]),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            tenant_row(app, default, &in_batch)
+                .await
+                .unwrap()
+                .1
+                .as_deref(),
+            Some("https://x.example/second")
+        );
+
+        let across = unique_path("b306tieacross");
+        forget(app, &across, "en");
+        for referrer in ["https://x.example/first", "https://x.example/second"] {
+            not_found_log::insert_batch(
+                &app.db,
+                &not_found_log::coalesce(&[hit_for(default, &across, "en", referrer, now)]),
+            )
+            .await
+            .unwrap();
+        }
+        assert_eq!(
+            tenant_row(app, default, &across)
+                .await
+                .unwrap()
+                .1
+                .as_deref(),
+            Some("https://x.example/second")
+        );
+    });
+}
+
+/// A redirect for every language (an empty language) clears the entry in each
+/// language, as the redirect answers them all.
+#[test]
+fn an_all_language_redirect_clears_every_language() {
+    run_test(async {
+        let app = shared_app().await;
+        let path = unique_path("b306alllang");
+        forget(app, &path, "en");
+        forget(app, &path, "it");
+        let default = trovato_kernel::models::tenant::DEFAULT_TENANT_ID;
+        let now = chrono::Utc::now().timestamp();
+        not_found_log::insert_batch(
+            &app.db,
+            &not_found_log::coalesce(&[
+                hit_for(default, &path, "en", "https://x.example/a", now),
+                hit_for(default, &path, "it", "https://x.example/a", now),
+            ]),
+        )
+        .await
+        .unwrap();
+        not_found_log::delete_one(&app.db, &path, "").await.unwrap();
+        assert!(row(app, &path, "en").await.is_none());
+        assert!(row(app, &path, "it").await.is_none());
+    });
+}
+
+/// An enormous retention neither panics nor moves the cutoff into the future:
+/// a current entry survives.
+#[test]
+fn a_huge_retention_keeps_current_entries() {
+    run_test(async {
+        let app = shared_app().await;
+        let path = unique_path("b306hugeretention");
+        forget(app, &path, "en");
+        let default = trovato_kernel::models::tenant::DEFAULT_TENANT_ID;
+        not_found_log::insert_batch(
+            &app.db,
+            &not_found_log::coalesce(&[hit_for(
+                default,
+                &path,
+                "en",
+                "https://x.example/a",
+                chrono::Utc::now().timestamp(),
+            )]),
+        )
+        .await
+        .unwrap();
+        not_found_log::prune(&app.db, i64::MAX, 1_000_000)
+            .await
+            .unwrap();
+        assert!(row(app, &path, "en").await.is_some());
     });
 }

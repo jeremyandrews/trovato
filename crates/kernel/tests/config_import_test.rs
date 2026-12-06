@@ -2808,3 +2808,37 @@ async fn an_imported_item_is_its_own_group_and_never_joins_another() {
         .expect("re-imported");
     db.cleanup().await;
 }
+
+/// A role file may grant `clone {type} content` for a content type the same
+/// import creates: the type is known to the import before it is written.
+#[tokio::test]
+async fn a_role_may_be_granted_clone_for_a_type_the_same_import_adds() {
+    let db = ScratchDb::new("rolecloneperm").await;
+    let storage = db.storage();
+    let role_id = "0193a5a0-0002-7000-8000-0000000000a9";
+
+    let dir = TempConfigDir::new("rolecloneperm");
+    dir.write(
+        "item_type.b306_newtype.yml",
+        "type: b306_newtype\nlabel: New type\nhas_title: true\nplugin: kernel\n\
+         settings: {}\n",
+    );
+    dir.write(
+        &format!("role.{role_id}.yml"),
+        &role_yaml(
+            role_id,
+            "b306_cloner",
+            Some(&["clone b306_newtype content"]),
+        ),
+    );
+
+    if let Err(e) = import_config(&storage, db.pool(), dir.path(), false).await {
+        db.cleanup().await;
+        panic!("a clone grant for a type the import adds must import clean: {e:#}");
+    }
+    assert_eq!(
+        permissions_of(&db, role_id).await,
+        vec!["clone b306_newtype content".to_string()]
+    );
+    db.cleanup().await;
+}
