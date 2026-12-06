@@ -205,7 +205,7 @@ pub fn link(href: &str, text: &str) -> ElementBuilder {
 /// );
 /// ```
 ///
-/// Added after 0.105.0 (B83b); before it every plugin carried its own copy.
+/// Added in 0.106.0 (B83b); before it every plugin carried its own copy.
 pub fn escape_html(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     for c in raw.chars() {
