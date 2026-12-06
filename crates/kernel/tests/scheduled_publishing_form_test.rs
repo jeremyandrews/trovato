@@ -313,12 +313,16 @@ fn creating_an_item_with_a_schedule_stores_it_and_sets_the_timer() {
             form_tokens(&html)
         );
         let (status, text) = post_form(app, &cookies, &add_path, body).await;
-        assert!(status.is_success(), "{status}: {text}");
-        let id: Uuid = serde_json::from_str::<Value>(&text).unwrap()["id"]
-            .as_str()
-            .unwrap()
-            .parse()
-            .unwrap();
+        assert!(
+            status.is_redirection(),
+            "a saved form lands on the item: {status}: {text}"
+        );
+        let id: Uuid = sqlx::query_scalar(
+            "SELECT id FROM item WHERE title = 'New via add form' ORDER BY created DESC LIMIT 1",
+        )
+        .fetch_one(&app.db)
+        .await
+        .unwrap();
         assert_eq!(item_status(app, id).await, 0);
 
         // 2027-06-15 12:00 UTC: this editor's zone is UTC, no conversion.
@@ -422,7 +426,10 @@ fn a_save_in_europe_rome_stores_utc_seconds_and_sets_the_timer() {
             form_tokens(&html)
         );
         let (status, text) = post_form(app, &cookies, &edit_path, body).await;
-        assert!(status.is_success(), "{status}: {text}");
+        assert!(
+            status.is_redirection(),
+            "a saved form lands on the item: {status}: {text}"
+        );
 
         // 2027-06-15 12:00 CEST (UTC+2) == 2027-06-15 10:00 UTC.
         let expected: i64 = 1_813_053_600;
@@ -459,7 +466,10 @@ fn a_save_in_europe_rome_stores_an_unpublish_and_sets_its_timer() {
             form_tokens(&html)
         );
         let (status, text) = post_form(app, &cookies, &edit_path, body).await;
-        assert!(status.is_success(), "{status}: {text}");
+        assert!(
+            status.is_redirection(),
+            "a saved form lands on the item: {status}: {text}"
+        );
 
         // 2027-09-15 12:00 CEST (UTC+2) == 2027-09-15 10:00 UTC.
         let expected: i64 = 1_821_002_400;
@@ -505,7 +515,10 @@ fn clearing_the_input_removes_the_key_and_cancels_the_timer() {
             form_tokens(&html)
         );
         let (status, text) = post_form(app, &cookies, &edit_path, body).await;
-        assert!(status.is_success(), "{status}: {text}");
+        assert!(
+            status.is_redirection(),
+            "a saved form lands on the item: {status}: {text}"
+        );
 
         assert!(
             stored_fields(app, id)
@@ -549,7 +562,10 @@ fn clearing_the_unpublish_input_removes_the_key_and_cancels_the_timer() {
             form_tokens(&html)
         );
         let (status, text) = post_form(app, &cookies, &edit_path, body).await;
-        assert!(status.is_success(), "{status}: {text}");
+        assert!(
+            status.is_redirection(),
+            "a saved form lands on the item: {status}: {text}"
+        );
 
         assert!(
             stored_fields(app, id)
@@ -755,7 +771,10 @@ fn a_dst_overlap_time_takes_the_earlier_instant() {
             form_tokens(&html)
         );
         let (status, text) = post_form(app, &cookies, &edit_path, body).await;
-        assert!(status.is_success(), "{status}: {text}");
+        assert!(
+            status.is_redirection(),
+            "a saved form lands on the item: {status}: {text}"
+        );
 
         // The earlier instant: 2030-11-03 01:30 EDT (UTC-4) == 05:30 UTC.
         // The later, EST (UTC-5) reading, 06:30 UTC, would be 1_919_917_800.
@@ -797,7 +816,10 @@ fn a_save_without_the_permission_keeps_the_stored_schedule() {
             form_tokens(&html)
         );
         let (status, text) = post_form(app, &cookies, &edit_path, body).await;
-        assert!(status.is_success(), "{status}: {text}");
+        assert!(
+            status.is_redirection(),
+            "a saved form lands on the item: {status}: {text}"
+        );
 
         assert_eq!(
             stored_fields(app, id).await["field_publish_on"],
@@ -941,7 +963,10 @@ fn the_json_item_api_refuses_a_schedule_change_without_the_permission() {
             }),
         )
         .await;
-        assert!(status.is_success(), "{status}: {text}");
+        assert!(
+            status.is_success(),
+            "{status}: {text}"
+        );
         assert_eq!(stored_fields(app, id).await["body"], json!("y"));
         assert_eq!(
             stored_fields(app, id).await["field_publish_on"],
@@ -995,7 +1020,10 @@ fn an_item_scheduled_through_the_form_is_published_within_a_second() {
             urlencoding::encode(&local)
         );
         let (status, text) = post_form(app, &cookies, &edit_path, body).await;
-        assert!(status.is_success(), "{status}: {text}");
+        assert!(
+            status.is_redirection(),
+            "a saved form lands on the item: {status}: {text}"
+        );
         assert_eq!(timer_run_at(app, id, "publish").await, Some(publish_at));
         assert_eq!(item_status(app, id).await, 0);
 
@@ -1042,7 +1070,10 @@ fn an_item_scheduled_through_the_form_comes_down_within_a_second() {
             urlencoding::encode(&local)
         );
         let (status, text) = post_form(app, &cookies, &edit_path, body).await;
-        assert!(status.is_success(), "{status}: {text}");
+        assert!(
+            status.is_redirection(),
+            "a saved form lands on the item: {status}: {text}"
+        );
         assert_eq!(timer_run_at(app, id, "unpublish").await, Some(unpublish_at));
         assert_eq!(item_status(app, id).await, 1);
 
