@@ -1,0 +1,12 @@
+{% extends "page--admin.html" %}
+
+{#- The files and uploads settings (routes::admin_config): `media_form`, built
+    and rendered by the form pipeline. -#}
+
+{% block page_title %}{{ t(s="Files and uploads") }}{% endblock page_title %}
+
+{% block content %}
+<div class="admin-card">
+    {{ media_form | safe }} {# SAFE: rendered by the theme engine from a kernel-built Form; every value is escaped by the form templates #}
+</div>
+{% endblock content %}

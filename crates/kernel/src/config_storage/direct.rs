@@ -16,7 +16,7 @@ use super::{
     ConfigEntity, ConfigFile, ConfigFilter, ConfigItem, ConfigItemTranslation, ConfigStorage,
     SearchFieldConfig, entity_types, parse_tag_id,
 };
-use crate::file::{FileService, FileStatus, StoreFile};
+use crate::file::{FileService, FileStatus, MetadataChoice, StoreFile};
 use crate::gather::types::{GatherQuery, QueryDefinition, QueryDisplay};
 use crate::models::stage::LIVE_STAGE_ID;
 use crate::models::{
@@ -135,6 +135,7 @@ impl DirectConfigStorage {
                 status: FileStatus::Permanent,
                 alt_text: file.alt_text.as_deref(),
                 tenant_id: None,
+                metadata: MetadataChoice::SiteDefault,
             })
             .await?;
         Ok(())

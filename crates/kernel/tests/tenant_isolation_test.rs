@@ -3172,6 +3172,7 @@ fn a_blog_cannot_reach_another_blogs_rows_by_id() {
                 status: FileStatus::Permanent,
                 alt_text: None,
                 tenant_id: None,
+                metadata: trovato_kernel::file::MetadataChoice::SiteDefault,
             }),
         )
         .await;
@@ -3320,6 +3321,7 @@ fn a_write_from_outside_a_blog_keeps_each_row_on_its_blog() {
                 status: FileStatus::Permanent,
                 alt_text: Some("renamed"),
                 tenant_id: None,
+                metadata: trovato_kernel::file::MetadataChoice::SiteDefault,
             })
             .await;
         let row: (String, Uuid) =

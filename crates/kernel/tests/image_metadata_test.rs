@@ -51,7 +51,10 @@ fn encode(format: image::ImageFormat) -> Vec<u8> {
 }
 
 fn rgba(bytes: &[u8]) -> Vec<u8> {
-    image::load_from_memory(bytes).unwrap().to_rgba8().into_raw()
+    image::load_from_memory(bytes)
+        .unwrap()
+        .to_rgba8()
+        .into_raw()
 }
 
 fn contains(haystack: &[u8], needle: &[u8]) -> bool {
@@ -198,7 +201,11 @@ fn crc32(data: &[u8]) -> u32 {
     for byte in data {
         crc ^= u32::from(*byte);
         for _ in 0..8 {
-            crc = if crc & 1 == 1 { (crc >> 1) ^ 0xEDB8_8320 } else { crc >> 1 };
+            crc = if crc & 1 == 1 {
+                (crc >> 1) ^ 0xEDB8_8320
+            } else {
+                crc >> 1
+            };
         }
     }
     !crc
@@ -286,7 +293,11 @@ fn webp_with_metadata() -> Vec<u8> {
 fn gif_with_metadata() -> Vec<u8> {
     let base = encode(image::ImageFormat::Gif);
     let flags = base[10];
-    let table = if flags & 0x80 != 0 { 3usize << ((flags & 7) + 1) } else { 0 };
+    let table = if flags & 0x80 != 0 {
+        3usize << ((flags & 7) + 1)
+    } else {
+        0
+    };
     let at = 13 + table;
     let mut out = base[..at].to_vec();
     out.extend([0x21, 0xFF, 0x0B]);
@@ -352,17 +363,29 @@ fn ifd0_tags(tiff: &[u8]) -> Vec<(u16, u32)> {
     let be = &tiff[..2] == b"MM";
     let u16_at = |i: usize| {
         let b = [tiff[i], tiff[i + 1]];
-        if be { u16::from_be_bytes(b) } else { u16::from_le_bytes(b) }
+        if be {
+            u16::from_be_bytes(b)
+        } else {
+            u16::from_le_bytes(b)
+        }
     };
     let u32_at = |i: usize| {
         let b = [tiff[i], tiff[i + 1], tiff[i + 2], tiff[i + 3]];
-        if be { u32::from_be_bytes(b) } else { u32::from_le_bytes(b) }
+        if be {
+            u32::from_be_bytes(b)
+        } else {
+            u32::from_le_bytes(b)
+        }
     };
     let start = u32_at(4) as usize;
     (0..u16_at(start) as usize)
         .map(|i| {
             let e = start + 2 + 12 * i;
-            let value = if u16_at(e + 2) == 3 { u32::from(u16_at(e + 8)) } else { u32_at(e + 8) };
+            let value = if u16_at(e + 2) == 3 {
+                u32::from(u16_at(e + 8))
+            } else {
+                u32_at(e + 8)
+            };
             (u16_at(e), value)
         })
         .collect()
@@ -416,7 +439,10 @@ fn assert_profile_kept(mime: &str, bytes: &[u8]) {
         "image/gif" => assert!(contains(bytes, b"NETSCAPE2.0"), "gif loop block kept"),
         "image/jpeg" => assert!(contains(bytes, ICC), "jpeg ICC kept"),
         "image/png" => assert!(contains(bytes, b"iCCP"), "png iCCP kept"),
-        _ => assert!(contains(bytes, b"ICCP") && contains(bytes, ICC), "webp ICCP kept"),
+        _ => assert!(
+            contains(bytes, b"ICCP") && contains(bytes, ICC),
+            "webp ICCP kept"
+        ),
     }
 }
 
@@ -432,7 +458,10 @@ fn strip_removes_all_metadata_and_keeps_pixels_and_profile() {
         let stripped = strip(mime, &original, MetadataPolicy::Strip).expect(mime);
         assert_fully_stripped(mime, &stripped);
         assert_profile_kept(mime, &stripped);
-        assert!(stripped.len() < original.len(), "{mime}: bytes were removed");
+        assert!(
+            stripped.len() < original.len(),
+            "{mime}: bytes were removed"
+        );
         assert_eq!(
             rgba(&stripped),
             rgba(&original),
@@ -446,11 +475,18 @@ fn strip_keeps_the_orientation_of_a_jpeg_and_nothing_else_of_its_exif() {
     let stripped = strip("image/jpeg", &jpeg_with_metadata(6), MetadataPolicy::Strip).unwrap();
     assert_eq!(orientation_of(&stripped), Some(6));
     let tags = ifd0_tags(&jpeg_tiff(&stripped).unwrap());
-    assert_eq!(tags, vec![(0x0112, 6)], "the minimal EXIF holds only Orientation");
+    assert_eq!(
+        tags,
+        vec![(0x0112, 6)],
+        "the minimal EXIF holds only Orientation"
+    );
     // No orientation (or 1) means no EXIF at all.
     for o in [1u16] {
         let plain = strip("image/jpeg", &jpeg_with_metadata(o), MetadataPolicy::Strip).unwrap();
-        assert!(jpeg_tiff(&plain).is_none(), "orientation {o} writes no EXIF");
+        assert!(
+            jpeg_tiff(&plain).is_none(),
+            "orientation {o} writes no EXIF"
+        );
     }
 }
 
@@ -459,7 +495,10 @@ fn strip_is_idempotent() {
     for mime in IMAGE_TYPES {
         let once = strip(mime, &fixture(mime), MetadataPolicy::Strip).unwrap();
         let twice = strip(mime, &once, MetadataPolicy::Strip).unwrap();
-        assert_eq!(once, twice, "{mime}: stripping a stripped image changes nothing");
+        assert_eq!(
+            once, twice,
+            "{mime}: stripping a stripped image changes nothing"
+        );
     }
 }
 
@@ -501,8 +540,14 @@ fn keep_without_location_removes_gps_iptc_location_and_xmp() {
     assert!(contains(&kept, COMMENT.as_bytes()), "the comment is kept");
     assert!(!contains(&kept, &LAT_SECONDS.to_le_bytes()));
     assert!(!contains(&kept, &LON_SECONDS.to_le_bytes()));
-    assert!(!contains(&kept, b"exif:GPS") && !contains(&kept, b"xmpmeta"), "XMP dropped");
-    assert!(!contains(&kept, b"Berlin") && !contains(&kept, b"Germany"), "IPTC location gone");
+    assert!(
+        !contains(&kept, b"exif:GPS") && !contains(&kept, b"xmpmeta"),
+        "XMP dropped"
+    );
+    assert!(
+        !contains(&kept, b"Berlin") && !contains(&kept, b"Germany"),
+        "IPTC location gone"
+    );
     assert!(contains(&kept, b"TITLE-KEEPSAKE"), "other IPTC kept");
     let tags: Vec<u16> = ifd0_tags(&jpeg_tiff(&kept).unwrap())
         .into_iter()
@@ -516,7 +561,10 @@ fn keep_without_location_removes_gps_iptc_location_and_xmp() {
     for mime in ["image/png", "image/webp"] {
         let kept = strip(mime, &fixture(mime), MetadataPolicy::KeepWithoutLocation).unwrap();
         assert!(contains(&kept, SERIAL.as_bytes()), "{mime}: EXIF kept");
-        assert!(!contains(&kept, &LAT_SECONDS.to_le_bytes()), "{mime}: GPS removed");
+        assert!(
+            !contains(&kept, &LAT_SECONDS.to_le_bytes()),
+            "{mime}: GPS removed"
+        );
         assert!(!contains(&kept, b"exif:GPS"), "{mime}: XMP removed");
     }
 }
@@ -525,7 +573,10 @@ fn keep_without_location_removes_gps_iptc_location_and_xmp() {
 fn keep_everything_stores_the_original_bytes() {
     for mime in IMAGE_TYPES {
         let original = fixture(mime);
-        assert_eq!(strip(mime, &original, MetadataPolicy::KeepAll).unwrap(), original);
+        assert_eq!(
+            strip(mime, &original, MetadataPolicy::KeepAll).unwrap(),
+            original
+        );
     }
 }
 
@@ -553,7 +604,10 @@ fn a_malformed_image_is_refused_as_a_type_error() {
     ] {
         let err = strip(mime, &bytes, MetadataPolicy::Strip).expect_err(mime);
         assert!(
-            matches!(err.downcast_ref::<UploadRejected>(), Some(UploadRejected::Type(_))),
+            matches!(
+                err.downcast_ref::<UploadRejected>(),
+                Some(UploadRejected::Type(_))
+            ),
             "{mime}: {err:#}"
         );
     }
@@ -561,7 +615,10 @@ fn a_malformed_image_is_refused_as_a_type_error() {
 
 #[test]
 fn every_allowed_image_type_has_a_stripper() {
-    for mime in ALLOWED_MIME_TYPES.iter().filter(|m| m.starts_with("image/")) {
+    for mime in ALLOWED_MIME_TYPES
+        .iter()
+        .filter(|m| m.starts_with("image/"))
+    {
         assert!(
             has_stripper(mime),
             "{mime} is allowed for upload but has no metadata stripper: write one in file/metadata.rs"
@@ -614,20 +671,21 @@ fn a_derivative_is_upright_and_carries_no_metadata() {
 // Through FileService::store and /files/
 // ---------------------------------------------------------------------------
 
-async fn stored_bytes(
-    app: &common::TestApp,
-    cookies: &str,
-    uri: &str,
-) -> Vec<u8> {
+async fn stored_bytes(app: &common::TestApp, cookies: &str, uri: &str) -> Vec<u8> {
     let path = uri.strip_prefix("local://").unwrap();
     let resp = app
         .request_with_cookies(
-            Request::get(format!("/files/{path}")).body(Body::empty()).unwrap(),
+            Request::get(format!("/files/{path}"))
+                .body(Body::empty())
+                .unwrap(),
             cookies,
         )
         .await;
     assert_eq!(resp.status(), StatusCode::OK, "GET /files/{path}");
-    to_bytes(resp.into_body(), usize::MAX).await.unwrap().to_vec()
+    to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap()
+        .to_vec()
 }
 
 async fn upload_fixture(
@@ -637,7 +695,12 @@ async fn upload_fixture(
     data: &[u8],
 ) -> trovato_kernel::file::UploadResult {
     let name = format!("b380a-{}.{}", Uuid::now_v7().simple(), extension(mime));
-    let up = app.state.files().upload(owner, &name, mime, data).await.expect(mime);
+    let up = app
+        .state
+        .files()
+        .upload(owner, &name, mime, data)
+        .await
+        .expect(mime);
     let files = app.state.files().clone();
     let id = up.id;
     defer_cleanup(move || async move {
@@ -684,9 +747,16 @@ fn uploads_follow_the_site_setting() {
             let served = stored_bytes(app, &cookies, &up.uri).await;
             assert_fully_stripped(mime, &served);
             assert_profile_kept(mime, &served);
-            assert_eq!(served, strip(mime, &original, MetadataPolicy::Strip).unwrap());
+            assert_eq!(
+                served,
+                strip(mime, &original, MetadataPolicy::Strip).unwrap()
+            );
             assert_eq!(rgba(&served), rgba(&original), "{mime}: pixels");
-            assert_eq!(filesize_of(app, up.id).await, served.len() as i64, "{mime}: filesize");
+            assert_eq!(
+                filesize_of(app, up.id).await,
+                served.len() as i64,
+                "{mime}: filesize"
+            );
             assert_eq!(up.size, served.len() as i64, "{mime}: reported size");
             if mime == "image/jpeg" {
                 assert_eq!(orientation_of(&served), Some(6));
@@ -694,9 +764,13 @@ fn uploads_follow_the_site_setting() {
         }
 
         // uploader_choice behaves as strip until the per upload choice exists.
-        SiteConfig::set(&app.db, "file_metadata_policy", serde_json::json!("uploader_choice"))
-            .await
-            .unwrap();
+        SiteConfig::set(
+            &app.db,
+            "file_metadata_policy",
+            serde_json::json!("uploader_choice"),
+        )
+        .await
+        .unwrap();
         let up = upload_fixture(app, owner, "image/jpeg", &jpeg_with_metadata(6)).await;
         assert_fully_stripped("image/jpeg", &stored_bytes(app, &cookies, &up.uri).await);
 
@@ -713,9 +787,13 @@ fn uploads_follow_the_site_setting() {
         assert_eq!(filesize_of(app, up.id).await, served.len() as i64);
 
         // Keep, with location: the bytes as uploaded.
-        SiteConfig::set(&app.db, "file_metadata_keep_location", serde_json::json!(true))
-            .await
-            .unwrap();
+        SiteConfig::set(
+            &app.db,
+            "file_metadata_keep_location",
+            serde_json::json!(true),
+        )
+        .await
+        .unwrap();
         let up = upload_fixture(app, owner, "image/jpeg", &original).await;
         assert_eq!(stored_bytes(app, &cookies, &up.uri).await, original);
         assert_eq!(filesize_of(app, up.id).await, original.len() as i64);
@@ -728,7 +806,8 @@ fn storing_the_same_id_twice_writes_nothing_the_second_time() {
         use trovato_kernel::file::{FileStatus, MetadataChoice, StoreFile};
         let app = shared_app().await;
         let name = common::username("b380a_idem");
-        app.create_test_user(&name, "password123", &format!("{name}@example.test")).await;
+        app.create_test_user(&name, "password123", &format!("{name}@example.test"))
+            .await;
         let owner = common::user_id_of(app, &name).await;
         let id = Uuid::now_v7();
         let files = app.state.files().clone();
@@ -783,7 +862,10 @@ fn heic_and_malformed_uploads_are_refused() {
             .upload(owner, "photo.heic", "image/heic", &heic)
             .await
             .expect_err("heic");
-        assert!(matches!(err.downcast_ref::<UploadRejected>(), Some(UploadRejected::Type(_))));
+        assert!(matches!(
+            err.downcast_ref::<UploadRejected>(),
+            Some(UploadRejected::Type(_))
+        ));
 
         let mut bad = jpeg_with_metadata(6);
         bad.truncate(40);
@@ -795,6 +877,9 @@ fn heic_and_malformed_uploads_are_refused() {
             .upload(owner, "x.jpg", "image/jpeg", &bad)
             .await
             .expect_err("a malformed jpeg is never stored unstripped");
-        assert!(matches!(err.downcast_ref::<UploadRejected>(), Some(UploadRejected::Type(_))));
+        assert!(matches!(
+            err.downcast_ref::<UploadRejected>(),
+            Some(UploadRejected::Type(_))
+        ));
     });
 }

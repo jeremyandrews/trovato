@@ -155,7 +155,7 @@ impl ImageStyleService {
         let effects: Vec<ImageEffect> = serde_json::from_value(style.effects.clone())
             .context("failed to parse image effects")?;
 
-        let mut img = image::load_from_memory(original_bytes).context("failed to load image")?;
+        let mut img = load_upright(original_bytes)?;
 
         for effect in &effects {
             img = apply_effect(img, effect);
@@ -171,6 +171,30 @@ impl ImageStyleService {
 
         Ok(buf.into_inner())
     }
+}
+
+/// Decode `bytes` and turn the picture upright by its EXIF orientation, so a
+/// portrait phone photo is not served sideways. The effects see the upright
+/// picture; the encoder writes no metadata, so the derivative carries no
+/// orientation tag to apply twice, and none of the original's EXIF, XMP or
+/// IPTC either.
+fn load_upright(bytes: &[u8]) -> Result<DynamicImage> {
+    use image::ImageDecoder;
+    let mut decoder = image::ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .context("failed to read image")?
+        .into_decoder()
+        .context("failed to load image")?;
+    // `load_from_memory` applies the default limits; `into_decoder` does not.
+    decoder
+        .set_limits(image::Limits::default())
+        .context("image too large")?;
+    let orientation = decoder
+        .orientation()
+        .unwrap_or(image::metadata::Orientation::NoTransforms);
+    let mut img = DynamicImage::from_decoder(decoder).context("failed to load image")?;
+    img.apply_orientation(orientation);
+    Ok(img)
 }
 
 /// Clamp a dimension to MAX_DIMENSION.
