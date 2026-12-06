@@ -147,7 +147,7 @@ pub enum FieldKind {
     /// A token of the gap scale (`none`, `xs`, `sm`, `md`, `lg`, `xl`),
     /// never a length.
     Spacing,
-    /// One of the fixed aspect ratios ([`super::tokens::ASPECT_RATIOS`]).
+    /// One of the fixed aspect ratios ([`crate::theme::tokens::ASPECT_RATIOS`]).
     AspectRatio,
     /// A colour token name of the active theme's palette, never a colour.
     Color,
@@ -292,7 +292,7 @@ const RESPONSIVE_INNER_KINDS: &[&str] = &[
 ];
 
 /// Every key any field type takes; which ones a type accepts is checked in
-/// [`RawField::check`], so a key the type does not use is an error too.
+/// when the field is checked, so a key the type does not use is an error too.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RawField {

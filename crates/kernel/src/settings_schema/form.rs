@@ -734,6 +734,14 @@ pub fn submission(html: &str, changes: &[(&str, Option<&str>)]) -> Result<Posted
     ))
 }
 
+/// What [`render_and_submit`] gives: the rendered form, the outcome of its
+/// submission, and on refusal the form rendered again with the errors.
+pub type Submitted = (
+    String,
+    Result<Map<String, Value>, Vec<SettingError>>,
+    Option<String>,
+);
+
 /// The test helper: render `schema`'s admin form showing `current` with
 /// `engine`, submit it as a browser would after `changes` ([`submission`]),
 /// and read the submission back ([`values_from_post`]). Returns the HTML
@@ -749,11 +757,7 @@ pub fn render_and_submit(
     current: &Map<String, Value>,
     ctx: &ValidationContext<'_>,
     changes: &[(&str, Option<&str>)],
-) -> anyhow::Result<(
-    String,
-    Result<Map<String, Value>, Vec<SettingError>>,
-    Option<String>,
-)> {
+) -> anyhow::Result<Submitted> {
     let form = build_form(
         schema,
         current,

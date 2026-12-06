@@ -165,7 +165,7 @@ pub fn check_value(
     check_kind(&field.kind, field.required, value, path, ctx, out);
 }
 
-/// Whether `value`, not empty, is within `kind`'s domain: [`check_kind`]
+/// Whether `value`, not empty, is within `kind`'s domain: the value check
 /// and [`check_shape`] both find nothing.
 pub fn is_valid(kind: &FieldKind, value: &Value, ctx: &ValidationContext<'_>) -> bool {
     if is_empty(value) {
