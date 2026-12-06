@@ -107,7 +107,7 @@ UPDATE_AGENT_GUIDE=1 cargo test -p trovato-kernel --test agent_guide_test
   - `trovato generate`
   - `trovato import`
   - `trovato install`
-  - `trovato item`: `revision-delete`
+  - `trovato item`: `delete`, `revision-delete`
   - `trovato locale`: `import`
   - `trovato mail`: `limits`, `suppress`, `suppressed`, `unsuppress`
   - `trovato migrate`
