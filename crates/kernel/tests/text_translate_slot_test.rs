@@ -1031,11 +1031,15 @@ fn a_link_title_is_translated_and_a_field_named_prefill_saves() {
 
     run_test(async {
         take_turn().await;
-        let app = app_with_the_fixture().await;
+        // The shared app and the mock provider: another app of its own would
+        // hold another pool of database connections.
+        let app = shared_app().await;
+        let mock = Mock::start().await;
+        point_ai_at(app, &mock).await;
         let b = Backend {
-            app: &app,
-            names: "plugin test_text_translate",
-            mock: None,
+            app,
+            names: PROVIDER_LABEL,
+            mock: Some(&mock),
         };
         b.setup().await;
 
@@ -1092,7 +1096,7 @@ fn a_link_title_is_translated_and_a_field_named_prefill_saves() {
                 .ok();
         });
 
-        let who = editor(&app, &["access content", "translate content"]).await;
+        let who = b.editor().await;
         let (status, html) = submit(&app, &who, item, &[("title", "")], ACTION, None).await;
         assert_eq!(status, StatusCode::OK, "{html}");
         assert_eq!(field_value(&html, "homepage_title"), "[it] Visit Barga");
