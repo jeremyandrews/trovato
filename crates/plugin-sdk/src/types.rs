@@ -517,7 +517,14 @@ impl ItemAccessInput {
 /// (`user_authenticated == false`) is ignored: the kernel counts it as
 /// Neutral and logs a warning naming the plugin. The anonymous user is
 /// never an item's author.
+///
+/// `#[non_exhaustive]`: a future minor release may add a verdict, so a plugin
+/// returns these variants as now and matches them with a wildcard arm. The
+/// kernel fails closed on a verdict it does not map: it counts as Deny, never
+/// as a grant. Applied at the 1.0 freeze boundary so post-1.0 additions stay
+/// minor under cargo-semver-checks.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub enum AccessResult {
     /// Grant access to a published item. On an unpublished item it counts as
     /// Neutral. To a user who is not signed in, only a grant of `view`
@@ -539,7 +546,14 @@ pub enum AccessResult {
 ///
 /// Plugins return this to control per-field visibility. `Deny` wins
 /// across all plugins (same aggregation as `AccessResult` for items).
+///
+/// `#[non_exhaustive]`: a future minor release may add a verdict, so a plugin
+/// returns these variants as now and matches them with a wildcard arm. The
+/// kernel fails closed on a verdict it does not map: it hides the field, as
+/// for Deny. Applied at the 1.0 freeze boundary so post-1.0 additions stay
+/// minor under cargo-semver-checks.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub enum FieldAccessResult {
     /// Allow access to this field.
     Allow,
@@ -1984,8 +1998,14 @@ pub enum LogLevel {
 ///
 /// Must use the same `snake_case` serde representation as the kernel's
 /// `AiOperationType` so JSON is wire-compatible.
+///
+/// `#[non_exhaustive]`: a future minor release may add an operation, so match
+/// with a wildcard arm. A plugin that meets an operation it does not handle
+/// should refuse it rather than treat it as one it knows. Applied at the 1.0
+/// freeze boundary so post-1.0 additions stay minor under cargo-semver-checks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum AiOperationType {
     /// Conversational / completion.
     Chat,
@@ -2002,7 +2022,14 @@ pub enum AiOperationType {
 }
 
 /// A single message in a chat conversation.
+///
+/// `#[non_exhaustive]`: additive fields may appear in a future minor release,
+/// so construct with [`AiMessage::new`], [`AiMessage::system`],
+/// [`AiMessage::user`] or [`AiMessage::assistant`] and match with `..`.
+/// Applied at the 1.0 freeze boundary so post-1.0 additions stay minor under
+/// cargo-semver-checks.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct AiMessage {
     /// Message role: `"system"`, `"user"`, or `"assistant"`.
     pub role: String,
@@ -2011,33 +2038,39 @@ pub struct AiMessage {
 }
 
 impl AiMessage {
-    /// Create a system message.
-    pub fn system(content: impl Into<String>) -> Self {
+    /// Create a message with any role. The kernel accepts `"system"`,
+    /// `"user"` and `"assistant"` and refuses a request carrying any other.
+    pub fn new(role: impl Into<String>, content: impl Into<String>) -> Self {
         Self {
-            role: "system".to_string(),
+            role: role.into(),
             content: content.into(),
         }
+    }
+
+    /// Create a system message.
+    pub fn system(content: impl Into<String>) -> Self {
+        Self::new("system", content)
     }
 
     /// Create a user message.
     pub fn user(content: impl Into<String>) -> Self {
-        Self {
-            role: "user".to_string(),
-            content: content.into(),
-        }
+        Self::new("user", content)
     }
 
     /// Create an assistant message.
     pub fn assistant(content: impl Into<String>) -> Self {
-        Self {
-            role: "assistant".to_string(),
-            content: content.into(),
-        }
+        Self::new("assistant", content)
     }
 }
 
 /// Options for controlling AI request behavior.
+///
+/// `#[non_exhaustive]`: additive fields may appear in a future minor release,
+/// so construct with [`AiRequestOptions::new`] (or `Default`) and the `with_`
+/// setters, and match with `..`. Applied at the 1.0 freeze boundary so
+/// post-1.0 additions stay minor under cargo-semver-checks.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct AiRequestOptions {
     /// Maximum tokens to generate.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -2053,8 +2086,61 @@ pub struct AiRequestOptions {
     pub stop: Option<Vec<String>>,
 }
 
+impl AiRequestOptions {
+    /// No options set: the provider's defaults apply. The same as `Default`.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Set the maximum tokens to generate.
+    #[must_use]
+    pub fn with_max_tokens(mut self, max_tokens: u32) -> Self {
+        self.max_tokens = Some(max_tokens);
+        self
+    }
+
+    /// Set the sampling temperature.
+    #[must_use]
+    pub fn with_temperature(mut self, temperature: f32) -> Self {
+        self.temperature = Some(temperature);
+        self
+    }
+
+    /// Set top-p nucleus sampling.
+    #[must_use]
+    pub fn with_top_p(mut self, top_p: f32) -> Self {
+        self.top_p = Some(top_p);
+        self
+    }
+
+    /// Set the stop sequences.
+    #[must_use]
+    pub fn with_stop(mut self, stop: Vec<String>) -> Self {
+        self.stop = Some(stop);
+        self
+    }
+}
+
 /// A request to the AI provider, serialized as JSON for the `ai_request()` host function.
+///
+/// `#[non_exhaustive]`: additive fields may appear in a future minor release,
+/// so construct with [`AiRequest::chat`], [`AiRequest::embedding`] or
+/// [`AiRequest::new`] and the `with_` setters, and match with `..`. Applied at
+/// the 1.0 freeze boundary so post-1.0 additions stay minor under
+/// cargo-semver-checks.
+///
+/// ```
+/// use trovato_sdk::types::{AiMessage, AiRequest, AiRequestOptions};
+///
+/// let request = AiRequest::chat(vec![
+///     AiMessage::system("Answer in one word."),
+///     AiMessage::user("Is the sky blue?"),
+/// ])
+/// .with_options(AiRequestOptions::new().with_max_tokens(8));
+/// assert_eq!(request.messages.len(), 2);
+/// ```
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct AiRequest {
     /// Operation type (determines which provider/model is used).
     pub operation: AiOperationType,
@@ -2075,8 +2161,73 @@ pub struct AiRequest {
     pub options: AiRequestOptions,
 }
 
+impl AiRequest {
+    /// A request for `operation` with no messages, no input, the site's
+    /// default provider and model, and no options.
+    pub fn new(operation: AiOperationType) -> Self {
+        Self {
+            operation,
+            provider_id: None,
+            model: None,
+            messages: Vec::new(),
+            input: None,
+            options: AiRequestOptions::default(),
+        }
+    }
+
+    /// A chat request carrying `messages`.
+    pub fn chat(messages: Vec<AiMessage>) -> Self {
+        Self::new(AiOperationType::Chat).with_messages(messages)
+    }
+
+    /// An embedding request for `input`.
+    pub fn embedding(input: impl Into<String>) -> Self {
+        Self::new(AiOperationType::Embedding).with_input(input)
+    }
+
+    /// Use this provider instead of the site default.
+    #[must_use]
+    pub fn with_provider(mut self, provider_id: impl Into<String>) -> Self {
+        self.provider_id = Some(provider_id.into());
+        self
+    }
+
+    /// Use this model instead of the provider's configured one.
+    #[must_use]
+    pub fn with_model(mut self, model: impl Into<String>) -> Self {
+        self.model = Some(model.into());
+        self
+    }
+
+    /// Replace the messages.
+    #[must_use]
+    pub fn with_messages(mut self, messages: Vec<AiMessage>) -> Self {
+        self.messages = messages;
+        self
+    }
+
+    /// Set the input text.
+    #[must_use]
+    pub fn with_input(mut self, input: impl Into<String>) -> Self {
+        self.input = Some(input.into());
+        self
+    }
+
+    /// Replace the options.
+    #[must_use]
+    pub fn with_options(mut self, options: AiRequestOptions) -> Self {
+        self.options = options;
+        self
+    }
+}
+
 /// Token usage statistics from the provider.
+///
+/// `#[non_exhaustive]`: additive fields may appear in a future minor release,
+/// so construct with [`AiUsage::new`] and match with `..`. Applied at the 1.0
+/// freeze boundary so post-1.0 additions stay minor under cargo-semver-checks.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct AiUsage {
     /// Tokens used in the prompt/input.
     pub prompt_tokens: u32,
@@ -2084,6 +2235,25 @@ pub struct AiUsage {
     pub completion_tokens: u32,
     /// Total tokens (prompt + completion).
     pub total_tokens: u32,
+}
+
+impl AiUsage {
+    /// Usage of `prompt` input tokens and `completion` generated tokens; the
+    /// total is their sum (saturating).
+    pub fn new(prompt: u32, completion: u32) -> Self {
+        Self {
+            prompt_tokens: prompt,
+            completion_tokens: completion,
+            total_tokens: prompt.saturating_add(completion),
+        }
+    }
+
+    /// Replace the computed total with the one a provider reported.
+    #[must_use]
+    pub fn with_total_tokens(mut self, total_tokens: u32) -> Self {
+        self.total_tokens = total_tokens;
+        self
+    }
 }
 
 /// Normalized response from an AI provider.
@@ -2156,8 +2326,14 @@ pub struct UserExportData {
 /// Context passed to `tap_ai_request` for governance policy decisions.
 ///
 /// Plugins implementing `tap_ai_request` use this to decide whether to
-/// allow, modify, or deny an AI request.
+/// allow or deny an AI request.
+///
+/// `#[non_exhaustive]`: additive fields may appear in a future minor release,
+/// so construct with [`AiRequestContext::new`] and the `with_` setters, and
+/// match with `..`. Applied at the 1.0 freeze boundary so post-1.0 additions
+/// stay minor under cargo-semver-checks.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct AiRequestContext {
     /// User who initiated the request.
     pub user_id: Uuid,
@@ -2177,15 +2353,57 @@ pub struct AiRequestContext {
     pub field_name: Option<String>,
 }
 
+impl AiRequestContext {
+    /// Context for a request `plugin_name` makes on behalf of `user_id`, with
+    /// no item and no field.
+    pub fn new(
+        user_id: Uuid,
+        plugin_name: impl Into<String>,
+        operation_type: AiOperationType,
+    ) -> Self {
+        Self {
+            user_id,
+            plugin_name: plugin_name.into(),
+            operation_type,
+            item_id: None,
+            field_name: None,
+        }
+    }
+
+    /// The item the request is about.
+    #[must_use]
+    pub fn with_item(mut self, item_id: Uuid) -> Self {
+        self.item_id = Some(item_id);
+        self
+    }
+
+    /// The field the request fills.
+    #[must_use]
+    pub fn with_field(mut self, field_name: impl Into<String>) -> Self {
+        self.field_name = Some(field_name.into());
+        self
+    }
+}
+
 /// Decision from a `tap_ai_request` handler.
 ///
 /// Uses deny-wins aggregation: if any plugin returns `Deny`, the request
 /// is blocked regardless of other plugins' decisions.
+///
+/// `#[non_exhaustive]`: a future minor release may add a decision (one that
+/// carries a modified request is planned), so match with a wildcard arm. The
+/// kernel counts a decision it does not know as allow, with a warning, never as
+/// deny. Applied at the 1.0 freeze boundary so post-1.0 additions stay minor
+/// under cargo-semver-checks.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[non_exhaustive]
 pub enum AiRequestDecision {
     /// Allow the request as-is.
     Allow,
-    /// Allow the request after modifications made by the tap handler.
+    /// Reserved. Until `tap_ai_request` dispatches with a modified request the
+    /// kernel treats this exactly as [`AiRequestDecision::Allow`]. A later
+    /// minor release adds a separate variant that carries the modified
+    /// request; this one stays a payloadless allow.
     AllowModified,
     /// Deny the request with a reason.
     Deny(String),
@@ -2932,21 +3150,16 @@ mod tests {
 
     #[test]
     fn ai_request_serde_roundtrip() {
-        let req = AiRequest {
-            operation: AiOperationType::Chat,
-            provider_id: None,
-            model: Some("gpt-4o".to_string()),
-            messages: vec![
-                AiMessage::system("You are helpful."),
-                AiMessage::user("Hello"),
-            ],
-            input: None,
-            options: AiRequestOptions {
-                max_tokens: Some(200),
-                temperature: Some(0.3),
-                ..Default::default()
-            },
-        };
+        let req = AiRequest::chat(vec![
+            AiMessage::system("You are helpful."),
+            AiMessage::user("Hello"),
+        ])
+        .with_model("gpt-4o")
+        .with_options(
+            AiRequestOptions::new()
+                .with_max_tokens(200)
+                .with_temperature(0.3),
+        );
         let json = serde_json::to_string(&req).unwrap();
         let back: AiRequest = serde_json::from_str(&json).unwrap();
         assert_eq!(back.operation, AiOperationType::Chat);
@@ -2961,11 +3174,7 @@ mod tests {
         let mut resp = AiResponse::new(
             "Hello!".to_string(),
             "gpt-4o".to_string(),
-            AiUsage {
-                prompt_tokens: 10,
-                completion_tokens: 5,
-                total_tokens: 15,
-            },
+            AiUsage::new(10, 5),
             234,
             Some("stop".to_string()),
         );

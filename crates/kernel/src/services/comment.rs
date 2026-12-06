@@ -319,7 +319,7 @@ impl CommentService {
 /// [`AccessResult::GrantUnpublished`] is Neutral here. It is the item tap's
 /// grant past an unpublished status; a comment has no such status, and a
 /// plugin that returns it from the comment tap has mistaken the tap, so it
-/// grants nothing.
+/// grants nothing. A verdict this kernel does not map denies.
 fn comment_tap_verdict<'a>(outputs: impl IntoIterator<Item = &'a str>) -> Option<bool> {
     let mut has_grant = false;
     for output in outputs {
@@ -327,6 +327,10 @@ fn comment_tap_verdict<'a>(outputs: impl IntoIterator<Item = &'a str>) -> Option
             Ok(AccessResult::Deny) => return Some(false),
             Ok(AccessResult::Grant) => has_grant = true,
             Ok(AccessResult::GrantUnpublished | AccessResult::Neutral) | Err(_) => {}
+            // A verdict this kernel does not map, one a newer SDK added,
+            // fails closed: it denies, as Deny does. Access never opens by
+            // accident.
+            Ok(_) => return Some(false),
         }
     }
     has_grant.then_some(true)

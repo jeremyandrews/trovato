@@ -25,6 +25,8 @@
 # admin_record_view_test, which builds its own TestApp the same way, until a
 # CI run measures it. tenant_isolation_test (B458, with BG4f's part 4 cases)
 # is from 47453936835, where the drift gate found it unlisted.
+# slots_test (B315b) is from 47634498194, where the drift gate found it
+# unlisted.
 # Every target in the tree at that run is listed; a later one runs at
 # @default. field_index_test is from 46748047179 alone: B396 seeds its fixture
 # once per run instead of once per test, which took it from 146 to 174 s to 71.
@@ -308,6 +310,7 @@ trovato-kernel::site_operations_test 5.5
 trovato-kernel::site_queries_test 5.5
 trovato-kernel::site_url_ip_test 3.6
 trovato-kernel::sitemap_test 3.4
+trovato-kernel::slots_test 20.4
 trovato-kernel::smtp_config_source_test 9.0
 trovato-kernel::spam_moderation_test 2.0
 trovato-kernel::sqlx_listener_test 0.1
