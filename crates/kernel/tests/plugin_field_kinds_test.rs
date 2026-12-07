@@ -1081,3 +1081,92 @@ fn walk(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
     }
     out
 }
+
+// --- gather -----------------------------------------------------------------
+
+/// A Gather condition on `fields.<name>.<part>` reads into the stored object,
+/// so it works for a single value field. (A multi value field stores an
+/// array, which that path does not reach: documented as not supported.)
+#[test]
+fn a_gather_condition_on_a_part_of_a_single_value_field_works() {
+    use std::collections::HashMap;
+    use trovato_kernel::gather::{
+        DisplayFormat, FilterOperator, FilterValue, PagerConfig, PagerStyle, QueryContext,
+        QueryDefinition, QueryDisplay, QueryFilter,
+    };
+    use trovato_kernel::models::stage::LIVE_STAGE_ID;
+
+    run_test(async {
+        let apps = apps();
+        let app = &apps.on;
+        let item_type = fresh_type(apps).await;
+        seed(
+            app,
+            &item_type,
+            "B314 gather milan",
+            json!({"loc": {"lat": 45.5, "lon": 9.2, "label": "Milan"}}),
+        )
+        .await;
+        seed(
+            app,
+            &item_type,
+            "B314 gather pisa",
+            json!({"loc": {"lat": 43.7, "lon": 10.4, "label": "Pisa"}}),
+        )
+        .await;
+
+        let definition = QueryDefinition {
+            base_table: "item".to_string(),
+            item_type: Some(item_type.clone()),
+            filters: vec![QueryFilter {
+                table_alias: None,
+                field: "fields.loc.label".to_string(),
+                operator: FilterOperator::Equals,
+                value: FilterValue::String("Milan".to_string()),
+                exposed: false,
+                exposed_label: None,
+                widget: Default::default(),
+            }],
+            stage_aware: true,
+            ..Default::default()
+        };
+        let display = QueryDisplay {
+            format: DisplayFormat::Table,
+            items_per_page: Some(50),
+            pager: PagerConfig {
+                enabled: true,
+                style: PagerStyle::Full,
+                show_count: true,
+                zero_based: false,
+            },
+            empty_text: None,
+            header: None,
+            footer: None,
+            canonical_url: None,
+            routes: Vec::new(),
+            feed: None,
+        };
+        let context = QueryContext {
+            current_user_id: None,
+            viewer: Some(trovato_kernel::tap::UserContext::administrator(
+                Uuid::nil(),
+                vec!["administer site".to_string()],
+            )),
+            url_args: HashMap::new(),
+            language: None,
+            ..Default::default()
+        };
+        let result = app
+            .state
+            .gather()
+            .execute_definition(&definition, &display, 1, HashMap::new(), LIVE_STAGE_ID, &context)
+            .await
+            .expect("gather executes");
+        let titles: Vec<&str> = result
+            .items
+            .iter()
+            .filter_map(|v| v.get("title").and_then(Value::as_str))
+            .collect();
+        assert_eq!(titles, vec!["B314 gather milan"]);
+    });
+}
