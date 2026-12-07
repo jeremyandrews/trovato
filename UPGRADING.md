@@ -96,6 +96,33 @@ accepts migrations it does not know unless one is marked incompatible.
 When the newer release is fixed, upgrade again. Its migrations are already
 applied, so `trovato migrate` finds nothing to do.
 
+## Unreleased
+
+### Signed in users and members see at least what anonymous visitors see in a group (behavior change)
+
+**Behavior change.** **Who is affected:** a site with a group type that is not
+private and has an outsider role mapped from `anonymous user`.
+
+**What changed.** Before, an outsider role mapped from `anonymous user`
+reached only the anonymous visitor: a signed in user holds `authenticated user`
+instead, and an active member holds only insider and individual roles. So a
+public group the anonymous visitor could see answered 404 to a signed in person
+who was not in it, and to a member whose site roles mapped no insider role. Now
+what such a role grants is a floor every viewer holds in that type, signed in
+or not, member, pending, invited or not a member, on the item page and in every
+listing, search and Gather included. Private types are unchanged: outsiders get
+nothing there.
+
+**What to do.** Nothing, unless the site relied on the old behaviour to hide a
+group from signed in users while showing it to anonymous visitors. Such a type
+must be made private (`visibility` set to `private` at
+`/admin/structure/group-types`); its members then see it through their insider
+and individual roles.
+
+**How to find out.** For each group type that is not private, look for an
+outsider role whose site roles include `anonymous user`. Every permission it
+grants is now granted to every viewer of that type's groups.
+
 ## v0.106.0 — 2026-12-06
 
 ### Uploaded images lose their metadata by default (behavior change)
@@ -529,6 +556,28 @@ test fails if one is removed.
 **How to find out.** `grep -rn "csrf_token\|_csrf" <your templates>/elements/comments.html`
 finds a template using either name. Replace the hand written form with
 `{{ comment_form | safe }}` before upgrading to 0.107.0.
+
+### Field kinds a plugin declares
+
+**Who is affected:** plugin authors; operators who enable a plugin that declares
+field kinds. **Check before you upgrade:** nothing changes for a site that
+enables no plugin declaring kinds.
+
+**What changed.** One additive `FieldType` variant, `FieldType::Plugin { kind }`,
+and three additive taps: `tap_field_kinds` (a plugin declares kinds of field as
+data: named parts, each one of the kernel's inputs), and the optional
+`tap_field_validate` and `tap_field_render`. The kernel builds the form, stores,
+checks and shows such a field itself. `FieldType` is `#[non_exhaustive]`, so a
+plugin that matches on it already needs a `_` arm. See "Field kinds a plugin
+declares" in `docs/plugin-development.md`.
+
+**What to know if you use one.** Disabling or removing a plugin whose kinds a
+content type uses never breaks an item: the page still renders (the stored parts
+as escaped text), and a save that leaves the field untouched succeeds. A write
+that changes the field, and a config or `trovato import` of a type or item using
+the kind, is refused with a message naming the kind and its plugin until the
+plugin is enabled again. Enabling or disabling takes effect when the server
+restarts.
 
 ### `Link`, `List` and `Telephone` field kinds
 

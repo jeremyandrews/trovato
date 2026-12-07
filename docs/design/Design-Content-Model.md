@@ -87,7 +87,7 @@ The `fields` object is keyed by field name. A field's `FieldType` decides the
 stored shape, and the one place that knows each shape is
 `content::field_value`. The kinds are `Text`, `TextLong`, `Integer`, `Float`,
 `Boolean`, `RecordReference`, `CategoryReference`, `File`, `Date`, `Email`,
-`Link`, `List`, `Telephone`, `Compound`, `Blocks` and `PageBuilder`.
+`Link`, `List`, `Telephone`, `Plugin` (a kind a plugin declares: one JSON object of named parts), `Compound`, `Blocks` and `PageBuilder`.
 `FieldType` is `#[non_exhaustive]`, so a new kind is an addition.
 
 | Kind | Stored as |
@@ -252,7 +252,7 @@ finally list, which shows they never leave out an item the rule allows; the
 items are of types no plugin answers for.
 `crates/kernel/tests/search_plugin_access_test.rs` holds search's plugin
 answers, a Grant and a Deny, to the check. `crates/kernel/tests/access_properties_test.rs` checks properties of
-the rule itself, and `crates/kernel/tests/fixtures/access_cases.json` holds 26
+the rule itself, and `crates/kernel/tests/fixtures/access_cases.json` holds 29
 hand written cases with their answers.
 
 #### Proven properties

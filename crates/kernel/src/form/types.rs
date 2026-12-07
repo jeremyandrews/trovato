@@ -9,6 +9,10 @@ use serde_json::Value;
 /// another" for it; its value is the AJAX trigger, `add_{field}`.
 pub const ADD_ANOTHER: &str = "data-add-another";
 
+/// The attribute a repeating container sets when its values hold several
+/// controls each: how many values it shows.
+pub const SLOT_COUNT: &str = "data-slot-count";
+
 /// A complete form definition.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Form {

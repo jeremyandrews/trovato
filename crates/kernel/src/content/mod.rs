@@ -18,6 +18,8 @@ pub mod block_types;
 pub mod body_field;
 pub mod comment_settings;
 pub mod compound;
+pub(crate) mod field_kind_taps;
+pub mod field_kinds;
 pub mod field_value;
 pub mod field_values;
 pub(crate) mod file_refs;

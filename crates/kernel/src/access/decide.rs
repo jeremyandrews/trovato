@@ -749,10 +749,14 @@ fn meets(facts: &AccessFacts, cond: Cond) -> bool {
     }
 }
 
-/// The scope check: an active member holds the type's insider roles mapped
-/// from their site roles and the individual roles assigned to them; anyone
-/// else (anonymous, a pending or invited member) holds the outsider roles
-/// mapped from their site roles, and nothing at all in a private type.
+/// The scope check: an active member holds what [`active_member_has`]
+/// gives (the type's insider roles and its anonymous floor) and the
+/// individual roles assigned to them; anyone else (anonymous, a pending or
+/// invited member) holds what [`outsider_has`] gives (the outsider roles
+/// mapped from their site roles and the anonymous floor), and nothing at all
+/// in a private type. Whatever their standing, every viewer holds the type's
+/// anonymous floor ([`anonymous_floor_has`]): nobody holds less than the
+/// anonymous visitor (B485a).
 pub fn scope_has(
     t: &GroupTypeFacts,
     viewer: &ViewerFacts,
@@ -762,7 +766,7 @@ pub fn scope_has(
     if standing.membership != Membership::Active {
         return outsider_has(t, viewer, permission);
     }
-    insider_has(t, viewer, permission)
+    active_member_has(t, viewer, permission)
         || standing.roles.iter().any(|name| {
             t.roles
                 .iter()
@@ -771,10 +775,37 @@ pub fn scope_has(
         })
 }
 
+/// The anonymous floor of type `t` (B485a): whether `t` is not private and
+/// an outsider role of `t` mapped from `anonymous user` grants `permission`.
+/// What the anonymous visitor holds as an outsider, every viewer holds,
+/// signed in or not, member or not: signing in or joining never hides a
+/// group or its content. A private type has none: its outsiders, the
+/// anonymous visitor included, hold nothing.
+pub fn anonymous_floor_has(t: &GroupTypeFacts, permission: &str) -> bool {
+    !t.private
+        && t.roles.iter().any(|r| {
+            r.scope == RoleScope::Outsider
+                && r.site_roles.iter().any(|s| s == ANONYMOUS_ROLE)
+                && role_grants(r, permission)
+        })
+}
+
 /// Whether `viewer`, as an outsider of a group of type `t`, holds
-/// `permission` there.
+/// `permission` there: an outsider role mapped from one of their site roles
+/// grants it, or the type's anonymous floor does. Nothing in a private type.
 pub fn outsider_has(t: &GroupTypeFacts, viewer: &ViewerFacts, permission: &str) -> bool {
-    !t.private && mapped_has(t, viewer, RoleScope::Outsider, permission)
+    !t.private
+        && (mapped_has(t, viewer, RoleScope::Outsider, permission)
+            || anonymous_floor_has(t, permission))
+}
+
+/// Whether `viewer`, as an active member of a group of type `t`, holds
+/// `permission` through the type as a whole, before any individual role:
+/// an insider role mapped from one of their site roles grants it, or the
+/// type's anonymous floor does. The item decision and both listing paths
+/// read this one predicate.
+pub fn active_member_has(t: &GroupTypeFacts, viewer: &ViewerFacts, permission: &str) -> bool {
+    insider_has(t, viewer, permission) || anonymous_floor_has(t, permission)
 }
 
 /// Whether `viewer`, as an active member of a group of type `t`, holds
@@ -804,8 +835,13 @@ pub fn role_grants(role: &GroupRoleFacts, permission: &str) -> bool {
 }
 
 /// Whether the viewer holds the site role `name`, the implied one included.
+/// A viewer who is not signed in holds `anonymous user` and nothing else,
+/// whatever roles their facts list: the kernel never gives them another, and
+/// the group rule's anonymous floor (B485a) is the anonymous visitor's
+/// outsider grant only because of it.
 pub fn holds_site_role(viewer: &ViewerFacts, name: &str) -> bool {
-    name == implied_site_role(viewer) || viewer.site_roles.iter().any(|r| r == name)
+    name == implied_site_role(viewer)
+        || (viewer.authenticated && viewer.site_roles.iter().any(|r| r == name))
 }
 
 /// The site role every viewer of this kind holds without it being listed.
@@ -1166,5 +1202,173 @@ mod tests {
             decide_item_access(&f),
             AccessDecision::allow(AccessStep::RoleAny)
         );
+    }
+
+    /// A type whose only role is the outsider role `public`, mapped from
+    /// `anonymous user`, granting `view group` and `view content` (B485a).
+    fn trip_type(private: bool) -> GroupTypeFacts {
+        GroupTypeFacts {
+            machine_name: "trip".to_string(),
+            private,
+            governs: vec!["view".to_string()],
+            roles: vec![GroupRoleFacts {
+                name: "public".to_string(),
+                scope: RoleScope::Outsider,
+                site_roles: vec![ANONYMOUS_ROLE.to_string()],
+                admin: false,
+                permissions: vec!["view group".to_string(), "view content".to_string()],
+            }],
+        }
+    }
+
+    /// A view of a published trip (`own`) or a published item in one, by
+    /// `viewer` with `membership` there.
+    fn trip_facts(
+        viewer: ViewerFacts,
+        private: bool,
+        own: bool,
+        published: bool,
+        membership: Membership,
+    ) -> AccessFacts {
+        let mut f = facts(viewer, published, StageFacts::live());
+        let standing = Standing {
+            membership,
+            roles: Vec::new(),
+        };
+        f.groups = if own {
+            f.item.item_type = "trip".to_string();
+            GroupAccessFacts::Read {
+                own_type: Some(trip_type(private)),
+                own_standing: standing,
+                listed_as_content: false,
+                groups: Vec::new(),
+            }
+        } else {
+            GroupAccessFacts::Read {
+                own_type: None,
+                own_standing: Standing::default(),
+                listed_as_content: true,
+                groups: vec![GroupStanding {
+                    group_type: trip_type(private),
+                    standing,
+                }],
+            }
+        };
+        f
+    }
+
+    #[test]
+    fn nobody_sees_less_of_a_public_group_than_the_anonymous_visitor() {
+        let editor = ViewerFacts {
+            site_roles: vec!["editor".to_string()],
+            ..viewer(true, &["access content"])
+        };
+        let cases = [
+            (
+                "anonymous",
+                viewer(false, &["access content"]),
+                Membership::NotMember,
+            ),
+            (
+                "signed in non member",
+                viewer(true, &["access content"]),
+                Membership::NotMember,
+            ),
+            (
+                "pending member",
+                viewer(true, &["access content"]),
+                Membership::Pending,
+            ),
+            (
+                "invited member",
+                viewer(true, &["access content"]),
+                Membership::Invited,
+            ),
+            ("active member, no insider role", editor, Membership::Active),
+        ];
+        for (who, v, membership) in cases {
+            for own in [true, false] {
+                let what = if own { "the group" } else { "its content" };
+                let open = trip_facts(v.clone(), false, own, true, membership);
+                assert_eq!(group_decision(&open), GroupDecision::Allow, "{who}: {what}");
+                assert_eq!(
+                    decide_item_access(&open),
+                    AccessDecision::allow(AccessStep::GroupAllow),
+                    "{who}: {what}"
+                );
+                // A private type has no floor.
+                let shut = trip_facts(v.clone(), true, own, true, membership);
+                assert_eq!(
+                    decide_item_access(&shut),
+                    AccessDecision::deny(AccessStep::GroupDeny),
+                    "{who}: {what} in a private type"
+                );
+            }
+            // An unpublished group: the floor grants `view group` only.
+            let draft = trip_facts(v.clone(), false, true, false, Membership::NotMember);
+            assert_eq!(
+                decide_item_access(&draft),
+                AccessDecision::deny(AccessStep::GroupDeny),
+                "{who}: an unpublished group"
+            );
+            for p in ["view group", "view content"] {
+                assert!(
+                    scope_has(
+                        &trip_type(false),
+                        &v,
+                        &Standing {
+                            membership,
+                            roles: vec![]
+                        },
+                        p
+                    ),
+                    "{who}: {p}"
+                );
+                assert!(
+                    !scope_has(
+                        &trip_type(true),
+                        &v,
+                        &Standing {
+                            membership,
+                            roles: vec![]
+                        },
+                        p
+                    ),
+                    "{who}: {p} in a private type"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_viewer_not_signed_in_holds_only_the_anonymous_role() {
+        // Facts listing another role for a viewer who is not signed in: an
+        // outsider role mapped from it must not reach them, or they would
+        // hold something a signed in non member without that role does not.
+        let t = GroupTypeFacts {
+            roles: vec![GroupRoleFacts {
+                name: "editors".to_string(),
+                scope: RoleScope::Outsider,
+                site_roles: vec!["editor".to_string()],
+                admin: false,
+                permissions: vec!["view group".to_string()],
+            }],
+            ..trip_type(false)
+        };
+        let listed = ViewerFacts {
+            site_roles: vec!["editor".to_string(), ANONYMOUS_ROLE.to_string()],
+            ..viewer(false, &[])
+        };
+        assert!(holds_site_role(&listed, ANONYMOUS_ROLE));
+        assert!(!holds_site_role(&listed, "editor"));
+        let outsider = Standing::default();
+        assert!(!scope_has(&t, &listed, &outsider, "view group"));
+        assert!(!scope_has(&t, &viewer(true, &[]), &outsider, "view group"));
+        // A signed in viewer listing the role holds it.
+        let editor = ViewerFacts {
+            site_roles: vec!["editor".to_string()],
+            ..viewer(true, &[])
+        };
+        assert!(scope_has(&t, &editor, &outsider, "view group"));
     }
 }

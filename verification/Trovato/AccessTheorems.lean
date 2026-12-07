@@ -263,6 +263,12 @@ theorem enclosing_governed {f : AccessFacts} {gs : List GroupStanding} {op : Str
   · exact Or.inl rfl
   · exact Or.inr rfl
 
+/-- The anonymous floor is held only in a type that is not private. -/
+theorem anonymous_floor_public {t : GroupTypeFacts} {p : String}
+    (h : anonymous_floor_has t p = true) : t.«private» = false := by
+  simp only [anonymous_floor_has, Bool.and_eq_true, Bool.not_eq_true'] at h
+  exact h.1
+
 /-- A group allows content only to an active member or through a type that
 is not private. -/
 theorem allowed_by_scope {f : AccessFacts} {g : GroupStanding} {cs : List Clause}
@@ -836,10 +842,10 @@ theorem MoreGrants.has_mono {p : String} (h : has_permission f.viewer p = true) 
 theorem MoreGrants.holds_mono {r : String} (h : holds_site_role f.viewer r = true) :
     holds_site_role f'.viewer r = true := by
   simp only [holds_site_role, implied_site_role, m.authenticated, Bool.or_eq_true, beq_iff_eq,
-    List.contains_iff_mem] at h ⊢
-  rcases h with h | h
+    Bool.and_eq_true, List.contains_iff_mem] at h ⊢
+  rcases h with h | ⟨ha, h⟩
   · exact Or.inl h
-  · exact Or.inr (m.site_roles _ h)
+  · exact Or.inr ⟨ha, m.site_roles _ h⟩
 
 theorem MoreGrants.mapped_mono {t : GroupTypeFacts} {s : RoleScope} {p : String}
     (h : mapped_has t f.viewer s p = true) : mapped_has t f'.viewer s p = true := by
@@ -853,14 +859,17 @@ theorem MoreGrants.scope_mono {t : GroupTypeFacts} {s s' : Standing} {p : String
   unfold scope_has at h ⊢
   rw [hmem]
   by_cases ha : s.membership = .Active
-  · simp only [ha, bne_self_eq_false, Bool.false_eq_true, ite_false, insider_has,
-      Bool.or_eq_true, List.any_eq_true] at h ⊢
-    rcases h with h | ⟨r, hr, hi⟩
-    · exact Or.inl (m.mapped_mono h)
+  · simp only [ha, bne_self_eq_false, Bool.false_eq_true, ite_false, active_member_has,
+      insider_has, Bool.or_eq_true, List.any_eq_true] at h ⊢
+    rcases h with (h | h) | ⟨r, hr, hi⟩
+    · exact Or.inl (Or.inl (m.mapped_mono h))
+    · exact Or.inl (Or.inr h)
     · exact Or.inr ⟨r, hroles r hr, hi⟩
   · have hne : (s.membership != .Active) = true := by simp [ha]
-    simp only [hne, ite_true, outsider_has, Bool.and_eq_true] at h ⊢
-    exact ⟨h.1, m.mapped_mono h.2⟩
+    simp only [hne, ite_true, outsider_has, Bool.or_eq_true, Bool.and_eq_true] at h ⊢
+    rcases h with ⟨hp, h | h⟩
+    · exact ⟨hp, Or.inl (m.mapped_mono h)⟩
+    · exact ⟨hp, Or.inr h⟩
 
 theorem MoreGrants.meets_eq (c : Cond) : meets f' c = meets f c := by
   have hi := m.item; have ha := m.authenticated; have hid := m.id
@@ -1146,5 +1155,154 @@ theorem active_membership_can_deny :
       groups := .Read none ⟨.NotMember, []⟩ true [⟨outsider_club, ⟨.NotMember, []⟩⟩],
       plugins := [] }
   exact ⟨f, rfl, by decide, by decide⟩
+
+
+/-! ## Theorem 7: nobody sees less than the anonymous visitor (B485a) -/
+
+/-- The standing of somebody who is not a member. -/
+def notMember : Standing := ⟨.NotMember, []⟩
+
+/-- The same group facts with every standing, the item's own included,
+replaced by `notMember`. -/
+def GroupAccessFacts.as_anonymous : GroupAccessFacts → GroupAccessFacts
+  | .Unreadable => .Unreadable
+  | .Read own_type _ listed gs =>
+    .Read own_type notMember listed (gs.map fun g => ⟨g.group_type, notMember⟩)
+
+/-- The same facts seen by the anonymous visitor `anon`, a member of nothing. -/
+def AccessFacts.as_anonymous (f : AccessFacts) (anon : ViewerFacts) : AccessFacts :=
+  { f with viewer := anon, groups := f.groups.as_anonymous }
+
+theorem anonymous_holds {a : ViewerFacts} (ha : a.authenticated = false) {r : String}
+    (h : holds_site_role a r = true) : r = ANONYMOUS_ROLE := by
+  simp only [holds_site_role, implied_site_role, ha, Bool.false_eq_true, ite_false,
+    Bool.false_and, Bool.or_false, beq_iff_eq] at h
+  exact h
+
+/-- What the anonymous visitor holds as an outsider is the anonymous floor. -/
+theorem anonymous_outsider_floor {t : GroupTypeFacts} {a : ViewerFacts} {p : String}
+    (ha : a.authenticated = false) (h : outsider_has t a p = true) :
+    anonymous_floor_has t p = true := by
+  simp only [outsider_has, Bool.and_eq_true, Bool.or_eq_true] at h
+  obtain ⟨hpub, hm | hf⟩ := h
+  · simp only [mapped_has, List.any_eq_true, Bool.and_eq_true] at hm
+    obtain ⟨r, hr, ⟨hs, ⟨x, hx, hh⟩⟩, hg⟩ := hm
+    have hx' := anonymous_holds ha hh
+    subst hx'
+    simp only [anonymous_floor_has, Bool.and_eq_true, List.any_eq_true]
+    exact ⟨hpub, r, hr, ⟨hs, ANONYMOUS_ROLE, hx, by simp⟩, hg⟩
+  · exact hf
+
+/-- The role floor: whatever group permission the anonymous visitor holds in
+a type as a non member, every viewer holds in it, signed in or not, whatever
+their standing (not a member, pending, invited or active). -/
+theorem role_floor (t : GroupTypeFacts) (anon v : ViewerFacts) (s : Standing) (p : String)
+    (ha : anon.authenticated = false) (h : scope_has t anon notMember p = true) :
+    scope_has t v s p = true := by
+  have hfloor : anonymous_floor_has t p = true :=
+    anonymous_outsider_floor ha (by simpa [scope_has, notMember] using h)
+  have hpub := anonymous_floor_public hfloor
+  unfold scope_has
+  split <;> simp [outsider_has, active_member_has, hfloor, hpub]
+
+theorem as_anonymous_meets {f : AccessFacts} {anon : ViewerFacts} (ha : anon.authenticated = false)
+    {c : Cond} (h : meets (f.as_anonymous anon) c = true) : meets f c = true := by
+  cases c <;> simp_all [meets, AccessFacts.as_anonymous]
+
+theorem as_anonymous_allowed_by {f : AccessFacts} {anon : ViewerFacts}
+    (ha : anon.authenticated = false) {t : GroupTypeFacts} {s : Standing} {cs : List Clause}
+    (h : allowed_by (f.as_anonymous anon) t notMember cs = true) : allowed_by f t s cs = true := by
+  simp only [allowed_by, List.any_eq_true, Bool.and_eq_true, List.all_eq_true] at h ⊢
+  obtain ⟨c, hc, hconds, hscope⟩ := h
+  exact ⟨c, hc, fun x hx => as_anonymous_meets ha (hconds x hx),
+    role_floor t anon f.viewer s c.permission ha hscope⟩
+
+theorem as_anonymous_own {f : AccessFacts} {anon : ViewerFacts} (ha : anon.authenticated = false)
+    (t : GroupTypeFacts) (s : Standing) (op : String) :
+    (own_decision (f.as_anonymous anon) t notMember op).keeps (own_decision f t s op) := by
+  unfold own_decision verdict
+  split
+  · simp [GroupDecision.keeps]
+  · apply keeps_of
+    · intro h; split at h
+      · rename_i hab; simp [as_anonymous_allowed_by ha hab]
+      · cases h
+    · intro h; split at h <;> cases h
+
+theorem as_anonymous_enclosing {f : AccessFacts} {anon : ViewerFacts}
+    (ha : anon.authenticated = false) (gs : List GroupStanding) (op : String) :
+    (enclosing_decision (f.as_anonymous anon)
+        (gs.map fun g => ⟨g.group_type, notMember⟩) op).keeps
+      (enclosing_decision f gs op) := by
+  apply keeps_of
+  · intro h
+    obtain ⟨g, hg, hgov, hallow⟩ := enclosing_allow.mp h
+    obtain ⟨g0, hg0, rfl⟩ := List.mem_map.mp hg
+    exact enclosing_allow.mpr ⟨g0, hg0, hgov, as_anonymous_allowed_by ha hallow⟩
+  · intro h
+    have hn := enclosing_ungoverned.mp h
+    exact enclosing_ungoverned.mpr fun g hg =>
+      hn ⟨g.group_type, notMember⟩ (List.mem_map.mpr ⟨g, hg, rfl⟩)
+
+theorem exempt_none_keeps (e : Bool) {a b : GroupDecision} (h : a.keeps b) :
+    (exempt false a).keeps (exempt e b) := by
+  unfold GroupDecision.keeps at *
+  revert h
+  cases e <;> cases a <;> cases b <;> decide
+
+theorem as_anonymous_governed {f : AccessFacts} {anon : ViewerFacts}
+    (ha : anon.authenticated = false) :
+    (governed_decision (f.as_anonymous anon)).keeps (governed_decision f) := by
+  unfold governed_decision
+  have hop : (f.as_anonymous anon).operation = f.operation := rfl
+  rw [hop]
+  cases hfg : f.groups with
+  | Unreadable =>
+    have : (f.as_anonymous anon).groups = .Unreadable := by
+      simp [AccessFacts.as_anonymous, hfg, GroupAccessFacts.as_anonymous]
+    simp [this, GroupDecision.keeps]
+  | Read ot os lc gs =>
+    have : (f.as_anonymous anon).groups =
+        .Read ot notMember lc (gs.map fun g => ⟨g.group_type, notMember⟩) := by
+      simp [AccessFacts.as_anonymous, hfg, GroupAccessFacts.as_anonymous]
+    rw [this]
+    cases normalize_operation f.operation with
+    | none => simp [GroupDecision.keeps]
+    | some op =>
+      simp only
+      cases ot with
+      | some t =>
+        cases lc
+        · simpa using as_anonymous_own ha t os op
+        · simp only [Bool.not_true, Bool.false_eq_true, ite_false]
+          have hna : (notMember.membership == .Active) = false := rfl
+          rw [hna]
+          exact combine_keeps (as_anonymous_own ha t os op)
+            (exempt_none_keeps _ (as_anonymous_enclosing ha gs op))
+      | none =>
+        cases lc
+        · simp [GroupDecision.keeps]
+        · simpa using as_anonymous_enclosing ha gs op
+
+/-- The group floor: where group rules allow the anonymous visitor, a member
+of nothing, an operation on an item, they never deny it to the viewer of the
+same facts, whoever that viewer is and whatever their standing in each group.
+A signed in person, a pending, invited or active member never sees less of a
+group or its content than the anonymous visitor does. -/
+theorem group_floor (f : AccessFacts) (anon : ViewerFacts) (ha : anon.authenticated = false)
+    (h : group_decision (f.as_anonymous anon) = .Allow) : group_decision f ≠ .Deny := by
+  cases hfa : f.viewer.admin <;> cases hfb : f.viewer.background
+  · rw [group_decision_eq hfa hfb]
+    cases haa : anon.admin <;> cases hab : anon.background
+    · have ha' : (f.as_anonymous anon).viewer.admin = false := haa
+      have hb' : (f.as_anonymous anon).viewer.background = false := hab
+      rw [group_decision_eq ha' hb'] at h
+      rw [as_anonymous_governed ha |>.1 (exempt_eq_allow h), exempt_allow]
+      simp
+    all_goals
+      rw [group_decision_of_skip (f := f.as_anonymous anon)
+        (by simp [AccessFacts.as_anonymous, haa, hab])] at h
+      cases h
+  all_goals rw [group_decision_of_skip (by simp [hfa, hfb])]; simp
 
 end Trovato.Access

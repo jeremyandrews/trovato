@@ -519,6 +519,11 @@ pub const KNOWN_TAPS: &[&str] = &[
     "tap_preprocess_item",
     // Search
     "tap_item_update_index",
+    // Field kinds a plugin declares (B314), and the two optional taps that
+    // validate and render their values.
+    "tap_field_kinds",
+    "tap_field_validate",
+    "tap_field_render",
     // Cron & queues
     "tap_cron",
     "tap_queue_info",
