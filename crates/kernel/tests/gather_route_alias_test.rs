@@ -541,3 +541,113 @@ fn a_gather_tile_takes_the_route_arguments_when_set_to() {
         );
     });
 }
+
+/// POST the add-tile form for a `gather_query` tile `machine_name`, with the
+/// route arguments box ticked or not; the tile is removed when the test ends.
+async fn add_gather_tile(app: &TestApp, cookies: &str, machine_name: &str, route_args: bool) {
+    let pool = app.db.clone();
+    let name = machine_name.to_string();
+    defer_cleanup(move || async move {
+        let _ = sqlx::query("DELETE FROM tile WHERE machine_name = $1")
+            .bind(name)
+            .execute(&pool)
+            .await;
+    });
+    let (status, html) = get_as(app, "/admin/structure/tiles/add", Some(cookies)).await;
+    assert_eq!(status, StatusCode::OK, "the add-tile form");
+    let mut body = vec![common::form_fields(&html, "tile_form")];
+    let mut fields = vec![
+        ("machine_name", machine_name),
+        ("label", "Month tile"),
+        ("region", "sidebar"),
+        ("tile_type", "gather_query"),
+        ("query_id", "b415_form_gather"),
+        ("items", "5"),
+        ("weight", "0"),
+    ];
+    if route_args {
+        fields.push(("route_args", "1"));
+    }
+    body.extend(
+        fields
+            .iter()
+            .map(|(k, v)| format!("{k}={}", urlencoding::encode(v))),
+    );
+    let response = app
+        .request_with_cookies(
+            Request::post("/admin/structure/tiles/add")
+                .header("content-type", "application/x-www-form-urlencoded")
+                .header("x-forwarded-for", common::test_ip_for(cookies))
+                .body(Body::from(body.join("&")))
+                .unwrap(),
+            cookies,
+        )
+        .await;
+    assert_eq!(
+        response.status(),
+        StatusCode::SEE_OTHER,
+        "{machine_name} saved"
+    );
+}
+
+/// The tile form offers the setting, stores it only when ticked, and shows it
+/// again on the edit form.
+#[test]
+fn the_tile_form_stores_route_args_only_when_ticked() {
+    run_test(async {
+        let app = app();
+        let stamp = unique();
+        let name = format!("b415adm_{stamp}");
+        app.create_test_admin(&name, "test-password-123", &format!("{name}@example.com"))
+            .await;
+        let pool = app.db.clone();
+        let user = name.clone();
+        defer_cleanup(move || async move {
+            let _ = sqlx::query("DELETE FROM users WHERE name = $1")
+                .bind(user)
+                .execute(&pool)
+                .await;
+        });
+        let cookies = app.login(&name, "test-password-123").await;
+
+        let ticked = format!("b415_form_on_{stamp}");
+        let unticked = format!("b415_form_off_{stamp}");
+        add_gather_tile(app, &cookies, &ticked, true).await;
+        add_gather_tile(app, &cookies, &unticked, false).await;
+
+        let config = |machine_name: String| async move {
+            sqlx::query_scalar::<_, serde_json::Value>(
+                "SELECT config FROM tile WHERE machine_name = $1",
+            )
+            .bind(machine_name)
+            .fetch_one(&app.db)
+            .await
+            .expect("tile saved")
+        };
+        let on = config(ticked.clone()).await;
+        assert_eq!(on["route_args"], serde_json::json!(true), "{on}");
+        let off = config(unticked).await;
+        assert!(
+            off.get("route_args").is_none(),
+            "an unticked box stores nothing: {off}"
+        );
+
+        let id: Uuid = sqlx::query_scalar("SELECT id FROM tile WHERE machine_name = $1")
+            .bind(&ticked)
+            .fetch_one(&app.db)
+            .await
+            .unwrap();
+        let (_, html) = get_as(
+            app,
+            &format!("/admin/structure/tiles/{id}/edit"),
+            Some(&cookies),
+        )
+        .await;
+        let field = &html[html.find("name=\"route_args\"").expect("a route_args box")..];
+        let field = &field[..field.find('>').unwrap()];
+        assert!(
+            field.contains("checked"),
+            "the box is ticked again: {field}"
+        );
+    });
+}

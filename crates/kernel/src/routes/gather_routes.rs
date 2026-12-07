@@ -265,6 +265,12 @@ async fn handle_gather_route(
             }
         };
 
+    // The route's arguments, for a gather tile on this page set to take them:
+    // the path segments by name, and the gather arguments they resolved to
+    // (a tag's id for its slug), which win where the names are the same.
+    let mut route_args = segments.clone();
+    route_args.extend(resolved_params.clone());
+
     // Content negotiation: check format param before consuming extra_params
     let wants_json = extra_params.get("format").is_some_and(|f| f == "json");
 
@@ -302,7 +308,8 @@ async fn handle_gather_route(
         .unwrap_or_default();
     let params = ExecuteParams::new(page, stage, all_filters)
         .with_feeds(feeds)
-        .with_term(term.as_ref());
+        .with_term(term.as_ref())
+        .with_route_args(route_args);
 
     // Use the request path (without query string) as the base path so that
     // pager links and form actions stay on the pretty URL.

@@ -33,7 +33,7 @@ use std::sync::Arc;
 use axum::Router;
 use axum::body::Body;
 use axum::http::Request;
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
 use tower_sessions::Session;
 use uuid::Uuid;
 
@@ -433,46 +433,180 @@ fn build_router(
 ) -> anyhow::Result<Router> {
     // `Router::merge` panics on two routes at one path; turned into an error
     // here so a rebuild at run time keeps the routes it had.
-    let live: Router<AppState> = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let mut live = Router::new();
-        if gather_routes {
-            live = live.merge(super::gather_routes::build_gather_route_router(queries));
-        }
-        live.merge(super::feed::build_feed_router(queries))
-            .merge(super::plugin_api::build_plugin_api_router(menus))
-            .merge(super::owned_vocabulary::router(state))
-    }))
-    .map_err(|panic| {
-        let message = panic
-            .downcast_ref::<String>()
-            .cloned()
-            .or_else(|| panic.downcast_ref::<&str>().map(|s| (*s).to_string()))
-            .unwrap_or_else(|| "overlapping routes".to_string());
-        anyhow::anyhow!("gather, feed and plugin routes overlap: {message}")
-    })?;
-    // The route template a live route matched, for the request metrics and
-    // trace span outside, which see only the kernel router's fallback.
-    let live = if live.has_routes() {
-        live.route_layer(axum::middleware::from_fn(record_live_route))
-    } else {
-        live
-    };
+    let (gather, others, live): (Router<AppState>, Router<AppState>, Router<AppState>) =
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let gather = if gather_routes {
+                super::gather_routes::build_gather_route_router(queries)
+            } else {
+                Router::new()
+            };
+            let others = Router::new()
+                .merge(super::feed::build_feed_router(queries))
+                .merge(super::plugin_api::build_plugin_api_router(menus))
+                .merge(super::owned_vocabulary::router(state));
+            let live = gather.clone().merge(others.clone());
+            (gather, others, live)
+        }))
+        .map_err(|panic| {
+            let message = panic
+                .downcast_ref::<String>()
+                .cloned()
+                .or_else(|| panic.downcast_ref::<&str>().map(|s| (*s).to_string()))
+                .unwrap_or_else(|| "overlapping routes".to_string());
+            anyhow::anyhow!("gather, feed and plugin routes overlap: {message}")
+        })?;
     // Where an alias is forwarded: the kernel's routes, then these.
     let forwarded = Arc::new(
         kernel
             .clone()
-            .fallback_service(live.clone().with_state(state.clone())),
+            .fallback_service(with_live_route(live.clone()).with_state(state.clone())),
     );
     let alias_state = state.clone();
-    Ok(live
+    let fallback_forwarded = Arc::clone(&forwarded);
+    let routed: Router = with_live_route(live)
         .fallback(move |session: Session, request: Request<Body>| {
-            let forwarded = Arc::clone(&forwarded);
+            let forwarded = Arc::clone(&fallback_forwarded);
             let state = alias_state.clone();
             async move {
                 crate::middleware::path_alias_fallback(state, session, forwarded, request).await
             }
         })
-        .with_state(state.clone()))
+        .with_state(state.clone());
+    if !gather.has_routes() {
+        return Ok(routed);
+    }
+
+    // An exact URL alias wins over a gather route with a parameter (B415a,
+    // `middleware::path_alias::alias_before_gather_route`). Decided before
+    // the request is routed, not in a layer on the gather routes: a routed
+    // request carries the route's parameters (`year`), which axum adds to
+    // those of any route it is forwarded to, so `/item/{id}` would see two.
+    // A probe of the same routes, whose handlers never run, says whether a
+    // parameterized gather route is the one that would answer.
+    let probe = probe_router(gather, others, state);
+    let state = state.clone();
+    Ok(
+        Router::new().fallback(move |session: Session, request: Request<Body>| {
+            let probe = probe.clone();
+            let routed = routed.clone();
+            let forwarded = Arc::clone(&forwarded);
+            let state = state.clone();
+            async move {
+                gather_route_precedence(&state, &session, probe, routed, &forwarded, request).await
+            }
+        }),
+    )
+}
+
+/// Marks a probe's answer: the request would be served by a gather route
+/// with a parameter.
+#[derive(Debug, Clone, Copy)]
+struct ParameterizedGatherRoute;
+
+/// The live routes as a probe: a gather route with a parameter answers with
+/// [`ParameterizedGatherRoute`] on its response, every other route with an
+/// unmarked one, and no handler runs. axum picks the route exactly as it
+/// does for the real routes (a fixed segment before a parameter), so the
+/// probe says which kind of route would serve a path.
+fn probe_router(gather: Router<AppState>, others: Router<AppState>, state: &AppState) -> Router {
+    let gather = gather.route_layer(axum::middleware::from_fn(
+        |request: Request<Body>, _next: axum::middleware::Next| async move {
+            let parameterized = request
+                .extensions()
+                .get::<axum::extract::MatchedPath>()
+                .is_some_and(|matched| matched.as_str().contains('{'));
+            let mut response = axum::http::StatusCode::NO_CONTENT.into_response();
+            if parameterized {
+                response.extensions_mut().insert(ParameterizedGatherRoute);
+            }
+            response
+        },
+    ));
+    let others = if others.has_routes() {
+        others.route_layer(axum::middleware::from_fn(
+            |_request: Request<Body>, _next: axum::middleware::Next| async move {
+                axum::http::StatusCode::NO_CONTENT.into_response()
+            },
+        ))
+    } else {
+        others
+    };
+    gather.merge(others).with_state(state.clone())
+}
+
+/// Serve `request` from `routed`, unless a gather route with a parameter
+/// would answer it and an exact URL alias is at its path: then the alias's
+/// target, from `forwarded` ([`crate::middleware::path_alias::alias_before_gather_route`]).
+/// Only a `GET` or `HEAD` is probed, the only methods a gather route
+/// answers.
+async fn gather_route_precedence(
+    state: &AppState,
+    session: &Session,
+    probe: Router,
+    routed: Router,
+    forwarded: &Arc<Router>,
+    request: Request<Body>,
+) -> Response {
+    use tower::ServiceExt;
+    let readable = matches!(
+        *request.method(),
+        axum::http::Method::GET | axum::http::Method::HEAD
+    );
+    let request = if readable
+        && answers_with_gather_parameter(&probe, request.method(), request.uri()).await
+    {
+        match crate::middleware::path_alias::alias_before_gather_route(
+            state, session, forwarded, request,
+        )
+        .await
+        {
+            Ok(response) => return response,
+            Err(request) => request,
+        }
+    } else {
+        request
+    };
+    routed
+        .oneshot(request)
+        .await
+        .unwrap_or_else(|err| match err {})
+}
+
+/// Whether `probe` ([`probe_router`]) would serve `method` at `uri` from a
+/// gather route with a parameter. Asked with the method and address alone.
+fn answers_with_gather_parameter(
+    probe: &Router,
+    method: &axum::http::Method,
+    uri: &axum::http::Uri,
+) -> impl std::future::Future<Output = bool> + Send + 'static {
+    use tower::ServiceExt;
+    let asked = Request::builder()
+        .method(method.clone())
+        .uri(uri.clone())
+        .body(Body::empty());
+    let probe = probe.clone();
+    async move {
+        let Ok(asked) = asked else {
+            return false;
+        };
+        probe.oneshot(asked).await.is_ok_and(|response| {
+            response
+                .extensions()
+                .get::<ParameterizedGatherRoute>()
+                .is_some()
+        })
+    }
+}
+
+/// `live` recording the route template a request matched
+/// ([`record_live_route`]); a router with no routes as it is, since axum
+/// refuses a route layer on one.
+fn with_live_route(live: Router<AppState>) -> Router<AppState> {
+    if live.has_routes() {
+        live.route_layer(axum::middleware::from_fn(record_live_route))
+    } else {
+        live
+    }
 }
 
 /// The route template a live route matched, put on its response: the request

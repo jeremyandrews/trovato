@@ -7,6 +7,10 @@
 //! tried first, then Live. Everyone else is looked up on Live only
 //! (`routes::helpers::read_stages`).
 
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock};
+use std::time::Duration;
+
 use axum::{
     body::Body,
     extract::State,
@@ -14,6 +18,7 @@ use axum::{
     middleware::Next,
     response::{IntoResponse, Response},
 };
+use moka::sync::Cache;
 use tower_sessions::Session;
 
 use uuid::Uuid;
@@ -193,13 +198,28 @@ async fn lookup_alias(
     stage_id: Uuid,
     language: &str,
 ) -> Option<AliasMatch> {
+    lookup_alias_reporting(pool, path, stage_id, language)
+        .await
+        .0
+}
+
+/// [`lookup_alias`], also saying whether a query failed: a failure is logged
+/// and read as no alias, which a cache must not keep.
+async fn lookup_alias_reporting(
+    pool: &sqlx::PgPool,
+    path: &str,
+    stage_id: Uuid,
+    language: &str,
+) -> (Option<AliasMatch>, bool) {
     let forms = candidates(path);
     let forms: Vec<&str> = forms.iter().map(String::as_str).collect();
+    let mut failed = false;
     // Try active stage first
     match UrlAlias::resolve_path(pool, &forms, stage_id, language).await {
-        Ok(Some(found)) => return Some(found),
+        Ok(Some(found)) => return (Some(found), false),
         Ok(None) => {}
         Err(e) => {
+            failed = true;
             tracing::warn!(path = %path, stage = %stage_id, error = %e, "error looking up alias");
         }
     }
@@ -207,15 +227,80 @@ async fn lookup_alias(
     // Fall back to live if we were looking in a different stage
     if stage_id != LIVE_STAGE_ID {
         match UrlAlias::resolve_path(pool, &forms, LIVE_STAGE_ID, language).await {
-            Ok(Some(found)) => return Some(found),
+            Ok(Some(found)) => return (Some(found), false),
             Ok(None) => {}
             Err(e) => {
+                failed = true;
                 tracing::warn!(path = %path, error = %e, "error looking up live alias fallback");
             }
         }
     }
 
-    None
+    (None, failed)
+}
+
+/// How long an answer of [`cached_alias`] is kept without being reread: the
+/// bound on staleness for an alias written by a process this one cannot see
+/// (an import run as its own process). Every in process write, and every
+/// other server's, clears the cache at once ([`clear_exact_alias_cache`]).
+const EXACT_ALIAS_TTL: Duration = Duration::from_secs(300);
+
+/// A key of [`EXACT_ALIASES`]: the request's blog (`None` outside a `host`
+/// scope), the path, the stage and the language it was looked up with.
+type ExactAliasKey = (Option<Uuid>, String, Uuid, String);
+
+/// What [`lookup_alias`] answered for a requested path, keyed `(tenant, path,
+/// stage, language)`, `None` (no alias) included: a gather route request with
+/// no alias must not cost a query every time. Read only by
+/// [`alias_before_gather_route`].
+static EXACT_ALIASES: LazyLock<Cache<ExactAliasKey, Option<AliasMatch>>> = LazyLock::new(|| {
+    Cache::builder()
+        .max_capacity(10_000)
+        .time_to_live(EXACT_ALIAS_TTL)
+        .build()
+});
+
+/// Moves on every clear of [`EXACT_ALIASES`]. A lookup notes it before
+/// reading `url_alias` and drops what it stored if it moved meanwhile, so a
+/// read that started before an alias write cannot put the old answer back
+/// after the write cleared the cache.
+static EXACT_ALIAS_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+/// Drop this server's cache of alias answers for gather route paths: what a
+/// `url_alias` write does here at once, and another server's
+/// `CacheKind::Menus` bump does on its poll
+/// ([`crate::menu::clear_local_config_menus`] calls it).
+pub fn clear_exact_alias_cache() {
+    EXACT_ALIAS_GENERATION.fetch_add(1, Ordering::AcqRel);
+    EXACT_ALIASES.invalidate_all();
+}
+
+/// [`lookup_alias`] through [`EXACT_ALIASES`]: one cache read once warm. A
+/// lookup that failed answers `None` for this request only and is not kept.
+async fn cached_alias(
+    pool: &sqlx::PgPool,
+    path: &str,
+    stage_id: Uuid,
+    language: &str,
+) -> Option<AliasMatch> {
+    let key = (
+        crate::tenant_scope::tenant(),
+        path.to_string(),
+        stage_id,
+        language.to_string(),
+    );
+    if let Some(cached) = EXACT_ALIASES.get(&key) {
+        return cached;
+    }
+    let generation = EXACT_ALIAS_GENERATION.load(Ordering::Acquire);
+    let (found, failed) = lookup_alias_reporting(pool, path, stage_id, language).await;
+    if !failed {
+        EXACT_ALIASES.insert(key.clone(), found.clone());
+        if EXACT_ALIAS_GENERATION.load(Ordering::Acquire) != generation {
+            EXACT_ALIASES.invalidate(&key);
+        }
+    }
+    found
 }
 
 /// Rewrite a URI to a new path while preserving query string.
@@ -266,21 +351,10 @@ pub async fn path_alias_fallback(
     // rewrite the URI for route matching in Axum 0.8 (middleware runs after
     // route matching). The fallback handles this by stripping the prefix
     // before looking up aliases.
-    let known_languages = &state.known_languages();
-    let default_language = &state.default_language();
-    let (path, resolved_lang) = strip_language_prefix(&raw_path, known_languages);
-    let had_lang_prefix = resolved_lang.is_some();
-
-    // Read resolved language — prefer what we just stripped, fall back to
-    // what the middleware set, then default.
-    let language = resolved_lang
-        .or_else(|| {
-            request
-                .extensions()
-                .get::<ResolvedLanguage>()
-                .map(|l| l.0.clone())
-        })
-        .unwrap_or_else(|| default_language.to_string());
+    let asked = Asked::of(&state, &request);
+    let had_lang_prefix = asked.had_lang_prefix;
+    let path = asked.path.clone();
+    let language = asked.language.clone();
 
     // Store the resolved language in extensions so downstream handlers see it,
     // and as the language the request's interface text renders in.
@@ -290,57 +364,24 @@ pub async fn path_alias_fallback(
         .insert(ResolvedLanguage(language.clone()));
 
     let active_stage = alias_stage(&state, &session).await;
-
-    // The language prefix the address was asked with, if any: the one this
-    // function stripped, or the one `negotiate_language` stripped before it
-    // (the requested path ends with what is left).
-    let asked_prefix: String = if had_lang_prefix {
-        raw_path[..raw_path.len() - path.len()].to_string()
-    } else {
-        request
-            .extensions()
-            .get::<crate::middleware::RequestedPath>()
-            .and_then(|asked| asked.0.strip_suffix(raw_path.as_str()).map(str::to_string))
-            .filter(|prefix| prefix.len() > 1)
-            .unwrap_or_default()
-    };
-    let prefix_language = asked_prefix
-        .strip_prefix('/')
-        .filter(|l| known_languages.iter().any(|k| k == l));
-    let lookup_language = prefix_language.unwrap_or(&language);
+    let asked_prefix = asked.prefix.clone();
+    let prefix_language = asked.prefix_language.as_deref();
+    let lookup_language = asked.lookup_language();
 
     // Look up alias: try active stage, then fall back to live. One query
     // either way: exact (as requested or percent-decoded) or ignoring case.
-    let found = lookup_alias(state.db(), &path, active_stage, lookup_language).await;
-    let alias = match found.map(|found| decide(found, prefix_language)) {
-        Some(Resolution::Redirect(target)) => {
-            let location = match request.uri().query() {
-                Some(query) => format!("{asked_prefix}{}?{query}", location_path(&target)),
-                None => format!("{asked_prefix}{}", location_path(&target)),
-            };
-            return axum::response::Redirect::permanent(&location).into_response();
-        }
-        Some(Resolution::Serve(alias)) => Some(alias),
-        None => None,
-    };
-
-    if let Some(alias) = alias {
-        tracing::debug!(
-            alias = %alias.alias,
-            source = %alias.source,
-            "path alias fallback: rewriting and forwarding"
-        );
-        // Rewrite the URI
-        if let Ok(new_uri) = rewrite_uri(request.uri(), &alias.source) {
-            *request.uri_mut() = new_uri;
-            // Forward to the inner router with the rewritten URI
-            return router
-                .as_ref()
-                .clone()
-                .oneshot(request)
-                .await
-                .unwrap_or_else(|err| match err {});
-        }
+    if let Some(found) = lookup_alias(state.db(), &path, active_stage, lookup_language).await {
+        request = match answer(
+            decide(found, prefix_language),
+            &asked_prefix,
+            &router,
+            request,
+        )
+        .await
+        {
+            Ok(response) => return response,
+            Err(request) => request,
+        };
     }
 
     // An item's task under its alias: `/blog/my-post/edit`, or an imported
@@ -393,6 +434,169 @@ pub async fn path_alias_fallback(
 
     // No alias and no language prefix: the one 404 page.
     crate::routes::helpers::render_not_found()
+}
+
+/// The address a request asked for, as the alias lookup reads it.
+struct Asked {
+    /// The path with any language prefix stripped.
+    path: String,
+    /// The language the request is read in: the prefix's, else what
+    /// `negotiate_language` resolved, else the site's default.
+    language: String,
+    /// Whether the prefix was stripped here, rather than by
+    /// `negotiate_language` before the request was routed.
+    had_lang_prefix: bool,
+    /// The language prefix the address was asked with (`/it`), or empty.
+    prefix: String,
+    /// The language `prefix` names, if it names a known one.
+    prefix_language: Option<String>,
+}
+
+impl Asked {
+    fn of(state: &AppState, request: &Request<Body>) -> Self {
+        let raw_path = request.uri().path();
+        let known_languages = state.known_languages();
+        let (path, resolved_lang) = strip_language_prefix(raw_path, &known_languages);
+        let had_lang_prefix = resolved_lang.is_some();
+
+        // Read resolved language — prefer what we just stripped, fall back to
+        // what the middleware set, then default.
+        let language = resolved_lang
+            .or_else(|| {
+                request
+                    .extensions()
+                    .get::<ResolvedLanguage>()
+                    .map(|l| l.0.clone())
+            })
+            .unwrap_or_else(|| state.default_language());
+
+        // The language prefix the address was asked with, if any: the one
+        // stripped here, or the one `negotiate_language` stripped before it
+        // (the requested path ends with what is left).
+        let prefix: String = if had_lang_prefix {
+            raw_path[..raw_path.len() - path.len()].to_string()
+        } else {
+            request
+                .extensions()
+                .get::<crate::middleware::RequestedPath>()
+                .and_then(|asked| asked.0.strip_suffix(raw_path).map(str::to_string))
+                .filter(|prefix| prefix.len() > 1)
+                .unwrap_or_default()
+        };
+        let prefix_language = prefix
+            .strip_prefix('/')
+            .filter(|l| known_languages.iter().any(|k| k == l))
+            .map(str::to_string);
+        Self {
+            path,
+            language,
+            had_lang_prefix,
+            prefix,
+            prefix_language,
+        }
+    }
+
+    /// The language aliases are looked up in: the prefix's, else the
+    /// request's.
+    fn lookup_language(&self) -> &str {
+        self.prefix_language.as_deref().unwrap_or(&self.language)
+    }
+}
+
+/// Answer `request` as `resolution` says: a permanent redirect, under the
+/// prefix it was asked with, or the alias's source served from `router` at
+/// the requested address. The request back when its address cannot be
+/// rewritten to the source.
+async fn answer(
+    resolution: Resolution,
+    asked_prefix: &str,
+    router: &Arc<axum::Router>,
+    mut request: Request<Body>,
+) -> Result<Response, Request<Body>> {
+    use tower::ServiceExt;
+
+    match resolution {
+        Resolution::Redirect(target) => {
+            let location = match request.uri().query() {
+                Some(query) => format!("{asked_prefix}{}?{query}", location_path(&target)),
+                None => format!("{asked_prefix}{}", location_path(&target)),
+            };
+            Ok(axum::response::Redirect::permanent(&location).into_response())
+        }
+        Resolution::Serve(alias) => {
+            tracing::debug!(
+                alias = %alias.alias,
+                source = %alias.source,
+                "path alias: rewriting and forwarding"
+            );
+            let Ok(new_uri) = rewrite_uri(request.uri(), &alias.source) else {
+                return Err(request);
+            };
+            *request.uri_mut() = new_uri;
+            // Forward to the inner router with the rewritten URI
+            Ok(router
+                .as_ref()
+                .clone()
+                .oneshot(request)
+                .await
+                .unwrap_or_else(|err| match err {}))
+        }
+    }
+}
+
+/// An exact URL alias wins over a gather route with a parameter (B415a).
+///
+/// axum matches `/trips/{year}` before [`path_alias_fallback`] could ever see
+/// `/trips/paris-2026`, an item's alias, so the gather would answer it with
+/// `year = paris-2026`. For a request a gather route with a parameter would
+/// answer (`routes::live` asks before routing it), this looks the requested
+/// path up first, on the stage and with the language the fallback would use,
+/// and when an exact alias is there answers as the fallback would: its source
+/// served from `router` (the kernel routes, then the live routes), or the
+/// redirect to the source's own alias in the prefix's language. It wins only
+/// when the alias is in the language the request is read in or in the site's
+/// default language: an alias in some other language does not take a valid
+/// gather page from the readers of this one. The request back otherwise, for
+/// the gather.
+///
+/// A gather route with no parameter is an exact path, matched like a kernel
+/// route, and is never asked about. A kernel path cannot be aliased
+/// ([`crate::services::reserved_path::is_reserved`]), and kernel routes are
+/// matched before any live route, so no alias shadows one.
+///
+/// The lookup goes through [`EXACT_ALIASES`]: a request it already answered
+/// costs one cache read and no query.
+///
+/// # Errors
+///
+/// The request, unchanged, when no exact alias wins: the gather serves it.
+pub async fn alias_before_gather_route(
+    state: &AppState,
+    session: &Session,
+    router: &Arc<axum::Router>,
+    request: Request<Body>,
+) -> Result<Response, Request<Body>> {
+    let asked = Asked::of(state, &request);
+    let stage = alias_stage(state, session).await;
+    let lookup_language = asked.lookup_language();
+    let default_language = state.default_language();
+    let found = cached_alias(state.db(), &asked.path, stage, lookup_language)
+        .await
+        .filter(|found| {
+            found.exact
+                && (found.alias.language == lookup_language
+                    || found.alias.language == default_language)
+        });
+    let Some(found) = found else {
+        return Err(request);
+    };
+    answer(
+        decide(found, asked.prefix_language.as_deref()),
+        &asked.prefix,
+        router,
+        request,
+    )
+    .await
 }
 
 /// The item tasks reachable under an item's alias, as Drupal's `/<path>/edit`,

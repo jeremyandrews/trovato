@@ -340,6 +340,16 @@ pub fn gather_tile_items(config: &serde_json::Value) -> std::result::Result<u32,
     }
 }
 
+/// Whether a `gather_query` tile's config sets `"route_args": true`: its
+/// gather runs with the arguments of the gather route page it is shown on.
+/// Absent, or anything but `true`, is off.
+pub fn gather_tile_route_args(config: &serde_json::Value) -> bool {
+    config
+        .get("route_args")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false)
+}
+
 /// The item count typed into the tile form; left blank, the default.
 ///
 /// # Errors
@@ -560,6 +570,20 @@ mod tests {
         ] {
             assert!(gather_tile_items(&serde_json::json!({ "items": bad })).is_err());
         }
+    }
+
+    #[test]
+    fn gather_tile_route_args_is_off_unless_set_true() {
+        assert!(!gather_tile_route_args(&serde_json::json!({})));
+        assert!(!gather_tile_route_args(
+            &serde_json::json!({ "route_args": false })
+        ));
+        assert!(!gather_tile_route_args(
+            &serde_json::json!({ "route_args": "true" })
+        ));
+        assert!(gather_tile_route_args(
+            &serde_json::json!({ "route_args": true })
+        ));
     }
 
     #[test]

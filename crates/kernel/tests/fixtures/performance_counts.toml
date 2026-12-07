@@ -728,7 +728,7 @@ count = 1
 sql = "with event as (insert into security_audit_log (kind, user_id, actor_id, subject_hash, outcome, ip_address, user_agent, details, id) values ($?)) insert into api_tokens (id, user_id, name, token_hash, expires_at) values ($?) returning *"
 
 ["category.anonymous.cold"]
-queries = 20
+queries = 21
 cache_gets = 23
 cache_misses = 14
 cache_sets = 0
@@ -780,6 +780,10 @@ sql = "select value from site_config where key = $? and tenant_id = $?"
 ["category.anonymous.cold".statements."select:tile:cc3dd263"]
 count = 4
 sql = "select * from tile where region = $? and stage_id = $? and status = ? order by weight asc, label asc"
+
+["category.anonymous.cold".statements."select:url_alias:2c11c267"]
+count = 1
+sql = "select a.id, a.source, a.alias, a.language, a.stage_id, a.created, a.changed, (a.alias = any($?)) as exact, (select o.alias from url_alias o where o.source = a.source and o.stage_id = a.stage_id and o.language = $? order by o.created desc, o.id desc limit ?) as own_alias from url_alias a where (a.alias = any($?) or lower(a.alias) = lower($?)) and a.stage_id = $? order by (a.alias = any($?)) desc, case when a.language = $? then ? when a.language = ? then ? else ? end, a.created desc, a.id desc limit ?"
 
 ["category.anonymous.cold".statements."select:url_alias:8f9302ee"]
 count = 1
@@ -852,7 +856,7 @@ count = 1
 sql = "set local statement_timeout = ?"
 
 ["category.user.cold"]
-queries = 22
+queries = 23
 cache_gets = 24
 cache_misses = 15
 cache_sets = 0
@@ -912,6 +916,10 @@ sql = "select value from site_config where key = $? and tenant_id = $?"
 ["category.user.cold".statements."select:tile:cc3dd263"]
 count = 4
 sql = "select * from tile where region = $? and stage_id = $? and status = ? order by weight asc, label asc"
+
+["category.user.cold".statements."select:url_alias:2c11c267"]
+count = 1
+sql = "select a.id, a.source, a.alias, a.language, a.stage_id, a.created, a.changed, (a.alias = any($?)) as exact, (select o.alias from url_alias o where o.source = a.source and o.stage_id = a.stage_id and o.language = $? order by o.created desc, o.id desc limit ?) as own_alias from url_alias a where (a.alias = any($?) or lower(a.alias) = lower($?)) and a.stage_id = $? order by (a.alias = any($?)) desc, case when a.language = $? then ? when a.language = ? then ? else ? end, a.created desc, a.id desc limit ?"
 
 ["category.user.cold".statements."select:url_alias:8f9302ee"]
 count = 1
