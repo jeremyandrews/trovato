@@ -4,7 +4,8 @@
 //! implements both optional taps: `tap_field_validate` checks the ranges and
 //! normalises coordinates to six decimals, `tap_field_render` answers markup
 //! the kernel must sanitise. The labels `trap`, `spin`, `short` and `broken`
-//! trigger the failures the kernel has to survive; they are for tests.
+//! trigger the failures the kernel has to survive (`null`, `array` and `extra`
+//! answer a value of the wrong shape); they are for tests.
 
 use serde_json::{Value, json};
 use trovato_sdk::plugin_tap;
@@ -74,6 +75,18 @@ pub fn tap_field_validate(request: FieldKindRequest) -> FieldValidateResponse {
         if let (Some(lat), Some(lon), Some(object)) = (lat, lon, value.as_object_mut()) {
             object.insert("lat".into(), six(lat));
             object.insert("lon".into(), six(lon));
+        }
+        // Answers the kernel must not store: a value that is not an object,
+        // and one with a part the declaration lacks.
+        match label {
+            Some("null") => value = Value::Null,
+            Some("array") => value = json!([value]),
+            Some("extra") => {
+                if let Some(object) = value.as_object_mut() {
+                    object.insert("altitude".into(), json!(3));
+                }
+            }
+            _ => {}
         }
         values.push(value);
     }

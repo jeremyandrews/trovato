@@ -120,13 +120,18 @@ impl FieldKinds {
         self.by_name.is_empty()
     }
 
-    /// The plugins that declared a kind in `names`, each once, in name order.
-    pub fn plugins_of<'a>(&self, names: impl IntoIterator<Item = &'a str>) -> BTreeSet<String> {
-        names
-            .into_iter()
-            .filter_map(|n| self.get(n))
-            .map(|k| k.plugin.clone())
-            .collect()
+    /// The kinds of the plugins `keep` accepts.
+    #[must_use]
+    pub fn retain_plugins(&self, keep: impl Fn(&str) -> bool) -> Self {
+        Self {
+            by_name: Arc::new(
+                self.by_name
+                    .iter()
+                    .filter(|(_, k)| keep(&k.plugin))
+                    .map(|(n, k)| (n.clone(), k.clone()))
+                    .collect(),
+            ),
+        }
     }
 }
 

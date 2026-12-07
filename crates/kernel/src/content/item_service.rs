@@ -2649,11 +2649,18 @@ impl ItemService {
         };
         let mut conn = self.inner.pool.acquire().await?;
         let definitions = file_refs::load_field_definitions(&mut conn, item_type).await?;
+        let kinds = self.field_kinds();
+        field_value::canonicalize_field_values(fields, &definitions, previous, &kinds);
+        if kinds.is_empty() {
+            // No plugin declares a kind: no tap to call, so the connection
+            // serves the check too.
+            field_values::validate_field_values(&mut conn, &definitions, fields, previous, &kinds)
+                .await?;
+            return Ok(file_refs::extract_file_references(fields, &definitions));
+        }
         // Not held across a plugin call: a validate tap may itself need a
         // pooled connection, and a connection waiting on one starves the pool.
         drop(conn);
-        let kinds = self.field_kinds();
-        field_value::canonicalize_field_values(fields, &definitions, previous, &kinds);
         crate::content::field_kind_taps::validate(
             &self.inner.dispatcher,
             &self.inner.tap_services,

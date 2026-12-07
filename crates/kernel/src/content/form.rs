@@ -499,6 +499,8 @@ impl FormBuilder {
                 container = container.attribute("data-full", "true");
             }
         }
+        // A value holds several controls, so the server counts values here.
+        container = container.attribute(crate::form::SLOT_COUNT, slots.len());
         for (delta, slot) in slots.into_iter().enumerate() {
             for (n, e) in self.plugin_parts(field, &registered.kind, delta, slot, mode) {
                 container = container.child(n, e);

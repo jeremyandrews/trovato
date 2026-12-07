@@ -30,29 +30,27 @@ pub const VALIDATE_TAP: &str = "tap_field_validate";
 pub const RENDER_TAP: &str = "tap_field_render";
 
 /// Every value of a registered plugin kind in `fields`, grouped by the plugin
-/// that declared the kind, in field then delta order. With `previous`, only
-/// the fields the write changes.
+/// that declared the kind, in field then delta order.
 fn collect(
     fields: &Value,
     definitions: &[FieldDefinition],
     kinds: &FieldKinds,
-    previous: Option<&Value>,
+    implements: &dyn Fn(&str) -> bool,
 ) -> BTreeMap<String, Vec<FieldKindValue>> {
     let mut by_plugin: BTreeMap<String, Vec<FieldKindValue>> = BTreeMap::new();
     for field in definitions {
         let FieldType::Plugin { kind } = &field.field_type else {
             continue;
         };
-        let Some(registered) = kinds.get(kind) else {
+        // A plugin without the tap is never handed anything: nothing is
+        // copied or serialised for it.
+        let Some(registered) = kinds.get(kind).filter(|r| implements(&r.plugin)) else {
             continue;
         };
         let name = &field.field_name;
         let Some(value) = fields.get(name) else {
             continue;
         };
-        if previous.is_some_and(|p| p.get(name) == Some(value)) {
-            continue;
-        }
         for (delta, v) in form_values(Some(value)).into_iter().enumerate() {
             by_plugin
                 .entry(registered.plugin.clone())
@@ -67,6 +65,15 @@ fn collect(
         }
     }
     by_plugin
+}
+
+/// Whether `plugin` implements `tap`.
+fn has_handler(dispatcher: &TapDispatcher, tap: &str, plugin: &str) -> bool {
+    dispatcher
+        .registry()
+        .get_handlers(tap)
+        .iter()
+        .any(|h| h.plugin.info.name == plugin)
 }
 
 fn state(services: &RequestServices) -> RequestState {
@@ -100,8 +107,8 @@ fn could_not_check(
     InvalidFieldValues(errors)
 }
 
-/// Run every involved plugin's validate tap over the values of its kinds that
-/// the write changes, and put the normalised values it answers into `fields`.
+/// Run every involved plugin's validate tap over the values of its kinds,
+/// and put the normalised values it answers into `fields`.
 ///
 /// Order: the structural check runs first, so a plugin is only ever handed
 /// values of the declared shape; each plugin is called once; the answers are
@@ -120,14 +127,20 @@ pub(crate) async fn validate(
     fields: &mut Value,
     previous: Option<&Value>,
 ) -> Result<()> {
-    let by_plugin = collect(fields, definitions, kinds, previous);
-    if by_plugin.is_empty() {
+    let by_plugin = collect(fields, definitions, kinds, &|p| {
+        has_handler(dispatcher, VALIDATE_TAP, p)
+    });
+    // A plugin sees every value of its kinds, but only a field the write
+    // changes is checked, normalised and stored: an untouched value keeps its
+    // stored bytes.
+    let changed = |field: &str| previous.is_none_or(|p| p.get(field) != fields.get(field));
+    if !by_plugin.values().flatten().any(|v| changed(&v.field)) {
         return Ok(());
     }
 
     let mut errors = Vec::new();
     for values in by_plugin.values() {
-        for v in values {
+        for v in values.iter().filter(|v| changed(&v.field)) {
             let (Some(registered), Some(field)) =
                 (kinds.get(&v.kind), definition(definitions, &v.field))
             else {
@@ -172,12 +185,14 @@ pub(crate) async fn validate(
             for refusal in &answer.errors {
                 match definition(definitions, &refusal.field) {
                     Some(field) if values.iter().any(|v| v.field == refusal.field) => {
-                        errors.push(FieldValueError::on_part(
-                            field,
-                            refusal.delta,
-                            refusal.part.as_deref(),
-                            &refusal.message,
-                        ));
+                        if changed(&refusal.field) {
+                            errors.push(FieldValueError::on_part(
+                                field,
+                                refusal.delta,
+                                refusal.part.as_deref(),
+                                &refusal.message,
+                            ));
+                        }
                     }
                     _ => {
                         error!(plugin = %plugin, field = %refusal.field, "field validation refused a field it was not given");
@@ -188,16 +203,21 @@ pub(crate) async fn validate(
             continue;
         }
         match answer.values {
-            Some(answered) if answered.len() == values.len() => {
+            // Every answered value is one object: null or a list in its place
+            // would leave nothing for the structural check to look at.
+            Some(answered)
+                if answered.len() == values.len() && answered.iter().all(Value::is_object) =>
+            {
                 normalised.extend(
                     values
                         .iter()
                         .zip(answered)
+                        .filter(|(v, _)| changed(&v.field))
                         .map(|(v, a)| (v.field.clone(), v.delta, a)),
                 );
             }
             _ => {
-                error!(plugin = %plugin, tap = VALIDATE_TAP, "field validation answered the wrong number of values; the write is refused");
+                error!(plugin = %plugin, tap = VALIDATE_TAP, "field validation answered the wrong number or shape of values; the write is refused");
                 return Err(could_not_check(definitions, values).into());
             }
         }
@@ -231,7 +251,10 @@ pub(crate) async fn render(
     fields: &Value,
 ) -> HashMap<(String, usize), String> {
     let mut rendered = HashMap::new();
-    for (plugin, values) in collect(fields, definitions, kinds, None) {
+    let by_plugin = collect(fields, definitions, kinds, &|p| {
+        has_handler(dispatcher, RENDER_TAP, p)
+    });
+    for (plugin, values) in by_plugin {
         let Ok(request) = serde_json::to_string(&FieldKindRequest {
             values: values.clone(),
         }) else {

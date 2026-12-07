@@ -475,12 +475,21 @@ fn plugin_field(
         vec![None]
     };
     let shown = field_value::form_values(prior);
+    // One pass over the post, so each part is found without a scan.
+    let mut index: std::collections::HashMap<&str, &str> = std::collections::HashMap::new();
+    for (k, v) in &posted.0 {
+        index.entry(k.as_str()).or_insert(v.as_str());
+    }
 
     let mut values: Vec<Value> = Vec::new();
     for delta in deltas {
         let was = shown.get(delta.unwrap_or(0)).copied();
         let (built, problems) = build_value(kind, was, &|part| {
-            posted.get(&element(delta, part)).unwrap_or("").to_string()
+            index
+                .get(element(delta, part).as_str())
+                .copied()
+                .unwrap_or("")
+                .to_string()
         });
         let mut refused = !problems.is_empty();
         for problem in problems {

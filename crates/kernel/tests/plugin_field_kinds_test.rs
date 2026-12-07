@@ -214,12 +214,23 @@ fn attributes(tag: &str) -> Vec<(String, Option<String>)> {
         let end = rest
             .find(|c: char| c == '=' || c.is_whitespace() || c == '>')
             .unwrap_or(rest.len());
+        // A name is at least one character, so every pass moves on.
+        let end = end.max(1);
         let name = rest[..end].to_ascii_lowercase();
         rest = &rest[end..];
-        if let Some(after) = rest.strip_prefix("=\"") {
-            let close = after.find('"').unwrap_or(after.len());
+        if let Some(after) = rest.strip_prefix('=') {
+            let (quote, after) = match after.chars().next() {
+                Some(q @ ('"' | '\'')) => (Some(q), &after[1..]),
+                _ => (None, after),
+            };
+            let close = after
+                .find(|c: char| quote.map_or(c.is_whitespace() || c == '>', |q| c == q))
+                .unwrap_or(after.len());
             out.push((name, Some(decode(&after[..close]))));
-            rest = after[close..].trim_start_matches('"').trim_start();
+            rest = after[close..]
+                .strip_prefix(quote.unwrap_or('\0'))
+                .unwrap_or(&after[close..])
+                .trim_start();
         } else {
             out.push((name, None));
             rest = rest.trim_start();
@@ -658,6 +669,29 @@ fn a_refusal_shows_beside_the_right_input_and_in_the_api_body() {
         assert!(!saved(status), "{status}: {body}");
         assert!(body.contains("Latitude must be a number"), "{body}");
         assert!(body.contains("altitude"), "{body}");
+
+        // Valid input answered with an invalid value by the plugin is
+        // refused too: nothing is stored.
+        for label in ["null", "array", "extra"] {
+            let (status, body) = add_through_json(
+                app,
+                &cookies,
+                &item_type,
+                "B314 plugin answer",
+                json!({"loc": {"lat": 1, "lon": 2, "label": label}}),
+            )
+            .await;
+            assert!(!saved(status), "{label}: {status}: {body}");
+        }
+        assert!(
+            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM item WHERE type = $1")
+                .bind(&item_type)
+                .fetch_one(&app.db)
+                .await
+                .unwrap()
+                == 0,
+            "nothing was saved"
+        );
     });
 }
 

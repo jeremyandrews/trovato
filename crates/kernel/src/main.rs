@@ -1835,14 +1835,17 @@ async fn run_config_command(action: ConfigAction) -> Result<()> {
         .with_plugins(plugins);
     // The field kinds the enabled plugins declare, so an import can check the
     // values of a plugin kind (nothing is loaded when no enabled plugin
-    // declares one).
-    let enabled: std::collections::HashSet<String> = plugin::status::get_enabled_names(&pool)
-        .await
-        .context("failed to read the enabled plugins")?
-        .into_iter()
-        .collect();
-    storage
-        .set_field_kinds(content::field_kinds::load_for_cli(&config.plugins_dirs, &enabled).await);
+    // declares one). An export reads no values through them, so it loads none.
+    if matches!(action, ConfigAction::Import { .. }) {
+        let enabled: std::collections::HashSet<String> = plugin::status::get_enabled_names(&pool)
+            .await
+            .context("failed to read the enabled plugins")?
+            .into_iter()
+            .collect();
+        storage.set_field_kinds(
+            content::field_kinds::load_for_cli(&config.plugins_dirs, &enabled).await,
+        );
+    }
 
     match action {
         ConfigAction::Export { dir, clean } => {

@@ -1190,9 +1190,25 @@ async fn validate_references(
     validate_role_permissions(pool, parsed, failures).await;
     validate_workflow(pool, parsed, failures).await;
     let none = crate::content::field_kinds::FieldKinds::default();
-    let kinds = storage.field_kinds().unwrap_or(&none);
-    validate_item_type_fields(parsed, kinds, failures);
-    validate_item_field_values(pool, parsed, kinds, failures).await;
+    // A kind counts when its plugin is enabled once the set is imported.
+    let incoming: Vec<super::ConfigPluginStatus> = parsed
+        .get(entity_types::PLUGIN_STATUS)
+        .into_iter()
+        .flatten()
+        .filter_map(|pe| match &pe.entity {
+            ConfigEntity::PluginStatus(s) => Some(s.clone()),
+            _ => None,
+        })
+        .collect();
+    let kinds = match plugin_config::enabled_after(pool, &incoming).await {
+        Ok(enabled) => storage
+            .field_kinds()
+            .unwrap_or(&none)
+            .retain_plugins(|plugin| enabled.get(plugin).copied().unwrap_or(true)),
+        Err(_) => storage.field_kinds().unwrap_or(&none).clone(),
+    };
+    validate_item_type_fields(parsed, &kinds, failures);
+    validate_item_field_values(pool, parsed, &kinds, failures).await;
 }
 
 /// Refuse an imported item type whose field definitions the kernel cannot

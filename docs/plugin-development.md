@@ -855,7 +855,9 @@ the field, through the form, the API, `save-item`, `trovato import` or a config
 import, is refused with a message naming the kind and its plugin, and a config
 import of a type that uses the kind is refused the same way. (The command line
 `trovato config import` loads the enabled plugins that declare kinds so it can
-check them.)
+check them. A config set that disables the plugin refuses the kind; one that
+enables it for the first time does not carry the kind, so enable the plugin
+first and import the set after.)
 
 **Search and Gather.** The kernel indexes nothing for a plugin kind. A plugin
 that wants its values searched contributes text through `tap_item_update_index`.

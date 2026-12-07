@@ -197,6 +197,19 @@ pub fn check_field_values(
     for field in definitions {
         let name = &field.field_name;
         let Some(value) = fields.get(name) else {
+            // A write that drops a stored value of a kind whose plugin is not
+            // enabled changes it as surely as one that edits it.
+            if let FieldType::Plugin { kind } = &field.field_type
+                && kinds.get(kind).is_none()
+                && previous
+                    .and_then(|p| p.get(name))
+                    .is_some_and(|v| !v.is_null())
+            {
+                errors.push(FieldValueError::on_field(
+                    name,
+                    crate::content::field_kinds::unavailable_message(kind),
+                ));
+            }
             continue;
         };
         if !is_written(name, fields, previous) {
@@ -382,6 +395,29 @@ mod tests {
         assert_eq!(
             check_field_values(&bare, &defs, None, &categories, &FieldKinds::default())[0].message,
             "Topics holds a list of tag ids, not a single value."
+        );
+    }
+
+    #[test]
+    fn dropping_a_stored_value_of_an_unavailable_kind_is_refused() {
+        let defs = vec![field(
+            "loc",
+            "Location",
+            FieldType::Plugin {
+                kind: "gone:point".to_string(),
+            },
+            1,
+        )];
+        let stored = json!({ "loc": { "lat": 1 } });
+        let none = FieldKinds::default();
+        let dropped = json!({});
+        let errors = check_field_values(&dropped, &defs, Some(&stored), &HashMap::new(), &none);
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].message.contains("gone:point"), "{errors:?}");
+        assert!(
+            check_field_values(&dropped, &defs, Some(&json!({})), &HashMap::new(), &none)
+                .is_empty(),
+            "nothing stored, nothing dropped"
         );
     }
 
