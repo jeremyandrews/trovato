@@ -107,6 +107,11 @@ pub const REGISTRY: &[Entry] = &[
         reason: "The account owns this row through its foreign key.",
     },
     Entry {
+        column: "vote.user_id",
+        action: Action::DeleteRows,
+        reason: "Remove the account's votes and recount every target they voted on.",
+    },
+    Entry {
         column: "external_identity.user_id",
         action: Action::Cascade,
         reason: "Delete the account’s provider links and any encrypted refresh tokens.",

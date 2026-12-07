@@ -99,11 +99,9 @@ BEGIN
 END;
 $$ LANGUAGE plpgsql;
 
-DROP TRIGGER IF EXISTS vote_purge_item ON item;
-CREATE TRIGGER vote_purge_item AFTER DELETE ON item
+CREATE OR REPLACE TRIGGER vote_purge_item AFTER DELETE ON item
     FOR EACH ROW EXECUTE FUNCTION vote_purge_target('item');
-DROP TRIGGER IF EXISTS vote_purge_comment ON comment;
-CREATE TRIGGER vote_purge_comment AFTER DELETE ON comment
+CREATE OR REPLACE TRIGGER vote_purge_comment AFTER DELETE ON comment
     FOR EACH ROW EXECUTE FUNCTION vote_purge_target('comment');
 
 -- A deleted user takes their votes, and every target they voted on is recounted.
@@ -127,6 +125,5 @@ BEGIN
 END;
 $$ LANGUAGE plpgsql;
 
-DROP TRIGGER IF EXISTS vote_purge_user ON users;
-CREATE TRIGGER vote_purge_user BEFORE DELETE ON users
+CREATE OR REPLACE TRIGGER vote_purge_user BEFORE DELETE ON users
     FOR EACH ROW EXECUTE FUNCTION vote_purge_user();
