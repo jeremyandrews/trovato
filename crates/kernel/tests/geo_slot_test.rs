@@ -378,6 +378,10 @@ async fn contract_suite(db: &PgPool, b: &dyn Backend) {
     assert_eq!(provider, format!("plugin:{NOMINATIM}"), "{name}");
     assert_eq!(stored["result"], "found", "{name}");
     assert_eq!(expires - created, 30 * 86_400, "{name}");
+    eprintln!(
+        "EVIDENCE cache row: provider={provider} answer={stored} ttl_secs={}",
+        expires - created
+    );
 
     // A second identical lookup is served from the cache: no provider call.
     // Whitespace and case do not make a different address.
@@ -386,6 +390,10 @@ async fn contract_suite(db: &PgPool, b: &dyn Backend) {
     assert_eq!(geo.lookup(&req).await, answer, "{name}");
     assert_eq!(geo.lookup(&again).await, answer, "{name}");
     assert_eq!(b.calls(&address), 1, "{name}: the cache served the repeats");
+    eprintln!(
+        "EVIDENCE vendor calls for the address after three lookups: {}",
+        b.calls(&address)
+    );
 
     // Not found is an answer, not an error, and is cached for one day.
     let unknown = fresh(db, "Nowhere At All Street");
@@ -443,6 +451,15 @@ fn the_nominatim_plugin_meets_the_geocode_contract() {
         assert_eq!(biased.query["format"], "jsonv2");
         let agent = biased.user_agent.clone().unwrap();
         assert!(agent.contains("ops@geo.example.test"), "{agent}");
+        // Evidence for a reader running with --nocapture: what the mock
+        // received and how many times it was reached per address.
+        eprintln!("EVIDENCE mock received {} request(s):", seen.len());
+        for c in &seen {
+            eprintln!(
+                "EVIDENCE   query={:?} user-agent={:?}",
+                c.query, c.user_agent
+            );
+        }
     });
 }
 
