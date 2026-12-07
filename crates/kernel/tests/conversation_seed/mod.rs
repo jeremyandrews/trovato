@@ -68,9 +68,15 @@ pub fn message_id(conversation: i64, j: i64) -> Uuid {
 }
 
 async fn run(pool: &PgPool, label: &str, sql: String) {
+    let mut conn = pool.acquire().await.expect("connection");
+    run_on(&mut conn, label, sql).await;
+}
+
+/// Run one seed statement on `conn`, so session state (the random seed) holds.
+async fn run_on(conn: &mut sqlx::PgConnection, label: &str, sql: String) {
     let started = std::time::Instant::now();
     let done = sqlx::query(sqlx::AssertSqlSafe(sql))
-        .execute(pool)
+        .execute(conn)
         .await
         .unwrap_or_else(|e| panic!("seed step '{label}': {e}"));
     println!(
@@ -150,8 +156,8 @@ impl Seed {
             .execute(pool)
             .await
             .unwrap();
-        run(
-            pool,
+        run_on(
+            &mut conn,
             "plan table",
             format!(
                 "CREATE TABLE b298d_seed_plan AS \
@@ -368,6 +374,14 @@ impl Seed {
         limit: u64,
     ) -> String {
         let mut json = conversation::inbox_query(&self.conversation);
+        assert_eq!(
+            json["relationships"][0]["conditions"][1]["field"],
+            "target_id"
+        );
+        assert_eq!(
+            json["relationships"][0]["conditions"][1]["value"],
+            "current_user"
+        );
         json["relationships"][0]["conditions"][1]["value"] =
             serde_json::json!(viewer.id.to_string());
         self.build(app, viewer, json, &self.conversation, offset, limit)
@@ -384,6 +398,10 @@ impl Seed {
         limit: u64,
     ) -> String {
         let mut json = conversation::thread_query(&self.message);
+        assert_eq!(
+            json["relationships"][0]["conditions"][1]["field"],
+            "group_id"
+        );
         json["relationships"][0]["conditions"][1]["value"] =
             serde_json::json!(conversation.to_string());
         self.build(app, viewer, json, &self.message, offset, limit)

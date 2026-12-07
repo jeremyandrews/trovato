@@ -97,6 +97,9 @@ impl Fixture {
     async fn bare_users(&self, n: usize) -> Vec<Uuid> {
         let ids: Vec<Uuid> = (0..n).map(|_| Uuid::now_v7()).collect();
         for id in &ids {
+            // Recorded first, so a failure part way still cleans up (the
+            // delete of an id never inserted is a no-op).
+            self.users.lock().unwrap().push(*id);
             sqlx::query(
                 "INSERT INTO users (id, name, pass, mail, status, is_admin) \
                  VALUES ($1, $2, 'x', $3, 1, false)",
@@ -108,7 +111,6 @@ impl Fixture {
             .await
             .expect("insert user");
         }
-        self.users.lock().unwrap().extend(&ids);
         ids
     }
 
@@ -321,9 +323,18 @@ async fn sees_nothing(
     messages: &[Uuid],
 ) {
     let bucket = format!("b298d-{who}");
-    for id in std::iter::once(&group).chain(messages.iter().take(3)) {
+    for id in std::iter::once(&group).chain(messages.iter()) {
         let (status, _) = get(app, &format!("/item/{id}"), cookies, &bucket).await;
-        assert_ne!(status, StatusCode::OK, "{who} must not see /item/{id}");
+        assert!(
+            matches!(
+                status,
+                StatusCode::NOT_FOUND
+                    | StatusCode::FORBIDDEN
+                    | StatusCode::UNAUTHORIZED
+                    | StatusCode::SEE_OTHER
+            ),
+            "{who} must be denied /item/{id}, got {status}"
+        );
     }
     let thread = gather(
         app,
@@ -350,13 +361,16 @@ async fn sees_nothing(
             "{who} lists message {id} over REST"
         );
     }
-    let found = search_ids(app, ctx, cookies, "zq1").await;
-    assert!(
-        found
-            .iter()
-            .all(|id| !messages.contains(id) && *id != group),
-        "{who} finds a message by search"
-    );
+    // Every message carries its own search word, zq1 onward.
+    for n in 1..=messages.len() {
+        let found = search_ids(app, ctx, cookies, &format!("zq{n}")).await;
+        assert!(
+            found
+                .iter()
+                .all(|id| !messages.contains(id) && *id != group),
+            "{who} finds message {n} by search"
+        );
+    }
 }
 
 /// A conversation of `members` people with `messages` messages: everything a
@@ -570,6 +584,12 @@ fn a_message_moves_last_activity_and_never_resaves_the_group() {
         let second_poster = fx.person(app).await;
         fx.groups
             .add_as(group, second_poster.id, &[], &creator.ctx)
+            .await
+            .unwrap();
+        // Adding the member moved it; set it back so only the reply can.
+        sqlx::query("UPDATE group_stats SET last_activity = 1000 WHERE group_id = $1")
+            .bind(group)
+            .execute(&app.db)
             .await
             .unwrap();
         let reply = fx.post(group, &second_poster, 2).await;

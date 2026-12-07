@@ -5,8 +5,8 @@
 //! placed in it. Nothing here is storage: it is a [group type](GroupType), an
 //! item type's field definition and two gather definitions, all of which a
 //! site installs only by calling these functions (or pasting the same config).
-//! `docs/groups.md` shows the config and `docs/benchmarks/group-conversations.md`
-//! the measured cost at one million conversations.
+//! `docs/benchmarks/group-conversations.md` records the measured cost at one
+//! million conversations.
 //!
 //! The two gathers read `group_relationship` and `group_stats` through
 //! relationships, so the kernel registers both as joinable tables
@@ -177,7 +177,6 @@ pub fn thread_query(message_type: &str) -> serde_json::Value {
 #[allow(clippy::expect_used)] // test code: a failed expectation is the failure
 mod tests {
     use super::*;
-    use crate::gather::QueryDefinition;
     use std::collections::HashSet;
 
     #[test]
@@ -186,12 +185,5 @@ mod tests {
         t.validate(&HashSet::new()).expect("valid");
         assert!(t.is_private());
         assert_eq!(t.max_members, Some(50));
-    }
-
-    #[test]
-    fn the_gathers_parse() {
-        for json in [inbox_query("conversation"), thread_query("message")] {
-            serde_json::from_value::<QueryDefinition>(json).expect("parses");
-        }
     }
 }
