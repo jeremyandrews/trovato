@@ -66,6 +66,7 @@ const DEFINITIONS: &[(&str, &[&str], &str)] = &[
     ("link", &["link"], ""),
     ("list_label", &["list"], ""),
     ("contact_link", &["telephone"], ""),
+    ("plugin_kind", &["plugin"], ""),
     ("file_link", &["file"], ""),
     (
         "record_reference_template",
@@ -148,6 +149,7 @@ pub fn default_look_for_type(field_type: &FieldType) -> &'static str {
         FieldType::File => "file_link",
         FieldType::RecordReference(_) => "record_reference_template",
         FieldType::Telephone => "contact_link",
+        FieldType::Plugin { .. } => "plugin_kind",
         FieldType::Blocks => "blocks",
         FieldType::PageBuilder => "page_builder",
         FieldType::Compound { .. } => "compound",
@@ -167,6 +169,7 @@ pub fn look_for_value(field_type: Option<&FieldType>, value: &Value) -> Option<&
         Some(FieldType::File) => return Some("file_link"),
         Some(FieldType::RecordReference(_)) => return Some("record_reference_template"),
         Some(FieldType::Telephone) => return Some("contact_link"),
+        Some(FieldType::Plugin { .. }) => return Some("plugin_kind"),
         Some(FieldType::Blocks) => return value.is_array().then_some("blocks"),
         Some(FieldType::PageBuilder) => return Some("page_builder"),
         _ => {}
@@ -255,6 +258,19 @@ fn link(node: &FieldNode) -> String {
             escape(&node.field),
             label(node, &escape(&node.label), " "),
             links.iter().map(link_html).collect::<Vec<_>>().join(", ")
+        ),
+        _ => String::new(),
+    }
+}
+
+/// `plugin_kind`: the values of a field kind a plugin declares, labelled; each
+/// value is the plugin's sanitised markup or the default display.
+fn plugin_kind(node: &FieldNode) -> String {
+    match &node.values {
+        Prepared::Formatted { html } if !html.is_empty() => format!(
+            "<div class=\"field field-{}\">{}{html}</div>",
+            escape(&node.field),
+            label(node, &escape(&node.label), " "),
         ),
         _ => String::new(),
     }
@@ -484,6 +500,7 @@ pub fn draw_pure(node: &FieldNode) -> Option<String> {
         "link" => link(node),
         "list_label" => list_label(node),
         "contact_link" => contact_link(node),
+        "plugin_kind" => plugin_kind(node),
         "file_link" => file_link(node),
         "blocks" => blocks(node),
         "page_builder" => page_builder(node),
@@ -522,6 +539,7 @@ mod tests {
             FieldType::Link,
             FieldType::List,
             FieldType::Telephone,
+            FieldType::Plugin { kind: "p:k".into() },
         ] {
             let look = find(default_look_for_type(&field_type)).unwrap();
             assert!(look.accepts(&field_type), "{field_type:?}");
