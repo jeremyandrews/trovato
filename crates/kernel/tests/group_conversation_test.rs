@@ -578,8 +578,9 @@ fn the_inbox_is_one_exists_one_join_and_a_sort_on_last_activity() {
     assert_eq!(
         sql,
         "SELECT \"item\".* FROM \"item\" INNER JOIN \"group_stats\" AS \"stats\" ON \
-         \"item\".\"id\" = \"stats\".\"group_id\" WHERE \"item\".\"type\" = 'conversation' AND \
-         \"item\".\"status\" = '1' AND EXISTS(SELECT 1 FROM \"group_relationship\" AS \"me\" \
+         \"item\".\"id\" = \"stats\".\"group_id\" WHERE \"item\".\"status\" = '1' AND \
+         \"item\".\"stage_id\" = '0193a5a0-0000-7000-8000-000000000001' AND \
+         \"item\".\"type\" = 'conversation' AND EXISTS(SELECT 1 FROM \"group_relationship\" AS \"me\" \
          WHERE \"me\".\"group_id\" = \"item\".\"id\" AND \"me\".\"kind\" = 'member' AND \
          \"me\".\"target_id\" = '0193a5a0-0000-7000-8000-0000000000aa' AND \"me\".\"state\" = \
          'active') ORDER BY \"stats\".\"last_activity\" DESC, \"item\".\"id\" DESC LIMIT 21 OFFSET 0"
@@ -597,8 +598,9 @@ fn the_thread_is_one_exists_and_a_sort_on_created() {
     println!("thread:\n{sql}\n");
     assert_eq!(
         sql,
-        "SELECT \"item\".* FROM \"item\" WHERE \"item\".\"type\" = 'message' AND \
-         \"item\".\"status\" = '1' AND EXISTS(SELECT 1 FROM \"group_relationship\" AS \"thread\" \
+        "SELECT \"item\".* FROM \"item\" WHERE \"item\".\"status\" = '1' AND \
+         \"item\".\"stage_id\" = '0193a5a0-0000-7000-8000-000000000001' AND \
+         \"item\".\"type\" = 'message' AND EXISTS(SELECT 1 FROM \"group_relationship\" AS \"thread\" \
          WHERE \"thread\".\"target_id\" = \"item\".\"id\" AND \"thread\".\"kind\" = 'content' AND \
          \"thread\".\"group_id\" = '0193a5a0-0000-7000-8000-0000000000bb') \
          ORDER BY \"item\".\"created\" DESC, \"item\".\"id\" DESC LIMIT 51 OFFSET 0"
