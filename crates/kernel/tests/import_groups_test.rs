@@ -149,16 +149,19 @@ async fn real_user(app: &common::TestApp, made: &Arc<Mutex<Made>>) -> Uuid {
     made.lock().unwrap().users.push(id);
     let db = app.db.clone();
     defer_cleanup(move || async move {
-        sqlx::query("DELETE FROM item WHERE author_id = $1")
-            .bind(id)
-            .execute(&db)
-            .await
-            .ok();
-        sqlx::query("DELETE FROM users WHERE id = $1")
-            .bind(id)
-            .execute(&db)
-            .await
-            .ok();
+        for sql in [
+            // Relationships first: one statement deleting a group and the
+            // content in it would update the counts of a group it is deleting.
+            "DELETE FROM group_relationship WHERE group_id IN \
+             (SELECT id FROM item WHERE author_id = $1) \
+             OR target_id IN (SELECT id FROM item WHERE author_id = $1) OR target_id = $1",
+            "DELETE FROM item WHERE author_id = $1",
+            "DELETE FROM users WHERE id = $1",
+        ] {
+            if let Err(e) = sqlx::query(sql).bind(id).execute(&db).await {
+                eprintln!("cleanup `{sql}` failed: {e}");
+            }
+        }
     });
     id
 }

@@ -114,6 +114,7 @@ UPDATE_AGENT_GUIDE=1 cargo test -p trovato-kernel --test agent_guide_test
   - `trovato config`: `export`, `import`
   - `trovato doc`: `convert`
   - `trovato drupal`: `extract`
+  - `trovato export`: `groups`
   - `trovato files`: `migrate-to-s3`
   - `trovato generate`
   - `trovato import`
