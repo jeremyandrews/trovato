@@ -5934,6 +5934,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "test_view_output"
+version = "0.107.0"
+dependencies = [
+ "trovato-sdk",
+]
+
+[[package]]
 name = "thin-slice"
 version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6412,6 +6419,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "trovato-doc-convert"
+version = "0.107.0"
+dependencies = [
+ "html5ever",
+ "quick-xml 0.42.0",
+ "rand 0.8.8",
+ "serde",
+ "serde_json",
+ "zip",
+]
+
+[[package]]
 name = "trovato-field-bench"
 version = "0.107.0"
 dependencies = [
@@ -6502,6 +6521,7 @@ dependencies = [
  "tracing",
  "tracing-opentelemetry",
  "tracing-subscriber",
+ "trovato-doc-convert",
  "trovato-kernel-test-common",
  "trovato-sdk",
  "trovato-search-index",
@@ -7072,6 +7092,7 @@ dependencies = [
  "getrandom 0.4.3",
  "js-sys",
  "serde_core",
+ "sha1_smol",
  "wasm-bindgen",
 ]
 

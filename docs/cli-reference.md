@@ -217,8 +217,9 @@ request instead of after the cache's time limit or a restart. With no `--kind`
 it clears every kind; `--kind` may be given more than once. The kinds are the
 fields of the Redis hash `cache:gen`: `permissions`, `users`, `items`,
 `field_access`, `content_types`, `categories`, `gather`, `redirects`,
-`locale`, `menus`, `text_formats`, `themes`, `site_config`, `languages` and
-`tenant_domains` (the host-to-blog map of hosted tenancy). Clearing
+`locale`, `menus`, `text_formats`, `themes`, `site_config`, `languages`,
+`tenant_domains` (the host-to-blog map of hosted tenancy), `group_types` and
+`lenses` (the stored lens configurations). Clearing
 `site_config` also drops the search settings' copy in Redis.
 
 It adds one to each kind's counter in `cache:gen`; every server reads the hash
@@ -529,3 +530,18 @@ every command. The design is in
 - **Output:** after its log lines, one summary line, `<total> files under <dir>: <n> copied, <n> already in
   s3://<bucket>[/<prefix>], <n> failed`, after a `failed: <key>: <reason>` line
   per failed file. Exits nonzero when any file failed.
+
+## `trovato drupal extract`
+
+```
+trovato drupal extract --source <postgres url> --out <dir> [--site-key <key>]
+```
+
+Reads a Drupal 10 or 11 site's content types, fields, vocabularies, roles and
+text formats from its `config` table and writes `<dir>/config/`, which
+`trovato config import <dir>/config` accepts, plus `<dir>/report.json` and
+`<dir>/report.md` listing everything that was not mapped, with counts. The
+source database is only read (every session is read only), and `DATABASE_URL`
+is never touched. Ids are derived from `--site-key` (default: the source
+database name), so a rerun writes identical files. What maps to what is in
+[`docs/design/drupal-migrator.md`](design/drupal-migrator.md).

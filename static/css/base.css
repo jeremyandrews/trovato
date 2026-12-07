@@ -1264,6 +1264,62 @@ form select:focus {
 }
 
 /* ═══════════════════════════════════════════════════════════════
+   LENS LAYOUTS
+   A lens configuration's layout (templates/lens/_regions.html). The
+   default, `stack`, draws no wrapper and needs no rule. One column on
+   narrow screens (below).
+   ═══════════════════════════════════════════════════════════════ */
+.lens-layout {
+    display: grid;
+    gap: var(--gap-md);
+}
+
+.lens-layout--two_column {
+    grid-template-columns: minmax(0, 2fr) minmax(0, 1fr);
+    grid-template-areas:
+        "header header"
+        "body aside"
+        "footer footer";
+}
+
+.lens-layout--media_left {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 2fr);
+    grid-template-areas:
+        "media header"
+        "media body"
+        "media footer";
+}
+
+.lens-layout--media_top {
+    grid-template-areas: "media" "header" "body" "footer";
+}
+
+.lens-layout--overlay {
+    grid-template-areas: "stage";
+}
+
+.lens-region--media { grid-area: media; }
+.lens-region--header { grid-area: header; }
+.lens-region--body { grid-area: body; }
+.lens-region--aside { grid-area: aside; }
+.lens-region--footer { grid-area: footer; }
+
+/* The overlay draws every region in one cell, the media under the rest. */
+.lens-layout--overlay > .lens-region {
+    grid-area: stage;
+}
+
+.lens-layout--overlay > .lens-region--media {
+    z-index: 0;
+}
+
+.lens-layout--overlay > .lens-region:not(.lens-region--media) {
+    position: relative;
+    z-index: 1;
+    align-self: end;
+}
+
+/* ═══════════════════════════════════════════════════════════════
    NARROW SCREENS
    ═══════════════════════════════════════════════════════════════ */
 @media (max-width: 768px) {
@@ -1277,6 +1333,12 @@ form select:focus {
 
     .page-layout__sidebar {
         width: 100%;
+    }
+
+    .lens-layout--two_column,
+    .lens-layout--media_left {
+        grid-template-columns: minmax(0, 1fr);
+        grid-template-areas: "media" "header" "body" "aside" "footer";
     }
 
     .login-form {

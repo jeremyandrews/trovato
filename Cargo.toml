@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/kernel",
+    "crates/doc-convert",
     "crates/mcp-server",
     "crates/plugin-sdk",
     "crates/plugin-sdk-macros",
@@ -98,6 +99,10 @@ members = [
     # code) and a landing page type to compose them on; built with
     # --target wasm32-wasip1.
     "plugins/test_page_builder_components",
+    # B478c fixture: a tap_item_view answering with a script, an inline
+    # handler and JSON-LD, to show the item page cleans it; built with
+    # --target wasm32-wasip1.
+    "plugins/test_view_output",
     # FR-8 (Story 3.8) reference plugin: the canonical tap_field_access
     # implementation (Cairn tier + Ritrovo role patterns). Real, enableable
     # plugin; built with --target wasm32-wasip1 like the other plugin cdylibs.
@@ -132,6 +137,7 @@ exclude = ["crates/pagefind-harness"]
 # Plugin cdylibs (goose) excluded — build with --target wasm32-wasip1
 default-members = [
     "crates/kernel",
+    "crates/doc-convert",
     "crates/mcp-server",
     "crates/plugin-sdk",
     "crates/plugin-sdk-macros",
@@ -196,7 +202,7 @@ chrono-tz = "0.9"
 # Natural order for in-memory admin listings (B246); the version already in Cargo.lock.
 deunicode = "1.6"
 thiserror = "2"
-uuid = { version = "1", features = ["v7", "serde"] }
+uuid = { version = "1", features = ["v5", "v7", "serde"] }
 anyhow = "1"
 dotenvy = "0.15"
 hex = "0.4"

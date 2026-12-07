@@ -19,6 +19,8 @@ mod config_storage;
 mod content;
 mod cron;
 mod db;
+mod display;
+mod drupal;
 mod edge_cache;
 mod error;
 mod external_identity;
@@ -173,6 +175,11 @@ enum Commands {
         #[command(subcommand)]
         action: ItemAction,
     },
+    /// Read a Drupal 10 or 11 site and write what Trovato can load.
+    Drupal {
+        #[command(subcommand)]
+        action: DrupalAction,
+    },
     /// Review, publish and discard stage content (B429): see what publishing a
     /// stage will change, then publish exactly that.
     Stage {
@@ -264,6 +271,26 @@ enum Commands {
     Blog {
         #[command(subcommand)]
         action: BlogAction,
+    },
+    /// Document commands: no database, Redis or config needed.
+    Doc {
+        #[command(subcommand)]
+        action: DocAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum DocAction {
+    /// Convert a DOCX, ODT, HTML or text file to Markdown on stdout.
+    Convert {
+        /// The document to convert.
+        file: std::path::PathBuf,
+        /// Write the extracted images into this directory.
+        #[arg(long)]
+        images_dir: Option<std::path::PathBuf>,
+        /// Print the quality report as JSON on stderr.
+        #[arg(long)]
+        report: bool,
     },
 }
 
@@ -531,6 +558,32 @@ enum UserAction {
 }
 
 #[derive(Subcommand)]
+enum DrupalAction {
+    /// Extract the structure of a Drupal site (content types, fields,
+    /// vocabularies, roles and text formats) into config files that
+    /// `trovato config import <out>/config` accepts, and write `report.json`
+    /// and `report.md` listing everything that was not mapped.
+    ///
+    /// The Drupal database is only read: every session is read only and no
+    /// write statement is issued. DATABASE_URL is never touched. The same
+    /// source and site key always write the same files, so a rerun changes
+    /// nothing.
+    Extract {
+        /// PostgreSQL URL of the Drupal database. It may carry a password, so
+        /// prefer a read only database role.
+        #[arg(long, value_name = "URL")]
+        source: String,
+        /// Directory to write into (`config/`, `report.json`, `report.md`).
+        #[arg(long, value_name = "DIR")]
+        out: std::path::PathBuf,
+        /// Names the id space: the same key gives the same ids on every run.
+        /// Defaults to the source database name.
+        #[arg(long, value_name = "KEY")]
+        site_key: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
 enum StageAction {
     /// List the stages, with whether each has changes to publish.
     List,
@@ -647,6 +700,11 @@ async fn main() -> Result<()> {
     // Initialize tracing. The site log's rows wait in a channel until the
     // server has a database pool to write them to.
     let cli = Cli::parse();
+    // `trovato doc` reads one file and needs no database, Redis, config or
+    // logging, so it runs before any of them is set up.
+    if let Some(Commands::Doc { action }) = &cli.command {
+        std::process::exit(run_doc_command(action));
+    }
     // `trovato stage` prints reviews and outcomes (`--json` among them) on
     // stdout for a script to read, so its log lines go to stderr. Every
     // other command logs where it always has.
@@ -681,6 +739,7 @@ async fn main() -> Result<()> {
         Some(Commands::Search { action }) => run_search_command(action).await,
         Some(Commands::Item { action }) => run_item_command(action).await,
         Some(Commands::Stage { action }) => run_stage_command(action).await,
+        Some(Commands::Drupal { action }) => run_drupal_command(action).await,
         Some(Commands::Import {
             file,
             dry_run,
@@ -713,6 +772,9 @@ async fn main() -> Result<()> {
             };
             run_generate_command(options, &admin_password).await
         }
+        // Handled before this match, with no logging or services; kept so the
+        // match stays exhaustive.
+        Some(Commands::Doc { action }) => std::process::exit(run_doc_command(&action)),
         Some(Commands::Files { action }) => run_files_command(action).await,
         Some(Commands::Blog { action }) => run_blog_command(action).await,
     };
@@ -2991,5 +3053,159 @@ async fn warn_missing_field_indexes(state: &AppState) {
             }
         }
         Err(e) => warn!(error = %e, "could not check item field indexes"),
+    }
+}
+
+/// `trovato drupal ...`: read a Drupal database, write Trovato files. Never
+/// opens DATABASE_URL.
+async fn run_drupal_command(action: DrupalAction) -> Result<()> {
+    match action {
+        DrupalAction::Extract {
+            source,
+            out,
+            site_key,
+        } => {
+            let source = crate::drupal::PgSource::connect(&source).await?;
+            let site_key = site_key
+                .filter(|k| !k.is_empty())
+                .unwrap_or_else(|| crate::drupal::Source::database_name(&source));
+            let report = crate::drupal::extract(&source, &out, &site_key).await?;
+            println!("Wrote {}", out.join("config").display());
+            for (kind, count) in &report.mapped {
+                println!("  {kind}: {count}");
+            }
+            let unmapped: usize = report.unmapped.iter().map(|e| e.count).sum();
+            println!(
+                "{unmapped} thing(s) not mapped, {} note(s); see {}",
+                report.notes.len(),
+                out.join("report.md").display()
+            );
+            Ok(())
+        }
+    }
+}
+
+/// Run `trovato doc`, returning the process exit code. A failure prints one
+/// line to stderr.
+fn run_doc_command(action: &DocAction) -> i32 {
+    match action {
+        DocAction::Convert {
+            file,
+            images_dir,
+            report,
+        } => match convert_document(file, images_dir.as_deref(), *report) {
+            Ok(()) => 0,
+            Err(reason) => {
+                eprintln!("error: {reason}");
+                1
+            }
+        },
+    }
+}
+
+/// Convert one file, write the Markdown to stdout, and the images and the
+/// report where asked.
+fn convert_document(
+    file: &std::path::Path,
+    images_dir: Option<&std::path::Path>,
+    report: bool,
+) -> std::result::Result<(), String> {
+    use std::io::Write;
+    use trovato_doc_convert::{Limits, convert, detect};
+
+    let limits = Limits::default();
+    // Read one byte past the cap, so an oversized file, a device or a file
+    // that grows is refused without reading all of it.
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    std::fs::File::open(file)
+        .and_then(|f| {
+            f.take(limits.max_input_bytes.saturating_add(1))
+                .read_to_end(&mut bytes)
+        })
+        .map_err(|e| format!("{}: {e}", file.display()))?;
+    if bytes.len() as u64 > limits.max_input_bytes {
+        return Err(trovato_doc_convert::ConvertError::TooLarge.to_string());
+    }
+    let name = file
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let kind =
+        detect(&bytes, &name).ok_or_else(|| format!("{name}: unrecognised document type"))?;
+    let out = convert(&bytes, kind, &limits).map_err(|e| e.to_string())?;
+    if let Some(dir) = images_dir {
+        write_images(dir, &out.images)?;
+    }
+    let mut stdout = std::io::stdout().lock();
+    stdout
+        .write_all(out.markdown.as_bytes())
+        .map_err(|e| format!("stdout: {e}"))?;
+    if report {
+        let json = serde_json::to_string(&out.report).map_err(|e| e.to_string())?;
+        eprintln!("{json}");
+    }
+    Ok(())
+}
+
+/// Write extracted images into `dir`, never replacing or following anything
+/// already there: a name that exists (the input file, a symlink, an earlier
+/// file) is an error, so the archive cannot choose what gets overwritten.
+fn write_images(
+    dir: &std::path::Path,
+    images: &[trovato_doc_convert::ExtractedImage],
+) -> std::result::Result<(), String> {
+    use std::io::Write;
+    std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    for img in images {
+        let path = dir.join(&img.name);
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        f.write_all(&img.bytes)
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used)] // tests assert by panicking
+mod doc_cli_tests {
+    use super::write_images;
+    use trovato_doc_convert::ExtractedImage;
+
+    fn img(name: &str) -> ExtractedImage {
+        ExtractedImage {
+            name: name.to_string(),
+            mime: "image/png".to_string(),
+            bytes: b"new".to_vec(),
+        }
+    }
+
+    #[test]
+    fn existing_files_and_symlinks_keep_their_bytes() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let input = tmp.path().join("input.docx");
+        std::fs::write(&input, b"original").expect("write input");
+        let err = write_images(tmp.path(), &[img("input.docx")]).expect_err("refuses");
+        assert!(err.contains("input.docx"), "{err}");
+        assert_eq!(std::fs::read(&input).expect("read"), b"original");
+
+        #[cfg(unix)]
+        {
+            let target = tmp.path().join("target.txt");
+            std::fs::write(&target, b"keep").expect("write target");
+            std::os::unix::fs::symlink(&target, tmp.path().join("link.png")).expect("symlink");
+            assert!(write_images(tmp.path(), &[img("link.png")]).is_err());
+            assert_eq!(std::fs::read(&target).expect("read"), b"keep");
+        }
+
+        write_images(tmp.path(), &[img("fresh.png")]).expect("new name");
+        assert_eq!(
+            std::fs::read(tmp.path().join("fresh.png")).expect("read"),
+            b"new"
+        );
     }
 }

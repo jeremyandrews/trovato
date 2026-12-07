@@ -6830,6 +6830,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "trovato-doc-convert"
+version = "0.107.0"
+dependencies = [
+ "html5ever",
+ "quick-xml 0.42.0",
+ "serde",
+ "zip",
+]
+
+[[package]]
 name = "trovato-kernel"
 version = "0.107.0"
 dependencies = [
@@ -6898,6 +6908,7 @@ dependencies = [
  "tracing",
  "tracing-opentelemetry",
  "tracing-subscriber",
+ "trovato-doc-convert",
  "trovato-sdk",
  "trovato-search-index",
  "url",
@@ -7138,6 +7149,7 @@ dependencies = [
  "getrandom 0.4.3",
  "js-sys",
  "serde_core",
+ "sha1_smol",
  "wasm-bindgen",
 ]
 
