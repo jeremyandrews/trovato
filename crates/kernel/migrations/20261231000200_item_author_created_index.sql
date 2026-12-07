@@ -1,0 +1,30 @@
+-- no-transaction
+-- A published author's newest items (B379b).
+--
+-- Serves the relationship gathers `docs/benchmarks/gather-relationships.md`
+-- measures, all of which filter `item.status = 1` and read `item.author_id`
+-- and `created`:
+--
+--   * Q1 and Q2, a follow feed's pages: one index probe per followed author,
+--     each reading that author's items already in feed order. The builder
+--     emits the probes as a `LATERAL` over the viewer's keys (a keyed page of
+--     an `exists`), because the planner, given `EXISTS` and `ORDER BY created
+--     DESC LIMIT 20`, walks `idx_item_created` backwards testing every row:
+--     fast when the followed authors post often, a scan of most of the table
+--     when they rarely do.
+--   * Q4, the pager's count of Q1: an index only scan over the viewer's
+--     authors' published items.
+--
+-- Partial on `status = 1` so the probes and the count can be index only scans,
+-- with no read of the heap for the rows' columns (a plain `(author_id, created,
+-- id)` index made the count a sequential scan of the table, 720 ms at
+-- 1,000,000 items). An index only scan still checks the visibility map, so it
+-- skips the heap only for pages that are all visible: autovacuum keeps that
+-- true for settled data, while recently written pages cost heap fetches until
+-- the next vacuum. The trailing `id DESC` is the tie breaker the builder
+-- appends to every sort, so the index delivers the whole `ORDER BY`.
+--
+-- CONCURRENTLY, alone in this no-transaction file, so building it does not
+-- block writes to `item`.
+CREATE INDEX CONCURRENTLY idx_item_author_published_created
+    ON item (author_id, created DESC, id DESC) WHERE status = 1;
