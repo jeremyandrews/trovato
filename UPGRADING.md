@@ -347,6 +347,16 @@ Who is affected: only a site that enables it. Enabling it registers the permissi
 How to find out: nothing to check first. Rolling back to the previous release leaves the two tables unused.
 
 
+### Votes: new tables, nothing to do
+
+Votes add four tables (`vote_kind`, `vote`, `vote_aggregate`,
+`vote_reaction_count`), three functions and three delete triggers (on `item`,
+`comment` and `users`) that remove a deleted target's or user's votes. The
+migration only adds; the previous release ignores all of it, so a rollback needs
+nothing. No site has a vote kind until one is imported, so nothing changes for
+anyone who does nothing. A plugin may now export `tap_vote`. See
+[docs/votes.md](docs/votes.md).
+
 ## v0.106.0 — 2026-12-06
 
 ### Uploaded images lose their metadata by default (behavior change)
