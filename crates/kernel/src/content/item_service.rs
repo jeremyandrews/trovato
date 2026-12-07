@@ -2574,12 +2574,18 @@ impl ItemService {
             // A group item takes its memberships with it (the delete
             // trigger): the grants computed with its type are dropped
             // (B298b).
-            if let Ok(set) = self.inner.groups.types().await
-                && set.get(&item.item_type).is_some()
+            // Whatever blog the delete runs on (the CLI, the network host):
+            // every owner's type of that name, read from this server's copy.
+            if self
+                .inner
+                .groups
+                .all_types()
+                .await
+                .is_ok_and(|all| all.iter().any(|(_, t)| t.machine_name == item.item_type))
             {
                 self.inner
                     .groups
-                    .forget_type(&item.item_type, set.owner(&item.item_type))
+                    .forget_type_everywhere(&item.item_type)
                     .await;
             }
             info!(item_id = %id, "item deleted");

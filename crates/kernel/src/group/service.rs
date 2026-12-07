@@ -362,13 +362,21 @@ impl GroupService {
     /// is refused there. Elsewhere the network's type is deleted.
     pub async fn delete_type(&self, name: &str) -> Result<bool> {
         let owner = scope_blog();
+        let stored = load_types(&self.pool).await?;
         if owner.is_some()
-            && load_types(&self.pool)
-                .await?
+            && stored
                 .iter()
                 .any(|(o, t)| o.is_none() && t.machine_name == name)
         {
             return Err(GroupError::NetworkType(name.to_string()).into());
+        }
+        // No type of this name is ours: nothing to delete, and above all not
+        // the groups of another owner's type of the same name.
+        if !stored
+            .iter()
+            .any(|(o, t)| *o == owner && t.machine_name == name)
+        {
+            return Ok(false);
         }
         let mut tx = self.pool.begin().await?;
         // Its items leave group rules: found before their relationships go.

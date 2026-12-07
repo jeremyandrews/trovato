@@ -436,6 +436,27 @@ impl GroupPredicate {
         }
     }
 
+    /// `predicate` (or no group rule) narrowed to the rows no blog's own
+    /// group type governs: neither a group of such a type nor in one. What
+    /// a listing that crosses blogs adds, since the rules it reads are the
+    /// network's types alone (hosted tenancy part 7); such rows fail closed.
+    pub fn outside_blog_types(predicate: Option<Self>) -> Self {
+        match predicate {
+            Some(p) => Self {
+                template: format!("({} AND {OUTSIDE_BLOG_TYPES})", p.template),
+                governed_template: format!("({} OR NOT {OUTSIDE_BLOG_TYPES})", p.governed_template),
+                ..p
+            },
+            None => Self {
+                template: OUTSIDE_BLOG_TYPES.to_string(),
+                values: Vec::new(),
+                unpublished: false,
+                governed_template: format!("(NOT {OUTSIDE_BLOG_TYPES})"),
+                governed_values: Vec::new(),
+            },
+        }
+    }
+
     /// Whether the predicate can admit an unpublished item: some group
     /// grants this viewer a way to see one. A query that otherwise narrows
     /// an anonymous viewer to published rows must not then, or it would
@@ -496,6 +517,14 @@ impl GroupPredicate {
         )
     }
 }
+
+/// True for an `item` row no blog's own group type governs: it is not a
+/// group of such a type, nor in a group of one. Constant SQL, no values.
+const OUTSIDE_BLOG_TYPES: &str = "NOT EXISTS (SELECT 1 FROM group_type bt \
+     WHERE bt.tenant_id IS NOT NULL AND ((bt.tenant_id = item.tenant_id AND bt.machine_name = item.type) \
+     OR EXISTS (SELECT 1 FROM group_relationship gc JOIN item g ON g.id = gc.group_id \
+     WHERE gc.kind = 'content' AND gc.target_type = 'item' AND gc.target_id = item.id \
+     AND g.type = bt.machine_name AND g.tenant_id = bt.tenant_id)))";
 
 /// One expression as SQL text, its values inlined and escaped.
 fn render(expr: SimpleExpr) -> String {

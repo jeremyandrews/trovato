@@ -6179,6 +6179,123 @@ fn a_blogs_own_group_type_is_unknown_on_another_blog() {
             still, 2,
             "a refused save or delete changed the stored types"
         );
+
+        // Deleting the name from outside any blog, where no network type of
+        // it exists, deletes nothing of A's.
+        let reader = plain_user(app).await;
+        let own_group = group_on(app, tenant_a, &own, "bg4k A's own group, kept").await;
+        tenant_scope::scope(
+            scope_of(tenant_a),
+            groups.add_member(own_group, reader.id, MemberState::Active),
+        )
+        .await
+        .expect("a member of A's own group");
+        assert!(
+            !groups
+                .delete_type(&own)
+                .await
+                .expect("delete outside a blog"),
+            "the network deleted A's own type"
+        );
+        let kept: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM group_relationship WHERE group_id = $1")
+                .bind(own_group)
+                .fetch_one(&app.db)
+                .await
+                .expect("count A's memberships");
+        assert_eq!(
+            kept, 1,
+            "deleting the name outside a blog removed A's memberships"
+        );
+    });
+}
+
+/// A network wide gather on the network host lists every blog's items, but
+/// never one a blog's own group type governs: the rules it reads are the
+/// network's types, so such a row is left out rather than shown.
+#[test]
+fn a_network_wide_gather_never_lists_a_blogs_own_group_content() {
+    run_test(async {
+        let app = host_app();
+        let _turn = CACHE_TURN.read().await;
+        ensure_item_type(app).await;
+        let name = group_type_name(app, "nw");
+        let (admin, _) = admin_on(app, NETWORK_HOST).await;
+        let (_host_a, tenant_a) = seed_blog(app, "bg4k-nw", admin).await;
+        let groups = app.state.groups();
+        tenant_scope::scope(
+            scope_of(tenant_a),
+            groups.save_type(&group_type_named(&name, GroupVisibility::Private)),
+        )
+        .await
+        .expect("A's own private type");
+        let marker = format!("bg4knw{}", &Uuid::now_v7().simple().to_string()[20..]);
+        let group = group_on(app, tenant_a, &name, &format!("{marker} group")).await;
+        let private = item_on(
+            app,
+            tenant_a,
+            &format!("{marker} private"),
+            admin,
+            json!({}),
+        )
+        .await
+        .expect("A's private item");
+        let open = item_on(app, tenant_a, &format!("{marker} open"), admin, json!({}))
+            .await
+            .expect("A's ungrouped item");
+        tenant_scope::scope(scope_of(tenant_a), groups.add_content(group, private))
+            .await
+            .expect("A's item in A's private group");
+
+        let definition: trovato_kernel::gather::QueryDefinition = serde_json::from_value(json!({
+            "base_table": "item",
+            "network_wide": true,
+            "filters": [{
+                "field": "title",
+                "operator": "contains",
+                "value": marker,
+            }],
+        }))
+        .expect("definition");
+        let display: trovato_kernel::gather::QueryDisplay =
+            serde_json::from_value(json!({ "items_per_page": 50 })).expect("display");
+        let viewer = plain_user(app).await;
+        let outsider = UserContext::authenticated(viewer.id, vec!["access content".into()])
+            .with_roles(vec!["authenticated user".into()]);
+        let ctx = trovato_kernel::gather::QueryContext {
+            current_user_id: Some(outsider.id),
+            viewer: Some(outsider.clone()),
+            ..Default::default()
+        };
+        let network = Scope {
+            tenant: trovato_kernel::models::tenant::DEFAULT_TENANT_ID,
+            network_host: true,
+        };
+        let listed: Vec<String> = tenant_scope::scope(
+            network,
+            app.state.gather().execute_definition(
+                &definition,
+                &display,
+                1,
+                std::collections::HashMap::new(),
+                LIVE_STAGE_ID,
+                &ctx,
+            ),
+        )
+        .await
+        .expect("the network wide gather runs")
+        .items
+        .iter()
+        .filter_map(|row| row.get("id").and_then(|id| id.as_str()).map(String::from))
+        .collect();
+        assert!(
+            listed.contains(&open.to_string()),
+            "the network wide gather does not list A's ungrouped item: the row proves nothing"
+        );
+        assert!(
+            !listed.contains(&private.to_string()) && !listed.contains(&group.to_string()),
+            "the network host lists A's private group or its content: {listed:?}"
+        );
     });
 }
 
@@ -6243,8 +6360,9 @@ fn two_blogs_owning_a_group_type_of_one_name_each_follow_their_own() {
                 .await
             }
         };
-        // Fill B's entry first, so an entry keyed without the blog would be
-        // what A then reads.
+        // B's entry first; A's rules must still be A's own. (The blog in the
+        // cache key is the next row's: these two configs differ, so their
+        // entries differ by the type's hash as well.)
         assert!(
             decide(tenant_b, item_b).await,
             "B's public type shows B's item"
