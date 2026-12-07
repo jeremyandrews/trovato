@@ -1074,3 +1074,32 @@ fn the_category_tools_hide_an_owned_vocabulary() {
         reader.cleanup(ctx).await;
     });
 }
+
+/// The tool asks for `search content` as the HTTP search routes do: a caller
+/// holding `access content` alone is refused, and one holding both searches.
+#[test]
+fn search_needs_search_content_as_the_http_routes_do() {
+    run_test(async {
+        let ctx = shared_app().await;
+        let args = serde_json::json!({"query": "test", "limit": 5});
+
+        let without = ctx.caller_holding(&["access content"]).await;
+        let err = call(&without.server, "search_query", args.clone())
+            .await
+            .expect_err("access content alone must not search");
+        assert!(
+            err.message.contains("search content"),
+            "the refusal names the permission: {}",
+            err.message
+        );
+        without.cleanup(ctx).await;
+
+        let with = ctx
+            .caller_holding(&["access content", "search content"])
+            .await;
+        call(&with.server, "search_query", args)
+            .await
+            .expect("both permissions search");
+        with.cleanup(ctx).await;
+    });
+}
