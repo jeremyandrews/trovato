@@ -613,7 +613,7 @@ async fn call(
     method: &str,
     path: &str,
     cookies: &str,
-    mut token: Option<&mut String>,
+    token: Option<&mut String>,
     body: Option<Value>,
 ) -> (StatusCode, Value) {
     let mut req = Request::builder().method(method).uri(path);
@@ -632,7 +632,7 @@ async fn call(
         .await;
     let status = response.status();
     // A spent token comes back replaced in a response header.
-    if let (Some(t), Some(next)) = (token.as_deref_mut(), response.headers().get("x-csrf-token")) {
+    if let (Some(t), Some(next)) = (token, response.headers().get("x-csrf-token")) {
         *t = next.to_str().unwrap().to_string();
     }
     let bytes = to_bytes(response.into_body(), 2 * 1024 * 1024)
