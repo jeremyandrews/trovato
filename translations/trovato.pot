@@ -6632,6 +6632,10 @@ msgstr ""
 msgid "Your preferences"
 msgstr ""
 
+#: templates/search.html:20
+msgid "Your search is too long. Searches can be at most {max} bytes."
+msgstr ""
+
 #: templates/search.html:25
 msgid "Your search has no word that can be searched for: every word was too short or too common, or punctuation."
 msgstr ""

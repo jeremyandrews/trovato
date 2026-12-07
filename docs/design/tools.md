@@ -181,7 +181,7 @@ Planned: every kernel JSON route becomes a thin adapter over the invoker
 | `item_create` | write | `create content` |
 | `item_update` | write | `access content` (object level check in the service) |
 | `item_delete` | destructive | `access content` (object level check in the service) |
-| `search_query` | read | `access content` |
+| `search_query` | read | `search content` (and `access content`) |
 | `content_type_list` | read | `access content` |
 | `category_list` | read | `access content` |
 | `category_list_tags` | read | `access content` |

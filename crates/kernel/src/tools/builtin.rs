@@ -605,8 +605,15 @@ fn search_query() -> Tool {
         "Full-text search across all published content. Returns matching items with relevance \
          scores and text snippets highlighting matches.",
         Effect::Read,
-        ACCESS_CONTENT,
+        crate::routes::search::SEARCH_PERMISSION,
         |ctx: ToolContext, input: SearchInput| async move {
+            // The tool's own permission is `search content`, so the catalog
+            // lists it only to a caller who can use it. The HTTP search routes
+            // also ask for `access content`, so this does too, refusing the
+            // same way the invoker does for `search content`.
+            if !ctx.user.can(ACCESS_CONTENT) {
+                return Err(ToolError::forbidden(ACCESS_CONTENT));
+            }
             let query = input.query.trim();
             if query.is_empty() {
                 return Err(ToolError::invalid("/query", "query cannot be empty"));
