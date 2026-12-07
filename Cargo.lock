@@ -6803,6 +6803,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "trovato_field_kind_ref"
+version = "0.107.0"
+dependencies = [
+ "serde_json",
+ "trovato-sdk",
+]
+
+[[package]]
 name = "trovato_groups"
 version = "0.107.0"
 dependencies = [

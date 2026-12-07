@@ -734,6 +734,20 @@ world plugin {
     // Search
     export tap-item-update-index: func(item-json: string) -> string;
 
+    // Field kinds (additive): a plugin declares kinds
+    // of field as data. `tap-field-kinds` answers a JSON array of FieldKind
+    // ({name "<plugin>:<kind>", label, parts[{name, label, required, input}]}),
+    // read once when plugins load. The two optional taps below take a
+    // FieldKindRequest {values[{field, delta, kind, settings, value}]} holding
+    // every value of the plugin's kinds in one item, once per plugin per write
+    // or render. `tap-field-validate` answers {values:[normalised...]} in the
+    // same order or {errors:[{field, delta, part, message}]}; the kernel then
+    // re-runs the structural check on what came back. `tap-field-render`
+    // answers {html:[fragment...]}; every fragment is sanitised by the kernel.
+    export tap-field-kinds: func() -> string;
+    export tap-field-validate: func(request-json: string) -> string;
+    export tap-field-render: func(request-json: string) -> string;
+
     // Cron & queues
     export tap-cron: func() -> result<_, string>;
     export tap-queue-info: func() -> string;

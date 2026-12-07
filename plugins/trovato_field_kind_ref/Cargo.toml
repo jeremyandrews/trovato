@@ -1,0 +1,16 @@
+[package]
+name = "trovato_field_kind_ref"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Reference plugin: declares the field kind trovato_field_kind_ref:point and implements the optional validate and render taps"
+
+[lints]
+workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+trovato-sdk = { path = "../../crates/plugin-sdk" }
+serde_json = { workspace = true }

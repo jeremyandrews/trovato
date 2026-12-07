@@ -110,9 +110,14 @@ impl FormService {
         // the server builds takes the next delta.
         for (name, element) in form.all_elements() {
             if element.attr(super::types::ADD_ANOTHER).is_some() {
+                let count = element
+                    .attr(super::types::SLOT_COUNT)
+                    .and_then(|n| n.as_u64())
+                    .and_then(|n| usize::try_from(n).ok())
+                    .unwrap_or(element.children.len());
                 form_state
                     .extra
-                    .insert(format!("{name}_count"), Value::from(element.children.len()));
+                    .insert(format!("{name}_count"), Value::from(count));
             }
         }
 

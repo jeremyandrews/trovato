@@ -20,4 +20,4 @@ pub use service::{
     ADMIN_FORM, FORM_EXPIRED, FormResult, FormService, FormState, ProcessError, ValidationError,
 };
 pub(crate) use service::{posted_values, values_of_rendered};
-pub use types::{ADD_ANOTHER, ElementType, Form, FormElement};
+pub use types::{ADD_ANOTHER, ElementType, Form, FormElement, SLOT_COUNT};
