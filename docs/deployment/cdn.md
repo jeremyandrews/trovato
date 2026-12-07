@@ -276,7 +276,12 @@ document lists as not purging (a user's display name, a plugin variable).
 
 **Redis memory.** Entries are JSON of up to about 1 MiB each, each living
 `PAGE_CACHE_TTL` seconds. Sessions share the same Redis: size `maxmemory` for
-both, and watch eviction before turning this on for a large site. The version
+both, and watch eviction before turning this on for a large site. Every distinct
+query string and `Host` an anonymous visitor sends is its own entry until it
+expires, so a hostile client can fill the cache; keep `PAGE_CACHE_TTL` short on
+an exposed site, and run Redis with `maxmemory-policy noeviction` or one that
+spares the `page:v1:tags` and `page:v1:purges` keys, since losing them lets an
+evicted counter revive a purged page. The version
 hash and the purge counter never expire and are small. This setting changes no
 Redis configuration.
 

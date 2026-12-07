@@ -4,7 +4,7 @@
 //! `check_maintenance` (in `main.rs` and in the test harness), so a hit has
 //! already passed the rate limit, installation and maintenance gates. On a
 //! miss it only remembers the entry key and the purge counter on the
-//! response; [`store_after_render`], called by the `edge_cache` middleware
+//! response; `store_after_render`, called by the `edge_cache` middleware
 //! once the response is final (the session layer's `Set-Cookie` included),
 //! stores it when the one shareability rule (`edge_cache::DecisionInput`)
 //! allows. See `cache::page` for the storage and `docs/deployment/cdn.md`.
@@ -104,7 +104,17 @@ pub async fn page_cache_lookup(
         state.rate_limiter().trusted_proxies(),
     );
     let uri = request.uri();
-    let Some(key) = page::entry_key(tenant, https, &host, uri.path(), uri.query().unwrap_or(""))
+    // The front page dispatcher rewrites `/` to its target before the stack runs
+    // and records the address asked for: both are part of the key, or `/` and
+    // the target page would share one entry (their menus differ).
+    let key_path = match request
+        .extensions()
+        .get::<crate::middleware::RequestedPath>()
+    {
+        Some(asked) => format!("{}\n{}", asked.0, uri.path()),
+        None => uri.path().to_string(),
+    };
+    let Some(key) = page::entry_key(tenant, https, &host, &key_path, uri.query().unwrap_or(""))
     else {
         return next.run(request).await;
     };

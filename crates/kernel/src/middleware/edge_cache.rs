@@ -491,6 +491,27 @@ mod tests {
     }
 
     #[test]
+    fn the_page_cache_never_stores_a_response_whose_handler_set_cache_control() {
+        let mut input = base();
+        assert!(input.page_cacheable());
+        input.handler_set_cache_control = true;
+        assert!(input.could_be_shared());
+        assert!(!input.page_cacheable());
+    }
+
+    #[test]
+    fn the_one_rule_is_the_request_half_and_the_response_half() {
+        let mut input = base();
+        input.has_session_cookie = true;
+        assert!(!input.request_part() && input.response_part());
+        assert!(!input.could_be_shared());
+        let mut input = base();
+        input.sets_cookie = true;
+        assert!(input.request_part() && !input.response_part());
+        assert!(!input.could_be_shared());
+    }
+
+    #[test]
     fn s_maxage_zero_never_makes_anything_public() {
         let mut input = base();
         input.s_maxage = 0;

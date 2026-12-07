@@ -647,3 +647,58 @@ fn with_the_setting_unset_nothing_is_stored() {
         }
     });
 }
+
+// --- the tags themselves, apart from `site` ---
+
+#[test]
+fn a_page_is_evicted_by_its_own_item_tag_alone_and_a_listing_by_items_alone() {
+    run_test(async {
+        let _guard = TEST_SERIAL.lock().await;
+        let app = app_with_page_cache(300).await;
+        let id = create_item(&app, "B313 tags").await;
+        let path = unique(&item_path(id));
+        let listing = unique("/it/");
+        let _ = get(&app, &unique(&item_path(id))).await;
+        drain(&app).await;
+
+        assert_eq!(marker(&get(&app, &path).await).as_deref(), Some("miss"));
+        assert_eq!(marker(&get(&app, &listing).await).as_deref(), Some("miss"));
+        assert_eq!(marker(&get(&app, &path).await).as_deref(), Some("hit"));
+        assert_eq!(marker(&get(&app, &listing).await).as_deref(), Some("hit"));
+
+        // `items` alone leaves the item page and evicts the listing.
+        trovato_kernel::edge_cache::purge([trovato_kernel::edge_cache::tags::ITEMS]);
+        drain(&app).await;
+        assert_eq!(marker(&get(&app, &path).await).as_deref(), Some("hit"));
+        assert_eq!(marker(&get(&app, &listing).await).as_deref(), Some("miss"));
+
+        // The item's own tag alone evicts its page and leaves the listing.
+        assert_eq!(marker(&get(&app, &listing).await).as_deref(), Some("hit"));
+        trovato_kernel::edge_cache::purge([trovato_kernel::edge_cache::tags::item_tag(id)]);
+        drain(&app).await;
+        assert_eq!(marker(&get(&app, &path).await).as_deref(), Some("miss"));
+        assert_eq!(marker(&get(&app, &listing).await).as_deref(), Some("hit"));
+    });
+}
+
+// --- a client's claim to be on https is not believed ---
+
+#[test]
+fn an_untrusted_peers_forwarded_proto_does_not_split_the_key() {
+    run_test(async {
+        let _guard = TEST_SERIAL.lock().await;
+        let app = TestApp::with_config(|c| {
+            c.database_max_connections = 4;
+            c.runtime.page_cache.ttl_secs = 300;
+            c.trusted_proxies = Default::default();
+        })
+        .await;
+        let id = create_item(&app, "B313 spoof").await;
+        let path = unique(&item_path(id));
+        let plain = get_on(&app, &path, HOST, None).await;
+        assert_eq!(marker(&plain).as_deref(), Some("miss"));
+        // Claiming https from a peer nobody trusts is the same request.
+        let claimed = get_on(&app, &path, HOST, Some("https")).await;
+        assert_eq!(marker(&claimed).as_deref(), Some("hit"));
+    });
+}
