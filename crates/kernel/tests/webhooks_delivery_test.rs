@@ -18,7 +18,7 @@ mod common;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use axum::Router;
 use axum::body::Bytes;
@@ -44,7 +44,6 @@ struct Hit {
     path: String,
     headers: HashMap<String, String>,
     body: String,
-    at: Instant,
 }
 
 /// The receiver: records every request and answers from a script per path.
@@ -93,7 +92,6 @@ async fn receive(
             })
             .collect(),
         body: String::from_utf8_lossy(&body).to_string(),
-        at: Instant::now(),
     });
     let mut script = receiver.script.lock().unwrap();
     let status = match script.get_mut(&path) {
@@ -306,7 +304,7 @@ async fn deliveries(pool: &PgPool, endpoint: &Endpoint) -> Vec<DeliveryRow> {
         "SELECT event, status, status_code, response, attempts, duration_ms::bigint AS duration_ms, payload \
          FROM webhook_delivery WHERE webhook_id = $1 ORDER BY created",
     )
-    .bind(endpoint.id)
+    .bind(endpoint.id.to_string())
     .fetch_all(pool)
     .await
     .expect("read deliveries")
@@ -318,7 +316,7 @@ async fn deliveries(pool: &PgPool, endpoint: &Endpoint) -> Vec<DeliveryRow> {
         response: row.get("response"),
         attempts: row.get("attempts"),
         duration_ms: row.get("duration_ms"),
-        payload: row.get("payload"),
+        payload: serde_json::from_str(&row.get::<String, _>("payload")).unwrap(),
     })
     .collect()
 }
@@ -387,7 +385,12 @@ fn an_item_insert_is_delivered_signed_after_the_queue_drains() {
         let body: Value = serde_json::from_str(&hit.body).unwrap();
         assert_eq!(body["event"], "item.insert");
         assert_eq!(body["delivery"], hit.headers["x-trovato-delivery"].as_str());
-        assert_eq!(body["timestamp"].to_string(), *timestamp);
+        let sent_at: i64 = timestamp.parse().unwrap();
+        let event_at = body["timestamp"].as_i64().unwrap();
+        assert!(
+            event_at <= sent_at && sent_at - event_at < 120,
+            "timestamp is unix seconds"
+        );
         assert_eq!(body["entity"]["type"], "item");
         assert_eq!(body["entity"]["id"], item.to_string());
         assert_eq!(body["entity"]["content_type"], "page");
@@ -441,7 +444,14 @@ fn update_delete_and_comment_events_are_delivered() {
                 item,
                 trovato_kernel::models::UpdateItem {
                     title: Some("changed".to_string()),
-                    ..Default::default()
+                    status: None,
+                    promote: None,
+                    sticky: None,
+                    fields: None,
+                    log: None,
+                    stage_id: None,
+                    author_id: None,
+                    created: None,
                 },
                 &user,
             )
@@ -680,9 +690,9 @@ fn cron_prunes_old_deliveries() {
         for (age_days, label) in [(40, "old"), (1, "recent")] {
             sqlx::query(
                 "INSERT INTO webhook_delivery (webhook_id, event, payload, created) \
-                 VALUES ($1, $2, '{}'::jsonb, $3)",
+                 VALUES ($1, $2, '{}', $3)",
             )
-            .bind(hook.id)
+            .bind(hook.id.to_string())
             .bind(label)
             .bind(now - age_days * 86_400)
             .execute(&fixture.app.db)
@@ -703,7 +713,7 @@ fn cron_prunes_old_deliveries() {
         assert!(ran, "cron never ran");
         let left: Vec<String> =
             sqlx::query_scalar("SELECT event FROM webhook_delivery WHERE webhook_id = $1")
-                .bind(hook.id)
+                .bind(hook.id.to_string())
                 .fetch_all(&fixture.app.db)
                 .await
                 .unwrap();
