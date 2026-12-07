@@ -37,6 +37,8 @@ struct Wanted {
     data: serde_json::Value,
     /// Individual roles, sorted; empty for content.
     roles: Vec<String>,
+    /// For content: the type's cardinality for the item's type.
+    cardinality: Option<u32>,
 }
 
 #[derive(sqlx::FromRow)]
@@ -63,6 +65,7 @@ fn type_keys() -> BTreeSet<String> {
 /// record says. Its item type must exist already (a `trovato config import`
 /// of the site's content types, or the admin screen, creates it).
 pub(crate) async fn import_group_type(run: &mut Run<'_>, r: GroupTypeRecord) -> Result<Outcome> {
+    super::user::require_network(run)?;
     let allowed = type_keys();
     if let Some(key) = r.0.keys().find(|k| !allowed.contains(*k)) {
         anyhow::bail!(
@@ -95,23 +98,18 @@ pub(crate) async fn import_group_type(run: &mut Run<'_>, r: GroupTypeRecord) -> 
              have; import the site's content types first"
         );
     }
-    for other in &others {
-        let lists: bool = sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM jsonb_array_elements(COALESCE(\
-             config->'content_types', '[]'::jsonb)) c WHERE c->>'item_type' = $1) \
-             FROM group_type WHERE machine_name = $2",
-        )
-        .bind(&name)
-        .bind(other)
-        .fetch_one(&mut *run.tx)
-        .await
-        .context("failed to check the other group types")?;
-        if lists {
-            anyhow::bail!(
-                "'{name}' is listed as content by group type '{other}', so it cannot be a group \
-                 type"
-            );
-        }
+    let lists: Option<String> = sqlx::query_scalar(
+        "SELECT machine_name FROM group_type g WHERE machine_name <> $2 AND EXISTS (\n         SELECT 1 FROM jsonb_array_elements(COALESCE(g.config->'content_types', '[]'::jsonb)) c \n         WHERE c->>'item_type' = $1) LIMIT 1",
+    )
+    .bind(&name)
+    .bind(&name)
+    .fetch_optional(&mut *run.tx)
+    .await
+    .context("failed to check the other group types")?;
+    if let Some(other) = lists {
+        anyhow::bail!(
+            "'{name}' is listed as content by group type '{other}', so it cannot be a group type"
+        );
     }
 
     let stored: Option<(String, String, serde_json::Value)> = sqlx::query_as(
@@ -157,6 +155,51 @@ pub(crate) async fn import_group_type(run: &mut Run<'_>, r: GroupTypeRecord) -> 
         }
     }
 
+    if old.is_some() {
+        // Limits the rows already stored would break are refused here, not
+        // left for a later write to trip over.
+        if let Some(max) = wanted.max_members {
+            let over: Option<Uuid> = sqlx::query_scalar(
+                "SELECT r.group_id FROM group_relationship r JOIN item g ON g.id = r.group_id \
+                 WHERE g.type = $1 AND r.kind = 'member' AND r.state = 'active' \
+                 GROUP BY r.group_id HAVING COUNT(*) > $2 LIMIT 1",
+            )
+            .bind(&name)
+            .bind(i64::from(max))
+            .fetch_optional(&mut *run.tx)
+            .await
+            .context("failed to check the member counts")?;
+            if let Some(g) = over {
+                anyhow::bail!(
+                    "group {g} of type '{name}' has more active members than the record's \
+                     max_members {max}"
+                );
+            }
+        }
+        for c in &wanted.content_types {
+            let over: Option<Uuid> = sqlx::query_scalar(
+                "SELECT gc.target_id FROM group_relationship gc \
+                 JOIN item g ON g.id = gc.group_id JOIN item i ON i.id = gc.target_id \
+                 WHERE gc.kind = 'content' AND gc.target_type = 'item' AND g.type = $1 \
+                   AND i.type = $2 GROUP BY gc.target_id HAVING COUNT(*) > $3 LIMIT 1",
+            )
+            .bind(&name)
+            .bind(&c.item_type)
+            .bind(i64::from(c.cardinality))
+            .fetch_optional(&mut *run.tx)
+            .await
+            .context("failed to check the cardinality")?;
+            if let Some(item) = over {
+                anyhow::bail!(
+                    "item {item} is in more groups of type '{name}' than the record's cardinality \
+                     {} for '{}'",
+                    c.cardinality,
+                    c.item_type
+                );
+            }
+        }
+    }
+
     let mut config = serde_json::to_value(&wanted).context("failed to serialize the group type")?;
     if let Some(obj) = config.as_object_mut() {
         obj.remove("machine_name");
@@ -196,7 +239,9 @@ pub(crate) async fn import_group_type(run: &mut Run<'_>, r: GroupTypeRecord) -> 
 async fn group_type_of(run: &mut Run<'_>, group_id: Uuid) -> Result<GroupType> {
     require_id(group_id, "group_id")?;
     let item_type: Option<String> =
-        sqlx::query_scalar("SELECT type FROM item WHERE id = $1 AND tenant_id = $2")
+        // The group's row is held first, as the service does, so the import
+        // and a concurrent service write take their locks in one order.
+        sqlx::query_scalar("SELECT type FROM item WHERE id = $1 AND tenant_id = $2 FOR UPDATE")
             .bind(group_id)
             .bind(run.tenant)
             .fetch_optional(&mut *run.tx)
@@ -206,7 +251,7 @@ async fn group_type_of(run: &mut Run<'_>, group_id: Uuid) -> Result<GroupType> {
         anyhow::anyhow!("group {group_id} is not an item (stored, or on an earlier line)")
     })?;
     let stored: Option<(String, String, serde_json::Value)> = sqlx::query_as(
-        "SELECT machine_name, label, config FROM group_type WHERE machine_name = $1",
+        "SELECT machine_name, label, config FROM group_type WHERE machine_name = $1 FOR SHARE",
     )
     .bind(&item_type)
     .fetch_optional(&mut *run.tx)
@@ -263,6 +308,7 @@ pub(crate) async fn import_membership(run: &mut Run<'_>, r: MembershipRecord) ->
             created: r.created,
             data: serde_json::json!({}),
             roles,
+            cardinality: None,
         },
     )
     .await
@@ -297,6 +343,7 @@ pub(crate) async fn import_invitation(run: &mut Run<'_>, r: InvitationRecord) ->
             created: r.created,
             data,
             roles: Vec::new(),
+            cardinality: None,
         },
     )
     .await
@@ -311,7 +358,7 @@ pub(crate) async fn import_relationship(
     let t = group_type_of(run, r.group_id).await?;
     require_id(r.item_id, "item_id")?;
     let item_type: Option<String> =
-        sqlx::query_scalar("SELECT type FROM item WHERE id = $1 AND tenant_id = $2")
+        sqlx::query_scalar("SELECT type FROM item WHERE id = $1 AND tenant_id = $2 FOR UPDATE")
             .bind(r.item_id)
             .bind(run.tenant)
             .fetch_optional(&mut *run.tx)
@@ -332,12 +379,12 @@ pub(crate) async fn import_relationship(
     if nested {
         anyhow::bail!("a group cannot hold another group");
     }
-    if t.content_type(&item_type).is_none() {
+    let Some(allowed) = t.content_type(&item_type) else {
         anyhow::bail!(
             "groups of type '{}' cannot hold items of type '{item_type}'",
             t.machine_name
         );
-    }
+    };
     if let Some(owner) = r.owner_id.filter(|o| !o.is_nil()) {
         require_user(run, owner, "owner_id").await?;
     }
@@ -355,6 +402,7 @@ pub(crate) async fn import_relationship(
             created: r.created,
             data: serde_json::json!({}),
             roles: Vec::new(),
+            cardinality: Some(allowed.cardinality),
         },
     )
     .await
@@ -455,9 +503,18 @@ async fn write_relationship(run: &mut Run<'_>, t: &GroupType, w: Wanted) -> Resu
     }
     if w.kind == "content"
         && by_id.is_none()
-        && let Some(allowed) = item_cardinality(run, t, w.target_id).await?
+        && let Some(limit) = w.cardinality
     {
-        let (limit, in_type) = allowed;
+        let in_type: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM group_relationship gc JOIN item g ON g.id = gc.group_id \
+             WHERE gc.kind = 'content' AND gc.target_type = 'item' AND gc.target_id = $1 \
+               AND g.type = $2",
+        )
+        .bind(w.target_id)
+        .bind(&t.machine_name)
+        .fetch_one(&mut *run.tx)
+        .await
+        .context("failed to count the item's groups")?;
         if in_type >= i64::from(limit) {
             anyhow::bail!(
                 "item {} is already in {in_type} groups of type '{}', its limit \
@@ -531,7 +588,12 @@ async fn write_relationship(run: &mut Run<'_>, t: &GroupType, w: Wanted) -> Resu
             .context("failed to assign a role")?;
         }
     }
-    recount(run, w.group_id, w.created).await?;
+    let outcome = if recount(run, w.group_id, w.created).await? && outcome == Outcome::Unchanged {
+        // Only the group's counts were wrong, and they are right now.
+        Outcome::Updated
+    } else {
+        outcome
+    };
     run.group_types.insert(t.machine_name.clone());
     if w.kind == "member" {
         run.group_users.insert(w.target_id);
@@ -539,38 +601,10 @@ async fn write_relationship(run: &mut Run<'_>, t: &GroupType, w: Wanted) -> Resu
     Ok(outcome)
 }
 
-/// For an item going into a group of `t`: its content type's cardinality and
-/// how many groups of `t` hold it.
-async fn item_cardinality(
-    run: &mut Run<'_>,
-    t: &GroupType,
-    item_id: Uuid,
-) -> Result<Option<(u32, i64)>> {
-    let item_type: Option<String> = sqlx::query_scalar("SELECT type FROM item WHERE id = $1")
-        .bind(item_id)
-        .fetch_optional(&mut *run.tx)
-        .await
-        .context("failed to look up the item")?;
-    let Some(allowed) = item_type.and_then(|ty| t.content_type(&ty).cloned()) else {
-        return Ok(None);
-    };
-    let in_type: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM group_relationship gc JOIN item g ON g.id = gc.group_id \
-         WHERE gc.kind = 'content' AND gc.target_type = 'item' AND gc.target_id = $1 \
-           AND g.type = $2",
-    )
-    .bind(item_id)
-    .bind(&t.machine_name)
-    .fetch_one(&mut *run.tx)
-    .await
-    .context("failed to count the item's groups")?;
-    Ok(Some((allowed.cardinality, in_type)))
-}
-
 /// Make `group_stats` say what the group's relationship rows say. A count
 /// already right is not written, so a rerun changes nothing.
-async fn recount(run: &mut Run<'_>, group_id: Uuid, at: i64) -> Result<()> {
-    sqlx::query(
+async fn recount(run: &mut Run<'_>, group_id: Uuid, at: i64) -> Result<bool> {
+    let done = sqlx::query(
         "INSERT INTO group_stats (group_id, member_count, content_count, last_activity) \
          SELECT $1, \
            (SELECT COUNT(*) FROM group_relationship \
@@ -590,5 +624,5 @@ async fn recount(run: &mut Run<'_>, group_id: Uuid, at: i64) -> Result<()> {
     .execute(&mut *run.tx)
     .await
     .context("failed to recount the group")?;
-    Ok(())
+    Ok(done.rows_affected() > 0)
 }

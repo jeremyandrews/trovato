@@ -61,6 +61,9 @@ async fn run_import(
 struct Made {
     users: Vec<Uuid>,
     types: Vec<String>,
+    /// Items the test made, noted when made: earlier cleanups delete them, so
+    /// the final count cannot find them by title.
+    items: Vec<Uuid>,
 }
 
 /// Register the cleanup that runs after every other one (it is registered
@@ -70,17 +73,24 @@ fn final_cleanup(app: &common::TestApp, marker: &str, made: Arc<Mutex<Made>>) {
     let groups = app.state.groups().clone();
     let marker = marker.to_string();
     defer_cleanup(move || async move {
-        let (users, types) = {
+        let (users, types, noted) = {
             let m = made.lock().unwrap();
-            (m.users.clone(), m.types.clone())
+            (m.users.clone(), m.types.clone(), m.items.clone())
         };
         let mut failed: Vec<String> = Vec::new();
         let like = format!("%{marker}%");
-        let ids: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM item WHERE title LIKE $1")
+        let mut ids: Vec<Uuid> = match sqlx::query_scalar("SELECT id FROM item WHERE title LIKE $1")
             .bind(&like)
             .fetch_all(&db)
             .await
-            .unwrap_or_default();
+        {
+            Ok(ids) => ids,
+            Err(e) => {
+                failed.push(format!("list items: {e}"));
+                Vec::new()
+            }
+        };
+        ids.extend(noted);
         for t in &types {
             if let Err(e) = groups.delete_type(t).await {
                 failed.push(format!("delete group type {t}: {e:#}"));
@@ -284,6 +294,7 @@ fn group_export_then_import_is_lossless_and_idempotent() {
         let made = Arc::new(Mutex::new(Made {
             users: vec![],
             types: vec![doc.clone(), pub_t.clone(), priv_t.clone(), club_t.clone()],
+            items: vec![],
         }));
         final_cleanup(app, &marker, made.clone());
 
@@ -428,11 +439,13 @@ fn group_export_then_import_is_lossless_and_idempotent() {
             .expect("C1")
             .id;
         let group_ids = vec![a1, b1, b2, c1];
+        made.lock().unwrap().items.extend(group_ids.clone());
 
         let d1 = make_doc(app, &doc, format!("{marker} d1 two groups"), creator, 1).await;
         let d2 = make_doc(app, &doc, format!("{marker} d2"), creator, 1).await;
         let d3 = make_doc(app, &doc, format!("{marker} d3"), creator, 1).await;
         let d4 = make_doc(app, &doc, format!("{marker} d4 draft"), creator, 0).await;
+        made.lock().unwrap().items.extend([d1, d2, d3, d4]);
         for (g, i) in [(a1, d1), (b1, d1), (b1, d2), (c1, d3), (a1, d4)] {
             groups.add_content(g, i).await.expect("add content");
         }
@@ -680,6 +693,7 @@ fn group_import_reports_violations_and_keeps_nothing() {
         let made = Arc::new(Mutex::new(Made {
             users: vec![],
             types: vec![doc.clone(), team.clone()],
+            items: vec![],
         }));
         final_cleanup(app, &marker, made.clone());
         for (t, label) in [(&doc, "doc"), (&team, "team")] {
@@ -692,6 +706,7 @@ fn group_import_reports_violations_and_keeps_nothing() {
         let author = real_user(app, &made).await;
         let (u1, u2) = (real_user(app, &made).await, real_user(app, &made).await);
         let (g1, g2, d1) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
+        made.lock().unwrap().items.extend([g1, g2, d1]);
         let item = |id: Uuid, ty: &str, title: &str| {
             json!({
                 "type": "item", "id": id, "item_type": ty, "title": format!("{marker} {title}"),
@@ -831,5 +846,61 @@ fn group_import_reports_violations_and_keeps_nothing() {
             .await
             .expect_err("in use");
         assert!(format!("{err:#}").contains("still in groups"), "{err:#}");
+
+        // A type record is the network's, not one blog's: a run scoped to a
+        // blog refuses it and leaves the stored type alone.
+        let mut loosened = team_type.clone();
+        loosened["max_members"] = json!(5);
+        let err = trovato_kernel::tenant_scope::scope(
+            trovato_kernel::tenant_scope::Scope {
+                tenant: Uuid::now_v7(),
+                network_host: false,
+            },
+            run_import(app, &[loosened], false),
+        )
+        .await
+        .expect_err("a blog may not write a group type");
+        assert!(format!("{err:#}").contains("whole network"), "{err:#}");
+        let stored: serde_json::Value =
+            sqlx::query_scalar("SELECT config FROM group_type WHERE machine_name = $1")
+                .bind(&team)
+                .fetch_one(&app.db)
+                .await
+                .unwrap();
+        assert_eq!(stored["max_members"], json!(1));
+
+        // A type record may not lower a limit below what is stored: g1 holds
+        // one active member and d1 sits in one group.
+        let mut tight = team_type.clone();
+        tight["max_members"] = json!(0);
+        let err = run_import(app, &[tight], false)
+            .await
+            .expect_err("members over the new limit");
+        assert!(format!("{err:#}").contains("max_members"), "{err:#}");
+        run_import(app, &[rel(g2)], false)
+            .await
+            .expect_err("d1 is in g1 already, cardinality 1");
+        let mut roomy = team_type.clone();
+        roomy["content_types"] = json!([{ "item_type": doc, "cardinality": 2 }]);
+        run_import(app, &[roomy.clone()], false)
+            .await
+            .expect("raise cardinality");
+        run_import(app, &[rel(g2)], false).await.expect("d1 in g2");
+        let err = run_import(app, &[team_type.clone()], false)
+            .await
+            .expect_err("d1 is in two groups");
+        assert!(format!("{err:#}").contains("cardinality"), "{err:#}");
+
+        // A count that drifted is repaired by the same file, and the run
+        // reports it as a change instead of rolling the repair back.
+        sqlx::query("UPDATE group_stats SET member_count = 9 WHERE group_id = $1")
+            .bind(g1)
+            .execute(&app.db)
+            .await
+            .unwrap();
+        let repaired = run_import(app, &fine, false).await.expect("repair");
+        assert!(repaired.changes() > 0, "{:?}", repaired.counts);
+        let s = app.state.groups().stats(g1).await.unwrap().unwrap();
+        assert_eq!(s.member_count, 1);
     });
 }

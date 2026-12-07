@@ -603,7 +603,7 @@ pub(crate) fn require_order(created: i64, changed: i64) -> Result<()> {
 
 /// Refuse a user id that is neither stored nor on an earlier line.
 pub(crate) async fn require_user(run: &mut Run<'_>, id: Uuid, what: &str) -> Result<()> {
-    let found: Option<i32> = sqlx::query_scalar("SELECT 1 FROM users WHERE id = $1")
+    let found: Option<i32> = sqlx::query_scalar("SELECT 1 FROM users WHERE id = $1 FOR KEY SHARE")
         .bind(id)
         .fetch_optional(&mut *run.tx)
         .await

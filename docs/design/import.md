@@ -321,8 +321,14 @@ of zero. Servers drop their copy of the group types and the grants computed from
 them when the import commits. A rerun of the same file reports every record
 unchanged. No plugin tap fires and no invitation or approval mail is sent.
 
-Groups, memberships and relationships have no `delete` record: remove them on
-the group's own screens, or delete the group.
+A `grouptype` record is the whole network's, like a user: a run for one blog refuses it.
+A type record that lowers `max_members` or a cardinality below what is stored,
+or drops a content type still in use, fails on its line. `trovato export groups`
+reads everything from one database snapshot and logs on standard error, so its
+standard output is only the file.
+
+Memberships, invitations and relationships have no `delete` record: remove them on
+the group's own screens. A group is an item, so an `item` delete record removes it.
 
 #### Export
 

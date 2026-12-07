@@ -18,14 +18,29 @@ use serde_json::{Value, json};
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use crate::group::rules::load_types;
+use crate::group::rules::parse_type;
 
 /// The records, one JSON value per line of the file.
 pub async fn export_groups(pool: &PgPool) -> Result<Vec<Value>> {
     let tenant = crate::tenant_scope::write_tenant();
     let mut out = Vec::new();
 
-    let mut types = load_types(pool).await?;
+    // One snapshot for every read, so a group and its memberships written
+    // meanwhile cannot land half in the file.
+    let mut tx = pool.begin().await.context("failed to start the export")?;
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+        .execute(&mut *tx)
+        .await
+        .context("failed to start the export snapshot")?;
+    let rows: Vec<(String, String, Value)> =
+        sqlx::query_as("SELECT machine_name, label, config FROM group_type")
+            .fetch_all(&mut *tx)
+            .await
+            .context("failed to read the group types")?;
+    let mut types = rows
+        .into_iter()
+        .map(|(machine_name, label, config)| parse_type(machine_name, label, config))
+        .collect::<Result<Vec<_>>>()?;
     types.sort_by(|a, b| a.machine_name.cmp(&b.machine_name));
     for t in &types {
         let mut record = serde_json::to_value(t).context("failed to serialize a group type")?;
@@ -58,7 +73,7 @@ pub async fn export_groups(pool: &PgPool) -> Result<Vec<Value>> {
     )
     .bind(tenant)
     .bind(crate::models::stage::LIVE_STAGE_ID)
-    .fetch_all(pool)
+    .fetch_all(&mut *tx)
     .await
     .context("failed to read the groups")?;
     for g in &groups {
@@ -87,7 +102,7 @@ pub async fn export_groups(pool: &PgPool) -> Result<Vec<Value>> {
     )
     .bind(tenant)
     .bind(crate::models::stage::LIVE_STAGE_ID)
-    .fetch_all(pool)
+    .fetch_all(&mut *tx)
     .await
     .context("failed to read the memberships")?;
     let now = chrono::Utc::now().timestamp();
@@ -120,7 +135,7 @@ pub async fn export_groups(pool: &PgPool) -> Result<Vec<Value>> {
                      ORDER BY role",
                 )
                 .bind(id)
-                .fetch_all(pool)
+                .fetch_all(&mut *tx)
                 .await
                 .context("failed to read the roles")?;
                 let mut record = json!({
@@ -143,7 +158,7 @@ pub async fn export_groups(pool: &PgPool) -> Result<Vec<Value>> {
     )
     .bind(tenant)
     .bind(crate::models::stage::LIVE_STAGE_ID)
-    .fetch_all(pool)
+    .fetch_all(&mut *tx)
     .await
     .context("failed to read the content relationships")?;
     for (id, group_id, item_id, owner_id, created) in content {
@@ -156,5 +171,6 @@ pub async fn export_groups(pool: &PgPool) -> Result<Vec<Value>> {
         }
         out.push(record);
     }
+    tx.commit().await.context("failed to end the export")?;
     Ok(out)
 }
