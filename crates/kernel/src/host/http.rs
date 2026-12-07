@@ -479,10 +479,14 @@ pub fn allow_loopback_http_for_tests(url: &str) {
 }
 
 pub(crate) fn loopback_allowed_for_tests(url: &str) -> bool {
+    // The query string and fragment are not part of the destination: a mock
+    // whose endpoint takes its parameters in the query (a geocoder) is allowed
+    // by its path alone.
+    let destination = url.split(['?', '#']).next().unwrap_or(url);
     TEST_LOOPBACK_URLS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .contains(url.trim_end_matches('/'))
+        .contains(destination.trim_end_matches('/'))
 }
 
 /// Validate a URL for safe outbound use before sending (scheme + string/literal

@@ -790,7 +790,7 @@ fn a_plugin_without_the_geo_interface_cannot_call_it() {
     let manifest = std::fs::read_to_string(from.join(format!("{CALLER}.info.toml")))
         .unwrap()
         .replace(
-            "host_interfaces = [\"geo\"]",
+            "host_interfaces = [\"geo\", \"logging\"]",
             "host_interfaces = [\"logging\"]",
         );
     assert!(!manifest.contains("\"geo\""));
