@@ -11,6 +11,7 @@
 
 use std::collections::BTreeSet;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use axum::{
@@ -42,7 +43,8 @@ struct PendingStore {
     key: String,
     purges: u64,
     head: bool,
-    path: String,
+    /// The path, kept only while a test gate is installed.
+    path: Option<String>,
 }
 
 /// A test's way to hold one request between its render and its store, to
@@ -57,6 +59,11 @@ pub struct StoreGate {
     /// The request waits for this before it stores.
     pub proceed: Arc<tokio::sync::Notify>,
 }
+
+/// Set while a test has a gate installed, so production requests skip the
+/// path copy and the lock.
+#[doc(hidden)]
+pub static STORE_GATE_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 /// The one installed [`StoreGate`], if any (tests only).
 #[doc(hidden)]
@@ -94,6 +101,11 @@ pub async fn page_cache_lookup(
         .extensions()
         .get::<TenantContext>()
         .map_or(DEFAULT_TENANT_ID, |t| t.id);
+    // A tenant chosen by a request header, not by the host in the key, is
+    // never shared.
+    if tenant != DEFAULT_TENANT_ID && request.headers().contains_key("x-tenant-id") {
+        return next.run(request).await;
+    }
     let peer = request
         .extensions()
         .get::<ConnectInfo<SocketAddr>>()
@@ -119,7 +131,9 @@ pub async fn page_cache_lookup(
         return next.run(request).await;
     };
     let head = *request.method() == Method::HEAD;
-    let path = uri.path().to_string();
+    let path = STORE_GATE_ACTIVE
+        .load(Ordering::Relaxed)
+        .then(|| uri.path().to_string());
 
     let cache = PageCache::new(state.redis().clone(), state.metrics().clone(), ttl);
     match cache.lookup(&key).await {
@@ -128,10 +142,11 @@ pub async fn page_cache_lookup(
             for tag in &entry.tags {
                 tags::record_tag(tag);
             }
+            let length = entry.body.len();
             let body = if head {
                 Body::empty()
             } else {
-                Body::from(entry.body.clone())
+                Body::from(entry.body)
             };
             let mut response = Response::new(body);
             *response.status_mut() = StatusCode::from_u16(entry.status).unwrap_or(StatusCode::OK);
@@ -142,7 +157,7 @@ pub async fn page_cache_lookup(
             if let Some(Ok(v)) = entry.content_language.as_deref().map(HeaderValue::from_str) {
                 headers.insert(header::CONTENT_LANGUAGE, v);
             }
-            headers.insert(header::CONTENT_LENGTH, HeaderValue::from(entry.body.len()));
+            headers.insert(header::CONTENT_LENGTH, HeaderValue::from(length));
             headers.insert(PAGE_CACHE_HEADER, HeaderValue::from_static("hit"));
             response.extensions_mut().insert(PageCacheHit);
             response
@@ -217,13 +232,19 @@ pub(crate) async fn store_after_render(
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
 
-    let gate = {
+    let gate = if STORE_GATE_ACTIVE.load(Ordering::Relaxed) {
         let mut slot = STORE_GATE.lock().unwrap_or_else(|e| e.into_inner());
-        if slot.as_ref().is_some_and(|g| g.path == pending.path) {
+        if slot
+            .as_ref()
+            .is_some_and(|g| Some(&g.path) == pending.path.as_ref())
+        {
+            STORE_GATE_ACTIVE.store(false, Ordering::Relaxed);
             slot.take()
         } else {
             None
         }
+    } else {
+        None
     };
     if let Some(gate) = gate {
         gate.reached.notify_one();

@@ -236,8 +236,7 @@ database query, a plugin call or a template render.
 A value that does not parse, or is over `86400`, refuses to start, naming the
 variable. The page cache is independent of `EDGE_CACHE_S_MAXAGE`: use either,
 both or neither. A hit carries the same `Cache-Control` and tag header a miss
-carries, and `X-Trovato-Page-Cache: hit` (a page stored by this request:
-`miss`).
+carries, and `X-Trovato-Page-Cache: hit` (a page rendered and offered to the cache by this request: `miss`; a store that a concurrent write, a Redis error or the size limits refused still answers `miss`).
 
 **What is cached.** Exactly the responses the CDN rule above marks public: an
 anonymous (no session cookie, no `Authorization`) `GET` or `HEAD` answering
@@ -266,7 +265,7 @@ its purge is not stored.
 
 **Staleness bound.** A write's tags are applied by the purge drain, once a
 second on every server that took the write, so a stored page may be served for
-up to about one second after the write that changed it, and never longer than
+up to about one second after the write that changed it (the drain runs once a second, and a drain still busy with a slow purge plugin or a retry after a Redis error delays the next), and never longer than
 `PAGE_CACHE_TTL` for anything below.
 
 **Not recorded.** A page built from data no write records, for instance a tile
@@ -280,9 +279,7 @@ both, and watch eviction before turning this on for a large site. Every distinct
 query string and `Host` an anonymous visitor sends is its own entry until it
 expires, so a hostile client can fill the cache; keep `PAGE_CACHE_TTL` short on
 an exposed site, and run Redis with `maxmemory-policy noeviction` or one that
-spares the `page:v1:tags` and `page:v1:purges` keys, since losing them lets an
-evicted counter revive a purged page. The version
-hash and the purge counter never expire and are small. This setting changes no
+spares the `page:v1:tags` and `page:v1:purges` keys. Losing the version hash is safe: it holds an epoch each entry remembers, so every stored page then misses. The version hash holds one field for each distinct item changed since it was created (tens of bytes each) and never shrinks; the purge counter is one number. Neither expires. The hash is only written while `PAGE_CACHE_TTL` is set. This setting changes no
 Redis configuration.
 
 ## Out of scope

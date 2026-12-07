@@ -25,6 +25,11 @@ use crate::redis_conn::BoundedRedis;
 pub const KEY_PREFIX: &str = "page:v1:";
 /// The hash mapping a tag to its version (missing means 0). Never expires.
 pub const TAGS_KEY: &str = "page:v1:tags";
+/// The field of [`TAGS_KEY`] holding the epoch: a random value written once
+/// when the hash is created. An entry remembers the epoch it was stored under;
+/// if the hash is lost (evicted, flushed) the epoch is gone or new, so every
+/// surviving entry misses instead of reading its tags as version 0 again.
+pub const EPOCH_FIELD: &str = "~epoch";
 /// The counter of purges. Never expires.
 pub const PURGES_KEY: &str = "page:v1:purges";
 
@@ -102,6 +107,9 @@ pub struct Entry {
     pub tags: Vec<String>,
     /// The version of each of `tags` at store time, in the same order.
     pub versions: Vec<u64>,
+    /// The epoch of the version hash at store time.
+    #[serde(default)]
+    pub epoch: String,
 }
 
 /// What a lookup found.
@@ -117,6 +125,10 @@ pub enum Lookup {
         purges: Option<u64>,
     },
 }
+
+/// Delete a key only while it still holds the value that was read.
+const DELETE_IF_SAME: &str = "if redis.call('GET', KEYS[1]) == ARGV[1] then \
+return redis.call('DEL', KEYS[1]) end return 0";
 
 /// A handle on the page cache's part of Redis.
 #[derive(Clone)]
@@ -139,7 +151,6 @@ impl PageCache {
     fn error(&self, what: &str, e: &dyn std::fmt::Display) {
         // A Redis error is a miss to the caller, never a failed request.
         warn!(error = %e, "page cache: {what}");
-        self.metrics.count_cache(CacheName::Page, false);
     }
 
     /// One `GET` of the entry (pipelined with the purge counter) and, for an
@@ -149,6 +160,7 @@ impl PageCache {
             Ok(c) => c,
             Err(e) => {
                 self.error("no connection for lookup", &e);
+                self.metrics.count_cache(CacheName::Page, false);
                 return Lookup::Miss { purges: None };
             }
         };
@@ -161,6 +173,7 @@ impl PageCache {
             Ok(v) => v,
             Err(e) => {
                 self.error("lookup failed", &e);
+                self.metrics.count_cache(CacheName::Page, false);
                 return Lookup::Miss { purges: None };
             }
         };
@@ -177,25 +190,37 @@ impl PageCache {
             self.metrics.count_cache(CacheName::Page, false);
             return Lookup::Miss { purges };
         }
-        let current: Vec<Option<u64>> = match redis::cmd("HMGET")
+        let current: Vec<Option<String>> = match redis::cmd("HMGET")
             .arg(TAGS_KEY)
             .arg(&entry.tags)
+            .arg(EPOCH_FIELD)
             .query_async(&mut conn)
             .await
         {
             Ok(v) => v,
             Err(e) => {
                 self.error("version lookup failed", &e);
+                self.metrics.count_cache(CacheName::Page, false);
                 return Lookup::Miss { purges: None };
             }
         };
-        let fresh = current.len() == entry.versions.len()
-            && current
-                .iter()
-                .zip(&entry.versions)
-                .all(|(now, then)| now.unwrap_or(0) == *then);
+        let fresh = current.len() == entry.versions.len() + 1
+            && !entry.epoch.is_empty()
+            && current.last().and_then(|e| e.as_deref()) == Some(entry.epoch.as_str())
+            && current.iter().zip(&entry.versions).all(|(now, then)| {
+                now.as_deref()
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .unwrap_or(0)
+                    == *then
+            });
         if !fresh {
-            let _: Result<(), _> = redis::cmd("DEL").arg(key).query_async(&mut conn).await;
+            // Delete only the entry that was read: a request that rendered
+            // fresh in between has replaced it, and that one stays.
+            let _: Result<i64, _> = redis::Script::new(DELETE_IF_SAME)
+                .key(key)
+                .arg(&raw)
+                .invoke_async(&mut conn)
+                .await;
             self.metrics.count_cache(CacheName::Page, false);
             return Lookup::Miss { purges };
         }
@@ -230,12 +255,18 @@ impl PageCache {
                 return false;
             }
         };
-        let (purges, versions): (Option<u64>, Vec<Option<u64>>) = match redis::pipe()
+        let new_epoch = Uuid::new_v4().to_string();
+        let (_, purges, versions): (i64, Option<u64>, Vec<Option<String>>) = match redis::pipe()
             .atomic()
+            .cmd("HSETNX")
+            .arg(TAGS_KEY)
+            .arg(EPOCH_FIELD)
+            .arg(&new_epoch)
             .get(PURGES_KEY)
             .cmd("HMGET")
             .arg(TAGS_KEY)
             .arg(&tags)
+            .arg(EPOCH_FIELD)
             .query_async(&mut conn)
             .await
         {
@@ -245,15 +276,22 @@ impl PageCache {
                 return false;
             }
         };
-        if purges.unwrap_or(0) != purges_at_lookup || versions.len() != tags.len() {
+        if purges.unwrap_or(0) != purges_at_lookup || versions.len() != tags.len() + 1 {
             return false;
         }
+        let Some(epoch) = versions.last().cloned().flatten() else {
+            return false;
+        };
         let entry = Entry {
             status,
             content_type: content_type.to_string(),
             content_language: content_language.map(str::to_string),
             body,
-            versions: versions.iter().map(|v| v.unwrap_or(0)).collect(),
+            versions: versions[..tags.len()]
+                .iter()
+                .map(|v| v.as_deref().and_then(|v| v.parse().ok()).unwrap_or(0))
+                .collect(),
+            epoch,
             tags,
         };
         let Ok(json) = serde_json::to_string(&entry) else {

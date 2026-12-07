@@ -65,6 +65,18 @@ async fn ensure_item_type(app: &TestApp) {
     .await
     .expect("seed page cache test item type");
     tx.commit().await.expect("commit type seed");
+    // This target owns the type: remove it, and whatever still uses it, at the end.
+    let pool = app.db.clone();
+    common::defer_cleanup(move || async move {
+        let _ = sqlx::query("DELETE FROM item WHERE type = $1")
+            .bind(ITEM_TYPE)
+            .execute(&pool)
+            .await;
+        let _ = sqlx::query("DELETE FROM item_type WHERE type = $1")
+            .bind(ITEM_TYPE)
+            .execute(&pool)
+            .await;
+    });
     app.state
         .content_types()
         .replace(ITEM_TYPE, "Page Cache Test", Some("Fixture"), settings)
@@ -294,14 +306,8 @@ fn a_recorded_write_evicts_exactly_the_pages_it_changed() {
         assert_eq!(marker(&get(&app, &path).await).as_deref(), Some("miss"));
         assert_eq!(marker(&get(&app, &path).await).as_deref(), Some("hit"));
 
-        // Another item's write does not evict it.
-        // (Saving an item also records `site` today, through its URL alias, so
-        // the selectivity is shown with the purge a write to the other item
-        // records for itself.)
-        trovato_kernel::edge_cache::purge([
-            trovato_kernel::edge_cache::tags::item_tag(other),
-            trovato_kernel::edge_cache::tags::ITEMS.to_string(),
-        ]);
+        // Another item's real save does not evict it.
+        retitle(&app, other, "B313 other, edited").await;
         drain(&app).await;
         assert_eq!(marker(&get(&app, &path).await).as_deref(), Some("hit"));
 
@@ -378,6 +384,12 @@ fn the_front_page_listing_is_evicted_when_any_item_is_saved() {
         assert_eq!(marker(&first).as_deref(), Some("miss"));
         assert_eq!(marker(&get(&app, &path).await).as_deref(), Some("hit"));
         retitle(&app, id, "B313 listed, edited").await;
+        drain(&app).await;
+        assert_eq!(marker(&get(&app, &path).await).as_deref(), Some("miss"));
+
+        // The listing's own dependency, `items` alone, evicts it.
+        assert_eq!(marker(&get(&app, &path).await).as_deref(), Some("hit"));
+        trovato_kernel::edge_cache::purge([trovato_kernel::edge_cache::tags::ITEMS.to_string()]);
         drain(&app).await;
         assert_eq!(marker(&get(&app, &path).await).as_deref(), Some("miss"));
     });
@@ -583,6 +595,8 @@ fn a_write_that_lands_while_a_render_is_in_flight_leaves_no_stale_entry() {
         let reached = Arc::new(tokio::sync::Notify::new());
         let proceed = Arc::new(tokio::sync::Notify::new());
         let bare_path = path.split('?').next().unwrap().to_string();
+        trovato_kernel::middleware::page_cache::STORE_GATE_ACTIVE
+            .store(true, std::sync::atomic::Ordering::Relaxed);
         *trovato_kernel::middleware::page_cache::STORE_GATE
             .lock()
             .unwrap() = Some(trovato_kernel::middleware::page_cache::StoreGate {

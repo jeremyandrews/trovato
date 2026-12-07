@@ -42,6 +42,10 @@ pub async fn clear_everywhere(redis: &RedisClient, kinds: &[CacheKind]) -> anyho
             .await?;
     }
     tokio::time::sleep(generation::SETTLE).await;
+    // Again after every server has settled: a page rendered from a value read
+    // before a server saw the generation bump was stored under the first
+    // increment's versions, and this one evicts it.
+    page::invalidate(redis, &[], true).await?;
     Ok(())
 }
 

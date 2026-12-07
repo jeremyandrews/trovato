@@ -80,6 +80,10 @@ impl Pending {
 /// What writes recorded since the last drain, for every purge plugin.
 static PENDING: Mutex<Pending> = Mutex::new(Pending::new());
 
+/// What the page cache has not yet taken: a Redis failure keeps the batch here,
+/// not in `PENDING`, so a purge plugin that already took it is not sent it again.
+static PAGE_RETRY: Mutex<Pending> = Mutex::new(Pending::new());
+
 /// What a purge plugin failed, by plugin name, kept for that plugin alone:
 /// the next drain sends it again to that plugin and to no other.
 static RETRY: Mutex<BTreeMap<String, Pending>> = Mutex::new(BTreeMap::new());
@@ -178,16 +182,20 @@ async fn drain_to_the_end(
     // The shared page cache (B313) is invalidated here, whether or not a purge
     // plugin is enabled: the drain is the one place purges leave the process.
     // A failure puts the purge back, so the next drain sends it again.
-    if let Some(redis) = redis
-        && !fresh.is_empty()
-    {
-        let tags: Vec<String> = fresh.tags.iter().cloned().collect();
-        if let Err(e) = crate::cache::page::invalidate(redis, &tags, fresh.all).await {
-            warn!(error = %e, "could not invalidate the page cache; the next drain tries again");
-            PENDING
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .add(tags, fresh.all);
+    // A failure keeps the batch for the page cache alone; plugins are not sent
+    // it twice.
+    if let Some(redis) = redis {
+        let mut batch = std::mem::take(&mut *PAGE_RETRY.lock().unwrap_or_else(|e| e.into_inner()));
+        batch.add(fresh.tags.iter().cloned(), fresh.all);
+        if !batch.is_empty() {
+            let tags: Vec<String> = batch.tags.iter().cloned().collect();
+            if let Err(e) = crate::cache::page::invalidate(redis, &tags, batch.all).await {
+                warn!(error = %e, "could not invalidate the page cache; the next drain tries again");
+                PAGE_RETRY
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .add(tags, batch.all);
+            }
         }
     }
     let plugins: Vec<String> = dispatcher
@@ -274,16 +282,22 @@ pub fn spawn_drain(state: AppState) {
         let mut tick = tokio::time::interval(DRAIN_INTERVAL);
         loop {
             tick.tick().await;
-            drain(state.tap_dispatcher(), state.db(), Some(state.redis())).await;
+            drain(state.tap_dispatcher(), state.db(), page_redis(&state)).await;
         }
     });
+}
+
+/// The Redis client the drain invalidates the page cache through: only when
+/// the page cache is on, so a site that leaves it off keeps no version hash.
+fn page_redis(state: &AppState) -> Option<&redis::Client> {
+    state.runtime().page_cache.enabled().then(|| state.redis())
 }
 
 /// Drain at once, ignoring the interval: for the admin's manual purge, and
 /// for a test that must see the dispatch before it asserts.
 #[doc(hidden)]
 pub async fn drain_now(state: &AppState) -> DrainOutcome {
-    drain(state.tap_dispatcher(), state.db(), Some(state.redis())).await
+    drain(state.tap_dispatcher(), state.db(), page_redis(&state)).await
 }
 
 /// As [`drain_now`], against an explicit dispatcher and pool rather than a
