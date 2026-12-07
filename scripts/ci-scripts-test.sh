@@ -181,6 +181,7 @@ target 60
 shard 1200
 suite_tolerance 5
 drift 2
+index_min 5
 shard4 1400
 suite 5000 | an older baseline
 suite 4000 | the baseline: the last line wins
@@ -295,6 +296,21 @@ tb_has "drift: the failure gives the line to add" "Add the line: trovato-kernel:
 mkshard "$WORK/d/new2" 700 300 true 20 10 1
 echo "trovato-kernel::new_test 9.0" >> "$WORK/d/new2/pass-1.txt"; echo "trovato-kernel::new_test 9.0" >> "$WORK/d/new2/pass-2.txt"
 expect "drift: an unlisted target under twice @default passes" 0 tb drift "$WORK/d/new2"
+# Drift is judged at the runner index: six targets weighed at 40 s, on a
+# runner 1.5 times slower (60 s each), and one at 108 s, 2.7 times its
+# weight, which is 72 s and 1.8 times at the index.
+{ echo "@default 10"; for i in 1 2 3 4 5 6; do echo "trovato-kernel::w${i}_test 40"; done; } > "$WORK/dweights.txt"
+mkdrift() { # mkdrift <dir> <seconds a pass for w1> <for w2 to w6>
+  mkdir -p "$1"; echo 600 > "$1/pass-1.time"; echo 300 > "$1/pass-2.time"; echo true > "$1/cache-hit.txt"
+  { echo "trovato-kernel::w1_test $2"; for i in 2 3 4 5 6; do echo "trovato-kernel::w${i}_test $3"; done; } > "$1/pass-1.txt"
+  cp "$1/pass-1.txt" "$1/pass-2.txt"
+}
+db() { BUDGETS="$WORK/budgets.txt" WEIGHTS="$WORK/dweights.txt" "$ROOT/scripts/ci-time-budgets.sh" "$@"; }
+mkdrift "$WORK/d/slowrunner" 54 30
+expect "drift: 2.7 times its weight on a runner 1.5 times slower is 1.8 times at the index, and passes" 0 db drift "$WORK/d/slowrunner"
+mkdrift "$WORK/d/outlier" 50 20
+expect "drift: 2.5 times its weight with the others on theirs fails" 1 db drift "$WORK/d/outlier"
+tb_has "drift: and gives the line at the index" "Change its line to: trovato-kernel::w1_test 100.0"
 expect "drift: on main it warns instead" 0 env REPORT_ONLY=1 BUDGETS="$WORK/budgets.txt" WEIGHTS="$WORK/tweights.txt" "$ROOT/scripts/ci-time-budgets.sh" drift "$WORK/d/far"
 tb_has "drift: and still says so" "::warning::trovato-kernel::a_test measured 90.0 s"
 expect "drift: a missing shard fails" 1 tb drift "$WORK/d/1" "$WORK/d/no-such-shard"

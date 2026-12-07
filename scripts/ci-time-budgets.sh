@@ -17,8 +17,9 @@
 #       the shard's ten most expensive targets. Reported, not failed, when
 #       the shard restored no exact cache.
 #   ./scripts/ci-time-budgets.sh drift <dir>...
-#       Every shard's targets against their weights in
-#       .config/ci-test-weights.txt, by the `drift` factor.
+#       Every shard's targets, divided by the shard's runner index (below),
+#       against their weights in .config/ci-test-weights.txt, by the `drift`
+#       factor.
 #   ./scripts/ci-time-budgets.sh suite <dir>...
 #       Every shard's test time, both passes, divided by that shard's runner
 #       index (below) and added up, against the last `suite` baseline plus
@@ -251,11 +252,19 @@ cmd_shard() {
 
 cmd_drift() {
   [ "$#" -gt 0 ] || die "usage: $0 drift <dir>..."
-  local factor d out files=()
+  local factor d out idx
   factor=$(budget drift)
   [ -r "$WEIGHTS" ] || die "cannot read the target weights file $WEIGHTS"
-  for d in "$@"; do d=$(dir "$d"); files+=("$d/pass-1.txt" "$d/pass-2.txt"); done
-  per_target "${files[@]}" > "$TMP/targets"
+  # Each shard's targets divided by its runner index (see runner), so a
+  # target is compared with its weight on the weights' own scale, not
+  # stretched by the runner it drew.
+  : > "$TMP/drift"
+  for d in "$@"; do
+    d=$(dir "$d")
+    idx=$(runner "$d" | awk '{ print $2 }') || exit 1
+    per_target "$d/pass-1.txt" "$d/pass-2.txt" | awk -v i="$idx" '{ printf "%.3f %s\n", $1 / i, $2 }' >> "$TMP/drift"
+  done
+  awk '{ s[$2] += $1 } END { for (k in s) printf "%.3f %s\n", s[k], k }' "$TMP/drift" | sort -k1,1 -rn -k2,2 > "$TMP/targets"
   out=$(awk -v f="$factor" -v wf="$WEIGHTS" '
     BEGIN {
       dflt = 10
@@ -271,7 +280,7 @@ cmd_drift() {
       m = $1; k = $2
       if (!(k in w)) {
         if (m > 2 * dflt)
-          printf "%s measured %.1f s over both passes and is not in .config/ci-test-weights.txt, so it is scheduled at @default (%s), over twice that. Add the line: %s %.1f\n", k, m, dflt, k, m
+          printf "%s measured %.1f s over both passes at its runner index and is not in .config/ci-test-weights.txt, so it is scheduled at @default (%s), over twice that. Add the line: %s %.1f\n", k, m, dflt, k, m
         next
       }
       x = w[k]
@@ -279,7 +288,7 @@ cmd_drift() {
       # partition cannot place a few seconds better.
       if (m - x <= dflt && x - m <= dflt) next
       if (m > f * x || x > f * m)
-        printf "%s measured %.1f s over both passes, against its weight of %s in .config/ci-test-weights.txt, more than %s times off. Change its line to: %s %.1f\n", k, m, x, f, k, m
+        printf "%s measured %.1f s over both passes at its runner index, against its weight of %s in .config/ci-test-weights.txt, more than %s times off. Change its line to: %s %.1f\n", k, m, x, f, k, m
     }' "$TMP/targets")
   if [ -n "$out" ]; then
     FAILED=0

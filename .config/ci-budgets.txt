@@ -46,7 +46,8 @@ shard4 1300
 # baseline before a pull request fails, in percent.
 suite_tolerance 5
 
-# How far a target's measured time may be from its weight in
+# How far a target's measured time, divided by its shard's runner index
+# (`index_min` below), may be from its weight in
 # .config/ci-test-weights.txt, as a factor either way. A target measured
 # within `@default` seconds (10 s there) of its weight is not checked,
 # whatever the factor: 12 s against a weight of 2 passes, since the

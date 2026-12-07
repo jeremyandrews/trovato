@@ -313,7 +313,7 @@ measured on; `scripts/ci-time-budgets.sh` is the one script that reads it.
 | --- | --- | --- | --- |
 | Target | each Test shard, step *Target time budget* | `target 150` | a target's tests, their own times over both passes added up, come to more than 150 s, or more than twice its `@target` line in `.config/slow-tests.txt` |
 | Shard | each Test shard, step *Shard time budget* | `shard 1200`, `shard4 1300` | the shard's two integration passes, building and linking included, take more than its budget; it prints the shard's ten most expensive targets |
-| Weights drift | *Test time budgets* job, after the four shards | `drift 2` | a target measures more than twice, or less than half, its weight in `.config/ci-test-weights.txt` (and more than `@default` seconds away from it), or an unlisted target measures over twice `@default` |
+| Weights drift | *Test time budgets* job, after the four shards | `drift 2` | a target, divided by its shard's runner index (below), measures more than twice, or less than half, its weight in `.config/ci-test-weights.txt` (and more than `@default` seconds away from it), or an unlisted target measures over twice `@default` |
 | Suite ratchet | *Test time budgets* job | the last `suite` line, plus `suite_tolerance 5` percent | the four shards' test time, each divided by its runner index, adds up to more than 5% over the baseline |
 
 How each one measures:
@@ -367,8 +367,12 @@ How each one measures:
   slow runner (the shard budgets still see it), and a target bound by sleeps
   and timeouts does not speed up on a fast runner, so on one its normalized
   time reads high; that is most of the noise left.
-  [The measurement](design/ci-time-2026-12.md) has the runs, the replay and
-  why the time grew.
+  The weights drift gate divides by the same index, so a target is held to
+  its weight on the weights' scale: before B488, seven of the eight pull
+  request runs that failed *Test time budgets* with every test green (B274,
+  B318, B468) failed drift, on targets whose weights were stale or whose
+  runner was slow. [The measurement](design/ci-time-2026-12.md) has the
+  runs, the replay and why the time grew.
 
 Every report a gate reads must exist and hold numbers: a missing or empty
 one, a line that is not `<target> [<test>] <seconds>`, a cache result that
