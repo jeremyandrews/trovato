@@ -349,8 +349,9 @@ new stage. On the stages it covers, a visitor finds:
 If a plugin denies an author their own unpublished item, the page hides it but
 the total counts it.
 
-A superuser finds every item, published or not, on Live and on the stage they
-switched to, even an Internal one.
+An administrator holds both search permissions implicitly and skips every
+visibility rule: they find every item, published or not, on Live and on the stage
+they switched to, even an Internal one.
 
 No one else finds or counts another author's unpublished item, even with
 `view any content`, nor an unpublished item, their own included, that only a
