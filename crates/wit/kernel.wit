@@ -504,8 +504,8 @@ interface vocabulary {
 /// at most 512 characters, the country a two letter code) and returns the answer
 /// as JSON discriminated by `result`: `found` with `latitude`, `longitude`,
 /// `label` and `accuracy`; `not_found`; `temporary` or `permanent` with a
-/// `message`; or `unavailable` when no provider could answer (only the built in
-/// provider is chosen, or every chosen one failed). A failure to geocode is an
+/// `message`; or `unavailable` when only the built in provider is chosen (when
+/// a plugin provider was asked and every one failed, the answer is `temporary`). A failure to geocode is an
 /// answer, never an error, so a save can go on without a point. The kernel
 /// caches answers (30 days, `not_found` one day) and keeps each provider to the
 /// minimum interval its manifest declares. The address goes to the vendor the

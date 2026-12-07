@@ -50,8 +50,16 @@ fn plugins_dir() -> PathBuf {
 
 /// The Nominatim plugin reads its settings from `site_config`, which every
 /// test shares, so tests that use it take turns.
-static NOMINATIM_TURN: std::sync::LazyLock<Arc<tokio::sync::Mutex<()>>> =
-    std::sync::LazyLock::new(|| Arc::new(tokio::sync::Mutex::new(())));
+static NOMINATIM_TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// [`run_test`] with the Nominatim settings to itself: the lock is held until the
+/// test's deferred cleanups have restored the settings, panic or not.
+fn nominatim_test<F: std::future::Future<Output = ()> + Send>(f: F) {
+    let _turn = NOMINATIM_TURN
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    run_test(f);
+}
 
 fn dispatcher() -> Arc<TapDispatcher> {
     let mut runtime = PluginRuntime::new(&PluginConfig::default()).expect("create runtime");
@@ -430,9 +438,8 @@ fn the_built_in_provider_meets_the_geocode_contract() {
 
 #[test]
 fn the_nominatim_plugin_meets_the_geocode_contract() {
-    run_test(async {
+    nominatim_test(async {
         let app = shared_app().await;
-        let _turn = NOMINATIM_TURN.clone().lock_owned().await;
         let d = dispatcher();
         let backend = NominatimBackend::new(&app.db, &d).await;
         contract_suite(&app.db, &backend).await;
@@ -465,9 +472,8 @@ fn the_nominatim_plugin_meets_the_geocode_contract() {
 
 #[test]
 fn failure_answers_are_not_cached() {
-    run_test(async {
+    nominatim_test(async {
         let app = shared_app().await;
-        let _turn = NOMINATIM_TURN.clone().lock_owned().await;
         let d = dispatcher();
         let backend = NominatimBackend::new(&app.db, &d).await;
         let geo = backend.service();
@@ -492,9 +498,8 @@ fn failure_answers_are_not_cached() {
 
 #[test]
 fn a_temporary_failure_falls_over_to_the_next_provider() {
-    run_test(async {
+    nominatim_test(async {
         let app = shared_app().await;
-        let _turn = NOMINATIM_TURN.clone().lock_owned().await;
         let d = dispatcher();
         let mock = MockNominatim::start().await;
         set_variable(&app.db, "base_url", &mock.url()).await;
@@ -599,9 +604,8 @@ fn the_failure_rules_of_a_chain() {
 
 #[test]
 fn a_provider_is_never_called_faster_than_its_interval() {
-    run_test(async {
+    nominatim_test(async {
         let app = shared_app().await;
-        let _turn = NOMINATIM_TURN.clone().lock_owned().await;
         let d = dispatcher();
         let mock = MockNominatim::start().await;
         set_variable(&app.db, "base_url", &mock.url()).await;
@@ -618,6 +622,8 @@ fn a_provider_is_never_called_faster_than_its_interval() {
 
         // Three different addresses at once, 300 ms apart.
         let interval = Duration::from_millis(300);
+        // Arrival at the mock is measured, not the start of the call.
+        const SLACK: Duration = Duration::from_millis(60);
         let geo = service(&app.db, &d, vec![(plugin(NOMINATIM), interval)]);
         let addresses: Vec<String> = (0..3)
             .map(|i| fresh(&app.db, &format!("Street {i}")))
@@ -638,12 +644,12 @@ fn a_provider_is_never_called_faster_than_its_interval() {
         assert_eq!(times.len(), 3);
         for pair in times.windows(2) {
             assert!(
-                pair[1] - pair[0] >= interval / 2,
+                pair[1] - pair[0] >= interval - SLACK,
                 "calls {:?} apart, under the {interval:?} interval",
                 pair[1] - pair[0]
             );
         }
-        assert!(started.elapsed() >= interval + interval / 2);
+        assert!(started.elapsed() >= interval * 2 - SLACK);
 
         // The same uncached address asked twice at once: the second waits for
         // its turn, finds the first one's answer in the cache and does not
@@ -663,6 +669,13 @@ fn a_provider_is_never_called_faster_than_its_interval() {
             1,
             "the vendor was asked twice for one address"
         );
+
+        // With no interval at all the gate still keeps one address to one call.
+        let geo = service(&app.db, &d, vec![(plugin(NOMINATIM), Duration::ZERO)]);
+        let same = fresh(&app.db, "Zero Interval Twice Lane");
+        mock.answer(&same, 200, PLACE);
+        lookup_all(&geo, &[same.clone(), same.clone(), same.clone()]).await;
+        assert_eq!(mock.calls_for(&same), 1);
 
         // A burst that would wait past the cap is cut short: the call that
         // cannot have its turn in time is a temporary failure and never reaches
@@ -697,9 +710,8 @@ fn a_provider_is_never_called_faster_than_its_interval() {
 
 #[test]
 fn nominatim_without_a_contact_is_not_called() {
-    run_test(async {
+    nominatim_test(async {
         let app = shared_app().await;
-        let _turn = NOMINATIM_TURN.clone().lock_owned().await;
         let d = dispatcher();
         // The public endpoint with no contact_email: refused before any request.
         set_variable(&app.db, "base_url", "").await;
@@ -725,13 +737,22 @@ async fn validate(
     services: RequestServices,
     address: &str,
 ) -> serde_json::Value {
+    validate_value(d, services, serde_json::json!({"address": address})).await
+}
+
+/// [`validate`] over a whole submitted value, such as one that already has a point.
+async fn validate_value(
+    d: &Arc<TapDispatcher>,
+    services: RequestServices,
+    value: serde_json::Value,
+) -> serde_json::Value {
     let request = FieldKindRequest {
         values: vec![FieldKindValue {
             field: "venue".into(),
             delta: 0,
             kind: format!("{CALLER}:address"),
             settings: serde_json::Value::Null,
-            value: serde_json::json!({"address": address}),
+            value,
         }],
     };
     let state = RequestState::new(UserContext::anonymous(), services);
@@ -786,6 +807,25 @@ fn a_plugin_fills_a_point_on_save_and_a_failure_never_fails_the_save() {
             assert!(
                 value["address"].as_str().unwrap().starts_with(stem),
                 "{stem}"
+            );
+        }
+
+        // An address edited after it was geocoded: the old point is not kept when
+        // the new address has none.
+        for stem in ["none: x", "temp: x"] {
+            let edited = serde_json::json!({
+                "address": fresh(&app.db, stem),
+                "lat": 48.8,
+                "lon": 2.3,
+                "label": "the old address",
+            });
+            let r = validate_value(&d, svc.clone(), edited).await;
+            let value = &r["values"][0];
+            assert!(
+                value.get("lat").is_none()
+                    && value.get("lon").is_none()
+                    && value.get("label").is_none(),
+                "{stem}: {r}"
             );
         }
 

@@ -1485,16 +1485,20 @@ can, and otherwise asks the providers in order, never faster than each one's
 declared interval. **A failure to geocode is an answer, not an error**: the
 result is `Found { latitude, longitude, label, accuracy }`, `NotFound`,
 `Temporary`, `Permanent` or `Unavailable` (only the built in provider is
-chosen), so a save can go on without a point.
+chosen; when providers were asked and all failed, `Temporary`), so a save can go on without a point.
 
 The pattern for an address field kind is `tap_field_validate` (field kinds, above)
-filling the point parts and leaving them empty on anything but `Found`:
+filling the point parts and leaving them empty on anything but `Found` (clear the old point first, so an edited address never keeps the previous address's coordinates):
 
 ```rust
 #[plugin_tap]
 pub fn tap_field_validate(request: FieldKindRequest) -> FieldValidateResponse {
     let values = request.values.iter().map(|entry| {
         let mut value = entry.value.clone();
+        // A point saved with an earlier address is not this address's point.
+        for part in ["lat", "lon", "label"] {
+            value.as_object_mut().map(|o| o.remove(part));
+        }
         let address = value.get("address").and_then(Value::as_str).unwrap_or("");
         if let Ok(GeocodeResponse::Found { latitude, longitude, label, .. }) =
             host::geocode(&GeocodeRequest::new(address))

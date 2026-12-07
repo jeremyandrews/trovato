@@ -10,10 +10,14 @@
 //!   `GEOCODE_CACHE_DAYS` (30), a `not_found` one day. Failures are never
 //!   cached. A repeated lookup never reaches the vendor while its row lives.
 //! - **A pace**. A provider may declare a minimum interval between calls in its
-//!   manifest (`[slots.min_interval_ms]`); the service spaces the calls to that
-//!   provider on this server, and a call that would have to wait longer than
-//!   [`MAX_PACE_WAIT`] is a temporary failure for that provider, so a burst of
-//!   lookups degrades to fewer points, never to a stuck save.
+//!   manifest (`[slots.min_interval_ms]`). Calls to one provider on this server
+//!   go one at a time through a gate: the holder re-reads the cache (so a second
+//!   lookup of an address that is in flight waits, then is answered from the
+//!   cache), waits out the interval since the previous call started, calls the
+//!   provider and caches the answer before the next caller enters. A call that
+//!   would have to wait longer than [`MAX_PACE_WAIT`] for the gate or the
+//!   interval is a temporary failure for that provider, so a burst of lookups
+//!   degrades to fewer points, never to a stuck save.
 //! - **The chain rule**. Geocoding is idempotent, so a provider's `temporary`
 //!   answer, a trap, a timeout or unreadable output all fall over to the next
 //!   provider. `found` and `not_found` end the chain, and so does `permanent`
@@ -49,6 +53,9 @@ pub const NOT_FOUND_TTL_SECS: i64 = 86_400;
 /// provider. Well inside the time a tap that called us may run.
 pub const MAX_PACE_WAIT: Duration = Duration::from_secs(2);
 
+/// Most expired rows one sweep deletes, so a save never waits for a backlog.
+const SWEEP_BATCH: i64 = 200;
+
 /// Longest label kept from a provider, in characters.
 const MAX_LABEL_CHARS: usize = 512;
 
@@ -76,8 +83,8 @@ pub struct GeoService {
     dispatcher: Arc<TapDispatcher>,
     services: RequestServices,
     cache_days: u32,
-    /// Per provider, the next moment a call may start.
-    pace: tokio::sync::Mutex<HashMap<String, Instant>>,
+    /// Per provider, a gate holding when its last call started.
+    pace: std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<Option<Instant>>>>>,
     writes: AtomicU64,
 }
 
@@ -97,7 +104,7 @@ impl GeoService {
             dispatcher,
             services,
             cache_days: cache_days.max(1),
-            pace: tokio::sync::Mutex::new(HashMap::new()),
+            pace: std::sync::Mutex::new(HashMap::new()),
             writes: AtomicU64::new(0),
         }
     }
@@ -137,10 +144,8 @@ impl GeoService {
                 };
             }
         };
-        let attempted = std::sync::atomic::AtomicBool::new(false);
         let result = slots::run_chain(&self.providers, |p| {
             let input = &input;
-            let attempted = &attempted;
             let key = &key;
             async move {
                 let Provider::Plugin(name) = &p.provider else {
@@ -150,14 +155,11 @@ impl GeoService {
                         message: "not available".into(),
                     });
                 };
-                attempted.store(true, Ordering::Relaxed);
-                match self.ask_plugin(name, p.min_interval, input, key).await {
-                    Ok((answer, from_cache)) => {
-                        if !from_cache {
-                            self.cache_put(key, &p.provider.label(), &answer).await;
-                        }
-                        Step::Done(answer)
-                    }
+                match self
+                    .ask_plugin(name, &p.provider.label(), p.min_interval, input, key)
+                    .await
+                {
+                    Ok(answer) => Step::Done(answer),
                     Err(f) if f.stop => Step::Stop(f),
                     Err(f) => Step::FallOver(f),
                 }
@@ -167,37 +169,51 @@ impl GeoService {
         match result {
             Some(Ok(answer)) => answer,
             Some(Err(f)) if f.stop => GeocodeResponse::Permanent { message: f.message },
-            Some(Err(f)) if attempted.load(Ordering::Relaxed) => {
-                GeocodeResponse::Temporary { message: f.message }
-            }
-            _ => GeocodeResponse::Unavailable,
+            // A plugin provider is chosen (the built in only case returned
+            // above) and the chain ran out: the failure was temporary.
+            Some(Err(f)) => GeocodeResponse::Temporary { message: f.message },
+            None => GeocodeResponse::Unavailable,
         }
     }
 
-    /// One plugin's answer, `found` or `not_found` only, and whether it came from
-    /// the cache. The cache is read again once the provider's turn has come: a
-    /// lookup of the same address that was ahead in line has filled it by then, and
-    /// the vendor is not asked twice.
+    /// One plugin's answer, `found` or `not_found` only, cached before the
+    /// provider's gate opens for the next caller. The cache is read again once the
+    /// gate is held: a lookup of the same address that was ahead in line has
+    /// filled it by then, and the vendor is not asked twice.
     async fn ask_plugin(
         &self,
         plugin: &str,
+        label: &str,
         interval: Duration,
         input: &str,
         key: &str,
-    ) -> Result<(GeocodeResponse, bool), Failed> {
+    ) -> Result<GeocodeResponse, Failed> {
         let fall = |message: String| Failed {
             stop: false,
             message,
         };
-        if !self.take_turn(plugin, interval).await {
+        let gate = self.gate(plugin);
+        let Ok(mut last_start) = tokio::time::timeout(MAX_PACE_WAIT, gate.lock()).await else {
             return Err(fall(format!("{plugin} is busy; its rate limit is reached")));
-        }
+        };
         if let Some(hit) = self.cache_get(key).await {
-            return Ok((hit, true));
+            return Ok(hit);
         }
-        let tap = slots::slot(slots::GEO_GEOCODE)
-            .map(|s| s.tap)
-            .unwrap_or("tap_slot_geo_geocode");
+        if !interval.is_zero()
+            && let Some(at) = last_start.map(|t| t + interval)
+        {
+            let wait = at.saturating_duration_since(Instant::now());
+            if wait > MAX_PACE_WAIT {
+                return Err(fall(format!("{plugin} is busy; its rate limit is reached")));
+            }
+            if !wait.is_zero() {
+                tokio::time::sleep(wait).await;
+            }
+        }
+        let Some(tap) = slots::slot(slots::GEO_GEOCODE).map(|s| s.tap) else {
+            return Err(fall("the geo.geocode slot is not registered".into()));
+        };
+        *last_start = Some(Instant::now());
         let state = RequestState::new(UserContext::background(), self.services.clone());
         let outcome = self
             .dispatcher
@@ -222,7 +238,7 @@ impl GeoService {
             GeocodeResponse::Found {
                 latitude,
                 longitude,
-                label,
+                label: found_label,
                 accuracy,
             } => {
                 if !(latitude.is_finite()
@@ -232,17 +248,19 @@ impl GeoService {
                 {
                     return Err(fall(format!("{plugin} answered coordinates out of range")));
                 }
-                Ok((
-                    GeocodeResponse::Found {
-                        latitude,
-                        longitude,
-                        label: label.chars().take(MAX_LABEL_CHARS).collect(),
-                        accuracy: accuracy.chars().take(64).collect(),
-                    },
-                    false,
-                ))
+                let answer = GeocodeResponse::Found {
+                    latitude,
+                    longitude,
+                    label: found_label.chars().take(MAX_LABEL_CHARS).collect(),
+                    accuracy: accuracy.chars().take(64).collect(),
+                };
+                self.cache_put(key, label, &answer).await;
+                Ok(answer)
             }
-            GeocodeResponse::NotFound => Ok((GeocodeResponse::NotFound, false)),
+            GeocodeResponse::NotFound => {
+                self.cache_put(key, label, &GeocodeResponse::NotFound).await;
+                Ok(GeocodeResponse::NotFound)
+            }
             GeocodeResponse::Temporary { message } => Err(fall(format!("{plugin}: {message}"))),
             GeocodeResponse::Permanent { message } => Err(Failed {
                 stop: true,
@@ -255,31 +273,14 @@ impl GeoService {
         }
     }
 
-    /// Wait for `plugin`'s turn. `false` when the wait would pass
-    /// [`MAX_PACE_WAIT`]; the turn is then not taken.
-    async fn take_turn(&self, plugin: &str, interval: Duration) -> bool {
-        if interval.is_zero() {
-            return true;
-        }
-        let wait = {
-            let mut pace = self.pace.lock().await;
-            let now = Instant::now();
-            let at = pace
-                .get(plugin)
-                .copied()
-                .filter(|t| *t > now)
-                .unwrap_or(now);
-            let wait = at - now;
-            if wait > MAX_PACE_WAIT {
-                return false;
-            }
-            pace.insert(plugin.to_string(), at + interval);
-            wait
-        };
-        if !wait.is_zero() {
-            tokio::time::sleep(wait).await;
-        }
-        true
+    /// The gate of `plugin`: held while a call to it is checked against the
+    /// cache, paced and made.
+    fn gate(&self, plugin: &str) -> Arc<tokio::sync::Mutex<Option<Instant>>> {
+        let mut gates = self
+            .pace
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        gates.entry(plugin.to_string()).or_default().clone()
     }
 
     /// A live cached answer, or `None` (also on any database error).
@@ -337,10 +338,14 @@ impl GeoService {
             .fetch_add(1, Ordering::Relaxed)
             .is_multiple_of(32)
         {
-            let _ = sqlx::query("DELETE FROM geocode_cache WHERE expires_at <= $1")
-                .bind(now)
-                .execute(&self.db)
-                .await;
+            let _ = sqlx::query(
+                "DELETE FROM geocode_cache WHERE key_hash IN \
+                 (SELECT key_hash FROM geocode_cache WHERE expires_at <= $1 LIMIT $2)",
+            )
+            .bind(now)
+            .bind(SWEEP_BATCH)
+            .execute(&self.db)
+            .await;
         }
     }
 }
@@ -367,6 +372,13 @@ pub struct Normalised {
 pub fn normalise(request: &GeocodeRequest) -> Result<Normalised, String> {
     if request.v != GEOCODE_REQUEST_VERSION {
         return Err(format!("unsupported request version {}", request.v));
+    }
+    // The contract's limit is on the address as sent, before whitespace is
+    // collapsed.
+    if request.address.chars().count() > GEOCODE_ADDRESS_MAX_CHARS {
+        return Err(format!(
+            "the address is over {GEOCODE_ADDRESS_MAX_CHARS} characters"
+        ));
     }
     // A line break from a textarea is whitespace, collapsed below; any other
     // control character (NUL included) is refused.
@@ -488,6 +500,8 @@ mod tests {
         assert!(normalise(&r).is_err());
         assert!(normalise(&req(&"a".repeat(512), None, None)).is_ok());
         assert!(normalise(&req(&"a".repeat(513), None, None)).is_err());
+        // The limit is on the input: 512 letters and a trailing space is 513.
+        assert!(normalise(&req(&format!("{} ", "a".repeat(512)), None, None)).is_err());
         // Characters, not bytes.
         assert!(normalise(&req(&"é".repeat(512), None, None)).is_ok());
     }

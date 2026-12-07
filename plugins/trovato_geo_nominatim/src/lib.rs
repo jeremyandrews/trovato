@@ -50,7 +50,12 @@ pub fn encode(s: &str) -> String {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
                 out.push(b as char);
             }
-            _ => out.push_str(&format!("%{b:02X}")),
+            _ => {
+                const HEX: &[u8; 16] = b"0123456789ABCDEF";
+                out.push('%');
+                out.push(HEX[usize::from(b >> 4)] as char);
+                out.push(HEX[usize::from(b & 15)] as char);
+            }
         }
     }
     out
@@ -79,6 +84,21 @@ pub fn endpoint(url: &str) -> String {
         }
     }
     DEFAULT_BASE_URL.to_string()
+}
+
+/// Whether `base` is the public Nominatim service, however it is spelled: the
+/// host in any case, with or without the default port or a trailing dot.
+pub fn is_public_endpoint(base: &str) -> bool {
+    let Some(rest) = base.trim().strip_prefix("https://") else {
+        return false;
+    };
+    let host = rest
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let host = host.strip_suffix(":443").unwrap_or(&host);
+    host.trim_end_matches('.') == "nominatim.openstreetmap.org"
 }
 
 /// The search URL for `request` against `base`.
@@ -156,9 +176,18 @@ pub fn map_response(status: u16, body: &str) -> GeocodeResponse {
 
 /// Ask Nominatim.
 fn lookup(request: &GeocodeRequest) -> GeocodeResponse {
-    let email = host::variables_get("contact_email", "").unwrap_or_default();
-    let base = endpoint(&host::variables_get("base_url", DEFAULT_BASE_URL).unwrap_or_default());
-    if email.trim().is_empty() && base == DEFAULT_BASE_URL {
+    // A setting that cannot be read is not a setting left empty: it may be a
+    // private endpoint, and the address must not fall back to the public one.
+    let (Ok(email), Ok(configured)) = (
+        host::variables_get("contact_email", ""),
+        host::variables_get("base_url", DEFAULT_BASE_URL),
+    ) else {
+        return GeocodeResponse::Temporary {
+            message: "the plugin's settings could not be read".to_string(),
+        };
+    };
+    let base = endpoint(&configured);
+    if email.trim().is_empty() && is_public_endpoint(&base) {
         return GeocodeResponse::Temporary {
             message: "contact_email is not set; the public Nominatim requires one".to_string(),
         };
@@ -261,6 +290,27 @@ mod tests {
         ] {
             assert_eq!(endpoint(bad), DEFAULT_BASE_URL, "{bad}");
         }
+    }
+
+    #[test]
+    fn every_spelling_of_the_public_endpoint_is_public() {
+        for public in [
+            "https://nominatim.openstreetmap.org",
+            "https://nominatim.openstreetmap.org:443",
+            "https://NOMINATIM.OpenStreetMap.org/",
+            "https://nominatim.openstreetmap.org.",
+            "https://nominatim.openstreetmap.org/search",
+        ] {
+            assert!(is_public_endpoint(&endpoint(public)), "{public}");
+        }
+        assert!(is_public_endpoint(DEFAULT_BASE_URL));
+        assert!(!is_public_endpoint("https://geo.example.test"));
+        assert!(!is_public_endpoint("http://127.0.0.1:8080"));
+    }
+
+    #[test]
+    fn multibyte_text_is_encoded_byte_by_byte() {
+        assert_eq!(encode("é €"), "%C3%A9%20%E2%82%AC");
     }
 
     #[test]

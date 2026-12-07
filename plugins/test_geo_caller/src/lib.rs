@@ -37,6 +37,12 @@ pub fn tap_field_validate(request: FieldKindRequest) -> FieldValidateResponse {
         .iter()
         .map(|entry| {
             let mut value = entry.value.clone();
+            // A point from an earlier save belongs to the old address.
+            if let Some(object) = value.as_object_mut() {
+                for part in ["lat", "lon", "label"] {
+                    object.remove(part);
+                }
+            }
             let address = value.get("address").and_then(Value::as_str).unwrap_or("");
             let point = host::geocode(&GeocodeRequest::new(address));
             if let (

@@ -63,6 +63,10 @@ pub fn register_geo_functions(linker: &mut Linker<PluginState>) -> Result<()> {
                     let Some(wasmtime::Extern::Memory(memory)) = caller.get_export("memory") else {
                         return host_errors::ERR_MEMORY_MISSING;
                     };
+                    // Refuse before copying: the length is the guest's to choose.
+                    if req_len < 0 || req_len as usize > MAX_REQUEST_BYTES {
+                        return host_errors::ERR_PARAM_DESERIALIZE;
+                    }
                     let Ok(request_json) =
                         read_string_from_memory(&memory, &caller, req_ptr, req_len)
                     else {

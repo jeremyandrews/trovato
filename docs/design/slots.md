@@ -217,7 +217,7 @@ each, so a vendor limit shared across a fleet is the operator's to divide.
 
 **Privacy.** The address leaves the site for the vendor of the provider the
 operator chose, which is why the choice is the operator's alone and the default
-sends nothing. The address is not logged. Operators: [deployment/geocoding.md](deployment/geocoding.md).
+sends nothing. The address is not logged. Operators: [deployment/geocoding.md](../deployment/geocoding.md).
 The plugin that ships with it is `trovato_geo_nominatim`, tested against a mock on
 `127.0.0.1`; `crates/kernel/tests/geo_slot_test.rs` is the contract suite, run
 against the built in provider and the plugin.

@@ -1169,8 +1169,8 @@ impl GeocodeRequest {
 /// the chain on `temporary`, and stops on `found`, `not_found` and `permanent`.
 /// `not_found` is an answer, not an error: the kernel caches it for a day.
 /// `unavailable` is never answered by a provider: it is what `host::geocode`
-/// returns when no provider could answer (only the built in one is chosen, or
-/// every chosen one failed temporarily).
+/// returns when only the built in provider is chosen. When a plugin provider was
+/// asked and every one failed temporarily, the answer is `temporary`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "result", rename_all = "snake_case")]
 pub enum GeocodeResponse {
