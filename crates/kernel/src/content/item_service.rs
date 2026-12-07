@@ -2576,17 +2576,11 @@ impl ItemService {
             // (B298b).
             // Whatever blog the delete runs on (the CLI, the network host):
             // every owner's type of that name, read from this server's copy.
-            if self
-                .inner
-                .groups
-                .all_types()
-                .await
-                .is_ok_and(|all| all.iter().any(|(_, t)| t.machine_name == item.item_type))
-            {
-                self.inner
-                    .groups
-                    .forget_type_everywhere(&item.item_type)
-                    .await;
+            // Only the owners of a type of that name are retired.
+            if let Ok(owners) = self.inner.groups.owners_of(&item.item_type).await {
+                for owner in owners {
+                    self.inner.groups.forget_type(&item.item_type, owner).await;
+                }
             }
             info!(item_id = %id, "item deleted");
             self.audit("delete", id, Some(user), Self::audit_details(&item))

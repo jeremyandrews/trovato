@@ -60,6 +60,45 @@ SET tenant_id = g.tenant_id
 FROM item g
 WHERE g.id = gr.group_id AND gr.tenant_id <> g.tenant_id;
 
+-- A grouped item on another blog than its group was never meant to be
+-- possible, and nothing stopped it: such a link is removed (the item itself
+-- stays, outside the group) and its group's count follows.
+WITH gone AS (
+    DELETE FROM group_relationship gr
+    USING item i
+    WHERE gr.kind = 'content' AND gr.target_type = 'item'
+      AND i.id = gr.target_id AND i.tenant_id <> gr.tenant_id
+    RETURNING gr.group_id
+)
+UPDATE group_stats s
+SET content_count = GREATEST(s.content_count - n.removed, 0)
+FROM (SELECT group_id, COUNT(*) AS removed FROM gone GROUP BY group_id) n
+WHERE s.group_id = n.group_id;
+
+-- From now on a relationship is on its group's blog, and a grouped item on
+-- that blog too, whatever wrote it.
+CREATE FUNCTION group_relationship_same_blog() RETURNS trigger AS $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM item g WHERE g.id = NEW.group_id AND g.tenant_id = NEW.tenant_id
+    ) THEN
+        RAISE EXCEPTION 'a group relationship is on its group''s blog'
+            USING ERRCODE = 'check_violation';
+    END IF;
+    IF NEW.kind = 'content' AND NOT EXISTS (
+        SELECT 1 FROM item i WHERE i.id = NEW.target_id AND i.tenant_id = NEW.tenant_id
+    ) THEN
+        RAISE EXCEPTION 'a grouped item is on its group''s blog'
+            USING ERRCODE = 'check_violation';
+    END IF;
+    RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE TRIGGER group_relationship_same_blog
+    BEFORE INSERT OR UPDATE OF group_id, kind, target_id, tenant_id ON group_relationship
+    FOR EACH ROW EXECUTE FUNCTION group_relationship_same_blog();
+
 -- A user's memberships on one blog: the grants' standing query and the
 -- "my groups" list.
 CREATE INDEX idx_group_relationship_tenant_member

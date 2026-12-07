@@ -147,9 +147,7 @@ impl GroupTypeSet {
     /// Build the set `blog` sees from every stored type and its owner: the
     /// network's (owner `None`) and `blog`'s own, never another blog's.
     pub fn for_blog(blog: Option<Uuid>, rows: &[(Option<Uuid>, GroupType)]) -> Self {
-        let visible = rows
-            .iter()
-            .filter(|(owner, _)| owner.is_none() || (blog.is_some() && *owner == blog));
+        let visible = rows.iter().filter(|(owner, _)| visible_to(*owner, blog));
         let blog_types = visible
             .clone()
             .filter(|(owner, _)| owner.is_some())
@@ -520,11 +518,14 @@ impl GroupPredicate {
 
 /// True for an `item` row no blog's own group type governs: it is not a
 /// group of such a type, nor in a group of one. Constant SQL, no values.
-const OUTSIDE_BLOG_TYPES: &str = "NOT EXISTS (SELECT 1 FROM group_type bt \
-     WHERE bt.tenant_id IS NOT NULL AND ((bt.tenant_id = item.tenant_id AND bt.machine_name = item.type) \
-     OR EXISTS (SELECT 1 FROM group_relationship gc JOIN item g ON g.id = gc.group_id \
-     WHERE gc.kind = 'content' AND gc.target_type = 'item' AND gc.target_id = item.id \
-     AND g.type = bt.machine_name AND g.tenant_id = bt.tenant_id)))";
+/// Each probe starts from the row itself (its blog and type, or its own
+/// listings), so it reads the blog type index by key and never ranges over
+/// other blogs' types.
+const OUTSIDE_BLOG_TYPES: &str = "(NOT EXISTS (SELECT 1 FROM group_type bt \
+     WHERE bt.tenant_id = item.tenant_id AND bt.machine_name = item.type) \
+     AND NOT EXISTS (SELECT 1 FROM group_relationship gc JOIN item g ON g.id = gc.group_id \
+     JOIN group_type bt ON bt.tenant_id = g.tenant_id AND bt.machine_name = g.type \
+     WHERE gc.target_type = 'item' AND gc.target_id = item.id AND gc.kind = 'content'))";
 
 /// One expression as SQL text, its values inlined and escaped.
 fn render(expr: SimpleExpr) -> String {
@@ -1086,6 +1087,13 @@ fn entry_key(
 // The service face: cached types, decide, predicate
 // ---------------------------------------------------------------------------
 
+/// Whether a type owned by `owner` (`None` for the network's) is seen from
+/// `blog` (`None` for the network's view): the network's by everyone, a
+/// blog's own by that blog alone. Every read of the types uses this rule.
+pub(crate) fn visible_to(owner: Option<Uuid>, blog: Option<Uuid>) -> bool {
+    owner.is_none() || (blog.is_some() && owner == blog)
+}
+
 /// The blog the current request is scoped to, `None` on the network host,
 /// outside a `host` mode request and on a single site: whose group types a
 /// read sees besides the network's (hosted tenancy part 7).
@@ -1351,16 +1359,36 @@ impl GroupRules {
         }
     }
 
-    /// [`Self::forget_type`] for the network's type named `name` and every
-    /// blog's type of that name: for a change whose blog is not known.
+    /// The owners (`None` for the network) of the stored types named
+    /// `name`, from this server's copy, without copying any type.
+    pub async fn owners_of(&self, name: &str) -> Result<Vec<Option<Uuid>>> {
+        let held = self
+            .inner
+            .cached
+            .read()
+            .ok()
+            .and_then(|c| c.0.as_ref().cloned());
+        let stored = match held {
+            Some(stored) => stored,
+            None => self.reload_all().await?,
+        };
+        Ok(stored
+            .rows
+            .iter()
+            .filter(|(_, t)| t.machine_name == name)
+            .map(|(owner, _)| *owner)
+            .collect())
+    }
+
+    /// [`Self::forget_type`] for every stored type named `name`, the
+    /// network's included: for a change whose blog is not known.
     pub async fn forget_type_everywhere(&self, name: &str) {
-        self.forget_type(name, None).await;
-        if let Ok(all) = self.all_types().await {
-            for (owner, t) in all {
-                if owner.is_some() && t.machine_name == name {
-                    self.forget_type(name, owner).await;
-                }
-            }
+        let mut owners = self.owners_of(name).await.unwrap_or_default();
+        if !owners.contains(&None) {
+            owners.push(None);
+        }
+        for owner in owners {
+            self.forget_type(name, owner).await;
         }
     }
 
@@ -1433,22 +1461,6 @@ impl GroupRules {
             None => self.reload_all().await?,
         };
         Ok(stored.view(blog))
-    }
-
-    /// Every stored type, each with the blog that owns it (`None` for a
-    /// network type), from this server's copy.
-    pub async fn all_types(&self) -> Result<Vec<(Option<Uuid>, GroupType)>> {
-        let held = self
-            .inner
-            .cached
-            .read()
-            .ok()
-            .and_then(|c| c.0.as_ref().cloned());
-        let stored = match held {
-            Some(stored) => stored,
-            None => self.reload_all().await?,
-        };
-        Ok(stored.rows.clone())
     }
 
     /// What group rules say about `op` on `item` for `user`: which group

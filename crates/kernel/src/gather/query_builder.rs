@@ -355,6 +355,19 @@ impl GatherQueryBuilder {
         query.to_string(PostgresQueryBuilder)
     }
 
+    /// `base.tenant_id = <blog>` when the query is scoped to a blog.
+    fn add_tenant_filter(&self, query: &mut SelectStatement) {
+        if let Some(tid) = self.tenant_id {
+            query.and_where(
+                Expr::col((
+                    Alias::new(&self.definition.base_table),
+                    Alias::new("tenant_id"),
+                ))
+                .eq(tid),
+            );
+        }
+    }
+
     /// Push the SQL-expressible slice of item access into the query as a
     /// mandatory predicate (Story 3.4, design §1 tier a).
     ///
@@ -375,19 +388,6 @@ impl GatherQueryBuilder {
     /// access is enforced entirely by the post-fetch pass (bounded by the
     /// over-fetch scan cap). A plugin's Grant on an unpublished item to the
     /// anonymous visitor is not seen here: no in-tree plugin gives one.
-    /// `base.tenant_id = <blog>` when the query is scoped to a blog.
-    fn add_tenant_filter(&self, query: &mut SelectStatement) {
-        if let Some(tid) = self.tenant_id {
-            query.and_where(
-                Expr::col((
-                    Alias::new(&self.definition.base_table),
-                    Alias::new("tenant_id"),
-                ))
-                .eq(tid),
-            );
-        }
-    }
-
     fn add_access_predicate(&self, query: &mut SelectStatement) {
         if self.is_item_table() {
             // Group rules (B298a): exact, not a superset. The post fetch

@@ -6161,6 +6161,22 @@ fn a_blogs_own_group_type_is_unknown_on_another_blog() {
             matches!(group_error(&taken), Some(GroupError::BlogType(_))),
             "{taken:#}"
         );
+        // A network type is seen on A too, so it may not hold A's groups as
+        // its content.
+        let holder = group_type_name(app, "hold");
+        let mut nesting = group_type_named(&holder, GroupVisibility::Public);
+        nesting.content_types.push(GroupContentType {
+            item_type: own.clone(),
+            cardinality: 1,
+        });
+        let nested = groups
+            .save_type(&nesting)
+            .await
+            .expect_err("a network type holding A's groups");
+        assert!(
+            matches!(group_error(&nested), Some(GroupError::InvalidType(_))),
+            "{nested:#}"
+        );
         let deleted = tenant_scope::scope(scope_of(tenant_b), groups.delete_type(&network)).await;
         assert!(
             matches!(
@@ -6492,6 +6508,37 @@ fn a_group_never_holds_another_blogs_item_and_its_rows_stay_on_its_blog() {
         tenant_scope::scope(scope_of(tenant_a), groups.add_content(group_a, item_a))
             .await
             .expect("A's item in A's group");
+
+        // Whatever writes the row, the database holds it to the same rule:
+        // B's item never lands in A's group, nor a relationship of A's
+        // group on B.
+        let direct = |item: Uuid, tenant: Uuid| {
+            sqlx::query(
+                "INSERT INTO group_relationship \
+                 (id, group_id, kind, target_type, target_id, state, created, tenant_id) \
+                 VALUES ($1, $2, 'content', 'item', $3, 'active', 0, $4)",
+            )
+            .bind(Uuid::now_v7())
+            .bind(group_a)
+            .bind(item)
+            .bind(tenant)
+            .execute(&app.db)
+        };
+        for (item, tenant, what) in [
+            (item_b, tenant_a, "B's item in A's group"),
+            (item_b, tenant_b, "B's item in A's group, stored on B"),
+            (item_a, tenant_b, "A's item in A's group, stored on B"),
+        ] {
+            let refused = direct(item, tenant).await.expect_err(what);
+            assert_eq!(
+                refused
+                    .as_database_error()
+                    .and_then(|e| e.code())
+                    .as_deref(),
+                Some("23514"),
+                "{what}: {refused:#}"
+            );
+        }
 
         // A reader who is no member of A's blog joins A's group, from A's
         // host and from outside any blog: both relationships are A's.

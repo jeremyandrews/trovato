@@ -904,14 +904,15 @@ fn a_private_group_item_stays_hidden_on_its_blog_and_absent_on_another() {
         .await
         .expect("the member joins A's group");
 
-        // On A: hidden from the outsider, listed for the member.
+        // On A: hidden from the outsider, listed and found for the member.
+        let q = format!("{} hush", f.marker);
         let outsider_a = on(blog_a, gather_ids(app, &outsider, &f.marker)).await;
         assert!(
             !outsider_a.contains(&private_a),
             "A's outsider lists the private item"
         );
         assert!(!outsider_a.contains(&shown_b), "A lists B's item");
-        let (found, _) = on(blog_a, search(app, &outsider, "hush")).await;
+        let (found, _) = on(blog_a, search(app, &outsider, &q)).await;
         assert!(
             !found.contains(&private_a),
             "A's outsider finds the private item"
@@ -921,19 +922,29 @@ fn a_private_group_item_stays_hidden_on_its_blog_and_absent_on_another() {
             member_a.contains(&private_a),
             "A's member does not list it: the fixture is empty"
         );
+        let (found, _) = on(blog_a, search(app, &member, &q)).await;
+        assert!(
+            found.contains(&private_a) && !found.contains(&shown_b),
+            "A's member finds A's item alone: {found:?}"
+        );
 
         // On B: A's item is absent for everyone, B's own is shown.
         for viewer in [&member, &outsider] {
             let listed = on(blog_b, gather_ids(app, viewer, &f.marker)).await;
             assert!(!listed.contains(&private_a), "B lists A's private item");
             assert!(!listed.contains(&group_a), "B lists A's group");
-            let (found, _) = on(blog_b, search(app, viewer, "hush")).await;
+            let (found, _) = on(blog_b, search(app, viewer, &q)).await;
             assert!(!found.contains(&private_a), "B finds A's private item");
         }
         let outsider_b = on(blog_b, gather_ids(app, &outsider, &f.marker)).await;
         assert!(
             outsider_b.contains(&shown_b),
             "B's public type hides B's item from its outsider"
+        );
+        let (found, _) = on(blog_b, search(app, &outsider, &q)).await;
+        assert!(
+            found.contains(&shown_b),
+            "B's outsider does not find B's item: {found:?}"
         );
     }));
 }

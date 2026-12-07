@@ -398,9 +398,10 @@ join, count, list or reason about another blog's group or grouped item.
   may own a type of the same machine name with its own settings, which its
   own groups follow. A blog cannot save or delete a network type or take a
   network type's name, and the network cannot take a name a blog owns (a
-  trigger holds this under concurrency). A type's item type is still the
-  network's until item types are per blog. Deleting a blog deletes its own
-  types.
+  trigger holds this under concurrency). Every blog sees a network type, so
+  a network type may not hold any blog's groups as its content. A type's
+  item type is still the network's until item types are per blog. Deleting
+  a blog deletes its own types.
 - **Relationships on the group's blog.** A group is an item, so it is its
   blog's. Every write locks the group under the request's blog filter
   (`GroupService::lock_group_on_blog`, the one check every path uses), so
@@ -408,7 +409,9 @@ join, count, list or reason about another blog's group or grouped item.
   in a group, or created into one, must be on the group's blog, or it is
   refused exactly as a missing item is. A member is any user (readers join
   groups whether or not they belong to the blog), and the membership is
-  stored on the group's blog (`group_relationship.tenant_id`).
+  stored on the group's blog (`group_relationship.tenant_id`). A trigger
+  holds the table to the same rule whatever writes it: a relationship is on
+  its group's blog and a grouped item on that blog too.
 - **Counts and lists per blog.** A group's counts, the members list, a
   user's "my groups" and the groups of an item read the request's blog only.
 - **Caches per blog.** A grant entry computed on a blog is keyed by the blog
@@ -428,7 +431,8 @@ join, count, list or reason about another blog's group or grouped item.
   host, as over every per blog table; the `group-api` host calls answer per
   blog. The `trovato_groups` directory, content tab and counts read the
   tables with their own SQL, so on a blog host they show nothing until they
-  move to host calls.
+  move to host calls; on the network host the directory lists the network's
+  types only.
 
 ## Known limits
 

@@ -1123,15 +1123,23 @@ places, and the code was followed:
   and each blog's), and adds a trigger refusing a blog type that shadows a
   network name or a network type that takes a blog's name, under a lock per
   name. It adds `group_relationship.tenant_id` (`NOT NULL`, the default
-  tenant by default; existing rows take their group item's blog) and an
-  index on `(tenant_id, target_id, group_id)` for memberships.
+  tenant by default; existing rows take their group item's blog), removes
+  any stored link of a group to an item on another blog (the item stays,
+  outside the group, and the group's count follows), adds a trigger that
+  refuses a relationship not on its group's blog or a grouped item not on
+  it, whatever writes the row, and an index on `(tenant_id, target_id,
+  group_id)` for memberships.
 - Types: `GroupRules` holds every stored type with its owner and builds the
   set each blog sees (the network's and its own) the first time the blog
   asks; the network host, a single site and work outside a blog see the
   network's alone. A write about a locked group reads the set of the group's
   own blog, whatever the current scope. `save_type` stores the request's
   blog (none on the network host or outside a request) and refuses a name
-  the other side holds; `delete_type` on a blog deletes only its own.
+  the other side holds; a network type is checked against every blog's
+  types, since every blog sees it (it may not hold any blog's groups as its
+  content); `delete_type` on a blog deletes only its own. One rule
+  (`group::rules::visible_to`) says which types a blog sees, wherever the
+  types are read.
 - The one check: every group write locks the group with the request's blog
   filter (`GroupService::lock_group_on_blog`), so another blog's group is
   `NotAGroup`, as a missing one is; an item put in a group must be on the
@@ -1157,7 +1165,8 @@ places, and the code was followed:
   narrow what it admits, so a query that fails closed on the blog never
   depends on a group rule to hide another blog's rows.
 - The group tables join `tenant_scope::BLOG_TAGGED_TABLES`, so a plugin's
-  own SQL over them is refused on a blog host.
+  own SQL over them is refused on a blog host. The `trovato_groups`
+  directory lists the network's types only.
 
 **Left for later.** Group roles still map from the network's roles, and
 `bypass group access` is the network's, until blog roles (BG4i). The
@@ -1166,7 +1175,5 @@ tables with their own SQL, which is now refused on a blog host, so on a blog
 those three show nothing until the plugin reads them through host calls
 (the member pages, joining and group type administration go through
 `group-api` and work). `tap_group_relationship` carries no blog field; it
-runs inside the request's scope. A relationship stored before this part
-that links a group on one blog to an item on another keeps its group's blog
-and is not removed. Outside a blog scope in `host` mode (the CLI, a network
+runs inside the request's scope. Outside a blog scope in `host` mode (the CLI, a network
 wide job) the item check and predicate see the network's types only.

@@ -104,8 +104,9 @@ applied, so `trovato migrate` finds nothing to do.
 than planned downtime, anyone running `TENANT_RESOLUTION_METHOD=host`, and
 anyone with their own SQL that writes `group_type` with `ON CONFLICT
 (machine_name)` or reads the group tables from a plugin on a blog's host.
-Nobody running a single server with brief downtime at each release needs to
-act.
+Apart from such SQL, nobody running a single server with brief downtime at
+each release needs to act; that SQL must be changed (below) whatever the
+downtime.
 
 **What changed.** Hosted tenancy part 7
 ([docs/design/hosted-tenancy.md](docs/design/hosted-tenancy.md)) makes
@@ -118,8 +119,11 @@ type save names the old key as its `ON CONFLICT` arbiter, so it would fail
 against the new schema; the migration is therefore named `_incompatible_`,
 and older binaries refuse to start against it. It also adds `tenant_id` to
 `group_relationship` (each existing row takes its group item's blog, so on a
-single site every row stays on the default tenant) and an index on
-`(tenant_id, target_id, group_id)` for memberships. On a single site groups
+single site every row stays on the default tenant), removes any stored link
+of a group to an item on another blog (the item stays, outside the group),
+adds a trigger refusing a relationship not on its group's blog or a grouped
+item not on it, and adds an index on `(tenant_id, target_id, group_id)` for
+memberships. On a single site groups
 behave exactly as before. In `host` mode a plugin's own SQL over
 `group_type`, `group_relationship`, `group_stats` or `group_membership_role`
 is refused on a blog's host, so the `trovato_groups` directory, a group's

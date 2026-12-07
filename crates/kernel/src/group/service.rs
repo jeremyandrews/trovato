@@ -223,7 +223,14 @@ impl GroupService {
             }
             _ => {}
         }
-        let existing = visible_types(stored, owner);
+        // A network type is seen by every blog, so it is checked against
+        // every blog's types: it must not nest with any of them. A blog's
+        // own type is checked against what that blog sees.
+        let existing: Vec<GroupType> = if owner.is_none() {
+            stored.into_iter().map(|(_, t)| t).collect()
+        } else {
+            visible_types(stored, owner)
+        };
         let others: HashSet<String> = existing
             .iter()
             .filter(|t| t.machine_name != group_type.machine_name)
@@ -1090,7 +1097,7 @@ pub(super) async fn bump_stats(
 fn visible_types(stored: Vec<(Option<Uuid>, GroupType)>, blog: Option<Uuid>) -> Vec<GroupType> {
     stored
         .into_iter()
-        .filter(|(owner, _)| owner.is_none() || (blog.is_some() && *owner == blog))
+        .filter(|(owner, _)| super::rules::visible_to(*owner, blog))
         .map(|(_, t)| t)
         .collect()
 }
