@@ -1255,7 +1255,8 @@ form select:focus {
 }
 
 .lens-layout--overlay {
-    grid-template-areas: "stage";
+    grid-template-areas: "media" "header" "body" "footer";
+    grid-template-rows: 1fr auto auto auto;
 }
 
 .lens-region--media { grid-area: media; }
@@ -1264,19 +1265,21 @@ form select:focus {
 .lens-region--aside { grid-area: aside; }
 .lens-region--footer { grid-area: footer; }
 
-/* The overlay draws every region in one cell, the media under the rest. */
-.lens-layout--overlay > .lens-region {
-    grid-area: stage;
-}
-
+/* The overlay draws the media under every row, and the other regions
+   stacked at its foot, each in its own row so none covers another; an
+   empty region takes no room. */
 .lens-layout--overlay > .lens-region--media {
+    grid-area: 1 / 1 / -1 / -1;
     z-index: 0;
 }
 
 .lens-layout--overlay > .lens-region:not(.lens-region--media) {
     position: relative;
     z-index: 1;
-    align-self: end;
+}
+
+.lens-layout--overlay > .lens-region:empty {
+    display: none;
 }
 
 /* ═══════════════════════════════════════════════════════════════
@@ -1444,6 +1447,14 @@ form select:focus {
 .lens--hero .lens-region--footer {
     background: rgba(0, 0, 0, 0.72);
     padding: 1.5rem;
+}
+
+/* Every text in the hero is white on the scrim, whatever colour a look or
+   the theme gives it elsewhere. */
+.lens--hero .lens-region--header *,
+.lens--hero .lens-region--body *,
+.lens--hero .lens-region--footer * {
+    color: inherit;
 }
 
 .lens--hero .lens__title,
