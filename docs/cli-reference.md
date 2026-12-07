@@ -15,7 +15,7 @@ and `trovato <command> --help` print the same, from the binary.
 | `trovato plugin enable <name>` / `disable <name>` | Change a plugin's stored status (servers apply it on restart). |
 | `trovato config export [<dir>] [--clean]` | Export configuration to YAML. |
 | `trovato config import [<dir>] [--dry-run]` | Import configuration from YAML. |
-| `trovato install --admin-user <user> --admin-mail <address> --admin-password-stdin --site-name <name> [--site-mail <address>]` | Create the first administrator and complete the site step, with no browser involved. Idempotent: does nothing on an already installed site. |
+| `trovato install --admin-user <user> [--admin-mail <address>] --admin-password-stdin --site-name <name> [--site-mail <address>]` | Create the first administrator and complete the site step, with no browser involved. Idempotent: does nothing on an already installed site. |
 | `trovato user create <user> [--mail <address>] [--role <role>]... [--blocked] [--no-password]` | Create an account, as the admin "Add user" form does; the password is read from stdin. |
 | `trovato user reset-password <user> [<password>]` | Set a password (read from stdin if omitted) and end the user's sessions. |
 | `trovato user role-add <user> <role>` / `role-remove <user> <role>` / `roles <user>` | Manage a user's roles. |
@@ -25,6 +25,7 @@ and `trovato <command> --help` print the same, from the binary.
 | `trovato locale import --language <lang> <file.po>` | Import a `.po` file's interface translations into one language. |
 | `trovato cache clear [--kind <kind>]...` | Tell every running server to drop its in-memory caches (all kinds, or the ones named). |
 | `trovato item revision-delete <item> <revision>` | Delete a past revision of an item. |
+| `trovato item delete <id>...` | Delete items through the kernel's delete, as the admin delete button does. |
 | `trovato stage list` / `review <stage> [--json] [--overwrite <entity>]... [--cancel-on-conflict]` | List the stages; show what publishing one would change, and the fingerprint to publish it. |
 | `trovato stage publish <stage> --fingerprint <hex> [--overwrite <entity>]... [--cancel-on-conflict] [--json]` | Publish a stage exactly as reviewed; refused, with the new review, if anything changed since. |
 | `trovato stage discard <stage> <entity>` / `publishes <stage> [--id <record>]` | Remove one entry from a stage, never touching Live; read the stage's publish records. |
@@ -91,7 +92,7 @@ See [docs/deployment/upgrades.md](deployment/upgrades.md).
 ## `trovato install`
 
 ```
-trovato install --admin-user <user> --admin-mail <address> --admin-password-stdin \
+trovato install --admin-user <user> [--admin-mail <address>] --admin-password-stdin \
   --site-name <name> [--site-mail <address>]
 ```
 
@@ -140,6 +141,20 @@ there on every start:
     TROVATO_INSTALL_ADMIN_PASSWORD_FILE: /run/secrets/admin-password
     TROVATO_INSTALL_SITE_NAME: My Site
   ```
+
+`--admin-mail` (or `TROVATO_INSTALL_ADMIN_MAIL`) is optional, as the address
+is for any other account. Left out, the administrator is created with no
+email address, and the command says so on one line: such an account gets no
+mail and cannot reset its password by email, so keep its password somewhere
+safe or give it an address later from its edit page. An address that is
+given must be valid and not already in use; a malformed one exits nonzero
+with nothing created. The web installer's email field is optional in the
+same way.
+
+```sh
+printf '%s\n' "$ADMIN_PASSWORD" | trovato install \
+  --admin-user admin --admin-password-stdin --site-name "My Site"
+```
 
 The account is created through the same user service `trovato user create`
 uses, so an enabled plugin's `tap_user_register` and the audit trail see it
@@ -340,6 +355,40 @@ Comment text is not added to search. `--items 20000000`, with the default
 20,000,000 comments, takes about half an hour on a Mac Studio.
 
 The blog plugin must be on the plugin path: the posts are its `blog` type.
+
+## `trovato item delete`
+
+```
+trovato item delete <id>...
+```
+
+Deletes each item named, through the same `ItemService::delete` the admin
+delete button calls: the item goes with its revisions, comments, URL aliases,
+menu links to it and file references, its search index entry is queued for
+removal, and `tap_item_delete` fires for every enabled plugin that listens.
+Each delete also writes an entry to the site log. Runs as an administrator,
+like every other command on this page, and asks for no confirmation, so check
+the ids before running it.
+
+One line per id, in the order given: `Item '<id>' deleted.`, or
+`Item '<id>' not found.` on stderr. An id that fails does not stop the
+others; the command exits nonzero if any id was not deleted.
+
+```sh
+$ trovato item delete 0193b0c4-1f2e-7a00-8000-000000000001 0193b0c4-1f2e-7a00-8000-000000000002
+Item '0193b0c4-1f2e-7a00-8000-000000000001' deleted.
+Item '0193b0c4-1f2e-7a00-8000-000000000002' deleted.
+```
+
+Before it exits it tells running servers to drop their cached copies (the
+`Items` and `Menus` cache generations, waiting for Redis to answer) and hands
+the edge cache purge to any enabled purge plugin. On a hosted network each
+item is deleted in the scope of its own blog, so the menu links it takes with
+it are that blog's only.
+
+There is no delete by type or by query. To delete many items, list their ids
+here, or give an import file one `delete` record per id
+(`docs/design/import.md`, "Delete").
 
 ## `trovato item revision-delete`
 
