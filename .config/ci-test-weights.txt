@@ -74,16 +74,21 @@
 # building, linking and setting up in 47638350858 and 47652417625 (both cache
 # hits), and it went over its 1300 s budget at 1344, 1313 and 1332 s while
 # shard 1 finished at 971 to 1048 s.
-# B485a raised shard 3's from 148 to 200: its doc test step took 193, 216
-# and 201 s in 47766029898 (attempts 1 and 2) and 47755055339 (attempt 2),
-# and at 148 the partition gave it the most test time, so it went over its
-# 1200 s budget at 1201 and 1203 s on main while shards 1 and 4 finished at
-# 828 and 929 s. Replayed against 47766029898's measured times, 200 gives
-# 905, 1001, 1123 and 1001 s.
+# B485a raised shard 3's from 148 to 250 and shard 4's from 280 to 380. The
+# budgets count only the integration passes, and what each shard spends in
+# them besides its tests varies by run: shard 3's doc test step is 193 to
+# 216 s, and the time outside the tests in the passes was 336 to 449 s on
+# shards 1 and 2, 351 to 455 s on shard 3 and 450 to 647 s on shard 4 (which
+# builds the kernel library in its first pass) over 47740041320 attempt 4,
+# 47766029898 and 47774685071. At 148 and 280 shard 3 went over its 1200 s
+# budget at 1201 and 1203 s on main; at 200 shard 4 then went over its
+# 1300 s at 1323 s. These values were chosen by replaying the partition
+# against the measured target times of 47766029898 and 47774685071 and
+# adding each shard's largest overhead seen: the worst shard keeps 67 s.
 @shard1 280
 @shard2 252
-@shard3 200
-@shard4 280
+@shard3 250
+@shard4 380
 
 trovato-doc-convert::convert_test 2.2
 trovato-kernel::access_administration_pages_test 4.4
