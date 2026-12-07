@@ -304,42 +304,81 @@ tb_has "drift: and is read" "Change its line to: trovato-kernel::a_test 90.0"
 mkshard "$WORK/d/junk" 700 300 true 20 10 1; echo "trovato-kernel::a_test soon" >> "$WORK/d/junk/pass-2.txt"
 expect "drift: a line whose time is not a number fails" 1 tb drift "$WORK/d/junk"
 
-# The suite: every shard's passes against the last baseline line, 4000 s.
-for i in 1 2 3 4; do mkshard "$WORK/u/$i" 700 300 true 20 10 1; done
-expect "suite: 4000 s against a 4000 s baseline passes" 0 tb suite "$WORK"/u/1 "$WORK"/u/2 "$WORK"/u/3 "$WORK"/u/4
-mkshard "$WORK/u/5" 890 300 true 20 10 1
-expect "suite: 4190 s, 4.8% over, passes" 0 tb suite "$WORK"/u/1 "$WORK"/u/2 "$WORK"/u/3 "$WORK"/u/5
-mkshard "$WORK/u/6" 910 300 true 20 10 1
-expect "suite: 4210 s, 5.3% over, fails" 1 tb suite "$WORK"/u/1 "$WORK"/u/2 "$WORK"/u/3 "$WORK"/u/6
-tb_has "suite: the failure gives the line to write" "suite 4210 | <date and run>: <why the added time is worth it>"
+# The suite: every shard's test time over both passes, divided by its runner
+# index (the median of measured over weighted time across its targets weighed
+# at index_min or more), against the last baseline line. Six targets weighed
+# at 10 s each, 5 s a pass on the reference runner: 60 s a shard, 240 s in all.
+cat > "$WORK/sbudgets.txt" <<'EOF'
+target 60
+shard 1200
+drift 2
+suite_tolerance 5
+index_min 5
+suite 300 | an older baseline
+suite 240 | the baseline: the last line wins
+EOF
+{ echo "@default 10"; for i in 1 2 3 4 5 6; do echo "trovato-kernel::t${i}_test 10"; done; echo "trovato-kernel::tiny_test 1"; } > "$WORK/sweights.txt"
+sb() { BUDGETS="$WORK/sbudgets.txt" WEIGHTS="$WORK/sweights.txt" "$ROOT/scripts/ci-time-budgets.sh" "$@"; }
+mksuite() { # mksuite <dir> <seconds a pass for t1> <for t2 to t6> [<extra target> <seconds a pass>]
+  mkdir -p "$1"
+  echo 600 > "$1/pass-1.time"; echo 300 > "$1/pass-2.time"; echo true > "$1/cache-hit.txt"
+  { echo "trovato-kernel::t1_test $2"; for i in 2 3 4 5 6; do echo "trovato-kernel::t${i}_test $3"; done
+    if [ -n "${4:-}" ]; then echo "trovato-kernel::$4 $5"; fi; } > "$1/pass-1.txt"
+  cp "$1/pass-1.txt" "$1/pass-2.txt"
+}
+mksuite "$WORK/u/1" 5 5
+expect "suite: 240 s of tests at index 1 against a 240 s baseline passes" 0 sb suite "$WORK"/u/1 "$WORK"/u/1 "$WORK"/u/1 "$WORK"/u/1
+tb_has "suite: it prints each shard's index" "shard 1: 60 s of tests, runner index 1.000 (from 6 targets), 60 s normalized"
+mksuite "$WORK/u/slow" 6.5 6.5
+expect "suite: a runner 30% slower on every target passes" 0 sb suite "$WORK"/u/1 "$WORK"/u/slow "$WORK"/u/slow "$WORK"/u/1
+tb_has "suite: its index says so" "runner index 1.300"
+tb_has "suite: and it is normalized away" "the suite: 240 s of normalized test time"
+mksuite "$WORK/u/new" 5 5 new_test 7.5
+expect "suite: a new target adding 15 s, 6.3%, fails" 1 sb suite "$WORK"/u/1 "$WORK"/u/1 "$WORK"/u/1 "$WORK"/u/new
+tb_has "suite: the failure gives the line to write" "suite 255 | <date and run>: <why the added time is worth it>"
 tb_has "suite: and the file" ".config/ci-budgets.txt"
-mkshard "$WORK/u/7" 910 300 false 20 10 1
-expect "suite: over with a shard that restored no cache is reported, not failed" 0 tb suite "$WORK"/u/1 "$WORK"/u/2 "$WORK"/u/3 "$WORK"/u/7
-mkshard "$WORK/u/big" 1100 400 true 20 10 1
-mkshard "$WORK/u/cold-small" 200 100 false 20 10 1
-expect "suite: the warm shards alone over the line fail, whatever a cold shard did" 1 tb suite "$WORK"/u/big "$WORK"/u/big "$WORK"/u/big "$WORK"/u/cold-small
-tb_has "suite: and say so" "::error::the suite's integration passes took 4800 s"
-expect "suite: on main it warns instead" 0 env REPORT_ONLY=1 BUDGETS="$WORK/budgets.txt" "$ROOT/scripts/ci-time-budgets.sh" suite "$WORK"/u/1 "$WORK"/u/2 "$WORK"/u/3 "$WORK"/u/6
-mkshard "$WORK/u/8" 500 300 true 20 10 1
-expect "suite: under the baseline passes" 0 tb suite "$WORK"/u/1 "$WORK"/u/2 "$WORK"/u/3 "$WORK"/u/8
-tb_has "suite: and says it may be lowered" "may lower it with a new line, suite 3800 |"
-expect "suite: a missing shard fails" 1 tb suite "$WORK"/u/1 "$WORK"/u/2 "$WORK"/u/3 "$WORK/u/no-such-shard"
-mkshard "$WORK/u/9" 700 300 true 20 10 1; : > "$WORK/u/9/pass-2.time"
-expect "suite: an empty pass time fails" 1 tb suite "$WORK"/u/1 "$WORK"/u/2 "$WORK"/u/3 "$WORK/u/9"
-printf 'target 60\nshard 1200\nsuite_tolerance 5\ndrift 2\nsuite 4000\n' > "$WORK/noreason.txt"
+mksuite "$WORK/u/newslow" 6.5 6.5 new_test 9.75
+expect "suite: the same new target on a slow runner fails too" 1 sb suite "$WORK"/u/1 "$WORK"/u/1 "$WORK"/u/1 "$WORK"/u/newslow
+mksuite "$WORK/u/small" 5 5 new_test 5
+expect "suite: a new target adding 10 s, 4.2%, passes" 0 sb suite "$WORK"/u/1 "$WORK"/u/1 "$WORK"/u/1 "$WORK"/u/small
+mksuite "$WORK/u/one" 12.5 5
+expect "suite: one target 15 s slower does not move the index, and fails" 1 sb suite "$WORK"/u/1 "$WORK"/u/1 "$WORK"/u/1 "$WORK"/u/one
+tb_has "suite: its shard's index stays 1" "shard 4: 75 s of tests, runner index 1.000"
+expect "suite: on main it warns instead" 0 env REPORT_ONLY=1 BUDGETS="$WORK/sbudgets.txt" WEIGHTS="$WORK/sweights.txt" "$ROOT/scripts/ci-time-budgets.sh" suite "$WORK"/u/1 "$WORK"/u/1 "$WORK"/u/1 "$WORK"/u/one
+tb_has "suite: as a warning" "::warning::the suite's tests took 255 s"
+mkdir -p "$WORK/u/few"; echo 600 > "$WORK/u/few/pass-1.time"; echo 300 > "$WORK/u/few/pass-2.time"; echo true > "$WORK/u/few/cache-hit.txt"
+printf 'trovato-kernel::t1_test 10\ntrovato-kernel::t2_test 10\ntrovato-kernel::tiny_test 30\n' > "$WORK/u/few/pass-1.txt"; cp "$WORK/u/few/pass-1.txt" "$WORK/u/few/pass-2.txt"
+expect "suite: a shard with fewer than five indexed targets runs at index 1" 0 sb suite "$WORK"/u/few
+tb_has "suite: and says from how many" "runner index 1.000 (from 2 targets)"
+mksuite "$WORK/u/fast" 4 4
+expect "suite: a fast runner passes" 0 sb suite "$WORK"/u/1 "$WORK"/u/1 "$WORK"/u/1 "$WORK"/u/fast
+tb_has "suite: normalized, a fast runner is not under the baseline" "the suite: 240 s of normalized test time"
+mksuite "$WORK/u/less" 5 5; printf 'trovato-kernel::t1_test 5\ntrovato-kernel::t2_test 5\ntrovato-kernel::t3_test 5\ntrovato-kernel::t4_test 5\ntrovato-kernel::t5_test 5\n' > "$WORK/u/less/pass-1.txt"; cp "$WORK/u/less/pass-1.txt" "$WORK/u/less/pass-2.txt"
+expect "suite: fewer tests pass" 0 sb suite "$WORK"/u/1 "$WORK"/u/1 "$WORK"/u/1 "$WORK"/u/less
+tb_has "suite: and says the baseline may be lowered" "may lower it with a new line, suite 230 |"
+expect "suite: a missing shard fails" 1 sb suite "$WORK"/u/1 "$WORK/u/no-such-shard"
+mksuite "$WORK/u/9" 5 5; : > "$WORK/u/9/pass-2.time"
+expect "suite: an empty pass time fails" 1 sb suite "$WORK"/u/1 "$WORK/u/9"
+mksuite "$WORK/u/10" 5 5; : > "$WORK/u/10/pass-2.txt"
+expect "suite: an empty timings report fails" 1 sb suite "$WORK"/u/1 "$WORK/u/10"
+grep -v '^index_min' "$WORK/sbudgets.txt" > "$WORK/noindex.txt"
+expect "suite: no index_min line fails" 1 env BUDGETS="$WORK/noindex.txt" WEIGHTS="$WORK/sweights.txt" "$ROOT/scripts/ci-time-budgets.sh" suite "$WORK"/u/1
+printf 'target 60\nshard 1200\nsuite_tolerance 5\nindex_min 5\ndrift 2\nsuite 4000\n' > "$WORK/noreason.txt"
 expect "suite: a baseline line without a reason fails" 1 env BUDGETS="$WORK/noreason.txt" "$ROOT/scripts/ci-time-budgets.sh" suite "$WORK"/u/1
-printf 'target 60\nshard 1200\nsuite_tolerance 5.9.9\ndrift 2\nsuite 4000 | made up\n' > "$WORK/badnum.txt"
+printf 'target 60\nshard 1200\nsuite_tolerance 5.9.9\nindex_min 5\ndrift 2\nsuite 4000 | made up\n' > "$WORK/badnum.txt"
 expect "budgets: a tolerance that is not a number fails" 1 env BUDGETS="$WORK/badnum.txt" "$ROOT/scripts/ci-time-budgets.sh" suite "$WORK"/u/1
-printf 'target 60\nshard 1200\nsuite_tolerance 5\ndrift 2\n' > "$WORK/nobase.txt"
+printf 'target 60\nshard 1200\nsuite_tolerance 5\nindex_min 5\ndrift 2\n' > "$WORK/nobase.txt"
 expect "suite: no baseline fails" 1 env BUDGETS="$WORK/nobase.txt" "$ROOT/scripts/ci-time-budgets.sh" suite "$WORK"/u/1
 printf 'shard 1200\n' > "$WORK/notarget.txt"
 expect "target: no target budget fails" 1 env BUDGETS="$WORK/notarget.txt" "$ROOT/scripts/ci-time-budgets.sh" target "$WORK/p1.tests"
 
-expect "summary: a table of the shards and the suite" 0 tb summary "$WORK"/u/1 "$WORK"/u/2 "$WORK"/u/3 "$WORK"/u/7
-tb_has "summary: a shard's row" "| 3 | 1000 s | 1200 s | 83% | yes |"
-tb_has "summary: shard 4's row, against its own line" "| 4 | 1210 s | 1400 s | 86% | no |"
-tb_has "summary: the suite's row" "| All | 4210 s | baseline 4000 s, fails over 4200 s | +5.2% against the baseline | |"
-expect "summary: a missing shard fails" 1 tb summary "$WORK"/u/1 "$WORK/u/no-such-shard"
+mkshard "$WORK/u/7" 910 300 false 20 10 1
+expect "summary: a table of the shards and the suite" 0 sb summary "$WORK"/u/1 "$WORK"/u/slow "$WORK"/u/1 "$WORK"/u/7
+tb_has "summary: a shard's row" "| 3 | 900 s | 1200 s | 75% | yes | 60 s | 1.000 | 60 s |"
+tb_has "summary: a slow runner's row" "| 2 | 900 s | 1200 s | 75% | yes | 78 s | 1.300 | 60 s |"
+tb_has "summary: an unindexed shard's row" "| 4 | 1210 s | 1200 s | 101% | no | 62 s | 1.000 | 62 s |"
+tb_has "summary: the suite's row" "| All | 3910 s | | | | | | 242 s: +0.8% against the 240 s baseline, fails over 252 s |"
+expect "summary: a missing shard fails" 1 sb summary "$WORK"/u/1 "$WORK/u/no-such-shard"
 
 # The repository's budgets file: every gate reads its own number from it.
 real() { BUDGETS="$ROOT/.config/ci-budgets.txt" WEIGHTS="$WORK/tweights.txt" "$ROOT/scripts/ci-time-budgets.sh" "$@"; }
@@ -348,14 +387,15 @@ expect "budgets: the repository's file has a shard budget" 0 real shard "$WORK/s
 expect "budgets: the repository's file has shard 4's budget" 0 real shard "$WORK/s/under" 4
 if grep -q "against shard 4's 1300 s budget" "$WORK/out"; then pass "budgets: shard 4's is its own line"; else fail "budgets: shard 4's is its own line"; sed 's/^/     /' "$WORK/out"; fi
 expect "budgets: the repository's file has a drift factor" 0 real drift "$WORK/d/1"
-expect "budgets: the repository's file has a suite baseline and tolerance" 0 real suite "$WORK"/u/1 "$WORK"/u/2 "$WORK"/u/3 "$WORK"/u/8
-expect "budgets: the repository's file makes a summary" 0 real summary "$WORK"/u/1 "$WORK"/u/2 "$WORK"/u/3 "$WORK"/u/4
-for key in target shard shard4 drift suite_tolerance; do
+expect "budgets: the repository's file has a suite baseline, tolerance and index_min" 0 real suite "$WORK"/u/1 "$WORK"/u/1 "$WORK"/u/1 "$WORK"/u/1
+expect "budgets: the repository's file makes a summary" 0 real summary "$WORK"/u/1 "$WORK"/u/1 "$WORK"/u/1 "$WORK"/u/1
+for key in target shard shard4 drift suite_tolerance index_min; do
   grep -v "^$key " "$ROOT/.config/ci-budgets.txt" > "$WORK/missing-$key.txt"
 done
 expect "budgets: without its target line the target gate fails" 1 env BUDGETS="$WORK/missing-target.txt" "$ROOT/scripts/ci-time-budgets.sh" target "$WORK/p1.tests"
 expect "budgets: without its drift line the drift gate fails" 1 env BUDGETS="$WORK/missing-drift.txt" WEIGHTS="$WORK/tweights.txt" "$ROOT/scripts/ci-time-budgets.sh" drift "$WORK/d/1"
 expect "budgets: without its suite_tolerance line the suite gate fails" 1 env BUDGETS="$WORK/missing-suite_tolerance.txt" "$ROOT/scripts/ci-time-budgets.sh" suite "$WORK"/u/1
+expect "budgets: without its index_min line the suite gate fails" 1 env BUDGETS="$WORK/missing-index_min.txt" "$ROOT/scripts/ci-time-budgets.sh" suite "$WORK"/u/1
 
 # The Test time budgets job runs after failed shards too, for its summary;
 # its gates wait for every shard to pass.

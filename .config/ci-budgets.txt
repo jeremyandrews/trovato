@@ -54,6 +54,9 @@ suite_tolerance 5
 # without that on 5 s targets that measured 10 to 12 s.
 drift 2
 
+# INDEX_MIN_PLACEHOLDER
+index_min 5
+
 # The suite total baseline, in seconds: every shard's two integration passes
 # added together, as `shard` above counts them. The LAST `suite` line is the
 # baseline; each is `suite <seconds> | <date and run>: <one line reason>`.
