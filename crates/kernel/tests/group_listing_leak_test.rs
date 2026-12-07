@@ -834,9 +834,10 @@ async fn two_blogs(app: &common::TestApp) -> (Uuid, Uuid) {
     blogs
 }
 
-/// `fut` run inside blog `tenant`'s request scope.
+/// `fut` run inside blog `tenant`'s request scope, boxed: the scoped futures
+/// of a whole test would not fit on the test thread's stack.
 async fn on<F: std::future::Future>(tenant: Uuid, fut: F) -> F::Output {
-    trovato_kernel::tenant_scope::scope(on_blog(tenant), fut).await
+    trovato_kernel::tenant_scope::scope(on_blog(tenant), Box::pin(fut)).await
 }
 
 fn on_blog(tenant: Uuid) -> trovato_kernel::tenant_scope::Scope {
@@ -855,7 +856,7 @@ fn on_blog(tenant: Uuid) -> trovato_kernel::tenant_scope::Scope {
 /// on A.
 #[test]
 fn a_private_group_item_stays_hidden_on_its_blog_and_absent_on_another() {
-    run_test(async {
+    run_test(Box::pin(async {
         let app = shared_app().await;
         let (blog_a, blog_b) = two_blogs(app).await;
         let f = Fixture::new(app, "h").await;
@@ -934,5 +935,5 @@ fn a_private_group_item_stays_hidden_on_its_blog_and_absent_on_another() {
             outsider_b.contains(&shown_b),
             "B's public type hides B's item from its outsider"
         );
-    });
+    }));
 }

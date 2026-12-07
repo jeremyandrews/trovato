@@ -1429,9 +1429,10 @@ mod every_listing_surface {
 // the matrix above (which is unchanged), as the part's instructions ask.
 // ---------------------------------------------------------------------------
 
-/// `fut` run inside blog `tenant`'s request scope.
+/// `fut` run inside blog `tenant`'s request scope, boxed: the scoped futures
+/// of a whole test would not fit on the test thread's stack.
 async fn on<F: std::future::Future>(tenant: Uuid, fut: F) -> F::Output {
-    trovato_kernel::tenant_scope::scope(on_blog(tenant), fut).await
+    trovato_kernel::tenant_scope::scope(on_blog(tenant), Box::pin(fut)).await
 }
 
 fn on_blog(tenant: Uuid) -> trovato_kernel::tenant_scope::Scope {
@@ -1448,7 +1449,7 @@ fn on_blog(tenant: Uuid) -> trovato_kernel::tenant_scope::Scope {
 /// there and never on A.
 #[test]
 fn group_rule_check_and_predicate_agree_on_each_of_two_blogs() {
-    run_test(async {
+    run_test(Box::pin(async {
         let app = shared_app().await;
         let sfx = Uuid::now_v7().simple().to_string();
         let sfx = &sfx[sfx.len() - 10..];
@@ -1749,5 +1750,5 @@ fn group_rule_check_and_predicate_agree_on_each_of_two_blogs() {
             !on_a.contains(&ib) && !on_a.contains(&gb),
             "A lists B's rows"
         );
-    });
+    }));
 }
