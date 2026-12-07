@@ -80,6 +80,9 @@ pub const ENTITY_TYPE_ORDER: &[&str] = &[
     entity_types::TEXT_FORMAT,
     entity_types::ROLE,
     entity_types::ITEM_TYPE,
+    // After ITEM_TYPE: a lens configuration is checked against its type's
+    // fields when it is saved.
+    entity_types::LENS,
     entity_types::CATEGORY,
     entity_types::TAG,
     entity_types::SEARCH_FIELD_CONFIG,
@@ -357,6 +360,7 @@ fn serialize_entity(entity: &ConfigEntity, warnings: &mut Vec<String>) -> Option
         ConfigEntity::Tile(t) => serde_yml::to_string(t),
         ConfigEntity::MenuLink(m) => serde_yml::to_string(m),
         ConfigEntity::TextFormat(f) => serde_yml::to_string(f),
+        ConfigEntity::Lens(l) => serde_yml::to_string(l),
         // The bytes are written beside it by `export_config`; `data` is never
         // serialized.
         ConfigEntity::File(f) => serde_yml::to_string(f),
@@ -2401,6 +2405,21 @@ fn deserialize_entity(entity_type: &str, content: &str) -> Result<ParsedFile> {
             }
             Ok(ParsedFile::plain(ConfigEntity::Tile(tile)))
         }
+        entity_types::LENS => {
+            let lens: super::ConfigLens =
+                serde_yml::from_str(content).context("invalid lens YAML")?;
+            // Checked against the type's fields when it is saved, since the
+            // type may arrive in the same set; the name is checked here.
+            if !crate::display::lens::lens_names().contains(&lens.lens) {
+                anyhow::bail!(
+                    "invalid lens.{}.{}: there is no lens '{}'",
+                    lens.item_type,
+                    lens.lens,
+                    lens.lens
+                );
+            }
+            Ok(ParsedFile::plain(ConfigEntity::Lens(lens)))
+        }
         entity_types::MENU_LINK => {
             let link: MenuLink = serde_yml::from_str(content).context("invalid menu_link YAML")?;
             Ok(ParsedFile::plain(ConfigEntity::MenuLink(link)))
@@ -2892,6 +2911,7 @@ mod tests {
             entity_types::TILE,
             entity_types::MENU_LINK,
             entity_types::TEXT_FORMAT,
+            entity_types::LENS,
         ]
         .into_iter()
         .collect();

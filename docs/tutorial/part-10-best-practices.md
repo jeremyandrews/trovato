@@ -160,7 +160,8 @@ rows.
 
 **Give each thing its own template, by suggestion.** The kernel picks the most
 specific template that exists: `elements/item--{type}--{id}`, then
-`elements/item--{type}`, then `elements/item` for an item
+`elements/item--{type}`, then `elements/item` for an item, each before the
+kernel's own `lens/full*` template at its level
 (`ThemeEngine::item_suggestions` and `resolve_template` in
 `crates/kernel/src/theme/engine.rs`), and `gather/query--{query_id}`, then
 `gather/query--{format}`, then `gather/query` for a gather

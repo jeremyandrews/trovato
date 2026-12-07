@@ -714,6 +714,42 @@ fn check_templates_parse(files: &[(PathBuf, Option<String>)]) -> Result<(), Temp
     }
 }
 
+/// Whether a template may be loaded under the display template lint
+/// ([`crate::display::lint`]): a display template (`lens/`, `looks/`,
+/// `spreads/`) that prints anything but the tree's `html` or the sanitised
+/// plugin fragment unescaped is disabled with an error naming its file and
+/// line; so is one that does not parse. The template of that name it
+/// overrides is loaded in its place, or, with none, the page falls back to
+/// the next suggestion. Never a failed start. Any other template, and one
+/// that cannot be read (which the parse check reports), passes.
+fn lint_display_template(path: &Path, name: Option<&str>) -> bool {
+    if !name.is_some_and(crate::display::lint::applies_to) {
+        return true;
+    };
+    let Ok(source) = std::fs::read_to_string(path) else {
+        return true;
+    };
+    let name = name.unwrap_or_default();
+    if let Err(e) = tera::Template::new(name, Some(path.display().to_string()), &source) {
+        tracing::error!(
+            template = %path.display(),
+            error = %tera_error_text(&e),
+            "display template does not parse; disabled"
+        );
+        return false;
+    }
+    let problems = crate::display::lint::check(&source);
+    if problems.is_empty() {
+        return true;
+    }
+    tracing::error!(
+        template = %path.display(),
+        problems = %problems.join("; "),
+        "display template refused by the template lint; disabled"
+    );
+    false
+}
+
 /// The per blog theme map, shared by the engine and the Tera functions that
 /// read it.
 type SharedMap = Arc<std::sync::RwLock<Arc<super::choice::ThemeMap>>>;
@@ -853,23 +889,37 @@ impl ThemeEngine {
         // at construction time, and the whole engine falls back to empty, so
         // the site silently renders untemplated. One instance, names resolved
         // across all roots, is what makes an overlay usable at all.
-        let mut by_name: std::collections::HashMap<String, PathBuf> =
+        let mut by_name: std::collections::HashMap<String, Vec<PathBuf>> =
             std::collections::HashMap::new();
         let mut order: Vec<String> = Vec::new();
 
         for dir in template_dirs {
             for (path, name) in Self::collect_templates(dir) {
                 // A later root replaces an earlier template of the same name,
-                // which is how an app overrides a kernel template.
-                if by_name.insert(name.clone(), path).is_none() {
+                // which is how an app overrides a kernel template. Every
+                // candidate is kept, latest last.
+                let candidates = by_name.entry(name.clone()).or_default();
+                if candidates.is_empty() {
                     order.push(name);
                 }
+                candidates.push(path);
             }
         }
 
+        // The latest candidate of each name, except that a display template
+        // the lint refuses, or that does not parse, gives way to the one it
+        // overrides: a broken override never removes the stock template, and
+        // never stops a start.
         let files: Vec<(PathBuf, Option<String>)> = order
             .into_iter()
-            .filter_map(|name| by_name.get(&name).map(|p| (p.clone(), Some(name))))
+            .filter_map(|name| {
+                let candidates = by_name.get(&name)?;
+                candidates
+                    .iter()
+                    .rev()
+                    .find(|path| lint_display_template(path, Some(&name)))
+                    .map(|path| (path.clone(), Some(name)))
+            })
             .collect();
 
         // A syntax error is named with its file and Tera's message (B138).
@@ -1701,21 +1751,11 @@ impl ThemeEngine {
         None
     }
 
-    /// Generate template suggestions for an item.
-    ///
-    /// Returns suggestions from most specific to least:
-    /// - `item--{type}--{id}`
-    /// - `item--{type}`
-    /// - `item`
+    /// Template suggestions for an item, most specific first: at each level
+    /// a theme's `elements/item*` override, then the stock `lens/full*`
+    /// template ([`crate::display::item_template_suggestions`]).
     pub fn item_suggestions(item: &Item) -> Vec<String> {
-        let type_name = &item.item_type;
-        let id = item.id;
-
-        vec![
-            format!("elements/item--{}--{}", type_name, id),
-            format!("elements/item--{}", type_name),
-            "elements/item".to_string(),
-        ]
+        crate::display::item_template_suggestions(&item.item_type, item.id)
     }
 
     /// Render a RenderElement tree to HTML.
@@ -1753,6 +1793,32 @@ impl ThemeEngine {
         }
     }
 
+    /// A plugin's `tap_item_view` output as page HTML: a render tree drawn as
+    /// [`Self::render_plugin_output`] draws it, and anything else, which is a
+    /// string of HTML, cleaned by [`crate::display::plugin_output::sanitize`]
+    /// (`Policy::Display`, JSON-LD reprinted) so no string answer puts a
+    /// script, a form, a style or an event handler on an item page. A render
+    /// tree is drawn as it always was (`docs/design/display.md`, "Plugin view
+    /// output"), under the render element rules, not `Policy::Display`.
+    pub fn render_view_output(&self, raw: &str) -> String {
+        let trimmed = raw.trim();
+        if trimmed.starts_with('{')
+            && let Ok(element) = serde_json::from_str::<RenderElement>(trimmed)
+        {
+            return match self.render_element(&element, &mut tera::Context::new()) {
+                Ok(html) => html,
+                Err(e) => {
+                    tracing::warn!(error = %e, "failed to render a plugin's render tree");
+                    String::new()
+                }
+            };
+        }
+        if trimmed.is_empty() {
+            return String::new();
+        }
+        crate::display::plugin_output::sanitize(raw)
+    }
+
     /// Render an item using template suggestions.
     pub fn render_item(&self, item: &Item, element: &RenderElement) -> Result<String> {
         crate::telemetry::render("item", || self.render_item_inner(item, element))
@@ -1764,7 +1830,7 @@ impl ThemeEngine {
 
         let template = self
             .resolve_template(&suggestion_refs)
-            .unwrap_or_else(|| "elements/item.html".to_string());
+            .unwrap_or_else(|| "lens/full.html".to_string());
 
         let mut context = tera::Context::new();
         context.insert("item", item);
@@ -1773,6 +1839,22 @@ impl ThemeEngine {
         // Render children first, then the wrapper template
         let children_html = self.render_element(element, &mut context)?;
         context.insert("children", &children_html);
+        // The `lens/full*` templates walk a display tree: here it is the one
+        // the element drew, a stacked lens holding it as its only part.
+        context.insert(
+            "display",
+            &serde_json::json!({
+                "lens": {
+                    "lens": crate::display::lens::FULL,
+                    "layout": "stack",
+                    "regions": [{
+                        "name": "body",
+                        "items": [{ "kind": "field", "field": { "html": children_html } }],
+                    }],
+                },
+            }),
+        );
+        context.insert("plugin_output", "");
 
         self.tera()
             .render(&template, &context)
@@ -2256,10 +2338,13 @@ mod tests {
         };
 
         let suggestions = ThemeEngine::item_suggestions(&item);
-        assert_eq!(suggestions.len(), 3);
-        assert!(suggestions[0].contains("item--blog--"));
-        assert_eq!(suggestions[1], "elements/item--blog");
-        assert_eq!(suggestions[2], "elements/item");
+        assert_eq!(suggestions.len(), 6);
+        assert!(suggestions[0].starts_with("elements/item--blog--"));
+        assert!(suggestions[1].starts_with("lens/full--blog--"));
+        assert_eq!(suggestions[2], "elements/item--blog");
+        assert_eq!(suggestions[3], "lens/full--blog");
+        assert_eq!(suggestions[4], "elements/item");
+        assert_eq!(suggestions[5], "lens/full");
     }
 
     #[test]
@@ -2933,6 +3018,33 @@ mod tests {
             .render("elements/item.html", &tera::Context::new())
             .expect("renders");
         assert_eq!(rendered, "APP", "the later root must win");
+
+        std::fs::remove_dir_all(&kernel).ok();
+        std::fs::remove_dir_all(&app).ok();
+    }
+
+    /// A display override the lint refuses, or that does not parse, gives
+    /// way to the stock template it overrides, and the engine still builds.
+    #[test]
+    fn a_broken_display_override_falls_back_to_the_stock_template() {
+        let kernel = scratch_root("kernel_lens_fallback");
+        let app = scratch_root("app_lens_fallback");
+
+        write_template(&kernel, "lens/full.html", "STOCK");
+        write_template(&app, "lens/full.html", "{{ item.title | safe }}");
+        write_template(&app, "lens/full--x.html", "{% if %}broken");
+
+        let engine = ThemeEngine::new(&[kernel.clone(), app.clone()], None, Default::default())
+            .expect("a broken display override never stops a start");
+        let rendered = engine
+            .tera
+            .render("lens/full.html", &tera::Context::new())
+            .expect("the stock template is still there");
+        assert_eq!(rendered, "STOCK");
+        assert!(
+            engine.tera.get_template("lens/full--x.html").is_err(),
+            "the override that does not parse is not loaded"
+        );
 
         std::fs::remove_dir_all(&kernel).ok();
         std::fs::remove_dir_all(&app).ok();

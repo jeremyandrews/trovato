@@ -69,7 +69,7 @@ lists suggestions.
 
 | What | Suggestions, in order |
 | :- | :- |
-| An item | `elements/item--{type}--{id}.html`, `elements/item--{type}.html`, `elements/item.html` |
+| An item | `elements/item--{type}--{id}.html`, `elements/item--{type}.html`, `elements/item.html`, each before the kernel's own `lens/full--{type}--{id}.html`, `lens/full--{type}.html` or `lens/full.html` at its level |
 | A gather | `gather/query--{query_id}.html`, `gather/query--{format}.html`, `gather/query.html` |
 | A page | `page--{path, with / as --}.html`, `page--admin.html` (admin paths only), `page.html` |
 | A tile | `elements/tile--{type}--{machine_name}.html`, `elements/tile--{type}.html` |

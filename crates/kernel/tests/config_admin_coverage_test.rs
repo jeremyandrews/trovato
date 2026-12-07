@@ -91,6 +91,11 @@ const COVERAGE: &[(&str, Coverage)] = &[
     ("tile", Screen("/admin/structure/tiles", None)),
     ("menu_link", Screen("/admin/structure/menus", None)),
     ("text_format", Screen("/admin/config/formats", None)),
+    // Its screen is B478j's; until then the config set is how it is edited.
+    (
+        "lens",
+        ImportOnly("A lens configuration has no admin screen yet"),
+    ),
 ];
 
 async fn admin_cookies(app: &TestApp) -> String {
