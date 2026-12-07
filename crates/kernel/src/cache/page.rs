@@ -424,6 +424,7 @@ mod tests {
             body: "<p>ciao</p>".into(),
             tags: vec!["site".into(), "item:1".into()],
             versions: vec![0, 3],
+            epoch: "e".into(),
         };
         let json = serde_json::to_string(&entry).unwrap();
         assert_eq!(serde_json::from_str::<Entry>(&json).unwrap(), entry);

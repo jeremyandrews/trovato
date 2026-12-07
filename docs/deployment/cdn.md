@@ -105,7 +105,7 @@ reason: a page large enough to hit this cap may have already lost its own
 
 | Write | Tags purged |
 |---|---|
-| Item create, update, delete, revision delete, translation write | `item:<uuid>`, `items` |
+| Item create, update, delete, revision delete, translation write | `item:<uuid>`, `items`; an update, a delete and a translation write also `site`, because a menu label mirrors its target's title (so while the page cache is on, such an edit evicts every stored page) |
 | Comment create, update, delete | `item:<the commented item's uuid>`, `items` |
 | Tile create, update, delete | `site` |
 | Menu link write, URL alias write, config import of either | `site` |

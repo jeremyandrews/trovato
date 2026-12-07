@@ -306,8 +306,14 @@ fn a_recorded_write_evicts_exactly_the_pages_it_changed() {
         assert_eq!(marker(&get(&app, &path).await).as_deref(), Some("miss"));
         assert_eq!(marker(&get(&app, &path).await).as_deref(), Some("hit"));
 
-        // Another item's real save does not evict it.
-        retitle(&app, other, "B313 other, edited").await;
+        // A purge that names only another item does not evict it. (A real item
+        // save also records `site` today, because a menu label mirrors its
+        // target's title, and that evicts every stored page; see "What a write
+        // purges" in docs/deployment/cdn.md.)
+        trovato_kernel::edge_cache::purge([
+            trovato_kernel::edge_cache::tags::item_tag(other),
+            trovato_kernel::edge_cache::tags::ITEMS.to_string(),
+        ]);
         drain(&app).await;
         assert_eq!(marker(&get(&app, &path).await).as_deref(), Some("hit"));
 
@@ -714,5 +720,33 @@ fn an_untrusted_peers_forwarded_proto_does_not_split_the_key() {
         // Claiming https from a peer nobody trusts is the same request.
         let claimed = get_on(&app, &path, HOST, Some("https")).await;
         assert_eq!(marker(&claimed).as_deref(), Some("hit"));
+    });
+}
+
+// --- losing the version hash never revives a purged page ---
+
+#[test]
+fn losing_the_version_hash_makes_every_stored_page_miss() {
+    run_test(async {
+        let _guard = TEST_SERIAL.lock().await;
+        let app = app_with_page_cache(300).await;
+        let id = create_item(&app, "B313 hash lost").await;
+        let path = unique(&item_path(id));
+        assert_eq!(marker(&get(&app, &path).await).as_deref(), Some("miss"));
+        assert_eq!(marker(&get(&app, &path).await).as_deref(), Some("hit"));
+
+        // What an eviction of the hash looks like to the cache.
+        let mut conn = redis::Client::open(app.state.redis().get_connection_info().clone())
+            .unwrap()
+            .get_multiplexed_async_connection()
+            .await
+            .unwrap();
+        let _: () = redis::cmd("DEL")
+            .arg(trovato_kernel::cache::page::TAGS_KEY)
+            .query_async(&mut conn)
+            .await
+            .unwrap();
+        assert_eq!(marker(&get(&app, &path).await).as_deref(), Some("miss"));
+        assert_eq!(marker(&get(&app, &path).await).as_deref(), Some("hit"));
     });
 }
