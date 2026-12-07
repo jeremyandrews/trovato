@@ -273,7 +273,7 @@ fn definitions_for(state: &AppState, item_type: &str, rows: &[&Row]) -> Vec<Fiel
             .iter()
             .find(|name| rows.iter().any(|r| r.fields.get(**name).is_some()))
     {
-        definitions.push(FieldDefinition::new(*name, FieldType::TextLong).label("Body"));
+        definitions.push(FieldDefinition::new(name, FieldType::TextLong).label("Body"));
     }
     // A hand written teaser the rows store under a summary field's name,
     // though the type declares none: the teaser reads it, as feeds did.
@@ -283,7 +283,7 @@ fn definitions_for(state: &AppState, item_type: &str, rows: &[&Row]) -> Vec<Fiel
             .find(|name| rows.iter().any(|r| r.fields.get(**name).is_some()))
     {
         definitions.push(
-            FieldDefinition::new(*name, FieldType::Text { max_length: None }).label("Summary"),
+            FieldDefinition::new(name, FieldType::Text { max_length: None }).label("Summary"),
         );
     }
     definitions
@@ -608,7 +608,7 @@ pub(crate) async fn load_terms(
                 .get(&tag.id)
                 .map(|list| list.iter().collect())
                 .unwrap_or_default();
-            above.sort_by(|a, b| b.depth.cmp(&a.depth));
+            above.sort_by_key(|a| std::cmp::Reverse(a.depth));
             let trail = above
                 .iter()
                 .map(|a| &a.tag)

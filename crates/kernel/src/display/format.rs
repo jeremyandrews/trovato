@@ -315,7 +315,7 @@ pub fn number(value: f64, scale: Option<u32>, thousands: bool, locale: &str) -> 
         let digits: Vec<char> = whole.chars().collect();
         let mut grouped = String::new();
         for (i, c) in digits.iter().enumerate() {
-            if i > 0 && (digits.len() - i) % 3 == 0 {
+            if i > 0 && (digits.len() - i).is_multiple_of(3) {
                 grouped.push(group);
             }
             grouped.push(*c);

@@ -60,19 +60,21 @@ fn support() -> Support {
         }
         (uuid(id), f)
     };
-    let mut support = Support::default();
-    support.files = HashMap::from([
-        file(
-            IMAGE,
-            "image/jpeg",
-            "harbour.jpg",
-            json!({ "alt": "Boats at dawn", "width": 1200, "height": 800 }),
-        ),
-        file(IMAGE_2, "image/png", "gulls.png", json!({})),
-        file(VIDEO, "video/mp4", "tide.mp4", json!({})),
-        file(CAPTIONS, "text/vtt", "tide.vtt", json!({})),
-        file(PDF, "application/pdf", "chart.pdf", json!({})),
-    ]);
+    let mut support = Support {
+        files: HashMap::from([
+            file(
+                IMAGE,
+                "image/jpeg",
+                "harbour.jpg",
+                json!({ "alt": "Boats at dawn", "width": 1200, "height": 800 }),
+            ),
+            file(IMAGE_2, "image/png", "gulls.png", json!({})),
+            file(VIDEO, "video/mp4", "tide.mp4", json!({})),
+            file(CAPTIONS, "text/vtt", "tide.vtt", json!({})),
+            file(PDF, "application/pdf", "chart.pdf", json!({})),
+        ]),
+        ..Support::default()
+    };
     support.items.insert(
         uuid(TARGET),
         ItemData {

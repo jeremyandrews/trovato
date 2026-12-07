@@ -885,6 +885,9 @@ fn gather_columns(query: &GatherQuery, rows: &[serde_json::Value]) -> Vec<serde_
         .unwrap_or_default()
 }
 
+// The rendered parts of the page, each its own argument, as the page
+// template takes them.
+#[allow(clippy::too_many_arguments)]
 fn render_gather_with_theme(
     state: &AppState,
     query: &GatherQuery,
