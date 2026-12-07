@@ -5977,3 +5977,478 @@ fn a_blog_deleted_during_a_flush_never_drops_another_blogs_counts() {
         assert_eq!(stored, vec![(kept, 1)]);
     });
 }
+
+// ---------------------------------------------------------------------------
+// Part 7 (BG4k): groups per blog.
+// ---------------------------------------------------------------------------
+
+use trovato_kernel::group::{
+    GroupContentType, GroupError, GroupRole, GroupType, GroupVisibility, MemberState, RoleScope,
+};
+
+/// A group type named `name` holding the fixture item type: outsiders (the
+/// anonymous visitor and any signed in user) see its groups and content when
+/// `visibility` is public, members always.
+fn group_type_named(name: &str, visibility: GroupVisibility) -> GroupType {
+    let mut t = GroupType::new(name, "BG4k group type", visibility);
+    t.content_types = vec![GroupContentType {
+        item_type: ITEM_TYPE.to_string(),
+        cardinality: 2,
+    }];
+    let role = |name: &str, scope: RoleScope, site: &[&str]| GroupRole {
+        name: name.into(),
+        label: name.into(),
+        scope,
+        site_roles: site.iter().map(|s| s.to_string()).collect(),
+        admin: false,
+        permissions: vec!["view group".into(), "view content".into()],
+    };
+    t.roles = vec![
+        role(
+            "visitor",
+            RoleScope::Outsider,
+            &["anonymous user", "authenticated user"],
+        ),
+        role("member", RoleScope::Insider, &["authenticated user"]),
+    ];
+    t
+}
+
+/// A fresh group type name, its item type removed when the test ends (after
+/// the blogs seeded later, whose own types and groups go with them), and a
+/// network type of that name, if one was saved, deleted first.
+fn group_type_name(app: &TestApp, tag: &str) -> String {
+    let name = format!("bg4k{tag}{}", &Uuid::now_v7().simple().to_string()[20..]);
+    let (db, groups, cleanup_name) = (app.db.clone(), app.state.groups().clone(), name.clone());
+    defer_cleanup(move || async move {
+        let _ = groups.delete_type(&cleanup_name).await;
+        let _ = sqlx::query("DELETE FROM item WHERE type = $1")
+            .bind(&cleanup_name)
+            .execute(&db)
+            .await;
+        let _ = sqlx::query("DELETE FROM item_type WHERE type = $1")
+            .bind(&cleanup_name)
+            .execute(&db)
+            .await;
+    });
+    name
+}
+
+fn group_error(e: &anyhow::Error) -> Option<GroupError> {
+    e.downcast_ref::<GroupError>().cloned()
+}
+
+/// A group of `type_name` made on `tenant`'s blog by the network admin.
+async fn group_on(app: &TestApp, tenant: Uuid, type_name: &str, title: &str) -> Uuid {
+    tenant_scope::scope(scope_of(tenant), async {
+        app.state
+            .groups()
+            .create_group(type_name, title, 1, &admin_context())
+            .await
+            .expect("create a group")
+            .id
+    })
+    .await
+}
+
+/// A type a blog defines is unknown on every other blog (listed, read or
+/// used to create a group), while a network type is usable on both; a blog
+/// type never takes a network type's name, nor the network a blog's.
+#[test]
+fn a_blogs_own_group_type_is_unknown_on_another_blog() {
+    run_test(async {
+        let app = host_app();
+        let _turn = CACHE_TURN.read().await;
+        ensure_item_type(app).await;
+        let own = group_type_name(app, "own");
+        let network = group_type_name(app, "net");
+        let (admin, _) = admin_on(app, NETWORK_HOST).await;
+        let (_host_a, tenant_a) = seed_blog(app, "bg4k-ta", admin).await;
+        let (_host_b, tenant_b) = seed_blog(app, "bg4k-tb", admin).await;
+        let groups = app.state.groups();
+
+        // The network type is saved outside any blog; A's own type on A.
+        groups
+            .save_type(&group_type_named(&network, GroupVisibility::Public))
+            .await
+            .expect("save the network type");
+        tenant_scope::scope(
+            scope_of(tenant_a),
+            groups.save_type(&group_type_named(&own, GroupVisibility::Public)),
+        )
+        .await
+        .expect("save A's own type");
+        let stored: Vec<(String, Option<Uuid>)> = sqlx::query_as(
+            "SELECT machine_name, tenant_id FROM group_type WHERE machine_name = ANY($1) \
+             ORDER BY machine_name",
+        )
+        .bind(vec![own.clone(), network.clone()])
+        .fetch_all(&app.db)
+        .await
+        .expect("stored types");
+        let owner = |name: &str| stored.iter().find(|(n, _)| n == name).map(|(_, t)| *t);
+        assert_eq!(owner(&own), Some(Some(tenant_a)), "A's type is stored as A's");
+        assert_eq!(owner(&network), Some(None), "the network type is no blog's");
+
+        let names = |tenant: Uuid| async move {
+            tenant_scope::scope(scope_of(tenant), groups.list_types())
+                .await
+                .expect("list types")
+                .into_iter()
+                .map(|t| t.machine_name)
+                .collect::<Vec<_>>()
+        };
+        let on_a = names(tenant_a).await;
+        let on_b = names(tenant_b).await;
+        assert!(on_a.contains(&own) && on_a.contains(&network), "{on_a:?}");
+        assert!(on_b.contains(&network), "B sees the network type: {on_b:?}");
+        assert!(!on_b.contains(&own), "B lists A's own type: {on_b:?}");
+        let outside = groups.list_types().await.expect("list types");
+        assert!(
+            !outside.iter().any(|t| t.machine_name == own),
+            "the network's own listing shows a blog's type"
+        );
+        assert!(
+            tenant_scope::scope(scope_of(tenant_b), groups.get_type(&own))
+                .await
+                .expect("get type")
+                .is_none(),
+            "B reads A's own type"
+        );
+
+        // Creating a group: A's type is unknown on B, as a missing one is.
+        let refused = tenant_scope::scope(
+            scope_of(tenant_b),
+            groups.create_group(&own, "bg4k refused group", 1, &admin_context()),
+        )
+        .await
+        .expect_err("a group of A's type on B");
+        let missing = tenant_scope::scope(
+            scope_of(tenant_b),
+            groups.create_group("bg4k_no_such_type", "bg4k missing", 1, &admin_context()),
+        )
+        .await
+        .expect_err("a group of no type");
+        assert!(
+            matches!(group_error(&refused), Some(GroupError::UnknownType(_)))
+                && matches!(group_error(&missing), Some(GroupError::UnknownType(_))),
+            "refused as {refused:#}, a missing type as {missing:#}"
+        );
+        group_on(app, tenant_a, &own, "bg4k A's own group").await;
+        group_on(app, tenant_a, &network, "bg4k A's network group").await;
+        group_on(app, tenant_b, &network, "bg4k B's network group").await;
+
+        // Neither side may take the other's name.
+        let shadow = tenant_scope::scope(
+            scope_of(tenant_b),
+            groups.save_type(&group_type_named(&network, GroupVisibility::Private)),
+        )
+        .await
+        .expect_err("B shadowing the network type");
+        assert!(
+            matches!(group_error(&shadow), Some(GroupError::NetworkType(_))),
+            "{shadow:#}"
+        );
+        let taken = groups
+            .save_type(&group_type_named(&own, GroupVisibility::Private))
+            .await
+            .expect_err("the network taking A's name");
+        assert!(
+            matches!(group_error(&taken), Some(GroupError::BlogType(_))),
+            "{taken:#}"
+        );
+        let deleted = tenant_scope::scope(scope_of(tenant_b), groups.delete_type(&network)).await;
+        assert!(
+            matches!(deleted.as_ref().map_err(group_error), Err(Some(GroupError::NetworkType(_)))),
+            "B deleting the network type: {deleted:?}"
+        );
+        let still: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM group_type WHERE machine_name = ANY($1)",
+        )
+        .bind(vec![own.clone(), network.clone()])
+        .fetch_one(&app.db)
+        .await
+        .expect("count types");
+        assert_eq!(still, 2, "a refused save or delete changed the stored types");
+    });
+}
+
+/// Two blogs each own a type of one machine name with different config: each
+/// blog's groups follow its own type, in the item check, in a listing and in
+/// the cached grants, which never answer one blog from the other's entry.
+#[test]
+fn two_blogs_owning_a_group_type_of_one_name_each_follow_their_own() {
+    run_test(async {
+        let app = host_app();
+        let _turn = CACHE_TURN.read().await;
+        ensure_item_type(app).await;
+        let name = group_type_name(app, "same");
+        let (admin, _) = admin_on(app, NETWORK_HOST).await;
+        let (_host_a, tenant_a) = seed_blog(app, "bg4k-sa", admin).await;
+        let (_host_b, tenant_b) = seed_blog(app, "bg4k-sb", admin).await;
+        let groups = app.state.groups();
+        // Private on A, public on B.
+        for (tenant, visibility) in [
+            (tenant_a, GroupVisibility::Private),
+            (tenant_b, GroupVisibility::Public),
+        ] {
+            tenant_scope::scope(
+                scope_of(tenant),
+                groups.save_type(&group_type_named(&name, visibility)),
+            )
+            .await
+            .expect("save the blog's own type");
+        }
+        let group_a = group_on(app, tenant_a, &name, "bg4k same A").await;
+        let group_b = group_on(app, tenant_b, &name, "bg4k same B").await;
+        let item_a = item_on(app, tenant_a, "bg4k same A item", admin, json!({}))
+            .await
+            .expect("A's item");
+        let item_b = item_on(app, tenant_b, "bg4k same B item", admin, json!({}))
+            .await
+            .expect("B's item");
+        tenant_scope::scope(scope_of(tenant_a), groups.add_content(group_a, item_a))
+            .await
+            .expect("A's item in A's group");
+        tenant_scope::scope(scope_of(tenant_b), groups.add_content(group_b, item_b))
+            .await
+            .expect("B's item in B's group");
+
+        let viewer = plain_user(app).await;
+        let outsider = UserContext::authenticated(viewer.id, vec!["access content".into()])
+            .with_roles(vec!["authenticated user".into()]);
+        let decide = |tenant: Uuid, id: Uuid| {
+            let outsider = outsider.clone();
+            async move {
+                tenant_scope::scope(scope_of(tenant), async {
+                    let item = Item::find_by_id(&app.db, id)
+                        .await
+                        .expect("load item")
+                        .expect("the item is on this blog");
+                    app.state
+                        .items()
+                        .check_access(&item, "view", &outsider)
+                        .await
+                        .expect("check access")
+                })
+                .await
+            }
+        };
+        // Fill B's entry first, so an entry keyed without the blog would be
+        // what A then reads.
+        assert!(decide(tenant_b, item_b).await, "B's public type shows B's item");
+        let rules = app.state.items().group_rules();
+        tenant_scope::scope(
+            scope_of(tenant_b),
+            rules.fill_grants_paused("view", &outsider, async {}),
+        )
+        .await
+        .expect("fill B's grants");
+        assert!(!decide(tenant_a, item_a).await, "A's private type hides A's item");
+        let predicate = tenant_scope::scope(
+            scope_of(tenant_a),
+            rules.predicate("view", &outsider, Some(&[ITEM_TYPE.to_string()])),
+        )
+        .await
+        .expect("A's predicate")
+        .expect("A's type governs the fixture type");
+        let listed: Vec<Uuid> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT id FROM item WHERE id = ANY($1) AND {predicate}"
+        )))
+        .bind(vec![item_a, item_b])
+        .fetch_all(&app.db)
+        .await
+        .expect("list through A's predicate");
+        assert!(!listed.contains(&item_a), "A's predicate admits A's private item");
+
+        let cached = |tenant: Uuid| {
+            let outsider = outsider.clone();
+            let name = name.clone();
+            async move {
+                tenant_scope::scope(scope_of(tenant), async {
+                    rules.fill_grants_paused("view", &outsider, async {}).await.ok();
+                    rules.cached_grants(&outsider, &name).await
+                })
+                .await
+            }
+        };
+        let on_a = cached(tenant_a).await.expect("A's cached grants");
+        let on_b = cached(tenant_b).await.expect("B's cached grants");
+        let outsider_view = |g: &trovato_kernel::group::TypeGrants| {
+            g.lists
+                .iter()
+                .any(|l| l.op == "view" && l.permission == "view content" && l.outsider)
+        };
+        assert!(outsider_view(&on_b), "B's public type grants outsiders: {on_b:?}");
+        assert!(!outsider_view(&on_a), "A answered from B's grants: {on_a:?}");
+    });
+}
+
+/// A group write refuses another blog's group, item or type with the answer a
+/// missing one gets, inside a blog's request and outside any; a member from
+/// anywhere joins, and the relationship is the group's blog's; counts and
+/// lists never cross.
+#[test]
+fn a_group_never_holds_another_blogs_item_and_its_rows_stay_on_its_blog() {
+    run_test(async {
+        let app = host_app();
+        let _turn = CACHE_TURN.read().await;
+        ensure_item_type(app).await;
+        let name = group_type_name(app, "rel");
+        let (admin, _) = admin_on(app, NETWORK_HOST).await;
+        let (_host_a, tenant_a) = seed_blog(app, "bg4k-ra", admin).await;
+        let (_host_b, tenant_b) = seed_blog(app, "bg4k-rb", admin).await;
+        let groups = app.state.groups();
+        groups
+            .save_type(&group_type_named(&name, GroupVisibility::Public))
+            .await
+            .expect("save the network type");
+        let group_a = group_on(app, tenant_a, &name, "bg4k rel A").await;
+        let item_a = item_on(app, tenant_a, "bg4k rel A item", admin, json!({}))
+            .await
+            .expect("A's item");
+        let item_b = item_on(app, tenant_b, "bg4k rel B item", admin, json!({}))
+            .await
+            .expect("B's item");
+
+        // B's item into A's group: refused as a missing item, on A's host
+        // and from outside any blog (the CLI, a network job).
+        for scoped in [true, false] {
+            let add = |id: Uuid| async move {
+                if scoped {
+                    tenant_scope::scope(scope_of(tenant_a), groups.add_content(group_a, id)).await
+                } else {
+                    groups.add_content(group_a, id).await
+                }
+            };
+            let foreign = add(item_b).await.expect_err("B's item in A's group");
+            let missing = add(Uuid::now_v7()).await.expect_err("a missing item");
+            assert!(
+                matches!(group_error(&foreign), Some(GroupError::NoItem(_)))
+                    && matches!(group_error(&missing), Some(GroupError::NoItem(_))),
+                "scoped {scoped}: refused as {foreign:#}, a missing item as {missing:#}"
+            );
+        }
+        // A's group from B's host is no group, as a missing one is not.
+        let foreign = tenant_scope::scope(scope_of(tenant_b), groups.add_content(group_a, item_b))
+            .await
+            .expect_err("A's group on B");
+        let missing =
+            tenant_scope::scope(scope_of(tenant_b), groups.add_content(Uuid::now_v7(), item_b))
+                .await
+                .expect_err("a missing group");
+        assert!(
+            matches!(group_error(&foreign), Some(GroupError::NotAGroup(_)))
+                && matches!(group_error(&missing), Some(GroupError::NotAGroup(_))),
+            "refused as {foreign:#}, a missing group as {missing:#}"
+        );
+        tenant_scope::scope(scope_of(tenant_a), groups.add_content(group_a, item_a))
+            .await
+            .expect("A's item in A's group");
+
+        // A reader who is no member of A's blog joins A's group, from A's
+        // host and from outside any blog: both relationships are A's.
+        let reader = plain_user(app).await;
+        let other = plain_user(app).await;
+        tenant_scope::scope(
+            scope_of(tenant_a),
+            groups.add_member(group_a, reader.id, MemberState::Active),
+        )
+        .await
+        .expect("a reader joins A's group");
+        groups
+            .add_member(group_a, other.id, MemberState::Active)
+            .await
+            .expect("added from outside any blog");
+        let refused = tenant_scope::scope(
+            scope_of(tenant_b),
+            groups.add_member(group_a, other.id, MemberState::Pending),
+        )
+        .await
+        .expect_err("B changing a membership of A's group");
+        assert!(
+            matches!(group_error(&refused), Some(GroupError::NotAGroup(_))),
+            "{refused:#}"
+        );
+        let stored: Vec<Uuid> =
+            sqlx::query_scalar("SELECT tenant_id FROM group_relationship WHERE group_id = $1")
+                .bind(group_a)
+                .fetch_all(&app.db)
+                .await
+                .expect("A's relationships");
+        assert_eq!(stored.len(), 3, "the content and two memberships");
+        assert!(
+            stored.iter().all(|t| *t == tenant_a),
+            "a relationship of A's group is not A's: {stored:?}"
+        );
+
+        // Counts and lists: A's on A, nothing on B.
+        let stats_a = tenant_scope::scope(scope_of(tenant_a), groups.stats(group_a))
+            .await
+            .expect("stats on A")
+            .expect("A's group has counts");
+        assert_eq!(
+            (stats_a.member_count, stats_a.content_count),
+            (2, 1),
+            "A's counts include only A's rows"
+        );
+        assert!(
+            tenant_scope::scope(scope_of(tenant_b), groups.stats(group_a))
+                .await
+                .expect("stats on B")
+                .is_none(),
+            "B reads A's group's counts"
+        );
+        assert!(
+            tenant_scope::scope(scope_of(tenant_b), groups.groups_of_item(item_a))
+                .await
+                .expect("groups of A's item on B")
+                .is_empty(),
+            "B lists the groups of A's item"
+        );
+        let (on_b, total_b) = tenant_scope::scope(
+            scope_of(tenant_b),
+            groups.groups_of_user(reader.id, None, 50, 0),
+        )
+        .await
+        .expect("the reader's groups on B");
+        assert!(on_b.is_empty() && total_b == 0, "B lists A's group for its member");
+        let (on_a, total_a) = tenant_scope::scope(
+            scope_of(tenant_a),
+            groups.groups_of_user(reader.id, None, 50, 0),
+        )
+        .await
+        .expect("the reader's groups on A");
+        assert_eq!((on_a.len(), total_a), (1, 1), "A lists its group for its member");
+        assert!(
+            tenant_scope::scope(scope_of(tenant_b), groups.membership(group_a, reader.id))
+                .await
+                .expect("membership on B")
+                .is_none(),
+            "B reads a membership of A's group"
+        );
+
+        // The member's grants, filled on A first: B never answers from A's
+        // entry, and B's are computed from B's groups alone.
+        let member = UserContext::authenticated(reader.id, vec!["access content".into()])
+            .with_roles(vec!["authenticated user".into()]);
+        let rules = app.state.items().group_rules();
+        let grants = |tenant: Uuid| {
+            let (member, name) = (member.clone(), name.clone());
+            async move {
+                tenant_scope::scope(scope_of(tenant), async {
+                    rules
+                        .fill_grants_paused("view", &member, async {})
+                        .await
+                        .expect("fill grants");
+                    rules.cached_grants(&member, &name).await
+                })
+                .await
+            }
+        };
+        let on_a = grants(tenant_a).await.expect("the member's grants on A");
+        let on_b = grants(tenant_b).await.expect("the member's grants on B");
+        assert!(on_a.member, "A's grants know its member: {on_a:?}");
+        assert!(!on_b.member, "B answered from A's grants: {on_b:?}");
+    });
+}

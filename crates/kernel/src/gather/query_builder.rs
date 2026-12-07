@@ -279,22 +279,16 @@ impl GatherQueryBuilder {
         // WHERE conditions
         self.add_filters(&mut query);
 
+        // Filter by tenant (multi-tenancy — injected automatically), ahead of
+        // the access predicate: the blog is the wall, group rules only
+        // narrow what it admits (hosted tenancy part 7).
+        self.add_tenant_filter(&mut query);
+
         // Mandatory item-access predicate (Story 3.4, SQL-expressible tier)
         self.add_access_predicate(&mut query);
 
         // Filter by stage (only for stage-aware tables like `item`)
         self.add_stage_filter(&mut query);
-
-        // Filter by tenant (multi-tenancy — injected automatically)
-        if let Some(tid) = self.tenant_id {
-            query.and_where(
-                Expr::col((
-                    Alias::new(&self.definition.base_table),
-                    Alias::new("tenant_id"),
-                ))
-                .eq(tid),
-            );
-        }
 
         // Filter by item_type if specified
         if let Some(ref item_type) = self.definition.item_type {
@@ -339,22 +333,14 @@ impl GatherQueryBuilder {
         // WHERE conditions
         self.add_filters(&mut query);
 
+        // Tenant filter (multi-tenancy), ahead of the access predicate.
+        self.add_tenant_filter(&mut query);
+
         // Mandatory item-access predicate (Story 3.4, SQL-expressible tier)
         self.add_access_predicate(&mut query);
 
         // Stage filter (only for stage-aware tables)
         self.add_stage_filter(&mut query);
-
-        // Tenant filter (multi-tenancy)
-        if let Some(tid) = self.tenant_id {
-            query.and_where(
-                Expr::col((
-                    Alias::new(&self.definition.base_table),
-                    Alias::new("tenant_id"),
-                ))
-                .eq(tid),
-            );
-        }
 
         // Item type filter
         if let Some(ref item_type) = self.definition.item_type {
@@ -389,6 +375,19 @@ impl GatherQueryBuilder {
     /// access is enforced entirely by the post-fetch pass (bounded by the
     /// over-fetch scan cap). A plugin's Grant on an unpublished item to the
     /// anonymous visitor is not seen here: no in-tree plugin gives one.
+    /// `base.tenant_id = <blog>` when the query is scoped to a blog.
+    fn add_tenant_filter(&self, query: &mut SelectStatement) {
+        if let Some(tid) = self.tenant_id {
+            query.and_where(
+                Expr::col((
+                    Alias::new(&self.definition.base_table),
+                    Alias::new("tenant_id"),
+                ))
+                .eq(tid),
+            );
+        }
+    }
+
     fn add_access_predicate(&self, query: &mut SelectStatement) {
         if self.is_item_table() {
             // Group rules (B298a): exact, not a superset. The post fetch

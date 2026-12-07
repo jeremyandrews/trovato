@@ -204,6 +204,12 @@ pub fn is_per_blog_table(table: &str) -> bool {
     PER_BLOG_TABLES.contains(&table)
 }
 
+/// `"{column} = '{tenant}'"` in a scope, `None` outside one: the tenant
+/// filter as a condition of its own, for a statement that puts it first.
+pub fn sql_condition(column: &str) -> Option<String> {
+    tenant().map(|tenant| format!("{column} = '{tenant}'::uuid"))
+}
+
 /// `" AND {column} = '{tenant}'"` in a scope, `""` outside one.
 ///
 /// The tenant is inlined rather than bound so the filter rides on statements
