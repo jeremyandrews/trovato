@@ -158,7 +158,9 @@ async fn drain(
     redis: Option<&redis::Client>,
 ) -> DrainOutcome {
     let (dispatcher, db, redis) = (Arc::clone(dispatcher), db.clone(), redis.cloned());
-    match tokio::spawn(async move { drain_to_the_end(&dispatcher, &db, redis.as_ref()).await }).await {
+    match tokio::spawn(async move { drain_to_the_end(&dispatcher, &db, redis.as_ref()).await })
+        .await
+    {
         Ok(outcome) => outcome,
         Err(e) => {
             warn!(error = %e, "the CDN purge drain did not finish");

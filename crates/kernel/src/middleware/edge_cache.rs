@@ -192,10 +192,7 @@ impl DecisionInput {
 
     /// The part decidable from the finished response.
     pub(crate) fn response_part(&self) -> bool {
-        self.status_is_200
-            && self.is_html
-            && !self.sets_cookie
-            && self.language_publicly_cacheable
+        self.status_is_200 && self.is_html && !self.sets_cookie && self.language_publicly_cacheable
     }
 
     /// The one shareability rule: both parts. The edge headers and the page
@@ -423,13 +420,8 @@ pub async fn set_cache_headers(
     };
     let decision = decide(&input);
 
-    crate::middleware::page_cache::store_after_render(
-        &state,
-        &mut response,
-        &input,
-        &collected,
-    )
-    .await;
+    crate::middleware::page_cache::store_after_render(&state, &mut response, &input, &collected)
+        .await;
 
     match decision {
         Decision::LeaveAlone | Decision::Nothing => {}

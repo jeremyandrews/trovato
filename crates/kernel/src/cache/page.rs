@@ -72,13 +72,7 @@ impl PageCacheConfig {
 /// The key of one entry: the SHA 256 of the tenant, scheme, host, path and raw
 /// query, each length prefixed so no two inputs join to the same bytes.
 /// `None` when the path or query is too long to be cached.
-pub fn entry_key(
-    tenant: Uuid,
-    https: bool,
-    host: &str,
-    path: &str,
-    query: &str,
-) -> Option<String> {
+pub fn entry_key(tenant: Uuid, https: bool, host: &str, path: &str, query: &str) -> Option<String> {
     if path.len() > MAX_PATH_BYTES || query.len() > MAX_QUERY_BYTES {
         return None;
     }

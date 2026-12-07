@@ -104,13 +104,8 @@ pub async fn page_cache_lookup(
         state.rate_limiter().trusted_proxies(),
     );
     let uri = request.uri();
-    let Some(key) = page::entry_key(
-        tenant,
-        https,
-        &host,
-        uri.path(),
-        uri.query().unwrap_or(""),
-    ) else {
+    let Some(key) = page::entry_key(tenant, https, &host, uri.path(), uri.query().unwrap_or(""))
+    else {
         return next.run(request).await;
     };
     let head = *request.method() == Method::HEAD;
@@ -134,11 +129,7 @@ pub async fn page_cache_lookup(
             if let Ok(v) = HeaderValue::from_str(&entry.content_type) {
                 headers.insert(header::CONTENT_TYPE, v);
             }
-            if let Some(Ok(v)) = entry
-                .content_language
-                .as_deref()
-                .map(HeaderValue::from_str)
-            {
+            if let Some(Ok(v)) = entry.content_language.as_deref().map(HeaderValue::from_str) {
                 headers.insert(header::CONTENT_LANGUAGE, v);
             }
             headers.insert(header::CONTENT_LENGTH, HeaderValue::from(entry.body.len()));
@@ -207,7 +198,8 @@ pub(crate) async fn store_after_render(
         return;
     };
 
-    let mut page_tags: BTreeSet<String> = collected.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let mut page_tags: BTreeSet<String> =
+        collected.lock().unwrap_or_else(|e| e.into_inner()).clone();
     page_tags.insert(SITE.to_string());
     let language = response
         .headers()
