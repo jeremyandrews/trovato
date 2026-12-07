@@ -8,6 +8,6 @@ its own markup. It is a test and documentation aid and is not enabled by
 default.
 
 The special labels `trap`, `spin`, `short` make the validate tap trap, run past
-its time budget, or answer the wrong number of values, and `broken` makes the
-render tap answer the wrong number of fragments: they exist so the kernel's
+its time budget, or answer the wrong number of values, `broken` makes the
+render tap answer the wrong number of fragments and `rtrap` makes it trap: they exist so the kernel's
 failure handling can be tested.

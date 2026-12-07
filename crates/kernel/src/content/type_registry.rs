@@ -1019,4 +1019,33 @@ mod tests {
         // Full tests require database connection.
         // See tests/item_test.rs for ContentTypeDefinition tests.
     }
+
+    /// The add field form's `plugin:<kind>` is accepted for a kind a loaded
+    /// plugin declared, and refused for any other.
+    #[test]
+    fn plugin_kinds_parse_only_when_declared() {
+        use super::parse_field_type;
+        use crate::content::field_kinds::FieldKinds;
+        use trovato_sdk::types::{FieldKind, FieldKindPart, FieldType, PartInput};
+
+        let kind = FieldKind::new("geo:point", "Point").part(FieldKindPart::new(
+            "lat",
+            "Latitude",
+            PartInput::number(),
+        ));
+        let (kinds, problems) = FieldKinds::build(vec![("geo".to_string(), vec![kind])]);
+        assert!(problems.is_empty());
+
+        assert!(matches!(
+            parse_field_type("plugin:geo:point", &kinds),
+            Some(FieldType::Plugin { kind }) if kind == "geo:point"
+        ));
+        assert!(parse_field_type("plugin:geo:other", &kinds).is_none());
+        assert!(parse_field_type("plugin:geo:point", &FieldKinds::default()).is_none());
+        assert!(parse_field_type("plugin:", &kinds).is_none());
+        assert!(matches!(
+            parse_field_type("text", &FieldKinds::default()),
+            Some(FieldType::Text { .. })
+        ));
+    }
 }

@@ -94,6 +94,13 @@ pub fn tap_field_validate(request: FieldKindRequest) -> FieldValidateResponse {
 /// script and an event handler the kernel must remove.
 #[plugin_tap]
 pub fn tap_field_render(request: FieldKindRequest) -> FieldRenderResponse {
+    if request
+        .values
+        .iter()
+        .any(|v| v.value.get("label") == Some(&json!("rtrap")))
+    {
+        panic!("the fixture was asked to trap in its render tap");
+    }
     let mut html: Vec<String> = request
         .values
         .iter()

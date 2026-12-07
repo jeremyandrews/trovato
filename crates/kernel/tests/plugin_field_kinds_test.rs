@@ -881,23 +881,27 @@ fn a_render_tap_that_fails_falls_back_to_the_default_display() {
         let app = &apps.on;
         let item_type = fresh_type(apps).await;
         let cookies = admin(app, "b314broken").await;
-        let id = seed(
-            app,
-            &item_type,
-            "B314 broken render",
-            json!({"loc": {"lat": 45.5, "lon": 9.25, "label": "broken"}}),
-        )
-        .await;
-        let page = get(app, &cookies, &format!("/item/{id}")).await;
-        assert!(
-            !page.contains("45.500000, 9.250000"),
-            "the plugin's answer is dropped"
-        );
-        assert!(
-            page.contains("Latitude:") && page.contains("45.5"),
-            "default display"
-        );
-        assert!(page.contains("Longitude:"));
+        // `broken`: the plugin answers the wrong number of fragments; `rtrap`:
+        // it traps. Either way the item page shows the default display.
+        for label in ["broken", "rtrap"] {
+            let id = seed(
+                app,
+                &item_type,
+                &format!("B314 render {label}"),
+                json!({"loc": {"lat": 45.5, "lon": 9.25, "label": label}}),
+            )
+            .await;
+            let page = get(app, &cookies, &format!("/item/{id}")).await;
+            assert!(
+                !page.contains("45.500000, 9.250000"),
+                "{label}: the plugin's answer is dropped"
+            );
+            assert!(
+                page.contains("Latitude:") && page.contains("45.5"),
+                "{label}: default display"
+            );
+            assert!(page.contains("Longitude:"));
+        }
     });
 }
 

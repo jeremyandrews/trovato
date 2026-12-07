@@ -2649,6 +2649,9 @@ impl ItemService {
         };
         let mut conn = self.inner.pool.acquire().await?;
         let definitions = file_refs::load_field_definitions(&mut conn, item_type).await?;
+        // Not held across a plugin call: a validate tap may itself need a
+        // pooled connection, and a connection waiting on one starves the pool.
+        drop(conn);
         let kinds = self.field_kinds();
         field_value::canonicalize_field_values(fields, &definitions, previous, &kinds);
         crate::content::field_kind_taps::validate(
@@ -2661,6 +2664,7 @@ impl ItemService {
         )
         .await?;
         let fields = &*fields;
+        let mut conn = self.inner.pool.acquire().await?;
         field_values::validate_field_values(&mut conn, &definitions, fields, previous, &kinds)
             .await?;
         Ok(file_refs::extract_file_references(fields, &definitions))
