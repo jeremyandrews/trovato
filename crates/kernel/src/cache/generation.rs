@@ -27,7 +27,9 @@
 //!
 //! No messages, no payload, no origin: a bump clears the whole kind, including
 //! on the server that wrote. When Redis cannot be reached the poller logs once
-//! and keeps trying, and the caches' own TTLs bound how stale they get.
+//! and keeps trying, and the caches' own TTLs bound how stale they get (for
+//! content types and gather queries, whose entries never expire, their periodic
+//! reload does).
 
 use crate::redis_conn::BoundedRedis;
 use std::collections::{HashMap, HashSet};

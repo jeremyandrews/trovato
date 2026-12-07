@@ -156,6 +156,50 @@ async fn a_type_written_straight_to_the_database_arrives_and_leaves_with_the_rel
     );
 }
 
+/// With no clock expiring entries, the reload is the only thing that drops a
+/// type deleted behind this server's back, so nothing may stop it: not one
+/// row whose `settings` is NULL (the column allows it, and one such row used to
+/// fail the whole reload), and not an interval of zero (which panics
+/// `tokio::time::interval` and so would end the reload task).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reload_drops_a_deleted_type_beside_a_null_settings_row_at_interval_zero() {
+    let (db, registry) = registry_with_interval("ct_reload_null", Duration::ZERO).await;
+    let interval = registry.reload_interval();
+    assert!(
+        !interval.is_zero(),
+        "the registry took a reload interval of zero"
+    );
+    let _task = spawn_reload_task(registry.clone(), interval);
+    let pool = db.pool().clone();
+
+    registry
+        .create("doomed", "Doomed", None, serde_json::json!({}))
+        .await
+        .expect("create the doomed type");
+    sqlx::query(
+        "INSERT INTO item_type (type, label, description, has_title, title_label, plugin, settings) \
+         VALUES ('nullish', 'Nullish', '', true, 'Title', 'core', NULL)",
+    )
+    .execute(&pool)
+    .await
+    .expect("insert a type row with NULL settings");
+    sqlx::query("DELETE FROM item_type WHERE type = 'doomed'")
+        .execute(&pool)
+        .await
+        .expect("delete the doomed type directly");
+
+    registry
+        .reload_from_db()
+        .await
+        .expect("a NULL settings row failed the reload");
+    assert!(
+        registry.get("doomed").is_none(),
+        "a deleted type stayed cached"
+    );
+    assert!(registry.get("nullish").is_some_and(|t| t.fields.is_empty()));
+    assert!(registry.get("known").is_some());
+}
+
 fn has(registry: &ContentTypeRegistry, name: &str) -> bool {
     registry.list().iter().any(|t| t.machine_name == name)
 }
@@ -212,7 +256,11 @@ async fn json(app: &TestApp, request: Request<Body>) -> (StatusCode, serde_json:
 /// the MCP server serves) and `GET /api/v1/content-types`, asked again and again
 /// on an app whose `CACHE_TTL_CONTENT_TYPES` is [`INTERVAL`], across the first
 /// expiry window (boot caches the types well before it spawns the reload task)
-/// and [`PERIODS`] periods in all.
+/// and [`PERIODS`] periods in all. A call every 15 ms or more keeps the
+/// user under the tools' 600 reads a minute. Reliable alone; in a bundle,
+/// another test's content type write makes this app reload, which can close
+/// the window, so `list_and_get_never_come_up_empty_across_reloads` is the
+/// check that never depends on timing.
 #[test]
 fn the_content_type_listing_a_client_calls_never_answers_empty() {
     run_test(async {
@@ -258,7 +306,7 @@ fn the_content_type_listing_a_client_calls_never_answers_empty() {
                 started.elapsed()
             );
             calls += 1;
-            tokio::time::sleep(Duration::from_millis(5)).await;
+            tokio::time::sleep(Duration::from_millis(15)).await;
         }
         assert!(calls > 50, "called only {calls} times");
     });

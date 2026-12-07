@@ -20,6 +20,11 @@ use crate::models::{CreateItemType, ItemType};
 use crate::tap::TapDispatcher;
 use trovato_sdk::types::{ContentTypeDefinition, FieldDefinition, FieldType};
 
+/// The shortest reload interval the registry accepts. `tokio::time::interval`
+/// panics on zero, which would end the reload task and leave a type deleted
+/// behind this server's back cached until a restart.
+const MIN_RELOAD_INTERVAL: Duration = Duration::from_secs(1);
+
 /// Maximum entries in the content type cache.
 ///
 /// Far above any real site's type count (a large site has dozens), so the
@@ -301,8 +306,8 @@ impl ContentTypeRegistry {
     /// Create a new content type registry.
     ///
     /// `reload_interval` (`CACHE_TTL_CONTENT_TYPES`) is how often the caller's
-    /// background task should call [`Self::reload_from_db`]; the registry's
-    /// entries never expire on a clock.
+    /// background task should call [`Self::reload_from_db`], at least
+    /// [`MIN_RELOAD_INTERVAL`]; the registry's entries never expire on a clock.
     pub fn new(pool: PgPool, reload_interval: Duration, metrics: Arc<Metrics>) -> Self {
         Self {
             inner: Arc::new(ContentTypeRegistryInner {
@@ -311,7 +316,7 @@ impl ContentTypeRegistry {
                 // time to live on this cache raced the very reload meant to
                 // refresh it (B332).
                 types: Cache::builder().max_capacity(MAX_CAPACITY).build(),
-                reload_interval,
+                reload_interval: reload_interval.max(MIN_RELOAD_INTERVAL),
                 writes: tokio::sync::Mutex::new(()),
                 metrics,
                 field_kinds: std::sync::OnceLock::new(),
@@ -520,7 +525,11 @@ impl ContentTypeRegistry {
             return Ok(Some(def));
         }
 
-        // Cache miss — load from database
+        // Cache miss: load from the database, holding `writes` so a reload
+        // cannot drop a type deleted elsewhere between this read and the
+        // insert below, which would put the deleted type back until the next
+        // reload. No caller holds `writes` here.
+        let _load = self.inner.writes.lock().await;
         let db_type = ItemType::find_by_type(&self.inner.pool, type_name).await?;
         if let Some(db_type) = db_type {
             let def = self.definition_from_row(&db_type);

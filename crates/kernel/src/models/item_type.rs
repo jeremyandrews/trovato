@@ -60,9 +60,14 @@ impl ItemType {
     }
 
     /// List all content types.
+    ///
+    /// `settings` has no `NOT NULL`, and one NULL (a hand edit) would fail the
+    /// whole list, so every reload of the content type registry, which is then
+    /// the only thing that drops a type deleted elsewhere (B332). The kernel
+    /// never writes NULL; read one as the empty object.
     pub async fn list(pool: &PgPool) -> Result<Vec<Self>> {
         let types = sqlx::query_as::<_, ItemType>(
-            "SELECT type as type_name, label, description, has_title, title_label, plugin, settings FROM item_type ORDER BY label"
+            "SELECT type as type_name, label, description, has_title, title_label, plugin, COALESCE(settings, '{}'::jsonb) AS settings FROM item_type ORDER BY label"
         )
         .fetch_all(pool)
         .await
