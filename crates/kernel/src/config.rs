@@ -1975,9 +1975,17 @@ mod upload_ceiling_tests {
     #[test]
     fn above_a_gibibyte_or_not_a_size_stops_startup_with_a_message() {
         let message = ceiling(Some("2 GiB")).unwrap_err().to_string();
-        assert!(message.contains("UPLOAD_MAX_FILE_SIZE") && message.contains("1 GiB"), "{message}");
+        assert!(
+            message.contains("UPLOAD_MAX_FILE_SIZE") && message.contains("1 GiB"),
+            "{message}"
+        );
         assert!(ceiling(Some("1025 MiB")).is_err());
-        assert!(ceiling(Some("lots")).unwrap_err().to_string().contains("UPLOAD_MAX_FILE_SIZE"));
+        assert!(
+            ceiling(Some("lots"))
+                .unwrap_err()
+                .to_string()
+                .contains("UPLOAD_MAX_FILE_SIZE")
+        );
         assert!(ceiling(Some("0")).is_err());
     }
 }

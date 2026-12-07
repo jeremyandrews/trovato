@@ -1060,9 +1060,9 @@ async fn read_raw_multipart(
                     return Err(error_response(
                         StatusCode::PAYLOAD_TOO_LARGE,
                         &format!(
-                        "Request body too large (max {})",
-                        crate::file::format_size(ceiling)
-                    ),
+                            "Request body too large (max {})",
+                            crate::file::format_size(ceiling)
+                        ),
                     ));
                 }
                 Err(_) => {

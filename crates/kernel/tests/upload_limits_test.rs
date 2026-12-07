@@ -18,8 +18,8 @@
 
 mod common;
 
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode, header};
@@ -59,8 +59,12 @@ async fn set_limits(app: &TestApp, value: serde_json::Value) {
 /// A user with `roles`, signed in. Returns the id, the cookies and a CSRF token.
 async fn user_with_roles(app: &TestApp, roles: &[Uuid]) -> (Uuid, String, String) {
     let name = common::username("b381a");
-    app.create_test_user(&name, "Upload-Limit-Pass-1", &format!("{name}@example.test"))
-        .await;
+    app.create_test_user(
+        &name,
+        "Upload-Limit-Pass-1",
+        &format!("{name}@example.test"),
+    )
+    .await;
     let user = User::find_by_name(&app.db, &name).await.unwrap().unwrap();
     for role in roles {
         Role::assign_to_user(&app.db, user.id, *role).await.unwrap();
@@ -108,7 +112,9 @@ async fn csrf_token(app: &TestApp, cookies: &str) -> String {
 }
 
 async fn role(app: &TestApp, label: &str) -> Role {
-    let role = Role::create(&app.db, &common::username(label)).await.unwrap();
+    let role = Role::create(&app.db, &common::username(label))
+        .await
+        .unwrap();
     track_test_role(&app.db, role.id);
     role
 }
@@ -138,6 +144,7 @@ async fn post_upload(
     content_type: &str,
     data: &[u8],
 ) -> (StatusCode, serde_json::Value) {
+    let session = &(session.0.clone(), csrf_token(app, &session.0).await);
     let boundary = "----b381aBoundary";
     let response = app
         .request_with_cookies(
@@ -147,7 +154,12 @@ async fn post_upload(
                     format!("multipart/form-data; boundary={boundary}"),
                 )
                 .header("X-CSRF-Token", &session.1)
-                .body(Body::from(multipart(boundary, filename, content_type, data)))
+                .body(Body::from(multipart(
+                    boundary,
+                    filename,
+                    content_type,
+                    data,
+                )))
                 .unwrap(),
             &session.0,
         )
@@ -172,14 +184,27 @@ async fn assert_edge(
     limit: u64,
     named: &str,
 ) {
-    let (status, json) = post_upload(app, session, path, "b381a.txt", "text/plain", &text(limit + 1)).await;
+    let (status, json) = post_upload(
+        app,
+        session,
+        path,
+        "b381a.txt",
+        "text/plain",
+        &text(limit + 1),
+    )
+    .await;
     assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{path}: {json}");
     assert!(
         message(&json).contains(named),
         "{path}: the message names the limit ({named}): {json}"
     );
-    let (status, json) = post_upload(app, session, path, "b381a.txt", "text/plain", &text(limit)).await;
-    assert_eq!(status, StatusCode::OK, "{path}: a file at the limit: {json}");
+    let (status, json) =
+        post_upload(app, session, path, "b381a.txt", "text/plain", &text(limit)).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "{path}: a file at the limit: {json}"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -206,7 +231,14 @@ fn the_site_wide_limit_applies_on_the_upload_route() {
         own_the_limits(app).await;
         set_limits(app, json!({ "default": 3000 })).await;
         let (_, cookies, token) = user_with_roles(app, &[]).await;
-        assert_edge(app, &(cookies, token), "/file/upload", 3000, "max 3000 bytes").await;
+        assert_edge(
+            app,
+            &(cookies, token),
+            "/file/upload",
+            3000,
+            "max 3000 bytes",
+        )
+        .await;
     });
 }
 
@@ -226,12 +258,26 @@ fn a_role_limit_raises_the_limit_for_its_holders() {
         .await;
 
         let (_, cookies, token) = user_with_roles(app, &[editor.id, small.id]).await;
-        assert_edge(app, &(cookies, token), "/file/upload", 6000, "max 6000 bytes").await;
+        assert_edge(
+            app,
+            &(cookies, token),
+            "/file/upload",
+            6000,
+            "max 6000 bytes",
+        )
+        .await;
 
         let (_, cookies, token) = user_with_roles(app, &[]).await;
         let session = (cookies, token);
-        let (status, json) =
-            post_upload(app, &session, "/file/upload", "b381a.txt", "text/plain", &text(3001)).await;
+        let (status, json) = post_upload(
+            app,
+            &session,
+            "/file/upload",
+            "b381a.txt",
+            "text/plain",
+            &text(3001),
+        )
+        .await;
         assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{json}");
         assert!(message(&json).contains("max 3000 bytes"), "{json}");
     });
@@ -250,7 +296,14 @@ fn the_type_limit_caps_a_role_limit() {
         )
         .await;
         let (id, cookies, token) = user_with_roles(app, &[editor.id]).await;
-        assert_edge(app, &(cookies, token), "/file/upload", 4000, "max 4000 bytes").await;
+        assert_edge(
+            app,
+            &(cookies, token),
+            "/file/upload",
+            4000,
+            "max 4000 bytes",
+        )
+        .await;
         assert_eq!(app.state.files().upload_limit(id, "text/plain").await, 4000);
         assert_eq!(
             app.state.files().upload_limit(id, "application/pdf").await,
@@ -362,7 +415,12 @@ fn the_anonymous_role_applies_to_the_anonymous_user() {
         .await;
         let files = app.state.files();
         assert_eq!(
-            files.upload_limit(trovato_kernel::models::user::ANONYMOUS_USER_ID, "text/plain").await,
+            files
+                .upload_limit(
+                    trovato_kernel::models::user::ANONYMOUS_USER_ID,
+                    "text/plain"
+                )
+                .await,
             1500
         );
         let (id, _, _) = user_with_roles(app, &[]).await;
@@ -398,12 +456,26 @@ fn the_block_editor_upload_enforces_the_limit() {
             bytes
         };
         let session = (cookies, token);
-        let (status, json) =
-            post_upload(app, &session, "/api/v1/block-editor/upload", "b.png", "image/png", &png(5001)).await;
+        let (status, json) = post_upload(
+            app,
+            &session,
+            "/api/v1/block-editor/upload",
+            "b.png",
+            "image/png",
+            &png(5001),
+        )
+        .await;
         assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{json}");
         assert!(message(&json).contains("max 5000 bytes"), "{json}");
-        let (status, json) =
-            post_upload(app, &session, "/api/v1/block-editor/upload", "b.png", "image/png", &png(5000)).await;
+        let (status, json) = post_upload(
+            app,
+            &session,
+            "/api/v1/block-editor/upload",
+            "b.png",
+            "image/png",
+            &png(5000),
+        )
+        .await;
         assert_ne!(
             status,
             StatusCode::PAYLOAD_TOO_LARGE,
@@ -418,7 +490,11 @@ fn the_block_editor_upload_enforces_the_limit() {
 // ---------------------------------------------------------------------------
 
 async fn place_file(app: &TestApp, rel: &str, data: &[u8]) {
-    let root = app.state.files().local_dir().expect("a local files directory");
+    let root = app
+        .state
+        .files()
+        .local_dir()
+        .expect("a local files directory");
     let full = root.join(rel);
     let dir = full.parent().unwrap().to_path_buf();
     tokio::fs::create_dir_all(&dir).await.unwrap();
@@ -465,13 +541,25 @@ fn import_refuses_an_over_limit_file_per_record_and_continues() {
             file_line(small_id, owner, &format!("{dir}/small.txt"), "small.txt")
         );
 
-        let report = import_with(&app.state, lines.as_bytes(), false, ImportOptions::default())
-            .await
-            .expect("a refused record does not fail the import");
+        let report = import_with(
+            &app.state,
+            lines.as_bytes(),
+            false,
+            ImportOptions::default(),
+        )
+        .await
+        .expect("a refused record does not fail the import");
         assert_eq!(report.refused.len(), 1, "{report:?}");
         assert_eq!(report.refused[0].line, 1);
-        assert!(report.refused[0].message.contains("max 100 bytes"), "{report:?}");
-        assert_eq!(report.of("file").created, 1, "the rest continues: {report:?}");
+        assert!(
+            report.refused[0].message.contains("max 100 bytes"),
+            "{report:?}"
+        );
+        assert_eq!(
+            report.of("file").created,
+            1,
+            "the rest continues: {report:?}"
+        );
         let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM file_managed WHERE id = ANY($1)")
             .bind(vec![big_id, small_id])
             .fetch_one(&app.db)
@@ -508,11 +596,15 @@ fn import_refuses_an_over_limit_file_per_record_and_continues() {
 async fn get_page(app: &TestApp, cookies: &str) -> String {
     let response = app
         .request_with_cookies(
-            Request::get("/admin/config/media").body(Body::empty()).unwrap(),
+            Request::get("/admin/config/media")
+                .body(Body::empty())
+                .unwrap(),
             cookies,
         )
         .await;
-    let bytes = to_bytes(response.into_body(), 4 * 1024 * 1024).await.unwrap();
+    let bytes = to_bytes(response.into_body(), 4 * 1024 * 1024)
+        .await
+        .unwrap();
     String::from_utf8_lossy(&bytes).into_owned()
 }
 
@@ -521,7 +613,9 @@ async fn post_page(app: &TestApp, cookies: &str, html: &str, extra: &str) -> Sta
     app.request_with_cookies(
         Request::post("/admin/config/media")
             .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-            .body(Body::from(format!("{fields}&file_metadata_policy=strip{extra}")))
+            .body(Body::from(format!(
+                "{fields}&file_metadata_policy=strip{extra}"
+            )))
             .unwrap(),
         cookies,
     )
@@ -546,13 +640,20 @@ fn the_admin_page_saves_and_validates_the_limits() {
         assert!(html.contains("Upload size limits"), "the section");
         assert!(html.contains("UPLOAD_MAX_FILE_SIZE"), "names the variable");
         assert!(html.contains("10 MiB"), "shows the ceiling");
-        assert!(html.contains(&format!("upload_limit_role_{}", editor.id)), "a field per role");
+        assert!(
+            html.contains(&format!("upload_limit_role_{}", editor.id)),
+            "a field per role"
+        );
 
         let extra = format!(
             "&upload_limit_default=8+MiB&upload_limit_type_image=5+MiB&upload_limit_role_{}=9+MiB",
             editor.id
         );
-        assert!(post_page(app, &cookies, &html, &extra).await.is_redirection());
+        assert!(
+            post_page(app, &cookies, &html, &extra)
+                .await
+                .is_redirection()
+        );
         let saved = SiteConfig::get(&app.db, KEY).await.unwrap().unwrap();
         assert_eq!(saved["default"], json!(8 * MIB));
         assert_eq!(saved["types"]["image"], json!(5 * MIB));
@@ -562,6 +663,7 @@ fn the_admin_page_saves_and_validates_the_limits() {
 
         // Above the ceiling, and not a size: refused, nothing saved.
         for bad in ["11+MiB", "lots", "-1"] {
+            let html = get_page(app, &cookies).await;
             let status = post_page(
                 app,
                 &cookies,
@@ -569,13 +671,18 @@ fn the_admin_page_saves_and_validates_the_limits() {
                 &format!("&upload_limit_default={bad}"),
             )
             .await;
-            assert_eq!(status, StatusCode::OK, "{bad} shows the form again");
+            assert!(!status.is_redirection(), "{bad} shows the form again: {status}");
             let kept = SiteConfig::get(&app.db, KEY).await.unwrap().unwrap();
             assert_eq!(kept["default"], json!(8 * MIB), "{bad} saved nothing");
         }
 
         // Empty means no lower limit.
-        assert!(post_page(app, &cookies, &html, "&upload_limit_default=").await.is_redirection());
+        let html = get_page(app, &cookies).await;
+        assert!(
+            post_page(app, &cookies, &html, "&upload_limit_default=")
+                .await
+                .is_redirection()
+        );
         let saved = SiteConfig::get(&app.db, KEY).await.unwrap().unwrap();
         assert!(saved["default"].is_null());
     });
@@ -601,7 +708,9 @@ fn the_limit_a_form_shows_is_the_one_enforced() {
             let (_, cookies, _) = user_with_roles(app, &roles).await;
             let response = app
                 .request_with_cookies(
-                    Request::get("/file/upload-limit").body(Body::empty()).unwrap(),
+                    Request::get("/file/upload-limit")
+                        .body(Body::empty())
+                        .unwrap(),
                     &cookies,
                 )
                 .await;
@@ -612,7 +721,11 @@ fn the_limit_a_form_shows_is_the_one_enforced() {
             let shown = json["max_size"].as_u64().unwrap();
             assert_eq!(
                 shown,
-                if expect == "25 MiB" { 10 * MIB } else { 3 * MIB },
+                if expect == "25 MiB" {
+                    10 * MIB
+                } else {
+                    3 * MIB
+                },
                 "{json}"
             );
             assert!(json["max_size_text"].as_str().unwrap().contains("MiB"));

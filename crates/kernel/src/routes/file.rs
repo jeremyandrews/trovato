@@ -14,8 +14,8 @@ use uuid::Uuid;
 
 use crate::content::FileAccess;
 use crate::file::{
-    FileStream, UploadRejected, UploadResult, format_size,
-    is_range_not_satisfiable, mime_for_filename, parse_range_header, resolve_mime_type,
+    FileStream, UploadRejected, UploadResult, format_size, is_range_not_satisfiable,
+    mime_for_filename, parse_range_header, resolve_mime_type,
 };
 use crate::state::AppState;
 
@@ -86,12 +86,13 @@ async fn upload_file(
     }
 
     // Read the first `file` part.
-    let (filename, content_type, data) = match read_upload_part(&mut multipart, &["file"], state.files().upload_ceiling()).await {
-        Ok(part) => part,
-        Err((status, message)) => {
-            return crate::error::AppError::with_status(status, message).into_response();
-        }
-    };
+    let (filename, content_type, data) =
+        match read_upload_part(&mut multipart, &["file"], state.files().upload_ceiling()).await {
+            Ok(part) => part,
+            Err((status, message)) => {
+                return crate::error::AppError::with_status(status, message).into_response();
+            }
+        };
 
     // Validate we got a file
     let Some(filename) = filename else {
@@ -491,17 +492,22 @@ async fn block_editor_upload(
         return refusal.into_response();
     }
 
-    let (filename, content_type, data) =
-        match read_upload_part(&mut multipart, &["image", "file"], state.files().upload_ceiling()).await {
-            Ok(part) => part,
-            Err((status, message)) => {
-                return (
-                    status,
-                    Json(serde_json::json!({ "success": 0, "message": message })),
-                )
-                    .into_response();
-            }
-        };
+    let (filename, content_type, data) = match read_upload_part(
+        &mut multipart,
+        &["image", "file"],
+        state.files().upload_ceiling(),
+    )
+    .await
+    {
+        Ok(part) => part,
+        Err((status, message)) => {
+            return (
+                status,
+                Json(serde_json::json!({ "success": 0, "message": message })),
+            )
+                .into_response();
+        }
+    };
 
     let Some(filename) = filename else {
         return (

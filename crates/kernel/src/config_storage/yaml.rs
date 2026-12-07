@@ -826,8 +826,7 @@ pub async fn import_config_with_env(
         .unwrap_or_default();
     let mut seen = HashSet::new();
     table_names.retain(|t| seen.insert(t.clone()));
-    let mut parsed =
-        read_and_validate_files_within(
+    let mut parsed = read_and_validate_files_within(
         dir,
         &table_names,
         &mut result.warnings,

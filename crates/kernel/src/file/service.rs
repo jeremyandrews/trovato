@@ -423,7 +423,11 @@ impl FileService {
 
     /// [`Self::upload_limit`], with a failure to read the limits as an error.
     pub async fn try_upload_limit(&self, owner_id: Uuid, mime: &str) -> Result<u64> {
-        let mut conn = self.pool.acquire().await.context("no database connection")?;
+        let mut conn = self
+            .pool
+            .acquire()
+            .await
+            .context("no database connection")?;
         self.upload_limit_in(&mut conn, owner_id, mime).await
     }
 
@@ -442,7 +446,11 @@ impl FileService {
     /// What `owner_id` may upload, for a form to show: the limit that applies
     /// to a file of any type, and the lower ones of the types a limit caps.
     pub async fn upload_limit_summary(&self, owner_id: Uuid) -> Result<UploadLimitSummary> {
-        let mut conn = self.pool.acquire().await.context("no database connection")?;
+        let mut conn = self
+            .pool
+            .acquire()
+            .await
+            .context("no database connection")?;
         let (limits, roles) = self.limits_and_roles(&mut conn, owner_id).await?;
         let max = limits.limit_for(&roles, None, self.upload_ceiling);
         let by_mime = MIME_TYPE_GROUPS

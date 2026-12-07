@@ -1797,10 +1797,11 @@ impl ConfigStorage for DirectConfigStorage {
     }
 
     fn upload_ceiling(&self) -> u64 {
-        self.files.as_ref().map_or(
-            crate::file::DEFAULT_UPLOAD_MAX_FILE_SIZE,
-            |files| files.upload_ceiling(),
-        )
+        self.files
+            .as_ref()
+            .map_or(crate::file::DEFAULT_UPLOAD_MAX_FILE_SIZE, |files| {
+                files.upload_ceiling()
+            })
     }
 }
 

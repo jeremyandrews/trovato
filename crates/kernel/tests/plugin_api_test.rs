@@ -1448,7 +1448,7 @@ fn saving_an_item_through_the_plugin_promotes_the_uploaded_file() {
     });
 }
 
-/// **The kernel's existing refusal, unchanged.** A file over `MAX_FILE_SIZE` is
+/// **The kernel's existing refusal, unchanged.** A file over the upload limit is
 /// a 413 naming the limit; a disallowed type is a 415 — `FileService`'s own
 /// checks, reached through the plugin route exactly as `/file/upload` reaches
 /// them. No second storage path means no second set of rules either.
@@ -1687,12 +1687,18 @@ fn a_plugin_upload_route_enforces_the_uploaders_limit() {
         use trovato_kernel::models::{Role, SiteConfig, User};
         let app = app();
         let name = "b381a_plugin_up";
-        app.create_test_user(name, "correct-horse-battery-staple", "b381a_plugin_up@test.local")
-            .await;
+        app.create_test_user(
+            name,
+            "correct-horse-battery-staple",
+            "b381a_plugin_up@test.local",
+        )
+        .await;
         let user = User::find_by_name(&app.db, name).await.unwrap().unwrap();
         let role = Role::create(&app.db, "b381a_plugin_role").await.unwrap();
         common::track_test_role(&app.db, role.id);
-        Role::assign_to_user(&app.db, user.id, role.id).await.unwrap();
+        Role::assign_to_user(&app.db, user.id, role.id)
+            .await
+            .unwrap();
         let previous = SiteConfig::get(&app.db, "upload_limits").await.unwrap();
         let db = app.db.clone();
         let uid = user.id;
@@ -1723,7 +1729,14 @@ fn a_plugin_upload_route_enforces_the_uploaders_limit() {
 
         let token = csrf_token(app, &cookies).await;
         let (status, body) = post_upload(
-            app, &cookies, "/tpa/upload/echo", &token, "x.txt", "text/plain", &vec![b'a'; 3001], &[],
+            app,
+            &cookies,
+            "/tpa/upload/echo",
+            &token,
+            "x.txt",
+            "text/plain",
+            &vec![b'a'; 3001],
+            &[],
         )
         .await;
         assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{body}");
@@ -1731,7 +1744,14 @@ fn a_plugin_upload_route_enforces_the_uploaders_limit() {
 
         let token = csrf_token(app, &cookies).await;
         let (status, body) = post_upload(
-            app, &cookies, "/tpa/upload/echo", &token, "x.txt", "text/plain", &vec![b'a'; 3000], &[],
+            app,
+            &cookies,
+            "/tpa/upload/echo",
+            &token,
+            "x.txt",
+            "text/plain",
+            &vec![b'a'; 3000],
+            &[],
         )
         .await;
         assert_eq!(status, StatusCode::OK, "a file at the limit: {body}");

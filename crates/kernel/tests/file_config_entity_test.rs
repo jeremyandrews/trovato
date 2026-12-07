@@ -23,7 +23,7 @@ use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode, header};
 use common::{TestApp, run_test, shared_app};
 use trovato_kernel::config_storage::yaml::{ConfigImportFailed, export_config, import_config};
-use trovato_kernel::file::{FileStatus, MAX_FILE_SIZE};
+use trovato_kernel::file::{DEFAULT_UPLOAD_MAX_FILE_SIZE, FileStatus};
 use uuid::Uuid;
 
 /// A minimal PDF: what `infer` recognizes as `application/pdf`.
@@ -333,11 +333,11 @@ fn an_oversized_disallowed_or_mislabelled_file_is_refused() {
         let app = shared_app().await;
         app.ensure_conference_type().await;
 
-        // Bytes over MAX_FILE_SIZE.
+        // Bytes over the ceiling (the shared app runs with the default one).
         let set = SetDir::new("big");
         let id = Uuid::now_v7();
         let mut big = PDF.to_vec();
-        big.resize(MAX_FILE_SIZE + 1, b' ');
+        big.resize(DEFAULT_UPLOAD_MAX_FILE_SIZE as usize + 1, b' ');
         set.write("files/big.pdf", &big);
         set.write(
             &format!("file.{id}.yml"),

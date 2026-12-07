@@ -58,9 +58,11 @@ pub fn parse_size(text: &str) -> Result<u64, String> {
         .find(|c: char| !c.is_ascii_digit())
         .unwrap_or(text.len());
     let (digits, suffix) = text.split_at(split);
-    let number: u64 = digits
-        .parse()
-        .map_err(|_| format!("'{text}' is not a size: use bytes, or a number with KiB, MiB or GiB, such as 25 MiB"))?;
+    let number: u64 = digits.parse().map_err(|_| {
+        format!(
+            "'{text}' is not a size: use bytes, or a number with KiB, MiB or GiB, such as 25 MiB"
+        )
+    })?;
     let unit: u64 = match suffix.trim().to_ascii_lowercase().as_str() {
         "" | "b" | "bytes" => 1,
         "kib" => 1024,
@@ -185,7 +187,16 @@ mod tests {
         assert_eq!(parse_size("1GiB"), Ok(1024 * 1024 * 1024));
         assert_eq!(parse_size("512 KiB"), Ok(512 * 1024));
         assert_eq!(parse_size("2000"), Ok(2000));
-        for bad in ["", "lots", "-1", "1.5 MiB", "5 MB", "0", "0 MiB", "99999999999999 GiB"] {
+        for bad in [
+            "",
+            "lots",
+            "-1",
+            "1.5 MiB",
+            "5 MB",
+            "0",
+            "0 MiB",
+            "99999999999999 GiB",
+        ] {
             assert!(parse_size(bad).is_err(), "{bad}");
         }
         assert_eq!(format_size(25 * 1024 * 1024), "25 MiB");
@@ -200,7 +211,10 @@ mod tests {
     #[test]
     fn nothing_set_is_the_ceiling() {
         let limits = UploadLimits::default();
-        assert_eq!(limits.limit_for(&names(&["editor"]), Some("image"), 100), 100);
+        assert_eq!(
+            limits.limit_for(&names(&["editor"]), Some("image"), 100),
+            100
+        );
         assert_eq!(UploadLimits::from_value(&json!(null)), limits);
     }
 
@@ -209,7 +223,10 @@ mod tests {
         let limits = UploadLimits::from_value(
             &json!({ "default": 50, "roles": { "editor": 80, "small": 10, "unset": null } }),
         );
-        assert_eq!(limits.limit_for(&names(&["editor", "small"]), None, 100), 80);
+        assert_eq!(
+            limits.limit_for(&names(&["editor", "small"]), None, 100),
+            80
+        );
         assert_eq!(limits.limit_for(&names(&["small"]), None, 100), 10);
         assert_eq!(limits.limit_for(&names(&["unset"]), None, 100), 50);
         assert_eq!(limits.limit_for(&names(&[]), None, 100), 50);
@@ -221,7 +238,10 @@ mod tests {
             &json!({ "default": 50, "types": { "text": 30 }, "roles": { "editor": 80 } }),
         );
         assert_eq!(limits.limit_for(&names(&["editor"]), Some("text"), 100), 30);
-        assert_eq!(limits.limit_for(&names(&["editor"]), Some("image"), 100), 80);
+        assert_eq!(
+            limits.limit_for(&names(&["editor"]), Some("image"), 100),
+            80
+        );
         assert_eq!(limits.limit_for(&names(&["editor"]), Some("image"), 60), 60);
         assert_eq!(limits.limit_for(&names(&["editor"]), Some("text"), 20), 20);
     }

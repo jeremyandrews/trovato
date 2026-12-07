@@ -1036,11 +1036,11 @@ struct MediaValues {
     /// The limit of each file type group as typed, by group.
     type_limits: std::collections::BTreeMap<String, String>,
     /// Every role with its limit as typed: `(id, name, text)`.
-    role_limits: Vec<(Uuid, String, String)>,
+    role_limits: Vec<(uuid::Uuid, String, String)>,
 }
 
 /// The name of the form field for a role's limit.
-fn role_limit_field(id: Uuid) -> String {
+fn role_limit_field(id: uuid::Uuid) -> String {
     format!("upload_limit_role_{id}")
 }
 
@@ -1301,19 +1301,18 @@ async fn render_media(
 ) -> Response {
     let viewer = super::helpers::user_context_for(state, user).await;
     let text = AdminText::for_page(state, &viewer, MEDIA_PATH).await;
-    let form_html =
-        match admin_form::render(
-            state,
-            session,
-            user,
-            media_form(&text, values, state.files().upload_ceiling()),
-            errors,
-        )
-        .await
-        {
-            Ok(html) => html,
-            Err(response) => return response,
-        };
+    let form_html = match admin_form::render(
+        state,
+        session,
+        user,
+        media_form(&text, values, state.files().upload_ceiling()),
+        errors,
+    )
+    .await
+    {
+        Ok(html) => html,
+        Err(response) => return response,
+    };
     let mut context = tera::Context::new();
     context.insert("media_form", &form_html);
     context.insert("path", MEDIA_PATH);
