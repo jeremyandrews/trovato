@@ -125,3 +125,64 @@ Error: line 1: Body: you may not use the full_html_legacy text format. (nothing 
 ```
 
 Fix the port (or the old data), and run it again.
+
+### Groups
+
+A club, its members and the articles it holds import as a group type, a group,
+memberships and relationships. The group is an `item` record of the group
+type; the type's item type must exist first. The user and the article come
+from earlier lines (or are stored already):
+
+```json
+{"type":"grouptype","machine_name":"club","label":"Club","visibility":"private","join_policy":"invite","max_members":50,"content_types":[{"item_type":"article","cardinality":1}],"roles":[{"name":"member","label":"Member","scope":"insider","site_roles":["authenticated user"],"permissions":["view group","view content"]},{"name":"organizer","label":"Organizer","scope":"individual","admin":true}]}
+{"type":"item","id":"0192f0a0-0000-7000-8000-000000000601","item_type":"club","title":"Chess club","author_id":"0192f0a0-0000-7000-8000-000000000001","created":"2018-09-01T08:00:00Z","changed":"2018-09-01T08:00:00Z"}
+{"type":"membership","id":"0192f0a0-0000-7000-8000-000000000611","group_id":"0192f0a0-0000-7000-8000-000000000601","user_id":"0192f0a0-0000-7000-8000-000000000001","roles":["organizer"],"created":"2018-09-01T08:00:00Z"}
+{"type":"membership","id":"0192f0a0-0000-7000-8000-000000000612","group_id":"0192f0a0-0000-7000-8000-000000000601","user_id":"0192f0a0-0000-7000-8000-000000000002","state":"pending","created":"2019-02-10T12:00:00Z"}
+{"type":"invitation","id":"0192f0a0-0000-7000-8000-000000000613","group_id":"0192f0a0-0000-7000-8000-000000000601","user_id":"0192f0a0-0000-7000-8000-000000000003","created":"2021-06-01T09:00:00Z","expires":"2031-06-01T09:00:00Z"}
+{"type":"relationship","id":"0192f0a0-0000-7000-8000-000000000621","group_id":"0192f0a0-0000-7000-8000-000000000601","item_id":"0192f0a0-0000-7000-8000-000000000101","created":"2019-03-04T09:00:00Z"}
+```
+
+An active membership past `max_members`, or an item in more groups of a type
+than its `cardinality` allows, is refused with its line number like any other
+bad record; nothing is dropped quietly. Each group's member and content counts
+are recounted from the rows, so the group's page is right at once. The full
+format is `docs/design/import.md` ("Groups").
+
+A Trovato site with groups writes the same records:
+
+```
+trovato export groups --output groups.ndjson
+trovato import groups.ndjson
+```
+
+The export holds group types, groups, memberships with their roles, open
+invitations and content relationships. Users, content types and the items
+placed in groups move by their own records.
+
+## Migrating from Drupal Group or Organic Groups
+
+A reader that writes these records from a Drupal database is separate work; this
+table is what it maps, and what a port written by hand maps today.
+
+| Drupal | Trovato record or setting |
+|---|---|
+| Group type (Group module), or an Organic Groups group content type | `grouptype`; the same machine name for its item type |
+| Group entity (Group), or a node that is an OG group | `item` of that type, with its own id, author and dates |
+| Group visibility, OG "private" group | `visibility`: `private` hides the group and its content from outsiders |
+| Group membership entity, OG membership | `membership`, with `created` from the membership's created time |
+| Membership role (Group), OG role | `roles` on the membership, each an `individual` role of the type |
+| Outsider and insider roles (Group) | `roles` of the type with scope `outsider` and `insider`, mapped from site roles in `site_roles` |
+| Pending OG membership state | `membership` with `state` `pending` |
+| Blocked OG membership | not carried: leave the row out, or import the user without a membership |
+| Group invitation (Group Invite) | `invitation`, with `expires` from its expiry and `invited_by` |
+| Group content (a plugin's relationship entity), OG audience field | `relationship`, one per item and group |
+| Group content plugin cardinality | `cardinality` of the `content_types` entry |
+| Group member limit (a contrib module) | `max_members` |
+| Join method (open, by request, invite only) | `join_policy`: `open`, `request`, `invite`, `closed` |
+| Group permissions | `permissions` of a group role, from the list in `docs/groups.md` |
+| Group path and pathauto pattern | `alias` records for each group, and `path_key` for the type |
+
+Drupal states with no Trovato equivalent (a blocked OG membership, a group
+content plugin for a type the site does not carry over) are the port's to drop
+or to map by hand; the importer refuses a relationship to an item type the
+group type does not list rather than guessing.

@@ -34,7 +34,8 @@ and `trovato <command> --help` print the same, from the binary.
 | `trovato stage list` / `review <stage> [--json] [--overwrite <entity>]... [--cancel-on-conflict]` | List the stages; show what publishing one would change, and the fingerprint to publish it. |
 | `trovato stage publish <stage> --fingerprint <hex> [--overwrite <entity>]... [--cancel-on-conflict] [--json]` | Publish a stage exactly as reviewed; refused, with the new review, if anything changed since. |
 | `trovato stage discard <stage> <entity>` / `publishes <stage> [--id <record>]` | Remove one entry from a stage, never touching Live; read the stage's publish records. |
-| `trovato import <file> [--dry-run] [--in-process] [--blog <name>] [--skip-upload-limits]` | Import content from another site (users, items and their revisions, comments, aliases, redirects, tiles), keeping each record's id and dates; inside the running server when there is one. |
+| `trovato import <file> [--dry-run] [--in-process] [--blog <name>] [--skip-upload-limits]` | Import content from another site (users, items and their revisions, comments, aliases, redirects, tiles, groups), keeping each record's id and dates; inside the running server when there is one. |
+| `trovato export groups [--output <file>]` | Write the site's groups (types, groups, memberships with roles, open invitations, content relationships) as import records. |
 | `trovato generate --items <N> --admin-password <PASSWORD>` | Write a deterministic test site of a given size (for performance tests and benchmarks). |
 | `trovato files migrate-to-s3 [--from <dir>] [--parallel <n>]` | Copy every uploaded file into the S3 bucket `FILE_STORAGE=s3` names, checked by SHA-256 and resumable. |
 

@@ -44,8 +44,8 @@ output. Every record has:
 
 | Key | Meaning |
 |---|---|
-| `type` | `user`, `file`, `item`, `revision`, `comment`, `alias`, `redirect`, `tile` or `delete`. |
-| `id` | The record's id, a UUID the caller chooses. It is the record's identity: importing the same id again updates that record, never a second one. |
+| `type` | `user`, `file`, `item`, `revision`, `comment`, `alias`, `redirect`, `tile`, `grouptype`, `membership`, `invitation`, `relationship` or `delete`. |
+| `id` | The record's id, a UUID the caller chooses (a `grouptype` has none: its `machine_name` is its identity). It is the record's identity: importing the same id again updates that record, never a second one. |
 
 and the keys of its type below. A key the type does not have is an error
 (a misspelt `chnaged` fails the import rather than being ignored). Dates
@@ -239,6 +239,100 @@ owner, name, type and date, but not move it to another path.
 A ported site should also set `SERVE_UNMANAGED_FILES=false` once every file
 has a `file` record: until then, a copied file with no record yet is served to
 anyone as an unmanaged file (see `docs/design/production-hosting.md`).
+
+### Groups
+
+A site with groups (`docs/groups.md`) imports four more record types, and
+`trovato export groups` writes them. A group itself is an `item` record whose
+`item_type` is a group type, with the fields, dates and revision of any other
+item; the records below add what a group is around that item.
+
+Order, as for every record: a `grouptype` before the groups of that type, the
+groups before the records that name them, and users and content before the
+memberships and relationships that name them.
+
+#### `grouptype`
+
+A group type, identified by its `machine_name`; it has no `id`. Every other key
+is a setting of `docs/groups.md` ("Concepts") and is optional, with the default
+the admin screen gives: `label` (required), `visibility` (`public`, `private`),
+`join_policy` (`open`, `request`, `invite`, `closed`), `creator_membership`,
+`creator_roles`, `content_types` (a list of `{"item_type", "cardinality"}`),
+`max_members`, `invite_expiry_days`, `path_key`, `governs` and `roles` (each
+`{"name", "label", "scope", "site_roles", "admin", "permissions"}` with `scope`
+one of `outsider`, `insider`, `individual`). The type is checked as the admin
+screen checks it: names, permissions, creator roles, cardinality of at least 1,
+no group type listed as content, no content type dropped while items of it are
+still in its groups. The item type of the same name must exist already, so a
+port imports the site's content types (`trovato config import`) first. A stored
+type that differs is changed to what the record says; one that is the same is
+unchanged.
+
+#### `membership`
+
+| Key | Required | Meaning |
+|---|---|---|
+| `id` | yes | The relationship's id. |
+| `group_id` | yes | A group, stored or on an earlier line. |
+| `user_id` | yes | A user, stored or on an earlier line. Never the anonymous user. |
+| `state` | no | `active` (default) or `pending`, a request waiting for approval. |
+| `roles` | no | Individual roles of the group's type; none by default. |
+| `owner_id` | no | Who made it, a user. |
+| `created` | yes | When the user joined. |
+
+A user is in a group once: a second record for the same pair under another `id`
+is refused, naming the relationship that holds it. An `id` keeps its group and
+its user.
+
+#### `invitation`
+
+An invitation still open: a membership in the state `invited`. Keys: `id`,
+`group_id`, `user_id`, `created`, `expires` (when it lapses; the next expiry run
+deletes a lapsed one) and `invited_by` (a user, optional). The export leaves a
+lapsed invitation out.
+
+#### `relationship`
+
+An item placed in a group. Keys: `id`, `group_id`, `item_id`, `owner_id`
+(optional) and `created`. The item must exist, not be a group, and be of a type
+the group's type lists.
+
+#### What is checked
+
+A record that breaks one of these fails the import with its line number and
+nothing is written, as for every record; none is dropped quietly.
+
+- `max_members`: an `active` membership that would take the group past the
+  limit of its type. A `pending` or invited row does not count.
+- `cardinality`: a relationship that would put an item in more groups of one
+  type than the content type allows.
+- A role that is not an individual role of the group's type, a content type the
+  type does not list, a group that is not a group, a user that is not a user.
+
+The join policy is not checked: a migration brings the memberships a site
+already has, whatever the policy it now sets.
+
+#### Counts, caches and reruns
+
+`group_stats` is recounted from the relationship rows of every group a record
+names, so a group's `member_count` and `content_count` are right after the
+import and a rerun repairs a count that drifted. A new group starts with counts
+of zero. Servers drop their copy of the group types and the grants computed from
+them when the import commits. A rerun of the same file reports every record
+unchanged. No plugin tap fires and no invitation or approval mail is sent.
+
+Groups, memberships and relationships have no `delete` record: remove them on
+the group's own screens, or delete the group.
+
+#### Export
+
+`trovato export groups [--output <file>]` writes these records, in this order:
+every group type, every group (as `item` records), every membership, every
+open invitation and every content relationship, with the ids and dates stored.
+It writes nothing else, so users, content types and the items placed in groups
+move by their own records. Importing the file into a site that has those, and
+none of the groups, reproduces every group, membership, role and relationship;
+importing it again changes nothing.
 
 ## Upsert by id
 

@@ -15,7 +15,9 @@
 
 mod alias;
 mod comment;
+mod export;
 mod file;
+mod group;
 mod item;
 pub mod job;
 mod record;
@@ -34,6 +36,7 @@ use crate::cache::generation::CacheKind;
 use crate::state::AppState;
 use crate::tap::UserContext;
 
+pub use export::export_groups;
 pub use record::RECORD_TYPES;
 use record::Record;
 
@@ -210,6 +213,11 @@ pub(crate) struct Run<'a> {
     pub(crate) skip_upload_limits: bool,
     /// Warnings the records raised, for the report.
     pub(crate) warnings: Vec<String>,
+    /// Group types a group record wrote or whose groups it touched: their
+    /// cached grants are dropped once the transaction has committed.
+    pub(crate) group_types: HashSet<String>,
+    /// Users whose memberships a group record wrote, for the same.
+    pub(crate) group_users: HashSet<Uuid>,
 }
 
 /// What became of one record.
@@ -297,6 +305,8 @@ pub(crate) async fn import_from<R: BufRead>(
         users_to_revoke_sessions: Vec::new(),
         skip_upload_limits: options.skip_upload_limits,
         warnings: Vec::new(),
+        group_types: HashSet::new(),
+        group_users: HashSet::new(),
     };
     let mut report = ImportReport {
         dry_run,
@@ -407,6 +417,23 @@ pub(crate) async fn import_from<R: BufRead>(
         .commit()
         .await
         .context("failed to commit the import")?;
+
+    // This server's copy of the group types, and every cached grant computed
+    // from what the run changed. Other servers drop theirs on the cache bump
+    // below (`CacheKind::GroupTypes`).
+    if !run.group_types.is_empty() {
+        let rules = state.items().group_rules();
+        if let Err(e) = rules.reload().await {
+            warn!(error = %format!("{e:#}"), "import: failed to reload the group types");
+            rules.clear();
+        }
+        for name in &run.group_types {
+            rules.forget_type(name).await;
+        }
+        for user in &run.group_users {
+            rules.forget_user(*user).await;
+        }
+    }
 
     // The `file_managed` rows are gone now, committed; remove the bytes
     // behind them, unless some other row has since claimed the same storage
@@ -534,6 +561,10 @@ async fn apply(run: &mut Run<'_>, record: Record) -> Result<Outcome> {
         Record::User(r) => user::import_user(run, r).await,
         Record::Tile(r) => tile::import_tile(run, r).await,
         Record::File(r) => file::import_file(run, r).await,
+        Record::GroupType(r) => group::import_group_type(run, r).await,
+        Record::Membership(r) => group::import_membership(run, r).await,
+        Record::Invitation(r) => group::import_invitation(run, r).await,
+        Record::Relationship(r) => group::import_relationship(run, r).await,
         Record::Delete(r) => match record::delete_kind(&r.kind)? {
             "item" => item::delete_item(run, r.id).await,
             "comment" => comment::delete_comment(run, r.id).await,
