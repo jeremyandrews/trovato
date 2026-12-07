@@ -564,7 +564,7 @@ async fn answer(
 /// ([`crate::services::reserved_path::is_reserved`]), and kernel routes are
 /// matched before any live route, so no alias shadows one.
 ///
-/// The lookup goes through [`EXACT_ALIASES`]: a request it already answered
+/// The lookup goes through a per server cache of alias answers: a request it already answered
 /// costs one cache read and no query.
 ///
 /// # Errors
