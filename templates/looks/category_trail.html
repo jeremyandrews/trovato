@@ -1,0 +1,2 @@
+{#- `category_trail` look (docs/design/display.md, section 2): the term's hierarchy from the root. Context: `display.values` (prepared by the plan), `display.settings`. -#}
+{%- for value in display.values -%}<span class="look-trail">{% for step in value.trail %}{% if not loop.first %}<span class="look-trail__separator" aria-hidden="true">{{ display.settings.separator }}</span>{% endif %}{% if display.settings.link and step.href %}<a href="{{ step.href }}">{{ step.text }}</a>{% else %}{{ step.text }}{% endif %}{% endfor %}</span>{%- endfor -%}

@@ -12,7 +12,8 @@ use serde::Serialize;
 use serde_json::{Map, Value};
 use uuid::Uuid;
 
-use super::lens::{GroupKind, LabelPosition, Layout};
+use super::behaviour::Behaviour;
+use super::lens::{GroupKind, Join, LabelPosition, Layout};
 
 /// What [`super::plan_display`] returns: one item seen through one lens.
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -23,6 +24,9 @@ pub struct DisplayTree {
     /// with (`lens:<type>.<lens>`), nested lenses included, sorted: a
     /// change to any of them changes what this response shows.
     pub cache_tags: Vec<String>,
+    /// The kernel behaviours its looks and groups need, nested lenses
+    /// included: what the page attaches, each once.
+    pub behaviours: std::collections::BTreeSet<Behaviour>,
 }
 
 /// One item seen through one lens.
@@ -36,6 +40,9 @@ pub struct LensNode {
     pub item_type: String,
     /// The item's title, as a referenced item's linked label shows it.
     pub title: String,
+    /// The item's address: its alias when the page resolved one, else
+    /// `/item/<id>`; empty for an unsaved item.
+    pub url: String,
     /// The lens layout.
     pub layout: Layout,
     /// The layout's regions in drawing order; `stack` has one, `body`.
@@ -152,6 +159,15 @@ pub struct FieldNode {
     /// The values the look draws, prepared from the item and the data
     /// loaded for it, already cut to what the viewer may see.
     pub values: Prepared,
+    /// How several values are joined.
+    pub join: Join,
+    /// The separator a `separator` join puts between values; `None` is the
+    /// look's own.
+    pub separator: Option<String>,
+    /// Whether it draws nothing at all when it has nothing to show.
+    pub hide_empty: bool,
+    /// A class from the look's declared classes.
+    pub class: Option<String>,
     /// The field drawn. Filled by [`super::draw`].
     pub html: String,
 }
@@ -224,6 +240,17 @@ pub enum Prepared {
     Sections {
         /// Each section.
         sections: Vec<Section>,
+    },
+    /// Email addresses (`contact_link` on an Email field).
+    Emails {
+        /// Each address as stored.
+        addresses: Vec<String>,
+    },
+    /// The values a template look draws, one object per value, each
+    /// already formatted ([`super::prepare`]).
+    Values {
+        /// Each value.
+        values: Vec<Value>,
     },
     /// Nothing the look can draw.
     Empty,

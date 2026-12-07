@@ -711,6 +711,10 @@ async fn view_item(
     context.insert("children", &children_html);
     // The planned display tree the `lens/full*` templates walk.
     context.insert("display", &display);
+    context.insert(
+        "display_behaviours",
+        &crate::display::behaviour::scripts(&display.behaviours),
+    );
     context.insert("page_stylesheets", &page_stylesheets);
     // The page's root values (declared defaults when it has no page builder
     // content), for the item and page templates and every tile on the page.

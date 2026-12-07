@@ -1,0 +1,10 @@
+{#- `image` look (docs/design/display.md, section 2): the image (the original file until image sets, or the named image style), linked as asked, with its alt text and caption. Context: `display.values` (prepared by the plan), `display.settings`. -#}
+{%- for value in display.values -%}
+{%- set src = image_style_url(file=value.file, style=display.settings.image_style) -%}
+<figure class="look-image">
+{%- if value.href -%}<a href="{{ value.href }}"{% if value.lightbox %} data-behaviour="lightbox"{% endif %}>{%- endif -%}
+<img src="{{ src }}" alt="{{ value.alt }}" loading="{{ display.settings.loading }}" decoding="async"{% if display.settings.high_priority %} fetchpriority="high"{% endif %}{% if value.file.width %} width="{{ value.file.width }}"{% endif %}{% if value.file.height %} height="{{ value.file.height }}"{% endif %}>
+{%- if value.href -%}</a>{%- endif -%}
+{%- if value.caption -%}<figcaption>{{ value.caption }}</figcaption>{%- endif -%}
+</figure>
+{%- endfor -%}

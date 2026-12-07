@@ -29,14 +29,13 @@ use tower_sessions::Session;
 
 use uuid::Uuid;
 
-use crate::content::FilterPipeline;
 use crate::middleware::language::{ResolvedLanguage, text_direction_for_language};
 use crate::models::stage::LIVE_STAGE_ID;
 use crate::models::{SiteConfig, UrlAlias};
 use crate::state::AppState;
 use crate::tap::UserContext;
 
-use super::helpers::{html_escape, inject_site_context};
+use super::helpers::inject_site_context;
 
 /// How many promoted items the default front page lists.
 const PROMOTED_LISTING_LIMIT: i64 = 10;
@@ -66,9 +65,11 @@ async fn front_page(
     let requested_path = requested.map(|Extension(r)| r.0);
 
     let viewer = super::item::get_user_context(&session, &state).await;
-    let content = render_promoted_listing(&state, &viewer, &active_language).await;
+    let listing = render_promoted_listing(&state, &viewer, &active_language).await;
+    let content = listing.html;
 
     let mut context = tera::Context::new();
+    context.insert("display_behaviours", &listing.scripts);
     insert_language_context(&mut context, &active_language);
     if let Some(ref requested_path) = requested_path {
         context.insert("requested_path", requested_path);
@@ -356,7 +357,15 @@ fn insert_language_context(context: &mut tera::Context, active_language: &str) {
 /// ([`crate::content::ItemService::filter_page_for_view`]), so a viewer
 /// without `access content`, or one a plugin denies an item to, is not shown
 /// it, and a field they may not view is not used for its teaser.
-async fn render_promoted_listing(state: &AppState, viewer: &UserContext, language: &str) -> String {
+///
+/// Each item is drawn through a lens, as the theme's `post_list` asks
+/// (`summary` by default; [`crate::display::post_list`]), with the same
+/// batched loads as every other listing.
+async fn render_promoted_listing(
+    state: &AppState,
+    viewer: &UserContext,
+    language: &str,
+) -> crate::display::post_list::Drawn {
     // A listing of items, same as a gather query's (B303): promoting,
     // demoting or editing any item should purge this page from a CDN, so it
     // carries the `items` tag rather than one `item:<uuid>` tag per row
@@ -377,77 +386,43 @@ async fn render_promoted_listing(state: &AppState, viewer: &UserContext, languag
         .await;
 
     if promoted.is_empty() {
-        return String::new();
+        return crate::display::post_list::Drawn::default();
     }
 
     // Each item's address: its alias when it has one, `/item/{id}`
     // otherwise, one query for the whole listing (never one per item), the
-    // same resolver a gather row and a search result use.
+    // same resolver a gather row and a search result use. Its author's
+    // byline likewise, one lookup for every author.
     let ids: Vec<String> = promoted.iter().map(|item| item.id.to_string()).collect();
     let urls = UrlAlias::canonical_urls_for_ids(state.db(), &ids, &[LIVE_STAGE_ID], language).await;
-    let url_of = |id: Uuid| -> String {
-        urls.get(&id.to_string())
-            .cloned()
-            .unwrap_or_else(|| format!("/item/{id}"))
-    };
+    let author_ids: Vec<Uuid> = promoted.iter().map(|item| item.author_id).collect();
+    let authors = state.users().author_views(&author_ids, viewer).await;
 
-    let mut html = String::from("<div class=\"front-listing\">");
-
-    for item in &promoted {
-        let href = url_of(item.id);
-        html.push_str("<div class=\"blog-teaser\">");
-        html.push_str(&format!(
-            "<h2 class=\"blog-teaser__title\"><a href=\"{}\">{}</a></h2>",
-            href,
-            html_escape(&item.title)
-        ));
-
-        let date = chrono::DateTime::from_timestamp(item.created, 0)
-            .map(|dt| dt.format("%B %-d, %Y").to_string())
-            .unwrap_or_default();
-        if !date.is_empty() {
-            html.push_str(&format!(
-                "<div class=\"blog-teaser__meta\"><time>{date}</time></div>"
-            ));
-        }
-
-        // Render body field summary if available. The field goes by two names
-        // (BL-21), and a promoted blog post carries the one this renderer did
-        // not read, so its teaser came out empty on the front page.
-        if let Some(field) = crate::content::body_field::body_field_name(&item.fields) {
-            let body =
-                crate::content::body_field::field_text(&item.fields, field).unwrap_or_default();
-            html.push_str(&format!(
-                "<div class=\"blog-teaser__summary\">{}</div>",
-                teaser(&body)
-            ));
-        }
-
-        html.push_str(&format!(
-            "<a href=\"{href}\" class=\"blog-teaser__read-more\">Read more &rarr;</a>"
-        ));
-        html.push_str("</div>");
-    }
-
-    html.push_str("</div>");
-    html
-}
-
-/// How many characters of a body a teaser shows.
-const TEASER_CHARS: usize = 200;
-
-/// A body's teaser: its plain text, cut to [`TEASER_CHARS`] characters, then
-/// escaped. Cutting the filtered HTML instead could end inside a tag or an
-/// entity, and left an element open across the rest of the page.
-fn teaser(body: &str) -> String {
-    let text = crate::content::page_meta::plain_text(body);
-    let cut = if text.chars().count() > TEASER_CHARS {
-        let truncated: String = text.chars().take(TEASER_CHARS).collect();
-        format!("{}...", truncated.trim_end())
-    } else {
-        text
-    };
-    FilterPipeline::for_format("plain_text").process(&cut)
+    let rows: Vec<crate::display::listing::Row> = promoted
+        .into_iter()
+        .map(|item| crate::display::listing::Row {
+            id: Some(item.id),
+            meta: crate::display::plan::ItemMeta {
+                url: urls.get(&item.id.to_string()).cloned(),
+                created: Some(item.created),
+                changed: Some(item.changed),
+                author: authors.get(&item.author_id).map(|a| crate::display::plan::Author {
+                    name: a.name.clone(),
+                    url: a.url.clone(),
+                }),
+                type_label: None,
+                excerpt: None,
+            },
+            item_type: item.item_type,
+            title: item.title,
+            fields: item.fields,
+            files: std::collections::HashMap::new(),
+        })
+        .collect();
+    let mut drawn =
+        crate::display::post_list::render(state, viewer, rows, language, &[LIVE_STAGE_ID]).await;
+    drawn.html = format!("<div class=\"front-listing\">{}</div>", drawn.html);
+    drawn
 }
 
 #[cfg(test)]

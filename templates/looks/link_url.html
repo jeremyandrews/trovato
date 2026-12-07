@@ -1,0 +1,2 @@
+{#- `link_url` look (docs/design/display.md, section 2): the address only. Context: `display.values` (prepared by the plan), `display.settings`. -#}
+{%- for value in display.values -%}{% if value.href %}<a href="{{ value.href }}"{% if value.new_tab %} target="_blank" rel="noopener noreferrer"{% endif %}>{{ value.text }}</a>{% else %}{{ value.text }}{% endif %}{%- endfor -%}

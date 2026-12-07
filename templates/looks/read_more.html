@@ -1,0 +1,2 @@
+{#- `read_more` look (docs/design/display.md, section 2): a link to the item; its text names the item for a screen reader. Context: `display.values` (prepared by the plan), `display.settings`. -#}
+{%- for value in display.values -%}<a href="{{ value.href }}" class="lens__read-more">{% if value.text == "Read more" %}{{ t(s="Read more") }}{% else %}{{ value.text }}{% endif %}<span class="visually-hidden">: {{ value.title }}</span> <span aria-hidden="true">&rarr;</span></a>{%- endfor -%}

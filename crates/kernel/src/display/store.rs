@@ -74,6 +74,12 @@ pub fn resolve(item_type: &str, lens_name: &str, fields: &[FieldDefinition]) -> 
     }
 }
 
+/// Every lens name some stored configuration uses: the names site builders
+/// added, beside the kernel's.
+pub fn stored_lens_names() -> std::collections::BTreeSet<String> {
+    snapshot().keys().map(|(_, lens)| lens.clone()).collect()
+}
+
 /// Every stored configuration for `item_type`, by lens.
 pub fn stored_for_type(item_type: &str) -> Vec<StoredLens> {
     let mut rows: Vec<StoredLens> = snapshot()
