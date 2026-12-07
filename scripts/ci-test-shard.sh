@@ -90,18 +90,21 @@ if [ -n "$DUPES" ]; then
 fi
 
 # The partition. Longest first onto the least loaded shard, by the measured
-# cost of each target in .config/ci-test-weights.txt, starting from the work
-# each shard already carries outside this script (its `@shard` lines: the unit
-# and doc tests). Index modulo three, which this replaced, put the three
-# slowest targets and the unit tests on one runner and left it ten minutes
-# behind the other two.
+# cost of each target in .config/ci-test-weights.txt, starting from what each
+# shard's passes do besides its targets (its `@shard` line: shard 4's first
+# pass also builds the kernel library). It balances the passes alone, which
+# is what the shard budgets count; the unit and doc steps before them are not
+# counted (B488: when they were, the shard with the shortest step got the
+# most pass time and went over its budget). Index modulo three, which this
+# replaced, put the three slowest targets and the unit tests on one runner
+# and left it ten minutes behind the other two.
 #
 # Deterministic: ties go to the lower shard, and equal weights to the target
 # that sorts first, so every runner computes the same partition. A target the
 # weights file does not list gets the `@default` weight, so a new test file is
 # still scheduled, just not cleverly until its time is recorded. Every target
-# also costs `@per_target` seconds on top, for building and linking its test
-# binary, which the first pass pays whatever the target's run time.
+# also costs `@per_target` seconds on top, for building it, which the first
+# pass pays whatever the target's run time.
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 WEIGHTS="${WEIGHTS:-$ROOT/.config/ci-test-weights.txt}"
 if [ ! -r "$WEIGHTS" ]; then
