@@ -397,12 +397,12 @@ fn front_end_links(html: &str) -> Vec<String> {
 /// (`| safe`, its `<mark>`s in it), so no data marker can wrap it: the
 /// site's content, not interface text, and left out of the check.
 fn without_snippets(html: &str) -> String {
-    let open = "<div class=\"result-snippet\">";
+    let open = "<p class=\"lens__excerpt\">";
     let mut out = html.to_string();
     let mut from = 0;
     while let Some(at) = out[from..].find(open).map(|a| a + from) {
         let body = at + open.len();
-        let Some(len) = out[body..].find("</div>") else {
+        let Some(len) = out[body..].find("</p>") else {
             break;
         };
         out.replace_range(body..body + len, "");

@@ -608,7 +608,8 @@ mod tests {
         assert!(trimmed);
         assert_eq!(cut, "<p>One <strong>two…</strong></p>");
         let (cut, _) = trim_html(html, 3, Unit::Words, "…");
-        assert_eq!(cut, "<p>One <strong>two three…</strong></p>");
+        // The cut falls at the end of the inline element: the ellipsis follows it.
+        assert_eq!(cut, "<p>One <strong>two three</strong>…</p>");
         assert_eq!(trim_html(html, 100, Unit::Characters, "…"), (html.to_string(), false));
         // An entity counts as one character and is never split.
         let (cut, _) = trim_html("<p>a &amp; b c d</p>", 5, Unit::Characters, "…");

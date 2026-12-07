@@ -538,7 +538,9 @@ fn generated_config(lens: &str, fields: &[FieldDefinition]) -> LensConfig {
                 hidden,
             ));
             out.push(LensField::new("author", Some("author"), Map::new(), hidden));
-            out.extend(summary_entry(fields, 200, false, "…"));
+            // Plain text, as both teasers it replaces were: a cut never
+            // leaves a tag open and never carries a heading into a list.
+            out.extend(summary_entry(fields, 200, true, "…"));
             out.push(LensField::new("read_more", Some("read_more"), Map::new(), hidden));
         }
     }
@@ -1101,12 +1103,12 @@ mod tests {
             ]
         }))
         .unwrap();
-        let errors: Vec<String> = validate("card", &config, &fields())
+        let errors: Vec<String> = validate("Not A Lens", &config, &fields())
             .iter()
             .map(ToString::to_string)
             .collect();
         let has = |needle: &str| errors.iter().any(|e| e.contains(needle));
-        assert!(has("there is no lens 'card'"), "{errors:?}");
+        assert!(has("is not a lens name"), "{errors:?}");
         assert!(has("fields.0.field"), "{errors:?}");
         assert!(has("fields.1.look"), "{errors:?}");
         assert!(has("fields.2.settings.size"), "{errors:?}");

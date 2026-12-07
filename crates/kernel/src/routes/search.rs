@@ -8,6 +8,7 @@ use axum::{
     routing::get,
 };
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use tera::Context;
 use uuid::Uuid;
 
@@ -218,6 +219,8 @@ pub struct SearchResultJson {
 /// ([`UrlAlias::canonical_urls_for_ids`]), never one lookup per result.
 #[derive(Debug, Serialize)]
 struct SearchResultView {
+    /// The result drawn through the `search_result` lens.
+    html: String,
     id: Uuid,
     item_type: String,
     title: String,
@@ -308,6 +311,59 @@ async fn search_html(
     let language = crate::i18n::request_language().unwrap_or_else(|| state.default_language());
     let ids: Vec<String> = results.results.iter().map(|r| r.id.to_string()).collect();
     let urls = UrlAlias::canonical_urls_for_ids(state.db(), &ids, &stage_ids, &language).await;
+    // Each result drawn through the `search_result` lens: its title linked,
+    // the highlighted snippet as its excerpt, its type and its date, every
+    // one from the result row, so nothing more is loaded and no field of
+    // the item is read (the snippet was redacted above for a field the
+    // viewer may not see).
+    let mut type_labels: HashMap<String, String> = HashMap::new();
+    let rows: Vec<crate::display::listing::Row> = results
+        .results
+        .iter()
+        .map(|r| {
+            let url = urls
+                .get(&r.id.to_string())
+                .cloned()
+                .unwrap_or_else(|| format!("/item/{}", r.id));
+            let type_label = type_labels
+                .entry(r.item_type.clone())
+                .or_insert_with(|| {
+                    state
+                        .content_types()
+                        .get(&r.item_type)
+                        .map(|t| t.label.clone())
+                        .unwrap_or_else(|| r.item_type.clone())
+                })
+                .clone();
+            crate::display::listing::Row {
+                id: Some(r.id),
+                item_type: r.item_type.clone(),
+                title: r.title.clone(),
+                fields: serde_json::Value::Object(serde_json::Map::new()),
+                meta: crate::display::plan::ItemMeta {
+                    url: Some(url),
+                    created: Some(r.created),
+                    changed: None,
+                    author: None,
+                    type_label: Some(type_label),
+                    excerpt: r.snippet.clone(),
+                },
+                files: HashMap::new(),
+            }
+        })
+        .collect();
+    let options = crate::display::listing::Options::new(
+        crate::display::lens::SEARCH_RESULT,
+        &language,
+        &stage_ids,
+    );
+    let drawn = crate::display::listing::render(&state, &viewer, rows, options).await;
+    let display_behaviours = drawn.scripts();
+    let drawn_rows: HashMap<Uuid, String> = drawn
+        .rows
+        .into_iter()
+        .filter_map(|row| Some((row.id?, row.html)))
+        .collect();
     let result_views: Vec<SearchResultView> = results
         .results
         .into_iter()
@@ -317,6 +373,7 @@ async fn search_html(
                 .cloned()
                 .unwrap_or_else(|| format!("/item/{}", r.id));
             SearchResultView {
+                html: drawn_rows.get(&r.id).cloned().unwrap_or_default(),
                 id: r.id,
                 item_type: r.item_type,
                 title: r.title,
@@ -350,6 +407,7 @@ async fn search_html(
     // Each snippet is already HTML, escaped exactly once by
     // `crate::search::snippet::render`; the template prints it `| safe`.
     context.insert("results", &result_views);
+    context.insert("display_behaviours", &display_behaviours);
     let total = results.total;
     context.insert("total", &total);
     // A query with no word left to search for (`a`, `it's`, `&`): the page

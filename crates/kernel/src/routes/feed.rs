@@ -56,9 +56,11 @@
 //!   (`dc:creator`, Atom `<author>`); a login name that looks like an email is
 //!   never published, a display name the account chose always is;
 //! - every taxonomy term on the item (`<category>`);
-//! - a plain-text summary: the item's summary field when it has one, otherwise
-//!   its body with the markup stripped, cut at a word boundary;
-//! - with `full_content`, the body as HTML too.
+//! - a plain-text summary and, with `full_content`, the body as HTML too,
+//!   both drawn through the `feed` lens (`docs/design/display.md`, section
+//!   3): its first field is the summary (by default the item's summary field
+//!   when it has one, otherwise its body with the markup stripped, cut at a
+//!   word boundary near 300 characters), the rest the content.
 //!
 //! Authors and terms are loaded in one batched query each, whatever the number
 //! of entries; the alias is already on the row (the gather service resolves it).
@@ -68,8 +70,8 @@
 //! One rule, the one B123 settled for search snippets: text is extracted from
 //! stored markup with `content::page_meta::plain_text` and escaped
 //! exactly once ([`xml_escape`]). The only HTML a feed carries is the
-//! `full_content` body, rendered through its text format
-//! ([`FilterPipeline::for_format`]) and then either wrapped in CDATA (RSS)
+//! `full_content` body, drawn by the `feed` lens's looks (the body through
+//! its text format) and then either wrapped in CDATA (RSS)
 //! or escaped once as the text of a `type="html"` element (Atom).
 //!
 //! # Polling
@@ -116,9 +118,7 @@ use sha2::{Digest, Sha256};
 use tower_sessions::Session;
 use uuid::Uuid;
 
-use crate::content::FilterPipeline;
-use crate::content::body_field::{BODY_FIELD_NAMES, field_text};
-use crate::content::page_meta::{plain_text, truncate_on_word};
+use crate::content::page_meta::plain_text;
 use crate::gather::types::{GatherFeed, GatherQuery, GatherRouteParam, QueryDisplay};
 use crate::models::stage::LIVE_STAGE_ID;
 use crate::routes::gather::ExecuteParams;
@@ -133,21 +133,8 @@ use crate::state::AppState;
 /// is.
 const MAX_FEED_ITEMS: u32 = 200;
 
-/// Longest summary cut from a body, in bytes, before the ellipsis.
-const SUMMARY_MAX_LEN: usize = 300;
-
 /// `max-age` for a feed fetched without a signed-in session.
 const ANONYMOUS_MAX_AGE_SECS: u32 = 300;
-
-/// The fields read as an item's summary, in order, before falling back to its
-/// body. `summary` is what row templates show; the rest are the names content
-/// types declare for a hand-written teaser.
-const SUMMARY_FIELDS: [&str; 4] = [
-    "summary",
-    "field_summary",
-    "field_teaser",
-    "field_description",
-];
 
 /// The two documents one feed declaration serves.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -959,7 +946,7 @@ async fn serve_feed(
         &config.query_id,
         params,
         None,
-        viewer,
+        viewer.clone(),
         // The feed's own size, not the page's: `items: 20` on a gather that
         // shows ten a page used to carry ten.
         Some(config.items),
@@ -1034,9 +1021,19 @@ async fn serve_feed(
         return (StatusCode::NOT_MODIFIED, cache_headers).into_response();
     }
 
+    // Each entry's text, drawn through the `feed` lens (the first field its
+    // summary, the rest its content), with one batched load for the whole
+    // document. The rows went through the field access filter in the gather
+    // service, so a field this viewer may not see is in neither.
+    let texts = entry_texts(&state, &viewer, &rows, config.full_content).await;
     let entries: Vec<Entry> = rows
         .iter()
-        .map(|row| Entry::from_row(row, &site_url, &meta, &terms, config.full_content))
+        .map(|row| {
+            let text = row_uuid(row)
+                .and_then(|id| texts.get(&id).cloned())
+                .unwrap_or_default();
+            Entry::from_row(row, &site_url, &meta, &terms, text)
+        })
         .collect();
 
     let title = match &raw_value {
@@ -1202,22 +1199,6 @@ fn row_uuid(row: &serde_json::Value) -> Option<Uuid> {
     row_id(row).and_then(|id| Uuid::parse_str(&id).ok())
 }
 
-/// A field as the row carries it: nested under `fields` for a query that
-/// selects the whole item, at the top level for one with a field list.
-fn row_field<'a>(row: &'a serde_json::Value, name: &str) -> Option<&'a serde_json::Value> {
-    row.get("fields")
-        .and_then(|fields| fields.get(name))
-        .or_else(|| row.get(name))
-}
-
-/// A text field's value under either shape (`{"value": …}` or a bare string).
-fn row_text(row: &serde_json::Value, name: &str) -> Option<String> {
-    let fields = row.get("fields");
-    fields
-        .and_then(|f| field_text(f, name))
-        .or_else(|| field_text(row, name))
-}
-
 /// Every uuid a row's field values hold, as candidates for taxonomy terms.
 ///
 /// Term references are stored as uuid strings, one or a list, under whatever
@@ -1280,7 +1261,7 @@ impl Entry {
         site_url: &str,
         meta: &HashMap<Uuid, EntryMeta>,
         terms: &HashMap<Uuid, String>,
-        full_content: bool,
+        text: EntryText,
     ) -> Self {
         let title = row
             .get("title")
@@ -1320,19 +1301,12 @@ impl Entry {
             .filter_map(|id| terms.get(id).cloned())
             .collect();
 
-        let content_html = full_content
-            .then(|| row_body(row))
-            .flatten()
-            .map(|(text, format)| {
-                FilterPipeline::for_format(format.as_deref().unwrap_or("plain_text")).process(&text)
-            });
-
         Entry {
             id,
             title,
             link,
-            summary: row_summary(row).unwrap_or_default(),
-            content_html,
+            summary: text.summary,
+            content_html: text.content_html,
             published: created,
             updated,
             author: item_meta.and_then(|m| m.author.clone()),
@@ -1341,35 +1315,60 @@ impl Entry {
     }
 }
 
-/// The entry's summary, as plain text: the first summary field the item has,
-/// whole, else its body cut at a word boundary.
-fn row_summary(row: &serde_json::Value) -> Option<String> {
-    if let Some(summary) = SUMMARY_FIELDS
-        .iter()
-        .filter_map(|name| row_text(row, name))
-        .map(|raw| plain_text(&raw))
-        .find(|text| !text.is_empty())
-    {
-        return Some(summary);
-    }
-    let (body, _) = row_body(row)?;
-    let text = plain_text(&body);
-    if text.is_empty() {
-        return None;
-    }
-    Some(truncate_on_word(&text, SUMMARY_MAX_LEN))
+/// An entry's text, as the `feed` lens draws it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct EntryText {
+    /// Plain text: the lens's first field.
+    summary: String,
+    /// HTML: the lens's other fields, with `full_content`.
+    content_html: Option<String>,
 }
 
-/// The long text body and its text format, under either of its names (BL-21).
-fn row_body(row: &serde_json::Value) -> Option<(String, Option<String>)> {
-    BODY_FIELD_NAMES.iter().find_map(|name| {
-        let text = row_text(row, name)?;
-        let format = row_field(row, name)
-            .and_then(|v| v.get("format"))
-            .and_then(|f| f.as_str())
-            .map(str::to_string);
-        Some((text, format))
-    })
+impl EntryText {
+    /// The text of one entry from its drawn `feed` lens: the first field
+    /// as plain text, the rest, drawn, as the content when the feed carries
+    /// it and they show anything.
+    fn from_lens(lens: &crate::display::tree::LensNode, full_content: bool) -> Self {
+        let mut fields = lens.fields();
+        let summary = fields
+            .next()
+            .map(|field| plain_text(&field.html).trim().to_string())
+            .unwrap_or_default();
+        let content: String = fields.map(|field| field.html.as_str()).collect();
+        Self {
+            summary,
+            content_html: (full_content && !plain_text(&content).trim().is_empty())
+                .then_some(content),
+        }
+    }
+}
+
+/// Every item row's [`EntryText`], by id, drawn through the `feed` lens in
+/// one batch. A row that is not an item has none.
+async fn entry_texts(
+    state: &AppState,
+    viewer: &crate::tap::UserContext,
+    rows: &[&serde_json::Value],
+    full_content: bool,
+) -> HashMap<Uuid, EntryText> {
+    let rows: Vec<crate::display::listing::Row> = rows
+        .iter()
+        .filter_map(|row| crate::display::listing::Row::from_gather(row, None))
+        .collect();
+    if rows.is_empty() {
+        return HashMap::new();
+    }
+    let language = state.default_language();
+    let stages = [LIVE_STAGE_ID];
+    let mut options =
+        crate::display::listing::Options::new(crate::display::lens::FEED, &language, &stages);
+    options.templates = false;
+    crate::display::listing::render(state, viewer, rows, options)
+        .await
+        .rows
+        .into_iter()
+        .filter_map(|drawn| Some((drawn.id?, EntryText::from_lens(&drawn.tree.lens, full_content))))
+        .collect()
 }
 
 /// The validators for one feed response.
@@ -1811,7 +1810,7 @@ mod tests {
             "https://example.com",
             &meta(Some("jeremy"), 1_700_000_500),
             &terms(),
-            false,
+            EntryText::default(),
         )
     }
 
@@ -2037,7 +2036,7 @@ mod tests {
             "http://10.20.250.7",
             &meta(Some("jeremy"), 1_700_000_500),
             &terms(),
-            false,
+            EntryText::default(),
         );
         assert_eq!(entry.link, "http://10.20.250.7/blog/a-post");
     }
@@ -2111,48 +2110,75 @@ mod tests {
         assert_eq!(entry(&row).categories, vec!["Rust", "Feeds & Readers"]);
     }
 
-    #[test]
-    fn the_summary_field_is_the_summary_when_set() {
-        let mut row = blog_row();
-        row["fields"]["field_summary"] =
-            serde_json::json!({"value": "<em>Short</em> &amp; sweet."});
-        assert_eq!(entry(&row).summary, "Short & sweet.");
-
-        let top_level = serde_json::json!({"id": ID, "title": "T", "summary": "Given."});
-        assert_eq!(entry(&top_level).summary, "Given.");
+    fn field(html: &str) -> crate::display::tree::FieldNode {
+        crate::display::tree::FieldNode {
+            field: "field_body".into(),
+            look: "text_formatted".into(),
+            settings: serde_json::Map::new(),
+            label: String::new(),
+            label_position: crate::display::lens::LabelPosition::Hidden,
+            values: crate::display::tree::Prepared::Values { values: Vec::new() },
+            join: crate::display::lens::Join::Separator,
+            separator: None,
+            hide_empty: true,
+            class: None,
+            html: html.to_string(),
+        }
     }
 
-    /// The defect: with no summary field the whole body went out, markup and all.
+    fn lens(fields: Vec<crate::display::tree::FieldNode>) -> crate::display::tree::LensNode {
+        crate::display::tree::LensNode {
+            lens: "feed".into(),
+            item_id: None,
+            item_type: "blog".into(),
+            title: "A Post".into(),
+            url: String::new(),
+            layout: crate::display::lens::Layout::Stack,
+            regions: vec![crate::display::tree::RegionNode {
+                name: "body".into(),
+                items: fields
+                    .into_iter()
+                    .map(|field| crate::display::tree::Part::Field { field })
+                    .collect(),
+            }],
+        }
+    }
+
+    /// The `feed` lens's first field is the summary, as plain text; the
+    /// rest is the content, only with `full_content` and only when it shows
+    /// anything.
     #[test]
-    fn without_a_summary_the_body_is_stripped_and_trimmed_on_a_word() {
-        let long = format!("<p>{}</p>", "word ".repeat(200));
-        let mut row = blog_row();
-        row["fields"]["field_body"] = serde_json::json!({"value": long});
+    fn the_feed_lens_gives_the_summary_and_the_content() {
+        let drawn = lens(vec![
+            field("<div class=\"field\"><em>Short</em> &amp; sweet.</div>"),
+            field("<div class=\"field\"><p>Body <strong>text</strong>.</p></div>"),
+        ]);
+        let text = EntryText::from_lens(&drawn, false);
+        assert_eq!(text.summary, "Short & sweet.");
+        assert_eq!(text.content_html, None);
+        let text = EntryText::from_lens(&drawn, true);
+        assert_eq!(
+            text.content_html.as_deref(),
+            Some("<div class=\"field\"><p>Body <strong>text</strong>.</p></div>")
+        );
 
-        let summary = entry(&row).summary;
-        assert!(summary.len() <= SUMMARY_MAX_LEN, "{}", summary.len());
-        assert!(summary.ends_with("word..."), "{summary}");
-        assert!(!summary.contains('<'), "{summary}");
-
-        let mut page = blog_row();
-        page["fields"] = serde_json::json!({"body": {"value": "<p>Under the other name.</p>"}});
-        assert_eq!(entry(&page).summary, "Under the other name.");
+        let empty = lens(vec![field("<p>Only a summary.</p>"), field("<div> </div>")]);
+        assert_eq!(EntryText::from_lens(&empty, true).content_html, None);
+        assert_eq!(EntryText::from_lens(&lens(Vec::new()), true), EntryText::default());
     }
 
     #[test]
-    fn full_content_carries_the_body_through_its_text_format() {
-        let mut row = blog_row();
-        row["fields"]["field_body"] = serde_json::json!({
-            "value": "<p>Hi <script>alert(1)</script>]]> there</p>",
-            "format": "filtered_html",
-        });
+    fn full_content_is_carried_split_and_escaped() {
+        let row = blog_row();
         let without = entry(&row);
         assert_eq!(without.content_html, None);
 
-        let with = Entry::from_row(&row, "https://example.com", &HashMap::new(), &terms(), true);
-        let html = with.content_html.clone().unwrap();
-        assert!(html.contains("<p>"), "{html}");
-        assert!(!html.contains("<script>"), "{html}");
+        let text = EntryText {
+            summary: "Hi there".into(),
+            content_html: Some("<p>Hi ]]> there</p>".into()),
+        };
+        let with = Entry::from_row(&row, "https://example.com", &HashMap::new(), &terms(), text);
+        assert_eq!(with.summary, "Hi there");
 
         let rss = render_rss_item(&with);
         assert!(rss.contains("<content:encoded><![CDATA["), "{rss}");

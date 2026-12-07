@@ -98,6 +98,10 @@ pub fn allows(kind: &ColumnType, look: &str) -> bool {
 mod tests {
     use super::*;
 
+    fn json(kind: &ColumnType) -> serde_json::Value {
+        serde_json::to_value(kind).unwrap()
+    }
+
     #[test]
     fn every_column_is_typed_from_the_definition() {
         let definition: QueryDefinition = serde_json::from_value(serde_json::json!({
@@ -109,14 +113,12 @@ mod tests {
                 { "field_name": "fields.field_seats", "table_alias": null, "label": null },
                 { "field_name": "mystery", "table_alias": null, "label": null }
             ],
-            "aggregation": {
-                "group_by": ["created"],
-                "aggregates": [
-                    { "function": "count", "label": "n" },
-                    { "function": "avg", "field": "fields.field_seats", "label": "mean" },
-                    { "function": "max", "field": "fields.field_when", "label": "last" }
-                ]
-            }
+            "group_by": ["created"],
+            "aggregates": [
+                { "function": "count", "label": "n" },
+                { "function": "avg", "field": "fields.field_seats", "label": "mean" },
+                { "function": "max", "field": "fields.field_when", "label": "last" }
+            ]
         }))
         .unwrap();
         let fields = vec![
@@ -124,14 +126,14 @@ mod tests {
             FieldDefinition::new("field_seats", FieldType::Integer),
         ];
         let schema = row_schema(&definition, &fields);
-        assert_eq!(schema["title"], Some(FieldType::Text { max_length: None }));
-        assert_eq!(schema["When"], Some(FieldType::Date));
-        assert_eq!(schema["field_seats"], Some(FieldType::Integer));
-        assert_eq!(schema["mystery"], None);
-        assert_eq!(schema["created"], Some(FieldType::Date));
-        assert_eq!(schema["n"], Some(FieldType::Integer));
-        assert_eq!(schema["mean"], Some(FieldType::Float));
-        assert_eq!(schema["last"], Some(FieldType::Date));
+        assert_eq!(json(&schema["title"]), json(&Some(FieldType::Text { max_length: None })));
+        assert_eq!(json(&schema["When"]), json(&Some(FieldType::Date)));
+        assert_eq!(json(&schema["field_seats"]), json(&Some(FieldType::Integer)));
+        assert_eq!(json(&schema["mystery"]), json(&None::<FieldType>));
+        assert_eq!(json(&schema["created"]), json(&Some(FieldType::Date)));
+        assert_eq!(json(&schema["n"]), json(&Some(FieldType::Integer)));
+        assert_eq!(json(&schema["mean"]), json(&Some(FieldType::Float)));
+        assert_eq!(json(&schema["last"]), json(&Some(FieldType::Date)));
 
         // Typed columns take their type's looks; an untyped one only text_plain.
         assert!(allows(&schema["n"], "number_compact"));

@@ -335,6 +335,11 @@ fn snapshot(name: &str, now: &str) -> String {
     let path = common::project_root()
         .join("crates/kernel/tests/fixtures/teasers")
         .join(name);
+    // The markup now, beside the snapshot, for a reader listing the
+    // differences.
+    if let Some(dir) = std::env::var_os("TEASER_SNAPSHOT_DUMP") {
+        std::fs::write(std::path::Path::new(&dir).join(name), now).unwrap();
+    }
     if std::env::var_os("TEASER_SNAPSHOT_RECORD").is_some() {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, now).unwrap();
@@ -408,7 +413,9 @@ fn every_teaser_says_what_it_said_before_lenses() {
             "front page",
             &before,
             &front,
-            Some(between(&summary, &title, "Read more")),
+            // The words after the date: the date is checked on its own,
+            // and the lens puts the byline between the two.
+            Some(between(&summary, "2030", "Read more")),
             &["Read more"],
         );
 
