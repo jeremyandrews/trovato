@@ -599,7 +599,6 @@ mod tests {
         }
     }
 
-
     #[test]
     fn the_geocode_slot_is_a_chain_with_its_own_setting_and_tap() {
         let def = slot(GEO_GEOCODE).unwrap();

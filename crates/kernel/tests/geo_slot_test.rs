@@ -435,7 +435,7 @@ fn the_nominatim_plugin_meets_the_geocode_contract() {
         assert!(!seen.is_empty());
         let biased = seen
             .iter()
-            .find(|c| c.query.get("countrycodes").is_some())
+            .find(|c| c.query.contains_key("countrycodes"))
             .expect("the biased lookup reached the mock");
         assert_eq!(biased.query["countrycodes"], "gb");
         assert_eq!(biased.query["accept-language"], "en");
