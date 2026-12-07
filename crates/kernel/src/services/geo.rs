@@ -362,13 +362,19 @@ pub struct Normalised {
 /// # Errors
 ///
 /// A message for an unsupported version, an empty or too long address (512
-/// characters), a control character in the address, a country that is not two
+/// characters), a control character other than whitespace in the address, a country that is not two
 /// letters or a language that is not a short code.
 pub fn normalise(request: &GeocodeRequest) -> Result<Normalised, String> {
     if request.v != GEOCODE_REQUEST_VERSION {
         return Err(format!("unsupported request version {}", request.v));
     }
-    if request.address.chars().any(char::is_control) {
+    // A line break from a textarea is whitespace, collapsed below; any other
+    // control character (NUL included) is refused.
+    if request
+        .address
+        .chars()
+        .any(|c| c.is_control() && !c.is_whitespace())
+    {
         return Err("the address has a control character".into());
     }
     let address = request
