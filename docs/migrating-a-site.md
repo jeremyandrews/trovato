@@ -164,7 +164,7 @@ placed in groups move by their own records.
 A reader that writes these records from a Drupal database is separate work; this
 table is what it maps, and what a port written by hand maps today.
 
-| Drupal | Trovato record or setting |
+| Source | Trovato record or setting |
 |---|---|
 | Group type (Group module), or an Organic Groups group content type | `grouptype`; the same machine name for its item type |
 | Group entity (Group), or a node that is an OG group | `item` of that type, with its own id, author and dates |
