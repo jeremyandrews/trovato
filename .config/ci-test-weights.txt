@@ -29,9 +29,12 @@
 # CI run measures it. tenant_isolation_test (B458, with BG4f's part 4 cases)
 # is from 47453936835, where the drift gate found it unlisted.
 # ai_provider_test_connection_test (B300) is estimated from its 4.4 s local run, twice, until a CI run measures it.
-# zz_operator_cli_test is 106.0 s from 47701526149 (B413, which added nine
-# tests that run the binary, two beside a server); 158.4 s on a slower runner
-# in 47707548921 attempt 2, where shard 3 went over its budget.
+# zz_operator_cli_test is 159.7 s, the median of 47707548921 attempt 2,
+# 47713303919 and 47717634633 (158.4, 160.8 and 159.7 s; 106.0 s once, in
+# 47701526149). B413 added nine tests that run the binary, most of them
+# behind the file's cache lock with the install tests, which took it from 83
+# to 100 s on main. At 76.1 s the partition left shard 3 over its budget in
+# all three.
 # Every target in the tree at that run is listed; a later one runs at
 # @default. field_index_test is from 46748047179 alone: B396 seeds its fixture
 # once per run instead of once per test, which took it from 146 to 174 s to 71.
@@ -371,7 +374,7 @@ trovato-kernel::webauthn_management_test 4.3
 trovato-kernel::webauthn_registration_test 3.9
 trovato-kernel::zero_downtime_test 72.6
 trovato-kernel::zz_file_store_cli_test 11.2
-trovato-kernel::zz_operator_cli_test 106.0
+trovato-kernel::zz_operator_cli_test 159.7
 trovato-kernel::zz_stage_review_test 20.2
 trovato-mcp::mcp_test 2.2
 trovato-search-index::incremental 13.1
