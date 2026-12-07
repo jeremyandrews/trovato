@@ -215,6 +215,9 @@ struct ClaimedJob {
     /// The blog the job was enqueued from, `None` for a network wide job: the
     /// job runs on it ([`crate::tenant_scope::for_job`]).
     tenant_id: Option<uuid::Uuid>,
+    /// The plugin that pushed the job into this plugin's shared queue, set by
+    /// the kernel; `None` for a job the plugin pushed itself.
+    sender: Option<String>,
 }
 
 /// How far past a worker's own CPU budget the drain waits before it stops
@@ -573,6 +576,31 @@ fn parse_queue_concurrency(output: &str) -> BTreeMap<String, usize> {
     widths
 }
 
+/// Whether a `tap_queue_info` result declares `queue` shared with `sender`.
+///
+/// Each entry may carry `"shared_with": [plugin name, ...]`. Deny by default: a
+/// queue that is not declared, or declares no `shared_with`, or does not list
+/// `sender`, is not shared with it. A duplicated name is shared only when every
+/// declaration of it lists `sender`, the safe reading of a contradiction, as
+/// for `concurrency`.
+pub(crate) fn queue_shared_with(output: &str, queue: &str, sender: &str) -> bool {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(output) else {
+        return false;
+    };
+    let mut declared = value
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|q| q.get("name").and_then(serde_json::Value::as_str) == Some(queue))
+        .peekable();
+    declared.peek().is_some()
+        && declared.all(|q| {
+            q.get("shared_with")
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(|names| names.iter().any(|n| n.as_str() == Some(sender)))
+        })
+}
+
 /// Dispatch `tap_queue_worker` for one claimed job and record its terminal
 /// outcome (P11d). Runs as an independent task so a plugin's declared
 /// concurrency actually executes in parallel.
@@ -660,8 +688,16 @@ async fn run_queue_job_inner(
     job: ClaimedJob,
     invocation_sink: Arc<AtomicU64>,
 ) -> Result<JobOutcome> {
-    // Infallible: payload came from JSONB and round-trips to a string.
-    let input_json = serde_json::to_string(&job.payload).unwrap_or_else(|_| "{}".to_string());
+    // A job another plugin pushed reaches the worker with the sender the kernel
+    // recorded; a plugin's own job is the bare payload, as ever.
+    let delivered = match &job.sender {
+        Some(sender) => {
+            serde_json::json!({ "sender": sender, "queue": queue_name, "payload": job.payload })
+        }
+        None => job.payload.clone(),
+    };
+    // Infallible: the value came from JSONB and round-trips to a string.
+    let input_json = serde_json::to_string(&delivered).unwrap_or_else(|_| "{}".to_string());
 
     // P11c / D-40: queue-worker dispatch carries the kernel-internal background
     // principal so a plugin holding `ai_background` may call AI from the worker.
@@ -1075,7 +1111,7 @@ SET status = 'claimed',
     attempts = q.attempts + 1
 FROM picked
 WHERE q.id = picked.id
-RETURNING q.id, q.payload, q.attempts, q.max_attempts, q.tenant_id
+RETURNING q.id, q.payload, q.attempts, q.max_attempts, q.tenant_id, q.sender
 "#;
 
 /// Cron service for scheduled operations.
@@ -2620,6 +2656,7 @@ impl CronService {
                     attempts: row.try_get("attempts").ok()?,
                     max_attempts: row.try_get("max_attempts").ok()?,
                     tenant_id: row.try_get("tenant_id").ok()?,
+                    sender: row.try_get("sender").ok()?,
                 })
             })
             .collect())

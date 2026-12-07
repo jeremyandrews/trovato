@@ -5898,7 +5898,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "test_queue_owner"
+version = "0.107.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "trovato-sdk",
+]
+
+[[package]]
 name = "test_queue_result"
+version = "0.107.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "trovato-sdk",
+]
+
+[[package]]
+name = "test_queue_sender"
 version = "0.107.0"
 dependencies = [
  "serde",

@@ -125,11 +125,18 @@ async fn shared_queue_push_to() {
         &disp,
         &pool,
         SENDER,
-        &push_to(OWNER, "shared", serde_json::json!({ "sender": "evil", "n": 7 })),
+        &push_to(
+            OWNER,
+            "shared",
+            serde_json::json!({ "sender": "evil", "n": 7 }),
+        ),
     )
     .await;
     assert_eq!(code, 0);
-    assert_eq!(rows(&pool).await, vec![("shared".to_string(), Some(SENDER.to_string()))]);
+    assert_eq!(
+        rows(&pool).await,
+        vec![("shared".to_string(), Some(SENDER.to_string()))]
+    );
     let seen = drain_and_read_input(&disp, &pool, "shared").await;
     assert_eq!(
         seen,
@@ -149,10 +156,19 @@ async fn shared_queue_push_to() {
         (OWNER, "undeclared"),
         ("no_such_plugin", "shared"),
     ] {
-        let code = call(&disp, &pool, SENDER, &push_to(owner, queue, serde_json::json!({}))).await;
+        let code = call(
+            &disp,
+            &pool,
+            SENDER,
+            &push_to(owner, queue, serde_json::json!({})),
+        )
+        .await;
         assert_eq!(code, i64::from(ERR_QUEUE_PUSH_REFUSED), "{owner}/{queue}");
     }
-    assert!(rows(&pool).await.is_empty(), "a refused push stores nothing");
+    assert!(
+        rows(&pool).await.is_empty(),
+        "a refused push stores nothing"
+    );
 
     // The owner's own `push` is unchanged: no sender, the bare payload.
     assert_eq!(call(&disp, &pool, OWNER, "{}").await, 0);

@@ -372,6 +372,15 @@ interface queue {
     /// applies v2 retry/backoff/dead-letter semantics regardless of entry point.
     /// `payload-json` must be well-formed JSON.
     enqueue: func(queue-name: string, payload-json: string, opts-json: string) -> result<_, string>;
+
+    /// Push into a queue another plugin has shared with the caller (B81a).
+    /// The owner declares `shared_with` in its `tap-queue-info` entry; the
+    /// kernel reads that at push time and refuses (`-42`) when the owner is not
+    /// loaded, does not declare the queue, or does not list the caller. The job
+    /// is stored under the owner and reaches its `tap-queue-worker` as
+    /// `{ "sender", "queue", "payload" }`, the sender being the caller's name
+    /// as the kernel knows it. `payload-json` must be well-formed JSON.
+    push-to: func(owner: string, queue-name: string, payload-json: string) -> result<_, string>;
 }
 
 /// Outgoing mail, narrow by construction (added at 0.101).

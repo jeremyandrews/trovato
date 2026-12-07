@@ -205,6 +205,7 @@ parameter read, `-4` malformed payload JSON, `-5` DB insert failed. The additive
 | -34 | `ERR_QUEUE_INVALID_PAYLOAD` | `enqueue` payload was not valid JSON | Serialize a valid JSON value |
 | -35 | `ERR_QUEUE_INVALID_OPTS` | `enqueue` opts were not a valid `{priority?, delay?}` object | Build opts with `QueueOptions` |
 | -36 | `ERR_QUEUE_INSERT_FAILED` | `enqueue` DB insert failed | Transient — the job was not enqueued; retry |
+| -42 | `ERR_QUEUE_PUSH_REFUSED` | `push-to` refused: the owner is not loaded, does not declare the queue, or does not list the caller in `shared_with` (added by B81a) | Ask the owner to list your plugin; nothing was stored |
 
 See [`plugin-queue.md`](plugin-queue.md) for queue semantics (at-least-once delivery, backoff, dead-lettering).
 

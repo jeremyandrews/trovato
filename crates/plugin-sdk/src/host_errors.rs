@@ -224,6 +224,14 @@
 //!   - `-36`: DB insert failed ([`ERR_QUEUE_INSERT_FAILED`])
 //!   - `0`: success
 //!
+//! - **`push-to(owner_ptr, owner_len, queue_ptr, queue_len, payload_ptr, payload_len) → i32`**
+//!   (B81a: additive; pushes into a queue another plugin shares with the caller)
+//!   - `-1`: memory missing, `-2`/`-3`/`-4`: owner, queue or payload read failed
+//!   - `-34`: malformed payload JSON ([`ERR_QUEUE_INVALID_PAYLOAD`])
+//!   - `-36`: DB insert failed ([`ERR_QUEUE_INSERT_FAILED`])
+//!   - `-42`: refused ([`ERR_QUEUE_PUSH_REFUSED`])
+//!   - `0`: success
+//!
 //! ## Text format (`trovato:kernel/text-format`)
 //!
 //! - **`filter-text(text_ptr, text_len, format_ptr, format_len, out_ptr, out_max_len) → i32`**
@@ -690,6 +698,11 @@ pub const ERR_QUEUE_INVALID_OPTS: i32 = -35;
 
 /// Queue `enqueue`: the database insert failed.
 pub const ERR_QUEUE_INSERT_FAILED: i32 = -36;
+
+/// Queue `push-to`: the push was refused. The owner is not loaded, does not
+/// declare the queue, or does not list the caller in its `shared_with`; nothing
+/// was stored (B81a).
+pub const ERR_QUEUE_PUSH_REFUSED: i32 = -42;
 
 // =============================================================================
 // Mail API errors (`trovato:kernel/mail`) — added at KERNEL_API_VERSION (0,101)
