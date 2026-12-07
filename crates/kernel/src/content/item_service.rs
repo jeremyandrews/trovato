@@ -213,6 +213,9 @@ struct ItemServiceInner {
     /// What item writes are audited through. Set once by `AppState`; a
     /// service built without it records nothing.
     audit: std::sync::OnceLock<crate::services::audit::AuditTrail>,
+    /// The field kinds the loaded plugins declare (B314). Set once at startup;
+    /// a service built without it knows no plugin kind.
+    field_kinds: std::sync::OnceLock<crate::content::field_kinds::FieldKinds>,
     /// The item view counter (B160), with its cached on/off setting.
     view_counter: crate::content::view_counter::ViewCounter,
     /// The group access rule source (B298a), with this server's copy of the
@@ -737,6 +740,7 @@ impl ItemService {
                 vector_store,
                 page_builder_components: std::sync::OnceLock::new(),
                 audit: std::sync::OnceLock::new(),
+                field_kinds: std::sync::OnceLock::new(),
                 view_counter: crate::content::view_counter::ViewCounter::default(),
             }),
         }
@@ -771,6 +775,38 @@ impl ItemService {
     /// Record item writes through `audit`. Set once, at startup.
     pub fn set_audit_trail(&self, audit: crate::services::audit::AuditTrail) {
         let _ = self.inner.audit.set(audit);
+    }
+
+    /// Hold the field kinds the loaded plugins declare. Set once, at startup.
+    pub fn set_field_kinds(&self, kinds: crate::content::field_kinds::FieldKinds) {
+        let _ = self.inner.field_kinds.set(kinds);
+    }
+
+    /// The field kinds this service checks plugin kind fields against.
+    fn field_kinds(&self) -> crate::content::field_kinds::FieldKinds {
+        self.inner.field_kinds.get().cloned().unwrap_or_default()
+    }
+
+    /// What the plugins' render taps answer for the plugin kind values in
+    /// `fields`, sanitised, by `(field, delta)`: one call per involved
+    /// plugin. A value with no entry takes the default display.
+    pub async fn render_plugin_fields(
+        &self,
+        fields: &serde_json::Value,
+        definitions: &[trovato_sdk::types::FieldDefinition],
+    ) -> std::collections::HashMap<(String, usize), String> {
+        let kinds = self.field_kinds();
+        if kinds.is_empty() {
+            return Default::default();
+        }
+        crate::content::field_kind_taps::render(
+            &self.inner.dispatcher,
+            &self.inner.tap_services,
+            &kinds,
+            definitions,
+            fields,
+        )
+        .await
     }
 
     /// Record one item write in the audit log.
@@ -2613,9 +2649,20 @@ impl ItemService {
         };
         let mut conn = self.inner.pool.acquire().await?;
         let definitions = file_refs::load_field_definitions(&mut conn, item_type).await?;
-        field_value::canonicalize_field_values(fields, &definitions, previous);
+        let kinds = self.field_kinds();
+        field_value::canonicalize_field_values(fields, &definitions, previous, &kinds);
+        crate::content::field_kind_taps::validate(
+            &self.inner.dispatcher,
+            &self.inner.tap_services,
+            &kinds,
+            &definitions,
+            fields,
+            previous,
+        )
+        .await?;
         let fields = &*fields;
-        field_values::validate_field_values(&mut conn, &definitions, fields, previous).await?;
+        field_values::validate_field_values(&mut conn, &definitions, fields, previous, &kinds)
+            .await?;
         Ok(file_refs::extract_file_references(fields, &definitions))
     }
 

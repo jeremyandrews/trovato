@@ -94,8 +94,16 @@ pub fn tap_field_render(request: FieldKindRequest) -> FieldRenderResponse {
         .values
         .iter()
         .map(|entry| {
-            let lat = entry.value.get("lat").and_then(Value::as_f64).unwrap_or(0.0);
-            let lon = entry.value.get("lon").and_then(Value::as_f64).unwrap_or(0.0);
+            let lat = entry
+                .value
+                .get("lat")
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0);
+            let lon = entry
+                .value
+                .get("lon")
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0);
             let label = entry
                 .value
                 .get("label")
@@ -103,7 +111,7 @@ pub fn tap_field_render(request: FieldKindRequest) -> FieldRenderResponse {
                 .unwrap_or("");
             format!(
                 "<div class=\"point\" onclick=\"steal()\"><script>alert(1)</script>\
-                 <strong class=\"point__label\">{label}</strong> \
+                 <strong>{label}</strong> \
                  <span class=\"point__coords\">{lat:.6}, {lon:.6}</span></div>"
             )
         })

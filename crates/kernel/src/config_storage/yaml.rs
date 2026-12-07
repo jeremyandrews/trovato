@@ -1189,8 +1189,10 @@ async fn validate_references(
     validate_menu_link_parents(storage, parsed, failures).await;
     validate_role_permissions(pool, parsed, failures).await;
     validate_workflow(pool, parsed, failures).await;
-    validate_item_type_fields(parsed, failures);
-    validate_item_field_values(pool, parsed, failures).await;
+    let none = crate::content::field_kinds::FieldKinds::default();
+    let kinds = storage.field_kinds().unwrap_or(&none);
+    validate_item_type_fields(parsed, kinds, failures);
+    validate_item_field_values(pool, parsed, kinds, failures).await;
 }
 
 /// Refuse an imported item type whose field definitions the kernel cannot
@@ -1198,6 +1200,7 @@ async fn validate_references(
 /// admin field form and a plugin's declaration are refused.
 fn validate_item_type_fields(
     parsed: &BTreeMap<String, Vec<ParsedEntity>>,
+    kinds: &crate::content::field_kinds::FieldKinds,
     failures: &mut Vec<ConfigImportFailure>,
 ) {
     for pe in parsed.get(entity_types::ITEM_TYPE).into_iter().flatten() {
@@ -1213,6 +1216,20 @@ fn validate_item_type_fields(
             .filter_map(|d| serde_json::from_value(d.clone()).ok())
             .collect();
         for field in &definitions {
+            // A plugin kind is accepted when its plugin is enabled, and
+            // refused otherwise, with the message every write gives.
+            if let trovato_sdk::types::FieldType::Plugin { kind } = &field.field_type
+                && kinds.get(kind).is_none()
+            {
+                failures.push(ConfigImportFailure {
+                    filename: pe.filename.clone(),
+                    error: format!(
+                        "field '{}': {}",
+                        field.field_name,
+                        crate::content::field_kinds::unavailable_message(kind)
+                    ),
+                });
+            }
             if let Some(problem) = crate::content::field_values::field_definition_problem(field) {
                 failures.push(ConfigImportFailure {
                     filename: pe.filename.clone(),
@@ -1239,6 +1256,7 @@ fn validate_item_type_fields(
 async fn validate_item_field_values(
     pool: &PgPool,
     parsed: &mut BTreeMap<String, Vec<ParsedEntity>>,
+    kinds: &crate::content::field_kinds::FieldKinds,
     failures: &mut Vec<ConfigImportFailure>,
 ) {
     use crate::content::field_values;
@@ -1310,7 +1328,12 @@ async fn validate_item_field_values(
         if let ConfigEntity::Item(item) = &mut pe.entity
             && let Some(defs) = definitions.get(&item.item_type)
         {
-            crate::content::field_value::canonicalize_field_values(&mut item.fields, defs, None);
+            crate::content::field_value::canonicalize_field_values(
+                &mut item.fields,
+                defs,
+                None,
+                kinds,
+            );
         }
     }
 
@@ -1364,7 +1387,7 @@ async fn validate_item_field_values(
         let Some(defs) = definitions.get(&item.item_type) else {
             continue;
         };
-        let errors = field_values::check_field_values(&item.fields, defs, None, &categories);
+        let errors = field_values::check_field_values(&item.fields, defs, None, &categories, kinds);
         if !errors.is_empty() {
             failures.push(ConfigImportFailure {
                 filename: pe.filename.clone(),

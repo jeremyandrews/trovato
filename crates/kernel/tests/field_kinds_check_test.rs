@@ -67,11 +67,8 @@ fn a_kind_must_be_prefixed_by_its_own_plugin() {
 #[test]
 fn part_names_are_checked() {
     for bad in ["", "Lat", "1lat", "la-t", &"a".repeat(33)] {
-        let kind = FieldKind::new("geo:p", "P").part(FieldKindPart::new(
-            bad,
-            "Label",
-            PartInput::text(),
-        ));
+        let kind =
+            FieldKind::new("geo:p", "P").part(FieldKindPart::new(bad, "Label", PartInput::text()));
         assert!(check_declaration("geo", &kind).is_err(), "{bad:?}");
     }
     let duplicate = FieldKind::new("geo:p", "P")
@@ -95,13 +92,12 @@ fn one_to_sixteen_parts() {
 #[test]
 fn a_select_needs_options_within_bounds() {
     let select = |options: &[(&str, &str)]| {
-        FieldKind::new("geo:p", "P").part(FieldKindPart::new(
-            "s",
-            "S",
-            PartInput::select(options),
-        ))
+        FieldKind::new("geo:p", "P").part(FieldKindPart::new("s", "S", PartInput::select(options)))
     };
-    assert!(check_declaration("geo", &select(&[])).is_err(), "no options");
+    assert!(
+        check_declaration("geo", &select(&[])).is_err(),
+        "no options"
+    );
     assert!(check_declaration("geo", &select(&[("a", "A"), ("a", "B")])).is_err());
     assert!(check_declaration("geo", &select(&[("", "A")])).is_err());
     assert_eq!(check_declaration("geo", &select(&[("a", "A")])), Ok(()));
@@ -158,9 +154,8 @@ fn a_required_part_must_be_present_and_not_empty() {
     assert_eq!(missing[0].0.as_deref(), Some("lat"));
     assert!(missing[0].1.contains("Latitude"), "{missing:?}");
     assert!(!parts_with_problems(&json!({"lat": null, "lon": 2})).is_empty());
-    let text_required = FieldKind::new("geo:t", "T").part(
-        FieldKindPart::new("name", "Name", PartInput::text()).required(),
-    );
+    let text_required = FieldKind::new("geo:t", "T")
+        .part(FieldKindPart::new("name", "Name", PartInput::text()).required());
     assert!(!check_value(&text_required, &json!({"name": ""})).is_empty());
 }
 
@@ -168,11 +163,8 @@ fn a_required_part_must_be_present_and_not_empty() {
 fn json_types_must_match_the_input() {
     assert!(!parts_with_problems(&json!({"lat": "1", "lon": 2})).is_empty());
     assert!(!parts_with_problems(&json!({"lat": 1, "lon": 2, "label": 5})).is_empty());
-    let flag = FieldKind::new("geo:f", "F").part(FieldKindPart::new(
-        "on",
-        "On",
-        PartInput::Checkbox,
-    ));
+    let flag =
+        FieldKind::new("geo:f", "F").part(FieldKindPart::new("on", "On", PartInput::Checkbox));
     assert!(check_value(&flag, &json!({"on": true})).is_empty());
     assert!(!check_value(&flag, &json!({"on": "yes"})).is_empty());
 }
@@ -196,8 +188,8 @@ fn text_is_held_to_its_max_length() {
     let problems = parts_with_problems(&json!({"lat": 1, "lon": 2, "label": "x".repeat(11)}));
     assert_eq!(problems.len(), 1);
     assert_eq!(problems[0].0.as_deref(), Some("label"));
-    let default_cap = FieldKind::new("geo:t", "T")
-        .part(FieldKindPart::new("body", "Body", PartInput::text()));
+    let default_cap =
+        FieldKind::new("geo:t", "T").part(FieldKindPart::new("body", "Body", PartInput::text()));
     assert!(check_value(&default_cap, &json!({"body": "x".repeat(4096)})).is_empty());
     assert!(!check_value(&default_cap, &json!({"body": "x".repeat(4097)})).is_empty());
 }

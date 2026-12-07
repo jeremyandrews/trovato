@@ -792,7 +792,17 @@ fn field_add_form(
     type_name: &str,
     values: &FieldFormData,
     category_options: Vec<(String, String)>,
+    plugin_kinds: &crate::content::field_kinds::FieldKinds,
 ) -> crate::form::Form {
+    // The built in kinds, then each kind an enabled plugin declares, as
+    // `plugin:<kind>`, labelled with the kind's label and its plugin.
+    let mut type_options = options(FIELD_TYPE_OPTIONS);
+    type_options.extend(plugin_kinds.iter().map(|k| {
+        (
+            format!("plugin:{}", k.kind.name),
+            format!("{} ({})", k.kind.label, k.plugin),
+        )
+    }));
     crate::form::Form::new(field_add_form_id(type_name))
         .action(format!("/admin/structure/types/{type_name}/fields/add"))
         .element(
@@ -819,7 +829,7 @@ fn field_add_form(
         )
         .element(
             "field_type",
-            FormElement::select(options(FIELD_TYPE_OPTIONS))
+            FormElement::select(type_options)
                 .title("Type")
                 .default_value(values.field_type.clone())
                 .required()
@@ -864,7 +874,12 @@ async fn render_field_list(
         state,
         session,
         user,
-        field_add_form(type_name, values, category_options(state).await),
+        field_add_form(
+            type_name,
+            values,
+            category_options(state).await,
+            state.field_kinds(),
+        ),
         errors,
     )
     .await

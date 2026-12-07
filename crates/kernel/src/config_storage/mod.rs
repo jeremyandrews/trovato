@@ -635,6 +635,13 @@ pub trait ConfigStorage: Send + Sync {
     fn plugins(&self) -> Option<&PluginConfigSet> {
         None
     }
+
+    /// The field kinds the loaded plugins declare, when this storage runs
+    /// inside a server that loaded them. `None` (the command line) cannot
+    /// check the values of a plugin kind, so an import refuses them.
+    fn field_kinds(&self) -> Option<&crate::content::field_kinds::FieldKinds> {
+        None
+    }
 }
 
 /// Entity type constants for use with ConfigStorage.

@@ -121,7 +121,7 @@ async fn fresh_type(apps: &Apps) -> String {
         )
         .await
         .expect("create the fixture type");
-    apps.off.state.content_types().reload_from_db().await;
+    let _ = apps.off.state.content_types().reload_from_db().await;
 
     let pool = apps.on.db.clone();
     let machine_name = name.clone();
@@ -130,12 +130,10 @@ async fn fresh_type(apps: &Apps) -> String {
         std::sync::Arc::clone(apps.off.state.content_types()),
     ];
     common::defer_cleanup(move || async move {
-        let _ = sqlx::query(
-            "UPDATE item SET current_revision_id = NULL WHERE type = $1",
-        )
-        .bind(&machine_name)
-        .execute(&pool)
-        .await;
+        let _ = sqlx::query("UPDATE item SET current_revision_id = NULL WHERE type = $1")
+            .bind(&machine_name)
+            .execute(&pool)
+            .await;
         let _ = sqlx::query(
             "DELETE FROM item_revision WHERE item_id IN (SELECT id FROM item WHERE type = $1)",
         )
@@ -590,7 +588,12 @@ fn a_refusal_shows_beside_the_right_input_and_in_the_api_body() {
             &cookies,
             &item_type,
             "B314 refused",
-            &[("loc_lat", "95"), ("loc_lon", "9"), ("stops[0]_lat", "1"), ("stops[0]_lon", "200")],
+            &[
+                ("loc_lat", "95"),
+                ("loc_lon", "9"),
+                ("stops[0]_lat", "1"),
+                ("stops[0]_lon", "200"),
+            ],
         )
         .await;
         assert!(!saved(status), "{status}");
@@ -657,12 +660,18 @@ fn the_item_page_shows_the_plugins_markup_sanitised() {
         )
         .await;
         let page = get(app, &cookies, &format!("/item/{id}")).await;
-        assert!(page.contains("point__coords"), "the plugin's markup is shown");
+        assert!(
+            page.contains("<strong>Milan</strong>"),
+            "the plugin's markup is shown"
+        );
         assert!(page.contains("45.500000, 9.250000"));
         assert!(page.contains("Milan"));
         assert!(!page.contains("alert(1)"), "the script is gone");
         assert!(!page.contains("steal()"), "the handler is gone");
-        assert!(!page.contains("Latitude:"), "the default display is not also shown");
+        assert!(
+            !page.contains("Latitude:"),
+            "the default display is not also shown"
+        );
     });
 }
 
@@ -714,9 +723,15 @@ fn an_untouched_save_keeps_the_stored_bytes() {
         .await;
         assert!(saved(status), "{status}: {text}");
         let fields = stored(app, id).await;
-        assert_eq!(fields["stops"][1], json!({"lat": 5, "lon": 4, "label": "x"}));
+        assert_eq!(
+            fields["stops"][1],
+            json!({"lat": 5, "lon": 4, "label": "x"})
+        );
         assert_eq!(fields["stops"][0], json!({"lat": 1.5, "lon": 2.25}));
-        assert_eq!(fields["loc"], json!({"lat": 45.5, "lon": 9, "label": "Milan"}));
+        assert_eq!(
+            fields["loc"],
+            json!({"lat": 45.5, "lon": 9, "label": "Milan"})
+        );
     });
 }
 
@@ -737,7 +752,10 @@ fn with_the_plugin_disabled_items_still_show_and_unchanged_saves_pass() {
         let app = &apps.off;
         let cookies = admin(app, "b314off").await;
         let page = get(app, &cookies, &format!("/item/{id}")).await;
-        assert!(page.contains("Lat:") && page.contains("45.5"), "stored parts shown");
+        assert!(
+            page.contains("Lat:") && page.contains("45.5"),
+            "stored parts shown"
+        );
         assert!(page.contains("&lt;b&gt;Milan"), "as escaped text");
         assert!(!page.contains("<b>Milan"));
 
@@ -854,8 +872,14 @@ fn a_render_tap_that_fails_falls_back_to_the_default_display() {
         )
         .await;
         let page = get(app, &cookies, &format!("/item/{id}")).await;
-        assert!(!page.contains("point__coords"), "the plugin's answer is dropped");
-        assert!(page.contains("Latitude:") && page.contains("45.5"), "default display");
+        assert!(
+            !page.contains("45.500000, 9.250000"),
+            "the plugin's answer is dropped"
+        );
+        assert!(
+            page.contains("Latitude:") && page.contains("45.5"),
+            "default display"
+        );
         assert!(page.contains("Longitude:"));
     });
 }
@@ -906,13 +930,24 @@ fn trovato_import_checks_and_normalises_values_of_the_kind() {
         trovato_kernel::import::import(&app.state, line.as_bytes(), false)
             .await
             .expect("a good value imports");
-        assert_eq!(stored(app, good).await["loc"], json!({"lat": 10.123457, "lon": 20}));
+        assert_eq!(
+            stored(app, good).await["loc"],
+            json!({"lat": 10.123457, "lon": 20})
+        );
 
-        let bad = item_line(Uuid::now_v7(), &item_type, writer, json!({"loc": {"lat": 99, "lon": 20}}));
+        let bad = item_line(
+            Uuid::now_v7(),
+            &item_type,
+            writer,
+            json!({"loc": {"lat": 99, "lon": 20}}),
+        );
         let err = trovato_kernel::import::import(&app.state, bad.as_bytes(), false)
             .await
             .expect_err("a latitude off the globe is refused");
-        assert!(format!("{err:#}").contains("Latitude must be between"), "{err:#}");
+        assert!(
+            format!("{err:#}").contains("Latitude must be between"),
+            "{err:#}"
+        );
     });
 }
 
@@ -995,7 +1030,10 @@ fn a_config_export_then_import_round_trips_and_a_disabled_plugin_refuses() {
         )
         .await
         .expect("import with the plugin enabled");
-        assert_eq!(stored(app, id).await, serde_json::from_str::<Value>(&before).unwrap());
+        assert_eq!(
+            stored(app, id).await,
+            serde_json::from_str::<Value>(&before).unwrap()
+        );
 
         let err = trovato_kernel::config_storage::yaml::import_config(
             apps.off.config_storage().as_ref(),
@@ -1008,7 +1046,10 @@ fn a_config_export_then_import_round_trips_and_a_disabled_plugin_refuses() {
             Ok(result) => format!("imported: {:?}", result.counts),
             Err(e) => format!("{e:#}"),
         };
-        assert!(text.contains(KIND) && text.contains(PLUGIN), "refused: {text}");
+        assert!(
+            text.contains(KIND) && text.contains(PLUGIN),
+            "refused: {text}"
+        );
     });
 }
 

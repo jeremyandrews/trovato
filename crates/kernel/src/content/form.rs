@@ -94,6 +94,9 @@ pub struct FormBuilder {
     /// missing checkbox reads as "unpublished" on submit, so the honest default
     /// is to omit it and let the submission say nothing about status.
     publish_allowed: bool,
+    /// The field kinds the loaded plugins declare: what a plugin kind's
+    /// parts are. Empty unless the route says (`with_field_kinds`).
+    field_kinds: crate::content::field_kinds::FieldKinds,
 }
 
 /// Weight of the title element: first.
@@ -118,7 +121,15 @@ impl FormBuilder {
             owner_hint: "Choose the owner first".to_string(),
             field_modes: std::collections::HashMap::new(),
             publish_allowed: false,
+            field_kinds: Default::default(),
         }
+    }
+
+    /// Give the builder the field kinds the loaded plugins declare, so a
+    /// plugin kind field is built from its parts.
+    pub fn with_field_kinds(mut self, kinds: crate::content::field_kinds::FieldKinds) -> Self {
+        self.field_kinds = kinds;
+        self
     }
 
     /// Set the per-field render modes, from the route's field-access decisions.
@@ -316,6 +327,9 @@ impl FormBuilder {
         mode: FieldMode,
         weight: i32,
     ) -> Vec<(String, FormElement)> {
+        if matches!(field.field_type, FieldType::Plugin { .. }) {
+            return self.plugin_elements(field, value, mode, weight);
+        }
         let name = &field.field_name;
         if !crate::content::field_values::stores_a_list(field) {
             // A long text in a format this user may not use is shown, not
@@ -414,6 +428,154 @@ impl FormBuilder {
             container = container.child(format!("{name}[{delta}]"), widget.weight(delta_weight));
         }
         vec![(name.clone(), container)]
+    }
+
+    /// A plugin kind field: every part is an element built from the kind's
+    /// declaration, no plugin call (B314).
+    ///
+    /// A single value field is one container holding the parts as
+    /// `<field>_<part>` and a hidden marker named for the field, which is how
+    /// the submission builder knows the form rendered it. A multi value
+    /// field is the repeating container with `<field>[<delta>]_<part>`
+    /// children. A kind that is not available (its plugin is not enabled) is
+    /// shown as its stored JSON in a disabled input: it is not submitted, so
+    /// a save keeps the value.
+    fn plugin_elements(
+        &self,
+        field: &FieldDefinition,
+        value: Option<&serde_json::Value>,
+        mode: FieldMode,
+        weight: i32,
+    ) -> Vec<(String, FormElement)> {
+        let name = &field.field_name;
+        let FieldType::Plugin { kind } = &field.field_type else {
+            return Vec::new();
+        };
+        let Some(registered) = self.field_kinds.get(kind) else {
+            let shown = value
+                .filter(|v| !v.is_null())
+                .and_then(|v| serde_json::to_string(v).ok())
+                .unwrap_or_default();
+            let element = FormElement::textfield()
+                .title(field.label.clone())
+                .default_value(shown)
+                .description(crate::content::field_kinds::unavailable_message(kind))
+                .disabled()
+                .weight(weight);
+            return vec![(name.clone(), element)];
+        };
+
+        let mut container = FormElement::container()
+            .title(field.label.clone())
+            .weight(weight);
+        if mode == FieldMode::ReadOnly {
+            container = container.disabled();
+        }
+        if !crate::content::field_values::stores_a_list(field) {
+            let mut marker = FormElement::hidden().default_value("1");
+            if mode == FieldMode::ReadOnly {
+                marker = marker.disabled();
+            }
+            container = container.child(name.clone(), marker.weight(-1));
+            for (n, e) in self.plugin_parts(field, &registered.kind, 0, value, mode) {
+                container = container.child(n, e);
+            }
+            return vec![(name.clone(), container)];
+        }
+
+        let stored = field_value::form_values(value);
+        let room = field.cardinality < 0 || stored.len() < field.cardinality as usize;
+        let mut slots: Vec<Option<&serde_json::Value>> = stored.into_iter().map(Some).collect();
+        if room && mode == FieldMode::Editable {
+            slots.push(None);
+        }
+        container = container.attribute("data-cardinality", field.cardinality);
+        if field.cardinality > 0 {
+            container = container.attribute("data-max-items", field.cardinality);
+        }
+        if mode != FieldMode::ReadOnly {
+            container = container.attribute(crate::form::ADD_ANOTHER, format!("add_{name}"));
+            if !room {
+                container = container.attribute("data-full", "true");
+            }
+        }
+        for (delta, slot) in slots.into_iter().enumerate() {
+            for (n, e) in self.plugin_parts(field, &registered.kind, delta, slot, mode) {
+                container = container.child(n, e);
+            }
+        }
+        vec![(name.clone(), container)]
+    }
+
+    /// The elements of one value of a plugin kind field, one per part, named
+    /// `<field>_<part>` (single value) or `<field>[<delta>]_<part>`, weighted
+    /// in declaration order within the value.
+    pub fn plugin_parts(
+        &self,
+        field: &FieldDefinition,
+        kind: &trovato_sdk::types::FieldKind,
+        delta: usize,
+        value: Option<&serde_json::Value>,
+        mode: FieldMode,
+    ) -> Vec<(String, FormElement)> {
+        use crate::content::field_kinds::part_text;
+        use trovato_sdk::types::PartInput;
+
+        let many = crate::content::field_values::stores_a_list(field);
+        let base = i32::try_from(delta * (crate::content::field_kinds::MAX_PARTS + 1)).unwrap_or(0);
+        kind.parts
+            .iter()
+            .enumerate()
+            .map(|(i, part)| {
+                let stored = value
+                    .and_then(|v| v.get(&part.name))
+                    .filter(|v| !v.is_null());
+                let text = part_text(part, stored);
+                let mut element = match &part.input {
+                    PartInput::Text { max_length } => FormElement::textfield()
+                        .max_length(
+                            max_length.unwrap_or(crate::content::field_kinds::DEFAULT_MAX_LENGTH),
+                        )
+                        .default_value(text),
+                    PartInput::Textarea { .. } => FormElement::textarea(4).default_value(text),
+                    PartInput::Number { min, max, step } => {
+                        let mut e = FormElement::input("number")
+                            .attribute("step", step.map_or("any".to_string(), |s| s.to_string()))
+                            .default_value(text);
+                        if let Some(min) = min {
+                            e = e.attribute("min", min.to_string());
+                        }
+                        if let Some(max) = max {
+                            e = e.attribute("max", max.to_string());
+                        }
+                        e
+                    }
+                    PartInput::Date => FormElement::input("date").default_value(text),
+                    PartInput::Checkbox => FormElement::checkbox()
+                        .default_value(matches!(stored, Some(serde_json::Value::Bool(true)))),
+                    PartInput::Email => FormElement::input("email").default_value(text),
+                    PartInput::Tel => FormElement::input("tel").default_value(text),
+                    PartInput::Select { options } => {
+                        let mut choices = vec![(String::new(), "- None -".to_string())];
+                        choices.extend(options.iter().map(|o| (o.key.clone(), o.label.clone())));
+                        FormElement::select(choices).default_value(text)
+                    }
+                }
+                .title(part.label.clone());
+                if part.required {
+                    element = element.required();
+                }
+                if mode == FieldMode::ReadOnly {
+                    element = element.disabled();
+                }
+                let n = if many {
+                    format!("{}[{delta}]_{}", field.field_name, part.name)
+                } else {
+                    format!("{}_{}", field.field_name, part.name)
+                };
+                (n, element.weight(base + i32::try_from(i).unwrap_or(0)))
+            })
+            .collect()
     }
 
     /// The single value widget for `field`.

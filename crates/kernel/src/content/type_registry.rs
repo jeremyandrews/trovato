@@ -44,6 +44,10 @@ struct ContentTypeRegistryInner {
 
     /// Counts `types` hits and misses.
     metrics: Arc<Metrics>,
+
+    /// The kinds of field the loaded plugins declare (B314), which the add
+    /// field form accepts as `plugin:<kind>`. Set once at startup.
+    field_kinds: std::sync::OnceLock<crate::content::field_kinds::FieldKinds>,
 }
 
 /// One edit of a field from the admin field form, applied in one write by
@@ -204,7 +208,16 @@ fn merge_declared_fields_sql(declared_param: &str) -> String {
 /// `None` for anything unrecognised: the caller refuses rather than guessing.
 /// The strings are the `value` attributes of the Type select in
 /// `templates/admin/field-list.html`.
-fn parse_field_type(field_type: &str) -> Option<trovato_sdk::types::FieldType> {
+fn parse_field_type(
+    field_type: &str,
+    kinds: &crate::content::field_kinds::FieldKinds,
+) -> Option<trovato_sdk::types::FieldType> {
+    if let Some(kind) = field_type.strip_prefix("plugin:") {
+        // A kind of a plugin that is loaded and declared it, and no other.
+        return kinds.get(kind).map(|_| FieldType::Plugin {
+            kind: kind.to_string(),
+        });
+    }
     Some(match field_type {
         "text" => FieldType::Text { max_length: None },
         "text_long" => FieldType::TextLong,
@@ -273,8 +286,19 @@ impl ContentTypeRegistry {
                     .build(),
                 writes: tokio::sync::Mutex::new(()),
                 metrics,
+                field_kinds: std::sync::OnceLock::new(),
             }),
         }
+    }
+
+    /// The field kinds the loaded plugins declare, as held here.
+    pub fn field_kinds(&self) -> crate::content::field_kinds::FieldKinds {
+        self.inner.field_kinds.get().cloned().unwrap_or_default()
+    }
+
+    /// Hold the field kinds the loaded plugins declare. Set once, at startup.
+    pub fn set_field_kinds(&self, kinds: crate::content::field_kinds::FieldKinds) {
+        let _ = self.inner.field_kinds.set(kinds);
     }
 
     /// Sync content types from plugins via tap_item_info.
@@ -692,10 +716,13 @@ impl ContentTypeRegistry {
             });
         }
 
-        let field_type =
-            parse_field_type(field_type).ok_or_else(|| AddFieldError::UnknownFieldType {
-                field_type: field_type.to_string(),
-            })?;
+        let field_type = parse_field_type(
+            field_type,
+            &self.inner.field_kinds.get().cloned().unwrap_or_default(),
+        )
+        .ok_or_else(|| AddFieldError::UnknownFieldType {
+            field_type: field_type.to_string(),
+        })?;
         let field_type = match field_type {
             FieldType::CategoryReference(_) => {
                 let category = category
