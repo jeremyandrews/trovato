@@ -103,6 +103,7 @@ mod tests {
             event_dates: String::new(),
             created_display: String::new(),
             language: String::new(),
+            lens_meta: Vec::new(),
         }
     }
 

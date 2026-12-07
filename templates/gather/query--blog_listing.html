@@ -15,8 +15,16 @@
            its look, every field through the viewer's field access filter. #}
         {{ post_list | safe }}
         {% else %}
+        {# Rows the lens cannot draw (a gather whose fields omit `id`): the
+           title and a read more link, each to `row.url`, the address the
+           gather service resolved (the URL alias when there is one). #}
         {% for row in rows %}
-        {% include "gather/row.html" %}
+        {% set row_url = row.url | default(value="/item/" ~ row.id) %}
+        <article class="gather-row">
+            <h2 class="gather-row__title"><a href="{{ row_url }}">{{ row.title }}</a></h2>
+            {% if row.created %}<time class="gather-row__date">{{ row.created | format_date }}</time>{% endif %}
+            <a href="{{ row_url }}" class="lens__read-more">{{ t(s="Read more") }}<span class="visually-hidden">: {{ row.title }}</span> <span aria-hidden="true">&rarr;</span></a>
+        </article>
         {% endfor %}
         {% endif %}
     </div>
