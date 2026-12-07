@@ -94,9 +94,16 @@
 # 1300 s at 1323 s. These values were chosen by replaying the partition
 # against the measured target times of 47766029898 and 47774685071 and
 # adding each shard's largest overhead seen: the worst shard keeps 67 s.
+# B415a raised shard 3's from 250 to 290. Shard 3 went over its budget on
+# every run whatever the partition (1220 to 1307 s, the last at 1225 s in
+# 47815658250 attempt 2, while shards 1 and 2 finished at 892 and 925 s),
+# because its passes carry more time outside the tests than the others (383
+# to 455 s). Replayed against the measured times of 47793909909 attempt 3,
+# 47809879352 and 47815658250 attempt 2, 290 gives at most 1137 s on
+# shards 1 to 3 and 1228 s on shard 4; 320 put shard 4 at 1265 s.
 @shard1 280
 @shard2 252
-@shard3 250
+@shard3 290
 @shard4 380
 
 trovato-doc-convert::convert_test 2.6
