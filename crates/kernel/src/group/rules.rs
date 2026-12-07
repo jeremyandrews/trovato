@@ -772,9 +772,7 @@ fn scope_lists(
     // roles (B485a); a non member gets it through `outsider_has`.
     let insider: Vec<String> = facts
         .iter()
-        .filter(|t| {
-            rule::insider_has(t, viewer, permission) || rule::anonymous_floor_has(t, permission)
-        })
+        .filter(|t| rule::active_member_has(t, viewer, permission))
         .map(|t| t.machine_name.clone())
         .collect();
     let individual: Vec<String> = types
@@ -869,9 +867,7 @@ impl TypeGrants {
                     op: op.to_string(),
                     permission: permission.to_string(),
                     outsider: rule::outsider_has(&facts, viewer, permission),
-                    insider: member
-                        && (rule::insider_has(&facts, viewer, permission)
-                            || rule::anonymous_floor_has(&facts, permission)),
+                    insider: member && rule::active_member_has(&facts, viewer, permission),
                     individual: t
                         .roles
                         .iter()

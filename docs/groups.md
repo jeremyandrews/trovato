@@ -55,6 +55,8 @@ Every role belongs to one group type and has one scope:
 - **Outsider**: applies to a site user who is not an active member of the
   group, anonymous visitors included, when they hold one of the role's
   mapped site roles (`anonymous user`, `authenticated user`, or any other).
+  A visitor who is not signed in holds `anonymous user` and no other site
+  role.
 - **Insider**: applies to an active member holding one of its mapped site
   roles.
 - **Individual**: assigned to one member in one group.

@@ -188,9 +188,10 @@ def normalize_operation : String → Option String
 def implied_site_role (viewer : ViewerFacts) : String :=
   if viewer.authenticated then AUTHENTICATED_ROLE else ANONYMOUS_ROLE
 
-/-- `holds_site_role`. -/
+/-- `holds_site_role`. A viewer who is not signed in holds `anonymous user`
+and nothing else, whatever roles their facts list. -/
 def holds_site_role (viewer : ViewerFacts) (name : String) : Bool :=
-  name == implied_site_role viewer || viewer.site_roles.contains name
+  name == implied_site_role viewer || (viewer.authenticated && viewer.site_roles.contains name)
 
 /-- `role_grants`. -/
 def role_grants (role : GroupRoleFacts) (permission : String) : Bool :=
@@ -220,6 +221,10 @@ def outsider_has (t : GroupTypeFacts) (viewer : ViewerFacts) (permission : Strin
 def insider_has (t : GroupTypeFacts) (viewer : ViewerFacts) (permission : String) : Bool :=
   mapped_has t viewer .Insider permission
 
+/-- `active_member_has`: an insider role or the anonymous floor. -/
+def active_member_has (t : GroupTypeFacts) (viewer : ViewerFacts) (permission : String) : Bool :=
+  insider_has t viewer permission || anonymous_floor_has t permission
+
 /-- The individual role named `name`, as `scope_has` finds it: the first of
 the type's roles with that name, granting only if it is an individual role. -/
 def individual_grants (t : GroupTypeFacts) (permission : String) (name : String) : Bool :=
@@ -227,16 +232,15 @@ def individual_grants (t : GroupTypeFacts) (permission : String) (name : String)
   | some r => r.scope == .Individual && role_grants r permission
   | none => false
 
-/-- `scope_has`: every viewer holds the anonymous floor; beyond it, an active
-member holds insider and individual roles, and anyone else the outsider
-roles. -/
+/-- `scope_has`: an active member holds `active_member_has` and their
+individual roles; anyone else holds `outsider_has`. Both include the
+anonymous floor. -/
 def scope_has (t : GroupTypeFacts) (viewer : ViewerFacts) (standing : Standing)
     (permission : String) : Bool :=
-  if anonymous_floor_has t permission then true
-  else if standing.membership != .Active then
+  if standing.membership != .Active then
     outsider_has t viewer permission
   else
-    insider_has t viewer permission || standing.roles.any (individual_grants t permission)
+    active_member_has t viewer permission || standing.roles.any (individual_grants t permission)
 
 /-- `Cond`. -/
 inductive Cond where

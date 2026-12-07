@@ -285,7 +285,23 @@ fn anonymous_outsider_role() -> impl Strategy<Value = GroupRoleFacts> {
             vec!["anonymous user"],
             vec!["anonymous user", "editor"],
         ]),
-        prop::collection::vec(prop::sample::select(GROUP_PERMISSIONS.to_vec()), 1..=3),
+        // Weighted to the permissions the clauses read, view most of all.
+        prop::collection::vec(
+            prop::sample::select(vec![
+                "view content",
+                "view content",
+                "view content",
+                "view group",
+                "view group",
+                "view unpublished content",
+                "view unpublished group",
+                "update any content",
+                "update group",
+                "delete any content",
+                "delete group",
+            ]),
+            2..=5,
+        ),
     )
         .prop_map(|(site_roles, permissions)| GroupRoleFacts {
             name: "public".to_string(),
@@ -306,7 +322,12 @@ fn group_type() -> impl Strategy<Value = GroupTypeFacts> {
         // or more (B485a).
         prop::option::weighted(0.6, anonymous_outsider_role()),
     )
-        .prop_map(|(name, private, governs, mut roles, public)| {
+        .prop_map(|(name, private, mut governs, mut roles, public)| {
+            // A type with an anonymous outsider role governs `view`, as a
+            // public trip type does, so the floor is read by the decision.
+            if public.is_some() && !governs.iter().any(|g| g == "view") {
+                governs.push("view".to_string());
+            }
             roles.extend(public);
             GroupTypeFacts {
                 machine_name: name.to_string(),
@@ -444,14 +465,39 @@ struct Counts {
     /// member of a group whose type is not private and has an outsider role
     /// mapped from `anonymous user` granting a group permission.
     floor_reached: u64,
-    /// The floor decides a scope check: for a group in the facts and a
-    /// group permission, the viewer holds it only through the floor.
+    /// The floor decides a scope check the decision itself makes: the
+    /// decision reaches group rules, and for a group whose type governs the
+    /// operation, one of the permissions its clauses read for this item (the
+    /// group clauses for the item's own type, the content clauses for the
+    /// groups it is listed in) is held only through the floor.
     floor_decides: u64,
 }
 
-/// The scope check without the anonymous floor: the rule before B485a,
-/// written out here from the public helpers, so the count of cases the
-/// floor decides is read from the rule itself.
+/// The permissions the rule's clauses read for `op` (normalized) on an item
+/// that is `published` and, when `own`, authored by the signed in viewer:
+/// the group clauses for a group item's own type (`group`), the content
+/// clauses otherwise. Written out from `content_clauses` and `group_clauses`
+/// in `decide.rs`, which are not public.
+fn clause_permissions(op: &str, published: bool, own: bool, group: bool) -> Vec<&'static str> {
+    match (op, group) {
+        ("view", false) if published => vec!["view content"],
+        ("view", false) if own => vec!["view unpublished content", "view own unpublished content"],
+        ("view", false) => vec!["view unpublished content"],
+        ("view", true) if published => vec!["view group"],
+        ("view", true) => vec!["view unpublished group"],
+        ("update", false) if own => vec!["update any content", "update own content"],
+        ("update", false) => vec!["update any content"],
+        ("update", true) => vec!["update group"],
+        ("delete", false) if own => vec!["delete any content", "delete own content"],
+        ("delete", false) => vec!["delete any content"],
+        ("delete", true) => vec!["delete group"],
+        _ => Vec::new(),
+    }
+}
+
+/// The scope check with the anonymous floor taken out, written out here
+/// from the public helpers, so the count of cases the floor decides is
+/// read from the rule itself.
 fn scope_without_floor(
     t: &GroupTypeFacts,
     viewer: &ViewerFacts,
@@ -545,10 +591,36 @@ impl Counts {
             }) {
                 self.floor_reached += 1;
             }
-            if standings.iter().any(|(t, s)| {
-                GROUP_PERMISSIONS
-                    .iter()
-                    .any(|p| scope_has(t, viewer, s, p) && !scope_without_floor(t, viewer, s, p))
+        }
+        if let (
+            GroupAccessFacts::Read {
+                own_type,
+                own_standing,
+                listed_as_content,
+                groups,
+            },
+            Some(op),
+        ) = (&facts.groups, normalize_operation(&facts.operation))
+            && !matches!(
+                decision.step,
+                AccessStep::Bypass | AccessStep::StageMissing | AccessStep::InternalStageAnonymous
+            )
+        {
+            let viewer = &facts.viewer;
+            let own = viewer.authenticated && facts.item.author_id == viewer.id;
+            let published = facts.item.published;
+            let mut read: Vec<(&GroupTypeFacts, &Standing, bool)> =
+                own_type.iter().map(|t| (t, own_standing, true)).collect();
+            if *listed_as_content {
+                read.extend(groups.iter().map(|g| (&g.group_type, &g.standing, false)));
+            }
+            if read.iter().any(|(t, s, group)| {
+                t.governs.iter().any(|g| g == op)
+                    && clause_permissions(op, published, own, *group)
+                        .into_iter()
+                        .any(|p| {
+                            scope_has(t, viewer, s, p) && !scope_without_floor(t, viewer, s, p)
+                        })
             }) {
                 self.floor_decides += 1;
             }
@@ -660,7 +732,6 @@ fn the_rust_rule_and_the_lean_model_agree_on_generated_facts() {
         ),
         ("a bypass group access viewer", counts.bypass_viewer),
         ("the anonymous floor reached", counts.floor_reached),
-        ("the anonymous floor deciding", counts.floor_decides),
     ] {
         println!("  {what:<24} {n:>9}  {:>5.1}%", pct(n));
         // Each is biased to a quarter of cases or more (B480).
@@ -670,6 +741,21 @@ fn the_rust_rule_and_the_lean_model_agree_on_generated_facts() {
             pct(n)
         );
     }
+    // The floor deciding a scope check the decision reads needs the decision
+    // to reach group rules, a type governing the operation and no other role
+    // of the viewer granting the permission: biased to about 6% (B485a), so
+    // a thousand cases expect about 60 and a run of 20,000 about 1,200.
+    let n = counts.floor_decides;
+    println!(
+        "  {:<24} {n:>9}  {:>5.1}%",
+        "the anonymous floor deciding",
+        pct(n)
+    );
+    assert!(
+        counts.cases < 1000 || pct(n) >= 4.0,
+        "the generator should give the anonymous floor deciding in about 6% of cases, not {:.1}%",
+        pct(n)
+    );
     // Every step is reached once the run is big enough to expect it: the
     // rarest decides about 0.3% of cases, so 20,000 expect about 60 each.
     if counts.cases >= 20_000 {

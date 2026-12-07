@@ -311,17 +311,14 @@ struct Viewer {
     ctx: UserContext,
 }
 
-/// The items a viewer should and should not see, with their titles.
-struct Expect<'a> {
-    /// (id, title word, item type) of each item.
-    items: &'a [(Uuid, &'a str, &'a str)],
-    seen: bool,
-}
+/// One item: its id, a word only its title holds, its item type, and
+/// whether every viewer should see it.
+type Expected<'a> = (Uuid, &'a str, &'a str, bool);
 
-/// Assert `v` sees every item in `e` (or none of them) through the item
+/// Assert `v` sees exactly the items marked seen in `items`, through the item
 /// page, `GET /api/v1/items`, a Gather listing, the search service and the
-/// `/search` page.
-async fn assert_sees(app: &common::TestApp, fx: &Fixture, v: &Viewer, e: Expect<'_>) {
+/// `/search` page. Each listing is fetched once and read for every item.
+async fn assert_sees(app: &common::TestApp, fx: &Fixture, v: &Viewer, items: &[Expected<'_>]) {
     let who = v.who;
     let gathered = gather_ids(app, &v.ctx, &fx.marker).await;
     let searched = search_ids(app, &v.ctx, &format!("{} lantern", fx.marker)).await;
@@ -332,28 +329,33 @@ async fn assert_sees(app: &common::TestApp, fx: &Fixture, v: &Viewer, e: Expect<
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{who} /search: {search_page}");
-    for &(id, word, item_type) in e.items {
+    let mut listed: HashMap<&str, BTreeSet<Uuid>> = HashMap::new();
+    for &(_, _, item_type, _) in items {
+        if listed.contains_key(item_type) {
+            continue;
+        }
+        let path = format!("/api/v1/items?type={item_type}&per_page=100");
+        let (status, body) = get(app, &path, &v.cookies).await;
+        assert_eq!(status, StatusCode::OK, "{who} {path}: {body}");
+        listed.insert(item_type, page_ids(&body));
+    }
+    for &(id, word, item_type, seen) in items {
         let (status, body) = get(app, &format!("/item/{id}"), &v.cookies).await;
-        if e.seen {
+        if seen {
             assert_eq!(status, StatusCode::OK, "{who} item page {word}: {body}");
         } else {
             assert_eq!(status, StatusCode::NOT_FOUND, "{who} item page {word}");
         }
-
-        let path = format!("/api/v1/items?type={item_type}&per_page=100");
-        let (status, body) = get(app, &path, &v.cookies).await;
-        assert_eq!(status, StatusCode::OK, "{who} {path}: {body}");
         assert_eq!(
-            page_ids(&body).contains(&id),
-            e.seen,
-            "{who} {path} lists {word}: {body}"
+            listed[item_type].contains(&id),
+            seen,
+            "{who} /api/v1/items?type={item_type} lists {word}"
         );
-
-        assert_eq!(gathered.contains(&id), e.seen, "{who} gather lists {word}");
-        assert_eq!(searched.contains(&id), e.seen, "{who} search finds {word}");
+        assert_eq!(gathered.contains(&id), seen, "{who} gather lists {word}");
+        assert_eq!(searched.contains(&id), seen, "{who} search finds {word}");
         assert_eq!(
             search_page.contains(word),
-            e.seen,
+            seen,
             "{who} /search shows {word}"
         );
     }
@@ -472,61 +474,19 @@ fn signed_in_viewers_and_members_never_see_less_than_anonymous() {
             },
         ];
 
-        let public_items = [
-            (trip, "ptripw", public_type.as_str()),
-            (note, "pnotew", fx.doc()),
-        ];
-        let private_items = [
-            (secret, "qtripw", private_type.as_str()),
-            (hidden, "qnotew", fx.doc()),
-        ];
-        let draft_items = [(draft, "ddraftw", public_type.as_str())];
-
-        // The anonymous visitor sees the public group and its content: the
-        // floor every other viewer is held to.
-        assert_sees(
-            app,
-            &fx,
-            &anonymous,
-            Expect {
-                items: &public_items,
-                seen: true,
-            },
-        )
-        .await;
-        for v in std::iter::once(&anonymous).chain(signed_in.iter()) {
-            assert_sees(
-                app,
-                &fx,
-                v,
-                Expect {
-                    items: &public_items,
-                    seen: true,
-                },
-            )
-            .await;
+        let items = [
+            // The public group and its content: the anonymous visitor sees
+            // them, and that is the floor every other viewer is held to.
+            (trip, "ptripw", public_type.as_str(), true),
+            (note, "pnotew", fx.doc(), true),
             // A private type has no floor.
-            assert_sees(
-                app,
-                &fx,
-                v,
-                Expect {
-                    items: &private_items,
-                    seen: false,
-                },
-            )
-            .await;
+            (secret, "qtripw", private_type.as_str(), false),
+            (hidden, "qnotew", fx.doc(), false),
             // An unpublished group with no members is hidden from all.
-            assert_sees(
-                app,
-                &fx,
-                v,
-                Expect {
-                    items: &draft_items,
-                    seen: false,
-                },
-            )
-            .await;
+            (draft, "ddraftw", public_type.as_str(), false),
+        ];
+        for v in std::iter::once(&anonymous).chain(signed_in.iter()) {
+            assert_sees(app, &fx, v, &items).await;
         }
 
         fx.cleanup_and_check().await;
