@@ -590,6 +590,8 @@ pub const KNOWN_TAPS: &[&str] = &[
     // Groups (B298a): an item or a user joined, left, or changed state or
     // individual roles in a group. A notification.
     "tap_group_relationship",
+    // A vote was cast, changed or retracted (B294a). A notification.
+    "tap_vote",
 ];
 
 /// Host interface names a plugin may declare under `[capabilities].host_interfaces`.

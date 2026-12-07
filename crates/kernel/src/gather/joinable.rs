@@ -29,6 +29,14 @@ pub enum RowScope {
         /// The boolean column.
         column: String,
     },
+    /// Only rows whose `column` is one of `values`. An empty list allows
+    /// nothing.
+    ColumnIn {
+        /// The column.
+        column: String,
+        /// The values it may hold.
+        values: Vec<String>,
+    },
     /// Rows any member scope allows.
     Any(Vec<RowScope>),
 }
@@ -42,6 +50,12 @@ impl RowScope {
             }
             RowScope::ColumnIsTrue { column } => {
                 Expr::col((Alias::new(alias), Alias::new(column))).eq(true)
+            }
+            RowScope::ColumnIn { column, values } => {
+                if values.is_empty() {
+                    return sql_false();
+                }
+                Expr::col((Alias::new(alias), Alias::new(column))).is_in(values.clone())
             }
             RowScope::Any(scopes) => {
                 // An empty `Any` allows nothing.
@@ -60,7 +74,9 @@ impl RowScope {
     /// Every column the scope names.
     fn columns(&self, out: &mut Vec<String>) {
         match self {
-            RowScope::OwnerIsViewer { column } | RowScope::ColumnIsTrue { column } => {
+            RowScope::OwnerIsViewer { column }
+            | RowScope::ColumnIsTrue { column }
+            | RowScope::ColumnIn { column, .. } => {
                 out.push(column.clone());
             }
             RowScope::Any(scopes) => scopes.iter().for_each(|s| s.columns(out)),

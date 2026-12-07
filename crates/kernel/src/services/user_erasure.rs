@@ -530,6 +530,7 @@ pub(crate) async fn erase(
     .execute(&mut **tx)
     .await?;
     for statement in [
+        "SELECT vote_purge_user_votes($1)",
         "UPDATE config_revision SET author_id=NULL WHERE author_id=$1",
         "UPDATE stage_deletion SET deleted_by=NULL WHERE deleted_by=$1",
         "UPDATE stage_publish SET user_id=NULL WHERE user_id=$1",
