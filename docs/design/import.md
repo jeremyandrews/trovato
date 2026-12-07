@@ -321,7 +321,7 @@ of zero. Servers drop their copy of the group types and the grants computed from
 them when the import commits. A rerun of the same file reports every record
 unchanged. No plugin tap fires and no invitation or approval mail is sent.
 
-A `grouptype` record is the whole network's, like a user: a run for one blog refuses it.
+A `grouptype` record belongs to the site the run is for: the network's type in a run for the network's own site, one blog's type in a run for that blog. A name is one owner's, so a blog run refuses the name of a network type.
 A type record that lowers `max_members` or a cardinality below what is stored,
 or drops a content type still in use, fails on its line. `trovato export groups`
 reads everything from one database snapshot and logs on standard error, so its

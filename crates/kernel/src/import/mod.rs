@@ -215,7 +215,7 @@ pub(crate) struct Run<'a> {
     pub(crate) warnings: Vec<String>,
     /// Group types a group record wrote or whose groups it touched: their
     /// cached grants are dropped once the transaction has committed.
-    pub(crate) group_types: HashSet<String>,
+    pub(crate) group_types: HashSet<(String, Option<Uuid>)>,
     /// Users whose memberships a group record wrote, for the same.
     pub(crate) group_users: HashSet<Uuid>,
 }
@@ -427,8 +427,8 @@ pub(crate) async fn import_from<R: BufRead>(
             warn!(error = %format!("{e:#}"), "import: failed to reload the group types");
             rules.clear();
         }
-        for name in &run.group_types {
-            rules.forget_type(name).await;
+        for (name, owner) in &run.group_types {
+            rules.forget_type(name, *owner).await;
         }
         for user in &run.group_users {
             rules.forget_user(*user).await;

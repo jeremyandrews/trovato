@@ -32,11 +32,14 @@ pub async fn export_groups(pool: &PgPool) -> Result<Vec<Value>> {
         .execute(&mut *tx)
         .await
         .context("failed to start the export snapshot")?;
-    let rows: Vec<(String, String, Value)> =
-        sqlx::query_as("SELECT machine_name, label, config FROM group_type")
-            .fetch_all(&mut *tx)
-            .await
-            .context("failed to read the group types")?;
+    let rows: Vec<(String, String, Value)> = sqlx::query_as(
+        "SELECT machine_name, label, config FROM group_type \
+             WHERE tenant_id IS NOT DISTINCT FROM $1",
+    )
+    .bind((tenant != crate::models::tenant::DEFAULT_TENANT_ID).then_some(tenant))
+    .fetch_all(&mut *tx)
+    .await
+    .context("failed to read the group types")?;
     let mut types = rows
         .into_iter()
         .map(|(machine_name, label, config)| parse_type(machine_name, label, config))

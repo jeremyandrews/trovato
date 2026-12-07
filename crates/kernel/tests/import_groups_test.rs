@@ -847,8 +847,8 @@ fn group_import_reports_violations_and_keeps_nothing() {
             .expect_err("in use");
         assert!(format!("{err:#}").contains("still in groups"), "{err:#}");
 
-        // A type record is the network's, not one blog's: a run scoped to a
-        // blog refuses it and leaves the stored type alone.
+        // A network type's name is not a blog's to take: a run scoped to a blog
+        // refuses a record of that name and leaves the stored type alone.
         let mut loosened = team_type.clone();
         loosened["max_members"] = json!(5);
         let err = trovato_kernel::tenant_scope::scope(
@@ -860,7 +860,7 @@ fn group_import_reports_violations_and_keeps_nothing() {
         )
         .await
         .expect_err("a blog may not write a group type");
-        assert!(format!("{err:#}").contains("whole network"), "{err:#}");
+        assert!(format!("{err:#}").contains("network type"), "{err:#}");
         let stored: serde_json::Value =
             sqlx::query_scalar("SELECT config FROM group_type WHERE machine_name = $1")
                 .bind(&team)
