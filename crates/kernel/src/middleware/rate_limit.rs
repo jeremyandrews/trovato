@@ -61,6 +61,10 @@ pub struct RateLimitConfig {
     pub page: (u32, Duration),
     /// Search queries
     pub search: (u32, Duration),
+    /// The browser search beacon (`/api/v1/search/log`): one post per search a
+    /// visitor runs in the page, so it must not draw from the page-load
+    /// `search` budget.
+    pub search_log: (u32, Duration),
     /// File uploads
     pub uploads: (u32, Duration),
     /// User registration
@@ -237,12 +241,13 @@ pub fn role_config_key(bucket: &str, role: &str) -> String {
 /// The one list: [`RateLimitConfig::bucket`] and its private `bucket_mut` twin
 /// resolve each of these to a field, and `every_bucket_resolves_to_a_field` fails
 /// if a name here has no field behind it.
-pub const BUCKETS: [&str; 23] = [
+pub const BUCKETS: [&str; 24] = [
     "login",
     "forms",
     "api",
     "page",
     "search",
+    "search_log",
     "uploads",
     "register",
     "verify_email",
@@ -289,6 +294,7 @@ impl Default for RateLimitConfig {
             api: (100, Duration::from_secs(60)),         // 100 per minute
             page: (600, Duration::from_secs(60)),        // 600 per minute
             search: (20, Duration::from_secs(60)),       // 20 per minute
+            search_log: (60, Duration::from_secs(60)),   // 60 per minute
             uploads: (10, Duration::from_secs(60)),      // 10 per minute
             register: (3, Duration::from_secs(3600)),    // 3 per hour
             verify_email: (10, Duration::from_secs(60)), // 10 per minute
@@ -322,6 +328,7 @@ impl RateLimitConfig {
             "api" => self.api,
             "page" => self.page,
             "search" => self.search,
+            "search_log" => self.search_log,
             "uploads" => self.uploads,
             "register" => self.register,
             "verify_email" => self.verify_email,
@@ -352,6 +359,7 @@ impl RateLimitConfig {
             "api" => &mut self.api,
             "page" => &mut self.page,
             "search" => &mut self.search,
+            "search_log" => &mut self.search_log,
             "uploads" => &mut self.uploads,
             "register" => &mut self.register,
             "verify_email" => &mut self.verify_email,
@@ -795,12 +803,11 @@ pub fn categorize_path_with<S: AsRef<str>>(
         "ai_assist"
     } else if is_comment_write(path, method) {
         "comment"
-    } else if path.starts_with("/search")
-        || matches!(
-            path.trim_end_matches('/'),
-            "/api/v1/search" | "/api/v1/search/log"
-        )
-    {
+    } else if method == "POST" && path.trim_end_matches('/') == "/api/v1/search/log" {
+        // The beacon fires per in-browser search; page loads must not share
+        // its budget, nor it theirs.
+        "search_log"
+    } else if path.starts_with("/search") || path.trim_end_matches('/') == "/api/v1/search" {
         "search"
     } else if path.starts_with("/api/") {
         "api"
@@ -1306,8 +1313,8 @@ mod tests {
         assert_eq!(categorize_path("/search", "GET"), "search");
         assert_eq!(categorize_path("/api/search", "GET"), "search");
         assert_eq!(categorize_path("/api/v1/search", "GET"), "search");
-        assert_eq!(categorize_path("/api/v1/search/log", "POST"), "search");
-        assert_eq!(categorize_path("/api/search/log", "POST"), "search");
+        assert_eq!(categorize_path("/api/v1/search/log", "POST"), "search_log");
+        assert_eq!(categorize_path("/api/search/log", "POST"), "search_log");
     }
 
     /// A deprecated alias is counted in its `/api/v1` route's bucket.
@@ -1442,6 +1449,7 @@ mod tests {
         let limiter_config = RateLimitConfig::default();
         let expected = [
             ("comment", limiter_config.comment),
+            ("search_log", limiter_config.search_log),
             ("search_expand", limiter_config.search_expand),
             ("search_summarize", limiter_config.search_summarize),
             ("search_followup", limiter_config.search_followup),

@@ -138,7 +138,7 @@ The three stages are kernel routes under `/api/v1/search`. They are not tied to 
 
 Each endpoint reads its stage switch first and answers 404 with a short JSON error when the stage is off, before any cache or provider work, so switching a stage off stops the spending. `/followup` answers 400 to a conversation with more user turns than `max_followups` plus one (the opening question), counted on `messages`. Each message must have a user or assistant role and the last must be a user question. All three routes enforce a 64 KiB request body limit and reject queries longer than `MAX_QUERY_LENGTH`.
 
-Rate limits apply per client in the `search_expand` (30 a minute), `search_summarize` (10) and `search_followup` (5) buckets. The beacon described below uses the general `search` bucket (20 a minute).
+Rate limits apply per client in the `search_expand` (30 a minute), `search_summarize` (10) and `search_followup` (5) buckets. The beacon described below has its own `search_log` bucket (60 a minute), so in-page searches do not use up the 20 a minute that `/search` page loads get.
 
 ### Stage 1: instant results
 
