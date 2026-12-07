@@ -15,7 +15,7 @@ use crate::middleware::language::LanguageSet;
 use crate::assistant::AssistantRegistry;
 use crate::batch::BatchService;
 use crate::cache::CacheLayer;
-use crate::config::{CacheConfig, Config};
+use crate::config::Config;
 use crate::config_storage::{ConfigStorage, DirectConfigStorage};
 use crate::content::{ContentTypeRegistry, ItemService, RecordTypeRegistry};
 use crate::cron::CronService;
@@ -364,8 +364,8 @@ impl AppState {
         // The `full_html` sanitizer keeps a form action on this origin.
         crate::content::set_site_origin(&config.site_url);
 
-        // Load cache configuration from environment
-        let cache_config = CacheConfig::from_env();
+        // The `CACHE_TTL*` settings, resolved with the rest of the configuration.
+        let cache_config = config.cache.clone();
 
         // Create PostgreSQL pool
         let db = db::create_pool(config)

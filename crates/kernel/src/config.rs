@@ -11,11 +11,16 @@ const DEFAULT_CACHE_TTL: u64 = 60;
 
 /// Cache configuration loaded from `CACHE_TTL*` environment variables.
 ///
-/// Each per-cache TTL defaults to `CACHE_TTL` if its own variable is unset.
+/// The content type and gather query settings are reload intervals, not entry
+/// lifetimes (B332, B349); they keep their `CACHE_TTL_` names for
+/// compatibility. Each per-cache TTL defaults to `CACHE_TTL` if its own variable is unset.
 /// `CACHE_TTL` itself defaults to 60 seconds.
 #[derive(Debug, Clone)]
 pub struct CacheConfig {
-    /// Content type registry reload interval.
+    /// How often each server rereads the content types from the database
+    /// (`CACHE_TTL_CONTENT_TYPES`), to pick up a type written elsewhere whose
+    /// generation bump it missed. Not an expiry: the registry's entries never
+    /// expire on a clock (B332).
     pub ttl_content_types: Duration,
     /// Gather query registry reload interval.
     pub ttl_gather_queries: Duration,
@@ -35,28 +40,26 @@ impl CacheConfig {
     /// Resolution: each `CACHE_TTL_<NAME>` falls back to `CACHE_TTL`,
     /// which itself defaults to 60 seconds.
     pub fn from_env() -> Self {
-        let global = Self::parse_env_u64("CACHE_TTL").unwrap_or(DEFAULT_CACHE_TTL);
-        Self {
-            ttl_content_types: Duration::from_secs(
-                Self::parse_env_u64("CACHE_TTL_CONTENT_TYPES").unwrap_or(global),
-            ),
-            ttl_gather_queries: Duration::from_secs(
-                Self::parse_env_u64("CACHE_TTL_GATHER_QUERIES").unwrap_or(global),
-            ),
-            ttl_permissions: Duration::from_secs(
-                Self::parse_env_u64("CACHE_TTL_PERMISSIONS").unwrap_or(global),
-            ),
-            ttl_users: Duration::from_secs(Self::parse_env_u64("CACHE_TTL_USERS").unwrap_or(300)),
-            ttl_items: Duration::from_secs(Self::parse_env_u64("CACHE_TTL_ITEMS").unwrap_or(300)),
-            ttl_categories: Duration::from_secs(
-                Self::parse_env_u64("CACHE_TTL_CATEGORIES").unwrap_or(300),
-            ),
-        }
+        Self::from_lookup(&env_lookup)
     }
 
-    /// Parse an environment variable as `u64`, returning `None` if unset or invalid.
-    fn parse_env_u64(name: &str) -> Option<u64> {
-        env::var(name).ok().and_then(|v| v.parse().ok())
+    /// Resolve the cache configuration from an arbitrary settings source,
+    /// with the same fallbacks as [`Self::from_env`].
+    pub(crate) fn from_lookup(lookup: &dyn Fn(&str) -> Option<String>) -> Self {
+        let read = |name: &str| lookup(name).and_then(|v| v.parse::<u64>().ok());
+        let global = read("CACHE_TTL").unwrap_or(DEFAULT_CACHE_TTL);
+        Self {
+            ttl_content_types: Duration::from_secs(
+                read("CACHE_TTL_CONTENT_TYPES").unwrap_or(global),
+            ),
+            ttl_gather_queries: Duration::from_secs(
+                read("CACHE_TTL_GATHER_QUERIES").unwrap_or(global),
+            ),
+            ttl_permissions: Duration::from_secs(read("CACHE_TTL_PERMISSIONS").unwrap_or(global)),
+            ttl_users: Duration::from_secs(read("CACHE_TTL_USERS").unwrap_or(300)),
+            ttl_items: Duration::from_secs(read("CACHE_TTL_ITEMS").unwrap_or(300)),
+            ttl_categories: Duration::from_secs(read("CACHE_TTL_CATEGORIES").unwrap_or(300)),
+        }
     }
 }
 
@@ -641,6 +644,11 @@ pub struct Config {
 
     /// The configuration request handling reads. See [`RuntimeConfig`].
     pub runtime: RuntimeConfig,
+
+    /// The `CACHE_TTL*` settings the long-lived services read once, at
+    /// construction. Carried here so a caller (a test) can steer one app's
+    /// caches without setting a process-wide environment variable.
+    pub cache: CacheConfig,
 }
 
 /// Mail outbox, worker and limit settings (BG18, `docs/design/mail-queue.md`).
@@ -1123,6 +1131,7 @@ impl Config {
             health_token,
             mail: MailConfig::from_lookup(get),
             runtime,
+            cache: CacheConfig::from_lookup(get),
         })
     }
 }
