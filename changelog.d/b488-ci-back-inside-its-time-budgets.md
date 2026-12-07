@@ -1,0 +1,1 @@
+The `trovato` binary now links the kernel library instead of compiling every kernel module a second time, so the kernel's logs carry the target `trovato_kernel::...` (a `RUST_LOG` filter written as `trovato=debug` now matches only the command line's own lines; write `trovato_kernel=debug`).
