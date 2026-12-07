@@ -229,7 +229,9 @@ pub struct Context {
     /// under its `h1`).
     pub heading_level: u8,
     /// The request time, Unix seconds, for relative dates: the plan reads
-    /// no clock.
+    /// no clock. In a fragment cache key only when a field draws a relative
+    /// date ([`cache_key`]), so every other key holds across requests.
+    #[serde(skip)]
     pub now: i64,
 }
 
@@ -946,6 +948,13 @@ pub(crate) fn cache_key_material(input: &DisplayInput<'_>) -> Value {
         "locale": input.locale,
         "path": input.path,
         "context": input.context,
+        "now": input
+            .lens
+            .config
+            .fields
+            .iter()
+            .any(|f| f.look.as_deref() == Some("date_relative"))
+            .then_some(input.context.now),
         "theme_settings": input.context.theme_settings.as_deref(),
         "text_formats": &*crate::content::text_format::all(),
         "files": sorted(support.files.iter().map(|(k, v)| (*k, v.clone()))),

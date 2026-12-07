@@ -58,9 +58,10 @@ pub fn draw_field(field: &mut FieldNode, theme: &ThemeEngine) {
         },
     };
     if field.html.is_empty() && !field.hide_empty {
+        let kind = format!(" field--look-{}", field.look);
         field.html = format!(
             "{}{}</div>",
-            super::looks::open(field, ""),
+            super::looks::open(field, &kind),
             super::looks::label(field, &crate::i18n::data_html(&field.label), "")
         );
     }
@@ -106,13 +107,24 @@ pub fn template_look(field: &FieldNode, tera: &tera::Tera) -> String {
     if values.is_empty() {
         return String::new();
     }
+    // Every setting the look declares is in the template's context: the
+    // stored value, else its default, else null, so a template never reads
+    // an undefined setting.
+    let mut settings: serde_json::Map<String, serde_json::Value> = look
+        .schema()
+        .settings()
+        .iter()
+        .map(|s| (s.name.clone(), serde_json::Value::Null))
+        .collect();
+    settings.extend(look.schema().defaults());
+    settings.extend(field.settings.clone());
     let render = |values: &[serde_json::Value]| -> Option<String> {
         let mut context = tera::Context::new();
         context.insert(
             "display",
             &serde_json::json!({
                 "values": values,
-                "settings": field.settings,
+                "settings": settings,
                 "field": field.field,
                 "label": field.label,
                 "look": field.look,

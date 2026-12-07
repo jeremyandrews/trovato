@@ -398,7 +398,18 @@ pub fn prepare(
             .flat_map(|v| crate::content::file_refs::uuid_values(Some(v)))
             // Only a target the viewer may view was loaded.
             .filter_map(|id| support.items.get(&id))
-            .map(|target| json!({ "id": target.id, "text": target.title, "href": item_url(target) }))
+            .map(|target| {
+                json!({
+                    "id": target.id,
+                    // `reference_id` prints the id, `reference_chips` the title.
+                    "text": if look == "reference_id" {
+                        target.id.map(|id| id.to_string()).unwrap_or_default()
+                    } else {
+                        target.title.clone()
+                    },
+                    "href": item_url(target),
+                })
+            })
             .collect(),
         "category_label" | "category_link" | "category_chip" | "category_trail" => values
             .iter()

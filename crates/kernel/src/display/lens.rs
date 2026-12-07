@@ -469,7 +469,18 @@ fn generated_config(lens: &str, fields: &[FieldDefinition]) -> LensConfig {
         FULL => {
             out = fields
                 .iter()
-                .map(|f| LensField::new(&f.field_name, None, Map::new(), LabelPosition::Inline))
+                .map(|f| match (&f.field_type, f.settings.get("image_style").and_then(Value::as_str)) {
+                    // A RecordReference field's `settings.image_style` moves
+                    // into its look ("Migrating field settings"): the look
+                    // that drew it, now holding the style as its setting.
+                    (FieldType::RecordReference(_), Some(style)) if !style.is_empty() => LensField::new(
+                        &f.field_name,
+                        Some("record_reference_template"),
+                        settings(serde_json::json!({ "image_style": style })),
+                        LabelPosition::Inline,
+                    ),
+                    _ => LensField::new(&f.field_name, None, Map::new(), LabelPosition::Inline),
+                })
                 .collect();
         }
         CARD => {
@@ -763,7 +774,15 @@ pub fn validate(lens: &str, config: &LensConfig, fields: &[FieldDefinition]) -> 
     for (i, entry) in config.fields.iter().enumerate() {
         let path = format!("fields.{i}");
         let definition = fields.iter().find(|f| f.field_name == entry.field);
-        if !seen.insert(entry.field.as_str()) {
+        // A field may be shown twice, each time through a different look
+        // (the `feed` lens's summary and content are both the body); never
+        // twice the same way.
+        let look = entry.look.clone().unwrap_or_else(|| {
+            definition
+                .map(|d| super::looks::default_look(lens, &d.field_type).to_string())
+                .unwrap_or_default()
+        });
+        if !seen.insert((entry.field.clone(), look)) {
             fail(
                 format!("{path}.field"),
                 format!("field '{}' is listed twice", entry.field),
@@ -1141,5 +1160,109 @@ mod tests {
         assert_eq!(read.fields.len(), 1);
         assert_eq!(read.fields[0].look, None);
         assert_eq!(read.fields[0].group, None);
+    }
+
+    fn blog() -> Vec<FieldDefinition> {
+        vec![
+            FieldDefinition::new("field_body", FieldType::TextLong).label("Body"),
+            FieldDefinition::new("field_summary", FieldType::Text { max_length: None }).label("Summary"),
+            FieldDefinition::new("field_image", FieldType::File).label("Image"),
+            FieldDefinition::new("field_tags", FieldType::CategoryReference("tags".into())).label("Tags"),
+        ]
+    }
+
+    fn plan_of(lens: &str, fields: &[FieldDefinition]) -> Vec<(String, Option<String>)> {
+        ResolvedLens::generated(lens, fields)
+            .config
+            .fields
+            .iter()
+            .map(|f| (f.field.clone(), f.look.clone()))
+            .collect()
+    }
+
+    fn pairs(expected: &[(&str, &str)]) -> Vec<(String, Option<String>)> {
+        expected
+            .iter()
+            .map(|(f, l)| ((*f).to_string(), Some((*l).to_string())))
+            .collect()
+    }
+
+    /// Every core lens works with no configuration: each generated default
+    /// is valid for a typical type, and draws what section 3 lists.
+    #[test]
+    fn every_core_lens_generates_a_valid_default() {
+        let fields = blog();
+        for lens in KERNEL_LENSES {
+            let resolved = ResolvedLens::generated(lens, &fields);
+            assert!(resolved.generated, "{lens}");
+            let errors = validate(lens, &resolved.config, &fields);
+            assert!(errors.is_empty(), "{lens}: {errors:?}");
+        }
+        assert_eq!(
+            plan_of(SUMMARY, &fields),
+            pairs(&[
+                ("title", "title"),
+                ("created", "date"),
+                ("author", "author"),
+                ("field_body", "text_summary_or_trimmed"),
+                ("read_more", "read_more"),
+            ])
+        );
+        assert_eq!(
+            plan_of(CARD, &fields),
+            pairs(&[
+                ("field_image", "image"),
+                ("title", "title"),
+                ("field_body", "text_summary_or_trimmed"),
+            ])
+        );
+        assert_eq!(plan_of(COMPACT, &fields), pairs(&[("title", "text_linked")]));
+        assert_eq!(
+            plan_of(FEED, &fields),
+            pairs(&[("field_body", "text_summary_or_trimmed"), ("field_body", "text_formatted")])
+        );
+        assert_eq!(
+            plan_of(SEARCH_RESULT, &fields),
+            pairs(&[
+                ("title", "title"),
+                ("excerpt", "excerpt"),
+                ("type", "text_plain"),
+                ("created", "date"),
+            ])
+        );
+        let hero = ResolvedLens::generated(HERO, &fields);
+        assert_eq!(hero.config.layout, Layout::Overlay);
+        assert_eq!(hero.config.fields[0].look.as_deref(), Some("image_background"));
+        let embed = plan_of(EMBED, &fields);
+        assert!(embed.iter().any(|(f, _)| f == "field_image"), "{embed:?}");
+        // The summary field, when the type has one, is read before the body.
+        let summary = &ResolvedLens::generated(SUMMARY, &fields).config.fields[3];
+        assert_eq!(summary.settings.get("summary_field"), Some(&Value::from("field_summary")));
+    }
+
+    /// A type with no body, image or summary still gets a teaser: its title.
+    #[test]
+    fn a_bare_type_still_gets_every_lens() {
+        let fields: Vec<FieldDefinition> = Vec::new();
+        for lens in KERNEL_LENSES {
+            let resolved = ResolvedLens::generated(lens, &fields);
+            assert!(validate(lens, &resolved.config, &fields).is_empty(), "{lens}");
+        }
+        assert_eq!(plan_of(CARD, &fields), pairs(&[("title", "title")]));
+    }
+
+    /// A RecordReference field's `settings.image_style` moves into its look
+    /// in the generated `full` ("Migrating field settings").
+    #[test]
+    fn a_reference_image_style_moves_into_its_look() {
+        let mut related = FieldDefinition::new("field_related", FieldType::RecordReference("page".into()));
+        related.settings = serde_json::json!({ "image_style": "thumbnail" });
+        let fields = vec![related, FieldDefinition::new("field_other", FieldType::RecordReference("page".into()))];
+        let resolved = ResolvedLens::generated(FULL, &fields);
+        assert!(validate(FULL, &resolved.config, &fields).is_empty());
+        let moved = &resolved.config.fields[0];
+        assert_eq!(moved.look.as_deref(), Some("record_reference_template"));
+        assert_eq!(moved.settings.get("image_style"), Some(&Value::from("thumbnail")));
+        assert_eq!(resolved.config.fields[1].look, None, "no style, no change");
     }
 }

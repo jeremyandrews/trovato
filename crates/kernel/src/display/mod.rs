@@ -71,4 +71,6 @@ pub fn item_template_suggestions(item_type: &str, id: uuid::Uuid) -> Vec<String>
 }
 
 #[cfg(test)]
+mod catalogue_tests;
+#[cfg(test)]
 mod tests;
