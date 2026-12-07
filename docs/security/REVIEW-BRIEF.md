@@ -712,8 +712,7 @@ intact and survives ammonia.
 page builder produces no `<style>` block; the inline `style=` attributes across
 the whole kernel template set are what require the directive, and the page
 builder is one producer among several. It is, however, the concrete path by
-which non kernel input reaches an inline style. `KNOWN-ISSUES.md` records the
-gap (BL-67, class 1.0) and notes the plugin is off by default.
+which non kernel input reaches an inline style.
 
 Its `iframe` allowance (added for YouTube embeds) is neutralised by the shipped
 CSP, since there is no `frame-src` or `child-src` and `default-src 'self'`

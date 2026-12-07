@@ -45,22 +45,10 @@ be recorded, with its reasoning and a review date. Its ignore list is empty:
 every advisory against a crate in `Cargo.lock` has been fixed by upgrading the
 dependency.
 
-Every wasmtime and cranelift advisory was **fixed rather than suppressed**:
-RUSTSEC-2026-0085 through -0096, -0114 and -0222 all cleared by upgrading the
-runtime to wasmtime 47.0.3, RUSTSEC-2026-0268 and -0269 by 47.0.4, and
-RUSTSEC-2026-0315, -0316, -0325, -0326 and -0327 by 49.0.2, and the 14
-December advisories (RUSTSEC-2026-0633 through -0643 and -0646 through -0648),
-which affect every 49.x release, by 51.0.1, the runtime the lock file holds.
-Nothing about the plugin sandbox is being carried on a justification.
-
-The last suppressions went with the sqlx 0.9.1 upgrade. RUSTSEC-2026-0459
-(libsqlite3-sys, never compiled because Trovato uses PostgreSQL only) cleared
-when sqlx 0.9.1 lifted the version cap that kept libsqlite3-sys below the fixed
-release; it was never suppressed. RUSTSEC-2023-0071 (rsa) left `Cargo.lock`
-with the same upgrade, since sqlx 0.9 makes rsa an opt-in MySQL feature. The
-lettre (RUSTSEC-2026-0141) and quick-xml (RUSTSEC-2026-0194, -0195) entries no
-longer matched any crate in the lock and were removed. The rmcp advisory
-(RUSTSEC-2026-0189) was fixed earlier by moving `trovato-mcp` to rmcp 3.10.
+The plugin runtime is wasmtime 51.0.1, the version `Cargo.lock` holds, and no
+advisory against it or any other locked crate is carried on a justification.
+`sqlx` 0.9 makes `rsa` an opt-in MySQL feature, so it is not in the lock file,
+and `libsqlite3-sys` is not compiled because Trovato uses PostgreSQL only.
 
 ## Completeness
 
@@ -215,12 +203,11 @@ by one case. When an account is deleted, its revisions' `author_id` is set to th
 anonymous author; every other column must be byte-identical or the trigger still
 refuses.
 
-The narrowing is not a convenience. `item_revision.author_id` is
-`NOT NULL REFERENCES users(id)` with no `ON DELETE` action, so the trigger and the
-foreign key together made an account that had ever saved an item **undeletable** —
-which is what self-service account deletion ran into, and which the admin delete
-screen had been quietly failing on all along. The alternatives were deleting other
-people's content history or refusing erasure to anyone who ever wrote anything.
+The narrowing is needed because `item_revision.author_id` is
+`NOT NULL REFERENCES users(id)` with no `ON DELETE` action: without it the
+trigger and the foreign key together would make an account that had ever saved
+an item undeletable. The alternatives are deleting other people's content
+history or refusing erasure to anyone who ever wrote anything.
 
 The enforcement compares whole rows (`to_jsonb(NEW) - 'author_id'` against the same
 of `OLD`) rather than listing columns, so a column added to that table in future is
@@ -236,8 +223,9 @@ the theme — that is the `theme` field on the `tap_api` response, added at 0.10
 used by `plugins/trovato_contact`.
 
 `tap_theme` is `() -> string` and nothing consumes what it would return. A tap that
-registered templates would need template discovery and override resolution,
-which the kernel does not have.
+registered templates would need a rule for where its answer sits among the
+template roots the kernel already assembles from enabled plugins, and nothing
+defines one.
 
 `tap_preprocess_item` would let a plugin alter an item's render context, and the
 open question is which keys it may overwrite. `csrf_token`, `user_is_admin` and
@@ -246,12 +234,16 @@ what a plugin would legitimately want to change, so a blanket deny-list is wrong
 too. `crates/kernel/tests/plugin_surfaces_test.rs` pins the current state, so this
 entry cannot drift out of date without a test failing.
 
-### A plugin's mail goes only to the site's own contact address
+### A plugin's mail reaches only the site's contact address and its own members
 
-The `mail` host interface refuses to send anywhere except the site's own contact
-address, so it cannot be used to reach strangers.
+`send-to-site-contacts` refuses to send anywhere except the site's own contact
+address. A plugin that declares `mail_users = true` may also call `send-to-user`
+for one eligible member of the site, never for an arbitrary address; that path
+is bounded by the `mail_users` bucket per plugin and the `mail_recipient`
+bucket per plugin and member, and refuses a member who opted out. Neither
+reaches strangers.
 
-How *often* a plugin may send is bounded on every path, request, `tap_cron`,
+How *often* a plugin may send to the contact address is bounded on every path, request, `tap_cron`,
 `tap_queue_worker` and `tap_install` alike, by the `mail` rate-limit bucket,
 checked inside the host function and keyed by plugin: 100 messages an hour by
 default, configurable like every other bucket (`TROVATO_RATE_LIMIT_MAIL`, or the
@@ -320,23 +312,30 @@ has to prepare it. A single local `cargo test --all` demonstrates neither.
 
 Re-inventoried 2026-10-05, when `cargo test --all` was made runnable twice:
 
-**No test reaches the network.** Postgres and Redis are the only services, and
-everything else is served in-process: `update_status_test` and
+**No test reaches the network.** Postgres and Redis are required, and the S3
+storage tests use an S3 store at `TROVATO_TEST_S3_ENDPOINT` when set (CI starts
+a throwaway MinIO) and an in-process fake otherwise. Everything else is served
+in-process: `update_status_test` and
 `ai_cost_pricing_test` bind an axum app to `127.0.0.1:0` and point the kernel at
 it, which is why `RuntimeConfig::update_check_endpoint` is configurable at all.
 `embed_async_test` names `http://10.255.255.1`, which is deliberate and opens no
-socket — it is rejected by the SSRF guard inside `embed` before the request is
+socket; it is rejected by the SSRF guard inside `embed` before the request is
 made. No `#[ignore]`d test needs the network either: the `#[ignore]`s in the tree
 are benchmarks and timings run by hand, a screenshot seeder, and the
 `plugin_access_input_test` tests held pending a ruling.
 
-**Two tests sleep, both bounded.** `url_alias_test` waits 10ms so that two
+**Some tests sleep, each bounded.** `url_alias_test` waits 10ms so that two
 aliases get different UUIDv7 milliseconds, which is a real ordering dependency on
 the clock rather than a guess about speed. `cron_disconnect_test` polls a Redis
 key every 100ms for at most 100 tries, which is a poll with a ceiling rather than
-a fixed wait. Neither is a timing assumption that a loaded machine can break.
+a fixed wait. Those two are not timing assumptions that a loaded machine can break.
+`image_metadata_test` waits 1.1s so that a second store lands in a later second
+than the first, and `timer_test` waits 4s to show that a timer that must not
+start has not.
 
-**Three assertions do measure elapsed time**, all in `plugin_queue_v2_test`: that
+**Some assertions do measure elapsed time.** `zero_downtime_test` bounds its
+drain and shutdown waits with ceilings of 2 to 15 seconds and floors of 2 and 4
+seconds. Three more are in `plugin_queue_v2_test`: that
 a CPU-burning job really ran to its 5-second budget (floor 3.5s), that a drain
 pass stops at its own budget (ceiling 12.5s), and that the drain abandons a job
 that will not return (ceiling 5s). Measured on an 18-core machine at load
