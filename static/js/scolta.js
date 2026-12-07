@@ -1350,9 +1350,22 @@
 
       const displayTitle = title.length > 90 ? title.substring(0, 87) + "\u2026" : title;
 
-      // Build metadata chips (type badge, location, dates)
+      // Build metadata chips. An index written by Trovato's
+      // `search_result` lens names its own metadata, in its order, under
+      // `lens` (keys) and `lens_<key>` (each one's text): those chips
+      // replace the type badge and the date. Otherwise the type badge and
+      // the date, as before.
       let metaHtml = "";
-      if (itemType) {
+      const lensKeys = meta("lens").split(",").map(function (k) { return k.trim(); })
+        .filter(function (k) { return /^[a-z][a-z0-9_]*$/.test(k); });
+      if (lensKeys.length > 0) {
+        for (const key of lensKeys) {
+          const text = meta("lens_" + key);
+          if (text) {
+            metaHtml += `<span class="scolta-result-lens scolta-result-lens--${key}">${escapeHtml(text)}</span>`;
+          }
+        }
+      } else if (itemType) {
         metaHtml += `<span class="scolta-type-badge">${escapeHtml(formatTypeName(itemType))}</span>`;
       } else if (site) {
         metaHtml += `<span class="scolta-site-badge">${escapeHtml(site)}</span>`;
@@ -1362,7 +1375,7 @@
       }
       if (eventDates) {
         metaHtml += `<span class="scolta-result-event-dates">${escapeHtml(eventDates)}</span>`;
-      } else if (date) {
+      } else if (date && lensKeys.length === 0) {
         metaHtml += `<span class="scolta-result-date">${escapeHtml(date)}</span>`;
       }
 
