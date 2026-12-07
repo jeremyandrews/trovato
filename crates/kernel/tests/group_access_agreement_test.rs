@@ -1423,3 +1423,331 @@ mod every_listing_surface {
         });
     }
 }
+
+// ---------------------------------------------------------------------------
+// Hosted tenancy part 7 (BG4k): a host mode run over two blogs, added beside
+// the matrix above (which is unchanged), as the part's instructions ask.
+// ---------------------------------------------------------------------------
+
+/// `fut` run inside blog `tenant`'s request scope.
+async fn on<F: std::future::Future>(tenant: Uuid, fut: F) -> F::Output {
+    trovato_kernel::tenant_scope::scope(on_blog(tenant), fut).await
+}
+
+fn on_blog(tenant: Uuid) -> trovato_kernel::tenant_scope::Scope {
+    trovato_kernel::tenant_scope::Scope {
+        tenant,
+        network_host: false,
+    }
+}
+
+/// The item check and the predicate agree on blog A, every call made inside
+/// A's request scope, while B owns a permissive public type of each of A's
+/// type names: A's rules follow A's types alone. On B every one of A's rows
+/// is absent from a real Gather query, and B's own grouped item is listed
+/// there and never on A.
+#[test]
+fn group_rule_check_and_predicate_agree_on_each_of_two_blogs() {
+    run_test(async {
+        let app = shared_app().await;
+        let sfx = Uuid::now_v7().simple().to_string();
+        let sfx = &sfx[sfx.len() - 10..];
+        let marker = format!("BG4kagree{sfx}");
+        let doc = format!("bg4kdoc{sfx}");
+        let priv_t = format!("bg4kpriv{sfx}");
+        let pub_t = format!("bg4kpub{sfx}");
+        let (blog_a, blog_b) = (Uuid::now_v7(), Uuid::now_v7());
+        for id in [blog_a, blog_b] {
+            sqlx::query("INSERT INTO tenant (id, name, machine_name) VALUES ($1, $2, $2)")
+                .bind(id)
+                .bind(format!("bg4k-{}", id.simple()))
+                .execute(&app.db)
+                .await
+                .expect("create a blog");
+        }
+        {
+            // Runs after every other cleanup (the users' included): the
+            // blogs' items, then the blogs, which take their group types and
+            // relationships; then nothing the run made is left.
+            let db = app.db.clone();
+            let types = vec![doc.clone(), priv_t.clone(), pub_t.clone()];
+            defer_cleanup(move || async move {
+                let blogs = vec![blog_a, blog_b];
+                for sql in [
+                    "DELETE FROM item_revision WHERE tenant_id = ANY($1)",
+                    "DELETE FROM item WHERE tenant_id = ANY($1)",
+                    "DELETE FROM url_alias WHERE tenant_id = ANY($1)",
+                    "DELETE FROM tenant WHERE id = ANY($1)",
+                ] {
+                    sqlx::query(sql).bind(&blogs).execute(&db).await.ok();
+                }
+                for t in &types {
+                    ItemType::delete(&db, t).await.ok();
+                }
+                let left: i64 = sqlx::query_scalar(
+                    "SELECT (SELECT COUNT(*) FROM item WHERE type = ANY($1)) \
+                     + (SELECT COUNT(*) FROM item_type WHERE type = ANY($1)) \
+                     + (SELECT COUNT(*) FROM group_type WHERE machine_name = ANY($1)) \
+                     + (SELECT COUNT(*) FROM group_relationship WHERE tenant_id = ANY($2)) \
+                     + (SELECT COUNT(*) FROM tenant WHERE id = ANY($2))",
+                )
+                .bind(&types)
+                .bind(&blogs)
+                .fetch_one(&db)
+                .await
+                .expect("count leftovers");
+                assert_eq!(left, 0, "the two blog run leaves nothing behind");
+            });
+        }
+        app.state
+            .content_types()
+            .create(&doc, "BG4k doc", None, serde_json::json!({ "fields": [] }))
+            .await
+            .expect("create doc type");
+        let content = vec![GroupContentType {
+            item_type: doc.clone(),
+            cardinality: 2,
+        }];
+
+        // A: one private and one public type.
+        let mut a_priv = GroupType::new(&priv_t, "Private", GroupVisibility::Private);
+        a_priv.content_types = content.clone();
+        a_priv.roles = vec![
+            role(
+                "visitor",
+                RoleScope::Outsider,
+                &[ANON, AUTH],
+                false,
+                &["view group", "view content"],
+            ),
+            role(
+                "member",
+                RoleScope::Insider,
+                &[AUTH],
+                false,
+                &["view group", "view content", "update own content"],
+            ),
+        ];
+        let mut a_pub = GroupType::new(&pub_t, "Public", GroupVisibility::Public);
+        a_pub.content_types = content.clone();
+        a_pub.roles = vec![
+            role(
+                "visitor",
+                RoleScope::Outsider,
+                &[ANON, AUTH],
+                false,
+                &["view group"],
+            ),
+            role(
+                "member",
+                RoleScope::Insider,
+                &[AUTH],
+                false,
+                &["view group", "view content"],
+            ),
+        ];
+        // B: the same names, public, every outsider an administrator.
+        let mut b_types = Vec::new();
+        for name in [&priv_t, &pub_t] {
+            let mut t = GroupType::new(name, "B's own", GroupVisibility::Public);
+            t.content_types = content.clone();
+            t.roles = vec![role(
+                "visitor",
+                RoleScope::Outsider,
+                &[ANON, AUTH],
+                true,
+                &[],
+            )];
+            b_types.push(t);
+        }
+        let groups = app.state.groups();
+        for t in [&a_priv, &a_pub] {
+            on(blog_a, groups.save_type(t))
+                .await
+                .expect("save A's type");
+        }
+        for t in &b_types {
+            on(blog_b, groups.save_type(t))
+                .await
+                .expect("save B's type of the same name");
+        }
+
+        // Users.
+        let auth = |id: Uuid| {
+            UserContext::authenticated(id, vec!["access content".to_string()])
+                .with_roles(vec![AUTH.to_string()])
+        };
+        let mut anonymous = UserContext::anonymous();
+        anonymous.permissions = vec!["access content".to_string()];
+        let outsider = auth(real_user(app).await);
+        let insider = auth(real_user(app).await);
+        let pending = auth(real_user(app).await);
+        let users: Vec<(&str, &UserContext)> = vec![
+            ("anonymous", &anonymous),
+            ("outsider", &outsider),
+            ("insider", &insider),
+            ("pending", &pending),
+        ];
+
+        // A's groups and items.
+        let creator = UserContext::administrator(real_user(app).await, vec![]);
+        let t = |n: &str| format!("{marker} {n}");
+        let gp = on(
+            blog_a,
+            groups.create_group(&priv_t, &t("private group"), 1, &creator),
+        )
+        .await
+        .expect("A's private group")
+        .id;
+        let gq = on(
+            blog_a,
+            groups.create_group(&pub_t, &t("public group"), 1, &creator),
+        )
+        .await
+        .expect("A's public group")
+        .id;
+        let nobody = Uuid::nil();
+        let i0 = on(blog_a, make_item(app, &doc, t("ungrouped"), nobody, 1)).await;
+        let i1 = on(
+            blog_a,
+            make_item(app, &doc, t("private content"), nobody, 1),
+        )
+        .await;
+        let i2 = on(blog_a, make_item(app, &doc, t("public content"), nobody, 1)).await;
+        let i3 = on(
+            blog_a,
+            make_item(app, &doc, t("private by insider"), insider.id, 1),
+        )
+        .await;
+        for (g, i) in [(gp, i1), (gq, i2), (gp, i3)] {
+            on(blog_a, groups.add_content(g, i))
+                .await
+                .expect("add content on A");
+        }
+        for g in [gp, gq] {
+            on(
+                blog_a,
+                groups.add_member(g, insider.id, MemberState::Active),
+            )
+            .await
+            .expect("insider joins");
+        }
+        on(
+            blog_a,
+            groups.add_member(gp, pending.id, MemberState::Pending),
+        )
+        .await
+        .expect("pending member");
+        let items: Vec<(&str, Uuid)> = vec![
+            ("private group", gp),
+            ("public group", gq),
+            ("ungrouped", i0),
+            ("private content", i1),
+            ("public content", i2),
+            ("private by insider", i3),
+        ];
+        let ids: Vec<Uuid> = items.iter().map(|(_, id)| *id).collect();
+        // B's own group and item, for the listing on B.
+        let gb = on(
+            blog_b,
+            groups.create_group(&priv_t, &t("B group"), 1, &creator),
+        )
+        .await
+        .expect("B's group")
+        .id;
+        let ib = on(blog_b, make_item(app, &doc, t("B content"), nobody, 1)).await;
+        on(blog_b, groups.add_content(gb, ib))
+            .await
+            .expect("add content on B");
+
+        // The matrix on A.
+        let mut failures = Vec::new();
+        let mut view: HashMap<(&str, Uuid), bool> = HashMap::new();
+        on(blog_a, async {
+            let mut loaded = HashMap::new();
+            for id in &ids {
+                loaded.insert(*id, Item::find_by_id(&app.db, *id).await.unwrap().unwrap());
+            }
+            for (uname, user) in &users {
+                for op in OPS {
+                    let sql = predicate_ids(app, user, op, &ids).await;
+                    for (iname, id) in &items {
+                        let decision = groups.decide(&loaded[id], op, user).await.expect("decide");
+                        if (decision != GroupDecision::Deny) != sql.contains(id) {
+                            failures.push(format!(
+                                "{uname} {op} {iname}: check {decision:?}, predicate {}",
+                                sql.contains(id)
+                            ));
+                        }
+                        if op == "view" {
+                            let full = app
+                                .state
+                                .items()
+                                .check_access(&loaded[id], op, user)
+                                .await
+                                .expect("check_access");
+                            view.insert((uname, *id), full);
+                        }
+                    }
+                }
+                let seen = gather_ids(app, user, &marker).await;
+                let expected: BTreeSet<Uuid> = ids
+                    .iter()
+                    .copied()
+                    .filter(|id| view[&(*uname, *id)])
+                    .collect();
+                if seen != expected {
+                    failures.push(format!(
+                        "{uname} gather on A: got {seen:?}, check admits {expected:?}"
+                    ));
+                }
+            }
+        })
+        .await;
+        assert!(
+            failures.is_empty(),
+            "disagreements on A:\n{}",
+            failures.join("\n")
+        );
+        // Pinned: A's private type, not B's public one of the same name.
+        for (u, id, want) in [
+            ("outsider", i1, false),
+            ("anonymous", gp, false),
+            ("pending", i1, false),
+            ("insider", i1, true),
+            ("insider", i3, true),
+            ("outsider", i2, false),
+            ("insider", i2, true),
+            ("anonymous", i0, true),
+        ] {
+            assert_eq!(view[&(u, id)], want, "{u} view {id} on A");
+        }
+
+        // On B: none of A's rows, B's own item shown.
+        on(blog_b, async {
+            for id in &ids {
+                assert!(
+                    Item::find_by_id(&app.db, *id).await.unwrap().is_none(),
+                    "B loads A's item {id}"
+                );
+            }
+            for (uname, user) in &users {
+                let seen = gather_ids(app, user, &marker).await;
+                assert!(
+                    seen.iter().all(|id| !ids.contains(id)),
+                    "{uname} lists A's rows on B: {seen:?}"
+                );
+                assert!(
+                    seen.contains(&ib),
+                    "{uname} does not see B's own public content on B"
+                );
+            }
+        })
+        .await;
+        let on_a = on(blog_a, gather_ids(app, &anonymous, &marker)).await;
+        assert!(
+            !on_a.contains(&ib) && !on_a.contains(&gb),
+            "A lists B's rows"
+        );
+    });
+}

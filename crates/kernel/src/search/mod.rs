@@ -1197,8 +1197,7 @@ mod tests {
         let filter = format!("item.tenant_id = '{tenant}'::uuid AND ");
         assert_eq!(plain, format!("{filter}({})", v.predicate()));
         assert!(
-            corrected.starts_with(&format!("{filter}((("))
-                && corrected.ends_with("::uuid[]))"),
+            corrected.starts_with(&format!("{filter}(((")) && corrected.ends_with("::uuid[]))"),
             "{corrected}"
         );
     }

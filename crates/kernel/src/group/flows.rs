@@ -176,17 +176,18 @@ impl GroupService {
     /// The viewer's standing in a group: their membership and individual
     /// roles.
     pub async fn standing(&self, group_id: Uuid, user_id: Uuid) -> Result<Standing> {
-        let row: Option<(Uuid, String)> = sqlx::query_as(sqlx::AssertSqlSafe(crate::tenant_scope::scoped_sql(
-            "SELECT id, state FROM group_relationship WHERE group_id = $1 \
+        let row: Option<(Uuid, String)> =
+            sqlx::query_as(sqlx::AssertSqlSafe(crate::tenant_scope::scoped_sql(
+                "SELECT id, state FROM group_relationship WHERE group_id = $1 \
              AND kind = 'member' AND target_type = 'user' AND target_id = $2 \
              AND (state <> 'invited' OR COALESCE((data->>'expires')::bigint, \
                   9223372036854775807) > $3) /*TENANT*/",
-        )))
-        .bind(group_id)
-        .bind(user_id)
-        .bind(now())
-        .fetch_optional(&self.pool)
-        .await?;
+            )))
+            .bind(group_id)
+            .bind(user_id)
+            .bind(now())
+            .fetch_optional(&self.pool)
+            .await?;
         let Some((rel, state)) = row else {
             return Ok(Standing::default());
         };

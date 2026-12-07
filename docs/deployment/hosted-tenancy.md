@@ -103,6 +103,26 @@ network's. The migration that makes the statistics per blog is
 `_incompatible_` (see `UPGRADING.md`): stop every server of the previous
 release before it runs.
 
+Part 7 makes groups per blog. A blog sees the network's group types (every
+type saved on `NETWORK_HOST`, from the CLI or before this part) and its own
+(saved on its own host), never another blog's: another blog's type is not
+listed, not readable and cannot be used to create a group, and two blogs may
+each own a type of the same machine name with different settings. A blog
+cannot save or delete a network type, nor take a network type's name, and
+the network cannot take a name a blog owns. A group, the items in it and its
+memberships all belong to the group's blog: an item of another blog cannot
+be put in a group (refused exactly as a missing item is), another blog's
+group cannot be changed or read (refused exactly as a missing group is),
+and a membership, whoever the member is, is stored on the group's blog
+(`group_relationship.tenant_id`). A group's counts, a member's list of
+groups and the cached group grants behind every listing (keyed by blog in
+Redis) are per blog. In every listing the blog filter comes first and the
+group rules only narrow what it admits. Deleting a blog deletes its own
+group types and, with its items, its groups. Group roles still map from the
+network's roles until blog roles land. The migration is `_incompatible_`
+(see `UPGRADING.md`): stop every server of the previous release before it
+runs.
+
 What each cache, Redis key family, plugin storage call and job is:
 
 | Thing | Scope |
@@ -129,13 +149,16 @@ What each cache, Redis key family, plugin storage call and job is:
 | Static search index (Pagefind bundle) | off in `host` mode: not built, not served (part 6) |
 | Plugin `variables` | per blog, falling back to the network's value |
 | Plugin `cache-api` | per blog |
-| Plugin `db` tables | refused on a blog's host over content tables (part 2), over `plugin_queue` and `config_revision`, and over the search tables (part 6) |
+| Plugin `db` tables | refused on a blog's host over content tables (part 2), over `plugin_queue` and `config_revision`, over the search tables (part 6) and over the group tables (part 7) |
 | Plugin `queue` jobs and kernel embed jobs (`plugin_queue`) | per blog: the enqueuing blog, `NULL` for network wide |
 | Dead-letter queue endpoints (`/api/v1/queue/dlq`) | per blog on a blog's host; every job on `NETWORK_HOST` |
 | Plugin `timer` timers (`scheduled_timer`) | network wide: unique per plugin and name, not yet per blog |
 | `tap_cron` and the kernel's own cron tasks | network wide |
 | Mail outbox (`mail_outbox`) | per blog (its own `tenant_id`) |
 | Search index queue (`search_index_queue`) | network wide; emptied by cron in `host` mode, where the static index is off |
+| Group types (`group_type`) | network types (`tenant_id` NULL) seen by every blog, and each blog's own (part 7) |
+| Group memberships and grouped items (`group_relationship`), counts (`group_stats`), individual roles | per blog, the group's blog (part 7) |
+| Group grants cache (Redis `group:grants:...`) | per blog on a blog (`group:grants:blog:{blog}:...`), today's keys on the network; the user epoch stays per user and is replaced by a change on any blog (part 7) |
 
 Still shared between blogs until later parts land: plugin timers, the cron
 cycle itself, imports and the CLI (which write to the default blog);

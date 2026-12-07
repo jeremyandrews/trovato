@@ -209,9 +209,9 @@ impl GroupService {
         let stored = load_types(&self.pool).await?;
         match owner {
             Some(_)
-                if stored.iter().any(|(o, t)| {
-                    o.is_none() && t.machine_name == group_type.machine_name
-                }) =>
+                if stored
+                    .iter()
+                    .any(|(o, t)| o.is_none() && t.machine_name == group_type.machine_name) =>
             {
                 return Err(GroupError::NetworkType(group_type.machine_name.clone()).into());
             }
@@ -334,8 +334,8 @@ impl GroupService {
             .bind(at)
             .bind(owner)
             .execute(&mut *tx)
-        .await
-        .context("save group type")?;
+            .await
+            .context("save group type")?;
         tx.commit().await?;
         let items = crate::search::index_queue::group_type_items(
             &self.pool,
@@ -502,15 +502,16 @@ impl GroupService {
             item: Item,
             tenant_id: Uuid,
         }
-        let locked: Option<Locked> = sqlx::query_as(sqlx::AssertSqlSafe(crate::tenant_scope::scoped_sql(
-            "SELECT id, current_revision_id, type, title, author_id, status, created, changed, \
+        let locked: Option<Locked> =
+            sqlx::query_as(sqlx::AssertSqlSafe(crate::tenant_scope::scoped_sql(
+                "SELECT id, current_revision_id, type, title, author_id, status, created, changed, \
              promote, sticky, fields, stage_id, language, item_group_id, retention_days, \
              comment_mode, tenant_id FROM item WHERE id = $1 /*TENANT*/ FOR UPDATE",
-        )))
-        .bind(group_id)
-        .fetch_optional(&mut **tx)
-        .await
-        .context("lock group")?;
+            )))
+            .bind(group_id)
+            .fetch_optional(&mut **tx)
+            .await
+            .context("lock group")?;
         let Locked { item, tenant_id } = locked.ok_or(GroupError::NotAGroup(group_id))?;
         let t = self
             .rules()
@@ -548,14 +549,13 @@ impl GroupService {
         // Locking the item serializes two additions of it, so cardinality
         // holds under concurrency. Only an item on the group's own blog can
         // join it: another blog's is refused as a missing one is.
-        let item_type: Option<String> = sqlx::query_scalar(
-            "SELECT type FROM item WHERE id = $1 AND tenant_id = $2 FOR UPDATE",
-        )
-        .bind(item_id)
-        .bind(tenant)
-        .fetch_optional(&mut *tx)
-        .await
-        .context("lock item")?;
+        let item_type: Option<String> =
+            sqlx::query_scalar("SELECT type FROM item WHERE id = $1 AND tenant_id = $2 FOR UPDATE")
+                .bind(item_id)
+                .bind(tenant)
+                .fetch_optional(&mut *tx)
+                .await
+                .context("lock item")?;
         let item_type = item_type.ok_or(GroupError::NoItem(item_id))?;
         // The group's type as stored, held in share mode until this commits,
         // so `save_type` cannot drop the item's type from it meanwhile; and
@@ -664,14 +664,16 @@ impl GroupService {
 
     /// The groups `item_id` is in.
     pub async fn groups_of_item(&self, item_id: Uuid) -> Result<Vec<Uuid>> {
-        Ok(sqlx::query_scalar(sqlx::AssertSqlSafe(crate::tenant_scope::scoped_sql(
-            "SELECT group_id FROM group_relationship \
+        Ok(
+            sqlx::query_scalar(sqlx::AssertSqlSafe(crate::tenant_scope::scoped_sql(
+                "SELECT group_id FROM group_relationship \
              WHERE target_type = 'item' AND target_id = $1 AND kind = 'content' /*TENANT*/ \
              ORDER BY created",
-        )))
-        .bind(item_id)
-        .fetch_all(&self.pool)
-        .await?)
+            )))
+            .bind(item_id)
+            .fetch_all(&self.pool)
+            .await?,
+        )
     }
 
     pub(super) async fn content_changed(
@@ -883,14 +885,15 @@ impl GroupService {
 
     /// The state of `user_id`'s membership of `group_id`, if any.
     pub async fn membership(&self, group_id: Uuid, user_id: Uuid) -> Result<Option<MemberState>> {
-        let state: Option<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(crate::tenant_scope::scoped_sql(
-            "SELECT state FROM group_relationship WHERE group_id = $1 \
+        let state: Option<String> =
+            sqlx::query_scalar(sqlx::AssertSqlSafe(crate::tenant_scope::scoped_sql(
+                "SELECT state FROM group_relationship WHERE group_id = $1 \
              AND kind = 'member' AND target_type = 'user' AND target_id = $2 /*TENANT*/",
-        )))
-        .bind(group_id)
-        .bind(user_id)
-        .fetch_optional(&self.pool)
-        .await?;
+            )))
+            .bind(group_id)
+            .bind(user_id)
+            .fetch_optional(&self.pool)
+            .await?;
         Ok(state.and_then(|s| match s.as_str() {
             "active" => Some(MemberState::Active),
             "pending" => Some(MemberState::Pending),

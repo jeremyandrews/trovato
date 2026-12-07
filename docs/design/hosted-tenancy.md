@@ -77,7 +77,9 @@ files on disk (a blog picks among installed themes, never uploads one).
 `comment`, `redirect` (once it gains `tenant_id`), the search and assistant
 tables (`item_embeddings`, `search_daily`, `search_query_daily`,
 `ai_conversation` and, found in part 6, `tool_proposal`; kernel tables, not
-plugin-owned as first written here), tables that hold blog content
+plugin-owned as first written here), the group tables (`group_relationship`,
+`group_stats`, `group_membership_role`, each a blog's group's, and
+`group_type`, the network's or one blog's own; part 7), tables that hold blog content
 (`config_revision`, `file_reference`, `category_tag_hierarchy`, plugin tables
 under `trovato_blog`, `trovato_comments`, etc.), per-blog membership
 (`user_tenant` plus its new role column), every in-process cache keyed by
@@ -551,8 +553,10 @@ proceeds to the size-check split below rather than stopping to report.
 
 ## Size check / parts
 
-The work runs as eight parts. Part 1 is on `main`; the other seven follow it
-in order, each standing alone behind `TENANT_RESOLUTION_METHOD=host`.
+The work runs as eleven parts (first planned as eight; groups, per blog
+definitions and per blog plugins were split out as their own parts). Part 1
+is on `main`; the others follow it in order, each standing alone behind
+`TENANT_RESOLUTION_METHOD=host`.
 
 1. **Resolution, domains and per-blog settings** (landed, BG4c):
    `TenantResolution::Host`, the `tenant_domain` table, service and CLI
@@ -575,8 +579,13 @@ in order, each standing alone behind `TENANT_RESOLUTION_METHOD=host`.
 5. Per-blog site address, feeds, sitemap, canonical links and the
    startup-built routers.
 6. Search and its tables scoped by blog (landed, BG4h; see "What part 6 built").
-7. Blog roles and disabling a blog.
-8. The admin screen, the route coverage test, screenshots and the benchmark.
+7. Groups per blog (landed, BG4k; see "What part 7 built").
+8. Blog roles, group role mapping to them, per blog `bypass group access`
+   and disabling a blog (BG4i).
+9. The admin screen, the route coverage test, screenshots and the benchmark
+   (BG4j).
+10. Per blog item types, gather definitions and text formats (BG4l).
+11. Per blog plugin enabling (BG4m).
 
 ## What this run built
 
@@ -1086,3 +1095,78 @@ later leaves `host` mode. The browser search's facet filters go with the
 static index; the server search has none.
 The MCP server binary runs its tools outside any blog scope. `reindex_bundle`
 recomputes every blog's items of a type, as types are shared.
+
+## What part 7 built (BG4k)
+
+Re-verified against `main` first (`b5356190` was the check of 2026-12-02;
+`71d57f33` the recheck). The recheck differed from the design in these
+places, and the code was followed:
+
+- Membership flows (B298c) had landed: `group/flows.rs` writes and reads
+  `group_relationship` too (join, request, invite, approve, the members and
+  "my groups" lists, `create_content_as`), so the one check had to cover
+  it as well as `group/service.rs`.
+- The importer writes no group rows: nothing under `crates/kernel/src/import/`
+  names a group table or the group service, so there was no importer path
+  to hold to a blog.
+- The in-tree `trovato_groups` plugin reads `group_type`, `group_relationship`
+  and `group_stats` with its own SQL for the public directory, a group's
+  content tab and its counts.
+
+**What changed.**
+
+- Migration `20261231000100` (`_incompatible_`: the previous release's
+  group type save names the old key as its `ON CONFLICT` arbiter) adds
+  `group_type.tenant_id` (NULL is a network type, every existing row; a
+  blog's own type names it, and goes when the blog is deleted), replaces the
+  `machine_name` key with two partial unique indexes (the network's names,
+  and each blog's), and adds a trigger refusing a blog type that shadows a
+  network name or a network type that takes a blog's name, under a lock per
+  name. It adds `group_relationship.tenant_id` (`NOT NULL`, the default
+  tenant by default; existing rows take their group item's blog) and an
+  index on `(tenant_id, target_id, group_id)` for memberships.
+- Types: `GroupRules` holds every stored type with its owner and builds the
+  set each blog sees (the network's and its own) the first time the blog
+  asks; the network host, a single site and work outside a blog see the
+  network's alone. A write about a locked group reads the set of the group's
+  own blog, whatever the current scope. `save_type` stores the request's
+  blog (none on the network host or outside a request) and refuses a name
+  the other side holds; `delete_type` on a blog deletes only its own.
+- The one check: every group write locks the group with the request's blog
+  filter (`GroupService::lock_group_on_blog`), so another blog's group is
+  `NotAGroup`, as a missing one is; an item put in a group must be on the
+  group's blog (`NoItem` otherwise, as a missing item); an item created into
+  a group (`create_content_as`) must be on the group's blog; and every
+  relationship is stored with its group's blog. Members are users, which
+  are the network's: anyone may be a member of any blog's group, and the
+  relationship is the group's blog's.
+- Reads: `stats`, `membership`, `individual_roles`, `groups_of_item`,
+  `standing`, `members` and `groups_of_user` carry the request's blog
+  filter; `list_types` and `get_type` show the blog's set.
+- Caches: a grant entry on a blog is keyed
+  `group:grants:blog:{blog}:{user}:...`, and computed from the viewer's
+  memberships of that blog's groups only; a blog type's epoch is
+  `group:grants:epoch:blog:{blog}:type:{name}`. A network type's epoch and
+  every key outside a blog are the keys they always were, so a single
+  site's cache is unchanged. The user epoch stays one per user: it is
+  replaced by a membership change on any blog, which retires that user's
+  entries on every blog, never fewer.
+- Order: in Gather (both the page and the count query) and in every search
+  statement the blog filter now comes before the group predicate (the
+  sitemap's already did). The blog filter is the wall and group rules only
+  narrow what it admits, so a query that fails closed on the blog never
+  depends on a group rule to hide another blog's rows.
+- The group tables join `tenant_scope::BLOG_TAGGED_TABLES`, so a plugin's
+  own SQL over them is refused on a blog host.
+
+**Left for later.** Group roles still map from the network's roles, and
+`bypass group access` is the network's, until blog roles (BG4i). The
+`trovato_groups` plugin's directory, content tab and counts read the group
+tables with their own SQL, which is now refused on a blog host, so on a blog
+those three show nothing until the plugin reads them through host calls
+(the member pages, joining and group type administration go through
+`group-api` and work). `tap_group_relationship` carries no blog field; it
+runs inside the request's scope. A relationship stored before this part
+that links a group on one blog to an item on another keeps its group's blog
+and is not removed. Outside a blog scope in `host` mode (the CLI, a network
+wide job) the item check and predicate see the network's types only.

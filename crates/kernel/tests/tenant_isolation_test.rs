@@ -6087,7 +6087,11 @@ fn a_blogs_own_group_type_is_unknown_on_another_blog() {
         .await
         .expect("stored types");
         let owner = |name: &str| stored.iter().find(|(n, _)| n == name).map(|(_, t)| *t);
-        assert_eq!(owner(&own), Some(Some(tenant_a)), "A's type is stored as A's");
+        assert_eq!(
+            owner(&own),
+            Some(Some(tenant_a)),
+            "A's type is stored as A's"
+        );
         assert_eq!(owner(&network), Some(None), "the network type is no blog's");
 
         let names = |tenant: Uuid| async move {
@@ -6159,17 +6163,22 @@ fn a_blogs_own_group_type_is_unknown_on_another_blog() {
         );
         let deleted = tenant_scope::scope(scope_of(tenant_b), groups.delete_type(&network)).await;
         assert!(
-            matches!(deleted.as_ref().map_err(group_error), Err(Some(GroupError::NetworkType(_)))),
+            matches!(
+                deleted.as_ref().map_err(group_error),
+                Err(Some(GroupError::NetworkType(_)))
+            ),
             "B deleting the network type: {deleted:?}"
         );
-        let still: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM group_type WHERE machine_name = ANY($1)",
-        )
-        .bind(vec![own.clone(), network.clone()])
-        .fetch_one(&app.db)
-        .await
-        .expect("count types");
-        assert_eq!(still, 2, "a refused save or delete changed the stored types");
+        let still: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM group_type WHERE machine_name = ANY($1)")
+                .bind(vec![own.clone(), network.clone()])
+                .fetch_one(&app.db)
+                .await
+                .expect("count types");
+        assert_eq!(
+            still, 2,
+            "a refused save or delete changed the stored types"
+        );
     });
 }
 
@@ -6236,7 +6245,10 @@ fn two_blogs_owning_a_group_type_of_one_name_each_follow_their_own() {
         };
         // Fill B's entry first, so an entry keyed without the blog would be
         // what A then reads.
-        assert!(decide(tenant_b, item_b).await, "B's public type shows B's item");
+        assert!(
+            decide(tenant_b, item_b).await,
+            "B's public type shows B's item"
+        );
         let rules = app.state.items().group_rules();
         tenant_scope::scope(
             scope_of(tenant_b),
@@ -6244,7 +6256,10 @@ fn two_blogs_owning_a_group_type_of_one_name_each_follow_their_own() {
         )
         .await
         .expect("fill B's grants");
-        assert!(!decide(tenant_a, item_a).await, "A's private type hides A's item");
+        assert!(
+            !decide(tenant_a, item_a).await,
+            "A's private type hides A's item"
+        );
         let predicate = tenant_scope::scope(
             scope_of(tenant_a),
             rules.predicate("view", &outsider, Some(&[ITEM_TYPE.to_string()])),
@@ -6259,14 +6274,20 @@ fn two_blogs_owning_a_group_type_of_one_name_each_follow_their_own() {
         .fetch_all(&app.db)
         .await
         .expect("list through A's predicate");
-        assert!(!listed.contains(&item_a), "A's predicate admits A's private item");
+        assert!(
+            !listed.contains(&item_a),
+            "A's predicate admits A's private item"
+        );
 
         let cached = |tenant: Uuid| {
             let outsider = outsider.clone();
             let name = name.clone();
             async move {
                 tenant_scope::scope(scope_of(tenant), async {
-                    rules.fill_grants_paused("view", &outsider, async {}).await.ok();
+                    rules
+                        .fill_grants_paused("view", &outsider, async {})
+                        .await
+                        .ok();
                     rules.cached_grants(&outsider, &name).await
                 })
                 .await
@@ -6279,8 +6300,14 @@ fn two_blogs_owning_a_group_type_of_one_name_each_follow_their_own() {
                 .iter()
                 .any(|l| l.op == "view" && l.permission == "view content" && l.outsider)
         };
-        assert!(outsider_view(&on_b), "B's public type grants outsiders: {on_b:?}");
-        assert!(!outsider_view(&on_a), "A answered from B's grants: {on_a:?}");
+        assert!(
+            outsider_view(&on_b),
+            "B's public type grants outsiders: {on_b:?}"
+        );
+        assert!(
+            !outsider_view(&on_a),
+            "A answered from B's grants: {on_a:?}"
+        );
     });
 }
 
@@ -6333,10 +6360,12 @@ fn a_group_never_holds_another_blogs_item_and_its_rows_stay_on_its_blog() {
         let foreign = tenant_scope::scope(scope_of(tenant_b), groups.add_content(group_a, item_b))
             .await
             .expect_err("A's group on B");
-        let missing =
-            tenant_scope::scope(scope_of(tenant_b), groups.add_content(Uuid::now_v7(), item_b))
-                .await
-                .expect_err("a missing group");
+        let missing = tenant_scope::scope(
+            scope_of(tenant_b),
+            groups.add_content(Uuid::now_v7(), item_b),
+        )
+        .await
+        .expect_err("a missing group");
         assert!(
             matches!(group_error(&foreign), Some(GroupError::NotAGroup(_)))
                 && matches!(group_error(&missing), Some(GroupError::NotAGroup(_))),
@@ -6412,14 +6441,21 @@ fn a_group_never_holds_another_blogs_item_and_its_rows_stay_on_its_blog() {
         )
         .await
         .expect("the reader's groups on B");
-        assert!(on_b.is_empty() && total_b == 0, "B lists A's group for its member");
+        assert!(
+            on_b.is_empty() && total_b == 0,
+            "B lists A's group for its member"
+        );
         let (on_a, total_a) = tenant_scope::scope(
             scope_of(tenant_a),
             groups.groups_of_user(reader.id, None, 50, 0),
         )
         .await
         .expect("the reader's groups on A");
-        assert_eq!((on_a.len(), total_a), (1, 1), "A lists its group for its member");
+        assert_eq!(
+            (on_a.len(), total_a),
+            (1, 1),
+            "A lists its group for its member"
+        );
         assert!(
             tenant_scope::scope(scope_of(tenant_b), groups.membership(group_a, reader.id))
                 .await
