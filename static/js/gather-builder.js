@@ -63,6 +63,14 @@
     // exists": their field is that relationship's name.
     var EXISTS_OPERATORS = { exists: true, not_exists: true };
 
+    // The operators a filter on a related table may use (the engine's
+    // `is_column_comparison`).
+    var COLUMN_OPERATORS = {
+        equals: true, not_equals: true, contains: true, starts_with: true, ends_with: true,
+        greater_than: true, less_than: true, greater_or_equal: true, less_or_equal: true,
+        in: true, not_in: true, is_null: true, is_not_null: true
+    };
+
     // The bare-string spellings `ContextualValue`'s unit variants serialize
     // as (`crates/kernel/src/gather/types.rs`). A fixed value typed as one of
     // these would silently read back as that contextual value, not as the
@@ -129,20 +137,42 @@
     }
 
     /** Option data for a select naming the base table (value `''`) and `aliases`. */
-    function aliasOptions(aliases, includeBase, extra) {
+    function aliasOptions(aliases, includeBase) {
         var options = [];
         if (includeBase) options.push({ value: '', label: definition.base_table });
         aliases.forEach(function (a) { options.push({ value: a, label: a }); });
-        // A name the select cannot offer (kept as stored) stays selectable,
-        // so Save never rewrites it.
-        if (extra && !options.some(function (o) { return o.value === extra; })) {
-            options.push({ value: extra, label: extra });
-        }
         return options;
+    }
+
+    /** Whether a relationship of any mode is called `name`. */
+    function relationshipExists(name) {
+        return definition.relationships.some(function (r) { return r.name === name; });
+    }
+
+    /** The exists relationships a filter can test: those not nested in another. */
+    function topLevelExistsAliases() {
+        return definition.relationships
+            .filter(function (r) {
+                if (modeOf(r) !== 'exists' || !r.name) return false;
+                var parent = definition.relationships.filter(function (p) { return p.name === r.local_table; })[0];
+                return !parent || modeOf(parent) !== 'exists';
+            })
+            .map(function (r) { return r.name; });
     }
 
     /** Fill `select` with `options`, selecting `select.desired`. */
     function fillAliasSelect(select, options) {
+        // A name stored by the definition that names no relationship stays
+        // selectable, so Save never rewrites it. Any other name the select
+        // cannot offer (a renamed or removed relationship, one whose mode
+        // changed) falls back to the first option.
+        if (select.storedUnknown && select.desired === select.storedName
+            && !options.some(function (o) { return o.value === select.desired; })) {
+            options = options.concat([{ value: select.desired, label: select.desired }]);
+        }
+        if (select.desired !== '' && !options.some(function (o) { return o.value === select.desired; })) {
+            select.desired = options.length > 0 ? options[0].value : '';
+        }
         select.innerHTML = '';
         options.forEach(function (o) {
             var opt = document.createElement('option');
@@ -163,7 +193,14 @@
         select.optionsFn = options;
         select.addEventListener('change', function () { select.desired = select.value; });
         aliasControls.push(select);
-        fillAliasSelect(select, options());
+        select.innerHTML = '';
+        options().forEach(function (o) {
+            var opt = document.createElement('option');
+            opt.value = o.value;
+            opt.textContent = o.label;
+            select.appendChild(opt);
+        });
+        select.value = desired;
         return select;
     }
 
@@ -178,7 +215,13 @@
     /** Re-fill every alias select and operator list after a relationship changed. */
     function refreshRelationshipDependents() {
         aliasControls = aliasControls.filter(function (select) { return select.isConnected; });
-        aliasControls.forEach(function (select) { fillAliasSelect(select, select.optionsFn()); });
+        aliasControls.forEach(function (select) {
+            if (select.storedUnknown === undefined) {
+                select.storedName = select.desired;
+                select.storedUnknown = select.desired !== '' && !relationshipExists(select.desired);
+            }
+            fillAliasSelect(select, select.optionsFn());
+        });
         operatorSelectRefreshers = operatorSelectRefreshers.filter(function (refresh) { return refresh(); });
     }
 
@@ -476,7 +519,7 @@
     }
 
     /** Build `<option>`s (grouped by `optgroup`) for one operator `<select>`. */
-    function populateOperatorSelect(select, currentValue, unknownOperatorLabel, inCondition) {
+    function populateOperatorSelect(select, currentValue, unknownOperatorLabel, inCondition, onRelated) {
         select.innerHTML = '';
         if (unknownOperatorLabel !== null) {
             var unknownOpt = document.createElement('option');
@@ -495,7 +538,9 @@
             // a relationship's own conditions cannot use them.
             if (EXISTS_OPERATORS[op.value] && op.value !== currentValue
                 && (inCondition || !hasExistsRelationship())) return;
-            if (inCondition && op.item_only && op.value !== currentValue) return;
+            // On a related table the engine reads plain column comparisons only.
+            if ((inCondition || onRelated) && !COLUMN_OPERATORS[op.value] && !EXISTS_OPERATORS[op.value]
+                && op.value !== currentValue) return;
             if (op.group !== group) {
                 group = op.group;
                 groupEl = document.createElement('optgroup');
@@ -557,14 +602,17 @@
                     : (raw.operator && raw.operator.custom ? raw.operator.custom : JSON.stringify(raw.operator)),
             })
             : null;
-        populateOperatorSelect(opSelect, unknownOperator ? '' : raw.operator, unknownOperatorLabel, inCondition);
+        function onRelated() {
+            return !!tableSelect && tableSelect.desired !== '' && !EXISTS_OPERATORS[opSelect.value];
+        }
+        populateOperatorSelect(opSelect, unknownOperator ? '' : raw.operator, unknownOperatorLabel, inCondition, onRelated());
         // A row kept verbatim offers no control that would look editable.
         opSelect.disabled = unknown;
         // Returns whether the row is still on the page, so the base table
         // listener drops the refresher of a removed row.
         operatorSelectRefreshers.push(function () {
             if (!row.isConnected) return false;
-            if (!unknown) populateOperatorSelect(opSelect, opSelect.value, null, inCondition);
+            if (!unknown) populateOperatorSelect(opSelect, opSelect.value, null, inCondition, onRelated());
             return true;
         });
         // Value source
@@ -639,7 +687,7 @@
             existsSelect.dataset.role = 'exists-alias';
             existsSelect.disabled = unknown;
             registerAliasSelect(existsSelect, EXISTS_OPERATORS[raw.operator] ? raw.field || '' : '', function () {
-                return aliasOptions(aliasesOfMode('exists'), false, existsSelect.desired);
+                return aliasOptions(topLevelExistsAliases(), false);
             });
 
             tableSelect = document.createElement('select');
@@ -649,7 +697,7 @@
             tableSelect.disabled = unknown;
             var loadedAlias = raw.table_alias && raw.table_alias !== definition.base_table ? raw.table_alias : '';
             registerAliasSelect(tableSelect, loadedAlias, function () {
-                return aliasOptions(aliasesOfMode('join'), true, tableSelect.desired);
+                return aliasOptions(aliasesOfMode('join'), true);
             });
         }
 
@@ -697,7 +745,18 @@
 
         fieldInput.addEventListener('input', notify);
         if (existsSelect) existsSelect.addEventListener('change', notify);
-        if (tableSelect) tableSelect.addEventListener('change', notify);
+        if (tableSelect) {
+            tableSelect.addEventListener('change', function () {
+                if (unknown) return notify();
+                // A related table reads column comparisons only: an operator
+                // it cannot use gives way to `equals`.
+                var current = opSelect.value;
+                var keep = current === '' || COLUMN_OPERATORS[current] || tableSelect.desired === '';
+                populateOperatorSelect(opSelect, keep ? current : 'equals', null, inCondition, onRelated());
+                if (!keep) opSelect.dispatchEvent(new Event('change'));
+                else notify();
+            });
+        }
         var shownOperator = opSelect.value;
         opSelect.addEventListener('change', function () {
             // Changing the operator alone does not touch the value: a
@@ -806,7 +865,15 @@
             filter.field = EXISTS_OPERATORS[filter.operator] && existsSelect
                 ? existsSelect.value
                 : fieldInput.value.trim();
-            if (tableSelect) writeAliasKey(filter, raw, 'table_alias', tableSelect.desired);
+            if (EXISTS_OPERATORS[filter.operator] && raw.operator !== filter.operator) {
+                // Switched to a test of a relationship, which reads no table
+                // of its own. A stored one is written back as it was.
+                delete filter.table_alias;
+            } else if (EXISTS_OPERATORS[filter.operator]) {
+                // untouched
+            } else if (tableSelect) {
+                writeAliasKey(filter, raw, 'table_alias', tableSelect.desired);
+            }
             var value = currentValue();
             if (value === undefined) {
                 delete filter.value;
@@ -908,7 +975,7 @@
         var loadedAlias = row.loaded.table_alias && row.loaded.table_alias !== definition.base_table
             ? row.loaded.table_alias : '';
         registerAliasSelect(tableSelect, loadedAlias, function () {
-            return aliasOptions(aliasesOfMode('join'), true, tableSelect.desired);
+            return aliasOptions(aliasesOfMode('join'), true);
         });
         row.tableSelect = tableSelect;
 
@@ -1080,6 +1147,17 @@
             }
             return depth;
         }
+        /** How many exists relationships are chained below `name`. */
+        function existsHeightBelow(name, guard) {
+            if (!name || guard > 20) return 0;
+            var height = 0;
+            definition.relationships.forEach(function (r) {
+                if (modeOf(r) === 'exists' && r.local_table === name) {
+                    height = Math.max(height, 1 + existsHeightBelow(r.name, guard + 1));
+                }
+            });
+            return height;
+        }
         function ownIndex() {
             var rows = Array.prototype.slice.call(relationshipsContainer.children);
             var at = rows.indexOf(row);
@@ -1098,15 +1176,13 @@
                     blocked = modeOf(rel) !== 'join' || at >= mine;
                 } else {
                     var depth = existsDepthOf(rel.name, self);
-                    blocked = depth === -1 || depth + 1 > MAX_EXISTS_NESTING;
-                    if (depth !== -1 && depth + 1 > MAX_EXISTS_NESTING) nestingBlocked = true;
+                    // This row and the exists relationships below it move with it.
+                    var total = depth + 1 + existsHeightBelow(self, 0);
+                    blocked = depth === -1 || total > MAX_EXISTS_NESTING;
+                    if (depth !== -1 && total > MAX_EXISTS_NESTING) nestingBlocked = true;
                 }
                 options.push({ value: rel.name, label: rel.name, disabled: blocked });
             });
-            var current = localSelect.desired;
-            if (current && !options.some(function (o) { return o.value === current; })) {
-                options.push({ value: current, label: current });
-            }
             return options;
         }
         registerAliasSelect(
@@ -1174,18 +1250,29 @@
             errors.appendChild(p);
         });
 
+        // A change that can alter which relationships exist, their names, modes
+        // or parents: every control that names one is refreshed and re-read.
         function changed() {
             readRelationshipsFromDOM();
             refreshRelationshipDependents();
+            readFiltersFromDOM();
+            readSortsFromDOM();
             syncToHiddenInputs();
             updateRelationshipButton();
+        }
+
+        // A change to a column name or a condition: no other control's
+        // choices depend on it, so only the definition is re-read.
+        function valueChanged() {
+            readRelationshipsFromDOM();
+            syncToHiddenInputs();
         }
 
         function addConditionRow(condition, isNew) {
             conditionsList.appendChild(createFilterRow(condition, 0, isNew, {
                 condition: true,
                 listId: columnListId,
-                onChange: changed,
+                onChange: valueChanged,
             }));
         }
         (Array.isArray(data.conditions) ? data.conditions : []).forEach(function (c) {
@@ -1193,7 +1280,7 @@
         });
         addConditionBtn.addEventListener('click', function () {
             addConditionRow({ field: '', operator: 'equals', value: '' }, true);
-            changed();
+            valueChanged();
         });
 
         /** Turn an option off when its limit is reached, and say why. */
@@ -1257,8 +1344,8 @@
             changed();
         });
         localSelect.addEventListener('change', changed);
-        localInput.addEventListener('input', changed);
-        foreignInput.addEventListener('input', changed);
+        localInput.addEventListener('input', valueChanged);
+        foreignInput.addEventListener('input', valueChanged);
         removeBtn.addEventListener('click', function () {
             row.remove();
             changed();

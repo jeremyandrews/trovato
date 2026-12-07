@@ -440,7 +440,13 @@ test('a known operator with a value shape the builder cannot show is read only a
 test('a relationship that needs a matching row, with a current user condition and an exists filter, saves and reads back', async ({
   page,
 }) => {
-  let submitted = await openBuilderWith(page, wholeDefinition([]));
+  // The real create page and the real route: nothing is intercepted, so the
+  // browser's own serialization, the server's validation and the stored
+  // definition are all exercised.
+  const id = uniqueId('relsave');
+  await page.goto('/admin/gather/create');
+  await page.locator('[name=query_id]').fill(id);
+  await page.locator('[name=label]').fill('B279e related tables spec');
 
   // The relationship row: name, kind, table (a select of the joinable tables).
   await page.locator('#add-relationship').click();
@@ -464,9 +470,12 @@ test('a relationship that needs a matching row, with a current user condition an
   await filter.row.locator('[data-role="exists-alias"]').selectOption('mine');
   await expect(filter.field).toBeHidden();
 
-  await save(page);
-  const saved = submitted();
-  expect(saved.relationships).toEqual([
+  await Promise.all([page.waitForURL('**/admin/gather'), page.locator('#gather-form [type=submit]').click()]);
+
+  // Reload the saved gather's edit page: the controls show what was saved.
+  const saved = await getDefinition(page, id);
+  // (The server adds its own defaults, such as `exposed`, to what it stores.)
+  expect(saved.relationships).toMatchObject([
     {
       name: 'mine',
       join_type: 'inner',
@@ -477,11 +486,9 @@ test('a relationship that needs a matching row, with a current user condition an
       conditions: [{ field: 'owner_id', operator: 'equals', value: 'current_user' }],
     },
   ]);
-  expect(saved.filters).toEqual([{ field: 'mine', operator: 'exists', value: null }]);
+  expect(saved.filters).toMatchObject([{ field: 'mine', operator: 'exists' }]);
 
-  // Reload with what was saved: the controls show it, and saving again
-  // changes nothing.
-  submitted = await openBuilderWith(page, saved);
+  await page.goto(`/admin/gather/${id}/edit`);
   const again = page.locator('.gather-block-row--relationship').first();
   await expect(again.locator('[data-role="rel-name"]')).toHaveValue('mine');
   await expect(again.locator('[data-role="rel-mode"]')).toHaveValue('exists');
@@ -493,8 +500,34 @@ test('a relationship that needs a matching row, with a current user condition an
   const existsFilter = filterRow(page, 0);
   await expect(existsFilter.operator).toHaveValue('exists');
   await expect(existsFilter.row.locator('[data-role="exists-alias"]')).toHaveValue('mine');
+
+  // Saving again changes nothing.
+  await Promise.all([page.waitForURL('**/admin/gather'), page.locator('#gather-form [type=submit]').click()]);
+  const resaved = await getDefinition(page, id);
+  await deleteQuery(page, id);
+  expect(resaved).toEqual(saved);
+});
+
+test('a filter on a joined table that becomes an exists test writes no table_alias, and only top level exists relationships are offered', async ({
+  page,
+}) => {
+  const submitted = await openBuilderWith(
+    page,
+    wholeDefinition([{ field: 'n', operator: 'greater_than', value: 0, table_alias: 'cnt' }], {
+      relationships: [
+        { name: 'cnt', join_type: 'left', target_table: 'category_tag', local_field: 'id', foreign_field: 'id' },
+        { name: 'e1', join_type: 'inner', target_table: 'file_managed', local_field: 'author_id', foreign_field: 'owner_id', mode: 'exists' },
+        { name: 'e2', join_type: 'inner', target_table: 'file_managed', local_field: 'id', foreign_field: 'owner_id', mode: 'exists', local_table: 'e1' },
+      ],
+    }),
+  );
+  const row = filterRow(page, 0);
+  // A related table offers column comparisons only.
+  await expect(row.operator.locator('option[value="has_tag"]')).toHaveCount(0);
+  await row.operator.selectOption('exists');
+  await expect(row.row.locator('[data-role="exists-alias"] option')).toHaveText(['e1']);
   await save(page);
-  expect(submitted()).toEqual(saved);
+  expect(submitted().filters).toEqual([{ field: 'e1', operator: 'exists', value: null }]);
 });
 
 test('a filter and a sort read a joined table through its Table select, and the base table writes no table_alias', async ({
@@ -536,18 +569,64 @@ test('a filter and a sort read a joined table through its Table select, and the 
   expect(submitted().filters[0].table_alias).toBe('total');
 });
 
-test('Add relationship is turned off, with a hint, when every relationship is used', async ({ page }) => {
-  const joins = [1, 2, 3].map((n) => ({
-    name: `j${n}`,
+test('Add relationship is turned off, with a hint, when every relationship is used, and back on when one is removed', async ({ page }) => {
+  const make = (n, mode) => ({
+    name: `${mode}${n}`,
     join_type: 'inner',
     target_table: 'category_tag',
     local_field: 'id',
     foreign_field: 'id',
-  }));
-  await openBuilderWith(page, wholeDefinition([], { relationships: joins }));
+    ...(mode === 'exists' ? { mode } : {}),
+  });
+  const joins = [1, 2, 3].map((n) => make(n, 'j'));
+  const exists = [1, 2, 3, 4, 5, 6, 7, 8].map((n) => make(n, 'exists'));
+  await openBuilderWith(page, wholeDefinition([], { relationships: [...joins, ...exists.slice(0, 7)] }));
   // Joins are used up; the next relationship can only be the other kind.
   await expect(page.locator('#add-relationship')).toBeEnabled();
   await page.locator('#add-relationship').click();
   await expect(page.locator('[data-role="rel-mode"]').last()).toHaveValue('exists');
   await expect(page.locator('[data-role="rel-mode"]').last().locator('option[value="join"]')).toBeDisabled();
+  // Every relationship is used: Add is off and says why.
+  await expect(page.locator('#add-relationship')).toBeDisabled();
+  await expect(page.locator('#relationship-limit-hint')).toBeVisible();
+  await expect(page.locator('#relationship-limit-hint')).not.toHaveText('');
+  // Removing one turns it back on.
+  await page.locator('.gather-block-row--relationship').last().locator('.gather-block-row__remove').click();
+  await expect(page.locator('#add-relationship')).toBeEnabled();
+  await expect(page.locator('#relationship-limit-hint')).toBeHidden();
+});
+
+test('a relationship that stops being a join leaves the Table menus, and a chain cannot be moved under a deeper one', async ({
+  page,
+}) => {
+  const rel = (name, extra) => ({
+    name,
+    join_type: 'inner',
+    target_table: 'file_managed',
+    local_field: 'author_id',
+    foreign_field: 'owner_id',
+    ...extra,
+  });
+  const submitted = await openBuilderWith(
+    page,
+    wholeDefinition([], {
+      relationships: [
+        rel('a', { mode: 'exists' }),
+        rel('b', { mode: 'exists', local_table: 'a' }),
+        rel('c', { mode: 'exists', local_table: 'b' }),
+        rel('d', { mode: 'exists' }),
+        rel('j'),
+      ],
+      sorts: [{ field: 'created', direction: 'desc', table_alias: 'j' }],
+    }),
+  );
+  // Moving `a` under `d` would make a chain of four.
+  const rows = page.locator('.gather-block-row--relationship');
+  await expect(rows.nth(0).locator('[data-role="rel-local-table"] option[value="d"]')).toBeDisabled();
+  // `j` stops being a join: the sort's Table menu no longer offers it.
+  await rows.nth(4).locator('[data-role="rel-mode"]').selectOption('exists');
+  const sortTable = page.locator('.gather-block-row--sort [data-role="table-alias"]').first();
+  await expect(sortTable.locator('option[value="j"]')).toHaveCount(0);
+  await save(page);
+  expect(submitted().sorts).toEqual([{ field: 'created', direction: 'desc' }]);
 });

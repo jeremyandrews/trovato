@@ -880,42 +880,53 @@ fn the_follow_feed_built_through_form_fields_lists_only_followed_authors() {
         let (author_y, _) = user_holding(app, "b279e-ffy", &[]).await;
         let (author_z, _) = user_holding(app, "b279e-ffz", &[]).await;
 
-        let table = "b279e_follow".to_string();
-        sqlx::query("DROP TABLE IF EXISTS b279e_follow")
-            .execute(&app.db)
-            .await
-            .expect("clear an earlier run");
-        sqlx::query(
-            "CREATE TABLE b279e_follow (follower_id uuid NOT NULL, followed_id uuid NOT NULL)",
-        )
+        // A name of this invocation's own: no other run's table is touched.
+        let table = format!(
+            "b279e_follow_{}",
+            &Uuid::now_v7().simple().to_string()[20..]
+        );
+        // The name is generated above (hex digits), not input.
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "CREATE TABLE {table} (follower_id uuid NOT NULL, followed_id uuid NOT NULL, followed_at bigint NOT NULL)"
+        )))
         .execute(&app.db)
         .await
         .expect("create the follow table");
         let pool = app.db.clone();
+        let created = table.clone();
         defer_cleanup(move || async move {
-            let _ = sqlx::query("DROP TABLE IF EXISTS b279e_follow")
-                .execute(&pool)
-                .await;
+            let _ = sqlx::query(sqlx::AssertSqlSafe(format!(
+                "DROP TABLE IF EXISTS {created}"
+            )))
+            .execute(&pool)
+            .await;
         });
         register_joinable_table(JoinableTable {
             table: table.clone(),
-            columns: Some(vec!["follower_id".into(), "followed_id".into()]),
+            columns: Some(vec![
+                "follower_id".into(),
+                "followed_id".into(),
+                "followed_at".into(),
+            ]),
             ..Default::default()
         })
         .expect("register the follow table");
         let unregistered = table.clone();
         defer_cleanup(move || async move { unregister_joinable_table(&unregistered) });
-        for (follower, followed) in [
-            (viewer_a, author_x),
-            (viewer_a, author_y),
-            (viewer_b, author_y),
+        for (follower, followed, at) in [
+            (viewer_a, author_x, 20_i64),
+            (viewer_a, author_y, 10),
+            (viewer_b, author_y, 30),
         ] {
-            sqlx::query("INSERT INTO b279e_follow (follower_id, followed_id) VALUES ($1, $2)")
-                .bind(follower)
-                .bind(followed)
-                .execute(&app.db)
-                .await
-                .expect("follow");
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "INSERT INTO {table} (follower_id, followed_id, followed_at) VALUES ($1, $2, $3)"
+            )))
+            .bind(follower)
+            .bind(followed)
+            .bind(at)
+            .execute(&app.db)
+            .await
+            .expect("follow");
         }
 
         let marker = format!("b279eff{}", Uuid::now_v7().simple());
@@ -937,9 +948,10 @@ fn the_follow_feed_built_through_form_fields_lists_only_followed_authors() {
             ids.push(item);
         }
 
-        // What the relationship row, its condition row and the sort row of
-        // the builder write for this feed. The sort row's "Table" stays on
-        // the base table, so it writes no `table_alias`.
+        // What the relationship rows, their condition rows and the sort rows
+        // of the builder write for this feed. The feed lists the newest
+        // follow first (a sort on the joined table, which only reads right
+        // with its `table_alias`), then the newest item.
         let definition = json!({
             "base_table": "item",
             "stage_aware": true,
@@ -956,8 +968,18 @@ fn the_follow_feed_built_through_form_fields_lists_only_followed_authors() {
                 "foreign_field": "followed_id",
                 "mode": "exists",
                 "conditions": [{"field": "follower_id", "operator": "equals", "value": "current_user"}],
+            }, {
+                "name": "fw",
+                "join_type": "left",
+                "target_table": table,
+                "local_field": "author_id",
+                "foreign_field": "followed_id",
+                "conditions": [{"field": "follower_id", "operator": "equals", "value": "current_user"}],
             }],
-            "sorts": [{"field": "created", "direction": "desc"}],
+            "sorts": [
+                {"field": "followed_at", "direction": "desc", "table_alias": "fw"},
+                {"field": "created", "direction": "desc"},
+            ],
         });
         let query = query_id(&format!(
             "follow_{}",
@@ -980,7 +1002,10 @@ fn the_follow_feed_built_through_form_fields_lists_only_followed_authors() {
             .find(|t| t["table"] == json!(table))
             .cloned()
             .expect("the registered table is offered");
-        assert_eq!(offered["columns"], json!(["follower_id", "followed_id"]));
+        assert_eq!(
+            offered["columns"],
+            json!(["follower_id", "followed_id", "followed_at"])
+        );
         assert!(
             data["operators"]
                 .as_array()
@@ -1013,10 +1038,8 @@ fn the_follow_feed_built_through_form_fields_lists_only_followed_authors() {
         );
         assert_eq!(stored["filters"][2]["field"], "f");
         assert_eq!(stored["filters"][2]["operator"], "exists");
-        assert!(
-            stored["sorts"][0].get("table_alias").is_none()
-                || stored["sorts"][0]["table_alias"].is_null()
-        );
+        assert_eq!(stored["sorts"][0]["table_alias"], "fw");
+        assert!(stored["sorts"][1].get("table_alias").is_none());
 
         let machine = format!("b279e_ff_{marker}");
         tile(app, &machine, &query).await;
@@ -1028,7 +1051,7 @@ fn the_follow_feed_built_through_form_fields_lists_only_followed_authors() {
         };
 
         let a = shown(get(app, &cookies_a, "b279e-ffa", &page).await);
-        assert_eq!(a, [title("X2"), title("Y1"), title("X1")], "viewer A");
+        assert_eq!(a, [title("X2"), title("X1"), title("Y1")], "viewer A");
         let b = shown(get(app, &cookies_b, "b279e-ffb", &page).await);
         assert_eq!(b, [title("Y1")], "viewer B");
         let anonymous = shown(get(app, "", "b279e-ffanon", &page).await);

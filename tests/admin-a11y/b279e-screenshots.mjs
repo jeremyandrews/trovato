@@ -22,8 +22,22 @@ const USER = process.env.ADMIN_A11Y_USER || 'gen_admin';
 const PASSWORD = process.env.ADMIN_A11Y_PASSWORD;
 const OUT = '../../docs/screenshots/B279e';
 
+/** Run `sql` through psql. The connection comes from PG* variables, never the command line, so a failure cannot print the password. */
 function psql(sql) {
-  return execFileSync('psql', [process.env.DATABASE_URL, '-Atc', sql], { encoding: 'utf8' });
+  const url = new URL(process.env.DATABASE_URL);
+  const env = {
+    ...process.env,
+    PGHOST: url.hostname,
+    PGPORT: url.port || '5432',
+    PGUSER: decodeURIComponent(url.username),
+    PGPASSWORD: decodeURIComponent(url.password),
+    PGDATABASE: url.pathname.slice(1),
+  };
+  try {
+    return execFileSync('psql', ['-Atc', sql], { encoding: 'utf8', env });
+  } catch (e) {
+    throw new Error(`psql failed (status ${e.status})`);
+  }
 }
 
 /** Twelve authors, each with one real uploaded file. */

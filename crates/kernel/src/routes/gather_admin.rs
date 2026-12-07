@@ -218,7 +218,6 @@ const BUILDER_STRINGS: &[(&str, &str)] = &[
     ("sort_table", "Sort table"),
     ("related_rows_field", "Related rows to check"),
     ("add_condition", "Add condition"),
-    ("remove_condition", "Remove condition"),
     ("conditions_heading", "Conditions on the related rows"),
     (
         "exists_nesting_limit",
