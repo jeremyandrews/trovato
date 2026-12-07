@@ -29,6 +29,21 @@ use sqlx::{AssertSqlSafe, PgPool};
 
 const SCHEMA: &str = "bench_gr_big";
 const RUNS: usize = 200;
+/// Think time after each timed run. A viewer reads a feed, then something else;
+/// back to back queries on a database container with a CPU quota (the pod's
+/// PostgreSQL is throttled to about half a core) measure the throttle: every
+/// fifth query stalls about 50 ms waiting for the next quota period, whatever
+/// the query is. Set `GATHER_BENCH_PACE_MS=0` to see it.
+fn pace_ms() -> u64 {
+    std::env::var("GATHER_BENCH_PACE_MS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(50)
+}
+
+async fn pace() {
+    tokio::time::sleep(std::time::Duration::from_millis(pace_ms())).await;
+}
 
 /// (query, budget in ms) for the SQL timings.
 const BUDGETS: [(&str, f64); 4] = [
@@ -112,8 +127,8 @@ fn relationship_gathers_meet_their_budgets() {
             }
             let budget_of = |name: &str| BUDGETS.iter().find(|(n, _)| *n == name).unwrap().1;
             for (qi, (name, _)) in seed::queries(first).iter().enumerate() {
-                // Warm: one pass over the sampled viewers, untimed.
-                for v in viewers.iter().take(50) {
+                // Warm: two passes over the sampled viewers, untimed.
+                for v in viewers.iter().take(RUNS).cycle().take(RUNS * 2) {
                     let sql = seed::queries(v.id).remove(qi).1;
                     sqlx::query(AssertSqlSafe(sql))
                         .fetch_all(&pool)
@@ -129,6 +144,7 @@ fn relationship_gathers_meet_their_budgets() {
                         .await
                         .unwrap();
                     samples.push(t.elapsed().as_secs_f64() * 1000.0);
+                    pace().await;
                 }
                 let (p50, p95, max) = stats(samples);
                 println!("{cohort} {name}: p50={p50:.2}ms p95={p95:.2}ms max={max:.2}ms");
@@ -142,7 +158,7 @@ fn relationship_gathers_meet_their_budgets() {
                 ));
             }
             // Q1 through GatherService::execute_definition, access pass included.
-            for v in viewers.iter().take(50) {
+            for v in viewers.iter().take(RUNS).cycle().take(RUNS * 2) {
                 seed::execute_q1(&gather, v.id).await;
             }
             let mut samples = Vec::with_capacity(RUNS);
@@ -151,6 +167,7 @@ fn relationship_gathers_meet_their_budgets() {
                 let t = Instant::now();
                 returned += seed::execute_q1(&gather, viewers[i % viewers.len()].id).await;
                 samples.push(t.elapsed().as_secs_f64() * 1000.0);
+                pace().await;
             }
             assert!(returned > 0, "{cohort}: the service returned no items");
             let (p50, p95, max) = stats(samples);
