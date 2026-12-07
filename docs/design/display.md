@@ -544,6 +544,74 @@ declared form instead (lens presets, layouts and template overrides). Any
 later dispatch happens outside the plan, so "no tap is called by the plan"
 stays true.
 
+### Where it is (B478d)
+
+The catalogue above shipped as written, with these paths and differences:
+
+- **Declarations.** `crates/kernel/looks/<name>.look.toml`, 52 of them,
+  compiled in (`looks.rs`, `kernel_looks!`) and read with
+  `deny_unknown_fields`: `label`, `accepts` (type names, plus the pseudo
+  fields `title`, `type`, `author`, `read_more`, `excerpt`), `draw`
+  (`kernel` for the looks that wrap the item page's renderers, a template
+  otherwise), `values` (`each` or `all`), `behaviour`, `classes`, and the
+  settings schema of section 1. `looks::load` takes a list of sources, so
+  plugin looks (B478i) are a second source; a name declared twice is refused
+  in both, naming both sources. Templates are `templates/looks/<name>.html`;
+  the template lint allows `| safe` only on a prepared `value.html`.
+- **Prepared values.** `prepare.rs` turns stored values into what each
+  template look prints (text, addresses, formatted numbers and dates, and
+  markup only for text through its own format or a search snippet);
+  `format.rs` holds the trimming (`trim_text`, `trim_html`, balanced and
+  entity aware) and the locale formatting. The plan reads no clock: the
+  request time is `Context::now`, in a fragment cache key only when a field
+  draws a relative date.
+- **Generic settings.** `LensField` carries `values` (`first`, `offset`,
+  `join` separator, `ul` or `ol`, `separator`), `hide_empty`, `class`,
+  `label_text` and `translations` (per language, the label and any text
+  setting). A field may be listed twice under two different looks (the
+  `feed` lens's summary and content are both the body).
+- **Lenses.** `lens.rs` holds the eight core lenses and their generated
+  defaults; a stored configuration may name any well formed lens, which is
+  how a site builder adds one (`lens_names` lists the kernel's and the
+  stored ones). `full` keeps the item page's own look per value when a field
+  names none, so it stays byte identical; every other lens uses each type's
+  first catalogue look. The `summary` and `feed` summaries are plain text
+  (`text_summary_or_trimmed` with `plain`), as both teasers they replaced
+  were: a cut never leaves a tag open. Lens templates are
+  `templates/lens/<lens>.html`; a `full` row in a list uses
+  `lens/full--in-list.html` (a linked heading over the fields).
+- **Listings.** `listing.rs` draws rows through a lens in one batch (files,
+  referenced items, category terms with their pages and trails, link
+  aliases), resolving each type's lens once and each row's template from
+  the theme's templates directly. `post_list.rs` reads the theme's
+  `post_list`: `log` and `sections` draw `summary`, `cards` and `grid`
+  `card`, `dense` and `titles` `compact`, `full` `full`; the list image only
+  in `log`, `cards`, `sections` and `grid` with `featured_images` on;
+  `titles` grouped by year, `sections` by up to four categories with the
+  rest after them under no heading. The front page's promoted list
+  (`routes/front.rs`), every item gather in `list` format
+  (`routes/gather.rs`, printed by `gather/query--blog_listing.html` and
+  `gather/query--list.html` as `post_list`), feeds (`routes/feed.rs`,
+  `EntryText::from_lens`: the first field is the summary, the rest the
+  content) and the search page (`routes/search.rs`) draw through it.
+  `gather/row.html` remains for a list of rows that are not items.
+- **Search index.** `cron/pagefind.rs` writes the `search_result` lens's
+  fields other than title and excerpt as `lens_<field>` metadata, their
+  order as `lens`; `static/js/scolta.js` draws them in that order in place
+  of the type badge and the raw date.
+- **Typed columns.** `columns.rs` types every key of a gather's rows
+  (`row_schema`) and limits an untyped one to `text_plain`; spreads (B478e)
+  are its first reader.
+- **Behaviours.** `behaviour.rs` and `static/js/behaviours/*.js`; a page
+  attaches the modules its tree needs through `display_behaviours` in
+  `base.html`.
+- **The RecordReference migration** keeps the look that drew the field,
+  `record_reference_template`, with the style as its `image_style` setting,
+  rather than `reference_lens` with an image look, so `full` stays byte
+  identical; the field setting is still read for one release.
+- **Images** draw the original file (or the named image style) until image
+  sets (B478h); `image_set` is declared and not read yet.
+
 ---
 
 ## 4. Spreads
