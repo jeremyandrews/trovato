@@ -12,7 +12,7 @@
 //! `plugin.{name}.{key}` for those keys: an undeclared key in the posted body
 //! is never read. A `secret` setting never renders its stored value, only
 //! whether one is set; submitting it empty keeps the stored value, and a
-//! "Clear" checkbox removes it. See [`crate::plugin::PluginSettingDecl`].
+//! "Clear" checkbox removes it. See [`crate::settings_schema`].
 
 use super::flash;
 use axum::extract::{Path, State};
