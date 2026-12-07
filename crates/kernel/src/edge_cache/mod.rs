@@ -297,7 +297,7 @@ fn page_redis(state: &AppState) -> Option<&redis::Client> {
 /// for a test that must see the dispatch before it asserts.
 #[doc(hidden)]
 pub async fn drain_now(state: &AppState) -> DrainOutcome {
-    drain(state.tap_dispatcher(), state.db(), page_redis(&state)).await
+    drain(state.tap_dispatcher(), state.db(), page_redis(state)).await
 }
 
 /// As [`drain_now`], against an explicit dispatcher and pool rather than a
