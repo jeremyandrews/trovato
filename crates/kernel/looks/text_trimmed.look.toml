@@ -1,0 +1,34 @@
+# The `text_trimmed` look (docs/design/display.md, section 2).
+label = "Trimmed"
+accepts = ["text", "title"]
+
+[[settings]]
+name = "length"
+label = "Length"
+type = "integer"
+min = 1
+max = 10000
+default = 200
+
+[[settings]]
+name = "unit"
+label = "Count"
+type = "select"
+default = "characters"
+options = [
+  { value = "characters", label = "Characters" },
+  { value = "words", label = "Words" },
+]
+
+[[settings]]
+name = "ellipsis"
+label = "Ellipsis"
+type = "text"
+max_length = 8
+default = "…"
+
+[[settings]]
+name = "show_more"
+label = "Offer the rest behind a Show more button"
+type = "boolean"
+default = false

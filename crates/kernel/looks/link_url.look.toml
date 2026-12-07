@@ -1,0 +1,9 @@
+# The `link_url` look (docs/design/display.md, section 2).
+label = "URL only"
+accepts = ["link"]
+
+[[settings]]
+name = "linked"
+label = "Linked"
+type = "boolean"
+default = false

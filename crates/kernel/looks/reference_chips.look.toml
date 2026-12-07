@@ -1,0 +1,9 @@
+# The `reference_chips` look (docs/design/display.md, section 2).
+label = "Chips"
+accepts = ["record_reference"]
+
+[[settings]]
+name = "link"
+label = "Link to the item"
+type = "boolean"
+default = true

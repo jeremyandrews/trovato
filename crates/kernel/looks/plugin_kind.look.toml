@@ -1,0 +1,4 @@
+# The `plugin_kind` look (docs/design/display.md, section 2).
+label = "Plugin field"
+accepts = ["plugin"]
+draw = "kernel"

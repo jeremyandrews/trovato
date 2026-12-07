@@ -1,0 +1,10 @@
+# The `record_reference_template` look (docs/design/display.md, section 2).
+label = "Reference template"
+accepts = ["record_reference"]
+draw = "kernel"
+
+[[settings]]
+name = "image_style"
+label = "Image style"
+type = "text"
+max_length = 64
