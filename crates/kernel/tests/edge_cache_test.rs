@@ -312,6 +312,12 @@ fn an_anonymous_item_page_is_public_with_site_and_item_tags() {
             tags.contains(&format!("item:{id}")),
             "the item it loaded: {tags:?}"
         );
+        // The lens it was drawn with (B478c), so saving that lens's
+        // configuration purges this page and no other type's.
+        assert!(
+            tags.contains(&format!("lens:{ITEM_TYPE}.full")),
+            "the lens it was drawn with: {tags:?}"
+        );
 
         // HEAD gets the same treatment.
         let response = head(&app, &prefixed_item_path(id)).await;
@@ -881,6 +887,40 @@ fn trovato_cdn_purge_http_delivers_item_tile_and_everything_purges() {
                 .map(|v| v.as_str().unwrap().to_string())
                 .collect();
             assert!(tags.contains(&"site".to_string()), "{tags:?}");
+        }
+        bodies.lock().unwrap_or_else(|e| e.into_inner()).clear();
+
+        // Saving a lens configuration (B478c): the purge names that lens's
+        // tag, `lens:<type>.<lens>`, and nothing else, so only the pages drawn
+        // with it go.
+        let pool = app.db.clone();
+        common::defer_cleanup(move || async move {
+            let _ = trovato_kernel::display::store::delete(&pool, ITEM_TYPE, "full").await;
+        });
+        let saved = trovato_kernel::display::store::save(
+            &app.db,
+            ITEM_TYPE,
+            "full",
+            &trovato_kernel::display::lens::LensConfig::default(),
+            &[],
+        )
+        .await
+        .expect("save the lens configuration");
+        assert!(saved.is_ok(), "{saved:?}");
+        trovato_kernel::edge_cache::drain_now_with(&dispatcher, &app.db).await;
+        cron.drain_plugin_queues()
+            .await
+            .expect("drain the plugin queue");
+        {
+            let bodies = bodies.lock().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(bodies.len(), 1, "exactly one purge POST for the lens save");
+            let sent: serde_json::Value = serde_json::from_str(&bodies[0]).unwrap();
+            assert_eq!(
+                sent["tags"],
+                serde_json::json!([format!("lens:{ITEM_TYPE}.full")]),
+                "{sent}"
+            );
+            assert_eq!(sent["all"], false);
         }
         bodies.lock().unwrap_or_else(|e| e.into_inner()).clear();
 

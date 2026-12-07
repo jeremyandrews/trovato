@@ -1,0 +1,5 @@
+{#
+  The regions of a lens, drawn from the display tree: each region's fields
+  and groups in order, wrapped by layout and region only when the layout
+  is not `stack`. Shared by every `lens/full*` template.
+#}{% if display.lens.layout != "stack" %}<div class="lens-layout lens-layout--{{ display.lens.layout }}">{% endif %}{% for region in display.lens.regions %}{% if display.lens.layout != "stack" %}<div class="lens-region lens-region--{{ region.name }}">{% endif %}{% for part in region.items %}{% if part.kind == "group" %}{{ part.group.html | safe }}{% else %}{{ part.field.html | safe }}{% endif %}{% endfor %}{% if display.lens.layout != "stack" %}</div>{% endif %}{% endfor %}{% if display.lens.layout != "stack" %}</div>{% endif %}{# SAFE: part.group.html and part.field.html are the display plan's drawn markup (look output, and text through its own text format) #}

@@ -1737,6 +1737,13 @@ impl AppState {
             warn!(error = %e, "failed to load text formats; using the built-in definitions");
         }
 
+        // The stored lens configurations (`display::store`), which every item
+        // page reads synchronously. A failure leaves every type on its
+        // generated default.
+        if let Err(e) = crate::display::store::reload(state.db()).await {
+            warn!(error = %e, "failed to load lens configurations; every type draws its default");
+        }
+
         // Cache generations (`cache::generation`): writes from here bump, and
         // a bump from any server clears that cache here. A single server runs
         // this too; it then only ever sees its own bumps.
@@ -1825,6 +1832,12 @@ impl AppState {
             CacheKind::TextFormats => {
                 if let Err(e) = crate::content::text_format::reload(self.db()).await {
                     warn!(error = %e, "failed to reload text formats after a bump");
+                    return false;
+                }
+            }
+            CacheKind::Lenses => {
+                if let Err(e) = crate::display::store::reload(self.db()).await {
+                    warn!(error = %e, "failed to reload lens configurations after a bump");
                     return false;
                 }
             }

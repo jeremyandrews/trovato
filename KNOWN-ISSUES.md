@@ -174,10 +174,20 @@ every config entity type there either names a screen that must serve or names th
 sentence above, and a new config entity type fails that test until somebody decides
 which it is.
 
+### Lens configurations are configuration import only, for now
+
+A lens configuration has no admin screen yet: `lens.{item_type}.{lens}.yml` is how
+a site sets the fields, groups and layout an item type is shown with, through
+`trovato config import`, and the screen that edits it comes with B478j
+([docs/design/display.md](docs/design/display.md)). Until then a type with no
+configuration is drawn through its generated default, every field in the type's
+field order, which is what every item page did before lenses, in that order.
+
 ### What is configuration import only, in full
 
-**Fifteen of the sixteen kernel config entity types have an admin screen** (files have
-the media screen at `/admin/content/files`, plugin status `/admin/plugins`), and the sixteenth (`language`) is import-only by the decision above.
+**Sixteen of the eighteen kernel config entity types have an admin screen** (files have
+the media screen at `/admin/content/files`, plugin status `/admin/plugins`); `language`
+is import-only by the decision above, and `lens` until its screen exists (below).
 A plugin's config tables (`[config] tables` in its manifest) are entity types too,
 managed on that plugin's own screens. That leaves the
 `variable` type, which is a key/value store rather than one thing, and so is
@@ -318,11 +328,12 @@ background mail would need is therefore already in place and tested
 (`crates/kernel/tests/plugin_mail_rate_limit_test.rs`); enabling the delivery is
 BL-72 in [docs/BACKLOG.md](docs/BACKLOG.md).
 
-### The display layer is not built
+### The display layer is only partly built
 
-Gathers render as a table, a fixed list or a raw fallback table, and items as
-one field dump; nothing shows an item as a card or a slide, and nothing lets a
-site builder choose. [docs/design/display.md](docs/design/display.md) designs
+Gathers render as a table, a fixed list or a raw fallback table. The item page
+draws through the display plan and the `full` lens (B478c), but `full` is the
+only lens, so nothing shows an item as a card or a slide, and a site builder
+chooses only through the config set. [docs/design/display.md](docs/design/display.md) designs
 the layer (spreads, lenses, looks) and says which run fixes each of these:
 
 - A gather in `grid` format, or a custom format with no template of its own,
@@ -336,10 +347,6 @@ the layer (spreads, lenses, looks) and says which run fixes each of these:
   which print fixed text. Fixed by B478e.
 - A gather's pager `style` (`full`, `mini`, `infinite`) is stored and never
   read. Fixed by B478e.
-- An item page lists fields in alphabetical order of their machine names, not
-  in the item type's field order. Fixed by B478c.
-- A plugin's `tap_item_view` answer that is a string of HTML reaches the page
-  unsanitized. Fixed by B478c.
 - The `responsive_image` filter points its AVIF and WebP sources at files that
   are never made; a derivative's content type is guessed from the original's
   extension; derivatives are never refreshed after a style changes; and the

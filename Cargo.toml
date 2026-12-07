@@ -98,6 +98,10 @@ members = [
     # code) and a landing page type to compose them on; built with
     # --target wasm32-wasip1.
     "plugins/test_page_builder_components",
+    # B478c fixture: a tap_item_view answering with a script, an inline
+    # handler and JSON-LD, to show the item page cleans it; built with
+    # --target wasm32-wasip1.
+    "plugins/test_view_output",
     # FR-8 (Story 3.8) reference plugin: the canonical tap_field_access
     # implementation (Cairn tier + Ritrovo role patterns). Real, enableable
     # plugin; built with --target wasm32-wasip1 like the other plugin cdylibs.
