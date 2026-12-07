@@ -346,6 +346,18 @@ Who is affected: only a site that enables it. Enabling it registers the permissi
 
 How to find out: nothing to check first. Rolling back to the previous release leaves the two tables unused.
 
+### Shared page cache (B313): nothing changes until `PAGE_CACHE_TTL` is set
+
+**Who is affected:** only a deployment that sets `PAGE_CACHE_TTL`.
+
+**What changed.** The kernel can keep the HTML of an anonymous page it already
+judges safe to share (the B303 rule) in Redis and serve it to every server
+until a recorded write or the time to live ends it. It is off, and costs a
+branch per request, until `PAGE_CACHE_TTL` is set above 0 (seconds, at most
+86400). See the "Page cache" section of `docs/deployment/cdn.md` for what is
+cached, the one second staleness bound, and sizing Redis.
+
+**How to find out.** `grep PAGE_CACHE_TTL` your environment; unset is off.
 
 ### Votes: new tables, nothing to do
 

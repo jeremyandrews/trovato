@@ -152,9 +152,13 @@ pub enum DrainOutcome {
 /// test can dispatch to a plugin it loaded into a dispatcher of its own
 /// without needing a whole app built around that plugin, see
 /// [`drain_now_with`].
-async fn drain(dispatcher: &Arc<TapDispatcher>, db: &PgPool) -> DrainOutcome {
-    let (dispatcher, db) = (Arc::clone(dispatcher), db.clone());
-    match tokio::spawn(async move { drain_to_the_end(&dispatcher, &db).await }).await {
+async fn drain(
+    dispatcher: &Arc<TapDispatcher>,
+    db: &PgPool,
+    redis: Option<&redis::Client>,
+) -> DrainOutcome {
+    let (dispatcher, db, redis) = (Arc::clone(dispatcher), db.clone(), redis.cloned());
+    match tokio::spawn(async move { drain_to_the_end(&dispatcher, &db, redis.as_ref()).await }).await {
         Ok(outcome) => outcome,
         Err(e) => {
             warn!(error = %e, "the CDN purge drain did not finish");
@@ -163,8 +167,27 @@ async fn drain(dispatcher: &Arc<TapDispatcher>, db: &PgPool) -> DrainOutcome {
     }
 }
 
-async fn drain_to_the_end(dispatcher: &Arc<TapDispatcher>, db: &PgPool) -> DrainOutcome {
+async fn drain_to_the_end(
+    dispatcher: &Arc<TapDispatcher>,
+    db: &PgPool,
+    redis: Option<&redis::Client>,
+) -> DrainOutcome {
     let fresh = take_pending();
+    // The shared page cache (B313) is invalidated here, whether or not a purge
+    // plugin is enabled: the drain is the one place purges leave the process.
+    // A failure puts the purge back, so the next drain sends it again.
+    if let Some(redis) = redis
+        && !fresh.is_empty()
+    {
+        let tags: Vec<String> = fresh.tags.iter().cloned().collect();
+        if let Err(e) = crate::cache::page::invalidate(redis, &tags, fresh.all).await {
+            warn!(error = %e, "could not invalidate the page cache; the next drain tries again");
+            PENDING
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .add(tags, fresh.all);
+        }
+    }
     let plugins: Vec<String> = dispatcher
         .registry()
         .get_handlers(TAP_CACHE_PURGE)
@@ -249,7 +272,7 @@ pub fn spawn_drain(state: AppState) {
         let mut tick = tokio::time::interval(DRAIN_INTERVAL);
         loop {
             tick.tick().await;
-            drain(state.tap_dispatcher(), state.db()).await;
+            drain(state.tap_dispatcher(), state.db(), Some(state.redis())).await;
         }
     });
 }
@@ -258,7 +281,7 @@ pub fn spawn_drain(state: AppState) {
 /// for a test that must see the dispatch before it asserts.
 #[doc(hidden)]
 pub async fn drain_now(state: &AppState) -> DrainOutcome {
-    drain(state.tap_dispatcher(), state.db()).await
+    drain(state.tap_dispatcher(), state.db(), Some(state.redis())).await
 }
 
 /// As [`drain_now`], against an explicit dispatcher and pool rather than a
@@ -267,7 +290,7 @@ pub async fn drain_now(state: &AppState) -> DrainOutcome {
 /// of building a full app around it.
 #[doc(hidden)]
 pub async fn drain_now_with(dispatcher: &Arc<TapDispatcher>, db: &PgPool) -> DrainOutcome {
-    drain(dispatcher, db).await
+    drain(dispatcher, db, None).await
 }
 
 #[cfg(test)]

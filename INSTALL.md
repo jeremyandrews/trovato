@@ -638,6 +638,11 @@ nothing changes on upgrade) let anonymous pages be marked
 (`trovato_cdn_purge_http`, `trovato_cdn_purge_cloudflare`) uses to tell the
 CDN what changed. See [docs/deployment/cdn.md](docs/deployment/cdn.md).
 
+`PAGE_CACHE_TTL` (seconds, unset or `0` is off, at most `86400`) keeps rendered
+anonymous pages in Redis and serves them to every server until a write that
+changed one is recorded, or the time runs out; a write is applied within about
+a second. The same Redis holds sessions: size `maxmemory` for both.
+
 ## Configuration Export/Import
 
 Trovato supports exporting and importing site configuration as YAML files:

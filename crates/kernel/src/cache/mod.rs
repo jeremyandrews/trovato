@@ -4,6 +4,7 @@
 //! invalidated by one server is gone for all of them at once.
 
 pub mod generation;
+pub mod page;
 
 use crate::redis_conn::BoundedRedis;
 use std::sync::Arc;
@@ -32,6 +33,8 @@ const DEFAULT_TTL_SECS: u64 = 300;
 /// from `site_config` that is held in Redis rather than in a server's memory,
 /// so no generation reaches it and it would otherwise wait out its TTL.
 pub async fn clear_everywhere(redis: &RedisClient, kinds: &[CacheKind]) -> anyhow::Result<()> {
+    // Every stored page too (B313): `site` is a tag each of them carries.
+    page::invalidate(redis, &[], true).await?;
     generation::bump_now(redis, kinds).await?;
     if kinds.contains(&CacheKind::SiteConfig) {
         let mut conn = redis.bounded_connection().await?;

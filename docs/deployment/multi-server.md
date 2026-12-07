@@ -217,6 +217,11 @@ its own pending tags once a second to whichever purge plugin is enabled, so
 no coordination between servers is needed. See
 [docs/deployment/cdn.md](cdn.md).
 
+The shared page cache (`PAGE_CACHE_TTL`, off by default) keeps its pages and
+tag versions in the same Redis, so a write on one server evicts the page on
+all of them; the same drain applies it, so a stale page lives about one second
+after a write. See the "Page cache" section of [docs/deployment/cdn.md](cdn.md).
+
 ## Testing it locally
 
 The repository has a two server harness: two kernels from one image behind
