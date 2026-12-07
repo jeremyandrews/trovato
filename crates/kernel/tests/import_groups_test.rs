@@ -882,11 +882,11 @@ fn group_import_reports_violations_and_keeps_nothing() {
             .expect_err("d1 is in g1 already, cardinality 1");
         let mut roomy = team_type.clone();
         roomy["content_types"] = json!([{ "item_type": doc, "cardinality": 2 }]);
-        run_import(app, &[roomy.clone()], false)
+        run_import(app, std::slice::from_ref(&roomy), false)
             .await
             .expect("raise cardinality");
         run_import(app, &[rel(g2)], false).await.expect("d1 in g2");
-        let err = run_import(app, &[team_type.clone()], false)
+        let err = run_import(app, std::slice::from_ref(&team_type), false)
             .await
             .expect_err("d1 is in two groups");
         assert!(format!("{err:#}").contains("cardinality"), "{err:#}");
