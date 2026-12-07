@@ -189,8 +189,9 @@ fn cases() -> Vec<Case> {
         case("text_summary_or_trimmed", FieldType::TextLong, long(body))
             .settings(json!({ "summary_field": "s", "length": 3, "unit": "words", "plain": true }))
             .sibling("s", text(), json!("A <b>short</b> summary"))
-            .html(&["A &lt;b&gt;short&lt;/b&gt; summary"])
-            .absent(&["harbour"]),
+            // Plain text: the stored summary's tags stripped, as feeds read it.
+            .html(&["A short summary"])
+            .absent(&["harbour", "<b>", "&lt;b"]),
         case("text_summary_or_trimmed", FieldType::TextLong, long(body))
             .settings(json!({ "length": 3, "unit": "words", "plain": true, "ellipsis": "..." }))
             .html(&["The harbour at..."])

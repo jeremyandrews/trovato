@@ -1281,3 +1281,121 @@ fn security_event_write_latency() {
         .await;
     });
 }
+
+/// A gather of the blog's posts, `items` a page, served at
+/// `/gather/<id>` and with a feed of `items` entries at `feed`.
+fn lens_listing(query_id: &str, items: u32, feed: &str) -> trovato_kernel::gather::GatherQuery {
+    use trovato_kernel::gather::{
+        DisplayFormat, GatherQuery, QueryDefinition, QueryDisplay, QuerySort, SortDirection,
+    };
+    GatherQuery {
+        query_id: query_id.to_string(),
+        label: "Lens listing".to_string(),
+        description: None,
+        definition: QueryDefinition {
+            base_table: "item".to_string(),
+            item_type: Some("blog".to_string()),
+            filters: vec![
+                serde_json::from_value(serde_json::json!({
+                    "field": "status", "operator": "equals", "value": 1,
+                    "exposed": false, "exposed_label": null,
+                }))
+                .expect("status filter"),
+            ],
+            sorts: vec![QuerySort {
+                table_alias: None,
+                field: "created".to_string(),
+                direction: SortDirection::Desc,
+                nulls: None,
+            }],
+            ..Default::default()
+        },
+        display: QueryDisplay {
+            format: DisplayFormat::List,
+            items_per_page: Some(items),
+            feed: Some(
+                serde_json::from_value(serde_json::json!({
+                    "path": feed,
+                    "title": "Lens feed",
+                    "items": items,
+                    "full_content": true,
+                }))
+                .expect("feed config"),
+            ),
+            ..Default::default()
+        },
+        plugin: "core".to_string(),
+        created: 0,
+        changed: 0,
+    }
+}
+
+/// Teasers drawn through lenses cost the same whatever the number of rows
+/// (B478d): a listing and a feed of 20 posts run the same statements, the
+/// same number of times, as the same listing and feed of 5. Every row's
+/// files, references, terms and aliases are loaded in one batch.
+#[test]
+fn a_lens_listing_costs_the_same_at_5_and_20_rows() {
+    run_test(async {
+        let site = shared_site();
+        let app = &site.app;
+        let alone = site.alone().await;
+        let queries = [
+            lens_listing("perf_lens_5", 5, "/perf-lens/5.xml"),
+            lens_listing("perf_lens_20", 20, "/perf-lens/20.xml"),
+        ];
+        for query in &queries {
+            let gather = std::sync::Arc::clone(app.state.gather());
+            let id = query.query_id.clone();
+            common::defer_cleanup(move || async move {
+                let _ = gather.delete_query(&id).await;
+            });
+            app.state
+                .gather()
+                .register_query(query.clone())
+                .await
+                .expect("register the listing");
+        }
+        let mut visits = Vec::new();
+        for (page, path) in [
+            ("lens_listing_5", "/gather/perf_lens_5"),
+            ("lens_listing_20", "/gather/perf_lens_20"),
+            ("lens_feed_5", "/perf-lens/5.xml"),
+            ("lens_feed_20", "/perf-lens/20.xml"),
+        ] {
+            for caches in BOTH {
+                visits.push(alone.visit(page, Visitor::Anonymous, caches, path).await);
+            }
+        }
+        for query in &queries {
+            app.state
+                .gather()
+                .delete_query(&query.query_id)
+                .await
+                .expect("remove the listing");
+        }
+        drop(alone);
+
+        let rows = |visit: &common::perf::Visit, marker: &str| visit.body.matches(marker).count();
+        // listing 5 cold, warm; listing 20 cold, warm; feed 5 cold, warm; feed 20 cold, warm.
+        for (i, visit) in visits.iter().enumerate() {
+            let (marker, want) = if i < 4 {
+                ("<article class=\"lens lens--summary", if i < 2 { 5 } else { 20 })
+            } else {
+                ("<item>", if i < 6 { 5 } else { 20 })
+            };
+            assert_eq!(rows(visit, marker), want, "{}: {}", visit.key, visit.body);
+            check(visit);
+        }
+        for (five, twenty) in [(0, 2), (1, 3), (4, 6), (5, 7)] {
+            let (a, b) = (&visits[five].counts, &visits[twenty].counts);
+            assert_eq!(
+                a.statements, b.statements,
+                "{} and {} run different statements",
+                visits[five].key, visits[twenty].key
+            );
+            assert_eq!(a.queries, b.queries, "{}", visits[twenty].key);
+            assert_eq!(a.plugin_calls, b.plugin_calls, "{}", visits[twenty].key);
+        }
+    });
+}

@@ -187,26 +187,41 @@ pub fn prepare(
         "text_summary_or_trimmed" => {
             let (length, unit, ellipsis) = trim_settings(settings);
             let plain = bool_setting(settings, "plain", false);
-            let summary = sibling(input, settings, "summary_field")
-                .and_then(|v| formatted(v).or_else(|| stored_text(v).map(|t| crate::routes::helpers::html_escape(&t))))
-                .filter(|html| !crate::content::page_meta::plain_text(html).trim().is_empty());
-            let html = match summary {
-                Some(html) if plain => crate::routes::helpers::html_escape(&crate::content::page_meta::plain_text(&html)),
-                Some(html) => html,
-                None => {
-                    let Some(html) = values.first().and_then(formatted) else {
-                        return Some(Prepared::Values { values: Vec::new() });
-                    };
-                    if plain {
-                        let text = crate::content::page_meta::plain_text(&html);
-                        let (cut, _) = format::trim_text(&text, length, unit, &ellipsis);
-                        crate::routes::helpers::html_escape(&cut)
-                    } else {
-                        format::trim_html(&html, length, unit, &ellipsis).0
-                    }
+            let escape = crate::routes::helpers::html_escape;
+            let plain_text = crate::content::page_meta::plain_text;
+            // A value with a text format goes through it; one without is
+            // the text as stored, its tags stripped when drawn as plain
+            // text (as feeds always read it) and escaped otherwise.
+            let as_plain = |v: &Value| -> Option<String> {
+                match v.get("format") {
+                    Some(_) => formatted(v).map(|html| plain_text(&html)),
+                    None => stored_text(v).map(|text| plain_text(&text)),
                 }
             };
-            if crate::content::page_meta::plain_text(&html).trim().is_empty() {
+            let as_html = |v: &Value| -> Option<String> {
+                match v.get("format") {
+                    Some(_) => formatted(v),
+                    None => stored_text(v).map(|text| escape(&text)),
+                }
+            };
+            let summary = sibling(input, settings, "summary_field")
+                .and_then(|v| if plain { as_plain(v).map(|t| escape(t.trim())) } else { as_html(v) })
+                .filter(|html| !plain_text(html).trim().is_empty());
+            let html = match summary {
+                Some(html) => html,
+                None => match values.first() {
+                    Some(v) if plain => match as_plain(v) {
+                        Some(text) => escape(&format::trim_text(text.trim(), length, unit, &ellipsis).0),
+                        None => return Some(Prepared::Values { values: Vec::new() }),
+                    },
+                    Some(v) => match as_html(v) {
+                        Some(html) => format::trim_html(&html, length, unit, &ellipsis).0,
+                        None => return Some(Prepared::Values { values: Vec::new() }),
+                    },
+                    None => return Some(Prepared::Values { values: Vec::new() }),
+                },
+            };
+            if plain_text(&html).trim().is_empty() {
                 Vec::new()
             } else {
                 vec![json!({ "html": html })]

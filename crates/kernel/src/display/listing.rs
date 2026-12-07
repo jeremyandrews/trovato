@@ -239,8 +239,9 @@ const CATEGORY_LOOKS: &[&str] = &["category_label", "category_link", "category_c
 
 /// The type's field definitions as a listing draws them: its own, and, when
 /// it declares no body but a row stores one under a body name (BL-21: a
-/// type registered without its fields), that body as a long text field, so
-/// a teaser never loses the text a row holds.
+/// type registered without its fields), that body as a long text field, and
+/// likewise a summary as a text field, so a teaser never loses the text a
+/// row holds.
 fn definitions_for(state: &AppState, item_type: &str, rows: &[&Row]) -> Vec<FieldDefinition> {
     let mut definitions = state
         .content_types()
@@ -253,6 +254,15 @@ fn definitions_for(state: &AppState, item_type: &str, rows: &[&Row]) -> Vec<Fiel
             .find(|name| rows.iter().any(|r| r.fields.get(**name).is_some()))
     {
         definitions.push(FieldDefinition::new(*name, FieldType::TextLong).label("Body"));
+    }
+    // A hand written teaser the rows store under a summary field's name,
+    // though the type declares none: the teaser reads it, as feeds did.
+    if lens::summary_field(&definitions).is_none()
+        && let Some(name) = lens::SUMMARY_FIELD_NAMES
+            .iter()
+            .find(|name| rows.iter().any(|r| r.fields.get(**name).is_some()))
+    {
+        definitions.push(FieldDefinition::new(*name, FieldType::Text { max_length: None }).label("Summary"));
     }
     definitions
 }
