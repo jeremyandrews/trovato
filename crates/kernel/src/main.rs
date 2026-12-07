@@ -3514,6 +3514,34 @@ fn write_images(
     }
     Ok(())
 }
+/// `trovato export`: write records in the import format.
+async fn run_export_command(action: ExportAction) -> Result<()> {
+    use std::io::Write;
+    let config = Config::from_env().context("failed to load configuration")?;
+    match action {
+        ExportAction::Groups { output } => {
+            let pool = db::create_pool(&config).await?;
+            let records = import::export_groups(&pool).await?;
+            let mut text = String::new();
+            for record in &records {
+                text.push_str(&record.to_string());
+                text.push('\n');
+            }
+            match output {
+                Some(path) => {
+                    std::fs::write(&path, text)
+                        .with_context(|| format!("cannot write {}", path.display()))?;
+                    eprintln!("Wrote {} records to {}.", records.len(), path.display());
+                }
+                None => std::io::stdout()
+                    .lock()
+                    .write_all(text.as_bytes())
+                    .context("cannot write to standard output")?,
+            }
+        }
+    }
+    Ok(())
+}
 
 #[cfg(test)]
 #[allow(clippy::expect_used)] // tests assert by panicking
@@ -3553,33 +3581,4 @@ mod doc_cli_tests {
             b"new"
         );
     }
-}
-
-/// `trovato export`: write records in the import format.
-async fn run_export_command(action: ExportAction) -> Result<()> {
-    use std::io::Write;
-    let config = Config::from_env().context("failed to load configuration")?;
-    match action {
-        ExportAction::Groups { output } => {
-            let pool = db::create_pool(&config).await?;
-            let records = import::export_groups(&pool).await?;
-            let mut text = String::new();
-            for record in &records {
-                text.push_str(&record.to_string());
-                text.push('\n');
-            }
-            match output {
-                Some(path) => {
-                    std::fs::write(&path, text)
-                        .with_context(|| format!("cannot write {}", path.display()))?;
-                    eprintln!("Wrote {} records to {}.", records.len(), path.display());
-                }
-                None => std::io::stdout()
-                    .lock()
-                    .write_all(text.as_bytes())
-                    .context("cannot write to standard output")?,
-            }
-        }
-    }
-    Ok(())
 }
