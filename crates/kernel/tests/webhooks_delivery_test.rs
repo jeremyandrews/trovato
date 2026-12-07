@@ -207,9 +207,8 @@ async fn endpoint(
     url: Option<String>,
 ) -> Endpoint {
     let id = Uuid::now_v7();
-    let url = url.unwrap_or_else(|| {
-        format!("http://127.0.0.1:{}/hook/{id}", fixture.receiver.port)
-    });
+    let url =
+        url.unwrap_or_else(|| format!("http://127.0.0.1:{}/hook/{id}", fixture.receiver.port));
     sqlx::query(
         "INSERT INTO webhook (id, name, url, events, secret, active) \
          VALUES ($1, 'test endpoint', $2, $3, $4, $5)",
@@ -627,7 +626,10 @@ fn a_private_address_off_the_allowlist_is_refused() {
     run_test(async {
         let fixture = turn().await;
         // Same host, a port the allowlist does not name.
-        let url = format!("http://127.0.0.1:{}/hook/off-list", fixture.receiver.port + 1);
+        let url = format!(
+            "http://127.0.0.1:{}/hook/off-list",
+            fixture.receiver.port + 1
+        );
         let hook = endpoint(fixture, &["item.insert"], "s3cret-for-f", true, Some(url)).await;
 
         let item = page(fixture).await;
