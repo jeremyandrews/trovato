@@ -79,15 +79,19 @@ and a local `cargo test` builds and runs it that way. In CI,
 `scripts/ci-test-shard.sh` compiles a shard's kernel targets into one binary
 instead, and runs each target from it on its own (B488):
 
-- It writes `crates/kernel/tests/ci_shard_bundle.rs`, one
-  `#[path = "<target>.rs"] mod <target>;` per target, builds it with the
-  shard's other targets, and removes it when it exits (it is in
+- It writes `crates/kernel/tests/ci_shard_bundle_<shard>.rs`, one
+  `#[path = "<the target's source>"] mod <target>;` per target, builds it
+  with the shard's other targets, and removes it when it exits (it is in
   `.gitignore`). A module loaded through `#[path]` resolves its own
-  `mod common;` against `tests/`, as the target alone does, so no test file
-  changes.
+  `mod common;` against its file's directory, as the target alone does, so
+  no test file changes. A target whose name is not a Rust identifier, or
+  whose source is not a `.rs` file, runs from its own binary instead. The
+  name `ci_shard_bundle` is reserved: a target of that name in another
+  package fails the shard.
 - Each target then runs in a process of its own, one after another, with
-  exactly its tests: the script lists the bundle's tests and passes the
-  target's names with `--exact` (a `<target>::` filter, as a substring, would
+  exactly its tests: the script lists the bundle's tests once (a listing
+  that fails or lists nothing fails the shard) and passes the target's names
+  with `--exact` (a `<target>::` filter, as a substring, would
   also pick up a target whose name ends in another's). What a test shares a
   process or the database with is what it shared before.
 - The output is relabelled as the target's own (`Running tests/<target>.rs`,
@@ -95,6 +99,10 @@ instead, and runs each target from it on its own (B488):
   budget and `.config/slow-tests.txt` see the names they always did.
 - The second pass restores the same file with its first pass modification
   time, so cargo does not rebuild it.
+- Each shard has its own file, and its own directory under the target
+  directory, so two shards run at once from one checkout do not touch each
+  other's; the same shard twice at once is not supported. While the file
+  exists, a local `cargo test` of the kernel builds and runs it too.
 
 Every target used to be a crate that compiled the same generic code of the
 fixture, axum, sqlx and tokio, and a link of a ~170 MB binary: 3.2 s of a
@@ -368,8 +376,8 @@ How each one measures:
 - **Suite ratchet** measures the code, not the runner. GitHub's runners come
   in two kinds about 30% apart, so the four shards' wall time moved by about
   15% between runs of the same code, three times the 5% tolerance: the gate
-  failed B274, B318, B380a, B467b and B468 for the runner they drew, and the
-  baseline was raised over noise twice. Since B488 it adds up each shard's
+  failed B380a, B419b and BG4f for the runner they drew, and the baseline was
+  raised over noise twice. Since B488 it adds up each shard's
   targets' time over both passes (`pass-N.txt`), divided by the shard's
   **runner index**: the median, over the shard's targets weighted at
   `index_min` (5) seconds or more in `.config/ci-test-weights.txt`, of
@@ -380,8 +388,10 @@ How each one measures:
   from the median of the seven runs around it, the wall total 3.0% (at most
   14.1%). Building is left to the shard budgets, which count wall
   time, and so is a cold cache, which changes the build and not the tests.
-  Two limits: a change that slows every test by the same factor reads as a
-  slow runner (the shard budgets still see it), and a target bound by sleeps
+  Two limits: a change that slows every test by the same factor (the shared
+  fixture, say) reads as a slow runner, and only the shard budgets, which
+  count wall time, can see it, once it takes a shard over its budget; and a
+  target bound by sleeps
   and timeouts does not speed up on a fast runner, so on one its normalized
   time reads high; that is most of the noise left.
   The weights drift gate divides by the same index, so a target is held to

@@ -173,6 +173,100 @@ rm -f "$WORK/pass.time"
 expect "shard: a pass that stops early still fails" 1 env PASS_TIME_FILE="$WORK/pass.time" PATH="$WORK/bin:$PATH" FAKE_METADATA="$WORK/dupes.json" SHARD=1 TOTAL_SHARDS=3 "$ROOT/scripts/ci-test-shard.sh"
 if grep -qE '^[0-9]+$' "$WORK/pass.time" 2> /dev/null; then pass "shard: PASS_TIME_FILE holds the pass's seconds however it ends"; else fail "shard: PASS_TIME_FILE holds the pass's seconds however it ends"; fi
 
+# The bundle: a cargo and a bundle binary that only pretend, for what the
+# script selects, generates and runs. The cargo answers `metadata` with
+# FAKE_METADATA, `test --no-run` with the bundle as the one artifact, and
+# `test` (the targets outside the bundle) with one passing test each; every
+# call is logged. The bundle lists FAKE_LIST (or fails if FAKE_LIST_FAIL is
+# set) and runs the names it is given, failing those in FAKE_FAIL.
+mkdir -p "$WORK/bb" "$WORK/bk/tests"
+cat > "$WORK/bb/cargo" <<'EOF'
+#!/bin/sh
+echo "cargo $*" >> "$WORK_LOG"
+case "$1 $2" in
+  "metadata "*) cat "$FAKE_METADATA" ;;
+  "test --no-run")
+    for a in "$@"; do case "$a" in ci_shard_bundle_*) n=$a ;; esac; done
+    [ -z "${n:-}" ] || echo "{\"reason\":\"compiler-artifact\",\"target\":{\"name\":\"$n\"},\"executable\":\"$FAKE_BUNDLE\"}" ;;
+  "test --no-fail-fast")
+    prev=""
+    for a in "$@"; do
+      if [ "$prev" = --test ]; then
+        printf '     Running tests/%s.rs (target/debug/deps/%s-0123abcd)\n\nrunning 1 test\ntest only ... ok <0.010s>\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n\n' "$a" "$(echo "$a" | tr - _)"
+      fi
+      prev=$a
+    done ;;
+  *) echo "fake cargo: $*" >&2; exit 99 ;;
+esac
+EOF
+cat > "$WORK/bb/rustc" <<'EOF'
+#!/bin/sh
+echo "host: x86_64-unknown-linux-gnu"
+EOF
+cat > "$WORK/bb/bundle" <<'EOF'
+#!/bin/sh
+if [ "$1" = --list ]; then
+  [ -z "${FAKE_LIST_FAIL:-}" ] || exit 101
+  cat "$FAKE_LIST"; exit 0
+fi
+echo "bundle $*" >> "$WORK_LOG"
+shift # --exact
+n=0; for a in "$@"; do case "$a" in -Z) break ;; esac; n=$((n + 1)); done
+printf '\nrunning %d tests\n' "$n"
+bad=0
+for a in "$@"; do
+  case "$a" in -Z) break ;; esac
+  if [ "$a" = "${FAKE_FAIL:-}" ]; then echo "test $a ... FAILED <0.010s>"; bad=1; else echo "test $a ... ok <0.010s>"; fi
+done
+if [ "$bad" = 1 ]; then r=FAILED; else r=ok; fi
+printf '\ntest result: %s. %d passed; %d failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s\n\n' "$r" "$((n - bad))" "$bad"
+exit "$bad"
+EOF
+chmod +x "$WORK/bb/cargo" "$WORK/bb/rustc" "$WORK/bb/bundle"
+K="$WORK/bk"
+cat > "$WORK/bundle.json" <<EOF
+{"packages": [
+  {"name": "trovato-kernel", "targets": [
+    {"name": "a_test", "kind": ["test"], "src_path": "$K/tests/a_test.rs"},
+    {"name": "b_test", "kind": ["test"], "src_path": "$K/tests/b_test.rs"},
+    {"name": "dir_test", "kind": ["test"], "src_path": "$K/tests/dir_test/main.rs"},
+    {"name": "dashed-test", "kind": ["test"], "src_path": "$K/tests/dashed-test.rs"},
+    {"name": "ci_shard_bundle_2", "kind": ["test"], "src_path": "$K/tests/ci_shard_bundle_2.rs"},
+    {"name": "trovato_kernel", "kind": ["lib"], "src_path": "$K/src/lib.rs"}]},
+  {"name": "trovato-mcp", "targets": [{"name": "mcp_test", "kind": ["test"], "src_path": "/elsewhere/tests/mcp_test.rs"}]}
+]}
+EOF
+printf 'a_test::one: test\na_test::two: test\ndir_test::inner: test\n' > "$WORK/bundle.list"
+bshard() {
+  rm -f "$WORK/bundle.log"
+  env PATH="$WORK/bb:$PATH" WORK_LOG="$WORK/bundle.log" FAKE_METADATA="${META:-$WORK/bundle.json}" FAKE_LIST="${LIST:-$WORK/bundle.list}" \
+    FAKE_BUNDLE="$WORK/bb/bundle" KERNEL_DIR="$K" CARGO_TARGET_DIR="$WORK/btarget" WEIGHTS="$WORK/bweights.txt" \
+    SHARD=1 TOTAL_SHARDS=1 "$@" "$ROOT/scripts/ci-test-shard.sh"
+}
+echo "@default 10" > "$WORK/bweights.txt"
+logs() { # logs <name> <text>: the fake cargo and bundle were called with the text
+  if grep -qF -- "$2" "$WORK/bundle.log" 2> /dev/null; then pass "$1"; else fail "$1"; echo "     wanted: $2"; sed 's/^/     log:    /' "$WORK/bundle.log" 2> /dev/null; fi
+}
+expect "bundle: a shard of bundled and unbundled targets passes" 0 bshard
+B="$WORK/btarget/ci-bundle/1/ci_shard_bundle_1.rs"
+if grep -qF "#[path = \"$K/tests/dir_test/main.rs\"]" "$B" && grep -qx 'mod dir_test;' "$B"; then pass "bundle: a target is included by the source path cargo gives"; else fail "bundle: a target is included by the source path cargo gives"; cat "$B"; fi
+if grep -q 'dashed' "$B"; then fail "bundle: a target name that is no identifier is left out of it"; else pass "bundle: a target name that is no identifier is left out of it"; fi
+logs "bundle: and runs from its own binary" "--test dashed-test"
+logs "bundle: another package's target runs from its own" "--test mcp_test"
+logs "bundle: the build names this shard's bundle" "--test ci_shard_bundle_1"
+logs "bundle: a target runs exactly its own tests" "bundle --exact a_test::one a_test::two -Z"
+if grep -q 'b_test' "$WORK/bundle.log"; then fail "bundle: a target with no tests starts no process"; else pass "bundle: a target with no tests starts no process"; fi
+if grep -q 'ci_shard_bundle_2' "$WORK/out"; then fail "bundle: another shard's bundle file is not a target"; else pass "bundle: another shard's bundle file is not a target"; fi
+if [ -e "$K/tests/ci_shard_bundle_1.rs" ]; then fail "bundle: the generated file is removed on exit"; else pass "bundle: the generated file is removed on exit"; fi
+expect "bundle: a failing test fails the shard" 1 bshard FAKE_FAIL=a_test::one
+logs "bundle: and the targets after it still run" "bundle --exact dir_test::inner -Z"
+expect "bundle: a listing that fails fails the shard" 1 bshard FAKE_LIST_FAIL=1
+: > "$WORK/empty.list"
+LIST="$WORK/empty.list" expect "bundle: a listing of no tests fails the shard" 1 bshard
+sed 's/"name": "mcp_test"/"name": "ci_shard_bundle"/' "$WORK/bundle.json" > "$WORK/reserved.json"
+META="$WORK/reserved.json" expect "bundle: another package's target named ci_shard_bundle is refused" 1 bshard
+if grep -qF "trovato-mcp ci_shard_bundle" "$WORK/out" && ! grep -q "cargo test" "$WORK/bundle.log"; then pass "bundle: by name, before anything builds"; else fail "bundle: by name, before anything builds"; sed 's/^/     /' "$WORK/out"; fi
+
 # ── ci-time-budgets.sh ───────────────────────────────────────────────────────
 
 cat > "$WORK/budgets.txt" <<'EOF'
@@ -327,6 +421,7 @@ expect "drift: a line whose time is not a number fails" 1 tb drift "$WORK/d/junk
 cat > "$WORK/sbudgets.txt" <<'EOF'
 target 60
 shard 1200
+shard4 1400
 drift 2
 suite_tolerance 5
 index_min 5
@@ -392,7 +487,7 @@ mkshard "$WORK/u/7" 910 300 false 20 10 1
 expect "summary: a table of the shards and the suite" 0 sb summary "$WORK"/u/1 "$WORK"/u/slow "$WORK"/u/1 "$WORK"/u/7
 tb_has "summary: a shard's row" "| 3 | 900 s | 1200 s | 75% | yes | 60 s | 1.000 | 60 s |"
 tb_has "summary: a slow runner's row" "| 2 | 900 s | 1200 s | 75% | yes | 78 s | 1.300 | 60 s |"
-tb_has "summary: an unindexed shard's row" "| 4 | 1210 s | 1200 s | 101% | no | 62 s | 1.000 | 62 s |"
+tb_has "summary: an unindexed shard's row, against shard 4's own line" "| 4 | 1210 s | 1400 s | 86% | no | 62 s | 1.000 | 62 s |"
 tb_has "summary: the suite's row" "| All | 3910 s | | | | | | 242 s: +0.8% against the 240 s baseline, fails over 252 s |"
 expect "summary: a missing shard fails" 1 sb summary "$WORK"/u/1 "$WORK/u/no-such-shard"
 

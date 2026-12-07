@@ -4,7 +4,7 @@
 # Build artifacts
 /target
 # Written and removed by scripts/ci-test-shard.sh (B488).
-/crates/kernel/tests/ci_shard_bundle.rs
+/crates/kernel/tests/ci_shard_bundle*.rs
 **/*.rs.bk
 
 # WASM binaries (generated, not source)

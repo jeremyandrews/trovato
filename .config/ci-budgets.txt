@@ -79,8 +79,8 @@ index_min 5
 # Building and linking are left out (the shard budgets count them), and so is
 # the runner's speed. Until B488 it was the four shards' integration passes
 # in wall time, the first three lines below; runner speed alone moved that
-# by about 15%, so it failed pull requests that added nothing (B274, B318,
-# B380a, B467b, B468) and the baseline was raised over noise twice.
+# by about 15%, so it failed pull requests that added nothing (B380a,
+# B419b, BG4f) and the baseline was raised over noise twice.
 suite 3700 | 2026-12-02, runs above: the slowest warm total, 3679 s (46884146442), rounded up
 suite 4170 | 2026-12-04, 47393319841 (4169, 4150 and 3943 s over three attempts): main itself measures 4063 and 4080 s since B298c and B444 (47371698468, 47389026601); the category term gather tests add about 5 s
 suite 4443 | 2026-12-07, 47803612298: main already measured above the 4170 baseline from runner speed (about ten percent between runs); the search input tests add about 15 s, one of them building a rate limited app so the beacon bucket is tested through the real middleware
