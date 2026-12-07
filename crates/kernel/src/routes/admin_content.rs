@@ -980,7 +980,12 @@ fn write_refusal(e: &anyhow::Error) -> Option<Vec<crate::form::ValidationError>>
             invalid
                 .0
                 .iter()
-                .map(|v| crate::form::ValidationError::field(&v.field, v.message.clone()))
+                .map(|v| {
+                    crate::form::ValidationError::field(
+                        v.element.as_deref().unwrap_or(&v.field),
+                        v.message.clone(),
+                    )
+                })
                 .collect()
         })
 }

@@ -593,6 +593,16 @@ limit; nothing in the protocol changes to accommodate one call that large.
 |-----|-------|--------|-------------|
 | `tap_item_info` | None | `Vec<ContentTypeDefinition>` | Register content types and fields |
 
+#### Field Kinds
+
+| Tap | Input | Output | Description |
+|-----|-------|--------|-------------|
+| `tap_field_kinds` | None | `Vec<FieldKind>` | Declare the kinds of field this plugin adds, read once when plugins load |
+| `tap_field_validate` | `FieldKindRequest` | `FieldValidateResponse` | Optional: normalise or refuse this plugin's values on write |
+| `tap_field_render` | `FieldKindRequest` | `FieldRenderResponse` | Optional: render this plugin's values; the kernel sanitises the markup |
+
+See [Field kinds a plugin declares](#field-kinds-a-plugin-declares).
+
 #### Item Lifecycle
 
 | Tap | Input | Output | Description |
@@ -738,6 +748,128 @@ fn tap_item_info() -> Vec<ContentTypeDefinition> {
 | Link | `FieldType::Link` | A hyperlink: `{"uri": "<url>", "title": "<text>", "new_tab": true}`, `title` omitted when empty and `new_tab` omitted when false. `uri` is an absolute `http`/`https` URL or a local path (`/item/<uuid>` included); anything else (`javascript:`, `data:`, `mailto:`, a protocol-relative `//host`) is refused. Added in B302. `FieldType` is `#[non_exhaustive]`, so a plugin that matches on it needs a `_` arm |
 | List | `FieldType::List` | One choice from a fixed set, stored as the chosen key (a JSON string). The allowed keys and labels live in `FieldDefinition::settings.allowed_values` (`FieldDefinition::allowed_values`); a written value must be one of the keys. Single or multiple is the field's ordinary `cardinality`. An exposed gather filter on a `List` field renders a select of **Any** plus its allowed values (labels shown, keys submitted) with no widget of its own, and a multiple `List` field filters with `jsonb_array_contains` rather than `equals`. Added in B302. `FieldType` is `#[non_exhaustive]`, so a plugin that matches on it needs a `_` arm |
 | Telephone | `FieldType::Telephone` | A telephone number: `{"value": "<as entered>", "e164": "+<digits>"}`, `e164` filled in on write when the number has a recognisable country prefix (a leading `+` or `00`), omitted otherwise. Added in B302. `FieldType` is `#[non_exhaustive]`, so a plugin that matches on it needs a `_` arm |
+| Plugin kind | `FieldType::Plugin { kind }` | A kind of field a plugin declares with `tap_field_kinds`: one JSON object of named parts. See [Field kinds a plugin declares](#field-kinds-a-plugin-declares). Added in the next release. `FieldType` is `#[non_exhaustive]`, so a plugin that matches on it needs a `_` arm |
+
+### Field kinds a plugin declares
+
+A plugin can add a new kind of field (an address, a geographic point, a rating
+scale) without a kernel release. It declares the kind as data: a short ordered
+list of named parts, each one of the kernel's existing inputs. The kernel then
+builds the form, parses and stores the value, checks it on every write path and
+shows it, with no WASM call at form time or at display time. A plugin that
+declares kinds and does nothing else already works.
+
+Export `tap_field_kinds` and list it in `[taps] implements`:
+
+```rust
+use trovato_sdk::plugin_tap;
+use trovato_sdk::types::{FieldKind, FieldKindPart, PartInput};
+
+#[plugin_tap]
+pub fn tap_field_kinds() -> Vec<FieldKind> {
+    vec![
+        FieldKind::new("myplugin:point", "Geographic point")
+            .part(FieldKindPart::new("lat", "Latitude", PartInput::number()).required())
+            .part(FieldKindPart::new("lon", "Longitude", PartInput::number()).required())
+            .part(FieldKindPart::new("label", "Place name", PartInput::text())),
+    ]
+}
+```
+
+A content type names the kind with `FieldType::Plugin { kind: "myplugin:point".into() }`,
+from `tap_item_info`, the add field form (it lists each enabled plugin's kinds
+after the built in ones, labelled with the kind's label and plugin) or a config
+file. Field settings are carried as they are; there is no settings form.
+
+**The declaration.** A kind is named `<plugin machine name>:<name>`: the prefix
+must be the declaring plugin's own name, so one plugin cannot claim another's
+kind, and `<name>` is `[a-z][a-z0-9_]{0,31}`. It has a label and 1 to 16
+parts. A part has a `name` (`[a-z][a-z0-9_]{0,31}`, unique in the kind), a
+`label`, `required` (default false) and one `input`:
+
+| Input | Stored as | Options |
+|---|---|---|
+| `text`, `textarea` | a JSON string | `max_length`, default 4096 (at most 16384) |
+| `number` | a JSON number | optional `min`, `max`, `step` |
+| `date` | a `YYYY-MM-DD` string | |
+| `checkbox` | a JSON boolean | |
+| `email`, `tel` | a JSON string | |
+| `select` | the chosen key, a string | 1 to 256 `{key, label}` options |
+
+The kernel reads the declarations once, when plugins load, and keeps them in one
+registry. A declaration that fails the check (a kind not prefixed by the
+plugin's name, a bad or repeated part name, more than 16 parts, a select with
+no options) is refused as a whole, logged at error with the reason, and the
+plugin still loads without it. Enabling or disabling a plugin takes effect when
+the server restarts, as every plugin change does, and that is when the registry
+is rebuilt.
+
+**The stored shape.** A value is one JSON object mapping part names to values:
+strings for every input but `number` (a JSON number) and `checkbox` (a boolean).
+An empty optional part is omitted. A multi value field stores an array of such
+objects. `{"lat": 45.464211, "lon": 9.191383, "label": "Milan"}` is a value of
+the example above.
+
+**The structural check.** One function, called by every write path (the item
+form, the JSON item API, a plugin's `save-item`, config import and
+`trovato import`), accepts a value only when it is an object holding declared
+parts only, every required part is present and not empty, each part has the JSON
+type its input stores, numbers are within `min` and `max`, a select value is one
+of the options, text is within `max_length` and the serialised value is at most
+16 KiB. A refusal shows beside the part's input on the form
+(`<field>_<part>`, `<field>[<delta>]_<part>` in a multi value field) and in the
+API's 422 body (`loc.lat`, `stops[1].lat`).
+
+**Display.** With no plugin call, each non empty part is shown as escaped text
+after its label.
+
+**Two optional taps** add behaviour. Each is called at most once per plugin per
+item, never per value, inside the dispatcher's ordinary time budget, with
+every value of that plugin's kinds in the item and nothing else (no other
+field, no user):
+
+```json
+{"values": [{"field": "loc", "delta": 0, "kind": "myplugin:point",
+             "settings": {}, "value": {"lat": 45.46, "lon": 9.19}}]}
+```
+
+- `tap_field_validate` runs on every write, for the plugin's values the write
+  changes, after the structural check. Answer `{"values": [<value>, ...]}` with
+  the (normalised) values in the same order, or
+  `{"errors": [{"field": "loc", "delta": 0, "part": "lat", "message": "..."}]}`.
+  The kernel runs the structural check again on what came back, so a plugin
+  cannot store a value its declaration does not allow. A trap, a timeout,
+  malformed JSON or a count mismatch refuses the write with a generic message
+  and logs the plugin's error: a write fails closed.
+- `tap_field_render` runs once per item render. Answer
+  `{"html": [<fragment per value>, ...]}`. Every fragment is sanitised by the
+  kernel's HTML cleaner (a `<script>`, an event handler and a `javascript:` link
+  never survive, and neither does a `class` attribute) and is at most 64 KiB.
+  A failure, a timeout or a count mismatch falls back to the default display for
+  that plugin's values, logged once per render at warn.
+
+**When the plugin is disabled.** A stored value is never lost and the item page
+still renders: the stored parts are shown as escaped text under their part
+names. A save that leaves the field untouched succeeds. A write that changes
+the field, through the form, the API, `save-item`, `trovato import` or a config
+import, is refused with a message naming the kind and its plugin, and a config
+import of a type that uses the kind is refused the same way. (The command line
+`trovato config import` loads the enabled plugins that declare kinds so it can
+check them. A config set that disables the plugin refuses the kind; one that
+enables it for the first time does not carry the kind, so enable the plugin
+first and import the set after.)
+
+**Search and Gather.** The kernel indexes nothing for a plugin kind. A plugin
+that wants its values searched contributes text through `tap_item_update_index`.
+A Gather condition on `fields.<name>.<part>` works for a single value field
+(the path reads into the stored object, as for any JSON object field); it is not
+supported for a multi value field, whose value is an array.
+
+The worked example is `plugins/trovato_field_kind_ref`: the kind
+`trovato_field_kind_ref:point`, a validate tap that refuses a latitude outside
+-90 to 90 and a longitude outside -180 to 180 with a message per part and
+normalises both to six decimals, and a render tap. It is a test and
+documentation aid, not enabled by default.
 
 ### Field Options
 

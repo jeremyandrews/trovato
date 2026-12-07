@@ -114,8 +114,22 @@ pub(crate) async fn render(
     let mut support = Support {
         files: page.files.clone(),
         references: page.references.clone(),
+        field_kinds: state.field_kinds().clone(),
         ..Support::default()
     };
+
+    // What the plugins' render taps answer for the plugin kind values, one call
+    // per involved plugin.
+    if request
+        .definitions
+        .iter()
+        .any(|d| matches!(d.field_type, FieldType::Plugin { .. }))
+    {
+        support.plugin_html = state
+            .items()
+            .render_plugin_fields(request.fields, request.definitions)
+            .await;
+    }
 
     // Every `/item/<uuid>` a Link field names, resolved to its Live alias in
     // one query, so a page with several links is not one round trip each.

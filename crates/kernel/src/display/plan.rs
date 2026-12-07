@@ -150,6 +150,10 @@ pub struct Support {
     pub link_aliases: HashMap<String, String>,
     /// Each page builder field of the page's item, drawn.
     pub page_builder: HashMap<String, String>,
+    /// The field kinds the loaded plugins declare, for the `plugin_kind` look.
+    pub field_kinds: crate::content::field_kinds::FieldKinds,
+    /// What the plugins' render taps answered, sanitised, by `(field, delta)`.
+    pub plugin_html: HashMap<(String, usize), String>,
 }
 
 /// What the response is drawn for, beyond the item: the parts of a
@@ -471,6 +475,26 @@ fn prepare(
                 } else {
                     FilterPipeline::for_format("plain_text").process(&text)
                 },
+            }
+        }
+        "plugin_kind" => {
+            let registered = match definition.map(|d| &d.field_type) {
+                Some(FieldType::Plugin { kind }) => support.field_kinds.get(kind),
+                _ => None,
+            };
+            let html: Vec<String> = form_values(Some(value))
+                .into_iter()
+                .enumerate()
+                .map(|(delta, v)| match support.plugin_html.get(&(field.to_string(), delta)) {
+                    Some(html) => html.clone(),
+                    None => match registered {
+                        Some(r) => crate::content::field_kinds::default_html(&r.kind, v),
+                        None => crate::content::field_kinds::stored_html(v),
+                    },
+                })
+                .collect();
+            Prepared::Formatted {
+                html: html.join(" "),
             }
         }
         "contact_link" => Prepared::Telephones {

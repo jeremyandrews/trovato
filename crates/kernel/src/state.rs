@@ -134,6 +134,9 @@ struct AppStateInner {
     /// Content type registry.
     content_types: Arc<ContentTypeRegistry>,
 
+    /// The field kinds the loaded plugins declare (B314), read once at boot.
+    field_kinds: crate::content::field_kinds::FieldKinds,
+
     /// Lightweight-record type registry (P11g / D-53, D-54). Empty when no
     /// plugin declares `[[record_types]]`.
     record_types: Arc<RecordTypeRegistry>,
@@ -453,8 +456,9 @@ impl AppState {
         )?;
         let files = Arc::new(FileService::new(db.clone(), file_storage));
 
-        let config_storage: Arc<dyn ConfigStorage> =
+        let direct_storage =
             Arc::new(DirectConfigStorage::new(db.clone()).with_files(files.clone()));
+        let config_storage: Arc<dyn ConfigStorage> = direct_storage.clone();
 
         // Create metrics first: every service that owns a cache counts its
         // hits and misses into this one registry, the one `/metrics` encodes.
@@ -692,6 +696,11 @@ impl AppState {
             plugin_runtime.clone(),
             tap_registry.clone(),
         ));
+
+        // The field kinds plugins declare, asked for once: enabling or
+        // disabling a plugin takes effect when the server restarts, so this
+        // is the set for the life of the server.
+        let field_kinds = crate::content::field_kinds::load(&tap_dispatcher).await;
 
         // Initialize the email service.
         //
@@ -962,6 +971,8 @@ impl AppState {
             cache_config.ttl_content_types,
             metrics.clone(),
         ));
+        content_types.set_field_kinds(field_kinds.clone());
+        direct_storage.set_field_kinds(field_kinds.clone());
         content_types
             .sync_from_plugins(&tap_dispatcher)
             .await
@@ -1258,6 +1269,7 @@ impl AppState {
         }
         items.set_page_builder_components(page_builder_components.clone());
         items.set_audit_trail(audit_trail.clone());
+        items.set_field_kinds(field_kinds.clone());
         // The viewers' group grants are cached in the shared tier (B298b).
         items.group_rules().set_cache(cache.clone());
 
@@ -1635,6 +1647,7 @@ impl AppState {
                 plugin_admin_nav,
                 assistant_scopes,
                 content_types,
+                field_kinds,
                 record_types,
                 items,
                 groups,
@@ -2015,6 +2028,11 @@ impl AppState {
     /// Get the content type registry.
     pub fn content_types(&self) -> &Arc<ContentTypeRegistry> {
         &self.inner.content_types
+    }
+
+    /// The field kinds the loaded plugins declare.
+    pub fn field_kinds(&self) -> &crate::content::field_kinds::FieldKinds {
+        &self.inner.field_kinds
     }
 
     /// Bring the item field indexes in line with what is marked, in the

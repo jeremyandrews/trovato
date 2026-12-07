@@ -323,7 +323,13 @@ fn write_error(e: anyhow::Error, context: &'static str) -> AppError {
             invalid
                 .0
                 .iter()
-                .map(|v| AppError::field_error(v.field.clone(), "invalid_value", v.message.clone()))
+                .map(|v| {
+                    AppError::field_error(
+                        v.path.clone().unwrap_or_else(|| v.field.clone()),
+                        "invalid_value",
+                        v.message.clone(),
+                    )
+                })
                 .collect(),
         );
     }
