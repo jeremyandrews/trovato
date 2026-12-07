@@ -96,6 +96,33 @@ accepts migrations it does not know unless one is marked incompatible.
 When the newer release is fixed, upgrade again. Its migrations are already
 applied, so `trovato migrate` finds nothing to do.
 
+## Unreleased
+
+### Signed in users and members see at least what anonymous visitors see in a group (behavior change)
+
+**Behavior change.** **Who is affected:** a site with a group type that is not
+private and has an outsider role mapped from `anonymous user`.
+
+**What changed.** Before, an outsider role mapped from `anonymous user`
+reached only the anonymous visitor: a signed in user holds `authenticated user`
+instead, and an active member holds only insider and individual roles. So a
+public group the anonymous visitor could see answered 404 to a signed in person
+who was not in it, and to a member whose site roles mapped no insider role. Now
+what such a role grants is a floor every viewer holds in that type, signed in
+or not, member, pending, invited or not a member, on the item page and in every
+listing, search and Gather included. Private types are unchanged: outsiders get
+nothing there.
+
+**What to do.** Nothing, unless the site relied on the old behaviour to hide a
+group from signed in users while showing it to anonymous visitors. Such a type
+must be made private (`visibility` set to `private` at
+`/admin/structure/group-types`); its members then see it through their insider
+and individual roles.
+
+**How to find out.** For each group type that is not private, look for an
+outsider role whose site roles include `anonymous user`. Every permission it
+grants is now granted to every viewer of that type's groups.
+
 ## v0.106.0 — 2026-12-06
 
 ### Uploaded images lose their metadata by default (behavior change)

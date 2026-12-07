@@ -252,7 +252,7 @@ finally list, which shows they never leave out an item the rule allows; the
 items are of types no plugin answers for.
 `crates/kernel/tests/search_plugin_access_test.rs` holds search's plugin
 answers, a Grant and a Deny, to the check. `crates/kernel/tests/access_properties_test.rs` checks properties of
-the rule itself, and `crates/kernel/tests/fixtures/access_cases.json` holds 26
+the rule itself, and `crates/kernel/tests/fixtures/access_cases.json` holds 29
 hand written cases with their answers.
 
 #### Proven properties
