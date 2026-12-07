@@ -14,7 +14,7 @@ tables](../design/Design-Query-Engine.md#filtering-on-related-tables).
 
 ## Environment
 
-Measured on 2026-12-07 on a cloud pod with 8 vCPU and 28 GiB of memory, the
+Measured on 2026-12-07 (the item access pass wired into the service run) on a cloud pod with 8 vCPU and 28 GiB of memory, the
 kernel's debug test build, against PostgreSQL 16.16 (Debian pgdg) in a sidecar
 container with `shared_buffers = 128MB` and `work_mem = 4MB`, otherwise idle.
 The database container is CPU throttled (see "Pacing" below).
@@ -104,16 +104,16 @@ viewer holding `access content`).
 
 | Cohort | Query | p50 ms | p95 ms | max ms | Budget p95 ms | Met |
 | --- | --- | ---: | ---: | ---: | ---: | --- |
-| active | Q1 follow feed, page 1 | 7.73 | 9.38 | 38.95 | 20 | yes |
-| active | Q2 follow feed, page 10 | 15.84 | 19.63 | 22.27 | 60 | yes |
-| active | Q3 or feed, page 1 | 7.12 | 8.62 | 9.45 | 50 | yes |
-| active | Q4 count of Q1 | 10.08 | 12.15 | 13.94 | 100 | yes |
-| active | Q1 through GatherService | 22.63 | 27.79 | 32.46 | 100 | yes |
-| sparse | Q1 follow feed, page 1 | 4.23 | 5.38 | 8.35 | 20 | yes |
-| sparse | Q2 follow feed, page 10 | 4.54 | 5.58 | 6.65 | 60 | yes |
-| sparse | Q3 or feed, page 1 | 8.58 | 11.25 | 12.47 | 50 | yes |
-| sparse | Q4 count of Q1 | 3.66 | 4.64 | 8.55 | 100 | yes |
-| sparse | Q1 through GatherService | 13.95 | 16.33 | 17.67 | 100 | yes |
+| active | Q1 follow feed, page 1 | 7.07 | 8.63 | 9.30 | 20 | yes |
+| active | Q2 follow feed, page 10 | 13.83 | 17.34 | 27.00 | 60 | yes |
+| active | Q3 or feed, page 1 | 6.59 | 8.12 | 8.88 | 50 | yes |
+| active | Q4 count of Q1 | 8.66 | 10.81 | 11.95 | 100 | yes |
+| active | Q1 through GatherService | 64.27 | 76.07 | 99.07 | 100 | yes |
+| sparse | Q1 follow feed, page 1 | 3.01 | 3.80 | 5.81 | 20 | yes |
+| sparse | Q2 follow feed, page 10 | 3.12 | 4.12 | 5.11 | 60 | yes |
+| sparse | Q3 or feed, page 1 | 8.07 | 10.07 | 11.51 | 50 | yes |
+| sparse | Q4 count of Q1 | 2.36 | 3.09 | 3.44 | 100 | yes |
+| sparse | Q1 through GatherService | 49.26 | 62.77 | 75.44 | 100 | yes |
 
 ### Pacing
 
@@ -127,20 +127,23 @@ outlier every fifth statement on one connection, and 6 to 8 ms throughout with a
 
 | Cohort | Query | p50 ms | p95 ms | max ms | Budget p95 ms | Met |
 | --- | --- | ---: | ---: | ---: | ---: | --- |
-| active | Q1 follow feed, page 1 | 7.37 | 35.44 | 38.64 | 20 | no |
-| active | Q2 follow feed, page 10 | 15.96 | 57.65 | 62.41 | 60 | yes |
-| active | Q3 or feed, page 1 | 6.75 | 29.49 | 35.13 | 50 | yes |
-| active | Q4 count of Q1 | 9.17 | 42.70 | 56.08 | 100 | yes |
-| active | Q1 through GatherService | 23.57 | 62.85 | 104.31 | 100 | yes |
-| sparse | Q1 follow feed, page 1 | 4.07 | 5.29 | 13.61 | 20 | yes |
-| sparse | Q2 follow feed, page 10 | 4.34 | 5.80 | 17.54 | 60 | yes |
-| sparse | Q3 or feed, page 1 | 9.38 | 41.78 | 46.06 | 50 | yes |
-| sparse | Q4 count of Q1 | 2.94 | 4.09 | 15.49 | 100 | yes |
-| sparse | Q1 through GatherService | 13.24 | 35.19 | 66.95 | 100 | yes |
+| active | Q1 follow feed, page 1 | 7.62 | 26.75 | 41.48 | 20 | no |
+| active | Q2 follow feed, page 10 | 15.12 | 53.93 | 72.47 | 60 | yes |
+| active | Q3 or feed, page 1 | 6.26 | 20.71 | 31.56 | 50 | yes |
+| active | Q4 count of Q1 | 8.56 | 36.95 | 48.56 | 100 | yes |
+| active | Q1 through GatherService | 84.16 | 108.39 | 132.45 | 100 | no |
+| sparse | Q1 follow feed, page 1 | 2.79 | 3.73 | 7.38 | 20 | yes |
+| sparse | Q2 follow feed, page 10 | 2.68 | 3.36 | 12.78 | 60 | yes |
+| sparse | Q3 or feed, page 1 | 8.01 | 29.95 | 35.21 | 50 | yes |
+| sparse | Q4 count of Q1 | 2.84 | 3.56 | 12.12 | 100 | yes |
+| sparse | Q1 through GatherService | 57.98 | 81.69 | 90.89 | 100 | yes |
 
-The one miss there, active Q1 at 35 ms, is those stalls: its p50 is 7 ms and the
-plan is the one above. The budgets are unchanged; the paced run is the gate
-because a viewer reads one page and then something else.
+The misses there are those stalls: active Q1's p50 is 7.6 ms and its plan is the
+one above; the service run's p50 of 84 ms is the access pass and the count it
+runs (several statements), which the stalls push past 100 ms at p95. The budgets
+are unchanged; the paced run is the gate because a viewer reads one page and then
+something else, and a deployment whose database is not CPU throttled would not
+need the pacing.
 
 ## What EXISTS did before the keyed page
 
