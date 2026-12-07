@@ -338,7 +338,7 @@ impl SearchVisibility {
             // compile-time constants: no raw input.
             AssertSqlSafe(format!(
                 "SELECT id, type, author_id, status, stage_id{fields} FROM item \
-                 WHERE stage_id = ANY($1) AND ({region}){ungoverned} AND ({candidates}){tenant} \
+                 WHERE stage_id = ANY($1){tenant} AND ({region}){ungoverned} AND ({candidates}) \
                  LIMIT $2",
                 // The declared keys of the declared types alone, as search
                 // reads them (B411).
@@ -416,11 +416,11 @@ impl SearchVisibility {
                  OR item.id = ANY(${granted}::uuid[])"
             )
         };
-        let tenant = crate::tenant_scope::sql_filter("item.tenant_id");
-        if tenant.is_empty() {
-            predicate
-        } else {
-            format!("({predicate}){tenant}")
+        // The blog first, then the rest: group rules only narrow what the
+        // tenant filter admits (hosted tenancy part 7).
+        match crate::tenant_scope::sql_condition("item.tenant_id") {
+            Some(tenant) => format!("{tenant} AND ({predicate})"),
+            None => predicate,
         }
     }
 
@@ -445,7 +445,7 @@ impl SearchVisibility {
             AssertSqlSafe(format!(
                 "SELECT id, type, author_id, status, stage_id{fields} FROM item \
                  WHERE search_vector @@ to_tsquery('english', $1) \
-                 AND stage_id = ANY($2) AND ({region}){ungoverned}{tenant} \
+                 AND stage_id = ANY($2){tenant} AND ({region}){ungoverned} \
                  LIMIT $3",
                 // The statement without fields is the one search ran
                 // before B411, so a site no plugin declares fields on runs
@@ -1200,10 +1200,10 @@ mod tests {
             )
         })
         .await;
-        let filter = format!(" AND item.tenant_id = '{tenant}'::uuid");
-        assert_eq!(plain, format!("({}){filter}", v.predicate()));
+        let filter = format!("item.tenant_id = '{tenant}'::uuid AND ");
+        assert_eq!(plain, format!("{filter}({})", v.predicate()));
         assert!(
-            corrected.starts_with("(((") && corrected.ends_with(&format!("::uuid[])){filter}")),
+            corrected.starts_with(&format!("{filter}(((")) && corrected.ends_with("::uuid[]))"),
             "{corrected}"
         );
     }

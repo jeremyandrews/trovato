@@ -442,7 +442,8 @@ fn counts(ids: &[String]) -> HashMap<String, (i64, i64)> {
 fn directory(request: &ApiRequest) -> ApiResponse {
     let types = rows(
         "SELECT machine_name, label, config->>'join_policy' AS policy, \
-         config->>'visibility' AS visibility FROM group_type ORDER BY label",
+         config->>'visibility' AS visibility FROM group_type \
+         WHERE tenant_id IS NULL ORDER BY label",
         &[],
     );
     let wanted = request.query.get("type").cloned().unwrap_or_default();

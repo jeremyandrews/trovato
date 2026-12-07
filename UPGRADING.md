@@ -98,6 +98,44 @@ applied, so `trovato migrate` finds nothing to do.
 
 ## Unreleased
 
+### Groups are per blog: planned downtime
+
+**Who is affected:** anyone who upgrades by rolling image replacement rather
+than planned downtime, anyone running `TENANT_RESOLUTION_METHOD=host`, and
+anyone with their own SQL that writes `group_type` with `ON CONFLICT
+(machine_name)` or reads the group tables from a plugin on a blog's host.
+Apart from such SQL, nobody running a single server with brief downtime at
+each release needs to act; that SQL must be changed (below) whatever the
+downtime.
+
+**What changed.** Hosted tenancy part 7
+([docs/design/hosted-tenancy.md](docs/design/hosted-tenancy.md)) makes
+groups per blog. `20261231000100_incompatible_groups_per_tenant.sql` adds
+`tenant_id` to `group_type` (NULL, a network type every blog sees, for every
+existing row) and replaces its `machine_name` primary key with two partial
+unique indexes, `(machine_name) WHERE tenant_id IS NULL` and `(tenant_id,
+machine_name) WHERE tenant_id IS NOT NULL`. The previous release's group
+type save names the old key as its `ON CONFLICT` arbiter, so it would fail
+against the new schema; the migration is therefore named `_incompatible_`,
+and older binaries refuse to start against it. It also adds `tenant_id` to
+`group_relationship` (each existing row takes its group item's blog, so on a
+single site every row stays on the default tenant), removes any stored link
+of a group to an item on another blog (the item stays, outside the group),
+adds a trigger refusing a relationship not on its group's blog or a grouped
+item not on it, and adds an index on `(tenant_id, target_id, group_id)` for
+memberships. On a single site groups
+behave exactly as before. In `host` mode a plugin's own SQL over
+`group_type`, `group_relationship`, `group_stats` or `group_membership_role`
+is refused on a blog's host, so the `trovato_groups` directory, a group's
+content tab and its counts show nothing there for now.
+
+**What to do.** Take the site offline (or drain to maintenance mode) before
+running `trovato migrate`, replace every server with this release's binary,
+then bring it back. Rolling back after the migration means restoring from
+backup, as with any `_incompatible_` migration. Change your own SQL that
+writes `group_type` with `ON CONFLICT (machine_name)` to name
+`(machine_name) WHERE tenant_id IS NULL`.
+
 ### Signed in users and members see at least what anonymous visitors see in a group (behavior change)
 
 **Behavior change.** **Who is affected:** a site with a group type that is not
