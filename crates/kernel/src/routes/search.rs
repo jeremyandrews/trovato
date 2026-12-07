@@ -94,6 +94,9 @@ const SEARCH_MAX_PER_PAGE: i64 = 50;
 /// Longest query the beacon accepts, in bytes, before normalization.
 const MAX_BEACON_QUERY_BYTES: usize = 500;
 
+/// Largest request body the beacon reads, in bytes.
+const MAX_BEACON_BODY_BYTES: usize = 4096;
+
 /// Largest result count the beacon accepts.
 const MAX_BEACON_RESULTS: i64 = 100_000;
 
@@ -113,12 +116,20 @@ struct SearchLog {
 /// owns, and the rate limiter files it under its own `search_log` bucket.
 async fn log_browser_search(
     State(state): State<AppState>,
-    headers: HeaderMap,
-    Json(body): Json<SearchLog>,
+    request: axum::extract::Request,
 ) -> Response {
-    if !beacon_origin_ok(&headers) {
+    // The origin is judged from the headers alone, before the body is read, so
+    // a cross-site post costs nothing and always answers 403.
+    if !beacon_origin_ok(request.headers(), request.uri()) {
         return StatusCode::FORBIDDEN.into_response();
     }
+    let Ok(bytes) = axum::body::to_bytes(request.into_body(), MAX_BEACON_BODY_BYTES).await else {
+        return crate::error::AppError::bad_request("body is too large").into_response();
+    };
+    let Ok(body) = serde_json::from_slice::<SearchLog>(&bytes) else {
+        return crate::error::AppError::bad_request("body must be JSON with query and results")
+            .into_response();
+    };
     if body.query.len() > MAX_BEACON_QUERY_BYTES {
         return crate::error::AppError::bad_request("query is too long").into_response();
     }
@@ -144,7 +155,7 @@ async fn log_browser_search(
 /// stops other sites making their visitors' browsers post invented queries
 /// into this site's search report; it does not stop a script calling the
 /// endpoint directly, which can send any headers it likes.
-fn beacon_origin_ok(headers: &HeaderMap) -> bool {
+fn beacon_origin_ok(headers: &HeaderMap, uri: &axum::http::Uri) -> bool {
     if let Some(site) = headers.get("sec-fetch-site") {
         return matches!(site.to_str(), Ok("same-origin" | "none"));
     }
@@ -158,10 +169,13 @@ fn beacon_origin_ok(headers: &HeaderMap) -> bool {
         .split_once("://")
         .map(|(_, rest)| rest)
         .unwrap_or(origin);
-    headers
+    // HTTP/2 carries the host as the request's authority, with no `Host`
+    // header.
+    let host = headers
         .get(header::HOST)
         .and_then(|h| h.to_str().ok())
-        .is_some_and(|host| host.eq_ignore_ascii_case(authority))
+        .or_else(|| uri.authority().map(|a| a.as_str()));
+    host.is_some_and(|host| host.eq_ignore_ascii_case(authority))
 }
 
 /// Search query parameters.
@@ -242,8 +256,7 @@ async fn search_html(
     // The one statement of what this viewer may be shown (B248): the count
     // and the page below are both built from it, so they agree by
     // construction.
-    let visibility = state.items().search_visibility(&viewer, &stage_ids).await;
-
+    // A query that is too long searches nothing, so it builds no visibility.
     // Execute search (not for a query that is too long)
     let searched = if too_long {
         Ok(crate::search::SearchResults {
@@ -255,6 +268,7 @@ async fn search_html(
             no_terms: false,
         })
     } else {
+        let visibility = state.items().search_visibility(&viewer, &stage_ids).await;
         state
             .search()
             .search(&query, &visibility, limit, offset)

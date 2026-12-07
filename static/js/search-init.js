@@ -24,6 +24,11 @@
         if (!fallback || typeof Scolta === 'undefined') {
             return;
         }
+        // The server refused this query as too long: Scolta would read it from
+        // the address and search it anyway, so leave the message up.
+        if (fallback.hasAttribute('data-query-too-long')) {
+            return;
+        }
         var ready = Scolta.init('#scolta-search');
         if (ready && typeof ready.then === 'function') {
             ready.then(function() {

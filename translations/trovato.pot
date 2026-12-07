@@ -6633,7 +6633,7 @@ msgid "Your preferences"
 msgstr ""
 
 #: templates/search.html:20
-msgid "Your search is too long. Searches can be at most {max} characters."
+msgid "Your search is too long. Searches can be at most {max} bytes."
 msgstr ""
 
 #: templates/search.html:25

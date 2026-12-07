@@ -13,11 +13,11 @@
        copy in a <noscript>. #}
     <div id="scolta-search"></div>
 
-    <div id="search-fallback" class="search-fallback">
+    <div id="search-fallback" class="search-fallback"{% if query_too_long %} data-query-too-long{% endif %}>
         {{ search_form | safe }} {# SAFE: rendered by the theme engine from a kernel-built Form; every value is escaped by the form templates #}
 
         {% if query_too_long %}
-            <p class="search-too-short messages error" role="alert">{{ t(s="Your search is too long. Searches can be at most {max} characters.", max=max_query_length) }}</p>
+            <p class="search-too-short messages error" role="alert">{{ t(s="Your search is too long. Searches can be at most {max} bytes.", max=max_query_length) }}</p>
         {% endif %}
 
         {% if query %}

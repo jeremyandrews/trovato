@@ -1093,18 +1093,24 @@ fn search_needs_search_content_as_the_http_routes_do() {
             .expect("remove from the authenticated role");
         let without = ctx.caller_holding(&["access content"]).await;
         let result = call(&without.server, "search_query", args.clone()).await;
+        let listed = without.server.list_tool_models().await.expect("tools/list");
+        let offered = listed.iter().any(|t| t.name == "search_query");
+        without.cleanup(ctx).await;
         if had {
             Role::add_permission(ctx.state.db(), authenticated, "search content")
                 .await
                 .expect("restore the authenticated role");
         }
+        assert!(
+            !offered,
+            "a caller who cannot search is not offered the tool"
+        );
         let err = result.expect_err("access content alone must not search");
         assert!(
             err.message.contains("search content"),
             "the refusal names the permission: {}",
             err.message
         );
-        without.cleanup(ctx).await;
 
         let with = ctx
             .caller_holding(&["access content", "search content"])
