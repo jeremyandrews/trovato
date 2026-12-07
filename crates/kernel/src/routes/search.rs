@@ -3,7 +3,7 @@
 use axum::{
     Json, Router,
     extract::{Query, State},
-    http::StatusCode,
+    http::{HeaderMap, StatusCode, header},
     response::{Html, IntoResponse, Response},
     routing::get,
 };
@@ -110,11 +110,15 @@ struct SearchLog {
 /// `scolta.js` reports each one here with `navigator.sendBeacon`, once, after
 /// its results render. Validated, counted in memory, answered 204; nothing
 /// touches the database. No CSRF token: the request changes nothing a visitor
-/// owns, and the rate limiter files it under the `search` bucket.
+/// owns, and the rate limiter files it under its own `search_log` bucket.
 async fn log_browser_search(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Json(body): Json<SearchLog>,
 ) -> Response {
+    if !beacon_origin_ok(&headers) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     if body.query.len() > MAX_BEACON_QUERY_BYTES {
         return crate::error::AppError::bad_request("query is too long").into_response();
     }
@@ -130,6 +134,34 @@ async fn log_browser_search(
         .analytics()
         .record(&settings, &body.query, results);
     StatusCode::NO_CONTENT.into_response()
+}
+
+/// Whether a beacon post came from this site's own pages.
+///
+/// A present `Sec-Fetch-Site` must say `same-origin` or `none`. Without it
+/// (an older browser), a present `Origin` must name the request's `Host`. A
+/// request with neither header is accepted so old browsers still count. This
+/// stops other sites making their visitors' browsers post invented queries
+/// into this site's search report; it does not stop a script calling the
+/// endpoint directly, which can send any headers it likes.
+fn beacon_origin_ok(headers: &HeaderMap) -> bool {
+    if let Some(site) = headers.get("sec-fetch-site") {
+        return matches!(site.to_str(), Ok("same-origin" | "none"));
+    }
+    let Some(origin) = headers.get(header::ORIGIN) else {
+        return true;
+    };
+    let Some(origin) = origin.to_str().ok() else {
+        return false;
+    };
+    let authority = origin
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .unwrap_or(origin);
+    headers
+        .get(header::HOST)
+        .and_then(|h| h.to_str().ok())
+        .is_some_and(|host| host.eq_ignore_ascii_case(authority))
 }
 
 /// Search query parameters.
@@ -187,9 +219,18 @@ async fn search_html(
     Query(params): Query<SearchQuery>,
 ) -> Response {
     let query = params.q.clone().unwrap_or_default();
-    let page = params.page.max(1);
-    let limit = params.limit.clamp(1, 50);
-    let offset = (page - 1) * limit;
+    // The JSON route bound, kept here too: a longer query is refused with the page and a message, nothing searched or echoed.
+    let too_long = query.len() > crate::search::MAX_QUERY_LENGTH;
+    let query = if too_long { String::new() } else { query };
+    // The same saturating window the JSON route uses: a huge `page` cannot
+    // wrap the offset negative.
+    let window = crate::pagination::PageParams {
+        page: Some(params.page),
+        per_page: Some(params.limit),
+        ..Default::default()
+    }
+    .window(SEARCH_PER_PAGE, SEARCH_MAX_PER_PAGE);
+    let (page, limit, offset) = (window.page, window.per_page, window.offset);
 
     // Live, or the session's stage with Live beneath it for a holder of
     // `use stages`: the one resolver every read path uses.
@@ -203,12 +244,23 @@ async fn search_html(
     // construction.
     let visibility = state.items().search_visibility(&viewer, &stage_ids).await;
 
-    // Execute search
-    let mut results = match state
-        .search()
-        .search(&query, &visibility, limit, offset)
-        .await
-    {
+    // Execute search (not for a query that is too long)
+    let searched = if too_long {
+        Ok(crate::search::SearchResults {
+            query: String::new(),
+            results: Vec::new(),
+            total: 0,
+            offset,
+            limit,
+            no_terms: false,
+        })
+    } else {
+        state
+            .search()
+            .search(&query, &visibility, limit, offset)
+            .await
+    };
+    let mut results = match searched {
         Ok(r) => r,
         Err(e) => {
             tracing::error!(error = %e, "search failed");
@@ -279,6 +331,8 @@ async fn search_html(
     let mut context = Context::new();
     context.insert("search_form", &search_form);
     context.insert("query", &query);
+    context.insert("query_too_long", &too_long);
+    context.insert("max_query_length", &crate::search::MAX_QUERY_LENGTH);
     // Each snippet is already HTML, escaped exactly once by
     // `crate::search::snippet::render`; the template prints it `| safe`.
     context.insert("results", &result_views);
@@ -293,7 +347,7 @@ async fn search_html(
     context.insert("has_prev", &(page > 1));
     context.insert("has_next", &(page < total_pages));
     context.insert("prev_page", &(page - 1));
-    context.insert("next_page", &(page + 1));
+    context.insert("next_page", &page.saturating_add(1));
 
     // Inject site context for page layout (header, nav, footer)
     super::helpers::inject_site_context(&state, &session, &mut context, "/search").await;
@@ -318,6 +372,7 @@ async fn search_html(
 
     // Render template
     match state.theme().tera().render("search.html", &context) {
+        Ok(html) if too_long => (StatusCode::BAD_REQUEST, Html(html)).into_response(),
         Ok(html) => Html(html).into_response(),
         Err(e) => {
             tracing::error!(error = ?e, "failed to render search template");

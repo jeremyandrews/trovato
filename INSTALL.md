@@ -322,6 +322,7 @@ compiled default stands.
 | `api` | 100 / minute | `/api/` endpoints, and any other request no bucket claims |
 | `forms` | 30 / minute | Any other POST |
 | `search` | 20 / minute | `/search` and `/api/v1/search` |
+| `search_log` | 60 / minute | `POST /api/v1/search/log`, the browser search beacon |
 | `search_expand` | 30 / minute | `POST /api/v1/search/expand` |
 | `search_summarize` | 10 / minute | `POST /api/v1/search/summarize` |
 | `search_followup` | 5 / minute | `POST /api/v1/search/followup` |

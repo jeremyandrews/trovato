@@ -607,6 +607,14 @@ fn search_query() -> Tool {
         Effect::Read,
         ACCESS_CONTENT,
         |ctx: ToolContext, input: SearchInput| async move {
+            // The tool's own permission is `access content`; the HTTP search
+            // routes also ask for `search content`, so this does too, refusing
+            // the same way the invoker does for `access content`.
+            if !ctx.user.can(crate::routes::search::SEARCH_PERMISSION) {
+                return Err(ToolError::forbidden(
+                    crate::routes::search::SEARCH_PERMISSION,
+                ));
+            }
             let query = input.query.trim();
             if query.is_empty() {
                 return Err(ToolError::invalid("/query", "query cannot be empty"));

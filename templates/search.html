@@ -16,6 +16,10 @@
     <div id="search-fallback" class="search-fallback">
         {{ search_form | safe }} {# SAFE: rendered by the theme engine from a kernel-built Form; every value is escaped by the form templates #}
 
+        {% if query_too_long %}
+            <p class="search-too-short messages error" role="alert">{{ t(s="Your search is too long. Searches can be at most {max} characters.", max=max_query_length) }}</p>
+        {% endif %}
+
         {% if query %}
             {% if not no_terms %}
             <p class="search-summary" aria-live="polite">{{ t(s="Found {count} result for “{query}”", plural="Found {count} results for “{query}”", count=total, query=query) }}</p>
