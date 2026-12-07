@@ -22,7 +22,9 @@ pub type ColumnType = Option<FieldType>;
 /// a user's, by its name.
 pub fn kernel_column(name: &str) -> ColumnType {
     Some(match name {
-        "title" | "label" | "name" | "type" | "language" | "slug" => FieldType::Text { max_length: None },
+        "title" | "label" | "name" | "type" | "language" | "slug" => {
+            FieldType::Text { max_length: None }
+        }
         "created" | "changed" | "access" | "login" => FieldType::Date,
         "status" | "promote" | "sticky" => FieldType::Boolean,
         "weight" | "count" => FieldType::Integer,
@@ -50,10 +52,16 @@ fn column(name: &str, fields: &[FieldDefinition]) -> ColumnType {
 /// Every key of `definition`'s result rows with its type: the projected
 /// fields (by result key), then the `group_by` keys and aggregate labels.
 /// `fields` is the item type's field list, empty for a record gather.
-pub fn row_schema(definition: &QueryDefinition, fields: &[FieldDefinition]) -> BTreeMap<String, ColumnType> {
+pub fn row_schema(
+    definition: &QueryDefinition,
+    fields: &[FieldDefinition],
+) -> BTreeMap<String, ColumnType> {
     let mut schema = BTreeMap::new();
     for field in &definition.fields {
-        schema.insert(field.result_key().to_string(), column(&field.field_name, fields));
+        schema.insert(
+            field.result_key().to_string(),
+            column(&field.field_name, fields),
+        );
     }
     for key in &definition.aggregation.group_by {
         schema.insert(key.clone(), column(key, fields));
@@ -78,8 +86,11 @@ pub fn definitions(schema: &BTreeMap<String, ColumnType>) -> Vec<FieldDefinition
     schema
         .iter()
         .map(|(key, kind)| {
-            FieldDefinition::new(key, kind.clone().unwrap_or(FieldType::Text { max_length: None }))
-                .label(key)
+            FieldDefinition::new(
+                key,
+                kind.clone().unwrap_or(FieldType::Text { max_length: None }),
+            )
+            .label(key)
         })
         .collect()
 }
@@ -126,9 +137,15 @@ mod tests {
             FieldDefinition::new("field_seats", FieldType::Integer),
         ];
         let schema = row_schema(&definition, &fields);
-        assert_eq!(json(&schema["title"]), json(&Some(FieldType::Text { max_length: None })));
+        assert_eq!(
+            json(&schema["title"]),
+            json(&Some(FieldType::Text { max_length: None }))
+        );
         assert_eq!(json(&schema["When"]), json(&Some(FieldType::Date)));
-        assert_eq!(json(&schema["field_seats"]), json(&Some(FieldType::Integer)));
+        assert_eq!(
+            json(&schema["field_seats"]),
+            json(&Some(FieldType::Integer))
+        );
         assert_eq!(json(&schema["mystery"]), json(&None::<FieldType>));
         assert_eq!(json(&schema["created"]), json(&Some(FieldType::Date)));
         assert_eq!(json(&schema["n"]), json(&Some(FieldType::Integer)));

@@ -202,7 +202,8 @@ pub fn trim_html(html: &str, length: usize, unit: Unit, ellipsis: &str) -> (Stri
                 let left = budget_left(used);
                 let (cut, _) = trim_entity_text(text, left, unit);
                 out.push_str(&cut);
-                out.push_str(ellipsis);
+                // The ellipsis is a setting's text, not markup.
+                out.push_str(&crate::routes::helpers::html_escape(ellipsis));
                 for name in open.iter().rev() {
                     out.push_str("</");
                     out.push_str(name);
@@ -266,10 +267,7 @@ fn trim_entity_text(text: &str, left: usize, unit: Unit) -> (String, bool) {
                 }
                 count += 1;
             }
-            let next_is_space = text[limit..]
-                .chars()
-                .next()
-                .is_none_or(char::is_whitespace);
+            let next_is_space = text[limit..].chars().next().is_none_or(char::is_whitespace);
             let end = if next_is_space {
                 limit
             } else {
@@ -352,7 +350,9 @@ pub fn compact(value: f64, scale: u32, locale: &str) -> String {
     let (decimal, _) = separators(locale);
     let zero = format!("{decimal}{}", "0".repeat(scale as usize));
     let shown = if scale > 0 {
-        shown.strip_suffix(&zero).map_or(shown.clone(), str::to_string)
+        shown
+            .strip_suffix(&zero)
+            .map_or(shown.clone(), str::to_string)
     } else {
         shown
     };
@@ -425,7 +425,12 @@ pub fn parse_date(value: &serde_json::Value) -> Option<(DateTime<Utc>, bool)> {
     if let Ok(d) = DateTime::parse_from_rfc3339(text) {
         return Some((d.with_timezone(&Utc), true));
     }
-    for pattern in ["%Y-%m-%dT%H:%M:%S", "%Y-%m-%dT%H:%M", "%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M"] {
+    for pattern in [
+        "%Y-%m-%dT%H:%M:%S",
+        "%Y-%m-%dT%H:%M",
+        "%Y-%m-%d %H:%M:%S",
+        "%Y-%m-%d %H:%M",
+    ] {
         if let Ok(d) = NaiveDateTime::parse_from_str(text, pattern) {
             return Some((d.and_utc(), true));
         }
@@ -594,11 +599,23 @@ mod tests {
         let (cut, trimmed) = trim_text("The quick brown fox jumps", 12, Unit::Characters, "…");
         assert!(trimmed);
         assert_eq!(cut, "The quick…");
-        assert_eq!(trim_text("The quick brown", 9, Unit::Characters, "…").0, "The quick…");
-        assert_eq!(trim_text("short", 50, Unit::Characters, "…"), ("short".into(), false));
-        assert_eq!(trim_text("one two three four", 2, Unit::Words, "…").0, "one two…");
+        assert_eq!(
+            trim_text("The quick brown", 9, Unit::Characters, "…").0,
+            "The quick…"
+        );
+        assert_eq!(
+            trim_text("short", 50, Unit::Characters, "…"),
+            ("short".into(), false)
+        );
+        assert_eq!(
+            trim_text("one two three four", 2, Unit::Words, "…").0,
+            "one two…"
+        );
         // One word longer than the length is cut rather than lost.
-        assert_eq!(trim_text("Donaudampfschiff", 5, Unit::Characters, "…").0, "Donau…");
+        assert_eq!(
+            trim_text("Donaudampfschiff", 5, Unit::Characters, "…").0,
+            "Donau…"
+        );
     }
 
     #[test]
@@ -610,7 +627,10 @@ mod tests {
         let (cut, _) = trim_html(html, 3, Unit::Words, "…");
         // The cut falls at the end of the inline element: the ellipsis follows it.
         assert_eq!(cut, "<p>One <strong>two three</strong>…</p>");
-        assert_eq!(trim_html(html, 100, Unit::Characters, "…"), (html.to_string(), false));
+        assert_eq!(
+            trim_html(html, 100, Unit::Characters, "…"),
+            (html.to_string(), false)
+        );
         // An entity counts as one character and is never split.
         let (cut, _) = trim_html("<p>a &amp; b c d</p>", 5, Unit::Characters, "…");
         assert_eq!(cut, "<p>a &amp; b…</p>");
@@ -623,7 +643,10 @@ mod tests {
     fn numbers_follow_the_locale() {
         assert_eq!(number(1_234_567.891, Some(2), true, "en"), "1,234,567.89");
         assert_eq!(number(1_234_567.891, Some(2), true, "de"), "1.234.567,89");
-        assert_eq!(number(1_234_567.0, None, true, "fr"), "1\u{202f}234\u{202f}567");
+        assert_eq!(
+            number(1_234_567.0, None, true, "fr"),
+            "1\u{202f}234\u{202f}567"
+        );
         assert_eq!(number(-1234.0, Some(0), true, "en"), "-1,234");
         assert_eq!(number(1234.0, Some(0), false, "en"), "1234");
         assert_eq!(compact(1_234.0, 1, "en"), "1.2k");
@@ -657,7 +680,10 @@ mod tests {
         assert_eq!(preset(d, "short", "en"), "1/15/2030");
         assert_eq!(preset(d, "short", "de"), "15.01.2030");
         assert_eq!(preset(d, "long", "de"), "15. Januar 2030");
-        assert_eq!(custom(d, "D MMMM YYYY, HH:mm", "en"), "15 January 2030, 12:00");
+        assert_eq!(
+            custom(d, "D MMMM YYYY, HH:mm", "en"),
+            "15 January 2030, 12:00"
+        );
         assert!(valid_pattern("DD/MM/YYYY"));
         assert!(!valid_pattern("DD/MM/YYYY at HH"));
     }
@@ -665,9 +691,21 @@ mod tests {
     #[test]
     fn relative_dates_stop_at_their_granularity() {
         let (d, _) = parse_date(&serde_json::json!(1_000_000)).unwrap();
-        assert_eq!(relative(d, 1_000_000 + 3 * 86_400 + 5, "minutes"), (3, "days", false));
-        assert_eq!(relative(d, 1_000_000 - 7_200, "minutes"), (2, "hours", true));
-        assert_eq!(relative(d, 1_000_000 + 30, "minutes"), (0, "minutes", false));
-        assert_eq!(relative(d, 1_000_000 + 3_600 * 5, "days"), (0, "days", false));
+        assert_eq!(
+            relative(d, 1_000_000 + 3 * 86_400 + 5, "minutes"),
+            (3, "days", false)
+        );
+        assert_eq!(
+            relative(d, 1_000_000 - 7_200, "minutes"),
+            (2, "hours", true)
+        );
+        assert_eq!(
+            relative(d, 1_000_000 + 30, "minutes"),
+            (0, "minutes", false)
+        );
+        assert_eq!(
+            relative(d, 1_000_000 + 3_600 * 5, "days"),
+            (0, "days", false)
+        );
     }
 }

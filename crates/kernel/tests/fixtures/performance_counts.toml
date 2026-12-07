@@ -1023,7 +1023,7 @@ sql = "select * from users where id = $?"
 
 ["feed.anonymous.cold"]
 queries = 12
-cache_gets = 16
+cache_gets = 17
 cache_misses = 10
 cache_sets = 0
 plugin_calls = 0
@@ -1081,7 +1081,7 @@ sql = "set local statement_timeout = ?"
 
 ["feed.anonymous.warm"]
 queries = 9
-cache_gets = 16
+cache_gets = 17
 cache_misses = 0
 cache_sets = 0
 plugin_calls = 0
@@ -1591,7 +1591,7 @@ sql = 'with recursive comment_tree as ( select id, item_id, parent_id, author_id
 
 ["lens_feed_20.anonymous.cold"]
 queries = 12
-cache_gets = 16
+cache_gets = 17
 cache_misses = 10
 cache_sets = 0
 plugin_calls = 0
@@ -1649,7 +1649,7 @@ sql = "set local statement_timeout = ?"
 
 ["lens_feed_20.anonymous.warm"]
 queries = 9
-cache_gets = 16
+cache_gets = 17
 cache_misses = 0
 cache_sets = 0
 plugin_calls = 0
@@ -1695,7 +1695,7 @@ sql = "set local statement_timeout = ?"
 
 ["lens_feed_5.anonymous.cold"]
 queries = 12
-cache_gets = 14
+cache_gets = 15
 cache_misses = 8
 cache_sets = 0
 plugin_calls = 0
@@ -1753,7 +1753,7 @@ sql = "set local statement_timeout = ?"
 
 ["lens_feed_5.anonymous.warm"]
 queries = 9
-cache_gets = 14
+cache_gets = 15
 cache_misses = 0
 cache_sets = 0
 plugin_calls = 0

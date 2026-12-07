@@ -137,21 +137,21 @@ pub fn groups(shape: Shape, rows: &[Row], category_of: &HashMap<Uuid, String>) -
     }
 }
 
-/// The first category term each row names, for `sections`: every
-/// CategoryReference value of its fields, the first one found.
-pub fn first_terms(rows: &[Row]) -> HashMap<Uuid, Uuid> {
+/// Every term id candidate each row names, for `sections`, in order: a
+/// tags field by convention first, then every uuid any field holds. Which
+/// of them are terms the viewer may read is decided when they are loaded.
+pub fn term_candidates(rows: &[Row]) -> Vec<(Uuid, Vec<Uuid>)> {
     rows.iter()
         .filter_map(|row| {
             let id = row.id?;
             let fields = row.fields.as_object()?;
-            // A tags field by convention, else any field holding term ids.
-            let term = ["field_tags", "field_category", "field_section"]
+            let candidates: Vec<Uuid> = ["field_tags", "field_category", "field_section"]
                 .iter()
                 .filter_map(|name| fields.get(*name))
                 .chain(fields.values())
                 .flat_map(|v| crate::content::file_refs::uuid_values(Some(v)))
-                .next()?;
-            Some((id, term))
+                .collect();
+            Some((id, candidates))
         })
         .collect()
 }
@@ -183,22 +183,20 @@ pub async fn render(
     let settings = state.theme().current_settings();
     let shape = Shape::of(settings.post_list, settings.featured_images);
     let category_of: HashMap<Uuid, String> = if shape.post_list == Some(PostList::Sections) {
-        let first = first_terms(&rows);
-        let ids: Vec<Uuid> = first.values().copied().collect();
-        let labels: HashMap<Uuid, String> = sqlx::query_as::<_, (Uuid, String)>(
-            "SELECT id, label FROM category_tag WHERE id = ANY($1)",
-        )
-        .bind(&ids)
-        .fetch_all(state.db())
-        .await
-        .map(|found| found.into_iter().collect())
-        .unwrap_or_else(|e| {
-            tracing::warn!(error = %e, "failed to read section labels");
-            HashMap::new()
-        });
-        first
+        // Each row's first term the viewer may read, through the same
+        // loader (tenant scoped, owned vocabularies checked) the category
+        // looks use.
+        let candidates = term_candidates(&rows);
+        let ids: Vec<Uuid> = candidates
+            .iter()
+            .flat_map(|(_, c)| c.iter().copied())
+            .collect();
+        let terms = super::listing::load_terms(state, viewer, &ids, false).await;
+        candidates
             .into_iter()
-            .filter_map(|(row, term)| Some((row, labels.get(&term)?.clone())))
+            .filter_map(|(row, c)| {
+                Some((row, c.iter().find_map(|id| terms.get(id))?.label.clone()))
+            })
             .collect()
     } else {
         HashMap::new()
@@ -266,14 +264,21 @@ mod tests {
         assert!(!Shape::of(Some(PostList::Log), Some(FeaturedImages::Off)).image);
         assert!(!Shape::of(Some(PostList::Dense), on).image);
         assert!(!Shape::of(Some(PostList::Titles), on).image);
-        assert_eq!(Shape::of(Some(PostList::Grid), on).class(), "post-list post-list--grid");
+        assert_eq!(
+            Shape::of(Some(PostList::Grid), on).class(),
+            "post-list post-list--grid"
+        );
     }
 
     #[test]
     fn titles_group_by_year_newest_first() {
         // 2030-01-15, 2030-01-01, 2029-06-01
         let rows = vec![row(1_894_708_800), row(1_893_456_000), row(1_874_966_400)];
-        let groups = groups(Shape::of(Some(PostList::Titles), None), &rows, &HashMap::new());
+        let groups = groups(
+            Shape::of(Some(PostList::Titles), None),
+            &rows,
+            &HashMap::new(),
+        );
         assert_eq!(groups.len(), 2);
         assert_eq!(groups[0].label.as_deref(), Some("2030"));
         assert_eq!(groups[0].rows, [0, 1]);
@@ -289,7 +294,11 @@ mod tests {
             .zip(labels)
             .map(|(r, l)| (r.id.unwrap(), l.to_string()))
             .collect();
-        let groups = groups(Shape::of(Some(PostList::Sections), None), &rows, &category_of);
+        let groups = groups(
+            Shape::of(Some(PostList::Sections), None),
+            &rows,
+            &category_of,
+        );
         let names: Vec<Option<&str>> = groups.iter().map(|g| g.label.as_deref()).collect();
         assert_eq!(names, [Some("a"), Some("b"), Some("c"), Some("d"), None]);
         assert_eq!(groups[0].rows, [0, 2]);

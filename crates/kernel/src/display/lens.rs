@@ -20,6 +20,9 @@ use crate::settings_schema::validate::{ItemField, ValidationContext};
 
 /// The lens the item page draws an item through.
 pub const FULL: &str = "full";
+
+/// The longest label a lens entry may give, in characters.
+const MAX_LABEL: usize = 200;
 /// The blog listing's and the front page's teaser.
 pub const SUMMARY: &str = "summary";
 /// A grid or carousel cell.
@@ -36,7 +39,16 @@ pub const FEED: &str = "feed";
 pub const SEARCH_RESULT: &str = "search_result";
 
 /// The kernel's lens names.
-pub const KERNEL_LENSES: &[&str] = &[FULL, SUMMARY, CARD, COMPACT, HERO, EMBED, FEED, SEARCH_RESULT];
+pub const KERNEL_LENSES: &[&str] = &[
+    FULL,
+    SUMMARY,
+    CARD,
+    COMPACT,
+    HERO,
+    EMBED,
+    FEED,
+    SEARCH_RESULT,
+];
 
 /// The lens names that exist, for the settings schema's `lens` kind: the
 /// kernel's, and every name a site builder saved a configuration under.
@@ -262,7 +274,12 @@ pub struct LensField {
 impl LensField {
     /// An entry for `field`, drawn with `look` and `settings`, its label at
     /// `label`, every other setting at its default.
-    pub fn new(field: &str, look: Option<&str>, settings: Map<String, Value>, label: LabelPosition) -> Self {
+    pub fn new(
+        field: &str,
+        look: Option<&str>,
+        settings: Map<String, Value>,
+        label: LabelPosition,
+    ) -> Self {
         Self {
             field: field.to_string(),
             look: look.map(str::to_string),
@@ -378,7 +395,12 @@ impl ResolvedLens {
 
 /// The names of a summary field, in the order one is preferred: what
 /// content types declare for a hand written teaser.
-pub const SUMMARY_FIELD_NAMES: &[&str] = &["field_summary", "summary", "field_teaser", "field_description"];
+pub const SUMMARY_FIELD_NAMES: &[&str] = &[
+    "field_summary",
+    "summary",
+    "field_teaser",
+    "field_description",
+];
 
 /// The names of a body field, in the order one is preferred (BL-21: the
 /// field goes by two names).
@@ -389,7 +411,8 @@ pub const BODY_FIELD_NAMES: &[&str] = &["field_body", "body"];
 pub fn summary_field(fields: &[FieldDefinition]) -> Option<&FieldDefinition> {
     SUMMARY_FIELD_NAMES.iter().find_map(|name| {
         fields.iter().find(|f| {
-            f.field_name == *name && matches!(f.field_type, FieldType::Text { .. } | FieldType::TextLong)
+            f.field_name == *name
+                && matches!(f.field_type, FieldType::Text { .. } | FieldType::TextLong)
         })
     })
 }
@@ -401,13 +424,15 @@ pub fn body_field(fields: &[FieldDefinition]) -> Option<&FieldDefinition> {
         .iter()
         .find_map(|name| {
             fields.iter().find(|f| {
-                f.field_name == *name && matches!(f.field_type, FieldType::Text { .. } | FieldType::TextLong)
+                f.field_name == *name
+                    && matches!(f.field_type, FieldType::Text { .. } | FieldType::TextLong)
             })
         })
         .or_else(|| {
-            fields
-                .iter()
-                .find(|f| matches!(f.field_type, FieldType::TextLong) && summary_field(fields).is_none_or(|s| s.field_name != f.field_name))
+            fields.iter().find(|f| {
+                matches!(f.field_type, FieldType::TextLong)
+                    && summary_field(fields).is_none_or(|s| s.field_name != f.field_name)
+            })
         })
 }
 
@@ -415,13 +440,25 @@ pub fn body_field(fields: &[FieldDefinition]) -> Option<&FieldDefinition> {
 /// holds images, else its first File field. The image looks draw only the
 /// image files of whichever it is.
 pub fn image_field(fields: &[FieldDefinition]) -> Option<&FieldDefinition> {
-    let files = || fields.iter().filter(|f| matches!(f.field_type, FieldType::File));
+    let files = || {
+        fields
+            .iter()
+            .filter(|f| matches!(f.field_type, FieldType::File))
+    };
     files()
         .find(|f| {
             let name = f.field_name.to_ascii_lowercase();
-            ["image", "photo", "picture", "cover", "hero", "thumbnail", "media"]
-                .iter()
-                .any(|w| name.contains(w))
+            [
+                "image",
+                "photo",
+                "picture",
+                "cover",
+                "hero",
+                "thumbnail",
+                "media",
+            ]
+            .iter()
+            .any(|w| name.contains(w))
         })
         .or_else(|| files().next())
 }
@@ -435,7 +472,12 @@ fn settings(value: Value) -> Map<String, Value> {
 
 /// The summary entry: the summary field whole when the type has one and it
 /// is filled in, else the body trimmed to `length` characters.
-fn summary_entry(fields: &[FieldDefinition], length: u32, plain: bool, ellipsis: &str) -> Option<LensField> {
+fn summary_entry(
+    fields: &[FieldDefinition],
+    length: u32,
+    plain: bool,
+    ellipsis: &str,
+) -> Option<LensField> {
     let summary = summary_field(fields);
     let shown = body_field(fields).or(summary)?;
     let mut s = serde_json::json!({ "length": length, "plain": plain, "ellipsis": ellipsis });
@@ -469,17 +511,24 @@ fn generated_config(lens: &str, fields: &[FieldDefinition]) -> LensConfig {
         FULL => {
             out = fields
                 .iter()
-                .map(|f| match (&f.field_type, f.settings.get("image_style").and_then(Value::as_str)) {
-                    // A RecordReference field's `settings.image_style` moves
-                    // into its look ("Migrating field settings"): the look
-                    // that drew it, now holding the style as its setting.
-                    (FieldType::RecordReference(_), Some(style)) if !style.is_empty() => LensField::new(
-                        &f.field_name,
-                        Some("record_reference_template"),
-                        settings(serde_json::json!({ "image_style": style })),
-                        LabelPosition::Inline,
-                    ),
-                    _ => LensField::new(&f.field_name, None, Map::new(), LabelPosition::Inline),
+                .map(|f| {
+                    match (
+                        &f.field_type,
+                        f.settings.get("image_style").and_then(Value::as_str),
+                    ) {
+                        // A RecordReference field's `settings.image_style` moves
+                        // into its look ("Migrating field settings"): the look
+                        // that drew it, now holding the style as its setting.
+                        (FieldType::RecordReference(_), Some(style)) if !style.is_empty() => {
+                            LensField::new(
+                                &f.field_name,
+                                Some("record_reference_template"),
+                                settings(serde_json::json!({ "image_style": style })),
+                                LabelPosition::Inline,
+                            )
+                        }
+                        _ => LensField::new(&f.field_name, None, Map::new(), LabelPosition::Inline),
+                    }
                 })
                 .collect();
         }
@@ -494,17 +543,27 @@ fn generated_config(lens: &str, fields: &[FieldDefinition]) -> LensConfig {
                 entry.values.first = Some(1);
                 out.push(entry);
             }
-            out.push(title_entry(3, true));
+            out.push(title_entry(2, true));
             out.extend(summary_entry(fields, 160, true, "…"));
         }
         COMPACT => {
-            out.push(LensField::new("title", Some("text_linked"), Map::new(), hidden));
+            out.push(LensField::new(
+                "title",
+                Some("text_linked"),
+                Map::new(),
+                hidden,
+            ));
         }
         HERO => {
             layout = Layout::Overlay;
             if let Some(image) = image_field(fields) {
-                let mut entry =
-                    LensField::new(&image.field_name, Some("image_background"), Map::new(), hidden).in_region("media");
+                let mut entry = LensField::new(
+                    &image.field_name,
+                    Some("image_background"),
+                    Map::new(),
+                    hidden,
+                )
+                .in_region("media");
                 entry.values.first = Some(1);
                 out.push(entry);
             }
@@ -512,9 +571,10 @@ fn generated_config(lens: &str, fields: &[FieldDefinition]) -> LensConfig {
             out.extend(summary_entry(fields, 200, true, "…").map(|e| e.in_region("body")));
         }
         EMBED => {
-            out.push(title_entry(3, true));
+            out.push(title_entry(2, true));
             if let Some(image) = image_field(fields) {
-                let mut entry = LensField::new(&image.field_name, Some("image"), Map::new(), hidden);
+                let mut entry =
+                    LensField::new(&image.field_name, Some("image"), Map::new(), hidden);
                 entry.values.first = Some(1);
                 out.push(entry);
             }
@@ -525,13 +585,28 @@ fn generated_config(lens: &str, fields: &[FieldDefinition]) -> LensConfig {
             // content, printed when the feed asks for full content.
             out.extend(summary_entry(fields, 300, true, "..."));
             if let Some(body) = body_field(fields) {
-                out.push(LensField::new(&body.field_name, Some("text_formatted"), Map::new(), hidden));
+                out.push(LensField::new(
+                    &body.field_name,
+                    Some("text_formatted"),
+                    Map::new(),
+                    hidden,
+                ));
             }
         }
         SEARCH_RESULT => {
             out.push(title_entry(2, true));
-            out.push(LensField::new("excerpt", Some("excerpt"), Map::new(), hidden));
-            out.push(LensField::new("type", Some("text_plain"), Map::new(), hidden));
+            out.push(LensField::new(
+                "excerpt",
+                Some("excerpt"),
+                Map::new(),
+                hidden,
+            ));
+            out.push(LensField::new(
+                "type",
+                Some("text_plain"),
+                Map::new(),
+                hidden,
+            ));
             out.push(LensField::new(
                 "created",
                 Some("date"),
@@ -552,7 +627,12 @@ fn generated_config(lens: &str, fields: &[FieldDefinition]) -> LensConfig {
             // Plain text, as both teasers it replaces were: a cut never
             // leaves a tag open and never carries a heading into a list.
             out.extend(summary_entry(fields, 200, true, "…"));
-            out.push(LensField::new("read_more", Some("read_more"), Map::new(), hidden));
+            out.push(LensField::new(
+                "read_more",
+                Some("read_more"),
+                Map::new(),
+                hidden,
+            ));
         }
     }
     LensConfig {
@@ -691,7 +771,9 @@ pub fn validate(lens: &str, config: &LensConfig, fields: &[FieldDefinition]) -> 
     if !is_lens_name(lens) {
         fail(
             String::new(),
-            format!("'{lens}' is not a lens name: lowercase letters, digits and underscores, starting with a letter"),
+            format!(
+                "'{lens}' is not a lens name: lowercase letters, digits and underscores, starting with a letter"
+            ),
         );
     }
     if config.fields.len() > MAX_FIELDS {
@@ -865,6 +947,34 @@ pub fn validate(lens: &str, config: &LensConfig, fields: &[FieldDefinition]) -> 
                             );
                         }
                     }
+                    // A translated setting is held to the same rules as the
+                    // setting it replaces.
+                    let mut translated = entry.settings.clone();
+                    for (key, text) in strings {
+                        if key != "label" {
+                            translated.insert(key.clone(), Value::String(text.clone()));
+                        }
+                    }
+                    if let Err(problems) = look.schema().validate(&Value::Object(translated), &ctx)
+                    {
+                        for problem in problems {
+                            if strings.contains_key(&problem.path) {
+                                fail(
+                                    format!("{path}.translations.{language}.{}", problem.path),
+                                    problem.message,
+                                );
+                            }
+                        }
+                    }
+                    if strings
+                        .get("label")
+                        .is_some_and(|l| l.chars().count() > MAX_LABEL)
+                    {
+                        fail(
+                            format!("{path}.translations.{language}.label"),
+                            format!("at most {MAX_LABEL} characters"),
+                        );
+                    }
                 }
                 if let Err(problems) = look
                     .schema()
@@ -884,11 +994,26 @@ pub fn validate(lens: &str, config: &LensConfig, fields: &[FieldDefinition]) -> 
         if entry.values.first == Some(0) {
             fail(format!("{path}.values.first"), "must be at least 1".into());
         }
-        if entry.values.separator.as_ref().is_some_and(|s| s.chars().count() > 16) {
-            fail(format!("{path}.values.separator"), "at most 16 characters".into());
+        if entry
+            .values
+            .separator
+            .as_ref()
+            .is_some_and(|s| s.chars().count() > 16)
+        {
+            fail(
+                format!("{path}.values.separator"),
+                "at most 16 characters".into(),
+            );
         }
-        if entry.label_text.as_ref().is_some_and(|s| s.chars().count() > 200) {
-            fail(format!("{path}.label_text"), "at most 200 characters".into());
+        if entry
+            .label_text
+            .as_ref()
+            .is_some_and(|s| s.chars().count() > MAX_LABEL)
+        {
+            fail(
+                format!("{path}.label_text"),
+                format!("at most {MAX_LABEL} characters"),
+            );
         }
         if let Some(group) = &entry.group
             && !group_names.contains(group.as_str())
@@ -1165,9 +1290,11 @@ mod tests {
     fn blog() -> Vec<FieldDefinition> {
         vec![
             FieldDefinition::new("field_body", FieldType::TextLong).label("Body"),
-            FieldDefinition::new("field_summary", FieldType::Text { max_length: None }).label("Summary"),
+            FieldDefinition::new("field_summary", FieldType::Text { max_length: None })
+                .label("Summary"),
             FieldDefinition::new("field_image", FieldType::File).label("Image"),
-            FieldDefinition::new("field_tags", FieldType::CategoryReference("tags".into())).label("Tags"),
+            FieldDefinition::new("field_tags", FieldType::CategoryReference("tags".into()))
+                .label("Tags"),
         ]
     }
 
@@ -1216,10 +1343,16 @@ mod tests {
                 ("field_body", "text_summary_or_trimmed"),
             ])
         );
-        assert_eq!(plan_of(COMPACT, &fields), pairs(&[("title", "text_linked")]));
+        assert_eq!(
+            plan_of(COMPACT, &fields),
+            pairs(&[("title", "text_linked")])
+        );
         assert_eq!(
             plan_of(FEED, &fields),
-            pairs(&[("field_body", "text_summary_or_trimmed"), ("field_body", "text_formatted")])
+            pairs(&[
+                ("field_body", "text_summary_or_trimmed"),
+                ("field_body", "text_formatted")
+            ])
         );
         assert_eq!(
             plan_of(SEARCH_RESULT, &fields),
@@ -1232,12 +1365,18 @@ mod tests {
         );
         let hero = ResolvedLens::generated(HERO, &fields);
         assert_eq!(hero.config.layout, Layout::Overlay);
-        assert_eq!(hero.config.fields[0].look.as_deref(), Some("image_background"));
+        assert_eq!(
+            hero.config.fields[0].look.as_deref(),
+            Some("image_background")
+        );
         let embed = plan_of(EMBED, &fields);
         assert!(embed.iter().any(|(f, _)| f == "field_image"), "{embed:?}");
         // The summary field, when the type has one, is read before the body.
         let summary = &ResolvedLens::generated(SUMMARY, &fields).config.fields[3];
-        assert_eq!(summary.settings.get("summary_field"), Some(&Value::from("field_summary")));
+        assert_eq!(
+            summary.settings.get("summary_field"),
+            Some(&Value::from("field_summary"))
+        );
     }
 
     /// A type with no body, image or summary still gets a teaser: its title.
@@ -1246,7 +1385,10 @@ mod tests {
         let fields: Vec<FieldDefinition> = Vec::new();
         for lens in KERNEL_LENSES {
             let resolved = ResolvedLens::generated(lens, &fields);
-            assert!(validate(lens, &resolved.config, &fields).is_empty(), "{lens}");
+            assert!(
+                validate(lens, &resolved.config, &fields).is_empty(),
+                "{lens}"
+            );
         }
         assert_eq!(plan_of(CARD, &fields), pairs(&[("title", "title")]));
     }
@@ -1255,14 +1397,21 @@ mod tests {
     /// in the generated `full` ("Migrating field settings").
     #[test]
     fn a_reference_image_style_moves_into_its_look() {
-        let mut related = FieldDefinition::new("field_related", FieldType::RecordReference("page".into()));
+        let mut related =
+            FieldDefinition::new("field_related", FieldType::RecordReference("page".into()));
         related.settings = serde_json::json!({ "image_style": "thumbnail" });
-        let fields = vec![related, FieldDefinition::new("field_other", FieldType::RecordReference("page".into()))];
+        let fields = vec![
+            related,
+            FieldDefinition::new("field_other", FieldType::RecordReference("page".into())),
+        ];
         let resolved = ResolvedLens::generated(FULL, &fields);
         assert!(validate(FULL, &resolved.config, &fields).is_empty());
         let moved = &resolved.config.fields[0];
         assert_eq!(moved.look.as_deref(), Some("record_reference_template"));
-        assert_eq!(moved.settings.get("image_style"), Some(&Value::from("thumbnail")));
+        assert_eq!(
+            moved.settings.get("image_style"),
+            Some(&Value::from("thumbnail"))
+        );
         assert_eq!(resolved.config.fields[1].look, None, "no style, no change");
     }
 }

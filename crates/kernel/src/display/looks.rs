@@ -279,14 +279,17 @@ fn parse(origin: &str, file: &str, text: &str) -> Result<Look, String> {
     if raw.accepts.is_empty() {
         return Err("accepts names no field type".into());
     }
-    if let Some(unknown) = raw.accepts.iter().find(|a| !TYPE_NAMES.contains(&a.as_str())) {
+    if let Some(unknown) = raw
+        .accepts
+        .iter()
+        .find(|a| !TYPE_NAMES.contains(&a.as_str()))
+    {
         return Err(format!("accepts an unknown field type '{unknown}'"));
     }
-    if let Some(bad) = raw
-        .classes
-        .iter()
-        .find(|c| !c.chars().all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '-' || ch == '_'))
-    {
+    if let Some(bad) = raw.classes.iter().find(|c| {
+        !c.chars()
+            .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '-' || ch == '_')
+    }) {
         return Err(format!("class '{bad}' is not a plain class name"));
     }
     let schema = SettingsSchema::from_raw(RawSettingsSchema {
@@ -491,16 +494,29 @@ pub(crate) fn open(node: &FieldNode, kind: &str) -> String {
         .as_deref()
         .map(|c| format!(" {}", escape(c)))
         .unwrap_or_default();
-    format!("<div class=\"field{kind} field-{}{class}\">", escape(&node.field))
+    format!(
+        "<div class=\"field{kind} field-{}{class}\">",
+        escape(&node.field)
+    )
 }
 
 /// Several drawn values, joined as the field says: the look's own
 /// separator `default`, the lens's separator, or a list.
 pub(crate) fn join(node: &FieldNode, items: &[String], default: &str) -> String {
     match node.join {
-        super::lens::Join::Separator => items.join(node.separator.as_deref().map(escape).as_deref().unwrap_or(default)),
+        super::lens::Join::Separator => items.join(
+            node.separator
+                .as_deref()
+                .map(escape)
+                .as_deref()
+                .unwrap_or(default),
+        ),
         super::lens::Join::Ul | super::lens::Join::Ol => {
-            let tag = if node.join == super::lens::Join::Ul { "ul" } else { "ol" };
+            let tag = if node.join == super::lens::Join::Ul {
+                "ul"
+            } else {
+                "ol"
+            };
             let lis: String = items
                 .iter()
                 .map(|i| format!("<li class=\"field__item\">{i}</li>"))
@@ -571,12 +587,22 @@ fn link_html_with(link: &LinkValue, node: &FieldNode) -> String {
         .into_iter()
         .filter(|w| setting(w).and_then(Value::as_bool) == Some(true))
         .collect();
-    let new_tab = setting("new_tab").and_then(Value::as_str).unwrap_or("as_stored");
+    let new_tab = setting("new_tab")
+        .and_then(Value::as_str)
+        .unwrap_or("as_stored");
     if trim.is_none() && rel_words.is_empty() && new_tab == "as_stored" {
         return link_html(link);
     }
     let title = match trim {
-        Some(n) => super::format::trim_text(&link.title, usize::try_from(n).unwrap_or(usize::MAX), super::format::Unit::Characters, "…").0,
+        Some(n) => {
+            super::format::trim_text(
+                &link.title,
+                usize::try_from(n).unwrap_or(usize::MAX),
+                super::format::Unit::Characters,
+                "…",
+            )
+            .0
+        }
         None => link.title.clone(),
     };
     let Some(href) = &link.href else {
@@ -605,7 +631,11 @@ fn link_html_with(link: &LinkValue, node: &FieldNode) -> String {
     } else {
         String::new()
     };
-    format!("<a href=\"{}\"{target}{rel}>{}{hint}</a>", escape(href), escape(&title))
+    format!(
+        "<a href=\"{}\"{target}{rel}>{}{hint}</a>",
+        escape(href),
+        escape(&title)
+    )
 }
 
 /// `link`: the field's links, labelled, comma separated.
@@ -784,7 +814,9 @@ fn blocks(node: &FieldNode) -> String {
 /// `page_builder`: the page builder field as it was drawn while loading.
 fn page_builder(node: &FieldNode) -> String {
     match &node.values {
-        Prepared::PageBuilder { html } => format!("{}{html}</div>", open(node, " field--page-builder")),
+        Prepared::PageBuilder { html } => {
+            format!("{}{html}</div>", open(node, " field--page-builder"))
+        }
         _ => String::new(),
     }
 }
@@ -900,8 +932,10 @@ mod tests {
             .filter_map(|n| n.strip_suffix(".look.toml").map(str::to_string))
             .collect();
         on_disk.sort();
-        let mut compiled: Vec<String> =
-            KERNEL_LOOK_FILES.iter().map(|(n, _)| (*n).to_string()).collect();
+        let mut compiled: Vec<String> = KERNEL_LOOK_FILES
+            .iter()
+            .map(|(n, _)| (*n).to_string())
+            .collect();
         compiled.sort();
         assert_eq!(on_disk, compiled);
     }
@@ -924,25 +958,53 @@ mod tests {
     fn a_declaration_is_read_strictly() {
         let source = |files: &[(&str, &str)]| LookSource {
             origin: "test".into(),
-            files: files.iter().map(|(a, b)| ((*a).into(), (*b).into())).collect(),
+            files: files
+                .iter()
+                .map(|(a, b)| ((*a).into(), (*b).into()))
+                .collect(),
         };
         let ok = "label = \"A\"\naccepts = [\"text\"]\n";
         let (looks, errors) = load(&[source(&[("a.look.toml", ok)])]);
         assert_eq!((looks.len(), errors.len()), (1, 0));
         for (file, text, wanted) in [
-            ("b.look.toml", "label = \"B\"\naccepts = [\"text\"]\ncolour = 1\n", "unknown field"),
-            ("c.look.toml", "label = \"C\"\naccepts = [\"picture\"]\n", "unknown field type"),
-            ("d.look.toml", "label = \"D\"\naccepts = [\"text\"]\nbehaviour = \"confetti\"\n", "unknown variant"),
-            ("e.look.toml", "label = \"E\"\naccepts = [\"text\"]\n[[settings]]\nname = \"n\"\ntype = \"integer\"\nmin = 5\ndefault = 1\n", "n"),
+            (
+                "b.look.toml",
+                "label = \"B\"\naccepts = [\"text\"]\ncolour = 1\n",
+                "unknown field",
+            ),
+            (
+                "c.look.toml",
+                "label = \"C\"\naccepts = [\"picture\"]\n",
+                "unknown field type",
+            ),
+            (
+                "d.look.toml",
+                "label = \"D\"\naccepts = [\"text\"]\nbehaviour = \"confetti\"\n",
+                "unknown variant",
+            ),
+            (
+                "e.look.toml",
+                "label = \"E\"\naccepts = [\"text\"]\n[[settings]]\nname = \"n\"\ntype = \"integer\"\nmin = 5\ndefault = 1\n",
+                "n",
+            ),
         ] {
             let (looks, errors) = load(&[source(&[(file, text)])]);
             assert!(looks.is_empty(), "{file}");
             assert!(errors[0].contains(wanted), "{file}: {errors:?}");
         }
         // One name twice: both disabled, both named.
-        let (looks, errors) = load(&[source(&[("a.look.toml", ok)]), LookSource { origin: "other".into(), files: vec![("a.look.toml".into(), ok.into())] }]);
+        let (looks, errors) = load(&[
+            source(&[("a.look.toml", ok)]),
+            LookSource {
+                origin: "other".into(),
+                files: vec![("a.look.toml".into(), ok.into())],
+            },
+        ]);
         assert!(looks.is_empty());
-        assert!(errors[0].contains("test: a.look.toml") && errors[0].contains("other: a.look.toml"), "{errors:?}");
+        assert!(
+            errors[0].contains("test: a.look.toml") && errors[0].contains("other: a.look.toml"),
+            "{errors:?}"
+        );
     }
 
     #[test]

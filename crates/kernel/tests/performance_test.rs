@@ -1380,7 +1380,10 @@ fn a_lens_listing_costs_the_same_at_5_and_20_rows() {
         // listing 5 cold, warm; listing 20 cold, warm; feed 5 cold, warm; feed 20 cold, warm.
         for (i, visit) in visits.iter().enumerate() {
             let (marker, want) = if i < 4 {
-                ("<article class=\"lens lens--summary", if i < 2 { 5 } else { 20 })
+                (
+                    "<article class=\"lens lens--summary",
+                    if i < 2 { 5 } else { 20 },
+                )
             } else {
                 ("<item>", if i < 6 { 5 } else { 20 })
             };

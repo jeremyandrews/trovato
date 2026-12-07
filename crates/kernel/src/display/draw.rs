@@ -131,7 +131,10 @@ pub fn template_look(field: &FieldNode, tera: &tera::Tera) -> String {
             }),
         );
         match tera.render(look.template(), &context) {
-            Ok(html) => Some(html.trim().to_string()),
+            // Tera's escaper writes `/` as `&#x2F;`, which HTML reads as
+            // `/`; a slash needs no escape, so links print as they read. A
+            // stored `&#x2F;` was escaped to `&amp;#x2F;` and is untouched.
+            Ok(html) => Some(html.trim().replace("&#x2F;", "/")),
             Err(e) => {
                 tracing::warn!(look = %field.look, field = %field.field, error = ?e, "look template failed; value left out");
                 None
@@ -144,7 +147,10 @@ pub fn template_look(field: &FieldNode, tera: &tera::Tera) -> String {
             .filter_map(|v| render(std::slice::from_ref(v)))
             .filter(|h| !h.is_empty())
             .collect(),
-        ValuesMode::All => render(values).into_iter().filter(|h| !h.is_empty()).collect(),
+        ValuesMode::All => render(values)
+            .into_iter()
+            .filter(|h| !h.is_empty())
+            .collect(),
     };
     if items.is_empty() {
         return String::new();
@@ -161,7 +167,11 @@ pub fn template_look(field: &FieldNode, tera: &tera::Tera) -> String {
     format!(
         "{}{}{}</div>",
         super::looks::open(field, &format!(" field--look-{}", escape(&field.look))),
-        super::looks::label(field, &crate::i18n::data_html(&field.label), label_separator),
+        super::looks::label(
+            field,
+            &crate::i18n::data_html(&field.label),
+            label_separator
+        ),
         super::looks::join(field, &items, separator)
     )
 }

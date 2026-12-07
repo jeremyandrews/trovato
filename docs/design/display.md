@@ -611,6 +611,22 @@ The catalogue above shipped as written, with these paths and differences:
   identical; the field setting is still read for one release.
 - **Images** draw the original file (or the named image style) until image
   sets (B478h); `image_set` is declared and not read yet.
+- **Alt text.** An image whose file has no alt text is decorative
+  (`alt=""`), unless it is the only content of a link (`link` set to
+  `item`, `file` or `lightbox`), when the item's title names the link.
+- **Links.** `link_url` and `link_button`, opening a new tab, say so to
+  screen readers (`opens in a new tab`, translated). The default `link`
+  look does too once any of its settings departs from the defaults; with
+  none set it is drawn exactly as `full` drew it before, without the hint,
+  so `full` stays byte identical.
+- **Teasers draw only what they name.** Stored values no field declares are
+  appended to the generated `full` lens only; a teaser lens never draws
+  them. A summary entry whose body the item lacks or the viewer may not
+  see is drawn from its `summary_field` instead. Within one listing, a row
+  storing its text as `body` and another as `field_body` both show it.
+- **Category labels in lists** (`category_*` looks, `sections`) come from
+  one batched load that honours the tenant and owned vocabulary rules
+  (`listing::load_terms`).
 
 ---
 

@@ -95,7 +95,8 @@ fn search_uri(query: &str) -> String {
 
 /// How many results the page lists.
 fn result_count(html: &str) -> usize {
-    html.matches("<article class=\"lens lens--search_result").count()
+    html.matches("<article class=\"lens lens--search_result")
+        .count()
 }
 
 /// The reproduction: `&`, markup, quotes, an apostrophe and non-ASCII letters

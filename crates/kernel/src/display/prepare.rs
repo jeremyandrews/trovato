@@ -19,17 +19,26 @@ use crate::content::field_value::form_values;
 
 /// A setting's text, `fallback` when unset.
 fn text_setting<'a>(settings: &'a Map<String, Value>, key: &str, fallback: &'a str) -> &'a str {
-    settings.get(key).and_then(Value::as_str).unwrap_or(fallback)
+    settings
+        .get(key)
+        .and_then(Value::as_str)
+        .unwrap_or(fallback)
 }
 
 /// A setting's whole number, `fallback` when unset.
 fn int_setting(settings: &Map<String, Value>, key: &str, fallback: i64) -> i64 {
-    settings.get(key).and_then(Value::as_i64).unwrap_or(fallback)
+    settings
+        .get(key)
+        .and_then(Value::as_i64)
+        .unwrap_or(fallback)
 }
 
 /// A setting's flag, `fallback` when unset.
 fn bool_setting(settings: &Map<String, Value>, key: &str, fallback: bool) -> bool {
-    settings.get(key).and_then(Value::as_bool).unwrap_or(fallback)
+    settings
+        .get(key)
+        .and_then(Value::as_bool)
+        .unwrap_or(fallback)
 }
 
 /// The address of `item`: its alias when the listing resolved one, else
@@ -98,7 +107,11 @@ fn trim_settings(settings: &Map<String, Value>) -> (usize, Unit, String) {
 
 /// The stored value of another field of the item a look reads (a summary,
 /// a range's end, a caption): only when the viewer may see that field.
-fn sibling<'a>(input: &'a DisplayInput<'_>, settings: &Map<String, Value>, key: &str) -> Option<&'a Value> {
+fn sibling<'a>(
+    input: &'a DisplayInput<'_>,
+    settings: &Map<String, Value>,
+    key: &str,
+) -> Option<&'a Value> {
     let name = settings.get(key).and_then(Value::as_str)?;
     if !input.visibility.allows(name) {
         return None;
@@ -122,17 +135,27 @@ fn images(input: &DisplayInput<'_>, values: &[Value], settings: &Map<String, Val
         })
         .map(|file| {
             let url = file.get("url").and_then(Value::as_str).unwrap_or_default();
-            let alt = file
-                .get("alt")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|a| !a.is_empty())
-                .map_or_else(|| input.item.title.clone(), str::to_string);
             let href = match link {
                 "item" if !item_href.is_empty() => Value::String(item_href.clone()),
                 "file" | "lightbox" => Value::String(url.to_string()),
                 _ => Value::Null,
             };
+            // A file without alt text is decorative (`alt=""`), except when
+            // the image is a link's only content: the link then needs a
+            // name, and the item's title is the best one there is.
+            let alt = file
+                .get("alt")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|a| !a.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| {
+                    if href.is_null() {
+                        String::new()
+                    } else {
+                        input.item.title.clone()
+                    }
+                });
             json!({
                 "url": url,
                 "alt": alt,
@@ -158,7 +181,9 @@ pub fn prepare(
     let locale = input.locale;
     let item = input.item;
     let support = input.support;
-    let each = |f: &dyn Fn(&Value) -> Option<Value>| -> Vec<Value> { values.iter().filter_map(f).collect() };
+    let each = |f: &dyn Fn(&Value) -> Option<Value>| -> Vec<Value> {
+        values.iter().filter_map(f).collect()
+    };
     let out: Vec<Value> = match look {
         "text_trimmed" => {
             let (length, unit, ellipsis) = trim_settings(settings);
@@ -469,10 +494,17 @@ pub fn pseudo_value(item: &ItemData, name: &str) -> Option<Value> {
         "created" => item.meta.created.map(Value::from),
         "changed" => item.meta.changed.map(Value::from),
         "type" => Some(Value::String(
-            item.meta.type_label.clone().unwrap_or_else(|| item.item_type.clone()),
+            item.meta
+                .type_label
+                .clone()
+                .unwrap_or_else(|| item.item_type.clone()),
         )),
         // Drawn from the item itself by their own looks.
-        "author" => item.meta.author.as_ref().map(|a| Value::String(a.name.clone())),
+        "author" => item
+            .meta
+            .author
+            .as_ref()
+            .map(|a| Value::String(a.name.clone())),
         "read_more" | "excerpt" => Some(Value::Bool(true)),
         _ => None,
     }

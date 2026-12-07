@@ -19,7 +19,9 @@ use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode};
 use common::{TestApp, run_test, shared_app};
 use tower::ServiceExt;
-use trovato_kernel::gather::types::{GatherQuery, QueryDefinition, QueryDisplay, QuerySort, SortDirection};
+use trovato_kernel::gather::types::{
+    GatherQuery, QueryDefinition, QueryDisplay, QuerySort, SortDirection,
+};
 use trovato_kernel::models::CreateItem;
 use trovato_kernel::models::stage::LIVE_STAGE_ID;
 use trovato_kernel::routes::feed::build_feed_router;
@@ -156,7 +158,10 @@ async fn seed_post(app: &TestApp) -> Uuid {
 
 fn feed_query(path: &str, full_content: bool) -> GatherQuery {
     GatherQuery {
-        query_id: format!("teaser_feed_{}", if full_content { "full" } else { "summary" }),
+        query_id: format!(
+            "teaser_feed_{}",
+            if full_content { "full" } else { "summary" }
+        ),
         label: "Teaser feed".to_string(),
         description: Some("The teaser test's feed".to_string()),
         definition: QueryDefinition {
@@ -243,10 +248,7 @@ async fn get(app: &TestApp, path: &str) -> String {
 /// its matching end tag.
 fn fragment(html: &str, needle: &str, starts: &[&str]) -> Option<String> {
     let at = html.find(needle)?;
-    let start = starts
-        .iter()
-        .filter_map(|s| html[..at].rfind(s))
-        .max()?;
+    let start = starts.iter().filter_map(|s| html[..at].rfind(s)).max()?;
     let name: String = html[start + 1..]
         .chars()
         .take_while(char::is_ascii_alphanumeric)
@@ -320,7 +322,10 @@ fn says(html: &str) -> Says {
         .unwrap()
         .replace_all(html, " ")
         .to_string();
-    let text = decode(&text).split_whitespace().collect::<Vec<_>>().join(" ");
+    let text = decode(&text)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
     Says {
         text,
         links,
@@ -365,16 +370,32 @@ fn whole_words(text: &str) -> String {
 fn assert_same(surface: &str, before: &str, now: &str, summary: Option<&str>, extra: &[&str]) {
     let (b, n) = (says(before), says(now));
     for link in &b.links {
-        assert!(n.links.contains(link), "{surface}: link {link} lost\nbefore: {before}\nnow: {now}");
+        assert!(
+            n.links.contains(link),
+            "{surface}: link {link} lost\nbefore: {before}\nnow: {now}"
+        );
     }
     for date in &b.dates {
-        assert!(n.dates.contains(date), "{surface}: date {date} lost\nbefore: {before}\nnow: {now}");
+        assert!(
+            n.dates.contains(date),
+            "{surface}: date {date} lost\nbefore: {before}\nnow: {now}"
+        );
     }
-    assert_eq!(b.images, n.images, "{surface}: images\nbefore: {before}\nnow: {now}");
-    assert!(n.text.contains(&format!("The harbour {TERM}")), "{surface}: title\n{now}");
+    assert_eq!(
+        b.images, n.images,
+        "{surface}: images\nbefore: {before}\nnow: {now}"
+    );
+    assert!(
+        n.text.contains(&format!("The harbour {TERM}")),
+        "{surface}: title\n{now}"
+    );
     if let Some(summary) = summary {
         let words = whole_words(summary);
-        assert!(n.text.contains(&words), "{surface}: summary lost\nwanted: {words}\nnow: {}", n.text);
+        assert!(
+            n.text.contains(&words),
+            "{surface}: summary lost\nwanted: {words}\nnow: {}",
+            n.text
+        );
     }
     for text in extra {
         assert!(n.text.contains(text), "{surface}: {text}\n{}", n.text);
@@ -432,10 +453,19 @@ fn every_teaser_says_what_it_said_before_lenses() {
         let summary = says(&before).text;
         let summary = between(&summary, "2030", "Read more").to_string();
         let summary = summary.split_once(' ').map_or("", |(_, s)| s);
-        assert_same("blog listing", &before, &blog, Some(summary), &["Read more"]);
+        assert_same(
+            "blog listing",
+            &before,
+            &blog,
+            Some(summary),
+            &["Read more"],
+        );
 
         // RSS and Atom, the summary feed and the full content one.
-        for (full, path) in [(false, "/teaser-test/summary.xml"), (true, "/teaser-test/full.xml")] {
+        for (full, path) in [
+            (false, "/teaser-test/summary.xml"),
+            (true, "/teaser-test/full.xml"),
+        ] {
             let xml = fetch_feed(app, &feed_query(path, full), path).await;
             let rss = fragment(&xml, &title, &["<item>"])
                 .unwrap_or_else(|| panic!("the post is not in the feed:\n{xml}"));
@@ -457,7 +487,10 @@ fn every_teaser_says_what_it_said_before_lenses() {
             );
             if full {
                 let content = tag(&rss, "content:encoded").expect("full content");
-                assert!(content.contains("A second paragraph that no teaser reaches."), "{content}");
+                assert!(
+                    content.contains("A second paragraph that no teaser reaches."),
+                    "{content}"
+                );
                 assert!(content.contains("<strong>quiet</strong>"), "{content}");
             } else {
                 assert!(tag(&rss, "content:encoded").is_none(), "{rss}");

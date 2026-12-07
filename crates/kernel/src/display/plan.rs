@@ -18,8 +18,8 @@ use trovato_sdk::types::{FieldDefinition, FieldType};
 use uuid::Uuid;
 
 use super::lens::{LabelPosition, LensField, ResolvedLens};
-use super::prepare::{self, values_of};
 use super::looks;
+use super::prepare::{self, values_of};
 use super::tree::{
     DisplayTree, FieldNode, GroupNode, LensNode, LinkValue, Part, Prepared, RegionNode, Section,
     Target, TelephoneValue,
@@ -306,10 +306,20 @@ fn collect_behaviours(
             out.insert(behaviour);
         }
         if let Prepared::Values { values } = &field.values {
-            if values.iter().any(|v| v.get("full").is_some_and(|f| !f.is_null())) {
+            if values
+                .iter()
+                .any(|v| v.get("full").is_some_and(|f| !f.is_null()))
+            {
                 out.insert(Behaviour::ShowMore);
             }
-            if values.iter().any(|v| v.get("lightbox").and_then(Value::as_bool) == Some(true)) {
+            // A carousel or gallery holds its images in one value.
+            let lightbox = |v: &Value| v.get("lightbox").and_then(Value::as_bool) == Some(true);
+            if values.iter().any(|v| {
+                lightbox(v)
+                    || v.get("images")
+                        .and_then(Value::as_array)
+                        .is_some_and(|images| images.iter().any(lightbox))
+            }) {
                 out.insert(Behaviour::Lightbox);
             }
         }
@@ -354,21 +364,54 @@ pub fn is_text_format_key(definitions: &[FieldDefinition], key: &str) -> bool {
     })
 }
 
+/// A summary entry (`text_summary_or_trimmed` naming a `summary_field`)
+/// whose own field the item does not hold or the viewer may not see, moved
+/// onto that summary field, so the summary still shows.
+fn summary_fallback(input: &DisplayInput<'_>, entry: &LensField) -> Option<LensField> {
+    if entry.look.as_deref() != Some("text_summary_or_trimmed") {
+        return None;
+    }
+    let summary = entry
+        .settings
+        .get("summary_field")
+        .and_then(Value::as_str)?;
+    let own_shown = input.visibility.allows(&entry.field)
+        && input
+            .item
+            .fields
+            .get(&entry.field)
+            .is_some_and(|v| !v.is_null());
+    if own_shown {
+        return None;
+    }
+    let mut moved = entry.clone();
+    moved.field = summary.to_string();
+    moved.settings.remove("summary_field");
+    Some(moved)
+}
+
 /// The lens node for `input.item`.
 fn plan_lens(input: &DisplayInput<'_>) -> LensNode {
     let item = input.item;
     let config = &input.lens.config;
     let definitions = &item.definitions;
 
-    // The entries drawn, in order: the configuration's, and for a generated
-    // default the stored values no field declares, in key order, after them.
+    // The entries drawn, in order: the configuration's, and for the generated
+    // default of `full` the stored values no field declares, in key order,
+    // after them. A teaser lens draws only what it names.
     let mut entries: Vec<LensField> = config.fields.clone();
     if input.lens.generated
+        && input.lens.lens == super::lens::FULL
         && let Some(fields) = item.fields.as_object()
     {
         for name in fields.keys() {
             if !definitions.iter().any(|d| &d.field_name == name) {
-                entries.push(LensField::new(name, None, Map::new(), LabelPosition::Inline));
+                entries.push(LensField::new(
+                    name,
+                    None,
+                    Map::new(),
+                    LabelPosition::Inline,
+                ));
             }
         }
     }
@@ -385,6 +428,14 @@ fn plan_lens(input: &DisplayInput<'_>) -> LensNode {
     let mut group_at: HashMap<String, (usize, usize)> = HashMap::new();
 
     for entry in &entries {
+        let fallback;
+        let entry = match summary_fallback(input, entry) {
+            Some(f) => {
+                fallback = f;
+                &fallback
+            }
+            None => entry,
+        };
         let pseudo = super::lens::pseudo_type(&entry.field, definitions);
         // A field the viewer may not see is not in the tree; a pseudo field
         // is the item's own (its title, dates, author), not a field.
@@ -517,8 +568,8 @@ fn plan_field(
             .setting("heading_level")
             .is_some_and(|s| matches!(s.kind, crate::settings_schema::FieldKind::HeadingLevel))
     {
-        let context = input.context.heading_level.max(1)
-            + u8::try_from(input.path.depth()).unwrap_or(5);
+        let context =
+            input.context.heading_level.max(1) + u8::try_from(input.path.depth()).unwrap_or(5);
         settings.insert(
             "heading_level".into(),
             Value::from(resolve_heading_level(level, context)),
@@ -538,10 +589,9 @@ fn plan_field(
         .or_else(|| entry.label_text.clone())
         .unwrap_or_else(|| match pseudo {
             Some(_) => prepare::pseudo_label(&entry.field),
-            None => crate::content::revision_compare::field_label(
-                &input.item.definitions,
-                &entry.field,
-            ),
+            None => {
+                crate::content::revision_compare::field_label(&input.item.definitions, &entry.field)
+            }
         });
     // The field's `values` setting: which of several values are shown.
     let cut;
@@ -557,9 +607,17 @@ fn plan_field(
     } else {
         value
     };
-    let values = match prepare::prepare(input, &look_name, &settings, definition, &values_of(value)) {
+    let values = match prepare::prepare(input, &look_name, &settings, definition, &values_of(value))
+    {
         Some(prepared) => prepared,
-        None => prepare(input, &look_name, &settings, &entry.field, definition, value),
+        None => prepare(
+            input,
+            &look_name,
+            &settings,
+            &entry.field,
+            definition,
+            value,
+        ),
     };
     Some(FieldNode {
         field: entry.field.clone(),

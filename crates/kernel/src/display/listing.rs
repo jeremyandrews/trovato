@@ -22,8 +22,8 @@ use uuid::Uuid;
 use super::behaviour::Behaviour;
 use super::lens::{self, ResolvedLens};
 use super::plan::{
-    Context, DisplayInput, FieldVisibility, ItemData, ItemMeta, Support, Term, TraversalPath,
-    TrailStep,
+    Context, DisplayInput, FieldVisibility, ItemData, ItemMeta, Support, Term, TrailStep,
+    TraversalPath,
 };
 use super::tree::DisplayTree;
 use super::{draw, load, plan, store};
@@ -72,7 +72,9 @@ impl Row {
                 row.as_object()
                     .into_iter()
                     .flatten()
-                    .filter(|(k, _)| k.starts_with("field_"))
+                    .filter(|(k, _)| {
+                        k.starts_with("field_") || matches!(k.as_str(), "summary" | "body")
+                    })
                     .map(|(k, v)| (k.clone(), v.clone()))
                     .collect(),
             ),
@@ -91,7 +93,10 @@ impl Row {
             .filter_map(Value::as_array)
             .flatten()
             .filter_map(|f| {
-                let id = f.get("id").and_then(Value::as_str).and_then(|s| Uuid::parse_str(s).ok())?;
+                let id = f
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .and_then(|s| Uuid::parse_str(s).ok())?;
                 Some((id, f.clone()))
             })
             .collect();
@@ -156,10 +161,20 @@ impl<'a> Options<'a> {
 }
 
 /// The looks that draw an image.
-const IMAGE_LOOKS: &[&str] = &["image", "image_background", "image_url", "image_carousel", "image_gallery"];
+const IMAGE_LOOKS: &[&str] = &[
+    "image",
+    "image_background",
+    "image_url",
+    "image_carousel",
+    "image_gallery",
+];
 
 /// `resolved` under the theme's list image rule.
-fn with_image_rule(mut resolved: ResolvedLens, image: Option<bool>, definitions: &[FieldDefinition]) -> ResolvedLens {
+fn with_image_rule(
+    mut resolved: ResolvedLens,
+    image: Option<bool>,
+    definitions: &[FieldDefinition],
+) -> ResolvedLens {
     if !resolved.generated {
         return resolved;
     }
@@ -235,7 +250,12 @@ const FILE_LOOKS: &[&str] = &[
 ];
 
 /// The looks that show category terms.
-const CATEGORY_LOOKS: &[&str] = &["category_label", "category_link", "category_chip", "category_trail"];
+const CATEGORY_LOOKS: &[&str] = &[
+    "category_label",
+    "category_link",
+    "category_chip",
+    "category_trail",
+];
 
 /// The type's field definitions as a listing draws them: its own, and, when
 /// it declares no body but a row stores one under a body name (BL-21: a
@@ -262,9 +282,37 @@ fn definitions_for(state: &AppState, item_type: &str, rows: &[&Row]) -> Vec<Fiel
             .iter()
             .find(|name| rows.iter().any(|r| r.fields.get(**name).is_some()))
     {
-        definitions.push(FieldDefinition::new(*name, FieldType::Text { max_length: None }).label("Summary"));
+        definitions.push(
+            FieldDefinition::new(*name, FieldType::Text { max_length: None }).label("Summary"),
+        );
     }
     definitions
+}
+
+/// A row storing its body or summary under another of the conventional
+/// names than the one its type's definitions read (one item `field_body`,
+/// another `body`, a type declaring neither): the value copied to the name
+/// read, so every row of the type shows its text.
+fn alias_conventional_fields(row: &mut Row, definitions: &[FieldDefinition]) {
+    let read = [
+        (lens::body_field(definitions), lens::BODY_FIELD_NAMES),
+        (lens::summary_field(definitions), lens::SUMMARY_FIELD_NAMES),
+    ];
+    for (field, names) in read {
+        let Some(field) = field else { continue };
+        let Some(fields) = row.fields.as_object_mut() else {
+            return;
+        };
+        if !names.contains(&field.field_name.as_str()) || fields.contains_key(&field.field_name) {
+            continue;
+        }
+        let other = names.iter().find(|name| {
+            fields.contains_key(**name) && !definitions.iter().any(|d| d.field_name == **name)
+        });
+        if let Some(value) = other.and_then(|name| fields.get(*name).cloned()) {
+            fields.insert(field.field_name.clone(), value);
+        }
+    }
 }
 
 /// Draw `rows` through `options.lens` for `viewer`: the supporting data in
@@ -272,7 +320,7 @@ fn definitions_for(state: &AppState, item_type: &str, rows: &[&Row]) -> Vec<Fiel
 pub async fn render(
     state: &AppState,
     viewer: &UserContext,
-    rows: Vec<Row>,
+    mut rows: Vec<Row>,
     options: Options<'_>,
 ) -> Listing {
     if rows.is_empty() {
@@ -281,7 +329,11 @@ pub async fn render(
     // Each type's definitions and lens, once.
     let mut by_type: HashMap<String, (Vec<FieldDefinition>, ResolvedLens, Option<String>)> =
         HashMap::new();
-    for item_type in rows.iter().map(|r| r.item_type.clone()).collect::<BTreeSet<_>>() {
+    for item_type in rows
+        .iter()
+        .map(|r| r.item_type.clone())
+        .collect::<BTreeSet<_>>()
+    {
         let of_type: Vec<&Row> = rows.iter().filter(|r| r.item_type == item_type).collect();
         let definitions = definitions_for(state, &item_type, &of_type);
         let resolved = with_image_rule(
@@ -289,8 +341,16 @@ pub async fn render(
             options.image,
             &definitions,
         );
-        let label = state.content_types().get(&item_type).map(|ct| ct.label.clone());
+        let label = state
+            .content_types()
+            .get(&item_type)
+            .map(|ct| ct.label.clone());
         by_type.insert(item_type, (definitions, resolved, label));
+    }
+    for row in &mut rows {
+        if let Some((definitions, _, _)) = by_type.get(&row.item_type) {
+            alias_conventional_fields(row, definitions);
+        }
     }
 
     // What the lenses in use draw, across every row.
@@ -304,7 +364,9 @@ pub async fn render(
         let Some((definitions, resolved, _)) = by_type.get(&row.item_type) else {
             continue;
         };
-        support.files.extend(row.files.iter().map(|(k, v)| (*k, v.clone())));
+        support
+            .files
+            .extend(row.files.iter().map(|(k, v)| (*k, v.clone())));
         for (name, look) in load::walked(resolved, &row.fields, definitions) {
             let Some(look) = look else { continue };
             let value = row.fields.get(&name);
@@ -356,7 +418,7 @@ pub async fn render(
 
     // Category terms, their pages, and the hierarchy for a trail.
     if !term_ids.is_empty() {
-        support.terms = load_terms(state, &term_ids, trail, options).await;
+        support.terms = load_terms(state, viewer, &term_ids, trail).await;
     }
 
     // Link aliases, one query.
@@ -483,89 +545,88 @@ fn render_row(tera: &tera::Tera, tree: &DisplayTree, item: &ItemData) -> String 
     }
 }
 
-/// The category terms `ids` name: labels in one query, their pages through
-/// the gather routes that map their categories, and, for a trail, their
-/// ancestors in one recursive query.
-async fn load_terms(
+/// The category terms `ids` name that `viewer` may read: through the tag
+/// model (tenant scoped), each category through the owned vocabulary read
+/// rule (B189) once, their pages through the gather routes that map their
+/// categories and, for a trail, their ancestors in one recursive query. The
+/// rule and the queries are the item page's (`ItemService::referenced_tags`).
+/// An id that names no readable term is absent.
+pub(crate) async fn load_terms(
     state: &AppState,
+    viewer: &UserContext,
     ids: &[Uuid],
     trail: bool,
-    options: Options<'_>,
 ) -> HashMap<Uuid, Term> {
     let unique: Vec<Uuid> = {
         let mut seen = HashSet::new();
         ids.iter().copied().filter(|id| seen.insert(*id)).collect()
     };
-    // Every term and, for a trail, every ancestor: (term, ancestor, depth).
-    let ancestry: Vec<(Uuid, Uuid, i32)> = if trail {
-        sqlx::query_as(
-            "WITH RECURSIVE up(term, tag, depth) AS ( \
-                 SELECT id, id, 0 FROM category_tag WHERE id = ANY($1) \
-               UNION ALL \
-                 SELECT up.term, h.parent_id, up.depth + 1 \
-                 FROM up JOIN category_tag_hierarchy h ON h.tag_id = up.tag \
-                 WHERE h.parent_id IS NOT NULL AND up.depth < 20 \
-             ) SELECT term, tag, depth FROM up",
-        )
-        .bind(&unique)
-        .fetch_all(state.db())
-        .await
-        .unwrap_or_else(|e| {
-            tracing::warn!(error = %e, "failed to read category hierarchy");
-            Vec::new()
-        })
-    } else {
-        unique.iter().map(|id| (*id, *id, 0)).collect()
+    let tags = match crate::models::Tag::find_by_ids(state.db(), &unique).await {
+        Ok(tags) => tags,
+        Err(e) => {
+            tracing::warn!(error = %e, "failed to read category terms");
+            return HashMap::new();
+        }
     };
-    let all: Vec<Uuid> = {
-        let mut seen = HashSet::new();
-        ancestry
-            .iter()
-            .map(|(_, tag, _)| *tag)
-            .filter(|id| seen.insert(*id))
-            .collect()
-    };
-    let labels: HashMap<Uuid, String> =
-        match sqlx::query_as::<_, (Uuid, String)>("SELECT id, label FROM category_tag WHERE id = ANY($1)")
-            .bind(&all)
-            .fetch_all(state.db())
+    let mut readable: HashMap<String, bool> = HashMap::new();
+    for category in tags.iter().map(|t| t.category_id.clone()) {
+        if readable.contains_key(&category) {
+            continue;
+        }
+        let may = crate::content::owned_vocabulary::visible_category(state, viewer, &category)
             .await
-        {
-            Ok(rows) => rows.into_iter().collect(),
-            Err(e) => {
-                tracing::warn!(error = %e, "failed to read category terms");
+            .ok()
+            .flatten()
+            .is_some();
+        readable.insert(category, may);
+    }
+    let tags: Vec<crate::models::Tag> = tags
+        .into_iter()
+        .filter(|t| readable.get(&t.category_id).copied().unwrap_or(false))
+        .collect();
+    let ancestors = if trail {
+        let found: Vec<Uuid> = tags.iter().map(|t| t.id).collect();
+        crate::models::Tag::get_ancestors_of(state.db(), &found)
+            .await
+            .unwrap_or_else(|e| {
+                tracing::warn!(error = %e, "failed to read category hierarchy");
                 HashMap::new()
-            }
-        };
-    let urls = state
-        .gather()
-        .term_urls(&all, options.stage_ids, options.language)
-        .await;
-    unique
-        .iter()
-        .filter_map(|id| {
-            let label = labels.get(id)?.clone();
-            let mut steps: Vec<&(Uuid, Uuid, i32)> =
-                ancestry.iter().filter(|(term, _, _)| term == id).collect();
+            })
+    } else {
+        HashMap::new()
+    };
+    let gather = state.gather();
+    let url = |tag: &crate::models::Tag| {
+        tag.slug
+            .as_deref()
+            .and_then(|slug| gather.tag_url(&tag.category_id, slug))
+    };
+    tags.iter()
+        .map(|tag| {
             // Root first: the deepest ancestor, down to the term itself.
-            steps.sort_by(|a, b| b.2.cmp(&a.2));
-            let trail = steps
+            let mut above: Vec<&crate::models::TagWithDepth> = ancestors
+                .get(&tag.id)
+                .map(|list| list.iter().collect())
+                .unwrap_or_default();
+            above.sort_by(|a, b| b.depth.cmp(&a.depth));
+            let trail = above
                 .iter()
-                .filter_map(|(_, tag, _)| {
-                    Some(TrailStep {
-                        label: labels.get(tag)?.clone(),
-                        url: urls.get(tag).cloned(),
-                    })
+                .map(|a| &a.tag)
+                .filter(|a| readable.get(&a.category_id).copied().unwrap_or(false))
+                .chain(std::iter::once(tag))
+                .map(|t| TrailStep {
+                    label: t.label.clone(),
+                    url: url(t),
                 })
                 .collect();
-            Some((
-                *id,
+            (
+                tag.id,
                 Term {
-                    label,
-                    url: urls.get(id).cloned(),
+                    label: tag.label.clone(),
+                    url: url(tag),
                     trail,
                 },
-            ))
+            )
         })
         .collect()
 }

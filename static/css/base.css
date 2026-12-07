@@ -1439,11 +1439,14 @@ form select:focus {
     object-fit: cover;
 }
 
-.lens--hero .lens-region--body {
+.lens--hero .lens-region--header,
+.lens--hero .lens-region--body,
+.lens--hero .lens-region--footer {
     background: rgba(0, 0, 0, 0.72);
     padding: 1.5rem;
 }
 
+.lens--hero .lens__title,
 .lens--hero .lens__title a,
 .lens--hero a {
     color: #fff;

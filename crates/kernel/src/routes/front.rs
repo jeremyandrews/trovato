@@ -406,10 +406,12 @@ async fn render_promoted_listing(
                 url: urls.get(&item.id.to_string()).cloned(),
                 created: Some(item.created),
                 changed: Some(item.changed),
-                author: authors.get(&item.author_id).map(|a| crate::display::plan::Author {
-                    name: a.name.clone(),
-                    url: a.url.clone(),
-                }),
+                author: authors
+                    .get(&item.author_id)
+                    .map(|a| crate::display::plan::Author {
+                        name: a.name.clone(),
+                        url: a.url.clone(),
+                    }),
                 type_label: None,
                 excerpt: None,
             },

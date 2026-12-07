@@ -11,7 +11,9 @@ use trovato_sdk::types::{FieldDefinition, FieldType};
 use uuid::Uuid;
 
 use super::lens::{LensConfig, ResolvedLens};
-use super::plan::{Author, Context, DisplayInput, ItemData, ItemMeta, Support, Term, TrailStep, TraversalPath};
+use super::plan::{
+    Author, Context, DisplayInput, ItemData, ItemMeta, Support, Term, TrailStep, TraversalPath,
+};
 use super::*;
 use crate::theme::ThemeEngine;
 
@@ -60,7 +62,12 @@ fn support() -> Support {
     };
     let mut support = Support::default();
     support.files = HashMap::from([
-        file(IMAGE, "image/jpeg", "harbour.jpg", json!({ "alt": "Boats at dawn", "width": 1200, "height": 800 })),
+        file(
+            IMAGE,
+            "image/jpeg",
+            "harbour.jpg",
+            json!({ "alt": "Boats at dawn", "width": 1200, "height": 800 }),
+        ),
         file(IMAGE_2, "image/png", "gulls.png", json!({})),
         file(VIDEO, "video/mp4", "tide.mp4", json!({})),
         file(CAPTIONS, "text/vtt", "tide.vtt", json!({})),
@@ -86,8 +93,14 @@ fn support() -> Support {
             label: "Boats".into(),
             url: Some("/tags/boats".into()),
             trail: vec![
-                TrailStep { label: "Harbour".into(), url: Some("/tags/harbour".into()) },
-                TrailStep { label: "Boats".into(), url: Some("/tags/boats".into()) },
+                TrailStep {
+                    label: "Harbour".into(),
+                    url: Some("/tags/harbour".into()),
+                },
+                TrailStep {
+                    label: "Boats".into(),
+                    url: Some("/tags/boats".into()),
+                },
             ],
         },
     );
@@ -170,8 +183,7 @@ fn cases() -> Vec<Case> {
     let body = "<p>The harbour at <strong>dawn</strong> is quiet.</p><p>Second paragraph.</p>";
     vec![
         // Text.
-        case("text_plain", text(), json!("Fish & <chips>"))
-            .html(&["Fish &amp; &lt;chips&gt;"]),
+        case("text_plain", text(), json!("Fish & <chips>")).html(&["Fish &amp; &lt;chips&gt;"]),
         case("text_formatted", FieldType::TextLong, long(body))
             .html(&["<strong>dawn</strong>", "Second paragraph."]),
         case("text_trimmed", text(), json!("one two three four five"))
@@ -216,8 +228,7 @@ fn cases() -> Vec<Case> {
         case("boolean_label", FieldType::Boolean, json!(true))
             .settings(json!({ "true_label": "Open", "false_label": "Closed" }))
             .html(&["Open"]),
-        case("boolean_icon", FieldType::Boolean, json!(false))
-            .html(&["No"]),
+        case("boolean_icon", FieldType::Boolean, json!(false)).html(&["No"]),
         case("boolean_if_true", FieldType::Boolean, json!(false))
             .plan(&["[]"])
             .absent(&["No", "Yes"]),
@@ -228,12 +239,15 @@ fn cases() -> Vec<Case> {
         case("date_custom", FieldType::Date, json!(1_894_708_800))
             .settings(json!({ "pattern": "DD/MM/YYYY" }))
             .html(&["15/01/2030"]),
-        case("date_relative", FieldType::Date, json!(1_894_708_800 - 3 * 86_400))
-            .settings(json!({ "granularity": "days" }))
-            .plan(&["\"count\":3", "\"unit\":\"days\""])
-            .html(&["3 days ago"]),
-        case("date_iso", FieldType::Date, json!(1_894_708_800))
-            .html(&["2030-01-15T12:00:00Z"]),
+        case(
+            "date_relative",
+            FieldType::Date,
+            json!(1_894_708_800 - 3 * 86_400),
+        )
+        .settings(json!({ "granularity": "days" }))
+        .plan(&["\"count\":3", "\"unit\":\"days\""])
+        .html(&["3 days ago"]),
+        case("date_iso", FieldType::Date, json!(1_894_708_800)).html(&["2030-01-15T12:00:00Z"]),
         case("date_range", FieldType::Date, json!(1_894_708_800))
             .settings(json!({ "end_field": "end", "preset": "medium" }))
             .sibling("end", FieldType::Date, json!(1_894_708_800 + 2 * 86_400))
@@ -242,39 +256,82 @@ fn cases() -> Vec<Case> {
             .plan(&["\"day\":15", "\"month\":\"Jan\""])
             .html(&["15", "Jan", "2030"]),
         // Contact.
-        case("contact_link", FieldType::Telephone, json!({ "value": "+41 44 123 45 67" }))
-            .html(&["href=\"tel:+41441234567\""]),
-        case("contact_link", FieldType::Email, json!("harbour@example.com"))
-            .html(&["href=\"mailto:harbour@example.com\""]),
-        case("contact_plain", FieldType::Email, json!("harbour@example.com"))
-            .html(&["harbour@example.com"])
-            .absent(&["mailto:"]),
+        case(
+            "contact_link",
+            FieldType::Telephone,
+            json!({ "value": "+41 44 123 45 67" }),
+        )
+        .html(&["href=\"tel:+41441234567\""]),
+        case(
+            "contact_link",
+            FieldType::Email,
+            json!("harbour@example.com"),
+        )
+        .html(&["href=\"mailto:harbour@example.com\""]),
+        case(
+            "contact_plain",
+            FieldType::Email,
+            json!("harbour@example.com"),
+        )
+        .html(&["harbour@example.com"])
+        .absent(&["mailto:"]),
         // Links.
-        case("link", FieldType::Link, json!({ "uri": "https://example.com/tides", "title": "Tides" }))
-            .settings(json!({ "nofollow": true, "new_tab": "always" }))
-            .html(&["href=\"https://example.com/tides\"", "nofollow", "target=\"_blank\"", "Tides"]),
-        case("link_button", FieldType::Link, json!({ "uri": "https://example.com/tides", "title": "Tides" }))
-            .html(&["href=\"https://example.com/tides\"", "Tides"]),
-        case("link_url", FieldType::Link, json!({ "uri": "https://example.com/tides", "title": "Tides" }))
-            .html(&["https://example.com/tides"])
-            .absent(&["<a "]),
-        case("link_url", FieldType::Link, json!({ "uri": "javascript:alert(1)" }))
-            .settings(json!({ "linked": true }))
-            .absent(&["href=\"javascript"]),
+        case(
+            "link",
+            FieldType::Link,
+            json!({ "uri": "https://example.com/tides", "title": "Tides" }),
+        )
+        .settings(json!({ "nofollow": true, "new_tab": "always" }))
+        .html(&[
+            "href=\"https://example.com/tides\"",
+            "nofollow",
+            "target=\"_blank\"",
+            "Tides",
+        ]),
+        case(
+            "link_button",
+            FieldType::Link,
+            json!({ "uri": "https://example.com/tides", "title": "Tides" }),
+        )
+        .html(&["href=\"https://example.com/tides\"", "Tides"]),
+        case(
+            "link_url",
+            FieldType::Link,
+            json!({ "uri": "https://example.com/tides", "title": "Tides" }),
+        )
+        .html(&["https://example.com/tides"])
+        .absent(&["<a "]),
+        case(
+            "link_url",
+            FieldType::Link,
+            json!({ "uri": "javascript:alert(1)" }),
+        )
+        .settings(json!({ "linked": true }))
+        .absent(&["href=\"javascript"]),
         // Lists.
         case("list_label", FieldType::List, json!("red")).html(&["Red"]),
-        case("list_key", FieldType::List, json!("red")).html(&["red"]).absent(&["Red"]),
+        case("list_key", FieldType::List, json!("red"))
+            .html(&["red"])
+            .absent(&["Red"]),
         case("list_chips", FieldType::List, json!(["red", "blue"]))
             .settings(json!({}))
             .html(&["Red", "Blue", "chip"]),
         // Files.
-        case("file_link", FieldType::File, json!(PDF)).html(&["href=\"/files/chart.pdf\"", "chart.pdf"]),
+        case("file_link", FieldType::File, json!(PDF))
+            .html(&["href=\"/files/chart.pdf\"", "chart.pdf"]),
         case("file_table", FieldType::File, json!([PDF, IMAGE]))
             .plan(&["2.0 KB"])
             .html(&["<table", "chart.pdf", "harbour.jpg", "application/pdf"]),
         case("media_player", FieldType::File, json!([VIDEO, CAPTIONS]))
             .settings(json!({ "autoplay": true, "muted": true }))
-            .html(&["<video", "src=\"/files/tide.mp4\"", "<track", "/files/tide.vtt", "muted", "autoplay"]),
+            .html(&[
+                "<video",
+                "src=\"/files/tide.mp4\"",
+                "<track",
+                "/files/tide.vtt",
+                "muted",
+                "autoplay",
+            ]),
         case("image", FieldType::File, json!(IMAGE))
             .settings(json!({ "link": "lightbox", "loading": "eager" }))
             .html(&[
@@ -287,33 +344,80 @@ fn cases() -> Vec<Case> {
         case("image", FieldType::File, json!(IMAGE_2))
             .settings(json!({ "caption_field": "c" }))
             .sibling("c", text(), json!("Gulls & <em>terns</em>"))
-            .html(&["alt=\"Item ", "<figcaption>Gulls &amp; terns</figcaption>"]),
-        case("image", FieldType::File, json!(PDF)).plan(&["[]"]).absent(&["<img"]),
-        case("image_background", FieldType::File, json!(IMAGE))
-            .html(&["alt=\"\"", "Boats at dawn", "fetchpriority=\"high\""]),
-        case("image_url", FieldType::File, json!(IMAGE)).html(&["/files/harbour.jpg"]).absent(&["<img"]),
-        case("image_carousel", FieldType::File, json!([IMAGE, IMAGE_2]))
-            .html(&["data-behaviour=\"carousel\"", "harbour.jpg", "gulls.png"]),
-        case("image_gallery", FieldType::File, json!([IMAGE, IMAGE_2]))
-            .html(&["data-behaviour=\"lightbox\"", "harbour.jpg", "gulls.png"]),
+            .html(&["alt=\"\"", "<figcaption>Gulls &amp; terns</figcaption>"]),
+        // Without alt text an image is decorative, unless it is a link's
+        // only content: the link is then named by the item's title.
+        case("image", FieldType::File, json!(IMAGE_2))
+            .settings(json!({ "link": "item" }))
+            .html(&["alt=\"Item "]),
+        case("image", FieldType::File, json!(PDF))
+            .plan(&["[]"])
+            .absent(&["<img"]),
+        case("image_background", FieldType::File, json!(IMAGE)).html(&[
+            "alt=\"\"",
+            "Boats at dawn",
+            "fetchpriority=\"high\"",
+        ]),
+        case("image_url", FieldType::File, json!(IMAGE))
+            .html(&["/files/harbour.jpg"])
+            .absent(&["<img"]),
+        case("image_carousel", FieldType::File, json!([IMAGE, IMAGE_2])).html(&[
+            "data-behaviour=\"carousel\"",
+            "harbour.jpg",
+            "gulls.png",
+        ]),
+        case("image_gallery", FieldType::File, json!([IMAGE, IMAGE_2])).html(&[
+            "data-behaviour=\"lightbox\"",
+            "harbour.jpg",
+            "gulls.png",
+        ]),
         // References.
-        case("reference_label", FieldType::RecordReference("page".into()), json!(TARGET))
-            .settings(json!({ "link": false }))
-            .html(&["The lighthouse"])
-            .absent(&["<a "]),
-        case("reference_id", FieldType::RecordReference("page".into()), json!(TARGET)).html(&[TARGET]),
-        case("reference_chips", FieldType::RecordReference("page".into()), json!(TARGET))
-            .html(&["href=\"/lighthouse\"", "The lighthouse", "chip"]),
+        case(
+            "reference_label",
+            FieldType::RecordReference("page".into()),
+            json!(TARGET),
+        )
+        .settings(json!({ "link": false }))
+        .html(&["The lighthouse"])
+        .absent(&["<a "]),
+        case(
+            "reference_id",
+            FieldType::RecordReference("page".into()),
+            json!(TARGET),
+        )
+        .html(&[TARGET]),
+        case(
+            "reference_chips",
+            FieldType::RecordReference("page".into()),
+            json!(TARGET),
+        )
+        .html(&["href=\"/lighthouse\"", "The lighthouse", "chip"]),
         // Categories.
-        case("category_label", FieldType::CategoryReference("tags".into()), json!(TERM))
-            .html(&["Boats"])
-            .absent(&["<a "]),
-        case("category_link", FieldType::CategoryReference("tags".into()), json!(TERM))
-            .html(&["href=\"/tags/boats\"", "Boats"]),
-        case("category_chip", FieldType::CategoryReference("tags".into()), json!(TERM))
-            .html(&["chip", "Boats"]),
-        case("category_trail", FieldType::CategoryReference("tags".into()), json!(TERM))
-            .html(&["href=\"/tags/harbour\"", "Harbour", "Boats"]),
+        case(
+            "category_label",
+            FieldType::CategoryReference("tags".into()),
+            json!(TERM),
+        )
+        .html(&["Boats"])
+        .absent(&["<a "]),
+        case(
+            "category_link",
+            FieldType::CategoryReference("tags".into()),
+            json!(TERM),
+        )
+        .html(&["href=\"/tags/boats\"", "Boats"]),
+        case(
+            "category_chip",
+            FieldType::CategoryReference("tags".into()),
+            json!(TERM),
+        )
+        .html(&["chip", "Boats"]),
+        case(
+            "category_trail",
+            FieldType::CategoryReference("tags".into()),
+            json!(TERM),
+        )
+        .html(&["href=\"/tags/harbour\"", "Harbour", "Boats"]),
         // The item's own data.
         pseudo("title", "title")
             .settings(json!({ "heading_level": 3, "link": true }))
@@ -345,14 +449,21 @@ fn run(case: &Case, theme: &ThemeEngine) -> (String, String) {
     let item = ItemData {
         id: Some(uuid(ITEM)),
         item_type: "t".into(),
-        title: if case.ty.is_none() { "The <harbour>".into() } else { "Item 0193".into() },
+        title: if case.ty.is_none() {
+            "The <harbour>".into()
+        } else {
+            "Item 0193".into()
+        },
         fields: Value::Object(fields),
         definitions,
         meta: ItemMeta {
             url: Some("/harbour".into()),
             created: Some(1_894_708_800),
             changed: Some(1_894_708_800),
-            author: Some(Author { name: "Ann".into(), url: Some("/user/ann".into()) }),
+            author: Some(Author {
+                name: "Ann".into(),
+                url: Some("/user/ann".into()),
+            }),
             type_label: Some("Post".into()),
             excerpt: Some("<mark>harbour</mark> at dawn".into()),
         },
@@ -383,7 +494,9 @@ fn run(case: &Case, theme: &ThemeEngine) -> (String, String) {
         path: TraversalPath::starting_at(item.id),
     });
     let node = tree.lens.fields().find(|f| f.field == case.field);
-    let planned = node.map(|n| serde_json::to_string(&n.values).unwrap()).unwrap_or_default();
+    let planned = node
+        .map(|n| serde_json::to_string(&n.values).unwrap())
+        .unwrap_or_default();
     draw::draw(&mut tree, theme);
     // Tera escapes `/` as `&#x2F;`, which a browser reads as `/`.
     let html = tree
@@ -419,7 +532,10 @@ fn every_look_plans_and_draws_its_value() {
         }
         // Every drawn look carries the field wrapper and its look class,
         // unless it drew nothing.
-        if !html.is_empty() && super::looks::find(case.look).is_some_and(|l| l.draw() == super::looks::Draw::Template) {
+        if !html.is_empty()
+            && super::looks::find(case.look)
+                .is_some_and(|l| l.draw() == super::looks::Draw::Template)
+        {
             let class = format!("field--look-{}", case.look);
             if !html.contains(&class) {
                 failures.push(format!("{name}: no {class}: {html}"));
@@ -445,7 +561,11 @@ fn every_look_of_the_catalogue_has_a_case() {
 #[test]
 fn the_generic_settings_apply_to_every_look() {
     let theme = engine();
-    let mut c = case("list_key", FieldType::List, json!(["red", "blue", "green", "gold"]));
+    let mut c = case(
+        "list_key",
+        FieldType::List,
+        json!(["red", "blue", "green", "gold"]),
+    );
     let draw = |c: &Case, extra: Value| {
         let mut config = json!({ "field": "f", "look": c.look, "label": "above" });
         if let (Some(config), Some(extra)) = (config.as_object_mut(), extra.as_object()) {
@@ -480,23 +600,36 @@ fn the_generic_settings_apply_to_every_look() {
             path: TraversalPath::starting_at(item.id),
         });
         draw::draw(&mut tree, &theme);
-        tree.lens.fields().next().map(|f| f.html.replace("&#x2F;", "/")).unwrap_or_default()
+        tree.lens
+            .fields()
+            .next()
+            .map(|f| f.html.replace("&#x2F;", "/"))
+            .unwrap_or_default()
     };
 
-    let html = draw(&c, json!({ "values": { "first": 2, "offset": 1, "join": "ol" }, "class": null }));
+    let html = draw(
+        &c,
+        json!({ "values": { "first": 2, "offset": 1, "join": "ol" }, "class": null }),
+    );
     assert!(html.contains("<ol class=\"field__items\">"), "{html}");
     assert!(html.contains("blue") && html.contains("green"), "{html}");
     assert!(!html.contains(">red<") && !html.contains("gold"), "{html}");
     assert!(html.contains("Colours"), "the label above: {html}");
 
-    let html = draw(&c, json!({ "values": { "separator": " / " }, "label": "visually_hidden" }));
+    let html = draw(
+        &c,
+        json!({ "values": { "separator": " / " }, "label": "visually_hidden" }),
+    );
     assert!(html.contains("red / blue / green / gold"), "{html}");
     assert!(html.contains("visually-hidden"), "{html}");
 
     c.value = json!([]);
     assert_eq!(draw(&c, json!({})), "", "empty draws nothing");
     let html = draw(&c, json!({ "hide_empty": false }));
-    assert!(html.contains("field--look-list_key") && html.contains("Colours"), "{html}");
+    assert!(
+        html.contains("field--look-list_key") && html.contains("Colours"),
+        "{html}"
+    );
 }
 
 /// A field the viewer may not see is absent from every lens: from the
@@ -539,8 +672,7 @@ fn a_denied_field_is_absent_from_every_lens() {
         },
     };
     // Every field but the four the viewer may not see.
-    let visibility =
-        plan::FieldVisibility::allow(["field_image", "field_when"]);
+    let visibility = plan::FieldVisibility::allow(["field_image", "field_when"]);
     let configured: LensConfig = serde_json::from_value(json!({
         "fields": [
             { "field": "field_image", "look": "image", "settings": { "caption_field": "field_caption" } },
@@ -577,12 +709,104 @@ fn a_denied_field_is_absent_from_every_lens() {
         let planned = serde_json::to_string(&tree).unwrap();
         let html = tree.lens.html();
         for (what, text) in [("plan", &planned), ("html", &html)] {
-            assert!(!text.contains(SECRET), "{}: {what} holds the denied value: {text}", lens.lens);
-            assert!(!text.contains("2041"), "{}: {what} holds the denied end date: {text}", lens.lens);
+            assert!(
+                !text.contains(SECRET),
+                "{}: {what} holds the denied value: {text}",
+                lens.lens
+            );
+            assert!(
+                !text.contains("2041"),
+                "{}: {what} holds the denied end date: {text}",
+                lens.lens
+            );
         }
         if !lens.generated {
             // Not vacuous: what the viewer may see is drawn.
-            assert!(html.contains("harbour.jpg") && html.contains("2030"), "{html}");
+            assert!(
+                html.contains("harbour.jpg") && html.contains("2030"),
+                "{html}"
+            );
         }
     }
+}
+
+/// A summary entry whose body the viewer may not see, or the item does not
+/// hold, draws the summary field instead of vanishing; a carousel whose
+/// images open a lightbox asks for the lightbox behaviour.
+#[test]
+fn the_summary_shows_without_its_body_and_a_carousel_asks_for_its_lightbox() {
+    let theme = engine();
+    let definitions = vec![
+        FieldDefinition::new("field_body", FieldType::TextLong).label("Body"),
+        FieldDefinition::new("field_summary", text()).label("Summary"),
+        FieldDefinition::new("field_images", FieldType::File).label("Images"),
+    ];
+    let lens = ResolvedLens::generated(lens::SUMMARY, &definitions);
+    let support = support();
+    let context = Context::default();
+    let draw_with = |fields: serde_json::Value, visibility: &plan::FieldVisibility| {
+        let item = ItemData {
+            id: Some(uuid(ITEM)),
+            item_type: "t".into(),
+            title: "Visible".into(),
+            fields,
+            definitions: definitions.clone(),
+            meta: ItemMeta::default(),
+        };
+        let mut tree = plan::plan_display(&DisplayInput {
+            item: &item,
+            lens: &lens,
+            visibility,
+            locale: "en",
+            support: &support,
+            context: &context,
+            path: TraversalPath::starting_at(item.id),
+        });
+        draw::draw(&mut tree, &theme);
+        tree.lens.html()
+    };
+    let both = json!({ "field_body": long("<p>The body</p>"), "field_summary": "The summary" });
+    let hidden_body = draw_with(both, &plan::FieldVisibility::allow(["field_summary"]));
+    assert!(
+        hidden_body.contains("The summary") && !hidden_body.contains("The body"),
+        "{hidden_body}"
+    );
+    let no_body = draw_with(
+        json!({ "field_summary": "The summary" }),
+        &plan::FieldVisibility::allow(["field_body", "field_summary"]),
+    );
+    assert!(no_body.contains("The summary"), "{no_body}");
+
+    let carousel: LensConfig = serde_json::from_value(json!({
+        "fields": [{ "field": "field_images", "look": "image_carousel" }]
+    }))
+    .unwrap();
+    let carousel = ResolvedLens {
+        lens: lens::FULL.into(),
+        config: carousel,
+        generated: false,
+        version: 1,
+    };
+    let item = ItemData {
+        id: Some(uuid(ITEM)),
+        item_type: "t".into(),
+        title: "Visible".into(),
+        fields: json!({ "field_images": [IMAGE, IMAGE_2] }),
+        definitions: definitions.clone(),
+        meta: ItemMeta::default(),
+    };
+    let tree = plan::plan_display(&DisplayInput {
+        item: &item,
+        lens: &carousel,
+        visibility: &plan::FieldVisibility::allow(["field_images"]),
+        locale: "en",
+        support: &support,
+        context: &context,
+        path: TraversalPath::starting_at(item.id),
+    });
+    let behaviours = serde_json::to_string(&tree.behaviours).unwrap();
+    assert!(
+        behaviours.contains("lightbox") && behaviours.contains("carousel"),
+        "{behaviours}"
+    );
 }

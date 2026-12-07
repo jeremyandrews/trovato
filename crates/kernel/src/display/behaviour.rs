@@ -55,7 +55,10 @@ impl Behaviour {
 
     /// The module's address: same origin, under `/static`.
     pub fn script(self) -> String {
-        format!("/static/js/behaviours/{}.js", self.as_str().replace('_', "-"))
+        format!(
+            "/static/js/behaviours/{}.js",
+            self.as_str().replace('_', "-")
+        )
     }
 }
 
@@ -92,8 +95,9 @@ mod tests {
 
     #[test]
     fn scripts_are_listed_once_in_a_fixed_order() {
-        let used: std::collections::BTreeSet<_> =
-            [Behaviour::ShowMore, Behaviour::Lightbox].into_iter().collect();
+        let used: std::collections::BTreeSet<_> = [Behaviour::ShowMore, Behaviour::Lightbox]
+            .into_iter()
+            .collect();
         assert_eq!(
             scripts(&used),
             [

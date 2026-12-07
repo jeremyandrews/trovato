@@ -1025,7 +1025,18 @@ async fn serve_feed(
     // summary, the rest its content), with one batched load for the whole
     // document. The rows went through the field access filter in the gather
     // service, so a field this viewer may not see is in neither.
-    let texts = entry_texts(&state, &viewer, &rows, config.full_content).await;
+    let item_type = state
+        .gather()
+        .get_query(&config.query_id)
+        .and_then(|query| query.definition.item_type);
+    let texts = entry_texts(
+        &state,
+        &viewer,
+        &rows,
+        item_type.as_deref(),
+        config.full_content,
+    )
+    .await;
     let entries: Vec<Entry> = rows
         .iter()
         .map(|row| {
@@ -1344,16 +1355,18 @@ impl EntryText {
 }
 
 /// Every item row's [`EntryText`], by id, drawn through the `feed` lens in
-/// one batch. A row that is not an item has none.
+/// one batch. A row that is not an item has none. `item_type` is the
+/// gather's own, for rows that do not carry their type.
 async fn entry_texts(
     state: &AppState,
     viewer: &crate::tap::UserContext,
     rows: &[&serde_json::Value],
+    item_type: Option<&str>,
     full_content: bool,
 ) -> HashMap<Uuid, EntryText> {
     let rows: Vec<crate::display::listing::Row> = rows
         .iter()
-        .filter_map(|row| crate::display::listing::Row::from_gather(row, None))
+        .filter_map(|row| crate::display::listing::Row::from_gather(row, item_type))
         .collect();
     if rows.is_empty() {
         return HashMap::new();
@@ -1367,7 +1380,12 @@ async fn entry_texts(
         .await
         .rows
         .into_iter()
-        .filter_map(|drawn| Some((drawn.id?, EntryText::from_lens(&drawn.tree.lens, full_content))))
+        .filter_map(|drawn| {
+            Some((
+                drawn.id?,
+                EntryText::from_lens(&drawn.tree.lens, full_content),
+            ))
+        })
         .collect()
 }
 
@@ -2164,7 +2182,10 @@ mod tests {
 
         let empty = lens(vec![field("<p>Only a summary.</p>"), field("<div> </div>")]);
         assert_eq!(EntryText::from_lens(&empty, true).content_html, None);
-        assert_eq!(EntryText::from_lens(&lens(Vec::new()), true), EntryText::default());
+        assert_eq!(
+            EntryText::from_lens(&lens(Vec::new()), true),
+            EntryText::default()
+        );
     }
 
     #[test]

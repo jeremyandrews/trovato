@@ -2150,39 +2150,6 @@ impl GatherService {
         }
     }
 
-    /// The address each of `ids`, category terms, is served at, as a
-    /// `category_term` gather row gets it ([`Self::resolve_term_row_urls`]):
-    /// the page of the gather route that maps its category, else its JSON
-    /// resource, an alias replacing either, prefixed for the request's
-    /// language. For the category looks of the display layer.
-    pub(crate) async fn term_urls(
-        &self,
-        ids: &[Uuid],
-        stage_ids: &[Uuid],
-        language: &str,
-    ) -> HashMap<Uuid, String> {
-        let mut rows: Vec<serde_json::Value> = ids
-            .iter()
-            .map(|id| serde_json::json!({ "id": id.to_string() }))
-            .collect();
-        let context = QueryContext {
-            language: Some(language.to_string()),
-            ..QueryContext::default()
-        };
-        // A projection of the id alone, so the category and slug are read
-        // for the whole set in one query.
-        self.resolve_term_row_urls(&mut rows, &["id".to_string()], stage_ids, &context)
-            .await;
-        ids.iter()
-            .zip(rows)
-            .filter_map(|(id, row)| {
-                row.get("url")
-                    .and_then(serde_json::Value::as_str)
-                    .map(|url| (*id, url.to_string()))
-            })
-            .collect()
-    }
-
     /// [`Self::resolve_row_urls`]'s analog for a `category_term` gather (B185):
     /// give each term row a `url`. The address a term is served at is the page
     /// of the gather route that maps its category through `tag_category`, else

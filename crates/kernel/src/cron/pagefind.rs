@@ -613,7 +613,9 @@ pub async fn indexable_documents_for(
             created_display: format_unix_date(item.created),
             lens_meta: result_lenses
                 .get(&item.item_type)
-                .map(|(lens, label)| search_result_meta(lens, item, label, &default_language))
+                .map(|(lens, label)| {
+                    search_result_meta(lens, item, label, &default_language, item_telephones)
+                })
                 .unwrap_or_default(),
         });
     }
@@ -774,15 +776,19 @@ fn build_date_range_meta(
 /// (the item's own or a Date field's) in its look's format, a text field's
 /// plain text. A field whose value is not text the lens can write, or that
 /// the item does not hold, is left out. `item`'s fields already went
-/// through the anonymous visitor's field access filter.
+/// through the anonymous visitor's field access filter. A Telephone field
+/// (`telephones`) is never written, as it is never indexed.
 fn search_result_meta(
     lens: &crate::display::lens::ResolvedLens,
     item: &Item,
     label: &str,
     language: &str,
+    telephones: &std::collections::HashSet<String>,
 ) -> Vec<(String, String)> {
     use crate::display::format;
-    let date_text = |value: &serde_json::Value, look: &str, settings: &serde_json::Map<String, serde_json::Value>| {
+    let date_text = |value: &serde_json::Value,
+                     look: &str,
+                     settings: &serde_json::Map<String, serde_json::Value>| {
         let (date, has_time) = format::parse_date(value)?;
         let setting = |key: &str, fallback: &'static str| {
             settings
@@ -807,6 +813,7 @@ fn search_result_meta(
                 "type" => Some(label.to_string()),
                 "created" => date_text(&serde_json::Value::from(item.created), look, &f.settings),
                 "changed" => date_text(&serde_json::Value::from(item.changed), look, &f.settings),
+                name if telephones.contains(name) || name.ends_with("_format") => None,
                 name => {
                     let value = item.fields.get(name)?;
                     if look.starts_with("date") {
@@ -1082,7 +1089,7 @@ mod lens_meta_tests {
             "field_when": 1_896_000_000,
             "field_venue": { "value": "<b>Pier</b> & quay" },
         }));
-        let meta = search_result_meta(&generated, &regatta, "Event", "en");
+        let meta = search_result_meta(&generated, &regatta, "Event", "en", &Default::default());
         assert_eq!(
             meta,
             vec![
@@ -1091,28 +1098,36 @@ mod lens_meta_tests {
             ]
         );
 
-        let configured: crate::display::lens::LensConfig = serde_json::from_value(serde_json::json!({
-            "fields": [
-                { "field": "title", "look": "title" },
-                { "field": "field_venue", "look": "text_plain" },
-                { "field": "field_when", "look": "date_iso" },
-                { "field": "field_missing", "look": "text_plain" }
-            ]
-        }))
-        .unwrap();
+        let configured: crate::display::lens::LensConfig =
+            serde_json::from_value(serde_json::json!({
+                "fields": [
+                    { "field": "title", "look": "title" },
+                    { "field": "field_venue", "look": "text_plain" },
+                    { "field": "field_when", "look": "date_iso" },
+                    { "field": "field_missing", "look": "text_plain" }
+                ]
+            }))
+            .unwrap();
         let configured = crate::display::lens::ResolvedLens {
             lens: crate::display::lens::SEARCH_RESULT.into(),
             config: configured,
             generated: false,
             version: 1,
         };
-        let meta = search_result_meta(&configured, &regatta, "Event", "en");
+        let meta = search_result_meta(&configured, &regatta, "Event", "en", &Default::default());
         assert_eq!(
             meta,
             vec![
                 ("field_venue".to_string(), "Pier & quay".to_string()),
                 ("field_when".to_string(), "2030-01-30T10:40:00Z".to_string()),
             ]
+        );
+        // A Telephone field is never indexed, even when the lens shows it.
+        let phones: std::collections::HashSet<String> = ["field_venue".to_string()].into();
+        let phone_meta = search_result_meta(&configured, &regatta, "Event", "en", &phones);
+        assert!(
+            phone_meta.iter().all(|(key, _)| key != "field_venue"),
+            "{phone_meta:?}"
         );
 
         let document = IndexDocument {
@@ -1130,7 +1145,13 @@ mod lens_meta_tests {
             lens_meta: meta,
         };
         let fragment = render_fragment(&document);
-        assert!(fragment.contains("data-pagefind-meta=\"lens:field_venue,field_when\""), "{fragment}");
-        assert!(fragment.contains("data-pagefind-meta=\"lens_field_venue:Pier &amp; quay\""), "{fragment}");
+        assert!(
+            fragment.contains("data-pagefind-meta=\"lens:field_venue,field_when\""),
+            "{fragment}"
+        );
+        assert!(
+            fragment.contains("data-pagefind-meta=\"lens_field_venue:Pier &amp; quay\""),
+            "{fragment}"
+        );
     }
 }

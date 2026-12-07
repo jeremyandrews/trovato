@@ -729,7 +729,9 @@ pub async fn execute_and_render(
         &gather_query.display.format,
         query_context.viewer.as_ref(),
     ) {
-        ("item", crate::gather::types::DisplayFormat::List, Some(viewer)) if !result.items.is_empty() => {
+        ("item", crate::gather::types::DisplayFormat::List, Some(viewer))
+            if !result.items.is_empty() =>
+        {
             let item_type = gather_query.definition.item_type.as_deref();
             let rows: Option<Vec<crate::display::listing::Row>> = result
                 .items
