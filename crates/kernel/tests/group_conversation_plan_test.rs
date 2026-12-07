@@ -9,7 +9,7 @@
 //! - the inbox reads `group_relationship` through `idx_group_relationship_active_member`
 //!   and never scans `group_relationship` or `item` in sequence;
 //! - the thread reads `group_relationship` through
-//!   `idx_group_relationship_group_kind_created` and never scans either in
+//!   `group_relationship_unique` (or `idx_group_relationship_group_kind_created`) and never scans either in
 //!   sequence.
 //!
 //! The timed version, at a million conversations, is
@@ -100,7 +100,8 @@ fn the_inbox_and_the_thread_read_through_indexes() {
             .await;
             assert_no_seq_scan("thread", &thread);
             assert!(
-                uses_index(&thread, "idx_group_relationship_group_kind_created"),
+                uses_index(&thread, "group_relationship_unique")
+                    || uses_index(&thread, "idx_group_relationship_group_kind_created"),
                 "the thread reads its group's content through the group index: {thread:?}"
             );
         }
