@@ -2490,7 +2490,7 @@ impl ItemService {
         self.clear_cache();
         self.inner.groups.forget_user(user).await;
         for kind in item_types {
-            self.inner.groups.forget_type(kind).await;
+            self.inner.groups.forget_type_everywhere(kind).await;
         }
     }
 
@@ -2574,14 +2574,13 @@ impl ItemService {
             // A group item takes its memberships with it (the delete
             // trigger): the grants computed with its type are dropped
             // (B298b).
-            if self
-                .inner
-                .groups
-                .types()
-                .await
-                .is_ok_and(|set| set.get(&item.item_type).is_some())
+            if let Ok(set) = self.inner.groups.types().await
+                && set.get(&item.item_type).is_some()
             {
-                self.inner.groups.forget_type(&item.item_type).await;
+                self.inner
+                    .groups
+                    .forget_type(&item.item_type, set.owner(&item.item_type))
+                    .await;
             }
             info!(item_id = %id, "item deleted");
             self.audit("delete", id, Some(user), Self::audit_details(&item))

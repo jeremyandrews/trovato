@@ -129,9 +129,13 @@ pub async fn enqueue<'e, E: PgExecutor<'e>>(
 /// page in the ledger). A type made private, or a role mapping that stops
 /// granting outsiders `view content`, queues them, so the next drain takes
 /// them out of the anonymous index as any other write to them would.
+///
+/// For a blog's own type (`owner`), only that blog's items: a group of a
+/// type of the same name on another blog is another type.
 pub async fn group_type_items<'e, E: PgExecutor<'e>>(
     executor: E,
     group_type: &str,
+    owner: Option<Uuid>,
 ) -> Result<Vec<Uuid>> {
     sqlx::query_scalar(
         "SELECT i.id FROM item i \
@@ -139,11 +143,13 @@ pub async fn group_type_items<'e, E: PgExecutor<'e>>(
                 OR EXISTS (SELECT 1 FROM group_relationship gc JOIN item g ON g.id = gc.group_id \
                            WHERE gc.kind = 'content' AND gc.target_type = 'item' \
                              AND gc.target_id = i.id AND g.type = $1)) \
+           AND ($3::uuid IS NULL OR i.tenant_id = $3) \
            AND ((i.status = 1 AND i.stage_id = $2) \
                 OR EXISTS (SELECT 1 FROM search_page p WHERE p.item_id = i.id))",
     )
     .bind(group_type)
     .bind(LIVE_STAGE_ID)
+    .bind(owner)
     .fetch_all(executor)
     .await
     .context("find a group type's items for the search index")

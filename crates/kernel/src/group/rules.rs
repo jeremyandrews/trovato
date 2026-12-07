@@ -58,6 +58,7 @@ use uuid::Uuid;
 use super::types::{GroupType, RoleScope, normalize_operation};
 use crate::cache::CacheLayer;
 use crate::models::Item;
+use crate::models::tenant::DEFAULT_TENANT_ID;
 // The unit tests below name the implied site roles.
 #[cfg(test)]
 use crate::models::role::well_known::AUTHENTICATED_ROLE_NAME;
@@ -92,9 +93,15 @@ type Viewer = ViewerFacts;
 // The configured types
 // ---------------------------------------------------------------------------
 
-/// Every group type, as one server holds them.
+/// The group types one blog sees, as one server holds them: the network's
+/// types and, on a blog, the blog's own (hosted tenancy part 7).
 #[derive(Debug, Default)]
 pub struct GroupTypeSet {
+    /// The blog this set is for, `None` for the network's view (a single
+    /// site, the network host, and work outside any blog).
+    blog: Option<Uuid>,
+    /// The names of the blog's own types; every other one is the network's.
+    blog_types: HashSet<String>,
     types: HashMap<String, GroupType>,
     /// Each type as the access rule reads it, converted once per set.
     facts: HashMap<String, GroupTypeFacts>,
@@ -129,9 +136,43 @@ impl GroupTypeSet {
             .map(|(name, t)| (name.clone(), GroupTypeFacts::from(t)))
             .collect();
         Self {
+            blog: None,
+            blog_types: HashSet::new(),
             types,
             facts,
             content_by_op,
+        }
+    }
+
+    /// Build the set `blog` sees from every stored type and its owner: the
+    /// network's (owner `None`) and `blog`'s own, never another blog's.
+    pub fn for_blog(blog: Option<Uuid>, rows: &[(Option<Uuid>, GroupType)]) -> Self {
+        let visible = rows
+            .iter()
+            .filter(|(owner, _)| owner.is_none() || (blog.is_some() && *owner == blog));
+        let blog_types = visible
+            .clone()
+            .filter(|(owner, _)| owner.is_some())
+            .map(|(_, t)| t.machine_name.clone())
+            .collect();
+        let mut set = Self::new(visible.map(|(_, t)| t.clone()));
+        set.blog = blog;
+        set.blog_types = blog_types;
+        set
+    }
+
+    /// The blog this set is for, `None` for the network's view.
+    pub fn blog(&self) -> Option<Uuid> {
+        self.blog
+    }
+
+    /// The blog that owns the type named `name`: `None` for a network type
+    /// (or a name this set does not hold).
+    pub fn owner(&self, name: &str) -> Option<Uuid> {
+        if self.blog_types.contains(name) {
+            self.blog
+        } else {
+            None
         }
     }
 
@@ -979,22 +1020,93 @@ fn user_epoch_key(user_id: Uuid) -> String {
 }
 
 /// The epoch key of a group type's grants: replaced when the type is saved
-/// or deleted, or one of its groups is deleted.
-fn type_epoch_key(name: &str) -> String {
-    format!("group:grants:epoch:type:{name}")
+/// or deleted, or one of its groups is deleted. A blog's own type names its
+/// blog (`owner`), so two blogs owning a type of the same name never share
+/// an epoch; a network type (every type of a single site) keeps the key it
+/// always had.
+fn type_epoch_key(name: &str, owner: Option<Uuid>) -> String {
+    match owner {
+        Some(blog) => format!("group:grants:epoch:blog:{blog}:type:{name}"),
+        None => format!("group:grants:epoch:type:{name}"),
+    }
 }
 
-/// The key of one user's grants in one type. Every input is in it: the
-/// type's config and the user's site roles (through the hash) and both
-/// epochs. A fill that read memberships before a change writes under the
-/// epoch it began with, which no later read asks for.
-fn entry_key(user_id: Uuid, t: &str, hash: &str, user_epoch: &str, type_epoch: &str) -> String {
-    format!("group:grants:{user_id}:{t}:{hash}:{user_epoch}:{type_epoch}")
+/// The key of one user's grants in one type, as the blog `blog` sees it.
+/// Every input is in it: the blog (whose groups their memberships were read
+/// from), the type's config and the user's site roles (through the hash)
+/// and both epochs. A fill that read memberships before a change writes
+/// under the epoch it began with, which no later read asks for. Outside a
+/// blog (a single site, the network host) the key is the one it always was.
+fn entry_key(
+    blog: Option<Uuid>,
+    user_id: Uuid,
+    t: &str,
+    hash: &str,
+    user_epoch: &str,
+    type_epoch: &str,
+) -> String {
+    match blog {
+        Some(blog) => {
+            format!("group:grants:blog:{blog}:{user_id}:{t}:{hash}:{user_epoch}:{type_epoch}")
+        }
+        None => format!("group:grants:{user_id}:{t}:{hash}:{user_epoch}:{type_epoch}"),
+    }
 }
 
 // ---------------------------------------------------------------------------
 // The service face: cached types, decide, predicate
 // ---------------------------------------------------------------------------
+
+/// The blog the current request is scoped to, `None` on the network host,
+/// outside a `host` mode request and on a single site: whose group types a
+/// read sees besides the network's (hosted tenancy part 7).
+pub(crate) fn scope_blog() -> Option<Uuid> {
+    crate::tenant_scope::tenant().filter(|t| *t != DEFAULT_TENANT_ID)
+}
+
+/// Every stored group type with its owner, and the set each blog sees,
+/// built from them the first time that blog asks.
+struct StoredTypes {
+    rows: Vec<(Option<Uuid>, GroupType)>,
+    /// The network's view, built at once: a single site's only one.
+    network: Arc<GroupTypeSet>,
+    /// Each blog's view (the network's types and its own).
+    blogs: RwLock<HashMap<Uuid, Arc<GroupTypeSet>>>,
+}
+
+impl StoredTypes {
+    fn new(rows: Vec<(Option<Uuid>, GroupType)>) -> Self {
+        let network = Arc::new(GroupTypeSet::for_blog(None, &rows));
+        Self {
+            rows,
+            network,
+            blogs: RwLock::new(HashMap::new()),
+        }
+    }
+
+    /// Every type of `set`, as the network's.
+    #[cfg(test)]
+    fn of_set(set: &GroupTypeSet) -> Self {
+        Self::new(set.iter().map(|t| (None, t.clone())).collect())
+    }
+
+    /// The set `blog` sees.
+    fn view(&self, blog: Option<Uuid>) -> Arc<GroupTypeSet> {
+        let Some(blog) = blog else {
+            return self.network.clone();
+        };
+        if let Ok(views) = self.blogs.read()
+            && let Some(set) = views.get(&blog)
+        {
+            return set.clone();
+        }
+        let set = Arc::new(GroupTypeSet::for_blog(Some(blog), &self.rows));
+        if let Ok(mut views) = self.blogs.write() {
+            views.insert(blog, set.clone());
+        }
+        set
+    }
+}
 
 /// The group rule source, with this server's copy of the group types.
 ///
@@ -1009,7 +1121,7 @@ struct Inner {
     pool: PgPool,
     /// This server's copy, with the epoch of the load that read it (or of
     /// the clear that dropped it).
-    cached: RwLock<(Option<Arc<GroupTypeSet>>, u64)>,
+    cached: RwLock<(Option<Arc<StoredTypes>>, u64)>,
     /// Counts loads and clears: a load's epoch is newer than every load
     /// begun before it, so what it reads is at least as fresh as theirs.
     epoch: AtomicU64,
@@ -1042,11 +1154,16 @@ impl GroupRules {
     /// epoch reads as `0`.
     async fn epochs(
         cache: &CacheLayer,
+        set: &GroupTypeSet,
         user_id: Uuid,
         types: &[&GroupType],
     ) -> (String, Vec<String>) {
         let mut keys = vec![user_epoch_key(user_id)];
-        keys.extend(types.iter().map(|t| type_epoch_key(&t.machine_name)));
+        keys.extend(
+            types
+                .iter()
+                .map(|t| type_epoch_key(&t.machine_name, set.owner(&t.machine_name))),
+        );
         let mut values = cache
             .get_many(&keys)
             .await
@@ -1088,12 +1205,13 @@ impl GroupRules {
         };
         // The epochs first: what is computed below is stored under these,
         // so a change that lands while it is computed is never hidden by it.
-        let (user_epoch, type_epochs) = Self::epochs(cache, user.id, &types).await;
+        let (user_epoch, type_epochs) = Self::epochs(cache, set, user.id, &types).await;
         let keys: Vec<String> = types
             .iter()
             .zip(&type_epochs)
             .map(|(t, e)| {
                 entry_key(
+                    set.blog(),
                     user.id,
                     &t.machine_name,
                     &type_hash(t, &viewer),
@@ -1120,7 +1238,7 @@ impl GroupRules {
             .iter()
             .map(|(t, _)| t.machine_name.clone())
             .collect();
-        let standing = load_standing(&self.inner.pool, user.id, &names).await?;
+        let standing = load_standing(&self.inner.pool, set.blog(), user.id, &names).await?;
         if let Some(pause) = pause {
             pause.await;
         }
@@ -1167,8 +1285,9 @@ impl GroupRules {
         let cache = self.inner.cache.get()?;
         let set = self.types().await.ok()?;
         let t = set.get(group_type)?;
-        let (user_epoch, type_epochs) = Self::epochs(cache, user.id, &[t]).await;
+        let (user_epoch, type_epochs) = Self::epochs(cache, &set, user.id, &[t]).await;
         let key = entry_key(
+            set.blog(),
             user.id,
             group_type,
             &type_hash(t, &ViewerFacts::of(user)),
@@ -1190,15 +1309,29 @@ impl GroupRules {
         }
     }
 
-    /// Retire every user's grants in group type `name`: its roles, their
-    /// mappings or its groups changed. Their grants in every other type
-    /// stay.
-    pub async fn forget_type(&self, name: &str) {
+    /// Retire every user's grants in group type `name` owned by `owner`
+    /// (`None` for a network type): its roles, their mappings or its groups
+    /// changed. Their grants in every other type, and in another blog's type
+    /// of the same name, stay.
+    pub async fn forget_type(&self, name: &str, owner: Option<Uuid>) {
         if let Some(cache) = self.inner.cache.get() {
             let epoch = Uuid::now_v7().simple().to_string();
             cache
-                .set(&type_epoch_key(name), &epoch, EPOCH_TTL_SECS, &[])
+                .set(&type_epoch_key(name, owner), &epoch, EPOCH_TTL_SECS, &[])
                 .await;
+        }
+    }
+
+    /// [`Self::forget_type`] for the network's type named `name` and every
+    /// blog's type of that name: for a change whose blog is not known.
+    pub async fn forget_type_everywhere(&self, name: &str) {
+        self.forget_type(name, None).await;
+        if let Ok(all) = self.all_types().await {
+            for (owner, t) in all {
+                if owner.is_some() && t.machine_name == name {
+                    self.forget_type(name, owner).await;
+                }
+            }
         }
     }
 
@@ -1207,10 +1340,14 @@ impl GroupRules {
     /// and periodically, so the request path never asks the database for
     /// them. Once it returns, the copy is at least as fresh as what it read.
     pub async fn reload(&self) -> Result<Arc<GroupTypeSet>> {
+        Ok(self.reload_all().await?.view(scope_blog()))
+    }
+
+    async fn reload_all(&self) -> Result<Arc<StoredTypes>> {
         let epoch = self.begin_load();
-        let set = Arc::new(GroupTypeSet::new(load_types(&self.inner.pool).await?));
-        self.store(epoch, set.clone());
-        Ok(set)
+        let stored = Arc::new(StoredTypes::new(load_types(&self.inner.pool).await?));
+        self.store(epoch, stored.clone());
+        Ok(stored)
     }
 
     /// Start a load (or a clear): its epoch, newer than every one before it.
@@ -1222,7 +1359,7 @@ impl GroupRules {
     /// held comes from a newer load or a newer clear. An older load that
     /// finishes late never puts a staler copy back, and a load never leaves
     /// a copy older than its own behind.
-    fn store(&self, epoch: u64, set: Arc<GroupTypeSet>) {
+    fn store(&self, epoch: u64, set: Arc<StoredTypes>) {
         if let Ok(mut c) = self.inner.cached.write()
             && epoch > c.1
         {
@@ -1239,14 +1376,50 @@ impl GroupRules {
         }
     }
 
-    /// Every group type: this server's copy, loaded once if there is none.
+    /// The group types the current request's blog sees (the network's and
+    /// its own; the network's alone on the network host, outside a `host`
+    /// mode request and on a single site): this server's copy, loaded once
+    /// if there is none.
     pub async fn types(&self) -> Result<Arc<GroupTypeSet>> {
-        if let Ok(c) = self.inner.cached.read()
-            && let Some(set) = c.0.as_ref()
-        {
-            return Ok(set.clone());
-        }
-        self.reload().await
+        self.types_for_blog(scope_blog()).await
+    }
+
+    /// The group types the blog whose tenant is `tenant` sees, whatever the
+    /// current scope: what a write reads for a group it has locked, which
+    /// names its own blog.
+    pub async fn types_for(&self, tenant: Uuid) -> Result<Arc<GroupTypeSet>> {
+        self.types_for_blog(Some(tenant).filter(|t| *t != DEFAULT_TENANT_ID))
+            .await
+    }
+
+    async fn types_for_blog(&self, blog: Option<Uuid>) -> Result<Arc<GroupTypeSet>> {
+        let held = self
+            .inner
+            .cached
+            .read()
+            .ok()
+            .and_then(|c| c.0.as_ref().cloned());
+        let stored = match held {
+            Some(stored) => stored,
+            None => self.reload_all().await?,
+        };
+        Ok(stored.view(blog))
+    }
+
+    /// Every stored type, each with the blog that owns it (`None` for a
+    /// network type), from this server's copy.
+    pub async fn all_types(&self) -> Result<Vec<(Option<Uuid>, GroupType)>> {
+        let held = self
+            .inner
+            .cached
+            .read()
+            .ok()
+            .and_then(|c| c.0.as_ref().cloned());
+        let stored = match held {
+            Some(stored) => stored,
+            None => self.reload_all().await?,
+        };
+        Ok(stored.rows.clone())
     }
 
     /// What group rules say about `op` on `item` for `user`: which group
@@ -1473,8 +1646,13 @@ fn group_step(
 /// `user_id`'s standing in each of `types` where they are an active member
 /// of a group: a digest of those memberships and the individual roles held
 /// in them, and the distinct roles. One row per type, however many groups.
+///
+/// Only groups on `blog` (the default tenant's for the network's view) are
+/// read, so a membership on one blog never shapes the grants another blog
+/// is answered from. A single site's groups are all the default tenant's.
 async fn load_standing(
     pool: &PgPool,
+    blog: Option<Uuid>,
     user_id: Uuid,
     types: &[String],
 ) -> Result<HashMap<String, (String, Vec<String>)>> {
@@ -1487,10 +1665,12 @@ async fn load_standing(
          LEFT JOIN group_membership_role r ON r.relationship_id = gm.id \
          WHERE gm.kind = 'member' AND gm.target_type = 'user' \
            AND gm.target_id = $1 AND gm.state = 'active' AND g.type = ANY($2) \
+           AND gm.tenant_id = $3 \
          GROUP BY g.type",
     )
     .bind(user_id)
     .bind(types)
+    .bind(blog.unwrap_or(crate::models::tenant::DEFAULT_TENANT_ID))
     .fetch_all(pool)
     .await
     .context("load the viewer's group memberships")?;
@@ -1500,15 +1680,18 @@ async fn load_standing(
         .collect())
 }
 
-/// Read every group type.
-pub(crate) async fn load_types(pool: &PgPool) -> Result<Vec<GroupType>> {
-    let rows: Vec<(String, String, serde_json::Value)> =
-        sqlx::query_as("SELECT machine_name, label, config FROM group_type")
+/// Read every group type, each with the blog that owns it (`None` for a
+/// network type).
+pub(crate) async fn load_types(pool: &PgPool) -> Result<Vec<(Option<Uuid>, GroupType)>> {
+    let rows: Vec<(Option<Uuid>, String, String, serde_json::Value)> =
+        sqlx::query_as("SELECT tenant_id, machine_name, label, config FROM group_type")
             .fetch_all(pool)
             .await
             .context("load group types")?;
     rows.into_iter()
-        .map(|(machine_name, label, config)| parse_type(machine_name, label, config))
+        .map(|(owner, machine_name, label, config)| {
+            parse_type(machine_name, label, config).map(|t| (owner, t))
+        })
         .collect()
 }
 
@@ -1793,8 +1976,8 @@ mod tests {
         let first = rules.begin_load();
         let second = rules.begin_load();
         // The later load finishes first, then the earlier, staler one.
-        rules.store(second, Arc::new(set()));
-        rules.store(first, Arc::new(GroupTypeSet::default()));
+        rules.store(second, Arc::new(StoredTypes::of_set(&set())));
+        rules.store(first, Arc::new(StoredTypes::new(Vec::new())));
         let kept = rules.types().await.unwrap();
         assert!(
             kept.get("team").is_some(),
@@ -1804,7 +1987,7 @@ mod tests {
         // than leave an older one in place until the newer one finishes.
         let fourth = rules.begin_load();
         let _fifth = rules.begin_load();
-        rules.store(fourth, Arc::new(GroupTypeSet::default()));
+        rules.store(fourth, Arc::new(StoredTypes::new(Vec::new())));
         assert!(
             rules.types().await.unwrap().is_empty(),
             "the finished load was dropped"
@@ -1812,7 +1995,7 @@ mod tests {
         // A clear after a load began wins over that load.
         let third = rules.begin_load();
         rules.clear();
-        rules.store(third, Arc::new(set()));
+        rules.store(third, Arc::new(StoredTypes::of_set(&set())));
         assert!(rules.inner.cached.read().unwrap().0.is_none());
     }
 

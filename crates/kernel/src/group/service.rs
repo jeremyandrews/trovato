@@ -13,7 +13,7 @@ use serde::Serialize;
 use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
-use super::rules::{GroupDecision, GroupRules, load_types, parse_type};
+use super::rules::{GroupDecision, GroupRules, load_types, parse_type, scope_blog};
 use super::types::{GroupType, GroupTypeError, MemberState, RoleScope};
 use crate::cache::generation::{CacheKind, bump};
 use crate::content::{ContentTypeRegistry, ItemService};
@@ -68,6 +68,10 @@ pub enum GroupError {
     InviteExpired,
     #[error("no user matches '{0}'")]
     UnknownUserName(String),
+    #[error("group type '{0}' is the network's, so a blog cannot save or delete it")]
+    NetworkType(String),
+    #[error("group type '{0}' is owned by a blog, so the network cannot take its name")]
+    BlogType(String),
     #[error("user {0} is not a member of the group")]
     NotMember(Uuid),
     #[error("'{0}' is not an individual role of this group type")]
@@ -145,10 +149,10 @@ impl GroupService {
 
     /// Reload this server's copy of the group types, and tell every other
     /// server to.
-    async fn types_changed(&self, name: &str, items: &[Uuid]) {
+    async fn types_changed(&self, name: &str, owner: Option<Uuid>, items: &[Uuid]) {
         // Every viewer's grants computed with this type (B298b): its roles
         // and their mappings are what they were computed from.
-        self.rules().forget_type(name).await;
+        self.rules().forget_type(name, owner).await;
         if let Err(e) = self.rules().reload().await {
             tracing::warn!(error = %e, "failed to reload group types after a write");
             self.rules().clear();
@@ -177,9 +181,10 @@ impl GroupService {
     // Group types
     // -----------------------------------------------------------------------
 
-    /// Every group type.
+    /// Every group type the current request's blog sees: the network's
+    /// and, on a blog, its own (hosted tenancy part 7).
     pub async fn list_types(&self) -> Result<Vec<GroupType>> {
-        let mut types = load_types(&self.pool).await?;
+        let mut types = visible_types(load_types(&self.pool).await?, scope_blog());
         types.sort_by(|a, b| a.machine_name.cmp(&b.machine_name));
         Ok(types)
     }
@@ -195,8 +200,30 @@ impl GroupService {
     /// Refused when it is invalid, when another type lists it as content, or
     /// when it drops a content type whose items are still in its groups (they
     /// would leave group rules silently).
+    ///
+    /// Saved on a blog's own host, the type is that blog's: refused when the
+    /// network has a type of that name. Saved anywhere else, it is a network
+    /// type every blog sees: refused when a blog owns a type of that name.
     pub async fn save_type(&self, group_type: &GroupType) -> Result<()> {
-        let existing = load_types(&self.pool).await?;
+        let owner = scope_blog();
+        let stored = load_types(&self.pool).await?;
+        match owner {
+            Some(_)
+                if stored.iter().any(|(o, t)| {
+                    o.is_none() && t.machine_name == group_type.machine_name
+                }) =>
+            {
+                return Err(GroupError::NetworkType(group_type.machine_name.clone()).into());
+            }
+            None if stored
+                .iter()
+                .any(|(o, t)| o.is_some() && t.machine_name == group_type.machine_name) =>
+            {
+                return Err(GroupError::BlogType(group_type.machine_name.clone()).into());
+            }
+            _ => {}
+        }
+        let existing = visible_types(stored, owner);
         let others: HashSet<String> = existing
             .iter()
             .filter(|t| t.machine_name != group_type.machine_name)
@@ -251,9 +278,11 @@ impl GroupService {
         // no longer lists it.
         let mut tx = self.pool.begin().await?;
         let stored: Option<(String, String, serde_json::Value)> = sqlx::query_as(
-            "SELECT machine_name, label, config FROM group_type              WHERE machine_name = $1 FOR UPDATE",
+            "SELECT machine_name, label, config FROM group_type \
+             WHERE machine_name = $1 AND tenant_id IS NOT DISTINCT FROM $2 FOR UPDATE",
         )
         .bind(&group_type.machine_name)
+        .bind(owner)
         .fetch_optional(&mut *tx)
         .await
         .context("lock group type")?;
@@ -271,10 +300,12 @@ impl GroupService {
                      JOIN item g ON g.id = gc.group_id \
                      JOIN item i ON i.id = gc.target_id \
                      WHERE gc.kind = 'content' AND gc.target_type = 'item' \
-                       AND g.type = $1 AND i.type = ANY($2) LIMIT 1",
+                       AND g.type = $1 AND i.type = ANY($2) \
+                       AND ($3::uuid IS NULL OR g.tenant_id = $3) LIMIT 1",
                 )
                 .bind(&group_type.machine_name)
                 .bind(&dropped)
+                .bind(owner)
                 .fetch_optional(&mut *tx)
                 .await
                 .context("check content types in use")?;
@@ -284,30 +315,40 @@ impl GroupService {
             }
         }
         let at = now();
-        sqlx::query(
-            "INSERT INTO group_type (machine_name, label, config, created, changed) \
-             VALUES ($1, $2, $3, $4, $4) \
-             ON CONFLICT (machine_name) DO UPDATE \
-             SET label = EXCLUDED.label, config = EXCLUDED.config, changed = EXCLUDED.changed",
-        )
-        .bind(&group_type.machine_name)
-        .bind(&group_type.label)
-        .bind(&config)
-        .bind(at)
-        .execute(&mut *tx)
+        // One arbiter per owner: the network's names, or the blog's.
+        let upsert = if owner.is_some() {
+            "INSERT INTO group_type (machine_name, label, config, created, changed, tenant_id) \
+             VALUES ($1, $2, $3, $4, $4, $5) \
+             ON CONFLICT (tenant_id, machine_name) WHERE tenant_id IS NOT NULL DO UPDATE \
+             SET label = EXCLUDED.label, config = EXCLUDED.config, changed = EXCLUDED.changed"
+        } else {
+            "INSERT INTO group_type (machine_name, label, config, created, changed, tenant_id) \
+             VALUES ($1, $2, $3, $4, $4, $5) \
+             ON CONFLICT (machine_name) WHERE tenant_id IS NULL DO UPDATE \
+             SET label = EXCLUDED.label, config = EXCLUDED.config, changed = EXCLUDED.changed"
+        };
+        sqlx::query(upsert)
+            .bind(&group_type.machine_name)
+            .bind(&group_type.label)
+            .bind(&config)
+            .bind(at)
+            .bind(owner)
+            .execute(&mut *tx)
         .await
         .context("save group type")?;
         tx.commit().await?;
         let items = crate::search::index_queue::group_type_items(
             &self.pool,
             &group_type.machine_name,
+            owner,
         )
         .await
         .unwrap_or_else(|e| {
             tracing::warn!(error = %e, "failed to find a group type's items for the search index");
             Vec::new()
         });
-        self.types_changed(&group_type.machine_name, &items).await;
+        self.types_changed(&group_type.machine_name, owner, &items)
+            .await;
         Ok(())
     }
 
@@ -315,34 +356,54 @@ impl GroupService {
     /// their memberships, content and counts go with the type, in one
     /// transaction: their items fall back to site access. The item type is
     /// left for the administrator to delete.
+    ///
+    /// On a blog's own host only the blog's own type of that name is
+    /// deleted, with its groups' relationships on that blog; a network type
+    /// is refused there. Elsewhere the network's type is deleted.
     pub async fn delete_type(&self, name: &str) -> Result<bool> {
+        let owner = scope_blog();
+        if owner.is_some()
+            && load_types(&self.pool)
+                .await?
+                .iter()
+                .any(|(o, t)| o.is_none() && t.machine_name == name)
+        {
+            return Err(GroupError::NetworkType(name.to_string()).into());
+        }
         let mut tx = self.pool.begin().await?;
         // Its items leave group rules: found before their relationships go.
-        let items = crate::search::index_queue::group_type_items(&mut *tx, name).await?;
+        let items = crate::search::index_queue::group_type_items(&mut *tx, name, owner).await?;
         sqlx::query(
             "DELETE FROM group_relationship gr USING item g \
-             WHERE g.id = gr.group_id AND g.type = $1",
+             WHERE g.id = gr.group_id AND g.type = $1 \
+               AND ($2::uuid IS NULL OR g.tenant_id = $2)",
         )
         .bind(name)
+        .bind(owner)
         .execute(&mut *tx)
         .await
         .context("delete the type's relationships")?;
         sqlx::query(
-            "DELETE FROM group_stats s USING item g WHERE g.id = s.group_id AND g.type = $1",
+            "DELETE FROM group_stats s USING item g WHERE g.id = s.group_id AND g.type = $1 \
+               AND ($2::uuid IS NULL OR g.tenant_id = $2)",
         )
         .bind(name)
+        .bind(owner)
         .execute(&mut *tx)
         .await
         .context("delete the type's stats")?;
-        let deleted = sqlx::query("DELETE FROM group_type WHERE machine_name = $1")
-            .bind(name)
-            .execute(&mut *tx)
-            .await
-            .context("delete group type")?
-            .rows_affected()
+        let deleted = sqlx::query(
+            "DELETE FROM group_type WHERE machine_name = $1 AND tenant_id IS NOT DISTINCT FROM $2",
+        )
+        .bind(name)
+        .bind(owner)
+        .execute(&mut *tx)
+        .await
+        .context("delete group type")?
+        .rows_affected()
             > 0;
         tx.commit().await?;
-        self.types_changed(name, &items).await;
+        self.types_changed(name, owner, &items).await;
         Ok(deleted)
     }
 
@@ -420,32 +481,55 @@ impl GroupService {
         tx: &mut Transaction<'_, Postgres>,
         group_id: Uuid,
     ) -> Result<(Item, GroupType)> {
-        let item: Option<Item> = sqlx::query_as(
+        let (item, t, _) = self.lock_group_on_blog(tx, group_id).await?;
+        Ok((item, t))
+    }
+
+    /// [`Self::lock_group`] with the group's blog: the one check every group
+    /// write makes (hosted tenancy part 7). Another blog's group is not a
+    /// group here, exactly as a missing one is not, and its type is the one
+    /// the group's own blog sees, whatever the current scope. Everything the
+    /// write then adds (an item, a member's relationship) is held to this
+    /// blog.
+    pub(super) async fn lock_group_on_blog(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        group_id: Uuid,
+    ) -> Result<(Item, GroupType, Uuid)> {
+        #[derive(sqlx::FromRow)]
+        struct Locked {
+            #[sqlx(flatten)]
+            item: Item,
+            tenant_id: Uuid,
+        }
+        let locked: Option<Locked> = sqlx::query_as(sqlx::AssertSqlSafe(crate::tenant_scope::scoped_sql(
             "SELECT id, current_revision_id, type, title, author_id, status, created, changed, \
              promote, sticky, fields, stage_id, language, item_group_id, retention_days, \
-             comment_mode FROM item WHERE id = $1 FOR UPDATE",
-        )
+             comment_mode, tenant_id FROM item WHERE id = $1 /*TENANT*/ FOR UPDATE",
+        )))
         .bind(group_id)
         .fetch_optional(&mut **tx)
         .await
         .context("lock group")?;
-        let item = item.ok_or(GroupError::NotAGroup(group_id))?;
+        let Locked { item, tenant_id } = locked.ok_or(GroupError::NotAGroup(group_id))?;
         let t = self
             .rules()
-            .types()
+            .types_for(tenant_id)
             .await?
             .get(&item.item_type)
             .cloned()
             .ok_or(GroupError::NotAGroup(group_id))?;
-        Ok((item, t))
+        Ok((item, t, tenant_id))
     }
 
     /// A group's counts.
+    /// Another blog's group has none here.
     pub async fn stats(&self, group_id: Uuid) -> Result<Option<GroupStats>> {
-        Ok(sqlx::query_as(
-            "SELECT group_id, member_count, content_count, last_activity \
-             FROM group_stats WHERE group_id = $1",
-        )
+        Ok(sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT s.group_id, s.member_count, s.content_count, s.last_activity \
+             FROM group_stats s JOIN item g ON g.id = s.group_id WHERE s.group_id = $1{}",
+            crate::tenant_scope::sql_filter("g.tenant_id")
+        )))
         .bind(group_id)
         .fetch_optional(&self.pool)
         .await?)
@@ -460,24 +544,28 @@ impl GroupService {
     /// a group item, and past the content type's cardinality.
     pub async fn add_content(&self, group_id: Uuid, item_id: Uuid) -> Result<()> {
         let mut tx = self.pool.begin().await?;
-        let (group, _) = self.lock_group(&mut tx, group_id).await?;
+        let (group, _, tenant) = self.lock_group_on_blog(&mut tx, group_id).await?;
         // Locking the item serializes two additions of it, so cardinality
-        // holds under concurrency.
-        let item_type: Option<String> =
-            sqlx::query_scalar("SELECT type FROM item WHERE id = $1 FOR UPDATE")
-                .bind(item_id)
-                .fetch_optional(&mut *tx)
-                .await
-                .context("lock item")?;
+        // holds under concurrency. Only an item on the group's own blog can
+        // join it: another blog's is refused as a missing one is.
+        let item_type: Option<String> = sqlx::query_scalar(
+            "SELECT type FROM item WHERE id = $1 AND tenant_id = $2 FOR UPDATE",
+        )
+        .bind(item_id)
+        .bind(tenant)
+        .fetch_optional(&mut *tx)
+        .await
+        .context("lock item")?;
         let item_type = item_type.ok_or(GroupError::NoItem(item_id))?;
         // The group's type as stored, held in share mode until this commits,
         // so `save_type` cannot drop the item's type from it meanwhile; and
         // whether the item is itself a group, from the same table.
         let stored: Option<(String, String, serde_json::Value)> = sqlx::query_as(
             "SELECT machine_name, label, config FROM group_type \
-             WHERE machine_name = $1 FOR SHARE",
+             WHERE machine_name = $1 AND (tenant_id IS NULL OR tenant_id = $2) FOR SHARE",
         )
         .bind(&group.item_type)
+        .bind(tenant)
         .fetch_optional(&mut *tx)
         .await
         .context("lock group type")?;
@@ -485,11 +573,14 @@ impl GroupService {
             return Err(GroupError::NotAGroup(group_id).into());
         };
         let t = parse_type(machine_name, label, stored)?;
-        let nested: bool =
-            sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM group_type WHERE machine_name = $1)")
-                .bind(&item_type)
-                .fetch_one(&mut *tx)
-                .await?;
+        let nested: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM group_type WHERE machine_name = $1 \
+             AND (tenant_id IS NULL OR tenant_id = $2))",
+        )
+        .bind(&item_type)
+        .bind(tenant)
+        .fetch_one(&mut *tx)
+        .await?;
         if nested {
             return Err(GroupError::Nested.into());
         }
@@ -514,10 +605,11 @@ impl GroupService {
         let in_type: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM group_relationship gc JOIN item g ON g.id = gc.group_id \
              WHERE gc.kind = 'content' AND gc.target_type = 'item' AND gc.target_id = $1 \
-               AND g.type = $2",
+               AND g.type = $2 AND g.tenant_id = $3",
         )
         .bind(item_id)
         .bind(&t.machine_name)
+        .bind(tenant)
         .fetch_one(&mut *tx)
         .await?;
         if in_type >= i64::from(allowed.cardinality) {
@@ -525,13 +617,14 @@ impl GroupService {
         }
         sqlx::query(
             "INSERT INTO group_relationship \
-             (id, group_id, kind, target_type, target_id, state, created) \
-             VALUES ($1, $2, 'content', 'item', $3, 'active', $4)",
+             (id, group_id, kind, target_type, target_id, state, created, tenant_id) \
+             VALUES ($1, $2, 'content', 'item', $3, 'active', $4, $5)",
         )
         .bind(Uuid::now_v7())
         .bind(group_id)
         .bind(item_id)
         .bind(now())
+        .bind(tenant)
         .execute(&mut *tx)
         .await
         .context("add group content")?;
@@ -571,11 +664,11 @@ impl GroupService {
 
     /// The groups `item_id` is in.
     pub async fn groups_of_item(&self, item_id: Uuid) -> Result<Vec<Uuid>> {
-        Ok(sqlx::query_scalar(
+        Ok(sqlx::query_scalar(sqlx::AssertSqlSafe(crate::tenant_scope::scoped_sql(
             "SELECT group_id FROM group_relationship \
-             WHERE target_type = 'item' AND target_id = $1 AND kind = 'content' \
+             WHERE target_type = 'item' AND target_id = $1 AND kind = 'content' /*TENANT*/ \
              ORDER BY created",
-        )
+        )))
         .bind(item_id)
         .fetch_all(&self.pool)
         .await?)
@@ -775,12 +868,13 @@ impl GroupService {
 
     /// The individual roles `user_id` holds in `group_id`.
     pub async fn individual_roles(&self, group_id: Uuid, user_id: Uuid) -> Result<Vec<String>> {
-        Ok(sqlx::query_scalar(
+        Ok(sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "SELECT r.role FROM group_membership_role r \
              JOIN group_relationship gm ON gm.id = r.relationship_id \
-             WHERE gm.group_id = $1 AND gm.kind = 'member' AND gm.target_id = $2 \
+             WHERE gm.group_id = $1 AND gm.kind = 'member' AND gm.target_id = $2{} \
              ORDER BY r.role",
-        )
+            crate::tenant_scope::sql_filter("gm.tenant_id")
+        )))
         .bind(group_id)
         .bind(user_id)
         .fetch_all(&self.pool)
@@ -789,10 +883,10 @@ impl GroupService {
 
     /// The state of `user_id`'s membership of `group_id`, if any.
     pub async fn membership(&self, group_id: Uuid, user_id: Uuid) -> Result<Option<MemberState>> {
-        let state: Option<String> = sqlx::query_scalar(
+        let state: Option<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(crate::tenant_scope::scoped_sql(
             "SELECT state FROM group_relationship WHERE group_id = $1 \
-             AND kind = 'member' AND target_type = 'user' AND target_id = $2",
-        )
+             AND kind = 'member' AND target_type = 'user' AND target_id = $2 /*TENANT*/",
+        )))
         .bind(group_id)
         .bind(user_id)
         .fetch_optional(&self.pool)
@@ -933,10 +1027,12 @@ pub(super) async fn insert_member(
     state: MemberState,
 ) -> Result<Uuid> {
     let id = Uuid::now_v7();
+    // The membership is the group's blog's, whatever blog the member uses
+    // (readers join groups): its `tenant_id` is the group item's.
     sqlx::query(
         "INSERT INTO group_relationship \
-         (id, group_id, kind, target_type, target_id, owner_id, state, created) \
-         VALUES ($1, $2, 'member', 'user', $3, $4, $5, $6)",
+         (id, group_id, kind, target_type, target_id, owner_id, state, created, tenant_id) \
+         SELECT $1, $2, 'member', 'user', $3, $4, $5, $6, g.tenant_id FROM item g WHERE g.id = $2",
     )
     .bind(id)
     .bind(group_id)
@@ -976,4 +1072,14 @@ pub(super) async fn bump_stats(
     .await
     .context("update group stats")?;
     Ok(())
+}
+
+/// The types among `stored` that `blog` sees: the network's and, on a blog,
+/// the blog's own.
+fn visible_types(stored: Vec<(Option<Uuid>, GroupType)>, blog: Option<Uuid>) -> Vec<GroupType> {
+    stored
+        .into_iter()
+        .filter(|(owner, _)| owner.is_none() || (blog.is_some() && *owner == blog))
+        .map(|(_, t)| t)
+        .collect()
 }
