@@ -117,7 +117,7 @@ them would put untrusted code on the security path or on every request.
 ## Adding a slot
 
 1. Add a `SlotDef` to `SLOTS` in `slots/mod.rs`: `id`, `tap`, `builtin`, `mode`,
-   `forbidden_interfaces`, and `default_from` (the slot whose choice this one
+   `forbidden_interfaces`, `failure_rule` (a path to the code that decides) and `default_from` (the slot whose choice this one
    follows when its own setting is unset). The setting is read for every slot in
    `SLOTS` by `SlotChoices::from_settings`, the startup check (`check_providers`,
    called from `AppState::new`) and the guard against disabling a provider
@@ -143,7 +143,9 @@ them would put untrusted code on the security path or on every request.
    refusal and the disable guard.
 5. Write the failure rule: which failures fall over, which stop, which retry, with
    `slots::run_chain` (or `ask_all` for an `all` slot) as the helper. State it in
-   the WIT comment and the SDK docs, and test each branch.
+   the WIT comment and the SDK docs, and test each branch. A vendor that limits callers
+   gets a `[slots.min_interval_ms]` entry in the provider manifest, which the slot's own
+   service enforces (`services/geo.rs`).
 6. Name the host interfaces a provider must not declare.
 7. Document the setting in `.env.example`, `INSTALL.md` and the deployment page.
 8. Ship one example plugin and a page for it, and add it to
@@ -169,7 +171,7 @@ interface: it is handed an address and answers a point. Every lookup goes throug
 one `GeoService` (`services/geo.rs`), whether it comes from kernel code or from a
 plugin through the `geo` host interface (`geocode(request-json) -> string`, deny
 unless declared). The built in provider answers "not available": with only it
-chosen, a lookup is `unavailable`, nothing is cached and nothing leaves the site.
+chosen, a valid lookup is `unavailable`, nothing is cached and nothing leaves the site.
 
 **The contract.** The request is `{"v": 1, "address", "country"?, "language"?}`:
 the address as one string of at most 512 characters, an optional two letter

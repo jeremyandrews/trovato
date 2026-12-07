@@ -151,9 +151,11 @@ impl GeoService {
                     });
                 };
                 attempted.store(true, Ordering::Relaxed);
-                match self.ask_plugin(name, p.min_interval, input).await {
-                    Ok(answer) => {
-                        self.cache_put(key, &p.provider.label(), &answer).await;
+                match self.ask_plugin(name, p.min_interval, input, key).await {
+                    Ok((answer, from_cache)) => {
+                        if !from_cache {
+                            self.cache_put(key, &p.provider.label(), &answer).await;
+                        }
                         Step::Done(answer)
                     }
                     Err(f) if f.stop => Step::Stop(f),
@@ -172,19 +174,26 @@ impl GeoService {
         }
     }
 
-    /// One plugin's answer, `found` or `not_found` only.
+    /// One plugin's answer, `found` or `not_found` only, and whether it came from
+    /// the cache. The cache is read again once the provider's turn has come: a
+    /// lookup of the same address that was ahead in line has filled it by then, and
+    /// the vendor is not asked twice.
     async fn ask_plugin(
         &self,
         plugin: &str,
         interval: Duration,
         input: &str,
-    ) -> Result<GeocodeResponse, Failed> {
+        key: &str,
+    ) -> Result<(GeocodeResponse, bool), Failed> {
         let fall = |message: String| Failed {
             stop: false,
             message,
         };
         if !self.take_turn(plugin, interval).await {
             return Err(fall(format!("{plugin} is busy; its rate limit is reached")));
+        }
+        if let Some(hit) = self.cache_get(key).await {
+            return Ok((hit, true));
         }
         let tap = slots::slot(slots::GEO_GEOCODE)
             .map(|s| s.tap)
@@ -223,14 +232,17 @@ impl GeoService {
                 {
                     return Err(fall(format!("{plugin} answered coordinates out of range")));
                 }
-                Ok(GeocodeResponse::Found {
-                    latitude,
-                    longitude,
-                    label: label.chars().take(MAX_LABEL_CHARS).collect(),
-                    accuracy: accuracy.chars().take(64).collect(),
-                })
+                Ok((
+                    GeocodeResponse::Found {
+                        latitude,
+                        longitude,
+                        label: label.chars().take(MAX_LABEL_CHARS).collect(),
+                        accuracy: accuracy.chars().take(64).collect(),
+                    },
+                    false,
+                ))
             }
-            GeocodeResponse::NotFound => Ok(GeocodeResponse::NotFound),
+            GeocodeResponse::NotFound => Ok((GeocodeResponse::NotFound, false)),
             GeocodeResponse::Temporary { message } => Err(fall(format!("{plugin}: {message}"))),
             GeocodeResponse::Permanent { message } => Err(Failed {
                 stop: true,

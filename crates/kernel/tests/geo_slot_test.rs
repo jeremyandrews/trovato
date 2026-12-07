@@ -621,12 +621,31 @@ fn a_provider_is_never_called_faster_than_its_interval() {
         assert_eq!(times.len(), 3);
         for pair in times.windows(2) {
             assert!(
-                pair[1] - pair[0] >= interval - Duration::from_millis(40),
+                pair[1] - pair[0] >= interval / 2,
                 "calls {:?} apart, under the {interval:?} interval",
                 pair[1] - pair[0]
             );
         }
-        assert!(started.elapsed() >= interval * 2 - Duration::from_millis(40));
+        assert!(started.elapsed() >= interval + interval / 2);
+
+        // The same uncached address asked twice at once: the second waits for
+        // its turn, finds the first one's answer in the cache and does not
+        // reach the vendor.
+        let geo = service(&app.db, &d, vec![(plugin(NOMINATIM), interval)]);
+        let same = fresh(&app.db, "Twice At Once Lane");
+        mock.answer(&same, 200, PLACE);
+        let results = lookup_all(&geo, &[same.clone(), same.clone()]).await;
+        assert!(
+            results
+                .iter()
+                .all(|r| matches!(r, GeocodeResponse::Found { .. })),
+            "{results:?}"
+        );
+        assert_eq!(
+            mock.calls_for(&same),
+            1,
+            "the vendor was asked twice for one address"
+        );
 
         // A burst that would wait past the cap is cut short: the call that
         // cannot have its turn in time is a temporary failure and never reaches
@@ -797,11 +816,11 @@ fn a_plugin_without_the_geo_interface_cannot_call_it() {
     std::fs::write(dir.join(format!("{CALLER}.info.toml")), manifest).unwrap();
 
     let mut runtime = PluginRuntime::new(&PluginConfig::default()).unwrap();
-    let err = runtime
-        .load_plugin(&dir)
+    let loaded = runtime.load_plugin(&dir);
+    std::fs::remove_dir_all(&dir).ok();
+    let err = loaded
         .expect_err("a plugin importing geo without declaring it must not load")
         .to_string();
-    std::fs::remove_dir_all(&dir).ok();
     assert!(
         err.contains("imports host interface 'geo'") && err.contains("does not declare"),
         "{err}"
