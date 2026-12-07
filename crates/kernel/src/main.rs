@@ -114,7 +114,9 @@ enum Commands {
         /// The first administrator's username.
         #[arg(long, value_name = "NAME")]
         admin_user: Option<String>,
-        /// The first administrator's email address.
+        /// The first administrator's email address. Optional: without one
+        /// the administrator gets no mail and cannot reset its password by
+        /// email.
         #[arg(long, value_name = "MAIL")]
         admin_mail: Option<String>,
         /// Read the administrator's password from stdin (min 12 characters).
@@ -658,6 +660,18 @@ enum ItemAction {
         item: Uuid,
         /// The revision's id.
         revision: Uuid,
+    },
+    /// Delete one or more items with everything that goes with each: its
+    /// revisions, comments, URL aliases, menu links, file references and
+    /// search index entry, firing `tap_item_delete`. The same delete the
+    /// admin delete button makes (`ItemService::delete`), run as an
+    /// administrator like `revision-delete`. Prints one line per id and exits
+    /// nonzero if any id was not found or failed; the others are still
+    /// deleted. No confirmation prompt.
+    Delete {
+        /// The ids of the items to delete.
+        #[arg(required = true, value_name = "ID")]
+        ids: Vec<Uuid>,
     },
 }
 
@@ -1688,8 +1702,7 @@ async fn run_install_command(args: InstallArgs) -> Result<()> {
 
     let admin_user = flag_or_env(args.admin_user, "TROVATO_INSTALL_ADMIN_USER")
         .context("--admin-user (or TROVATO_INSTALL_ADMIN_USER) is required")?;
-    let admin_mail = flag_or_env(args.admin_mail, "TROVATO_INSTALL_ADMIN_MAIL")
-        .context("--admin-mail (or TROVATO_INSTALL_ADMIN_MAIL) is required")?;
+    let admin_mail = flag_or_env(args.admin_mail, "TROVATO_INSTALL_ADMIN_MAIL").unwrap_or_default();
     let site_name = flag_or_env(args.site_name, "TROVATO_INSTALL_SITE_NAME")
         .context("--site-name (or TROVATO_INSTALL_SITE_NAME) is required")?;
     let site_mail = flag_or_env(args.site_mail, "TROVATO_INSTALL_SITE_MAIL");
@@ -1710,7 +1723,14 @@ async fn run_install_command(args: InstallArgs) -> Result<()> {
         match services::install::create_admin(&state, &admin_user, &admin_mail, password, "cli")
             .await
         {
-            Ok(user) => println!("Created administrator '{}' ({}).", user.name, user.id),
+            Ok(user) => {
+                println!("Created administrator '{}' ({}).", user.name, user.id);
+                if user.mail.is_empty() {
+                    println!(
+                        "The administrator has no email address, and so no password reset by email."
+                    );
+                }
+            }
             Err(services::install::CreateAdminError::Username(msg)) => anyhow::bail!("{msg}"),
             Err(services::install::CreateAdminError::Email(msg)) => anyhow::bail!("{msg}"),
             Err(services::install::CreateAdminError::Password(msg)) => anyhow::bail!("{msg}"),
@@ -2474,9 +2494,80 @@ async fn run_item_command(action: ItemAction) -> Result<()> {
                 }
             }
         }
+        ItemAction::Delete { ids } => {
+            // The same operator bypass as `revision-delete` above.
+            let operator = tap::UserContext::administrator(Uuid::nil(), Vec::new());
+            let mut failed = 0usize;
+            let mut deleted = 0usize;
+            for id in &ids {
+                match delete_item_in_its_blog(&state, *id, &operator).await {
+                    Ok(true) => {
+                        deleted += 1;
+                        let id_text = id.to_string();
+                        system_log::record_info(
+                            state.db(),
+                            "content",
+                            "item deleted from the CLI",
+                            &[("item_id", &id_text), ("source", "cli")],
+                        )
+                        .await;
+                        println!("Item '{id}' deleted.");
+                    }
+                    Ok(false) => {
+                        eprintln!("Item '{id}' not found.");
+                        failed += 1;
+                    }
+                    Err(e) => {
+                        eprintln!("Item '{id}' not deleted: {e:#}");
+                        failed += 1;
+                    }
+                }
+            }
+            if deleted > 0 {
+                // The deletes left their cache invalidations to this process:
+                // the generation bumps are sent in the background and the
+                // edge cache purge waits for a drain, and both would be lost
+                // when the command exits. Send them now and wait for both.
+                println!(
+                    "{}",
+                    bump_from_cli(&config, &[CacheKind::Items, CacheKind::Menus]).await
+                );
+                if crate::edge_cache::drain_now(&state).await
+                    == crate::edge_cache::DrainOutcome::Failed
+                {
+                    eprintln!(
+                        "A purge plugin could not take the edge cache purge; a CDN may serve \
+                         the deleted items until their pages expire."
+                    );
+                }
+            }
+            if failed > 0 {
+                anyhow::bail!("{failed} of {} item(s) not deleted.", ids.len());
+            }
+        }
     }
 
     Ok(())
+}
+
+/// Delete item `id` through `ItemService::delete` inside the scope of the
+/// blog the item belongs to, as a request on that blog's own host would: the
+/// menu links and aliases the delete takes with it are then that blog's
+/// only, never another blog's link at the same path. `Ok(false)` when there
+/// is no such item.
+async fn delete_item_in_its_blog(
+    state: &AppState,
+    id: Uuid,
+    operator: &tap::UserContext,
+) -> Result<bool> {
+    let Some((_, tenant)) = models::Item::find_by_id_with_tenant(state.db(), id).await? else {
+        return Ok(false);
+    };
+    let scope = tenant_scope::Scope {
+        tenant,
+        network_host: tenant == models::tenant::DEFAULT_TENANT_ID,
+    };
+    tenant_scope::scope(scope, state.items().delete(id, operator)).await
 }
 
 /// Run a `trovato stage` command through `StageService`, as the operator
