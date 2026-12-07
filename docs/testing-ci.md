@@ -250,7 +250,7 @@ checks against made-up output; it runs first on shard 1 and in
 
 ### Where a Test shard's minutes go
 
-Measured 2026-12-01 from the job step times and the `test-timings-shard-N`
+Measured 2026-12-01 and 2026-12-07 (B488) from the job step times and the `test-timings-shard-N`
 artifacts, in seconds. *Setup* is the runner, the containers, the toolchain,
 the cache restore, the WASM plugins, Node, Pagefind and MinIO. *Unit* is the
 shard's unit or doc step (shard 4: the wait for disk space). *Build* is the
@@ -270,6 +270,14 @@ shard's test binaries, and on shard 4 the kernel library too.
 | | 2 | 107 | 299 | 294 | 257 | 237 | 20.0 min |
 | | 3 | 101 | 137 | 258 | 295 | 281 | 18.0 min |
 | | 4 | 106 | 48 | 425 | 263 | 253 | 18.4 min |
+| 47877529952, `main` before B488 | 1 | 110 | 310 | 349 | 285 | 286 | 22.3 min |
+| | 2 | 102 | 353 | 380 | 354 | 337 | 25.4 min |
+| | 3 | 112 | 237 | 364 | 422 | 405 | 25.7 min |
+| | 4 | 107 | 16 | 568 | 358 | 350 | 23.3 min |
+| 47890022149, B488's bundle | 1 | 126 | 358 | 53 | 356 | 356 | 20.8 min |
+| | 2 | 119 | 189 | 48 | 291 | 290 | 15.6 min |
+| | 3 | 132 | 226 | 85 | 354 | 352 | 19.1 min |
+| | 4 | 111 | 68 | 205 | 279 | 279 | 15.7 min |
 
 Run 46748047179, the same change before the `--workspace` fix below, took
 18.3, 20.7, 15.0 and 14.2 minutes. Against 45438628822, the pass 1 and 2
@@ -289,6 +297,15 @@ disk before its first test, so it was planned three minutes of tests too
 many. `field_index_test`, the slowest target, now copies one seeded template
 database per test instead of seeding twelve, which took it from 146 to 174 s
 to 71 s over both passes.
+
+B488 found building had grown again, to 350 to 570 s of each first pass on
+2026-12-07: 54 more targets at 3.2 s of building each, and the `trovato`
+binary compiling the whole kernel a second time (and shard 2's `--bins` step
+a third, to run the library's unit tests again). The binary now links the
+library, and each shard's kernel targets build as one bundle (above); the
+first passes' building went to 48 to 205 s. Shard 1's unit step is the
+`--lib` unit tests, waiting for the kernel library, and is now the longest
+pre-test step; it is outside the shard budget.
 
 Runner speed alone moves a shard by two minutes or so: run 46754833195's
 tests took a fifth longer than 46748047179's on the same commit's partition.
@@ -359,7 +376,7 @@ How each one measures:
   measured time over weight. A slow runner runs every target slower and its
   index rises with it; a pull request that adds a target, or slows one, does
   not move the median of some forty. Replayed on every `main` run from
-  2026-12-02 to 07, the normalized total was a median 0.7% (at most 3.9%)
+  2026-12-02 to 07, the normalized total was a median 1.0% (at most 4.2%)
   from the median of the seven runs around it, the wall total 3.0% (at most
   14.1%). Building is left to the shard budgets, which count wall
   time, and so is a cold cache, which changes the build and not the tests.

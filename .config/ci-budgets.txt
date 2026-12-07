@@ -58,12 +58,12 @@ drift 2
 # The suite gate divides each shard's test time by its runner index: the
 # median, over the shard's targets weighted at `index_min` seconds or more in
 # .config/ci-test-weights.txt, of measured time over weight. GitHub's runners
-# come in two kinds about 30% apart (index 0.62 to 0.78 and 0.85 to 1.13 on
+# come in two kinds about 30% apart (index 0.64 to 0.81 and 0.84 to 1.17 on
 # the main runs of 2026-12-02 to 07, docs/design/ci-time-2026-12.md), so one
 # shard's time moved by up to a third with the runner it drew, and the suite
 # total by about 15%, three times the tolerance: the wall total was a median
 # 3.0% (at most 14.1%) from the median of the seven runs around it. Divided by
-# the index, the suite was 0.7% (at most 3.9%) from it. Targets of a few seconds are mostly setup and noise; at 5 s
+# the index, the suite was 1.0% (at most 4.2%) from it. Targets of a few seconds are mostly setup and noise; at 5 s
 # each shard indexes about forty of its targets, and the noise was lowest
 # (2, 3, 8 and 12 s were tried).
 index_min 5
