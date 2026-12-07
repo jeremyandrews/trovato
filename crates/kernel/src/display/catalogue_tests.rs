@@ -497,3 +497,91 @@ fn the_generic_settings_apply_to_every_look() {
     let html = draw(&c, json!({ "hide_empty": false }));
     assert!(html.contains("field--look-list_key") && html.contains("Colours"), "{html}");
 }
+
+/// A field the viewer may not see is absent from every lens: from the
+/// generated default of each core lens, and from every look that reads a
+/// second field through a setting (a summary, a caption, a range's end),
+/// though its value is still in the item the plan is handed.
+#[test]
+fn a_denied_field_is_absent_from_every_lens() {
+    const SECRET: &str = "zqsecretvalue";
+    let theme = engine();
+    let definitions = vec![
+        FieldDefinition::new("field_body", FieldType::TextLong).label("Body"),
+        FieldDefinition::new("field_summary", text()).label("Summary"),
+        FieldDefinition::new("field_image", FieldType::File).label("Image"),
+        FieldDefinition::new("field_caption", text()).label("Caption"),
+        FieldDefinition::new("field_when", FieldType::Date).label("When"),
+        FieldDefinition::new("field_until", FieldType::Date).label("Until"),
+        FieldDefinition::new("field_notes", text()).label(SECRET),
+    ];
+    let fields = json!({
+        "field_body": long(&format!("<p>Body {SECRET}</p>")),
+        "field_summary": format!("Summary {SECRET}"),
+        "field_image": IMAGE,
+        "field_caption": format!("Caption {SECRET}"),
+        "field_when": 1_894_708_800,
+        // 1 Feb 2041: a year that appears nowhere else.
+        "field_until": 2_243_376_000_i64,
+        "field_notes": SECRET,
+    });
+    let item = ItemData {
+        id: Some(uuid(ITEM)),
+        item_type: "t".into(),
+        title: "Visible".into(),
+        fields,
+        definitions: definitions.clone(),
+        meta: ItemMeta {
+            url: Some("/visible".into()),
+            created: Some(1_894_708_800),
+            ..ItemMeta::default()
+        },
+    };
+    // Every field but the four the viewer may not see.
+    let visibility =
+        plan::FieldVisibility::allow(["field_image", "field_when"]);
+    let configured: LensConfig = serde_json::from_value(json!({
+        "fields": [
+            { "field": "field_image", "look": "image", "settings": { "caption_field": "field_caption" } },
+            { "field": "field_when", "look": "date_range", "settings": { "end_field": "field_until" } },
+            { "field": "field_image", "look": "image_url" },
+            { "field": "field_body", "look": "text_summary_or_trimmed", "settings": { "summary_field": "field_summary" } },
+            { "field": "field_notes", "look": "text_plain" }
+        ]
+    }))
+    .unwrap();
+    let mut lenses: Vec<ResolvedLens> = lens::KERNEL_LENSES
+        .iter()
+        .map(|name| ResolvedLens::generated(name, &definitions))
+        .collect();
+    lenses.push(ResolvedLens {
+        lens: lens::SUMMARY.into(),
+        config: configured,
+        generated: false,
+        version: 1,
+    });
+    let support = support();
+    let context = Context::default();
+    for lens in &lenses {
+        let mut tree = plan::plan_display(&DisplayInput {
+            item: &item,
+            lens,
+            visibility: &visibility,
+            locale: "en",
+            support: &support,
+            context: &context,
+            path: TraversalPath::starting_at(item.id),
+        });
+        draw::draw(&mut tree, &theme);
+        let planned = serde_json::to_string(&tree).unwrap();
+        let html = tree.lens.html();
+        for (what, text) in [("plan", &planned), ("html", &html)] {
+            assert!(!text.contains(SECRET), "{}: {what} holds the denied value: {text}", lens.lens);
+            assert!(!text.contains("2041"), "{}: {what} holds the denied end date: {text}", lens.lens);
+        }
+        if !lens.generated {
+            // Not vacuous: what the viewer may see is drawn.
+            assert!(html.contains("harbour.jpg") && html.contains("2030"), "{html}");
+        }
+    }
+}
