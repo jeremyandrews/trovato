@@ -1786,10 +1786,21 @@ impl GatherService {
                 if record_ctx.is_none() && !plain_rows && builder_def.base_table == "item" =>
             {
                 let queried = builder_def.item_type.clone().map(|t| vec![t]);
-                items
+                let predicate = items
                     .group_rules()
                     .predicate_expr("view", &viewer, queried.as_deref())
-                    .await?
+                    .await?;
+                // A network wide gather on the network host lists every
+                // blog's rows, but the rules it reads are the network's
+                // types alone: a row a blog's own group type governs is left
+                // out, failing closed (hosted tenancy part 7).
+                let crosses_blogs = builder_def.network_wide
+                    && crate::tenant_scope::current().is_some_and(|scope| scope.network_host);
+                if crosses_blogs && !crate::group::skips_group_facts(&viewer) {
+                    Some(crate::group::GroupPredicate::outside_blog_types(predicate))
+                } else {
+                    predicate
+                }
             }
             _ => None,
         };

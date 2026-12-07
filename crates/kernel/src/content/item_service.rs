@@ -2526,7 +2526,7 @@ impl ItemService {
         self.clear_cache();
         self.inner.groups.forget_user(user).await;
         for kind in item_types {
-            self.inner.groups.forget_type(kind).await;
+            self.inner.groups.forget_type_everywhere(kind).await;
         }
     }
 
@@ -2610,14 +2610,13 @@ impl ItemService {
             // A group item takes its memberships with it (the delete
             // trigger): the grants computed with its type are dropped
             // (B298b).
-            if self
-                .inner
-                .groups
-                .types()
-                .await
-                .is_ok_and(|set| set.get(&item.item_type).is_some())
-            {
-                self.inner.groups.forget_type(&item.item_type).await;
+            // Whatever blog the delete runs on (the CLI, the network host):
+            // every owner's type of that name, read from this server's copy.
+            // Only the owners of a type of that name are retired.
+            if let Ok(owners) = self.inner.groups.owners_of(&item.item_type).await {
+                for owner in owners {
+                    self.inner.groups.forget_type(&item.item_type, owner).await;
+                }
             }
             info!(item_id = %id, "item deleted");
             self.audit("delete", id, Some(user), Self::audit_details(&item))
@@ -4545,7 +4544,7 @@ impl ItemService {
         sqlx::query_as::<_, Item>(sqlx::AssertSqlSafe(format!(
             "SELECT id, current_revision_id, type, title, author_id, status, created, changed, \
              promote, sticky, fields, stage_id, language, item_group_id, retention_days, comment_mode \
-             FROM item WHERE type = $1 AND title ILIKE $2 AND status = 1{group}{tenant} \
+             FROM item WHERE type = $1 AND title ILIKE $2 AND status = 1{tenant}{group} \
              ORDER BY title LIMIT $3",
             tenant = crate::tenant_scope::sql_filter("tenant_id")
         )))
