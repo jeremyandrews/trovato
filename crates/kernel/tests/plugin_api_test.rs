@@ -1687,7 +1687,7 @@ fn a_plugin_upload_route_enforces_the_uploaders_limit() {
         use trovato_kernel::models::{Role, SiteConfig, User};
         let app = app();
         let name = "b381a_plugin_up";
-        app.create_test_user(
+        app.create_test_admin(
             name,
             "correct-horse-battery-staple",
             "b381a_plugin_up@test.local",
