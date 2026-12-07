@@ -159,8 +159,25 @@ TROVATO_SPEC_BIN=$PWD/verification/.lake/build/bin/trovato_spec PROPTEST_CASES=2
 ```
 
 Without `TROVATO_SPEC_BIN` the differential test skips itself, so `cargo test`
-passes on a machine without Lean. CI's `Lean` workflow runs all of the above on
-every pull request and on `main` with 20,000 cases, and nightly with a million.
+passes on a machine without Lean.
+
+## Where it runs
+
+The job is defined once, in `.github/workflows/lean.yml`: the build, a grep for
+`sorry`, `admit` and `native_decide`, the axiom check and the differential
+test. The "CI" workflow calls it as its `Lean` job (the check reads
+`Lean / Lean proofs and differential test`), with 20,000 cases, on every pull
+request and every push to `main` that CI runs on. A red Lean job turns that CI
+run red like any other job: a proof no longer builds, a proof uses `sorry` or
+an axiom beyond Lean's standard three, or the Rust rule and the model disagree
+on some generated facts. The next section says what to do about each.
+
+`lean.yml` also runs on its own every night with a million cases, outside CI,
+so the nightly does not rerun the rest of CI. A red nightly is a disagreement
+the 20,000 cases did not reach, or a change on `main` since the last CI run;
+treat it as a failing test on `main`. Run it by hand with
+`gh workflow run lean.yml --ref <branch>` (add `-f cases=<n>` for another
+case count).
 
 ## When something fails
 
