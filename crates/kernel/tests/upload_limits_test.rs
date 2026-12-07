@@ -546,11 +546,11 @@ fn the_admin_page_saves_and_validates_the_limits() {
         assert!(html.contains("Upload size limits"), "the section");
         assert!(html.contains("UPLOAD_MAX_FILE_SIZE"), "names the variable");
         assert!(html.contains("10 MiB"), "shows the ceiling");
-        assert!(html.contains(&format!("upload_limit_role_{}", editor.name)) || html.contains("upload_limit_role"));
+        assert!(html.contains(&format!("upload_limit_role_{}", editor.id)), "a field per role");
 
         let extra = format!(
-            "&upload_limit_default=8 MiB&upload_limit_type_image=5 MiB&upload_limit_role_{}=9 MiB",
-            editor.name
+            "&upload_limit_default=8+MiB&upload_limit_type_image=5+MiB&upload_limit_role_{}=9+MiB",
+            editor.id
         );
         assert!(post_page(app, &cookies, &html, &extra).await.is_redirection());
         let saved = SiteConfig::get(&app.db, KEY).await.unwrap().unwrap();
@@ -561,7 +561,7 @@ fn the_admin_page_saves_and_validates_the_limits() {
         assert!(html.contains("8 MiB") && html.contains("5 MiB") && html.contains("9 MiB"));
 
         // Above the ceiling, and not a size: refused, nothing saved.
-        for bad in ["11 MiB", "lots", "-1"] {
+        for bad in ["11+MiB", "lots", "-1"] {
             let status = post_page(
                 app,
                 &cookies,

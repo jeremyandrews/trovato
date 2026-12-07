@@ -61,7 +61,7 @@ pub(crate) async fn build(
         None => HashMap::new(),
     };
     let language = active_language(state, session).await;
-    let builder = FormBuilder::new(content_type.clone())
+    let mut builder = FormBuilder::new(content_type.clone())
         .with_field_kinds(state.field_kinds().clone())
         .with_permitted_formats(permitted_text_formats(user))
         .with_reference_titles(titles)
@@ -75,6 +75,11 @@ pub(crate) async fn build(
         .with_owner_hint(translate(state, "Choose the owner first", &language))
         .with_field_modes(modes)
         .with_publish_allowed(user.can(PUBLISH_CONTENT) && moderation.is_none());
+    // A failure to read the limits leaves the size off the widget; the server
+    // still enforces the limit on the upload.
+    if let Ok(limit) = state.files().upload_limit_summary(user.id).await {
+        builder = builder.with_upload_limit(limit);
+    }
     let mut extra = extra;
     if let Some(moderation) = &moderation {
         let text = super::admin_nav::AdminText::for_page(state, user, action).await;

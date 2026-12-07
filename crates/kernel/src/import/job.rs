@@ -195,6 +195,10 @@ struct StoredReport {
     cache_note: Option<String>,
     #[serde(default)]
     file_cleanup_warnings: Vec<String>,
+    #[serde(default)]
+    refused: Vec<super::ImportRefusal>,
+    #[serde(default)]
+    warnings: Vec<String>,
 }
 
 fn report_to_json(report: &ImportReport) -> serde_json::Value {
@@ -207,6 +211,8 @@ fn report_to_json(report: &ImportReport) -> serde_json::Value {
             .collect(),
         cache_note: report.cache_note.clone(),
         file_cleanup_warnings: report.file_cleanup_warnings.clone(),
+        refused: report.refused.clone(),
+        warnings: report.warnings.clone(),
     };
     serde_json::to_value(stored).unwrap_or(serde_json::Value::Null)
 }
@@ -227,6 +233,8 @@ fn report_from_json(value: serde_json::Value, dry_run: bool) -> Result<ImportRep
         counts,
         cache_note: stored.cache_note,
         file_cleanup_warnings: stored.file_cleanup_warnings,
+        refused: stored.refused,
+        warnings: stored.warnings,
     })
 }
 
@@ -542,8 +550,14 @@ pub async fn run_claimed(state: &AppState, job: Job, instance: &str) {
             }));
         let reader: StoredReader = tokio_util::io::StreamReader::new(bytes);
         let lines = tokio::io::AsyncBufReadExt::lines(reader);
-        super::import_from::<std::io::Empty>(state, Input::Stored(lines), job.dry_run, Some(&run))
-            .await
+        super::import_from::<std::io::Empty>(
+            state,
+            Input::Stored(lines),
+            job.dry_run,
+            super::ImportOptions::default(),
+            Some(&run),
+        )
+        .await
     })
     .await;
 

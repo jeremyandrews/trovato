@@ -136,7 +136,7 @@ impl DirectConfigStorage {
             .as_deref()
             .with_context(|| format!("file {} has no bytes to store", file.id))?;
         self.files()?
-            .store(StoreFile {
+            .store_within_ceiling(StoreFile {
                 id: file.id,
                 owner_id: Uuid::nil(),
                 filename: &file.filename,
@@ -1794,6 +1794,13 @@ impl ConfigStorage for DirectConfigStorage {
 
     fn plugins(&self) -> Option<&PluginConfigSet> {
         self.plugins.as_deref()
+    }
+
+    fn upload_ceiling(&self) -> u64 {
+        self.files.as_ref().map_or(
+            crate::file::DEFAULT_UPLOAD_MAX_FILE_SIZE,
+            |files| files.upload_ceiling(),
+        )
     }
 }
 

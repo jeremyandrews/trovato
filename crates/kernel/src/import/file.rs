@@ -153,6 +153,30 @@ pub(crate) async fn import_file(run: &mut Run<'_>, r: FileRecord) -> Result<Outc
             e.context(format!("failed to read '{path}'"))
         }
     })?;
+    // The limit this record's owner and type would have met as an upload, read in
+    // the run's transaction so an owner or role the same file creates counts.
+    let limit = run
+        .state
+        .files()
+        .upload_limit_in(&mut run.tx, r.owner_id, &r.mime_type)
+        .await?;
+    if data.len() as u64 > limit {
+        let size = data.len();
+        if run.skip_upload_limits {
+            run.warnings.push(format!(
+                "'{path}' is {size} bytes, over the limit of {} for its owner and type; \
+                 registered anyway because of --skip-upload-limits",
+                crate::file::format_size(limit)
+            ));
+        } else {
+            return Err(super::UploadLimitRefused(format!(
+                "'{path}' is too large: {size} bytes (max {}); \
+                 raise the limit on /admin/config/media, or import with --skip-upload-limits",
+                crate::file::format_size(limit)
+            ))
+            .into());
+        }
+    }
     FileService::validate_file(filename, &r.mime_type, &data)
         .with_context(|| format!("'{path}' is not a valid {}", r.mime_type))?;
 

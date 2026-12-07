@@ -26,7 +26,7 @@
             </p>
             <p class="file-upload__hint">
                 {% if element.accept %}{{ element.accept }}{% else %}{{ t(s="Images, documents, and media") }}{% endif %}
-                &middot; {{ t(s="Max {size}", size=max_size | default(value="10MB")) }}
+                {% if max_size %}&middot; {{ t(s="Max {size}", size=max_size) }}{% endif %}
             </p>
         </div>
         <div class="file-upload__dragover">
