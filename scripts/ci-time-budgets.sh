@@ -156,7 +156,7 @@ gate_fail() { # gate_fail <message>: an error, or with REPORT_ONLY a warning
 # there at `index_min` seconds or more, of measured time over weight. On a
 # runner a tenth slower every one of those targets takes about a tenth
 # longer and the index is about 1.1; a pull request that slows one target,
-# or adds one, moves the median of fifty or more by nothing. The normalized
+# or adds one, moves the median of about forty by nothing. The normalized
 # seconds are the test time divided by the index: what the shard's tests
 # would have taken on the runner the weights were measured on. With fewer
 # than five such targets the index is 1, unmeasured.
