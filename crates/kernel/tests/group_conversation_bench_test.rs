@@ -30,7 +30,7 @@ use conversation_seed::{Seed, Shape, conversation_id, message_id};
 use trovato_kernel::gather::{
     DisplayFormat, PagerConfig, PagerStyle, QueryContext, QueryDefinition, QueryDisplay,
 };
-use trovato_kernel::group::conversation::{inbox_query, thread_query};
+use trovato_kernel::group::conversation::inbox_query;
 use trovato_kernel::models::Item;
 use trovato_kernel::models::stage::LIVE_STAGE_ID;
 
@@ -66,7 +66,10 @@ async fn explain(pool: &sqlx::PgPool, label: &str, sql: &str) {
     .fetch_all(pool)
     .await
     .expect("explain");
-    println!("\n--- EXPLAIN (ANALYZE, BUFFERS) {label} ---\n{sql}\n\n{}\n", plan.join("\n"));
+    println!(
+        "\n--- EXPLAIN (ANALYZE, BUFFERS) {label} ---\n{sql}\n\n{}\n",
+        plan.join("\n")
+    );
 }
 
 /// Time `sql` over `RUNS` runs after a warm up, cycling through `statements`.
@@ -132,12 +135,11 @@ fn a_million_conversations() {
         let seed = Seed::write(app, shape).await;
         println!("seeded in {:.0}s", seeding.elapsed().as_secs_f64());
         for table in ["users", "item", "group_relationship", "group_stats"] {
-            let rows: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-                "SELECT count(*) FROM {table}"
-            )))
-            .fetch_one(&pool)
-            .await
-            .unwrap();
+            let rows: i64 =
+                sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT count(*) FROM {table}")))
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
             println!("{table}: {rows} rows");
         }
 
@@ -149,10 +151,55 @@ fn a_million_conversations() {
         explain(&pool, "inbox page 1 of 20 (heavy user 1)", &inbox[0]).await;
         let inbox_sql = time_sql(&pool, "inbox SQL, page 1 of 20", &inbox).await;
         let scan = seed.inbox_sql(app, &seed.viewer(1), 0, 1000).await;
-        explain(&pool, "inbox access scan, 1000 candidates (heavy user 1)", &scan).await;
+        explain(
+            &pool,
+            "inbox access scan, 1000 candidates (heavy user 1)",
+            &scan,
+        )
+        .await;
+
+        // --- Diagnostics, not budgeted: what the inbox costs when the plan is
+        // not the one PostgreSQL picked, and with the order of work a gather
+        // cannot ask for.
+        let forced = time_sql_with(
+            &pool,
+            "diagnostic: inbox SQL, nested loops forced, no parallelism",
+            &inbox,
+            "SET LOCAL enable_hashjoin = off; SET LOCAL enable_mergejoin = off; \
+             SET LOCAL max_parallel_workers_per_gather = 0",
+        )
+        .await;
+        let _ = forced;
+        let mut top_first = Vec::new();
+        for n in 1..=shape.heavy {
+            top_first.push(format!(
+                "SELECT item.* FROM (SELECT s.group_id, s.last_activity \
+                 FROM group_relationship me JOIN group_stats s ON s.group_id = me.group_id \
+                 WHERE me.kind = 'member' AND me.target_id = '{}' AND me.state = 'active' \
+                 ORDER BY s.last_activity DESC, s.group_id DESC LIMIT 20) top \
+                 JOIN item ON item.id = top.group_id \
+                 WHERE item.status = 1 AND item.type = '{}' \
+                 ORDER BY top.last_activity DESC, item.id DESC",
+                conversation_seed::user_id(n),
+                seed.conversation
+            ));
+        }
+        explain(
+            &pool,
+            "diagnostic: the 20 newest memberships first, then their items (no group predicate)",
+            &top_first[0],
+        )
+        .await;
+        let _ = time_sql(
+            &pool,
+            "diagnostic: top 20 first, then items, no group predicate",
+            &top_first,
+        )
+        .await;
 
         // --- The inbox through GatherService::execute_definition.
-        let definition: QueryDefinition = serde_json::from_value(inbox_query(&seed.conversation)).unwrap();
+        let definition: QueryDefinition =
+            serde_json::from_value(inbox_query(&seed.conversation)).unwrap();
         let mut samples = Vec::new();
         for i in 0..WARMUP + RUNS {
             let viewer = seed.viewer(i as i64 % shape.heavy + 1);
@@ -166,7 +213,14 @@ fn a_million_conversations() {
             let result = app
                 .state
                 .gather()
-                .execute_definition(&definition, &display(20), 1, HashMap::new(), LIVE_STAGE_ID, &ctx)
+                .execute_definition(
+                    &definition,
+                    &display(20),
+                    1,
+                    HashMap::new(),
+                    LIVE_STAGE_ID,
+                    &ctx,
+                )
                 .await
                 .expect("gather executes");
             let took = started.elapsed().as_secs_f64() * 1000.0;
@@ -195,7 +249,10 @@ fn a_million_conversations() {
             let conversation = (n - 1) * shape.heavy_conversations + 1;
             for j in 1..=shape.heavy_messages {
                 let id = message_id(conversation, j);
-                messages.push((n, Item::find_by_id(&pool, id).await.unwrap().expect("message")));
+                messages.push((
+                    n,
+                    Item::find_by_id(&pool, id).await.unwrap().expect("message"),
+                ));
             }
         }
         let mut samples = Vec::new();
@@ -219,11 +276,17 @@ fn a_million_conversations() {
 
         let rows = [
             ("Inbox page 1 of 20, SQL", inbox_sql, 30.0),
-            ("Inbox page 1 of 20, through GatherService", inbox_gather, 100.0),
+            (
+                "Inbox page 1 of 20, through GatherService",
+                inbox_gather,
+                100.0,
+            ),
             ("Thread page 1 of 50, SQL", thread_sql, 20.0),
             ("Access check of one message", access, 5.0),
         ];
-        println!("\n| Measure | n | p50 | p95 | max | Budget p95 | Result |\n|---|---|---|---|---|---|---|");
+        println!(
+            "\n| Measure | n | p50 | p95 | max | Budget p95 | Result |\n|---|---|---|---|---|---|---|"
+        );
         let mut failed = Vec::new();
         for (label, (p50, p95, max), budget) in rows {
             let ok = p95 <= budget;
@@ -232,9 +295,48 @@ fn a_million_conversations() {
                 if ok { "pass" } else { "FAIL" }
             );
             if !ok {
-                failed.push(format!("{label}: p95 {p95:.2} ms over {budget:.0} ms by {:.2} ms", p95 - budget));
+                failed.push(format!(
+                    "{label}: p95 {p95:.2} ms over {budget:.0} ms by {:.2} ms",
+                    p95 - budget
+                ));
             }
         }
         assert!(failed.is_empty(), "budgets missed: {failed:?}");
     });
+}
+
+/// [`time_sql`] with `settings` (`SET LOCAL ...;` statements) applied in the
+/// transaction each run is in.
+async fn time_sql_with(
+    pool: &sqlx::PgPool,
+    label: &str,
+    statements: &[String],
+    settings: &str,
+) -> (f64, f64, f64) {
+    let mut samples = Vec::with_capacity(RUNS);
+    for i in 0..WARMUP + RUNS {
+        let sql = format!(
+            "SELECT row_to_json(t) FROM ({}) t",
+            statements[i % statements.len()]
+        );
+        let mut tx = pool.begin().await.unwrap();
+        for setting in settings.split(';') {
+            sqlx::query(sqlx::AssertSqlSafe(setting.trim().to_string()))
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+        }
+        let started = Instant::now();
+        let rows = sqlx::query_scalar::<_, serde_json::Value>(sqlx::AssertSqlSafe(sql))
+            .fetch_all(&mut *tx)
+            .await
+            .expect("query");
+        let took = started.elapsed().as_secs_f64() * 1000.0;
+        tx.rollback().await.unwrap();
+        assert!(!rows.is_empty(), "{label} returned no rows");
+        if i >= WARMUP {
+            samples.push(took);
+        }
+    }
+    summary(label, samples)
 }

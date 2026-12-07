@@ -6,7 +6,7 @@
 //! for the plan (`EXPLAIN (FORMAT JSON)`, no execution) of the two gathers'
 //! SQL as the gather service builds it for a heavy user, and asserts that:
 //!
-//! - the inbox reads `group_relationship` through `idx_group_relationship_member`
+//! - the inbox reads `group_relationship` through `idx_group_relationship_active_member`
 //!   and never scans `group_relationship` or `item` in sequence;
 //! - the thread reads `group_relationship` through
 //!   `idx_group_relationship_group_kind_created` and never scans either in
@@ -55,7 +55,8 @@ fn assert_no_seq_scan(label: &str, plan: &[(String, Option<String>, Option<Strin
     for (node, relation, _) in plan {
         let relation = relation.as_deref().unwrap_or("");
         assert!(
-            !(node.contains("Seq Scan") && (relation == "group_relationship" || relation == "item")),
+            !(node.contains("Seq Scan")
+                && (relation == "group_relationship" || relation == "item")),
             "{label}: {node} on {relation}: {plan:?}"
         );
     }
@@ -85,8 +86,8 @@ fn the_inbox_and_the_thread_read_through_indexes() {
             let inbox = plan_of(&app.db, &seed.inbox_sql(app, &viewer, 0, 20).await).await;
             assert_no_seq_scan("inbox", &inbox);
             assert!(
-                uses_index(&inbox, "idx_group_relationship_member"),
-                "the inbox reads memberships through their index: {inbox:?}"
+                uses_index(&inbox, "idx_group_relationship_active_member"),
+                "the inbox reads active memberships through their own index: {inbox:?}"
             );
 
             // The first conversation of heavy user 1 holds 10 messages.

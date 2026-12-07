@@ -13,7 +13,9 @@
 //! ([`register_gather_tables`]): the first narrowed to the columns a
 //! membership listing needs, the second open.
 
-use super::types::{GroupContentType, GroupRole, GroupType, GroupVisibility, JoinPolicy, RoleScope};
+use super::types::{
+    GroupContentType, GroupRole, GroupType, GroupVisibility, JoinPolicy, RoleScope,
+};
 use crate::gather::{JoinableTable, register_joinable_table};
 
 /// The most members one conversation may have.
@@ -32,9 +34,16 @@ pub fn register_gather_tables() {
     let relationship = JoinableTable {
         table: "group_relationship".into(),
         columns: Some(
-            ["group_id", "kind", "target_type", "target_id", "state", "created"]
-                .map(String::from)
-                .to_vec(),
+            [
+                "group_id",
+                "kind",
+                "target_type",
+                "target_id",
+                "state",
+                "created",
+            ]
+            .map(String::from)
+            .to_vec(),
         ),
         unique_keys: vec![
             ["group_id", "kind", "target_type", "target_id"]

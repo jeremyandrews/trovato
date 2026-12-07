@@ -189,7 +189,12 @@ async fn context_of(app: &common::TestApp, id: Uuid) -> UserContext {
     trovato_kernel::routes::helpers::user_context_for(&app.state, &user).await
 }
 
-async fn get(app: &common::TestApp, path: &str, cookies: &str, bucket: &str) -> (StatusCode, String) {
+async fn get(
+    app: &common::TestApp,
+    path: &str,
+    cookies: &str,
+    bucket: &str,
+) -> (StatusCode, String) {
     let response = app
         .request_with_cookies(
             Request::get(path)
@@ -264,7 +269,12 @@ async fn gather(
 
 /// What a search for `word` finds as `who`: through the service and through
 /// REST, which must agree.
-async fn search_ids(app: &common::TestApp, who: &UserContext, cookies: &str, word: &str) -> Vec<Uuid> {
+async fn search_ids(
+    app: &common::TestApp,
+    who: &UserContext,
+    cookies: &str,
+    word: &str,
+) -> Vec<Uuid> {
     let visibility = app
         .state
         .items()
@@ -342,7 +352,9 @@ async fn sees_nothing(
     }
     let found = search_ids(app, ctx, cookies, "zq1").await;
     assert!(
-        found.iter().all(|id| !messages.contains(id) && *id != group),
+        found
+            .iter()
+            .all(|id| !messages.contains(id) && *id != group),
         "{who} finds a message by search"
     );
 }
@@ -418,14 +430,29 @@ async fn exercise(app: &'static common::TestApp, tag: &str, members: usize, mess
         .await;
         assert_eq!(status, StatusCode::OK, "{body}");
         for id in &posted {
-            assert!(body.contains(&id.to_string()), "REST lists {id} to a member");
+            assert!(
+                body.contains(&id.to_string()),
+                "REST lists {id} to a member"
+            );
         }
     }
     let found = search_ids(app, &creator.ctx, &creator.cookies, "zq1").await;
-    assert!(found.contains(&posted[0]), "a member finds a message by search");
+    assert!(
+        found.contains(&posted[0]),
+        "a member finds a message by search"
+    );
 
     // Outsider and anonymous see nothing.
-    sees_nothing(app, &fx, "outsider", &outsider.ctx, &outsider.cookies, group, &posted).await;
+    sees_nothing(
+        app,
+        &fx,
+        "outsider",
+        &outsider.ctx,
+        &outsider.cookies,
+        group,
+        &posted,
+    )
+    .await;
     let mut anonymous = UserContext::anonymous();
     anonymous.permissions = PERMS.iter().map(|s| s.to_string()).collect();
     sees_nothing(app, &fx, "anonymous", &anonymous, "", group, &posted).await;
@@ -441,8 +468,22 @@ async fn exercise(app: &'static common::TestApp, tag: &str, members: usize, mess
         )
         .await;
         assert_eq!(before.len(), messages, "a member before removal");
-        assert!(fx.groups.remove_as(group, removed.id, &creator.ctx).await.unwrap());
-        sees_nothing(app, &fx, "removed", &removed.ctx, &removed.cookies, group, &posted).await;
+        assert!(
+            fx.groups
+                .remove_as(group, removed.id, &creator.ctx)
+                .await
+                .unwrap()
+        );
+        sees_nothing(
+            app,
+            &fx,
+            "removed",
+            &removed.ctx,
+            &removed.cookies,
+            group,
+            &posted,
+        )
+        .await;
     }
 }
 
@@ -538,7 +579,10 @@ fn a_message_moves_last_activity_and_never_resaves_the_group() {
         let items = app.state.items();
         let mine = Item::find_by_id(&app.db, first).await.unwrap().unwrap();
         let theirs = Item::find_by_id(&app.db, reply).await.unwrap().unwrap();
-        for (item, author, other) in [(&mine, &creator, &second_poster), (&theirs, &second_poster, &creator)] {
+        for (item, author, other) in [
+            (&mine, &creator, &second_poster),
+            (&theirs, &second_poster, &creator),
+        ] {
             for op in ["edit", "delete"] {
                 assert!(
                     items.check_access(item, op, &author.ctx).await.unwrap(),

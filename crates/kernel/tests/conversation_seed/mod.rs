@@ -262,11 +262,14 @@ impl Seed {
             .unwrap();
         for table in ["users", "item", "group_relationship", "group_stats"] {
             let started = std::time::Instant::now();
-            sqlx::query(sqlx::AssertSqlSafe(format!("ANALYZE {table}")))
+            sqlx::query(sqlx::AssertSqlSafe(format!("VACUUM (ANALYZE) {table}")))
                 .execute(pool)
                 .await
                 .unwrap();
-            println!("seed: ANALYZE {table}: {:.1}s", started.elapsed().as_secs_f64());
+            println!(
+                "seed: VACUUM ANALYZE {table}: {:.1}s",
+                started.elapsed().as_secs_f64()
+            );
         }
     }
 
@@ -323,7 +326,7 @@ impl Seed {
         let _ = trovato_kernel::models::ItemType::delete(pool, &self.conversation).await;
         let _ = trovato_kernel::models::ItemType::delete(pool, &self.message).await;
         for table in ["item", "group_relationship", "group_stats", "users"] {
-            let _ = sqlx::query(sqlx::AssertSqlSafe(format!("ANALYZE {table}")))
+            let _ = sqlx::query(sqlx::AssertSqlSafe(format!("VACUUM (ANALYZE) {table}")))
                 .execute(pool)
                 .await;
         }
