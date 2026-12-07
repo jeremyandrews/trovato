@@ -1083,10 +1083,22 @@ fn search_needs_search_content_as_the_http_routes_do() {
         let ctx = shared_app().await;
         let args = serde_json::json!({"query": "test", "limit": 5});
 
-        let without = ctx.caller_holding(&["access content"]).await;
-        let err = call(&without.server, "search_query", args.clone())
+        // Every signed in user also holds the `authenticated user` role, which
+        // grants `search content` on a stock site; take it off for the length of
+        // the refused call, and put it back whether or not the call was refused.
+        use trovato_kernel::models::Role;
+        let authenticated = trovato_kernel::models::role::well_known::AUTHENTICATED_ROLE_ID;
+        let had = Role::remove_permission(ctx.state.db(), authenticated, "search content")
             .await
-            .expect_err("access content alone must not search");
+            .expect("remove from the authenticated role");
+        let without = ctx.caller_holding(&["access content"]).await;
+        let result = call(&without.server, "search_query", args.clone()).await;
+        if had {
+            Role::add_permission(ctx.state.db(), authenticated, "search content")
+                .await
+                .expect("restore the authenticated role");
+        }
+        let err = result.expect_err("access content alone must not search");
         assert!(
             err.message.contains("search content"),
             "the refusal names the permission: {}",
