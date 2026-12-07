@@ -205,7 +205,7 @@ fn the_whole_value_has_a_size_cap() {
     for i in 0..5 {
         object.insert(format!("p{i}"), Value::String("x".repeat(4096)));
     }
-    assert!(MAX_VALUE_BYTES < 5 * 4096);
+    const { assert!(MAX_VALUE_BYTES < 5 * 4096) };
     let problems = check_value(&kind, &Value::Object(object));
     assert!(
         problems

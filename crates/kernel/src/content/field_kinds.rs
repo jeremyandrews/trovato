@@ -533,7 +533,7 @@ pub fn build_value(
         }
     }
     (
-        (!object.is_empty()).then(|| Value::Object(object)),
+        (!object.is_empty()).then_some(Value::Object(object)),
         problems,
     )
 }
@@ -601,57 +601,6 @@ pub fn stored_html(value: &Value) -> String {
     format!("<div class=\"field-kind-value\">{}</div>", parts.join(" "))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    fn kind() -> FieldKind {
-        FieldKind::new("p:k", "K")
-            .part(FieldKindPart::new("a", "A", PartInput::number()).required())
-            .part(FieldKindPart::new("b", "B", PartInput::text()))
-    }
-
-    #[test]
-    fn default_html_escapes_text() {
-        let html = default_html(&kind(), &json!({"a": 1, "b": "<script>x</script>"}));
-        assert!(html.contains("&lt;script&gt;"), "{html}");
-        assert!(!html.contains("<script>"), "{html}");
-        assert!(html.contains("A:"), "{html}");
-    }
-
-    #[test]
-    fn an_unavailable_kind_shows_its_stored_parts_escaped() {
-        let html = stored_html(&json!({"place_name": "<b>x</b>", "lat": 4.5}));
-        assert!(html.contains("Place name:"), "{html}");
-        assert!(html.contains("&lt;b&gt;"), "{html}");
-    }
-
-    #[test]
-    fn deltas_are_read_from_posted_names() {
-        let names = ["f[0]_a", "f[2]_b", "f[2]_a", "f_a", "g[1]_a", "f[x]_a"];
-        assert_eq!(posted_deltas(names.into_iter(), "f"), vec![0, 2]);
-    }
-
-    #[test]
-    fn a_part_posted_as_shown_keeps_its_stored_value() {
-        let stored = json!({"a": 5, "b": "x"});
-        let (value, problems) = build_value(&kind(), Some(&stored), &|part| match part {
-            "a" => "5".into(),
-            _ => "x".into(),
-        });
-        assert!(problems.is_empty());
-        assert_eq!(value, Some(stored));
-    }
-
-    #[test]
-    fn empty_optional_parts_are_dropped_on_canonicalize() {
-        let mut v = json!({"a": 1, "b": ""});
-        canonicalize_value(&kind(), &mut v);
-        assert_eq!(v, json!({"a": 1}));
-    }
-}
-
 /// Ask every loaded plugin for its kinds (`tap_field_kinds`) and build the
 /// registry. A declaration that fails the check, or an answer that is not a
 /// list of kinds, is logged at error with the reason and left out: the plugin
@@ -713,4 +662,55 @@ pub async fn load_for_cli(
     let runtime = Arc::new(runtime);
     let registry = Arc::new(TapRegistry::from_plugins(&runtime));
     load(&TapDispatcher::new(runtime, registry)).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn kind() -> FieldKind {
+        FieldKind::new("p:k", "K")
+            .part(FieldKindPart::new("a", "A", PartInput::number()).required())
+            .part(FieldKindPart::new("b", "B", PartInput::text()))
+    }
+
+    #[test]
+    fn default_html_escapes_text() {
+        let html = default_html(&kind(), &json!({"a": 1, "b": "<script>x</script>"}));
+        assert!(html.contains("&lt;script&gt;"), "{html}");
+        assert!(!html.contains("<script>"), "{html}");
+        assert!(html.contains("A:"), "{html}");
+    }
+
+    #[test]
+    fn an_unavailable_kind_shows_its_stored_parts_escaped() {
+        let html = stored_html(&json!({"place_name": "<b>x</b>", "lat": 4.5}));
+        assert!(html.contains("Place name:"), "{html}");
+        assert!(html.contains("&lt;b&gt;"), "{html}");
+    }
+
+    #[test]
+    fn deltas_are_read_from_posted_names() {
+        let names = ["f[0]_a", "f[2]_b", "f[2]_a", "f_a", "g[1]_a", "f[x]_a"];
+        assert_eq!(posted_deltas(names.into_iter(), "f"), vec![0, 2]);
+    }
+
+    #[test]
+    fn a_part_posted_as_shown_keeps_its_stored_value() {
+        let stored = json!({"a": 5, "b": "x"});
+        let (value, problems) = build_value(&kind(), Some(&stored), &|part| match part {
+            "a" => "5".into(),
+            _ => "x".into(),
+        });
+        assert!(problems.is_empty());
+        assert_eq!(value, Some(stored));
+    }
+
+    #[test]
+    fn empty_optional_parts_are_dropped_on_canonicalize() {
+        let mut v = json!({"a": 1, "b": ""});
+        canonicalize_value(&kind(), &mut v);
+        assert_eq!(v, json!({"a": 1}));
+    }
 }

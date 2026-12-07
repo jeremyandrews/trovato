@@ -609,7 +609,10 @@ fn a_refusal_shows_beside_the_right_input_and_in_the_api_body() {
             ],
         )
         .await;
-        assert!(!status.is_redirection(), "a refused form is shown again, not saved: {status}");
+        assert!(
+            !status.is_redirection(),
+            "a refused form is shown again, not saved: {status}"
+        );
         let message = "Latitude must be between -90 and 90.";
         let at = page.find(message).expect("the latitude refusal is shown");
         let lat = page.find("name=\"loc_lat\"").expect("the latitude input");
@@ -1159,7 +1162,14 @@ fn a_gather_condition_on_a_part_of_a_single_value_field_works() {
         let result = app
             .state
             .gather()
-            .execute_definition(&definition, &display, 1, HashMap::new(), LIVE_STAGE_ID, &context)
+            .execute_definition(
+                &definition,
+                &display,
+                1,
+                HashMap::new(),
+                LIVE_STAGE_ID,
+                &context,
+            )
             .await
             .expect("gather executes");
         let titles: Vec<&str> = result
