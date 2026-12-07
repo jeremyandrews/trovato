@@ -74,9 +74,15 @@
 # building, linking and setting up in 47638350858 and 47652417625 (both cache
 # hits), and it went over its 1300 s budget at 1344, 1313 and 1332 s while
 # shard 1 finished at 971 to 1048 s.
+# B485a raised shard 3's from 148 to 200: its doc test step took 193, 216
+# and 201 s in 47766029898 (attempts 1 and 2) and 47755055339 (attempt 2),
+# and at 148 the partition gave it the most test time, so it went over its
+# 1200 s budget at 1201 and 1203 s on main while shards 1 and 4 finished at
+# 828 and 929 s. Replayed against 47766029898's measured times, 200 gives
+# 905, 1001, 1123 and 1001 s.
 @shard1 280
 @shard2 252
-@shard3 148
+@shard3 200
 @shard4 280
 
 trovato-doc-convert::convert_test 2.2
