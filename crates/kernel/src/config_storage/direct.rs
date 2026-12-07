@@ -36,6 +36,9 @@ pub struct DirectConfigStorage {
     /// The plugins on disk. Without them, no plugin config table is an entity
     /// type and a newly installed plugin gets an empty version.
     plugins: Option<Arc<PluginConfigSet>>,
+    /// The field kinds the loaded plugins declare, set once at startup
+    /// (B314). Shared by every clone.
+    field_kinds: Arc<std::sync::OnceLock<crate::content::field_kinds::FieldKinds>>,
 }
 
 impl DirectConfigStorage {
@@ -45,7 +48,14 @@ impl DirectConfigStorage {
             pool,
             files: None,
             plugins: None,
+            field_kinds: Arc::new(std::sync::OnceLock::new()),
         }
+    }
+
+    /// Hold the field kinds the loaded plugins declare, so an import can
+    /// check a plugin kind's values. Set once, at startup.
+    pub fn set_field_kinds(&self, kinds: crate::content::field_kinds::FieldKinds) {
+        let _ = self.field_kinds.set(kinds);
     }
 
     /// The same storage, handling the config tables the plugins in `plugins`
@@ -1604,6 +1614,10 @@ impl DirectConfigStorage {
 
 #[async_trait]
 impl ConfigStorage for DirectConfigStorage {
+    fn field_kinds(&self) -> Option<&crate::content::field_kinds::FieldKinds> {
+        self.field_kinds.get()
+    }
+
     async fn load(&self, entity_type: &str, id: &str) -> Result<Option<ConfigEntity>> {
         match entity_type {
             entity_types::ITEM_TYPE => self.load_item_type(id).await,

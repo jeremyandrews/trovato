@@ -87,7 +87,7 @@ The `fields` object is keyed by field name. A field's `FieldType` decides the
 stored shape, and the one place that knows each shape is
 `content::field_value`. The kinds are `Text`, `TextLong`, `Integer`, `Float`,
 `Boolean`, `RecordReference`, `CategoryReference`, `File`, `Date`, `Email`,
-`Link`, `List`, `Telephone`, `Compound`, `Blocks` and `PageBuilder`.
+`Link`, `List`, `Telephone`, `Plugin` (a kind a plugin declares: one JSON object of named parts), `Compound`, `Blocks` and `PageBuilder`.
 `FieldType` is `#[non_exhaustive]`, so a new kind is an addition.
 
 | Kind | Stored as |

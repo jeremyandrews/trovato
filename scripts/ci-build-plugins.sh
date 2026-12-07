@@ -39,6 +39,7 @@ PLUGINS=(
   test_e2e_nocaps
   test_ai_background
   trovato_field_access_ref
+  trovato_field_kind_ref
   trovato_recovery_ref
   test_recovery_bystander
   test_queue_result

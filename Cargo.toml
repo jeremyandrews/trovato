@@ -107,6 +107,7 @@ members = [
     # implementation (Cairn tier + Ritrovo role patterns). Real, enableable
     # plugin; built with --target wasm32-wasip1 like the other plugin cdylibs.
     "plugins/trovato_field_access_ref",
+    "plugins/trovato_field_kind_ref",
     # FR-7c (Story 4.5) recovery-tap freeze-gate fixtures: the canonical
     # tap_account_recovery reference (owner of trovato_recovery_ref:code) and a
     # rogue bystander that forges Verified (owner-scoped fold must ignore it);
