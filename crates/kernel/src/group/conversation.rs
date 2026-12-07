@@ -174,6 +174,7 @@ pub fn thread_query(message_type: &str) -> serde_json::Value {
 }
 
 #[cfg(test)]
+#[allow(clippy::expect_used)] // test code: a failed expectation is the failure
 mod tests {
     use super::*;
     use crate::gather::QueryDefinition;
