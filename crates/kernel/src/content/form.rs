@@ -562,7 +562,11 @@ impl FormBuilder {
                     }
                 }
                 .title(part.label.clone());
-                if part.required {
+                // A browser requires a part only when the field itself is required and
+                // single valued: an optional field may be left empty whole, and the
+                // empty slot of a multi value field must not block the save. The
+                // structural check enforces a required part of a value that is there.
+                if part.required && field.required && !many {
                     element = element.required();
                 }
                 if mode == FieldMode::ReadOnly {

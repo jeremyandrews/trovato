@@ -30,6 +30,10 @@ pub fn tap_field_kinds() -> Vec<FieldKind> {
 /// Round to six decimals.
 fn six(n: f64) -> Value {
     let rounded = (n * 1_000_000.0).round() / 1_000_000.0;
+    // A whole number stays an integer, as the form and an API client write it.
+    if rounded.fract() == 0.0 && rounded.abs() < 1e15 {
+        return Value::from(rounded as i64);
+    }
     serde_json::Number::from_f64(rounded).map_or(Value::Null, Value::Number)
 }
 

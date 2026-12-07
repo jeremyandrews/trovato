@@ -47,7 +47,17 @@ fn build(extra_dir: std::path::PathBuf) -> TestApp {
 /// is only read when an app boots, and it is removed again before the first
 /// test runs, so no other test file ever sees it.
 fn apps() -> &'static Apps {
+    // Built on a thread of its own: a test calls this from inside the shared
+    // runtime, which cannot be blocked on from there.
     APPS.get_or_init(|| {
+        std::thread::spawn(build_apps)
+            .join()
+            .expect("app init thread panicked")
+    })
+}
+
+fn build_apps() -> Apps {
+    {
         let handle = common::shared_runtime_handle();
         let dir = common::plugin_copy::copy_with_manifest(PLUGIN, |manifest| manifest.to_string());
         let status = |enabled: bool| {
@@ -86,7 +96,7 @@ fn apps() -> &'static Apps {
                 .await;
         });
         Apps { on, off }
-    })
+    }
 }
 
 /// A type with a single value and a multi value `point` field, removed with
@@ -378,11 +388,12 @@ fn set(pairs: &mut Vec<(String, String)>, name: &str, value: &str) {
 async fn add_through_form(
     app: &TestApp,
     cookies: &str,
+    base: &str,
     item_type: &str,
     title: &str,
     edits: &[(&str, &str)],
 ) -> (StatusCode, String) {
-    let uri = format!("/item/add/{item_type}");
+    let uri = format!("{base}/{item_type}");
     let html = get(app, cookies, &uri).await;
     let mut pairs = browser_submission(&html, &uri);
     set(&mut pairs, "title", title);
@@ -531,6 +542,7 @@ fn the_admin_form_and_the_json_api_store_normalised_values() {
         let (status, text) = add_through_form(
             app,
             &cookies,
+            "/item/add",
             &item_type,
             "B314 form",
             &[
@@ -586,6 +598,7 @@ fn a_refusal_shows_beside_the_right_input_and_in_the_api_body() {
         let (status, page) = add_through_form(
             app,
             &cookies,
+            "/admin/content/add",
             &item_type,
             "B314 refused",
             &[
@@ -596,7 +609,7 @@ fn a_refusal_shows_beside_the_right_input_and_in_the_api_body() {
             ],
         )
         .await;
-        assert!(!saved(status), "{status}");
+        assert!(!status.is_redirection(), "a refused form is shown again, not saved: {status}");
         let message = "Latitude must be between -90 and 90.";
         let at = page.find(message).expect("the latitude refusal is shown");
         let lat = page.find("name=\"loc_lat\"").expect("the latitude input");
@@ -710,7 +723,8 @@ fn an_untouched_save_keeps_the_stored_bytes() {
         assert_eq!(stored_text(app, id).await, before, "byte for byte");
 
         // A change to one part writes that part and keeps the rest.
-        let mut pairs = pairs;
+        let html = get(app, &cookies, &uri).await;
+        let mut pairs = browser_submission(&html, &uri);
         set(&mut pairs, "stops[1]_lat", "5");
         let (status, text) = post(
             app,

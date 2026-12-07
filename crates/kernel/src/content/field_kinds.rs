@@ -161,7 +161,8 @@ pub fn check_declaration(plugin: &str, kind: &FieldKind) -> Result<(), String> {
         .and_then(|r| r.strip_prefix(':'))
     else {
         return Err(format!(
-            "its name must be '{plugin}:<name>', prefixed by the declaring plugin's own name"
+            "'{}' must be named '{plugin}:<name>', prefixed by the declaring plugin's own name",
+            kind.name
         ));
     };
     if !is_machine_name(rest) {
