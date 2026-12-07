@@ -60,7 +60,10 @@ fn spawn_reload_task(registry: ContentTypeRegistry, interval: Duration) -> Abort
         tick.tick().await;
         loop {
             tick.tick().await;
-            registry.reload_from_db().await.expect("reload content types");
+            registry
+                .reload_from_db()
+                .await
+                .expect("reload content types");
         }
     }))
 }
@@ -176,6 +179,13 @@ async fn wait_for(
 /// A token for a new user holding `access content`, removed when the test ends.
 async fn reader_token(app: &TestApp) -> String {
     let (user_id, _cookies) = common::user_holding(app, "ct_reload", &["access content"]).await;
+    let pool: PgPool = app.db.clone();
+    common::defer_cleanup(move || async move {
+        let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+            .bind(user_id)
+            .execute(&pool)
+            .await;
+    });
     let (token, raw) = ApiToken::create(&app.db, user_id, "content type reload test", None)
         .await
         .expect("mint token");
