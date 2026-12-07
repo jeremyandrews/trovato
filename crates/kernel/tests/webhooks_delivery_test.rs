@@ -158,11 +158,10 @@ async fn build_app() -> TestApp {
         .await
         .expect("enable the plugin");
     pool.close().await;
-    let app = TestApp::with_config(|config| {
+    TestApp::with_config(|config| {
         config.plugins_dirs = vec![common::project_root().join("plugins")];
     })
-    .await;
-    app
+    .await
 }
 
 /// The fixture, with the plugin's tables, and this test's turn.
