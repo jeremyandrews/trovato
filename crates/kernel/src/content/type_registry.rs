@@ -307,7 +307,7 @@ impl ContentTypeRegistry {
     ///
     /// `reload_interval` (`CACHE_TTL_CONTENT_TYPES`) is how often the caller's
     /// background task should call [`Self::reload_from_db`], at least
-    /// [`MIN_RELOAD_INTERVAL`]; the registry's entries never expire on a clock.
+    /// one second; the registry's entries never expire on a clock.
     pub fn new(pool: PgPool, reload_interval: Duration, metrics: Arc<Metrics>) -> Self {
         Self {
             inner: Arc::new(ContentTypeRegistryInner {
