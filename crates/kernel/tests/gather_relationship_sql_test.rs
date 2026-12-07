@@ -113,9 +113,9 @@ fn keyed_page(me: &str, per_key: u32, limit: u32, offset: u32) -> String {
     format!(
         "SELECT \"item\".* FROM \"item\" WHERE \"item\".\"status\" = '1' AND \"item\".\"id\" IN \
          (SELECT \"x\".\"id\" FROM (SELECT \"f\".\"followed_id\" AS \"key\" FROM \"test_follow\" AS \"f\" \
-         WHERE \"f\".\"follower_id\" = '{me}') AS \"k\" INNER JOIN LATERAL \
+         WHERE \"f\".\"follower_id\" = '{me}') AS \"gather_keys\" INNER JOIN LATERAL \
          (SELECT \"item\".\"created\", \"item\".\"id\" FROM \"item\" WHERE \"item\".\"status\" = '1' \
-         AND \"item\".\"author_id\" = \"k\".\"key\" ORDER BY \"item\".\"created\" DESC, \"item\".\"id\" DESC \
+         AND \"item\".\"author_id\" = \"gather_keys\".\"key\" ORDER BY \"item\".\"created\" DESC, \"item\".\"id\" DESC \
          LIMIT {per_key}) AS \"x\" ON TRUE ORDER BY \"x\".\"created\" DESC, \"x\".\"id\" DESC \
          LIMIT {limit} OFFSET {offset}) ORDER BY \"item\".\"created\" DESC, \"item\".\"id\" DESC LIMIT {limit}"
     )
@@ -879,4 +879,44 @@ fn a_keyed_page_needs_a_pinned_unique_key_and_only_semi_joins() {
         .unwrap()
         .push(serde_json::json!({"field": "f", "operator": "not_exists"}));
     assert!(!keyed(&build(referenced)));
+}
+
+#[test]
+fn a_keyed_page_is_never_read_through_a_whole_table_of_keys() {
+    register_tables();
+    let build =
+        |json: serde_json::Value| GatherQueryBuilder::new(def(json), LIVE_STAGE_ID).build(1, 20);
+    // A unique key of one column pins nothing: every row of the table would be
+    // a key, so the relationship stays an `EXISTS`.
+    let whole_table = serde_json::json!({
+        "base_table": "item", "stage_aware": false,
+        "relationships": [{"name": "cnt", "target_table": "test_count", "mode": "exists",
+            "local_field": "id", "foreign_field": "item_id"}],
+        "sorts": [{"field": "created", "direction": "desc"}]
+    });
+    let sql = build(whole_table);
+    assert!(!sql.contains("LATERAL"), "{sql}");
+
+    // A definition without relationships is a plain sorted page.
+    let plain = serde_json::json!({
+        "base_table": "item", "stage_aware": false,
+        "sorts": [{"field": "created", "direction": "desc"}]
+    });
+    assert!(!build(plain).contains("LATERAL"));
+}
+
+#[test]
+fn a_keyed_page_names_its_keys_apart_from_the_base_table() {
+    register_tables();
+    let me = Uuid::parse_str("0193a5a0-0000-7000-8000-0000000000aa").unwrap();
+    let mut json = follow_feed_json();
+    json["base_table"] = serde_json::json!("k");
+    json["relationships"][0]["conditions"][0]["value"] = serde_json::json!(me.to_string());
+    let sql = GatherQueryBuilder::new(def(json), LIVE_STAGE_ID)
+        .with_viewer(Some(viewer(me)))
+        .build(1, 20);
+    assert!(sql.contains("LATERAL"), "{sql}");
+    // The probe's `FROM "k"` must not capture the outer keys' alias.
+    assert!(sql.contains("\"gather_keys\".\"key\""), "{sql}");
+    assert!(!sql.contains("\"k\".\"key\""), "{sql}");
 }

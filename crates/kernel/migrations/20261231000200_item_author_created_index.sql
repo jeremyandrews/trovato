@@ -15,11 +15,14 @@
 --   * Q4, the pager's count of Q1: an index only scan over the viewer's
 --     authors' published items.
 --
--- Partial on `status = 1` so the probes and the count never visit the heap
--- (a plain `(author_id, created, id)` index made the count a sequential scan
--- of the table, 720 ms at 1,000,000 items). The trailing `id DESC` is the tie
--- breaker the builder appends to every sort, so the index delivers the whole
--- `ORDER BY`.
+-- Partial on `status = 1` so the probes and the count can be index only scans,
+-- with no read of the heap for the rows' columns (a plain `(author_id, created,
+-- id)` index made the count a sequential scan of the table, 720 ms at
+-- 1,000,000 items). An index only scan still checks the visibility map, so it
+-- skips the heap only for pages that are all visible: autovacuum keeps that
+-- true for settled data, while recently written pages cost heap fetches until
+-- the next vacuum. The trailing `id DESC` is the tie breaker the builder
+-- appends to every sort, so the index delivers the whole `ORDER BY`.
 --
 -- CONCURRENTLY, alone in this no-transaction file, so building it does not
 -- block writes to `item`.

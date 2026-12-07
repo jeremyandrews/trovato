@@ -27,7 +27,6 @@ use common::{defer_cleanup, run_test, shared_app};
 use seed::Scale;
 use sqlx::{AssertSqlSafe, PgPool};
 
-const SCHEMA: &str = "bench_gr_big";
 const RUNS: usize = 200;
 /// Think time after each timed run. A viewer reads a feed, then something else;
 /// back to back queries on a database container with a CPU quota (the pod's
@@ -92,9 +91,11 @@ fn relationship_gathers_meet_their_budgets() {
         let app = shared_app().await;
         let url = std::env::var("DATABASE_URL").expect("DATABASE_URL");
         seed::register_tables();
+        let schema = seed::unique_schema("bench_gr_big");
         let admin = app.db.clone();
+        let owned = schema.clone();
         defer_cleanup(move || async move {
-            seed::drop_schema(&admin, SCHEMA).await;
+            seed::drop_schema(&admin, &owned).await;
         });
         let scale = Scale {
             users: env_i64("GATHER_BENCH_USERS", 100_000),
@@ -103,9 +104,9 @@ fn relationship_gathers_meet_their_budgets() {
             viewers: 500,
         };
         let started = Instant::now();
-        seed::seed(&app.db, SCHEMA, scale).await;
+        seed::seed(&app.db, &schema, scale).await;
         println!("seeded in {:.0}s", started.elapsed().as_secs_f64());
-        let pool = seed::scoped_pool(&url, SCHEMA).await;
+        let pool = seed::scoped_pool(&url, &schema).await;
         let version: String = sqlx::query_scalar("SHOW server_version")
             .fetch_one(&pool)
             .await
@@ -198,9 +199,9 @@ fn relationship_gathers_meet_their_budgets() {
             }
         }
 
-        seed::drop_schema(&app.db, SCHEMA).await;
+        seed::drop_schema(&app.db, &schema).await;
         assert!(
-            !seed::schema_exists(&app.db, SCHEMA).await,
+            !seed::schema_exists(&app.db, &schema).await,
             "schema left behind"
         );
         assert!(missed.is_empty(), "budgets missed: {missed:?}");

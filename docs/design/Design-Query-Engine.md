@@ -352,6 +352,10 @@ fixtures, standing in for a site's own tables.
 }
 ```
 
+The `EXISTS` form below is the general statement, which the builder emits for a
+deep page or a definition the keyed read (next example) does not cover. A
+shallow page of this very definition is the keyed read.
+
 ```sql
 SELECT "item".* FROM "item" WHERE "item"."status" = '1'
   AND EXISTS(SELECT 1 FROM "test_follow" AS "f"
@@ -461,10 +465,10 @@ SELECT "item".* FROM "item" WHERE "item"."status" = '1'
   AND "item"."id" IN (
     SELECT "x"."id"
     FROM (SELECT "f"."followed_id" AS "key" FROM "test_follow" AS "f"
-          WHERE "f"."follower_id" = '<viewer uuid>') AS "k"
+          WHERE "f"."follower_id" = '<viewer uuid>') AS "gather_keys"
     INNER JOIN LATERAL (
       SELECT "item"."created", "item"."id" FROM "item"
-      WHERE "item"."status" = '1' AND "item"."author_id" = "k"."key"
+      WHERE "item"."status" = '1' AND "item"."author_id" = "gather_keys"."key"
       ORDER BY "item"."created" DESC, "item"."id" DESC LIMIT 21) AS "x" ON TRUE
     ORDER BY "x"."created" DESC, "x"."id" DESC LIMIT 21 OFFSET 0)
 ORDER BY "item"."created" DESC, "item"."id" DESC LIMIT 21

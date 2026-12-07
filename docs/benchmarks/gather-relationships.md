@@ -37,6 +37,11 @@ migration that loses the composite index loses it in the benchmark too).
 | `bench_item_term(item_id, term_id)`, unique, plus `(term_id, item_id)` | one term per item |
 | `bench_mute(muter_id, muted_id)`, unique | 20 prolific authors per viewer |
 
+The kernel has no table linking items to terms: `category_tag` holds the terms
+themselves and an item names its terms in its fields. `bench_item_term` stands
+for the link table a site registers as a joinable table when it wants a term
+feed; the Q3 plan therefore rests on that table's own indexes.
+
 Two cohorts of 500 viewers: **active** follows 450 prolific authors and 50 others
 (a feed of about 36,000 items); **sparse** follows 500 authors with one to three
 items each (about 950 items). `VACUUM ANALYZE` after seeding. The item heap is 174 MB,
@@ -53,7 +58,7 @@ the `OFFSET` differ; Q2's probe limit is 200 and its window `LIMIT 20 OFFSET 180
 This is the keyed page the builder emits for an `exists` whose keys are one owner's:
 
 ```sql
-SELECT "item".* FROM "item" WHERE "item"."status" = '1' AND "item"."id" IN (SELECT "x"."id" FROM (SELECT "f"."followed_id" AS "key" FROM "bench_follow" AS "f" WHERE "f"."follower_id" = '6046ed2b-80f4-629d-d392-63746f2a25b5') AS "k" INNER JOIN LATERAL (SELECT "item"."created", "item"."id" FROM "item" WHERE "item"."status" = '1' AND "item"."author_id" = "k"."key" ORDER BY "item"."created" DESC, "item"."id" DESC LIMIT 20) AS "x" ON TRUE ORDER BY "x"."created" DESC, "x"."id" DESC LIMIT 20 OFFSET 0) ORDER BY "item"."created" DESC, "item"."id" DESC LIMIT 20
+SELECT "item".* FROM "item" WHERE "item"."status" = '1' AND "item"."id" IN (SELECT "x"."id" FROM (SELECT "f"."followed_id" AS "key" FROM "bench_follow" AS "f" WHERE "f"."follower_id" = '6046ed2b-80f4-629d-d392-63746f2a25b5') AS "gather_keys" INNER JOIN LATERAL (SELECT "item"."created", "item"."id" FROM "item" WHERE "item"."status" = '1' AND "item"."author_id" = "gather_keys"."key" ORDER BY "item"."created" DESC, "item"."id" DESC LIMIT 20) AS "x" ON TRUE ORDER BY "x"."created" DESC, "x"."id" DESC LIMIT 20 OFFSET 0) ORDER BY "item"."created" DESC, "item"."id" DESC LIMIT 20
 ```
 
 Plan (active, 15 ms with `EXPLAIN ANALYZE` overhead): `Index Only Scan using
@@ -161,7 +166,7 @@ scan of `item`, 720 ms.
 
 | Index | Serves |
 |---|---|
-| `idx_item_author_published_created` on `item (author_id, created DESC, id DESC) WHERE status = 1` (kernel migration `20261231000100`, built concurrently) | Q1, Q2 (the probes, index only) and Q4 (the count, index only) |
+| `idx_item_author_published_created` on `item (author_id, created DESC, id DESC) WHERE status = 1` (kernel migration `20261231000200`, built concurrently) | Q1, Q2 (the probes, index only) and Q4 (the count, index only) |
 | `bench_follow_key` unique `(follower_id, followed_id)` (test table) | Q1 to Q4: the viewer's keys, and the follow lookup |
 | `bench_follow_term_key` unique `(follower_id, term_id)` (test table) | Q3 |
 | `bench_item_term_key` unique `(item_id, term_id)`, `bench_item_term_by_term (term_id, item_id)` (test table) | Q3: items by term, term by item |

@@ -76,6 +76,11 @@ pub async fn scoped_pool(database_url: &str, schema: &str) -> PgPool {
         .unwrap()
 }
 
+/// A schema name no other invocation uses.
+pub fn unique_schema(prefix: &str) -> String {
+    format!("{prefix}_{}", Uuid::new_v4().simple())
+}
+
 pub async fn drop_schema(admin: &PgPool, schema: &str) {
     sqlx::raw_sql(AssertSqlSafe(format!(
         "DROP SCHEMA IF EXISTS {schema} CASCADE"
@@ -93,9 +98,9 @@ pub async fn schema_exists(admin: &PgPool, schema: &str) -> bool {
         .unwrap()
 }
 
-/// Create `schema` and seed it. Returns the elapsed seconds per step.
+/// Create `schema` and seed it. The schema must not exist: `CREATE SCHEMA` fails
+/// on a name another run owns, so a seed never drops what it did not create.
 pub async fn seed(admin: &PgPool, schema: &str, s: Scale) {
-    drop_schema(admin, schema).await;
     let p = s.users / 10; // prolific authors: the first tenth
     let t = s.users - p; // everyone else
     let script = format!(
@@ -156,7 +161,7 @@ SELECT v.id, pool.author_id, 0
 FROM bench_viewer v, generate_series(1, {follows}) AS k,
      LATERAL (SELECT count(*) AS m FROM bench_sparse_pool) cnt,
      bench_sparse_pool pool
-WHERE v.cohort = 'sparse' AND pool.rn = 1 + (v.n * 131 + k * 977) % cnt.m
+WHERE v.cohort = 'sparse' AND pool.rn = 1 + (v.n * 131 + k) % cnt.m
 ON CONFLICT DO NOTHING;
 
 INSERT INTO bench_follow_term (follower_id, term_id)
@@ -319,11 +324,34 @@ pub fn queries(viewer: Uuid) -> Vec<(&'static str, String)> {
     ]
 }
 
-/// A gather service on `pool` (the scoped one).
+/// A gather service on `pool` (the scoped one), with an `ItemService` bound so
+/// `execute_definition` runs the item access pass (candidate scan, per row
+/// decision, backfill) and the access filtered count, as the running site does.
 pub fn gather_service(pool: PgPool) -> Arc<GatherService> {
+    use trovato_kernel::content::ItemService;
+    use trovato_kernel::plugin::{PluginConfig, PluginRuntime};
+    use trovato_kernel::tap::{RequestServices, TapDispatcher, TapRegistry};
+
+    let runtime = Arc::new(PluginRuntime::new(&PluginConfig::default()).unwrap());
+    let dispatcher = Arc::new(TapDispatcher::new(
+        Arc::clone(&runtime),
+        Arc::new(TapRegistry::from_plugins(&runtime)),
+    ));
+    let services =
+        RequestServices::for_background(pool.clone(), None, None, reqwest::Client::new())
+            .with_plugin_runtime(Arc::clone(&runtime));
+    let items = Arc::new(ItemService::new(
+        pool.clone(),
+        dispatcher,
+        services,
+        Duration::from_secs(60),
+        None,
+        None,
+        Default::default(),
+    ));
     let categories =
         CategoryService::new(pool.clone(), Duration::from_secs(60), Default::default());
-    GatherService::new(
+    let gather = GatherService::new(
         pool,
         categories,
         Arc::new(GatherExtensionRegistry::new()),
@@ -335,7 +363,9 @@ pub fn gather_service(pool: PgPool) -> Arc<GatherService> {
         None,
         None,
         Default::default(),
-    )
+    );
+    gather.set_item_service(items);
+    gather
 }
 
 pub fn display() -> QueryDisplay {

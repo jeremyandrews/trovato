@@ -20,8 +20,6 @@ mod seed;
 use common::{defer_cleanup, run_test, shared_app};
 use seed::Scale;
 
-const SCHEMA: &str = "bench_gr_plan";
-
 fn scale() -> Scale {
     Scale {
         users: 10_000,
@@ -37,13 +35,15 @@ fn relationship_gathers_keep_their_indexes() {
         let app = shared_app().await;
         let url = std::env::var("DATABASE_URL").expect("DATABASE_URL");
         seed::register_tables();
+        let schema = seed::unique_schema("bench_gr_plan");
         // Registered before the schema exists: a failed seed drops what it made.
         let admin = app.db.clone();
+        let owned = schema.clone();
         defer_cleanup(move || async move {
-            seed::drop_schema(&admin, SCHEMA).await;
+            seed::drop_schema(&admin, &owned).await;
         });
-        seed::seed(&app.db, SCHEMA, scale()).await;
-        let pool = seed::scoped_pool(&url, SCHEMA).await;
+        seed::seed(&app.db, &schema, scale()).await;
+        let pool = seed::scoped_pool(&url, &schema).await;
 
         for cohort in ["active", "sparse"] {
             let viewers = seed::viewers(&pool, cohort).await;
@@ -58,8 +58,8 @@ fn relationship_gathers_keep_their_indexes() {
             .await
             .unwrap();
             assert!(
-                follows >= 480,
-                "{cohort} viewers follow about 500, got {follows}"
+                follows == seed::FOLLOWS,
+                "{cohort} viewers follow exactly 500, got {follows}"
             );
 
             let viewer = viewers[0].id;
@@ -104,9 +104,9 @@ fn relationship_gathers_keep_their_indexes() {
         }
 
         // Leftover check: dropping the schema leaves nothing behind.
-        seed::drop_schema(&app.db, SCHEMA).await;
+        seed::drop_schema(&app.db, &schema).await;
         assert!(
-            !seed::schema_exists(&app.db, SCHEMA).await,
+            !seed::schema_exists(&app.db, &schema).await,
             "schema left behind"
         );
         let tables: i64 = sqlx::query_scalar(

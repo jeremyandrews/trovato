@@ -43,6 +43,9 @@ pub(crate) const CONTAINMENT_MIN_EQUALITIES: usize = 3;
 /// returns that many rows, so a deeper page falls back to `EXISTS`.
 pub(crate) const KEYED_PAGE_MAX: u64 = 1000;
 
+/// The alias of the keys subquery in a keyed page; a name no base table takes.
+const KEYS_ALIAS: &str = "gather_keys";
+
 /// Query builder for Gather queries.
 pub struct GatherQueryBuilder {
     definition: QueryDefinition,
@@ -921,6 +924,7 @@ impl GatherQueryBuilder {
     fn keyed_exists(&self, offset: u64, limit: u64) -> Option<&QueryRelationship> {
         let def = &self.definition;
         if limit == 0
+            || def.relationships.is_empty()
             || offset.saturating_add(limit) > KEYED_PAGE_MAX
             || def.aggregation.is_set()
             || self.language.is_some()
@@ -974,7 +978,8 @@ impl GatherQueryBuilder {
             return false;
         };
         table.unique_keys.iter().any(|key| {
-            key.contains(&rel.foreign_field)
+            key.len() > 1
+                && key.contains(&rel.foreign_field)
                 && key
                     .iter()
                     .filter(|column| **column != rel.foreign_field)
@@ -994,9 +999,9 @@ impl GatherQueryBuilder {
     ///
     /// ```sql
     /// SELECT base.* FROM base WHERE <every predicate but rel>
-    ///   AND base.id IN (SELECT x.id FROM (SELECT key FROM target ...) AS k
+    ///   AND base.id IN (SELECT x.id FROM (SELECT key FROM target ...) AS gather_keys
     ///     INNER JOIN LATERAL (SELECT base.id, <sort columns> FROM base
-    ///       WHERE <every predicate but rel> AND base.local = k.key
+    ///       WHERE <every predicate but rel> AND base.local = gather_keys.key
     ///       ORDER BY <sorts> LIMIT offset + limit) AS x ON TRUE
     ///     ORDER BY <sorts> LIMIT limit OFFSET offset)
     ///   ORDER BY <sorts> LIMIT limit
@@ -1037,7 +1042,7 @@ impl GatherQueryBuilder {
         }
         probe.and_where(
             Expr::col((base.clone(), Alias::new(&rel.local_field)))
-                .equals((Alias::new("k"), key.clone())),
+                .equals((Alias::new(KEYS_ALIAS), key.clone())),
         );
         self.add_sorts(&mut probe);
         probe.limit(offset + limit);
@@ -1045,7 +1050,7 @@ impl GatherQueryBuilder {
         // The window of the merged probes.
         let mut window = Query::select();
         window.column((Alias::new("x"), Alias::new("id")));
-        window.from_subquery(keys, Alias::new("k"));
+        window.from_subquery(keys, Alias::new(KEYS_ALIAS));
         window.join_lateral(
             sea_query::JoinType::InnerJoin,
             probe,
