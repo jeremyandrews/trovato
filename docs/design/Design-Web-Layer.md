@@ -137,10 +137,14 @@ looks the path up with the fallback's stage and language rules and serves an
 exact alias's target the way the fallback would. The check runs before
 routing, not in a layer on the gather routes, because a routed request
 carries the route's parameters and axum adds them to those of the route the
-alias is forwarded to. The alias wins only when it is in the language the
-request is read in or in the site's default language. The lookup goes through
-a per server cache of alias answers, cleared on every `url_alias` write with
-the config menus, so a gather route request costs one cache read once warm.
+alias is forwarded to. Only an alias in the language the request is read in
+or in the site's default language is looked for, so an alias in another
+language neither wins nor hides one that may. The session's stage is looked
+up first, for a viewer who may read it (the viewer is loaded only when that
+stage has an alias at the path), then Live. Each stage's answer comes from a
+per server cache, cleared at once on a `url_alias` write here and on the next
+generation poll for a write on another server, so a gather route request
+costs one cache read once warm, two for a session that names a stage.
 A request matches in this order:
 
 1. Kernel routes, and gather routes with no parameter, which are exact paths.

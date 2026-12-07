@@ -198,28 +198,13 @@ async fn lookup_alias(
     stage_id: Uuid,
     language: &str,
 ) -> Option<AliasMatch> {
-    lookup_alias_reporting(pool, path, stage_id, language)
-        .await
-        .0
-}
-
-/// [`lookup_alias`], also saying whether a query failed: a failure is logged
-/// and read as no alias, which a cache must not keep.
-async fn lookup_alias_reporting(
-    pool: &sqlx::PgPool,
-    path: &str,
-    stage_id: Uuid,
-    language: &str,
-) -> (Option<AliasMatch>, bool) {
     let forms = candidates(path);
     let forms: Vec<&str> = forms.iter().map(String::as_str).collect();
-    let mut failed = false;
     // Try active stage first
     match UrlAlias::resolve_path(pool, &forms, stage_id, language).await {
-        Ok(Some(found)) => return (Some(found), false),
+        Ok(Some(found)) => return Some(found),
         Ok(None) => {}
         Err(e) => {
-            failed = true;
             tracing::warn!(path = %path, stage = %stage_id, error = %e, "error looking up alias");
         }
     }
@@ -227,31 +212,33 @@ async fn lookup_alias_reporting(
     // Fall back to live if we were looking in a different stage
     if stage_id != LIVE_STAGE_ID {
         match UrlAlias::resolve_path(pool, &forms, LIVE_STAGE_ID, language).await {
-            Ok(Some(found)) => return (Some(found), false),
+            Ok(Some(found)) => return Some(found),
             Ok(None) => {}
             Err(e) => {
-                failed = true;
                 tracing::warn!(path = %path, error = %e, "error looking up live alias fallback");
             }
         }
     }
 
-    (None, failed)
+    None
 }
 
-/// How long an answer of [`cached_alias`] is kept without being reread: the
-/// bound on staleness for an alias written by a process this one cannot see
-/// (an import run as its own process). Every in process write, and every
-/// other server's, clears the cache at once ([`clear_exact_alias_cache`]).
+/// How long an answer of [`cached_exact_alias`] is kept without being
+/// reread: the bound on staleness for an alias written by a process this one
+/// cannot see (an import run as its own process). A write on this server
+/// clears the cache at once; another server's write clears it when this
+/// server next polls the cache generations ([`clear_exact_alias_cache`]).
 const EXACT_ALIAS_TTL: Duration = Duration::from_secs(300);
 
 /// A key of [`EXACT_ALIASES`]: the request's blog (`None` outside a `host`
-/// scope), the path, the stage and the language it was looked up with.
-type ExactAliasKey = (Option<Uuid>, String, Uuid, String);
+/// scope), the path, the one stage it was looked up on, the preferred
+/// language and the other language an alias may be in.
+type ExactAliasKey = (Option<Uuid>, String, Uuid, String, String);
 
-/// What [`lookup_alias`] answered for a requested path, keyed `(tenant, path,
-/// stage, language)`, `None` (no alias) included: a gather route request with
-/// no alias must not cost a query every time. Read only by
+/// What [`UrlAlias::resolve_exact_in`] answered for a requested path on one
+/// stage, `None` (no alias) included: a gather route request with no alias
+/// must not cost a query every time. Each stage is its own entry, so the
+/// answer for Live is never kept as a stage's. Read only by
 /// [`alias_before_gather_route`].
 static EXACT_ALIASES: LazyLock<Cache<ExactAliasKey, Option<AliasMatch>>> = LazyLock::new(|| {
     Cache::builder()
@@ -275,32 +262,45 @@ pub fn clear_exact_alias_cache() {
     EXACT_ALIASES.invalidate_all();
 }
 
-/// [`lookup_alias`] through [`EXACT_ALIASES`]: one cache read once warm. A
-/// lookup that failed answers `None` for this request only and is not kept.
-async fn cached_alias(
+/// The exact alias at `path` on `stage_id` alone, in `language` or
+/// `default_language` and preferring `language`
+/// ([`UrlAlias::resolve_exact_in`]), through [`EXACT_ALIASES`]: one cache read
+/// once warm. A lookup that failed answers `None` for this request only and
+/// is not kept, so the next request asks the database again.
+async fn cached_exact_alias(
     pool: &sqlx::PgPool,
     path: &str,
     stage_id: Uuid,
     language: &str,
+    default_language: &str,
 ) -> Option<AliasMatch> {
     let key = (
         crate::tenant_scope::tenant(),
         path.to_string(),
         stage_id,
         language.to_string(),
+        default_language.to_string(),
     );
     if let Some(cached) = EXACT_ALIASES.get(&key) {
         return cached;
     }
     let generation = EXACT_ALIAS_GENERATION.load(Ordering::Acquire);
-    let (found, failed) = lookup_alias_reporting(pool, path, stage_id, language).await;
-    if !failed {
-        EXACT_ALIASES.insert(key.clone(), found.clone());
-        if EXACT_ALIAS_GENERATION.load(Ordering::Acquire) != generation {
-            EXACT_ALIASES.invalidate(&key);
+    let forms = candidates(path);
+    let forms: Vec<&str> = forms.iter().map(String::as_str).collect();
+    let languages = [language, default_language];
+    match UrlAlias::resolve_exact_in(pool, &forms, stage_id, language, &languages).await {
+        Ok(found) => {
+            EXACT_ALIASES.insert(key.clone(), found.clone());
+            if EXACT_ALIAS_GENERATION.load(Ordering::Acquire) != generation {
+                EXACT_ALIASES.invalidate(&key);
+            }
+            found
+        }
+        Err(e) => {
+            tracing::warn!(path = %path, stage = %stage_id, error = %e, "error looking up an exact alias");
+            None
         }
     }
-    found
 }
 
 /// Rewrite a URI to a new path while preserving query string.
@@ -550,22 +550,25 @@ async fn answer(
 /// `/trips/paris-2026`, an item's alias, so the gather would answer it with
 /// `year = paris-2026`. For a request a gather route with a parameter would
 /// answer (`routes::live` asks before routing it), this looks the requested
-/// path up first, on the stage and with the language the fallback would use,
-/// and when an exact alias is there answers as the fallback would: its source
-/// served from `router` (the kernel routes, then the live routes), or the
-/// redirect to the source's own alias in the prefix's language. It wins only
-/// when the alias is in the language the request is read in or in the site's
-/// default language: an alias in some other language does not take a valid
-/// gather page from the readers of this one. The request back otherwise, for
-/// the gather.
+/// path up first, on the stages the fallback would read (the session's stage
+/// for a viewer who may read it, then Live), and when an exact alias is there
+/// answers as the fallback would: its source served from `router` (the
+/// kernel routes, then the live routes), or the redirect to the source's own
+/// alias in the prefix's language. Only an alias in the language the request
+/// is read in, or in the site's default language, wins: an alias in some
+/// other language does not take a valid gather page from the readers of this
+/// one, nor hide an eligible alias at the same path. The request back
+/// otherwise, for the gather.
 ///
 /// A gather route with no parameter is an exact path, matched like a kernel
 /// route, and is never asked about. A kernel path cannot be aliased
 /// ([`crate::services::reserved_path::is_reserved`]), and kernel routes are
 /// matched before any live route, so no alias shadows one.
 ///
-/// The lookup goes through a per server cache of alias answers: a request it already answered
-/// costs one cache read and no query.
+/// Each stage's answer comes from a per server cache, so a request with no
+/// alias costs one cache read on Live once warm, and one more for a session
+/// that names a stage. The viewer is loaded, to check that it may read that
+/// stage, only when the stage has an alias at the path.
 ///
 /// # Errors
 ///
@@ -577,16 +580,33 @@ pub async fn alias_before_gather_route(
     request: Request<Body>,
 ) -> Result<Response, Request<Body>> {
     let asked = Asked::of(state, &request);
-    let stage = alias_stage(state, session).await;
     let lookup_language = asked.lookup_language();
     let default_language = state.default_language();
-    let found = cached_alias(state.db(), &asked.path, stage, lookup_language)
+    let exact = |stage| {
+        cached_exact_alias(
+            state.db(),
+            &asked.path,
+            stage,
+            lookup_language,
+            &default_language,
+        )
+    };
+
+    let mut found = None;
+    if let Some(stage) = crate::routes::helpers::session_stage(session)
         .await
-        .filter(|found| {
-            found.exact
-                && (found.alias.language == lookup_language
-                    || found.alias.language == default_language)
-        });
+        .filter(|stage| *stage != LIVE_STAGE_ID)
+        && let Some(staged) = exact(stage).await
+    {
+        let viewer = crate::routes::helpers::get_user_context(session, state).await;
+        let readable = crate::routes::helpers::read_stages(state, &viewer, Some(stage)).await;
+        if readable.first() == Some(&stage) {
+            found = Some(staged);
+        }
+    }
+    if found.is_none() {
+        found = exact(LIVE_STAGE_ID).await;
+    }
     let Some(found) = found else {
         return Err(request);
     };
@@ -666,6 +686,28 @@ pub(crate) fn strip_language_prefix(
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    /// A lookup that fails (no database here) answers no alias for this
+    /// request and leaves nothing in the cache, so the next request asks
+    /// again rather than serving the gather, or Live, for five minutes.
+    #[tokio::test]
+    async fn a_failed_exact_alias_lookup_is_not_cached() {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .acquire_timeout(Duration::from_millis(200))
+            .connect_lazy("postgres://nobody:nothing@127.0.0.1:1/none")
+            .unwrap();
+        let stage = Uuid::now_v7();
+        let found = cached_exact_alias(&pool, "/b415-unreachable", stage, "it", "en").await;
+        assert!(found.is_none());
+        let key = (
+            None,
+            "/b415-unreachable".to_string(),
+            stage,
+            "it".to_string(),
+            "en".to_string(),
+        );
+        assert!(EXACT_ALIASES.get(&key).is_none(), "a failure is not kept");
+    }
 
     #[test]
     fn an_item_task_is_split_off_an_alias() {

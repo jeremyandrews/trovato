@@ -65,7 +65,10 @@ struct Trips {
 /// A gather over conferences whose title holds a fresh tag, filtered by the
 /// `year` and `month` URL arguments (the `field_city` and `field_country`
 /// fields hold them here), routed at `{prefix}/{year}` and
-/// `{prefix}/{year}/{month}`, and three rows: two in May 2031, one in June.
+/// `{prefix}/{year}/{mon}`, and three rows: two in May 2031, one in June.
+/// The month's segment is named `mon` and mapped to the gather's `month`, so
+/// a tile filters by month only if it gets the mapped arguments, not just the
+/// raw segments.
 async fn trips(app: &TestApp) -> Trips {
     app.ensure_conference_type().await;
     let stamp = unique();
@@ -94,10 +97,10 @@ async fn trips(app: &TestApp) -> Trips {
                     "params": [{ "segment": "year", "param": "year" }]
                 },
                 {
-                    "path": format!("{prefix}/{{year}}/{{month}}"),
+                    "path": format!("{prefix}/{{year}}/{{mon}}"),
                     "params": [
                         { "segment": "year", "param": "year" },
-                        { "segment": "month", "param": "month" }
+                        { "segment": "mon", "param": "month" }
                     ]
                 }
             ]
@@ -649,5 +652,107 @@ fn the_tile_form_stores_route_args_only_when_ticked() {
             field.contains("checked"),
             "the box is ticked again: {field}"
         );
+    });
+}
+
+/// Sign in a viewer who may use stages and switch it to a fresh internal
+/// stage; the stage, its aliases and the user are removed when the test ends.
+async fn staged_viewer(app: &TestApp) -> (Uuid, String) {
+    let stage = common::create_test_stage(app, "b415a").await;
+    let pool = app.db.clone();
+    defer_cleanup(move || async move {
+        for sql in [
+            "DELETE FROM url_alias WHERE stage_id = $1",
+            "DELETE FROM stage_config WHERE tag_id = $1",
+            "DELETE FROM category_tag WHERE id = $1",
+        ] {
+            let _ = sqlx::query(sql).bind(stage).execute(&pool).await;
+        }
+    });
+    let (user, cookies) =
+        common::user_holding(app, "b415stage", &["access content", "use stages"]).await;
+    let pool = app.db.clone();
+    defer_cleanup(move || async move {
+        let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+            .bind(user)
+            .execute(&pool)
+            .await;
+    });
+    let token = csrf(app, &cookies).await;
+    let switched = app
+        .request_with_cookies(
+            Request::post("/admin/stage/switch")
+                .header("content-type", "application/json")
+                .header("x-forwarded-for", common::test_ip_for(&cookies))
+                .header("x-csrf-token", token)
+                .body(Body::from(
+                    serde_json::json!({ "stage_id": stage.to_string() }).to_string(),
+                ))
+                .unwrap(),
+            &cookies,
+        )
+        .await
+        .status();
+    assert!(switched.is_success(), "switch to the stage: {switched}");
+    (stage, cookies)
+}
+
+/// An alias on the viewer's stage in a language the request is not read in
+/// does not win, and does not hide the Live alias at the same path that may.
+#[test]
+fn an_ineligible_stage_alias_does_not_hide_a_live_one() {
+    run_test(async {
+        let app = app();
+        let trips = trips(app).await;
+        let stamp = unique();
+        let (stage, cookies) = staged_viewer(app).await;
+
+        let path = format!("{}/both-2029", trips.prefix);
+        let italian = format!("Staged Italian trip {stamp}");
+        let italian_item = page(app, &italian).await;
+        alias(app, italian_item, &path, "it", stage).await;
+        let english = format!("Live English trip {stamp}");
+        let english_item = page(app, &english).await;
+        alias(app, english_item, &path, "en", LIVE_STAGE_ID).await;
+
+        let (status, html) = get_as(app, &path, Some(&cookies)).await;
+        assert_eq!(status, StatusCode::OK, "{path}");
+        assert!(
+            html.contains(&english) && !html.contains(&italian),
+            "{path} in English on the stage serves the Live English alias"
+        );
+    });
+}
+
+/// The lookup an alias must pass to win over a gather route returns only an
+/// alias in the languages it is given, preferring the first: an alias in
+/// another language, however recent, does not stand in front of one, as it
+/// would for a site whose default language is not English.
+#[test]
+fn the_exact_alias_lookup_keeps_to_its_languages() {
+    run_test(async {
+        let app = app();
+        let stamp = unique();
+        let path = format!("/b415-lang-{stamp}");
+        let hebrew = page(app, &format!("Hebrew page {stamp}")).await;
+        alias(app, hebrew, &path, "he", LIVE_STAGE_ID).await;
+        let english = page(app, &format!("English page {stamp}")).await;
+        alias(app, english, &path, "en", LIVE_STAGE_ID).await;
+
+        // Read in Italian on a site whose default is Hebrew: the newer English
+        // alias is in neither language.
+        let found =
+            UrlAlias::resolve_exact_in(&app.db, &[&path], LIVE_STAGE_ID, "it", &["it", "he"])
+                .await
+                .expect("lookup")
+                .expect("the Hebrew alias");
+        assert_eq!(found.alias.source, format!("/item/{hebrew}"));
+        assert!(found.exact);
+
+        // Neither language: nothing, although two aliases are at the path.
+        let none = UrlAlias::resolve_exact_in(&app.db, &[&path], LIVE_STAGE_ID, "it", &["it"])
+            .await
+            .expect("lookup");
+        assert!(none.is_none());
     });
 }

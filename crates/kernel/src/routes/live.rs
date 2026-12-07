@@ -472,7 +472,14 @@ fn build_router(
             }
         })
         .with_state(state.clone());
-    if !gather.has_routes() {
+    // Only a gather route with a parameter can hide an alias: with none, no
+    // probe is built and no request is asked about.
+    let parameterized = gather_routes
+        && queries
+            .iter()
+            .flat_map(|query| &query.display.routes)
+            .any(|route| has_parameter(&route.path));
+    if !parameterized || !gather.has_routes() {
         return Ok(routed);
     }
 
@@ -498,6 +505,13 @@ fn build_router(
     )
 }
 
+/// Whether the route template `path` has a parameter (`/trips/{year}`,
+/// `/files/{*rest}`). A literal brace is written doubled (`{{`, `}}`) and is
+/// no parameter.
+fn has_parameter(path: &str) -> bool {
+    path.replace("{{", "").replace("}}", "").contains('{')
+}
+
 /// Marks a probe's answer: the request would be served by a gather route
 /// with a parameter.
 #[derive(Debug, Clone, Copy)]
@@ -514,7 +528,7 @@ fn probe_router(gather: Router<AppState>, others: Router<AppState>, state: &AppS
             let parameterized = request
                 .extensions()
                 .get::<axum::extract::MatchedPath>()
-                .is_some_and(|matched| matched.as_str().contains('{'));
+                .is_some_and(|matched| has_parameter(matched.as_str()));
             let mut response = axum::http::StatusCode::NO_CONTENT.into_response();
             if parameterized {
                 response.extensions_mut().insert(ParameterizedGatherRoute);
@@ -625,4 +639,17 @@ async fn record_live_route(request: Request<Body>, next: axum::middleware::Next)
         response.extensions_mut().insert(LiveRoute(matched));
     }
     response
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_route_has_a_parameter_unless_its_braces_are_literal() {
+        assert!(super::has_parameter("/trips/{year}"));
+        assert!(super::has_parameter("/trips/{year}/{month}"));
+        assert!(super::has_parameter("/files/{*rest}"));
+        assert!(!super::has_parameter("/trips"));
+        assert!(!super::has_parameter("/trips/{{literal}}"));
+        assert!(super::has_parameter("/trips/{{literal}}/{year}"));
+    }
 }
