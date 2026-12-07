@@ -23,7 +23,9 @@ use axum::body::Body;
 use axum::http::Request;
 use common::{TestApp, defer_cleanup, run_test, shared_app, test_ip_for, user_holding};
 use serde_json::{Value, json};
-use trovato_kernel::gather::GatherQuery;
+use trovato_kernel::gather::{
+    GatherQuery, JoinableTable, register_joinable_table, unregister_joinable_table,
+};
 use trovato_kernel::models::CreateItem;
 use trovato_kernel::models::stage::LIVE_STAGE_ID;
 use trovato_kernel::models::tile::{CreateTile, Tile};
@@ -552,6 +554,16 @@ async fn ensure_article_type(app: &TestApp) {
 }
 
 async fn article(app: &TestApp, title: &str, fields: Value) -> Uuid {
+    article_by(
+        app,
+        title,
+        fields,
+        trovato_kernel::models::user::ANONYMOUS_USER_ID,
+    )
+    .await
+}
+
+async fn article_by(app: &TestApp, title: &str, fields: Value, author: Uuid) -> Uuid {
     ensure_article_type(app).await;
     let item = app
         .state
@@ -560,7 +572,7 @@ async fn article(app: &TestApp, title: &str, fields: Value) -> Uuid {
             CreateItem {
                 item_type: "b279_article".to_string(),
                 title: title.to_string(),
-                author_id: trovato_kernel::models::user::ANONYMOUS_USER_ID,
+                author_id: author,
                 status: Some(1),
                 promote: Some(0),
                 sticky: Some(0),
@@ -759,5 +771,269 @@ fn related_recipes_built_through_form_fields_finds_items_sharing_a_tag() {
         assert_eq!(linked_titles(tile_r1, &marker), [title("R2")], "{tile_r1}");
 
         forget(app, &id).await;
+    });
+}
+
+// -----------------------------------------------------------------------------
+// B279e: relationships in `exists` mode, conditions, `local_table`, and
+// `table_alias` on filters and sorts, with the `exists` and `not_exists`
+// operators.
+// -----------------------------------------------------------------------------
+
+/// Register `tables` as joinable (open, so every column), unregistering them
+/// when the test ends.
+fn joinable(tables: &[&str]) {
+    for table in tables {
+        register_joinable_table(JoinableTable::open(table)).expect("register joinable table");
+        let table = (*table).to_string();
+        defer_cleanup(move || async move { unregister_joinable_table(&table) });
+    }
+}
+
+/// Every key of a relationship, filter and sort that B379a added, and both
+/// new operators: an `exists` relationship with conditions, one nested in it
+/// by `local_table`, a join read by a filter and a sort through
+/// `table_alias`, and a `not_exists` filter.
+fn related_tables_definition() -> Value {
+    json!({
+        "base_table": "item",
+        "stage_aware": true,
+        "filters": [
+            {"field": "status", "operator": "equals", "value": 1},
+            {"field": "f", "operator": "exists", "value": null},
+            {"field": "blk", "operator": "not_exists", "value": null},
+            {"field": "n", "operator": "greater_than", "value": 0, "table_alias": "cnt"},
+        ],
+        "relationships": [
+            {
+                "name": "f", "target_table": "b279e_rt_follow", "join_type": "inner", "mode": "exists",
+                "local_field": "author_id", "foreign_field": "followed_id", "local_table": "item",
+                "conditions": [{"field": "follower_id", "operator": "equals", "value": "current_user"}],
+            },
+            {
+                "name": "ff", "target_table": "b279e_rt_follow", "join_type": "inner", "mode": "exists",
+                "local_field": "follower_id", "foreign_field": "followed_id", "local_table": "f",
+                "conditions": [{"field": "follower_id", "operator": "not_equals", "value": {"url_arg": "me"}}],
+            },
+            {
+                "name": "blk", "target_table": "b279e_rt_follow", "join_type": "inner", "mode": "exists",
+                "local_field": "author_id", "foreign_field": "followed_id",
+                "conditions": [{"field": "follower_id", "operator": "equals", "value": "current_user"}],
+            },
+            {
+                "name": "cnt", "target_table": "b279e_rt_count", "join_type": "left",
+                "local_field": "id", "foreign_field": "item_id",
+                "conditions": [{"field": "n", "operator": "is_not_null", "value": null}],
+            },
+        ],
+        "sorts": [
+            {"field": "n", "direction": "desc", "nulls": "last", "table_alias": "cnt"},
+            {"field": "created", "direction": "desc"},
+        ],
+    })
+}
+
+#[test]
+fn an_untouched_save_leaves_related_tables_unchanged() {
+    run_test(async {
+        let app = shared_app().await;
+        let (_, cookies) = user_holding(app, "b279e-rt", &["administer site"]).await;
+        joinable(&["b279e_rt_follow", "b279e_rt_count"]);
+        let id = query_id(&format!(
+            "rel_{}",
+            &Uuid::now_v7().simple().to_string()[20..]
+        ));
+
+        register(app, &id, related_tables_definition()).await;
+        let before = stored_definition(app, &id);
+        for key in ["mode", "conditions", "local_table"] {
+            assert!(
+                before["relationships"][0].get(key).is_some(),
+                "the baseline carries {key}"
+            );
+        }
+        assert_eq!(before["sorts"][0]["table_alias"], "cnt");
+        assert_eq!(before["filters"][1]["operator"], "exists");
+        assert_eq!(before["filters"][2]["operator"], "not_exists");
+
+        let (served, after) = round_trip_through_the_builder(app, &cookies, "b279e-rt", &id).await;
+        forget(app, &id).await;
+
+        assert_eq!(served, before, "the edit page serves what is stored");
+        assert_eq!(after, before, "a save that touched nothing changes nothing");
+    });
+}
+
+/// The follow feed, built the way the builder writes it: the definition JSON
+/// its relationship, condition and sort rows produce, posted with the form's
+/// own fields. The newest items by authors the viewer follows come first; a
+/// viewer who follows nobody, and an anonymous one, see none.
+#[test]
+fn the_follow_feed_built_through_form_fields_lists_only_followed_authors() {
+    run_test(async {
+        let app = shared_app().await;
+        let (admin_id, cookies) = user_holding(app, "b279e-ff", &["administer site"]).await;
+        let _ = admin_id;
+        let (viewer_a, cookies_a) = user_holding(app, "b279e-ffa", &[]).await;
+        let (viewer_b, cookies_b) = user_holding(app, "b279e-ffb", &[]).await;
+        let (author_x, _) = user_holding(app, "b279e-ffx", &[]).await;
+        let (author_y, _) = user_holding(app, "b279e-ffy", &[]).await;
+        let (author_z, _) = user_holding(app, "b279e-ffz", &[]).await;
+
+        let table = "b279e_follow".to_string();
+        sqlx::query("DROP TABLE IF EXISTS b279e_follow")
+            .execute(&app.db)
+            .await
+            .expect("clear an earlier run");
+        sqlx::query(
+            "CREATE TABLE b279e_follow (follower_id uuid NOT NULL, followed_id uuid NOT NULL)",
+        )
+        .execute(&app.db)
+        .await
+        .expect("create the follow table");
+        let pool = app.db.clone();
+        defer_cleanup(move || async move {
+            let _ = sqlx::query("DROP TABLE IF EXISTS b279e_follow")
+                .execute(&pool)
+                .await;
+        });
+        register_joinable_table(JoinableTable {
+            table: table.clone(),
+            columns: Some(vec!["follower_id".into(), "followed_id".into()]),
+            ..Default::default()
+        })
+        .expect("register the follow table");
+        let unregistered = table.clone();
+        defer_cleanup(move || async move { unregister_joinable_table(&unregistered) });
+        for (follower, followed) in [
+            (viewer_a, author_x),
+            (viewer_a, author_y),
+            (viewer_b, author_y),
+        ] {
+            sqlx::query("INSERT INTO b279e_follow (follower_id, followed_id) VALUES ($1, $2)")
+                .bind(follower)
+                .bind(followed)
+                .execute(&app.db)
+                .await
+                .expect("follow");
+        }
+
+        let marker = format!("b279eff{}", Uuid::now_v7().simple());
+        let title = |label: &str| format!("{marker} {label}");
+        let mut ids = Vec::new();
+        for (label, author, created) in [
+            ("X1", author_x, 1000_i64),
+            ("Y1", author_y, 2000),
+            ("X2", author_x, 3000),
+            ("Z1", author_z, 4000),
+        ] {
+            let item = article_by(app, &title(label), json!({}), author).await;
+            sqlx::query("UPDATE item SET created = $1 WHERE id = $2")
+                .bind(created)
+                .bind(item)
+                .execute(&app.db)
+                .await
+                .expect("set created");
+            ids.push(item);
+        }
+
+        // What the relationship row, its condition row and the sort row of
+        // the builder write for this feed. The sort row's "Table" stays on
+        // the base table, so it writes no `table_alias`.
+        let definition = json!({
+            "base_table": "item",
+            "stage_aware": true,
+            "filters": [
+                {"field": "type", "operator": "equals", "value": "b279_article"},
+                {"field": "title", "operator": "contains", "value": marker},
+                {"field": "f", "operator": "exists"},
+            ],
+            "relationships": [{
+                "name": "f",
+                "join_type": "inner",
+                "target_table": table,
+                "local_field": "author_id",
+                "foreign_field": "followed_id",
+                "mode": "exists",
+                "conditions": [{"field": "follower_id", "operator": "equals", "value": "current_user"}],
+            }],
+            "sorts": [{"field": "created", "direction": "desc"}],
+        });
+        let query = query_id(&format!(
+            "follow_{}",
+            &Uuid::now_v7().simple().to_string()[20..]
+        ));
+
+        // The relationship row's table select is filled from the registry,
+        // with the columns the registration allows.
+        let edit = get(app, &cookies, "b279e-ff", "/admin/gather/create").await;
+        let data = edit
+            .split(r#"<script id="gather-i18n" type="application/json">"#)
+            .nth(1)
+            .and_then(|s| s.split("</script>").next())
+            .expect("the builder's data block");
+        let data: Value = serde_json::from_str(data).expect("the data block is JSON");
+        let offered = data["tables"]
+            .as_array()
+            .expect("tables")
+            .iter()
+            .find(|t| t["table"] == json!(table))
+            .cloned()
+            .expect("the registered table is offered");
+        assert_eq!(offered["columns"], json!(["follower_id", "followed_id"]));
+        assert!(
+            data["operators"]
+                .as_array()
+                .expect("operators")
+                .iter()
+                .any(|o| o["value"] == "not_exists" && o["group"] == "Related rows")
+        );
+
+        let display = json!({ "format": "list", "items_per_page": 20 });
+        let body = format!(
+            "{}&query_id={query}&label=B279e%20follow%20feed&description=&definition_json={}&display_json={}",
+            common::form_fields(&edit, QUERY_FORM_ID),
+            urlencoding::encode(&definition.to_string()),
+            urlencoding::encode(&display.to_string()),
+        );
+        let response = post(app, &cookies, "b279e-ff", "/admin/gather/create", body).await;
+        assert_eq!(
+            response.status(),
+            axum::http::StatusCode::SEE_OTHER,
+            "{}",
+            body_of(response).await
+        );
+
+        let stored = stored_definition(app, &query);
+        assert_eq!(stored["relationships"][0]["mode"], "exists");
+        assert_eq!(stored["relationships"][0]["target_table"], json!(table));
+        assert_eq!(
+            stored["relationships"][0]["conditions"][0]["value"],
+            "current_user"
+        );
+        assert_eq!(stored["filters"][2]["field"], "f");
+        assert_eq!(stored["filters"][2]["operator"], "exists");
+        assert!(
+            stored["sorts"][0].get("table_alias").is_none()
+                || stored["sorts"][0]["table_alias"].is_null()
+        );
+
+        let machine = format!("b279e_ff_{marker}");
+        tile(app, &machine, &query).await;
+        let page = format!("/item/{}", ids[0]);
+        let shown = |html: String| {
+            tile_html(&html, &machine)
+                .map(|t| linked_titles(t, &marker))
+                .unwrap_or_default()
+        };
+
+        let a = shown(get(app, &cookies_a, "b279e-ffa", &page).await);
+        assert_eq!(a, [title("X2"), title("Y1"), title("X1")], "viewer A");
+        let b = shown(get(app, &cookies_b, "b279e-ffb", &page).await);
+        assert_eq!(b, [title("Y1")], "viewer B");
+        let anonymous = shown(get(app, "", "b279e-ffanon", &page).await);
+        assert!(anonymous.is_empty(), "anonymous sees {anonymous:?}");
+
+        forget(app, &query).await;
     });
 }

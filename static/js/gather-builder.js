@@ -38,7 +38,17 @@
 
     var SORT_DIRECTIONS = I18N.sort_directions;
 
-    var MAX_RELATIONSHIPS = 3;
+    // The engine's limits (`GatherService::validate_relationships`): joins,
+    // semi joins, and how deep a semi join may nest inside another.
+    var MAX_JOINS = 3;
+    var MAX_EXISTS = 8;
+    var MAX_EXISTS_NESTING = 3;
+
+    // The tables a relationship may reach, with the columns a gather may
+    // read (`null`: any), and the server's own validation messages when this
+    // page shows a refused save.
+    var TABLES = I18N.tables || [];
+    var SERVER_ERRORS = I18N.errors || [];
 
     var STAGE_AWARE_TABLES = { item: true };
 
@@ -47,7 +57,11 @@
     var LIST_OPERATORS = { in: true, not_in: true, has_any_tag: true, has_all_tags: true };
 
     // Operators that take no value at all.
-    var NO_VALUE_OPERATORS = { is_null: true, is_not_null: true };
+    var NO_VALUE_OPERATORS = { is_null: true, is_not_null: true, exists: true, not_exists: true };
+
+    // Operators that test a relationship of the kind "only when a matching row
+    // exists": their field is that relationship's name.
+    var EXISTS_OPERATORS = { exists: true, not_exists: true };
 
     // The bare-string spellings `ContextualValue`'s unit variants serialize
     // as (`crates/kernel/src/gather/types.rs`). A fixed value typed as one of
@@ -90,6 +104,95 @@
     // Refreshers the base-table listener calls so every filter row's operator
     // list drops (or restores) `semantic_similarity` when the table changes.
     var operatorSelectRefreshers = [];
+
+    // Every select that names a relationship (a filter or sort's "Table", an
+    // "exists" filter's field, a relationship's "Joins from"). Each keeps the
+    // name it stands for in `desired`, so renaming a relationship carries the
+    // selections with it, and a name that is not an option is not lost.
+    var aliasControls = [];
+
+    /** A relationship's mode, `join` when it names none. */
+    function modeOf(rel) {
+        return rel.mode === 'exists' ? 'exists' : 'join';
+    }
+
+    /** The names of the relationships of `mode` that have one. */
+    function aliasesOfMode(mode) {
+        return definition.relationships
+            .filter(function (r) { return modeOf(r) === mode && r.name; })
+            .map(function (r) { return r.name; });
+    }
+
+    /** Whether the definition has a relationship of the kind "only when a matching row exists". */
+    function hasExistsRelationship() {
+        return definition.relationships.some(function (r) { return modeOf(r) === 'exists'; });
+    }
+
+    /** Option data for a select naming the base table (value `''`) and `aliases`. */
+    function aliasOptions(aliases, includeBase, extra) {
+        var options = [];
+        if (includeBase) options.push({ value: '', label: definition.base_table });
+        aliases.forEach(function (a) { options.push({ value: a, label: a }); });
+        // A name the select cannot offer (kept as stored) stays selectable,
+        // so Save never rewrites it.
+        if (extra && !options.some(function (o) { return o.value === extra; })) {
+            options.push({ value: extra, label: extra });
+        }
+        return options;
+    }
+
+    /** Fill `select` with `options`, selecting `select.desired`. */
+    function fillAliasSelect(select, options) {
+        select.innerHTML = '';
+        options.forEach(function (o) {
+            var opt = document.createElement('option');
+            opt.value = o.value;
+            opt.textContent = o.label;
+            if (o.disabled) opt.disabled = true;
+            select.appendChild(opt);
+        });
+        select.value = select.desired;
+    }
+
+    /**
+     * Register `select` as naming a relationship; `options()` gives its
+     * current option data.
+     */
+    function registerAliasSelect(select, desired, options) {
+        select.desired = desired;
+        select.optionsFn = options;
+        select.addEventListener('change', function () { select.desired = select.value; });
+        aliasControls.push(select);
+        fillAliasSelect(select, options());
+        return select;
+    }
+
+    /** A relationship was renamed: selections that named it follow. */
+    function renameAlias(oldName, newName) {
+        if (!oldName || oldName === newName) return;
+        aliasControls.forEach(function (select) {
+            if (select.desired === oldName) select.desired = newName;
+        });
+    }
+
+    /** Re-fill every alias select and operator list after a relationship changed. */
+    function refreshRelationshipDependents() {
+        aliasControls = aliasControls.filter(function (select) { return select.isConnected; });
+        aliasControls.forEach(function (select) { fillAliasSelect(select, select.optionsFn()); });
+        operatorSelectRefreshers = operatorSelectRefreshers.filter(function (refresh) { return refresh(); });
+    }
+
+    /**
+     * Write `value` to `key` of `obj`. `''` is the base table: the key is
+     * dropped, unless the stored one already spelled the base table out.
+     */
+    function writeAliasKey(obj, loaded, key, value) {
+        if (value !== '') {
+            obj[key] = value;
+        } else if (loaded[key] !== definition.base_table) {
+            delete obj[key];
+        }
+    }
 
     // -------------------------------------------------------------------------
     // State
@@ -303,6 +406,7 @@
             relationshipsContainer.appendChild(createRelationshipRow(r, i));
         });
 
+        refreshRelationshipDependents();
         updateRelationshipButton();
 
         // Includes
@@ -372,7 +476,7 @@
     }
 
     /** Build `<option>`s (grouped by `optgroup`) for one operator `<select>`. */
-    function populateOperatorSelect(select, currentValue, unknownOperatorLabel) {
+    function populateOperatorSelect(select, currentValue, unknownOperatorLabel, inCondition) {
         select.innerHTML = '';
         if (unknownOperatorLabel !== null) {
             var unknownOpt = document.createElement('option');
@@ -387,6 +491,11 @@
         var groupEl = null;
         OPERATORS.forEach(function (op) {
             if (op.item_only && definition.base_table !== 'item' && op.value !== currentValue) return;
+            // "Related rows" operators test a relationship, so they need one, and
+            // a relationship's own conditions cannot use them.
+            if (EXISTS_OPERATORS[op.value] && op.value !== currentValue
+                && (inCondition || !hasExistsRelationship())) return;
+            if (inCondition && op.item_only && op.value !== currentValue) return;
             if (op.group !== group) {
                 group = op.group;
                 groupEl = document.createElement('optgroup');
@@ -401,7 +510,15 @@
         });
     }
 
-    function createFilterRow(data, index, isNew) {
+    function createFilterRow(data, index, isNew, opts) {
+        opts = opts || {};
+        // A condition of a relationship: no "Table" (it reads that relationship),
+        // no "Related rows" operators, and its changes are the relationship's.
+        var inCondition = !!opts.condition;
+        var notify = opts.onChange || function () {
+            readFiltersFromDOM();
+            syncToHiddenInputs();
+        };
         var raw = data;
         // An operator the menu does not list (`custom`, or one newer than
         // this builder) makes the whole filter read only, kept verbatim.
@@ -425,7 +542,7 @@
         fieldInput.placeholder = I18N.strings.field_name;
         fieldInput.value = raw.field || '';
         fieldInput.setAttribute('aria-label', I18N.strings.filter_field_name);
-        fieldInput.setAttribute('list', 'gather-item-columns');
+        fieldInput.setAttribute('list', opts.listId || 'gather-item-columns');
         fieldInput.dataset.role = 'field-name';
         fieldInput.disabled = unknown;
 
@@ -440,14 +557,14 @@
                     : (raw.operator && raw.operator.custom ? raw.operator.custom : JSON.stringify(raw.operator)),
             })
             : null;
-        populateOperatorSelect(opSelect, unknownOperator ? '' : raw.operator, unknownOperatorLabel);
+        populateOperatorSelect(opSelect, unknownOperator ? '' : raw.operator, unknownOperatorLabel, inCondition);
         // A row kept verbatim offers no control that would look editable.
         opSelect.disabled = unknown;
         // Returns whether the row is still on the page, so the base table
         // listener drops the refresher of a removed row.
         operatorSelectRefreshers.push(function () {
             if (!row.isConnected) return false;
-            if (!unknown) populateOperatorSelect(opSelect, opSelect.value, null);
+            if (!unknown) populateOperatorSelect(opSelect, opSelect.value, null, inCondition);
             return true;
         });
         // Value source
@@ -510,6 +627,32 @@
         urlArgInput.dataset.role = 'value-url-arg';
         urlArgInput.disabled = unknown;
 
+        // "Related rows" operators: the field is the relationship tested.
+        var existsSelect = null;
+        // The relationship (or the base table) the field belongs to. Not in a
+        // condition, which always reads its own relationship.
+        var tableSelect = null;
+        if (!inCondition) {
+            existsSelect = document.createElement('select');
+            existsSelect.className = 'form-select';
+            existsSelect.setAttribute('aria-label', I18N.strings.related_rows_field);
+            existsSelect.dataset.role = 'exists-alias';
+            existsSelect.disabled = unknown;
+            registerAliasSelect(existsSelect, EXISTS_OPERATORS[raw.operator] ? raw.field || '' : '', function () {
+                return aliasOptions(aliasesOfMode('exists'), false, existsSelect.desired);
+            });
+
+            tableSelect = document.createElement('select');
+            tableSelect.className = 'form-select';
+            tableSelect.setAttribute('aria-label', I18N.strings.filter_table);
+            tableSelect.dataset.role = 'table-alias';
+            tableSelect.disabled = unknown;
+            var loadedAlias = raw.table_alias && raw.table_alias !== definition.base_table ? raw.table_alias : '';
+            registerAliasSelect(tableSelect, loadedAlias, function () {
+                return aliasOptions(aliasesOfMode('join'), true, tableSelect.desired);
+            });
+        }
+
         // Remove button
         var removeBtn = document.createElement('button');
         removeBtn.type = 'button';
@@ -539,20 +682,22 @@
             itemFieldInput.hidden = noValue || source !== 'current_item_field';
             urlArgInput.hidden = noValue || source !== 'url_arg';
             hint.hidden = unknown ? false : (noValue || source !== 'fixed');
+            var testsRelationship = EXISTS_OPERATORS[op] === true;
+            fieldInput.hidden = testsRelationship;
+            if (existsSelect) existsSelect.hidden = !testsRelationship;
+            if (tableSelect) tableSelect.hidden = testsRelationship;
         }
         updateValueControls();
 
         function markTouched() {
             valueTouched = true;
             error.hidden = true;
-            readFiltersFromDOM();
-            syncToHiddenInputs();
+            notify();
         }
 
-        fieldInput.addEventListener('input', function () {
-            readFiltersFromDOM();
-            syncToHiddenInputs();
-        });
+        fieldInput.addEventListener('input', notify);
+        if (existsSelect) existsSelect.addEventListener('change', notify);
+        if (tableSelect) tableSelect.addEventListener('change', notify);
         var shownOperator = opSelect.value;
         opSelect.addEventListener('change', function () {
             // Changing the operator alone does not touch the value: a
@@ -572,9 +717,17 @@
                 valueTouched = true;
             }
             updateValueControls();
+            // Nothing chosen yet: start on the first relationship, so the
+            // select never shows a blank that saves as an empty field.
+            if (existsSelect && EXISTS_OPERATORS[opSelect.value] && existsSelect.desired === '') {
+                var first = aliasesOfMode('exists')[0];
+                if (first) {
+                    existsSelect.desired = first;
+                    fillAliasSelect(existsSelect, existsSelect.optionsFn());
+                }
+            }
             error.hidden = true;
-            readFiltersFromDOM();
-            syncToHiddenInputs();
+            notify();
         });
         sourceSelect.addEventListener('change', function () {
             updateValueControls();
@@ -586,8 +739,7 @@
         urlArgInput.addEventListener('input', markTouched);
         removeBtn.addEventListener('click', function () {
             row.remove();
-            readFiltersFromDOM();
-            syncToHiddenInputs();
+            notify();
         });
 
         /** This row's current value as a `FilterValue` JSON shape. */
@@ -621,7 +773,7 @@
             // An operator that only works on `item`, left selected after the
             // base table changed.
             var itemOnly = OPERATORS.filter(function (o) { return o.value === op && o.item_only; })[0];
-            if (itemOnly && definition.base_table !== 'item') {
+            if (itemOnly && !inCondition && definition.base_table !== 'item') {
                 return {
                     message: fillTemplate(I18N.strings.item_only_operator_error, { operator: itemOnly.label }),
                     input: opSelect,
@@ -650,8 +802,11 @@
         function readFilter() {
             if (unknown) return raw;
             var filter = Object.assign({}, raw);
-            filter.field = fieldInput.value.trim();
             filter.operator = opSelect.value;
+            filter.field = EXISTS_OPERATORS[filter.operator] && existsSelect
+                ? existsSelect.value
+                : fieldInput.value.trim();
+            if (tableSelect) writeAliasKey(filter, raw, 'table_alias', tableSelect.desired);
             var value = currentValue();
             if (value === undefined) {
                 delete filter.value;
@@ -678,6 +833,8 @@
         main.appendChild(listInput);
         main.appendChild(itemFieldInput);
         main.appendChild(urlArgInput);
+        if (existsSelect) main.appendChild(existsSelect);
+        if (tableSelect) main.appendChild(tableSelect);
         main.appendChild(removeBtn);
 
         row.appendChild(main);
@@ -700,7 +857,8 @@
      * written exactly as a reserved contextual keyword (B279).
      */
     function validateFiltersInDOM() {
-        var rows = filtersContainer.querySelectorAll('.gather-block-row--filter');
+        var rows = Array.prototype.slice.call(filtersContainer.querySelectorAll('.gather-block-row--filter'))
+            .concat(Array.prototype.slice.call(relationshipsContainer.querySelectorAll('.gather-block-row--filter')));
         for (var i = 0; i < rows.length; i++) {
             var problem = rows[i].validateFilter();
             if (problem) return problem;
@@ -733,6 +891,7 @@
         var dirSelect = document.createElement('select');
         dirSelect.className = 'form-select';
         dirSelect.setAttribute('aria-label', I18N.strings.sort_direction);
+        dirSelect.dataset.role = 'sort-direction';
         SORT_DIRECTIONS.forEach(function (d) {
             var opt = document.createElement('option');
             opt.value = d.value;
@@ -740,6 +899,18 @@
             if (data.direction === d.value) opt.selected = true;
             dirSelect.appendChild(opt);
         });
+
+        // The base table, or the joined relationship, the field belongs to.
+        var tableSelect = document.createElement('select');
+        tableSelect.className = 'form-select';
+        tableSelect.setAttribute('aria-label', I18N.strings.sort_table);
+        tableSelect.dataset.role = 'table-alias';
+        var loadedAlias = row.loaded.table_alias && row.loaded.table_alias !== definition.base_table
+            ? row.loaded.table_alias : '';
+        registerAliasSelect(tableSelect, loadedAlias, function () {
+            return aliasOptions(aliasesOfMode('join'), true, tableSelect.desired);
+        });
+        row.tableSelect = tableSelect;
 
         // Remove button
         var removeBtn = document.createElement('button');
@@ -750,6 +921,10 @@
 
         // Events
         fieldInput.addEventListener('input', function () {
+            readSortsFromDOM();
+            syncToHiddenInputs();
+        });
+        tableSelect.addEventListener('change', function () {
             readSortsFromDOM();
             syncToHiddenInputs();
         });
@@ -765,6 +940,7 @@
 
         row.appendChild(fieldInput);
         row.appendChild(dirSelect);
+        row.appendChild(tableSelect);
         row.appendChild(removeBtn);
 
         return row;
@@ -776,7 +952,8 @@
         rows.forEach(function (row) {
             var sort = Object.assign({}, row.loaded);
             sort.field     = row.querySelector('[data-role="field-name"]').value.trim();
-            sort.direction = row.querySelector('select').value;
+            sort.direction = row.querySelector('[data-role="sort-direction"]').value;
+            writeAliasKey(sort, row.loaded, 'table_alias', row.tableSelect.desired);
             definition.sorts.push(sort);
         });
     }
@@ -788,46 +965,15 @@
     function createRelationshipRow(data, index) {
         var row = document.createElement('div');
         row.className = 'gather-block-row gather-block-row--relationship';
-        // The relationship as loaded: keys this row does not edit (`mode`,
-        // `conditions`, `local_table`, anything newer) are written back as
-        // they were.
+        // The relationship as loaded: keys this row does not edit (anything
+        // newer than this builder) are written back as they were.
         row.loaded = data || {};
+        data = row.loaded;
+        columnListCounter += 1;
+        var columnListId = 'gather-columns-' + columnListCounter;
 
-        // Join type
-        var joinSelect = document.createElement('select');
-        joinSelect.className = 'form-select';
-        joinSelect.setAttribute('aria-label', I18N.strings.join_type);
-        JOIN_TYPES.forEach(function (jt) {
-            var opt = document.createElement('option');
-            opt.value = jt.value;
-            opt.textContent = jt.label;
-            if (data.join_type === jt.value) opt.selected = true;
-            joinSelect.appendChild(opt);
-        });
-
-        // Target table
-        var targetInput = document.createElement('input');
-        targetInput.type = 'text';
-        targetInput.className = 'form-text';
-        targetInput.placeholder = I18N.strings.target_table;
-        targetInput.value = data.target_table || '';
-        targetInput.setAttribute('aria-label', I18N.strings.target_table);
-
-        // Local field
-        var localInput = document.createElement('input');
-        localInput.type = 'text';
-        localInput.className = 'form-text';
-        localInput.placeholder = I18N.strings.local_field;
-        localInput.value = data.local_field || '';
-        localInput.setAttribute('aria-label', I18N.strings.local_field);
-
-        // Foreign field
-        var foreignInput = document.createElement('input');
-        foreignInput.type = 'text';
-        foreignInput.className = 'form-text';
-        foreignInput.placeholder = I18N.strings.foreign_field;
-        foreignInput.value = data.foreign_field || '';
-        foreignInput.setAttribute('aria-label', I18N.strings.foreign_field);
+        var main = document.createElement('div');
+        main.className = 'gather-relationship-row__main';
 
         // Name (used as table alias in joins)
         var nameInput = document.createElement('input');
@@ -836,6 +982,157 @@
         nameInput.placeholder = I18N.strings.name_alias;
         nameInput.value = data.name || '';
         nameInput.setAttribute('aria-label', I18N.strings.relationship_name);
+        nameInput.dataset.role = 'rel-name';
+        var knownName = nameInput.value;
+
+        // Kind: a join, or "only when a matching row exists"
+        var modeSelect = document.createElement('select');
+        modeSelect.className = 'form-select';
+        modeSelect.setAttribute('aria-label', I18N.strings.relationship_mode);
+        modeSelect.dataset.role = 'rel-mode';
+        [['join', I18N.strings.mode_join], ['exists', I18N.strings.mode_exists]].forEach(function (pair) {
+            var opt = document.createElement('option');
+            opt.value = pair[0];
+            opt.textContent = pair[1];
+            modeSelect.appendChild(opt);
+        });
+        modeSelect.value = modeOf(data);
+
+        // Join type
+        var joinSelect = document.createElement('select');
+        joinSelect.className = 'form-select';
+        joinSelect.setAttribute('aria-label', I18N.strings.join_type);
+        joinSelect.dataset.role = 'rel-join-type';
+        JOIN_TYPES.forEach(function (jt) {
+            var opt = document.createElement('option');
+            opt.value = jt.value;
+            opt.textContent = jt.label;
+            if (data.join_type === jt.value) opt.selected = true;
+            joinSelect.appendChild(opt);
+        });
+
+        // Target table: the registered joinable tables, or typed text
+        var tableSelect = null;
+        var targetInput = document.createElement('input');
+        targetInput.type = 'text';
+        targetInput.className = 'form-text';
+        targetInput.placeholder = I18N.strings.target_table;
+        targetInput.value = data.target_table || '';
+        targetInput.setAttribute('aria-label', I18N.strings.other_table_name);
+        targetInput.dataset.role = 'rel-target-text';
+        if (TABLES.length > 0) {
+            tableSelect = document.createElement('select');
+            tableSelect.className = 'form-select';
+            tableSelect.setAttribute('aria-label', I18N.strings.target_table);
+            tableSelect.dataset.role = 'rel-target';
+            TABLES.forEach(function (t) {
+                var opt = document.createElement('option');
+                opt.value = t.table;
+                opt.textContent = t.table;
+                tableSelect.appendChild(opt);
+            });
+            var other = document.createElement('option');
+            other.value = '';
+            other.textContent = I18N.strings.other_table;
+            tableSelect.appendChild(other);
+            tableSelect.value = TABLES.some(function (t) { return t.table === data.target_table; })
+                ? data.target_table : '';
+        }
+        function targetValue() {
+            return tableSelect && tableSelect.value !== '' ? tableSelect.value : targetInput.value.trim();
+        }
+
+        // The columns the target table allows, offered to the field boxes
+        var columnList = document.createElement('datalist');
+        columnList.id = columnListId;
+        function refreshColumns() {
+            targetInput.hidden = tableSelect !== null && tableSelect.value !== '';
+            columnList.innerHTML = '';
+            var table = TABLES.filter(function (t) { return t.table === targetValue(); })[0];
+            ((table && table.columns) || []).forEach(function (c) {
+                var opt = document.createElement('option');
+                opt.value = c;
+                columnList.appendChild(opt);
+            });
+        }
+
+        // Joins from: the base table, or the relationship the local field belongs to
+        var localSelect = document.createElement('select');
+        localSelect.className = 'form-select';
+        localSelect.setAttribute('aria-label', I18N.strings.joins_from);
+        localSelect.dataset.role = 'rel-local-table';
+        var nestingBlocked = false;
+        function relationshipNamed(name) {
+            return definition.relationships.filter(function (r) { return r.name === name; })[0];
+        }
+        /** How many semi joins deep `name` already sits; `-1` when `self` is in its chain. */
+        function existsDepthOf(name, self) {
+            var depth = 0;
+            var at = name;
+            var steps = 0;
+            while (at && steps < 20) {
+                if (at === self) return -1;
+                var rel = relationshipNamed(at);
+                if (!rel || modeOf(rel) !== 'exists') break;
+                depth += 1;
+                at = rel.local_table;
+                steps += 1;
+            }
+            return depth;
+        }
+        function ownIndex() {
+            var rows = Array.prototype.slice.call(relationshipsContainer.children);
+            var at = rows.indexOf(row);
+            return at === -1 ? index : at;
+        }
+        function localOptions() {
+            var self = nameInput.value.trim();
+            var mine = ownIndex();
+            nestingBlocked = false;
+            var options = [{ value: '', label: definition.base_table }];
+            definition.relationships.forEach(function (rel, at) {
+                if (!rel.name || rel.name === self) return;
+                var blocked;
+                if (modeSelect.value === 'join') {
+                    // A join starts from the base table or an earlier join.
+                    blocked = modeOf(rel) !== 'join' || at >= mine;
+                } else {
+                    var depth = existsDepthOf(rel.name, self);
+                    blocked = depth === -1 || depth + 1 > MAX_EXISTS_NESTING;
+                    if (depth !== -1 && depth + 1 > MAX_EXISTS_NESTING) nestingBlocked = true;
+                }
+                options.push({ value: rel.name, label: rel.name, disabled: blocked });
+            });
+            var current = localSelect.desired;
+            if (current && !options.some(function (o) { return o.value === current; })) {
+                options.push({ value: current, label: current });
+            }
+            return options;
+        }
+        registerAliasSelect(
+            localSelect,
+            data.local_table && data.local_table !== definition.base_table ? data.local_table : '',
+            localOptions
+        );
+
+        // Local field
+        var localInput = document.createElement('input');
+        localInput.type = 'text';
+        localInput.className = 'form-text';
+        localInput.placeholder = I18N.strings.local_field;
+        localInput.value = data.local_field || '';
+        localInput.setAttribute('aria-label', I18N.strings.local_field);
+        localInput.dataset.role = 'rel-local-field';
+
+        // Foreign field
+        var foreignInput = document.createElement('input');
+        foreignInput.type = 'text';
+        foreignInput.className = 'form-text';
+        foreignInput.placeholder = I18N.strings.foreign_field;
+        foreignInput.value = data.foreign_field || '';
+        foreignInput.setAttribute('aria-label', I18N.strings.foreign_field);
+        foreignInput.setAttribute('list', columnListId);
+        foreignInput.dataset.role = 'rel-foreign-field';
 
         // Remove button
         var removeBtn = document.createElement('button');
@@ -844,60 +1141,188 @@
         removeBtn.textContent = I18N.strings.remove;
         removeBtn.setAttribute('aria-label', I18N.strings.remove_relationship);
 
-        // Change handler shared by all inputs in this row
-        function onChange() {
-            readRelationshipsFromDOM();
-            syncToHiddenInputs();
-        }
+        // Conditions: filters on the related table, read against this alias
+        var conditionsBox = document.createElement('div');
+        conditionsBox.className = 'gather-relationship-row__conditions';
+        var conditionsHeading = document.createElement('p');
+        conditionsHeading.className = 'gather-relationship-row__heading';
+        conditionsHeading.textContent = I18N.strings.conditions_heading;
+        var conditionsList = document.createElement('div');
+        conditionsList.className = 'gather-relationship-row__conditions-list';
+        conditionsList.setAttribute('role', 'group');
+        conditionsList.setAttribute('aria-label', I18N.strings.conditions_heading);
+        var addConditionBtn = document.createElement('button');
+        addConditionBtn.type = 'button';
+        addConditionBtn.className = 'button button--secondary';
+        addConditionBtn.textContent = I18N.strings.add_condition;
+        addConditionBtn.dataset.role = 'add-condition';
 
-        joinSelect.addEventListener('change', onChange);
-        targetInput.addEventListener('input', onChange);
-        localInput.addEventListener('input', onChange);
-        foreignInput.addEventListener('input', onChange);
-        nameInput.addEventListener('input', onChange);
-        removeBtn.addEventListener('click', function () {
-            row.remove();
-            readRelationshipsFromDOM();
-            syncToHiddenInputs();
-            updateRelationshipButton();
+        var hint = document.createElement('p');
+        hint.className = 'gather-relationship-row__hint description';
+        hint.hidden = true;
+
+        // The server's own message for this relationship, beside it.
+        var errors = document.createElement('div');
+        errors.className = 'gather-relationship-row__errors';
+        SERVER_ERRORS.forEach(function (message) {
+            var named = /[Rr]elationship '([^']+)'/.exec(message);
+            if (!named || !knownName || named[1] !== knownName) return;
+            var p = document.createElement('p');
+            p.className = 'gather-filter-row__error';
+            p.setAttribute('role', 'alert');
+            p.textContent = message;
+            errors.appendChild(p);
         });
 
-        row.appendChild(nameInput);
-        row.appendChild(joinSelect);
-        row.appendChild(targetInput);
-        row.appendChild(localInput);
-        row.appendChild(foreignInput);
-        row.appendChild(removeBtn);
+        function changed() {
+            readRelationshipsFromDOM();
+            refreshRelationshipDependents();
+            syncToHiddenInputs();
+            updateRelationshipButton();
+        }
+
+        function addConditionRow(condition, isNew) {
+            conditionsList.appendChild(createFilterRow(condition, 0, isNew, {
+                condition: true,
+                listId: columnListId,
+                onChange: changed,
+            }));
+        }
+        (Array.isArray(data.conditions) ? data.conditions : []).forEach(function (c) {
+            addConditionRow(c, false);
+        });
+        addConditionBtn.addEventListener('click', function () {
+            addConditionRow({ field: '', operator: 'equals', value: '' }, true);
+            changed();
+        });
+
+        /** Turn an option off when its limit is reached, and say why. */
+        row.refreshLimits = function () {
+            var others = Array.prototype.filter.call(
+                relationshipsContainer.querySelectorAll('.gather-block-row--relationship'),
+                function (r) { return r !== row; }
+            );
+            var joins = others.filter(function (r) { return r.currentMode() === 'join'; }).length;
+            var exists = others.length - joins;
+            modeSelect.options[0].disabled = joins >= MAX_JOINS && modeSelect.value !== 'join';
+            modeSelect.options[1].disabled = exists >= MAX_EXISTS && modeSelect.value !== 'exists';
+            var blocked = [];
+            if (modeSelect.options[0].disabled) blocked.push(fillTemplate(I18N.strings.max_joins_reached, { max: MAX_JOINS }));
+            if (modeSelect.options[1].disabled) blocked.push(fillTemplate(I18N.strings.max_exists_reached, { max: MAX_EXISTS }));
+            if (nestingBlocked) blocked.push(fillTemplate(I18N.strings.exists_nesting_limit, { max: MAX_EXISTS_NESTING }));
+            hint.textContent = blocked.join(' ');
+            hint.hidden = blocked.length === 0;
+        };
+        row.currentMode = function () { return modeSelect.value; };
+        row.readRelationship = function () {
+            var rel = Object.assign({}, row.loaded);
+            rel.name = nameInput.value.trim();
+            rel.join_type = joinSelect.value;
+            rel.target_table = targetValue();
+            rel.local_field = localInput.value.trim();
+            rel.foreign_field = foreignInput.value.trim();
+            if (modeSelect.value === 'join' && row.loaded.mode === undefined) {
+                delete rel.mode;
+            } else {
+                rel.mode = modeSelect.value;
+            }
+            writeAliasKey(rel, row.loaded, 'local_table', localSelect.desired);
+            var conditions = Array.prototype.map.call(
+                conditionsList.querySelectorAll('.gather-block-row--filter'),
+                function (c) { return c.readFilter(); }
+            );
+            if (conditions.length > 0) {
+                rel.conditions = conditions;
+            } else {
+                delete rel.conditions;
+            }
+            return rel;
+        };
+
+        nameInput.addEventListener('input', function () {
+            renameAlias(knownName, nameInput.value.trim());
+            knownName = nameInput.value.trim();
+            changed();
+        });
+        modeSelect.addEventListener('change', changed);
+        joinSelect.addEventListener('change', changed);
+        if (tableSelect) {
+            tableSelect.addEventListener('change', function () {
+                refreshColumns();
+                changed();
+            });
+        }
+        targetInput.addEventListener('input', function () {
+            refreshColumns();
+            changed();
+        });
+        localSelect.addEventListener('change', changed);
+        localInput.addEventListener('input', changed);
+        foreignInput.addEventListener('input', changed);
+        removeBtn.addEventListener('click', function () {
+            row.remove();
+            changed();
+        });
+
+        main.appendChild(nameInput);
+        main.appendChild(modeSelect);
+        main.appendChild(joinSelect);
+        if (tableSelect) main.appendChild(tableSelect);
+        main.appendChild(targetInput);
+        main.appendChild(localSelect);
+        main.appendChild(localInput);
+        main.appendChild(foreignInput);
+        main.appendChild(removeBtn);
+        conditionsBox.appendChild(conditionsHeading);
+        conditionsBox.appendChild(conditionsList);
+        conditionsBox.appendChild(addConditionBtn);
+        row.appendChild(main);
+        row.appendChild(columnList);
+        row.appendChild(hint);
+        row.appendChild(errors);
+        row.appendChild(conditionsBox);
+        refreshColumns();
 
         return row;
     }
+
+    var columnListCounter = 0;
 
     function readRelationshipsFromDOM() {
         var rows = relationshipsContainer.querySelectorAll('.gather-block-row--relationship');
         definition.relationships = [];
         rows.forEach(function (row) {
-            var inputs = row.querySelectorAll('input');
-            var select = row.querySelector('select');
-            var rel = Object.assign({}, row.loaded);
-            rel.name          = inputs[0].value.trim();
-            rel.join_type     = select.value;
-            rel.target_table  = inputs[1].value.trim();
-            rel.local_field   = inputs[2].value.trim();
-            rel.foreign_field = inputs[3].value.trim();
-            definition.relationships.push(rel);
+            definition.relationships.push(row.readRelationship());
         });
     }
 
     function updateRelationshipButton() {
         if (!addRelationshipBtn) return;
-        var count = relationshipsContainer.querySelectorAll('.gather-block-row--relationship').length;
-        if (count >= MAX_RELATIONSHIPS) {
+        var rows = relationshipsContainer.querySelectorAll('.gather-block-row--relationship');
+        Array.prototype.forEach.call(rows, function (r) { r.refreshLimits(); });
+        var joins = Array.prototype.filter.call(rows, function (r) { return r.currentMode() === 'join'; }).length;
+        var exists = rows.length - joins;
+        var hintId = 'relationship-limit-hint';
+        var hint = document.getElementById(hintId);
+        if (!hint) {
+            hint = document.createElement('p');
+            hint.id = hintId;
+            hint.className = 'description';
+            hint.setAttribute('role', 'status');
+            addRelationshipBtn.parentNode.appendChild(hint);
+        }
+        if (joins >= MAX_JOINS && exists >= MAX_EXISTS) {
             addRelationshipBtn.disabled = true;
-            addRelationshipBtn.title = fillTemplate(I18N.strings.max_relationships_reached, { max: MAX_RELATIONSHIPS });
+            addRelationshipBtn.setAttribute('aria-describedby', hintId);
+            hint.textContent = fillTemplate(I18N.strings.max_relationships_reached, { max: MAX_JOINS + MAX_EXISTS });
+            hint.hidden = false;
         } else {
             addRelationshipBtn.disabled = false;
-            addRelationshipBtn.title = '';
+            addRelationshipBtn.removeAttribute('aria-describedby');
+            hint.textContent = '';
+            hint.hidden = true;
         }
+        addRelationshipBtn.title = hint.textContent;
     }
 
     // -------------------------------------------------------------------------
@@ -1098,10 +1523,16 @@
 
         if (addRelationshipBtn) {
             addRelationshipBtn.addEventListener('click', function () {
-                if (definition.relationships.length >= MAX_RELATIONSHIPS) return;
+                var rows = relationshipsContainer.querySelectorAll('.gather-block-row--relationship');
+                var joins = Array.prototype.filter.call(rows, function (r) { return r.currentMode() === 'join'; }).length;
+                if (joins >= MAX_JOINS && rows.length - joins >= MAX_EXISTS) return;
                 var newRel = { name: '', join_type: 'inner', target_table: '', local_field: '', foreign_field: '' };
+                // Joins first; "only when a matching row exists" once they are used.
+                if (joins >= MAX_JOINS) newRel.mode = 'exists';
                 definition.relationships.push(newRel);
                 relationshipsContainer.appendChild(createRelationshipRow(newRel, definition.relationships.length - 1));
+                readRelationshipsFromDOM();
+                refreshRelationshipDependents();
                 syncToHiddenInputs();
                 updateRelationshipButton();
             });
@@ -1213,7 +1644,7 @@
             definition.stage_aware = !!STAGE_AWARE_TABLES[definition.base_table];
             // `semantic_similarity` only applies to `item`: drop it from (or
             // restore it to) every filter row's operator list.
-            operatorSelectRefreshers = operatorSelectRefreshers.filter(function (refresh) { return refresh(); });
+            refreshRelationshipDependents();
             readFiltersFromDOM();
             syncToHiddenInputs();
         });

@@ -311,7 +311,7 @@ test('Save with nothing edited submits every filter, sort, relationship and incl
   page,
 }) => {
   const submitted = await openBuilderWith(page, DEFINITION_WITH_UNSHOWN_KEYS);
-  await expect(page.locator('.gather-block-row--filter')).toHaveCount(DEFINITION_WITH_UNSHOWN_KEYS.filters.length);
+  await expect(page.locator('#filters-container .gather-block-row--filter')).toHaveCount(DEFINITION_WITH_UNSHOWN_KEYS.filters.length);
   await expect(page.locator('.gather-block-row--sort')).toHaveCount(DEFINITION_WITH_UNSHOWN_KEYS.sorts.length);
   await expect(page.locator('.gather-block-row--relationship')).toHaveCount(1);
 
@@ -321,7 +321,7 @@ test('Save with nothing edited submits every filter, sort, relationship and incl
 
 /** The filter row at `index`: its field, operator and value source controls. */
 function filterRow(page, index) {
-  const row = page.locator('.gather-block-row--filter').nth(index);
+  const row = page.locator('#filters-container .gather-block-row--filter').nth(index);
   return {
     row,
     field: row.locator('[data-role="field-name"]'),
@@ -433,4 +433,121 @@ test('a known operator with a value shape the builder cannot show is read only a
   await expect(row.fixed).toHaveValue('{"newer_source":"x"}');
   await save(page);
   expect(submitted()).toEqual(definition);
+});
+
+// B279e: relationships in "only when a matching row exists" mode, their
+// conditions, and the "exists" filter that names one.
+test('a relationship that needs a matching row, with a current user condition and an exists filter, saves and reads back', async ({
+  page,
+}) => {
+  let submitted = await openBuilderWith(page, wholeDefinition([]));
+
+  // The relationship row: name, kind, table (a select of the joinable tables).
+  await page.locator('#add-relationship').click();
+  const rel = page.locator('.gather-block-row--relationship').first();
+  await rel.locator('[data-role="rel-name"]').fill('mine');
+  await rel.locator('[data-role="rel-mode"]').selectOption('exists');
+  await rel.locator('[data-role="rel-target"]').selectOption('file_managed');
+  await rel.locator('[data-role="rel-local-field"]').fill('author_id');
+  await rel.locator('[data-role="rel-foreign-field"]').fill('owner_id');
+
+  // Its condition: owner_id equals the current user.
+  await rel.locator('[data-role="add-condition"]').click();
+  const condition = rel.locator('.gather-block-row--filter').first();
+  await condition.locator('[data-role="field-name"]').fill('owner_id');
+  await condition.locator('select').nth(1).selectOption('current_user');
+
+  // An exists filter on it: offered now that an exists relationship exists.
+  await page.locator('#add-filter').click();
+  const filter = filterRow(page, 0);
+  await filter.operator.selectOption('exists');
+  await filter.row.locator('[data-role="exists-alias"]').selectOption('mine');
+  await expect(filter.field).toBeHidden();
+
+  await save(page);
+  const saved = submitted();
+  expect(saved.relationships).toEqual([
+    {
+      name: 'mine',
+      join_type: 'inner',
+      target_table: 'file_managed',
+      local_field: 'author_id',
+      foreign_field: 'owner_id',
+      mode: 'exists',
+      conditions: [{ field: 'owner_id', operator: 'equals', value: 'current_user' }],
+    },
+  ]);
+  expect(saved.filters).toEqual([{ field: 'mine', operator: 'exists', value: null }]);
+
+  // Reload with what was saved: the controls show it, and saving again
+  // changes nothing.
+  submitted = await openBuilderWith(page, saved);
+  const again = page.locator('.gather-block-row--relationship').first();
+  await expect(again.locator('[data-role="rel-name"]')).toHaveValue('mine');
+  await expect(again.locator('[data-role="rel-mode"]')).toHaveValue('exists');
+  await expect(again.locator('[data-role="rel-target"]')).toHaveValue('file_managed');
+  await expect(again.locator('[data-role="rel-local-table"]')).toHaveValue('');
+  const reloaded = again.locator('.gather-block-row--filter').first();
+  await expect(reloaded.locator('[data-role="field-name"]')).toHaveValue('owner_id');
+  await expect(reloaded.locator('select').nth(1)).toHaveValue('current_user');
+  const existsFilter = filterRow(page, 0);
+  await expect(existsFilter.operator).toHaveValue('exists');
+  await expect(existsFilter.row.locator('[data-role="exists-alias"]')).toHaveValue('mine');
+  await save(page);
+  expect(submitted()).toEqual(saved);
+});
+
+test('a filter and a sort read a joined table through its Table select, and the base table writes no table_alias', async ({
+  page,
+}) => {
+  const definition = wholeDefinition(
+    [{ field: 'n', operator: 'greater_than', value: 0, table_alias: 'cnt' }],
+    {
+      relationships: [
+        { name: 'cnt', join_type: 'left', target_table: 'category_tag', local_field: 'id', foreign_field: 'id' },
+      ],
+      sorts: [
+        { field: 'n', direction: 'desc', table_alias: 'cnt' },
+        { field: 'created', direction: 'desc' },
+      ],
+    },
+  );
+  const submitted = await openBuilderWith(page, definition);
+  const sorts = page.locator('.gather-block-row--sort');
+  await expect(sorts.nth(0).locator('[data-role="table-alias"]')).toHaveValue('cnt');
+  await expect(sorts.nth(1).locator('[data-role="table-alias"]')).toHaveValue('');
+  await expect(filterRow(page, 0).row.locator('[data-role="table-alias"]')).toHaveValue('cnt');
+
+  // Renaming the relationship carries the selections with it.
+  await page.locator('[data-role="rel-name"]').fill('total');
+  await expect(sorts.nth(0).locator('[data-role="table-alias"]')).toHaveValue('total');
+  // Moving a sort to the base table drops the key.
+  await sorts.nth(0).locator('[data-role="table-alias"]').selectOption('');
+  // A new sort by the joined table's count writes the alias.
+  await page.locator('#add-sort').click();
+  await sorts.nth(2).locator('[data-role="field-name"]').fill('n');
+  await sorts.nth(2).locator('[data-role="table-alias"]').selectOption('total');
+  await save(page);
+  expect(submitted().sorts).toEqual([
+    { field: 'n', direction: 'desc' },
+    { field: 'created', direction: 'desc' },
+    { field: 'n', direction: 'asc', table_alias: 'total' },
+  ]);
+  expect(submitted().filters[0].table_alias).toBe('total');
+});
+
+test('Add relationship is turned off, with a hint, when every relationship is used', async ({ page }) => {
+  const joins = [1, 2, 3].map((n) => ({
+    name: `j${n}`,
+    join_type: 'inner',
+    target_table: 'category_tag',
+    local_field: 'id',
+    foreign_field: 'id',
+  }));
+  await openBuilderWith(page, wholeDefinition([], { relationships: joins }));
+  // Joins are used up; the next relationship can only be the other kind.
+  await expect(page.locator('#add-relationship')).toBeEnabled();
+  await page.locator('#add-relationship').click();
+  await expect(page.locator('[data-role="rel-mode"]').last()).toHaveValue('exists');
+  await expect(page.locator('[data-role="rel-mode"]').last().locator('option[value="join"]')).toBeDisabled();
 });
