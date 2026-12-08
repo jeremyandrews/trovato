@@ -100,7 +100,36 @@ when its one minute hold ends, so within about two. These are network settings, 
 network's operator rather than on any one blog's admin pages.
 
 The request rate limit buckets (`mail`, `mail_users`, `mail_recipient`,
-`reset_mail`, `recovery`) still apply before a message is queued.
+`reset_mail`, `recovery`, and for plugins that mail addresses `mail_addresses` and
+`mail_address`) still apply before a message is queued.
+
+### Letting a plugin mail an address it supplies
+
+A booking plugin that confirms to the guest, or a form plugin that thanks its
+submitter, needs to mail an address that belongs to no account. That is
+`mail.send-to-address`, and it takes two grants, so that installing a plugin
+never makes the site a relay:
+
+1. The plugin's manifest declares `mail_addresses = true` under
+   `[capabilities]`.
+2. You name the plugin in the server setting, a comma separated list of plugin
+   machine names. It is empty by default, and an entry that is not a machine
+   name stops the server at startup:
+
+```
+PLUGIN_MAIL_ADDRESS_ALLOW=booking,contact_form
+```
+
+Granting it lets that plugin mail any address, within two buckets: 200
+messages an hour per plugin (`mail_addresses`) and 5 an hour per plugin and
+recipient (`mail_address`). Change them like any bucket, with
+`TROVATO_RATE_LIMIT_MAIL_ADDRESSES` and `TROVATO_RATE_LIMIT_MAIL_ADDRESS`.
+A plugin missing either grant gets one refusal code, so it cannot probe your
+setting. The message is plain text, goes through the outbox from the site's
+`from` address, and ends with a footer naming the site and saying the reader
+may ignore it. It is transactional, so it carries no unsubscribe link, and a
+hard bounce still suppresses the address. Logs name the plugin and the first 12
+hex characters of a hash of the address, never the address.
 
 ## Bounces and complaints
 

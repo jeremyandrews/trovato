@@ -414,6 +414,15 @@ pub struct PluginCapabilities {
     #[serde(default)]
     pub mail_users: bool,
 
+    /// Whether this plugin may call `mail.send-to-address`: mail one address
+    /// the plugin supplies, such as a booking guest's. Defaults to `false`.
+    ///
+    /// Half of a double opt in: the operator must also name the plugin in
+    /// `PLUGIN_MAIL_ADDRESS_ALLOW`. Without both the call is refused
+    /// ([`trovato_sdk::host_errors::ERR_MAIL_ADDRESS_DENIED`]).
+    #[serde(default)]
+    pub mail_addresses: bool,
+
     /// Maximum total bytes a single streaming HTTP fetch (`http-open` /
     /// `http-read`, P11e / D-50) may transfer over the wire, in bytes.
     ///

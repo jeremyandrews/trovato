@@ -332,10 +332,13 @@ host::queue_push_to("owner_plugin", "notify", &payload)?;   // Err(-42) when ref
 ### Mail
 Needs `mail` in `host_interfaces`. Mailing a member also needs `mail_users = true`
 under [capabilities]; the kernel resolves the address and adds an unsubscribe link.
+Mailing an address the plugin supplies needs `mail_addresses = true` too and the
+operator naming the plugin in `PLUGIN_MAIL_ADDRESS_ALLOW`.
 Many recipients: `queue_push` one job per recipient, send from `tap_queue_worker`.
 ```rust
 host::mail_send_to_site_contacts("Subject", "Body", &[])?;  // site contact only
 host::mail_send_to_user(&user_id, "Subject", "Body")?;      // one member, by id
+host::mail_send_to_address(&guest, "Subject", "Body")?;    // one address, two grants
 ```
 
 ### Items

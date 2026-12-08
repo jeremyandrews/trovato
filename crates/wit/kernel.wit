@@ -468,6 +468,31 @@ interface mail {
     /// Added by B73 in 0.105.0: a new function in an existing interface
     /// and a new manifest capability; no existing signature changed.
     send-to-user: func(user-id: string, subject: string, body: string) -> result<_, string>;
+
+    /// Send a plain text message to one email address the plugin supplies (a
+    /// booking guest's, a form submitter's), for a plugin that has both grants:
+    /// it declares `mail_addresses = true` under `[capabilities]` and the
+    /// operator names it in `PLUGIN_MAIL_ADDRESS_ALLOW`. Declaring `mail` or
+    /// `mail_users` alone reaches nothing new.
+    ///
+    /// The message goes from the site's `from` address with a footer saying
+    /// the address was given at this site and may be ignored. No attachments,
+    /// no unsubscribe link: the message is transactional.
+    ///
+    /// Bounded by two buckets: `mail_addresses` per plugin (200 an hour by
+    /// default) and `mail_address` per plugin and recipient (5 an hour by
+    /// default). The address is never written to a log line at info or above,
+    /// an error or a return value.
+    ///
+    /// Refused: without either grant (one code, so a plugin cannot probe the
+    /// operator setting); past either bucket; an address that is not exactly
+    /// one plain mailbox; and the subject and body rules
+    /// `send-to-site-contacts` applies. Success means accepted by the outbox,
+    /// not delivered.
+    ///
+    /// Added in 0.107.0: a new function in an existing interface and a new
+    /// manifest capability; no existing signature changed.
+    send-to-address: func(address: string, subject: string, body: string) -> result<_, string>;
 }
 
 /// Text formats: filter text the way the kernel renders a field in a format.

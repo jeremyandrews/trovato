@@ -177,6 +177,16 @@ pub struct RateLimitConfig {
     /// person's inbox while staying inside its total.
     pub mail_recipient: (u32, Duration),
 
+    /// Mail a plugin sends to addresses it supplies through
+    /// `mail.send-to-address`, per plugin. Checked inside the host function on
+    /// every path.
+    pub mail_addresses: (u32, Duration),
+
+    /// Mail one plugin sends to one address, keyed by plugin and a hash of the
+    /// address, so a plugin in a loop cannot fill one stranger's inbox while
+    /// staying inside its total.
+    pub mail_address: (u32, Duration),
+
     /// Bounce and complaint reports from the mail provider, per client IP
     /// (`POST /mail/webhook/...`). A provider posts one request per event, so a
     /// burst of bounces would pass the `forms` bucket in seconds.
@@ -241,7 +251,7 @@ pub fn role_config_key(bucket: &str, role: &str) -> String {
 /// The one list: [`RateLimitConfig::bucket`] and its private `bucket_mut` twin
 /// resolve each of these to a field, and `every_bucket_resolves_to_a_field` fails
 /// if a name here has no field behind it.
-pub const BUCKETS: [&str; 24] = [
+pub const BUCKETS: [&str; 26] = [
     "login",
     "forms",
     "api",
@@ -265,6 +275,8 @@ pub const BUCKETS: [&str; 24] = [
     "reset_mail",
     "mail_users",
     "mail_recipient",
+    "mail_addresses",
+    "mail_address",
     "mail_webhook",
 ];
 
@@ -313,6 +325,8 @@ impl Default for RateLimitConfig {
             reset_mail: (3, Duration::from_secs(3600)),   // 3 per hour, per address
             mail_users: (1000, Duration::from_secs(3600)), // 1000 per hour, per plugin
             mail_recipient: (10, Duration::from_secs(3600)), // 10 per hour, per plugin and member
+            mail_addresses: (200, Duration::from_secs(3600)), // 200 per hour, per plugin
+            mail_address: (5, Duration::from_secs(3600)), // 5 per hour, per plugin and address
             mail_webhook: (600, Duration::from_secs(60)), // 600 per minute
             by_role: BTreeMap::new(),
         }
@@ -346,6 +360,8 @@ impl RateLimitConfig {
             "reset_mail" => self.reset_mail,
             "mail_users" => self.mail_users,
             "mail_recipient" => self.mail_recipient,
+            "mail_addresses" => self.mail_addresses,
+            "mail_address" => self.mail_address,
             "mail_webhook" => self.mail_webhook,
             _ => return None,
         })
@@ -377,6 +393,8 @@ impl RateLimitConfig {
             "reset_mail" => &mut self.reset_mail,
             "mail_users" => &mut self.mail_users,
             "mail_recipient" => &mut self.mail_recipient,
+            "mail_addresses" => &mut self.mail_addresses,
+            "mail_address" => &mut self.mail_address,
             "mail_webhook" => &mut self.mail_webhook,
             _ => return None,
         })

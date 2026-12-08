@@ -45,6 +45,28 @@
 //! plugin and `mail_recipient` per plugin and member. The `mail` bucket keeps
 //! bounding `send-to-site-contacts` only.
 //!
+//! # Mail to an address the plugin supplies: `send-to-address`
+//!
+//! The one place the plugin does name the recipient, for the visitor with no
+//! account (a booking guest, a form submitter) whose own confirmation would
+//! otherwise have to go through the site owners. Because that is the relay the
+//! top of this page refuses to be, it is opt in twice: the manifest declares
+//! `mail_addresses = true` **and** the operator names the plugin in
+//! `PLUGIN_MAIL_ADDRESS_ALLOW`
+//! ([`PluginMailAddressAllow`](crate::plugin_mail_allow::PluginMailAddressAllow)).
+//! A plugin that declares only `mail` or `mail_users` reaches nothing new, and
+//! a missing grant of either kind returns the one code
+//! `ERR_MAIL_ADDRESS_DENIED`, so a plugin cannot probe the operator setting.
+//!
+//! The order is the contract: capability, operator, the `mail_addresses` bucket
+//! per plugin (200 an hour), parse the request, validate the address (exactly
+//! one plain mailbox), the `mail_address` bucket per plugin and a SHA-256 of the
+//! trimmed, lowercased address (5 an hour), validate subject and body, then
+//! queue a transactional notification with a footer naming the site and why the
+//! reader got it. No attachments and no unsubscribe link. The address is never
+//! written to a log line at info or above, an error string or a return value;
+//! logs carry the plugin and the first 12 hex characters of the hash.
+//!
 //! # Delivery
 //!
 //! The message is queued in the site's one outbox
@@ -281,6 +303,49 @@ pub fn register_mail_functions(linker: &mut Linker<PluginState>) -> Result<()> {
         )
         .into_anyhow()?;
 
+    // send-to-address(req_ptr, req_len) -> i32
+    // 0 on success, negative host_errors code otherwise.
+    linker
+        .func_wrap_async_traced(
+            "trovato:kernel/mail",
+            "send-to-address",
+            |mut caller: wasmtime::Caller<'_, PluginState>, (req_ptr, req_len): (i32, i32)| {
+                Box::new(async move {
+                    let Some(wasmtime::Extern::Memory(memory)) = caller.get_export("memory") else {
+                        return host_errors::ERR_MEMORY_MISSING;
+                    };
+                    let plugin_name = caller.data().plugin_name.clone();
+                    // Capability first, then the operator, with one code for
+                    // both so a plugin cannot probe the operator setting. The
+                    // operator list lives on the services, so a call without
+                    // services has no grant to consult and is refused too.
+                    let has_capability = caller.data().mail_addresses;
+                    let operator_allows = caller
+                        .data()
+                        .request
+                        .services()
+                        .is_some_and(|s| s.mail_address_allow.allows(&plugin_name));
+                    if !has_capability || !operator_allows {
+                        warn!(
+                            plugin = %plugin_name,
+                            "address mail refused: the plugin lacks the mail_addresses capability or the operator grant"
+                        );
+                        return host_errors::ERR_MAIL_ADDRESS_DENIED;
+                    }
+                    let Ok(request_json) =
+                        read_string_from_memory(&memory, &caller, req_ptr, req_len)
+                    else {
+                        return host_errors::ERR_PARAM1_READ;
+                    };
+                    let Some(services) = caller.data().request.services() else {
+                        return host_errors::ERR_NO_SERVICES;
+                    };
+                    send_to_address(services, &plugin_name, &request_json).await
+                })
+            },
+        )
+        .into_anyhow()?;
+
     Ok(())
 }
 
@@ -429,6 +494,197 @@ async fn send_to_user(
             warn!(plugin = %plugin, user_id = %user_id, "plugin mail to a member could not be queued");
             host_errors::ERR_MAIL_SEND_FAILED
         }
+    }
+}
+
+/// Longest address accepted, in bytes (RFC 5321's path limit).
+const MAX_ADDRESS_BYTES: usize = 254;
+
+/// An address mail request as it crosses the boundary. No attachments.
+#[derive(Debug, Deserialize)]
+struct AddressMailRequest {
+    address: String,
+    subject: String,
+    body: String,
+}
+
+/// The address as the kernel will use it, or `None` when it is not exactly one
+/// plain mailbox: trimmed, at most 254 bytes, no display name or angle
+/// brackets, quotes, whitespace, comma, semicolon or control character, one
+/// `@`, and accepted by [`crate::routes::helpers::is_valid_email`].
+fn clean_address(raw: &str) -> Option<&str> {
+    let address = raw.trim();
+    if address.is_empty() || address.len() > MAX_ADDRESS_BYTES || has_control(address) {
+        return None;
+    }
+    let forbidden = |c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                ',' | ';' | '<' | '>' | '"' | '(' | ')' | '[' | ']' | '\\'
+            )
+    };
+    if address.chars().any(forbidden) || address.matches('@').count() != 1 {
+        return None;
+    }
+    crate::routes::helpers::is_valid_email(address).then_some(address)
+}
+
+/// SHA-256 of the trimmed, lowercased address, in hex: the key the per
+/// recipient bucket uses and the only thing about the address a log line may
+/// carry (its first 12 characters).
+fn address_hash(address: &str) -> String {
+    use sha2::{Digest, Sha256};
+    hex::encode(Sha256::digest(address.trim().to_lowercase().as_bytes()))
+}
+
+/// Serve `send-to-address` for `plugin`, once both grants have been checked:
+/// 0 when queued, or the code the plugin gets.
+///
+/// The order is the contract. The per plugin bucket comes first, because it
+/// needs nothing from the request and a plugin must not spend the window on
+/// malformed ones. Then the request is parsed and the address validated, then
+/// the per recipient bucket (it needs the hash of a valid address), then the
+/// subject and body, then the message is queued with a footer saying why the
+/// reader got it.
+///
+/// The address is never written to a log line at info or above, an error
+/// string or a return value; logs carry the plugin and a hash prefix.
+async fn send_to_address(
+    services: &crate::tap::RequestServices,
+    plugin: &str,
+    request_json: &str,
+) -> i32 {
+    if let Some(limiter) = services.rate_limiter.as_ref()
+        && let Err(retry_after) = limiter
+            .check("mail_addresses", &format!("plugin:{plugin}"))
+            .await
+    {
+        warn!(
+            plugin = %plugin,
+            retry_after_secs = retry_after,
+            "address mail refused: the plugin has sent as much as its bucket allows"
+        );
+        return host_errors::ERR_MAIL_RATE_LIMITED;
+    }
+
+    let request: AddressMailRequest = match serde_json::from_str(request_json) {
+        Ok(r) => r,
+        // The serde message can quote the input, so it is not logged.
+        Err(_) => {
+            warn!(plugin = %plugin, "invalid address mail request JSON");
+            return host_errors::ERR_PARAM_DESERIALIZE;
+        }
+    };
+    let Some(address) = clean_address(&request.address) else {
+        warn!(plugin = %plugin, "address mail refused: not exactly one plain mailbox");
+        return host_errors::ERR_MAIL_ADDRESS_INVALID;
+    };
+    let hash = address_hash(address);
+    let tag = &hash[..12];
+
+    if let Some(limiter) = services.rate_limiter.as_ref()
+        && let Err(retry_after) = limiter
+            .check("mail_address", &format!("plugin:{plugin}:address:{hash}"))
+            .await
+    {
+        warn!(
+            plugin = %plugin,
+            address_hash = %tag,
+            retry_after_secs = retry_after,
+            "address mail refused: this address has had as much from this plugin as the bucket allows"
+        );
+        return host_errors::ERR_MAIL_RATE_LIMITED;
+    }
+
+    let Some(email) = services.email.clone() else {
+        warn!(
+            plugin = %plugin,
+            "plugin asked to mail an address and the site has no SMTP host configured"
+        );
+        return host_errors::ERR_MAIL_NOT_CONFIGURED;
+    };
+
+    let message = MailRequest {
+        subject: request.subject,
+        body: request.body,
+        attachments: Vec::new(),
+    };
+    let (subject, body, _) = match validate(&message) {
+        Ok(parts) => parts,
+        Err(code) => {
+            warn!(plugin = %plugin, address_hash = %tag, code, "refusing an address mail the plugin built wrong");
+            return code;
+        }
+    };
+
+    let site_name = crate::models::SiteConfig::site_name(&services.db)
+        .await
+        .unwrap_or_else(|_| "this site".to_string());
+    let body = format!(
+        "{body}\n\n-- \nThis address was given at {site_name} ({}). \
+         If that was not you, you can ignore this message.\n",
+        email.site_url().trim_end_matches('/')
+    );
+
+    let mail = crate::services::email::NewMail::notification(
+        &format!("plugin:{plugin}"),
+        address,
+        subject,
+        &body,
+    );
+    match email.queue_now(mail).await {
+        Ok(_) => {
+            info!(plugin = %plugin, address_hash = %tag, "plugin queued mail to an address it supplied");
+            0
+        }
+        Err(e) => {
+            // The error can quote the recipient, so it stays below info.
+            debug!(plugin = %plugin, address_hash = %tag, error = %e, "address mail queue error");
+            warn!(plugin = %plugin, address_hash = %tag, "plugin mail to an address could not be queued");
+            host_errors::ERR_MAIL_SEND_FAILED
+        }
+    }
+}
+
+#[cfg(test)]
+mod address_tests {
+    use super::*;
+
+    #[test]
+    fn accepts_one_plain_mailbox() {
+        assert_eq!(
+            clean_address("  Guest@Example.com "),
+            Some("Guest@Example.com")
+        );
+    }
+
+    #[test]
+    fn refuses_every_other_shape() {
+        for bad in [
+            "",
+            "no-at-sign",
+            "Guest <guest@example.com>",
+            "a@example.com, b@example.com",
+            "a@example.com;b@example.com",
+            "a@example.com\r\nBcc: x@example.com",
+            "a@@example.com",
+            "a@b@example.com",
+            "a b@example.com",
+            "\"a\"@example.com",
+            "a@example",
+            &format!("{}@example.com", "a".repeat(250)),
+        ] {
+            assert!(clean_address(bad).is_none(), "accepted {bad:?}");
+        }
+    }
+
+    #[test]
+    fn hash_ignores_case_and_padding() {
+        assert_eq!(
+            address_hash(" A@Example.com"),
+            address_hash("a@example.com ")
+        );
     }
 }
 

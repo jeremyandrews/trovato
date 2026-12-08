@@ -31,6 +31,10 @@ pub fn tap_menu() -> Vec<MenuRoute> {
         // which only a test fixture may have: it keeps the test free of a
         // session and a form token, neither of which is under test.
         MenuRoute::api("GET", "/test-members/mail-user", "mail_user").title("Mail a member"),
+        // Mail one address: `?address=&subject=&body=`. Same shape and same
+        // reason for being a GET as the route above (B483).
+        MenuRoute::api("GET", "/test-members/mail-address", "mail_address")
+            .title("Mail an address"),
     ]
 }
 
@@ -42,6 +46,7 @@ pub fn tap_api(request: ApiRequest) -> ApiResponse {
         "find_by_name" => find_by_name(&request),
         "find_by_name_prefix" => find_by_name_prefix(&request),
         "mail_user" => mail_user(&request),
+        "mail_address" => mail_address(&request),
         other => ApiResponse::error(404, &format!("no such callback: {other}")),
     }
 }
@@ -95,6 +100,18 @@ fn mail_user(request: &ApiRequest) -> ApiResponse {
         Ok(()) => serde_json::json!({ "sent": true }),
         Err(code) => serde_json::json!({ "sent": false, "code": code }),
     };
+    ApiResponse::json(&answer).unwrap_or_else(|_| ApiResponse::error(500, "serialize failed"))
+}
+
+/// Send `?subject=` and `?body=` to the address `?address=` through
+/// `send-to-address`, and answer `{sent: true}` or `{sent: false, code}`.
+fn mail_address(request: &ApiRequest) -> ApiResponse {
+    let field = |name: &str| request.query.get(name).cloned().unwrap_or_default();
+    let answer =
+        match host::mail_send_to_address(&field("address"), &field("subject"), &field("body")) {
+            Ok(()) => serde_json::json!({ "sent": true }),
+            Err(code) => serde_json::json!({ "sent": false, "code": code }),
+        };
     ApiResponse::json(&answer).unwrap_or_else(|_| ApiResponse::error(500, "serialize failed"))
 }
 

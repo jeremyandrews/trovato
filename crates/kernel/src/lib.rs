@@ -44,6 +44,7 @@ pub mod pagination;
 pub mod permissions;
 pub mod plugin;
 pub(crate) mod plugin_http_allow;
+pub mod plugin_mail_allow;
 pub mod recovery;
 pub mod redis_conn;
 pub mod routes;

@@ -28,6 +28,7 @@ item_background = false
 | `ai_background` | `false` | `ai-request` from cron and the queue worker, charged to the plugin's own budget. |
 | `user_directory` | `false` | `user-api.load-users`, `find-user-by-name` and `find-users-by-name-prefix`: public facts about other members, by id, exact name or name prefix. Never an address. |
 | `mail_users` | `false` | `mail.send-to-user`: mail a member by id, the kernel resolving the address. |
+| `mail_addresses` | `false` | `mail.send-to-address`: mail one address the plugin supplies, such as a booking guest's. Needs the operator to name the plugin in `PLUGIN_MAIL_ADDRESS_ALLOW` too; without both the call is refused (-59). |
 | `http_max_transfer` | 1 MB | The byte ceiling of one streaming HTTP fetch, clamped to 16 MB. |
 | `public_functions` | `[]` | Functions other plugins may call through `plugin-api.invoke`. |
 
