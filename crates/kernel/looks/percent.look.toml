@@ -1,0 +1,17 @@
+# The `percent` look (docs/design/display.md, section 2).
+label = "Percent"
+accepts = ["integer", "float"]
+
+[[settings]]
+name = "scale"
+label = "Decimals"
+type = "integer"
+min = 0
+max = 6
+default = 0
+
+[[settings]]
+name = "fraction"
+label = "The value is a fraction (0.25 is 25%)"
+type = "boolean"
+default = true

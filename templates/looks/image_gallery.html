@@ -1,0 +1,2 @@
+{#- `image_gallery` look (docs/design/display.md, section 2): every image of the field as a grid of thumbnails, each opening in a lightbox. Context: `display.values` (prepared by the plan), `display.settings`. -#}
+{%- for value in display.values -%}<ul class="look-gallery">{% for image in value.images %}<li class="look-gallery__item"><a href="{{ image.url }}" data-behaviour="lightbox"><img src="{{ image.src }}" alt="{{ image.alt }}" loading="lazy" decoding="async"></a></li>{% endfor %}</ul>{%- endfor -%}

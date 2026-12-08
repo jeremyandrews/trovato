@@ -38,6 +38,12 @@ impl StoredLens {
 
 type Registry = HashMap<(String, String), StoredLens>;
 
+#[cfg(test)]
+thread_local! {
+    /// How many times this thread enumerated the registry's lens names.
+    pub(crate) static NAME_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 static REGISTRY: LazyLock<RwLock<Arc<Registry>>> =
     LazyLock::new(|| RwLock::new(Arc::new(Registry::new())));
 
@@ -72,6 +78,22 @@ pub fn resolve(item_type: &str, lens_name: &str, fields: &[FieldDefinition]) -> 
         },
         None => ResolvedLens::generated(lens_name, fields),
     }
+}
+
+/// The version of the stored configuration of `lens` for `item_type`, its
+/// change time; 0 when the type draws the generated default.
+pub fn stored_version(item_type: &str, lens_name: &str) -> i64 {
+    snapshot()
+        .get(&(item_type.to_string(), lens_name.to_string()))
+        .map_or(0, |stored| stored.changed)
+}
+
+/// Every lens name some stored configuration uses: the names site builders
+/// added, beside the kernel's.
+pub fn stored_lens_names() -> std::collections::BTreeSet<String> {
+    #[cfg(test)]
+    NAME_READS.with(|n| n.set(n.get() + 1));
+    snapshot().keys().map(|(_, lens)| lens.clone()).collect()
 }
 
 /// Every stored configuration for `item_type`, by lens.

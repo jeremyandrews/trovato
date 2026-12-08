@@ -1,0 +1,2 @@
+{#- `link_button` look (docs/design/display.md, section 2): a link styled as a button. Context: `display.values` (prepared by the plan), `display.settings`. -#}
+{%- for value in display.values -%}{% if value.href %}<a class="button look-link-button" href="{{ value.href }}"{% if value.new_tab %} target="_blank" rel="noopener noreferrer"{% endif %}>{{ value.text }}{% if value.new_tab %}<span class="visually-hidden"> ({{ t(s="opens in a new tab") }})</span>{% endif %}</a>{% else %}{{ value.text }}{% endif %}{%- endfor -%}

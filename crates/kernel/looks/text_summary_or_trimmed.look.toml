@@ -1,0 +1,40 @@
+# The `text_summary_or_trimmed` look (docs/design/display.md, section 2).
+label = "Summary or trimmed"
+accepts = ["text_long", "text"]
+
+[[settings]]
+name = "summary_field"
+label = "Summary field"
+type = "field"
+types = ["text", "text_long"]
+
+[[settings]]
+name = "length"
+label = "Length"
+type = "integer"
+min = 1
+max = 10000
+default = 200
+
+[[settings]]
+name = "unit"
+label = "Count"
+type = "select"
+default = "characters"
+options = [
+  { value = "characters", label = "Characters" },
+  { value = "words", label = "Words" },
+]
+
+[[settings]]
+name = "ellipsis"
+label = "Ellipsis"
+type = "text"
+max_length = 8
+default = "…"
+
+[[settings]]
+name = "plain"
+label = "As plain text"
+type = "boolean"
+default = false

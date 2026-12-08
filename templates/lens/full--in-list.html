@@ -1,0 +1,9 @@
+<article class="lens lens--full lens--full-in-list lens--full--{{ item.type }}">{#
+  The `full` lens inside a list of posts (the theme `post_list` value
+  `full`): the item's title as a linked heading under the page's own, then
+  every field as its page draws it (docs/design/display.md, section 3).
+  Draws the display plan's tree, `display.lens`, and decides nothing.
+#}
+    <h2 class="lens__title"><a href="{{ item.url }}">{{ item.title }}</a></h2>
+    {% include "lens/_regions.html" %}
+</article>

@@ -101,7 +101,7 @@ fn a_huge_page_number_answers_an_empty_page() {
         let (status, body) = get_search(&format!("/search?q={term}")).await;
         assert_eq!(status, StatusCode::OK);
         assert!(
-            body.contains("search-result"),
+            body.contains("<article class=\"lens lens--search_result"),
             "the item is found on page 1"
         );
 
@@ -109,7 +109,7 @@ fn a_huge_page_number_answers_an_empty_page() {
             get_search(&format!("/search?q={term}&page=9223372036854775807")).await;
         assert_eq!(status, StatusCode::OK);
         assert!(
-            !body.contains("<article class=\"search-result\">"),
+            !body.contains("<article class=\"lens lens--search_result"),
             "a page past the end lists nothing"
         );
     });

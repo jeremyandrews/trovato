@@ -23,6 +23,7 @@ fn item(
         title: format!("Item {}", &id.to_string()[..4]),
         fields,
         definitions: defs,
+        meta: Default::default(),
     }
 }
 

@@ -1,0 +1,12 @@
+{#- `date_relative` look (docs/design/display.md, section 2): how long ago or how far ahead, with the exact date as its title. Context: `display.values` (prepared by the plan), `display.settings`. -#}
+{%- for value in display.values -%}
+{%- set n = value.count -%}
+<time datetime="{{ value.datetime }}" title="{{ value.text }}">
+{%- if n == 0 -%}{% if value.unit == "days" or value.unit == "months" or value.unit == "years" %}{{ t(s="today") }}{% else %}{{ t(s="just now") }}{% endif %}
+{%- elif value.future -%}
+{%- if value.unit == "years" %}{{ t(s="in {count} year", plural="in {count} years", count=n) }}{% elif value.unit == "months" %}{{ t(s="in {count} month", plural="in {count} months", count=n) }}{% elif value.unit == "days" %}{{ t(s="in {count} day", plural="in {count} days", count=n) }}{% elif value.unit == "hours" %}{{ t(s="in {count} hour", plural="in {count} hours", count=n) }}{% elif value.unit == "minutes" %}{{ t(s="in {count} minute", plural="in {count} minutes", count=n) }}{% else %}{{ t(s="in {count} second", plural="in {count} seconds", count=n) }}{% endif -%}
+{%- else -%}
+{%- if value.unit == "years" %}{{ t(s="{count} year ago", plural="{count} years ago", count=n) }}{% elif value.unit == "months" %}{{ t(s="{count} month ago", plural="{count} months ago", count=n) }}{% elif value.unit == "days" %}{{ t(s="{count} day ago", plural="{count} days ago", count=n) }}{% elif value.unit == "hours" %}{{ t(s="{count} hour ago", plural="{count} hours ago", count=n) }}{% elif value.unit == "minutes" %}{{ t(s="{count} minute ago", plural="{count} minutes ago", count=n) }}{% else %}{{ t(s="{count} second ago", plural="{count} seconds ago", count=n) }}{% endif -%}
+{%- endif -%}
+</time>
+{%- endfor -%}

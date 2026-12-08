@@ -156,7 +156,7 @@ fn the_blog_listing_shows_each_post_s_teaser_text() {
             "the seeded post is listed: {html}"
         );
         assert!(
-            html.contains("blog-teaser__summary"),
+            html.contains("class=\"look-summary\""),
             "the teaser block is rendered: {html}"
         );
         assert!(

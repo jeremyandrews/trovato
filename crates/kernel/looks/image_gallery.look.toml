@@ -1,0 +1,12 @@
+# The `image_gallery` look (docs/design/display.md, section 2).
+label = "Gallery"
+accepts = ["file"]
+values = "all"
+behaviour = "lightbox"
+
+[[settings]]
+name = "image_style"
+label = "Image style"
+type = "text"
+max_length = 64
+default = ""

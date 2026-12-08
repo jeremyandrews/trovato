@@ -1,0 +1,6 @@
+{#- `media_player` look (docs/design/display.md, section 2): an audio or video player; autoplay only when muted. Context: `display.values` (prepared by the plan), `display.settings`. -#}
+{%- for value in display.values -%}
+{%- if value.kind == "audio" -%}<audio src="{{ value.url }}"{% if display.settings.controls %} controls{% endif %}{% if display.settings.loop %} loop{% endif %}{% if display.settings.muted %} muted{% endif %}{% if display.settings.autoplay and display.settings.muted %} autoplay{% endif %} preload="metadata"><a href="{{ value.url }}">{{ value.filename }}</a></audio>
+{%- else -%}<video src="{{ value.url }}"{% if display.settings.controls %} controls{% endif %}{% if display.settings.loop %} loop{% endif %}{% if display.settings.muted %} muted{% endif %}{% if display.settings.autoplay and display.settings.muted %} autoplay playsinline{% endif %} preload="metadata">{% for track in value.captions %}<track kind="captions" src="{{ track.url }}" label="{{ track.label }}"{% if loop.first %} default{% endif %}>{% endfor %}<a href="{{ value.url }}">{{ value.filename }}</a></video>
+{%- endif -%}
+{%- endfor -%}

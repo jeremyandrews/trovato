@@ -1,0 +1,6 @@
+{#- `text_trimmed` look (docs/design/display.md, section 2): text cut at a word boundary, the rest behind a Show more button when asked. Context: `display.values` (prepared by the plan), `display.settings`. -#}
+{%- for value in display.values -%}
+{%- if value.full -%}
+<span class="look-trimmed" data-behaviour="show_more"><span class="look-trimmed__short">{{ value.text }}</span><span class="look-trimmed__full" hidden>{{ value.full }}</span> <button type="button" class="look-trimmed__toggle" hidden aria-expanded="false">{{ t(s="Show more") }}</button></span>
+{%- else -%}{{ value.text }}{%- endif -%}
+{%- endfor -%}

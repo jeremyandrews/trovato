@@ -1,0 +1,4 @@
+# The `file_link` look (docs/design/display.md, section 2).
+label = "Link with size and type"
+accepts = ["file"]
+draw = "kernel"

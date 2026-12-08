@@ -1,0 +1,15 @@
+# The `title` look (docs/design/display.md, section 2).
+label = "Title"
+accepts = ["title"]
+
+[[settings]]
+name = "link"
+label = "Link to the item"
+type = "boolean"
+default = true
+
+[[settings]]
+name = "heading_level"
+label = "Heading level"
+type = "heading_level"
+default = 2

@@ -1,6 +1,12 @@
 {% extends "gather/query.html" %}
 
 {% block query_content %}
+{% if post_list is defined %}
+{# SAFE: `post_list` is the kernel's lens drawing of the rows
+   (`crate::display::post_list`): every value escaped or sanitized by its
+   look, every field through the viewer's field access filter. #}
+{{ post_list | safe }}
+{% else %}
 <ul class="gather-list">
     {% for row in rows %}
     <li class="gather-list__item" data-id="{{ row.id }}">
@@ -8,6 +14,7 @@
     </li>
     {% endfor %}
 </ul>
+{% endif %}
 
 {% if not rows %}
 <p class="gather-empty">{{ t(s="No results found.") }}</p>
