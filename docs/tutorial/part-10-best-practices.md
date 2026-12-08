@@ -188,8 +188,8 @@ bumps the `Items` generation in Redis; every server polls the counters every
 
 **A plugin's database write counts as writing through the kernel.** A plugin's
 structured write, or its raw SQL, to `item`, `item_revision` or
-`item_translation` bumps the `Items` generation, and every server clears its
-cached items within the same 250 ms poll (`bump_tables` in
+`item_translation` clears the writing server's cached items before the call returns and bumps the `Items` generation, so every other server clears its
+cached items within the 250 ms poll (`clear_and_bump_tables` in
 `crates/kernel/src/host/db.rs`, `CacheKind::for_table` in
 `crates/kernel/src/cache/generation.rs`). Other tables map to their own kinds
 the same way. So leave `CACHE_TTL_ITEMS` at its default. Ritrovo's
