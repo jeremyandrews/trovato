@@ -216,7 +216,7 @@
 
   // How long Pagefind may take to start before the page gives up on it, in
   // milliseconds. This catches a hung init (pagefind.js loaded but its entry
-  // file or WASM failed, and the runtime waits forever), not a slow network.
+  // file or WASM failed, and the runtime waits forever). A load slower than that also ends in the server results.
   const PAGEFIND_INIT_TIMEOUT_MS = 8000;
 
   async function loadPagefind() {

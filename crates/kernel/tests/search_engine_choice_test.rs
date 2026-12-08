@@ -185,7 +185,10 @@ fn a_signed_in_author_gets_server_results_with_their_draft() {
         let (status, html) = get(app, &format!("/search?q={term}"), &cookies).await;
         assert_eq!(status, StatusCode::OK);
         assert_server_mode(&html);
-        assert!(html.contains(&term), "their draft is in the page");
+        assert!(
+            html.contains(&format!("{term} ")),
+            "their draft title is in the results"
+        );
         set_bundle(app, false);
     });
 }
@@ -291,7 +294,7 @@ fn the_engine_flag_forces_server_results_and_pager_keeps_it() {
         let (status, html) = get(app, &format!("/search?q={term}&engine=server&limit=2"), "").await;
         assert_eq!(status, StatusCode::OK);
         assert_server_mode(&html);
-        assert!(html.contains(&term), "server results");
+        assert!(html.contains(&format!("{term} ")), "server results");
         assert!(
             html.contains("engine=server&page=2") || html.contains("engine=server&amp;page=2"),
             "the pager keeps the flag: {html}"
@@ -311,7 +314,7 @@ fn anonymous_with_no_bundle_gets_server_results() {
         let (status, html) = get(app, &format!("/search?q={term}"), "").await;
         assert_eq!(status, StatusCode::OK);
         assert_server_mode(&html);
-        assert!(html.contains(&term));
+        assert!(html.contains(&format!("{term} ")), "the item title");
     });
 }
 

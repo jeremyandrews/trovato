@@ -32,7 +32,7 @@
         try {
             root.scolta = JSON.parse(configEl.textContent);
         } catch(e) {
-            // An invalid config falls through to the server's results below.
+            // A parse failure leaves Scolta to its defaults; a default bundle that fails to start still ends in the redirect below.
         }
     }
 
