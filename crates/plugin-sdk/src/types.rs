@@ -1444,6 +1444,17 @@ pub struct MenuRoute {
     /// Whether this is a local task (tab-style navigation).
     #[serde(default)]
     pub local_task: bool,
+    /// Request headers an `api` route is handed in [`ApiRequest::headers`].
+    ///
+    /// The kernel lowercases them when it registers the route and refuses,
+    /// with a warning, a name that is not a valid header name, one past the
+    /// first 16, and `cookie`, `authorization` and `proxy-authorization`,
+    /// which never reach a plugin.
+    ///
+    /// Added in 0.107.0 (B489); `#[serde(default)]`, so a route declared
+    /// before it reads no headers.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub request_headers: Vec<String>,
 }
 
 impl MenuRoute {
@@ -1469,6 +1480,7 @@ impl MenuRoute {
             method: method.into().to_uppercase(),
             handler_type: "api".into(),
             local_task: false,
+            request_headers: Vec::new(),
         }
     }
 
@@ -1485,6 +1497,7 @@ impl MenuRoute {
             method: "GET".into(),
             handler_type: "page".into(),
             local_task: false,
+            request_headers: Vec::new(),
         }
     }
 
@@ -1523,6 +1536,13 @@ impl MenuRoute {
         self.local_task = true;
         self
     }
+
+    /// Name the request headers this route reads; see the `request_headers`
+    /// field.
+    pub fn request_headers<S: Into<String>>(mut self, names: impl IntoIterator<Item = S>) -> Self {
+        self.request_headers = names.into_iter().map(Into::into).collect();
+        self
+    }
 }
 
 impl From<MenuDefinition> for MenuRoute {
@@ -1538,6 +1558,7 @@ impl From<MenuDefinition> for MenuRoute {
             method: "GET".into(),
             handler_type: "page".into(),
             local_task: menu.local_task,
+            request_headers: Vec::new(),
         }
     }
 }
@@ -1720,6 +1741,16 @@ pub struct ApiRequest {
     /// kernel that does not send it deserializes with it `None`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub form_values: Option<serde_json::Map<String, serde_json::Value>>,
+    /// The request headers the route declared in
+    /// [`MenuRoute::request_headers`] that this request carried, keyed by
+    /// lowercase name. A header sent more than once is one value joined with
+    /// `, `; a value that is not UTF-8 is left out. Read one with
+    /// [`Self::header`].
+    ///
+    /// Added in 0.107.0 (B489); `#[serde(default)]`, so a payload from a
+    /// kernel that does not send it deserializes with it empty.
+    #[serde(default)]
+    pub headers: HashMap<String, String>,
 }
 
 impl ApiRequest {
@@ -1732,6 +1763,14 @@ impl ApiRequest {
             serde_json::Value::Array(values) => values.first()?.as_str(),
             _ => None,
         }
+    }
+
+    /// A declared request header, whatever the case of `name`; see
+    /// [`Self::headers`].
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .get(&name.to_ascii_lowercase())
+            .map(String::as_str)
     }
 
     /// Construct a request. Optional fields default to empty.
@@ -1754,6 +1793,7 @@ impl ApiRequest {
             csrf_token: String::new(),
             files: Vec::new(),
             form_values: None,
+            headers: HashMap::new(),
         }
     }
 
@@ -1769,7 +1809,9 @@ impl ApiRequest {
 
 /// What a plugin's `tap_api` returns for one request.
 ///
-/// The kernel serves `status`, `headers` and `body` as-is. A plugin is
+/// The kernel serves `status`, `body` and `content_type` as given, the
+/// [`Self::headers`] on its list, and a redirect to a [`Self::location`] it
+/// accepts. A plugin is
 /// responsible for escaping anything it puts in an HTML body; the kernel does
 /// not sanitize a plugin's response, and `content_type` defaults to JSON for
 /// that reason.
@@ -1864,14 +1906,39 @@ pub struct ApiResponse {
     ///     .with_message(StatusMessage::status("You are subscribed."))
     /// ```
     ///
-    /// Boxed so the response stays the size it was: a plugin returning
-    /// `Result<_, ApiResponse>` under clippy's `result_large_err` keeps
-    /// building. Read it with `messages()`.
+    /// Boxed, read it with `messages()`. Since 0.107.0 the response is past
+    /// clippy's `result_large_err` threshold whatever this is, so a plugin
+    /// returning `Result<_, ApiResponse>` allows that lint or boxes the error.
     ///
     /// Added in 0.106.0 (B85b); `#[serde(default)]`, so a response from a
     /// plugin built before it deserializes with none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub messages: Option<Box<Vec<StatusMessage>>>,
+    /// Response headers, by name. The kernel serves only `cache-control`,
+    /// `content-disposition`, `content-language`, `etag`, `expires`,
+    /// `last-modified`, `link`, `retry-after`, `vary` and `x-robots-tag`, and
+    /// ignores any other name; a value holding a control character is
+    /// dropped. A themed response ignores `content-disposition`.
+    /// `cache-control` becomes `private, no-store` on a response a visitor's
+    /// session cookie or credentials went into, or that sets a cookie. Set
+    /// one with [`Self::with_header`].
+    ///
+    /// Added in 0.107.0 (B489); `#[serde(default)]`, so a response from a
+    /// plugin built before it deserializes with none.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub headers: HashMap<String, String>,
+    /// Where to redirect the visitor, under a [`Self::status`] of 301, 302,
+    /// 303, 307 or 308: a path on this site starting with one `/`, or an
+    /// absolute `https://` URL (`http://` only when the site's own URL is).
+    /// The kernel serves any other location or status as 500. With a
+    /// location the body, `theme`, `title` and `form` are ignored, and the
+    /// status messages are kept for the page the visitor lands on. Build one
+    /// with [`Self::redirect`].
+    ///
+    /// Added in 0.107.0 (B489); `#[serde(default)]`, so a response from a
+    /// plugin built before it deserializes with none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub location: Option<String>,
 }
 
 /// How a [`StatusMessage`] is shown.
@@ -1943,15 +2010,7 @@ impl ApiResponse {
     /// # Errors
     /// Returns the serde error when `value` cannot be serialized.
     pub fn json<T: Serialize>(value: &T) -> Result<Self, serde_json::Error> {
-        Ok(Self {
-            status: 200,
-            body: serde_json::to_string(value)?,
-            content_type: default_api_content_type(),
-            theme: false,
-            title: String::new(),
-            form: None,
-            messages: None,
-        })
+        Ok(Self::with_status(200, serde_json::to_string(value)?))
     }
 
     /// A response with an explicit status and JSON body.
@@ -1964,20 +2023,14 @@ impl ApiResponse {
             title: String::new(),
             form: None,
             messages: None,
+            headers: HashMap::new(),
+            location: None,
         }
     }
 
     /// A `{"error": "…"}` body under the given status.
     pub fn error(status: u16, message: &str) -> Self {
-        Self {
-            status,
-            body: serde_json::json!({ "error": message }).to_string(),
-            content_type: default_api_content_type(),
-            theme: false,
-            title: String::new(),
-            form: None,
-            messages: None,
-        }
+        Self::with_status(status, serde_json::json!({ "error": message }).to_string())
     }
 
     /// A `200` HTML page rendered into the site's theme.
@@ -1991,13 +2044,10 @@ impl ApiResponse {
     /// visitor.
     pub fn themed(title: impl Into<String>, body: impl Into<String>) -> Self {
         Self {
-            status: 200,
-            body: body.into(),
             content_type: "text/html; charset=utf-8".to_string(),
             theme: true,
             title: title.into(),
-            form: None,
-            messages: None,
+            ..Self::with_status(200, body)
         }
     }
 
@@ -2012,6 +2062,28 @@ impl ApiResponse {
             status,
             ..Self::themed(title, body)
         }
+    }
+
+    /// A `303 See Other` to `location`, the answer to a POST; see the
+    /// `location` field.
+    pub fn redirect(location: impl Into<String>) -> Self {
+        Self::redirect_with_status(location, 303)
+    }
+
+    /// A redirect to `location` under 301, 302, 303, 307 or 308; the kernel
+    /// serves any other status as 500.
+    pub fn redirect_with_status(location: impl Into<String>, status: u16) -> Self {
+        Self {
+            location: Some(location.into()),
+            ..Self::with_status(status, String::new())
+        }
+    }
+
+    /// Set a response header; see the `headers` field for which are served.
+    pub fn with_header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        self.headers
+            .insert(name.into().to_ascii_lowercase(), value.into());
+        self
     }
 
     /// Override the content type.

@@ -118,6 +118,25 @@ pub fn tap_menu() -> Vec<MenuRoute> {
         MenuRoute::api("POST", "/tpa/upload/echo", "echo_upload")
             .title("Upload and echo, no save")
             .permission(PERM_UPLOAD),
+        // Request headers, response headers and redirects (B489). The
+        // credentials route declares what the kernel must refuse, beside one
+        // name it keeps, so the test can tell "refused" from "not routed".
+        MenuRoute::api("GET", "/tpa/headers", "echo_headers").request_headers([
+            "Accept-Language",
+            "Stripe-Signature",
+            "X-Repeat",
+        ]),
+        MenuRoute::api("GET", "/tpa/headers/none", "echo_headers"),
+        MenuRoute::api("GET", "/tpa/headers/credentials", "echo_headers").request_headers([
+            "Cookie",
+            "Authorization",
+            "proxy-authorization",
+            "bad name",
+            "X-Kept",
+        ]),
+        MenuRoute::api("GET", "/tpa/download", "download"),
+        MenuRoute::api("GET", "/tpa/redirect", "redirect"),
+        MenuRoute::api("POST", "/tpa/checkout", "checkout"),
         // A page entry, to prove the kernel routes only `api` entries here.
         MenuRoute::page("/tpa/page", "Not an API"),
         // This plugin's one admin screen (BL-162): themed, under `/admin`, and
@@ -148,6 +167,12 @@ pub fn tap_api(request: ApiRequest) -> ApiResponse {
         "show_admin_dashboard" => show_admin_dashboard(),
         "upload_attachment" => upload_attachment(&request),
         "echo_upload" => echo_upload(&request),
+        "echo_headers" => ApiResponse::json(&request.headers)
+            .unwrap_or_else(|_| ApiResponse::error(500, "serialize failed")),
+        "download" => download(&request),
+        "redirect" => redirect(&request),
+        "checkout" => ApiResponse::redirect("/tpa/themed")
+            .with_message(StatusMessage::status("Payment started.")),
         other => ApiResponse::error(404, &format!("no such callback: {other}")),
     }
 }
@@ -408,6 +433,33 @@ fn echo_upload(request: &ApiRequest) -> ApiResponse {
     .unwrap_or_else(|_| ApiResponse::error(500, "serialize failed"))
 }
 
+/// A CSV download, also asking for headers the kernel must not serve: a
+/// cookie, a location, a content type and a value carrying a second header.
+fn download(request: &ApiRequest) -> ApiResponse {
+    let response = if request.query.contains_key("themed") {
+        ApiResponse::themed("Notes", "<p>notes</p>")
+    } else {
+        ApiResponse::with_status(200, "slug,text\n").content_type("text/csv; charset=utf-8")
+    };
+    response
+        .with_header("Content-Disposition", "attachment; filename=\"notes.csv\"")
+        .with_header("Cache-Control", "public, s-maxage=600")
+        .with_header("ETag", "\"v1\"")
+        .with_header("Set-Cookie", "plugin=1")
+        .with_header("Location", "/elsewhere")
+        .with_header("Content-Type", "text/plain")
+        .with_header("Link", "</a>\r\nSet-Cookie: plugin=2")
+}
+
+/// Redirect to `?to=` under `?status=`, 303 when none is given.
+fn redirect(request: &ApiRequest) -> ApiResponse {
+    let to = request.query.get("to").cloned().unwrap_or_default();
+    match request.query.get("status").and_then(|s| s.parse().ok()) {
+        Some(status) => ApiResponse::redirect_with_status(to, status),
+        None => ApiResponse::redirect(to),
+    }
+}
+
 /// Write a note owned by the authenticated caller — the write that had no
 /// surface before this existed.
 fn write_note(request: &ApiRequest) -> ApiResponse {
@@ -476,10 +528,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_menu_declares_sixteen_api_routes_with_callbacks() {
+    fn the_menu_declares_twenty_two_api_routes_with_callbacks() {
         let menus = __inner_tap_menu();
         let api: Vec<&MenuRoute> = menus.iter().filter(|m| m.handler_type == "api").collect();
-        assert_eq!(api.len(), 16);
+        assert_eq!(api.len(), 22);
         assert!(api.iter().all(|m| !m.callback.is_empty()));
         assert_eq!(
             api.iter()

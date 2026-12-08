@@ -53,6 +53,10 @@
 //! admin screens. Placement, reparenting, reordering and removal happen there, with
 //! cycle rejection on save.
 
+// A handler answers early with `Err(ApiResponse)`, which grew past the lint's
+// threshold when it gained headers and a redirect location in 0.107.0.
+#![allow(clippy::result_large_err)]
+
 use std::collections::HashMap;
 
 use trovato_sdk::host;
