@@ -104,14 +104,16 @@ measure() {   # measure <label> <build>
 
   # Goose: fixed users and run time.
   for users in 8 100; do
-    cargo run --release -p trovato-loadtest -- --host http://127.0.0.1:3000 \
+    cargo run --release -p trovato-loadtest --features goose --bin loadtest -- \
+      --host http://127.0.0.1:3000 \
       --scenarios anonymous --users "$users" --increase-rate "$users" \
       --run-time 120s \
       --report-file "$out/anonymous-$users-$label.md" \
       --report-file "$out/anonymous-$users-$label.json"
   done
   TROVATO_ADMIN_PASSWORD=bench-password-1 \
-    cargo run --release -p trovato-loadtest -- --host http://127.0.0.1:3000 \
+    cargo run --release -p trovato-loadtest --features goose --bin loadtest -- \
+      --host http://127.0.0.1:3000 \
       --scenarios editor --users 8 --increase-rate 8 --run-time 120s \
       --report-file "$out/editor-8-$label.md" \
       --report-file "$out/editor-8-$label.json"
@@ -125,6 +127,11 @@ sockets waiting to close, and macOS has only 16,384 ports to give out: run
 the next part too soon and the server's Redis connections fail
 (`Can't assign requested address`), which `benchmarks/results/TP6/RESULTS.md`
 records. Read the server's log for that warning after every round.
+
+The Goose load test sits behind the `trovato-loadtest` crate's `goose`
+feature, so it is never built with the rest of the workspace: Goose turns on
+features of crates the kernel shares, and Cargo would build the kernel with
+them too (`benchmarks/load-test/Cargo.toml` says which).
 
 `--login` signs every page of its run in, which is why the anonymous and the
 signed in pages are separate runs: an item page measured with the

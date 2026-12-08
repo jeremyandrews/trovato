@@ -27,6 +27,12 @@ updated: a validation error answers `200` with the title echoed back, so a
 status alone proves nothing. The form reading and the save check are tested
 against pages saved from a running server.
 
+The load test is built with `--features goose` and no workspace build turns
+that feature on: Goose enables clap's wrapped help and a second rustls
+crypto provider, and Cargo would otherwise build the kernel with both,
+changing `trovato --help` and leaving rustls unable to pick a provider for
+TLS connections.
+
 `docs/performance/MEASURING.md` is new: the exact commands a performance
 fix runs for its before and after numbers, two builds each in its own
 target directory, warm and cold, anonymous and signed in, in the order

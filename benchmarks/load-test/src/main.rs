@@ -17,17 +17,22 @@
 //!   "has been updated". A bare `200` is never enough, because a validation
 //!   error answers one too (`trovato_loadtest::save_succeeded`).
 //!
+//! The binary needs the crate's `goose` feature (`--features goose`), which
+//! no workspace build turns on: `benchmarks/load-test/Cargo.toml` says why.
+//!
 //! Every request carries a stable name for the metrics and both reports
 //! (`--report-file report.md`, `.json`, `.html`): `front`, `item`, `tag`,
 //! `feed`, `search`, `admin_content`, `edit_form`, `save`.
 //!
 //! ```sh
-//! cargo run --release -p trovato-loadtest -- --host http://127.0.0.1:3000 \
+//! cargo run --release -p trovato-loadtest --features goose --bin loadtest -- \
+//!   --host http://127.0.0.1:3000 \
 //!   --scenarios anonymous --users 8 --run-time 2m --report-file /tmp/anon.md
 //!
 //! TROVATO_ADMIN_PASSWORD=bench-password-1 \
-//!   cargo run --release -p trovato-loadtest -- --host http://127.0.0.1:3000 \
-//!   --scenarios editor --users 8 --run-time 2m --report-file /tmp/editor.md
+//!   cargo run --release -p trovato-loadtest --features goose --bin loadtest -- \
+//!     --host http://127.0.0.1:3000 \
+//!     --scenarios editor --users 8 --run-time 2m --report-file /tmp/editor.md
 //! ```
 //!
 //! The `editor` scenario signs in as `TROVATO_ADMIN_USER` (default
@@ -51,8 +56,8 @@ use goose::goose::GooseResponse;
 use goose::prelude::*;
 use rand::Rng;
 use trovato_loadtest::{
-    edit_links, first_item_link, form_block, is_signed_in_page, save_succeeded, scrape_form_fields,
-    set_field,
+    claim_first_unclaimed, edit_links, first_item_link, form_block, is_signed_in_page,
+    save_succeeded, scrape_form_fields, set_field,
 };
 
 /// A tag slug every generated site has (`trovato generate` writes
@@ -227,13 +232,6 @@ async fn sign_in(user: &mut GooseUser) -> TransactionResult {
 /// Every edit path a virtual user has claimed, across all of them.
 static CLAIMED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
-/// The first of `links` nobody has claimed yet, now claimed by the caller.
-fn claim_first_unclaimed(claimed: &mut Vec<String>, links: &[String]) -> Option<String> {
-    let link = links.iter().find(|l| !claimed.contains(l))?.clone();
-    claimed.push(link.clone());
-    Some(link)
-}
-
 /// Per-user state of the `editor` scenario: the one item this virtual user
 /// edits, claimed once in `on_start` so no two users ever save the same row.
 /// Two editors on one item would race each other: one opens the form, the
@@ -333,31 +331,4 @@ async fn browse_and_save(user: &mut GooseUser) -> TransactionResult {
         }
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn every_user_claims_a_different_item() {
-        let links: Vec<String> = ["/a", "/b", "/c"].map(String::from).to_vec();
-        let mut claimed = Vec::new();
-        assert_eq!(
-            claim_first_unclaimed(&mut claimed, &links).as_deref(),
-            Some("/a")
-        );
-        // The list reordered between two users' starts (a save moved /b up):
-        // the second user still gets an item nobody holds.
-        let reordered: Vec<String> = ["/a", "/c", "/b"].map(String::from).to_vec();
-        assert_eq!(
-            claim_first_unclaimed(&mut claimed, &reordered).as_deref(),
-            Some("/c")
-        );
-        assert_eq!(
-            claim_first_unclaimed(&mut claimed, &links).as_deref(),
-            Some("/b")
-        );
-        assert_eq!(claim_first_unclaimed(&mut claimed, &links), None);
-    }
 }

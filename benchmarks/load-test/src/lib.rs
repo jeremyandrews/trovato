@@ -209,6 +209,15 @@ pub fn set_field(fields: &mut Vec<(String, String)>, name: &str, value: String) 
     fields.push((name.to_string(), value));
 }
 
+/// The first of `links` nobody has claimed yet, now claimed by the caller:
+/// how each `editor` virtual user picks an item no other user edits.
+#[must_use]
+pub fn claim_first_unclaimed(claimed: &mut Vec<String>, links: &[String]) -> Option<String> {
+    let link = links.iter().find(|l| !claimed.contains(l))?.clone();
+    claimed.push(link.clone());
+    Some(link)
+}
+
 /// Whether `html` is a page rendered for a signed in visitor: only those
 /// carry the site navigation's logout form.
 #[must_use]
@@ -384,5 +393,27 @@ mod tests {
             unescape("&lt;p&gt;a &amp;amp; b&#x2F;c &quot;d&quot; &#x27;e&#x27;&lt;&#x2F;p&gt;"),
             "<p>a &amp; b/c \"d\" 'e'</p>"
         );
+    }
+
+    #[test]
+    fn every_user_claims_a_different_item() {
+        let links: Vec<String> = ["/a", "/b", "/c"].map(String::from).to_vec();
+        let mut claimed = Vec::new();
+        assert_eq!(
+            claim_first_unclaimed(&mut claimed, &links).as_deref(),
+            Some("/a")
+        );
+        // The list reordered between two users' starts (a save moved /b up):
+        // the second user still gets an item nobody holds.
+        let reordered: Vec<String> = ["/a", "/c", "/b"].map(String::from).to_vec();
+        assert_eq!(
+            claim_first_unclaimed(&mut claimed, &reordered).as_deref(),
+            Some("/c")
+        );
+        assert_eq!(
+            claim_first_unclaimed(&mut claimed, &links).as_deref(),
+            Some("/b")
+        );
+        assert_eq!(claim_first_unclaimed(&mut claimed, &links), None);
     }
 }
