@@ -1716,8 +1716,10 @@ included). `item` is `None` when the decision is about a type alone, such as
 a create form outside any group.
 
 **The contract.** A decision must be a function of the viewer, the type, the
-field, the operation and the `item` block, and of nothing else. No item id and
-no field value is sent, so a plugin cannot key a decision on one; the kernel
+field, the operation and the `item` block, and of nothing else. No separate item
+id and no field value is sent (when the item is itself a group, its entry
+names the group id, which is the item's id), so a decision keyed on anything
+but the block is outside the contract; the kernel
 caches each answer under the viewer, the type, the field, the operation and a
 hash of the block, and a decision that read anything else could be served to
 the wrong item. When the group facts cannot be read the block is sent with

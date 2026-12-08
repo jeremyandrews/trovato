@@ -474,16 +474,32 @@ pub(crate) async fn field_modes_for(
     // The item's own group context decides both, so the form shows what the
     // viewer's roles in the item's groups allow; a new item has none yet.
     let (may_view, may_edit) = match item {
-        Some(item) => (
-            state
-                .items()
-                .field_access_decisions_of(user, item, &names, "view")
-                .await,
-            state
-                .items()
-                .field_access_decisions_of(user, item, &names, "edit")
-                .await,
-        ),
+        Some(item) => {
+            // One read of the group facts serves both operations, so they
+            // agree on one membership snapshot.
+            let block = state.items().field_access_block(item.id, user).await;
+            let items = state.items();
+            (
+                items
+                    .field_access_decisions_for(
+                        user,
+                        &item.item_type,
+                        &names,
+                        "view",
+                        block.as_ref(),
+                    )
+                    .await,
+                items
+                    .field_access_decisions_for(
+                        user,
+                        &item.item_type,
+                        &names,
+                        "edit",
+                        block.as_ref(),
+                    )
+                    .await,
+            )
+        }
         None => (
             state
                 .items()

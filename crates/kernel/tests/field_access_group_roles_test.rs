@@ -532,14 +532,29 @@ fn one_viewer_holds_a_different_tier_on_each_group() {
             assert_eq!(shows(&rows[&b.id], &b), (true, false, false), "gather B");
         }
 
-        // Search: the snippet is cut from the body, which needs `crew`.
+        // Search: the snippet is cut from the body, which needs `crew`. Every
+        // viewer must get both days as results before a snippet is judged.
         let q = format!("/search?q={}+lantern&limit=50", fx.marker);
+        let (title_a, title_b) = (
+            format!("{} day a", fx.marker),
+            format!("{} day b", fx.marker),
+        );
         let (status, page) = get(app, &q, "U", &u.cookies).await;
         assert_eq!(status, StatusCode::OK, "U /search");
+        assert!(
+            page.contains(&title_a) && page.contains(&title_b),
+            "U gets both days in search: {page}"
+        );
         assert!(page.contains(&a.body), "U sees A's body in search: {page}");
         assert!(!page.contains(&b.body), "U does not see B's body in search");
         for v in [&n, &anon] {
-            let (_, page) = get(app, &q, v.who, &v.cookies).await;
+            let (status, page) = get(app, &q, v.who, &v.cookies).await;
+            assert_eq!(status, StatusCode::OK, "{} /search", v.who);
+            assert!(
+                page.contains(&title_a) && page.contains(&title_b),
+                "{} gets both days in search: {page}",
+                v.who
+            );
             assert!(
                 !page.contains(&a.body) && !page.contains(&b.body),
                 "{} sees no body in search",

@@ -16,7 +16,7 @@
 //!    - **Cairn encryption-tier pattern** — a field on a type carries a
 //!      sensitivity tier; a viewer whose clearance is below the tier is denied
 //!      (`tier_rules`). A field's tier is a property of the field *definition on
-//!      the type*, not of the individual item — which is exactly why type-level
+//!      the type*, not of the individual item, which is why type-level
 //!      granularity suffices.
 //!    - **Group role pattern** — a field on a type requires a role the viewer
 //!      holds in a group that holds the item (`group_role_rules`, keyed on the
@@ -114,9 +114,10 @@ fn holds_group_role(item: Option<&FieldAccessItem>, wanted: &[String]) -> bool {
     item.is_some_and(|item| {
         item.groups.iter().any(|g| {
             g.roles.iter().any(|role| {
-                wanted
-                    .iter()
-                    .any(|w| *w == format!("{}/{role}", g.group_type))
+                wanted.iter().any(|w| {
+                    w.split_once('/')
+                        .is_some_and(|(t, r)| t == g.group_type && r == role)
+                })
             })
         })
     })

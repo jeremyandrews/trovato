@@ -402,6 +402,11 @@ pub struct FieldAccessBatchResult {
     pub decisions: HashMap<String, FieldAccessResult>,
 }
 
+/// The largest `tap_field_access` input sent with an item block: the limit of
+/// the smallest input buffer a handler may have, so every enabled handler can
+/// receive the block and none drops out of the vote.
+const FIELD_ACCESS_INPUT_MAX_BYTES: usize = 65536;
+
 /// A deny or unreadable vote hides its field. An unreadable batch hides all
 /// requested fields because the kernel cannot determine which votes it contains.
 fn aggregate_field_decisions(fields: &[String], results: &[TapResult]) -> HashMap<String, bool> {
@@ -1905,7 +1910,7 @@ impl ItemService {
     /// order asked and then by language, with the field tier applied to each
     /// translation's `fields` as it is to an item's.
     ///
-    /// Three queries and one field decision per distinct type, whatever the
+    /// Three queries and one field decision per distinct (type, group context), whatever the
     /// number of items: the items, their translations, and the decisions.
     pub async fn translations_for_view(
         &self,
@@ -3069,8 +3074,10 @@ impl ItemService {
     /// `ts_headline` source) for any result whose type denies the viewer that
     /// field under either of its two names, so a restricted field cannot leak
     /// through the highlight.
-    /// The field decision is **batched per distinct type** (N+1-free); the
-    /// per-result cost is one `check_access`, bounded to the page.
+    /// The field decision is **batched per distinct (type, group context)**
+    /// (N+1-free): results of one type in groups where the viewer holds the same
+    /// roles share a dispatch; the per-result cost is one `check_access`,
+    /// bounded to the page.
     ///
     /// Per-viewer/per-tier index *scoping* (OQ-5 / Cairn — excluding a
     /// restricted field from the ranked `search_vector` itself, not just the
@@ -3122,7 +3129,7 @@ impl ItemService {
         }
 
         // Tier 2 — redact the snippet where the long text field is denied, one
-        // field decision per distinct type. The snippet is built from that field
+        // field decision per distinct (type, group context). The snippet is built from that field
         // under either of its two names (BL-21), so a deny on either name has to
         // redact, or the name this type happens to use leaks past a deny on the
         // other.
@@ -3867,23 +3874,43 @@ impl ItemService {
         operation: &str,
         item: Option<&FieldAccessItem>,
     ) -> (Option<Uuid>, String) {
+        Self::field_access_cache_key_with(
+            user,
+            item_type,
+            field,
+            operation,
+            &Self::block_digest(item),
+        )
+    }
+
+    /// A digest of an item block, wide enough that two blocks never share a
+    /// key by chance; `-` when the decision is about no item. Taken once per
+    /// batch and reused for every field's key.
+    fn block_digest(item: Option<&FieldAccessItem>) -> String {
         use sha2::{Digest, Sha256};
+        use std::fmt::Write as _;
+        let Some(item) = item else {
+            return "-".to_string();
+        };
+        let json = serde_json::to_string(item).unwrap_or_default();
+        let digest = Sha256::digest(json.as_bytes());
+        let mut out = String::with_capacity(32);
+        for b in digest.iter().take(16) {
+            let _ = write!(out, "{b:02x}");
+        }
+        out
+    }
+
+    /// [`Self::field_access_cache_key`] with the block digest already taken.
+    fn field_access_cache_key_with(
+        user: &UserContext,
+        item_type: &str,
+        field: &str,
+        operation: &str,
+        block: &str,
+    ) -> (Option<Uuid>, String) {
         let perm_hash = Self::perm_hash(user);
         let authenticated = u8::from(user.authenticated);
-        let block = item.map_or_else(
-            || "-".to_string(),
-            |item| {
-                // A digest of the whole block, wide enough that two blocks never
-                // share a key by chance.
-                let json = serde_json::to_string(item).unwrap_or_default();
-                let digest = Sha256::digest(json.as_bytes());
-                digest
-                    .iter()
-                    .take(16)
-                    .map(|b| format!("{b:02x}"))
-                    .collect::<String>()
-            },
-        );
         // Per blog: a plugin's field rules may read its per blog variables
         // (hosted tenancy part 4).
         (
@@ -3931,6 +3958,22 @@ impl ItemService {
         ids: &[Uuid],
         user: &UserContext,
     ) -> HashMap<Uuid, FieldAccessItem> {
+        self.field_access_blocks_on(&self.inner.pool, ids, user)
+            .await
+    }
+
+    /// [`Self::field_access_blocks`] on the caller's own connection, for a
+    /// caller holding a transaction: a second connection from the pool while the
+    /// first is held could wait on itself.
+    pub async fn field_access_blocks_on<'e, E>(
+        &self,
+        db: E,
+        ids: &[Uuid],
+        user: &UserContext,
+    ) -> HashMap<Uuid, FieldAccessItem>
+    where
+        E: sqlx::PgExecutor<'e>,
+    {
         if ids.is_empty()
             || user.is_admin()
             || user.is_background()
@@ -3938,12 +3981,7 @@ impl ItemService {
         {
             return HashMap::new();
         }
-        match self
-            .inner
-            .groups
-            .field_blocks(&self.inner.pool, ids, user)
-            .await
-        {
+        match self.inner.groups.field_blocks(db, ids, user).await {
             Ok(blocks) => blocks,
             Err(e) => {
                 warn!(error = %e, "group facts for field access could not be read; no group roles");
@@ -4022,8 +4060,24 @@ impl ItemService {
         rows: &[(Uuid, String, Vec<String>)],
         operation: &str,
     ) -> Vec<HashMap<String, bool>> {
+        self.field_access_decisions_page_on(&self.inner.pool, user, rows, operation)
+            .await
+    }
+
+    /// [`Self::field_access_decisions_page`] reading the group facts on the
+    /// caller's own connection ([`Self::field_access_blocks_on`]).
+    pub async fn field_access_decisions_page_on<'e, E>(
+        &self,
+        db: E,
+        user: &UserContext,
+        rows: &[(Uuid, String, Vec<String>)],
+        operation: &str,
+    ) -> Vec<HashMap<String, bool>>
+    where
+        E: sqlx::PgExecutor<'e>,
+    {
         let ids: Vec<Uuid> = rows.iter().map(|(id, _, _)| *id).collect();
-        let blocks = self.field_access_blocks(&ids, user).await;
+        let blocks = self.field_access_blocks_on(db, &ids, user).await;
         // The distinct (type, block) pairs, each with the union of its names.
         let mut contexts: Vec<(&str, Option<&FieldAccessItem>, Vec<String>)> = Vec::new();
         let mut context_of_row: Vec<usize> = Vec::with_capacity(rows.len());
@@ -4088,9 +4142,11 @@ impl ItemService {
         }
 
         // Split into cache hits (resolved now) and misses (need a dispatch).
+        let block_digest = Self::block_digest(item);
         let mut missing: Vec<String> = Vec::new();
         for name in field_names {
-            let cache_key = Self::field_access_cache_key(user, item_type, name, operation, item);
+            let cache_key =
+                Self::field_access_cache_key_with(user, item_type, name, operation, &block_digest);
             if let Some(allowed) = self.inner.metrics.cache_lookup(
                 CacheName::FieldAccess,
                 self.inner.field_access_cache.get(&cache_key),
@@ -4119,6 +4175,17 @@ impl ItemService {
         };
 
         let resolved = match serde_json::to_string(&input) {
+            Ok(input_json) if item.is_some() && input_json.len() > FIELD_ACCESS_INPUT_MAX_BYTES => {
+                // The block made the input too large for a handler built
+                // before B181 to receive, and a handler that cannot receive
+                // its input casts no vote, which would read as an allow.
+                // Fail closed.
+                warn!(
+                    bytes = input_json.len(),
+                    "field-access input with its item block is too large; denying the fields"
+                );
+                missing.iter().map(|f| (f.clone(), false)).collect()
+            }
             Ok(input_json) => {
                 let state = self.tap_state(user);
                 let results = reentry::deciding_access(self.inner.dispatcher.dispatch(
@@ -4140,7 +4207,8 @@ impl ItemService {
         // Batch-fill the cache for every missed field and merge into the result.
         for name in &missing {
             let allowed = resolved.get(name).copied().unwrap_or(true);
-            let cache_key = Self::field_access_cache_key(user, item_type, name, operation, item);
+            let cache_key =
+                Self::field_access_cache_key_with(user, item_type, name, operation, &block_digest);
             self.inner.field_access_cache.insert(cache_key, allowed);
             decisions.insert(name.clone(), allowed);
         }

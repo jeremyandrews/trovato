@@ -401,8 +401,12 @@ the type's anonymous floor (nothing in a private type), the outsider roles
 mapped from the viewer's site roles when they are not an active member, and
 as an active member the insider roles mapped from their site roles and the
 individual roles assigned to them. Because the floor is part of everyone's
-roles, a signed in person who belongs to nothing gets exactly the tier an
-anonymous visitor gets on an item the anonymous visitor may view.
+roles, a signed in person who belongs to nothing holds at least what an
+anonymous visitor holds on an item the anonymous visitor may view, so a field
+open to anonymous is open to them. They also hold any outsider role mapped
+from their own site roles, so a field that needs such a role is visible to them
+and hidden from anonymous; for rules that name only roles the floor grants, the
+tiers are equal.
 
 A travel site whose trips are groups: type `trip` has the individual roles
 `family` and `crew`, and a `trip_day` item holds a `public_note`, a

@@ -2523,6 +2523,7 @@ impl GatherService {
         let access_capped = visible.len() < page_size && !exhausted;
 
         self.apply_field_filtering(
+            tx,
             items,
             viewer,
             &mut visible,
@@ -2554,6 +2555,7 @@ impl GatherService {
     #[allow(clippy::too_many_arguments)] // Threaded query state; a struct would only obscure it.
     async fn apply_field_filtering(
         &self,
+        db: &mut sqlx::PgConnection,
         items: &ItemService,
         viewer: &UserContext,
         rows: &mut [serde_json::Value],
@@ -2608,7 +2610,7 @@ impl GatherService {
 
         // A `false` decision means "drop this field".
         let decisions = items
-            .field_access_decisions_page(viewer, &asked, "view")
+            .field_access_decisions_page_on(db, viewer, &asked, "view")
             .await;
 
         for (row, at) in rows.iter_mut().zip(asked_at) {
