@@ -970,6 +970,268 @@ pub struct QueryDisplay {
     /// advertised in every page's head as an autodiscovery link.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub feed: Option<GatherFeed>,
+
+    /// The spread the results are laid out with, how each row is drawn, the
+    /// kernel wrapper around them, the exposed sorts and the rows skipped
+    /// (`docs/design/display.md`, section 4). Added keys of the display
+    /// object (`spread`, `row`, `wrapper`, `exposed_sorts`, `offset`), each
+    /// absent by default, so a release that does not know them reads the
+    /// display as before and draws it by `format`.
+    #[serde(flatten)]
+    pub layout: DisplayLayout,
+}
+
+/// The display keys spreads added (`docs/design/display.md`, section 4),
+/// flattened into [`QueryDisplay`]'s object. Every key is optional: a
+/// display without `spread` is drawn as its `format` reads
+/// (`crate::display::spread::effective`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct DisplayLayout {
+    /// The spread and its settings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spread: Option<SpreadChoice>,
+
+    /// How each row is drawn: through a lens, or as fields through looks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub row: Option<RowChoice>,
+
+    /// The kernel wrapper drawn around every spread.
+    #[serde(default, skip_serializing_if = "WrapperConfig::is_default")]
+    pub wrapper: WrapperConfig,
+
+    /// The sorts a visitor may choose with `?sort=` and `?order=`, an
+    /// allowlist: anything else is the gather's own sort.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exposed_sorts: Vec<ExposedSort>,
+
+    /// Rows skipped before the first one shown: another spread on the page
+    /// already shows them.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub offset: u32,
+}
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
+}
+
+/// A spread by name with its settings, as stored. The settings are read
+/// leniently against the spread's schema when drawn and checked strictly
+/// when saved; any JSON is kept here so a stored value that stopped being
+/// valid never makes the gather unreadable.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SpreadChoice {
+    /// The spread's name (`list`, `grid`, `table`).
+    pub name: String,
+    /// Its settings, an object of setting values.
+    #[serde(default, skip_serializing_if = "serde_json::Value::is_null")]
+    pub settings: serde_json::Value,
+}
+
+/// How each row of a spread is drawn: `lens` (each row an item through a
+/// lens, the first `first.count` through `first.lens`), or `fields` (each
+/// row a list of values through looks). Exactly one of `lens` and
+/// `fields`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RowChoice {
+    /// The lens every row is drawn through.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lens: Option<String>,
+    /// The first rows' own lens: the lead story drawn through `hero`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first: Option<FirstRows>,
+    /// The values each row shows, in order.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fields: Option<Vec<RowField>>,
+}
+
+/// The first rows of a lens spread, drawn through another lens.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FirstRows {
+    /// How many rows.
+    pub count: u32,
+    /// Their lens.
+    pub lens: String,
+}
+
+/// One value of a `fields` row: a result key, its look and settings, and
+/// its label.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RowField {
+    /// The row key (a projected field's result key, or a kernel column).
+    pub field: String,
+    /// The look; none is the column type's default look.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub look: Option<String>,
+    /// The look's settings.
+    #[serde(default, skip_serializing_if = "serde_json::Map::is_empty")]
+    pub settings: serde_json::Map<String, serde_json::Value>,
+    /// The label (a table's column heading); none is the field's own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+}
+
+/// The kernel wrapper around a spread: a title, grouping, a result summary,
+/// what an empty result shows, and the pager (`docs/design/display.md`,
+/// section 4, "The kernel wrapper"). Header, footer and empty text are the
+/// display's own `header`, `footer` and `empty_text`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WrapperConfig {
+    /// The heading over the spread, with tokens (`{term.label}`,
+    /// `{term.description}`, `{argument}`, `{total}`); none is the term a
+    /// term page is about, else the gather's label.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// Grouping, outermost first, at most [`MAX_GROUPING_LEVELS`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub grouping: Vec<GroupingLevel>,
+    /// Whether "Showing 1 to 10 of 42" is drawn above the rows.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub summary: bool,
+    /// Whether an empty result hides the whole spread, title and all,
+    /// instead of showing the empty text.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hide_empty: bool,
+    /// The pager; none is read from `pager` (`enabled`, `style`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pager: Option<PagerKind>,
+    /// How many rows `show_more` shows before its button.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub show_more_count: Option<u32>,
+}
+
+impl WrapperConfig {
+    /// Whether nothing is set (for `skip_serializing_if`).
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// The most grouping levels a wrapper draws.
+pub const MAX_GROUPING_LEVELS: usize = 3;
+
+/// One level of grouping: rows with the same key share a heading.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GroupingLevel {
+    /// The row key grouped by (`created`, a projected field's result key,
+    /// `fields.<name>`).
+    pub field: String,
+    /// What of the value is the key.
+    #[serde(default)]
+    pub transform: GroupTransform,
+    /// The heading level, relative to where the spread is drawn: 2 is one
+    /// level below it.
+    #[serde(default = "default_group_heading")]
+    pub heading_level: u8,
+    /// How groups are ordered.
+    #[serde(default)]
+    pub order: GroupOrder,
+    /// The most groups drawn; the rows of the rest follow under no heading.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+}
+
+fn default_group_heading() -> u8 {
+    2
+}
+
+/// What of a value a group's key is.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GroupTransform {
+    /// The value itself.
+    #[default]
+    None,
+    /// Its first letter, upper case.
+    FirstLetter,
+    /// A date's year.
+    Year,
+    /// A date's year and month.
+    Month,
+    /// A date's day.
+    Day,
+}
+
+/// How groups are ordered.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GroupOrder {
+    /// In the order the rows first reach them (the gather's sort).
+    #[default]
+    Rows,
+    /// By key, ascending.
+    Key,
+}
+
+/// A wrapper's pager.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PagerKind {
+    /// No pager: the first page only.
+    None,
+    /// Previous, page numbers, next.
+    Full,
+    /// Previous and next.
+    Mini,
+    /// A link to the next page, which the `load_more` behaviour enhances to
+    /// append the next page's rows in place.
+    LoadMore,
+    /// The first rows, then a button revealing the rest already on the page
+    /// (`show_more` behaviour); a link to the gather's page when there are
+    /// more pages.
+    ShowMore,
+}
+
+impl PagerKind {
+    /// The pager a display's `pager` block asks for, where the wrapper names
+    /// none: none when paging is off, else its style, `infinite` read as
+    /// `load_more` (there is no infinite scroll).
+    pub fn from_config(pager: &PagerConfig) -> Self {
+        if !pager.enabled {
+            return PagerKind::None;
+        }
+        match pager.style {
+            PagerStyle::Full => PagerKind::Full,
+            PagerStyle::Mini => PagerKind::Mini,
+            PagerStyle::Infinite => PagerKind::LoadMore,
+        }
+    }
+
+    /// Its name, as stored.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PagerKind::None => "none",
+            PagerKind::Full => "full",
+            PagerKind::Mini => "mini",
+            PagerKind::LoadMore => "load_more",
+            PagerKind::ShowMore => "show_more",
+        }
+    }
+}
+
+/// One sort a visitor may choose (`?sort=<field>&order=asc|desc`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExposedSort {
+    /// The field sorted by, as a gather sort names it (`title`, `created`,
+    /// `fields.<name>`).
+    pub field: String,
+    /// Its label in the "Sort by" choice.
+    pub label: String,
+    /// The directions allowed; empty allows both.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub directions: Vec<SortDirection>,
+}
+
+impl ExposedSort {
+    /// Whether `direction` is allowed.
+    pub fn allows(&self, direction: &SortDirection) -> bool {
+        self.directions.is_empty() || self.directions.contains(direction)
+    }
 }
 
 /// An RSS 2.0 and Atom 1.0 rendering of a gather query.
@@ -1034,12 +1296,18 @@ fn default_feed_items() -> u32 {
     20
 }
 
-/// Display format options.
+/// Display format options, read for one more release as a spread
+/// (`crate::display::spread::effective`) and written beside `spread`.
+///
+/// `unformatted`, which the gather builder offered and this type could not
+/// read (so saving it failed), is read as `list`; the builder writes it as
+/// the `list` spread with style `plain`.
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum DisplayFormat {
     #[default]
     Table,
+    #[serde(alias = "unformatted")]
     List,
     Grid,
     /// Custom template name.

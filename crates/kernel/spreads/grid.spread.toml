@@ -1,0 +1,49 @@
+# The `grid` spread (docs/design/display.md, section 4): rows as cells of a
+# grid, the number of columns set per breakpoint. Every setting becomes one
+# of a finite set of classes; nothing is written as an inline style.
+label = "Grid"
+description = "Rows as the cells of a grid, columns set per screen width."
+rows = "items"
+row_mode = "lens"
+stylesheets = ["css/spreads/grid.css"]
+classes = ["spread-grid--equal"]
+cell_width = "100vw / columns"
+
+[[settings]]
+name = "columns"
+label = "Columns"
+type = "responsive"
+of = "integer"
+min = 1
+max = 6
+default = { base = 1, md = 2, lg = 3 }
+
+[[settings]]
+name = "gap"
+label = "Gap between cells"
+type = "spacing"
+default = "md"
+
+[[settings]]
+name = "aspect_ratio"
+label = "Media aspect ratio"
+type = "aspect_ratio"
+default = "auto"
+
+[[settings]]
+name = "equal_heights"
+label = "Cells in a row share one height"
+type = "boolean"
+default = true
+
+[[settings]]
+name = "align"
+label = "Alignment of cells in a row"
+type = "select"
+default = "stretch"
+options = [
+  { value = "stretch", label = "Fill the row" },
+  { value = "start", label = "Top" },
+  { value = "center", label = "Middle" },
+  { value = "end", label = "Bottom" },
+]

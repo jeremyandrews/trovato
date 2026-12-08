@@ -18,9 +18,11 @@
     {% endif %}
 
     <div class="gather-query__content">
-        {% block query_content %}
-        {{ content | safe }} {# SAFE: kernel render pipeline output — HTML sanitized via SAFE_TAGS and Tera autoescape #}
-        {% endblock %}
+        {#- A gather's own template (`gather/query--<id>.html`) fills this
+            block. The stock gathers draw through their spread instead
+            (`gather/spread.html`), so nothing prints a `content` this
+            context never had, which made a grid fall back to a raw table. -#}
+        {% block query_content %}{% endblock %}
     </div>
 
     {% if pager %}

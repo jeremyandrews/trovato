@@ -1,0 +1,81 @@
+/* The `grid` spread (crates/kernel/spreads/grid.spread.toml). Each setting
+   is one class of a finite set: columns per breakpoint (the stock theme's
+   breakpoint widths), gap tokens, aspect ratios, equal heights, alignment.
+   No inline style is ever written. Attached only to pages that draw a grid. */
+.spread--grid {
+    display: grid;
+    list-style: none;
+    margin: 0 0 var(--gap-md);
+    padding: 0;
+    grid-template-columns: minmax(0, 1fr);
+}
+
+.spread-grid__cell {
+    min-width: 0;
+}
+.spread-grid--cols-1 { grid-template-columns: repeat(1, minmax(0, 1fr)); }
+.spread-grid--cols-2 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.spread-grid--cols-3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.spread-grid--cols-4 { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+.spread-grid--cols-5 { grid-template-columns: repeat(5, minmax(0, 1fr)); }
+.spread-grid--cols-6 { grid-template-columns: repeat(6, minmax(0, 1fr)); }
+
+@media (min-width: 640px) {
+    .spread-grid--sm-cols-1 { grid-template-columns: repeat(1, minmax(0, 1fr)); }
+    .spread-grid--sm-cols-2 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .spread-grid--sm-cols-3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+    .spread-grid--sm-cols-4 { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+    .spread-grid--sm-cols-5 { grid-template-columns: repeat(5, minmax(0, 1fr)); }
+    .spread-grid--sm-cols-6 { grid-template-columns: repeat(6, minmax(0, 1fr)); }
+}
+
+@media (min-width: 768px) {
+    .spread-grid--md-cols-1 { grid-template-columns: repeat(1, minmax(0, 1fr)); }
+    .spread-grid--md-cols-2 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .spread-grid--md-cols-3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+    .spread-grid--md-cols-4 { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+    .spread-grid--md-cols-5 { grid-template-columns: repeat(5, minmax(0, 1fr)); }
+    .spread-grid--md-cols-6 { grid-template-columns: repeat(6, minmax(0, 1fr)); }
+}
+
+@media (min-width: 1024px) {
+    .spread-grid--lg-cols-1 { grid-template-columns: repeat(1, minmax(0, 1fr)); }
+    .spread-grid--lg-cols-2 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .spread-grid--lg-cols-3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+    .spread-grid--lg-cols-4 { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+    .spread-grid--lg-cols-5 { grid-template-columns: repeat(5, minmax(0, 1fr)); }
+    .spread-grid--lg-cols-6 { grid-template-columns: repeat(6, minmax(0, 1fr)); }
+}
+
+@media (min-width: 1280px) {
+    .spread-grid--xl-cols-1 { grid-template-columns: repeat(1, minmax(0, 1fr)); }
+    .spread-grid--xl-cols-2 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .spread-grid--xl-cols-3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+    .spread-grid--xl-cols-4 { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+    .spread-grid--xl-cols-5 { grid-template-columns: repeat(5, minmax(0, 1fr)); }
+    .spread-grid--xl-cols-6 { grid-template-columns: repeat(6, minmax(0, 1fr)); }
+}
+.spread-grid--gap-none { gap: var(--gap-none); }
+.spread-grid--gap-xs { gap: var(--gap-xs); }
+.spread-grid--gap-sm { gap: var(--gap-sm); }
+.spread-grid--gap-md { gap: var(--gap-md); }
+.spread-grid--gap-lg { gap: var(--gap-lg); }
+.spread-grid--gap-xl { gap: var(--gap-xl); }
+
+.spread-grid--align-stretch { align-items: stretch; }
+.spread-grid--align-start { align-items: start; }
+.spread-grid--align-center { align-items: center; }
+.spread-grid--align-end { align-items: end; }
+
+/* Equal heights: each cell's lens fills its cell. */
+.spread-grid--equal > .spread-grid__cell { display: flex; }
+.spread-grid--equal > .spread-grid__cell > * { flex: 1 1 auto; }
+
+/* The media of each cell at the chosen ratio. */
+.spread-grid--ratio-1-1 .spread-grid__cell img { aspect-ratio: 1 / 1; width: 100%; height: auto; object-fit: cover; }
+.spread-grid--ratio-4-3 .spread-grid__cell img { aspect-ratio: 4 / 3; width: 100%; height: auto; object-fit: cover; }
+.spread-grid--ratio-3-2 .spread-grid__cell img { aspect-ratio: 3 / 2; width: 100%; height: auto; object-fit: cover; }
+.spread-grid--ratio-16-9 .spread-grid__cell img { aspect-ratio: 16 / 9; width: 100%; height: auto; object-fit: cover; }
+.spread-grid--ratio-21-9 .spread-grid__cell img { aspect-ratio: 21 / 9; width: 100%; height: auto; object-fit: cover; }
+.spread-grid--ratio-2-3 .spread-grid__cell img { aspect-ratio: 2 / 3; width: 100%; height: auto; object-fit: cover; }
+.spread-grid--ratio-3-4 .spread-grid__cell img { aspect-ratio: 3 / 4; width: 100%; height: auto; object-fit: cover; }

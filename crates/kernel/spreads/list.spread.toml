@@ -1,0 +1,26 @@
+# The `list` spread (docs/design/display.md, section 4): rows one after
+# another, as a bulleted, numbered or plain list.
+label = "List"
+description = "Rows one after another: a bulleted, numbered or plain list."
+rows = "both"
+row_mode = "both"
+stylesheets = ["css/spreads/list.css"]
+classes = ["spread-list--ul", "spread-list--ol", "spread-list--plain", "spread-list--separated"]
+cell_width = "100vw"
+
+[[settings]]
+name = "style"
+label = "List style"
+type = "select"
+default = "ul"
+options = [
+  { value = "ul", label = "Bulleted" },
+  { value = "ol", label = "Numbered" },
+  { value = "plain", label = "Plain" },
+]
+
+[[settings]]
+name = "separator"
+label = "A line between rows"
+type = "boolean"
+default = false

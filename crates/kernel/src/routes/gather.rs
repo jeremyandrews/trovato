@@ -657,7 +657,7 @@ pub async fn execute_and_render(
         ..Default::default()
     };
 
-    let exposed_filters = parse_filter_params(&params.filters);
+    let exposed_filters = parse_filter_params(&without_sort(&gather_query, &params.filters));
     let requested = match requested_stage(&params.stage) {
         Some(stage) => Some(stage),
         None => crate::routes::helpers::session_stage(session).await,
@@ -677,17 +677,19 @@ pub async fn execute_and_render(
     )
     .await;
 
-    let result = state
-        .gather()
-        .execute_with_stages(
-            query_id,
-            params.page,
-            exposed_filters,
-            &stage_ids,
-            &query_context,
-        )
-        .await
-        .map_err(|e| GatherPageError::Failed(e.to_string()))?;
+    let sort = chosen_sort(&gather_query, &params.filters);
+    let result = run_gather(
+        state,
+        &gather_query,
+        params.page,
+        exposed_filters,
+        &stage_ids,
+        &query_context,
+        sort.as_ref(),
+        None,
+    )
+    .await
+    .map_err(|e| GatherPageError::Failed(e.to_string()))?;
 
     // A page past the last one does not exist. Not on the front page, whose
     // 404 would fall back to the stock front page instead.
@@ -729,63 +731,80 @@ pub async fn execute_and_render(
         None => String::new(),
     };
 
-    // A list of items is a list of posts: each row drawn through a lens, as
-    // the theme's `post_list` asks ([`crate::display::post_list`]), with one
-    // batched load for the whole page. The rows already went through the
-    // field access filter in the gather service. A list holding any row that
-    // is not an item keeps the row template.
+    // A gather with its own template (`gather/query--{id}.html`), or a
+    // theme's template for its format when it names no spread, keeps
+    // rendering it exactly as before spreads. Every other gather is drawn
+    // through its spread (`crate::display::spread_render`).
     let language = query_context
         .language
         .clone()
         .unwrap_or_else(|| state.default_language());
-    let post_list = match (
-        gather_query.definition.base_table.as_str(),
-        &gather_query.display.format,
-        query_context.viewer.as_ref(),
-    ) {
-        ("item", crate::gather::types::DisplayFormat::List, Some(viewer))
-            if !result.items.is_empty() =>
-        {
-            let item_type = gather_query.definition.item_type.as_deref();
-            let rows: Option<Vec<crate::display::listing::Row>> = result
-                .items
-                .iter()
-                .map(|row| crate::display::listing::Row::from_gather(row, item_type))
-                .collect();
-            match rows {
-                Some(rows) => Some(
-                    crate::display::post_list::render(state, viewer, rows, &language, &stage_ids)
-                        .await,
-                ),
-                None => None,
-            }
-        }
-        _ => None,
-    };
-
-    // Render gather content (either via theme template or fallback HTML)
     let term = params.term.as_ref();
-    let content_html = render_gather_with_theme(
-        state,
-        &gather_query,
-        &result,
-        &filter_values,
-        link_base,
-        &preload,
-        &filter_form,
-        term,
-        post_list.as_ref().map(|p| p.html.as_str()),
-    )
-    .unwrap_or_else(|| {
-        render_gather_content_html(
-            &gather_query,
-            &result,
-            &filter_values,
-            link_base,
-            &filter_form,
-            term,
-        )
-    });
+    let mut legacy_suggestions = vec![format!("gather/query--{}.html", gather_query.query_id)];
+    if gather_query.display.layout.spread.is_none() {
+        legacy_suggestions.push(format!(
+            "gather/query--{}.html",
+            gather_query.display.format.as_str()
+        ));
+    }
+    let legacy_refs: Vec<&str> = legacy_suggestions.iter().map(String::as_str).collect();
+    let mut page_assets = crate::display::spread_render::Rendered::default();
+    let content_html = match state.theme().resolve_template(&legacy_refs) {
+        Some(template) => {
+            let post_list =
+                legacy_post_list(state, &gather_query, &result, query_context.viewer.as_ref(), &language, &stage_ids)
+                    .await;
+            if let Some(post_list) = &post_list {
+                page_assets.scripts.clone_from(&post_list.scripts);
+            }
+            render_gather_with_theme(
+                state,
+                &template,
+                &gather_query,
+                &result,
+                &filter_values,
+                link_base,
+                &preload,
+                &filter_form,
+                term,
+                post_list.as_ref().map(|p| p.html.as_str()),
+            )
+            .unwrap_or_else(|| {
+                render_gather_content_html(
+                    &gather_query,
+                    &result,
+                    &filter_values,
+                    link_base,
+                    &filter_form,
+                    term,
+                )
+            })
+        }
+        None => {
+            let anonymous = UserContext::anonymous();
+            let viewer = query_context.viewer.as_ref().unwrap_or(&anonymous);
+            let effective = crate::display::spread::effective(&gather_query);
+            let page = crate::display::spread_render::Page {
+                query: &gather_query,
+                result: &result,
+                viewer,
+                language: &language,
+                stage_ids: &stage_ids,
+                heading_level: 1,
+                links: spread_links(&gather_query, &result, &filter_values, link_base, sort),
+                term,
+                argument: params.route_args.as_ref().and_then(|args| {
+                    let mut values: Vec<&String> = args.values().collect();
+                    values.sort();
+                    values.first().map(|v| (*v).clone())
+                }),
+                exposed_form: filter_form.clone(),
+                default_title: true,
+            };
+            page_assets = crate::display::spread_render::render(state, page, &effective).await;
+            page_assets.html.clone()
+        }
+    };
 
     // A term page is titled by its term, a listing by its gather (B160).
     let page_title = term
@@ -823,8 +842,11 @@ pub async fn execute_and_render(
         );
     }
     super::helpers::inject_site_context(state, session, &mut context, base_path).await;
-    if let Some(post_list) = &post_list {
-        context.insert("display_behaviours", &post_list.scripts);
+    if !page_assets.scripts.is_empty() {
+        context.insert("display_behaviours", &page_assets.scripts);
+    }
+    if !page_assets.stylesheets.is_empty() {
+        context.insert("page_stylesheets", &page_assets.stylesheets);
     }
     if !params.feeds.is_empty() {
         let mut feeds = params.feeds.clone();
@@ -865,6 +887,200 @@ pub async fn execute_and_render(
         })?;
 
     Ok(Html(page_html))
+}
+
+/// The visitor's `?sort=` and `?order=`, when the gather exposes that sort
+/// and allows that direction (`docs/design/display.md`, "Exposed sorts").
+/// Anything else is no choice: the gather's own sort.
+pub fn chosen_sort(
+    query: &GatherQuery,
+    params: &HashMap<String, String>,
+) -> Option<crate::display::spread_render::ChosenSort> {
+    use crate::gather::types::SortDirection;
+    let field = params.get("sort")?;
+    let exposed = query
+        .display
+        .layout
+        .exposed_sorts
+        .iter()
+        .find(|s| s.field == *field)?;
+    let direction = match params.get("order").map(String::as_str) {
+        Some("desc") => SortDirection::Desc,
+        Some("asc") | None => SortDirection::Asc,
+        Some(_) => return None,
+    };
+    exposed
+        .allows(&direction)
+        .then(|| crate::display::spread_render::ChosenSort {
+            field: exposed.field.clone(),
+            direction,
+        })
+}
+
+/// `params` without `sort` and `order` when the gather exposes sorts: they
+/// choose a sort, not a filter.
+fn without_sort(query: &GatherQuery, params: &HashMap<String, String>) -> HashMap<String, String> {
+    if query.display.layout.exposed_sorts.is_empty() {
+        return params.clone();
+    }
+    params
+        .iter()
+        .filter(|(k, _)| !matches!(k.as_str(), "sort" | "order"))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect()
+}
+
+/// Run `query` for a page: its definition with the visitor's chosen sort in
+/// place of its own, `per_page` (a tile's or reference's limit) in place of
+/// its page size, and its `offset`: the rows another spread on the page
+/// already shows are skipped. With an offset the page is read as one window
+/// from the first row (capped at the gather's largest page), so the skipped
+/// rows are counted after item access as the page's are.
+#[allow(clippy::too_many_arguments)] // A gather run's parts, as the service takes them.
+pub async fn run_gather(
+    state: &AppState,
+    query: &GatherQuery,
+    page: u32,
+    exposed_filters: HashMap<String, FilterValue>,
+    stage_ids: &[Uuid],
+    context: &QueryContext,
+    sort: Option<&crate::display::spread_render::ChosenSort>,
+    per_page: Option<u32>,
+) -> anyhow::Result<crate::gather::GatherResult> {
+    let mut definition = std::borrow::Cow::Borrowed(&query.definition);
+    if let Some(sort) = sort {
+        definition.to_mut().sorts = vec![crate::gather::QuerySort {
+            table_alias: None,
+            field: sort.field.clone(),
+            direction: sort.direction.clone(),
+            nulls: None,
+        }];
+    }
+    let mut display = std::borrow::Cow::Borrowed(&query.display);
+    if let Some(per_page) = per_page {
+        display.to_mut().items_per_page = Some(per_page);
+    }
+    let offset = query.display.layout.offset;
+    if offset == 0 {
+        return state
+            .gather()
+            .execute_definition_with_stages(
+                &definition,
+                &display,
+                page,
+                exposed_filters,
+                stage_ids,
+                context,
+            )
+            .await;
+    }
+    let size = match display.items_per_page {
+        Some(n) => n,
+        None => state.gather().site_items_per_page().await,
+    }
+    .max(1);
+    let page = page.max(1);
+    let start = offset.saturating_add((page - 1).saturating_mul(size));
+    let window = display.to_mut();
+    window.items_per_page = Some(start.saturating_add(size));
+    let result = state
+        .gather()
+        .execute_definition_with_stages(
+            &definition,
+            window,
+            1,
+            exposed_filters,
+            stage_ids,
+            context,
+        )
+        .await?;
+    let capped = result.access_capped;
+    let total = result.total.saturating_sub(u64::from(offset));
+    let items = result
+        .items
+        .into_iter()
+        .skip(start as usize)
+        .take(size as usize)
+        .collect();
+    Ok(crate::gather::GatherResult::new(items, total, page, size).with_access_capped(capped))
+}
+
+/// Where a gather's own page is: its canonical URL, else its first route
+/// that takes no arguments, else `/gather/{query_id}`.
+pub fn gather_page_path(query: &GatherQuery) -> String {
+    query
+        .display
+        .canonical_url
+        .clone()
+        .or_else(|| {
+            query
+                .display
+                .routes
+                .iter()
+                .find(|route| route.params.is_empty())
+                .map(|route| route.path.clone())
+        })
+        .unwrap_or_else(|| format!("/gather/{}", query.query_id))
+}
+
+/// Where a spread's links point: its pager, its gather's own page, and
+/// where its sort links lead, the page's filters kept.
+pub fn spread_links(
+    query: &GatherQuery,
+    result: &crate::gather::GatherResult,
+    filter_values: &HashMap<String, String>,
+    link_base: &str,
+    sort: Option<crate::display::spread_render::ChosenSort>,
+) -> crate::display::spread_render::Links {
+    let prefix = build_page_url_prefix(link_base, filter_values);
+    let pager = if result.total_pages > 1 {
+        pager_context(
+            &prefix,
+            result.page,
+            result.total_pages,
+            query.display.pager.zero_based,
+        )
+    } else {
+        serde_json::Value::Null
+    };
+    let unsorted: HashMap<String, String> = filter_values
+        .iter()
+        .filter(|(k, _)| !matches!(k.as_str(), "sort" | "order"))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    crate::display::spread_render::Links {
+        pager,
+        more_url: Some(gather_page_path(query)),
+        sort_prefix: build_page_url_prefix(link_base, &unsorted),
+        sort,
+    }
+}
+
+/// A `list` gather of items with its own template, as before spreads: its
+/// rows through the lens the theme's `post_list` asks for, given to the
+/// template as `post_list`. `None` for any other gather.
+async fn legacy_post_list(
+    state: &AppState,
+    query: &GatherQuery,
+    result: &crate::gather::GatherResult,
+    viewer: Option<&UserContext>,
+    language: &str,
+    stage_ids: &[Uuid],
+) -> Option<crate::display::post_list::Drawn> {
+    let viewer = viewer?;
+    if query.definition.base_table != "item"
+        || query.display.format != crate::gather::types::DisplayFormat::List
+        || result.items.is_empty()
+    {
+        return None;
+    }
+    let item_type = query.definition.item_type.as_deref();
+    let rows: Vec<crate::display::listing::Row> = result
+        .items
+        .iter()
+        .map(|row| crate::display::listing::Row::from_gather(row, item_type))
+        .collect::<Option<_>>()?;
+    Some(crate::display::post_list::render(state, viewer, rows, language, stage_ids).await)
 }
 
 /// The columns a tabular gather template renders, as `{field, label}` pairs.
@@ -908,6 +1124,7 @@ fn gather_columns(query: &GatherQuery, rows: &[serde_json::Value]) -> Vec<serde_
 #[allow(clippy::too_many_arguments)]
 fn render_gather_with_theme(
     state: &AppState,
+    template: &str,
     query: &GatherQuery,
     result: &crate::gather::GatherResult,
     filter_values: &HashMap<String, String>,
@@ -917,16 +1134,6 @@ fn render_gather_with_theme(
     term: Option<&serde_json::Value>,
     post_list: Option<&str>,
 ) -> Option<String> {
-    // Try to find a template for this query
-    let suggestions = [
-        format!("gather/query--{}.html", query.query_id),
-        format!("gather/query--{}.html", query.display.format.as_str()),
-        "gather/query.html".to_string(),
-    ];
-
-    let suggestion_refs: Vec<&str> = suggestions.iter().map(|s| s.as_str()).collect();
-    let template = state.theme().resolve_template(&suggestion_refs)?;
-
     // Build context
     let mut context = tera::Context::new();
     context.insert("query", query);
@@ -972,7 +1179,7 @@ fn render_gather_with_theme(
     state
         .theme()
         .tera()
-        .render(&template, &context)
+        .render(template, &context)
         .inspect_err(
             |e| tracing::warn!(template = %template, error = ?e, "gather template render failed"),
         )
@@ -1378,7 +1585,8 @@ fn exposed_filter_form(
         .iter()
         .filter(|f| f.exposed)
         .collect();
-    if exposed.is_empty() {
+    let sorts = &query.display.layout.exposed_sorts;
+    if exposed.is_empty() && sorts.is_empty() {
         return None;
     }
 
@@ -1460,6 +1668,35 @@ fn exposed_filter_form(
             filter.field.clone(),
             element.title(label).default_value(current).weight(weight),
         );
+    }
+    // The exposed sorts, after the filters: "Sort by" and its direction,
+    // the same `sort` and `order` a table's sortable headings link with.
+    if !sorts.is_empty() {
+        let value = |key: &str| filter_values.get(key).cloned().unwrap_or_default();
+        form = form
+            .element(
+                "sort",
+                FormElement::select(
+                    sorts
+                        .iter()
+                        .map(|s| (s.field.clone(), s.label.clone()))
+                        .collect(),
+                )
+                .placeholder("Default")
+                .title("Sort by")
+                .default_value(value("sort"))
+                .weight(i32::MAX - 2),
+            )
+            .element(
+                "order",
+                FormElement::select(vec![
+                    ("asc".to_string(), "Ascending".to_string()),
+                    ("desc".to_string(), "Descending".to_string()),
+                ])
+                .title("Order")
+                .default_value(value("order"))
+                .weight(i32::MAX - 1),
+            );
     }
     let clear = format!(
         "<a href=\"{}\" class=\"btn btn--secondary\">Clear</a>",

@@ -42,8 +42,9 @@ pub use joinable::{
 pub use query_builder::{CategoryHierarchyQuery, GatherQueryBuilder};
 #[allow(unused_imports)]
 pub use types::{
-    AggregateFunction, Aggregation, Conjunction, ContextualValue, DisplayFormat, ExposedWidget,
-    FilterGroup, FilterOperator, FilterValue, GatherAccess, GatherQuery, GatherResult, GatherRoute,
+    AggregateFunction, Aggregation, Conjunction, ContextualValue, DisplayFormat, DisplayLayout,
+    ExposedSort, ExposedWidget, FilterGroup, FirstRows, GroupOrder, GroupTransform, GroupingLevel,
+    MAX_GROUPING_LEVELS, PagerKind, RowChoice, RowField, SpreadChoice, WrapperConfig, FilterOperator, FilterValue, GatherAccess, GatherQuery, GatherResult, GatherRoute,
     GatherRouteParam, IncludeDefinition, JoinType, MAX_GROUP_DEPTH, NullsOrder, PagerConfig,
     PagerStyle, QueryAggregate, QueryContext, QueryDefinition, QueryDisplay, QueryField,
     QueryFilter, QueryRelationship, QuerySort, RelationshipMode, SortDirection,

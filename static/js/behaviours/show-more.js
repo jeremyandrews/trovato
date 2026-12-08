@@ -17,3 +17,26 @@ for (const box of document.querySelectorAll('[data-behaviour="show_more"]')) {
     button.textContent = open ? more : less;
   });
 }
+
+// The spread pager `show_more` (docs/design/display.md, section 4): a spread
+// marked [data-behaviour="show_more"][data-show-rows] shows its first rows
+// and a button revealing the rest, which are already on the page. Without
+// this module every row is shown and the button stays hidden.
+for (const spread of document.querySelectorAll('[data-behaviour="show_more"][data-show-rows]')) {
+  const rest = spread.querySelectorAll("[data-more]");
+  const button = spread.querySelector(".spread-show-more__button");
+  if (!rest.length || !button) continue;
+  for (const row of rest) row.hidden = true;
+  button.hidden = false;
+  button.setAttribute("aria-expanded", "false");
+  button.addEventListener("click", () => {
+    for (const row of rest) row.hidden = false;
+    button.setAttribute("aria-expanded", "true");
+    button.hidden = true;
+    // Focus moves to the first row revealed, so a keyboard user is placed
+    // where the new rows start.
+    const first = rest[0];
+    first.setAttribute("tabindex", "-1");
+    first.focus();
+  });
+}

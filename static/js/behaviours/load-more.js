@@ -1,7 +1,8 @@
 // Kernel behaviour `load_more` (docs/design/display.md, section 2): a pager's
 // next link marked [data-behaviour="load_more"] loads the next page in
 // place, appending its rows to the list named by `data-target` (a CSS
-// selector). Without this module it is an ordinary link to the next page.
+// selector) and moving focus to the first new row. Without this module it
+// is an ordinary link to the next page.
 // Only a page of this site is loaded in place: a link elsewhere is followed.
 for (const link of document.querySelectorAll('[data-behaviour="load_more"]')) {
   const target = link.dataset.target && document.querySelector(link.dataset.target);
@@ -18,7 +19,14 @@ for (const link of document.querySelectorAll('[data-behaviour="load_more"]')) {
       if (!response.ok) throw new Error(String(response.status));
       const page = new DOMParser().parseFromString(await response.text(), "text/html");
       const rows = page.querySelector(link.dataset.target);
-      if (rows) target.append(...rows.children);
+      const added = rows ? [...rows.children] : [];
+      target.append(...added);
+      // Focus moves to the first new row, so a keyboard or screen reader
+      // user continues where the appended rows start.
+      if (added.length) {
+        added[0].setAttribute("tabindex", "-1");
+        added[0].focus();
+      }
       const more = page.querySelector('[data-behaviour="load_more"]');
       if (more && new URL(more.getAttribute("href"), link.href).origin === window.location.origin) {
         link.href = new URL(more.getAttribute("href"), link.href).href;

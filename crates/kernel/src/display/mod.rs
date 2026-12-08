@@ -48,6 +48,9 @@ pub mod plan;
 pub mod plugin_output;
 pub mod post_list;
 pub mod prepare;
+pub mod spread;
+pub mod spread_plan;
+pub mod spread_render;
 pub mod store;
 pub mod tree;
 

@@ -1434,6 +1434,18 @@ impl ThemeEngine {
             .unwrap_or(&self.tera)
     }
 
+    /// The breakpoints, gap scale and colour tokens of the theme this request
+    /// renders with: what display settings are read against
+    /// (`theme::tokens`). The stock tokens for the stock theme.
+    pub fn current_tokens(&self) -> super::tokens::ThemeTokens {
+        let name = self.current_theme_name();
+        self.themes
+            .iter()
+            .find(|(info, _)| info.machine_name == name)
+            .map(|(info, _)| info.schema.tokens.clone())
+            .unwrap_or_default()
+    }
+
     /// The stock theme's Tera instance, whatever theme is active.
     pub fn stock_tera(&self) -> &Tera {
         &self.tera
