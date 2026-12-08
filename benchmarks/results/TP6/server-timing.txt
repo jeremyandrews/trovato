@@ -1,0 +1,30 @@
+# Server-Timing of one cold and two warm requests per page (SERVER_TIMING=all)
+#
+# Cold here is what bench --cold does before each timed request:
+# trovato cache clear, delete every Redis key but cache:gen, user_sessions:*
+# and the session records, then wait 1 s. Warm 1 is the request right after
+# the cold one, warm 2 the one after that.
+#
+# crates/kernel/tests/fixtures/performance_counts.toml, for comparison:
+#   item.anonymous.cold: queries 21, cache_gets 15, cache_misses 14
+#   item.anonymous.warm: queries 13, cache_gets 15, cache_misses 2
+
+## item (/item/a591c6c4-50e5-480f-1005-e982d8a76703), anonymous
+cold:   total;dur=16, db;dur=6.0;desc="22 queries", cache;desc="169 gets 168 misses 0 sets", plugin;dur=0.0;desc="0 calls 0 host calls", render;dur=0.3;desc="1 renders", http;desc="0 calls"
+warm 1: total;dur=8, db;dur=3.2;desc="14 queries", cache;desc="169 gets 158 misses 0 sets", plugin;dur=0.0;desc="0 calls 0 host calls", render;dur=0.1;desc="1 renders", http;desc="0 calls"
+warm 2: total;dur=10, db;dur=5.5;desc="14 queries", cache;desc="169 gets 158 misses 0 sets", plugin;dur=0.0;desc="0 calls 0 host calls", render;dur=0.1;desc="1 renders", http;desc="0 calls"
+
+## front (/), anonymous
+cold:   total;dur=21, db;dur=9.6;desc="20 queries", cache;desc="239 gets 230 misses 0 sets", plugin;dur=0.0;desc="0 calls 0 host calls", render;dur=0.3;desc="1 renders", http;desc="0 calls"
+warm 1: total;dur=13, db;dur=7.4;desc="15 queries", cache;desc="239 gets 214 misses 0 sets", plugin;dur=0.0;desc="0 calls 0 host calls", render;dur=0.1;desc="1 renders", http;desc="0 calls"
+warm 2: total;dur=13, db;dur=7.0;desc="15 queries", cache;desc="239 gets 214 misses 0 sets", plugin;dur=0.0;desc="0 calls 0 host calls", render;dur=0.1;desc="1 renders", http;desc="0 calls"
+
+## category (/blog/tag/topic-1), anonymous
+cold:   total;dur=17, db;dur=6.9;desc="24 queries", cache;desc="237 gets 226 misses 0 sets", plugin;dur=0.0;desc="0 calls 0 host calls", render;dur=0.3;desc="1 renders", http;desc="0 calls"
+warm 1: total;dur=9, db;dur=3.6;desc="17 queries", cache;desc="237 gets 215 misses 0 sets", plugin;dur=0.0;desc="0 calls 0 host calls", render;dur=0.1;desc="1 renders", http;desc="0 calls"
+warm 2: total;dur=9, db;dur=4.0;desc="17 queries", cache;desc="237 gets 215 misses 0 sets", plugin;dur=0.0;desc="0 calls 0 host calls", render;dur=0.1;desc="1 renders", http;desc="0 calls"
+
+## admin (/admin/content), signed in as gen_admin
+cold:   total;dur=38, db;dur=23.6;desc="17 queries", cache;desc="679 gets 671 misses 0 sets", plugin;dur=0.6;desc="5 calls 0 host calls", render;dur=4.2;desc="1 renders", http;desc="0 calls"
+warm 1: total;dur=44, db;dur=33.1;desc="11 queries", cache;desc="679 gets 618 misses 0 sets", plugin;dur=0.6;desc="5 calls 0 host calls", render;dur=4.3;desc="1 renders", http;desc="0 calls"
+warm 2: total;dur=14, db;dur=7.8;desc="11 queries", cache;desc="679 gets 618 misses 0 sets", plugin;dur=0.3;desc="5 calls 0 host calls", render;dur=1.7;desc="1 renders", http;desc="0 calls"

@@ -1,0 +1,31 @@
+{
+  "label": "tp6-379c18ce warm signed in",
+  "requests": 2000,
+  "concurrency": 8,
+  "cold": false,
+  "signed_in": true,
+  "pages": {
+    "admin": {
+      "path": "/admin/content",
+      "median_ms": 16.685667000000002,
+      "p99_ms": 32.201,
+      "runs": [
+        {
+          "median_ms": 16.207458000000003,
+          "p99_ms": 25.481458,
+          "errors": 0
+        },
+        {
+          "median_ms": 16.685667000000002,
+          "p99_ms": 32.201,
+          "errors": 0
+        },
+        {
+          "median_ms": 19.841207999999998,
+          "p99_ms": 35.270792,
+          "errors": 0
+        }
+      ]
+    }
+  }
+}

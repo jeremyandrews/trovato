@@ -110,6 +110,14 @@ impl PermissionService {
         Ok(self.user_access(user).await?.permissions)
     }
 
+    /// The anonymous role's permissions, through the same cache as everyone's.
+    pub async fn anonymous_permissions(&self) -> Result<HashSet<String>> {
+        Ok(self
+            .access_for(crate::models::user::ANONYMOUS_USER_ID, true)
+            .await?
+            .permissions)
+    }
+
     /// A user's permissions and role names, served from the TTL cache when it
     /// is warm, loaded together when it is not.
     ///
