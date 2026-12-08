@@ -1,6 +1,5 @@
 //! Operator and site restrictions shared by AI callers.
 use std::collections::{BTreeSet, HashMap};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
@@ -147,11 +146,17 @@ pub struct FeatureStatus {
     pub refusal: Option<AiDisabled>,
 }
 
-static REVISION: AtomicU64 = AtomicU64::new(0);
+static REVISION: std::sync::LazyLock<tokio::sync::watch::Sender<u64>> =
+    std::sync::LazyLock::new(|| tokio::sync::watch::channel(0).0);
+
+/// Notify ongoing plugin HTTP operations before they follow another redirect.
+pub(crate) fn changes() -> tokio::sync::watch::Receiver<u64> {
+    REVISION.subscribe()
+}
 
 /// Discard cached restrictions on local and replicated site configuration changes.
 pub(crate) fn invalidate() {
-    REVISION.fetch_add(1, Ordering::Release);
+    REVISION.send_modify(|current| *current = current.wrapping_add(1));
 }
 
 #[derive(Debug)]
@@ -199,7 +204,7 @@ impl AiSwitch {
         if let Some(config) = &self.fixture {
             return Ok(config.clone());
         }
-        let version = REVISION.load(Ordering::Acquire);
+        let version = *REVISION.borrow();
         let mut cache = self.cached.lock().await;
         if let Some((revision, at, config)) = &*cache
             && !fresh
@@ -316,23 +321,30 @@ impl AiSwitch {
         if off && reason.trim().is_empty() {
             bail!("turning AI off requires a reason");
         }
-        self.write(actor,reason,serde_json::json!({"level":if feature.is_some() {"feature"} else {"emergency"},"feature":feature,"off":off}),move |config| {
-        if let Some(feature) = feature {
-            if off {
-                config.features_off.insert(feature);
-            } else {
-                config.features_off.remove(&feature);
-            }
+        let level = if feature.is_some() {
+            "feature"
         } else {
-            config.emergency_off = off;
-        }
-        }).await
+            "emergency"
+        };
+        let change = serde_json::json!({"level":level,"feature":feature,"off":off});
+        self.write(actor, reason, change, move |config| {
+            if let Some(feature) = feature {
+                if off {
+                    config.features_off.insert(feature);
+                } else {
+                    config.features_off.remove(&feature);
+                }
+            } else {
+                config.emergency_off = off;
+            }
+        })
+        .await
     }
 
     pub(crate) async fn import(&self, desired: SwitchConfig, actor: &str) -> Result<()> {
-        if self.operator.emergency_off && !desired.emergency_off
-            || !desired.emergency_off
-                && !self.operator.features_off.is_subset(&desired.features_off)
+        if !desired.emergency_off
+            && (self.operator.emergency_off
+                || !self.operator.features_off.is_subset(&desired.features_off))
         {
             bail!("TROVATO_AI prevents enabling AI");
         }
@@ -353,7 +365,7 @@ impl AiSwitch {
         &self,
         actor: &str,
         reason: &str,
-        change: serde_json::Value,
+        mut change: serde_json::Value,
         edit: impl FnOnce(&mut SwitchConfig),
     ) -> Result<()> {
         let mut tx = self.db.begin().await?;
@@ -371,9 +383,21 @@ impl AiSwitch {
         config.changed_at = chrono::Utc::now().timestamp();
         config.reason = reason.into();
         let data = serde_json::to_value(&config)?;
-        SiteConfig::set_in(&mut *tx, "ai_switch", data.clone(), tenant).await?;
+        SiteConfig::set_in(&mut *tx, "ai_switch", data, tenant).await?;
+        change["changed_by"] = actor.into();
+        change["changed_at"] = config.changed_at.into();
+        change["reason"] = reason.into();
+        change["emergency_off"] = config.emergency_off.into();
+        let features = config
+            .features_off
+            .iter()
+            .filter_map(clap::ValueEnum::to_possible_value)
+            .map(|name| name.get_name().to_owned())
+            .collect::<Vec<_>>()
+            .join(",");
+        change["features_off"] = features.into();
         sqlx::query("INSERT INTO system_log (level,log_type,message,context,created) VALUES ('warn','ai_switch','AI switch changed',$1,$2)")
-            .bind(serde_json::json!({"config":data,"change":change})).bind(config.changed_at).execute(&mut *tx).await?;
+            .bind(change).bind(config.changed_at).execute(&mut *tx).await?;
         tx.commit().await?;
         crate::models::site_config::bump_for_key("ai_switch");
         Ok(())

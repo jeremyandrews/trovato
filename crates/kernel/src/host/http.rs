@@ -174,31 +174,22 @@ pub fn register_http_functions(linker: &mut Linker<PluginState>) -> Result<()> {
                             }
                         };
 
-                    let fence = match ProviderFence::load(services, &request.url).await {
-                        Ok(f) => f,
-                        Err(code) => return code,
-                    };
-                    // Validate URL (scheme, host, SSRF protections) and pick
-                    // the client: the default, or a plugin-allowlist entry's.
-                    let client = match resolve_outbound_client(
-                        &request.url,
-                        &plugin_name,
-                        &http,
-                        &http_allow,
-                    ) {
-                        Ok(c) => c,
-                        Err(code) => return code,
-                    };
-
-                    // Execute request
-                    let response = match fence
-                        .run(execute_http_request(
+                    let response = match ProviderFence::run(services, &request.url, async {
+                        let client = resolve_outbound_client(
+                            &request.url,
+                            &plugin_name,
+                            &http,
+                            &http_allow,
+                        )?;
+                        execute_http_request(
                             client,
                             &request,
                             &plugin_name,
                             http_allow.has_entries_for(&plugin_name),
-                        ))
+                        )
                         .await
+                    })
+                    .await
                     {
                         Ok(r) => r,
                         Err(code) => return code,
@@ -278,19 +269,12 @@ pub fn register_http_functions(linker: &mut Linker<PluginState>) -> Result<()> {
                             }
                         };
 
-                    let fence = match ProviderFence::load(services, &request.url).await {
-                        Ok(f) => f,
-                        Err(code) => return code,
-                    };
-                    let stream = match fence
-                        .run(open_stream(
-                            &http,
-                            &http_allow,
-                            &request,
-                            &plugin_name,
-                            max_transfer,
-                        ))
-                        .await
+                    let stream = match ProviderFence::run(
+                        services,
+                        &request.url,
+                        open_stream(&http, &http_allow, &request, &plugin_name, max_transfer),
+                    )
+                    .await
                     {
                         Ok(s) => s,
                         Err(code) => return code,
@@ -642,16 +626,38 @@ impl ProviderFence {
             .flatten()
     }
 
-    async fn run<T>(self, send: impl Future<Output = Result<T, i32>>) -> Result<T, i32> {
-        ACTIVE_PROVIDER_FENCE.scope(self, send).await
+    /// Re-read site policy before polling an in-flight request after an invalidation.
+    /// The periodic refresh also works while a cluster has lost Redis.
+    async fn run<T>(
+        services: &crate::tap::RequestServices,
+        url: &str,
+        send: impl Future<Output = Result<T, i32>>,
+    ) -> Result<T, i32> {
+        let mut changes = crate::services::ai_switch::changes();
+        let initial = Self::load(services, url).await?;
+        ACTIVE_PROVIDER_FENCE
+            .scope(std::cell::RefCell::new(initial), async {
+                tokio::pin!(send);
+                loop {
+                    tokio::select! {
+                        biased;
+                        _=changes.changed()=>(),
+                        _=tokio::time::sleep(Duration::from_secs(1))=>(),
+                        result=&mut send=>return result,
+                    }
+                    let updated = Self::load(services, url).await?;
+                    ACTIVE_PROVIDER_FENCE.with(|policy| policy.replace(updated));
+                }
+            })
+            .await
     }
 }
 
-tokio::task_local! { static ACTIVE_PROVIDER_FENCE: ProviderFence; }
+tokio::task_local! { static ACTIVE_PROVIDER_FENCE: std::cell::RefCell<ProviderFence>; }
 
 fn redirect_refusal(url: &Url) -> Option<crate::services::ai_switch::AiDisabled> {
     ACTIVE_PROVIDER_FENCE
-        .try_with(|f| f.refusal(url))
+        .try_with(|f| f.borrow().refusal(url))
         .ok()
         .flatten()
 }

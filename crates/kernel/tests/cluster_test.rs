@@ -1634,13 +1634,11 @@ async fn emergency_ai_off_reaches_the_other_node() {
     })
     .await;
     let elapsed = start.elapsed();
-    sqlx::query(
-        "DELETE FROM system_log WHERE log_type='ai_switch' AND context->'config'->>'changed_by'=$1",
-    )
-    .bind(format!("CLI {actor}"))
-    .execute(&c.db)
-    .await
-    .unwrap();
+    sqlx::query("DELETE FROM system_log WHERE log_type='ai_switch' AND context->>'changed_by'=$1")
+        .bind(format!("CLI {actor}"))
+        .execute(&c.db)
+        .await
+        .unwrap();
     if let Some(value) = previous {
         trovato_kernel::models::SiteConfig::set(&c.db, "ai_switch", value)
             .await

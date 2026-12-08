@@ -628,8 +628,13 @@ fn cli_switch_retains_stored_ai_rows() {
         let audit_actor = format!("CLI {cli_user}");
         let audit_db = db.clone();
         common::defer_cleanup(move || async move {
-            sqlx::query("DELETE FROM system_log WHERE log_type='ai_switch' AND context->'config'->>'changed_by'=$1")
-                .bind(audit_actor).execute(&audit_db).await.unwrap();
+            sqlx::query(
+                "DELETE FROM system_log WHERE log_type='ai_switch' AND context->>'changed_by'=$1",
+            )
+            .bind(audit_actor)
+            .execute(&audit_db)
+            .await
+            .unwrap();
         });
         let mut tx = db.begin().await.unwrap();
         sqlx::query("INSERT INTO ai_conversation(id,user_id,plugin,scope,title,snapshot,created,changed) VALUES($1,$2,'test',$3,'Title','Snapshot',0,0)")

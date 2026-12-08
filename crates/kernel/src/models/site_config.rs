@@ -173,7 +173,7 @@ impl RegistrationMode {
 /// site config (the front page path), and for a key the theme map is built
 /// from, rebuilds that map too (`theme::choice::is_theme_key`).
 pub(crate) fn bump_for_key(key: &str) {
-    if key == "ai_switch" {
+    if matches!(key, "ai_switch" | "ai_providers") {
         crate::services::ai_switch::invalidate();
     }
     crate::cache::generation::bump(crate::cache::generation::CacheKind::SiteConfig);
