@@ -127,7 +127,8 @@
     var previewBtn;
     var previewResults;
     var baseTableSelect;
-    var displayFormatSelect;
+    var displaySpreadSelect;
+    var displayRowSelect;
     var itemsPerPageInput;
     var emptyTextInput;
     var canonicalUrlInput;
@@ -160,7 +161,8 @@
         previewBtn             = document.getElementById('preview-btn');
         previewResults         = document.getElementById('preview-results');
         baseTableSelect        = document.getElementById('base_table');
-        displayFormatSelect    = document.getElementById('display_format');
+        displaySpreadSelect    = document.getElementById('display_spread');
+        displayRowSelect       = document.getElementById('display_row');
         itemsPerPageInput      = document.getElementById('items_per_page');
         emptyTextInput         = document.getElementById('empty_text');
         canonicalUrlInput      = document.getElementById('canonical_url');
@@ -252,6 +254,12 @@
                 // Routes, header and footer, and anything newer: not edited
                 // here, kept as stored (B58), so the preview shows them too.
                 carryUnedited(parsed, display);
+                // A gather saved before spreads is read as the spread its
+                // format names (docs/design/display.md, section 4), and saved
+                // with it; a custom template keeps its format untouched.
+                if (!display.spread && SPREAD_OF_FORMAT[display.format]) {
+                    display.spread = { name: SPREAD_OF_FORMAT[display.format], settings: {} };
+                }
             }
         } catch (e) {
             // Keep defaults on parse error
@@ -263,7 +271,12 @@
      * so the UI matches whatever was persisted in the hidden input.
      */
     function syncDisplayFieldsFromState() {
-        if (displayFormatSelect)    displayFormatSelect.value    = display.format;
+        if (displaySpreadSelect && display.spread) displaySpreadSelect.value = display.spread.name;
+        if (displayRowSelect) {
+            displayRowSelect.value = !display.row ? ''
+                : (display.row.fields ? 'fields' : (display.row.lens ? 'lens:' + display.row.lens : ''));
+        }
+        showSpreadSettings();
         if (itemsPerPageInput)      itemsPerPageInput.value      = display.items_per_page || '';
         if (emptyTextInput)         emptyTextInput.value         = display.empty_text;
         if (canonicalUrlInput)      canonicalUrlInput.value      = display.canonical_url;
@@ -1130,9 +1143,35 @@
     // -------------------------------------------------------------------------
 
     function bindDisplayListeners() {
-        if (displayFormatSelect) {
-            displayFormatSelect.addEventListener('change', function () {
-                display.format = displayFormatSelect.value;
+        if (displaySpreadSelect) {
+            displaySpreadSelect.addEventListener('change', function () {
+                var name = displaySpreadSelect.value;
+                // The settings are the posted settings form's; the server
+                // checks them against the spread's schema and writes the
+                // matching format beside the spread.
+                display.spread = { name: name, settings: {} };
+                display.format = FORMAT_OF_SPREAD[name] || 'list';
+                showSpreadSettings();
+                syncToHiddenInputs();
+            });
+        }
+        if (displayRowSelect) {
+            displayRowSelect.addEventListener('change', function () {
+                var value = displayRowSelect.value;
+                if (value === 'fields') {
+                    display.row = { fields: definition.fields.map(function (f) {
+                        // The row key the gather gives the field
+                        // (QueryField::result_key).
+                        var key = f.field_name.indexOf('fields.') === 0
+                            ? (f.label || f.field_name.slice(7))
+                            : f.field_name;
+                        return { field: key, label: f.label || null };
+                    }) };
+                } else if (value.indexOf('lens:') === 0) {
+                    display.row = { lens: value.slice(5) };
+                } else {
+                    display.row = null;
+                }
                 syncToHiddenInputs();
             });
         }
@@ -1222,6 +1261,22 @@
     // -------------------------------------------------------------------------
     // Serialization
     // -------------------------------------------------------------------------
+
+    // The spread a format is read as, and the format written beside a spread
+    // for the release before spreads (docs/design/display.md, section 4).
+    var SPREAD_OF_FORMAT = { table: 'table', list: 'list', grid: 'grid', unformatted: 'list' };
+    var FORMAT_OF_SPREAD = { table: 'table', list: 'list', grid: 'grid' };
+
+    /**
+     * Show the chosen spread's settings form (generated on the server from
+     * its settings schema) and hide the others'.
+     */
+    function showSpreadSettings() {
+        var name = displaySpreadSelect ? displaySpreadSelect.value : '';
+        document.querySelectorAll('[data-spread-settings]').forEach(function (box) {
+            box.hidden = box.getAttribute('data-spread-settings') !== name;
+        });
+    }
 
     function syncToHiddenInputs() {
         definitionInput.value = JSON.stringify(definition);

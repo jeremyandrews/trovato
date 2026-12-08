@@ -534,6 +534,7 @@ pub async fn inject_site_context_for(
     // Load tiles for all regions filtered by request path and user roles, each
     // rendered for this viewer, in this language, from the menus built above,
     // with the page's root values.
+    let tile_assets = crate::services::tile::TileAssets::default();
     let tile_render = crate::services::tile::TileRenderContext {
         state,
         session,
@@ -546,6 +547,7 @@ pub async fn inject_site_context_for(
         translations: translations.as_deref(),
         current_item: current_item.as_ref(),
         route_args: route_args.as_ref(),
+        assets: &tile_assets,
     };
     for region in &["header", "navigation", "sidebar", "footer"] {
         let region_html = state
@@ -555,6 +557,10 @@ pub async fn inject_site_context_for(
             .unwrap_or_default();
         context.insert(format!("{region}_tiles"), &region_html);
     }
+    // The stylesheets and modules the tiles' spreads need, beside the
+    // page's own.
+    let (stylesheets, scripts) = tile_assets.take();
+    merge_page_assets(context, &stylesheets, &scripts);
     // Keep sidebar_tiles for backwards compatibility (page.html uses it)
     context.insert("current_path", &path);
 
@@ -568,6 +574,33 @@ pub async fn inject_site_context_for(
         &active_language,
     )
     .await;
+}
+
+/// Add `stylesheets` and `scripts` to the page's per page collections,
+/// `page_stylesheets` (`<link rel="stylesheet">`) and `display_behaviours`
+/// (`<script type="module">`, same origin, as the Content Security Policy
+/// allows), each once and after what the page already holds. The one way a
+/// spread, a page builder component or a tile attaches an asset: only on a
+/// page that uses it.
+pub fn merge_page_assets(context: &mut tera::Context, stylesheets: &[String], scripts: &[String]) {
+    for (key, add) in [
+        ("page_stylesheets", stylesheets),
+        ("display_behaviours", scripts),
+    ] {
+        if add.is_empty() {
+            continue;
+        }
+        let mut list: Vec<String> = context
+            .get(key)
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default();
+        for item in add {
+            if !list.contains(item) {
+                list.push(item.clone());
+            }
+        }
+        context.insert(key, &list);
+    }
 }
 
 /// Render an admin template with common context: `enabled_plugins`, and
@@ -1699,8 +1732,9 @@ const MAX_PAGE_REFERENCES: usize = 20;
 ///
 /// An item reference resolves to `{ id, title, type, url }` if the item exists
 /// and `viewer` may view it; a gather reference to `{ id, label, url, total,
-/// rows }` (the first page, at most the field's `limit` rows, each with its
-/// `url`) if the gather exists and `viewer` may run it. Anything else is left
+/// rows, html }` (the first page, the field's `limit` rows fetched and no
+/// more, each with its `url`; `html` the rows drawn through the gather's
+/// spread) if the gather exists and `viewer` may run it. Anything else is left
 /// out, and the template renders without it. The item page, the front page and
 /// the revision preview all render through here.
 pub async fn render_page_builder_field(
@@ -1715,6 +1749,7 @@ pub async fn render_page_builder_field(
     let page: PuckPage =
         serde_json::from_value(value.clone()).context("failed to parse page builder JSON")?;
     let mut resolved = ResolvedReferences::default();
+    let mut spread_stylesheets: Vec<String> = Vec::new();
     for key in collect_references(&page, state.theme().components())
         .iter()
         .take(MAX_PAGE_REFERENCES)
@@ -1773,37 +1808,65 @@ pub async fn render_page_builder_field(
                     language: None,
                     ..Default::default()
                 };
-                let Ok(result) = state
-                    .gather()
-                    .execute(
-                        &key.id,
-                        1,
-                        std::collections::HashMap::new(),
-                        LIVE_STAGE_ID,
-                        &context,
-                    )
-                    .await
+                // The reference's limit is the page size the gather runs
+                // with: only the rows shown are fetched.
+                let Ok(result) = super::gather::run_gather(
+                    state,
+                    &query,
+                    1,
+                    std::collections::HashMap::new(),
+                    &[LIVE_STAGE_ID],
+                    &context,
+                    None,
+                    Some(key.limit.max(1)),
+                )
+                .await
                 else {
                     continue;
                 };
-                let rows: Vec<serde_json::Value> = result
-                    .items
-                    .into_iter()
-                    .take(key.limit as usize)
-                    .map(|mut row| {
-                        if let Some(id) = row.get("id").and_then(|v| v.as_str()).map(String::from)
-                            && let Some(obj) = row.as_object_mut()
-                        {
-                            obj.entry("url").or_insert_with(|| {
-                                serde_json::Value::String(format!(
-                                    "{}/item/{id}",
-                                    crate::i18n::request_language_prefix()
-                                ))
-                            });
-                        }
-                        row
-                    })
-                    .collect();
+                let mut rows: Vec<serde_json::Value> = result.items.clone();
+                for row in &mut rows {
+                    if let Some(id) = row.get("id").and_then(|v| v.as_str()).map(String::from)
+                        && let Some(obj) = row.as_object_mut()
+                    {
+                        obj.entry("url").or_insert_with(|| {
+                            serde_json::Value::String(format!(
+                                "{}/item/{id}",
+                                crate::i18n::request_language_prefix()
+                            ))
+                        });
+                    }
+                }
+                // The rows drawn through the gather's spread, as its own page
+                // draws them, without a pager: the same plan, the same cost.
+                let mut shown = query.clone();
+                shown.display.layout.wrapper.pager = Some(crate::gather::PagerKind::None);
+                let language =
+                    crate::i18n::request_language().unwrap_or_else(|| state.default_language());
+                let effective = crate::display::spread::effective(&shown);
+                let drawn = crate::display::spread_render::render(
+                    state,
+                    crate::display::spread_render::Page {
+                        query: &shown,
+                        result: &result,
+                        viewer,
+                        language: &language,
+                        stage_ids: &[LIVE_STAGE_ID],
+                        heading_level: 2,
+                        links: crate::display::spread_render::Links::default(),
+                        term: None,
+                        argument: None,
+                        exposed_form: String::new(),
+                        default_title: false,
+                    },
+                    &effective,
+                )
+                .await;
+                for sheet in drawn.stylesheets {
+                    if !spread_stylesheets.contains(&sheet) {
+                        spread_stylesheets.push(sheet);
+                    }
+                }
                 resolved.insert(
                     key,
                     serde_json::json!({
@@ -1812,12 +1875,21 @@ pub async fn render_page_builder_field(
                         "url": format!("/gather/{}", query.query_id),
                         "total": result.total,
                         "rows": rows,
+                        "html": drawn.html,
                     }),
                 );
             }
         }
     }
-    state.theme().render_page_builder_content(value, &resolved)
+    let mut rendered = state
+        .theme()
+        .render_page_builder_content(value, &resolved)?;
+    for sheet in spread_stylesheets {
+        if !rendered.stylesheets.contains(&sheet) {
+            rendered.stylesheets.push(sheet);
+        }
+    }
+    Ok(rendered)
 }
 
 /// An item's own address on the live site: its canonical alias when it has

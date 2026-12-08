@@ -751,9 +751,15 @@ pub async fn execute_and_render(
     let mut page_assets = crate::display::spread_render::Rendered::default();
     let content_html = match state.theme().resolve_template(&legacy_refs) {
         Some(template) => {
-            let post_list =
-                legacy_post_list(state, &gather_query, &result, query_context.viewer.as_ref(), &language, &stage_ids)
-                    .await;
+            let post_list = legacy_post_list(
+                state,
+                &gather_query,
+                &result,
+                query_context.viewer.as_ref(),
+                &language,
+                &stage_ids,
+            )
+            .await;
             if let Some(post_list) = &post_list {
                 page_assets.scripts.clone_from(&post_list.scripts);
             }
@@ -842,12 +848,7 @@ pub async fn execute_and_render(
         );
     }
     super::helpers::inject_site_context(state, session, &mut context, base_path).await;
-    if !page_assets.scripts.is_empty() {
-        context.insert("display_behaviours", &page_assets.scripts);
-    }
-    if !page_assets.stylesheets.is_empty() {
-        context.insert("page_stylesheets", &page_assets.stylesheets);
-    }
+    super::helpers::merge_page_assets(&mut context, &page_assets.stylesheets, &page_assets.scripts);
     if !params.feeds.is_empty() {
         let mut feeds = params.feeds.clone();
         feeds.extend(state.feeds().links.iter().cloned());
@@ -985,14 +986,7 @@ pub async fn run_gather(
     window.items_per_page = Some(start.saturating_add(size));
     let result = state
         .gather()
-        .execute_definition_with_stages(
-            &definition,
-            window,
-            1,
-            exposed_filters,
-            stage_ids,
-            context,
-        )
+        .execute_definition_with_stages(&definition, window, 1, exposed_filters, stage_ids, context)
         .await?;
     let capped = result.access_capped;
     let total = result.total.saturating_sub(u64::from(offset));
@@ -1399,6 +1393,12 @@ fn filter_visible_tags(
 // -------------------------------------------------------------------------
 // Helpers
 // -------------------------------------------------------------------------
+
+/// The exposed filter values a request's parameters give, as a gather run
+/// reads them (`page` and `stage` are not filters).
+pub fn exposed_filter_values(params: &HashMap<String, String>) -> HashMap<String, FilterValue> {
+    parse_filter_params(params)
+}
 
 fn parse_filter_params(params: &HashMap<String, String>) -> HashMap<String, FilterValue> {
     params

@@ -2476,4 +2476,57 @@ mod tests {
         );
         assert!(json.contains("boolean"));
     }
+
+    /// Bug 4: the builder once offered "Unformatted", which no reader knew,
+    /// so the save was refused. It reads as the list format now.
+    #[test]
+    fn unformatted_reads_as_the_list_format() {
+        let display: QueryDisplay =
+            serde_json::from_value(serde_json::json!({"format": "unformatted"})).unwrap();
+        assert_eq!(display.format, DisplayFormat::List);
+        // It writes back as `list`, which the previous release reads.
+        let json = serde_json::to_value(&display).unwrap();
+        assert_eq!(json["format"], "list");
+    }
+
+    #[test]
+    fn spread_and_row_round_trip_beside_the_format() {
+        let raw = serde_json::json!({
+            "format": "grid",
+            "spread": {"name": "grid", "settings": {"columns": {"base": 2, "lg": 4}}},
+            "row": {"lens": "card"},
+            "wrapper": {"title": "Latest {total}", "pager": "load_more"},
+            "offset": 2
+        });
+        let display: QueryDisplay = serde_json::from_value(raw).unwrap();
+        let spread = display.layout.spread.as_ref().unwrap();
+        assert_eq!(spread.name, "grid");
+        assert_eq!(
+            display.layout.row.as_ref().unwrap().lens.as_deref(),
+            Some("card")
+        );
+        assert_eq!(display.layout.wrapper.pager, Some(PagerKind::LoadMore));
+        assert_eq!(display.layout.offset, 2);
+        let again: QueryDisplay =
+            serde_json::from_value(serde_json::to_value(&display).unwrap()).unwrap();
+        assert_eq!(again.layout, display.layout);
+    }
+
+    #[test]
+    fn a_display_without_the_new_keys_writes_none_of_them() {
+        let display: QueryDisplay =
+            serde_json::from_value(serde_json::json!({"format": "table"})).unwrap();
+        let json = serde_json::to_value(&display).unwrap();
+        for key in ["spread", "row", "wrapper", "exposed_sorts", "offset"] {
+            assert!(json.get(key).is_none(), "{key} written: {json}");
+        }
+    }
+
+    #[test]
+    fn the_infinite_pager_style_reads_as_load_more() {
+        let config: PagerConfig =
+            serde_json::from_value(serde_json::json!({"enabled": true, "style": "infinite"}))
+                .unwrap();
+        assert_eq!(PagerKind::from_config(&config), PagerKind::LoadMore);
+    }
 }

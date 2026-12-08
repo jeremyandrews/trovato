@@ -627,6 +627,16 @@ fn row_plan(row: &RowChoice) -> Option<RowPlan> {
     })
 }
 
+/// The spread a stored `format` is read as when the display names none.
+pub fn spread_for_format(format: &DisplayFormat) -> &'static str {
+    match format {
+        DisplayFormat::Table => TABLE,
+        DisplayFormat::List => LIST,
+        DisplayFormat::Grid => GRID,
+        DisplayFormat::Custom(_) => LEGACY_TEMPLATE,
+    }
+}
+
 /// The `format` written beside `spread` for this release, so the release
 /// before it, which reads only `format`, draws the gather the nearest way
 /// it can: a spread of the same name, `list` for anything else.
@@ -691,11 +701,7 @@ fn check_row(row: &RowChoice, spread: Option<&Spread>, query: &GatherQuery) -> V
         (None, None) => errors.push("row names neither a lens nor fields".to_string()),
         _ => {}
     }
-    for lens in row
-        .lens
-        .iter()
-        .chain(row.first.as_ref().map(|f| &f.lens))
-    {
+    for lens in row.lens.iter().chain(row.first.as_ref().map(|f| &f.lens)) {
         if !super::lens::is_lens_name(lens) {
             errors.push(format!("row lens '{lens}' is not a lens name"));
         }
@@ -708,7 +714,10 @@ fn check_row(row: &RowChoice, spread: Option<&Spread>, query: &GatherQuery) -> V
             errors.push(format!("spread '{}' draws fields rows only", spread.name()));
         }
         if row.fields.is_some() && !spread.row_mode().fields() {
-            errors.push(format!("spread '{}' draws rows through a lens only", spread.name()));
+            errors.push(format!(
+                "spread '{}' draws rows through a lens only",
+                spread.name()
+            ));
         }
     }
     for field in row.fields.iter().flatten() {
@@ -785,7 +794,10 @@ mod tests {
         assert!(!spreads.iter().any(|s| s.name() == LIST));
         assert_eq!(errors.len(), 1, "{errors:?}");
         assert!(errors[0].contains("kernel: list.spread.toml"), "{errors:?}");
-        assert!(errors[0].contains("plugin_x: list.spread.toml"), "{errors:?}");
+        assert!(
+            errors[0].contains("plugin_x: list.spread.toml"),
+            "{errors:?}"
+        );
     }
 
     #[test]

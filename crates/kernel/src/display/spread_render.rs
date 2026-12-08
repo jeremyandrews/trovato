@@ -23,7 +23,9 @@ use uuid::Uuid;
 use super::behaviour::Behaviour;
 use super::lens::{LabelPosition, LensConfig, LensField, ResolvedLens};
 use super::listing::{self, Options, Row};
-use super::plan::{Context, DisplayInput, FieldVisibility, ItemData, ItemMeta, Support, TraversalPath};
+use super::plan::{
+    Context, DisplayInput, FieldVisibility, ItemData, ItemMeta, Support, TraversalPath,
+};
 use super::spread::{self, Effective, RowPlan};
 use super::spread_plan::{self, Cell, Column, PagerInput, PlannedRow, SpreadInput, SpreadTree};
 use crate::gather::types::{GatherQuery, GatherResult, PagerKind, RowField, SortDirection};
@@ -125,7 +127,10 @@ fn tokens(text: &str, page: &Page<'_>, escape: &dyn Fn(&str) -> String) -> Strin
     };
     text.replace("{term.label}", &escape(&term("label")))
         .replace("{term.description}", &escape(&term("description")))
-        .replace("{argument}", &escape(page.argument.as_deref().unwrap_or("")))
+        .replace(
+            "{argument}",
+            &escape(page.argument.as_deref().unwrap_or("")),
+        )
         .replace("{total}", &page.result.total.to_string())
 }
 
@@ -188,7 +193,10 @@ async fn lens_rows(
     };
     let mut planned = Vec::new();
     for (rows, lens) in [
-        (lead, first.map(|(_, l)| l.as_str()).unwrap_or(lens.as_str())),
+        (
+            lead,
+            first.map(|(_, l)| l.as_str()).unwrap_or(lens.as_str()),
+        ),
         (rest, lens.as_str()),
     ] {
         if rows.is_empty() {
@@ -528,8 +536,11 @@ pub async fn render(state: &AppState, page: Page<'_>, effective: &Effective) -> 
     };
     let filtered = |text: &Option<String>| {
         text.as_ref().map(|t| {
-            crate::content::FilterPipeline::for_format("filtered_html")
-                .process(&tokens(t, &page, &escape_html))
+            crate::content::FilterPipeline::for_format("filtered_html").process(&tokens(
+                t,
+                &page,
+                &escape_html,
+            ))
         })
     };
     let tokens_theme = state.theme().current_tokens();

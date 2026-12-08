@@ -125,6 +125,7 @@ async fn seed_tutorial_data(app: &'static common::TestApp) {
                             canonical_url: None,
                             routes: Vec::new(),
                             feed: None,
+                            layout: Default::default(),
                         },
                         plugin: "core".to_string(),
                         created: now,

@@ -246,7 +246,11 @@ fn ratio_class(ratio: &str) -> String {
 
 /// The container classes `spread` draws with under `settings`: a finite set,
 /// one per setting value and breakpoint, never an inline style.
-pub fn classes(spread: &Spread, settings: &Map<String, Value>, tokens: &ThemeTokens) -> Vec<String> {
+pub fn classes(
+    spread: &Spread,
+    settings: &Map<String, Value>,
+    tokens: &ThemeTokens,
+) -> Vec<String> {
     let name = spread.name();
     let mut out = vec!["spread".to_string(), format!("spread--{name}")];
     let text = |key: &str| settings.get(key).and_then(Value::as_str).unwrap_or("");
@@ -478,7 +482,10 @@ pub fn plan_spread(input: SpreadInput<'_>) -> SpreadTree {
         None => sections(
             &indices,
             &input.rows,
-            &input.grouping[..input.grouping.len().min(crate::gather::types::MAX_GROUPING_LEVELS)],
+            &input.grouping[..input
+                .grouping
+                .len()
+                .min(crate::gather::types::MAX_GROUPING_LEVELS)],
             0,
             input.heading_level,
             Vec::new(),
@@ -569,8 +576,7 @@ pub fn plan_spread(input: SpreadInput<'_>) -> SpreadTree {
         }
     };
     let summary = (input.wrapper.summary && !empty).then(|| {
-        let from =
-            u64::from(input.pager.page.max(1) - 1) * u64::from(input.pager.per_page) + 1;
+        let from = u64::from(input.pager.page.max(1) - 1) * u64::from(input.pager.per_page) + 1;
         Summary {
             from,
             to: from + total_rows as u64 - 1,
@@ -592,10 +598,13 @@ pub fn plan_spread(input: SpreadInput<'_>) -> SpreadTree {
         classes,
         sections,
         row_count: total_rows,
-        title: input.title.filter(|t| !t.trim().is_empty()).map(|label| Heading {
-            label,
-            level: resolve_heading_level(2, input.heading_level),
-        }),
+        title: input
+            .title
+            .filter(|t| !t.trim().is_empty())
+            .map(|label| Heading {
+                label,
+                level: resolve_heading_level(2, input.heading_level),
+            }),
         header_html: input.header_html.filter(|h| !h.trim().is_empty()),
         footer_html: input.footer_html.filter(|h| !h.trim().is_empty()),
         summary,
@@ -701,14 +710,32 @@ mod tests {
             "aspect_ratio": "16:9",
             "mystery": true,
         });
-        let tree = plan_spread(input(grid, &settings, &tokens, &wrapper, &[], vec![row(0, vec![])]));
-        assert!(tree.classes.contains(&"spread-grid--cols-2".to_string()), "{:?}", tree.classes);
+        let tree = plan_spread(input(
+            grid,
+            &settings,
+            &tokens,
+            &wrapper,
+            &[],
+            vec![row(0, vec![])],
+        ));
+        assert!(
+            tree.classes.contains(&"spread-grid--cols-2".to_string()),
+            "{:?}",
+            tree.classes
+        );
         assert!(tree.classes.contains(&"spread-grid--lg-cols-4".to_string()));
         // `huge` is no gap token: read as the default, never an error.
         assert!(tree.classes.contains(&"spread-grid--gap-md".to_string()));
-        assert!(tree.classes.contains(&"spread-grid--ratio-16-9".to_string()));
+        assert!(
+            tree.classes
+                .contains(&"spread-grid--ratio-16-9".to_string())
+        );
         assert!(!tree.settings.contains_key("mystery"));
-        assert!(tree.classes.iter().all(|c| !c.contains(' ') && !c.contains('"')));
+        assert!(
+            tree.classes
+                .iter()
+                .all(|c| !c.contains(' ') && !c.contains('"'))
+        );
     }
 
     #[test]
@@ -727,13 +754,23 @@ mod tests {
             row(2, vec![1_893_456_000.into(), "banana".into()]),
             row(3, vec![1_874_966_400.into(), "cherry".into()]),
         ];
-        let tree = plan_spread(input(list, &Value::Null, &tokens, &wrapper, &grouping, rows));
+        let tree = plan_spread(input(
+            list,
+            &Value::Null,
+            &tokens,
+            &wrapper,
+            &grouping,
+            rows,
+        ));
         let shape: Vec<(Vec<(String, u8)>, usize)> = tree
             .sections
             .iter()
             .map(|s| {
                 (
-                    s.headings.iter().map(|h| (h.label.clone(), h.level)).collect(),
+                    s.headings
+                        .iter()
+                        .map(|h| (h.label.clone(), h.level))
+                        .collect(),
                     s.rows.len(),
                 )
             })
@@ -762,7 +799,14 @@ mod tests {
             row(1, vec!["b".into()]),
             row(2, vec!["a".into()]),
         ];
-        let tree = plan_spread(input(list, &Value::Null, &tokens, &wrapper, &grouping, rows));
+        let tree = plan_spread(input(
+            list,
+            &Value::Null,
+            &tokens,
+            &wrapper,
+            &grouping,
+            rows,
+        ));
         assert_eq!(tree.sections.len(), 2);
         assert_eq!(tree.sections[0].rows.len(), 2);
         assert!(tree.sections[1].headings.is_empty());
@@ -777,7 +821,14 @@ mod tests {
             ..WrapperConfig::default()
         };
         let rows: Vec<PlannedRow> = (0..10).map(|i| row(i, vec![])).collect();
-        let tree = plan_spread(input(list, &Value::Null, &tokens, &wrapper, &[], rows.clone()));
+        let tree = plan_spread(input(
+            list,
+            &Value::Null,
+            &tokens,
+            &wrapper,
+            &[],
+            rows.clone(),
+        ));
         assert_eq!(
             tree.summary,
             Some(Summary {
@@ -804,25 +855,53 @@ mod tests {
         assert_eq!(tree.pager.more_url.as_deref(), Some("/x"));
         assert!(tree.behaviours.contains(&Behaviour::ShowMore));
 
-        let tree = plan_spread(input(list, &Value::Null, &tokens, &wrapper, &[], Vec::new()));
+        let tree = plan_spread(input(
+            list,
+            &Value::Null,
+            &tokens,
+            &wrapper,
+            &[],
+            Vec::new(),
+        ));
         assert!(tree.empty && !tree.hidden && tree.summary.is_none());
         wrapper.hide_empty = true;
-        let tree = plan_spread(input(list, &Value::Null, &tokens, &wrapper, &[], Vec::new()));
+        let tree = plan_spread(input(
+            list,
+            &Value::Null,
+            &tokens,
+            &wrapper,
+            &[],
+            Vec::new(),
+        ));
         assert!(tree.hidden);
     }
 
     #[test]
     fn group_keys_read_dates_letters_and_nothing() {
         assert_eq!(
-            group_key(&"2026-12-08T10:00:00Z".into(), GroupTransform::Month).unwrap().0,
+            group_key(&"2026-12-08T10:00:00Z".into(), GroupTransform::Month)
+                .unwrap()
+                .0,
             "2026-12"
         );
         assert_eq!(
-            group_key(&"2026-12-08".into(), GroupTransform::Day).unwrap().0,
+            group_key(&"2026-12-08".into(), GroupTransform::Day)
+                .unwrap()
+                .0,
             "2026-12-08"
         );
-        assert_eq!(group_key(&"éclair".into(), GroupTransform::FirstLetter).unwrap().0, "É");
-        assert_eq!(group_key(&"42 things".into(), GroupTransform::FirstLetter).unwrap().0, "#");
+        assert_eq!(
+            group_key(&"éclair".into(), GroupTransform::FirstLetter)
+                .unwrap()
+                .0,
+            "É"
+        );
+        assert_eq!(
+            group_key(&"42 things".into(), GroupTransform::FirstLetter)
+                .unwrap()
+                .0,
+            "#"
+        );
         assert!(group_key(&Value::Null, GroupTransform::None).is_none());
         assert!(group_key(&"".into(), GroupTransform::Year).is_none());
     }
