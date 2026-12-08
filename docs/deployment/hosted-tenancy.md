@@ -274,3 +274,55 @@ polls every 250&nbsp;ms.
 
 There is no admin screen for this yet (a follow-up part); `trovato blog
 create` is the only way today.
+
+## Roles and membership
+
+An account is the network's and signs in on every blog, but what it may do
+on a blog depends on the roles it holds there. Blog roles are ordinary
+Trovato roles (the same roles, permissions and checks a single site uses)
+that belong to one blog. Every blog starts with three:
+
+- `owner`: everything on the blog's content (create, edit and delete any
+  item, publish, revisions, moderation transitions), its categories,
+  comments, redirects, groups and group types, `bypass group access` on the
+  blog, and adding and removing its members. `trovato blog create --owner`
+  makes the owner a member holding it.
+- `author`: create content, edit and delete their own, publish it, and
+  comment.
+- `moderator`: moderate comments.
+
+A blog may add its own roles, and add permissions to any of its roles:
+
+```sh
+trovato blog role add jibnotes editor --permission "edit any content"
+trovato blog member add jibnotes carol --role editor
+trovato blog member add jibnotes dave@example.com --role author --role moderator
+trovato blog member list jibnotes
+```
+
+A role held on one blog grants nothing on another, and a blog's own role is
+invisible to every other blog. No blog role ever holds a network only
+permission: the network's item types, gathers and text formats, plugins,
+access rules, stages, themes and templates, the network's account list, or
+an unfiltered text format. Such a permission is refused when given to a blog
+role and ignored if a row grants it anyway. The network's administrators
+(`users.is_admin`, and roles assigned network wide with `trovato user
+role-add`) keep everything on every blog.
+
+`member add` answers the same whether or not an account of that name or
+address exists, and a blog's member list shows its own members only. Group
+types inside a blog map to its roles by name ([groups](../groups.md)).
+
+## Disabling a blog
+
+```sh
+trovato blog disable jibnotes
+trovato blog enable jibnotes
+```
+
+A disabled blog still resolves (it is not a `404`), but answers `503` "not
+available" on every path to everyone except its own members, who sign in on
+the blog's own host (the sign in form stays reachable) and read its
+content as before. Its feeds, sitemap, search and API answer `503` too. The
+change reaches every server within a poll, with no restart. Enabling the
+blog restores everything.

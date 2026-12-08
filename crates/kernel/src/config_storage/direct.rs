@@ -1284,15 +1284,14 @@ impl DirectConfigStorage {
     /// arrives under the id its file names.
     async fn save_role(&self, role: &crate::models::Role) -> Result<()> {
         let mut tx = self.pool.begin().await?;
-        let old: Option<Uuid> =
-            sqlx::query_scalar(
-                "SELECT id FROM roles WHERE name = $1 AND id <> $2 AND tenant_id IS NULL",
-            )
-                .bind(&role.name)
-                .bind(role.id)
-                .fetch_optional(&mut *tx)
-                .await
-                .context("failed to look up the role by name")?;
+        let old: Option<Uuid> = sqlx::query_scalar(
+            "SELECT id FROM roles WHERE name = $1 AND id <> $2 AND tenant_id IS NULL",
+        )
+        .bind(&role.name)
+        .bind(role.id)
+        .fetch_optional(&mut *tx)
+        .await
+        .context("failed to look up the role by name")?;
         if let Some(old) = old {
             // Free the name for the row being saved.
             sqlx::query("UPDATE roles SET name = '__rekey_' || id::text WHERE id = $1")
@@ -1350,13 +1349,12 @@ impl DirectConfigStorage {
     }
 
     async fn list_roles(&self, _filter: Option<&ConfigFilter>) -> Result<Vec<ConfigEntity>> {
-        let rows: Vec<crate::models::Role> =
-            sqlx::query_as(
-                "SELECT id, name, created FROM roles WHERE tenant_id IS NULL ORDER BY name",
-            )
-                .fetch_all(&self.pool)
-                .await
-                .context("failed to list roles")?;
+        let rows: Vec<crate::models::Role> = sqlx::query_as(
+            "SELECT id, name, created FROM roles WHERE tenant_id IS NULL ORDER BY name",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .context("failed to list roles")?;
         Ok(rows.into_iter().map(ConfigEntity::Role).collect())
     }
 

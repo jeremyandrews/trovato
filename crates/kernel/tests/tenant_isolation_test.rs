@@ -6665,8 +6665,12 @@ use trovato_kernel::services::blog_roles;
 /// test ends (its memberships and assignments go with it).
 async fn account(app: &TestApp, tag: &str) -> trovato_kernel::models::User {
     let name = format!("bg4i_{tag}_{}", &Uuid::now_v7().simple().to_string()[20..]);
-    app.create_test_user(&name, PASSWORD, &format!("{name}@tenant-isolation-test.invalid"))
-        .await;
+    app.create_test_user(
+        &name,
+        PASSWORD,
+        &format!("{name}@tenant-isolation-test.invalid"),
+    )
+    .await;
     let user = trovato_kernel::models::User::find_by_name(&app.db, &name)
         .await
         .expect("load the account")
@@ -6692,7 +6696,12 @@ async fn machine_name_of(app: &TestApp, tenant: Uuid) -> String {
 
 /// `user` added to the blog `tenant` holding `roles`, through the service
 /// the CLI uses, with this server's permission cache cleared after.
-async fn member_of(app: &TestApp, tenant: Uuid, user: &trovato_kernel::models::User, roles: &[&str]) {
+async fn member_of(
+    app: &TestApp,
+    tenant: Uuid,
+    user: &trovato_kernel::models::User,
+    roles: &[&str],
+) {
     let machine = machine_name_of(app, tenant).await;
     blog_roles::add_member(&app.db, &machine, &user.name, roles)
         .await
@@ -6771,31 +6780,61 @@ fn a_blog_role_grants_on_its_own_blog_and_nowhere_else() {
         let owner_b = context_on(app, Some(tenant_b), &owner).await;
         let owner_site = context_on(app, None, &owner).await;
         for (what, held) in [
-            ("owner edits A's item on A", may(app, tenant_a, a_item, "edit", &owner_a).await),
-            ("owner deletes A's item on A", may(app, tenant_a, a_item, "delete", &owner_a).await),
+            (
+                "owner edits A's item on A",
+                may(app, tenant_a, a_item, "edit", &owner_a).await,
+            ),
+            (
+                "owner deletes A's item on A",
+                may(app, tenant_a, a_item, "delete", &owner_a).await,
+            ),
             ("owner moderates on A", owner_a.can("administer comments")),
-            ("owner manages A's members", owner_a.can("administer blog members")),
-            ("owner bypasses group rules on A", owner_a.can("bypass group access")),
+            (
+                "owner manages A's members",
+                owner_a.can("administer blog members"),
+            ),
+            (
+                "owner bypasses group rules on A",
+                owner_a.can("bypass group access"),
+            ),
         ] {
             if !held {
                 failures.push(format!("not held: {what}"));
             }
         }
         for (what, held) in [
-            ("owner of A edits B's item", may(app, tenant_b, b_item, "edit", &owner_b).await),
-            ("owner of A deletes B's item", may(app, tenant_b, b_item, "delete", &owner_b).await),
+            (
+                "owner of A edits B's item",
+                may(app, tenant_b, b_item, "edit", &owner_b).await,
+            ),
+            (
+                "owner of A deletes B's item",
+                may(app, tenant_b, b_item, "delete", &owner_b).await,
+            ),
             ("owner of A moderates B", owner_b.can("administer comments")),
-            ("owner of A manages B's members", owner_b.can("administer blog members")),
-            ("owner of A bypasses group rules on B", owner_b.can("bypass group access")),
-            ("owner of A edits any content outside a blog", owner_site.can("edit any content")),
-            ("owner of A moderates outside a blog", owner_site.can("administer comments")),
+            (
+                "owner of A manages B's members",
+                owner_b.can("administer blog members"),
+            ),
+            (
+                "owner of A bypasses group rules on B",
+                owner_b.can("bypass group access"),
+            ),
+            (
+                "owner of A edits any content outside a blog",
+                owner_site.can("edit any content"),
+            ),
+            (
+                "owner of A moderates outside a blog",
+                owner_site.can("administer comments"),
+            ),
         ] {
             if held {
                 failures.push(format!("held: {what}"));
             }
         }
-        if owner_b.roles.iter().any(|r| r == blog_roles::OWNER) {
-            failures.push(format!("A's owner role read on B: {:?}", owner_b.roles));
+        if owner_b.roles().iter().any(|r| r == blog_roles::OWNER) {
+            failures.push(format!("A's owner role read on B: {:?}", owner_b.roles()));
         }
 
         let author_a = context_on(app, Some(tenant_a), &author).await;
@@ -6822,19 +6861,51 @@ fn a_blog_role_grants_on_its_own_blog_and_nowhere_else() {
         // edit form and the comment queue there, and neither on B.
         let on_a = login_as(app, &host_a, &owner.name).await;
         let on_b = login_as(app, &host_b, &owner.name).await;
-        let (status, _) = send(app, &host_a, &on_a, Method::GET, &format!("/item/{a_item}/edit"), None).await;
+        let (status, _) = send(
+            app,
+            &host_a,
+            &on_a,
+            Method::GET,
+            &format!("/item/{a_item}/edit"),
+            None,
+        )
+        .await;
         if status != StatusCode::OK {
             failures.push(format!("owner's edit form on A answered {status}"));
         }
-        let (status, body) = send(app, &host_b, &on_b, Method::GET, &format!("/item/{b_item}/edit"), None).await;
+        let (status, body) = send(
+            app,
+            &host_b,
+            &on_b,
+            Method::GET,
+            &format!("/item/{b_item}/edit"),
+            None,
+        )
+        .await;
         if status == StatusCode::OK || body.contains("bg4i B item") {
             failures.push(format!("A's owner opened B's edit form: {status}"));
         }
-        let (status, _) = send(app, &host_a, &on_a, Method::GET, "/admin/content/comments", None).await;
+        let (status, _) = send(
+            app,
+            &host_a,
+            &on_a,
+            Method::GET,
+            "/admin/content/comments",
+            None,
+        )
+        .await;
         if status != StatusCode::OK {
             failures.push(format!("owner's comment queue on A answered {status}"));
         }
-        let (status, _) = send(app, &host_b, &on_b, Method::GET, "/admin/content/comments", None).await;
+        let (status, _) = send(
+            app,
+            &host_b,
+            &on_b,
+            Method::GET,
+            "/admin/content/comments",
+            None,
+        )
+        .await;
         if status == StatusCode::OK {
             failures.push("A's owner opened B's comment queue".into());
         }
@@ -6882,17 +6953,22 @@ fn a_blogs_own_role_is_its_own_and_never_a_network_role() {
         if !may(app, tenant_a, a_item, "edit", &on_a).await {
             failures.push("A's editor cannot edit on A".to_string());
         }
-        if !on_a.roles.iter().any(|r| r == "editor") {
-            failures.push(format!("the editor role is not read on A: {:?}", on_a.roles));
+        if !on_a.roles().iter().any(|r| r == "editor") {
+            failures.push(format!(
+                "the editor role is not read on A: {:?}",
+                on_a.roles()
+            ));
         }
         if may(app, tenant_b, b_item, "edit", &on_b).await {
             failures.push("A's editor edits B's item".into());
         }
-        if on_b.roles.iter().any(|r| r == "editor") {
-            failures.push(format!("A's editor role read on B: {:?}", on_b.roles));
+        if on_b.roles().iter().any(|r| r == "editor") {
+            failures.push(format!("A's editor role read on B: {:?}", on_b.roles()));
         }
         // Invisible to B: not listed there, and not assignable there.
-        let b_roles = blog_roles::list_roles(&app.db, tenant_b).await.expect("B's roles");
+        let b_roles = blog_roles::list_roles(&app.db, tenant_b)
+            .await
+            .expect("B's roles");
         if b_roles.iter().any(|r| r == "editor") {
             failures.push(format!("B lists A's role: {b_roles:?}"));
         }
@@ -6903,7 +6979,9 @@ fn a_blogs_own_role_is_its_own_and_never_a_network_role() {
             failures.push("B assigned A's editor role".into());
         }
         // Not a network role either.
-        let network = trovato_kernel::models::Role::list(&app.db).await.expect("network roles");
+        let network = trovato_kernel::models::Role::list(&app.db)
+            .await
+            .expect("network roles");
         if network.iter().any(|r| r.id == role) {
             failures.push("A's role is listed among the network's".into());
         }
@@ -6914,13 +6992,15 @@ fn a_blogs_own_role_is_its_own_and_never_a_network_role() {
         {
             failures.push("A's role was assigned network wide".into());
         }
-        if sqlx::query("INSERT INTO user_tenant_role (user_id, tenant_id, role_id) VALUES ($1, $2, $3)")
-            .bind(editor.id)
-            .bind(tenant_b)
-            .bind(role)
-            .execute(&app.db)
-            .await
-            .is_ok()
+        if sqlx::query(
+            "INSERT INTO user_tenant_role (user_id, tenant_id, role_id) VALUES ($1, $2, $3)",
+        )
+        .bind(editor.id)
+        .bind(tenant_b)
+        .bind(role)
+        .execute(&app.db)
+        .await
+        .is_ok()
         {
             failures.push("A's role was assigned on B".into());
         }
@@ -6964,9 +7044,10 @@ fn a_blogs_own_role_is_its_own_and_never_a_network_role() {
     });
 }
 
-/// A group type on A whose outsider role maps to the site role `author`
+/// A group type on A whose insider role maps to the site role `author`
 /// admits A's authors (an author of A, read on A) and not B's (an author of
-/// B, read on A); A's owner bypasses group rules on A and not on B.
+/// B, read on A, a member of the same group); A's owner bypasses group rules
+/// on A and not on B.
 #[test]
 fn group_roles_and_bypass_read_the_viewers_roles_on_the_current_blog() {
     run_test(async {
@@ -6983,23 +7064,24 @@ fn group_roles_and_bypass_read_the_viewers_roles_on_the_current_blog() {
         member_of(app, tenant_a, &a_author, &[blog_roles::AUTHOR]).await;
         member_of(app, tenant_b, &b_author, &[blog_roles::AUTHOR]).await;
 
-        // A private type on each blog; A's lets the blog's authors see.
+        // A private type on each blog; A's lets the members who are the
+        // blog's authors see.
         let groups = app.state.groups();
-        let mut on_a = group_type_named(&name, GroupVisibility::Private);
-        on_a.roles = vec![GroupRole {
+        let mut a_type = group_type_named(&name, GroupVisibility::Private);
+        a_type.roles = vec![GroupRole {
             name: "reader".into(),
             label: "reader".into(),
-            scope: RoleScope::Outsider,
+            scope: RoleScope::Insider,
             site_roles: vec![blog_roles::AUTHOR.to_string()],
             admin: false,
             permissions: vec!["view group".into(), "view content".into()],
         }];
-        tenant_scope::scope(scope_of(tenant_a), groups.save_type(&on_a))
+        tenant_scope::scope(scope_of(tenant_a), groups.save_type(&a_type))
             .await
             .expect("A's type");
-        let mut on_b = group_type_named(&name, GroupVisibility::Private);
-        on_b.roles.clear();
-        tenant_scope::scope(scope_of(tenant_b), groups.save_type(&on_b))
+        let mut b_type = group_type_named(&name, GroupVisibility::Private);
+        b_type.roles.clear();
+        tenant_scope::scope(scope_of(tenant_b), groups.save_type(&b_type))
             .await
             .expect("B's type");
         let group_a = group_on(app, tenant_a, &name, "bg4i group A").await;
@@ -7016,6 +7098,17 @@ fn group_roles_and_bypass_read_the_viewers_roles_on_the_current_blog() {
         tenant_scope::scope(scope_of(tenant_b), groups.add_content(group_b, item_b))
             .await
             .expect("B's item in B's group");
+
+        // Both authors are members of A's group: only the one who is an
+        // author on A holds the insider role that lets them see.
+        for user in [&a_author, &b_author] {
+            tenant_scope::scope(
+                scope_of(tenant_a),
+                groups.add_member(group_a, user.id, MemberState::Active),
+            )
+            .await
+            .expect("join A's group");
+        }
 
         let mut failures = Vec::new();
         let a_author_on_a = context_on(app, Some(tenant_a), &a_author).await;
@@ -7065,7 +7158,9 @@ fn membership_never_reveals_the_networks_accounts() {
         for round in 0..5 {
             let someone = account(app, &format!("known{round}")).await;
             let start = std::time::Instant::now();
-            let a = blog_roles::add_member(&app.db, &machine_a, &someone.name, &[blog_roles::AUTHOR]).await;
+            let a =
+                blog_roles::add_member(&app.db, &machine_a, &someone.name, &[blog_roles::AUTHOR])
+                    .await;
             known.push(start.elapsed());
             let start = std::time::Instant::now();
             let b = blog_roles::add_member(
@@ -7085,17 +7180,27 @@ fn membership_never_reveals_the_networks_accounts() {
         let (k, u) = (known[2], unknown[2]);
         let slack = std::time::Duration::from_millis(50);
         if k > u * 3 + slack || u > k * 3 + slack {
-            failures.push(format!("median add took {k:?} for a known name, {u:?} for an unknown one"));
+            failures.push(format!(
+                "median add took {k:?} for a known name, {u:?} for an unknown one"
+            ));
         }
 
         // A's members are A's: never B's member, never a stranger.
-        let members = blog_roles::list_members(&app.db, tenant_a).await.expect("A's members");
+        let members = blog_roles::list_members(&app.db, tenant_a)
+            .await
+            .expect("A's members");
         for (who, user) in [("B's member", &b_member), ("a stranger", &stranger)] {
-            if members.iter().any(|m| m.user_id == user.id || m.mail == user.mail) {
+            if members
+                .iter()
+                .any(|m| m.user_id == user.id || m.mail == user.mail)
+            {
                 failures.push(format!("A lists {who}"));
             }
         }
-        if !members.iter().any(|m| m.user_id == owner.id && m.roles == vec![blog_roles::OWNER.to_string()]) {
+        if !members
+            .iter()
+            .any(|m| m.user_id == owner.id && m.roles == vec![blog_roles::OWNER.to_string()])
+        {
             failures.push(format!("A's owner is not listed as its owner: {members:?}"));
         }
 
@@ -7125,7 +7230,10 @@ fn membership_never_reveals_the_networks_accounts() {
             format!("/user/{}", stranger.id),
         ] {
             let (status, body) = send(app, &host_a, &cookies, Method::GET, &path, None).await;
-            if status == StatusCode::OK || body.contains(&stranger.mail) || body.contains(&stranger.name) {
+            if status == StatusCode::OK
+                || body.contains(&stranger.mail)
+                || body.contains(&stranger.name)
+            {
                 failures.push(format!("A's owner read {path}: {status}"));
             }
         }
@@ -7161,7 +7269,11 @@ fn a_disabled_blog_answers_503_to_all_but_its_members() {
             let _ = blog_roles::set_enabled(&reenable.0, &reenable.1, true).await;
         });
 
-        assert!(blog_roles::set_enabled(&app.db, &machine_b, false).await.expect("disable B"));
+        assert!(
+            blog_roles::set_enabled(&app.db, &machine_b, false)
+                .await
+                .expect("disable B")
+        );
         app.state
             .tenant_domains()
             .reload_from_db(&app.db)
@@ -7185,7 +7297,10 @@ fn a_disabled_blog_answers_503_to_all_but_its_members() {
         ];
         let mut failures = Vec::new();
         for path in &paths {
-            for (who, cookies) in [("anonymous", ""), ("a non member", stranger_cookies.as_str())] {
+            for (who, cookies) in [
+                ("anonymous", ""),
+                ("a non member", stranger_cookies.as_str()),
+            ] {
                 let response = app
                     .request_with_cookies(
                         Request::get(path.as_str())
@@ -7208,12 +7323,28 @@ fn a_disabled_blog_answers_503_to_all_but_its_members() {
 
         // B's owner signs in on B's own host and reads B's content.
         let owner_cookies = login_as(app, &host_b, &owner.name).await;
-        let (status, body) = send(app, &host_b, &owner_cookies, Method::GET, &format!("/item/{item_b}"), None).await;
+        let (status, body) = send(
+            app,
+            &host_b,
+            &owner_cookies,
+            Method::GET,
+            &format!("/item/{item_b}"),
+            None,
+        )
+        .await;
         if status != StatusCode::OK || !body.contains("bg4i disabled B") {
             failures.push(format!("B's owner could not read B's item: {status}"));
         }
         // A and the network host are untouched.
-        let (status, _) = send(app, &host_a, "", Method::GET, &format!("/item/{item_a}"), None).await;
+        let (status, _) = send(
+            app,
+            &host_a,
+            "",
+            Method::GET,
+            &format!("/item/{item_a}"),
+            None,
+        )
+        .await;
         if status != StatusCode::OK {
             failures.push(format!("A answered {status} while B was disabled"));
         }
@@ -7223,15 +7354,29 @@ fn a_disabled_blog_answers_503_to_all_but_its_members() {
         }
 
         // Enabled again: everything is back for everyone.
-        assert!(blog_roles::set_enabled(&app.db, &machine_b, true).await.expect("enable B"));
+        assert!(
+            blog_roles::set_enabled(&app.db, &machine_b, true)
+                .await
+                .expect("enable B")
+        );
         app.state
             .tenant_domains()
             .reload_from_db(&app.db)
             .await
             .expect("reload the domain map");
-        let (status, body) = send(app, &host_b, "", Method::GET, &format!("/item/{item_b}"), None).await;
+        let (status, body) = send(
+            app,
+            &host_b,
+            "",
+            Method::GET,
+            &format!("/item/{item_b}"),
+            None,
+        )
+        .await;
         if status != StatusCode::OK || !body.contains("bg4i disabled B") {
-            failures.push(format!("re-enabled B answered {status} to an anonymous visitor"));
+            failures.push(format!(
+                "re-enabled B answered {status} to an anonymous visitor"
+            ));
         }
         let (status, _) = send(app, &host_b, &stranger_cookies, Method::GET, "/", None).await;
         if status == StatusCode::SERVICE_UNAVAILABLE {

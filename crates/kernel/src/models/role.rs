@@ -250,10 +250,13 @@ pub const BLOG_USABLE_FORMAT_PERMISSIONS: &[&str] = &[
 
 /// Whether `permission` is one no blog role holds
 /// ([`NETWORK_ONLY_PERMISSIONS`], or a `use ...` permission outside
-/// [`BLOG_USABLE_FORMAT_PERMISSIONS`]).
+/// [`BLOG_USABLE_FORMAT_PERMISSIONS`] that is not one of the editorial
+/// workflow's transitions, which act on the blog's own content).
 pub fn is_network_only(permission: &str) -> bool {
     NETWORK_ONLY_PERMISSIONS.contains(&permission)
-        || (permission.starts_with("use ") && !BLOG_USABLE_FORMAT_PERMISSIONS.contains(&permission))
+        || (permission.starts_with("use ")
+            && !permission.starts_with("use editorial transition ")
+            && !BLOG_USABLE_FORMAT_PERMISSIONS.contains(&permission))
 }
 
 /// A user's assignments on one blog: the names of the roles assigned there
@@ -329,10 +332,10 @@ impl Role {
         let role = sqlx::query_as::<_, Role>(
             "SELECT id, name, created FROM roles WHERE id = $1 AND tenant_id IS NULL",
         )
-            .bind(id)
-            .fetch_optional(pool)
-            .await
-            .context("failed to fetch role by id")?;
+        .bind(id)
+        .fetch_optional(pool)
+        .await
+        .context("failed to fetch role by id")?;
 
         Ok(role)
     }
@@ -342,10 +345,10 @@ impl Role {
         let role = sqlx::query_as::<_, Role>(
             "SELECT id, name, created FROM roles WHERE name = $1 AND tenant_id IS NULL",
         )
-            .bind(name)
-            .fetch_optional(pool)
-            .await
-            .context("failed to fetch role by name")?;
+        .bind(name)
+        .fetch_optional(pool)
+        .await
+        .context("failed to fetch role by name")?;
 
         Ok(role)
     }
@@ -355,9 +358,9 @@ impl Role {
         let roles = sqlx::query_as::<_, Role>(
             "SELECT id, name, created FROM roles WHERE tenant_id IS NULL ORDER BY name",
         )
-            .fetch_all(pool)
-            .await
-            .context("failed to list roles")?;
+        .fetch_all(pool)
+        .await
+        .context("failed to list roles")?;
 
         Ok(roles)
     }
@@ -383,13 +386,14 @@ impl Role {
         id: Uuid,
         name: &str,
     ) -> Result<Option<Self>> {
-        let result =
-            sqlx::query_as::<_, Role>("UPDATE roles SET name = $1 WHERE id = $2 AND tenant_id IS NULL RETURNING *")
-                .bind(name)
-                .bind(id)
-                .fetch_optional(pool)
-                .await
-                .context("failed to update role")?;
+        let result = sqlx::query_as::<_, Role>(
+            "UPDATE roles SET name = $1 WHERE id = $2 AND tenant_id IS NULL RETURNING *",
+        )
+        .bind(name)
+        .bind(id)
+        .fetch_optional(pool)
+        .await
+        .context("failed to update role")?;
 
         Ok(result)
     }
