@@ -826,7 +826,12 @@ these paths and differences:
   `format` beside `spread` (`spread::format_for`), so the previous release
   draws the same gather in its old format. `format: "unformatted"` reads as
   `list`; the builder saves a posted "Unformatted" as `list` with style
-  `plain`.
+  `plain`. The builder stores a spread only once one, or one of its
+  settings, is chosen there, so saving a gather that has only a `format`
+  keeps it (and a blog list's theme shape). The new parts are read
+  tolerantly: an unknown key is ignored and an unknown value is read as its
+  default with a warning, so a display a later release writes never makes
+  a gather unreadable after a rollback.
 - **`exposed_sorts` and `offset` are on the display**, not the definition the
   section names: both are about what a page shows, the definition is shared
   by the JSON API, feeds and plugins, and the display already travels with
@@ -851,7 +856,9 @@ these paths and differences:
   orders groups by their first row in the gather's order, which is the
   newest row when the gather sorts newest first; `order: "key"` sorts by the
   key. Month and day keys read `2026-12` and `2026-12-08`. Headings are
-  relative: the first level sits one below the wrapper's title.
+  relative: the title sits one below the place the spread is drawn (an
+  `h2` under a page's `h1`), the first group level one below the title,
+  and each row's own heading one below the deepest group.
 - **The wrapper** is `templates/gather/spread.html`: title (with tokens),
   description, exposed form (its "Clear" link is the reset), header,
   summary, the spread or the empty text, the pager and the footer. Header
@@ -860,7 +867,10 @@ these paths and differences:
   draws every fetched row, hides those after the first N with
   `data-more`, and the `show_more` behaviour reveals them and focuses the
   first; without JavaScript every row shows. `load_more` appends the next
-  page's rows into the same list or table.
+  page's rows into the same list or table. `hide_empty` never hides a
+  wrapper holding an exposed form, so a visitor who filtered down to
+  nothing can widen the filter. A visitor's chosen sort comes first and the
+  gather's own sorts follow as tie-breakers, so pages do not repeat rows.
 - **The table** takes its default sort from the gather's first sort; it has
   no separate `default_sort` setting. Its caption is always present: the
   `caption` setting, else the title, else the gather's label, visually
@@ -879,7 +889,10 @@ these paths and differences:
   and `offset` from its own config (`models::tile::gather_tile_layout`) and
   draws through a spread when its gather stores one or the tile names one; a
   gather with only a `format` keeps the tile's list of linked titles, because
-  a `table` chosen for a gather's own page is no sidebar. Both run their
+  a `table` chosen for a gather's own page is no sidebar, and a tile with no
+  rows and no empty text draws nothing under its title. Each drawing of a
+  gather has its own rows id, so a tile and the gather's page do not share
+  one. Both run their
   gather with their row count as the page size, so only the rows shown are
   fetched (`routes::helpers::resolve_gather_reference`). A page builder
   reference gives its template `html` beside `rows`; it attaches no scripts,
@@ -891,8 +904,12 @@ these paths and differences:
 - **Cost.** A grid of 5 or 20 posts through `card`, and a table of 5 or 20,
   run the same statements the same number of times with no plugin calls
   (`performance_test`, `a_grid_and_a_table_cost_the_same_at_5_and_20_rows`).
-- **Not yet:** the exposed form placed in a tile, and the result summary as a
-  live region updated when `load_more` appends rows.
+- **Not yet:** the exposed form placed in a tile; the result summary as a
+  live region updated when `load_more` appends rows; behaviours attached to
+  rows `load_more` appends (a trimmed text's toggle in a new row); the row
+  lenses' behaviours in a page builder reference; checking `exposed_sorts`
+  fields against the gather and field access when saved (a visitor's choice
+  is already limited to the list).
 
 ---
 

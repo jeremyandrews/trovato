@@ -443,7 +443,7 @@ fn a_table_spread_links_its_sortable_headings() {
 }
 
 /// A list grouped by the year of a date field draws one heading a year, in
-/// the rows' order, at the level under the gather's title.
+/// the rows' order, one level under the gather's `h2` title.
 #[test]
 fn a_list_grouped_by_year_heads_each_year() {
     run_test(async {
@@ -474,15 +474,15 @@ fn a_list_grouped_by_year_heads_each_year() {
         let html = get(app, &format!("/gather/{query_id}")).await;
         let drawn = wrapper(&html, &query_id);
         let y2024 = drawn
-            .find(">2024</h2>")
+            .find(">2024</h3>")
             .unwrap_or_else(|| panic!("a 2024 heading:\n{drawn}"));
         let y2025 = drawn
-            .find(">2025</h2>")
+            .find(">2025</h3>")
             .unwrap_or_else(|| panic!("a 2025 heading:\n{drawn}"));
         let two = drawn.find(&format!("Year conf {marker} 2")).unwrap();
         let three = drawn.find(&format!("Year conf {marker} 3")).unwrap();
         assert!(y2024 < two && two < y2025 && y2025 < three, "{drawn}");
-        assert_eq!(drawn.matches(">2024</h2>").count(), 1, "one heading a year");
+        assert_eq!(drawn.matches(">2024</h3>").count(), 1, "one heading a year");
     });
 }
 

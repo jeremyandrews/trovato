@@ -1011,14 +1011,6 @@ async fn save_submit(
     }
 }
 
-/// The display a save submits, laid over the stored one: each top-level key the
-/// submitted JSON object carries replaces the stored key, and every key it
-/// leaves out keeps its stored value.
-///
-/// So a form that edits some of a display's keys (the gather builder edits
-/// format, page size, empty text, canonical URL, pager and feed settings) cannot
-/// erase the others (routes, a feed it never showed, header and footer) by not
-/// knowing them. A key sent as `null` is cleared.
 /// "Unformatted", which an older builder offered and no release could
 /// save, posted without a spread: the `list` spread with style `plain`
 /// (`docs/design/display.md`, section 4). `format` itself already reads it
@@ -1041,6 +1033,14 @@ fn unformatted_as_plain_list(submitted_json: &str, display: &mut QueryDisplay) {
     }
 }
 
+/// The display a save submits, laid over the stored one: each top-level key the
+/// submitted JSON object carries replaces the stored key, and every key it
+/// leaves out keeps its stored value.
+///
+/// So a form that edits some of a display's keys (the gather builder edits
+/// format, page size, empty text, canonical URL, pager and feed settings) cannot
+/// erase the others (routes, a feed it never showed, header and footer) by not
+/// knowing them. A key sent as `null` is cleared.
 fn display_over_stored(
     stored: &QueryDisplay,
     submitted_json: &str,

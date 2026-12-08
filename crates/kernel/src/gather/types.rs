@@ -988,30 +988,64 @@ pub struct QueryDisplay {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct DisplayLayout {
     /// The spread and its settings.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "lenient",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub spread: Option<SpreadChoice>,
 
     /// How each row is drawn: through a lens, or as fields through looks.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "lenient",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub row: Option<RowChoice>,
 
     /// The kernel wrapper drawn around every spread.
-    #[serde(default, skip_serializing_if = "WrapperConfig::is_default")]
+    #[serde(
+        default,
+        deserialize_with = "lenient",
+        skip_serializing_if = "WrapperConfig::is_default"
+    )]
     pub wrapper: WrapperConfig,
 
     /// The sorts a visitor may choose with `?sort=` and `?order=`, an
     /// allowlist: anything else is the gather's own sort.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        default,
+        deserialize_with = "lenient",
+        skip_serializing_if = "Vec::is_empty"
+    )]
     pub exposed_sorts: Vec<ExposedSort>,
 
     /// Rows skipped before the first one shown: another spread on the page
     /// already shows them.
-    #[serde(default, skip_serializing_if = "is_zero")]
+    #[serde(default, deserialize_with = "lenient", skip_serializing_if = "is_zero")]
     pub offset: u32,
 }
 
 fn is_zero(n: &u32) -> bool {
     *n == 0
+}
+
+/// A stored display part read leniently: the value, or its default with a
+/// warning when it is not one this release knows (a key or value a later
+/// release added, read after a rollback). The new display parts never make
+/// a gather unreadable, because one gather that fails to parse stops the
+/// rest loading (expand then contract,
+/// `docs/design/upgrades-and-probes.md`, section 3).
+fn lenient<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::de::DeserializeOwned + Default,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value(value).unwrap_or_else(|e| {
+        tracing::warn!(error = %e, "a gather display part is not one this release reads; its default is used");
+        T::default()
+    }))
 }
 
 /// A spread by name with its settings, as stored. The settings are read
@@ -1032,7 +1066,6 @@ pub struct SpreadChoice {
 /// row a list of values through looks). Exactly one of `lens` and
 /// `fields`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct RowChoice {
     /// The lens every row is drawn through.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1047,7 +1080,6 @@ pub struct RowChoice {
 
 /// The first rows of a lens spread, drawn through another lens.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct FirstRows {
     /// How many rows.
     pub count: u32,
@@ -1058,7 +1090,6 @@ pub struct FirstRows {
 /// One value of a `fields` row: a result key, its look and settings, and
 /// its label.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct RowField {
     /// The row key (a projected field's result key, or a kernel column).
     pub field: String,
@@ -1078,7 +1109,6 @@ pub struct RowField {
 /// section 4, "The kernel wrapper"). Header, footer and empty text are the
 /// display's own `header`, `footer` and `empty_text`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct WrapperConfig {
     /// The heading over the spread, with tokens (`{term.label}`,
     /// `{term.description}`, `{argument}`, `{total}`); none is the term a
@@ -1096,7 +1126,11 @@ pub struct WrapperConfig {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub hide_empty: bool,
     /// The pager; none is read from `pager` (`enabled`, `style`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "lenient",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub pager: Option<PagerKind>,
     /// How many rows `show_more` shows before its button.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1115,20 +1149,19 @@ pub const MAX_GROUPING_LEVELS: usize = 3;
 
 /// One level of grouping: rows with the same key share a heading.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct GroupingLevel {
     /// The row key grouped by (`created`, a projected field's result key,
     /// `fields.<name>`).
     pub field: String,
     /// What of the value is the key.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient")]
     pub transform: GroupTransform,
     /// The heading level, relative to where the spread is drawn: 2 is one
     /// level below it.
     #[serde(default = "default_group_heading")]
     pub heading_level: u8,
     /// How groups are ordered.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient")]
     pub order: GroupOrder,
     /// The most groups drawn; the rows of the rest follow under no heading.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1215,7 +1248,6 @@ impl PagerKind {
 
 /// One sort a visitor may choose (`?sort=<field>&order=asc|desc`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct ExposedSort {
     /// The field sorted by, as a gather sort names it (`title`, `created`,
     /// `fields.<name>`).
@@ -1223,7 +1255,11 @@ pub struct ExposedSort {
     /// Its label in the "Sort by" choice.
     pub label: String,
     /// The directions allowed; empty allows both.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        default,
+        deserialize_with = "lenient",
+        skip_serializing_if = "Vec::is_empty"
+    )]
     pub directions: Vec<SortDirection>,
 }
 
@@ -2528,5 +2564,34 @@ mod tests {
             serde_json::from_value(serde_json::json!({"enabled": true, "style": "infinite"}))
                 .unwrap();
         assert_eq!(PagerKind::from_config(&config), PagerKind::LoadMore);
+    }
+
+    /// A display written by a later release, with keys and values this one
+    /// does not know, still reads: unknown keys are ignored and unknown
+    /// values fall back to their defaults, so a rollback never loses a
+    /// gather.
+    #[test]
+    fn a_later_releases_display_parts_still_read() {
+        let display: QueryDisplay = serde_json::from_value(serde_json::json!({
+            "format": "list",
+            "spread": { "name": "carousel", "settings": { "loop": true }, "later": 1 },
+            "row": { "lens": "card", "later_key": 1 },
+            "wrapper": {
+                "pager": "infinite_scroll",
+                "live_summary": true,
+                "grouping": [{ "field": "created", "transform": "week", "order": "newest" }]
+            },
+            "exposed_sorts": [{ "field": "title", "label": "Title", "directions": ["sideways"] }],
+            "offset": "three"
+        }))
+        .unwrap();
+        let layout = &display.layout;
+        assert_eq!(layout.spread.as_ref().unwrap().name, "carousel");
+        assert_eq!(layout.row.as_ref().unwrap().lens.as_deref(), Some("card"));
+        assert_eq!(layout.wrapper.pager, None);
+        assert_eq!(layout.wrapper.grouping[0].transform, GroupTransform::None);
+        assert_eq!(layout.wrapper.grouping[0].order, GroupOrder::Rows);
+        assert!(layout.exposed_sorts[0].directions.is_empty());
+        assert_eq!(layout.offset, 0);
     }
 }

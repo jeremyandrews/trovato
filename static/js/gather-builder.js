@@ -254,12 +254,11 @@
                 // Routes, header and footer, and anything newer: not edited
                 // here, kept as stored (B58), so the preview shows them too.
                 carryUnedited(parsed, display);
-                // A gather saved before spreads is read as the spread its
-                // format names (docs/design/display.md, section 4), and saved
-                // with it; a custom template keeps its format untouched.
-                if (!display.spread && SPREAD_OF_FORMAT[display.format]) {
-                    display.spread = { name: SPREAD_OF_FORMAT[display.format], settings: {} };
-                }
+                // A gather saved before spreads keeps only its format until
+                // a spread or one of its settings is chosen here: the format
+                // is read as a spread when drawn (docs/design/display.md,
+                // section 4), and a list of items read that way keeps the
+                // theme's post_list shape, which a stored spread replaces.
             }
         } catch (e) {
             // Keep defaults on parse error
@@ -271,7 +270,10 @@
      * so the UI matches whatever was persisted in the hidden input.
      */
     function syncDisplayFieldsFromState() {
-        if (displaySpreadSelect && display.spread) displaySpreadSelect.value = display.spread.name;
+        if (displaySpreadSelect) {
+            displaySpreadSelect.value = display.spread ? display.spread.name
+                : (SPREAD_OF_FORMAT[display.format] || 'table');
+        }
         if (displayRowSelect) {
             displayRowSelect.value = !display.row ? ''
                 : (display.row.fields ? 'fields' : (display.row.lens ? 'lens:' + display.row.lens : ''));
@@ -1155,6 +1157,19 @@
                 syncToHiddenInputs();
             });
         }
+        // Editing a spread's settings chooses that spread: its settings are
+        // saved only with it.
+        document.querySelectorAll('[data-spread-settings]').forEach(function (box) {
+            var choose = function () {
+                if (display.spread || !displaySpreadSelect) return;
+                var name = displaySpreadSelect.value;
+                display.spread = { name: name, settings: {} };
+                display.format = FORMAT_OF_SPREAD[name] || 'list';
+                syncToHiddenInputs();
+            };
+            box.addEventListener('input', choose);
+            box.addEventListener('change', choose);
+        });
         if (displayRowSelect) {
             displayRowSelect.addEventListener('change', function () {
                 var value = displayRowSelect.value;

@@ -1,7 +1,9 @@
 // Kernel behaviour `show_more` (docs/design/display.md, section 2): a
 // trimmed text marked [data-behaviour="show_more"] shows its full version in
 // place. Without this module the trimmed text is what is shown.
-for (const box of document.querySelectorAll('[data-behaviour="show_more"]')) {
+// The spread pager below carries the same behaviour name, so only a box
+// that is itself a trimmed text is bound here, never a spread holding one.
+for (const box of document.querySelectorAll('.look-trimmed[data-behaviour="show_more"]')) {
   const short = box.querySelector(".look-trimmed__short");
   const full = box.querySelector(".look-trimmed__full");
   const button = box.querySelector(".look-trimmed__toggle");

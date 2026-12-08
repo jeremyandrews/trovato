@@ -104,6 +104,9 @@ pub struct SpreadInput<'a> {
     pub tokens: &'a ThemeTokens,
     /// The gather's id.
     pub gather: &'a str,
+    /// What tells this drawing apart from the same gather drawn elsewhere
+    /// on the page; none for the gather's own page.
+    pub instance: Option<&'a str>,
     /// The rows, in order.
     pub rows: Vec<PlannedRow>,
     /// Whether the rows are `fields` rows.
@@ -462,12 +465,21 @@ pub fn plan_spread(input: SpreadInput<'_>) -> SpreadTree {
     let mut classes = classes(spread, &settings, input.tokens);
     classes.extend(input.extra_classes.iter().cloned());
 
+    // Headings below the wrapper's title when it has one, else below the
+    // place the spread is drawn in (`heading_level`).
+    let titled = input.title.as_ref().is_some_and(|t| !t.trim().is_empty());
+    let title_level = resolve_heading_level(2, input.heading_level);
+    let base = if titled {
+        title_level
+    } else {
+        input.heading_level
+    };
     let total_rows = input.rows.len();
     let indices: Vec<usize> = (0..total_rows).collect();
     let mut grouped: Vec<(Vec<Heading>, Vec<usize>)> = Vec::new();
     match &input.preset_groups {
         Some(groups) => {
-            let level = resolve_heading_level(2, input.heading_level);
+            let level = resolve_heading_level(2, base);
             for (label, rows) in groups {
                 let headings = label
                     .iter()
@@ -487,7 +499,7 @@ pub fn plan_spread(input: SpreadInput<'_>) -> SpreadTree {
                 .len()
                 .min(crate::gather::types::MAX_GROUPING_LEVELS)],
             0,
-            input.heading_level,
+            base,
             Vec::new(),
             &mut grouped,
         ),
@@ -591,7 +603,10 @@ pub fn plan_spread(input: SpreadInput<'_>) -> SpreadTree {
     SpreadTree {
         spread: spread.name().to_string(),
         gather: input.gather.to_string(),
-        rows_id: format!("spread-rows-{}", dom_id(input.gather)),
+        rows_id: match input.instance {
+            Some(instance) => format!("spread-rows-{}-{}", dom_id(input.gather), dom_id(instance)),
+            None => format!("spread-rows-{}", dom_id(input.gather)),
+        },
         row_mode: if input.fields_rows { "fields" } else { "lens" }.to_string(),
         columns: input.columns,
         settings,
@@ -603,7 +618,7 @@ pub fn plan_spread(input: SpreadInput<'_>) -> SpreadTree {
             .filter(|t| !t.trim().is_empty())
             .map(|label| Heading {
                 label,
-                level: resolve_heading_level(2, input.heading_level),
+                level: title_level,
             }),
         header_html: input.header_html.filter(|h| !h.trim().is_empty()),
         footer_html: input.footer_html.filter(|h| !h.trim().is_empty()),
@@ -664,6 +679,7 @@ mod tests {
             settings,
             tokens,
             gather: "g.one",
+            instance: None,
             rows,
             fields_rows: false,
             columns: Vec::new(),
@@ -778,11 +794,13 @@ mod tests {
         assert_eq!(
             shape,
             [
-                (vec![("2030".into(), 2), ("A".into(), 3)], 2),
-                (vec![("B".into(), 3)], 1),
-                (vec![("2029".into(), 2), ("C".into(), 3)], 1),
+                (vec![("2030".into(), 3), ("A".into(), 4)], 2),
+                (vec![("B".into(), 4)], 1),
+                (vec![("2029".into(), 3), ("C".into(), 4)], 1),
             ]
         );
+        // The title one below the page's `h1`, the groups below the title.
+        assert_eq!(tree.title.map(|t| t.level), Some(2));
         assert_eq!(row_heading_level(&grouping, 1), 3);
     }
 

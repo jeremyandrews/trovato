@@ -811,6 +811,7 @@ pub async fn execute_and_render(
                 }),
                 exposed_form: filter_form.clone(),
                 default_title: true,
+                instance: None,
             };
             page_assets = crate::display::spread_render::render(state, page, &effective).await;
             page_assets.html.clone()
@@ -955,12 +956,17 @@ pub async fn run_gather(
 ) -> anyhow::Result<crate::gather::GatherResult> {
     let mut definition = std::borrow::Cow::Borrowed(&query.definition);
     if let Some(sort) = sort {
-        definition.to_mut().sorts = vec![crate::gather::QuerySort {
+        // The visitor's sort first, then the gather's own as tie-breakers,
+        // so rows equal on the chosen field keep one order across pages.
+        let own = std::mem::take(&mut definition.to_mut().sorts);
+        let sorts = &mut definition.to_mut().sorts;
+        sorts.push(crate::gather::QuerySort {
             table_alias: None,
             field: sort.field.clone(),
             direction: sort.direction.clone(),
             nulls: None,
-        }];
+        });
+        sorts.extend(own.into_iter().filter(|s| s.field != sort.field));
     }
     let mut display = std::borrow::Cow::Borrowed(&query.display);
     if let Some(per_page) = per_page {
@@ -994,7 +1000,15 @@ pub async fn run_gather(
         .execute_definition_with_stages(&definition, window, 1, exposed_filters, stage_ids, context)
         .await?;
     let capped = result.access_capped;
-    let total = result.total.saturating_sub(u64::from(offset));
+    // The engine caps the window at its largest page: rows past it are out
+    // of reach, so the total (and the pager) stops where they do instead of
+    // linking pages that would show nothing.
+    let reachable = if result.per_page < start.saturating_add(size) {
+        result.total.min(u64::from(result.per_page))
+    } else {
+        result.total
+    };
+    let total = reachable.saturating_sub(u64::from(offset));
     let items = result
         .items
         .into_iter()

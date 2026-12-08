@@ -83,6 +83,10 @@ pub struct Page<'a> {
     /// Whether the wrapper draws a title (a gather page does; a tile, under
     /// its own title, does not unless one is configured).
     pub default_title: bool,
+    /// What tells this drawing apart from the same gather drawn elsewhere on
+    /// the page (a tile's machine name, a page builder reference); none for
+    /// the gather's own page. It makes the rows' element id unique.
+    pub instance: Option<String>,
 }
 
 /// A spread drawn, with what its page attaches.
@@ -182,7 +186,7 @@ async fn lens_rows(
         image = Some(shape.image);
         let groups = super::post_list::shape_groups(state, page.viewer, shape, &rows).await;
         if groups.iter().any(|g| g.label.is_some()) {
-            level = row_level.max(2);
+            level = crate::settings_schema::resolve_heading_level(2, row_level);
             shape_out.0 = Some(groups.into_iter().map(|g| (g.label, g.rows)).collect());
         }
         shape_out.1 = vec![shape.class()];
@@ -479,7 +483,15 @@ pub async fn render(state: &AppState, page: Page<'_>, effective: &Effective) -> 
     let display = &page.query.display;
     let wrapper = &display.layout.wrapper;
     let mut behaviours = BTreeSet::new();
-    let row_level = spread_plan::row_heading_level(&wrapper.grouping, page.heading_level);
+    // Rows sit below the title when the wrapper draws one (as `plan_spread`
+    // places the group headings), else below the place they are drawn in.
+    let titled = wrapper.title.as_ref().is_some_and(|t| !t.trim().is_empty()) || page.default_title;
+    let base = if titled {
+        crate::settings_schema::resolve_heading_level(2, page.heading_level)
+    } else {
+        page.heading_level
+    };
+    let row_level = spread_plan::row_heading_level(&wrapper.grouping, base);
     let mut shape: ThemeShape = (None, Vec::new());
 
     let (mut rows, fields_used) = match &effective.row {
@@ -560,6 +572,7 @@ pub async fn render(state: &AppState, page: Page<'_>, effective: &Effective) -> 
         settings: &effective.settings,
         tokens: &tokens_theme,
         gather: &page.query.query_id,
+        instance: page.instance.as_deref(),
         rows,
         fields_rows: fields_used.is_some(),
         columns,
@@ -591,6 +604,11 @@ pub async fn render(state: &AppState, page: Page<'_>, effective: &Effective) -> 
     behaviours.extend(tree.behaviours.iter().copied());
     for tag in &tree.cache_tags {
         crate::edge_cache::tags::record_tag(tag);
+    }
+    // A visitor who filtered down to nothing keeps the form to widen the
+    // filter (and its Clear link): an exposed form is never hidden.
+    if tree.hidden && !page.exposed_form.trim().is_empty() {
+        tree.hidden = false;
     }
     if tree.hidden {
         return Rendered {

@@ -1890,6 +1890,7 @@ pub async fn resolve_gather_reference(
             argument: None,
             exposed_form: String::new(),
             default_title: false,
+            instance: Some(format!("ref-{limit}")),
         },
         &effective,
     )

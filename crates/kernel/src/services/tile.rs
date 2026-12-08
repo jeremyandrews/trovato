@@ -375,7 +375,18 @@ async fn render_gather_tile(tile: &Tile, render: &TileRenderContext<'_>) -> Opti
     // The rows drawn through the tile's spread: the gather's display unless
     // the tile overrides it, under the tile's `h3` title.
     let mut context = tera::Context::new();
-    if through_spread {
+    // No rows and no empty text of its own: the tile draws nothing under its
+    // title, as before spreads, rather than the wrapper's generic text.
+    let nothing_to_say = result.items.is_empty()
+        && query
+            .display
+            .empty_text
+            .as_deref()
+            .is_none_or(|t| t.trim().is_empty());
+    if through_spread && nothing_to_say && query.display.layout.wrapper.hide_empty {
+        return None;
+    }
+    if through_spread && !nothing_to_say {
         let page_language = language.unwrap_or_else(|| state.default_language());
         let effective = crate::display::spread::effective(&query);
         let drawn = crate::display::spread_render::render(
@@ -395,6 +406,7 @@ async fn render_gather_tile(tile: &Tile, render: &TileRenderContext<'_>) -> Opti
                 argument: None,
                 exposed_form: String::new(),
                 default_title: false,
+                instance: Some(format!("tile-{}", tile.machine_name)),
             },
             &effective,
         )
