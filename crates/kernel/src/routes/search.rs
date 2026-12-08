@@ -190,6 +190,10 @@ pub struct SearchQuery {
     /// Results per page.
     #[serde(default = "default_limit")]
     pub limit: i64,
+    /// `server` asks for the server's results even where the browser search
+    /// would serve the page (B284).
+    #[serde(default)]
+    pub engine: Option<String>,
 }
 
 fn default_page() -> i64 {
@@ -229,6 +233,48 @@ struct SearchResultView {
     url: String,
 }
 
+/// The engine that serves one `/search` request (B284).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Engine {
+    /// The in browser Pagefind search; the server runs no query.
+    Pagefind,
+    /// The server's results; the page loads no Pagefind.
+    Server,
+}
+
+/// Which engine serves this request: [`Engine::Pagefind`] when the viewer may
+/// see exactly what the anonymous visitor the static index is built for sees,
+/// else [`Engine::Server`].
+///
+/// The rule: Pagefind when the viewer is not an administrator, reads Live and
+/// nothing else, has no right to their own unpublished items, did not ask for
+/// `engine=server`, the index is published (`pagefind-entry.json` exists),
+/// and the anonymous role holds `access content` and `search content` (the
+/// index is empty otherwise). Server mode for everyone else.
+///
+/// One known imprecision: a signed in viewer who may see more fields than
+/// anonymous gets fewer matches from Pagefind than the server would give.
+/// Fewer results, never a leak.
+fn choose_engine(
+    visibility: &crate::search::SearchVisibility,
+    engine_flag: Option<&str>,
+    index_published: bool,
+    anonymous_may_search: bool,
+) -> Engine {
+    let live_only = visibility.stage_ids == [crate::models::stage::LIVE_STAGE_ID];
+    if !visibility.admin_bypass
+        && live_only
+        && visibility.own_unpublished_author.is_none()
+        && engine_flag != Some("server")
+        && index_published
+        && anonymous_may_search
+    {
+        Engine::Pagefind
+    } else {
+        Engine::Server
+    }
+}
+
 /// HTML search page.
 async fn search_html(
     State(state): State<AppState>,
@@ -258,24 +304,55 @@ async fn search_html(
     let stage_ids = read_stages(&state, &viewer, session_stage(&session).await).await;
     // The one statement of what this viewer may be shown (B248): the count
     // and the page below are both built from it, so they agree by
-    // construction.
-    // A query that is too long searches nothing, so it builds no visibility.
-    // Execute search (not for a query that is too long)
-    let searched = if too_long {
-        Ok(crate::search::SearchResults {
+    // construction. A query that is too long searches nothing, so it builds
+    // no visibility and the page is the server's, with its message.
+    let visibility = if too_long {
+        None
+    } else {
+        Some(state.items().search_visibility(&viewer, &stage_ids).await)
+    };
+    // One engine per request (B284): decided once here, and only that
+    // engine's work is done below.
+    let forced_server = params.engine.as_deref() == Some("server");
+    let engine = match &visibility {
+        Some(visibility) if !crate::cron::static_index_off(state.runtime().tenant_resolution) => {
+            let index_published = tokio::fs::metadata(
+                state
+                    .runtime()
+                    .pagefind_output_dir
+                    .join("pagefind-entry.json"),
+            )
+            .await
+            .is_ok_and(|m| m.is_file());
+            let anonymous_may_search = state
+                .permissions()
+                .anonymous_permissions()
+                .await
+                .is_ok_and(|p| p.contains(SEARCH_PERMISSION) && p.contains(ACCESS_CONTENT));
+            choose_engine(
+                visibility,
+                params.engine.as_deref(),
+                index_published,
+                anonymous_may_search,
+            )
+        }
+        _ => Engine::Server,
+    };
+    let searched = match (&visibility, engine) {
+        (Some(visibility), Engine::Server) => {
+            state
+                .search()
+                .search(&query, visibility, limit, offset)
+                .await
+        }
+        _ => Ok(crate::search::SearchResults {
             query: String::new(),
             results: Vec::new(),
             total: 0,
             offset,
             limit,
             no_terms: false,
-        })
-    } else {
-        let visibility = state.items().search_visibility(&viewer, &stage_ids).await;
-        state
-            .search()
-            .search(&query, &visibility, limit, offset)
-            .await
+        }),
     };
     let mut results = match searched {
         Ok(r) => r,
@@ -467,20 +544,25 @@ async fn search_html(
     // The browser's ranking and AI settings, from the one settings model (read
     // through the cache). The site name comes from the context just injected
     // rather than a second read.
-    let site_name = context
-        .get("site_name")
-        .and_then(|v| v.as_str())
-        .unwrap_or("Trovato")
-        .to_string();
-    let settings = crate::search::SearchSettings::load(state.db(), state.cache()).await;
-    context.insert("scolta_config", &settings.scolta_config(&site_name));
-    // In `host` tenancy mode there is no static index to load (hosted
-    // tenancy part 6): the page is the server's results, filtered to the
-    // request's blog, and the browser search is not started.
+    if engine == Engine::Pagefind {
+        let site_name = context
+            .get("site_name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("Trovato")
+            .to_string();
+        let settings = crate::search::SearchSettings::load(state.db(), state.cache()).await;
+        context.insert("scolta_config", &settings.scolta_config(&site_name));
+    }
     context.insert(
-        "static_index",
-        &!crate::cron::static_index_off(state.runtime().tenant_resolution),
+        "engine",
+        if engine == Engine::Pagefind {
+            "pagefind"
+        } else {
+            "server"
+        },
     );
+    // The pager keeps the flag when the request had it.
+    context.insert("keep_engine_flag", &forced_server);
 
     // Render template
     match state.theme().tera().render("search.html", &context) {
@@ -622,5 +704,50 @@ mod tests {
         assert!(!may_search(&anon));
         anon.permissions = vec![SEARCH_PERMISSION.to_string(), ACCESS_CONTENT.to_string()];
         assert!(may_search(&anon));
+    }
+}
+
+#[cfg(test)]
+mod engine_tests {
+    use super::*;
+    use crate::models::stage::LIVE_STAGE_ID;
+    use crate::search::SearchVisibility;
+    use uuid::Uuid;
+
+    fn visibility(admin: bool, stages: Vec<Uuid>, own: Option<Uuid>) -> SearchVisibility {
+        SearchVisibility {
+            admin_bypass: admin,
+            stage_ids: stages,
+            own_unpublished_author: own,
+            group: None,
+            site_rule: None,
+            plugins: None,
+        }
+    }
+
+    fn choose(v: &SearchVisibility, flag: Option<&str>, index: bool, anon: bool) -> Engine {
+        choose_engine(v, flag, index, anon)
+    }
+
+    #[test]
+    fn a_viewer_who_sees_what_anonymous_sees_gets_pagefind() {
+        let v = visibility(false, vec![LIVE_STAGE_ID], None);
+        assert_eq!(choose(&v, None, true, true), Engine::Pagefind);
+    }
+
+    #[test]
+    fn each_condition_alone_sends_the_request_to_the_server() {
+        let live = visibility(false, vec![LIVE_STAGE_ID], None);
+        assert_eq!(choose(&live, Some("server"), true, true), Engine::Server);
+        assert_eq!(choose(&live, None, false, true), Engine::Server);
+        assert_eq!(choose(&live, None, true, false), Engine::Server);
+        let admin = visibility(true, vec![LIVE_STAGE_ID], None);
+        assert_eq!(choose(&admin, None, true, true), Engine::Server);
+        let author = visibility(false, vec![LIVE_STAGE_ID], Some(Uuid::now_v7()));
+        assert_eq!(choose(&author, None, true, true), Engine::Server);
+        let staged = visibility(false, vec![Uuid::now_v7(), LIVE_STAGE_ID], None);
+        assert_eq!(choose(&staged, None, true, true), Engine::Server);
+        let no_stage = visibility(false, vec![], None);
+        assert_eq!(choose(&no_stage, None, true, true), Engine::Server);
     }
 }

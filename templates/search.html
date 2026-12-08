@@ -2,17 +2,28 @@
 
 {% block title %}{% if query %}{{ t(s="Search: {query}", query=query) }}{% else %}{{ t(s="Search") }}{% endif %}{% endblock %}
 
+{% block head %}
+<meta name="robots" content="noindex">
+{% if engine == "pagefind" %}
+<noscript><meta http-equiv="refresh" content="0; url={{ language_prefix | default(value="") }}/search?q={{ query | urlencode }}&amp;engine=server"></noscript>
+{% endif %}
+{% endblock %}
+
 {% block content %}
 <div class="search-page">
     <h1>{{ t(s="Search") }}</h1>
 
-    {# Scolta search container: scolta.js builds its interface here, and only
-       once the Pagefind index has loaded does search-init.js hide the server
-       results below. With JavaScript off, or no index built, the server
-       results are the page. They are written once (B160): there is no second
-       copy in a <noscript>. #}
+    {# One engine per request (B284). In Pagefind mode the page is the Scolta
+       container and the server ran no search; with JavaScript off a noscript
+       refresh (head) or this link sends the visitor to the server's results.
+       In server mode the results below are the page and Pagefind is not
+       loaded. The results are written once: there is no copy in a noscript. #}
+    {% if engine == "pagefind" %}
     <div id="scolta-search"></div>
+    <noscript><p><a href="{{ language_prefix | default(value="") }}/search?q={{ query | urlencode }}&amp;engine=server">{{ t(s="Show results without JavaScript") }}</a></p></noscript>
+    {% endif %}
 
+    {% if engine != "pagefind" %}
     <div id="search-fallback" class="search-fallback"{% if query_too_long %} data-query-too-long{% endif %}>
         {{ search_form | safe }} {# SAFE: rendered by the theme engine from a kernel-built Form; every value is escaped by the form templates #}
 
@@ -42,11 +53,11 @@
                 {% if total_pages > 1 %}
                 <nav class="search-pagination" aria-label="{{ t(s='Search results pagination') }}">
                     {% if has_prev %}
-                        <a href="{{ language_prefix | default(value="") }}/search?q={{ query | urlencode }}&page={{ prev_page }}">&laquo; {{ t(s="Previous") }}</a>
+                        <a href="{{ language_prefix | default(value="") }}/search?q={{ query | urlencode }}{% if keep_engine_flag %}&engine=server{% endif %}&page={{ prev_page }}">&laquo; {{ t(s="Previous") }}</a>
                     {% endif %}
                     <span class="page-info">{{ t(s="Page {page} of {total}", page=page, total=total_pages) }}</span>
                     {% if has_next %}
-                        <a href="{{ language_prefix | default(value="") }}/search?q={{ query | urlencode }}&page={{ next_page }}">{{ t(s="Next") }} &raquo;</a>
+                        <a href="{{ language_prefix | default(value="") }}/search?q={{ query | urlencode }}{% if keep_engine_flag %}&engine=server{% endif %}&page={{ next_page }}">{{ t(s="Next") }} &raquo;</a>
                     {% endif %}
                 </nav>
                 {% endif %}
@@ -55,9 +66,10 @@
             {% endif %}
         {% endif %}
     </div>
+    {% endif %}
 </div>
 
-{% if static_index | default(value=true) %}
+{% if engine == "pagefind" %}
 <link rel="stylesheet" href="/static/css/scolta.css">
 
 {# Scolta configuration, rendered from the search settings model

@@ -123,7 +123,10 @@ fn assert_pagefind_mode(html: &str) {
 
 fn assert_server_mode(html: &str) {
     assert!(!html.contains("id=\"scolta-config\""), "no Scolta config");
-    assert!(!html.contains("id=\"scolta-search\""), "no Scolta container");
+    assert!(
+        !html.contains("id=\"scolta-search\""),
+        "no Scolta container"
+    );
     assert!(!html.contains("scolta.js"), "no scolta.js");
     assert!(!html.contains("search-init.js"), "no search-init.js");
     assert!(html.contains("search-fallback"), "the server results block");
@@ -187,8 +190,13 @@ fn a_signed_in_author_gets_server_results_with_their_draft() {
     });
 }
 
+/// A signed in user with no grants of their own still holds the seeded
+/// `authenticated user` role's `view own profile`, which lets them see their
+/// own profile item in any status. That is more than the anonymous visitor
+/// sees, so they get the server's results; a viewer with no own grant at all
+/// is covered by `choose_engine`'s unit tests.
 #[test]
-fn a_signed_in_user_with_no_extra_grants_gets_pagefind() {
+fn a_signed_in_user_holding_an_own_grant_gets_server_results() {
     run_test(async {
         let _guard = bundle_lock().await;
         let app = shared_app().await;
@@ -196,7 +204,7 @@ fn a_signed_in_user_with_no_extra_grants_gets_pagefind() {
         let (_, cookies) = user_holding(app, "b284plain", &[]).await;
         let (status, html) = get(app, "/search?q=anything", &cookies).await;
         assert_eq!(status, StatusCode::OK);
-        assert_pagefind_mode(&html);
+        assert_server_mode(&html);
         set_bundle(app, false);
     });
 }
@@ -241,13 +249,12 @@ fn a_stage_user_on_a_stage_gets_server_results() {
             &["access content", "search content", "use stages"],
         )
         .await;
-        // Live first: still Pagefind.
-        let (_, html) = get(app, "/search?q=anything", &cookies).await;
-        assert_pagefind_mode(&html);
-
         let (_, profile) = get(app, "/user/profile", &cookies).await;
         let pos = profile.find("csrf-token").expect("csrf-token meta tag");
-        let start = profile[pos..].find("content=\"").map(|p| pos + p + 9).unwrap();
+        let start = profile[pos..]
+            .find("content=\"")
+            .map(|p| pos + p + 9)
+            .unwrap();
         let end = profile[start..].find('"').map(|p| start + p).unwrap();
         let response = app
             .request_with_cookies(
@@ -281,12 +288,7 @@ fn the_engine_flag_forces_server_results_and_pager_keeps_it() {
         for _ in 0..3 {
             item(app, &term, Uuid::nil(), 1, LIVE_STAGE_ID).await;
         }
-        let (status, html) = get(
-            app,
-            &format!("/search?q={term}&engine=server&limit=2"),
-            "",
-        )
-        .await;
+        let (status, html) = get(app, &format!("/search?q={term}&engine=server&limit=2"), "").await;
         assert_eq!(status, StatusCode::OK);
         assert_server_mode(&html);
         assert!(html.contains(&term), "server results");
