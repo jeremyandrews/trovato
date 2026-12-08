@@ -307,6 +307,12 @@ async fn render_gather_tile(tile: &Tile, render: &TileRenderContext<'_>) -> Opti
             return None;
         }
     };
+    // A tile draws through a spread when its gather stores one or the tile
+    // names one. A gather that only has a `format` keeps the tile's own
+    // compact list of linked titles: its `format` was chosen for its own
+    // page, and a `table` of every column is no sidebar.
+    let through_spread =
+        query.display.layout.spread.is_some() || layout.spread.is_some() || layout.row.is_some();
     let mut query = query;
     if let Some(spread) = layout.spread {
         query.display.layout.spread = Some(spread);
@@ -368,39 +374,40 @@ async fn render_gather_tile(tile: &Tile, render: &TileRenderContext<'_>) -> Opti
 
     // The rows drawn through the tile's spread: the gather's display unless
     // the tile overrides it, under the tile's `h3` title.
-    let page_language = language.unwrap_or_else(|| state.default_language());
-    let effective = crate::display::spread::effective(&query);
-    let drawn = crate::display::spread_render::render(
-        state,
-        crate::display::spread_render::Page {
-            query: &query,
-            result: &result,
-            viewer: render.viewer,
-            language: &page_language,
-            stage_ids: &stage_ids,
-            heading_level: 3,
-            links: crate::display::spread_render::Links {
-                more_url: (!more_url.is_empty()).then(|| more_url.clone()),
-                ..Default::default()
-            },
-            term: None,
-            argument: None,
-            exposed_form: String::new(),
-            default_title: false,
-        },
-        &effective,
-    )
-    .await;
-    if drawn.hidden {
-        return None;
-    }
-    render.assets.add(&drawn.stylesheets, &drawn.scripts);
-
     let mut context = tera::Context::new();
+    if through_spread {
+        let page_language = language.unwrap_or_else(|| state.default_language());
+        let effective = crate::display::spread::effective(&query);
+        let drawn = crate::display::spread_render::render(
+            state,
+            crate::display::spread_render::Page {
+                query: &query,
+                result: &result,
+                viewer: render.viewer,
+                language: &page_language,
+                stage_ids: &stage_ids,
+                heading_level: 3,
+                links: crate::display::spread_render::Links {
+                    more_url: (!more_url.is_empty()).then(|| more_url.clone()),
+                    ..Default::default()
+                },
+                term: None,
+                argument: None,
+                exposed_form: String::new(),
+                default_title: false,
+            },
+            &effective,
+        )
+        .await;
+        if drawn.hidden {
+            return None;
+        }
+        render.assets.add(&drawn.stylesheets, &drawn.scripts);
+        context.insert("spread_html", &drawn.html);
+    }
     context.insert("tile", tile);
     context.insert("rows", &result.items);
     context.insert("empty_text", &query.display.empty_text);
-    context.insert("spread_html", &drawn.html);
     context.insert("more_url", &more_url);
     Some(render_tile_template(tile, render, &context))
 }

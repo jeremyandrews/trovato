@@ -1718,6 +1718,13 @@ impl ThemeEngine {
         &mut self.tera
     }
 
+    /// Whether the active templates hold `name` (a theme's or the stock
+    /// one), looked up directly: no suggestion cache, so a template that is
+    /// usually absent costs no cache miss.
+    pub fn has_template(&self, name: &str) -> bool {
+        self.tera().get_template(name).is_ok()
+    }
+
     /// Resolve the best template from a list of suggestions.
     ///
     /// Templates are tried in order; the first one that exists is returned.

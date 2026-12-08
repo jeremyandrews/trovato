@@ -3,9 +3,10 @@
 
   Context:
     tile         the tile (label, machine_name, config)
-    spread_html  the rows drawn through the gather's spread, or the spread
-                 the tile's config names (`spread`, `row`), inside the
-                 kernel wrapper (empty text included)
+    spread_html  the rows drawn through the gather's stored spread, or the
+                 spread the tile's config names (`spread`, `row`), inside
+                 the kernel wrapper (empty text included); undefined for a
+                 gather with only a `format`, which keeps the list below
     rows         the gather's rows, in its order, at most the tile's `items`;
                  an item row carries `title` and `url` (its alias when it has one)
     empty_text   the gather's empty text, when it has one

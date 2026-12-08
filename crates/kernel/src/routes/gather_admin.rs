@@ -621,6 +621,7 @@ fn read_query(
             QueryDisplay::default()
         }
     };
+    unformatted_as_plain_list(&values.display_json, &mut display);
     errors.extend(
         GatherService::validate_definition(&definition)
             .into_iter()
@@ -1018,6 +1019,28 @@ async fn save_submit(
 /// format, page size, empty text, canonical URL, pager and feed settings) cannot
 /// erase the others (routes, a feed it never showed, header and footer) by not
 /// knowing them. A key sent as `null` is cleared.
+/// "Unformatted", which an older builder offered and no release could
+/// save, posted without a spread: the `list` spread with style `plain`
+/// (`docs/design/display.md`, section 4). `format` itself already reads it
+/// as `list`.
+fn unformatted_as_plain_list(submitted_json: &str, display: &mut QueryDisplay) {
+    let Ok(submitted) = serde_json::from_str::<serde_json::Value>(submitted_json) else {
+        return;
+    };
+    let unformatted =
+        submitted.get("format").and_then(serde_json::Value::as_str) == Some("unformatted");
+    if unformatted
+        && submitted
+            .get("spread")
+            .is_none_or(serde_json::Value::is_null)
+    {
+        display.layout.spread = Some(crate::gather::SpreadChoice {
+            name: crate::display::spread::LIST.to_string(),
+            settings: serde_json::json!({ "style": "plain" }),
+        });
+    }
+}
+
 fn display_over_stored(
     stored: &QueryDisplay,
     submitted_json: &str,

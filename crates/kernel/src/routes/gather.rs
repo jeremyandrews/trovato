@@ -747,9 +747,14 @@ pub async fn execute_and_render(
             gather_query.display.format.as_str()
         ));
     }
-    let legacy_refs: Vec<&str> = legacy_suggestions.iter().map(String::as_str).collect();
+    // A direct lookup, not `resolve_template`: that caches only a template
+    // found, so the usual answer here (none) would miss its cache on every
+    // request.
+    let legacy_template = legacy_suggestions
+        .into_iter()
+        .find(|name| state.theme().has_template(name));
     let mut page_assets = crate::display::spread_render::Rendered::default();
-    let content_html = match state.theme().resolve_template(&legacy_refs) {
+    let content_html = match legacy_template {
         Some(template) => {
             let post_list = legacy_post_list(
                 state,

@@ -291,7 +291,9 @@ fn b83c_the_query_editor_is_a_pipeline_form_and_refuses_a_post_without_its_build
             r#"id="display_json" name="display_json""#,
             r#"id="base_table""#,
             r#"id="add-filter""#,
-            r#"id="display_format""#,
+            r#"id="display_spread""#,
+            r#"id="display_row""#,
+            r#"data-spread-settings="grid""#,
             r#"id="feed-settings""#,
             r#"id="preview-btn""#,
         ] {
@@ -437,5 +439,112 @@ fn b83c_a_gather_is_cloned_and_deleted_through_pipeline_forms() {
         assert!(kept, "a post without the build id deletes nothing");
         assert_eq!(status, axum::http::StatusCode::SEE_OTHER);
         assert!(gone, "the confirmed delete removes the query");
+    });
+}
+
+// -----------------------------------------------------------------------------
+// B478e: the builder saves a spread.
+// -----------------------------------------------------------------------------
+
+/// Post the query editor with `display` as its display JSON and `extra`
+/// urlencoded pairs after it; the page answered and the stored gather.
+async fn save_display(
+    app: &TestApp,
+    cookies: &str,
+    bucket: &str,
+    id: &str,
+    display: &Value,
+    extra: &str,
+) -> (axum::http::StatusCode, String, Option<GatherQuery>) {
+    let page = get(app, cookies, bucket, "/admin/gather/create").await;
+    let body = format!(
+        "{}&query_id={id}&label=B478e&description=&definition_json={}&display_json={}{extra}",
+        common::form_fields(&page, QUERY_FORM_ID),
+        urlencoding::encode(r#"{"base_table":"item","item_type":"page"}"#),
+        urlencoding::encode(&display.to_string()),
+    );
+    let (status, html) = post_body(app, cookies, bucket, "/admin/gather/create", body).await;
+    let stored = app.state.gather().get_query(id);
+    forget(app, id).await;
+    (status, html, stored)
+}
+
+/// **Bug 4, closed in the builder.** "Unformatted", posted as an older
+/// builder did, saves as the `list` spread with style `plain`, its `format`
+/// written as `list` for the previous release.
+#[test]
+fn unformatted_saves_as_a_plain_list() {
+    run_test(async {
+        let app = shared_app().await;
+        let (_, cookies) = user_holding(app, "b478e-unf", &["administer site"]).await;
+        let (_, html, stored) = save_display(
+            app,
+            &cookies,
+            "b478e-unf",
+            &query_id(),
+            &json!({"format": "unformatted", "items_per_page": 10}),
+            "",
+        )
+        .await;
+        let stored = stored.unwrap_or_else(|| panic!("saved: {html}"));
+        let display = serde_json::to_value(&stored.display).unwrap();
+        assert_eq!(display["format"], "list", "{display}");
+        assert_eq!(display["spread"]["name"], "list", "{display}");
+        assert_eq!(display["spread"]["settings"]["style"], "plain", "{display}");
+    });
+}
+
+/// A spread chosen in the builder is saved with its settings from the
+/// generated form, checked against its schema, and `format` beside it.
+#[test]
+fn a_spread_saves_with_its_settings_and_a_bad_one_is_refused() {
+    run_test(async {
+        let app = shared_app().await;
+        let (_, cookies) = user_holding(app, "b478e-spr", &["administer site"]).await;
+        let (_, html, stored) = save_display(
+            app,
+            &cookies,
+            "b478e-spr",
+            &query_id(),
+            &json!({"format": "table", "spread": {"name": "grid"}, "row": {"lens": "card"}}),
+            "&spread.grid.gap=lg&spread.grid.align=center",
+        )
+        .await;
+        let stored = stored.unwrap_or_else(|| panic!("saved: {html}"));
+        let display = serde_json::to_value(&stored.display).unwrap();
+        assert_eq!(display["format"], "grid", "{display}");
+        assert_eq!(display["spread"]["settings"]["gap"], "lg", "{display}");
+        assert_eq!(
+            display["spread"]["settings"]["align"], "center",
+            "{display}"
+        );
+        assert_eq!(display["row"]["lens"], "card", "{display}");
+
+        let (status, html, stored) = save_display(
+            app,
+            &cookies,
+            "b478e-spr",
+            &query_id(),
+            &json!({"spread": {"name": "no_such_spread"}}),
+            "",
+        )
+        .await;
+        assert!(stored.is_none(), "an unknown spread saves nothing");
+        assert_eq!(status, axum::http::StatusCode::OK, "the form again");
+        assert!(html.contains("no_such_spread"), "{html}");
+
+        let (_, html, stored) = save_display(
+            app,
+            &cookies,
+            "b478e-spr",
+            &query_id(),
+            &json!({"spread": {"name": "grid"}}),
+            "&spread.grid.align=sideways",
+        )
+        .await;
+        assert!(
+            stored.is_none(),
+            "a setting outside its schema saves nothing: {html}"
+        );
     });
 }
