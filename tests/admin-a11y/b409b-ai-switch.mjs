@@ -95,12 +95,18 @@ async function main() {
   await shot(page, '04-switch-page-generation-off', true);
   await page.goto(`${BASE}/admin/content/${ITEM}/edit`);
   await shot(page, '05-item-edit-generation-off');
+  // Visitors keep the chat while only generation is off.
+  await page.goto(`${BASE}/item/${CONFERENCE}`);
+  await shot(page, '05-public-item-generation-off', true);
   await feature(page, 'generation', false);
 
   // Visitor chat off: the chat tile goes.
   await feature(page, 'visitor_chat', true, 'Chat answers quoted an expired refund policy; retraining on the new one');
   await page.goto(`${BASE}/item/${CONFERENCE}`);
   await shot(page, '06-public-item-visitor-chat-off', true);
+  // Editors keep their AI Assist buttons while only visitor chat is off.
+  await page.goto(`${BASE}/admin/content/${ITEM}/edit`);
+  await shot(page, '06-item-edit-visitor-chat-off');
   await feature(page, 'visitor_chat', false);
 
   // All AI off: the reason, the confirmation, then the banner everywhere.
