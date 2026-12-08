@@ -45,12 +45,24 @@ static BUCKET_LOCK: std::sync::LazyLock<tokio::sync::Mutex<()>> =
 /// Everything logged at info or above in this binary, for the leak check.
 static LOGGED: OnceLock<Arc<Mutex<Vec<u8>>>> = OnceLock::new();
 
+/// Whether `needle` occurs in `haystack`.
+fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack.windows(needle.len()).any(|w| w == needle)
+}
+
 #[derive(Clone)]
 struct Captured(Arc<Mutex<Vec<u8>>>);
 
 impl std::io::Write for Captured {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(buf);
+        // Keep only what the privacy check reads (writes that carry a hash
+        // prefix or could carry a guest address), up to a cap, so storage does
+        // not grow with total log volume.
+        let wanted = contains(buf, b"address_hash") || contains(buf, b"guest.");
+        let mut kept = self.0.lock().unwrap();
+        if wanted && kept.len() < 4 * 1024 * 1024 {
+            kept.extend_from_slice(buf);
+        }
         Ok(buf.len())
     }
     fn flush(&mut self) -> std::io::Result<()> {
@@ -326,6 +338,8 @@ fn an_address_that_is_not_one_plain_mailbox_is_refused() {
             ("two at signs", format!("a@b@{GUEST_DOMAIN}")),
             ("no dot in domain", "guest@localhost".to_string()),
             ("non ascii domain", "guest@ｅxample.test".to_string()),
+            ("trailing newline", format!("{good}\r\n")),
+            ("slash in domain", "guest@bad/domain.test".to_string()),
             ("too long", long),
         ];
         for (label, address) in cases {
@@ -426,15 +440,23 @@ fn no_log_line_contains_the_address() {
         }
         let bad = format!("{address}, {}", guest());
         mail_address(app, &bad, &subject("LogBad"), "body").await;
-        mail_address(app, &address, "Hello\r\nBcc: x@example.test", "body").await;
-
-        let log = String::from_utf8_lossy(&logged.lock().unwrap()).into_owned();
-        assert!(
-            log.contains("address_hash"),
-            "the call logged, with a hash prefix: {}",
-            &log[log.len().saturating_sub(500)..]
+        // A bad subject on an address with quota left reaches the subject check.
+        let fresh = guest();
+        let fresh_local = fresh.split('@').next().unwrap().to_string();
+        let (json, text) = mail_address(app, &fresh, "Hello\r\nBcc: x@example.test", "body").await;
+        assert_eq!(
+            json["code"],
+            host_errors::ERR_MAIL_INVALID_REQUEST,
+            "{text}"
         );
-        assert!(!log.contains(&address), "the address was logged");
-        assert!(!log.contains(&local), "the local part was logged");
+
+        let log = logged.lock().unwrap();
+        assert!(
+            contains(&log, b"address_hash"),
+            "the call logged, with a hash prefix"
+        );
+        for needle in [&address, &local, &fresh, &fresh_local] {
+            assert!(!contains(&log, needle.as_bytes()), "an address was logged");
+        }
     });
 }

@@ -18,14 +18,18 @@ pub struct PluginMailAddressAllow {
 }
 
 impl PluginMailAddressAllow {
-    /// Parse the raw comma separated setting value. Blank entries are skipped;
-    /// an entry that is not a valid plugin machine name is an error naming it.
+    /// Parse the raw comma separated setting value. A blank value grants
+    /// nothing; in a list, an empty entry or one that is not a valid plugin
+    /// machine name is an error.
     pub fn parse(raw: &str) -> Result<Self, String> {
         let mut plugins = BTreeSet::new();
+        if raw.trim().is_empty() {
+            return Ok(Self { plugins });
+        }
         for entry in raw.split(',') {
             let entry = entry.trim();
             if entry.is_empty() {
-                continue;
+                return Err("the list has an empty entry".to_string());
             }
             if !crate::routes::helpers::is_valid_machine_name(entry) {
                 return Err(format!(
@@ -57,7 +61,7 @@ mod tests {
     #[test]
     fn empty_and_blank_grant_nothing() {
         assert!(PluginMailAddressAllow::parse("").unwrap().is_empty());
-        assert!(PluginMailAddressAllow::parse(" , ,").unwrap().is_empty());
+        assert!(PluginMailAddressAllow::parse("  ").unwrap().is_empty());
     }
 
     #[test]
@@ -70,9 +74,18 @@ mod tests {
 
     #[test]
     fn a_bad_name_is_an_error() {
-        for bad in ["Booking", "a-b", "1abc", "ok,bad name", "x@y"] {
+        for bad in [
+            "booking,,contact_form",
+            "booking,",
+            " , ,",
+            "Booking",
+            "a-b",
+            "1abc",
+            "ok,bad name",
+            "x@y",
+        ] {
             let err = PluginMailAddressAllow::parse(bad).unwrap_err();
-            assert!(err.contains("plugin machine name"), "{bad}: {err}");
+            assert!(!err.is_empty(), "{bad}: {err}");
         }
     }
 }

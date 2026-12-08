@@ -411,8 +411,9 @@ interface queue {
 
 /// Outgoing mail, narrow by construction (added at 0.101).
 ///
-/// **The caller does not name the recipient.** A host function that sends to an
-/// address the plugin supplies is a spam relay, and the blast radius is the
+/// **The caller does not name the recipient** of `send-to-site-contacts` or
+/// `send-to-user`; only `send-to-address`, behind two grants, lets it. A host
+/// function that sends to an address the plugin supplies is a spam relay, and the blast radius is the
 /// site's mail reputation and its SMTP credentials rather than the plugin's own
 /// data. `send-to-site-contacts` sends to the address the site configured
 /// (`site_mail`) and nowhere else: enough for a visitor to reach the site owner,

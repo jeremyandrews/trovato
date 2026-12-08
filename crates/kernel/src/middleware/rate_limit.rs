@@ -622,6 +622,23 @@ impl RateLimiter {
         self.check_at(category, identifier, limit).await
     }
 
+    /// Like [`RateLimiter::check`], but a counter that cannot be read refuses
+    /// instead of allowing: for a bucket that is the only bound on something
+    /// that cannot be undone (mail to an address a plugin supplies).
+    pub async fn check_closed(&self, category: &str, identifier: &str) -> Result<(), u64> {
+        let (limit, window) = self.get_limit(category);
+        let key = format!("rate:{category}:{identifier}");
+        let window_secs = window.as_secs();
+        match self.increment(&key, window_secs).await {
+            Ok(count) if count <= limit as i64 => Ok(()),
+            Ok(_) => Err(window_secs),
+            Err(e) => {
+                warn!(error = %e, "rate limit check failed, refusing request");
+                Err(window_secs)
+            }
+        }
+    }
+
     /// Check a request against the count [`RateLimitConfig::count_for`] gives
     /// `caller` in `category`.
     pub async fn check_as(

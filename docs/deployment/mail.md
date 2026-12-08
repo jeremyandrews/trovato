@@ -113,7 +113,7 @@ never makes the site a relay:
 1. The plugin's manifest declares `mail_addresses = true` under
    `[capabilities]`.
 2. You name the plugin in the server setting, a comma separated list of plugin
-   machine names. It is empty by default, and an entry that is not a machine
+   machine names. It is empty by default, and an empty entry or one that is not a machine
    name stops the server at startup:
 
 ```
@@ -129,7 +129,8 @@ setting. The message is plain text, goes through the outbox from the site's
 `from` address, and ends with a footer naming the site and saying the reader
 may ignore it. It is transactional, so it carries no unsubscribe link, and a
 hard bounce still suppresses the address. Logs name the plugin and the first 12
-hex characters of a hash of the address, never the address.
+hex characters of a hash of the address, never the address. If the counters
+(Redis) cannot be read, the call is refused rather than sent unbounded.
 
 ## Bounces and complaints
 

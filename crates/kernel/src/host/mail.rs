@@ -336,13 +336,22 @@ pub fn register_mail_functions(linker: &mut Linker<PluginState>) -> Result<()> {
                         );
                         return host_errors::ERR_MAIL_ADDRESS_DENIED;
                     }
+                    let Some(services) = caller.data().request.services() else {
+                        return host_errors::ERR_NO_SERVICES;
+                    };
+                    // The per plugin bucket and a size bound come before the
+                    // guest's memory is copied, so a plugin that has used its
+                    // window costs the host nothing.
+                    if let Err(code) = check_plugin_bucket(services, &plugin_name).await {
+                        return code;
+                    }
+                    if req_len < 0 || req_len as usize > MAX_ADDRESS_REQUEST_BYTES {
+                        return host_errors::ERR_PARAM_DESERIALIZE;
+                    }
                     let Ok(request_json) =
                         read_string_from_memory(&memory, &caller, req_ptr, req_len)
                     else {
                         return host_errors::ERR_PARAM1_READ;
-                    };
-                    let Some(services) = caller.data().request.services() else {
-                        return host_errors::ERR_NO_SERVICES;
                     };
                     send_to_address(services, &plugin_name, &request_json).await
                 })
@@ -501,6 +510,36 @@ async fn send_to_user(
     }
 }
 
+/// Largest `send-to-address` request read from guest memory: the body limit plus
+/// room for the subject, the address and the JSON around them (a body of
+/// control characters escapes to six bytes each, so this is generous).
+const MAX_ADDRESS_REQUEST_BYTES: usize = 2 * MAX_BODY_BYTES + 4096;
+
+/// Spend one of the plugin's `mail_addresses` window, refusing when it is used up
+/// or when the counter cannot be read (no limiter, or Redis down): the call is
+/// only allowed when it is bounded.
+async fn check_plugin_bucket(
+    services: &crate::tap::RequestServices,
+    plugin: &str,
+) -> Result<(), i32> {
+    let Some(limiter) = services.rate_limiter.as_ref() else {
+        warn!(plugin = %plugin, "address mail refused: no rate limiter to bound it");
+        return Err(host_errors::ERR_NO_SERVICES);
+    };
+    if let Err(retry_after) = limiter
+        .check_closed("mail_addresses", &format!("plugin:{plugin}"))
+        .await
+    {
+        warn!(
+            plugin = %plugin,
+            retry_after_secs = retry_after,
+            "address mail refused: the plugin has sent as much as its bucket allows"
+        );
+        return Err(host_errors::ERR_MAIL_RATE_LIMITED);
+    }
+    Ok(())
+}
+
 /// Longest address accepted, in bytes (RFC 5321's path limit).
 const MAX_ADDRESS_BYTES: usize = 254;
 
@@ -517,6 +556,11 @@ struct AddressMailRequest {
 /// brackets, quotes, whitespace, comma, semicolon or control character, one
 /// `@`, and accepted by [`crate::routes::helpers::is_valid_email`].
 fn clean_address(raw: &str) -> Option<&str> {
+    // Control characters are checked before trimming, so a trailing CR or LF is
+    // refused rather than trimmed away.
+    if has_control(raw) {
+        return None;
+    }
     let address = raw.trim();
     // ASCII only: a non ASCII domain has several spellings of one mailbox, which
     // would give each its own per recipient bucket.
@@ -537,6 +581,24 @@ fn clean_address(raw: &str) -> Option<&str> {
     if address.chars().any(forbidden) || address.matches('@').count() != 1 {
         return None;
     }
+    // The domain is letters, digits, hyphens and dots only, in labels that do
+    // not begin or end with a hyphen: neither is_valid_email nor lettre refuses
+    // a slash or an underscore there, and a mailbox that cannot be delivered
+    // would still spend the recipient's quota.
+    let domain = address.rsplit('@').next().unwrap_or_default();
+    if !domain.split('.').all(|label| {
+        !label.is_empty()
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+    }) {
+        return None;
+    }
+    // The outbox parses with lettre, so refuse here what it would refuse later,
+    // before any recipient quota is spent.
+    if address.parse::<lettre::Address>().is_err() {
+        return None;
+    }
     crate::routes::helpers::is_valid_email(address).then_some(address)
 }
 
@@ -551,9 +613,9 @@ fn address_hash(address: &str) -> String {
 /// Serve `send-to-address` for `plugin`, once both grants have been checked:
 /// 0 when queued, or the code the plugin gets.
 ///
-/// The order is the contract. The per plugin bucket comes first, because it
-/// needs nothing from the request and a plugin must not spend the window on
-/// malformed ones. Then the request is parsed and the address validated, then
+/// The order is the contract. The per plugin bucket comes first and is spent by
+/// the caller before guest memory is read (`check_plugin_bucket`), because it
+/// needs nothing from the request. Then the request is parsed and the address validated, then
 /// the per recipient bucket (it needs the hash of a valid address), then the
 /// subject and body, then the message is queued with a footer saying why the
 /// reader got it.
@@ -565,25 +627,6 @@ async fn send_to_address(
     plugin: &str,
     request_json: &str,
 ) -> i32 {
-    // No limiter means no bound, and this call is only allowed when it is bounded:
-    // refuse rather than send unmetered.
-    if services.rate_limiter.is_none() {
-        warn!(plugin = %plugin, "address mail refused: no rate limiter to bound it");
-        return host_errors::ERR_NO_SERVICES;
-    }
-    if let Some(limiter) = services.rate_limiter.as_ref()
-        && let Err(retry_after) = limiter
-            .check("mail_addresses", &format!("plugin:{plugin}"))
-            .await
-    {
-        warn!(
-            plugin = %plugin,
-            retry_after_secs = retry_after,
-            "address mail refused: the plugin has sent as much as its bucket allows"
-        );
-        return host_errors::ERR_MAIL_RATE_LIMITED;
-    }
-
     let request: AddressMailRequest = match serde_json::from_str(request_json) {
         Ok(r) => r,
         // The serde message can quote the input, so it is not logged.
@@ -601,7 +644,7 @@ async fn send_to_address(
 
     if let Some(limiter) = services.rate_limiter.as_ref()
         && let Err(retry_after) = limiter
-            .check("mail_address", &format!("plugin:{plugin}:address:{hash}"))
+            .check_closed("mail_address", &format!("plugin:{plugin}:address:{hash}"))
             .await
     {
         warn!(
@@ -793,6 +836,14 @@ fn is_usable_filename(filename: &str) -> bool {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clean_address_refuses_trailing_control_and_unparsable_domains() {
+        assert!(clean_address("guest@guests.example.test").is_some());
+        assert!(clean_address("guest@guests.example.test\r\n").is_none());
+        assert!(clean_address("guest@guests.example.test\n").is_none());
+        assert!(clean_address("guest@bad/domain.test").is_none());
+    }
 
     fn request(subject: &str, body: &str) -> MailRequest {
         MailRequest {
