@@ -2934,6 +2934,15 @@ fn disabled_assistant_turn_returns_503_without_contacting_provider() {
         let admin = app
             .create_and_login_admin(&name, "Password123!", &format!("{name}@test.local"))
             .await;
+        let user = user_id_of(app, &name).await;
+        let cleanup = app.db.clone();
+        common::defer_cleanup(move || async move {
+            sqlx::query("DELETE FROM users WHERE id=$1")
+                .bind(user)
+                .execute(&cleanup)
+                .await
+                .unwrap();
+        });
         let id = open_conversation(app, &admin, "w-switch").await;
         let db = app.db.clone();
         common::defer_cleanup(move || async move {

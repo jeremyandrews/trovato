@@ -32,16 +32,22 @@ const ANSWER: &str = "Summary written by the stub provider.";
 const RULES_KEY: &str = "plugin.trovato_ai.field_rules";
 const SITE_KEYS: [&str; 3] = ["ai_providers", "ai_defaults", RULES_KEY];
 
-async fn stub() -> String {
+static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+async fn stub() -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+    let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let hits = count.clone();
     let app = axum::Router::new().route(
         "/chat/completions",
-        post(|| async {
-            axum::Json(serde_json::json!({
-                "model": "stub-model",
-                "choices": [{"message": {"role": "assistant", "content": ANSWER},
-                             "finish_reason": "stop"}],
-                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
-            }))
+        post(move || {
+            hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            async {
+                axum::Json(serde_json::json!({
+                    "model": "stub-model",
+                    "choices": [{"message": {"role": "assistant", "content": ANSWER},
+                                 "finish_reason": "stop"}],
+                    "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+                }))
+            }
         }),
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -51,14 +57,40 @@ async fn stub() -> String {
     });
     let base_url = format!("http://{addr}");
     allow_loopback_provider_for_tests(&base_url);
-    base_url
+    (base_url, count)
 }
 
 #[test]
 fn a_stored_field_rule_is_applied_on_item_save() {
+    save_with_rule("on", serde_json::json!({}), true);
+}
+
+#[test]
+fn disabled_field_rules_skip_the_provider_and_save_the_item() {
+    for (operator, site) in [
+        ("off", serde_json::json!({})),
+        ("on", serde_json::json!({"emergency_off":true})),
+        ("on", serde_json::json!({"features_off":["generation"]})),
+    ] {
+        save_with_rule(operator, site, false);
+    }
+}
+
+fn save_with_rule(operator: &str, site: serde_json::Value, should_generate: bool) {
     run_test(async {
         let app = shared_app().await;
-        let base_url = stub().await;
+        common::hold_until_cleanup(SERIAL.lock().await);
+        let (base_url, hits) = stub().await;
+        let old = SiteConfig::get(&app.db, "ai_switch").await.unwrap();
+        let db = app.db.clone();
+        common::defer_cleanup(move || async move {
+            if let Some(value) = old {
+                SiteConfig::set(&db, "ai_switch", value).await.unwrap();
+            } else {
+                SiteConfig::delete(&db, "ai_switch").await.unwrap();
+            }
+        });
+        SiteConfig::set(&app.db, "ai_switch", site).await.unwrap();
         let prior: Vec<(String, Option<serde_json::Value>)> = {
             let mut v = Vec::new();
             for k in SITE_KEYS {
@@ -136,7 +168,17 @@ fn a_stored_field_rule_is_applied_on_item_save() {
         let dispatcher = Arc::new(TapDispatcher::new(Arc::clone(&runtime), registry));
         let services = RequestServices::for_background(
             app.db.clone(),
-            Some(app.state.ai_providers().clone()),
+            Some(if should_generate {
+                app.state.ai_providers().clone()
+            } else {
+                Arc::new(
+                    trovato_kernel::services::ai_provider::AiProviderService::with_operator(
+                        app.db.clone(),
+                        operator,
+                    )
+                    .unwrap(),
+                )
+            }),
             Some(app.state.ai_budgets().clone()),
             reqwest::Client::new(),
         )
@@ -224,10 +266,20 @@ fn a_stored_field_rule_is_applied_on_item_save() {
         }
 
         let item = created.expect("create the item");
-        assert_eq!(
-            item.fields["field_summary"], ANSWER,
-            "the stored rule must fill the target field: {:?}",
-            item.fields
-        );
+        if should_generate {
+            assert_eq!(
+                item.fields["field_summary"], ANSWER,
+                "the stored rule must fill the target field: {:?}",
+                item.fields
+            );
+            assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+        } else {
+            assert!(
+                item.fields
+                    .get("field_summary")
+                    .is_none_or(serde_json::Value::is_null)
+            );
+            assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+        }
     });
 }

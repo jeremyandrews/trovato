@@ -1594,7 +1594,9 @@ async fn s13_plugin_disable_waits_for_restart() {
 async fn emergency_ai_off_reaches_the_other_node() {
     let _serial = SERIAL.lock().await;
     let Some(c) = cluster().await else { return };
-    let csrf = c.admin.csrf(On::B).await;
+    let _warm = c.admin.get(On::B, "/health").await;
+    let actor = format!("b409a_{}", unique());
+    let cli_user = format!("USER={actor}");
     let previous: Option<Value> = sqlx::query_scalar(
         "SELECT value FROM site_config WHERE key = 'ai_switch' AND tenant_id = $1",
     )
@@ -1606,6 +1608,8 @@ async fn emergency_ai_off_reaches_the_other_node() {
     compose(&[
         "exec",
         "-T",
+        "-e",
+        &cli_user,
         "node-a",
         "./trovato",
         "ai",
@@ -1614,6 +1618,7 @@ async fn emergency_ai_off_reaches_the_other_node() {
         "cluster propagation test",
     ]);
     let refused = eventually(Duration::from_secs(5), || async {
+        let csrf = c.admin.csrf(On::B).await;
         let reply = c
             .admin
             .send_json(
@@ -1629,6 +1634,13 @@ async fn emergency_ai_off_reaches_the_other_node() {
     })
     .await;
     let elapsed = start.elapsed();
+    sqlx::query(
+        "DELETE FROM system_log WHERE log_type='ai_switch' AND context->'config'->>'changed_by'=$1",
+    )
+    .bind(format!("CLI {actor}"))
+    .execute(&c.db)
+    .await
+    .unwrap();
     if let Some(value) = previous {
         trovato_kernel::models::SiteConfig::set(&c.db, "ai_switch", value)
             .await

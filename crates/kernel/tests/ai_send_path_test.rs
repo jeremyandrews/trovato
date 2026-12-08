@@ -51,7 +51,15 @@ async fn counting_stub() -> (String, Arc<AtomicUsize>) {
             )
         }
     };
+    let probes = Arc::clone(&hits);
     let app = axum::Router::new()
+        .route(
+            "/models",
+            axum::routing::get(move || {
+                probes.fetch_add(1, Ordering::SeqCst);
+                async { StatusCode::NOT_FOUND }
+            }),
+        )
         .route("/chat/completions", post(handler.clone()))
         .route("/messages", post(handler.clone()))
         .route("/embeddings", post(handler));
@@ -367,7 +375,7 @@ fn switches_refuse_plugin_ai_and_preserve_unrelated_http() {
                     );
                 }
             }
-            assert_eq!(hits.load(Ordering::SeqCst), 0);
+            assert_eq!(hits.load(Ordering::SeqCst), usize::from(!global));
         }
     });
 }
@@ -616,6 +624,13 @@ fn cli_switch_retains_stored_ai_rows() {
         let id = uuid::Uuid::now_v7();
         let db = app.db.clone();
         let author = uuid::Uuid::nil();
+        let cli_user = format!("fixture_{id}");
+        let audit_actor = format!("CLI {cli_user}");
+        let audit_db = db.clone();
+        common::defer_cleanup(move || async move {
+            sqlx::query("DELETE FROM system_log WHERE log_type='ai_switch' AND context->'config'->>'changed_by'=$1")
+                .bind(audit_actor).execute(&audit_db).await.unwrap();
+        });
         let mut tx = db.begin().await.unwrap();
         sqlx::query("INSERT INTO ai_conversation(id,user_id,plugin,scope,title,snapshot,created,changed) VALUES($1,$2,'test',$3,'Title','Snapshot',0,0)")
             .bind(id).bind(author).bind(id.to_string()).execute(&mut *tx).await.unwrap();
@@ -689,6 +704,7 @@ fn cli_switch_retains_stored_ai_rows() {
             let output = std::process::Command::new(env!("CARGO_BIN_EXE_trovato"))
                 .args(args)
                 .env("TROVATO_AI", "on")
+                .env("USER", &cli_user)
                 .output()
                 .unwrap();
             assert!(
@@ -697,6 +713,110 @@ fn cli_switch_retains_stored_ai_rows() {
                 String::from_utf8_lossy(&output.stderr)
             );
             assert_eq!(snapshot().await, before);
+        }
+    });
+}
+
+#[test]
+fn search_off_saves_pending_items_and_semantic_queries_find_keyword_matches() {
+    use serde_json::json;
+    use trovato_kernel::gather::{
+        FilterOperator, FilterValue, QueryContext, QueryDefinition, QueryFilter,
+    };
+    use trovato_kernel::models::{CreateItem, stage::LIVE_STAGE_ID};
+    use trovato_kernel::services::embed_index;
+    run_test(async {
+        let app = shared_app().await;
+        common::hold_until_cleanup(SERIAL.lock().await);
+        for key in ["ai_providers", "ai_defaults", "ai_switch"] {
+            preserve_config(app, key).await;
+        }
+        let (base, hits) = counting_stub().await;
+        allow_loopback_provider_for_tests(&base);
+        SiteConfig::set(&app.db,"ai_providers",json!([{"id":"switch","label":"Stub","protocol":"open_ai_compatible","base_url":base,
+            "api_key_env":"","models":[{"operation":"embedding","model":"tiny"}],"rate_limit_rpm":0,"enabled":true}])).await.unwrap();
+        SiteConfig::set(&app.db, "ai_defaults", json!({"embedding":"switch"}))
+            .await
+            .unwrap();
+        let user = UserContext::administrator(uuid::Uuid::nil(), vec!["administer site".into()]);
+        for site in [
+            json!({"emergency_off":true}),
+            json!({"features_off":["search"]}),
+        ] {
+            SiteConfig::set(&app.db, "ai_switch", site).await.unwrap();
+            let word = format!("switch{}", uuid::Uuid::new_v4().simple());
+            let item = app
+                .state
+                .items()
+                .create(
+                    CreateItem {
+                        item_type: "page".into(),
+                        title: word.clone(),
+                        author_id: user.id,
+                        status: Some(1),
+                        fields: Some(json!({"body":word})),
+                        stage_id: Some(LIVE_STAGE_ID),
+                        promote: None,
+                        sticky: None,
+                        language: None,
+                        log: None,
+                    },
+                    &user,
+                )
+                .await
+                .unwrap();
+            let id = item.id;
+            let state = app.state.clone();
+            let admin = user.clone();
+            common::defer_cleanup(move || async move {
+                state.items().delete(id, &admin).await.unwrap();
+            });
+            let status = embed_index::embed_status(&app.db, id)
+                .await
+                .unwrap()
+                .expect("item must be marked for backfill");
+            assert_eq!(status.state, "pending");
+            sqlx::query("UPDATE item SET search_vector=to_tsvector('english',$1) WHERE id=$2")
+                .bind(&word)
+                .bind(id)
+                .execute(&app.db)
+                .await
+                .unwrap();
+            let definition = QueryDefinition {
+                base_table: "item".into(),
+                item_type: Some("page".into()),
+                stage_aware: true,
+                filters: vec![QueryFilter {
+                    table_alias: None,
+                    field: "id".into(),
+                    operator: FilterOperator::SemanticSimilarity,
+                    value: FilterValue::String(word),
+                    exposed: false,
+                    exposed_label: None,
+                    widget: Default::default(),
+                }],
+                ..Default::default()
+            };
+            let ctx = QueryContext {
+                viewer: Some(user.clone()),
+                ..Default::default()
+            };
+            let found = app
+                .state
+                .gather()
+                .execute_definition(
+                    &definition,
+                    &Default::default(),
+                    1,
+                    Default::default(),
+                    LIVE_STAGE_ID,
+                    &ctx,
+                )
+                .await
+                .unwrap();
+            assert_eq!(found.total, 1);
+            assert_eq!(found.items[0]["id"], id.to_string());
+            assert_eq!(hits.load(Ordering::SeqCst), 0);
         }
     });
 }
