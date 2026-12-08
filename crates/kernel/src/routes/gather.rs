@@ -154,6 +154,12 @@ pub struct ExecuteParams {
     /// and its templates read it as `term`. Never from the request.
     #[serde(skip)]
     term: Option<serde_json::Value>,
+    /// The arguments of the gather route the page was reached by: its path
+    /// segments by name, and the gather arguments they map to. Put in the
+    /// page context as `route_args`, for a gather tile set to take them
+    /// (`TileRenderContext::route_args`). Never from the request.
+    #[serde(skip)]
+    route_args: Option<HashMap<String, String>>,
 }
 
 impl ExecuteParams {
@@ -169,7 +175,15 @@ impl ExecuteParams {
             feeds: Vec::new(),
             link_base: None,
             term: None,
+            route_args: None,
         }
+    }
+
+    /// The page was reached by a gather route with these arguments (see
+    /// `route_args`).
+    pub fn with_route_args(mut self, args: HashMap<String, String>) -> Self {
+        self.route_args = Some(args);
+        self
     }
 
     /// The page is about this term: titled by its label (see `term`).
@@ -796,6 +810,10 @@ pub async fn execute_and_render(
     }
     if let Some(term) = term {
         context.insert("term", term);
+    }
+    // For a gather tile set to take the page's route arguments.
+    if let Some(route_args) = &params.route_args {
+        context.insert("route_args", route_args);
     }
     if let Some(ref lang) = query_context.language {
         context.insert("active_language", lang);

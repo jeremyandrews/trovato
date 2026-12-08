@@ -127,6 +127,35 @@ not the item's canonical one is redirected. System paths (`/admin`, `/api`,
 `/static`, `/files`, `/install`, `/user`, `/item`, the health probes and `/`)
 skip the lookup.
 
+A gather route with a parameter (`/trips/{year}`) is a real route, so axum
+would match it before the fallback ever ran, and `/trips/paris-2026`, an
+item's alias, would be the gather for `year = paris-2026`. So before the live
+routes see a `GET` or `HEAD`, `routes::live` asks a probe of the same routes,
+whose handlers never run, whether a gather route with a parameter would
+answer it. If one would, `middleware::path_alias::alias_before_gather_route`
+looks the path up with the fallback's stage and language rules and serves an
+exact alias's target the way the fallback would. The check runs before
+routing, not in a layer on the gather routes, because a routed request
+carries the route's parameters and axum adds them to those of the route the
+alias is forwarded to. Only an alias in the language the request is read in
+or in the site's default language is looked for, so an alias in another
+language neither wins nor hides one that may. The session's stage is looked
+up first, for a viewer who may read it (the viewer is loaded only when that
+stage has an alias at the path), then Live. Both candidates share one entry in a
+per server cache, cleared at once on a `url_alias` write here and on the next
+generation poll for a write on another server, so a gather route request
+costs one cache read, including for a session that names a stage.
+A request matches in this order:
+
+1. Kernel routes, and gather routes with no parameter, which are exact paths.
+   A kernel path cannot be aliased (`services::reserved_path::is_reserved`),
+   so no alias shadows one.
+2. An exact URL alias on the viewer's stage (or Live beneath it), in the
+   request's language or the default language.
+3. Gather routes with parameters.
+4. The fallback: an alias matched ignoring case or in another language, an
+   item task under an alias, a language prefix stripped, then 404.
+
 ### The menu registry
 
 `tap_menu` returns a list of `MenuDefinition` values. `MenuRegistry`
