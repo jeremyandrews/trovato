@@ -78,8 +78,9 @@
 //! - **Headers and redirects (B489).** A route is handed only the request
 //!   headers it declares, never `cookie`, `authorization` or
 //!   `proxy-authorization`; a response sets only the headers on
-//!   `PLUGIN_RESPONSE_HEADERS`; a redirect goes only to a path on this site
-//!   or an `https://` URL, and anything else is served as 500.
+//!   `PLUGIN_RESPONSE_HEADERS`; a redirect goes only to a path on this site,
+//!   an `https://` URL, or an `http://` URL when the site's own URL is
+//!   `http://`, and anything else is served as 500.
 //! - **Body size.** Capped at [`MAX_REQUEST_BODY`] — [`trovato_sdk::abi::
 //!   PLUGIN_IO_MAX_BYTES`], the one ceiling the whole tap/route memory
 //!   protocol shares (B181) — because the body crosses the WASM boundary
@@ -612,8 +613,13 @@ async fn serve(
         Ok(parsed) => parsed,
         Err(response) => return response,
     };
+    // A redirect the kernel refuses is a 500, so its submission did not happen.
     if let Some((form_state, posted)) = &submitted
         && parsed.status < 400
+        && parsed
+            .location
+            .as_deref()
+            .is_none_or(|location| redirect_target(&state, parsed.status, location).is_some())
     {
         state
             .forms()
@@ -1465,6 +1471,22 @@ async fn themed_response(
     response
 }
 
+/// The status and `Location` of a redirect the kernel follows, or `None`.
+fn redirect_target(
+    state: &AppState,
+    status: u16,
+    location: &str,
+) -> Option<(StatusCode, HeaderValue)> {
+    let status = StatusCode::from_u16(status)
+        .ok()
+        .filter(|status| matches!(status.as_u16(), 301 | 302 | 303 | 307 | 308))?;
+    let allow_http = state.runtime().site_url.starts_with("http://");
+    if !is_safe_location(location, allow_http) {
+        return None;
+    }
+    Some((status, HeaderValue::from_str(location).ok()?))
+}
+
 /// The redirect a plugin asked for, or `None`, logged, when its status or
 /// location is not one the kernel follows.
 fn redirect_response(
@@ -1473,20 +1495,17 @@ fn redirect_response(
     parsed: &ApiResponse,
     location: &str,
 ) -> Option<Response> {
-    let status = StatusCode::from_u16(parsed.status)
-        .ok()
-        .filter(|status| matches!(status.as_u16(), 301 | 302 | 303 | 307 | 308));
-    let allow_http = state.runtime().site_url.starts_with("http://");
-    let value = is_safe_location(location, allow_http)
-        .then(|| HeaderValue::from_str(location).ok())
-        .flatten();
-    let (Some(status), Some(value)) = (status, value) else {
+    let Some((status, value)) = redirect_target(state, parsed.status, location) else {
+        // Without the query or fragment: a provider's URL carries session
+        // tokens and signatures there.
+        let shown = location.split(['?', '#']).next().unwrap_or_default();
         tracing::warn!(
             plugin = %plugin,
             status = parsed.status,
-            location = %location.escape_debug(),
+            location = %shown.escape_debug(),
             "refusing a plugin redirect: the status must be 301, 302, 303, 307 or 308 and \
-             the location a path on this site or an https:// URL"
+             the location a path on this site, an https:// URL, or an http:// URL on an \
+             http:// site"
         );
         return None;
     };
@@ -1528,17 +1547,23 @@ fn apply_plugin_headers(
     response: &mut Response,
 ) {
     /// The (plugin, header) pairs already warned about, so a plugin setting a
-    /// refused header on every response logs it once per process. Bounded,
-    /// because a plugin may make up names from request data.
+    /// refused header on every response logs it once per process. Bounded in
+    /// entries and name length, because a plugin may make up names from
+    /// request data.
     const MAX_WARNED: usize = 1024;
+    const MAX_NAME: usize = 64;
     static WARNED: std::sync::Mutex<std::collections::BTreeSet<(String, String)>> =
         std::sync::Mutex::new(std::collections::BTreeSet::new());
 
     for (name, value) in headers {
         let name = name.to_ascii_lowercase();
         let Some(&allowed) = PLUGIN_RESPONSE_HEADERS.iter().find(|h| **h == name) else {
-            let mut warned = WARNED.lock().unwrap_or_else(|e| e.into_inner());
-            if warned.len() < MAX_WARNED && warned.insert((plugin.to_string(), name.clone())) {
+            let name: String = name.chars().take(MAX_NAME).collect();
+            let first = {
+                let mut warned = WARNED.lock().unwrap_or_else(|e| e.into_inner());
+                warned.len() < MAX_WARNED && warned.insert((plugin.to_string(), name.clone()))
+            };
+            if first {
                 tracing::warn!(plugin = %plugin, header = %name, "ignoring a response header plugins may not set");
             }
             continue;
@@ -1547,10 +1572,10 @@ fn apply_plugin_headers(
             continue;
         }
         match HeaderValue::from_str(value) {
-            Ok(value) if !value.as_bytes().iter().any(u8::is_ascii_control) => {
+            Ok(header_value) if !value.chars().any(char::is_control) => {
                 response
                     .headers_mut()
-                    .insert(HeaderName::from_static(allowed), value);
+                    .insert(HeaderName::from_static(allowed), header_value);
             }
             _ => tracing::warn!(
                 plugin = %plugin,
@@ -1891,6 +1916,24 @@ mod tests {
         ] {
             assert_eq!(is_safe_location(location, allow_http), safe, "{location:?}");
         }
+    }
+
+    #[test]
+    fn only_allowed_headers_without_control_characters_are_served() {
+        let headers: HashMap<String, String> = [
+            ("cache-control", "no-cache"),
+            ("etag", "\"a\u{85}b\""),
+            ("link", "</a>\r\nSet-Cookie: x=1"),
+            ("set-cookie", "x=1"),
+            ("content-disposition", "attachment"),
+        ]
+        .into_iter()
+        .map(|(name, value)| (name.to_string(), value.to_string()))
+        .collect();
+        let mut response = ().into_response();
+        apply_plugin_headers("p", &headers, true, &mut response);
+        let served: Vec<&str> = response.headers().keys().map(|n| n.as_str()).collect();
+        assert_eq!(served, ["cache-control"]);
     }
 
     #[test]

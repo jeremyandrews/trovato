@@ -53,10 +53,6 @@
 //! admin screens. Placement, reparenting, reordering and removal happen there, with
 //! cycle rejection on save.
 
-// A handler answers early with `Err(ApiResponse)`, which grew past the lint's
-// threshold when it gained headers and a redirect location in 0.107.0.
-#![allow(clippy::result_large_err)]
-
 use std::collections::HashMap;
 
 use trovato_sdk::host;
@@ -455,6 +451,7 @@ pub fn tap_form_validate(input: serde_json::Value) -> serde_json::Value {
 ///
 /// A post that did not come from the kernel-built form (no build id, so the
 /// kernel checked only its token) gets `page` back and changes nothing.
+#[allow(clippy::result_large_err)] // `Err(ApiResponse)` is the early answer, past the lint's size since 0.107.0.
 fn checked_values(
     request: &ApiRequest,
     form_id: &str,

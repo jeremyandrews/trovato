@@ -11,7 +11,7 @@ never reach a plugin. A response may set `cache-control`,
 `cache-control` gives way to `private, no-store` on a response a visitor's
 session or credentials went into. `ApiResponse::redirect` and
 `redirect_with_status` send the visitor to a path on the site or an
-`https://` URL, keeping the response's status messages for the next page; any
+`https://` URL (`http://` too when the site's own URL is `http://`), keeping the response's status messages for the next page; any
 other location is served as 500. Before, a plugin could not read a provider's
 signature header, name a download's file or redirect after a POST, and the
 `ApiResponse` docs promised headers it had no field for.

@@ -357,6 +357,7 @@ fn an_unsafe_redirect_is_served_as_500_and_logged() {
             "to=/%5Cevil.example",
             "to=ftp://x",
             "to=/thanks&status=200",
+            "to=https%3A%2F%2Fpay.example.com%2Fc%2F1%3Fsession%3Ds3cr3t&status=200",
         ] {
             let (response, log) = logged(
                 app().request_with_cookies(
@@ -376,6 +377,10 @@ fn an_unsafe_redirect_is_served_as_500_and_logged() {
             assert!(
                 log.contains(PLUGIN) && log.contains("redirect"),
                 "{query}: {log}"
+            );
+            assert!(
+                !log.contains("s3cr3t"),
+                "a location's query is not logged: {log}"
             );
         }
         let html = next_page(&cookies).await;

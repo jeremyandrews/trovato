@@ -1748,8 +1748,9 @@ pub struct ApiRequest {
     /// [`Self::header`].
     ///
     /// Added in 0.107.0 (B489); `#[serde(default)]`, so a payload from a
-    /// kernel that does not send it deserializes with it empty.
-    #[serde(default)]
+    /// kernel that does not send it deserializes with it empty, and it is
+    /// left out of the payload when empty.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub headers: HashMap<String, String>,
 }
 
@@ -3457,6 +3458,13 @@ impl JwtHeader {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_request_without_headers_serializes_as_before() {
+        let request = ApiRequest::new("cb", "GET", "/x", "u", false);
+        let value = serde_json::to_value(&request).unwrap();
+        assert!(value.get("headers").is_none(), "{value}");
+    }
 
     /// Every `FieldType` kind, matched exhaustively. Inside this crate
     /// `#[non_exhaustive]` does not apply, so adding a variant stops this from

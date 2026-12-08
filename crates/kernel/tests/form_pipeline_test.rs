@@ -1815,6 +1815,48 @@ fn b83b_a_plugin_served_form_is_altered_refused_and_submitted() {
     });
 }
 
+/// A plugin form callback that answers with a redirect is redirected, and
+/// `tap_form_submit` runs only for a redirect the kernel follows: one it
+/// refuses is a 500, and the submission did not happen.
+#[test]
+fn b489_a_plugin_form_redirect_is_submitted_only_when_followed() {
+    run(|app| async move {
+        common::hold_until_cleanup(B83B.lock().await);
+        const FORM: &str = "test_plugin_api_note";
+        let ip = common::test_ip_for("b489_plugin_form_redirect");
+        let submits = || async {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM b83b_form_submits WHERE form_id = $1",
+            )
+            .bind(FORM)
+            .fetch_one(&app.db)
+            .await
+            .unwrap()
+        };
+        accept(app, FORM).await;
+        let mut expected = submits().await;
+        for (message, status, submitted) in [
+            ("redirect 200", StatusCode::INTERNAL_SERVER_ERROR, 0),
+            ("redirect 303", StatusCode::SEE_OTHER, 1),
+        ] {
+            let (cookies, html) = visit(app, "", "/tpa/pipeline", &ip).await;
+            let (got, text) = submit(
+                app,
+                &cookies,
+                "/tpa/pipeline",
+                &ip,
+                &html,
+                FORM,
+                &[("message", message)],
+            )
+            .await;
+            assert_eq!(got, status, "{message}: {text}");
+            expected += submitted;
+            assert_eq!(submits().await, expected, "{message}");
+        }
+    });
+}
+
 /// A plugin route does not accept a form it did not serve: the login form's
 /// build id, posted with a good token, is refused as expired.
 #[test]

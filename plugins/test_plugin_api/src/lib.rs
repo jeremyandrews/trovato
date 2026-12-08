@@ -239,6 +239,14 @@ fn show_pipeline_form(request: &ApiRequest) -> ApiResponse {
 
 /// Answer a submission the kernel has checked with the values it passed.
 fn submit_pipeline_form(request: &ApiRequest) -> ApiResponse {
+    // A message naming a redirect status answers with that redirect (B489).
+    if let Some(status) = request
+        .form_value("message")
+        .and_then(|m| m.strip_prefix("redirect "))
+        .and_then(|s| s.parse().ok())
+    {
+        return ApiResponse::redirect_with_status("/tpa/themed", status);
+    }
     match &request.form_values {
         Some(values) => ApiResponse::themed(
             "Saved",

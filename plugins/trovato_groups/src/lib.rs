@@ -26,10 +26,6 @@
 //! one place for a translation pass; the plugin SDK has no translation call
 //! yet.
 
-// A handler answers early with `Err(ApiResponse)`, which grew past the lint's
-// threshold when it gained headers and a redirect location in 0.107.0.
-#![allow(clippy::result_large_err)]
-
 use std::collections::HashMap;
 
 use trovato_sdk::host;
@@ -278,6 +274,7 @@ fn group_id(request: &ApiRequest) -> Option<String> {
 }
 
 /// What a group page needs, or the response to give instead.
+#[allow(clippy::result_large_err)] // `Err(ApiResponse)` is the early answer, past the lint's size since 0.107.0.
 fn info(request: &ApiRequest) -> Result<(String, Value), ApiResponse> {
     let id = group_id(request).ok_or_else(not_found)?;
     match host::group_info(&id) {
@@ -1077,6 +1074,7 @@ fn load_types() -> Result<Vec<Value>, i32> {
     host::group_types().map(|j| serde_json::from_str(&j).unwrap_or_default())
 }
 
+#[allow(clippy::result_large_err)] // `Err(ApiResponse)` is the early answer, past the lint's size since 0.107.0.
 fn type_named(request: &ApiRequest) -> Result<Value, ApiResponse> {
     let name = request.params.get("type").cloned().unwrap_or_default();
     match load_types() {
