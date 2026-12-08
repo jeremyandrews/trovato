@@ -196,7 +196,7 @@ A hash from the site being migrated is stored as given and verified by
 and the `U$` prefixed form of an account Drupal 6 upgraded.
 A hash whose work factor is out of range is refused like any other format: a
 bcrypt cost outside 4 to 16, or a portable hash iteration count outside 2^7 to
-2^20 (Drupal's default is 2^16; it allows up to 2^30).
+2^20.
 The account signs in with its old password, and that sign in replaces the hash
 with an Argon2id hash, with no security event: the credential is the same, so
 `password.set` and `password.changed` would not be true. A sign in against such
