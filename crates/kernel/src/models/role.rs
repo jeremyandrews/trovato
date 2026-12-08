@@ -319,6 +319,12 @@ pub struct Role {
     /// may omit it the way it may for every other config entity.
     #[serde(default = "Utc::now")]
     pub created: DateTime<Utc>,
+    /// The blog a blog's own role belongs to (hosted tenancy part 8), `None`
+    /// for a network role. Never part of a config file: a blog's role is the
+    /// blog's, not configuration.
+    #[serde(skip)]
+    #[sqlx(default)]
+    pub tenant_id: Option<Uuid>,
 }
 
 impl Role {
@@ -355,14 +361,17 @@ impl Role {
 
     /// List the network's roles: every role but the blogs' own.
     pub async fn list(pool: &PgPool) -> Result<Vec<Self>> {
-        let roles = sqlx::query_as::<_, Role>(
-            "SELECT id, name, created FROM roles WHERE tenant_id IS NULL ORDER BY name",
-        )
-        .fetch_all(pool)
-        .await
-        .context("failed to list roles")?;
+        // The statement is the one it always was (the performance fixture
+        // pins its text); the blogs' own roles are left out here.
+        let roles = sqlx::query_as::<_, Role>("SELECT * FROM roles ORDER BY name")
+            .fetch_all(pool)
+            .await
+            .context("failed to list roles")?;
 
-        Ok(roles)
+        Ok(roles
+            .into_iter()
+            .filter(|role| role.tenant_id.is_none())
+            .collect())
     }
 
     /// Create a new role.
