@@ -415,6 +415,12 @@ pub fn validate(format: &TextFormat, existing: Option<&TextFormat>) -> Vec<(&'st
                     }
                 };
                 let attr = decl.name.as_str();
+                if decl.to_string() != *declared {
+                    problems.push((
+                        "allowed_attributes",
+                        format!("Write '{declared}' as {decl}."),
+                    ));
+                }
                 if seen.iter().any(|s| s == attr) {
                     problems.push((
                         "allowed_attributes",
@@ -641,6 +647,25 @@ mod tests {
         }
     }
 
+    #[test]
+    fn validation_refuses_a_declaration_that_is_not_stored_canonically() {
+        let mut format = built_in()
+            .into_iter()
+            .find(|f| f.format == "filtered_html")
+            .unwrap();
+        format.allowed_attributes = std::collections::BTreeMap::from([(
+            "code".to_string(),
+            vec![r#"class = "a a""#.to_string()],
+        )]);
+        let problems: Vec<String> = validate(&format, None)
+            .into_iter()
+            .map(|(_, m)| m)
+            .collect();
+        assert!(
+            problems.iter().any(|m| m.contains(r#"as class="a""#)),
+            "{problems:?}"
+        );
+    }
     #[test]
     fn the_seeded_filtered_html_declares_the_highlighting_classes() {
         let seeded = built_in()

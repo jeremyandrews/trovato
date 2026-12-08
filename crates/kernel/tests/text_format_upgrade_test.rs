@@ -1,3 +1,4 @@
+// Tests are allowed to use unwrap/expect freely.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 //! The `filtered_html_highlighting` migration (B346): a site that edited
 //! `filtered_html` keeps its lists, an unedited row gains the highlighting
@@ -7,10 +8,11 @@
 //! The scratch database is fully migrated first, so the rows the migration
 //! meets are put back by hand and its SQL is applied again.
 
+use trovato_kernel::content::FilterPipeline;
 use trovato_kernel::content::text_format::{self, TextFormat};
 
 const MIGRATION: &str =
-    include_str!("../migrations/20261231000400_filtered_html_highlighting_classes.sql");
+    include_str!("../migrations/20261231000600_filtered_html_highlighting_classes.sql");
 
 /// The seed as migration `20261124000002` wrote it.
 const ORIGINAL_ATTRIBUTES: &str = r#"{"a": ["href", "title", "target"], "img": ["src", "alt", "title", "width", "height"], "td": ["colspan", "rowspan"], "th": ["colspan", "rowspan"]}"#;
@@ -54,13 +56,14 @@ async fn the_migration_updates_only_an_unedited_filtered_html() {
     sqlx::raw_sql(MIGRATION).execute(pool).await.unwrap();
     assert_eq!(stored(pool, "filtered_html").await, seeded);
 
-    // Edited (bare class on code): left exactly as it was, any class kept.
-    let edited = r#"{"a": ["href", "title", "target"], "code": ["class"]}"#;
+    // Edited (the original seed plus a bare class on code): the whole row is
+    // left exactly as it was, and any class stays on code.
+    let edited = r#"{"a": ["href", "title", "target"], "img": ["src", "alt", "title", "width", "height"], "td": ["colspan", "rowspan"], "th": ["colspan", "rowspan"], "code": ["class"]}"#;
     reset_filtered_html(pool, ORIGINAL_TAGS, edited).await;
+    let before = stored(pool, "filtered_html").await;
     sqlx::raw_sql(MIGRATION).execute(pool).await.unwrap();
     let row = stored(pool, "filtered_html").await;
-    assert_eq!(row.allowed_attributes["code"], vec!["class"]);
-    assert!(!row.allowed_attributes.contains_key("span"));
+    assert_eq!(row, before);
     assert_eq!(
         row.pipeline()
             .process(r#"<code class="hljs evil">c</code>"#),
@@ -83,8 +86,9 @@ async fn a_custom_format_with_bare_class_renders_as_the_previous_release_did() {
     .await
     .unwrap();
     sqlx::raw_sql(MIGRATION).execute(pool).await.unwrap();
+    text_format::reload(pool).await.unwrap();
     assert_eq!(
-        stored(pool, "legacy_class").await.pipeline().process(INPUT),
+        FilterPipeline::for_format("legacy_class").process(INPUT),
         PREVIOUS_RELEASE_OUTPUT
     );
 }

@@ -330,13 +330,14 @@ impl HtmlRules {
     /// Rules keeping `tags` and, for each, its declared `attributes`.
     ///
     /// Names ammonia would refuse to build with (`script` and `style`, whose
-    /// content it always removes, and `rel` on `<a>`, which it sets itself)
-    /// and declarations that do not parse are dropped here as well as refused
-    /// when a format is saved, so a format that reached the table some other
-    /// way cannot panic a render. An attribute declared both bare and with a
-    /// list keeps any value; two lists are joined.
+    /// content it always removes, and `rel` on `<a>`, which it sets itself),
+    /// `style` and `on*` attributes, which are never kept, and declarations
+    /// that do not parse are dropped here as well as refused when a format is
+    /// saved, so a format that reached the table some other way cannot panic a
+    /// render. An attribute declared twice with different values on one tag is
+    /// dropped, as saving such a format is refused.
     fn new(tags: &[String], attributes: &std::collections::BTreeMap<String, Vec<String>>) -> Self {
-        use std::collections::{BTreeMap, HashMap, btree_map::Entry};
+        use std::collections::{BTreeMap, HashMap};
         let tags: Vec<String> = tags
             .iter()
             .map(|t| t.to_ascii_lowercase())
@@ -345,32 +346,20 @@ impl HtmlRules {
         let mut names = BTreeMap::new();
         let mut values: HashMap<String, HashMap<String, Vec<String>>> = HashMap::new();
         for (tag, declared) in attributes.iter().filter(|(tag, _)| tags.contains(tag)) {
-            let mut merged: BTreeMap<String, Option<Vec<String>>> = BTreeMap::new();
-            for decl in declared
+            let parsed: Vec<AttributeDecl> = declared
                 .iter()
                 .filter_map(|d| AttributeDecl::parse(d).ok())
-                .filter(|d| !(tag == "a" && d.name == "rel"))
-            {
-                match merged.entry(decl.name) {
-                    Entry::Vacant(slot) => {
-                        slot.insert(decl.values);
-                    }
-                    Entry::Occupied(mut slot) => {
-                        let joined = match (slot.get_mut().take(), decl.values) {
-                            (Some(mut have), Some(more)) => {
-                                more.into_iter().for_each(|v| {
-                                    if !have.contains(&v) {
-                                        have.push(v);
-                                    }
-                                });
-                                Some(have)
-                            }
-                            _ => None,
-                        };
-                        *slot.get_mut() = joined;
-                    }
-                }
-            }
+                .filter(|d| {
+                    !(tag == "a" && d.name == "rel")
+                        && d.name != "style"
+                        && !d.name.starts_with("on")
+                })
+                .collect();
+            let merged: BTreeMap<String, Option<Vec<String>>> = parsed
+                .iter()
+                .filter(|d| parsed.iter().all(|o| o.name != d.name || *o == **d))
+                .map(|d| (d.name.clone(), d.values.clone()))
+                .collect();
             if merged.is_empty() {
                 continue;
             }
@@ -408,8 +397,11 @@ impl HtmlRules {
                     return Some(value.into());
                 };
                 if attribute == "class" {
-                    let kept: Vec<&str> = value
-                        .split_whitespace()
+                    let mut tokens = value.split_whitespace();
+                    if tokens.clone().all(|t| AttributeDecl::allows(allowed, t)) {
+                        return tokens.next().map(|_| value.into());
+                    }
+                    let kept: Vec<&str> = tokens
                         .filter(|token| AttributeDecl::allows(allowed, token))
                         .collect();
                     (!kept.is_empty()).then(|| kept.join(" ").into())
@@ -2299,6 +2291,7 @@ pub(crate) mod sanitizer_probe {
 }
 
 #[cfg(test)]
+// Tests are allowed to use unwrap/expect freely.
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod policy_tests {
     use super::sanitizer_probe::fingerprint;
@@ -2471,6 +2464,37 @@ mod attribute_value_tests {
         let attrs = std::collections::BTreeMap::from([(
             "code".to_string(),
             vec![r#"class="""#.to_string(), r#"class="a"#.to_string()],
+        )]);
+        assert_eq!(
+            ConfiguredHtmlFilter::new(&tags, &attrs).process(r#"<code class="a">x</code>"#),
+            "<code>x</code>"
+        );
+    }
+
+    #[test]
+    fn stored_declarations_for_style_and_event_handlers_are_never_kept() {
+        let tags = vec!["span".to_string()];
+        let attrs = std::collections::BTreeMap::from([(
+            "span".to_string(),
+            vec![
+                r#"onclick="x()""#.to_string(),
+                r#"style="color:red""#.to_string(),
+                "onmouseover".to_string(),
+            ],
+        )]);
+        assert_eq!(
+            ConfiguredHtmlFilter::new(&tags, &attrs)
+                .process(r#"<span onclick="x()" style="color:red" onmouseover="y">x</span>"#),
+            "<span>x</span>"
+        );
+    }
+
+    #[test]
+    fn conflicting_stored_declarations_of_one_attribute_are_dropped() {
+        let tags = vec!["code".to_string()];
+        let attrs = std::collections::BTreeMap::from([(
+            "code".to_string(),
+            vec!["class".to_string(), r#"class="a""#.to_string()],
         )]);
         assert_eq!(
             ConfiguredHtmlFilter::new(&tags, &attrs).process(r#"<code class="a">x</code>"#),

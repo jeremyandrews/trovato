@@ -370,7 +370,7 @@ fn format_form(
                     .title("Allowed attributes")
                     .description(
                         "One allowed tag per line: a: href title target. Quote a list to allow only \
-                         those values; a * ends a value that may continue: \
+                         those values; a * ends a value and matches one or more further characters: \
                          code: class=\"language-* hljs\". An attribute with no list keeps any \
                          value. Event handlers (on…) and style are never kept.",
                     )
