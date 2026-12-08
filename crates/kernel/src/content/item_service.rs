@@ -359,7 +359,7 @@ pub struct FieldAccessBatchInput {
 #[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct FieldAccessItem {
     /// Every group the item is in, and the item itself when it is a group,
-    /// ordered by group id. Empty when the item is in none, or when the
+    /// ordered by group id and then relation. Empty when the item is in none, or when the
     /// group facts could not be read (a rule needing a group role then denies).
     #[serde(default)]
     pub groups: Vec<FieldAccessGroup>,
@@ -3854,7 +3854,7 @@ impl ItemService {
     /// so they still share entries with each other, which is where the cache
     /// does most of its work.
     ///
-    /// The item block is part of the key (B485b), by a stable hash of its
+    /// The item block is part of the key (B485b), by a digest of its
     /// content (`-` when the decision is about no item), so two items whose
     /// groups or whose viewer roles differ never share an entry, while two
     /// items in the same groups do. This changes every key: entries made by an
@@ -3867,15 +3867,21 @@ impl ItemService {
         operation: &str,
         item: Option<&FieldAccessItem>,
     ) -> (Option<Uuid>, String) {
-        use std::hash::{Hash, Hasher};
+        use sha2::{Digest, Sha256};
         let perm_hash = Self::perm_hash(user);
         let authenticated = u8::from(user.authenticated);
         let block = item.map_or_else(
             || "-".to_string(),
             |item| {
-                let mut hasher = std::hash::DefaultHasher::new();
-                item.hash(&mut hasher);
-                format!("{:x}", hasher.finish())
+                // A digest of the whole block, wide enough that two blocks never
+                // share a key by chance.
+                let json = serde_json::to_string(item).unwrap_or_default();
+                let digest = Sha256::digest(json.as_bytes());
+                digest
+                    .iter()
+                    .take(16)
+                    .map(|b| format!("{b:02x}"))
+                    .collect::<String>()
             },
         );
         // Per blog: a plugin's field rules may read its per blog variables
@@ -3913,9 +3919,9 @@ impl ItemService {
 
     /// The field access blocks of the items `ids` for `user` (B485b): the
     /// groups holding each item and the viewer's roles there, read in one
-    /// query. Empty when the decision cannot depend on them (an administrator
-    /// or the background principal, who bypass field access, or no plugin
-    /// answering the tap), so a caller reads a missing id as "no block needed".
+    /// query. Empty when the decision cannot depend on them (an administrator,
+    /// who bypasses field access, the background principal, which holds no
+    /// group standing, or no plugin answering the tap), so a caller reads a missing id as "no block needed".
     ///
     /// Unreadable group facts give every item a block with no groups: a rule
     /// that needs a group role then denies, as item access denies governed

@@ -894,7 +894,7 @@ pub struct FieldAccessBatchInput {
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct FieldAccessItem {
     /// Every group the item is in, and the item itself when it is a group,
-    /// ordered by group id. Empty when the item is in none, or when the group
+    /// ordered by group id and then relation. Empty when the item is in none, or when the group
     /// facts could not be read: a rule that needs a group role then denies.
     #[serde(default)]
     pub groups: Vec<FieldAccessGroup>,

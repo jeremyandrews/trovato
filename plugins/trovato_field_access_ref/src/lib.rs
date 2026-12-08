@@ -355,6 +355,21 @@ mod tests {
     }
 
     #[test]
+    fn group_role_pattern_governs_edit_as_it_governs_view() {
+        let mut i = trip(in_groups(&[("trip", &["family"])]));
+        i.operation = "edit".to_string();
+        let r = __inner_tap_field_access(i);
+        assert_eq!(
+            r.decisions.get("family_note"),
+            Some(&FieldAccessResult::Allow)
+        );
+        assert_eq!(
+            r.decisions.get("private_note"),
+            Some(&FieldAccessResult::Deny)
+        );
+    }
+
+    #[test]
     fn group_role_pattern_denies_what_another_pattern_denies() {
         // `group_role_rules` allows the field, `role_rules` denies it: deny wins.
         let mut rules = Rules::default();
