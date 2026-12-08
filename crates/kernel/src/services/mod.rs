@@ -21,6 +21,7 @@ pub mod data_export;
 pub mod email;
 pub mod email_templates;
 pub mod embed_index;
+pub mod geo;
 pub mod image_style;
 pub mod install;
 pub mod locale;

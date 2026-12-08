@@ -123,6 +123,12 @@ pub(crate) fn clamp_transfer_ceiling(declared: Option<u64>) -> u64 {
 /// bounded by the 150 s epoch. The epoch cuts CPU; this budget cuts the wire.
 const TRANSFER_BUDGET: Duration = Duration::from_millis(60_000);
 
+/// A URL for a log line: without its query or fragment, which may carry a
+/// visitor's data (an address sent to a geocoder).
+fn loggable_url(url: &str) -> &str {
+    url.split(['?', '#']).next().unwrap_or("")
+}
+
 /// Register HTTP host functions with the WASM linker.
 ///
 /// Provides `request` (one-shot, unchanged) plus the additive streaming trio
@@ -479,10 +485,14 @@ pub fn allow_loopback_http_for_tests(url: &str) {
 }
 
 pub(crate) fn loopback_allowed_for_tests(url: &str) -> bool {
+    // The query string and fragment are not part of the destination: a mock
+    // whose endpoint takes its parameters in the query (a geocoder) is allowed
+    // by its path alone.
+    let destination = url.split(['?', '#']).next().unwrap_or(url);
     TEST_LOOPBACK_URLS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .contains(url.trim_end_matches('/'))
+        .contains(destination.trim_end_matches('/'))
 }
 
 /// Validate a URL for safe outbound use before sending (scheme + string/literal
@@ -1064,7 +1074,7 @@ async fn execute_http_request(
             // denial the pre-send string check uses.
             warn!(
                 plugin = %plugin_name,
-                url = %request.url,
+                url = %loggable_url(&request.url),
                 has_allowlist_entries,
                 "blocked HTTP request (rebinding or redirect to private target)"
             );
@@ -1072,14 +1082,14 @@ async fn execute_http_request(
         } else if e.is_timeout() {
             warn!(
                 plugin = %plugin_name,
-                url = %request.url,
+                url = %loggable_url(&request.url),
                 "HTTP request timed out"
             );
             host_errors::ERR_HTTP_TIMEOUT
         } else {
             warn!(
                 plugin = %plugin_name,
-                url = %request.url,
+                url = %loggable_url(&request.url),
                 error = %e,
                 "HTTP request failed"
             );
@@ -1094,7 +1104,7 @@ async fn execute_http_request(
     {
         warn!(
             plugin = %plugin_name,
-            url = %request.url,
+            url = %loggable_url(&request.url),
             content_length = content_length,
             max = MAX_RESPONSE_BODY,
             "HTTP response Content-Length exceeds limit"
@@ -1109,7 +1119,7 @@ async fn execute_http_request(
     let body = response.bytes().await.map_err(|e| {
         warn!(
             plugin = %plugin_name,
-            url = %request.url,
+            url = %loggable_url(&request.url),
             error = %e,
             "failed to read HTTP response body"
         );
@@ -1119,7 +1129,7 @@ async fn execute_http_request(
     if body.len() > MAX_RESPONSE_BODY {
         warn!(
             plugin = %plugin_name,
-            url = %request.url,
+            url = %loggable_url(&request.url),
             body_len = body.len(),
             max = MAX_RESPONSE_BODY,
             "HTTP response body too large"
@@ -1324,7 +1334,7 @@ async fn fetch_stream(
     // Bound the initial-response (connect + headers) phase by the per-read timeout.
     let response = match tokio::time::timeout(per_read_timeout, crate::telemetry::send(req)).await {
         Err(_) => {
-            warn!(plugin = %plugin_name, url = %request.url, "streaming HTTP open timed out");
+            warn!(plugin = %plugin_name, url = %loggable_url(&request.url), "streaming HTTP open timed out");
             return Err(host_errors::ERR_HTTP_TIMEOUT);
         }
         Ok(Ok(r)) => r,
@@ -1332,16 +1342,16 @@ async fn fetch_stream(
             return Err(if is_ssrf_block(&e) {
                 warn!(
                     plugin = %plugin_name,
-                    url = %request.url,
+                    url = %loggable_url(&request.url),
                     has_allowlist_entries,
                     "blocked streaming HTTP open (rebinding or redirect to private target)"
                 );
                 host_errors::ERR_HTTP_INVALID_URL
             } else if e.is_timeout() {
-                warn!(plugin = %plugin_name, url = %request.url, "streaming HTTP open timed out");
+                warn!(plugin = %plugin_name, url = %loggable_url(&request.url), "streaming HTTP open timed out");
                 host_errors::ERR_HTTP_TIMEOUT
             } else {
-                warn!(plugin = %plugin_name, url = %request.url, error = %e, "streaming HTTP open failed");
+                warn!(plugin = %plugin_name, url = %loggable_url(&request.url), error = %e, "streaming HTTP open failed");
                 host_errors::ERR_HTTP_REQUEST_FAILED
             });
         }
@@ -1353,7 +1363,7 @@ async fn fetch_stream(
     {
         warn!(
             plugin = %plugin_name,
-            url = %request.url,
+            url = %loggable_url(&request.url),
             content_length = content_length,
             max = max_transfer,
             "streaming HTTP Content-Length exceeds total-transfer ceiling"
@@ -1383,6 +1393,15 @@ async fn fetch_stream(
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_logged_url_has_no_query_or_fragment() {
+        assert_eq!(
+            loggable_url("https://n.test/search?q=10%20Downing%20St#x"),
+            "https://n.test/search"
+        );
+        assert_eq!(loggable_url("https://n.test/a"), "https://n.test/a");
+    }
     use crate::plugin::PluginState;
     use crate::tap::RequestState;
 

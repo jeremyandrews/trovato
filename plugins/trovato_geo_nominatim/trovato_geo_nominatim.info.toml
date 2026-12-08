@@ -1,0 +1,27 @@
+name = "trovato_geo_nominatim"
+description = "Turns an address into coordinates with Nominatim, OpenStreetMap's geocoder (the geo.geocode slot)"
+version = "0.107.0"
+api_version = "0.107"
+default_enabled = false
+dependencies = []
+
+[taps]
+implements = [
+    "tap_slot_geo_geocode",
+]
+weight = 0
+
+# Offers the geocoding slot. Offering does nothing by itself: the operator
+# chooses it with SLOT_GEO_GEOCODE=plugin:trovato_geo_nominatim. Nominatim's
+# usage policy allows at most one request a second, so the kernel is told to
+# space this provider's calls by 1000 ms.
+[slots]
+provides = ["geo.geocode"]
+
+[slots.min_interval_ms]
+"geo.geocode" = 1000
+
+# Deny unless declared. No `db` and no `mail`: a geocoder is handed an address
+# and answers a point.
+[capabilities]
+host_interfaces = ["http", "logging", "variables"]

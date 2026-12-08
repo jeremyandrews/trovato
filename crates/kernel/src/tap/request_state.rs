@@ -325,6 +325,11 @@ pub struct RequestServices {
     /// late-bound for the reason [`Self::item_service`] is.
     pub(crate) group_service: Arc<std::sync::OnceLock<std::sync::Weak<crate::group::GroupService>>>,
 
+    /// The geocoding service, for the `geo` host interface (B320). `Weak` and
+    /// late-bound for the reason [`Self::item_service`] is.
+    pub(crate) geo_service:
+        Arc<std::sync::OnceLock<std::sync::Weak<crate::services::geo::GeoService>>>,
+
     /// The site's rate limiter, for the per-plugin `mail` bucket.
     ///
     /// Carried on **every** dispatch path rather than only the request one,
@@ -368,6 +373,7 @@ impl RequestServices {
             item_service: Arc::new(std::sync::OnceLock::new()),
             gather_service: Arc::new(std::sync::OnceLock::new()),
             group_service: Arc::new(std::sync::OnceLock::new()),
+            geo_service: Arc::new(std::sync::OnceLock::new()),
             crypto_keys: None,
         }
     }
@@ -394,6 +400,7 @@ impl RequestServices {
             item_service: Arc::new(std::sync::OnceLock::new()),
             gather_service: Arc::new(std::sync::OnceLock::new()),
             group_service: Arc::new(std::sync::OnceLock::new()),
+            geo_service: Arc::new(std::sync::OnceLock::new()),
             crypto_keys: None,
         }
     }
@@ -460,6 +467,16 @@ impl RequestServices {
     /// Late-bind the group service the `group-api` host interface runs with.
     pub fn set_group_service(&self, groups: &Arc<crate::group::GroupService>) {
         let _ = self.group_service.set(Arc::downgrade(groups));
+    }
+
+    /// Late-bind the geocoding service the `geo` host interface runs with.
+    pub fn set_geo_service(&self, geo: &Arc<crate::services::geo::GeoService>) {
+        let _ = self.geo_service.set(Arc::downgrade(geo));
+    }
+
+    /// The geocoding service, if one was bound and is still alive.
+    pub fn geo_service(&self) -> Option<Arc<crate::services::geo::GeoService>> {
+        self.geo_service.get().and_then(std::sync::Weak::upgrade)
     }
 
     /// The group service, if one was bound and is still alive.
