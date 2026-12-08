@@ -711,6 +711,13 @@ async fn run_message(
         return AppError::forbidden("Permission required: use ai assistant").into_response();
     }
 
+    if let Err(e) = state
+        .ai_providers()
+        .ai_allowed(crate::services::ai_switch::AiFeature::Assistant)
+        .await
+    {
+        return e.into_response();
+    }
     let message = input.message.trim().to_string();
     if message.is_empty() {
         return AppError::bad_request("Message cannot be empty").into_response();

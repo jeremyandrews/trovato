@@ -1098,7 +1098,9 @@ impl AppState {
 
         // Create AI provider service (also backs gather semantic search and
         // item-index embedding generation, so it is built before both).
-        let ai_providers = Arc::new(services::ai_provider::AiProviderService::new(db.clone()));
+        let ai_providers = Arc::new(services::ai_provider::AiProviderService::from_env(
+            db.clone(),
+        )?);
 
         // Create the pgvector store. Always constructable; it self-reports
         // availability (false when the extension is absent) and degrades
@@ -1869,6 +1871,7 @@ impl AppState {
                 }
             }
             CacheKind::SiteConfig => {
+                services::ai_switch::invalidate();
                 self.front_page().clear();
                 self.gather().clear_site_settings();
                 self.items().view_counter().clear();

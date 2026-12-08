@@ -211,6 +211,7 @@ pub struct EmbeddingResult {
 /// the budget the call is held to and the `ai_usage_log` row it writes.
 #[derive(Debug, Clone)]
 pub struct AiCaller {
+    plugin_source: bool,
     /// What the usage log records as the caller (`ai_usage_log.plugin_name`):
     /// a plugin's name, or a `kernel_*` name for the kernel's own features.
     pub source: String,
@@ -219,6 +220,44 @@ pub struct AiCaller {
     /// Whether the call runs off the request path, which selects the
     /// background timeout.
     pub background: bool,
+}
+
+/// Origin names used by kernel AI calls and their feature switches.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum KernelAiSource {
+    VisitorChat,
+    Assistant,
+    WritingAssist,
+    Search,
+    Sentiment,
+    ItemEmbedding,
+    SemanticFilter,
+}
+
+impl KernelAiSource {
+    /// The stable usage label and the switch controlling that source.
+    pub(crate) const fn entry(self) -> (&'static str, super::ai_switch::AiFeature) {
+        use super::ai_switch::AiFeature;
+        match self {
+            Self::VisitorChat => ("kernel_chat", AiFeature::VisitorChat),
+            Self::Assistant => ("kernel_assistant", AiFeature::Assistant),
+            Self::WritingAssist => ("trovato_ai", AiFeature::Generation),
+            Self::Search => ("kernel_search", AiFeature::Search),
+            Self::Sentiment => ("kernel_search_sentiment", AiFeature::Search),
+            Self::ItemEmbedding => ("__kernel_embed", AiFeature::Search),
+            Self::SemanticFilter => ("kernel_semantic_search", AiFeature::Search),
+        }
+    }
+
+    const ALL: [Self; 7] = [
+        Self::VisitorChat,
+        Self::Assistant,
+        Self::WritingAssist,
+        Self::Search,
+        Self::Sentiment,
+        Self::ItemEmbedding,
+        Self::SemanticFilter,
+    ];
 }
 
 /// Whose call an AI call is.
@@ -236,9 +275,35 @@ pub enum AiPrincipal {
 }
 
 impl AiCaller {
+    /// Assign one feature to every supported caller and operation.
+    pub fn feature(&self, op: AiOperationType) -> super::ai_switch::AiFeature {
+        use super::ai_switch::AiFeature::*;
+        match op {
+            AiOperationType::Embedding => Search,
+            AiOperationType::Chat if !self.plugin_source => KernelAiSource::ALL
+                .into_iter()
+                .map(KernelAiSource::entry)
+                .find(|(name, _)| *name == self.source)
+                .map_or(Generation, |(_, feature)| feature),
+            AiOperationType::Chat
+            | AiOperationType::ImageGeneration
+            | AiOperationType::Moderation
+            | AiOperationType::SpeechToText
+            | AiOperationType::TextToSpeech => Generation,
+        }
+    }
+
+    /// A plugin serving a user, whose name cannot select a kernel feature.
+    pub fn plugin_user(user_id: uuid::Uuid, source: impl Into<String>) -> Self {
+        let mut caller = Self::user(user_id, source);
+        caller.plugin_source = true;
+        caller
+    }
+
     /// A call made for a person; the nil id (the anonymous user) is anonymous.
     pub fn user(user_id: uuid::Uuid, source: impl Into<String>) -> Self {
         Self {
+            plugin_source: false,
             source: source.into(),
             principal: if user_id.is_nil() {
                 AiPrincipal::Anonymous
@@ -252,6 +317,7 @@ impl AiCaller {
     /// A call made for an anonymous visitor.
     pub fn anonymous(source: impl Into<String>) -> Self {
         Self {
+            plugin_source: false,
             source: source.into(),
             principal: AiPrincipal::Anonymous,
             background: false,
@@ -261,6 +327,7 @@ impl AiCaller {
     /// A plugin's background call.
     pub fn plugin_background(plugin: impl Into<String>) -> Self {
         Self {
+            plugin_source: true,
             source: plugin.into(),
             principal: AiPrincipal::Plugin,
             background: true,
@@ -270,6 +337,7 @@ impl AiCaller {
     /// The kernel's own work, on or off the request path.
     pub fn kernel(source: impl Into<String>, background: bool) -> Self {
         Self {
+            plugin_source: false,
             source: source.into(),
             principal: AiPrincipal::Kernel,
             background,
@@ -340,6 +408,9 @@ pub type ChatEventStream =
 /// that goes to the log, and [`Self::user_message`] is what a person sees.
 #[derive(Debug, thiserror::Error)]
 pub enum AiCallError {
+    /// A site or operator restriction.
+    #[error(transparent)]
+    Disabled(#[from] super::ai_switch::AiDisabled),
     /// The provider's base URL targets an address the kernel refuses.
     #[error("the AI provider's base URL is refused")]
     BaseUrlRefused,
@@ -382,6 +453,7 @@ impl AiCallError {
     /// in the log, never here.
     pub fn user_message(&self) -> &'static str {
         match self {
+            Self::Disabled(_) => super::ai_switch::DISABLED_MESSAGE,
             Self::Unauthorized => "The model provider refused the request.",
             Self::RateLimited => "The model provider is busy. Try again shortly.",
             Self::Timeout => "The model took too long to answer.",
@@ -554,6 +626,9 @@ fn loopback_allowed_for_tests(base_url: &str) -> bool {
 /// Result of a connection test against a provider endpoint.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ConnectionTestResult {
+    /// Policy refusal when the probe was disabled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disabled: Option<super::ai_switch::AiDisabled>,
     /// Whether the connection test succeeded.
     pub success: bool,
     /// Human-readable result message.
@@ -824,6 +899,7 @@ pub fn validate_base_url(url: &str) -> Result<(), String> {
 
 /// Service for managing AI provider configurations.
 pub struct AiProviderService {
+    switch: Arc<super::ai_switch::AiSwitch>,
     db: PgPool,
     http: reqwest::Client,
     /// Serializes read-modify-write operations on `site_config` rows to
@@ -847,9 +923,44 @@ impl AiProviderService {
     /// # Panics
     ///
     /// Panics if the SSRF-hardened HTTP client fails to build (TLS backend
-    /// init). This is fail-closed: AI requests must never silently go out on
+    /// init) or the operator setting is invalid. This is fail-closed: AI requests must never silently go out on
     /// an unhardened client.
+    #[allow(clippy::expect_used)] // This legacy constructor cannot propagate invalid startup configuration.
     pub fn new(db: PgPool) -> Self {
+        Self::from_env(db).expect("TROVATO_AI must specify a valid operator setting")
+    }
+
+    /// An explicitly enabled site for transport tests without a database.
+    #[cfg(test)]
+    pub(crate) fn enabled_fixture(db: PgPool) -> Self {
+        let mut service = Self::new(db);
+        if let Some(switch) = Arc::get_mut(&mut service.switch) {
+            switch.fixture = Some(Default::default());
+        }
+        service
+    }
+
+    /// Construct a service with the immutable startup setting.
+    pub fn from_env(db: PgPool) -> Result<Self> {
+        static SETTING: std::sync::OnceLock<std::result::Result<String, String>> =
+            std::sync::OnceLock::new();
+        let operator = SETTING
+            .get_or_init(|| match std::env::var("TROVATO_AI") {
+                Ok(setting) => Ok(setting),
+                Err(std::env::VarError::NotPresent) => Ok("on".into()),
+                Err(e) => Err(format!("invalid TROVATO_AI: {e}")),
+            })
+            .as_ref()
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        let service = Self::with_operator(db, operator)?;
+        static LOG: std::sync::Once = std::sync::Once::new();
+        LOG.call_once(|| tracing::info!(operator, "loaded TROVATO_AI"));
+        Ok(service)
+    }
+
+    /// Construct a service with a specified operator setting.
+    pub fn with_operator(db: PgPool, operator: &str) -> Result<Self> {
+        let switch = Arc::new(super::ai_switch::AiSwitch::new(db.clone(), operator)?);
         // The client-level timeout is the request-scoped default and the backstop
         // for any path that does not set a per-request timeout (embedding,
         // connection test). The AI request path overrides it per request with the
@@ -867,7 +978,8 @@ impl AiProviderService {
             .timeout(Duration::from_secs(DEFAULT_REQUEST_TIMEOUT_SECS))
             .build()
             .expect("SSRF-hardened AI provider HTTP client must build");
-        Self {
+        Ok(Self {
+            switch,
             http,
             write_lock: Mutex::new(()),
             circuit_breaker: CircuitBreaker::new(
@@ -881,7 +993,43 @@ impl AiProviderService {
             generate_breakers: std::sync::Mutex::new(HashMap::new()),
             budgets: AiTokenBudgetService::new(db.clone()),
             db,
-        }
+        })
+    }
+
+    /// Check whether this site permits work for a feature.
+    pub async fn ai_allowed(
+        &self,
+        feature: super::ai_switch::AiFeature,
+    ) -> Result<(), super::ai_switch::AiDisabled> {
+        self.switch.check(Some(feature), "feature").await
+    }
+
+    pub(crate) async fn global_refusal(&self) -> Option<super::ai_switch::AiDisabled> {
+        self.switch.check(None, "status").await.err()
+    }
+
+    pub(crate) async fn import_switch(&self, config: super::ai_switch::SwitchConfig) -> Result<()> {
+        let actor = format!(
+            "config import {}",
+            std::env::var("USER").unwrap_or_else(|_| "operator".into())
+        );
+        self.switch.import(config, &actor).await
+    }
+
+    /// Persist an audited switch change.
+    pub async fn set_ai_off(
+        &self,
+        off: bool,
+        feature: Option<super::ai_switch::AiFeature>,
+        actor: &str,
+        reason: &str,
+    ) -> Result<()> {
+        self.switch.update(off, feature, actor, reason).await
+    }
+
+    /// Report effective policy without recording a refusal warning.
+    pub async fn ai_status(&self) -> super::ai_switch::SwitchStatus {
+        self.switch.status().await
     }
 
     /// Get the connection-test circuit breaker for monitoring.
@@ -1352,6 +1500,9 @@ impl AiProviderService {
         caller: &AiCaller,
         request: &ChatRequest,
     ) -> Result<ChatCompletion, AiCallError> {
+        self.switch
+            .check(Some(caller.feature(AiOperationType::Chat)), "chat_once")
+            .await?;
         Self::check_send_url(&resolved.config.base_url)?;
         self.check_budget(caller, resolved).await?;
         let (timeout, breaker) = self
@@ -1418,6 +1569,9 @@ impl AiProviderService {
         caller: &AiCaller,
         request: &ChatRequest,
     ) -> Result<ChatEventStream, AiCallError> {
+        self.switch
+            .check(Some(caller.feature(AiOperationType::Chat)), "chat_stream")
+            .await?;
         Self::check_send_url(&resolved.config.base_url)?;
         self.check_budget(caller, resolved).await?;
         let (timeout, breaker) = self
@@ -1464,6 +1618,7 @@ impl AiProviderService {
 
         // Record the call when the stream reports its usage, which it does in
         // its last event: the token counts do not exist before then.
+        let switch = self.switch.clone();
         let budgets = self.budgets.clone();
         let db = self.db.clone();
         let caller = caller.clone();
@@ -1472,7 +1627,20 @@ impl AiProviderService {
         Ok(Box::pin(async_stream::stream! {
             use tokio_stream::StreamExt;
             let mut events = events;
-            while let Some(event) = events.next().await {
+            let feature = caller.feature(AiOperationType::Chat);
+            let mut heartbeat = tokio::time::interval(Duration::from_secs(1));
+            heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            heartbeat.tick().await;
+            loop {
+                let event = tokio::select! {
+                    event = events.next() => match event { Some(event) => Some(event), None => break },
+                    _ = heartbeat.tick() => None,
+                };
+                if switch.check(Some(feature), "chat_stream_chunk").await.is_err() {
+                    yield ChatStreamEvent::Error(super::ai_switch::DISABLED_MESSAGE.into());
+                    break;
+                }
+                let Some(event) = event else { continue };
                 if let ChatStreamEvent::Done { prompt_tokens, completion_tokens, total_tokens } = &event {
                     record_call(
                         &budgets,
@@ -1507,6 +1675,7 @@ impl AiProviderService {
     /// (index) and read-time (gather `SemanticSimilarity`) callers use the same
     /// model — `item_embeddings` similarity search filters by model.
     pub async fn embed(&self, text: &str, caller: &AiCaller) -> Result<Option<EmbeddingResult>> {
+        self.ai_allowed(super::ai_switch::AiFeature::Search).await?;
         let Some(resolved) = self
             .resolve_provider(AiOperationType::Embedding, None)
             .await
@@ -1528,7 +1697,7 @@ impl AiProviderService {
         let result = self
             .embed_with(&resolved, text, caller)
             .await
-            .map_err(|e| anyhow::anyhow!("embedding request failed: {e}"))?;
+            .context("embedding request failed")?;
         Ok(Some(result))
     }
 
@@ -1540,6 +1709,12 @@ impl AiProviderService {
         text: &str,
         caller: &AiCaller,
     ) -> Result<EmbeddingResult, AiCallError> {
+        self.switch
+            .check(
+                Some(caller.feature(AiOperationType::Embedding)),
+                "embed_with",
+            )
+            .await?;
         if resolved.config.protocol != ProviderProtocol::OpenAiCompatible {
             return Err(AiCallError::Unsupported(format!(
                 "provider protocol {} exposes no embeddings API",
@@ -1666,10 +1841,21 @@ impl AiProviderService {
     ///
     /// The message is truncated to [`CONNECTION_TEST_MESSAGE_MAX`] characters.
     pub async fn test_connection(&self, config: &AiProviderConfig) -> ConnectionTestResult {
-        // Validate URL before making any outbound request
-        if let Err(msg) = validate_base_url(&config.base_url) {
+        if let Err(disabled) = self.switch.check(None, "test_connection").await {
             return ConnectionTestResult {
                 success: false,
+                message: disabled.to_string(),
+                disabled: Some(disabled),
+                latency_ms: 0,
+            };
+        }
+        // Validate URL before making any outbound request
+        if !loopback_allowed_for_tests(&config.base_url)
+            && let Err(msg) = validate_base_url(&config.base_url)
+        {
+            return ConnectionTestResult {
+                success: false,
+                disabled: None,
                 message: msg,
                 latency_ms: 0,
             };
@@ -1711,6 +1897,7 @@ impl AiProviderService {
         match result {
             Ok(msg) => ConnectionTestResult {
                 success: true,
+                disabled: None,
                 message: truncate(&msg, CONNECTION_TEST_MESSAGE_MAX),
                 latency_ms,
             },
@@ -1723,6 +1910,7 @@ impl AiProviderService {
                 );
                 ConnectionTestResult {
                     success: false,
+                    disabled: None,
                     message,
                     latency_ms,
                 }
@@ -2047,6 +2235,45 @@ mod tests {
     }
 
     #[test]
+    fn every_ai_origin_and_operation_selects_one_feature() {
+        use crate::services::ai_switch::AiFeature;
+        for origin in KernelAiSource::ALL {
+            let (label, feature) = origin.entry();
+            let caller = AiCaller::user(uuid::Uuid::nil(), label);
+            for op in AiOperationType::ALL {
+                let expected = match op {
+                    AiOperationType::Chat => match origin {
+                        KernelAiSource::Assistant => AiFeature::Assistant,
+                        KernelAiSource::VisitorChat => AiFeature::VisitorChat,
+                        KernelAiSource::WritingAssist => AiFeature::Generation,
+                        KernelAiSource::Search
+                        | KernelAiSource::ItemEmbedding
+                        | KernelAiSource::SemanticFilter
+                        | KernelAiSource::Sentiment => AiFeature::Search,
+                    },
+                    AiOperationType::Embedding => AiFeature::Search,
+                    AiOperationType::ImageGeneration
+                    | AiOperationType::SpeechToText
+                    | AiOperationType::TextToSpeech
+                    | AiOperationType::Moderation => AiFeature::Generation,
+                };
+                assert_eq!(caller.feature(*op), expected, "{label} {op:?}");
+            }
+            assert_eq!(caller.feature(AiOperationType::Chat), feature);
+            for plugin in [
+                AiCaller::plugin_user(uuid::Uuid::nil(), label),
+                AiCaller::plugin_background(label),
+            ] {
+                assert_eq!(plugin.feature(AiOperationType::Chat), AiFeature::Generation);
+                assert_eq!(
+                    plugin.feature(AiOperationType::Embedding),
+                    AiFeature::Search
+                );
+            }
+        }
+    }
+
+    #[test]
     fn operation_config_keys_are_snake_case() {
         assert_eq!(AiOperationType::Chat.config_key(), "chat");
         assert_eq!(AiOperationType::Embedding.config_key(), "embedding");
@@ -2070,7 +2297,7 @@ mod tests {
             .acquire_timeout(Duration::from_millis(50))
             .connect_lazy("postgres://trovato:unused@127.0.0.1:1/unused")
             .expect("a lazy pool never connects here");
-        AiProviderService::new(pool)
+        AiProviderService::enabled_fixture(pool)
     }
 
     fn provider_at(base_url: &str, protocol: ProviderProtocol) -> ResolvedProvider {

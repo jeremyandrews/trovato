@@ -193,6 +193,7 @@ fn chat_request_for(request: &AiRequest) -> ChatRequest {
 /// log; the plugin, like a person, gets no provider text.
 fn host_error_code(error: &AiCallError) -> i32 {
     match error {
+        AiCallError::Disabled(_) => host_errors::ERR_AI_DISABLED,
         AiCallError::Unauthorized => host_errors::ERR_AI_AUTH_FAILED,
         AiCallError::RateLimited => host_errors::ERR_AI_RATE_LIMITED,
         AiCallError::Provider { .. } | AiCallError::Malformed(_) => {
@@ -284,6 +285,9 @@ async fn send_plugin_request(
         _ => return Err(host_errors::ERR_AI_OPERATION_UNSUPPORTED),
     };
     sent.map_err(|e| {
+        if matches!(e, AiCallError::Disabled(_)) {
+            return host_errors::ERR_AI_DISABLED;
+        }
         warn!(
             plugin = %caller.source,
             provider = %resolved.config.label,
@@ -478,6 +482,19 @@ pub fn register_ai_functions(linker: &mut Linker<PluginState>) -> Result<()> {
                         }
                     }
 
+                    let feature = match request.operation {
+                        trovato_sdk::types::AiOperationType::Embedding => crate::services::ai_switch::AiFeature::Search,
+                        _ => crate::services::ai_switch::AiFeature::Generation,
+                    };
+                    if let Err(disabled) = ai_svc.ai_allowed(feature).await {
+                        // Provider configuration is unavailable when its database is unreachable.
+                        return if disabled.unavailable {
+                            host_errors::ERR_AI_NO_PROVIDER
+                        } else {
+                            host_errors::ERR_AI_DISABLED
+                        };
+                    }
+
                     // Refuse an operation the kernel serves no route for before
                     // looking for a provider for it.
                     if !operation_is_served(&request.operation) {
@@ -550,7 +567,7 @@ pub fn register_ai_functions(linker: &mut Linker<PluginState>) -> Result<()> {
                     let ai_caller = if is_background {
                         AiCaller::plugin_background(plugin_name.clone())
                     } else {
-                        AiCaller::user(user_id, plugin_name.clone())
+                        AiCaller::plugin_user(user_id, plugin_name.clone())
                     };
                     let ai_response =
                         match send_plugin_request(&ai_svc, &resolved, &request, &ai_caller).await {
@@ -659,7 +676,7 @@ mod tests {
             .acquire_timeout(std::time::Duration::from_millis(50))
             .connect_lazy("postgres://trovato:unused@127.0.0.1:1/unused")
             .expect("a lazy pool never connects here");
-        AiProviderService::new(pool)
+        AiProviderService::enabled_fixture(pool)
     }
 
     fn caller() -> AiCaller {

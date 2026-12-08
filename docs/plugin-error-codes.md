@@ -39,6 +39,7 @@ An array `where` on `update` or `delete` that is empty, names an unknown op, or 
 | -25 | `ERR_AI_PROVIDER_ERROR` | Provider returned non-2xx error | Check provider status; review request parameters |
 | -26 | `ERR_AI_BUDGET_EXCEEDED` | Token budget exceeded for current period | Wait for budget reset or increase limit in admin |
 | -27 | `ERR_AI_PERMISSION_DENIED` | User lacks AI permission | Grant `use ai` or operation-specific permission |
+| -29 | `ERR_AI_DISABLED` | `ai_disabled`: AI is turned off by policy | Skip the work and log once per job |
 
 ## HTTP API Errors
 

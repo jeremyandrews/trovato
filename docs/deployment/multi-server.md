@@ -229,3 +229,14 @@ or `b` goes to that server, and every response names the server that answered
 in `X-Trovato-Served-By`. Without `TROVATO_CLUSTER_URL` the cluster tests skip
 themselves, so `cargo test --all` does not need the harness. CI runs it in the
 `cluster` job.
+
+
+## Turning AI off
+
+Set `TROVATO_AI=off` on every kernel and MCP process for an operator restriction. Restart those processes to apply it. Unset or `on` allows site settings to control AI. For a selective restriction use `TROVATO_AI=off:generation,assistant`.
+
+Run `trovato ai off --reason "Incident investigation"` for an emergency stop across the site. Add `--feature search` to stop one feature. The feature names are `visitor_chat`, `assistant`, `generation`, `search` and `external_agents`. Operator restrictions take precedence over the emergency setting, which takes precedence over individual feature settings. Inspect the result with `trovato ai status`. Clear the emergency setting with `trovato ai on` or clear one feature setting with `trovato ai on --feature search`.
+
+Chat and Assistant return HTTP 503 with “AI is turned off on this site.” A running chat stream closes with the same message. Search uses keywords and embedding work can resume later. Switching off preserves embeddings, conversations, usage records and queued jobs. After enabling search, submit an authenticated `POST /admin/embed/backfill?limit=100` with an admin CSRF token to enqueue a batch of missing embeddings.
+
+Global restrictions stop requests through Trovato's AI interfaces and generic plugin HTTP to configured provider hosts. A feature restriction applies only to its AI interface. Connectivity probes and generic HTTP remain available under feature restrictions. Ordinary integrations can still contact other hosts. Trovato cannot see whether a third party forwards requests to an AI provider. Use network egress controls when that boundary matters.

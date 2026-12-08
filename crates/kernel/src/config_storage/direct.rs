@@ -585,6 +585,11 @@ impl DirectConfigStorage {
     }
 
     async fn save_variable(&self, key: &str, value: &serde_json::Value) -> Result<()> {
+        if key == "ai_switch" {
+            return crate::services::ai_provider::AiProviderService::from_env(self.pool.clone())?
+                .import_switch(serde_json::from_value(value.clone())?)
+                .await;
+        }
         sqlx::query(
             r#"
             INSERT INTO site_config (tenant_id, key, value, updated)
@@ -606,6 +611,10 @@ impl DirectConfigStorage {
     }
 
     async fn delete_variable(&self, key: &str) -> Result<bool> {
+        if key == "ai_switch" {
+            self.save_variable(key, &serde_json::json!({})).await?;
+            return Ok(true);
+        }
         let result = sqlx::query("DELETE FROM site_config WHERE key = $1 AND tenant_id = $2")
             .bind(key)
             .bind(crate::models::tenant::DEFAULT_TENANT_ID)

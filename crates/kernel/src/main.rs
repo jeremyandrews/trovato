@@ -37,6 +37,48 @@ struct Cli {
 }
 
 #[derive(Subcommand)]
+enum AiAction {
+    /// Show the effective state and reason for every feature.
+    Status,
+    /// Disable all AI or one feature.
+    Off {
+        #[arg(long)]
+        reason: String,
+        #[arg(long)]
+        feature: Option<services::ai_switch::AiFeature>,
+    },
+    /// Clear the emergency restriction or enable one feature.
+    On {
+        #[arg(long)]
+        feature: Option<services::ai_switch::AiFeature>,
+    },
+}
+
+async fn run_ai_command(action: AiAction) -> Result<()> {
+    let config = Config::from_env()?;
+    let pool = sqlx::postgres::PgPoolOptions::new().connect_lazy(&config.database_url)?;
+    let ai = services::ai_provider::AiProviderService::from_env(pool)?;
+    let actor = format!(
+        "CLI {}",
+        std::env::var("USER").unwrap_or_else(|_| "operator".into())
+    );
+    let changing = !matches!(action, AiAction::Status);
+    match action {
+        AiAction::Status => (),
+        AiAction::Off { reason, feature } => ai.set_ai_off(true, feature, &actor, &reason).await?,
+        AiAction::On { feature } => {
+            ai.set_ai_off(false, feature, &actor, "enabled by CLI")
+                .await?;
+        }
+    }
+    if changing {
+        tracing::info!("{}", bump_from_cli(&config, &[CacheKind::SiteConfig]).await);
+    }
+    println!("{}", serde_json::to_string_pretty(&ai.ai_status().await)?);
+    Ok(())
+}
+
+#[derive(Subcommand)]
 enum Commands {
     /// Start the HTTP server (default).
     Serve,
@@ -70,6 +112,11 @@ enum Commands {
         /// The site's email address.
         #[arg(long, value_name = "MAIL")]
         site_mail: Option<String>,
+    },
+    /// Inspect or change the site's AI restrictions.
+    Ai {
+        #[command(subcommand)]
+        action: AiAction,
     },
     /// Plugin management commands.
     Plugin {
@@ -668,7 +715,10 @@ async fn main() -> Result<()> {
     // `trovato stage` prints reviews and outcomes (`--json` among them) on
     // stdout for a script to read, so its log lines go to stderr. Every
     // other command logs where it always has.
-    let log_to_stderr = matches!(cli.command, Some(Commands::Stage { .. }));
+    let log_to_stderr = matches!(
+        cli.command,
+        Some(Commands::Stage { .. } | Commands::Ai { .. })
+    );
     let log_receiver = init_tracing(log_to_stderr)?;
 
     let result = match cli.command {
@@ -689,6 +739,7 @@ async fn main() -> Result<()> {
             })
             .await
         }
+        Some(Commands::Ai { action }) => run_ai_command(action).await,
         Some(Commands::Plugin { action }) => run_plugin_command(action).await,
         Some(Commands::Config { action }) => run_config_command(action).await,
         Some(Commands::User { action }) => run_user_command(action).await,

@@ -231,6 +231,8 @@ const JOB_ABANDON_SLACK: Duration = Duration::from_secs(30);
 /// Terminal outcome of a single queue job dispatch (P11d drain stats).
 #[derive(Debug, Clone, Copy)]
 enum JobOutcome {
+    /// A policy restriction finished the job.
+    Skipped,
     /// Worker returned; the row was deleted.
     Succeeded,
     /// Worker failed and the row was rescheduled with backoff.
@@ -243,6 +245,7 @@ impl JobOutcome {
     /// Stable name for the outcome, for the per-job log line.
     fn as_str(self) -> &'static str {
         match self {
+            Self::Skipped => "skipped",
             Self::Succeeded => "succeeded",
             Self::Retried => "retried",
             Self::DeadLettered => "dead_lettered",
@@ -267,7 +270,7 @@ impl QueueDrainStats {
     /// Fold one job's terminal outcome into the running totals.
     fn record(&mut self, outcome: JobOutcome) {
         match outcome {
-            JobOutcome::Succeeded => self.succeeded += 1,
+            JobOutcome::Skipped | JobOutcome::Succeeded => self.succeeded += 1,
             JobOutcome::Retried => self.retried += 1,
             JobOutcome::DeadLettered => self.dead_lettered += 1,
         }
@@ -686,9 +689,15 @@ async fn run_queue_job_inner(
     let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
 
     let settled = match outcome {
-        DispatchOutcome::Ok(_) => {
+        DispatchOutcome::Ok(result) => {
             mark_job_succeeded(&pool, job.id).await?;
-            Ok(JobOutcome::Succeeded)
+            let skipped = serde_json::from_str::<serde_json::Value>(&result.output)
+                .is_ok_and(|v| v["status"] == "skipped" && v["reason"] == "ai_disabled");
+            Ok(if skipped {
+                JobOutcome::Skipped
+            } else {
+                JobOutcome::Succeeded
+            })
         }
         // The guest used its whole budget of *guest* CPU and was cut off.
         // Retrying buys another full budget burned against the same wall, so it
@@ -988,6 +997,10 @@ async fn run_embed_job(
     // applies the P11c per-op timeout + circuit breaker internally.
     let caller = crate::services::ai_provider::AiCaller::kernel(KERNEL_EMBED_PLUGIN, true);
     match ai.embed(&text, &caller).await {
+        Err(e) if crate::services::ai_switch::is_disabled(&e) => {
+            mark_job_succeeded(&pool, job.id).await?;
+            Ok(JobOutcome::Skipped)
+        }
         Ok(Some(result)) => {
             match vector_store {
                 Some(store) if store.is_available().await => {

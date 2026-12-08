@@ -100,6 +100,7 @@ UPDATE_AGENT_GUIDE=1 cargo test -p trovato-kernel --test agent_guide_test
 - Kernel version, `[workspace.package]` in `Cargo.toml`: `0.107.0`
 - Plugin API, `KERNEL_API_VERSION` in `crates/kernel/src/plugin/mod.rs`: `(0, 107)`, declared in a manifest as `api_version = "0.107"`
 - CLI subcommands, from `crates/kernel/src/main.rs`:
+  - `trovato ai`: `off`, `on`, `status`
   - `trovato blog`: `create`
   - `trovato cache`: `clear`
   - `trovato config`: `export`, `import`
@@ -144,7 +145,7 @@ UPDATE_AGENT_GUIDE=1 cargo test -p trovato-kernel --test agent_guide_test
 - Plugin error codes, from `crates/plugin-sdk/src/host_errors.rs` (meanings in `docs/plugin-error-codes.md`):
   - `ERR_MEMORY_MISSING = -1`, `ERR_PARAM1_READ = -2`, `ERR_PARAM2_OR_OUTPUT = -3`, `ERR_PARAM3_READ = -4`
   - `ERR_NO_SERVICES = -10`, `ERR_DDL_REJECTED = -11`, `ERR_SQL_FAILED = -12`, `ERR_SERIALIZE_FAILED = -13`, `ERR_PARAM_DESERIALIZE = -14`, `ERR_INVALID_IDENTIFIER = -15`, `ERR_TABLE_NOT_DECLARED = -16`, `ERR_RAW_SQL_NOT_DECLARED = -17`
-  - `ERR_AI_NO_PROVIDER = -20`, `ERR_AI_REQUEST_FAILED = -21`, `ERR_AI_RATE_LIMITED = -22`, `ERR_AI_INVALID_REQUEST = -23`, `ERR_AI_AUTH_FAILED = -24`, `ERR_AI_PROVIDER_ERROR = -25`, `ERR_AI_BUDGET_EXCEEDED = -26`, `ERR_AI_PERMISSION_DENIED = -27`, `ERR_AI_BACKGROUND_DENIED = -28`
+  - `ERR_AI_NO_PROVIDER = -20`, `ERR_AI_REQUEST_FAILED = -21`, `ERR_AI_RATE_LIMITED = -22`, `ERR_AI_INVALID_REQUEST = -23`, `ERR_AI_AUTH_FAILED = -24`, `ERR_AI_PROVIDER_ERROR = -25`, `ERR_AI_BUDGET_EXCEEDED = -26`, `ERR_AI_PERMISSION_DENIED = -27`, `ERR_AI_BACKGROUND_DENIED = -28`, `ERR_AI_DISABLED = -29`
   - `ERR_HTTP_REQUEST_FAILED = -30`, `ERR_HTTP_TIMEOUT = -31`, `ERR_HTTP_INVALID_URL = -32`, `ERR_HTTP_RESPONSE_TOO_LARGE = -33`, `ERR_QUEUE_INVALID_PAYLOAD = -34`, `ERR_QUEUE_INVALID_OPTS = -35`, `ERR_QUEUE_INSERT_FAILED = -36`, `ERR_HTTP_HANDLE_INVALID = -37`, `ERR_HTTP_STREAM_READ_FAILED = -38`, `ERR_HTTP_TRANSFER_BUDGET = -39`
   - `ERR_HTTP_TOO_MANY_HANDLES = -40`, `ERR_AI_OPERATION_UNSUPPORTED = -41`
   - `ERR_MAIL_NOT_CONFIGURED = -50`, `ERR_MAIL_NO_RECIPIENT = -51`, `ERR_MAIL_INVALID_REQUEST = -52`, `ERR_MAIL_ATTACHMENT_TOO_LARGE = -53`, `ERR_MAIL_SEND_FAILED = -54`, `ERR_MAIL_RATE_LIMITED = -55`, `ERR_MAIL_USERS_DENIED = -56`, `ERR_MAIL_RECIPIENT_UNAVAILABLE = -57`, `ERR_MAIL_OPTED_OUT = -58`

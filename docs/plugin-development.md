@@ -3193,3 +3193,8 @@ weight = 0
 [capabilities]
 host_interfaces = []
 ```
+
+
+### Handling disabled AI
+
+An AI request refused by the site returns `ERR_AI_DISABLED` (`ai_disabled`, value `-29`) on the normal negative integer error path. Skip the work and log once per job. A field rule can leave the field alone and let the item save finish. Generic plugin HTTP returns the same code for a configured AI provider host under a global restriction.

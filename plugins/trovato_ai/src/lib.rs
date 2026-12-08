@@ -300,6 +300,14 @@ pub fn tap_item_presave(input_json: serde_json::Value) -> serde_json::Value {
                     );
                 }
             }
+            Err(trovato_sdk::host_errors::ERR_AI_DISABLED) => {
+                host::log(
+                    "info",
+                    "trovato_ai",
+                    "Skipping field rules because AI is turned off.",
+                );
+                break;
+            }
             Err(code) => {
                 host::log(
                     "warn",

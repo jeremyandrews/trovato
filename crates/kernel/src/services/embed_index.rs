@@ -45,7 +45,9 @@ use crate::models::SiteConfig;
 /// ([`crate::routes::helpers::is_valid_machine_name`]), so `__kernel_embed` can
 /// never be a registered plugin. The drain routes rows with this name to the
 /// native embed handler instead of dispatching `tap_queue_worker`.
-pub const KERNEL_EMBED_PLUGIN: &str = "__kernel_embed";
+pub const KERNEL_EMBED_PLUGIN: &str = crate::services::ai_provider::KernelAiSource::ItemEmbedding
+    .entry()
+    .0;
 
 /// Logical queue name for kernel embed jobs (there is only one).
 pub const EMBED_QUEUE_NAME: &str = "embed";

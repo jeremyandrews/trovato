@@ -48,6 +48,16 @@ async fn metrics(State(state): State<AppState>, request: Request) -> Response {
     // every per-operation AI breaker the send path uses, and the connection
     // test's own.
     let ai = state.ai_providers();
+    for (feature, state) in ai.ai_status().await.features {
+        let Some(name) = clap::ValueEnum::to_possible_value(&feature) else {
+            continue;
+        };
+        m.ai_feature_enabled
+            .get_or_create(&crate::metrics::AiFeatureLabels {
+                feature: name.get_name().to_owned(),
+            })
+            .set(i64::from(state.allowed));
+    }
     for (operation, breaker) in ai.operation_breaker_states() {
         m.ai_circuit_breaker_state
             .get_or_create(&AiBreakerLabels { operation })
