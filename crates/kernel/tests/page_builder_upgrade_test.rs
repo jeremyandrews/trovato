@@ -28,3 +28,29 @@ fn existing_role_grants_survive_upgrade() {
         tx.rollback().await.expect("remove fixtures");
     });
 }
+
+#[test]
+fn default_install_and_recorded_disabled_state() {
+    common::run_test(async {
+        let app = common::shared_app().await;
+        let mut tx = app.db.begin().await.expect("begin isolated install");
+        sqlx::query("CREATE TEMP TABLE plugin_status(name TEXT, status SMALLINT) ON COMMIT DROP")
+            .execute(&mut *tx)
+            .await
+            .expect("isolate plugin records");
+        let dirs = [common::project_root().join("plugins")];
+        for expected in [true, false] {
+            let plugins = trovato_kernel::migrate::plugins_to_migrate(&mut tx, &dirs, &[])
+                .await
+                .expect("discover plugins");
+            assert_eq!(plugins.contains_key("trovato_page_builder"), expected);
+            if expected {
+                sqlx::query("INSERT INTO plugin_status VALUES ('trovato_page_builder',0)")
+                    .execute(&mut *tx)
+                    .await
+                    .expect("record disabled state");
+            }
+        }
+        tx.rollback().await.expect("remove fixtures");
+    });
+}

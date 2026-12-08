@@ -180,11 +180,14 @@ async fn body_string(response: axum::response::Response) -> String {
 fn the_registry_lists_the_plugin_components() {
     run_test(async {
         let app = app();
+        let (_, cookies) =
+            common::user_holding(app, "layout-registry", &["use page builder"]).await;
         let response = app
-            .request(
+            .request_with_cookies(
                 Request::get("/api/v1/page-builder/components")
                     .body(Body::empty())
                     .unwrap(),
+                &cookies,
             )
             .await;
         assert_eq!(response.status(), StatusCode::OK);
@@ -561,11 +564,14 @@ fn page_with_root(root: Value) -> Value {
 fn the_registry_serves_the_page_root_fields() {
     run_test(async {
         let app = app();
+        let (_, cookies) =
+            common::user_holding(app, "layout-registry", &["use page builder"]).await;
         let response = app
-            .request(
+            .request_with_cookies(
                 Request::get("/api/v1/page-builder/components")
                     .body(Body::empty())
                     .unwrap(),
+                &cookies,
             )
             .await;
         assert_eq!(response.status(), StatusCode::OK);
@@ -824,14 +830,67 @@ fn a_page_saved_before_root_fields_validates_and_renders_the_same_html() {
 #[test]
 fn component_list_requires_layout_permission() {
     run_test(async {
-        let response = app()
-            .request(
+        let app = app();
+        let (_, cookies) = common::user_holding(app, "layout-reader", &["access content"]).await;
+        let response = app
+            .request_with_cookies(
                 Request::get("/api/v1/page-builder/components")
                     .body(Body::empty())
                     .unwrap(),
+                &cookies,
             )
             .await;
         assert_eq!(response.status(), StatusCode::FORBIDDEN);
         let _: Value = serde_json::from_str(&body_string(response).await).expect("JSON refusal");
+    });
+}
+
+#[test]
+fn layout_permission_controls_the_editor_and_changes_to_stored_fields() {
+    run_test(async {
+        let app = app();
+        let page = landing_page();
+        let id = create(page.clone()).await.unwrap();
+        for allowed in [false, true] {
+            let mut perms = vec!["access content", "edit any content"];
+            if allowed {
+                perms.push("use page builder");
+            }
+            let (_, cookies) = common::user_holding(app, "layout-editor", &perms).await;
+            let response = app
+                .request_with_cookies(
+                    Request::get(format!("/item/{id}/edit"))
+                        .body(Body::empty())
+                        .unwrap(),
+                    &cookies,
+                )
+                .await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let html = body_string(response).await;
+            assert_eq!(html.contains("data-page-builder-input"), allowed);
+            assert_eq!(
+                html.contains("You do not have permission to edit this layout."),
+                !allowed
+            );
+        }
+        let viewer = UserContext::authenticated(Uuid::now_v7(), vec!["edit any content".into()]);
+        let update = |layout: Value| {
+            serde_json::from_value(json!({"fields":{"field_layout":layout}})).unwrap()
+        };
+        app.state
+            .items()
+            .update(id, update(page), &viewer)
+            .await
+            .unwrap();
+        let err = app
+            .state
+            .items()
+            .update(id, update(json!({"root":{}, "content":[]})), &viewer)
+            .await
+            .unwrap_err();
+        let invalid = err
+            .downcast_ref::<PageBuilderInvalid>()
+            .expect("field error");
+        assert_eq!(invalid.0[0].0, "field_layout");
     });
 }
