@@ -39,6 +39,13 @@ struct ItemTable;
 /// GIN even where a B-tree walk in date order is twenty times faster.
 pub(crate) const CONTAINMENT_MIN_EQUALITIES: usize = 3;
 
+/// The deepest window (`offset + limit`) a keyed page reads: each key's probe
+/// returns that many rows, so a deeper page falls back to `EXISTS`.
+pub(crate) const KEYED_PAGE_MAX: u64 = 1000;
+
+/// The alias of the keys subquery in a keyed page; a name no base table takes.
+const KEYS_ALIAS: &str = "gather_keys";
+
 /// Query builder for Gather queries.
 pub struct GatherQueryBuilder {
     definition: QueryDefinition,
@@ -234,6 +241,9 @@ impl GatherQueryBuilder {
     /// The over-fetch/backfill loop (Story 3.4) calls this directly with growing
     /// windows over the same rank order, rather than page-at-a-time.
     pub fn build_window(&self, offset: u64, limit: u64) -> String {
+        if let Some(rel) = self.keyed_exists(offset, limit) {
+            return self.build_keyed_window(rel, offset, limit);
+        }
         let mut query = self.build_select();
 
         // ORDER BY
@@ -258,6 +268,12 @@ impl GatherQueryBuilder {
     /// The SELECT every window is cut from: projection, joins, every
     /// predicate, and any grouping. No order, no limit.
     fn build_select(&self) -> SelectStatement {
+        self.build_select_skipping(None)
+    }
+
+    /// [`Self::build_select`] without the unreferenced `exists` relationship
+    /// `skip` (a keyed page replaces it).
+    fn build_select_skipping(&self, skip: Option<&str>) -> SelectStatement {
         let mut query = Query::select();
 
         // SELECT fields
@@ -298,7 +314,7 @@ impl GatherQueryBuilder {
             );
         }
 
-        self.add_unreferenced_exists(&mut query);
+        self.add_unreferenced_exists(&mut query, skip);
 
         // GROUP BY / HAVING / DISTINCT
         self.add_aggregation(&mut query);
@@ -350,7 +366,7 @@ impl GatherQueryBuilder {
             );
         }
 
-        self.add_unreferenced_exists(&mut query);
+        self.add_unreferenced_exists(&mut query, None);
 
         query.to_string(PostgresQueryBuilder)
     }
@@ -888,6 +904,193 @@ impl GatherQueryBuilder {
         Expr::exists(sub)
     }
 
+    /// The `exists` relationship a page is read through its keys (B379b), if
+    /// the definition has the shape that allows it.
+    ///
+    /// With `EXISTS` and `ORDER BY created DESC LIMIT 20`, PostgreSQL walks the
+    /// sort index backwards and tests each row: fast when the matching rows are
+    /// common, a scan of most of the table when they are rare, and it cannot
+    /// tell which from its statistics. A keyed page does bounded work either
+    /// way: one index probe per key, each reading at most `offset + limit` rows
+    /// already in order, merged and cut to the window.
+    ///
+    /// The shape: the relationship's keys are a small list the viewer owns,
+    /// which the registry says by a unique key of the target whose columns but
+    /// `foreign_field` the relationship's conditions pin to one value (a user's
+    /// follows: `(follower_id, followed_id)` with `follower_id` pinned). Every
+    /// other relationship is a semi join too, the sorts are plain base columns
+    /// without a null order, the window is shallow ([`KEYED_PAGE_MAX`]), and
+    /// no translation, pending revision, grouping or relevance order is read.
+    fn keyed_exists(&self, offset: u64, limit: u64) -> Option<&QueryRelationship> {
+        let def = &self.definition;
+        if limit == 0
+            || def.relationships.is_empty()
+            || offset.saturating_add(limit) > KEYED_PAGE_MAX
+            || def.aggregation.is_set()
+            || self.language.is_some()
+            || self.pending_stage().is_some()
+            || def
+                .relevance_order
+                .as_ref()
+                .is_some_and(|ids| !ids.is_empty())
+            || def.sorts.is_empty()
+            || def
+                .relationships
+                .iter()
+                .any(|r| r.mode != RelationshipMode::Exists)
+            || def.sorts.iter().any(|s| {
+                s.table_alias.is_some()
+                    || s.nulls.is_some()
+                    || s.field.starts_with("fields.")
+                    || !is_safe_identifier(&s.field)
+            })
+        {
+            return None;
+        }
+        let referenced: HashSet<&str> = def
+            .all_filters()
+            .into_iter()
+            .filter(|f| {
+                matches!(
+                    f.operator,
+                    FilterOperator::Exists | FilterOperator::NotExists
+                )
+            })
+            .map(|f| f.field.as_str())
+            .collect();
+        def.relationships.iter().find(|rel| {
+            rel.local_table.is_none()
+                && !referenced.contains(rel.name.as_str())
+                && is_safe_identifier(&rel.local_field)
+                && !def
+                    .relationships
+                    .iter()
+                    .any(|child| child.local_table.as_deref() == Some(rel.name.as_str()))
+                && self.keys_are_pinned(rel)
+        })
+    }
+
+    /// Whether the conditions of `rel` pin all but `foreign_field` of one of
+    /// the target's unique keys to a single value, so the relationship's keys
+    /// are distinct and are the one owner's.
+    fn keys_are_pinned(&self, rel: &QueryRelationship) -> bool {
+        let Some(table) = super::joinable::joinable_table(&rel.target_table) else {
+            return false;
+        };
+        table.unique_keys.iter().any(|key| {
+            key.len() > 1
+                && key.contains(&rel.foreign_field)
+                && key
+                    .iter()
+                    .filter(|column| **column != rel.foreign_field)
+                    .all(|column| {
+                        rel.conditions.iter().any(|c| {
+                            c.field == *column
+                                && c.operator == FilterOperator::Equals
+                                && !c.exposed
+                                && c.table_alias.as_deref().is_none_or(|a| a == rel.name)
+                                && !matches!(c.value, FilterValue::List(_) | FilterValue::Null(()))
+                        })
+                    })
+        })
+    }
+
+    /// A page read through the keys of `rel` (see [`Self::keyed_exists`]):
+    ///
+    /// ```sql
+    /// SELECT base.* FROM base WHERE <every predicate but rel>
+    ///   AND base.id IN (SELECT x.id FROM (SELECT key FROM target ...) AS gather_keys
+    ///     INNER JOIN LATERAL (SELECT base.id, <sort columns> FROM base
+    ///       WHERE <every predicate but rel> AND base.local = gather_keys.key
+    ///       ORDER BY <sorts> LIMIT offset + limit) AS x ON TRUE
+    ///     ORDER BY <sorts> LIMIT limit OFFSET offset)
+    ///   ORDER BY <sorts> LIMIT limit
+    /// ```
+    fn build_keyed_window(&self, rel: &QueryRelationship, offset: u64, limit: u64) -> String {
+        let base = Alias::new(&self.definition.base_table);
+        let key = Alias::new("key");
+
+        // The viewer's keys, as `exists_subquery` would read them.
+        let mut keys = Query::select();
+        keys.expr_as(
+            Expr::col((Alias::new(&rel.name), Alias::new(&rel.foreign_field))),
+            key.clone(),
+        );
+        keys.from_as(Alias::new(&rel.target_table), Alias::new(&rel.name));
+        for predicate in self.relationship_predicates(rel) {
+            keys.and_where(predicate);
+        }
+        if let Some(visible) = self.tenant_visibility(rel) {
+            keys.cond_where(visible);
+        }
+
+        // One key's first `offset + limit` rows, in order.
+        let mut probe = self.build_select_skipping(Some(&rel.name));
+        probe.clear_selects();
+        let mut columns: Vec<&str> = Vec::new();
+        for column in self
+            .definition
+            .sorts
+            .iter()
+            .map(|s| s.field.as_str())
+            .chain(std::iter::once("id"))
+        {
+            if !columns.contains(&column) {
+                columns.push(column);
+                probe.column((base.clone(), Alias::new(column)));
+            }
+        }
+        probe.and_where(
+            Expr::col((base.clone(), Alias::new(&rel.local_field)))
+                .equals((Alias::new(KEYS_ALIAS), key.clone())),
+        );
+        self.add_sorts(&mut probe);
+        probe.limit(offset + limit);
+
+        // The window of the merged probes.
+        let mut window = Query::select();
+        window.column((Alias::new("x"), Alias::new("id")));
+        window.from_subquery(keys, Alias::new(KEYS_ALIAS));
+        window.join_lateral(
+            sea_query::JoinType::InnerJoin,
+            probe,
+            Alias::new("x"),
+            Cond::all().add(SimpleExpr::Value(true.into())),
+        );
+        self.add_sorts_on(&mut window, "x");
+        window.limit(limit);
+        window.offset(offset);
+
+        let mut query = self.build_select_skipping(Some(&rel.name));
+        query.and_where(Expr::col((base, Alias::new("id"))).in_subquery(window));
+        self.add_sorts(&mut query);
+        query.limit(limit);
+        query.to_string(PostgresQueryBuilder)
+    }
+
+    /// The definition's sorts (plain base columns, see [`Self::keyed_exists`])
+    /// ending on the id, over the columns of the subquery `table`.
+    fn add_sorts_on(&self, query: &mut SelectStatement, table: &str) {
+        let direction = |d: &SortDirection| match d {
+            SortDirection::Asc => Order::Asc,
+            SortDirection::Desc => Order::Desc,
+        };
+        for sort in &self.definition.sorts {
+            query.order_by(
+                (Alias::new(table), Alias::new(&sort.field)),
+                direction(&sort.direction),
+            );
+        }
+        if let Some(last) = self.definition.sorts.last()
+            && last.field != "id"
+        {
+            query.order_by(
+                (Alias::new(table), Alias::new("id")),
+                direction(&last.direction),
+            );
+        }
+    }
+
     /// Whether a nested `exists` relationship is applied inside its parent.
     fn is_nested_exists(&self, rel: &QueryRelationship) -> bool {
         rel.local_table.as_deref().is_some_and(|local| {
@@ -899,7 +1102,7 @@ impl GatherQueryBuilder {
     }
 
     /// AND every `exists` relationship no filter names into the query.
-    fn add_unreferenced_exists(&self, query: &mut SelectStatement) {
+    fn add_unreferenced_exists(&self, query: &mut SelectStatement, skip: Option<&str>) {
         if !self
             .definition
             .relationships
@@ -924,6 +1127,7 @@ impl GatherQueryBuilder {
             if rel.mode == RelationshipMode::Exists
                 && !self.is_nested_exists(rel)
                 && !referenced.contains(rel.name.as_str())
+                && skip != Some(rel.name.as_str())
             {
                 query.and_where(self.exists_subquery(rel, 1));
             }

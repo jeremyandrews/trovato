@@ -107,8 +107,22 @@ fn follow_feed_json() -> serde_json::Value {
     })
 }
 
+/// The keyed page of the follow feed (`GatherQueryBuilder::keyed_exists`): each
+/// followed author's first `per_key` items, merged and cut to the window.
+fn keyed_page(me: &str, per_key: u32, limit: u32, offset: u32) -> String {
+    format!(
+        "SELECT \"item\".* FROM \"item\" WHERE \"item\".\"status\" = '1' AND \"item\".\"id\" IN \
+         (SELECT \"x\".\"id\" FROM (SELECT \"f\".\"followed_id\" AS \"key\" FROM \"test_follow\" AS \"f\" \
+         WHERE \"f\".\"follower_id\" = '{me}') AS \"gather_keys\" INNER JOIN LATERAL \
+         (SELECT \"item\".\"created\", \"item\".\"id\" FROM \"item\" WHERE \"item\".\"status\" = '1' \
+         AND \"item\".\"author_id\" = \"gather_keys\".\"key\" ORDER BY \"item\".\"created\" DESC, \"item\".\"id\" DESC \
+         LIMIT {per_key}) AS \"x\" ON TRUE ORDER BY \"x\".\"created\" DESC, \"x\".\"id\" DESC \
+         LIMIT {limit} OFFSET {offset}) ORDER BY \"item\".\"created\" DESC, \"item\".\"id\" DESC LIMIT {limit}"
+    )
+}
+
 #[test]
-fn the_follow_feed_compiles_to_one_exists() {
+fn the_follow_feed_page_is_keyed_and_a_deep_page_is_one_exists() {
     register_tables();
     let me = Uuid::parse_str("0193a5a0-0000-7000-8000-0000000000aa").unwrap();
     // `current_user` is resolved by the service before the builder runs.
@@ -120,10 +134,21 @@ fn the_follow_feed_compiles_to_one_exists() {
     println!("follow feed:\n{sql}\n");
     assert_eq!(
         sql,
+        keyed_page("0193a5a0-0000-7000-8000-0000000000aa", 21, 21, 0)
+    );
+    // Deeper than a keyed page reads, and the count, stay `EXISTS`.
+    let mut json = follow_feed_json();
+    json["relationships"][0]["conditions"][0]["value"] = serde_json::json!(me.to_string());
+    let deep = GatherQueryBuilder::new(def(json), LIVE_STAGE_ID)
+        .with_viewer(Some(viewer(me)))
+        .build(51, 20);
+    println!("deep page:\n{deep}\n");
+    assert_eq!(
+        deep,
         "SELECT \"item\".* FROM \"item\" WHERE \"item\".\"status\" = '1' AND EXISTS(SELECT 1 \
          FROM \"test_follow\" AS \"f\" WHERE \"f\".\"followed_id\" = \"item\".\"author_id\" \
          AND \"f\".\"follower_id\" = '0193a5a0-0000-7000-8000-0000000000aa') \
-         ORDER BY \"item\".\"created\" DESC, \"item\".\"id\" DESC LIMIT 21 OFFSET 0"
+         ORDER BY \"item\".\"created\" DESC, \"item\".\"id\" DESC LIMIT 20 OFFSET 1000"
     );
 }
 
@@ -239,7 +264,7 @@ fn nested_exists_and_a_sort_through_a_join_compile() {
     println!("page two:\n{page_two}\n");
     assert_eq!(
         page_two,
-        "SELECT \"item\".* FROM \"item\" WHERE \"item\".\"status\" = '1' AND EXISTS(SELECT 1 FROM \"test_follow\" AS \"f\" WHERE \"f\".\"followed_id\" = \"item\".\"author_id\" AND \"f\".\"follower_id\" = '0193a5a0-0000-7000-8000-0000000000aa') ORDER BY \"item\".\"created\" DESC, \"item\".\"id\" DESC LIMIT 20 OFFSET 20"
+        keyed_page("0193a5a0-0000-7000-8000-0000000000aa", 40, 20, 20)
     );
     let follow_count = builder.build_count();
     println!("follow count:\n{follow_count}\n");
@@ -802,4 +827,96 @@ fn a_condition_naming_the_current_item_counts_as_naming_it() {
             "conditions": [{"field": "follower_id", "operator": "equals", "value": "current_item"}]}]
     }));
     assert!(d.names_current_item());
+}
+
+#[test]
+fn a_keyed_page_needs_a_pinned_unique_key_and_only_semi_joins() {
+    register_tables();
+    let me = Uuid::parse_str("0193a5a0-0000-7000-8000-0000000000aa").unwrap();
+    let build = |json: serde_json::Value| {
+        GatherQueryBuilder::new(def(json), LIVE_STAGE_ID)
+            .with_viewer(Some(viewer(me)))
+            .build(1, 20)
+    };
+    let keyed = |sql: &str| sql.contains("LATERAL");
+
+    // The follow feed with its key pinned to the viewer: keyed.
+    let mut json = follow_feed_json();
+    json["relationships"][0]["conditions"][0]["value"] = serde_json::json!(me.to_string());
+    assert!(keyed(&build(json.clone())));
+
+    // No condition pins `follower_id`: the keys are every follow, not one
+    // owner's, so the relationship stays an `EXISTS`.
+    let mut unpinned = json.clone();
+    unpinned["relationships"][0]["conditions"] = serde_json::json!([]);
+    assert!(!keyed(&build(unpinned)));
+
+    // A list does not pin a key.
+    let mut listed = json.clone();
+    listed["relationships"][0]["conditions"][0] = serde_json::json!(
+        {"field": "follower_id", "operator": "in", "value": [me.to_string()]});
+    assert!(!keyed(&build(listed)));
+
+    // A table with no unique key (the bookmarks) is not keyed.
+    let bookmarks = serde_json::json!({
+        "base_table": "item", "stage_aware": false,
+        "relationships": [{"name": "bm", "target_table": "test_bookmark", "mode": "exists",
+            "local_field": "id", "foreign_field": "item_id"}],
+        "sorts": [{"field": "created", "direction": "desc"}]
+    });
+    assert!(!keyed(&build(bookmarks)));
+
+    // A sort on a related table, or a join beside the exists: not keyed.
+    let mut sorted = json.clone();
+    sorted["relationships"].as_array_mut().unwrap().push(serde_json::json!(
+        {"name": "cnt", "target_table": "test_count", "local_field": "id", "foreign_field": "item_id"}));
+    assert!(!keyed(&build(sorted)));
+
+    // Referenced by a filter (an OR group, a `not_exists`): the filter owns it.
+    let mut referenced = json;
+    referenced["filters"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!({"field": "f", "operator": "not_exists"}));
+    assert!(!keyed(&build(referenced)));
+}
+
+#[test]
+fn a_keyed_page_is_never_read_through_a_whole_table_of_keys() {
+    register_tables();
+    let build =
+        |json: serde_json::Value| GatherQueryBuilder::new(def(json), LIVE_STAGE_ID).build(1, 20);
+    // A unique key of one column pins nothing: every row of the table would be
+    // a key, so the relationship stays an `EXISTS`.
+    let whole_table = serde_json::json!({
+        "base_table": "item", "stage_aware": false,
+        "relationships": [{"name": "cnt", "target_table": "test_count", "mode": "exists",
+            "local_field": "id", "foreign_field": "item_id"}],
+        "sorts": [{"field": "created", "direction": "desc"}]
+    });
+    let sql = build(whole_table);
+    assert!(!sql.contains("LATERAL"), "{sql}");
+
+    // A definition without relationships is a plain sorted page.
+    let plain = serde_json::json!({
+        "base_table": "item", "stage_aware": false,
+        "sorts": [{"field": "created", "direction": "desc"}]
+    });
+    assert!(!build(plain).contains("LATERAL"));
+}
+
+#[test]
+fn a_keyed_page_names_its_keys_apart_from_the_base_table() {
+    register_tables();
+    let me = Uuid::parse_str("0193a5a0-0000-7000-8000-0000000000aa").unwrap();
+    let mut json = follow_feed_json();
+    json["base_table"] = serde_json::json!("k");
+    json["relationships"][0]["conditions"][0]["value"] = serde_json::json!(me.to_string());
+    let sql = GatherQueryBuilder::new(def(json), LIVE_STAGE_ID)
+        .with_viewer(Some(viewer(me)))
+        .build(1, 20);
+    assert!(sql.contains("LATERAL"), "{sql}");
+    // The probe's `FROM "k"` must not capture the outer keys' alias.
+    assert!(sql.contains("\"gather_keys\".\"key\""), "{sql}");
+    assert!(!sql.contains("\"k\".\"key\""), "{sql}");
 }

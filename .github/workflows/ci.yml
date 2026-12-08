@@ -338,18 +338,19 @@ jobs:
       # split one part each on shards 1 to 3 (shard 4 has none), because each
       # part's cost is mostly one compile of the kernel with `cfg(test)`: on one
       # shard they were 6.7 minutes that put shard 1 ten minutes behind the
-      # others (run 45316035626). scripts/ci-test-shard.sh starts each shard's integration
-      # share from these, through the `@shard` lines of
-      # .config/ci-test-weights.txt; move a part here and move its line there.
+      # others (run 45316035626). The partition (scripts/ci-test-shard.sh)
+      # does not count these steps: it balances the integration passes, which
+      # is what the shard budgets count (B488).
       #
       # `--bins` is NOT redundant with `--lib`, and leaving it off silently drops
       # tests: `trovato-phase0` has no library target at all, so its 13 unit
-      # tests exist only in its bin target. (For `trovato-kernel` the two do
-      # overlap — main.rs declares the same module set as lib.rs and defines no
-      # tests of its own, so its unit tests run twice. That duplication costs a
-      # few seconds and one binary link, which is a price worth paying to avoid
-      # hard-coding which packages need `--bins` — the same fail-open trap the
-      # dynamic target enumeration below exists to avoid.)
+      # tests exist only in its bin target, and the `trovato` binary's own
+      # tests (the command line's, in main.rs) are only there. Until B488
+      # main.rs declared every kernel module again instead of using the
+      # library, so this step compiled the whole kernel a third time and ran
+      # its 2,352 unit tests a second time (353 s on main 47877529952, 186 s
+      # since), and every shard's first pass compiled it a second time for the
+      # binary the integration tests run.
       #
       # Under nextest, one process per test and as many at once as there are
       # cores, which is what dropped `--test-threads=1`: what it guarded was the

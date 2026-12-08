@@ -42,11 +42,12 @@ shard 1200
 # 27 minutes both times.
 shard4 1300
 
-# How far the suite total may rise over the baseline below before a pull
-# request fails, in percent.
+# How far the suite's normalized test time (below) may rise over the
+# baseline before a pull request fails, in percent.
 suite_tolerance 5
 
-# How far a target's measured time may be from its weight in
+# How far a target's measured time, divided by its shard's runner index
+# (`index_min` below), may be from its weight in
 # .config/ci-test-weights.txt, as a factor either way. A target measured
 # within `@default` seconds (10 s there) of its weight is not checked,
 # whatever the factor: 12 s against a weight of 2 passes, since the
@@ -54,14 +55,33 @@ suite_tolerance 5
 # without that on 5 s targets that measured 10 to 12 s.
 drift 2
 
-# The suite total baseline, in seconds: every shard's two integration passes
-# added together, as `shard` above counts them. The LAST `suite` line is the
-# baseline; each is `suite <seconds> | <date and run>: <one line reason>`.
-# A pull request that measures more than suite_tolerance over it fails until
-# it adds a line here with the new total and why the time is worth it; one
-# that measures less may add a lower line. Runner speed alone moves the total
-# by about ten percent (2817 to 3679 s over the runs above), so the first
-# baseline is the slowest of them rounded up, not their median.
+# The suite gate divides each shard's test time by its runner index: the
+# median, over the shard's targets weighted at `index_min` seconds or more in
+# .config/ci-test-weights.txt, of measured time over weight. GitHub's runners
+# come in two kinds about 30% apart (index 0.64 to 0.81 and 0.84 to 1.17 on
+# the main runs of 2026-12-02 to 07, docs/design/ci-time-2026-12.md), so one
+# shard's time moved by up to a third with the runner it drew, and the suite
+# total by about 15%, three times the tolerance: the wall total was a median
+# 3.0% (at most 14.1%) from the median of the seven runs around it. Divided by
+# the index, the suite was 1.0% (at most 4.2%) from it. Targets of a few seconds are mostly setup and noise; at 5 s
+# each shard indexes about forty of its targets, and the noise was lowest
+# (2, 3, 8 and 12 s were tried).
+index_min 5
+
+# The suite baseline. The LAST `suite` line is the baseline; each is `suite
+# <seconds> | <date and run>: <one line reason>`. A pull request that
+# measures more than suite_tolerance over it fails until it adds a line here
+# with the new total and why the time is worth it; one that measures less may
+# add a lower line.
+#
+# Since B488 the number is normalized test time: every shard's targets' time
+# over both passes, divided by the shard's runner index (above), added up.
+# Building and linking are left out (the shard budgets count them), and so is
+# the runner's speed. Until B488 it was the four shards' integration passes
+# in wall time, the first three lines below; runner speed alone moved that
+# by about 15%, so it failed pull requests that added nothing (B380a,
+# B419b, BG4f) and the baseline was raised over noise twice.
 suite 3700 | 2026-12-02, runs above: the slowest warm total, 3679 s (46884146442), rounded up
 suite 4170 | 2026-12-04, 47393319841 (4169, 4150 and 3943 s over three attempts): main itself measures 4063 and 4080 s since B298c and B444 (47371698468, 47389026601); the category term gather tests add about 5 s
 suite 4443 | 2026-12-07, 47803612298: main already measured above the 4170 baseline from runner speed (about ten percent between runs); the search input tests add about 15 s, one of them building a rate limited app so the beacon bucket is tested through the real middleware
+suite 3050 | 2026-12-07, B488 (47885550440, 47890022149, 47895051564, 47896086994: 2937, 2985, 3015 and 3040 s): the first line in normalized test time, the slowest of B488's runs rounded up. Main measured 2831 to 2909 s on this scale before B488, which changed no test: targets that wait on sleeps read high on a fast runner, and in the last two runs the shard holding most of them (performance_test, plugin_queue_v2_test, redis_stuck_test, timer_test) drew one (index 0.70)

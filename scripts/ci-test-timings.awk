@@ -37,6 +37,9 @@ doc && line ~ /^ *Doc-tests / { split(line, w, " "); cur = "doc::" w[2]; next }
   if (match(line, /\([^)]*\)$/)) {
     bin = substr(line, RSTART + 1, RLENGTH - 2)
     sub(/.*\//, "", bin)
+    # A target run from scripts/ci-test-shard.sh's bundle is announced as
+    # `(ci_shard_bundle::<target>)`.
+    sub(/^ci_shard_bundle::/, "", bin)
     sub(/-[0-9a-f]+$/, "", bin)
     if (bin in name) cur = name[bin]
     else { printf "::error::test binary %s is not one of this shard's targets\n", bin > "/dev/stderr"; bad = 1 }
