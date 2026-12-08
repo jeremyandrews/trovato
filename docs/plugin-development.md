@@ -1474,6 +1474,55 @@ also gets attention at startup: the first two refuse to start, naming the bad
 entry; the last logs one warning and is otherwise inert, since the plugin may
 simply not be installed on this deployment yet.
 
+### Geocoding: an address to coordinates
+
+Declare `geo` in `host_interfaces`. `host::geocode` turns an address into a
+point through the site's `geo.geocode` slot (the operator chooses the provider,
+for example `plugins/trovato_geo_nominatim`; see
+[deployment/geocoding.md](deployment/geocoding.md)). The kernel validates the
+request (the address at most 512 characters), answers from its cache when it
+can, and otherwise asks the providers in order, never faster than each one's
+declared interval. **A failure to geocode is an answer, not an error**: the
+result is `Found { latitude, longitude, label, accuracy }`, `NotFound`,
+`Temporary`, `Permanent` or `Unavailable` (only the built in provider is
+chosen; when providers were asked and all failed, `Temporary`), so a save can go on without a point.
+
+The pattern for an address field kind is `tap_field_validate` (field kinds, above)
+filling the point parts and leaving them empty on anything but `Found` (clear the old point first, so an edited address never keeps the previous address's coordinates):
+
+```rust
+#[plugin_tap]
+pub fn tap_field_validate(request: FieldKindRequest) -> FieldValidateResponse {
+    let values = request.values.iter().map(|entry| {
+        let mut value = entry.value.clone();
+        // A point saved with an earlier address is not this address's point.
+        for part in ["lat", "lon", "label"] {
+            value.as_object_mut().map(|o| o.remove(part));
+        }
+        let address = value.get("address").and_then(Value::as_str).unwrap_or("");
+        if let Ok(GeocodeResponse::Found { latitude, longitude, label, .. }) =
+            host::geocode(&GeocodeRequest::new(address))
+        {
+            value["lat"] = json!(latitude);
+            value["lon"] = json!(longitude);
+            value["label"] = json!(label);
+        } // any other answer: the point stays empty and the save succeeds
+        value
+    }).collect();
+    FieldValidateResponse::accept(values)
+}
+```
+
+`plugins/test_geo_caller` is this plugin, tested end to end. Set `country` (two
+letters) and `language` on the `GeocodeRequest` to bias the answer. **The address
+is sent to the operator's geocoding vendor**: say so wherever your plugin's
+users type one. A lookup may wait up to two seconds for a provider's turn, inside
+the time your tap may run, so geocode a few addresses per save, not hundreds.
+To be a provider yourself, implement `tap_slot_geo_geocode` (a
+`GeocodeRequest` in, a `GeocodeResponse` out) and declare
+`[slots] provides = ["geo.geocode"]`, with `[slots.min_interval_ms]` if your vendor
+limits callers; a provider declares neither `db` nor `mail`.
+
 ### Timers
 
 Declare `timer` in `host_interfaces` and `tap_timer` in `taps`. A timer runs

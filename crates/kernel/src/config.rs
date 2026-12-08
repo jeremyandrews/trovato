@@ -570,6 +570,10 @@ pub struct Config {
     /// Every slot on its built in provider unless the operator says otherwise.
     pub slots: crate::slots::SlotChoices,
 
+    /// Days a found geocoding answer is cached (`GEOCODE_CACHE_DAYS`, default 30;
+    /// at least 1). A `not_found` answer is cached for one day regardless.
+    pub geocode_cache_days: u32,
+
     /// Public site URL for constructing links in emails.
     pub site_url: String,
 
@@ -940,6 +944,8 @@ impl Config {
         let slots = crate::slots::SlotChoices::from_settings(|k| get(k))
             .map_err(|e| anyhow::anyhow!("{e}"))?;
 
+        let geocode_cache_days = parse_or(get, "GEOCODE_CACHE_DAYS", 30u32).clamp(1, 3650);
+
         let site_url = get("SITE_URL").unwrap_or_else(|| format!("http://localhost:{port}"));
 
         let gather_max_page_size = parse_or(get, "GATHER_MAX_PAGE_SIZE", 100);
@@ -1110,6 +1116,7 @@ impl Config {
             smtp_encryption,
             smtp_from_email,
             slots,
+            geocode_cache_days,
             site_url,
             gather_max_page_size,
             language_negotiation_methods,

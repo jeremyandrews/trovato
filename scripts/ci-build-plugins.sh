@@ -75,6 +75,9 @@ PLUGINS=(
   test_timer
   trovato_groups
   trovato_mail_postmark
+  trovato_geo_nominatim
+  test_geo_caller
+  test_geo_provider
   test_mail_slot_faulty
 )
 

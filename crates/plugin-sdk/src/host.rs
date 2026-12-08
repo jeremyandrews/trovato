@@ -267,6 +267,13 @@ unsafe extern "C" {
 }
 
 #[cfg(target_arch = "wasm32")]
+#[link(wasm_import_module = "trovato:kernel/geo")]
+unsafe extern "C" {
+    #[link_name = "geocode"]
+    fn __geo_geocode(req_ptr: i32, req_len: i32, out_ptr: i32, out_max_len: i32) -> i32;
+}
+
+#[cfg(target_arch = "wasm32")]
 #[link(wasm_import_module = "trovato:kernel/query")]
 unsafe extern "C" {
     #[link_name = "run"]
@@ -1323,6 +1330,55 @@ pub fn filter_text(text: &str, format: &str) -> Result<String, i32> {
     }
     buf.truncate(result as usize);
     String::from_utf8(buf).map_err(|_| crate::host_errors::ERR_SDK_UTF8)
+}
+
+/// Turn an address into coordinates through the site's `geo.geocode` slot.
+///
+/// The kernel validates the request, answers from its cache when it can, and
+/// otherwise asks the providers the operator chose, one at a time and never
+/// faster than each one's declared interval. **A failure to geocode is an
+/// answer, not an error**: a provider that is down, an address nobody knows and
+/// a site with only the built in provider all come back as `Ok` with
+/// [`GeocodeResponse::NotFound`], `Temporary`, `Permanent` or `Unavailable`, so a
+/// save can carry on without a point. Declare `geo` in `host_interfaces`.
+///
+/// The address leaves the site for the vendor the operator chose; see
+/// `docs/design/slots.md`.
+///
+/// # Errors
+///
+/// A host error code, for a failure of the call itself:
+/// [`ERR_NO_SERVICES`](crate::host_errors::ERR_NO_SERVICES) when the kernel has
+/// no geocoding service, [`ERR_SDK_SERIALIZE`](crate::host_errors::ERR_SDK_SERIALIZE)
+/// and [`ERR_SDK_DESERIALIZE`](crate::host_errors::ERR_SDK_DESERIALIZE) for the
+/// wire.
+#[cfg(target_arch = "wasm32")]
+pub fn geocode(
+    request: &crate::types::GeocodeRequest,
+) -> Result<crate::types::GeocodeResponse, i32> {
+    let json = serde_json::to_string(request).map_err(|_| crate::host_errors::ERR_SDK_SERIALIZE)?;
+    let mut buf = vec![0u8; 16 * 1024];
+    let result = unsafe {
+        __geo_geocode(
+            json.as_ptr() as i32,
+            json.len() as i32,
+            buf.as_mut_ptr() as i32,
+            buf.len() as i32,
+        )
+    };
+    if result < 0 {
+        return Err(result);
+    }
+    buf.truncate(result as usize);
+    serde_json::from_slice(&buf).map_err(|_| crate::host_errors::ERR_SDK_DESERIALIZE)
+}
+
+/// Geocode an address (stub for native testing): always `Unavailable`.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn geocode(
+    _request: &crate::types::GeocodeRequest,
+) -> Result<crate::types::GeocodeResponse, i32> {
+    Ok(crate::types::GeocodeResponse::Unavailable)
 }
 
 /// Whether the acting user is an active member of the group (B298c). Needs

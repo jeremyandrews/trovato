@@ -161,6 +161,29 @@ and individual roles.
 outsider role whose site roles include `anonymous user`. Every permission it
 grants is now granted to every viewer of that type's groups.
 
+### Geocoding through a plugin: the `geo.geocode` slot, `geocode_cache`, `GEOCODE_CACHE_DAYS`
+
+**What changed.** A plugin can now turn an address into coordinates through the
+`geo.geocode` provider slot and the new `geo` host interface. One migration adds
+the `geocode_cache` table (expand only: nothing reads it but the new service, so
+the previous release ignores it and a rollback leaves it in place). Two settings
+are new and both optional: `SLOT_GEO_GEOCODE` (`builtin` by default) and
+`GEOCODE_CACHE_DAYS` (30).
+
+**Who it affects.** Nobody, unless you choose a provider: with the default the
+slot answers "not available", nothing is cached and no address leaves the site.
+A site that sets `SLOT_GEO_GEOCODE=plugin:trovato_geo_nominatim` (or another
+provider) sends the addresses its plugins ask about to that vendor, which is a
+privacy decision to take first (see [docs/deployment/geocoding.md](docs/deployment/geocoding.md)),
+and must set the plugin's `contact_email` variable for the public Nominatim.
+
+**What to check first.** Nothing is required. A plugin you wrote that already
+declares a host interface named `geo` is not affected either (the name was
+refused before this release). To use it: enable the provider plugin, set
+`SLOT_GEO_GEOCODE`, restart. A chosen plugin that is missing, disabled or does
+not offer the slot stops the server at startup, naming it.
+
+
 ## v0.106.0 — 2026-12-06
 
 ### Uploaded images lose their metadata by default (behavior change)
