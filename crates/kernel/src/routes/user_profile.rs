@@ -6,10 +6,15 @@
 //! `/user` is the signed-in user's own page; the edit form stays at
 //! `/user/profile`, linked from it as a tab.
 //!
-//! A refusal never tells an account apart from no account: a viewer without
-//! the permission is refused before anything is looked up, and an account
-//! that is blocked answers `404`, as a missing one does, to everyone but an
-//! administrator of users.
+//! A viewer without the permission is refused before the answer can depend on
+//! the account, so that refusal never tells an account apart from no account.
+//! A blocked account
+//! answers `403`, not `404`, to everyone but its owner and an administrator of
+//! users: the login form (destination the requested page) to nobody signed in,
+//! the plain access denied page to a signed in viewer. This is parity with
+//! sites migrated from systems that answered `403` for a blocked account, and
+//! it deliberately lets a viewer who may read profiles tell a blocked account
+//! from a missing one, which still answers `404`.
 
 use axum::Router;
 use axum::extract::{Path, State};
@@ -23,7 +28,8 @@ use crate::state::AppState;
 use crate::tap::UserContext;
 
 use super::helpers::{
-    get_user_context, inject_site_context, render_forbidden, render_not_found, render_server_error,
+    get_user_context, inject_site_context, render_forbidden, render_login_required,
+    render_not_found, render_server_error,
 };
 
 /// The permission that lets a visitor read other users' profiles.
@@ -85,9 +91,16 @@ fn may_read_profiles(viewer: &UserContext, target: uuid::Uuid) -> Result<(), Res
     {
         Ok(())
     } else {
-        Err(render_forbidden(
-            "You are not authorized to access this page.",
-        ))
+        Err(refuse(viewer))
+    }
+}
+
+/// The refusal for `viewer`: the login form to nobody signed in, else a `403`.
+fn refuse(viewer: &UserContext) -> Response {
+    if viewer.authenticated {
+        render_forbidden("You are not authorized to access this page.")
+    } else {
+        render_login_required()
     }
 }
 
@@ -104,7 +117,7 @@ async fn show(
     let own = viewer.authenticated && viewer.id == target.id;
     let administers = viewer.is_admin() || viewer.has_permission("administer users");
     if !target.is_active() && !own && !administers {
-        return render_not_found();
+        return refuse(viewer);
     }
     render_account(state, session, viewer, &target).await
 }

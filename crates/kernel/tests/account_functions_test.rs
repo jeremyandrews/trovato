@@ -13,8 +13,9 @@ mod common;
 use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode, header};
 use common::{TestApp, run_test, shared_app, test_ip_for, user_holding};
+use trovato_kernel::models::role::well_known::ANONYMOUS_ROLE_ID;
 use trovato_kernel::models::stage::LIVE_STAGE_ID;
-use trovato_kernel::models::{CreateItem, RegistrationMode, SiteConfig, UpdateUser};
+use trovato_kernel::models::{CreateItem, RegistrationMode, Role, SiteConfig, UpdateUser};
 use trovato_kernel::tap::UserContext;
 use uuid::Uuid;
 
@@ -64,6 +65,21 @@ async fn post_form(app: &TestApp, path: &str, cookies: &str, body: String, ip: &
         .body(Body::from(body))
         .unwrap();
     answer(app.request_with_cookies(request, cookies).await).await
+}
+
+/// Held while a test grants `access user profiles` to nobody signed in.
+static ANONYMOUS_PROFILES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// The value of the hidden input `name` on `page`.
+fn hidden(page: &str, name: &str) -> Option<String> {
+    let marker = format!(r#"name="{name}" value=""#);
+    let start = page.find(&marker)? + marker.len();
+    let end = page[start..].find('"')?;
+    Some(
+        page[start..start + end]
+            .replace("&amp;", "&")
+            .replace("&#x2F;", "/"),
+    )
 }
 
 fn enc(s: &str) -> String {
@@ -555,7 +571,7 @@ fn an_account_page_shows_the_name_and_history_to_those_allowed() {
             .unwrap();
         assert_eq!(
             get(app, &format!("/user/{id}"), &reader).await.status,
-            StatusCode::NOT_FOUND
+            StatusCode::FORBIDDEN
         );
         let (_, admin_cookies) = admin(app, "b156-profile-admin").await;
         assert_eq!(
@@ -563,6 +579,85 @@ fn an_account_page_shows_the_name_and_history_to_those_allowed() {
                 .await
                 .status,
             StatusCode::OK
+        );
+    });
+}
+
+#[test]
+fn a_blocked_accounts_page_answers_403_with_the_login_form() {
+    run_test(async {
+        let app = shared_app().await;
+        let name = common::username("b481-blocked");
+        app.create_test_user(&name, PASSWORD, &format!("{name}@example.com"))
+            .await;
+        let id = common::user_id_of(app, &name).await;
+        delete_user_on_exit(app, id);
+        app.state
+            .users()
+            .update(
+                id,
+                UpdateUser {
+                    status: Some(0),
+                    ..Default::default()
+                },
+                &UserContext::administrator(Uuid::nil(), vec![]),
+            )
+            .await
+            .unwrap();
+        let (_, reader) = member(app, "b481-reader", &["access user profiles"]).await;
+        let (_, admin_cookies) = admin(app, "b481-admin").await;
+
+        // Nobody signed in may read profiles here, so the refusal below can
+        // only come from the account being blocked.
+        common::hold_until_cleanup(ANONYMOUS_PROFILES.lock().await);
+        let anonymous_could = Role::get_permissions(&app.db, ANONYMOUS_ROLE_ID)
+            .await
+            .unwrap()
+            .iter()
+            .any(|p| p == "access user profiles");
+        app.state
+            .roles()
+            .add_permission(ANONYMOUS_ROLE_ID, "access user profiles")
+            .await
+            .unwrap();
+        let roles = std::sync::Arc::clone(app.state.roles());
+        common::defer_cleanup(move || async move {
+            if !anonymous_could {
+                let _ = roles
+                    .remove_permission(ANONYMOUS_ROLE_ID, "access user profiles")
+                    .await;
+            }
+        });
+        common::settle_cache_generations().await;
+
+        for path in [format!("/user/{id}"), format!("/users/{name}")] {
+            let a = get(app, &path, "").await;
+            assert_eq!(a.status, StatusCode::FORBIDDEN, "{path}: {}", a.body);
+            assert!(
+                a.body.contains("name=\"password\""),
+                "{path}: login form: {}",
+                a.body
+            );
+            assert_eq!(
+                hidden(&a.body, "destination").as_deref(),
+                Some(path.as_str()),
+                "{path}: the login form's destination: {}",
+                a.body
+            );
+
+            let a = get(app, &path, &reader).await;
+            assert_eq!(a.status, StatusCode::FORBIDDEN, "{path}");
+            assert!(
+                !a.body.contains("name=\"password\""),
+                "{path}: no login form"
+            );
+
+            let a = get(app, &path, &admin_cookies).await;
+            assert_eq!(a.status, StatusCode::OK, "{path}");
+        }
+        assert_eq!(
+            get(app, "/users/b481-nobody-at-all", &reader).await.status,
+            StatusCode::NOT_FOUND
         );
     });
 }
