@@ -2978,3 +2978,92 @@ fn disabled_assistant_turn_returns_503_without_contacting_provider() {
         }
     });
 }
+
+/// B409b: the launcher is not shown while the Assistant feature, or all AI,
+/// is off, and comes back when it is on again.
+#[test]
+fn the_launcher_is_hidden_while_the_assistant_is_switched_off() {
+    common::run_test(async {
+        let app = app();
+        common::hold_until_cleanup(SITE_LOCK.lock().await);
+        let old = SiteConfig::get(&app.db, "ai_switch").await.unwrap();
+        let db = app.db.clone();
+        common::defer_cleanup(move || async move {
+            match old {
+                Some(value) => SiteConfig::set(&db, "ai_switch", value).await.unwrap(),
+                None => {
+                    SiteConfig::delete(&db, "ai_switch").await.unwrap();
+                }
+            }
+        });
+        set_config(app, base_config()).await;
+        app.ensure_conference_type().await;
+        let name = common::username("asst_launch_off");
+        let admin = app
+            .create_and_login_admin(&name, "Password123!", &format!("{name}@test.local"))
+            .await;
+        let author = user_id_of(app, &name).await;
+        let conference = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO item (id, type, title, fields, status, author_id, stage_id, created, changed) \
+             VALUES ($1, 'conference', 'Launcher switch conference', '{}'::jsonb, 1, $2, \
+                     $3::uuid, $4, $4)",
+        )
+        .bind(conference)
+        .bind(author)
+        .bind(Uuid::parse_str(trovato_sdk::types::LIVE_STAGE_UUID).unwrap())
+        .bind(chrono::Utc::now().timestamp())
+        .execute(&app.db)
+        .await
+        .expect("seed a conference");
+        let db = app.db.clone();
+        common::defer_cleanup(move || async move {
+            sqlx::query("DELETE FROM item WHERE id = $1")
+                .bind(conference)
+                .execute(&db)
+                .await
+                .unwrap();
+        });
+        let page = || async {
+            body_string(
+                app.request_with_cookies(
+                    Request::get(format!("/item/{conference}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                    &admin,
+                )
+                .await,
+            )
+            .await
+        };
+
+        SiteConfig::set(&app.db, "ai_switch", serde_json::json!({}))
+            .await
+            .unwrap();
+        assert!(
+            page().await.contains("assistant-launch"),
+            "on: the launcher"
+        );
+        for config in [
+            serde_json::json!({"features_off": ["assistant"]}),
+            serde_json::json!({"emergency_off": true}),
+        ] {
+            SiteConfig::set(&app.db, "ai_switch", config.clone())
+                .await
+                .unwrap();
+            assert!(
+                !page().await.contains("assistant-launch"),
+                "{config}: no launcher"
+            );
+        }
+        // Another feature off leaves the launcher alone.
+        SiteConfig::set(
+            &app.db,
+            "ai_switch",
+            serde_json::json!({"features_off": ["generation"]}),
+        )
+        .await
+        .unwrap();
+        assert!(page().await.contains("assistant-launch"));
+    });
+}
