@@ -481,3 +481,155 @@ fn mutated_pdfs_never_panic() {
         let _ = convert(&b, DocKind::Pdf, &Limits::default());
     }
 }
+
+#[test]
+fn a_list_whose_markers_are_separate_runs_is_not_a_table() {
+    let mut o = Vec::new();
+    for (i, t) in ["First item", "Second item", "Third item"]
+        .iter()
+        .enumerate()
+    {
+        let y = 700.0 - 14.0 * i as f32;
+        text(&mut o, 72.0, y, 11.0, "•");
+        text(&mut o, 90.0, y, 11.0, t);
+    }
+    let out = run(&bytes(build(vec![(o, None)])));
+    assert_eq!(out.markdown, "- First item\n- Second item\n- Third item\n");
+}
+
+#[test]
+fn a_table_with_a_blank_cell_is_still_a_table() {
+    let mut o = Vec::new();
+    let rows: [[&str; 3]; 3] = [
+        ["Name", "Region", "Total"],
+        ["Alpha", "", "10"],
+        ["Beta", "South", "25"],
+    ];
+    for (i, r) in rows.iter().enumerate() {
+        let y = 700.0 - 16.0 * i as f32;
+        for (c, cell) in r.iter().enumerate().filter(|(_, c)| !c.is_empty()) {
+            text(&mut o, 72.0 + 150.0 * c as f32, y, 11.0, cell);
+        }
+    }
+    let out = run(&bytes(build(vec![(o, None)])));
+    assert!(
+        out.markdown.contains("| Alpha |  | 10 |"),
+        "{}",
+        out.markdown
+    );
+}
+
+#[test]
+fn a_dropped_running_header_does_not_claim_a_heading_level() {
+    let pages: Vec<_> = (1..=4)
+        .map(|n| {
+            let mut o = Vec::new();
+            text(&mut o, 72.0, 760.0, 14.0, "Running Title");
+            if n == 1 {
+                text(&mut o, 72.0, 720.0, 18.0, "Real Heading");
+            }
+            for k in 0..3 {
+                text(
+                    &mut o,
+                    72.0,
+                    680.0 - 14.0 * k as f32,
+                    11.0,
+                    &format!("Body line {k} of page {n} with some words in it."),
+                );
+            }
+            text(&mut o, 300.0, 30.0, 9.0, &format!("Page {n}"));
+            (o, None)
+        })
+        .collect();
+    let out = run(&bytes(build(pages)));
+    assert!(
+        out.markdown.contains("\n# Real Heading") || out.markdown.starts_with("# Real Heading"),
+        "{}",
+        out.markdown
+    );
+    assert!(!out.markdown.contains("Running Title"));
+}
+
+#[test]
+fn text_far_apart_on_a_page_converts_quickly() {
+    let mut o = Vec::new();
+    for i in 0..10 {
+        text(
+            &mut o,
+            0.0,
+            700.0 - 14.0 * i as f32,
+            11.0,
+            "a line of text on the left",
+        );
+    }
+    text(&mut o, 2.0e9, 700.0, 11.0, "far away on the right");
+    let _ = convert(
+        &bytes(build(vec![(o, None)])),
+        DocKind::Pdf,
+        &Limits::default(),
+    );
+}
+
+#[test]
+fn unbalanced_saves_past_the_cap_still_restore() {
+    let mut o = Vec::new();
+    for _ in 0..100 {
+        o.push(Operation::new("q", vec![]));
+    }
+    o.push(Operation::new(
+        "cm",
+        vec![
+            1.into(),
+            0.into(),
+            0.into(),
+            1.into(),
+            5000.into(),
+            0.into(),
+        ],
+    ));
+    for _ in 0..100 {
+        o.push(Operation::new("Q", vec![]));
+    }
+    text(
+        &mut o,
+        72.0,
+        700.0,
+        11.0,
+        "Text drawn after the saves are all restored to the page.",
+    );
+    let out = run(&bytes(build(vec![(o, None)])));
+    assert!(out.markdown.contains("Text drawn"));
+}
+
+#[test]
+fn an_inline_image_scan_needs_ocr() {
+    let mut doc = build(vec![(Vec::new(), None)]);
+    let id = doc.add_object(Stream::new(
+        dictionary! {},
+        b"q 100 0 0 100 0 0 cm BI /W 1 /H 1 /BPC 8 /CS /G ID X EI Q".to_vec(),
+    ));
+    let page = *doc.get_pages().values().next().expect("page");
+    doc.get_object_mut(page)
+        .and_then(Object::as_dict_mut)
+        .expect("dict")
+        .set("Contents", id);
+    let err = convert(&bytes(doc), DocKind::Pdf, &Limits::default()).expect_err("needs ocr");
+    assert_eq!(err, ConvertError::NeedsOcr);
+}
+
+#[test]
+fn ordered_lists_and_three_heading_levels() {
+    let mut o = Vec::new();
+    text(&mut o, 72.0, 750.0, 26.0, "Top");
+    text(&mut o, 72.0, 720.0, 20.0, "Middle");
+    text(&mut o, 72.0, 695.0, 16.0, "Lower");
+    text(&mut o, 72.0, 660.0, 13.5, "Smaller still");
+    text(&mut o, 72.0, 630.0, 11.0, "1. First step of the plan");
+    text(&mut o, 72.0, 616.0, 11.0, "2. Second step of the plan");
+    text(&mut o, 90.0, 602.0, 11.0, "a) A sub step of the second");
+    let out = run(&bytes(build(vec![(o, None)])));
+    assert_eq!(
+        out.markdown,
+        "# Top\n\n## Middle\n\n### Lower\n\n### Smaller still\n\n1. First step of the plan\n2. Second step of the plan\n    1. A sub step of the second\n"
+    );
+}

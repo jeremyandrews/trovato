@@ -117,6 +117,8 @@ impl FontInfo<'_> {
 struct Walker<'a> {
     ctm: Matrix,
     stack: Vec<Matrix>,
+    /// `q` saves past the cap, so their `Q` restores nothing.
+    overflow: usize,
     tm: Matrix,
     tlm: Matrix,
     size: f32,
@@ -134,6 +136,7 @@ impl<'a> Walker<'a> {
         Self {
             ctm: IDENTITY,
             stack: Vec::new(),
+            overflow: 0,
             tm: IDENTITY,
             tlm: IDENTITY,
             size: 0.0,
@@ -295,8 +298,11 @@ pub(crate) fn read(bytes: &[u8], limits: &Limits) -> Result<(Doc, u32), ConvertE
                 "q" => {
                     if w.stack.len() < MAX_GS_DEPTH {
                         w.stack.push(w.ctm);
+                    } else {
+                        w.overflow += 1;
                     }
                 }
+                "Q" if w.overflow > 0 => w.overflow -= 1,
                 "Q" => {
                     if let Some(m) = w.stack.pop() {
                         w.ctm = m;
@@ -357,6 +363,7 @@ pub(crate) fn read(bytes: &[u8], limits: &Limits) -> Result<(Doc, u32), ConvertE
                     w.translate_line(0.0, -w.leading);
                     w.show(a.get(2..).unwrap_or_default());
                 }
+                "BI" | "ID" => any_image = true,
                 "Do" => {
                     let Some(Object::Name(name)) = a.first() else {
                         continue;
@@ -413,11 +420,15 @@ pub(crate) fn read(bytes: &[u8], limits: &Limits) -> Result<(Doc, u32), ConvertE
                                 }
                             }
                         }
-                        Ok(b"Form") if !form_skipped => {
-                            form_skipped = true;
-                            warnings.push(format!(
-                                "page {number}: text inside a form object was skipped"
-                            ));
+                        Ok(b"Form") => {
+                            // A scan is often wrapped in a form, so it counts for OCR.
+                            any_image = true;
+                            if !form_skipped {
+                                form_skipped = true;
+                                warnings.push(format!(
+                                    "page {number}: text inside a form object was skipped"
+                                ));
+                            }
                         }
                         _ => {}
                     }

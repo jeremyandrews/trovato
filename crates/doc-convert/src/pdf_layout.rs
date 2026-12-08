@@ -90,7 +90,7 @@ fn find_gutter(runs: &[Run]) -> Option<f32> {
         .map(|r| r.x + r.w)
         .fold(f32::NEG_INFINITY, f32::max);
     let width = max_x - min_x;
-    if width.is_nan() || width <= 100.0 || runs.len() < 6 {
+    if !width.is_finite() || width <= 100.0 || runs.len() < 6 {
         return None;
     }
     let total = runs.len();
@@ -110,9 +110,13 @@ fn find_gutter(runs: &[Run]) -> Option<f32> {
     };
     let mut best: Option<(f32, f32)> = None;
     let mut start: Option<f32> = None;
-    let mut g = min_x + width * 0.25;
-    let end = min_x + width * 0.75;
-    while g <= end {
+    // A fixed number of candidates, so the cost never depends on the page width.
+    const STEPS: u32 = 150;
+    let from = min_x + width * 0.25;
+    let step = width * 0.5 / STEPS as f32;
+    let mut g = from;
+    for k in 0..=STEPS {
+        g = from + step * k as f32;
         if valid(g) {
             start.get_or_insert(g);
         } else if let Some(s) = start.take() {
@@ -121,7 +125,6 @@ fn find_gutter(runs: &[Run]) -> Option<f32> {
                 best = Some((s, span));
             }
         }
-        g += 2.0;
     }
     if let Some(s) = start {
         let span = g - s;
@@ -226,7 +229,7 @@ fn page_elems(page: &PageData) -> Vec<Elem> {
         .collect();
     full_ys.sort_by(|a, b| b.total_cmp(a));
     // A full width element closes the band of column elements above it.
-    let band = |y: f32| full_ys.iter().filter(|fy| **fy > y).count();
+    let band = |y: f32| full_ys.partition_point(|fy| *fy > y);
     let mut keyed: Vec<((usize, u8, i64), Elem)> = all
         .into_iter()
         .map(|(region, y, e)| {
@@ -511,33 +514,45 @@ impl Builder<'_> {
     }
 }
 
-/// Whether the lines from `start` form aligned rows; returns the row count.
-fn table_rows(elems: &[Elem], start: usize) -> usize {
+/// The rows of an aligned table starting at `start`, each cell placed under
+/// the x stop of the first row, so a blank cell does not break the table.
+fn table_rows(elems: &[Elem], start: usize) -> Vec<Vec<String>> {
     let Elem::Line(first) = &elems[start] else {
-        return 0;
+        return Vec::new();
     };
     let n = first.cells.len();
-    if n < 2 {
-        return 0;
+    // A list marker set apart from its text is not a column.
+    if n < 2 || is_bare_marker(&first.cells[0].text) {
+        return Vec::new();
     }
     let tol = (first.size * 0.6).max(3.0);
-    let mut rows = 1;
+    let row_of = |l: &Line| -> Option<Vec<String>> {
+        let mut row = vec![String::new(); n];
+        let mut at = 0;
+        for c in &l.cells {
+            let col = (at..n).find(|i| (c.x0 - first.cells[*i].x0).abs() <= tol)?;
+            row[col] = escape(&c.text);
+            at = col + 1;
+        }
+        Some(row)
+    };
+    let mut rows = vec![row_of(first).unwrap_or_default()];
     let mut prev_y = first.y;
-    while let Some(Elem::Line(l)) = elems.get(start + rows) {
-        let aligned = l.cells.len() == n
-            && l.cells
-                .iter()
-                .zip(&first.cells)
-                .all(|(a, b)| (a.x0 - b.x0).abs() <= tol)
-            && prev_y - l.y > 0.0
-            && prev_y - l.y <= 3.0 * first.size;
-        if !aligned {
+    while let Some(Elem::Line(l)) = elems.get(start + rows.len()) {
+        let gap = prev_y - l.y;
+        if l.cells.len() < 2 || gap <= 0.0 || gap > 3.0 * first.size {
             break;
         }
+        let Some(row) = row_of(l) else { break };
         prev_y = l.y;
-        rows += 1;
+        rows.push(row);
     }
     rows
+}
+
+/// Whether a cell is only a list marker such as `•` or `1.`.
+fn is_bare_marker(text: &str) -> bool {
+    text.chars().count() <= 4 && list_marker(&format!("{text} x")).is_some()
 }
 
 /// Build the document model from every page.
@@ -549,9 +564,14 @@ pub(crate) fn layout(pages: &[PageData], doc: &mut Doc) {
     let heading_keys: Vec<i32> = {
         let set: BTreeSet<i32> = page_elems
             .iter()
-            .flatten()
-            .filter_map(|e| match e {
-                Elem::Line(l) if l.size >= body * 1.2 && l.text().chars().count() <= 100 => {
+            .enumerate()
+            .flat_map(|(p, es)| es.iter().enumerate().map(move |(i, e)| (p, i, e)))
+            .filter_map(|(p, i, e)| match e {
+                Elem::Line(l)
+                    if l.size >= body * 1.2
+                        && l.text().chars().count() <= 100
+                        && !drop[p].contains(&i) =>
+                {
                     Some(size_key(l.size))
                 }
                 _ => None,
@@ -580,17 +600,9 @@ pub(crate) fn layout(pages: &[PageData], doc: &mut Doc) {
                     i += 1;
                 }
                 Elem::Line(l) => {
-                    let rows = table_rows(elems, i);
-                    if rows >= 3 {
-                        let table: Vec<Vec<String>> = elems[i..i + rows]
-                            .iter()
-                            .filter_map(|e| match e {
-                                Elem::Line(r) => {
-                                    Some(r.cells.iter().map(|c| escape(&c.text)).collect())
-                                }
-                                Elem::Image(_) => None,
-                            })
-                            .collect();
+                    let table = table_rows(elems, i);
+                    if table.len() >= 3 {
+                        let rows = table.len();
                         b.other_block(Block::Table(table));
                         i += rows;
                         continue;
