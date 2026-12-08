@@ -51,11 +51,16 @@ struct Oracle {
 impl Oracle {
     /// `None` when `TROVATO_SPEC_BIN` is not set.
     fn start() -> Option<Self> {
+        Self::with_args(&[])
+    }
+
+    fn with_args(args: &[&str]) -> Option<Self> {
         let Ok(bin) = std::env::var("TROVATO_SPEC_BIN") else {
             eprintln!("skipped: TROVATO_SPEC_BIN is not set (see verification/README.md)");
             return None;
         };
         let mut child = Command::new(&bin)
+            .args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
@@ -670,6 +675,25 @@ steps!(
 // ---------------------------------------------------------------------------
 // The tests
 // ---------------------------------------------------------------------------
+
+#[test]
+fn the_lean_echo_preserves_serde_facts() {
+    let Some(oracle) = Oracle::with_args(&["--echo"]) else {
+        return;
+    };
+    let oracle = RefCell::new(oracle);
+    let config = Config {
+        failure_persistence: None,
+        ..Config::default()
+    };
+    TestRunner::new(config)
+        .run(&facts(), |facts| {
+            let expected = serde_json::to_value(&facts).expect("facts serialize");
+            prop_assert_eq!(oracle.borrow_mut().ask(&facts), expected);
+            Ok(())
+        })
+        .expect("Lean echoes the serde fields");
+}
 
 #[test]
 fn the_rust_rule_and_the_lean_model_agree_on_generated_facts() {

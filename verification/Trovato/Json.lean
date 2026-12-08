@@ -145,4 +145,84 @@ instance : FromJson AccessFacts where
 instance : ToJson AccessDecision where
   toJson d := Json.mkObj [("allowed", toJson d.allowed), ("step", toJson d.step)]
 
+instance : ToJson StageVisibilityFact where
+  toJson s := Json.str (((ctor_names% StageVisibilityFact).map lower)[s.ctorIdx]!)
+
+instance : ToJson RoleScope where
+  toJson s := Json.str (((ctor_names% RoleScope).map lower)[s.ctorIdx]!)
+
+instance : ToJson Trovato.Access.Membership where
+  toJson s := Json.str (((ctor_names% Trovato.Access.Membership).map snake)[s.ctorIdx]!)
+
+instance : ToJson PluginVerdict where
+  toJson s := Json.str (((ctor_names% PluginVerdict).map snake)[s.ctorIdx]!)
+
+instance : ToJson ViewerFacts where
+  toJson f := Json.mkObj [
+    ("id", toJson f.id),
+    ("authenticated", toJson f.authenticated),
+    ("admin", toJson f.admin),
+    ("background", toJson f.background),
+    ("permissions", toJson f.permissions),
+    ("site_roles", toJson f.site_roles)]
+
+instance : ToJson ItemFacts where
+  toJson f := Json.mkObj [
+    ("id", toJson f.id),
+    ("item_type", toJson f.item_type),
+    ("author_id", toJson f.author_id),
+    ("published", toJson f.published)]
+
+instance : ToJson StageFacts where
+  toJson
+    | .Missing => Json.mkObj [("kind", "missing")]
+    | .Found name visibility => Json.mkObj [
+        ("kind", "found"), ("machine_name", toJson name), ("visibility", toJson visibility)]
+
+instance : ToJson GroupRoleFacts where
+  toJson f := Json.mkObj [
+    ("name", toJson f.name),
+    ("scope", toJson f.scope),
+    ("site_roles", toJson f.site_roles),
+    ("admin", toJson f.admin),
+    ("permissions", toJson f.permissions)]
+
+instance : ToJson GroupTypeFacts where
+  toJson f := Json.mkObj [
+    ("machine_name", toJson f.machine_name),
+    ("private", toJson f.«private»),
+    ("governs", toJson f.governs),
+    ("roles", toJson f.roles)]
+
+instance : ToJson Standing where
+  toJson f := Json.mkObj [
+    ("membership", toJson f.membership),
+    ("roles", toJson f.roles)]
+
+instance : ToJson GroupStanding where
+  toJson f := Json.mkObj [
+    ("group_type", toJson f.group_type),
+    ("standing", toJson f.standing)]
+
+instance : ToJson GroupAccessFacts where
+  toJson
+    | .Unreadable => Json.mkObj [("kind", "unreadable")]
+    | .Read own standing listed groups => Json.mkObj [
+        ("kind", "read"), ("own_type", toJson own), ("own_standing", toJson standing),
+        ("listed_as_content", toJson listed), ("groups", toJson groups)]
+
+instance : ToJson AccessFacts where
+  toJson f := Json.mkObj [
+    ("operation", toJson f.operation),
+    ("viewer", toJson f.viewer),
+    ("item", toJson f.item),
+    ("stage", toJson f.stage),
+    ("groups", toJson f.groups),
+    ("plugins", toJson f.plugins)]
+
+instance : FromJson AccessDecision where
+  fromJson? j := return {
+    allowed := ← j.getObjValAs? Bool "allowed"
+    step := ← j.getObjValAs? AccessStep "step" }
+
 end Trovato.Json

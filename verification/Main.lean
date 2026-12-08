@@ -20,28 +20,28 @@ open Lean (Json toJson fromJson?)
 open Trovato.Json
 
 /-- Answer one line of input. -/
-def answer (line : String) : String :=
+def answer (echo : Bool) (line : String) : String :=
   match Json.parse line >>= fromJson? with
-  | .ok facts => (toJson (Trovato.Access.decide_item_access facts)).compress
+  | .ok facts => (if echo then toJson facts else toJson (Trovato.Access.decide_item_access facts)).compress
   | .error e => (Json.mkObj [("error", Json.str e)]).compress
 
-partial def loop (stdin : IO.FS.Stream) (stdout : IO.FS.Stream) : IO Unit := do
+partial def loop (echo : Bool) (stdin : IO.FS.Stream) (stdout : IO.FS.Stream) : IO Unit := do
   let line ← stdin.getLine
   if line.isEmpty then return
   -- Every line gets an answer, a blank one too (an error), so a caller
   -- that writes a line and waits for its answer never waits forever.
-  stdout.putStrLn (answer line.trimAsciiEnd.toString)
+  stdout.putStrLn (answer echo line.trimAsciiEnd.toString)
   stdout.flush
-  loop stdin stdout
+  loop echo stdin stdout
 
 def main (args : List String) : IO UInt32 := do
   match args with
   | ["--schema"] =>
     for l in Trovato.Schema.schema do IO.println l
     return 0
-  | [] =>
-    loop (← IO.getStdin) (← IO.getStdout)
+  | [] | ["--echo"] =>
+    loop (args == ["--echo"]) (← IO.getStdin) (← IO.getStdout)
     return 0
   | _ =>
-    IO.eprintln "usage: trovato_spec [--schema]  (facts on stdin, one JSON object a line)"
+    IO.eprintln "usage: trovato_spec [--schema | --echo]  (facts on stdin, one JSON object a line)"
     return 2
