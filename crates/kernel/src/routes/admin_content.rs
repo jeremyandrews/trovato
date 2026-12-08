@@ -27,6 +27,7 @@ pub const ACCESS_CONTENT_OVERVIEW: &str = "access content overview";
 /// What lets a viewer see and edit every item: the content list shows such a
 /// viewer every row, and anyone else only the rows they may open.
 pub const EDIT_ANY_CONTENT: &str = "edit any content";
+const ADMIN_PAGES: &str = "access administration pages";
 
 /// The content list's bulk form: the action select, the target stage and
 /// Apply. The row checkboxes join it through their `form` attribute.
@@ -182,6 +183,7 @@ async fn list_content(
         tracing::warn!(error = %e, "failed to read the stage's versions for the content list");
     }
     let editor = viewer.can(EDIT_ANY_CONTENT);
+    let admitted = editor || viewer.can(ADMIN_PAGES);
     let deleter = viewer.can("delete any content");
     let mut shown = Vec::with_capacity(items.len());
     let mut operations: std::collections::HashMap<String, serde_json::Value> =
@@ -190,7 +192,10 @@ async fn list_content(
         if !editor && !allowed(&state, &item, "view", &viewer).await {
             continue;
         }
-        let edit = allowed(&state, &item, "edit", &viewer).await;
+        // The admin form where the viewer is admitted to it, else the item page's.
+        let edit = allowed(&state, &item, "edit", &viewer)
+            .await
+            .then_some(if admitted { "admin" } else { "item" });
         let delete = deleter || allowed(&state, &item, "delete", &viewer).await;
         operations.insert(
             item.id.to_string(),
@@ -984,8 +989,8 @@ fn write_refusal(e: &anyhow::Error) -> Option<Vec<crate::form::ValidationError>>
 }
 
 /// Who may edit item `id`, and the item as the route shows it: the admin
-/// section's `access administration pages` admits a user to ask, and the item's
-/// own edit decision answers, on the stage's version, before any of the body is
+/// section's `access administration pages`, or `edit any content`, which always
+/// opened this form, admits a user to ask, and the item's own edit decision answers, on the stage's version, before any of the body is
 /// read. A user who may neither edit nor view it gets a 404, so a 403 never
 /// confirms an item they cannot see. `writing` picks the stage a save builds on
 /// rather than the one the form shows, and is returned.
@@ -1003,7 +1008,7 @@ async fn edit_gate(
     ),
     Response,
 > {
-    let user = require_permission(state, session, "access administration pages").await?;
+    let user = require_any_permission(state, session, &[ADMIN_PAGES, EDIT_ANY_CONTENT]).await?;
     let user_ctx = admin_user_context(state, &user).await;
     let stage = if writing {
         // A stage that cannot be read fails the save rather than sending it to Live.

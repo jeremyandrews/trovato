@@ -207,8 +207,7 @@ fn edit_any_content_still_edits_every_item() {
     run_test(async {
         let app = shared_app().await;
         let (_, cookies) =
-            common::user_holding(app, "b502e", &[ADMIN, "access content", "edit any content"])
-                .await;
+            common::user_holding(app, "b502e", &["access content", "edit any content"]).await;
         let (other, _) = common::user_holding(app, "b502a", &[]).await;
         let theirs = item_of(app, "page", other, 1).await;
         opens_and_saves(app, &cookies, &theirs).await;
