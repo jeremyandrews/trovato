@@ -1448,6 +1448,10 @@ async fn s12_fresh_boot_runs_tap_install_once() {
                 &name,
                 "-e",
                 &format!("DATABASE_URL={url}"),
+                // A plugin without tap_install is logged at DEBUG, and the
+                // test counts one line per plugin.
+                "-e",
+                "RUST_LOG=info,tower_http=warn,sqlx=warn,trovato_kernel::state=debug",
                 "node-a",
             ])
         })
@@ -1481,9 +1485,10 @@ async fn s12_fresh_boot_runs_tap_install_once() {
         .await
         .unwrap_or(0);
 
-    let dispatch =
-        Regex::new(r"tap_install (?:dispatched|not implemented or failed)[^\n]*plugin\S*?=(\w+)")
-            .unwrap();
+    let dispatch = Regex::new(
+        r"(?:tap_install (?:dispatched|failed)|plugin does not export tap_install)[^\n]*plugin\S*?=(\w+)",
+    )
+    .unwrap();
     let ansi = Regex::new(r"\x1b\[[0-9;]*m").unwrap();
     let read_logs = || {
         let mut logs = String::new();
