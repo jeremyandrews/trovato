@@ -178,7 +178,7 @@ fn a_teaser_is_cut_from_plain_text() {
 
         let html = front_page_html(app).await;
         let at = html.find(&title).expect("the item is listed");
-        let teaser_at = at + html[at..].find("blog-teaser__summary").expect("a teaser");
+        let teaser_at = at + html[at..].find("class=\"look-summary\"").expect("a teaser");
         let teaser_end = teaser_at + html[teaser_at..].find("</div>").unwrap();
         let teaser = &html[teaser_at..teaser_end];
         assert!(teaser.contains("word word"), "the teaser has the text");
@@ -186,7 +186,7 @@ fn a_teaser_is_cut_from_plain_text() {
             !teaser.contains("<strong>"),
             "the teaser is plain text, cut before filtering: {teaser}"
         );
-        assert!(teaser.contains("..."), "and says it was cut");
+        assert!(teaser.contains("…"), "and says it was cut");
     });
 }
 

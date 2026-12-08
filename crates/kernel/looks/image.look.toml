@@ -1,0 +1,49 @@
+# The `image` look (docs/design/display.md, section 2).
+label = "Image"
+accepts = ["file"]
+
+[[settings]]
+name = "image_style"
+label = "Image style"
+type = "text"
+max_length = 64
+default = ""
+
+[[settings]]
+name = "image_set"
+label = "Image set"
+type = "image_set"
+
+[[settings]]
+name = "link"
+label = "Link to"
+type = "select"
+default = "nothing"
+options = [
+  { value = "nothing", label = "Nothing" },
+  { value = "item", label = "The item" },
+  { value = "file", label = "The file" },
+  { value = "lightbox", label = "A lightbox" },
+]
+
+[[settings]]
+name = "loading"
+label = "Loading"
+type = "select"
+default = "lazy"
+options = [
+  { value = "lazy", label = "Lazy" },
+  { value = "eager", label = "Eager" },
+]
+
+[[settings]]
+name = "high_priority"
+label = "Fetch first (fetchpriority high)"
+type = "boolean"
+default = false
+
+[[settings]]
+name = "caption_field"
+label = "Caption field"
+type = "field"
+types = ["text", "text_long"]

@@ -87,6 +87,8 @@ RUST_LOG=info,sqlx=warn
 | `COOKIE_SECURE` | `always` | Whether the session cookie is `Secure`: `always` or `never`. Leave it at `always` for any site reached over HTTPS. `never` is for a plain HTTP LAN or development site only. See "Serving over plain HTTP" below. |
 | `SLOT_MAIL_TRANSPORT` | `builtin` | Which provider sends mail: `builtin` (SMTP), `plugin:<machine name>`, or a comma separated chain such as `plugin:trovato_mail_postmark,builtin`. A named plugin must be installed, enabled and offer the `mail.transport` slot, or the server refuses to start. With a plugin chosen, `SMTP_HOST` is no longer required. See [docs/deployment/mail-slot.md](docs/deployment/mail-slot.md). |
 | `SLOT_MAIL_TRANSPORT_BULK` | what `SLOT_MAIL_TRANSPORT` resolves to | The chain for bulk mail (a message with an unsubscribe address). |
+| `SLOT_GEO_GEOCODE` | `builtin` | Which provider turns an address into coordinates: `builtin` (answers "not available"), `plugin:<machine name>`, or a comma separated chain. A named plugin must be installed, enabled and offer the `geo.geocode` slot, or the server refuses to start. The address is sent to the vendor of the provider chosen. See [docs/deployment/geocoding.md](docs/deployment/geocoding.md). |
+| `GEOCODE_CACHE_DAYS` | `30` | Days a found address stays cached (1 to 3650); an address no provider knows is cached for one day. |
 | `TRUSTED_PROXIES` | *(empty: trust none)* | Reverse proxies whose `X-Forwarded-For` and `X-Forwarded-Proto` are believed, as comma-separated addresses and CIDR ranges. See "Behind a reverse proxy" below. |
 | `PLUGIN_HTTP_PRIVATE_ALLOW` | *(empty: no plugin reaches one)* | Lets one named plugin reach one named private or loopback destination and port over HTTP, for example a self-hosted Varnish cache: `<plugin>@<destination>:<port>` entries, comma-separated. See [docs/plugin-development.md](docs/plugin-development.md#reaching-private-addresses-from-plugins). |
 | `CLIENT_IP_STORAGE` | `full` | How much of a client address is stored: `full`, `truncated` or `none`. See "Client addresses and privacy" below. |
@@ -147,6 +149,18 @@ bodies of up to 10 MB plus 64 KiB of multipart framing. A proxy with a smaller
 body limit (nginx defaults to 1 MB) must allow at least that on `/file/upload`
 and `/api/v1/block-editor/upload`, for example `client_max_body_size 11m;`, or
 editors get the proxy's error instead of the kernel's.
+
+### Image metadata
+
+Every JPEG, PNG, GIF and WebP stored through the file service has its EXIF,
+GPS, XMP, IPTC, comment and text metadata removed as it is stored, without
+changing a pixel, unless the site says otherwise. The choice is on
+`/admin/config/media` ("Files and uploads", permission `administer site`):
+always remove it (the default), always keep it, or (not yet in effect) let the
+uploader choose. When it keeps metadata, "Keep the location too" decides
+whether the GPS position, the IPTC location fields and the XMP packet go anyway;
+left off, they do. See "Uploaded images lose their metadata by default" in
+[UPGRADING.md](UPGRADING.md).
 
 ### Behind a reverse proxy
 
@@ -310,6 +324,7 @@ compiled default stands.
 | `api` | 100 / minute | `/api/` endpoints, and any other request no bucket claims |
 | `forms` | 30 / minute | Any other POST |
 | `search` | 20 / minute | `/search` and `/api/v1/search` |
+| `search_log` | 60 / minute | `POST /api/v1/search/log`, the browser search beacon |
 | `search_expand` | 30 / minute | `POST /api/v1/search/expand` |
 | `search_summarize` | 10 / minute | `POST /api/v1/search/summarize` |
 | `search_followup` | 5 / minute | `POST /api/v1/search/followup` |

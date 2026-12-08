@@ -445,8 +445,11 @@ can only use `text_plain`. The `field` setting kind resolves against this row
 schema, not only against an item type.
 
 **Migrating field settings.** A RecordReference field's `settings.image_style`
-becomes the lens configuration of that field in `full`: `reference_lens` with
-the image look on the named style. The setting is still read for one release.
+becomes the lens configuration of that field in `full`: the
+`record_reference_template` look that draws it today, with the style as its
+`image_style` setting, so the item page stays byte identical. A site builder
+who wants the target drawn through a lens chooses `reference_lens` with an
+image look on that style. The field setting is still read for one release.
 
 **Referenced items are access checked first.** A referenced item reaches
 `DisplayInput` only after the viewer's item access allows viewing it, the
@@ -502,7 +505,7 @@ A lens configuration holds:
 | `hero` | First image as background, eager and `fetchpriority="high"`, title and summary overlaid. | A first row, a page builder hero. |
 | `embed` | Title, first image, summary, in a bordered box. | An item referenced inside another. |
 | `feed` | Title, summary; the body too when the feed asks for full content. | RSS and Atom. |
-| `search_result` | Title linked, highlighted excerpt, type, date. | The server drawn search page, and the client side results. The excerpt and its highlighting depend on the search terms, so they stay query time work (the server's snippet renderer, Pagefind's excerpt in the browser). What the lens decides beyond them (which fields show, their looks' text, such as the formatted date and the type label) is written into the index as each item's result metadata by B478d, and the client draws title, metadata and the query time excerpt in the lens's order. No rendered markup is stored in the index. |
+| `search_result` | Title linked, highlighted excerpt, type, date. | The server drawn search page, and the client side results. The excerpt and its highlighting depend on the search terms, so they stay query time work (the server's snippet renderer, Pagefind's excerpt in the browser). What the lens decides beyond them (which fields show, their looks' text, such as the formatted date and the type label) is written into the index as each item's result metadata by B478d, and the client draws title, metadata and the query time excerpt in the lens's order. No rendered markup is stored in the index. The server drawn page loads the results' items, in one batch and cut by the viewer's item and field access, only for a type whose lens names an item field. |
 
 Site builders add lens names in the admin (for example `sidebar_teaser`); a
 new name starts with the `summary` default for every type.
@@ -543,6 +546,90 @@ so they are not removed, and the display layer gives their use cases a
 declared form instead (lens presets, layouts and template overrides). Any
 later dispatch happens outside the plan, so "no tap is called by the plan"
 stays true.
+
+### Where it is (B478d)
+
+The catalogue above shipped as written, with these paths and differences:
+
+- **Declarations.** `crates/kernel/looks/<name>.look.toml`, 52 of them,
+  compiled in (`looks.rs`, `kernel_looks!`) and read with
+  `deny_unknown_fields`: `label`, `accepts` (type names, plus the pseudo
+  fields `title`, `type`, `author`, `read_more`, `excerpt`), `draw`
+  (`kernel` for the looks that wrap the item page's renderers, a template
+  otherwise), `values` (`each` or `all`), `behaviour`, `classes`, and the
+  settings schema of section 1. `looks::load` takes a list of sources, so
+  plugin looks (B478i) are a second source; a name declared twice is refused
+  in both, naming both sources. Templates are `templates/looks/<name>.html`;
+  the template lint allows `| safe` only on a prepared `value.html`.
+- **Prepared values.** `prepare.rs` turns stored values into what each
+  template look prints (text, addresses, formatted numbers and dates, and
+  markup only for text through its own format or a search snippet);
+  `format.rs` holds the trimming (`trim_text`, `trim_html`, balanced and
+  entity aware) and the locale formatting. The plan reads no clock: the
+  request time is `Context::now`, in a fragment cache key only when a field
+  draws a relative date.
+- **Generic settings.** `LensField` carries `values` (`first`, `offset`,
+  `join` separator, `ul` or `ol`, `separator`), `hide_empty`, `class`,
+  `label_text` and `translations` (per language, the label and any text
+  setting). A field may be listed twice under two different looks (the
+  `feed` lens's summary and content are both the body).
+- **Lenses.** `lens.rs` holds the eight core lenses and their generated
+  defaults; a stored configuration may name any well formed lens, which is
+  how a site builder adds one (`lens_names` lists the kernel's and the
+  stored ones). `full` keeps the item page's own look per value when a field
+  names none, so it stays byte identical; every other lens uses each type's
+  first catalogue look. The `summary` and `feed` summaries are plain text
+  (`text_summary_or_trimmed` with `plain`), as both teasers they replaced
+  were: a cut never leaves a tag open. Lens templates are
+  `templates/lens/<lens>.html`; a `full` row in a list uses
+  `lens/full--in-list.html` (a linked heading over the fields).
+- **Listings.** `listing.rs` draws rows through a lens in one batch (files,
+  referenced items, category terms with their pages and trails, link
+  aliases), resolving each type's lens once and each row's template from
+  the theme's templates directly. `post_list.rs` reads the theme's
+  `post_list`: `log` and `sections` draw `summary`, `cards` and `grid`
+  `card`, `dense` and `titles` `compact`, `full` `full`; the list image only
+  in `log`, `cards`, `sections` and `grid` with `featured_images` on;
+  `titles` grouped by year, `sections` by up to four categories with the
+  rest after them under no heading. The front page's promoted list
+  (`routes/front.rs`), every item gather in `list` format
+  (`routes/gather.rs`, printed by `gather/query--blog_listing.html` and
+  `gather/query--list.html` as `post_list`), feeds (`routes/feed.rs`,
+  `EntryText::from_lens`: the first field is the summary, the rest the
+  content) and the search page (`routes/search.rs`) draw through it.
+  `gather/row.html` remains for a list of rows that are not items.
+- **Search index.** `cron/pagefind.rs` writes the `search_result` lens's
+  fields other than title and excerpt as `lens_<field>` metadata, their
+  order as `lens`; `static/js/scolta.js` draws them in that order in place
+  of the type badge and the raw date.
+- **Typed columns.** `columns.rs` types every key of a gather's rows
+  (`row_schema`) and limits an untyped one to `text_plain`; spreads (B478e)
+  are its first reader.
+- **Behaviours.** `behaviour.rs` and `static/js/behaviours/*.js`; a page
+  attaches the modules its tree needs through `display_behaviours` in
+  `base.html`.
+- **The RecordReference migration** is as "Migrating field settings" in
+  section 2 records it: the look that drew the field,
+  `record_reference_template`, with the style as its `image_style` setting.
+- **Images** draw the original file (or the named image style, when the
+  image styles plugin is enabled to serve it) until image
+  sets (B478h); `image_set` is declared and not read yet.
+- **Alt text.** An image whose file has no alt text is decorative
+  (`alt=""`), unless it is the only content of a link (`link` set to
+  `item`, `file` or `lightbox`), when the item's title names the link.
+- **Links.** `link_url` and `link_button`, opening a new tab, say so to
+  screen readers (`opens in a new tab`, translated). The default `link`
+  look does too once any of its settings departs from the defaults; with
+  none set it is drawn exactly as `full` drew it before, without the hint,
+  so `full` stays byte identical.
+- **Teasers draw only what they name.** Stored values no field declares are
+  appended to the generated `full` lens only; a teaser lens never draws
+  them. A summary entry whose body the item lacks or the viewer may not
+  see is drawn from its `summary_field` instead. Within one listing, a row
+  storing its text as `body` and another as `field_body` both show it.
+- **Category labels in lists** (`category_*` looks, `sections`) come from
+  one batched load that honours the tenant and owned vocabulary rules
+  (`listing::load_terms`).
 
 ---
 
@@ -827,6 +914,100 @@ parsed value with `<` escaped, so it survives and cannot close its element.
 The item template keeps both variables with their meanings today:
 `children` is the rendered fields followed by the sanitised plugin fragment,
 and `plugin_output` is that fragment alone.
+
+### Where it is (B478c)
+
+The layer is `crates/kernel/src/display/`:
+
+- `tree.rs`: `DisplayTree` (the `LensNode` and the edge cache tags of every
+  lens it was drawn with, nested ones included), `RegionNode`, `Part` (a field or a group), `GroupNode`, `FieldNode`
+  and `Prepared`, each look's prepared values (formatted text, plain text,
+  links, list labels, telephones, files, references, targets, blocks, page
+  builder output, sections). `Target` is a nested `LensNode` or, past the
+  budget or on a cycle, a linked label.
+- `lens.rs`: the kernel lenses (`full` only, this run), `Layout` (`stack`,
+  `media_left`, `media_top`, `overlay`, `two_column`, each with its
+  regions), `LensConfig` (`layout`, `fields`, `groups`), the generated
+  default (every field in the type's field order, each with the look the
+  item page drew it with), `validate` (strict, every refusal at once, group
+  entries and look settings through `SettingsSchema`) and `read_lenient`.
+- `looks.rs`: the kernel looks this run needs, each wrapping what the item
+  page drew: `text_plain`, `text_formatted`, `link`, `list_label`,
+  `contact_link`, `file_link`, `record_reference_template`,
+  `reference_label`, `reference_lens`, `blocks`, `page_builder`, `compound`.
+- `plan.rs`: `DisplayInput` (the item, the resolved lens, field visibility,
+  the locale, the support data: files, referenced items, nested lens
+  configurations, link aliases and page builder output, and the context:
+  tenant, theme, theme settings version, stage and heading level) and
+  `plan_display`. Nested lenses share one budget: depth 3, and an item
+  already on the path drawn as its linked label. `cache_key` is the
+  fragment cache key over every input, the theme's settings and the text
+  formats included; it is built only when asked for, so a page that keeps
+  no fragment pays nothing for it.
+- `draw.rs`: fills `field.html` and `group.html` through each look, the
+  template looks through their `elements/` templates.
+- `load.rs`: loads the input in a fixed number of statements (the same ones
+  the item page made), access checks every referenced item before it enters
+  the input, plans and draws, and records the tree's `lens:<type>.<lens>`
+  edge cache tags through the request's tag collector. A lens that uses a
+  reference look loads its targets a batch per depth; a target shown as its
+  linked label is loaded for its title only, and the files of the targets
+  drawn through a lens are resolved in one more lookup.
+- `store.rs`: the `lens_config` table and the registry every render reads
+  without a query, reloaded through the `lenses` cache generation; a stored
+  configuration that no longer parses is left out with an error in the log
+  and the type draws its default. A save purges only its own tag.
+- `plugin_output.rs`: the plugin view output cleaner above.
+- `lint.rs`: the template lint, applied to `lens/`, `looks/` and `spreads/`
+  templates as they load. It reads whole tags as Tera does. `safe` may only
+  end a tag that prints one plain path, and only `plugin_output` or the
+  `html` of a field, group or row reached through a loop over `display`. A
+  template that fails, or does not parse, is disabled with an error naming it;
+  the template of the same name it overrides is loaded instead, or the page
+  falls back to the next suggestion.
+
+The config entity is `lens.<item_type>.<lens>` (`ConfigLens`), exported and
+imported by `trovato config` after the item types, saved through the same
+validation. The item page renders `lens/full--<type>--<id>.html`,
+`lens/full--<type>.html` or `lens/full.html`; a theme's `elements/item*`
+template, the page's template before lenses, still comes first at each
+level, so no theme that overrides it changes (`item_template_suggestions`).
+The stock templates walk `display.lens.regions` through one shared include,
+`lens/_regions.html`, and `static/css/base.css` lays out every layout but
+`stack`, which draws no wrapper; `children` and `plugin_output` keep their
+meanings.
+
+Departures from the text above:
+
+- Kernel look output is not passed through `Policy::Display` again: it is
+  built from escaped strings and text already filtered by its own format,
+  and running it through ammonia would reserialise it, which `full` being
+  byte identical forbids. `Policy::Display` cleans what is not the kernel's:
+  a plugin's view output.
+- `Policy::Display` is stricter than the list above: no `iframe` (the page
+  builder's), no `target` (so no `rel` to add beside it), and `id` kept only
+  with ammonia's `display-` prefix, which the id references
+  (`aria-controls`, `aria-labelledby`, `aria-describedby`, a `#` link) get
+  too, so they still name their element. `rel` also keeps `up`, which
+  `trovato_book` writes.
+- The JSON-LD blocks follow the cleaned markup, printed with `<`, `>` and `&`
+  as JSON escapes and their keys in the parsed value's order.
+- `tabs` and `accordion` groups are drawn as headed sections until the
+  behaviours exist; pseudo fields and page builder gather references in the
+  shared budget come with spreads (B478e). Until spreads, no gather draws an
+  item through a lens, so no traversal passes through a gather yet.
+- An item drawn through a nested lens draws its fields, links and files,
+  but not its own record reference template or page builder fields: those
+  need the item's own page resolution and gathers, which come with spreads
+  and the shared budget (B478e).
+- `lens_config` is not tenant scoped, as `text_format` is not.
+- The byte identity proof is a set of snapshots taken on the old renderer
+  before any of this changed (`crates/kernel/tests/item_render_parity_test.rs`,
+  twelve items of six types, each as an anonymous visitor and as an
+  administrator), each snapshot that changed checked to hold the same field
+  blocks in the type's field order and every other byte the same, rather than
+  the old loop kept alive and run in type order.
+
 
 ---
 

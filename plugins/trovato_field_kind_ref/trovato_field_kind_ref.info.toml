@@ -1,0 +1,18 @@
+name = "trovato_field_kind_ref"
+description = "Reference plugin: a geographic point field kind with validation, normalisation and its own display (a test and documentation aid, not for production)"
+version = "0.107.0"
+api_version = "0.107"
+default_enabled = false
+dependencies = []
+
+[taps]
+implements = [
+    "tap_field_kinds",
+    "tap_field_validate",
+    "tap_field_render",
+]
+weight = 0
+
+# logging: referenced by the #[plugin_tap] macro.
+[capabilities]
+host_interfaces = ["logging"]

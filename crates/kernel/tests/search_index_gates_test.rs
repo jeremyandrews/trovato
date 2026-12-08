@@ -184,6 +184,7 @@ fn fixture() -> Vec<IndexDocument> {
             location: String::new(),
             event_dates: String::new(),
             created_display: format!("2026-{:02}-{:02}", 1 + n % 12, 1 + n % 28),
+            lens_meta: Vec::new(),
         });
     }
     docs
@@ -1304,6 +1305,7 @@ fn new_doc(rng: &mut Rng, n: usize, words: usize) -> IndexDocument {
         location: String::new(),
         event_dates: String::new(),
         created_display: "2026-11-25".into(),
+        lens_meta: Vec::new(),
     }
 }
 

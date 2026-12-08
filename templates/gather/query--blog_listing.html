@@ -9,37 +9,24 @@
     <p class="empty">{{ t(s="No blog posts yet.") }}</p>
     {% else %}
     <div class="blog-listing__items">
+        {% if post_list is defined %}
+        {# SAFE: `post_list` is the kernel's lens drawing of the rows
+           (`crate::display::post_list`): every value escaped or sanitized by
+           its look, every field through the viewer's field access filter. #}
+        {{ post_list | safe }}
+        {% else %}
+        {# Rows the lens cannot draw (a gather whose fields omit `id`): the
+           title and a read more link, each to `row.url`, the address the
+           gather service resolved (the URL alias when there is one). #}
         {% for row in rows %}
-        {# `row.url` is the item's URL alias when it has one, `/item/{id}`
-           otherwise, resolved once for the whole result set by the gather
-           service. #}
         {% set row_url = row.url | default(value="/item/" ~ row.id) %}
-        <article class="blog-teaser">
-            <h2 class="blog-teaser__title">
-                <a href="{{ row_url }}">{{ row.title }}</a>
-            </h2>
-            <div class="blog-teaser__meta">
-                <time>{{ row.created | format_date }}</time>
-                {% if row.author %}
-                <span class="blog-teaser__author">{% if row.author.url %}{{ t(s="by", ctx="byline") }} <a href="{{ row.author.url }}">{{ row.author.name }}</a>{% else %}{{ t(s="by {name}", name=row.author.name) }}{% endif %}</span>
-                {% endif %}
-            </div>
-            {# `field_body` is the field `trovato_blog` defines for a blog post.
-               The kernel `page` type calls its equivalent `body`, and this
-               template read that, so a blog teaser rendered with no text. #}
-            {% if row.fields is defined and row.fields is object %}
-                {% if row.fields.field_body is defined %}
-                    {% set body_val = row.fields.field_body %}
-                    {% if body_val.value is defined %}
-                    <div class="blog-teaser__summary">
-                        {{ body_val.value | plain_text | truncate(length=200) }}
-                    </div>
-                    {% endif %}
-                {% endif %}
-            {% endif %}
-            <a href="{{ row_url }}" class="blog-teaser__read-more">{{ t(s="Read more") }} &rarr;</a>
+        <article class="gather-row">
+            <h2 class="gather-row__title"><a href="{{ row_url }}">{{ row.title }}</a></h2>
+            {% if row.created %}<time class="gather-row__date">{{ row.created | format_date }}</time>{% endif %}
+            <a href="{{ row_url }}" class="lens__read-more">{{ t(s="Read more") }}<span class="visually-hidden">: {{ row.title }}</span> <span aria-hidden="true">&rarr;</span></a>
         </article>
         {% endfor %}
+        {% endif %}
     </div>
     {% endif %}
 

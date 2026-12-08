@@ -213,6 +213,9 @@ struct ItemServiceInner {
     /// What item writes are audited through. Set once by `AppState`; a
     /// service built without it records nothing.
     audit: std::sync::OnceLock<crate::services::audit::AuditTrail>,
+    /// The field kinds the loaded plugins declare (B314). Set once at startup;
+    /// a service built without it knows no plugin kind.
+    field_kinds: std::sync::OnceLock<crate::content::field_kinds::FieldKinds>,
     /// The item view counter (B160), with its cached on/off setting.
     view_counter: crate::content::view_counter::ViewCounter,
     /// The group access rule source (B298a), with this server's copy of the
@@ -785,6 +788,7 @@ impl ItemService {
                 vector_store,
                 page_builder_components: std::sync::OnceLock::new(),
                 audit: std::sync::OnceLock::new(),
+                field_kinds: std::sync::OnceLock::new(),
                 view_counter: crate::content::view_counter::ViewCounter::default(),
             }),
         }
@@ -819,6 +823,38 @@ impl ItemService {
     /// Record item writes through `audit`. Set once, at startup.
     pub fn set_audit_trail(&self, audit: crate::services::audit::AuditTrail) {
         let _ = self.inner.audit.set(audit);
+    }
+
+    /// Hold the field kinds the loaded plugins declare. Set once, at startup.
+    pub fn set_field_kinds(&self, kinds: crate::content::field_kinds::FieldKinds) {
+        let _ = self.inner.field_kinds.set(kinds);
+    }
+
+    /// The field kinds this service checks plugin kind fields against.
+    fn field_kinds(&self) -> crate::content::field_kinds::FieldKinds {
+        self.inner.field_kinds.get().cloned().unwrap_or_default()
+    }
+
+    /// What the plugins' render taps answer for the plugin kind values in
+    /// `fields`, sanitised, by `(field, delta)`: one call per involved
+    /// plugin. A value with no entry takes the default display.
+    pub async fn render_plugin_fields(
+        &self,
+        fields: &serde_json::Value,
+        definitions: &[trovato_sdk::types::FieldDefinition],
+    ) -> std::collections::HashMap<(String, usize), String> {
+        let kinds = self.field_kinds();
+        if kinds.is_empty() {
+            return Default::default();
+        }
+        crate::content::field_kind_taps::render(
+            &self.inner.dispatcher,
+            &self.inner.tap_services,
+            &kinds,
+            definitions,
+            fields,
+        )
+        .await
     }
 
     /// Record one item write in the audit log.
@@ -2538,7 +2574,7 @@ impl ItemService {
         self.clear_cache();
         self.inner.groups.forget_user(user).await;
         for kind in item_types {
-            self.inner.groups.forget_type(kind).await;
+            self.inner.groups.forget_type_everywhere(kind).await;
         }
     }
 
@@ -2622,14 +2658,13 @@ impl ItemService {
             // A group item takes its memberships with it (the delete
             // trigger): the grants computed with its type are dropped
             // (B298b).
-            if self
-                .inner
-                .groups
-                .types()
-                .await
-                .is_ok_and(|set| set.get(&item.item_type).is_some())
-            {
-                self.inner.groups.forget_type(&item.item_type).await;
+            // Whatever blog the delete runs on (the CLI, the network host):
+            // every owner's type of that name, read from this server's copy.
+            // Only the owners of a type of that name are retired.
+            if let Ok(owners) = self.inner.groups.owners_of(&item.item_type).await {
+                for owner in owners {
+                    self.inner.groups.forget_type(&item.item_type, owner).await;
+                }
             }
             info!(item_id = %id, "item deleted");
             self.audit("delete", id, Some(user), Self::audit_details(&item))
@@ -2661,9 +2696,31 @@ impl ItemService {
         };
         let mut conn = self.inner.pool.acquire().await?;
         let definitions = file_refs::load_field_definitions(&mut conn, item_type).await?;
-        field_value::canonicalize_field_values(fields, &definitions, previous);
+        let kinds = self.field_kinds();
+        field_value::canonicalize_field_values(fields, &definitions, previous, &kinds);
+        if kinds.is_empty() {
+            // No plugin declares a kind: no tap to call, so the connection
+            // serves the check too.
+            field_values::validate_field_values(&mut conn, &definitions, fields, previous, &kinds)
+                .await?;
+            return Ok(file_refs::extract_file_references(fields, &definitions));
+        }
+        // Not held across a plugin call: a validate tap may itself need a
+        // pooled connection, and a connection waiting on one starves the pool.
+        drop(conn);
+        crate::content::field_kind_taps::validate(
+            &self.inner.dispatcher,
+            &self.inner.tap_services,
+            &kinds,
+            &definitions,
+            fields,
+            previous,
+        )
+        .await?;
         let fields = &*fields;
-        field_values::validate_field_values(&mut conn, &definitions, fields, previous).await?;
+        let mut conn = self.inner.pool.acquire().await?;
+        field_values::validate_field_values(&mut conn, &definitions, fields, previous, &kinds)
+            .await?;
         Ok(file_refs::extract_file_references(fields, &definitions))
     }
 
@@ -3271,7 +3328,7 @@ impl ItemService {
     /// [`Self::group_prefetch`]. An error reading the types answers `true`:
     /// the prefetch then denies what it must.
     pub(crate) async fn groups_may_apply(&self, user: &UserContext) -> bool {
-        if crate::group::bypasses(user) {
+        if crate::group::skips_group_facts(user) {
             return false;
         }
         self.inner
@@ -3304,7 +3361,7 @@ impl ItemService {
         operation: &str,
         user: &UserContext,
     ) -> GroupPrefetch {
-        if crate::group::bypasses(user) {
+        if crate::group::skips_group_facts(user) {
             return GroupPrefetch::Nothing;
         }
         let set = match self.inner.groups.types().await {
@@ -4535,7 +4592,7 @@ impl ItemService {
         sqlx::query_as::<_, Item>(sqlx::AssertSqlSafe(format!(
             "SELECT id, current_revision_id, type, title, author_id, status, created, changed, \
              promote, sticky, fields, stage_id, language, item_group_id, retention_days, comment_mode \
-             FROM item WHERE type = $1 AND title ILIKE $2 AND status = 1{group}{tenant} \
+             FROM item WHERE type = $1 AND title ILIKE $2 AND status = 1{tenant}{group} \
              ORDER BY title LIMIT $3",
             tenant = crate::tenant_scope::sql_filter("tenant_id")
         )))

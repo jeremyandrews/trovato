@@ -96,7 +96,127 @@ accepts migrations it does not know unless one is marked incompatible.
 When the newer release is fixed, upgrade again. Its migrations are already
 applied, so `trovato migrate` finds nothing to do.
 
+## Unreleased
+
+### Groups are per blog: planned downtime
+
+**Who is affected:** anyone who upgrades by rolling image replacement rather
+than planned downtime, anyone running `TENANT_RESOLUTION_METHOD=host`, and
+anyone with their own SQL that writes `group_type` with `ON CONFLICT
+(machine_name)` or reads the group tables from a plugin on a blog's host.
+Apart from such SQL, nobody running a single server with brief downtime at
+each release needs to act; that SQL must be changed (below) whatever the
+downtime.
+
+**What changed.** Hosted tenancy part 7
+([docs/design/hosted-tenancy.md](docs/design/hosted-tenancy.md)) makes
+groups per blog. `20261231000100_incompatible_groups_per_tenant.sql` adds
+`tenant_id` to `group_type` (NULL, a network type every blog sees, for every
+existing row) and replaces its `machine_name` primary key with two partial
+unique indexes, `(machine_name) WHERE tenant_id IS NULL` and `(tenant_id,
+machine_name) WHERE tenant_id IS NOT NULL`. The previous release's group
+type save names the old key as its `ON CONFLICT` arbiter, so it would fail
+against the new schema; the migration is therefore named `_incompatible_`,
+and older binaries refuse to start against it. It also adds `tenant_id` to
+`group_relationship` (each existing row takes its group item's blog, so on a
+single site every row stays on the default tenant), removes any stored link
+of a group to an item on another blog (the item stays, outside the group),
+adds a trigger refusing a relationship not on its group's blog or a grouped
+item not on it, and adds an index on `(tenant_id, target_id, group_id)` for
+memberships. On a single site groups
+behave exactly as before. In `host` mode a plugin's own SQL over
+`group_type`, `group_relationship`, `group_stats` or `group_membership_role`
+is refused on a blog's host, so the `trovato_groups` directory, a group's
+content tab and its counts show nothing there for now.
+
+**What to do.** Take the site offline (or drain to maintenance mode) before
+running `trovato migrate`, replace every server with this release's binary,
+then bring it back. Rolling back after the migration means restoring from
+backup, as with any `_incompatible_` migration. Change your own SQL that
+writes `group_type` with `ON CONFLICT (machine_name)` to name
+`(machine_name) WHERE tenant_id IS NULL`.
+
+### Signed in users and members see at least what anonymous visitors see in a group (behavior change)
+
+**Behavior change.** **Who is affected:** a site with a group type that is not
+private and has an outsider role mapped from `anonymous user`.
+
+**What changed.** Before, an outsider role mapped from `anonymous user`
+reached only the anonymous visitor: a signed in user holds `authenticated user`
+instead, and an active member holds only insider and individual roles. So a
+public group the anonymous visitor could see answered 404 to a signed in person
+who was not in it, and to a member whose site roles mapped no insider role. Now
+what such a role grants is a floor every viewer holds in that type, signed in
+or not, member, pending, invited or not a member, on the item page and in every
+listing, search and Gather included. Private types are unchanged: outsiders get
+nothing there.
+
+**What to do.** Nothing, unless the site relied on the old behaviour to hide a
+group from signed in users while showing it to anonymous visitors. Such a type
+must be made private (`visibility` set to `private` at
+`/admin/structure/group-types`); its members then see it through their insider
+and individual roles.
+
+**How to find out.** For each group type that is not private, look for an
+outsider role whose site roles include `anonymous user`. Every permission it
+grants is now granted to every viewer of that type's groups.
+
+### Geocoding through a plugin: the `geo.geocode` slot, `geocode_cache`, `GEOCODE_CACHE_DAYS`
+
+**What changed.** A plugin can now turn an address into coordinates through the
+`geo.geocode` provider slot and the new `geo` host interface. One migration adds
+the `geocode_cache` table (expand only: nothing reads it but the new service, so
+the previous release ignores it and a rollback leaves it in place). Two settings
+are new and both optional: `SLOT_GEO_GEOCODE` (`builtin` by default) and
+`GEOCODE_CACHE_DAYS` (30).
+
+**Who it affects.** Nobody, unless you choose a provider: with the default the
+slot answers "not available", nothing is cached and no address leaves the site.
+A site that sets `SLOT_GEO_GEOCODE=plugin:trovato_geo_nominatim` (or another
+provider) sends the addresses its plugins ask about to that vendor, which is a
+privacy decision to take first (see [docs/deployment/geocoding.md](docs/deployment/geocoding.md)),
+and must set the plugin's `contact_email` variable for the public Nominatim.
+
+**What to check first.** Nothing is required. A plugin you wrote that already
+declares a host interface named `geo` is not affected either (the name was
+refused before this release). To use it: enable the provider plugin, set
+`SLOT_GEO_GEOCODE`, restart. A chosen plugin that is missing, disabled or does
+not offer the slot stops the server at startup, naming it.
+
+
 ## v0.106.0 — 2026-12-06
+
+### Uploaded images lose their metadata by default (behavior change)
+
+**Behavior change.** **Who is affected:** every site that accepts image uploads
+(editors, plugin upload routes, config import). **Check before you upgrade:**
+nothing to look up; the default changes what is stored.
+
+**What changed.** Every JPEG, PNG, GIF and WebP stored through the file service
+now has its EXIF, GPS, XMP, IPTC, comment and text metadata removed, without
+re-encoding a pixel. The color profile, the rotation of a photo (as a minimal
+EXIF holding only Orientation) and the looping of an animated GIF are kept. So
+the bytes of an uploaded image, and its `file_managed.filesize`, differ from the
+upload's. A malformed image is refused with a 415 rather than stored unstripped.
+Image style derivatives never carry metadata, and are now rotated upright by the
+photo's EXIF orientation before the effects run, so a portrait phone photo is no
+longer served sideways.
+
+**What to do.** Nothing, to get the new default. To keep metadata, open
+`/admin/config/media` ("Files and uploads") and choose "Always keep it". Leave
+"Keep the location too" off to remove only the GPS position, the IPTC location
+fields and the XMP packet; turn it on to store files exactly as uploaded. The
+settings are the `site_config` keys `file_metadata_policy` (`strip`, the default
+when absent; `uploader_choice`, which for now behaves as `strip`; `keep`) and
+`file_metadata_keep_location` (a boolean, default false). Files already stored
+are not changed.
+
+**Cached derivatives.** The derivative cache key is unchanged, so a derivative
+of a rotated photo that was generated before this release stays as it is until
+it is regenerated. To regenerate them all, delete the cache tree, which holds
+nothing but derivatives, and the image style route rebuilds each on its next
+request: `rm -r "${UPLOADS_DIR:?}/styles"` with `UPLOADS_DIR` set to the directory the server uses (the command refuses to run when it is empty), or remove the `styles/`
+prefix of the bucket on S3.
 
 ### A plugin's plain `Grant` no longer opens an unpublished item (behavior change)
 
@@ -497,6 +617,28 @@ test fails if one is removed.
 **How to find out.** `grep -rn "csrf_token\|_csrf" <your templates>/elements/comments.html`
 finds a template using either name. Replace the hand written form with
 `{{ comment_form | safe }}` before upgrading to 0.107.0.
+
+### Field kinds a plugin declares
+
+**Who is affected:** plugin authors; operators who enable a plugin that declares
+field kinds. **Check before you upgrade:** nothing changes for a site that
+enables no plugin declaring kinds.
+
+**What changed.** One additive `FieldType` variant, `FieldType::Plugin { kind }`,
+and three additive taps: `tap_field_kinds` (a plugin declares kinds of field as
+data: named parts, each one of the kernel's inputs), and the optional
+`tap_field_validate` and `tap_field_render`. The kernel builds the form, stores,
+checks and shows such a field itself. `FieldType` is `#[non_exhaustive]`, so a
+plugin that matches on it already needs a `_` arm. See "Field kinds a plugin
+declares" in `docs/plugin-development.md`.
+
+**What to know if you use one.** Disabling or removing a plugin whose kinds a
+content type uses never breaks an item: the page still renders (the stored parts
+as escaped text), and a save that leaves the field untouched succeeds. A write
+that changes the field, and a config or `trovato import` of a type or item using
+the kind, is refused with a message naming the kind and its plugin until the
+plugin is enabled again. Enabling or disabling takes effect when the server
+restarts.
 
 ### `Link`, `List` and `Telephone` field kinds
 

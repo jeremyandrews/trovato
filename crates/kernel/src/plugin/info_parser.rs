@@ -11,12 +11,20 @@ use std::path::Path;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
+/// The longest minimum interval a provider may declare: one hour.
+pub const MAX_SLOT_MIN_INTERVAL_MS: u64 = 3_600_000;
+
 /// The `[slots]` table of a plugin manifest.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct SlotsDecl {
     /// Slot ids the plugin offers to fill, e.g. `["mail.transport"]`.
     #[serde(default)]
     pub provides: Vec<String>,
+    /// The least time, in milliseconds, between two calls to this provider on
+    /// one server, by slot id (`[slots.min_interval_ms]`). The kernel enforces
+    /// it; a provider whose vendor limits its callers declares it here.
+    #[serde(default)]
+    pub min_interval_ms: HashMap<String, u64>,
 }
 
 /// Plugin metadata parsed from `.info.toml`.
@@ -88,12 +96,12 @@ pub struct PluginInfo {
     pub slots: SlotsDecl,
 
     /// What `config export` and `config import` carry for this plugin
-    /// (added by B92, after 0.105.0). See [`PluginConfigDecl`].
+    /// (added by B92 in 0.105.0). See [`PluginConfigDecl`].
     #[serde(default)]
     pub config: PluginConfigDecl,
 
     /// The kinds of owner this plugin's vocabularies may belong to (added by
-    /// B108, after 0.104.0). See [`VocabularyOwnerDecl`].
+    /// B108 in 0.105.0). See [`VocabularyOwnerDecl`].
     #[serde(default)]
     pub vocabulary_owners: Vec<VocabularyOwnerDecl>,
 
@@ -519,6 +527,11 @@ pub const KNOWN_TAPS: &[&str] = &[
     "tap_preprocess_item",
     // Search
     "tap_item_update_index",
+    // Field kinds a plugin declares (B314), and the two optional taps that
+    // validate and render their values.
+    "tap_field_kinds",
+    "tap_field_validate",
+    "tap_field_render",
     // Cron & queues
     "tap_cron",
     "tap_queue_info",
@@ -540,6 +553,7 @@ pub const KNOWN_TAPS: &[&str] = &[
     // Provider slot taps (B315): `tap_slot_` plus the slot id with dots as
     // underscores. Called only on a plugin the operator chose for the slot.
     "tap_slot_mail_transport",
+    "tap_slot_geo_geocode",
     // AI governance
     "tap_ai_request",
     // Superseded by the three assistant taps below, which are dispatched.
@@ -561,7 +575,7 @@ pub const KNOWN_TAPS: &[&str] = &[
     "tap_comment_access",
     // Gather extensions
     "tap_gather_extend",
-    // Owned vocabularies (added by B108, after 0.104.0): resolve an owner
+    // Owned vocabularies (added by B108 in 0.105.0): resolve an owner
     // route's `{owner}` and decide who administers its terms.
     "tap_vocabulary_owner_access",
     // Groups (B298a): an item or a user joined, left, or changed state or
@@ -590,15 +604,17 @@ pub const KNOWN_HOST_INTERFACES: &[&str] = &[
     "http",
     "queue",
     "mail",
-    // Filter user text through a text format (added by B71, after 0.104.0).
+    // Filter user text through a text format (added by B71 in 0.105.0).
     "text-format",
-    // Run a Gather definition for the request's viewer (added by B80, after
-    // 0.105.0; docs/design/plugin-query-surface.md).
+    // Run a Gather definition for the request's viewer (added by B80 in 0.105.0;
+    // docs/design/plugin-query-surface.md).
     "query",
-    // Create and list owned vocabularies (added by B108, after 0.104.0).
+    // Create and list owned vocabularies (added by B108 in 0.105.0).
     "vocabulary",
     // Set, cancel and read the plugin's own precise timers (added by B278).
     "timer",
+    // Turn an address into coordinates through the geo.geocode slot (B320).
+    "geo",
     // Membership as the acting user (added by B298c).
     "group-api",
 ];
@@ -785,6 +801,27 @@ impl PluginInfo {
                     self.name,
                     id,
                     bad
+                );
+            }
+        }
+
+        // A declared call interval must belong to a slot the plugin offers and
+        // stay within an hour: it is a pause the kernel enforces per call.
+        for (id, ms) in &self.slots.min_interval_ms {
+            if !self.slots.provides.contains(id) {
+                anyhow::bail!(
+                    "plugin '{}' declares a minimum interval for slot '{}' but does not offer it",
+                    self.name,
+                    id
+                );
+            }
+            if *ms > MAX_SLOT_MIN_INTERVAL_MS {
+                anyhow::bail!(
+                    "plugin '{}' declares a {} ms minimum interval for slot '{}'; the most is {} ms",
+                    self.name,
+                    ms,
+                    id,
+                    MAX_SLOT_MIN_INTERVAL_MS
                 );
             }
         }
@@ -1876,6 +1913,61 @@ host_interfaces = [{ifaces}]
         let src = "name=\"pm\"\ndescription=\"d\"\nversion=\"0.1.0\"\napi_version=\"0.106\"\n[slots]\nprovides=[\"mail.transport\"]\n";
         let e = PluginInfo::parse_str(src, Path::new("pm.info.toml")).unwrap_err();
         assert!(format!("{e:#}").contains("does not implement"), "{e:#}");
+    }
+
+    fn geo_manifest(ifaces: &str, slots: &str) -> String {
+        format!(
+            r#"
+name = "geo"
+description = "d"
+version = "0.1.0"
+api_version = "0.107"
+[taps]
+implements = ["tap_slot_geo_geocode"]
+[capabilities]
+host_interfaces = [{ifaces}]
+{slots}
+"#
+        )
+    }
+
+    #[test]
+    fn a_geocoder_declares_its_minimum_interval() {
+        let src = geo_manifest(
+            "\"http\", \"variables\"",
+            "[slots]\nprovides = [\"geo.geocode\"]\n[slots.min_interval_ms]\n\"geo.geocode\" = 1000\n",
+        );
+        let info = PluginInfo::parse_str(&src, Path::new("geo.info.toml")).unwrap();
+        assert_eq!(info.slots.min_interval_ms["geo.geocode"], 1000);
+    }
+
+    #[test]
+    fn a_geocoder_may_not_declare_db_or_mail() {
+        for bad in ["db", "mail"] {
+            let src = geo_manifest(
+                &format!("\"http\", \"{bad}\""),
+                "[slots]\nprovides = [\"geo.geocode\"]\n",
+            );
+            let e = PluginInfo::parse_str(&src, Path::new("geo.info.toml")).unwrap_err();
+            assert!(
+                format!("{e:#}").contains(&format!("'{bad}' host interface")),
+                "{e:#}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_minimum_interval_needs_the_slot_and_a_sane_value() {
+        let unoffered = geo_manifest(
+            "\"http\"",
+            "[slots]\nprovides = []\n[slots.min_interval_ms]\n\"geo.geocode\" = 1000\n",
+        );
+        assert!(PluginInfo::parse_str(&unoffered, Path::new("g.info.toml")).is_err());
+        let huge = geo_manifest(
+            "\"http\"",
+            "[slots]\nprovides = [\"geo.geocode\"]\n[slots.min_interval_ms]\n\"geo.geocode\" = 99999999\n",
+        );
+        assert!(PluginInfo::parse_str(&huge, Path::new("g.info.toml")).is_err());
     }
 
     #[test]

@@ -555,16 +555,16 @@ impl GatherService {
         let _ = self.content_types.set(content_types);
     }
 
-    /// How each field of `item_type` is read in SQL, by field name: empty
-    /// when the type is unknown or the registry is not wired.
     /// Load `item_type`'s definition into the content type cache if it is
     /// not there, before the sync readers below look at it.
     ///
-    /// The registry's cache expires its entries (`time_to_live`), and
-    /// [`Self::field_kinds`] reads it without loading, being sync. Before this,
-    /// a gather run after an entry expired saw no field kinds: every field read
-    /// from `fields` as text, with no index, and a number compared as text.
-    /// Each async entry point calls this first; the entry it loads is fresh.
+    /// [`Self::field_kinds`] reads the registry without loading, being sync.
+    /// The registry's entries no longer expire on a clock (B332), so a stored
+    /// type is normally there; this still covers a type whose row another
+    /// server wrote and whose reload has not reached this server yet. When the
+    /// registry's cache expired its entries, a gather run after an expiry saw
+    /// no field kinds: every field read from `fields` as text, with no index,
+    /// and a number compared as text. Each async entry point calls this first.
     async fn load_content_type(&self, item_type: Option<&str>) {
         if let (Some(item_type), Some(types)) = (item_type, self.content_types.get())
             && types.get(item_type).is_none()
@@ -574,6 +574,8 @@ impl GatherService {
         }
     }
 
+    /// How each field of `item_type` is read in SQL, by field name: empty
+    /// when the type is unknown or the registry is not wired.
     pub fn field_kinds(&self, item_type: Option<&str>) -> HashMap<String, FieldKind> {
         let (Some(item_type), Some(types)) = (item_type, self.content_types.get()) else {
             return HashMap::new();
@@ -1786,10 +1788,21 @@ impl GatherService {
                 if record_ctx.is_none() && !plain_rows && builder_def.base_table == "item" =>
             {
                 let queried = builder_def.item_type.clone().map(|t| vec![t]);
-                items
+                let predicate = items
                     .group_rules()
                     .predicate_expr("view", &viewer, queried.as_deref())
-                    .await?
+                    .await?;
+                // A network wide gather on the network host lists every
+                // blog's rows, but the rules it reads are the network's
+                // types alone: a row a blog's own group type governs is left
+                // out, failing closed (hosted tenancy part 7).
+                let crosses_blogs = builder_def.network_wide
+                    && crate::tenant_scope::current().is_some_and(|scope| scope.network_host);
+                if crosses_blogs && !crate::group::skips_group_facts(&viewer) {
+                    Some(crate::group::GroupPredicate::outside_blog_types(predicate))
+                } else {
+                    predicate
+                }
             }
             _ => None,
         };

@@ -188,9 +188,10 @@ def normalize_operation : String → Option String
 def implied_site_role (viewer : ViewerFacts) : String :=
   if viewer.authenticated then AUTHENTICATED_ROLE else ANONYMOUS_ROLE
 
-/-- `holds_site_role`. -/
+/-- `holds_site_role`. A viewer who is not signed in holds `anonymous user`
+and nothing else, whatever roles their facts list. -/
 def holds_site_role (viewer : ViewerFacts) (name : String) : Bool :=
-  name == implied_site_role viewer || viewer.site_roles.contains name
+  name == implied_site_role viewer || (viewer.authenticated && viewer.site_roles.contains name)
 
 /-- `role_grants`. -/
 def role_grants (role : GroupRoleFacts) (permission : String) : Bool :=
@@ -202,13 +203,27 @@ def mapped_has (t : GroupTypeFacts) (viewer : ViewerFacts) (scope : RoleScope)
   t.roles.any fun r =>
     r.scope == scope && r.site_roles.any (holds_site_role viewer) && role_grants r permission
 
-/-- `outsider_has`: nothing at all in a private type. -/
+/-- `anonymous_floor_has` (B485a): the type is not private and an outsider
+role mapped from `anonymous user` grants the permission. Every viewer holds
+it, whatever their standing. -/
+def anonymous_floor_has (t : GroupTypeFacts) (permission : String) : Bool :=
+  !t.«private» &&
+    t.roles.any fun r =>
+      r.scope == .Outsider && r.site_roles.any (· == ANONYMOUS_ROLE) && role_grants r permission
+
+/-- `outsider_has`: a mapped outsider role or the anonymous floor; nothing at
+all in a private type. -/
 def outsider_has (t : GroupTypeFacts) (viewer : ViewerFacts) (permission : String) : Bool :=
-  !t.«private» && mapped_has t viewer .Outsider permission
+  !t.«private» &&
+    (mapped_has t viewer .Outsider permission || anonymous_floor_has t permission)
 
 /-- `insider_has`. -/
 def insider_has (t : GroupTypeFacts) (viewer : ViewerFacts) (permission : String) : Bool :=
   mapped_has t viewer .Insider permission
+
+/-- `active_member_has`: an insider role or the anonymous floor. -/
+def active_member_has (t : GroupTypeFacts) (viewer : ViewerFacts) (permission : String) : Bool :=
+  insider_has t viewer permission || anonymous_floor_has t permission
 
 /-- The individual role named `name`, as `scope_has` finds it: the first of
 the type's roles with that name, granting only if it is an individual role. -/
@@ -217,14 +232,15 @@ def individual_grants (t : GroupTypeFacts) (permission : String) (name : String)
   | some r => r.scope == .Individual && role_grants r permission
   | none => false
 
-/-- `scope_has`: an active member holds insider and individual roles; anyone
-else holds the outsider roles. -/
+/-- `scope_has`: an active member holds `active_member_has` and their
+individual roles; anyone else holds `outsider_has`. Both include the
+anonymous floor. -/
 def scope_has (t : GroupTypeFacts) (viewer : ViewerFacts) (standing : Standing)
     (permission : String) : Bool :=
   if standing.membership != .Active then
     outsider_has t viewer permission
   else
-    insider_has t viewer permission || standing.roles.any (individual_grants t permission)
+    active_member_has t viewer permission || standing.roles.any (individual_grants t permission)
 
 /-- `Cond`. -/
 inductive Cond where
@@ -276,10 +292,37 @@ def verdict (allowed : Bool) : GroupDecision :=
 def bypasses_groups (viewer : ViewerFacts) : Bool :=
   viewer.admin || viewer.background || has_permission viewer BYPASS_GROUP_ACCESS
 
-/-- `group_decision`. The Rust loop over the governing groups returns Allow
-at the first that grants; past the loop it is Deny when any governed. -/
-def group_decision (facts : AccessFacts) : GroupDecision :=
-  if bypasses_groups facts.viewer then .Ungoverned else
+/-- `exempt`: an exemption from group rules drops a Deny and keeps an Allow. -/
+def exempt (exempted : Bool) (d : GroupDecision) : GroupDecision :=
+  if exempted && d == .Deny then .Ungoverned else d
+
+/-- `combine`: any Deny denies; otherwise any Allow allows. -/
+def combine : GroupDecision → GroupDecision → GroupDecision
+  | .Deny, _ => .Deny
+  | _, .Deny => .Deny
+  | .Allow, _ => .Allow
+  | _, .Allow => .Allow
+  | .Ungoverned, .Ungoverned => .Ungoverned
+
+/-- `enclosing_decision`. The Rust loop over the governing groups returns
+Allow at the first that grants; past the loop it is Deny when any governed. -/
+def enclosing_decision (facts : AccessFacts) (groups : List GroupStanding) (op : String) :
+    GroupDecision :=
+  let governing := groups.filter fun g => governs g.group_type op
+  if governing.any (fun g => allowed_by facts g.group_type g.standing (content_clauses op))
+  then .Allow
+  else if governing.isEmpty then .Ungoverned
+  else .Deny
+
+/-- `own_decision`: a group item by its own type's group clauses. -/
+def own_decision (facts : AccessFacts) (t : GroupTypeFacts) (own_standing : Standing)
+    (op : String) : GroupDecision :=
+  if !governs t op then .Ungoverned
+  else verdict (allowed_by facts t own_standing (group_clauses op))
+
+/-- `governed_decision`: what group rules say, for a viewer no exemption
+reaches. -/
+def governed_decision (facts : AccessFacts) : GroupDecision :=
   match facts.groups with
   | .Unreadable => .Deny
   | .Read own_type own_standing listed_as_content groups =>
@@ -288,15 +331,17 @@ def group_decision (facts : AccessFacts) : GroupDecision :=
     | some op =>
       match own_type with
       | some t =>
-        if !governs t op then .Ungoverned
-        else verdict (allowed_by facts t own_standing (group_clauses op))
+        if !listed_as_content then own_decision facts t own_standing op
+        else combine (own_decision facts t own_standing op)
+          (exempt (own_standing.membership == .Active) (enclosing_decision facts groups op))
       | none =>
-        if !listed_as_content then .Ungoverned else
-        let governing := groups.filter fun g => governs g.group_type op
-        if governing.any (fun g => allowed_by facts g.group_type g.standing (content_clauses op))
-        then .Allow
-        else if governing.isEmpty then .Ungoverned
-        else .Deny
+        if !listed_as_content then .Ungoverned
+        else enclosing_decision facts groups op
+
+/-- `group_decision`. -/
+def group_decision (facts : AccessFacts) : GroupDecision :=
+  if facts.viewer.admin || facts.viewer.background then .Ungoverned
+  else exempt (has_permission facts.viewer BYPASS_GROUP_ACCESS) (governed_decision facts)
 
 /-! ## Role grants (`RolePattern`, `RoleGrant`, `ROLE_GRANTS`) -/
 

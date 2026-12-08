@@ -391,11 +391,14 @@ At commit, if anything changed, every cache kind is bumped once
 running server drops its copies and serves the imported content on its next
 request, with no restart. One audit row (`import`) records the counts.
 
-A large file takes minutes, longer than the content type registry keeps its
-copy of a type (`CACHE_TTL_CONTENT_TYPES`, 60 seconds by default). An item's
-type is therefore read from the database when the registry's copy has
-expired, never taken as absent: before B451 a 50,000 record file failed at
-the line it reached at 60 seconds with "content type 'page' does not exist".
+A large file takes minutes, longer than the content type registry's reload
+interval (`CACHE_TTL_CONTENT_TYPES`, 60 seconds by default). An item's type is
+read from the database when the registry has no copy of it, never taken as
+absent: before B451 a 50,000 record file failed at the line it reached at 60
+seconds with "content type 'page' does not exist", because the registry's
+copies then expired on that clock. Since B332 they no longer expire (a reload
+removes a type only once its row is gone), and the fallback stays for a type
+another server wrote that this server's reload has not reached yet.
 
 ## Memory
 

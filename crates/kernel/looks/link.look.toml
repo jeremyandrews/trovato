@@ -1,0 +1,40 @@
+# The `link` look (docs/design/display.md, section 2).
+label = "Link"
+accepts = ["link"]
+draw = "kernel"
+
+[[settings]]
+name = "trim"
+label = "Trim the text to"
+type = "integer"
+min = 1
+max = 500
+
+[[settings]]
+name = "nofollow"
+label = "rel nofollow"
+type = "boolean"
+default = false
+
+[[settings]]
+name = "sponsored"
+label = "rel sponsored"
+type = "boolean"
+default = false
+
+[[settings]]
+name = "ugc"
+label = "rel ugc"
+type = "boolean"
+default = false
+
+[[settings]]
+name = "new_tab"
+label = "Open in a new tab"
+type = "select"
+default = "as_stored"
+options = [
+  { value = "as_stored", label = "As each link says" },
+  { value = "always", label = "Always" },
+  { value = "never", label = "Never" },
+]

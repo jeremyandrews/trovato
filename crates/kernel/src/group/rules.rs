@@ -21,14 +21,20 @@
 //! - Grouped content of a governing type is default deny: it is allowed when
 //!   at least one governing group it is in grants the operation to the user
 //!   in their scope there.
-//! - The group item itself is decided by its own type's rules.
+//! - The group item itself is decided by its own type's rules and, when a
+//!   governing type lists its type as content (which `save_type` refuses, so
+//!   only a write past it gives one), by the groups it is in as well: either
+//!   Deny denies, and its own active members are exempt from the enclosing
+//!   groups' Deny (B480).
 //! - A user's scope in one group: an active member holds the insider roles
 //!   mapped from their site roles, plus the individual roles assigned to
 //!   them in that group; anyone else (anonymous, a pending or invited
 //!   member) holds the outsider roles mapped from their site roles, and
 //!   nothing at all when the type is private.
-//! - `bypass group access`, the site administrator and the kernel's
-//!   background principal skip group rules entirely.
+//! - The site administrator and the kernel's background principal skip group
+//!   rules entirely. `bypass group access` drops a group's Deny and keeps its
+//!   Allow (B480): its holder is refused by no group, and allowed by one that
+//!   grants them the operation.
 //!
 //! Every list the predicate needs (governing types, the types whose outsider
 //! or insider roles grant a permission, the individual roles that grant it)
@@ -52,6 +58,7 @@ use uuid::Uuid;
 use super::types::{GroupType, RoleScope, normalize_operation};
 use crate::cache::CacheLayer;
 use crate::models::Item;
+use crate::models::tenant::DEFAULT_TENANT_ID;
 // The unit tests below name the implied site roles.
 #[cfg(test)]
 use crate::models::role::well_known::AUTHENTICATED_ROLE_NAME;
@@ -64,9 +71,19 @@ use crate::access::decide::{
 pub use crate::access::decide::{BYPASS_GROUP_ACCESS, GroupDecision};
 
 /// Whether `user` skips group rules: [`rule::bypasses_groups`] read straight
-/// from the context, so a caller can skip gathering group facts.
+/// from the context. Group management (memberships, roles) reads it; the
+/// item check does not skip group facts for it, since `bypass group access`
+/// keeps what a group grants ([`skips_group_facts`]).
 pub fn bypasses(user: &UserContext) -> bool {
     user.is_admin() || user.is_background() || user.has_permission(BYPASS_GROUP_ACCESS)
+}
+
+/// Whether group facts cannot change the item check for `user`: the site
+/// administrator and the background principal, whom its first step allows,
+/// so a caller can skip gathering them. A holder of `bypass group access`
+/// is not one: a group may still allow them what site rules do not.
+pub fn skips_group_facts(user: &UserContext) -> bool {
+    user.is_admin() || user.is_background()
 }
 
 /// The viewer as group roles see them.
@@ -76,9 +93,15 @@ type Viewer = ViewerFacts;
 // The configured types
 // ---------------------------------------------------------------------------
 
-/// Every group type, as one server holds them.
+/// The group types one blog sees, as one server holds them: the network's
+/// types and, on a blog, the blog's own (hosted tenancy part 7).
 #[derive(Debug, Default)]
 pub struct GroupTypeSet {
+    /// The blog this set is for, `None` for the network's view (a single
+    /// site, the network host, and work outside any blog).
+    blog: Option<Uuid>,
+    /// The names of the blog's own types; every other one is the network's.
+    blog_types: HashSet<String>,
     types: HashMap<String, GroupType>,
     /// Each type as the access rule reads it, converted once per set.
     facts: HashMap<String, GroupTypeFacts>,
@@ -113,9 +136,41 @@ impl GroupTypeSet {
             .map(|(name, t)| (name.clone(), GroupTypeFacts::from(t)))
             .collect();
         Self {
+            blog: None,
+            blog_types: HashSet::new(),
             types,
             facts,
             content_by_op,
+        }
+    }
+
+    /// Build the set `blog` sees from every stored type and its owner: the
+    /// network's (owner `None`) and `blog`'s own, never another blog's.
+    pub fn for_blog(blog: Option<Uuid>, rows: &[(Option<Uuid>, GroupType)]) -> Self {
+        let visible = rows.iter().filter(|(owner, _)| visible_to(*owner, blog));
+        let blog_types = visible
+            .clone()
+            .filter(|(owner, _)| owner.is_some())
+            .map(|(_, t)| t.machine_name.clone())
+            .collect();
+        let mut set = Self::new(visible.map(|(_, t)| t.clone()));
+        set.blog = blog;
+        set.blog_types = blog_types;
+        set
+    }
+
+    /// The blog this set is for, `None` for the network's view.
+    pub fn blog(&self) -> Option<Uuid> {
+        self.blog
+    }
+
+    /// The blog that owns the type named `name`: `None` for a network type
+    /// (or a name this set does not hold).
+    pub fn owner(&self, name: &str) -> Option<Uuid> {
+        if self.blog_types.contains(name) {
+            self.blog
+        } else {
+            None
         }
     }
 
@@ -168,6 +223,11 @@ impl GroupTypeSet {
         user: &UserContext,
         item_types: Option<&[String]>,
     ) -> Option<String> {
+        // `bypass group access` gets a predicate that refuses no row: a
+        // caller that only filters needs none.
+        if user.has_permission(BYPASS_GROUP_ACCESS) {
+            return None;
+        }
         self.predicate_expr_for(op, user, item_types)
             .map(|p| p.to_sql())
     }
@@ -180,7 +240,7 @@ impl GroupTypeSet {
         item_types: Option<&[String]>,
     ) -> Option<GroupPredicate> {
         let op = normalize_operation(op)?;
-        if bypasses(user) {
+        if skips_group_facts(user) {
             return None;
         }
         let governing = self.predicate_applies(op, item_types)?;
@@ -329,7 +389,7 @@ impl GroupFacts {
         let Some(op) = normalize_operation(op) else {
             return GroupAccessFacts::none();
         };
-        if bypasses(user) || !set.may_govern(&item.item_type, op) {
+        if skips_group_facts(user) || !set.may_govern(&item.item_type, op) {
             return GroupAccessFacts::none();
         }
         if !self.answer_for(item, op, user) {
@@ -371,6 +431,27 @@ impl GroupPredicate {
             unpublished: false,
             governed_template: "TRUE".to_string(),
             governed_values: Vec::new(),
+        }
+    }
+
+    /// `predicate` (or no group rule) narrowed to the rows no blog's own
+    /// group type governs: neither a group of such a type nor in one. What
+    /// a listing that crosses blogs adds, since the rules it reads are the
+    /// network's types alone (hosted tenancy part 7); such rows fail closed.
+    pub fn outside_blog_types(predicate: Option<Self>) -> Self {
+        match predicate {
+            Some(p) => Self {
+                template: format!("({} AND {OUTSIDE_BLOG_TYPES})", p.template),
+                governed_template: format!("({} OR NOT {OUTSIDE_BLOG_TYPES})", p.governed_template),
+                ..p
+            },
+            None => Self {
+                template: OUTSIDE_BLOG_TYPES.to_string(),
+                values: Vec::new(),
+                unpublished: false,
+                governed_template: format!("(NOT {OUTSIDE_BLOG_TYPES})"),
+                governed_values: Vec::new(),
+            },
         }
     }
 
@@ -434,6 +515,17 @@ impl GroupPredicate {
         )
     }
 }
+
+/// True for an `item` row no blog's own group type governs: it is not a
+/// group of such a type, nor in a group of one. Constant SQL, no values.
+/// Each probe starts from the row itself (its blog and type, or its own
+/// listings), so it reads the blog type index by key and never ranges over
+/// other blogs' types.
+const OUTSIDE_BLOG_TYPES: &str = "(NOT EXISTS (SELECT 1 FROM group_type bt \
+     WHERE bt.tenant_id = item.tenant_id AND bt.machine_name = item.type) \
+     AND NOT EXISTS (SELECT 1 FROM group_relationship gc JOIN item g ON g.id = gc.group_id \
+     JOIN group_type bt ON bt.tenant_id = g.tenant_id AND bt.machine_name = g.type \
+     WHERE gc.target_type = 'item' AND gc.target_id = item.id AND gc.kind = 'content'))";
 
 /// One expression as SQL text, its values inlined and escaped.
 fn render(expr: SimpleExpr) -> String {
@@ -519,6 +611,30 @@ impl Sql<'_> {
         (!parts.is_empty()).then(|| format!("({})", parts.join(" OR ")))
     }
 
+    /// Whether a group of a type in `governing_list` (bound names) the `item`
+    /// row is listed in grants the operation: the rule's
+    /// `enclosing_decision` allowing.
+    fn enclosing_allowed(&mut self, governing_list: &str, governing: &[&GroupType]) -> String {
+        let join = format!("{} ", self.member_join("gc.group_id"));
+        let allowed_by = self.clauses(content_clauses(self.op), governing);
+        format!(
+            "EXISTS (SELECT 1 {} AND {allowed_by})",
+            in_group(governing_list, &join)
+        )
+    }
+
+    /// Whether the `item` row is a group of one of `types` the viewer is an
+    /// active member of: the exemption from its enclosing groups' Deny.
+    fn self_active(&mut self, types: &[String]) -> String {
+        let list = self.params.list(types);
+        format!(
+            "(item.type IN {list} AND EXISTS (SELECT 1 FROM group_relationship sm \
+             WHERE sm.group_id = item.id AND sm.kind = 'member' AND sm.target_type = 'user' \
+             AND sm.target_id = {}::uuid AND sm.state = 'active'))",
+            self.uid
+        )
+    }
+
     /// The clauses: the rule's `allowed_by` as a predicate.
     fn clauses(&mut self, clauses: &[Clause], types: &[&GroupType]) -> String {
         let mut parts = Vec::new();
@@ -554,7 +670,10 @@ impl Sql<'_> {
 }
 
 /// The predicate for `op` (normalized) and `viewer` over the `item` row,
-/// given the types governing `op` ([`GroupTypeSet::predicate_applies`]).
+/// given the types governing `op` ([`GroupTypeSet::predicate_applies`]):
+/// [`rule::group_decision`] as SQL. The predicate is false exactly on the
+/// rows it denies, and the governed expression true exactly on the rows it
+/// allows or denies.
 fn predicate_sql(
     set: &GroupTypeSet,
     op: &str,
@@ -564,6 +683,15 @@ fn predicate_sql(
 ) -> Option<GroupPredicate> {
     let group_types: Vec<String> = governing.iter().map(|t| t.machine_name.clone()).collect();
     let content_types = set.content_types(op).to_vec();
+    // The group types a governing type lists as content: a group of one of
+    // these is decided by its own type and by the groups it is in, whose
+    // Deny its own active members are exempt from.
+    let mut nested: Vec<String> = content_types
+        .iter()
+        .filter(|t| set.get(t).is_some())
+        .cloned()
+        .collect();
+    nested.sort();
 
     let mut params = Params::default();
     let uid = params.bind(viewer.id);
@@ -580,20 +708,15 @@ fn predicate_sql(
     if !content_types.is_empty() {
         let listed = sql.params.list(&content_types);
         let governing_list = sql.params.list(&group_types);
-        let in_group = format!(
-            "FROM group_relationship gc JOIN item g ON g.id = gc.group_id {{join}}\
-             WHERE gc.kind = 'content' AND gc.target_type = 'item' AND gc.target_id = item.id \
-             AND g.type IN {governing_list}"
-        );
-        let ungoverned = format!("NOT EXISTS (SELECT 1 {})", in_group.replace("{join}", ""));
-        let join = format!("{} ", sql.member_join("gc.group_id"));
-        let allowed_by = sql.clauses(content_clauses(op), governing);
-        let allowed = format!(
-            "EXISTS (SELECT 1 {} AND {allowed_by})",
-            in_group.replace("{join}", &join)
-        );
+        let ungoverned = format!("NOT EXISTS (SELECT 1 {})", in_group(&governing_list, ""));
+        let allowed = sql.enclosing_allowed(&governing_list, governing);
+        let exempt = if nested.is_empty() {
+            String::new()
+        } else {
+            format!(" OR {}", sql.self_active(&nested))
+        };
         parts.push(format!(
-            "(item.type NOT IN {listed} OR {ungoverned} OR {allowed})"
+            "(item.type NOT IN {listed} OR {ungoverned} OR {allowed}{exempt})"
         ));
     }
     let governing_list = sql.params.list(&group_types);
@@ -603,29 +726,99 @@ fn predicate_sql(
         "(item.type NOT IN {governing_list} OR EXISTS (SELECT 1 FROM item g {join} \
          WHERE g.id = item.id AND {allowed_by}))"
     ));
-    // Whether the row is governed: the same membership tests as above,
-    // without the viewer.
-    let mut gparams = Params::default();
+    let template = format!("({})", parts.join(" AND "));
+    let values = sql.params.values;
+    let unpublished = sql.unpublished;
+
+    // Whether the row is governed: in a group whose type governs the
+    // operation, or a group item of such a type. The viewer is read only
+    // for a group listed as content, whose enclosing groups' Deny does not
+    // reach its own active members.
+    let mut g = Sql {
+        viewer,
+        uid: String::new(),
+        params: Params::default(),
+        unpublished: false,
+        op,
+        set,
+        grants,
+    };
     let mut governed = Vec::new();
     if !content_types.is_empty() {
-        let listed = gparams.list(&content_types);
-        let governing_list = gparams.list(&group_types);
+        let listed = g.params.list(&content_types);
+        let governing_list = g.params.list(&group_types);
+        let enclosed = format!("EXISTS (SELECT 1 {})", in_group(&governing_list, ""));
+        let not_exempt = if nested.is_empty() {
+            String::new()
+        } else {
+            g.uid = g.params.bind(viewer.id);
+            let self_active = g.self_active(&nested);
+            let allowed = g.enclosing_allowed(&governing_list, governing);
+            format!(" AND (NOT {self_active} OR {allowed})")
+        };
         governed.push(format!(
-            "(item.type IN {listed} AND EXISTS (SELECT 1 FROM group_relationship gc \
-             JOIN item g ON g.id = gc.group_id WHERE gc.kind = 'content' \
-             AND gc.target_type = 'item' AND gc.target_id = item.id \
-             AND g.type IN {governing_list}))"
+            "(item.type IN {listed} AND {enclosed}{not_exempt})"
         ));
     }
-    let governing_list = gparams.list(&group_types);
+    let governing_list = g.params.list(&group_types);
     governed.push(format!("item.type IN {governing_list}"));
+    let governed_template = format!("({})", governed.join(" OR "));
+    let governed_values = g.params.values;
+
+    if viewer.admin || viewer.background || !rule::has_permission(viewer, BYPASS_GROUP_ACCESS) {
+        return Some(GroupPredicate {
+            template,
+            values,
+            unpublished,
+            governed_template,
+            governed_values,
+        });
+    }
+    // `bypass group access` drops a group's Deny and keeps its Allow: no row
+    // is refused, and only the rows a group allows are governed.
+    let shifted = shift_placeholders(&template, governed_values.len());
+    let mut both = governed_values;
+    both.extend(values);
     Some(GroupPredicate {
-        template: format!("({})", parts.join(" AND ")),
-        values: sql.params.values,
-        unpublished: sql.unpublished,
-        governed_template: format!("({})", governed.join(" OR ")),
-        governed_values: gparams.values,
+        template: "TRUE".to_string(),
+        values: Vec::new(),
+        unpublished,
+        governed_template: format!("({governed_template} AND {shifted})"),
+        governed_values: both,
     })
+}
+
+/// The `FROM ... WHERE` of a subquery over the groups of a type in
+/// `governing_list` (bound names) the `item` row is listed in as content,
+/// `g` each group and `gc` the listing, with `join` after the group.
+fn in_group(governing_list: &str, join: &str) -> String {
+    format!(
+        "FROM group_relationship gc JOIN item g ON g.id = gc.group_id {join}\
+         WHERE gc.kind = 'content' AND gc.target_type = 'item' AND gc.target_id = item.id \
+         AND g.type IN {governing_list}"
+    )
+}
+
+/// `template` with every placeholder `$n` renumbered `$n + by`, so it can
+/// follow `by` other values. The templates here hold no `$` but their
+/// placeholders: every name is bound.
+fn shift_placeholders(template: &str, by: usize) -> String {
+    let mut out = String::with_capacity(template.len());
+    let mut chars = template.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '$' || !chars.peek().is_some_and(char::is_ascii_digit) {
+            out.push(c);
+            continue;
+        }
+        let mut n = 0usize;
+        while let Some(d) = chars.peek().and_then(|d| d.to_digit(10)) {
+            n = n * 10 + d as usize;
+            chars.next();
+        }
+        out.push('$');
+        out.push_str(&(n + by).to_string());
+    }
+    out
 }
 
 /// The types (outsider, insider) and `type/role` names (individual) that
@@ -646,9 +839,11 @@ fn scope_lists(
         .filter(|t| rule::outsider_has(t, viewer, permission))
         .map(|t| t.machine_name.clone())
         .collect();
+    // An active member holds the anonymous floor as well as the insider
+    // roles (B485a); a non member gets it through `outsider_has`.
     let insider: Vec<String> = facts
         .iter()
-        .filter(|t| rule::insider_has(t, viewer, permission))
+        .filter(|t| rule::active_member_has(t, viewer, permission))
         .map(|t| t.machine_name.clone())
         .collect();
     let individual: Vec<String> = types
@@ -684,10 +879,11 @@ pub struct PermissionLists {
     pub op: String,
     /// The group permission.
     pub permission: String,
-    /// The type's outsider roles grant it to the viewer.
+    /// The type's outsider roles, or its anonymous floor, grant it to the
+    /// viewer.
     pub outsider: bool,
-    /// The type's insider roles grant it, and the viewer is an active
-    /// member of a group of the type.
+    /// The type's insider roles or its anonymous floor grant it, and the
+    /// viewer is an active member of a group of the type.
     pub insider: bool,
     /// The `type/role` individual roles that grant it, among those the
     /// viewer holds in a group of the type.
@@ -742,7 +938,7 @@ impl TypeGrants {
                     op: op.to_string(),
                     permission: permission.to_string(),
                     outsider: rule::outsider_has(&facts, viewer, permission),
-                    insider: member && rule::insider_has(&facts, viewer, permission),
+                    insider: member && rule::active_member_has(&facts, viewer, permission),
                     individual: t
                         .roles
                         .iter()
@@ -825,12 +1021,19 @@ impl GroupGrants {
     }
 }
 
-/// The digest of one type's config and the viewer's site roles: part of
-/// the key of their grants in that type, so a change to either is never
-/// answered from an old entry.
+/// The revision of the rule that computes a viewer's grants, part of every
+/// entry's hash: a release that changes what the grants mean (B485a's
+/// anonymous floor) moves every entry to a new key, so none computed by
+/// the old rule is read by the new one.
+const GRANTS_RULE_REVISION: &[u8] = b"B485a anonymous floor";
+
+/// The digest of one type's config, the viewer's site roles and the rule's
+/// revision: part of the key of their grants in that type, so a change to
+/// any of them is never answered from an old entry.
 fn type_hash(t: &GroupType, viewer: &Viewer) -> String {
     let roles = viewer.effective_site_roles();
     let mut hasher = Sha256::new();
+    hasher.update(GRANTS_RULE_REVISION);
     hasher.update(serde_json::to_string(t).unwrap_or_default());
     hasher.update([u8::from(viewer.authenticated)]);
     for role in roles {
@@ -847,22 +1050,100 @@ fn user_epoch_key(user_id: Uuid) -> String {
 }
 
 /// The epoch key of a group type's grants: replaced when the type is saved
-/// or deleted, or one of its groups is deleted.
-fn type_epoch_key(name: &str) -> String {
-    format!("group:grants:epoch:type:{name}")
+/// or deleted, or one of its groups is deleted. A blog's own type names its
+/// blog (`owner`), so two blogs owning a type of the same name never share
+/// an epoch; a network type (every type of a single site) keeps the key it
+/// always had.
+fn type_epoch_key(name: &str, owner: Option<Uuid>) -> String {
+    match owner {
+        Some(blog) => format!("group:grants:epoch:blog:{blog}:type:{name}"),
+        None => format!("group:grants:epoch:type:{name}"),
+    }
 }
 
-/// The key of one user's grants in one type. Every input is in it: the
-/// type's config and the user's site roles (through the hash) and both
-/// epochs. A fill that read memberships before a change writes under the
-/// epoch it began with, which no later read asks for.
-fn entry_key(user_id: Uuid, t: &str, hash: &str, user_epoch: &str, type_epoch: &str) -> String {
-    format!("group:grants:{user_id}:{t}:{hash}:{user_epoch}:{type_epoch}")
+/// The key of one user's grants in one type, as the blog `blog` sees it.
+/// Every input is in it: the blog (whose groups their memberships were read
+/// from), the type's config and the user's site roles (through the hash)
+/// and both epochs. A fill that read memberships before a change writes
+/// under the epoch it began with, which no later read asks for. Outside a
+/// blog (a single site, the network host) the key is the one it always was.
+fn entry_key(
+    blog: Option<Uuid>,
+    user_id: Uuid,
+    t: &str,
+    hash: &str,
+    user_epoch: &str,
+    type_epoch: &str,
+) -> String {
+    match blog {
+        Some(blog) => {
+            format!("group:grants:blog:{blog}:{user_id}:{t}:{hash}:{user_epoch}:{type_epoch}")
+        }
+        None => format!("group:grants:{user_id}:{t}:{hash}:{user_epoch}:{type_epoch}"),
+    }
 }
 
 // ---------------------------------------------------------------------------
 // The service face: cached types, decide, predicate
 // ---------------------------------------------------------------------------
+
+/// Whether a type owned by `owner` (`None` for the network's) is seen from
+/// `blog` (`None` for the network's view): the network's by everyone, a
+/// blog's own by that blog alone. Every read of the types uses this rule.
+pub(crate) fn visible_to(owner: Option<Uuid>, blog: Option<Uuid>) -> bool {
+    owner.is_none() || (blog.is_some() && owner == blog)
+}
+
+/// The blog the current request is scoped to, `None` on the network host,
+/// outside a `host` mode request and on a single site: whose group types a
+/// read sees besides the network's (hosted tenancy part 7).
+pub(crate) fn scope_blog() -> Option<Uuid> {
+    crate::tenant_scope::tenant().filter(|t| *t != DEFAULT_TENANT_ID)
+}
+
+/// Every stored group type with its owner, and the set each blog sees,
+/// built from them the first time that blog asks.
+struct StoredTypes {
+    rows: Vec<(Option<Uuid>, GroupType)>,
+    /// The network's view, built at once: a single site's only one.
+    network: Arc<GroupTypeSet>,
+    /// Each blog's view (the network's types and its own).
+    blogs: RwLock<HashMap<Uuid, Arc<GroupTypeSet>>>,
+}
+
+impl StoredTypes {
+    fn new(rows: Vec<(Option<Uuid>, GroupType)>) -> Self {
+        let network = Arc::new(GroupTypeSet::for_blog(None, &rows));
+        Self {
+            rows,
+            network,
+            blogs: RwLock::new(HashMap::new()),
+        }
+    }
+
+    /// Every type of `set`, as the network's.
+    #[cfg(test)]
+    fn of_set(set: &GroupTypeSet) -> Self {
+        Self::new(set.iter().map(|t| (None, t.clone())).collect())
+    }
+
+    /// The set `blog` sees.
+    fn view(&self, blog: Option<Uuid>) -> Arc<GroupTypeSet> {
+        let Some(blog) = blog else {
+            return self.network.clone();
+        };
+        if let Ok(views) = self.blogs.read()
+            && let Some(set) = views.get(&blog)
+        {
+            return set.clone();
+        }
+        let set = Arc::new(GroupTypeSet::for_blog(Some(blog), &self.rows));
+        if let Ok(mut views) = self.blogs.write() {
+            views.insert(blog, set.clone());
+        }
+        set
+    }
+}
 
 /// The group rule source, with this server's copy of the group types.
 ///
@@ -877,7 +1158,7 @@ struct Inner {
     pool: PgPool,
     /// This server's copy, with the epoch of the load that read it (or of
     /// the clear that dropped it).
-    cached: RwLock<(Option<Arc<GroupTypeSet>>, u64)>,
+    cached: RwLock<(Option<Arc<StoredTypes>>, u64)>,
     /// Counts loads and clears: a load's epoch is newer than every load
     /// begun before it, so what it reads is at least as fresh as theirs.
     epoch: AtomicU64,
@@ -910,11 +1191,16 @@ impl GroupRules {
     /// epoch reads as `0`.
     async fn epochs(
         cache: &CacheLayer,
+        set: &GroupTypeSet,
         user_id: Uuid,
         types: &[&GroupType],
     ) -> (String, Vec<String>) {
         let mut keys = vec![user_epoch_key(user_id)];
-        keys.extend(types.iter().map(|t| type_epoch_key(&t.machine_name)));
+        keys.extend(
+            types
+                .iter()
+                .map(|t| type_epoch_key(&t.machine_name, set.owner(&t.machine_name))),
+        );
         let mut values = cache
             .get_many(&keys)
             .await
@@ -956,12 +1242,13 @@ impl GroupRules {
         };
         // The epochs first: what is computed below is stored under these,
         // so a change that lands while it is computed is never hidden by it.
-        let (user_epoch, type_epochs) = Self::epochs(cache, user.id, &types).await;
+        let (user_epoch, type_epochs) = Self::epochs(cache, set, user.id, &types).await;
         let keys: Vec<String> = types
             .iter()
             .zip(&type_epochs)
             .map(|(t, e)| {
                 entry_key(
+                    set.blog(),
                     user.id,
                     &t.machine_name,
                     &type_hash(t, &viewer),
@@ -988,7 +1275,7 @@ impl GroupRules {
             .iter()
             .map(|(t, _)| t.machine_name.clone())
             .collect();
-        let standing = load_standing(&self.inner.pool, user.id, &names).await?;
+        let standing = load_standing(&self.inner.pool, set.blog(), user.id, &names).await?;
         if let Some(pause) = pause {
             pause.await;
         }
@@ -1035,8 +1322,9 @@ impl GroupRules {
         let cache = self.inner.cache.get()?;
         let set = self.types().await.ok()?;
         let t = set.get(group_type)?;
-        let (user_epoch, type_epochs) = Self::epochs(cache, user.id, &[t]).await;
+        let (user_epoch, type_epochs) = Self::epochs(cache, &set, user.id, &[t]).await;
         let key = entry_key(
+            set.blog(),
             user.id,
             group_type,
             &type_hash(t, &ViewerFacts::of(user)),
@@ -1058,15 +1346,49 @@ impl GroupRules {
         }
     }
 
-    /// Retire every user's grants in group type `name`: its roles, their
-    /// mappings or its groups changed. Their grants in every other type
-    /// stay.
-    pub async fn forget_type(&self, name: &str) {
+    /// Retire every user's grants in group type `name` owned by `owner`
+    /// (`None` for a network type): its roles, their mappings or its groups
+    /// changed. Their grants in every other type, and in another blog's type
+    /// of the same name, stay.
+    pub async fn forget_type(&self, name: &str, owner: Option<Uuid>) {
         if let Some(cache) = self.inner.cache.get() {
             let epoch = Uuid::now_v7().simple().to_string();
             cache
-                .set(&type_epoch_key(name), &epoch, EPOCH_TTL_SECS, &[])
+                .set(&type_epoch_key(name, owner), &epoch, EPOCH_TTL_SECS, &[])
                 .await;
+        }
+    }
+
+    /// The owners (`None` for the network) of the stored types named
+    /// `name`, from this server's copy, without copying any type.
+    pub async fn owners_of(&self, name: &str) -> Result<Vec<Option<Uuid>>> {
+        let held = self
+            .inner
+            .cached
+            .read()
+            .ok()
+            .and_then(|c| c.0.as_ref().cloned());
+        let stored = match held {
+            Some(stored) => stored,
+            None => self.reload_all().await?,
+        };
+        Ok(stored
+            .rows
+            .iter()
+            .filter(|(_, t)| t.machine_name == name)
+            .map(|(owner, _)| *owner)
+            .collect())
+    }
+
+    /// [`Self::forget_type`] for every stored type named `name`, the
+    /// network's included: for a change whose blog is not known.
+    pub async fn forget_type_everywhere(&self, name: &str) {
+        let mut owners = self.owners_of(name).await.unwrap_or_default();
+        if !owners.contains(&None) {
+            owners.push(None);
+        }
+        for owner in owners {
+            self.forget_type(name, owner).await;
         }
     }
 
@@ -1075,10 +1397,14 @@ impl GroupRules {
     /// and periodically, so the request path never asks the database for
     /// them. Once it returns, the copy is at least as fresh as what it read.
     pub async fn reload(&self) -> Result<Arc<GroupTypeSet>> {
+        Ok(self.reload_all().await?.view(scope_blog()))
+    }
+
+    async fn reload_all(&self) -> Result<Arc<StoredTypes>> {
         let epoch = self.begin_load();
-        let set = Arc::new(GroupTypeSet::new(load_types(&self.inner.pool).await?));
-        self.store(epoch, set.clone());
-        Ok(set)
+        let stored = Arc::new(StoredTypes::new(load_types(&self.inner.pool).await?));
+        self.store(epoch, stored.clone());
+        Ok(stored)
     }
 
     /// Start a load (or a clear): its epoch, newer than every one before it.
@@ -1090,7 +1416,7 @@ impl GroupRules {
     /// held comes from a newer load or a newer clear. An older load that
     /// finishes late never puts a staler copy back, and a load never leaves
     /// a copy older than its own behind.
-    fn store(&self, epoch: u64, set: Arc<GroupTypeSet>) {
+    fn store(&self, epoch: u64, set: Arc<StoredTypes>) {
         if let Ok(mut c) = self.inner.cached.write()
             && epoch > c.1
         {
@@ -1107,14 +1433,34 @@ impl GroupRules {
         }
     }
 
-    /// Every group type: this server's copy, loaded once if there is none.
+    /// The group types the current request's blog sees (the network's and
+    /// its own; the network's alone on the network host, outside a `host`
+    /// mode request and on a single site): this server's copy, loaded once
+    /// if there is none.
     pub async fn types(&self) -> Result<Arc<GroupTypeSet>> {
-        if let Ok(c) = self.inner.cached.read()
-            && let Some(set) = c.0.as_ref()
-        {
-            return Ok(set.clone());
-        }
-        self.reload().await
+        self.types_for_blog(scope_blog()).await
+    }
+
+    /// The group types the blog whose tenant is `tenant` sees, whatever the
+    /// current scope: what a write reads for a group it has locked, which
+    /// names its own blog.
+    pub async fn types_for(&self, tenant: Uuid) -> Result<Arc<GroupTypeSet>> {
+        self.types_for_blog(Some(tenant).filter(|t| *t != DEFAULT_TENANT_ID))
+            .await
+    }
+
+    async fn types_for_blog(&self, blog: Option<Uuid>) -> Result<Arc<GroupTypeSet>> {
+        let held = self
+            .inner
+            .cached
+            .read()
+            .ok()
+            .and_then(|c| c.0.as_ref().cloned());
+        let stored = match held {
+            Some(stored) => stored,
+            None => self.reload_all().await?,
+        };
+        Ok(stored.view(blog))
     }
 
     /// What group rules say about `op` on `item` for `user`: which group
@@ -1137,7 +1483,7 @@ impl GroupRules {
         let Some(op) = normalize_operation(op) else {
             return Ok(GroupAccessFacts::none());
         };
-        if bypasses(user) {
+        if skips_group_facts(user) {
             return Ok(GroupAccessFacts::none());
         }
         let set = self.types().await?;
@@ -1178,7 +1524,10 @@ impl GroupRules {
             facts.asked.insert(item.id);
             if set.get(&item.item_type).is_some() {
                 group_ids.push(item.id);
-            } else {
+            }
+            // A group listed as content is also decided by the groups it
+            // is in.
+            if set.governs_content(op, &item.item_type) {
                 content_ids.push(item.id);
             }
         }
@@ -1219,15 +1568,21 @@ impl GroupRules {
     }
 
     /// The SQL predicate for `op` and `user` over the `item` row, or `None`
-    /// when group rules cannot affect the result: the user bypasses them, no
-    /// group type governs `op`, or none governs any of `item_types` (`None`
-    /// meaning every type).
+    /// when it would refuse no row: the user is the administrator or the
+    /// background principal, or holds `bypass group access` (which no group
+    /// refuses), no group type governs `op`, or none governs any of
+    /// `item_types` (`None` meaning every type).
     pub async fn predicate(
         &self,
         op: &str,
         user: &UserContext,
         item_types: Option<&[String]>,
     ) -> Result<Option<String>> {
+        // `bypass group access` gets a predicate that refuses no row: a
+        // caller that only filters needs none, and no grants are read for it.
+        if user.has_permission(BYPASS_GROUP_ACCESS) {
+            return Ok(None);
+        }
         Ok(self
             .predicate_expr(op, user, item_types)
             .await?
@@ -1244,9 +1599,18 @@ impl GroupRules {
         let Some(op) = normalize_operation(op) else {
             return Ok(None);
         };
-        if bypasses(user) {
+        if skips_group_facts(user) {
             return Ok(None);
         }
+        unless_exempt(user, self.build_predicate(op, user, item_types).await)
+    }
+
+    async fn build_predicate(
+        &self,
+        op: &'static str,
+        user: &UserContext,
+        item_types: Option<&[String]>,
+    ) -> Result<Option<GroupPredicate>> {
         let set = self.types().await?;
         // No group type governs what is listed: no predicate, and no grants
         // read, so such a listing costs what it did before groups.
@@ -1261,6 +1625,24 @@ impl GroupRules {
             &governing,
             grants.as_ref(),
         ))
+    }
+}
+
+/// A predicate that could not be built, for `user`: an error as for anyone,
+/// except that a holder of `bypass group access` is refused nothing by an
+/// unreadable rule source, as the item check refuses them nothing on
+/// unreadable group facts ([`rule::group_decision`]), so they get no
+/// predicate and the site rules decide.
+fn unless_exempt(
+    user: &UserContext,
+    built: Result<Option<GroupPredicate>>,
+) -> Result<Option<GroupPredicate>> {
+    match built {
+        Err(e) if user.has_permission(BYPASS_GROUP_ACCESS) => {
+            tracing::warn!(error = %e, "group rules could not be read; bypass group access lists by site rules");
+            Ok(None)
+        }
+        other => other,
     }
 }
 
@@ -1305,8 +1687,13 @@ fn group_step(
 /// `user_id`'s standing in each of `types` where they are an active member
 /// of a group: a digest of those memberships and the individual roles held
 /// in them, and the distinct roles. One row per type, however many groups.
+///
+/// Only groups on `blog` (the default tenant's for the network's view) are
+/// read, so a membership on one blog never shapes the grants another blog
+/// is answered from. A single site's groups are all the default tenant's.
 async fn load_standing(
     pool: &PgPool,
+    blog: Option<Uuid>,
     user_id: Uuid,
     types: &[String],
 ) -> Result<HashMap<String, (String, Vec<String>)>> {
@@ -1319,10 +1706,12 @@ async fn load_standing(
          LEFT JOIN group_membership_role r ON r.relationship_id = gm.id \
          WHERE gm.kind = 'member' AND gm.target_type = 'user' \
            AND gm.target_id = $1 AND gm.state = 'active' AND g.type = ANY($2) \
+           AND gm.tenant_id = $3 \
          GROUP BY g.type",
     )
     .bind(user_id)
     .bind(types)
+    .bind(blog.unwrap_or(crate::models::tenant::DEFAULT_TENANT_ID))
     .fetch_all(pool)
     .await
     .context("load the viewer's group memberships")?;
@@ -1332,15 +1721,18 @@ async fn load_standing(
         .collect())
 }
 
-/// Read every group type.
-pub(crate) async fn load_types(pool: &PgPool) -> Result<Vec<GroupType>> {
-    let rows: Vec<(String, String, serde_json::Value)> =
-        sqlx::query_as("SELECT machine_name, label, config FROM group_type")
+/// Read every group type, each with the blog that owns it (`None` for a
+/// network type).
+pub(crate) async fn load_types(pool: &PgPool) -> Result<Vec<(Option<Uuid>, GroupType)>> {
+    let rows: Vec<(Option<Uuid>, String, String, serde_json::Value)> =
+        sqlx::query_as("SELECT tenant_id, machine_name, label, config FROM group_type")
             .fetch_all(pool)
             .await
             .context("load group types")?;
     rows.into_iter()
-        .map(|(machine_name, label, config)| parse_type(machine_name, label, config))
+        .map(|(owner, machine_name, label, config)| {
+            parse_type(machine_name, label, config).map(|t| (owner, t))
+        })
         .collect()
 }
 
@@ -1625,8 +2017,8 @@ mod tests {
         let first = rules.begin_load();
         let second = rules.begin_load();
         // The later load finishes first, then the earlier, staler one.
-        rules.store(second, Arc::new(set()));
-        rules.store(first, Arc::new(GroupTypeSet::default()));
+        rules.store(second, Arc::new(StoredTypes::of_set(&set())));
+        rules.store(first, Arc::new(StoredTypes::new(Vec::new())));
         let kept = rules.types().await.unwrap();
         assert!(
             kept.get("team").is_some(),
@@ -1636,7 +2028,7 @@ mod tests {
         // than leave an older one in place until the newer one finishes.
         let fourth = rules.begin_load();
         let _fifth = rules.begin_load();
-        rules.store(fourth, Arc::new(GroupTypeSet::default()));
+        rules.store(fourth, Arc::new(StoredTypes::new(Vec::new())));
         assert!(
             rules.types().await.unwrap().is_empty(),
             "the finished load was dropped"
@@ -1644,7 +2036,44 @@ mod tests {
         // A clear after a load began wins over that load.
         let third = rules.begin_load();
         rules.clear();
-        rules.store(third, Arc::new(set()));
+        rules.store(third, Arc::new(StoredTypes::of_set(&set())));
         assert!(rules.inner.cached.read().unwrap().0.is_none());
+    }
+
+    /// A holder of `bypass group access` is refused nothing by group rules
+    /// that cannot be read, as the item check refuses them nothing on
+    /// unreadable group facts; anyone else's listing still fails.
+    #[test]
+    fn an_unreadable_rule_source_refuses_a_bypass_holder_nothing() {
+        let bypass = UserContext::authenticated(
+            Uuid::now_v7(),
+            vec!["access content".into(), BYPASS_GROUP_ACCESS.into()],
+        );
+        let plain = UserContext::authenticated(Uuid::now_v7(), vec!["access content".into()]);
+        let failed = || Err(anyhow::anyhow!("group types could not be read"));
+        assert_eq!(unless_exempt(&bypass, failed()).unwrap(), None);
+        assert!(unless_exempt(&plain, failed()).is_err());
+        let built = Ok(Some(GroupPredicate::nothing()));
+        assert_eq!(
+            unless_exempt(&bypass, built).unwrap(),
+            Some(GroupPredicate::nothing())
+        );
+    }
+
+    /// A filter-only caller gets no predicate for a holder of `bypass group
+    /// access`, whose predicate refuses no row; the expression form still
+    /// says which rows a group allows them.
+    #[test]
+    fn a_bypass_holder_needs_no_filter() {
+        let set = set();
+        let bypass = UserContext::authenticated(
+            Uuid::now_v7(),
+            vec!["access content".into(), BYPASS_GROUP_ACCESS.into()],
+        )
+        .with_roles(vec![AUTHENTICATED_ROLE_NAME.to_string()]);
+        assert_eq!(set.predicate_for("view", &bypass, None), None);
+        let expr = set.predicate_expr_for("view", &bypass, None).unwrap();
+        assert_eq!(expr.to_sql(), "TRUE");
+        assert_ne!(expr.governed_sql(), "TRUE");
     }
 }

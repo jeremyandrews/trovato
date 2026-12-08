@@ -1,0 +1,1 @@
+A new pure Rust crate, `crates/doc-convert`, converts DOCX, ODT, HTML and plain text to Markdown with extracted images and a quality report inside hard size, entry and compression ratio limits, and `trovato doc convert <file>` prints the result without needing a database, Redis or config.

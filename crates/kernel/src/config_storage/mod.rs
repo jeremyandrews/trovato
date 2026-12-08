@@ -17,6 +17,7 @@
 //! - `tile` - Tile definitions (UI region components)
 //! - `text_format` - Text formats and the tags they allow
 //! - `menu_link` - Menu link definitions
+//! - `lens` - Lens configurations, `lens.<item_type>.<lens>`
 //! - `file` - Managed files, with their bytes
 //! - `plugin_status` - Which plugins are enabled
 //! - every table a plugin manifest names under `[config] tables`, one entity
@@ -224,6 +225,50 @@ fn default_status() -> i16 {
     1
 }
 
+/// A lens configuration as a config set holds it: the config entity
+/// `lens.<item_type>.<lens>`, its id the type and the lens joined by a dot.
+/// Imported after item types, and checked against the type's fields when it
+/// is saved (`display::lens::validate`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConfigLens {
+    /// The item type.
+    pub item_type: String,
+    /// The lens.
+    pub lens: String,
+    /// The layout.
+    #[serde(default)]
+    pub layout: crate::display::lens::Layout,
+    /// The fields drawn, in order.
+    #[serde(default)]
+    pub fields: Vec<crate::display::lens::LensField>,
+    /// The groups fields may be drawn in.
+    #[serde(default)]
+    pub groups: Vec<crate::display::lens::LensGroup>,
+}
+
+impl ConfigLens {
+    /// The configuration it holds.
+    pub fn config(&self) -> crate::display::lens::LensConfig {
+        crate::display::lens::LensConfig {
+            layout: self.layout,
+            fields: self.fields.clone(),
+            groups: self.groups.clone(),
+        }
+    }
+
+    /// A stored configuration as a config set holds it.
+    pub fn from_stored(stored: crate::display::store::StoredLens) -> Self {
+        Self {
+            item_type: stored.item_type,
+            lens: stored.lens,
+            layout: stored.config.layout,
+            fields: stored.config.fields,
+            groups: stored.config.groups,
+        }
+    }
+}
+
 /// A configuration entity that can be stored and retrieved.
 ///
 /// One variant per config entity type, each wrapping its model type.
@@ -297,6 +342,10 @@ pub enum ConfigEntity {
     #[serde(rename = "file")]
     File(ConfigFile),
 
+    /// A lens configuration, `lens.<item_type>.<lens>` (`display::store`).
+    #[serde(rename = "lens")]
+    Lens(ConfigLens),
+
     /// Whether a plugin is enabled.
     #[serde(rename = "plugin_status")]
     PluginStatus(ConfigPluginStatus),
@@ -326,6 +375,7 @@ impl ConfigEntity {
             Self::MenuLink(_) => "menu_link",
             Self::TextFormat(_) => "text_format",
             Self::File(_) => "file",
+            Self::Lens(_) => "lens",
             Self::PluginStatus(_) => "plugin_status",
             Self::PluginRow(r) => &r.table,
         }
@@ -352,6 +402,7 @@ impl ConfigEntity {
             Self::MenuLink(m) => m.id.to_string(),
             Self::TextFormat(f) => f.format.clone(),
             Self::File(f) => f.id.to_string(),
+            Self::Lens(l) => format!("{}.{}", l.item_type, l.lens),
             Self::PluginStatus(p) => p.name.clone(),
             Self::PluginRow(r) => r.id.clone(),
         }
@@ -584,6 +635,13 @@ pub trait ConfigStorage: Send + Sync {
     fn plugins(&self) -> Option<&PluginConfigSet> {
         None
     }
+
+    /// The field kinds the loaded plugins declare, when this storage runs
+    /// (or the command line import that loaded them). `None` cannot check the
+    /// values of a plugin kind, so an import refuses them.
+    fn field_kinds(&self) -> Option<&crate::content::field_kinds::FieldKinds> {
+        None
+    }
 }
 
 /// Entity type constants for use with ConfigStorage.
@@ -626,6 +684,9 @@ pub mod entity_types {
 
     /// Text formats (B108).
     pub const TEXT_FORMAT: &str = "text_format";
+
+    /// Lens configurations, `lens.<item_type>.<lens>` (B478c).
+    pub const LENS: &str = "lens";
 
     /// Menu link definitions.
     pub const MENU_LINK: &str = "menu_link";

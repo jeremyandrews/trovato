@@ -156,8 +156,8 @@ pub fn record_for(event: &Event<'_>) -> Option<LogRecord> {
     }
 
     let log_type = visitor.log_type.unwrap_or_else(|| {
-        // The library and the server binary compile the same modules under
-        // two crate names.
+        // The kernel's modules log under the library's crate name; the
+        // binary's own lines (main.rs) under `trovato`.
         target
             .strip_prefix("trovato_kernel::")
             .or_else(|| target.strip_prefix("trovato::"))

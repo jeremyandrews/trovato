@@ -428,4 +428,84 @@ wbr: lang title
 === strip_html
 
 === ai_chat
-
+=== display
+a: aria-describedby aria-label aria-labelledby class=c language-rust align-left footnote-reference href id=display-fn-1 lang role title
+abbr: aria-describedby aria-label aria-labelledby class=c language-rust align-left footnote-reference id=display-fn-1 lang role title
+acronym: aria-describedby aria-label aria-labelledby class=c language-rust align-left footnote-reference id=display-fn-1 lang role title
+area: aria-describedby aria-label aria-labelledby class=c language-rust align-left footnote-reference id=display-fn-1 lang role title
+article: aria-describedby aria-label aria-labelledby class=c language-rust align-left footnote-reference id=display-fn-1 lang role title
+aside: aria-describedby aria-label aria-labelledby class=c language-rust align-left footnote-reference id=display-fn-1 lang role title
+audio: aria-describedby aria-label aria-labelledby class=c language-rust align-left footnote-reference height id=display-fn-1 lang role src title width
+b: aria-describedby aria-label aria-labelledby class=c language-rust align-left footnote-reference id=display-fn-1 lang role title
+bdi: aria-describedby aria-label aria-labelledby class=c language-rust align-left footnote-reference id=display-fn-1 lang role title
+bdo: aria-describedby aria-label aria-labelledby class=c language-rust align-left footnote-reference id=display-fn-1 lang role title
+blockquote: aria-describedby aria-label aria-labelledby cite class=c language-rust align-left footnote-reference id=display-fn-1 lang role title
+br: aria-describedby aria-label aria-labelledby class=c language-rust align-left footnote-reference id=display-fn-1 lang role title
+button: aria-describedby aria-label aria-labelledby class=c language-rust align-left footnote-reference id=display-fn-1 lang role title type=checkbox
+caption: aria-describedby aria-label aria-labelledby class=c language-rust align-left footnote-reference id=display-fn-1 lang role title
+center: aria-describedby aria-label aria-labelledby class=c language-rust align-left footnote-reference id=display-fn-1 lang role title
+cite: aria-describedby aria-label aria-labelledby class=c language-rust align-left footnote-reference id=display-fn-1 lang role title
+code: aria-describedby aria-label aria-labelledby class=c language-rust align-left footnote-reference id=display-fn-1 lang role title
+colgroup: align aria-describedby aria-label aria-labelledby class=c language-rust align-left footnote-reference id=display-fn-1 lang role title
+data: aria-describedby aria-label aria-labelledby class=c language-rust align-left footnote-reference id=display-fn-1 lang role title
+dd: aria-describedby aria-label aria-labelledby class=c language-rust align-left footnote-reference id=display-fn-1 lang role title
+del: aria-describedby aria-label aria-labelledby cite class=c language-rust align-left footnote-reference id=display-fn-1 lang role title
+details: aria-describedby aria-label aria-labelledby class=c language-rust align-left footnote-reference id=display-fn-1 lang name role title
+dfn: aria-describedby aria-label aria-labelledby class=c language-rust align-left footnote-reference id=display-fn-1 lang role title
+div: aria-describedby aria-label aria-labelledby class=c language-rust align-left footnote-reference id=display-fn-1 lang role title
+dl: aria-describedby aria-label aria-labelledby class=c language-rust align-left footnote-reference id=display-fn-1 lang role title
+dt: aria-describedby aria-label aria-labelledby class=c language-rust align-left footnote-reference id=display-fn-1 lang role title
+em: aria-describedby aria-label aria-labelledby class=c language-rust align-left footnote-reference id=display-fn-1 lang role title
+figcaption: aria-describedby aria-label aria-labelledby class=c language-rust align-left footnote-reference id=display-fn-1 lang role title
+figure: aria-describedby aria-label aria-labelledby class=c language-rust align-left footnote-reference id=display-fn-1 lang role title
+footer: aria-describedby aria-label aria-labelledby class=c language-rust align-left footnote-reference id=display-fn-1 lang role title
+h1: aria-describedby aria-label aria-labelledby class=c language-rust align-left footnote-reference id=display-fn-1 lang role title
+h2: aria-describedby aria-label aria-labelledby class=c language-rust align-left footnote-reference id=display-fn-1 lang role title
+h3: aria-describedby aria-label aria-labelledby class=c language-rust align-left footnote-reference id=display-fn-1 lang role title
+h4: aria-describedby aria-label aria-labelledby class=c language-rust align-left footnote-reference id=display-fn-1 lang role title
+h5: aria-describedby aria-label aria-labelledby class=c language-rust align-left footnote-reference id=display-fn-1 lang role title
+h6: aria-describedby aria-label aria-labelledby class=c language-rust align-left footnote-reference id=display-fn-1 lang role title
+header: aria-describedby aria-label aria-labelledby class=c language-rust align-left footnote-reference id=display-fn-1 lang role title
+hgroup: aria-describedby aria-label aria-labelledby class=c language-rust align-left footnote-reference id=display-fn-1 lang role title
+hr: align aria-describedby aria-label aria-labelledby class=c language-rust align-left footnote-reference id=display-fn-1 lang role size title width
+i: aria-describedby aria-label aria-labelledby class=c language-rust align-left footnote-reference id=display-fn-1 lang role title
+img: align alt aria-describedby aria-label aria-labelledby class=c language-rust align-left footnote-reference height id=display-fn-1 lang loading role src title width
+ins: aria-describedby aria-label aria-labelledby cite class=c language-rust align-left footnote-reference id=display-fn-1 lang role title
+kbd: aria-describedby aria-label aria-labelledby class=c language-rust align-left footnote-reference id=display-fn-1 lang role title
+li: aria-describedby aria-label aria-labelledby class=c language-rust align-left footnote-reference id=display-fn-1 lang role title
+map: aria-describedby aria-label aria-labelledby class=c language-rust align-left footnote-reference id=display-fn-1 lang role title
+mark: aria-describedby aria-label aria-labelledby class=c language-rust align-left footnote-reference id=display-fn-1 lang role title
+nav: aria-describedby aria-label aria-labelledby class=c language-rust align-left footnote-reference id=display-fn-1 lang role title
+ol: aria-describedby aria-label aria-labelledby class=c language-rust align-left footnote-reference id=display-fn-1 lang role title
+p: aria-describedby aria-label aria-labelledby class=c language-rust align-left footnote-reference id=display-fn-1 lang role title
+picture: aria-describedby aria-label aria-labelledby class=c language-rust align-left footnote-reference id=display-fn-1 lang role title
+pre: aria-describedby aria-label aria-labelledby class=c language-rust align-left footnote-reference id=display-fn-1 lang role title
+q: aria-describedby aria-label aria-labelledby cite class=c language-rust align-left footnote-reference id=display-fn-1 lang role title
+rp: aria-describedby aria-label aria-labelledby class=c language-rust align-left footnote-reference id=display-fn-1 lang role title
+rt: aria-describedby aria-label aria-labelledby class=c language-rust align-left footnote-reference id=display-fn-1 lang role title
+rtc: aria-describedby aria-label aria-labelledby class=c language-rust align-left footnote-reference id=display-fn-1 lang role title
+ruby: aria-describedby aria-label aria-labelledby class=c language-rust align-left footnote-reference id=display-fn-1 lang role title
+s: aria-describedby aria-label aria-labelledby class=c language-rust align-left footnote-reference id=display-fn-1 lang role title
+samp: aria-describedby aria-label aria-labelledby class=c language-rust align-left footnote-reference id=display-fn-1 lang role title
+section: aria-describedby aria-label aria-labelledby class=c language-rust align-left footnote-reference id=display-fn-1 lang role title
+small: aria-describedby aria-label aria-labelledby class=c language-rust align-left footnote-reference id=display-fn-1 lang role title
+source: aria-describedby aria-label aria-labelledby class=c language-rust align-left footnote-reference height id=display-fn-1 lang role src title type=checkbox width
+span: aria-describedby aria-label aria-labelledby class=c language-rust align-left footnote-reference id=display-fn-1 lang role title
+strike: aria-describedby aria-label aria-labelledby class=c language-rust align-left footnote-reference id=display-fn-1 lang role title
+strong: aria-describedby aria-label aria-labelledby class=c language-rust align-left footnote-reference id=display-fn-1 lang role title
+sub: aria-describedby aria-label aria-labelledby class=c language-rust align-left footnote-reference id=display-fn-1 lang role title
+summary: aria-describedby aria-label aria-labelledby class=c language-rust align-left footnote-reference id=display-fn-1 lang role title
+sup: aria-describedby aria-label aria-labelledby class=c language-rust align-left footnote-reference id=display-fn-1 lang role title
+table: align aria-describedby aria-label aria-labelledby class=c language-rust align-left footnote-reference id=display-fn-1 lang role title
+tbody: align aria-describedby aria-label aria-labelledby class=c language-rust align-left footnote-reference id=display-fn-1 lang role title
+td: align aria-describedby aria-label aria-labelledby class=c language-rust align-left footnote-reference colspan id=display-fn-1 lang role rowspan title
+th: align aria-describedby aria-label aria-labelledby class=c language-rust align-left footnote-reference colspan id=display-fn-1 lang role rowspan title
+thead: align aria-describedby aria-label aria-labelledby class=c language-rust align-left footnote-reference id=display-fn-1 lang role title
+time: aria-describedby aria-label aria-labelledby class=c language-rust align-left footnote-reference id=display-fn-1 lang role title
+tr: align aria-describedby aria-label aria-labelledby class=c language-rust align-left footnote-reference id=display-fn-1 lang role title
+tt: aria-describedby aria-label aria-labelledby class=c language-rust align-left footnote-reference id=display-fn-1 lang role title
+u: aria-describedby aria-label aria-labelledby class=c language-rust align-left footnote-reference id=display-fn-1 lang role title
+ul: aria-describedby aria-label aria-labelledby class=c language-rust align-left footnote-reference id=display-fn-1 lang role title
+var: aria-describedby aria-label aria-labelledby class=c language-rust align-left footnote-reference id=display-fn-1 lang role title
+video: aria-describedby aria-label aria-labelledby class=c language-rust align-left footnote-reference height id=display-fn-1 lang role src title width
+wbr: aria-describedby aria-label aria-labelledby class=c language-rust align-left footnote-reference id=display-fn-1 lang role title

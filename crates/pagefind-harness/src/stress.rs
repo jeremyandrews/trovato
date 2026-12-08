@@ -152,6 +152,7 @@ pub fn documents() -> Vec<IndexDocument> {
                     String::new()
                 },
                 created_display: format!("2026-11-{:02}", 1 + i % 28),
+                lens_meta: Vec::new(),
             }
         })
         .collect()

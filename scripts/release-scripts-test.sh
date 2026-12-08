@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
 #
-# Tests for the two release gates: scripts/version-check.sh (the version is raised
-# once per release) and scripts/changelog-check.sh (a change carries a fragment,
-# and a release fold is recognised as one). Each case builds a throwaway git
-# repository holding a copy of both scripts, a Cargo.toml, a CHANGELOG.md and a
-# changelog.d/, so it needs no network, no database and no build; it runs in a
-# second or two.
+# Tests for the release gates: scripts/version-check.sh (the version is raised
+# once per release), scripts/changelog-check.sh (a change carries a fragment,
+# and a release fold is recognised as one), scripts/provenance-check.sh (a
+# provenance comment names a release that has shipped or is next) and
+# scripts/image-version.sh (the version Docker Publish tags an image with). Each
+# case builds a throwaway git repository holding a copy of the scripts, a
+# Cargo.toml, a CHANGELOG.md and a changelog.d/, so it needs no network, no
+# database and no build; it runs in a second or two.
 #
 #   ./scripts/release-scripts-test.sh
 set -euo pipefail
@@ -50,7 +52,8 @@ fixture() {
     rm -rf "$dir"
     mkdir -p "$dir/scripts" "$dir/changelog.d" "$dir/crates/k"
     cd "$dir"
-    cp "$ROOT/scripts/version-check.sh" "$ROOT/scripts/changelog-check.sh" scripts/
+    cp "$ROOT/scripts/version-check.sh" "$ROOT/scripts/changelog-check.sh" \
+        "$ROOT/scripts/provenance-check.sh" "$ROOT/scripts/image-version.sh" scripts/
     git_q init -q -b main
     set_version 2.4.0
     printf '# Changelog\n\n## Unreleased\n\n## v2.4.0 — 2026-09-24\n\nOld.\n' > CHANGELOG.md
@@ -178,6 +181,134 @@ fold
 set_version 2.4.0
 commit_all "a heading for a version Cargo.toml does not declare"
 expect "changelog: a section for a version Cargo.toml does not declare fails" 1 ./scripts/changelog-check.sh main
+
+# ── provenance-check.sh ──────────────────────────────────────────────────────
+
+# provenance <name> <0|1> <line>: the line, alone in a tracked file, must pass
+# (0) or fail (1) the check. The fixture declares 2.5.0 with v2.4.0 tagged.
+provenance() {
+    printf '/// %s\n' "$3" > crates/k/notes.rs
+    git_q add -A
+    expect "provenance: $1" "$2" ./scripts/provenance-check.sh
+}
+
+fixture prov
+set_version 2.5.0
+provenance "\"in\" the version Cargo.toml names passes" 0 "Added by B12 in 2.5.0."
+provenance "\"in\" a shipped release passes" 0 "Added by B12 in 2.4.0."
+provenance "\"in\" a release past Cargo.toml's fails" 1 "Added by B12 in 2.6.0."
+provenance "\"in\" without a run id, after \"Added\", is checked" 1 "Added in 2.6.0; nothing else."
+provenance "\"after\" an older tag passes" 0 "Added by B12, after 2.4.0."
+provenance "\"after\" the version Cargo.toml names fails" 1 "Added by B12, after 2.5.0."
+provenance "\"after\" a version with no tag fails" 1 "Added after 2.3.0 (B12b)."
+provenance "a wrapped line with the run id passes" 0 "B12.2 in 2.5.0: a new function."
+provenance "a version with no run id is not provenance" 0 "The fix is in 9.9.9 upstream."
+provenance "\"in\" an older version that was never tagged fails" 1 "Added by B12 in 2.3.0."
+# A comment wrapped between the word and the version is read as one line.
+printf '    // Thing (added by B12, after\n    // 2.6.0; see the design note).\n' > crates/k/notes.rs
+git_q add -A
+expect "provenance: \"after\" wrapped onto the next line is still checked" 1 ./scripts/provenance-check.sh
+printf '/// Added by B12 in\n/// 2.5.0, wrapped.\n' > crates/k/notes.rs
+git_q add -A
+expect "provenance: a valid wrapped \"in\" passes" 0 ./scripts/provenance-check.sh
+# A file whose first bytes hold a NUL is binary and is not read as text.
+printf '\211PNG\r\n\032\n\000\nAdded by B12 in 9.9.9.\n' > crates/k/image.png
+printf '/// fine\n' > crates/k/notes.rs
+git_q add -A
+expect "provenance: a binary file is not checked" 0 ./scripts/provenance-check.sh
+git_q rm -q --cached crates/k/image.png && rm crates/k/image.png
+# A tracked path is only ever a file name: Perl's two argument open would run
+# "touch pwned |" as a command.
+printf 'x\n' > "touch pwned |"
+git_q add -A
+expect "provenance: a path that looks like a command passes" 0 ./scripts/provenance-check.sh
+if [ -e pwned ]; then fail "provenance: a path that looks like a command is not run"; else
+    pass "provenance: a path that looks like a command is not run"; fi
+git_q rm -q --cached "touch pwned |" && rm "touch pwned |"
+# The bug B486 fixed: Cargo.toml still names the release being prepared, and
+# the comment names that same number as the one the item followed.
+set_version 2.4.0
+provenance "\"after\" the unshipped next release fails (B486)" 1 "Added by B273, after 2.4.0."
+set_version 2.5.0
+printf '/// fine\n' > crates/k/notes.rs
+printf 'Added by B12, after 9.0.0.\n' > UPGRADING.md
+printf 'Added by B12 in 9.0.0.\n' >> CHANGELOG.md
+git_q add -A
+expect "provenance: CHANGELOG.md and UPGRADING.md are not checked" 0 ./scripts/provenance-check.sh
+
+# ── semver-check.sh's baseline ───────────────────────────────────────────────
+
+# Only the choice of baseline; running cargo-semver-checks needs a build.
+dir="$WORK/semver"
+rm -rf "$dir" && mkdir -p "$dir/scripts" && cd "$dir"
+cp "$ROOT/scripts/semver-check.sh" scripts/
+git_q init -q -b main
+echo one > f && commit_all "first"
+echo two > f && commit_all "second"
+head=$(git rev-parse HEAD)
+parent=$(git rev-parse HEAD~1)
+baseline() { # baseline <name> <want> [<arg>...]
+    local name=$1 want=$2 got
+    shift 2
+    got=$(./scripts/semver-check.sh --print-baseline "$@" 2>/dev/null | tail -1)
+    if [ "$got" = "$want" ]; then pass "semver: $name"; else fail "semver: $name"; echo "     wanted $want, got $got"; fi
+}
+baseline "no argument and no tag compares against HEAD" "$head"
+baseline "an empty base (an event with none) falls back to HEAD~1" "$parent" ""
+baseline "an all zero base falls back to HEAD~1" "$parent" 0000000000000000000000000000000000000000
+git_q tag -a v1.0.0 -m "Trovato 1.0.0" "$parent"
+echo three > f && commit_all "third"
+baseline "the newest v* tag reachable from the base" v1.0.0 "$head"
+baseline "--baseline-rev is used as given" v0.9.9 --baseline-rev v0.9.9
+
+# ── image-version.sh ─────────────────────────────────────────────────────────
+
+# image <name> <ref> <want version> <want is_release>
+image() {
+    local name=$1 ref=$2 want="version=$3
+is_release=$4" got
+    local status=0
+    got=$(./scripts/image-version.sh "$ref" 2>&1) || status=$?
+    # The workflow pipes the script into $GITHUB_OUTPUT under pipefail, so a
+    # nonzero exit fails the publish even when the lines are right.
+    if [ "$status" -eq 0 ] && [ "$got" = "$want" ]; then pass "image: $name ($3)"; else
+        echo "     exit status: $status"
+        fail "image: $name"
+        echo "     wanted: $want" | tr '\n' ' '; echo
+        echo "     got:    $got" | tr '\n' ' '; echo
+    fi
+}
+commits() { for _ in $(seq "$1"); do echo "x" >> crates/k/lib.rs; commit_all "a change"; done; }
+
+# A repository with no release tag at all, heading for 0.106.0.
+dir="$WORK/img"
+rm -rf "$dir" && mkdir -p "$dir/scripts" "$dir/crates/k" && cd "$dir"
+cp "$ROOT/scripts/image-version.sh" scripts/
+git_q init -q -b main
+set_version 0.106.0
+echo "fn a() {}" > crates/k/lib.rs
+commit_all "first"
+commits 2
+image "no tag: a prerelease of the minor, commits since the root" refs/heads/main 0.106.0-nightly.3 false
+git_q tag -a v0.105.0 -m "Trovato 0.105.0"
+commits 4
+image "no tag of this minor: commits since the previous release" refs/heads/main 0.106.0-nightly.4 false
+git_q tag -a v0.106.0 -m "Trovato 0.106.0"
+image "the release tag push itself" refs/tags/v0.106.0 0.106.0 true
+image "tag v0.106.0, 0 commits since: a prerelease of the next patch" refs/heads/main 0.106.1-nightly.0 false
+commits 5
+image "tag v0.106.0, 5 commits since: below v0.106.1, not 0.106.5" refs/heads/main 0.106.1-nightly.5 false
+git_q tag -a v0.106.1 -m "Trovato 0.106.1"
+set_version 0.106.1
+commit_all "after the patch release"
+commits 1
+image "tag v0.106.1: a prerelease of 0.106.2" refs/heads/main 0.106.2-nightly.2 false
+image "the patch release tag push itself" refs/tags/v0.106.1 0.106.1 true
+set_version 0.107.0
+commit_all "the first change after the release raises the version"
+image "Cargo.toml raised to 0.107.0: a prerelease of 0.107.0" refs/heads/main 0.107.0-nightly.3 false
+git_q checkout -q -b other v0.106.0
+image "a tag not reachable from HEAD is not counted from" refs/heads/other 0.106.1-nightly.0 false
 
 echo
 if [ "$FAILS" -eq 0 ]; then

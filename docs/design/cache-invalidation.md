@@ -71,7 +71,10 @@ After a write commits, every server stops serving the value it replaced:
   its first successful poll, the other servers see it on their next one, and a
   restart, failover or failback clears every kind outright;
 - **within the cache's own time limit** while Redis stays unreachable from a
-  server (`CACHE_TTL`, and five minutes for users, items and categories).
+  server (`CACHE_TTL`, and five minutes for users, items and categories; for
+  content types and gather queries, whose entries never expire, the interval
+  of their periodic reload, `CACHE_TTL_CONTENT_TYPES` and
+  `CACHE_TTL_GATHER_QUERIES`).
 
 Each bound is timed from the write that made a cached value stale; a later
 write does not extend it. The bounds run from Redis answering: a Redis slower

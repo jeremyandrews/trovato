@@ -39,6 +39,7 @@ PLUGINS=(
   test_e2e_nocaps
   test_ai_background
   trovato_field_access_ref
+  trovato_field_kind_ref
   trovato_recovery_ref
   test_recovery_bystander
   test_queue_result
@@ -54,6 +55,7 @@ PLUGINS=(
   test_members
   test_menu_entries
   test_page_builder_components
+  test_view_output
   trovato_record_ref
   trovato_content_locking
   trovato_audit_log
@@ -73,6 +75,9 @@ PLUGINS=(
   test_timer
   trovato_groups
   trovato_mail_postmark
+  trovato_geo_nominatim
+  test_geo_caller
+  test_geo_provider
   test_mail_slot_faulty
 )
 

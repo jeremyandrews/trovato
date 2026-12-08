@@ -638,7 +638,7 @@ async fn words(
 /// with no password at all (`--no-password`); `Some` is checked by
 /// [`validate_password`]. Messages that name a value are in `admin`'s admin
 /// language.
-pub(crate) async fn new_account_problems(
+pub async fn new_account_problems(
     state: &AppState,
     admin: Option<&crate::models::User>,
     name: &str,
@@ -707,11 +707,7 @@ pub(crate) async fn new_account_problems(
 ///
 /// Access rules warn here rather than refuse: an administrator may knowingly
 /// create an account the public registration form would turn away.
-pub(crate) async fn access_rule_warning(
-    state: &AppState,
-    name: &str,
-    mail: &str,
-) -> Option<String> {
+pub async fn access_rule_warning(state: &AppState, name: &str, mail: &str) -> Option<String> {
     let blocked = crate::services::access_rule::blocked_types(
         state.db(),
         Some(name.trim()),

@@ -15,7 +15,7 @@ use crate::middleware::language::LanguageSet;
 use crate::assistant::AssistantRegistry;
 use crate::batch::BatchService;
 use crate::cache::CacheLayer;
-use crate::config::{CacheConfig, Config};
+use crate::config::Config;
 use crate::config_storage::{ConfigStorage, DirectConfigStorage};
 use crate::content::{ContentTypeRegistry, ItemService, RecordTypeRegistry};
 use crate::cron::CronService;
@@ -133,6 +133,9 @@ struct AppStateInner {
 
     /// Content type registry.
     content_types: Arc<ContentTypeRegistry>,
+
+    /// The field kinds the loaded plugins declare (B314), read once at boot.
+    field_kinds: crate::content::field_kinds::FieldKinds,
 
     /// Lightweight-record type registry (P11g / D-53, D-54). Empty when no
     /// plugin declares `[[record_types]]`.
@@ -273,6 +276,10 @@ struct AppStateInner {
     /// at runtime changes it.
     slots: crate::slots::SlotChoices,
 
+    /// The geocoding service behind the `geo` host interface and the
+    /// `geo.geocode` slot.
+    geo: Arc<services::geo::GeoService>,
+
     // --- Optional services (available when their plugins are enabled) ---
     /// Audit logging service.
     audit: Option<Arc<services::audit::AuditService>>,
@@ -361,8 +368,8 @@ impl AppState {
         // The `full_html` sanitizer keeps a form action on this origin.
         crate::content::set_site_origin(&config.site_url);
 
-        // Load cache configuration from environment
-        let cache_config = CacheConfig::from_env();
+        // The `CACHE_TTL*` settings, resolved with the rest of the configuration.
+        let cache_config = config.cache.clone();
 
         // Create PostgreSQL pool
         let db = db::create_pool(config)
@@ -453,8 +460,9 @@ impl AppState {
         )?;
         let files = Arc::new(FileService::new(db.clone(), file_storage));
 
-        let config_storage: Arc<dyn ConfigStorage> =
+        let direct_storage =
             Arc::new(DirectConfigStorage::new(db.clone()).with_files(files.clone()));
+        let config_storage: Arc<dyn ConfigStorage> = direct_storage.clone();
 
         // Create metrics first: every service that owns a cache counts its
         // hits and misses into this one registry, the one `/metrics` encodes.
@@ -693,6 +701,11 @@ impl AppState {
             tap_registry.clone(),
         ));
 
+        // The field kinds plugins declare, asked for once: enabling or
+        // disabling a plugin takes effect when the server restarts, so this
+        // is the set for the life of the server.
+        let field_kinds = crate::content::field_kinds::load(&tap_dispatcher).await;
+
         // Initialize the email service.
         //
         // Built here, before the first tap dispatch (`tap_install` below) and the
@@ -749,6 +762,36 @@ impl AppState {
                 config.mail.clone(),
             ))
         });
+
+        // The geocoding service (`geo.geocode` slot, `SLOT_GEO_GEOCODE`). The
+        // providers are the operator's choice, each with the minimum interval
+        // its manifest declared; the cache and the pace live in the service.
+        let geo_providers: Vec<services::geo::GeoProvider> = config
+            .slots
+            .providers(crate::slots::GEO_GEOCODE)
+            .iter()
+            .map(|p| services::geo::GeoProvider {
+                provider: p.clone(),
+                min_interval: match p {
+                    crate::slots::Provider::Plugin(name) => enabled_discovered
+                        .get(name)
+                        .and_then(|(info, _)| {
+                            info.slots.min_interval_ms.get(crate::slots::GEO_GEOCODE)
+                        })
+                        .map_or(std::time::Duration::ZERO, |ms| {
+                            std::time::Duration::from_millis(*ms)
+                        }),
+                    crate::slots::Provider::Builtin => std::time::Duration::ZERO,
+                },
+            })
+            .collect();
+        let geo = Arc::new(services::geo::GeoService::new(
+            db.clone(),
+            geo_providers,
+            tap_dispatcher.clone(),
+            slot_services.clone(),
+            config.geocode_cache_days,
+        ));
 
         use crate::tap::{RequestServices, RequestState, UserContext};
 
@@ -962,6 +1005,8 @@ impl AppState {
             cache_config.ttl_content_types,
             metrics.clone(),
         ));
+        content_types.set_field_kinds(field_kinds.clone());
+        direct_storage.set_field_kinds(field_kinds.clone());
         content_types
             .sync_from_plugins(&tap_dispatcher)
             .await
@@ -1258,6 +1303,7 @@ impl AppState {
         }
         items.set_page_builder_components(page_builder_components.clone());
         items.set_audit_trail(audit_trail.clone());
+        items.set_field_kinds(field_kinds.clone());
         // The viewers' group grants are cached in the shared tier (B298b).
         items.group_rules().set_cache(cache.clone());
 
@@ -1276,6 +1322,7 @@ impl AppState {
         // shared, weak cell.
         tap_services.set_gather_service(&gather);
         tap_services.set_group_service(&groups);
+        tap_services.set_geo_service(&geo);
 
         // Late-bind the item-access seam into the gather service (Story 3.4):
         // gather is constructed before ItemService, so it holds a OnceLock the
@@ -1556,11 +1603,12 @@ impl AppState {
 
         // Spawn background cache reload tasks for collection caches.
         // These periodically reload all entries from the database so that
-        // external changes (CLI config import, second server) become visible
-        // within the TTL window.
+        // external changes (CLI config import, second server whose generation
+        // bump this one missed) become visible within one reload interval. The
+        // caches themselves never expire their entries (B332, B349).
         {
             let ct = content_types.clone();
-            let interval = cache_config.ttl_content_types;
+            let interval = ct.reload_interval();
             tokio::spawn(async move {
                 let mut tick = tokio::time::interval(interval);
                 tick.tick().await; // skip immediate first tick
@@ -1580,7 +1628,7 @@ impl AppState {
             if let Err(e) = rules.reload().await {
                 warn!(error = %e, "failed to load group types");
             }
-            let interval = cache_config.ttl_content_types;
+            let interval = content_types.reload_interval();
             tokio::spawn(async move {
                 let mut tick = tokio::time::interval(interval);
                 tick.tick().await; // skip immediate first tick
@@ -1635,6 +1683,7 @@ impl AppState {
                 plugin_admin_nav,
                 assistant_scopes,
                 content_types,
+                field_kinds,
                 record_types,
                 items,
                 groups,
@@ -1671,6 +1720,7 @@ impl AppState {
                 email,
                 smtp_summary: config.smtp_summary(),
                 slots: config.slots.clone(),
+                geo,
                 audit,
                 content_lock,
                 image_styles,
@@ -1735,6 +1785,13 @@ impl AppState {
         // The stored text formats, which every render reads synchronously.
         if let Err(e) = crate::content::text_format::reload(state.db()).await {
             warn!(error = %e, "failed to load text formats; using the built-in definitions");
+        }
+
+        // The stored lens configurations (`display::store`), which every item
+        // page reads synchronously. A failure leaves every type on its
+        // generated default.
+        if let Err(e) = crate::display::store::reload(state.db()).await {
+            warn!(error = %e, "failed to load lens configurations; every type draws its default");
         }
 
         // Cache generations (`cache::generation`): writes from here bump, and
@@ -1825,6 +1882,12 @@ impl AppState {
             CacheKind::TextFormats => {
                 if let Err(e) = crate::content::text_format::reload(self.db()).await {
                     warn!(error = %e, "failed to reload text formats after a bump");
+                    return false;
+                }
+            }
+            CacheKind::Lenses => {
+                if let Err(e) = crate::display::store::reload(self.db()).await {
+                    warn!(error = %e, "failed to reload lens configurations after a bump");
                     return false;
                 }
             }
@@ -2002,6 +2065,11 @@ impl AppState {
     /// Get the content type registry.
     pub fn content_types(&self) -> &Arc<ContentTypeRegistry> {
         &self.inner.content_types
+    }
+
+    /// The field kinds the loaded plugins declare.
+    pub fn field_kinds(&self) -> &crate::content::field_kinds::FieldKinds {
+        &self.inner.field_kinds
     }
 
     /// Bring the item field indexes in line with what is marked, in the
@@ -2216,6 +2284,11 @@ impl AppState {
     /// The operator's provider choice for every slot.
     pub fn slots(&self) -> &crate::slots::SlotChoices {
         &self.inner.slots
+    }
+
+    /// The geocoding service (`geo.geocode` slot).
+    pub fn geo(&self) -> &Arc<services::geo::GeoService> {
+        &self.inner.geo
     }
 
     /// The SMTP configuration the email service was built from, without the

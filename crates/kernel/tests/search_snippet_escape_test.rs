@@ -78,12 +78,12 @@ async fn rendered_snippet(query: &str) -> String {
 
     // The page writes its results once (B160): exactly one snippet, which also
     // proves the unique term matched a single item.
-    let open = "<div class=\"result-snippet\">";
+    let open = "<p class=\"lens__excerpt\">";
     let snippets: Vec<&str> = html
         .match_indices(open)
         .map(|(i, _)| {
             let start = i + open.len();
-            let end = start + html[start..].find("</div>").expect("snippet closes");
+            let end = start + html[start..].find("</p>").expect("snippet closes");
             html[start..end].trim()
         })
         .collect();

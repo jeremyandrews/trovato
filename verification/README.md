@@ -56,29 +56,55 @@ to the rule by `crates/kernel/tests/access_agreement_test.rs`.
    gives: the bypass, the stage step, group rules on a governed item (unreadable
    group facts included), and the published fast path. On an item none of those
    decide, the answer is the plugin's Deny.
-5. **Private groups** (`private_groups`). For a view of an item that is content
-   in at least one group whose type governs `view`, by a viewer who is not the
-   administrator, not the background principal and does not hold `bypass group
-   access`: the answer is an allow only through group rules, and every group
-   that allows it is one where the viewer is an active member or whose type is
-   not private. Its two limits are part of the theorem: a group whose type does
-   not govern `view` hides nothing (the answer is what it would be with no
-   groups at all), and the administrator, the background principal and `bypass
-   group access` skip group rules (likewise). Its corollary
-   (`private_group_content_hidden`): when every governing group holding an item
-   is private, an outsider, a pending member and an invited member never see
-   it. The theorem is about content, an item that is not itself a group. An
-   item that is itself a group is decided by its own type's rules alone
-   (`group_item_ignores_enclosing_groups`): the groups it is listed in change
-   nothing, so a private group does not hide a group item listed in it when the
-   item's own type does not govern `view`
-   (`private_group_does_not_hide_a_group_item` gives such a case).
+5. **Private groups** (`private_groups`). One principle runs through group
+   rules: an exemption from them drops a group's Deny but never its Allow, and
+   a private group an item is listed in hides it from its outsiders unless
+   another group it is in allows them, whether or not the item is itself a
+   group (B480). For a view of an item listed in
+   at least one group whose type governs `view`, by a viewer who is not the
+   administrator, not the background principal and does not hold `bypass
+   group access`: the answer is an allow only when group rules allow it
+   through a governing group the item is in, where the viewer is an active
+   member or whose type is not private, or when the item is itself a group
+   the viewer is an active member of (whose enclosing groups' Deny does not
+   reach them). The theorem also states its limits: for an item that is not
+   a group, a group whose type does not govern `view` hides nothing; the
+   administrator and the background principal skip group rules (the answer is
+   what it would be with no groups at all); and `bypass group access` gives
+   the answer without groups unless a group allows. Its corollary
+   (`private_group_content_hidden`): when every governing group holding an
+   item is private, an outsider, a pending member and an invited member of
+   each never see it, unless the item is a group they are an active member
+   of. `private_group_hides_a_group_item` gives a club in a private team,
+   hidden from the team's outsiders though the club's own type governs
+   nothing, and `bypass_sees_through_a_private_group` shows that the same
+   club is shown to an outsider who holds `bypass group access`: the
+   permission drops the team's Deny. `bypass_never_denies`: whatever the
+   facts, holding `bypass group access` never gives `GroupDeny`. (The kernel
+   refuses to save a group type that lists another group type as content, so
+   a group listed in a group arises only from a write past that check; the
+   rule hides it all the same.)
 6. **More grants never take access away** (`more_grants_never_deny`). A viewer
-   with more site permissions, more site roles or more individual group roles
-   is allowed whatever they were allowed before, with one exception, proven
-   exactly: gaining `bypass group access` skips group rules, so an item that
-   only a group allowed may then be denied. `bypass_group_access_can_deny` shows
-   the exception happens.
+   with more site permissions (`bypass group access` among them), more site
+   roles or more individual group roles is allowed whatever they were allowed
+   before, with no exception. A membership raised to active is not one of
+   these grants: an active member holds the insider roles and not the
+   outsider ones (beyond the anonymous floor of theorem 7), and a type
+   configures the two independently, so `active_membership_can_deny` gives a
+   page an outsider sees, through a role mapped from `authenticated user`,
+   and an active member does not.
+7. **Nobody sees less than the anonymous visitor** (B485a). In a type that is
+   not private, what its outsider roles mapped from `anonymous user` grant is
+   a floor every viewer holds (`anonymous_floor_has`). `role_floor`: whatever
+   group permission a viewer who is not signed in holds in a type as a non
+   member, every viewer holds there whatever their standing. (A viewer who is
+   not signed in holds the site role `anonymous user` and no other, whatever
+   roles their facts list: `holds_site_role`.) `group_floor`: where group rules
+   allow the anonymous visitor, a member of nothing, an operation on an item,
+   they never deny it to the viewer of the same facts, signed in or not and
+   whatever their standing in each group (not a member, pending, invited or
+   active). A private type has no floor, so `private_groups` and its
+   corollaries hold unchanged.
 
 Determinism and totality need no theorem: the model is a total Lean function
 with nothing partial in it.
@@ -102,8 +128,9 @@ Rust by testing, which shows agreement on the cases tried, not on every input:
   running the same `decide_item_access` the theorems are about.
 - `crates/kernel/tests/access_lean_differential_test.rs` generates facts with
   `proptest` (biased so private groups, Internal stages, a plugin Deny and
-  unpublished items each appear in at least a quarter of cases, and every step
-  decides some), streams them to `trovato_spec`, and compares each answer with
+  unpublished items each appear in at least a quarter of cases, the anonymous
+  floor is reached in at least a fifth and decides a scope check the decision
+  reads in about one case in sixteen, and every step decides some), streams them to `trovato_spec`, and compares each answer with
   the Rust function's. It also replays `crates/kernel/tests/fixtures/access_cases.json`.
 - Generated facts draw on small fixed pools (operations, item types,
   permissions, three user ids, at most three groups and three plugins), chosen
@@ -132,8 +159,26 @@ TROVATO_SPEC_BIN=$PWD/verification/.lake/build/bin/trovato_spec PROPTEST_CASES=2
 ```
 
 Without `TROVATO_SPEC_BIN` the differential test skips itself, so `cargo test`
-passes on a machine without Lean. CI's `Lean` workflow runs all of the above on
-every pull request and on `main` with 20,000 cases, and nightly with a million.
+passes on a machine without Lean.
+
+## Where it runs
+
+The job is defined once, in `.github/workflows/lean.yml`: the build, a grep for
+`sorry`, `admit` and `native_decide`, the axiom check and the differential
+test. The "CI" workflow calls it as its `Lean` job (the check reads
+`Lean / Lean proofs and differential test`), with 20,000 cases, on every pull
+request and every push to `main` that CI runs on. A red Lean job turns that CI
+run red like any other job: a proof no longer builds, a proof uses `sorry` or
+an axiom beyond Lean's standard three, or the Rust rule and the model disagree
+on some generated facts. The next section says what to do about each.
+
+`lean.yml` also runs on its own every night with a million cases, outside CI,
+so the nightly does not rerun the rest of CI. Read the failed step first. If the differential
+test reports a disagreement, the larger sample may have reached a case the CI
+run missed. Use the printed facts to reproduce it. For an installer, build or
+timeout failure, start with that step's log. Run it by hand with
+`gh workflow run lean.yml --ref <branch>` (add `-f cases=<n>` for another
+case count).
 
 ## When something fails
 

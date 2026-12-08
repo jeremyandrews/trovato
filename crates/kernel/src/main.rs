@@ -2,86 +2,30 @@
 //!
 //! HTTP server, plugin runtime, and core services.
 
-// Many models, services, and types expose APIs that are used by plugins, tests,
-// or routes not yet wired into the binary. Suppress dead_code and unused re-exports
-// for the binary target; the lib target (lib.rs) maintains stricter checking.
-#![allow(dead_code, unused_imports)]
-
-mod access;
-mod assistant;
-mod audit;
-mod batch;
-mod cache;
-mod circuit_breaker;
-mod client_addr;
-mod config;
-mod config_storage;
-mod content;
-mod cron;
-mod db;
-mod edge_cache;
-mod error;
-mod external_identity;
-mod file;
-mod form;
-mod gather;
-mod generate;
-mod group;
-mod host;
-mod i18n;
-mod import;
-mod lockout;
-mod menu;
-mod metrics;
-mod middleware;
-mod migrate;
-mod migration_rule;
-mod models;
-mod net_policy;
-mod pagination;
 mod password_prompt;
-mod permissions;
-mod plugin;
-mod plugin_http_allow;
-mod recovery;
-mod redis_conn;
-mod routes;
-mod search;
-mod services;
-mod session;
-mod settings_schema;
-mod slots;
-mod stage;
-mod state;
-mod system_log;
-mod tap;
-mod telemetry;
-mod tenant_scope;
-mod theme;
-mod timer;
-mod tools;
-mod update_status;
+
+use trovato_kernel::{
+    cache, config_storage, content, db, form, generate, i18n, import, metrics, migrate, models,
+    plugin, routes, services, session, system_log, tap, telemetry, tenant_scope,
+};
 
 use std::net::SocketAddr;
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use axum::Router;
-use axum::extract::State;
-use axum::http::{HeaderValue, Method, StatusCode, Uri};
-use axum::response::{IntoResponse, Response};
+use axum::http::{HeaderValue, Method};
 use clap::{Parser, Subcommand};
 use tower_http::cors::CorsLayer;
-use tower_sessions::Session;
 use tower_sessions::cookie::SameSite;
 use tracing::{info, warn};
-use tracing_subscriber::{Layer as _, layer::SubscriberExt, util::SubscriberInitExt};
+use tracing_subscriber::util::SubscriberInitExt;
 use uuid::Uuid;
 
-use crate::cache::generation::CacheKind;
-use crate::config::Config;
-use crate::routes::health::WaitingServer;
-use crate::state::AppState;
+use trovato_kernel::cache::generation::CacheKind;
+use trovato_kernel::config::Config;
+use trovato_kernel::routes::health::WaitingServer;
+use trovato_kernel::state::AppState;
 
 #[derive(Parser)]
 // `version` reads CARGO_PKG_VERSION, which is the one project version from the
@@ -112,7 +56,9 @@ enum Commands {
         /// The first administrator's username.
         #[arg(long, value_name = "NAME")]
         admin_user: Option<String>,
-        /// The first administrator's email address.
+        /// The first administrator's email address. Optional: without one
+        /// the administrator gets no mail and cannot reset its password by
+        /// email.
         #[arg(long, value_name = "MAIL")]
         admin_mail: Option<String>,
         /// Read the administrator's password from stdin (min 12 characters).
@@ -172,6 +118,11 @@ enum Commands {
     Item {
         #[command(subcommand)]
         action: ItemAction,
+    },
+    /// Read a Drupal 10 or 11 site and write what Trovato can load.
+    Drupal {
+        #[command(subcommand)]
+        action: DrupalAction,
     },
     /// Review, publish and discard stage content (B429): see what publishing a
     /// stage will change, then publish exactly that.
@@ -265,6 +216,26 @@ enum Commands {
         #[command(subcommand)]
         action: BlogAction,
     },
+    /// Document commands: no database, Redis or config needed.
+    Doc {
+        #[command(subcommand)]
+        action: DocAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum DocAction {
+    /// Convert a DOCX, ODT, HTML or text file to Markdown on stdout.
+    Convert {
+        /// The document to convert.
+        file: std::path::PathBuf,
+        /// Write the extracted images into this directory.
+        #[arg(long)]
+        images_dir: Option<std::path::PathBuf>,
+        /// Print the quality report as JSON on stderr.
+        #[arg(long)]
+        report: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -312,21 +283,25 @@ async fn run_files_command(action: FilesAction) -> Result<()> {
     let config = Config::from_env().context("failed to load configuration")?;
     match action {
         FilesAction::MigrateToS3 { from, parallel } => {
-            if !matches!(config.file_storage, crate::file::StorageConfig::S3(_)) {
+            if !matches!(
+                config.file_storage,
+                trovato_kernel::file::StorageConfig::S3(_)
+            ) {
                 anyhow::bail!(
                     "the destination is the S3 bucket: set FILE_STORAGE=s3 and S3_BUCKET \
                      (and S3_REGION, or S3_ENDPOINT for a non-AWS store) first"
                 );
             }
             let from = from.unwrap_or_else(|| config.uploads_dir.clone());
-            let dest = crate::file::build_storage(
+            let dest = trovato_kernel::file::build_storage(
                 &config.file_storage,
                 &config.uploads_dir,
                 &config.files_url,
             )?;
             dest.check_usable().await?;
             let report =
-                crate::file::migrate::copy_dir_to_storage(&from, dest.clone(), parallel).await?;
+                trovato_kernel::file::migrate::copy_dir_to_storage(&from, dest.clone(), parallel)
+                    .await?;
             for (key, reason) in &report.failed {
                 eprintln!("failed: {key}: {reason}");
             }
@@ -531,6 +506,32 @@ enum UserAction {
 }
 
 #[derive(Subcommand)]
+enum DrupalAction {
+    /// Extract the structure of a Drupal site (content types, fields,
+    /// vocabularies, roles and text formats) into config files that
+    /// `trovato config import <out>/config` accepts, and write `report.json`
+    /// and `report.md` listing everything that was not mapped.
+    ///
+    /// The Drupal database is only read: every session is read only and no
+    /// write statement is issued. DATABASE_URL is never touched. The same
+    /// source and site key always write the same files, so a rerun changes
+    /// nothing.
+    Extract {
+        /// PostgreSQL URL of the Drupal database. It may carry a password, so
+        /// prefer a read only database role.
+        #[arg(long, value_name = "URL")]
+        source: String,
+        /// Directory to write into (`config/`, `report.json`, `report.md`).
+        #[arg(long, value_name = "DIR")]
+        out: std::path::PathBuf,
+        /// Names the id space: the same key gives the same ids on every run.
+        /// Defaults to the source database name.
+        #[arg(long, value_name = "KEY")]
+        site_key: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
 enum StageAction {
     /// List the stages, with whether each has changes to publish.
     List,
@@ -606,6 +607,18 @@ enum ItemAction {
         /// The revision's id.
         revision: Uuid,
     },
+    /// Delete one or more items with everything that goes with each: its
+    /// revisions, comments, URL aliases, menu links, file references and
+    /// search index entry, firing `tap_item_delete`. The same delete the
+    /// admin delete button makes (`ItemService::delete`), run as an
+    /// administrator like `revision-delete`. Prints one line per id and exits
+    /// nonzero if any id was not found or failed; the others are still
+    /// deleted. No confirmation prompt.
+    Delete {
+        /// The ids of the items to delete.
+        #[arg(required = true, value_name = "ID")]
+        ids: Vec<Uuid>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -647,6 +660,11 @@ async fn main() -> Result<()> {
     // Initialize tracing. The site log's rows wait in a channel until the
     // server has a database pool to write them to.
     let cli = Cli::parse();
+    // `trovato doc` reads one file and needs no database, Redis, config or
+    // logging, so it runs before any of them is set up.
+    if let Some(Commands::Doc { action }) = &cli.command {
+        std::process::exit(run_doc_command(action));
+    }
     // `trovato stage` prints reviews and outcomes (`--json` among them) on
     // stdout for a script to read, so its log lines go to stderr. Every
     // other command logs where it always has.
@@ -681,6 +699,7 @@ async fn main() -> Result<()> {
         Some(Commands::Search { action }) => run_search_command(action).await,
         Some(Commands::Item { action }) => run_item_command(action).await,
         Some(Commands::Stage { action }) => run_stage_command(action).await,
+        Some(Commands::Drupal { action }) => run_drupal_command(action).await,
         Some(Commands::Import {
             file,
             dry_run,
@@ -713,6 +732,9 @@ async fn main() -> Result<()> {
             };
             run_generate_command(options, &admin_password).await
         }
+        // Handled before this match, with no logging or services; kept so the
+        // match stays exhaustive.
+        Some(Commands::Doc { action }) => std::process::exit(run_doc_command(&action)),
         Some(Commands::Files { action }) => run_files_command(action).await,
         Some(Commands::Blog { action }) => run_blog_command(action).await,
     };
@@ -771,7 +793,7 @@ async fn run_generate_command(
     );
     // Bulk rows written straight to the database: the static search index is
     // rebuilt in full by the next cron run rather than item by item.
-    crate::cron::request_search_index_rebuild(state.db()).await;
+    trovato_kernel::cron::request_search_index_rebuild(state.db()).await;
     println!("{}", bump_from_cli(&config, &CacheKind::ALL).await);
     Ok(())
 }
@@ -868,9 +890,12 @@ async fn run_server(log_receiver: system_log::SystemLogReceiver) -> Result<()> {
     // `file::startup_check`: a directory must pass in full; a remote store
     // that cannot be reached is logged and the server starts, so a pod
     // restarted during its outage does not crash loop).
-    let file_store =
-        crate::file::build_storage(&config.file_storage, &config.uploads_dir, &config.files_url)?;
-    crate::file::startup_check(file_store.as_ref()).await?;
+    let file_store = trovato_kernel::file::build_storage(
+        &config.file_storage,
+        &config.uploads_dir,
+        &config.files_url,
+    )?;
+    trovato_kernel::file::startup_check(file_store.as_ref()).await?;
 
     // With migrations as their own step, wait (alive, not ready) until the
     // schema this binary needs is there, rather than exit and crash loop.
@@ -947,7 +972,8 @@ async fn run_server(log_receiver: system_log::SystemLogReceiver) -> Result<()> {
         let search = state.search().clone();
         let token = shutdown_token.clone();
         tokio::spawn(async move {
-            let mut interval = tokio::time::interval(crate::search::analytics::FLUSH_INTERVAL);
+            let mut interval =
+                tokio::time::interval(trovato_kernel::search::analytics::FLUSH_INTERVAL);
             loop {
                 tokio::select! {
                     _ = interval.tick() => {
@@ -1048,12 +1074,12 @@ async fn run_server(log_receiver: system_log::SystemLogReceiver) -> Result<()> {
     let import_worker = {
         let state = state.clone();
         let token = workers_token.clone();
-        tokio::spawn(async move { crate::import::job::run_worker(state, token).await })
+        tokio::spawn(async move { trovato_kernel::import::job::run_worker(state, token).await })
     };
 
     // The edge cache purge drain (B303): turns pending tags into one
     // `tap_cache_purge` dispatch a second, for as long as the process runs.
-    crate::edge_cache::spawn_drain(state.clone());
+    trovato_kernel::edge_cache::spawn_drain(state.clone());
 
     // Create session layer
     let same_site = match config.cookie_same_site.as_str() {
@@ -1168,19 +1194,19 @@ async fn run_server(log_receiver: system_log::SystemLogReceiver) -> Result<()> {
         // rate_limit(per-user) → install_check → negotiate_language → redirect → routes
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
-            crate::middleware::check_redirect,
+            trovato_kernel::middleware::check_redirect,
         ))
         // Who is acting and from where, for the audit rows the write services
         // record. Inside the session and API token layers, which it reads.
         .layer(axum::middleware::from_fn(
-            crate::middleware::scope_audit_actor,
+            trovato_kernel::middleware::scope_audit_actor,
         ))
         // FR-7b: maintain the per-user session index. Inside the session layer
         // so it can read the session the handler just wrote (a login, or a
         // cycle_id), which is exactly what it needs to observe.
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
-            crate::middleware::track_session,
+            trovato_kernel::middleware::track_session,
         ))
         // The required-action gate (B351): inside language negotiation, so it
         // judges the path with any language prefix stripped (`/it/user/password`
@@ -1189,43 +1215,43 @@ async fn run_server(log_receiver: system_log::SystemLogReceiver) -> Result<()> {
         // token request without a signed-in cookie gets, which carries no
         // flag; otherwise the cookie session, flags and all).
         .layer(axum::middleware::from_fn(
-            crate::middleware::enforce_required_actions,
+            trovato_kernel::middleware::enforce_required_actions,
         ))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
-            crate::middleware::negotiate_language,
+            trovato_kernel::middleware::negotiate_language,
         ))
         // Maintenance mode: a 503 for everyone but a holder of the bypass
         // permission. After the installation check, inside the session layer.
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
-            crate::middleware::check_maintenance,
+            trovato_kernel::middleware::check_maintenance,
         ))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
-            crate::middleware::check_installation,
+            trovato_kernel::middleware::check_installation,
         ))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
-            crate::middleware::check_authenticated_rate_limit,
+            trovato_kernel::middleware::check_authenticated_rate_limit,
         ))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
-            crate::middleware::authenticate_api_token,
+            trovato_kernel::middleware::authenticate_api_token,
         ))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
-            crate::middleware::authenticate_bearer_token,
+            trovato_kernel::middleware::authenticate_bearer_token,
         ))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
-            crate::middleware::check_rate_limit,
+            trovato_kernel::middleware::check_rate_limit,
         ))
         // Resolve the trusted-proxy-gated client IP once (RATE-1), outer to the
         // rate-limit checks and all handlers so they share one vetted value.
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
-            crate::middleware::resolve_client_ip,
+            trovato_kernel::middleware::resolve_client_ip,
         ))
         // One error page (B84): every marked error, and every bare plain-text
         // one, rendered as the themed error page for a browser and as the
@@ -1234,12 +1260,12 @@ async fn run_server(log_receiver: system_log::SystemLogReceiver) -> Result<()> {
         // authentication refusal is rendered the same way.
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
-            crate::middleware::render_error_pages,
+            trovato_kernel::middleware::render_error_pages,
         ))
         // The theme each render uses: the admin theme for `/admin`, the
         // default otherwise (B108). Outside the error-page layer, so an error
         // page is drawn in the request's theme too.
-        .layer(axum::middleware::from_fn(crate::middleware::scope_theme))
+        .layer(axum::middleware::from_fn(trovato_kernel::middleware::scope_theme))
         .layer(session_layer)
         // Which blog this request is for: a no-op in `Default` mode (the only
         // mode an install that never sets `TENANT_RESOLUTION_METHOD` ever
@@ -1249,27 +1275,27 @@ async fn run_server(log_receiver: system_log::SystemLogReceiver) -> Result<()> {
         // credential, and never draws the network's themed pages.
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
-            crate::middleware::resolve_tenant,
+            trovato_kernel::middleware::resolve_tenant,
         ))
         // Edge caching headers (B303): outside the session layer, so it sees
         // the session layer's `Set-Cookie`, and inside the security headers
         // layer below.
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
-            crate::middleware::set_cache_headers,
+            trovato_kernel::middleware::set_cache_headers,
         ))
         .layer(cors)
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
-            crate::middleware::inject_security_headers,
+            trovato_kernel::middleware::inject_security_headers,
         ))
         // Request timing, outside every other layer so `Server-Timing` measures
         // the whole request rather than a part of it.
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
-            crate::middleware::track_request_timing,
+            trovato_kernel::middleware::track_request_timing,
         ))
-        .layer(crate::telemetry::trace_layer())
+        .layer(trovato_kernel::telemetry::trace_layer())
         .with_state(state.clone());
 
     // The front page: `/` served as the configured path, rewritten before
@@ -1626,8 +1652,7 @@ async fn run_install_command(args: InstallArgs) -> Result<()> {
 
     let admin_user = flag_or_env(args.admin_user, "TROVATO_INSTALL_ADMIN_USER")
         .context("--admin-user (or TROVATO_INSTALL_ADMIN_USER) is required")?;
-    let admin_mail = flag_or_env(args.admin_mail, "TROVATO_INSTALL_ADMIN_MAIL")
-        .context("--admin-mail (or TROVATO_INSTALL_ADMIN_MAIL) is required")?;
+    let admin_mail = flag_or_env(args.admin_mail, "TROVATO_INSTALL_ADMIN_MAIL").unwrap_or_default();
     let site_name = flag_or_env(args.site_name, "TROVATO_INSTALL_SITE_NAME")
         .context("--site-name (or TROVATO_INSTALL_SITE_NAME) is required")?;
     let site_mail = flag_or_env(args.site_mail, "TROVATO_INSTALL_SITE_MAIL");
@@ -1648,7 +1673,14 @@ async fn run_install_command(args: InstallArgs) -> Result<()> {
         match services::install::create_admin(&state, &admin_user, &admin_mail, password, "cli")
             .await
         {
-            Ok(user) => println!("Created administrator '{}' ({}).", user.name, user.id),
+            Ok(user) => {
+                println!("Created administrator '{}' ({}).", user.name, user.id);
+                if user.mail.is_empty() {
+                    println!(
+                        "The administrator has no email address, and so no password reset by email."
+                    );
+                }
+            }
             Err(services::install::CreateAdminError::Username(msg)) => anyhow::bail!("{msg}"),
             Err(services::install::CreateAdminError::Email(msg)) => anyhow::bail!("{msg}"),
             Err(services::install::CreateAdminError::Password(msg)) => anyhow::bail!("{msg}"),
@@ -1742,15 +1774,32 @@ async fn run_config_command(action: ConfigAction) -> Result<()> {
     prepare_schema_for_cli(&pool, &config).await?;
 
     // `file` config entities carry bytes, which go to the site's file storage.
-    let files = std::sync::Arc::new(crate::file::FileService::new(
+    let files = std::sync::Arc::new(trovato_kernel::file::FileService::new(
         pool.clone(),
-        crate::file::build_storage(&config.file_storage, &config.uploads_dir, &config.files_url)?,
+        trovato_kernel::file::build_storage(
+            &config.file_storage,
+            &config.uploads_dir,
+            &config.files_url,
+        )?,
     ));
     // Plugin config tables are named in the manifests on disk.
     let plugins = config_storage::PluginConfigSet::discover(&config.plugins_dirs).await;
     let storage = config_storage::DirectConfigStorage::new(pool.clone())
         .with_files(files)
         .with_plugins(plugins);
+    // The field kinds the enabled plugins declare, so an import can check the
+    // values of a plugin kind (nothing is loaded when no enabled plugin
+    // declares one). An export reads no values through them, so it loads none.
+    if matches!(action, ConfigAction::Import { .. }) {
+        let enabled: std::collections::HashSet<String> = plugin::status::get_enabled_names(&pool)
+            .await
+            .context("failed to read the enabled plugins")?
+            .into_iter()
+            .collect();
+        storage.set_field_kinds(
+            content::field_kinds::load_for_cli(&config.plugins_dirs, &enabled).await,
+        );
+    }
 
     match action {
         ConfigAction::Export { dir, clean } => {
@@ -1769,7 +1818,7 @@ async fn run_config_command(action: ConfigAction) -> Result<()> {
                 println!("{}", bump_from_cli(&config, &CacheKind::ALL).await);
                 // Imported content, aliases and search settings bypass the item
                 // service, so the static search index is rebuilt in full.
-                crate::cron::request_search_index_rebuild(&pool).await;
+                trovato_kernel::cron::request_search_index_rebuild(&pool).await;
                 if result.counts.contains_key("plugin_status") {
                     println!("{CLI_PLUGIN_RESTART_NOTE}");
                 }
@@ -2239,8 +2288,11 @@ async fn import_through_server(
         read = std::fs::read(file).with_context(|| format!("cannot open {name}"))?;
         read.as_slice()
     };
-    let storage =
-        crate::file::build_storage(&config.file_storage, &config.uploads_dir, &config.files_url)?;
+    let storage = trovato_kernel::file::build_storage(
+        &config.file_storage,
+        &config.uploads_dir,
+        &config.files_url,
+    )?;
     let tenant = tenant.unwrap_or(models::tenant::DEFAULT_TENANT_ID);
     let id = job::enqueue(pool, storage.as_ref(), tenant, name, data, dry_run).await?;
     println!("Handed to the running server as import job {id}; waiting for it.");
@@ -2264,7 +2316,7 @@ async fn import_through_server(
 /// yet; a claimed one carries on in the server, and the command says so.
 async fn wait_for_import_job(
     pool: &sqlx::PgPool,
-    storage: &dyn crate::file::FileStorage,
+    storage: &dyn trovato_kernel::file::FileStorage,
     id: Uuid,
 ) -> Result<Option<import::ImportReport>> {
     use import::job::{self, JobState};
@@ -2412,15 +2464,86 @@ async fn run_item_command(action: ItemAction) -> Result<()> {
                 }
             }
         }
+        ItemAction::Delete { ids } => {
+            // The same operator bypass as `revision-delete` above.
+            let operator = tap::UserContext::administrator(Uuid::nil(), Vec::new());
+            let mut failed = 0usize;
+            let mut deleted = 0usize;
+            for id in &ids {
+                match delete_item_in_its_blog(&state, *id, &operator).await {
+                    Ok(true) => {
+                        deleted += 1;
+                        let id_text = id.to_string();
+                        system_log::record_info(
+                            state.db(),
+                            "content",
+                            "item deleted from the CLI",
+                            &[("item_id", &id_text), ("source", "cli")],
+                        )
+                        .await;
+                        println!("Item '{id}' deleted.");
+                    }
+                    Ok(false) => {
+                        eprintln!("Item '{id}' not found.");
+                        failed += 1;
+                    }
+                    Err(e) => {
+                        eprintln!("Item '{id}' not deleted: {e:#}");
+                        failed += 1;
+                    }
+                }
+            }
+            if deleted > 0 {
+                // The deletes left their cache invalidations to this process:
+                // the generation bumps are sent in the background and the
+                // edge cache purge waits for a drain, and both would be lost
+                // when the command exits. Send them now and wait for both.
+                println!(
+                    "{}",
+                    bump_from_cli(&config, &[CacheKind::Items, CacheKind::Menus]).await
+                );
+                if trovato_kernel::edge_cache::drain_now(&state).await
+                    == trovato_kernel::edge_cache::DrainOutcome::Failed
+                {
+                    eprintln!(
+                        "A purge plugin could not take the edge cache purge; a CDN may serve \
+                         the deleted items until their pages expire."
+                    );
+                }
+            }
+            if failed > 0 {
+                anyhow::bail!("{failed} of {} item(s) not deleted.", ids.len());
+            }
+        }
     }
 
     Ok(())
 }
 
+/// Delete item `id` through `ItemService::delete` inside the scope of the
+/// blog the item belongs to, as a request on that blog's own host would: the
+/// menu links and aliases the delete takes with it are then that blog's
+/// only, never another blog's link at the same path. `Ok(false)` when there
+/// is no such item.
+async fn delete_item_in_its_blog(
+    state: &AppState,
+    id: Uuid,
+    operator: &tap::UserContext,
+) -> Result<bool> {
+    let Some((_, tenant)) = models::Item::find_by_id_with_tenant(state.db(), id).await? else {
+        return Ok(false);
+    };
+    let scope = tenant_scope::Scope {
+        tenant,
+        network_host: tenant == models::tenant::DEFAULT_TENANT_ID,
+    };
+    tenant_scope::scope(scope, state.items().delete(id, operator)).await
+}
+
 /// Run a `trovato stage` command through `StageService`, as the operator
 /// (the administrator bypass every CLI command runs with).
 async fn run_stage_command(action: StageAction) -> Result<()> {
-    use crate::stage::review::{StaleReview, render_text, resolution_from};
+    use trovato_kernel::stage::review::{StaleReview, render_text, resolution_from};
     let config = Config::from_env().context("failed to load configuration")?;
     let state = AppState::new(&config)
         .await
@@ -2535,7 +2658,7 @@ async fn run_stage_command(action: StageAction) -> Result<()> {
             let stage_id = match stages.find_stage(&stage).await? {
                 Some(found) => found.id,
                 None => Uuid::parse_str(&stage).map_err(|_| {
-                    crate::stage::review::StageRequestError::NotFound(format!(
+                    trovato_kernel::stage::review::StageRequestError::NotFound(format!(
                         "no stage '{stage}' (a deleted stage's records are read by its UUID)"
                     ))
                 })?,
@@ -2590,14 +2713,14 @@ async fn find_user_and_role(
 const CLI_PLUGIN_RESTART_NOTE: &str = "Plugin enable and disable take effect when the servers restart (all of them, if more than one).";
 
 /// Run a `trovato queue-runner` command: the cron report's save path
-/// ([`crate::cron::save_queue_runner_config`]), and the same site log entry.
+/// ([`trovato_kernel::cron::save_queue_runner_config`]), and the same site log entry.
 async fn run_queue_runner_command(action: QueueRunnerAction) -> Result<()> {
     let config = Config::from_env().context("failed to load configuration")?;
     let pool = db::create_pool(&config)
         .await
         .context("failed to create database pool")?;
-    let mut setting = crate::cron::load_queue_runner_config(&pool).await;
-    let describe = |s: &crate::cron::QueueRunnerConfig| {
+    let mut setting = trovato_kernel::cron::load_queue_runner_config(&pool).await;
+    let describe = |s: &trovato_kernel::cron::QueueRunnerConfig| {
         if s.enabled {
             format!("on, every {} seconds", s.poll_interval_secs)
         } else {
@@ -2620,7 +2743,7 @@ async fn run_queue_runner_command(action: QueueRunnerAction) -> Result<()> {
         }
         QueueRunnerAction::Disable => setting.enabled = false,
     }
-    crate::cron::save_queue_runner_config(&pool, &setting).await?;
+    trovato_kernel::cron::save_queue_runner_config(&pool, &setting).await?;
     let enabled = setting.enabled.to_string();
     let secs = setting.poll_interval_secs.to_string();
     system_log::record_info(
@@ -2649,7 +2772,7 @@ async fn run_queue_runner_command(action: QueueRunnerAction) -> Result<()> {
 /// Run a `trovato mail` command, through the kernel's own write functions
 /// (`services::mail_worker`), each change written to the site log.
 async fn run_mail_command(action: MailAction) -> Result<()> {
-    use crate::services::mail_worker::{self, BlogMailLimits};
+    use trovato_kernel::services::mail_worker::{self, BlogMailLimits};
     let config = Config::from_env().context("failed to load configuration")?;
     let pool = db::create_pool(&config)
         .await
@@ -2791,7 +2914,7 @@ async fn run_search_command(action: SearchAction) -> Result<()> {
         .context("failed to create database pool")?;
     match action {
         SearchAction::Rebuild => {
-            crate::cron::request_search_index_rebuild(&pool).await;
+            trovato_kernel::cron::request_search_index_rebuild(&pool).await;
             println!(
                 "A full search index rebuild will run at the next cron run \
                  (if the trovato_search plugin is installed)."
@@ -2981,7 +3104,7 @@ fn init_tracing(to_stderr: bool) -> Result<system_log::SystemLogReceiver> {
 /// missing ones; until each is built, filtering or sorting on that field
 /// reads every item of its type.
 async fn warn_missing_field_indexes(state: &AppState) {
-    match crate::gather::field_index::missing(state.db()).await {
+    match trovato_kernel::gather::field_index::missing(state.db()).await {
         Ok(missing) => {
             for (item_type, field, index_state) in missing {
                 warn!(
@@ -2991,5 +3114,159 @@ async fn warn_missing_field_indexes(state: &AppState) {
             }
         }
         Err(e) => warn!(error = %e, "could not check item field indexes"),
+    }
+}
+
+/// `trovato drupal ...`: read a Drupal database, write Trovato files. Never
+/// opens DATABASE_URL.
+async fn run_drupal_command(action: DrupalAction) -> Result<()> {
+    match action {
+        DrupalAction::Extract {
+            source,
+            out,
+            site_key,
+        } => {
+            let source = trovato_kernel::drupal::PgSource::connect(&source).await?;
+            let site_key = site_key
+                .filter(|k| !k.is_empty())
+                .unwrap_or_else(|| trovato_kernel::drupal::Source::database_name(&source));
+            let report = trovato_kernel::drupal::extract(&source, &out, &site_key).await?;
+            println!("Wrote {}", out.join("config").display());
+            for (kind, count) in &report.mapped {
+                println!("  {kind}: {count}");
+            }
+            let unmapped: usize = report.unmapped.iter().map(|e| e.count).sum();
+            println!(
+                "{unmapped} thing(s) not mapped, {} note(s); see {}",
+                report.notes.len(),
+                out.join("report.md").display()
+            );
+            Ok(())
+        }
+    }
+}
+
+/// Run `trovato doc`, returning the process exit code. A failure prints one
+/// line to stderr.
+fn run_doc_command(action: &DocAction) -> i32 {
+    match action {
+        DocAction::Convert {
+            file,
+            images_dir,
+            report,
+        } => match convert_document(file, images_dir.as_deref(), *report) {
+            Ok(()) => 0,
+            Err(reason) => {
+                eprintln!("error: {reason}");
+                1
+            }
+        },
+    }
+}
+
+/// Convert one file, write the Markdown to stdout, and the images and the
+/// report where asked.
+fn convert_document(
+    file: &std::path::Path,
+    images_dir: Option<&std::path::Path>,
+    report: bool,
+) -> std::result::Result<(), String> {
+    use std::io::Write;
+    use trovato_doc_convert::{Limits, convert, detect};
+
+    let limits = Limits::default();
+    // Read one byte past the cap, so an oversized file, a device or a file
+    // that grows is refused without reading all of it.
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    std::fs::File::open(file)
+        .and_then(|f| {
+            f.take(limits.max_input_bytes.saturating_add(1))
+                .read_to_end(&mut bytes)
+        })
+        .map_err(|e| format!("{}: {e}", file.display()))?;
+    if bytes.len() as u64 > limits.max_input_bytes {
+        return Err(trovato_doc_convert::ConvertError::TooLarge.to_string());
+    }
+    let name = file
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let kind =
+        detect(&bytes, &name).ok_or_else(|| format!("{name}: unrecognised document type"))?;
+    let out = convert(&bytes, kind, &limits).map_err(|e| e.to_string())?;
+    if let Some(dir) = images_dir {
+        write_images(dir, &out.images)?;
+    }
+    let mut stdout = std::io::stdout().lock();
+    stdout
+        .write_all(out.markdown.as_bytes())
+        .map_err(|e| format!("stdout: {e}"))?;
+    if report {
+        let json = serde_json::to_string(&out.report).map_err(|e| e.to_string())?;
+        eprintln!("{json}");
+    }
+    Ok(())
+}
+
+/// Write extracted images into `dir`, never replacing or following anything
+/// already there: a name that exists (the input file, a symlink, an earlier
+/// file) is an error, so the archive cannot choose what gets overwritten.
+fn write_images(
+    dir: &std::path::Path,
+    images: &[trovato_doc_convert::ExtractedImage],
+) -> std::result::Result<(), String> {
+    use std::io::Write;
+    std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    for img in images {
+        let path = dir.join(&img.name);
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        f.write_all(&img.bytes)
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used)] // tests assert by panicking
+mod doc_cli_tests {
+    use super::write_images;
+    use trovato_doc_convert::ExtractedImage;
+
+    fn img(name: &str) -> ExtractedImage {
+        ExtractedImage {
+            name: name.to_string(),
+            mime: "image/png".to_string(),
+            bytes: b"new".to_vec(),
+        }
+    }
+
+    #[test]
+    fn existing_files_and_symlinks_keep_their_bytes() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let input = tmp.path().join("input.docx");
+        std::fs::write(&input, b"original").expect("write input");
+        let err = write_images(tmp.path(), &[img("input.docx")]).expect_err("refuses");
+        assert!(err.contains("input.docx"), "{err}");
+        assert_eq!(std::fs::read(&input).expect("read"), b"original");
+
+        #[cfg(unix)]
+        {
+            let target = tmp.path().join("target.txt");
+            std::fs::write(&target, b"keep").expect("write target");
+            std::os::unix::fs::symlink(&target, tmp.path().join("link.png")).expect("symlink");
+            assert!(write_images(tmp.path(), &[img("link.png")]).is_err());
+            assert_eq!(std::fs::read(&target).expect("read"), b"keep");
+        }
+
+        write_images(tmp.path(), &[img("fresh.png")]).expect("new name");
+        assert_eq!(
+            std::fs::read(tmp.path().join("fresh.png")).expect("read"),
+            b"new"
+        );
     }
 }

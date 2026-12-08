@@ -96,6 +96,9 @@ refuses the call with a documented error rather than truncating it.
 | **CRUD** | `tap_item_insert` | the created item | ignored (notification) |
 | **CRUD** | `tap_item_update` | the updated item | ignored (notification) |
 | **CRUD** | `tap_item_update_index` | the saved item | ignored (notification) |
+| **Field kinds** | `tap_field_kinds` | - | `Vec<FieldKind>`: the kinds this plugin declares, read once at load |
+| **Field kinds** | `tap_field_validate` | `FieldKindRequest {values: [{field, delta, kind, settings, value}]}`: every value of this plugin's kinds the write changes, once per write | `{"values": [...]}` (normalised, same order) or `{"errors": [{field, delta, part, message}]}` (optional) |
+| **Field kinds** | `tap_field_render` | the same request, once per item render | `{"html": [...]}`, one fragment per value, sanitised by the kernel, at most 64 KiB each (optional) |
 | **CRUD** | `tap_item_delete` | the item being deleted | ignored (notification; cannot abort) |
 | **Groups** | `tap_group_relationship` | `{event, kind, group_id, group_type, target_type, target_id, state?, roles?}`: an item or user joined, left, or changed state or individual roles in a group ([groups.md](groups.md)) | ignored (notification) |
 | **Access** | `tap_item_access` | `ItemAccessInput` | `AccessResult` |
@@ -111,6 +114,7 @@ refuses the call with a documented error rather than truncating it.
 | **System** | `tap_cache_purge` | `{tags: [string], all: bool}` | `Result<_, String>`, enqueue only, see [cdn.md](deployment/cdn.md) |
 | **System** | `tap_timer` | `TimerInput {name, payload, run_at, fired_at, repeat_secs, attempt}` | `{}` or `{"error": "..."}` |
 | **Slots** | `tap_slot_mail_transport` | `MailTransportRequest {v, message_id, from_name, from_address, reply_to, to, subject, text, html, attachments[{filename, content_type, data (base64)}], unsubscribe_url}` | `MailTransportResponse`: `accepted`, `temporary` (not accepted) or `permanent`. Called only on a plugin the operator chose (`SLOT_MAIL_TRANSPORT`); the manifest needs `[slots] provides = ["mail.transport"]`. See [design/slots.md](design/slots.md), [deployment/mail-slot.md](deployment/mail-slot.md) |
+| **Slots** | `tap_slot_geo_geocode` | `GeocodeRequest {v, address (at most 512 chars), country?, language?}` | `GeocodeResponse`: `found {latitude, longitude, label, accuracy}`, `not_found`, `temporary` (falls over), `permanent`. Called only on a plugin the operator chose (`SLOT_GEO_GEOCODE`); manifest `[slots] provides = ["geo.geocode"]`, optional `[slots.min_interval_ms] "geo.geocode" = 1000`. See [design/slots.md](design/slots.md), [deployment/geocoding.md](deployment/geocoding.md) |
 | **Lifecycle** | `tap_install` | - | `Result<(), String>` |
 | **Lifecycle** | `tap_enable`, `tap_disable` | declared in the WIT, not called by the kernel yet | |
 
@@ -132,6 +136,7 @@ FieldType::CategoryReference("topics".into())      // Tags of one category
 FieldType::Link                             // {"uri", "title"?, "new_tab"?}
 FieldType::List                              // chosen key; allowed_values in settings
 FieldType::Telephone                         // {"value", "e164"?}
+FieldType::Plugin { kind: "myplugin:point".into() }  // a kind a plugin declares (tap_field_kinds)
 ```
 
 ---
@@ -163,6 +168,39 @@ ContentTypeDefinition {
     ],
 }
 ```
+
+---
+
+## Field kinds
+
+A plugin declares kinds of field as data; the kernel builds the form, stores,
+checks and shows them. Full text: "Field kinds a plugin declares" in
+[plugin-development.md](plugin-development.md#field-kinds-a-plugin-declares).
+
+```rust
+#[plugin_tap]
+pub fn tap_field_kinds() -> Vec<FieldKind> {
+    vec![FieldKind::new("myplugin:point", "Geographic point")   // "<plugin>:<name>"
+        .part(FieldKindPart::new("lat", "Latitude", PartInput::number()).required())
+        .part(FieldKindPart::new("label", "Place name", PartInput::text()))]
+}
+```
+
+- Parts: 1 to 16, names `[a-z][a-z0-9_]{0,31}`. Inputs: `text`, `textarea`
+  (`max_length`, default 4096), `number` (`min`, `max`, `step`), `date`,
+  `checkbox`, `email`, `tel`, `select` (1 to 256 options).
+- Stored: one JSON object, part name to value (strings, but `number` is a JSON
+  number and `checkbox` a boolean; empty optional parts omitted); an array of them
+  for a multi value field. At most 16 KiB.
+- Optional `tap_field_validate` (normalise or refuse, once per plugin per write)
+  and `tap_field_render` (own markup, sanitised, once per plugin per render).
+  A failure refuses the write, or falls back to the default display.
+- Plugin disabled: items still render (stored parts as escaped text), an
+  untouched save passes, a changed value is refused naming the kind and plugin.
+- Search: contribute text through `tap_item_update_index`. Gather: `fields.<name>.<part>`
+  works on a single value field.
+- Example: `plugins/trovato_field_kind_ref`.
+
 
 ---
 
@@ -337,6 +375,15 @@ let v = host::create_owned_vocabulary(
     &OwnedVocabularyRequest::new("group", &group_id, "group_7_topics", "Topics"))?;
 let all = host::list_owned_vocabularies("group", &group_id)?;
 // Err(-90): owner type not declared  Err(-91): bad id or label  Err(-92): id taken
+```
+
+### Geocoding
+Needs `geo` in `host_interfaces`. A failure is an answer, never an error; the address goes to the operator's vendor. See plugin-development.md "Geocoding".
+```rust
+match host::geocode(&GeocodeRequest::new("10 Downing St, London"))? {
+    GeocodeResponse::Found { latitude, longitude, label, accuracy } => { /* fill the point */ }
+    _ => { /* NotFound, Temporary, Permanent, Unavailable: leave it empty */ }
+}
 ```
 
 ### Timers

@@ -16,7 +16,9 @@ use trovato_sdk::types::{ContentTypeDefinition, FieldType};
 use uuid::Uuid;
 
 use crate::content::preview::{self, PreviewMode};
-use crate::content::submission::{PostedForm, build_item_fields, permitted_text_formats};
+use crate::content::submission::{
+    PostedForm, build_item_fields_with_kinds, permitted_text_formats,
+};
 use crate::content::{FieldMode, FormBuilder, PUBLISH_CONTENT};
 use crate::form::{ElementType, Form, FormElement, FormState, ProcessError, ValidationError};
 use crate::models::Item;
@@ -60,6 +62,7 @@ pub(crate) async fn build(
     };
     let language = active_language(state, session).await;
     let builder = FormBuilder::new(content_type.clone())
+        .with_field_kinds(state.field_kinds().clone())
         .with_permitted_formats(permitted_text_formats(user))
         .with_reference_titles(titles)
         .with_item_id(item.map(|i| i.id))
@@ -154,16 +157,28 @@ pub(crate) async fn render_preview(
     fields: &Map<String, Value>,
     page_path: &str,
 ) -> String {
-    let (fields_html, _stylesheets, _page_root) = super::item::render_item_fields(
+    let fields = Value::Object(fields.clone());
+    let language = state.default_language();
+    let fields_html = super::item::render_item_fields(
         state,
         user,
-        &Value::Object(fields.clone()),
-        &content_type.fields,
-        &state.default_language(),
-        title,
-        None,
+        crate::display::load::Request {
+            id: None,
+            item_type: &content_type.machine_name,
+            title,
+            fields: &fields,
+            definitions: &content_type.fields,
+            lens: crate::display::lens::FULL,
+            language: &language,
+            stage: None,
+            created: None,
+            changed: None,
+        },
     )
-    .await;
+    .await
+    .tree
+    .lens
+    .html();
     // The preview's own words in the admin language on an admin page
     // (`page_path`), the English source on the front end.
     let text = super::admin_nav::AdminText::for_page(state, user, page_path).await;
@@ -518,12 +533,13 @@ pub(crate) async fn process(
                 if posted.get("title").is_none_or(|t| t.trim().is_empty()) {
                     errors.push(ValidationError::field("title", "Title is required."));
                 }
-                let built = build_item_fields(
+                let built = build_item_fields_with_kinds(
                     item.and_then(|i| i.fields.as_object()),
                     content_type,
                     &form_state.rendered_fields,
                     posted,
                     &formats,
+                    state.field_kinds(),
                 );
                 // A page builder field's page is checked against the
                 // registry here, so the form shows each refused value at its
@@ -731,6 +747,17 @@ fn add_another(
         ));
     }
 
+    if let trovato_sdk::types::FieldType::Plugin { kind } = &definition.field_type {
+        return add_another_plugin_value(
+            state,
+            form_state,
+            &content_type,
+            &definition,
+            kind,
+            count,
+        );
+    }
+
     let placeholders = record_reference_placeholders(state, &content_type, language);
     let mut widget = FormBuilder::new(content_type)
         .with_item_id(form_state.item_id)
@@ -753,6 +780,54 @@ fn add_another(
         }
     };
     form_state.extra.insert(count_key, Value::from(count + 1));
+    AjaxResponse::new()
+        .append(format!("#{field}-items"), html)
+        .invoke(
+            "Trovato.updateFieldDelta",
+            serde_json::json!({ "field": field, "count": count + 1 }),
+        )
+}
+
+/// The next value of a multi value plugin kind field: one element per part,
+/// named `<field>[<count>]_<part>`.
+fn add_another_plugin_value(
+    state: &AppState,
+    form_state: &mut FormState,
+    content_type: &ContentTypeDefinition,
+    definition: &trovato_sdk::types::FieldDefinition,
+    kind: &str,
+    count: usize,
+) -> crate::form::AjaxResponse {
+    use crate::form::AjaxResponse;
+
+    let field = &definition.field_name;
+    let Some(registered) = state.field_kinds().get(kind) else {
+        return AjaxResponse::new();
+    };
+    let builder = FormBuilder::new(content_type.clone());
+    let mut html = String::new();
+    for (name, element) in builder.plugin_parts(
+        definition,
+        &registered.kind,
+        count,
+        None,
+        FieldMode::Editable,
+    ) {
+        match state.theme().render_form_element_html(
+            &name,
+            &element,
+            form_state.extra.contains_key(crate::form::ADMIN_FORM),
+        ) {
+            Ok(part) => html.push_str(&part),
+            Err(e) => {
+                tracing::error!(error = %e, field = %field, "failed to render another value");
+                return AjaxResponse::new().alert("An error occurred. Please try again.");
+            }
+        }
+    }
+    form_state
+        .extra
+        .insert(format!("{field}_count"), Value::from(count + 1));
     AjaxResponse::new()
         .append(format!("#{field}-items"), html)
         .invoke(

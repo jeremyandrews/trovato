@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/kernel",
+    "crates/doc-convert",
     "crates/mcp-server",
     "crates/plugin-sdk",
     "crates/plugin-sdk-macros",
@@ -35,6 +36,9 @@ members = [
     "plugins/trovato_page_builder",
     "plugins/trovato_captcha",
     "plugins/trovato_mail_postmark",
+    "plugins/trovato_geo_nominatim",
+    "plugins/test_geo_caller",
+    "plugins/test_geo_provider",
     # Edge caching CDN purge (B303): one tap_cache_purge plugin per CDN. The
     # plain HTTP POST plugin and the Cloudflare-specific one.
     "plugins/trovato_cdn_purge_http",
@@ -98,10 +102,15 @@ members = [
     # code) and a landing page type to compose them on; built with
     # --target wasm32-wasip1.
     "plugins/test_page_builder_components",
+    # B478c fixture: a tap_item_view answering with a script, an inline
+    # handler and JSON-LD, to show the item page cleans it; built with
+    # --target wasm32-wasip1.
+    "plugins/test_view_output",
     # FR-8 (Story 3.8) reference plugin: the canonical tap_field_access
     # implementation (Cairn tier + Ritrovo role patterns). Real, enableable
     # plugin; built with --target wasm32-wasip1 like the other plugin cdylibs.
     "plugins/trovato_field_access_ref",
+    "plugins/trovato_field_kind_ref",
     # FR-7c (Story 4.5) recovery-tap freeze-gate fixtures: the canonical
     # tap_account_recovery reference (owner of trovato_recovery_ref:code) and a
     # rogue bystander that forges Verified (owner-scoped fold must ignore it);
@@ -132,6 +141,7 @@ exclude = ["crates/pagefind-harness"]
 # Plugin cdylibs (goose) excluded — build with --target wasm32-wasip1
 default-members = [
     "crates/kernel",
+    "crates/doc-convert",
     "crates/mcp-server",
     "crates/plugin-sdk",
     "crates/plugin-sdk-macros",
@@ -196,7 +206,7 @@ chrono-tz = "0.9"
 # Natural order for in-memory admin listings (B246); the version already in Cargo.lock.
 deunicode = "1.6"
 thiserror = "2"
-uuid = { version = "1", features = ["v7", "serde"] }
+uuid = { version = "1", features = ["v5", "v7", "serde"] }
 anyhow = "1"
 dotenvy = "0.15"
 hex = "0.4"

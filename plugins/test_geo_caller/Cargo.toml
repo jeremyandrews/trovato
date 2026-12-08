@@ -1,0 +1,17 @@
+[package]
+name = "test_geo_caller"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Fixture for the geo host interface: an address kind that fills a point on save"
+
+[lints]
+workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+trovato-sdk = { path = "../../crates/plugin-sdk" }
+serde = { workspace = true }
+serde_json = { workspace = true }

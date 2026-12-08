@@ -1,0 +1,3 @@
+{#- `text_trimmed_formatted` look (docs/design/display.md, section 2): formatted text trimmed with its markup balanced. Context: `display.values` (prepared by the plan), `display.settings`. -#}
+{%- for value in display.values -%}<div class="look-formatted">{{ value.html | safe }}</div>{%- endfor -%}
+{#- SAFE: value.html is text through its own text format, trimmed by display::format::trim_html, which keeps its tags balanced -#}

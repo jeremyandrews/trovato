@@ -119,6 +119,11 @@
     {% include "script-text.html" %}
 
     {% block scripts %}{% endblock %}
+    {# The kernel behaviours the page's lenses and looks use, each once and
+       only where used (docs/design/display.md, section 2): same origin ES
+       modules, addresses built by the kernel. #}
+    {% if display_behaviours is defined %}{% for src in display_behaviours %}
+    <script type="module" src="{{ src }}"></script>{% endfor %}{% endif %}
     <script src="/static/js/site-nav.js"></script>
 </body>
 </html>

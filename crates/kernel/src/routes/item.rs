@@ -15,7 +15,7 @@ use uuid::Uuid;
 
 use crate::content::submission::PostedForm;
 use crate::content::{
-    FieldMode, FilterPipeline, ItemRevisions, RevisionAccess, RevisionDeleted, RevisionSelection,
+    FieldMode, ItemRevisions, RevisionAccess, RevisionDeleted, RevisionSelection,
 };
 use crate::error::AppError;
 use crate::form::FormElement;
@@ -323,7 +323,13 @@ fn write_error(e: anyhow::Error, context: &'static str) -> AppError {
             invalid
                 .0
                 .iter()
-                .map(|v| AppError::field_error(v.field.clone(), "invalid_value", v.message.clone()))
+                .map(|v| {
+                    AppError::field_error(
+                        v.path.clone().unwrap_or_else(|| v.field.clone()),
+                        "invalid_value",
+                        v.message.clone(),
+                    )
+                })
                 .collect(),
         );
     }
@@ -558,24 +564,40 @@ async fn view_item(
     let page = resolve_page(&state, &user, &item.fields, &content_type_fields).await;
 
     // Render fields through filter pipeline
-    let (mut children_html, page_stylesheets, page_root) = render_item_fields(
+    // The item's fields through the display plan and the `full` lens.
+    let crate::display::load::Rendered {
+        tree: display,
+        stylesheets: page_stylesheets,
+        page_root,
+    } = crate::display::load::render(
         &state,
         &user,
-        &item.fields,
-        &content_type_fields,
-        &active_language,
-        &item.title,
-        Some(&page),
+        crate::display::load::Request {
+            id: Some(item.id),
+            item_type: &item.item_type,
+            title: &item.title,
+            fields: &item.fields,
+            definitions: &content_type_fields,
+            lens: crate::display::lens::FULL,
+            language: &active_language,
+            stage: Some(item.stage_id),
+            created: Some(item.created),
+            changed: Some(item.changed),
+        },
+        &page,
     )
     .await;
+    let mut children_html = display.lens.html();
 
     // Every plugin's `tap_item_view` output, collected once. It reaches the
     // template on its own as `plugin_output`, for a theme that lays out its own
     // fields, and is still appended to `children` exactly as before.
-    // A render tree (`#type`) is drawn by the theme, not shown as JSON.
+    // A render tree (`#type`) is drawn by the theme, not shown as JSON; a
+    // string of HTML is cleaned (`display::plugin_output`) before any
+    // template sees it.
     let plugin_output: String = render_outputs
         .iter()
-        .map(|output| state.theme().render_plugin_output(output))
+        .map(|output| state.theme().render_view_output(output))
         .collect();
     children_html.push_str(&plugin_output);
 
@@ -663,16 +685,14 @@ async fn view_item(
     }
 
     // Resolve item template via theme engine
-    let suggestions = [
-        format!("elements/item--{}--{}", item.item_type, item.id),
-        format!("elements/item--{}", item.item_type),
-        "elements/item".to_string(),
-    ];
+    // `lens/full--<type>--<id>`, `lens/full--<type>`, `lens/full`, a theme's
+    // `elements/item*` override first at each level.
+    let suggestions = crate::display::item_template_suggestions(&item.item_type, item.id);
     let suggestion_refs: Vec<&str> = suggestions.iter().map(|s| s.as_str()).collect();
     let template = state
         .theme()
         .resolve_template(&suggestion_refs)
-        .unwrap_or_else(|| "elements/item.html".to_string());
+        .unwrap_or_else(|| "lens/full.html".to_string());
 
     // Build safe_urls map: only http/https URLs from item fields, keyed by field name.
     // Prevents javascript: URI injection in template href attributes where Tera
@@ -691,6 +711,12 @@ async fn view_item(
     let mut context = tera::Context::new();
     context.insert("item", &item);
     context.insert("children", &children_html);
+    // The planned display tree the `lens/full*` templates walk.
+    context.insert("display", &display);
+    context.insert(
+        "display_behaviours",
+        &crate::display::behaviour::scripts(&display.behaviours),
+    );
     context.insert("page_stylesheets", &page_stylesheets);
     // The page's root values (declared defaults when it has no page builder
     // content), for the item and page templates and every tile on the page.
@@ -874,364 +900,22 @@ async fn view_item(
     Ok(Html(page_html))
 }
 
-/// Render an item's fields as its page shows them: Blocks, page builder,
-/// compound sections, formatted text and plain values, each through the
-/// filter pipeline.
+/// Render an item's fields as its page shows them, through the display plan
+/// and the `full` lens ([`crate::display::load::render`]): the fields in the
+/// lens's order (the type's field order unless a lens configuration says
+/// otherwise), each through its look, after resolving what its File and
+/// RecordReference fields point at for `viewer` ([`resolve_page`]).
 ///
-/// One body for the item page and the revision preview, so a past revision is
-/// shown exactly as it would have been. The caller hands in fields already cut
-/// to what the viewer may see. Returns the HTML, the stylesheets the page
-/// builder components in it declared, for the page head, and the first page
-/// builder field's root values (`page_root`, see
-/// `content::page_builder::page_root_values`), `None` when the item has no
-/// page builder content. `language` is the language the page is rendered
-/// in: a Link to an item is shown at that language's alias when the target
-/// has one. `title` is the item's title, an image's alt text when its file
-/// record has none. `page` is what the File and RecordReference fields
-/// point at that `viewer` may see ([`resolve_page`]), when the caller has
-/// already resolved it; `None` resolves it here, and only when such a field
-/// has a value.
+/// The revision pages and the form preview draw through this, so a past
+/// revision or an unsaved edit is shown exactly as the item page would show
+/// it. The caller hands in fields already cut to what the viewer may see.
 pub(crate) async fn render_item_fields(
     state: &AppState,
     viewer: &UserContext,
-    fields: &serde_json::Value,
-    content_type_fields: &[trovato_sdk::types::FieldDefinition],
-    language: &str,
-    title: &str,
-    page: Option<&PageResolution>,
-) -> (String, Vec<String>, Option<serde_json::Value>) {
-    let mut children_html = String::new();
-    let mut stylesheets: Vec<String> = Vec::new();
-    let mut page_root: Option<serde_json::Value> = None;
-
-    // Every file a File field in `fields` names and every item a
-    // RecordReference field names, with the ones this viewer may not see
-    // already left out, so a page with several is a fixed number of lookups,
-    // not one per value.
-    let resolved;
-    let page = match page {
-        Some(page) => page,
-        None => {
-            resolved = resolve_page(state, viewer, fields, content_type_fields).await;
-            &resolved
-        }
-    };
-    let files = &page.files;
-
-    // Every `/item/<uuid>` a Link field in `fields` names, resolved to its
-    // Live alias in one query, so a page with several links is not one round
-    // trip per link.
-    let link_sources: Vec<String> = fields
-        .as_object()
-        .map(|fields| {
-            content_type_fields
-                .iter()
-                .filter(|f| matches!(f.field_type, trovato_sdk::types::FieldType::Link))
-                .filter_map(|f| fields.get(&f.field_name))
-                .flat_map(|v| crate::content::field_value::form_values(Some(v)))
-                .filter_map(|v| v.get("uri").and_then(|u| u.as_str()))
-                .filter(|uri| uri.starts_with("/item/"))
-                .map(str::to_string)
-                .collect()
-        })
-        .unwrap_or_default();
-    let link_aliases = if link_sources.is_empty() {
-        std::collections::HashMap::new()
-    } else {
-        UrlAlias::canonical_aliases_for(
-            state.db(),
-            &link_sources,
-            crate::models::stage::LIVE_STAGE_ID,
-            language,
-        )
-        .await
-        .unwrap_or_default()
-    };
-
-    if let Some(fields) = fields.as_object() {
-        for (name, value) in fields {
-            // A text field's format, stored beside it as `<name>_format`, is
-            // part of that field and not a field of its own (B63).
-            if is_text_format_key(content_type_fields, name) {
-                continue;
-            }
-
-            if let Some(field_def) = content_type_fields.iter().find(|f| f.field_name == *name) {
-                match &field_def.field_type {
-                    trovato_sdk::types::FieldType::Link => {
-                        let label = crate::content::revision_compare::field_label(
-                            content_type_fields,
-                            name,
-                        );
-                        let links: Vec<String> =
-                            crate::content::field_value::form_values(Some(value))
-                                .into_iter()
-                                .filter_map(|v| render_link_value(v, &link_aliases))
-                                .collect();
-                        if !links.is_empty() {
-                            children_html.push_str(&format!(
-                                "<div class=\"field field-{}\"><strong class=\"field__label\">{}:</strong> {}</div>",
-                                html_escape(name),
-                                html_escape(&label),
-                                links.join(", ")
-                            ));
-                        }
-                        continue;
-                    }
-                    trovato_sdk::types::FieldType::List => {
-                        let label = crate::content::revision_compare::field_label(
-                            content_type_fields,
-                            name,
-                        );
-                        let text = crate::content::field_value::form_values(Some(value))
-                            .into_iter()
-                            .filter_map(|v| v.as_str())
-                            .map(|key| {
-                                crate::content::field_value::list_label_for(field_def, key)
-                                    .unwrap_or(key)
-                            })
-                            .collect::<Vec<_>>()
-                            .join(", ");
-                        if !text.is_empty() {
-                            let filtered = FilterPipeline::for_format("plain_text").process(&text);
-                            children_html.push_str(&format!(
-                                "<div class=\"field field-{}\"><strong class=\"field__label\">{}:</strong> {}</div>",
-                                html_escape(name),
-                                html_escape(&label),
-                                filtered
-                            ));
-                        }
-                        continue;
-                    }
-                    trovato_sdk::types::FieldType::File => {
-                        let rendered =
-                            render_file_field(name, content_type_fields, value, files, title);
-                        children_html.push_str(&rendered);
-                        continue;
-                    }
-                    trovato_sdk::types::FieldType::RecordReference(_) => {
-                        children_html.push_str(&render_reference_field(
-                            state,
-                            field_def,
-                            content_type_fields,
-                            &page.references,
-                        ));
-                        continue;
-                    }
-                    trovato_sdk::types::FieldType::Telephone => {
-                        let label = crate::content::revision_compare::field_label(
-                            content_type_fields,
-                            name,
-                        );
-                        let links: Vec<String> =
-                            crate::content::field_value::form_values(Some(value))
-                                .into_iter()
-                                .filter_map(render_telephone_value)
-                                .collect();
-                        if !links.is_empty() {
-                            children_html.push_str(&format!(
-                                "<div class=\"field field-{}\"><strong class=\"field__label\">{}:</strong> {}</div>",
-                                html_escape(name),
-                                html_escape(&label),
-                                links.join(", ")
-                            ));
-                        }
-                        continue;
-                    }
-                    _ => {}
-                }
-            }
-
-            // Blocks field: flat JSON array of {type, weight, data}
-            let is_blocks_field = content_type_fields.iter().any(|f| {
-                f.field_name == *name
-                    && matches!(f.field_type, trovato_sdk::types::FieldType::Blocks)
-            });
-            if is_blocks_field {
-                if let Some(blocks) = value.as_array() {
-                    let rendered = crate::content::render_blocks(blocks);
-                    children_html.push_str(&format!(
-                        "<div class=\"field field--blocks field-{}\">{}</div>",
-                        html_escape(name),
-                        rendered
-                    ));
-                }
-                continue;
-            }
-
-            // PageBuilder field: Puck JSON component tree.
-            // Detect via field type definition OR structural check (root+content keys).
-            let is_page_builder_field = content_type_fields.iter().any(|f| {
-                f.field_name == *name
-                    && matches!(f.field_type, trovato_sdk::types::FieldType::PageBuilder)
-            }) || (value.get("root").is_some()
-                && value.get("content").is_some());
-            if is_page_builder_field {
-                match super::helpers::render_page_builder_field(state, viewer, value).await {
-                    Ok(rendered) => {
-                        children_html.push_str(&format!(
-                            "<div class=\"field field--page-builder field-{}\">{}</div>",
-                            html_escape(name),
-                            rendered.html
-                        ));
-                        for sheet in rendered.stylesheets {
-                            if !stylesheets.contains(&sheet) {
-                                stylesheets.push(sheet);
-                            }
-                        }
-                        if page_root.is_none() {
-                            page_root = Some(serde_json::Value::Object(rendered.root));
-                        }
-                    }
-                    Err(e) => {
-                        tracing::warn!(field = %name, error = %e, "failed to render page builder field");
-                    }
-                }
-                continue;
-            }
-
-            // Compound field: has "sections" array
-            if let Some(sections_raw) = value.get("sections").and_then(|s| s.as_array()) {
-                // Sort sections by weight for correct display order
-                let mut sorted_sections = sections_raw.clone();
-                sorted_sections
-                    .sort_by_key(|s| s.get("weight").and_then(|w| w.as_i64()).unwrap_or(0));
-
-                for section in &sorted_sections {
-                    let section_type = section
-                        .get("type")
-                        .and_then(|t| t.as_str())
-                        .unwrap_or("unknown");
-
-                    // Sanitize section_type for template suggestion: only allow
-                    // alphanumeric, hyphens, and underscores to prevent path traversal
-                    let safe_type: String = section_type
-                        .chars()
-                        .filter(|c| c.is_alphanumeric() || *c == '-' || *c == '_')
-                        .collect();
-
-                    // Process section data fields through FilterPipeline
-                    let mut section_fields_html = String::new();
-                    if let Some(data) = section.get("data").and_then(|d| d.as_object()) {
-                        for (_key, val) in data {
-                            if let (Some(text), Some(fmt)) = (
-                                val.get("value").and_then(|v| v.as_str()),
-                                val.get("format").and_then(|v| v.as_str()),
-                            ) {
-                                let filtered = FilterPipeline::for_format(fmt).process(text);
-                                section_fields_html.push_str(&filtered);
-                            } else if let Some(text) = val.as_str() {
-                                let filtered =
-                                    FilterPipeline::for_format("plain_text").process(text);
-                                section_fields_html.push_str(&filtered);
-                            } else {
-                                // Render non-string values (Integer, Float, Boolean) as
-                                // escaped text so they're not silently dropped
-                                if !val.is_object() && !val.is_array() && !val.is_null() {
-                                    let text = val.to_string();
-                                    let filtered =
-                                        FilterPipeline::for_format("plain_text").process(&text);
-                                    section_fields_html.push_str(&filtered);
-                                }
-                            }
-                        }
-                    }
-
-                    // Try to resolve section template using sanitized type
-                    let suggestions = [
-                        format!("elements/compound-section--{safe_type}"),
-                        "elements/compound-section".to_string(),
-                    ];
-                    let suggestion_refs: Vec<&str> =
-                        suggestions.iter().map(|s| s.as_str()).collect();
-                    let template = state
-                        .theme()
-                        .resolve_template(&suggestion_refs)
-                        .unwrap_or_else(|| "elements/compound-section.html".to_string());
-
-                    // Build sanitized section data: HTML-escape all string values
-                    // so custom templates can safely use {{ section_data.field }}
-                    let sanitized_data = if let Some(data) =
-                        section.get("data").and_then(|d| d.as_object())
-                    {
-                        let mut clean = serde_json::Map::new();
-                        for (k, v) in data {
-                            if let Some(s) = v.as_str() {
-                                clean.insert(k.clone(), serde_json::json!(html_escape(s)));
-                            } else if let Some(obj) = v.as_object() {
-                                // Escape string values inside nested objects like {value, format}
-                                let mut inner = serde_json::Map::new();
-                                for (ik, iv) in obj {
-                                    if let Some(s) = iv.as_str() {
-                                        inner.insert(ik.clone(), serde_json::json!(html_escape(s)));
-                                    } else {
-                                        inner.insert(ik.clone(), iv.clone());
-                                    }
-                                }
-                                clean.insert(k.clone(), serde_json::Value::Object(inner));
-                            } else {
-                                clean.insert(k.clone(), v.clone());
-                            }
-                        }
-                        serde_json::Value::Object(clean)
-                    } else {
-                        serde_json::json!({})
-                    };
-
-                    let mut section_ctx = tera::Context::new();
-                    section_ctx.insert("section_data", &sanitized_data);
-                    section_ctx.insert("section_type", &safe_type);
-                    section_ctx.insert("section_body", &section_fields_html);
-
-                    let section_html = state
-                        .theme()
-                        .tera()
-                        .render(&template, &section_ctx)
-                        .unwrap_or_else(|_| {
-                            format!(
-                                "<div class=\"compound-section compound-section--{}\">{}</div>",
-                                html_escape(&safe_type),
-                                section_fields_html
-                            )
-                        });
-                    children_html.push_str(&section_html);
-                }
-            } else if let Some(text_val) = value.get("value").and_then(|v| v.as_str()) {
-                let raw_fmt = value
-                    .get("format")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("plain_text");
-                let filtered = FilterPipeline::for_format(raw_fmt).process(text_val);
-                children_html.push_str(&format!(
-                    "<div class=\"field field-{}\">{}</div>",
-                    html_escape(name),
-                    filtered
-                ));
-            } else if !value.is_object() && !value.is_array() && !value.is_null() {
-                // Plain string, numeric or boolean field (e.g. "field_city":
-                // "Portland"). The label is the one the item type declares,
-                // else derived from the machine name. The separator sits inside
-                // the label element, so a theme that hides the label hides it
-                // too instead of leaving a bare ": true".
-                let label =
-                    crate::content::revision_compare::field_label(content_type_fields, name);
-                let text = match value.as_str() {
-                    Some(s) => s.to_string(),
-                    None => value.to_string(),
-                };
-                let filtered = FilterPipeline::for_format("plain_text").process(&text);
-                // The label and the value are the site's data, marked as such
-                // in marker mode as a template's print would be.
-                children_html.push_str(&format!(
-                    "<div class=\"field field-{}\"><strong class=\"field__label\">{}:</strong> {}</div>",
-                    html_escape(name),
-                    crate::i18n::data_html(&label),
-                    crate::i18n::data_markup(filtered)
-                ));
-            }
-        }
-    }
-    (children_html, stylesheets, page_root)
+    request: crate::display::load::Request<'_>,
+) -> crate::display::load::Rendered {
+    let page = resolve_page(state, viewer, request.fields, request.definitions).await;
+    crate::display::load::render(state, viewer, request, &page).await
 }
 
 /// Every file a page's File fields name that its viewer may be served, keyed
@@ -1447,58 +1131,6 @@ fn referenced_item_entry(
     })
 }
 
-/// The HTML a `RecordReference` field renders as, through the theme's
-/// `elements/field--record-reference--<field>` or
-/// `elements/field--record-reference` template: each target the viewer may
-/// view ([`ReferencedItems`]), an image media item as its image, in the
-/// image style the field's `settings.image_style` names, else the original.
-/// Empty when the field has no viewable target, or the template fails (the
-/// failure is logged).
-fn render_reference_field(
-    state: &AppState,
-    field_def: &trovato_sdk::types::FieldDefinition,
-    content_type_fields: &[trovato_sdk::types::FieldDefinition],
-    references: &ReferencedItems,
-) -> String {
-    let Some(refs) = references.get(&field_def.field_name) else {
-        return String::new();
-    };
-    let name = &field_def.field_name;
-    let safe_name: String = name
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
-        .collect();
-    let suggestions = [
-        format!("elements/field--record-reference--{safe_name}"),
-        "elements/field--record-reference".to_string(),
-    ];
-    let suggestion_refs: Vec<&str> = suggestions.iter().map(String::as_str).collect();
-    let Some(template) = state.theme().resolve_template(&suggestion_refs) else {
-        return String::new();
-    };
-    let image_style = field_def
-        .settings
-        .get("image_style")
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
-    let mut context = tera::Context::new();
-    context.insert("field_name", name);
-    context.insert(
-        "label",
-        &crate::content::revision_compare::field_label(content_type_fields, name),
-    );
-    context.insert("refs", refs);
-    context.insert("image_style", image_style);
-    state
-        .theme()
-        .tera()
-        .render(&template, &context)
-        .unwrap_or_else(|e| {
-            tracing::warn!(field = %name, error = %e, "failed to render a reference field");
-            String::new()
-        })
-}
-
 /// The File field values of `fields` as a template reads them
 /// (`referenced_files`): keyed by field name, each the field's servable files
 /// from `files`, in the field's order. A field with none is left out.
@@ -1519,178 +1151,6 @@ fn files_by_field(
             (!entries.is_empty()).then(|| (d.field_name.clone(), entries))
         })
         .collect()
-}
-
-/// The HTML a File field renders as: its label, then each value it stores
-/// whose file is in `files` ([`render_file_value`]), in the field's order, a
-/// file named twice shown twice. A file id with
-/// no record, or one the viewer may not be served, is left out with one
-/// `debug` line; a field left with no file renders nothing.
-fn render_file_field(
-    name: &str,
-    content_type_fields: &[trovato_sdk::types::FieldDefinition],
-    value: &serde_json::Value,
-    files: &PageFiles,
-    title: &str,
-) -> String {
-    let items: Vec<String> = crate::content::file_refs::file_field_values(Some(value))
-        .into_iter()
-        .filter_map(|id| {
-            let file = files.get(&id);
-            if file.is_none() {
-                tracing::debug!(field = %name, file_id = %id, "file left out: no record, or not servable to this viewer");
-            }
-            file
-        })
-        .filter_map(|file| render_file_value(file, title))
-        .map(|html| format!("<div class=\"field__item\">{html}</div>"))
-        .collect();
-    if items.is_empty() {
-        return String::new();
-    }
-    let label = crate::content::revision_compare::field_label(content_type_fields, name);
-    format!(
-        "<div class=\"field field--file field-{}\"><strong class=\"field__label\">{}:</strong>{}</div>",
-        html_escape(name),
-        crate::i18n::data_html(&label),
-        items.concat()
-    )
-}
-
-/// The HTML one resolved file (`{url, filename, mime, size, alt}`) renders
-/// as: an `image/*` file as `<img loading="lazy">` with the file record's alt
-/// text, or `title` when it has none; anything else as a link named by its
-/// filename, followed by its size. Every string is escaped, and the ones a
-/// reader sees (alt text, filename, size) are marked as the site's data in
-/// marker mode, as a template's print would be. `None` for an entry with no
-/// URL.
-fn render_file_value(file: &serde_json::Value, title: &str) -> Option<String> {
-    let url = file.get("url").and_then(|v| v.as_str())?;
-    let filename = file.get("filename").and_then(|v| v.as_str()).unwrap_or(url);
-    let mime = file.get("mime").and_then(|v| v.as_str()).unwrap_or("");
-    if mime.starts_with("image/") {
-        let alt = file
-            .get("alt")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|a| !a.is_empty())
-            .unwrap_or(title);
-        return Some(format!(
-            "<img src=\"{}\" alt=\"{}\" loading=\"lazy\">",
-            html_escape(url),
-            crate::i18n::data_html(alt)
-        ));
-    }
-    let size = file
-        .get("size")
-        .and_then(serde_json::Value::as_i64)
-        .map(|bytes| {
-            format!(
-                " <span class=\"field__file-size\">({})</span>",
-                crate::i18n::data_html(&human_size(bytes))
-            )
-        })
-        .unwrap_or_default();
-    Some(format!(
-        "<a href=\"{}\" type=\"{}\">{}</a>{size}",
-        html_escape(url),
-        html_escape(mime),
-        crate::i18n::data_html(filename)
-    ))
-}
-
-/// A byte count as a reader says it: `512 B`, `4.2 KB`, `1.3 MB`, `2.0 GB`.
-fn human_size(bytes: i64) -> String {
-    const UNITS: [&str; 3] = ["KB", "MB", "GB"];
-    if bytes < 1024 {
-        return format!("{} B", bytes.max(0));
-    }
-    // Precision lost past 2^53 bytes does not show at one decimal place.
-    #[allow(clippy::cast_precision_loss)]
-    let mut size = bytes as f64 / 1024.0;
-    let mut unit = 0;
-    while size >= 1024.0 && unit < UNITS.len() - 1 {
-        size /= 1024.0;
-        unit += 1;
-    }
-    format!("{size:.1} {}", UNITS[unit])
-}
-
-/// Whether `key` is `<name>_format` for a field `<name>` the item type declares
-/// as text, which makes it that field's text format rather than a field.
-fn is_text_format_key(
-    content_type_fields: &[trovato_sdk::types::FieldDefinition],
-    key: &str,
-) -> bool {
-    key.strip_suffix("_format").is_some_and(|name| {
-        content_type_fields.iter().any(|f| {
-            f.field_name == name
-                && matches!(
-                    f.field_type,
-                    trovato_sdk::types::FieldType::Text { .. }
-                        | trovato_sdk::types::FieldType::TextLong
-                )
-        })
-    })
-}
-
-/// The HTML one stored Link value renders as: an `<a>` tag when its `uri`
-/// still passes [`crate::content::field_value::is_valid_link_uri`] (a value written straight
-/// to the database, bypassing the check, renders as escaped text instead,
-/// never as an `href`), an item reference shown at its Live alias when it has
-/// one, and `target="_blank" rel="noopener noreferrer"` only when `new_tab`.
-fn render_link_value(
-    value: &serde_json::Value,
-    aliases: &std::collections::HashMap<String, String>,
-) -> Option<String> {
-    let uri = value.get("uri").and_then(|v| v.as_str())?;
-    let title = value.get("title").and_then(|v| v.as_str()).unwrap_or(uri);
-    if !crate::content::field_value::is_valid_link_uri(uri) {
-        return Some(html_escape(title));
-    }
-    let href = aliases.get(uri).map_or(uri, String::as_str);
-    let new_tab = value
-        .get("new_tab")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-    let attrs = if new_tab {
-        " target=\"_blank\" rel=\"noopener noreferrer\""
-    } else {
-        ""
-    };
-    Some(format!(
-        "<a href=\"{}\"{attrs}>{}</a>",
-        html_escape(href),
-        html_escape(title)
-    ))
-}
-
-/// The HTML one stored Telephone value renders as: a `tel:` link to its
-/// `e164` form, or else, when it has none (a national number, entered with no
-/// country prefix), to the entered digits as they were dialled: a `+` is
-/// kept only when the entered value began with one, since prefixing a
-/// national number such as `0583 123456` with `+` would dial a different
-/// destination from the one shown.
-fn render_telephone_value(value: &serde_json::Value) -> Option<String> {
-    let entered = value.get("value").and_then(|v| v.as_str())?;
-    let href = value
-        .get("e164")
-        .and_then(|v| v.as_str())
-        .map(str::to_string)
-        .unwrap_or_else(|| {
-            let plus = if entered.trim_start().starts_with('+') {
-                "+"
-            } else {
-                ""
-            };
-            let digits: String = entered.chars().filter(char::is_ascii_digit).collect();
-            format!("{plus}{digits}")
-        });
-    Some(format!(
-        "<a href=\"tel:{}\">{}</a>",
-        html_escape(&href),
-        html_escape(entered)
-    ))
 }
 
 /// Render the assistant launcher for every scope that applies to this item type.
@@ -1875,6 +1335,39 @@ enum Submitted {
     Refused(Response),
 }
 
+/// Give a plugin that owns an undeclared `fields` key (scheduled publishing's
+/// `field_publish_on`, for one) the same refusal on the JSON item API that
+/// `tap_form_validate` gives the HTML form, so the form is not the only guard.
+/// `item_id` is the item being updated, `None` on create.
+async fn validate_json_fields(
+    state: &AppState,
+    user: &UserContext,
+    content_type: &trovato_sdk::types::ContentTypeDefinition,
+    request: &ItemSubmission,
+    item_id: Option<Uuid>,
+) -> Result<(), AppError> {
+    let Some(fields) = request
+        .fields
+        .as_ref()
+        .and_then(serde_json::Value::as_object)
+    else {
+        return Ok(());
+    };
+    let errors = state
+        .forms()
+        .validate_fields(
+            &content_type.machine_name,
+            fields,
+            item_id,
+            &super::item_form::tap_state(state, user),
+        )
+        .await;
+    match errors.first() {
+        Some(first) => Err(AppError::bad_request(first.message.clone())),
+        None => Ok(()),
+    }
+}
+
 async fn submitted_fields(
     state: &AppState,
     session: &Session,
@@ -1889,6 +1382,7 @@ async fn submitted_fields(
             .await
             .map_err(|_| AppError::forbidden("Invalid or missing CSRF token"))?;
         check_json_fields(content_type, request.fields.as_ref(), item, user)?;
+        validate_json_fields(state, user, content_type, request, item.map(|i| i.id)).await?;
         return Ok(Submitted::Fields(request.fields.clone(), None));
     };
     match super::item_form::process(state, session, user, content_type, item, posted).await {
@@ -2392,6 +1886,9 @@ async fn update_item(
                 .unwrap_or(false)
         {
             check_json_fields(&content_type, request.fields.as_ref(), Some(&stored), &user)?;
+            // Same refusal a plugin's `tap_form_validate` gives the HTML form,
+            // for the field(s) it owns.
+            validate_json_fields(&state, &user, &content_type, &request, Some(id)).await?;
         }
         (request.fields.clone(), None)
     };
@@ -2941,16 +2438,28 @@ async fn preview_revision(
         .map(|ct| ct.fields.clone())
         .unwrap_or_default();
     let viewer = crate::routes::helpers::get_user_context(&session, &state).await;
-    let (fields_html, page_stylesheets, page_root) = render_item_fields(
+    let crate::display::load::Rendered {
+        tree,
+        stylesheets: page_stylesheets,
+        page_root,
+    } = render_item_fields(
         &state,
         &viewer,
-        &revision.fields,
-        &content_type_fields,
-        &item.language,
-        &revision.title,
-        None,
+        crate::display::load::Request {
+            id: Some(item.id),
+            item_type: &item.item_type,
+            title: &revision.title,
+            fields: &revision.fields,
+            definitions: &content_type_fields,
+            lens: crate::display::lens::FULL,
+            language: &item.language,
+            stage: None,
+            created: Some(item.created),
+            changed: Some(revision.created),
+        },
     )
     .await;
+    let fields_html = tree.lens.html();
     let authors = revision_authors(&state, &revisions).await;
 
     let mut context = tera::Context::new();
@@ -3032,16 +2541,28 @@ async fn latest_version(
             .collect();
         fields.retain(|name, _| visible.contains(name));
     }
-    let (fields_html, page_stylesheets, page_root) = render_item_fields(
+    let crate::display::load::Rendered {
+        tree,
+        stylesheets: page_stylesheets,
+        page_root,
+    } = render_item_fields(
         &state,
         &viewer,
-        &revision.fields,
-        &content_type_fields,
-        &item.language,
-        &revision.title,
-        None,
+        crate::display::load::Request {
+            id: Some(item.id),
+            item_type: &item.item_type,
+            title: &revision.title,
+            fields: &revision.fields,
+            definitions: &content_type_fields,
+            lens: crate::display::lens::FULL,
+            language: &item.language,
+            stage: None,
+            created: Some(item.created),
+            changed: Some(revision.created),
+        },
     )
     .await;
+    let fields_html = tree.lens.html();
     let authors = revision_authors(&state, std::slice::from_ref(&revision)).await;
     let latest_state = crate::content::moderation::label(crate::content::moderation::state_of(
         revision.moderation_state.as_deref(),
@@ -3626,10 +3147,7 @@ mod api_gate_tests {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        PageFiles, human_size, referenced_item_entry, render_file_field, render_file_value,
-        render_telephone_value,
-    };
+    use super::{PageFiles, referenced_item_entry};
     use serde_json::json;
     use uuid::Uuid;
 
@@ -3698,113 +3216,5 @@ mod tests {
         assert_eq!(entry["files"][0]["id"], json!(served));
         assert!(entry["image"].is_null(), "a PDF is no image");
         assert!(!entry.to_string().contains(&refused.to_string()));
-    }
-
-    #[test]
-    fn a_telephone_dials_its_e164_form_when_it_has_one() {
-        assert_eq!(
-            render_telephone_value(&json!({"value": "+39 0583 123456", "e164": "+390583123456"}))
-                .as_deref(),
-            Some("<a href=\"tel:+390583123456\">+39 0583 123456</a>")
-        );
-    }
-
-    #[test]
-    fn a_national_telephone_dials_its_digits_without_a_country_prefix() {
-        assert_eq!(
-            render_telephone_value(&json!({"value": "0583 123456"})).as_deref(),
-            Some("<a href=\"tel:0583123456\">0583 123456</a>")
-        );
-    }
-
-    #[test]
-    fn an_image_file_is_an_img_with_its_alt_text_escaped() {
-        let file = json!({
-            "url": "/files/2026/12/a_<x>.png",
-            "filename": "a.png",
-            "mime": "image/png",
-            "size": 10,
-            "alt": "A \"quoted\" <stage>",
-        });
-        assert_eq!(
-            render_file_value(&file, "Title").as_deref(),
-            Some(
-                "<img src=\"/files/2026/12/a_&lt;x&gt;.png\" alt=\"A &quot;quoted&quot; &lt;stage&gt;\" loading=\"lazy\">"
-            )
-        );
-    }
-
-    #[test]
-    fn an_image_with_no_alt_text_takes_the_item_title() {
-        for alt in [json!(null), json!("  ")] {
-            let file = json!({"url": "/files/a.png", "filename": "a.png", "mime": "image/png", "alt": alt});
-            assert_eq!(
-                render_file_value(&file, "Tom & Jerry").as_deref(),
-                Some("<img src=\"/files/a.png\" alt=\"Tom &amp; Jerry\" loading=\"lazy\">")
-            );
-        }
-    }
-
-    #[test]
-    fn any_other_file_is_a_link_named_by_its_filename_with_its_size() {
-        let file = json!({
-            "url": "/files/p.pdf",
-            "filename": "R&D <plan>.pdf",
-            "mime": "application/pdf",
-            "size": 2_621_440,
-        });
-        assert_eq!(
-            render_file_value(&file, "Title").as_deref(),
-            Some(
-                "<a href=\"/files/p.pdf\" type=\"application/pdf\">R&amp;D &lt;plan&gt;.pdf</a> <span class=\"field__file-size\">(2.5 MB)</span>"
-            )
-        );
-    }
-
-    #[test]
-    fn sizes_read_as_a_person_says_them() {
-        assert_eq!(human_size(0), "0 B");
-        assert_eq!(human_size(1023), "1023 B");
-        assert_eq!(human_size(1024), "1.0 KB");
-        assert_eq!(human_size(4300), "4.2 KB");
-        assert_eq!(human_size(5 * 1024 * 1024 * 1024), "5.0 GB");
-        assert_eq!(human_size(3 * 1024 * 1024 * 1024 * 1024), "3072.0 GB");
-    }
-
-    #[test]
-    fn a_file_named_twice_renders_twice_in_the_fields_order() {
-        let a = uuid::Uuid::now_v7();
-        let b = uuid::Uuid::now_v7();
-        let missing = uuid::Uuid::now_v7();
-        let defs = vec![
-            trovato_sdk::types::FieldDefinition::new(
-                "field_docs",
-                trovato_sdk::types::FieldType::File,
-            )
-            .label("Docs"),
-        ];
-        let files: super::PageFiles = [
-            (a, json!({"url": "/files/a.pdf", "filename": "a.pdf", "mime": "application/pdf", "size": 1})),
-            (b, json!({"url": "/files/b.pdf", "filename": "b.pdf", "mime": "application/pdf", "size": 1})),
-        ]
-        .into_iter()
-        .collect();
-        let value = json!([
-            a.to_string(),
-            b.to_string(),
-            missing.to_string(),
-            a.to_string()
-        ]);
-        let html = render_file_field("field_docs", &defs, &value, &files, "Title");
-        let order: Vec<&str> = html
-            .match_indices("href=\"")
-            .map(|(i, _)| &html[i + 6..i + 18])
-            .collect();
-        assert_eq!(
-            order,
-            vec!["/files/a.pdf", "/files/b.pdf", "/files/a.pdf"],
-            "{html}"
-        );
-        assert!(!html.contains(&missing.to_string()), "{html}");
     }
 }

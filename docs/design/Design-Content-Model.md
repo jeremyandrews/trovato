@@ -87,7 +87,7 @@ The `fields` object is keyed by field name. A field's `FieldType` decides the
 stored shape, and the one place that knows each shape is
 `content::field_value`. The kinds are `Text`, `TextLong`, `Integer`, `Float`,
 `Boolean`, `RecordReference`, `CategoryReference`, `File`, `Date`, `Email`,
-`Link`, `List`, `Telephone`, `Compound`, `Blocks` and `PageBuilder`.
+`Link`, `List`, `Telephone`, `Plugin` (a kind a plugin declares: one JSON object of named parts), `Compound`, `Blocks` and `PageBuilder`.
 `FieldType` is `#[non_exhaustive]`, so a new kind is an addition.
 
 | Kind | Stored as |
@@ -252,7 +252,7 @@ finally list, which shows they never leave out an item the rule allows; the
 items are of types no plugin answers for.
 `crates/kernel/tests/search_plugin_access_test.rs` holds search's plugin
 answers, a Grant and a Deny, to the check. `crates/kernel/tests/access_properties_test.rs` checks properties of
-the rule itself, and `crates/kernel/tests/fixtures/access_cases.json` holds 20
+the rule itself, and `crates/kernel/tests/fixtures/access_cases.json` holds 29
 hand written cases with their answers.
 
 #### Proven properties
@@ -263,12 +263,15 @@ of it (`verification/Trovato/AccessTheorems.lean`): default deny; the anonymous
 visitor never gets an item on an Internal stage; exactly which steps can show an
 unpublished item; a plugin's Deny beats every role grant unless the bypass, the
 stage, group rules or the published fast path decided first; private groups
-hide their content from outsiders, pending and invited members, within the two
-stated limits (a type that does not govern `view`, and a viewer who skips group
-rules; an item that is itself a group is decided by its own type alone, so
-the groups it is listed in do not hide it); and more grants never take access
-away, except that gaining `bypass group access` can deny an item only a group
-allowed. The proofs are about the model. A differential test
+hide their content from outsiders, pending and invited members, a group listed
+in them included, unless another group it is in allows them or the viewer is an
+active member of that group item;
+and more grants, `bypass group access` among them, never take access away. One
+principle holds across group rules: an exemption from them (the bypass
+permission, or active membership of a group item for the groups it is listed
+in) drops a group's Deny but never its Allow (B480). The administrator and the
+background principal skip group rules, and a type that does not govern `view`
+hides nothing. The proofs are about the model. A differential test
 (`crates/kernel/tests/access_lean_differential_test.rs`) holds the Rust function
 to it, comparing the two on generated facts in CI: agreement on every case
 tried, not a proof of equality. [verification/README.md](../../verification/README.md) states each

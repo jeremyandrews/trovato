@@ -365,8 +365,8 @@ fn admin_form(posted: Option<&PostedForm>, min_length: &str) -> crate::form::For
             "email",
             FormElement::input("email")
                 .title("Email Address")
+                .description("Without an address this account cannot reset its password by email.")
                 .default_value(typed(posted, "email"))
-                .required()
                 .attribute("autocomplete", "email")
                 .weight(1),
         )
@@ -438,8 +438,11 @@ async fn admin_form_errors(state: &AppState, posted: &PostedForm) -> Vec<Validat
     if let Err(msg) = validate_username(username) {
         errors.push(ValidationError::field("username", msg));
     }
-    if email.is_empty() || !is_valid_email(email) {
-        errors.push(ValidationError::field("email", "Valid email is required"));
+    if !email.is_empty() && !is_valid_email(email) {
+        errors.push(ValidationError::field(
+            "email",
+            crate::services::install::INVALID_EMAIL,
+        ));
     }
     if let Err(msg) = validate_password(state, password).await {
         errors.push(ValidationError::field("password", msg));

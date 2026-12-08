@@ -310,6 +310,247 @@ pub enum FieldType {
     /// Added in the next release. Additive: a plugin that matches on
     /// `FieldType` needs a `_` arm or this one.
     Telephone,
+    /// A kind of field a plugin declares (an address, a geographic point, a
+    /// rating scale): `kind` is `<plugin machine name>:<name>`, and the
+    /// kernel looks up its parts in the declaring plugin's [`FieldKind`]
+    /// (see `tap_field_kinds`).
+    ///
+    /// Storage format: one JSON object mapping part names to values, strings
+    /// for every input but `number` (a JSON number) and `checkbox` (a
+    /// boolean); an empty optional part is omitted. A multi value field
+    /// stores an array of such objects.
+    ///
+    /// Added in the next release. Additive: a plugin that matches on
+    /// `FieldType` needs a `_` arm or this one.
+    Plugin {
+        /// The kind's full name, `<plugin>:<name>`.
+        kind: String,
+    },
+}
+
+/// A kind of field a plugin declares through `tap_field_kinds`: a short
+/// ordered list of named parts, each one of the kernel's existing inputs.
+///
+/// The kernel builds the form, stores and checks the value, and renders a
+/// safe default display from this declaration alone. Added in the next
+/// release.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FieldKind {
+    /// `<plugin machine name>:<name>`; the prefix must be the declaring
+    /// plugin's own name.
+    pub name: String,
+    /// What the add field form lists.
+    pub label: String,
+    /// One to sixteen parts, in form order.
+    pub parts: Vec<FieldKindPart>,
+}
+
+/// One named part of a [`FieldKind`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FieldKindPart {
+    /// `[a-z][a-z0-9_]{0,31}`, unique in the kind.
+    pub name: String,
+    /// The label of the part's input and of its display.
+    pub label: String,
+    /// Whether a value must hold the part (default false).
+    #[serde(default)]
+    pub required: bool,
+    /// The input the part is edited with, and so the type it is stored as.
+    pub input: PartInput,
+}
+
+/// A selectable key and its label, for [`PartInput::Select`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PartOption {
+    /// The stored key.
+    pub key: String,
+    /// What is shown.
+    pub label: String,
+}
+
+/// The input a [`FieldKindPart`] is edited with.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum PartInput {
+    /// A single line of text, stored as a string.
+    Text {
+        /// Longest value in characters; 4096 when absent.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_length: Option<usize>,
+    },
+    /// Several lines of text, stored as a string.
+    Textarea {
+        /// Longest value in characters; 4096 when absent.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_length: Option<usize>,
+    },
+    /// A number, stored as a JSON number.
+    Number {
+        /// Smallest allowed value.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        min: Option<f64>,
+        /// Largest allowed value.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max: Option<f64>,
+        /// The input's step.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        step: Option<f64>,
+    },
+    /// A `YYYY-MM-DD` date, stored as a string.
+    Date,
+    /// A checkbox, stored as a boolean.
+    Checkbox,
+    /// An email address, stored as a string.
+    Email,
+    /// A telephone input, stored as a string.
+    Tel,
+    /// One choice from one to 256 options, stored as the option's key.
+    Select {
+        /// The allowed choices, in order.
+        options: Vec<PartOption>,
+    },
+}
+
+impl FieldKind {
+    /// A kind named `name` (`<plugin>:<name>`) with no parts yet.
+    pub fn new(name: &str, label: &str) -> Self {
+        Self {
+            name: name.into(),
+            label: label.into(),
+            parts: Vec::new(),
+        }
+    }
+
+    /// Append a part.
+    pub fn part(mut self, part: FieldKindPart) -> Self {
+        self.parts.push(part);
+        self
+    }
+}
+
+impl FieldKindPart {
+    /// An optional part `name`, labelled `label`, edited with `input`.
+    pub fn new(name: &str, label: &str, input: PartInput) -> Self {
+        Self {
+            name: name.into(),
+            label: label.into(),
+            required: false,
+            input,
+        }
+    }
+
+    /// Make the part required.
+    pub fn required(mut self) -> Self {
+        self.required = true;
+        self
+    }
+}
+
+impl PartInput {
+    /// A text input with the default length cap.
+    pub fn text() -> Self {
+        Self::Text { max_length: None }
+    }
+
+    /// A number input with no bounds.
+    pub fn number() -> Self {
+        Self::Number {
+            min: None,
+            max: None,
+            step: None,
+        }
+    }
+
+    /// A select over `(key, label)` options.
+    pub fn select(options: &[(&str, &str)]) -> Self {
+        Self::Select {
+            options: options
+                .iter()
+                .map(|(key, label)| PartOption {
+                    key: (*key).into(),
+                    label: (*label).into(),
+                })
+                .collect(),
+        }
+    }
+}
+
+/// One stored value of a plugin kind, as `tap_field_validate` and
+/// `tap_field_render` receive it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FieldKindValue {
+    /// The field's machine name.
+    pub field: String,
+    /// The value's position in a multi value field, 0 for a single value.
+    pub delta: usize,
+    /// The kind's full name.
+    pub kind: String,
+    /// The field's `settings`, as stored.
+    #[serde(default)]
+    pub settings: serde_json::Value,
+    /// The value: one object of part values.
+    pub value: serde_json::Value,
+}
+
+/// The request of `tap_field_validate` and `tap_field_render`: every value of
+/// the plugin's kinds in one item, in field then delta order.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FieldKindRequest {
+    /// The values.
+    pub values: Vec<FieldKindValue>,
+}
+
+/// One refusal in a [`FieldValidateResponse`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FieldValueRefusal {
+    /// The field's machine name.
+    pub field: String,
+    /// The value's delta.
+    #[serde(default)]
+    pub delta: usize,
+    /// The part the message belongs beside; absent for the whole value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub part: Option<String>,
+    /// What is wrong, for the person who wrote it.
+    pub message: String,
+}
+
+/// The answer of `tap_field_validate`: `values` (the normalised values, in
+/// the request's order) or `errors`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct FieldValidateResponse {
+    /// The normalised values, one per request value, in the same order.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub values: Option<Vec<serde_json::Value>>,
+    /// The refusals; when any, the write is refused.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub errors: Vec<FieldValueRefusal>,
+}
+
+impl FieldValidateResponse {
+    /// Accept, answering the (normalised) `values`.
+    pub fn accept(values: Vec<serde_json::Value>) -> Self {
+        Self {
+            values: Some(values),
+            errors: Vec::new(),
+        }
+    }
+
+    /// Refuse with `errors`.
+    pub fn refuse(errors: Vec<FieldValueRefusal>) -> Self {
+        Self {
+            values: None,
+            errors,
+        }
+    }
+}
+
+/// The answer of `tap_field_render`: one HTML fragment per request value, in
+/// the same order. The kernel sanitises every fragment.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct FieldRenderResponse {
+    /// The fragments.
+    pub html: Vec<String>,
 }
 
 /// A content type definition returned by `tap_item_info`.
@@ -892,6 +1133,88 @@ pub enum MailTransportResponse {
     },
 }
 
+// ---- Provider slot `geo.geocode` (`tap_slot_geo_geocode`, B320) --------------
+//
+// A plugin the operator chose for the `geo.geocode` slot receives one address
+// per call and answers with coordinates, "not found", or a failure. The same
+// request and answer travel through the `geo` host interface
+// (`host::geocode`), so a plugin that needs a point asks the kernel, which
+// caches answers and keeps each provider to its declared call rate.
+//
+//   #[plugin_tap]
+//   pub fn tap_slot_geo_geocode(request: GeocodeRequest) -> GeocodeResponse { … }
+
+/// Wire version of the `geo.geocode` request.
+pub const GEOCODE_REQUEST_VERSION: u32 = 1;
+
+/// Most characters an address may have.
+pub const GEOCODE_ADDRESS_MAX_CHARS: usize = 512;
+
+/// Input to `tap_slot_geo_geocode` and to `host::geocode`: one address.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GeocodeRequest {
+    /// Wire version, `1`.
+    pub v: u32,
+    /// The address as one string, at most 512 characters.
+    pub address: String,
+    /// A two letter country code (ISO 3166-1 alpha-2) the answer should favour.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub country: Option<String>,
+    /// The site language, a code such as `en`, for the label.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
+}
+
+impl GeocodeRequest {
+    /// A version 1 request for `address`, with no country bias and no language.
+    pub fn new(address: impl Into<String>) -> Self {
+        Self {
+            v: GEOCODE_REQUEST_VERSION,
+            address: address.into(),
+            country: None,
+            language: None,
+        }
+    }
+}
+
+/// Output of `tap_slot_geo_geocode`, discriminated by `result`.
+///
+/// Geocoding is idempotent, so the kernel falls over to the next provider of
+/// the chain on `temporary`, and stops on `found`, `not_found` and `permanent`.
+/// `not_found` is an answer, not an error: the kernel caches it for a day.
+/// `unavailable` is never answered by a provider: it is what `host::geocode`
+/// returns when only the built in provider is chosen. When a plugin provider was
+/// asked and every one failed temporarily, the answer is `temporary`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "result", rename_all = "snake_case")]
+pub enum GeocodeResponse {
+    /// The address is a place.
+    Found {
+        /// Degrees north, -90 to 90.
+        latitude: f64,
+        /// Degrees east, -180 to 180.
+        longitude: f64,
+        /// The provider's normalised label for the place.
+        label: String,
+        /// The provider's own accuracy word (`house`, `street`, `city`, ...).
+        accuracy: String,
+    },
+    /// The provider answered and knows no such place.
+    NotFound,
+    /// The provider could not answer now; another provider may.
+    Temporary {
+        /// What went wrong.
+        message: String,
+    },
+    /// The request cannot be answered by retrying it.
+    Permanent {
+        /// What is wrong.
+        message: String,
+    },
+    /// Host only: no provider could answer.
+    Unavailable,
+}
+
 /// Menu route definition returned by `tap_menu`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MenuDefinition {
@@ -1349,7 +1672,7 @@ pub struct ApiRequest {
     /// `None` for every other request; [`Self::body`] still carries the raw
     /// body either way.
     ///
-    /// Added after 0.105.0 (B83b); `#[serde(default)]`, so a payload from a
+    /// Added in 0.106.0 (B83b); `#[serde(default)]`, so a payload from a
     /// kernel that does not send it deserializes with it `None`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub form_values: Option<serde_json::Map<String, serde_json::Value>>,
@@ -1482,7 +1805,7 @@ pub struct ApiResponse {
     ///
     /// An unthemed response carrying a form is served as HTML.
     ///
-    /// Added after 0.105.0 (B83b); `#[serde(default)]`, so a response from a
+    /// Added in 0.106.0 (B83b); `#[serde(default)]`, so a response from a
     /// plugin built before it deserializes with it `None`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub form: Option<serde_json::Value>,
@@ -1501,7 +1824,7 @@ pub struct ApiResponse {
     /// `Result<_, ApiResponse>` under clippy's `result_large_err` keeps
     /// building. Read it with `messages()`.
     ///
-    /// Added after 0.105.0 (B85b); `#[serde(default)]`, so a response from a
+    /// Added in 0.106.0 (B85b); `#[serde(default)]`, so a response from a
     /// plugin built before it deserializes with none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub messages: Option<Box<Vec<StatusMessage>>>,
@@ -1748,7 +2071,7 @@ pub struct QueueOptions {
 /// A precise timer to set (B278), for [`crate::host::timer_set`].
 ///
 /// Setting a name the plugin already holds replaces that timer. Added by
-/// B278, after 0.106.0.
+/// B278 in 0.106.0.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct TimerRequest {
     /// Unique among this plugin's timers.
@@ -1765,7 +2088,7 @@ pub struct TimerRequest {
 
 /// One of this plugin's timers, as [`crate::host::timer_get`] answers.
 ///
-/// Added by B278, after 0.106.0.
+/// Added by B278 in 0.106.0.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct TimerInfo {
     pub name: String,
@@ -1785,7 +2108,7 @@ pub struct TimerInfo {
 ///
 /// Return an object with an `error` string (or trap) to fail the attempt:
 /// it is retried with backoff, then left `failed` for an administrator.
-/// Added by B278, after 0.106.0.
+/// Added by B278 in 0.106.0.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct TimerInput {
     /// The timer's name.
@@ -3045,13 +3368,17 @@ mod tests {
                 | FieldType::PageBuilder
                 | FieldType::Link
                 | FieldType::List
-                | FieldType::Telephone => {}
+                | FieldType::Telephone
+                | FieldType::Plugin { .. } => {}
             }
         }
         handled(&FieldType::CategoryReference("topics".into()));
         handled(&FieldType::Link);
         handled(&FieldType::List);
         handled(&FieldType::Telephone);
+        handled(&FieldType::Plugin {
+            kind: "plugin:kind".into(),
+        });
     }
 
     #[test]

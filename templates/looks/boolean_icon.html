@@ -1,0 +1,2 @@
+{#- `boolean_icon` look (docs/design/display.md, section 2): an icon with its text alternative. Context: `display.values` (prepared by the plan), `display.settings`. -#}
+{%- for value in display.values -%}<span class="look-boolean look-boolean--{% if value.value %}true{% else %}false{% endif %}" aria-hidden="true">{% if value.value %}✓{% else %}✗{% endif %}</span><span class="visually-hidden">{{ value.text }}</span>{%- endfor -%}

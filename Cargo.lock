@@ -5785,6 +5785,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "test_geo_caller"
+version = "0.107.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "trovato-sdk",
+]
+
+[[package]]
+name = "test_geo_provider"
+version = "0.107.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "trovato-sdk",
+]
+
+[[package]]
 name = "test_item_access_facts"
 version = "0.107.0"
 dependencies = [
@@ -5930,6 +5948,13 @@ version = "0.107.0"
 dependencies = [
  "serde",
  "serde_json",
+ "trovato-sdk",
+]
+
+[[package]]
+name = "test_view_output"
+version = "0.107.0"
+dependencies = [
  "trovato-sdk",
 ]
 
@@ -6412,6 +6437,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "trovato-doc-convert"
+version = "0.107.0"
+dependencies = [
+ "html5ever",
+ "quick-xml 0.42.0",
+ "rand 0.8.8",
+ "serde",
+ "serde_json",
+ "zip",
+]
+
+[[package]]
 name = "trovato-field-bench"
 version = "0.107.0"
 dependencies = [
@@ -6502,6 +6539,7 @@ dependencies = [
  "tracing",
  "tracing-opentelemetry",
  "tracing-subscriber",
+ "trovato-doc-convert",
  "trovato-kernel-test-common",
  "trovato-sdk",
  "trovato-search-index",
@@ -6780,6 +6818,23 @@ dependencies = [
  "serde_json",
  "trovato-sdk",
  "uuid",
+]
+
+[[package]]
+name = "trovato_field_kind_ref"
+version = "0.107.0"
+dependencies = [
+ "serde_json",
+ "trovato-sdk",
+]
+
+[[package]]
+name = "trovato_geo_nominatim"
+version = "0.107.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "trovato-sdk",
 ]
 
 [[package]]
@@ -7072,6 +7127,7 @@ dependencies = [
  "getrandom 0.4.3",
  "js-sys",
  "serde_core",
+ "sha1_smol",
  "wasm-bindgen",
 ]
 

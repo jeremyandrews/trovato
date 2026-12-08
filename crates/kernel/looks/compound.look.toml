@@ -1,0 +1,4 @@
+# The `compound` look (docs/design/display.md, section 2).
+label = "Sections"
+accepts = ["compound"]
+draw = "kernel"

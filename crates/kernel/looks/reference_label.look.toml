@@ -1,0 +1,10 @@
+# The `reference_label` look (docs/design/display.md, section 2).
+label = "Label"
+accepts = ["record_reference"]
+draw = "kernel"
+
+[[settings]]
+name = "link"
+label = "Link to the item"
+type = "boolean"
+default = true

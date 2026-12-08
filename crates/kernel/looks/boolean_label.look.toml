@@ -1,0 +1,17 @@
+# The `boolean_label` look (docs/design/display.md, section 2).
+label = "Label"
+accepts = ["boolean"]
+
+[[settings]]
+name = "true_label"
+label = "When true"
+type = "text"
+max_length = 64
+default = "Yes"
+
+[[settings]]
+name = "false_label"
+label = "When false"
+type = "text"
+max_length = 64
+default = "No"

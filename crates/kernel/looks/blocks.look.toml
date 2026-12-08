@@ -1,0 +1,4 @@
+# The `blocks` look (docs/design/display.md, section 2).
+label = "Blocks"
+accepts = ["blocks"]
+draw = "kernel"
