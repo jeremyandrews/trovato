@@ -1403,6 +1403,106 @@ fn a_lens_listing_costs_the_same_at_5_and_20_rows() {
     });
 }
 
+/// A spread over the blog's posts, `items` a page: `grid` through the
+/// `card` lens, or `table` over the title, author and created columns.
+fn spread_listing(query_id: &str, items: u32, spread: &str) -> trovato_kernel::gather::GatherQuery {
+    let mut query = lens_listing(query_id, items, &format!("/perf-spread/{query_id}.xml"));
+    query.display.feed = None;
+    query.display.layout = serde_json::from_value(match spread {
+        "grid" => serde_json::json!({
+            "spread": { "name": "grid", "settings": { "columns": { "base": 1, "md": 2, "lg": 4 } } },
+            "row": { "lens": "card" },
+        }),
+        _ => serde_json::json!({
+            "spread": { "name": "table", "settings": { "caption": "Posts" } },
+            "row": { "fields": [
+                { "field": "title", "label": "Title" },
+                { "field": "created", "look": "date", "label": "Posted" },
+            ] },
+            "exposed_sorts": [{ "field": "created", "label": "Posted" }],
+        }),
+    })
+    .expect("spread layout");
+    query
+}
+
+/// A spread draws its rows at one cost whatever their number (B478e): a grid
+/// of 20 posts through `card` and a table of 20 run the same statements, the
+/// same number of times, with no more plugin calls, as the same grid and
+/// table of 5. No row calls a plugin.
+#[test]
+fn a_grid_and_a_table_cost_the_same_at_5_and_20_rows() {
+    run_test(async {
+        let site = shared_site();
+        let app = &site.app;
+        let alone = site.alone().await;
+        let queries = [
+            spread_listing("perf_grid_5", 5, "grid"),
+            spread_listing("perf_grid_20", 20, "grid"),
+            spread_listing("perf_table_5", 5, "table"),
+            spread_listing("perf_table_20", 20, "table"),
+        ];
+        for query in &queries {
+            let gather = std::sync::Arc::clone(app.state.gather());
+            let id = query.query_id.clone();
+            common::defer_cleanup(move || async move {
+                let _ = gather.delete_query(&id).await;
+            });
+            app.state
+                .gather()
+                .register_query(query.clone())
+                .await
+                .expect("register the spread");
+        }
+        let mut visits = Vec::new();
+        for (page, path) in [
+            ("spread_grid_5", "/gather/perf_grid_5"),
+            ("spread_grid_20", "/gather/perf_grid_20"),
+            ("spread_table_5", "/gather/perf_table_5"),
+            ("spread_table_20", "/gather/perf_table_20"),
+        ] {
+            for caches in BOTH {
+                visits.push(alone.visit(page, Visitor::Anonymous, caches, path).await);
+            }
+        }
+        for query in &queries {
+            app.state
+                .gather()
+                .delete_query(&query.query_id)
+                .await
+                .expect("remove the spread");
+        }
+        drop(alone);
+
+        // grid 5 cold, warm; grid 20 cold, warm; table 5 cold, warm; table 20 cold, warm.
+        for (i, visit) in visits.iter().enumerate() {
+            let (marker, want) = if i < 4 {
+                ("class=\"spread-grid__cell\"", if i < 2 { 5 } else { 20 })
+            } else {
+                ("<td data-label=\"Title\"", if i < 6 { 5 } else { 20 })
+            };
+            assert_eq!(
+                visit.body.matches(marker).count(),
+                want,
+                "{}: {}",
+                visit.key,
+                visit.body
+            );
+            check(visit);
+        }
+        for (five, twenty) in [(0, 2), (1, 3), (4, 6), (5, 7)] {
+            let (a, b) = (&visits[five].counts, &visits[twenty].counts);
+            assert_eq!(
+                a.statements, b.statements,
+                "{} and {} run different statements",
+                visits[five].key, visits[twenty].key
+            );
+            assert_eq!(a.queries, b.queries, "{}", visits[twenty].key);
+            assert_eq!(a.plugin_calls, b.plugin_calls, "{}", visits[twenty].key);
+        }
+    });
+}
+
 /// The stock front page draws its promoted items through a lens at one cost
 /// whatever their number: 5 promoted items and the full page of 10 run the
 /// same statements, the same number of times. Its promoted selection, author

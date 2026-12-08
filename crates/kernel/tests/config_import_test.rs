@@ -2808,3 +2808,78 @@ async fn an_imported_item_is_its_own_group_and_never_joins_another() {
         .expect("re-imported");
     db.cleanup().await;
 }
+
+/// A gather's spread, row, wrapper, exposed sorts and offset leave with its
+/// export and arrive with its import unchanged, beside the `format` the
+/// previous release reads (B478e).
+#[tokio::test]
+async fn a_gather_spread_display_survives_export_and_import() {
+    let source = ScratchDb::new("spreadexport").await;
+    let query: trovato_kernel::gather::GatherQuery = serde_json::from_value(serde_json::json!({
+        "query_id": "spread_round_trip",
+        "label": "Spread round trip",
+        "definition": { "base_table": "item", "item_type": "page" },
+        "display": {
+            "format": "grid",
+            "items_per_page": 12,
+            "spread": { "name": "grid", "settings": { "columns": { "base": 1, "md": 3 }, "gap": "lg" } },
+            "row": { "lens": "summary", "first": { "count": 1, "lens": "card" } },
+            "wrapper": {
+                "title": "Posts in {term.label}",
+                "grouping": [{ "field": "created", "transform": "year", "heading_level": 2 }],
+                "summary": true,
+                "pager": "load_more"
+            },
+            "exposed_sorts": [{ "field": "title", "label": "Title" }],
+            "offset": 1
+        },
+        "plugin": "core"
+    }))
+    .expect("the gather deserializes");
+    source
+        .storage()
+        .save(&trovato_kernel::config_storage::ConfigEntity::GatherQuery(
+            Box::new(query.clone()),
+        ))
+        .await
+        .expect("save the gather");
+
+    let export = TempConfigDir::new("spreadexport");
+    if let Err(e) = export_config(&source.storage(), source.pool(), export.path(), false).await {
+        panic!("export must succeed: {e:#}");
+    }
+    let file = std::fs::read_dir(export.path())
+        .expect("the export directory")
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .find(|path| {
+            path.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("gather_query.spread_round_trip"))
+        })
+        .expect("the gather is exported");
+    let exported = std::fs::read_to_string(&file).expect("read the export");
+    assert!(yaml_declares(&exported, "format", "grid"), "{exported}");
+
+    let target = ScratchDb::new("spreadimport").await;
+    let only = TempConfigDir::new("spreadimport");
+    only.write(
+        file.file_name().and_then(|n| n.to_str()).expect("a name"),
+        &exported,
+    );
+    if let Err(e) = import_config(&target.storage(), target.pool(), only.path(), false).await {
+        panic!("the gather must import clean: {e:#}");
+    }
+    let imported = target
+        .storage()
+        .load(entity_types::GATHER_QUERY, "spread_round_trip")
+        .await
+        .expect("load the gather")
+        .and_then(trovato_kernel::config_storage::ConfigEntity::into_gather_query)
+        .expect("the gather is imported");
+    assert_eq!(imported.display.layout, query.display.layout);
+    assert_eq!(imported.display.format, query.display.format);
+
+    source.cleanup().await;
+    target.cleanup().await;
+}

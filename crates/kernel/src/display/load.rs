@@ -34,6 +34,8 @@ pub struct Rendered {
     /// The stylesheets its page builder fields' components declared, for
     /// the page head.
     pub stylesheets: Vec<String>,
+    /// The ES modules its page builder fields' gather references need.
+    pub scripts: Vec<String>,
     /// The first page builder field's root values (`page_root`), `None`
     /// when the item has none.
     pub page_root: Option<Value>,
@@ -168,6 +170,7 @@ pub(crate) async fn render(
     // Page builder fields run their gathers, so they are drawn here, in the
     // order the plan walks them; the first one's root values are the page's.
     let mut stylesheets: Vec<String> = Vec::new();
+    let mut scripts: Vec<String> = Vec::new();
     let mut page_root: Option<Value> = None;
     for (name, look) in &walk {
         if look.as_deref() != Some("page_builder") || !visibility.allows(name) {
@@ -182,6 +185,11 @@ pub(crate) async fn render(
                 for sheet in rendered.stylesheets {
                     if !stylesheets.contains(&sheet) {
                         stylesheets.push(sheet);
+                    }
+                }
+                for script in rendered.scripts {
+                    if !scripts.contains(&script) {
+                        scripts.push(script);
                     }
                 }
                 if page_root.is_none() {
@@ -256,6 +264,7 @@ pub(crate) async fn render(
     Rendered {
         tree,
         stylesheets,
+        scripts,
         page_root,
     }
 }

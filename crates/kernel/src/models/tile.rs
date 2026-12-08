@@ -350,6 +350,53 @@ pub fn gather_tile_route_args(config: &serde_json::Value) -> bool {
         .unwrap_or(false)
 }
 
+/// A `gather_query` tile's display overrides (`docs/design/display.md`,
+/// section 4, "Elsewhere"): `spread` (a name and settings), `row` (a lens,
+/// or fields) and `offset` (rows another spread on the page already shows).
+/// Each absent is the gather's own.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct GatherTileLayout {
+    /// The spread the tile draws with.
+    pub spread: Option<crate::gather::SpreadChoice>,
+    /// How its rows are drawn.
+    pub row: Option<crate::gather::RowChoice>,
+    /// Rows skipped.
+    pub offset: Option<u32>,
+}
+
+/// A `gather_query` tile's display overrides, read from its config.
+///
+/// # Errors
+///
+/// A message naming the key, when `spread`, `row` or `offset` is there and
+/// not of its shape.
+pub fn gather_tile_layout(
+    config: &serde_json::Value,
+) -> std::result::Result<GatherTileLayout, String> {
+    let read = |key: &str| config.get(key).filter(|v| !v.is_null()).cloned();
+    let spread = read("spread")
+        .map(serde_json::from_value::<crate::gather::SpreadChoice>)
+        .transpose()
+        .map_err(|e| format!("spread: {e}"))?;
+    let row = read("row")
+        .map(serde_json::from_value::<crate::gather::RowChoice>)
+        .transpose()
+        .map_err(|e| format!("row: {e}"))?;
+    let offset = match read("offset") {
+        None => None,
+        Some(v) => Some(
+            v.as_u64()
+                .and_then(|n| u32::try_from(n).ok())
+                .ok_or_else(|| "offset: not a whole number".to_string())?,
+        ),
+    };
+    Ok(GatherTileLayout {
+        spread,
+        row,
+        offset,
+    })
+}
+
 /// The item count typed into the tile form; left blank, the default.
 ///
 /// # Errors

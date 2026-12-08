@@ -1,0 +1,65 @@
+/* The `table` spread (crates/kernel/spreads/table.spread.toml). Attached only
+   to pages that draw a table spread. */
+.spread-table-wrap {
+    overflow-x: auto;
+}
+
+.spread--table {
+    width: 100%;
+    border-collapse: collapse;
+}
+
+.spread--table th,
+.spread--table td {
+    text-align: start;
+    vertical-align: top;
+    padding: var(--gap-xs) var(--gap-sm);
+}
+
+.spread-table__sort {
+    color: inherit;
+    text-decoration: underline;
+}
+
+.spread--table th[aria-sort="ascending"] .spread-table__sort::after {
+    content: " \2191";
+}
+
+.spread--table th[aria-sort="descending"] .spread-table__sort::after {
+    content: " \2193";
+}
+
+.spread-table--sticky thead th {
+    position: sticky;
+    top: 0;
+    background: var(--surface, #fff);
+}
+
+/* Low priority columns hide first on narrow screens. */
+@media (max-width: 767.98px) {
+    .spread--table .spread-table__low {
+        display: none;
+    }
+}
+
+/* Stacked: each row a card, each value under its label. */
+@media (max-width: 639.98px) {
+    .spread-table--stack-sm thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); }
+    .spread-table--stack-sm tr { display: block; margin-bottom: var(--gap-md); border: 1px solid var(--gray-300, #d1d5db); }
+    .spread-table--stack-sm td { display: block; }
+    .spread-table--stack-sm td::before { content: attr(data-label); display: block; font-weight: 600; }
+}
+
+@media (max-width: 767.98px) {
+    .spread-table--stack-md thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); }
+    .spread-table--stack-md tr { display: block; margin-bottom: var(--gap-md); border: 1px solid var(--gray-300, #d1d5db); }
+    .spread-table--stack-md td { display: block; }
+    .spread-table--stack-md td::before { content: attr(data-label); display: block; font-weight: 600; }
+}
+
+@media (max-width: 1023.98px) {
+    .spread-table--stack-lg thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); }
+    .spread-table--stack-lg tr { display: block; margin-bottom: var(--gap-md); border: 1px solid var(--gray-300, #d1d5db); }
+    .spread-table--stack-lg td { display: block; }
+    .spread-table--stack-lg td::before { content: attr(data-label); display: block; font-weight: 600; }
+}

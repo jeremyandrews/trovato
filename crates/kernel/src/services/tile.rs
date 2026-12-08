@@ -7,12 +7,11 @@ use std::collections::{BTreeMap, HashMap};
 use anyhow::Result;
 use sqlx::PgPool;
 
-use crate::gather::{GatherDenied, GatherQuery};
 use crate::menu::MenuTreeLink;
 use crate::models::tile::{
-    CreateTile, Tile, UpdateTile, gather_tile_items, gather_tile_route_args,
+    CreateTile, Tile, UpdateTile, gather_tile_items, gather_tile_layout, gather_tile_route_args,
 };
-use crate::routes::gather::{ExecuteParams, execute_query_only, query_language};
+use crate::routes::gather::{gather_page_path, query_language};
 use crate::routes::helpers::{TranslationLink, html_escape};
 use crate::services::audit::AuditTrail;
 use crate::state::AppState;
@@ -64,6 +63,38 @@ pub struct TileRenderContext<'a> {
     /// to. `None` on a page that is no gather route. A `gather_query` tile
     /// whose config sets `"route_args": true` runs its gather with them.
     pub route_args: Option<&'a HashMap<String, String>>,
+    /// The stylesheets and modules the tiles' spreads need, collected while
+    /// the regions are drawn and attached to the page once
+    /// ([`crate::routes::helpers::merge_page_assets`]).
+    pub assets: &'a TileAssets,
+}
+
+/// The stylesheets and modules a page's tiles need, each once.
+#[derive(Debug, Default)]
+pub struct TileAssets {
+    inner: parking_lot::Mutex<(Vec<String>, Vec<String>)>,
+}
+
+impl TileAssets {
+    /// Add a tile's stylesheets and modules.
+    pub fn add(&self, stylesheets: &[String], scripts: &[String]) {
+        let mut inner = self.inner.lock();
+        for s in stylesheets {
+            if !inner.0.contains(s) {
+                inner.0.push(s.clone());
+            }
+        }
+        for s in scripts {
+            if !inner.1.contains(s) {
+                inner.1.push(s.clone());
+            }
+        }
+    }
+
+    /// Everything added: `(stylesheets, scripts)`.
+    pub fn take(&self) -> (Vec<String>, Vec<String>) {
+        std::mem::take(&mut *self.inner.lock())
+    }
 }
 
 /// Service for loading and rendering tiles.
@@ -212,9 +243,14 @@ fn wrap_tile(tile: &Tile, body: &str) -> String {
 /// (`query_id`), as many as its `items` (default 5).
 ///
 /// The gather runs as the viewer, in the page's language, on its first page,
-/// through [`execute_query_only`]: the path the gather's own JSON and feed
-/// take, with the same authorization, stages and item access. One run per
-/// tile, fetching only the rows the tile shows.
+/// through [`crate::routes::gather::run_gather`], the path the gather's own
+/// page takes, with the same authorization, stages and item access. One run
+/// per tile, fetching only the rows the tile shows.
+///
+/// The rows are drawn through the gather's spread, or the one the tile's
+/// config names (`spread`, `row`, `offset`; [`gather_tile_layout`]), under
+/// the tile's `h3` title, and given to `elements/tile--gather_query.html` as
+/// `spread_html` beside the raw `rows` a theme's own tile template reads.
 ///
 /// `render.current_item` goes along (B186): a filter naming
 /// `current_item`/`current_item.fields.<name>` resolves against it, so the
@@ -263,29 +299,81 @@ async fn render_gather_tile(tile: &Tile, render: &TileRenderContext<'_>) -> Opti
         HashMap::new()
     };
 
-    let result = match execute_query_only(
+    // The tile's own spread, row and offset over the gather's display.
+    let layout = match gather_tile_layout(&tile.config) {
+        Ok(layout) => layout,
+        Err(message) => {
+            tracing::warn!(tile = %tile.machine_name, query_id, message, "gather tile config is invalid");
+            return None;
+        }
+    };
+    // A tile draws through a spread when its gather stores a spread or a
+    // row, is a `grid`, or the tile names a spread or row. A gather that
+    // only has a `list` or `table` format keeps the tile's own compact list
+    // of linked titles: that format was chosen for its own page, and a
+    // `table` of every column is no sidebar.
+    let through_spread = query.display.layout.spread.is_some()
+        || query.display.layout.row.is_some()
+        || query.display.format == crate::gather::types::DisplayFormat::Grid
+        || layout.spread.is_some()
+        || layout.row.is_some();
+    let mut query = query;
+    if let Some(spread) = layout.spread {
+        query.display.layout.spread = Some(spread);
+        // A tile's spread chooses its rows afresh unless it names them.
+        query.display.layout.row = None;
+    }
+    if let Some(row) = layout.row {
+        query.display.layout.row = Some(row);
+    }
+    if let Some(offset) = layout.offset {
+        query.display.layout.offset = offset;
+    }
+    // A tile shows its gather's first rows; the "More" link leads to the rest.
+    query.display.layout.wrapper.pager = Some(crate::gather::PagerKind::None);
+
+    let viewer = render.viewer.clone();
+    let user_id = viewer.authenticated.then_some(viewer.id);
+    let language = query_language(state, render.language);
+    let context = crate::gather::QueryContext {
+        current_user_id: user_id,
+        url_args: arguments.clone(),
+        language: language.clone(),
+        current_item_id: render.current_item.map(|item| item.id),
+        current_item_fields: render.current_item.map(|item| item.fields.clone()),
+        viewer: Some(viewer),
+    };
+    if let Err(denied) = crate::gather::authorize_gather(render.viewer, &query) {
+        tracing::debug!(tile = %tile.machine_name, query_id, error = %denied, "gather tile not shown to this viewer");
+        return None;
+    }
+    let stage_ids = crate::routes::helpers::read_stages(state, render.viewer, None).await;
+    let exposed = crate::routes::gather::exposed_filter_values(&arguments);
+    let effective = crate::display::spread::effective(&query);
+    let fetched = if through_spread {
+        crate::display::spread::fetched(&query, &effective.row)
+    } else {
+        std::borrow::Cow::Borrowed(&query)
+    };
+    let result = match crate::routes::gather::run_gather(
         state,
-        query_id,
-        ExecuteParams::new(1, String::new(), arguments),
-        query_language(state, render.language),
-        render.viewer.clone(),
+        &fetched,
+        1,
+        exposed,
+        &stage_ids,
+        &context,
+        None,
         Some(items),
-        render.current_item,
     )
     .await
     {
         Ok(result) => result,
-        Err(e) if e.downcast_ref::<GatherDenied>().is_some() => return None,
         Err(e) => {
             tracing::warn!(tile = %tile.machine_name, query_id, error = %e, "gather tile query failed");
             return None;
         }
     };
 
-    let mut context = tera::Context::new();
-    context.insert("tile", tile);
-    context.insert("rows", &result.items);
-    context.insert("empty_text", &query.display.empty_text);
     // The gather's own page shows no item, so for a gather about the item in
     // view it would list nothing: no "More" link to it.
     let more_url = if query.definition.names_current_item() {
@@ -293,26 +381,62 @@ async fn render_gather_tile(tile: &Tile, render: &TileRenderContext<'_>) -> Opti
     } else {
         gather_page_path(&query)
     };
+
+    // The rows drawn through the tile's spread: the gather's display unless
+    // the tile overrides it, under the tile's `h3` title.
+    let mut context = tera::Context::new();
+    // No rows and no empty text of its own: the tile draws nothing under its
+    // title, as before spreads, rather than the wrapper's generic text.
+    let nothing_to_say = result.items.is_empty()
+        && query
+            .display
+            .empty_text
+            .as_deref()
+            .is_none_or(|t| t.trim().is_empty());
+    if through_spread && nothing_to_say && query.display.layout.wrapper.hide_empty {
+        return None;
+    }
+    if through_spread && !nothing_to_say {
+        let page_language = language.unwrap_or_else(|| state.default_language());
+        let drawn = crate::display::spread_render::render(
+            state,
+            crate::display::spread_render::Page {
+                query: &query,
+                result: &result,
+                viewer: render.viewer,
+                language: &page_language,
+                stage_ids: &stage_ids,
+                heading_level: 3,
+                // A sortable heading leads to the gather's own page, sorted.
+                links: crate::display::spread_render::Links {
+                    more_url: (!more_url.is_empty()).then(|| more_url.clone()),
+                    sort_prefix: if more_url.is_empty() {
+                        String::new()
+                    } else {
+                        format!("{more_url}?")
+                    },
+                    ..Default::default()
+                },
+                term: None,
+                argument: None,
+                exposed_form: String::new(),
+                default_title: false,
+                instance: Some(format!("tile-{}", tile.machine_name)),
+            },
+            &effective,
+        )
+        .await;
+        if drawn.hidden {
+            return None;
+        }
+        render.assets.add(&drawn.stylesheets, &drawn.scripts);
+        context.insert("spread_html", &drawn.html);
+    }
+    context.insert("tile", tile);
+    context.insert("rows", &result.items);
+    context.insert("empty_text", &query.display.empty_text);
     context.insert("more_url", &more_url);
     Some(render_tile_template(tile, render, &context))
-}
-
-/// Where a gather's own page is: its canonical URL, else its first route that
-/// takes no arguments, else `/gather/{query_id}`.
-fn gather_page_path(query: &GatherQuery) -> String {
-    query
-        .display
-        .canonical_url
-        .clone()
-        .or_else(|| {
-            query
-                .display
-                .routes
-                .iter()
-                .find(|route| route.params.is_empty())
-                .map(|route| route.path.clone())
-        })
-        .unwrap_or_else(|| format!("/gather/{}", query.query_id))
 }
 
 /// A `custom_html` tile: its body, through the text format it names, or,
@@ -629,6 +753,7 @@ fn chat_widget(machine_name: &str) -> String {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+    use crate::gather::GatherQuery;
 
     fn make_tile(tile_type: &str, config: serde_json::Value) -> Tile {
         Tile {

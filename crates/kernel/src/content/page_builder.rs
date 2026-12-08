@@ -123,6 +123,9 @@ pub struct RenderedPage {
     pub html: String,
     /// Stylesheet URLs the page must link for this HTML.
     pub stylesheets: Vec<String>,
+    /// ES module URLs the page must attach for this HTML: the behaviours
+    /// the rows of its gather references need, and their spreads' modules.
+    pub scripts: Vec<String>,
     /// The page's root values as templates receive them, `page_root`: see
     /// [`page_root_values`].
     pub root: serde_json::Map<String, serde_json::Value>,
@@ -393,6 +396,7 @@ pub fn render_puck_page(
     Ok(RenderedPage {
         html: rendered,
         stylesheets,
+        scripts: Vec::new(),
         root,
     })
 }

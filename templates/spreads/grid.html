@@ -1,0 +1,17 @@
+{#
+  The `grid` spread (crates/kernel/spreads/grid.spread.toml): rows as the
+  cells of a grid. Columns, gap, aspect ratio, equal heights and alignment
+  arrive as classes in `display.classes`; nothing here is an inline style.
+#}
+<div class="spread__rows spread-grid-wrap" id="{{ display.rows_id }}">
+{% for section in display.sections %}
+    {% for heading in section.headings %}
+    <h{{ heading.level }} class="spread__group-heading">{{ heading.label }}</h{{ heading.level }}>
+    {% endfor %}
+    <ul class="{{ display.classes | join(sep=" ") }}">
+        {% for row in section.rows %}
+        <li class="spread-grid__cell"{% if row.more %} data-more{% endif %}>{{ row.html | safe }}</li> {# SAFE: plan produced row html (lens template or looks) #}
+        {% endfor %}
+    </ul>
+{% endfor %}
+</div>

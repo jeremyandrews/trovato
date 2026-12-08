@@ -1186,6 +1186,7 @@ fn a_gather_condition_on_a_part_of_a_single_value_field_works() {
             canonical_url: None,
             routes: Vec::new(),
             feed: None,
+            layout: Default::default(),
         };
         let context = QueryContext {
             current_user_id: None,

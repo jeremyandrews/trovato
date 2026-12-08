@@ -1,0 +1,32 @@
+{#
+  The `list` spread (crates/kernel/spreads/list.spread.toml): rows one after
+  another, bulleted, numbered or plain. `display` is the spread tree; each
+  row's html is the plan's drawing of the row through its lens or looks.
+#}
+{% set style = display.settings.style | default(value="ul") %}
+<div class="{{ display.classes | join(sep=" ") }}" id="{{ display.rows_id }}">
+{% for section in display.sections %}
+    {% for heading in section.headings %}
+    <h{{ heading.level }} class="spread__group-heading post-list__group-label">{{ heading.label }}</h{{ heading.level }}>
+    {% endfor %}
+    {% if style == "plain" %}
+    <div class="spread-list__items">
+        {% for row in section.rows %}
+        <div class="spread-list__item"{% if row.more %} data-more{% endif %}>{{ row.html | safe }}</div> {# SAFE: plan produced row html (lens template or looks) #}
+        {% endfor %}
+    </div>
+    {% elif style == "ol" %}
+    <ol class="spread-list__items">
+        {% for row in section.rows %}
+        <li class="spread-list__item"{% if row.more %} data-more{% endif %}>{{ row.html | safe }}</li> {# SAFE: plan produced row html (lens template or looks) #}
+        {% endfor %}
+    </ol>
+    {% else %}
+    <ul class="spread-list__items">
+        {% for row in section.rows %}
+        <li class="spread-list__item"{% if row.more %} data-more{% endif %}>{{ row.html | safe }}</li> {# SAFE: plan produced row html (lens template or looks) #}
+        {% endfor %}
+    </ul>
+    {% endif %}
+{% endfor %}
+</div>
