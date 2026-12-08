@@ -231,16 +231,19 @@ async fn lookup_alias(
 const EXACT_ALIAS_TTL: Duration = Duration::from_secs(300);
 
 /// A key of [`EXACT_ALIASES`]: the request's blog (`None` outside a `host`
-/// scope), the path, the one stage it was looked up on, the preferred
+/// scope), the path, the session stage, the preferred
 /// language and the other language an alias may be in.
 type ExactAliasKey = (Option<Uuid>, String, Uuid, String, String);
 
-/// What [`UrlAlias::resolve_exact_in`] answered for a requested path on one
-/// stage, `None` (no alias) included: a gather route request with no alias
-/// must not cost a query every time. Each stage is its own entry, so the
-/// answer for Live is never kept as a stage's. Read only by
-/// [`alias_before_gather_route`].
-static EXACT_ALIASES: LazyLock<Cache<ExactAliasKey, Option<AliasMatch>>> = LazyLock::new(|| {
+/// The two candidates stay separate so the viewer's stage access can be
+/// checked after a single cache read.
+#[derive(Clone, Default)]
+struct ExactAliases {
+    staged: Option<AliasMatch>,
+    live: Option<AliasMatch>,
+}
+
+static EXACT_ALIASES: LazyLock<Cache<ExactAliasKey, ExactAliases>> = LazyLock::new(|| {
     Cache::builder()
         .max_capacity(10_000)
         .time_to_live(EXACT_ALIAS_TTL)
@@ -262,18 +265,14 @@ pub fn clear_exact_alias_cache() {
     EXACT_ALIASES.invalidate_all();
 }
 
-/// The exact alias at `path` on `stage_id` alone, in `language` or
-/// `default_language` and preferring `language`
-/// ([`UrlAlias::resolve_exact_in`]), through [`EXACT_ALIASES`]: one cache read
-/// once warm. A lookup that failed answers `None` for this request only and
-/// is not kept, so the next request asks the database again.
+/// Cache the session stage and Live candidates together, including misses.
 async fn cached_exact_alias(
     pool: &sqlx::PgPool,
     path: &str,
     stage_id: Uuid,
     language: &str,
     default_language: &str,
-) -> Option<AliasMatch> {
+) -> ExactAliases {
     let key = (
         crate::tenant_scope::tenant(),
         path.to_string(),
@@ -288,19 +287,31 @@ async fn cached_exact_alias(
     let forms = candidates(path);
     let forms: Vec<&str> = forms.iter().map(String::as_str).collect();
     let languages = [language, default_language];
-    match UrlAlias::resolve_exact_in(pool, &forms, stage_id, language, &languages).await {
-        Ok(found) => {
-            EXACT_ALIASES.insert(key.clone(), found.clone());
-            if EXACT_ALIAS_GENERATION.load(Ordering::Acquire) != generation {
-                EXACT_ALIASES.invalidate(&key);
-            }
-            found
-        }
-        Err(e) => {
-            tracing::warn!(path = %path, stage = %stage_id, error = %e, "error looking up an exact alias");
+    let lookup = |stage| UrlAlias::resolve_exact_in(pool, &forms, stage, language, &languages);
+    let staged = if stage_id == LIVE_STAGE_ID {
+        Ok(None)
+    } else {
+        lookup(stage_id).await
+    };
+    let live = lookup(LIVE_STAGE_ID).await;
+    let cacheable = staged.is_ok() && live.is_ok();
+    let candidate = |result: anyhow::Result<Option<AliasMatch>>, stage: Uuid| {
+        result.unwrap_or_else(|error| {
+            tracing::warn!(%path, %stage, %error, "error looking up an exact alias");
             None
+        })
+    };
+    let found = ExactAliases {
+        staged: candidate(staged, stage_id),
+        live: candidate(live, LIVE_STAGE_ID),
+    };
+    if cacheable {
+        EXACT_ALIASES.insert(key.clone(), found.clone());
+        if EXACT_ALIAS_GENERATION.load(Ordering::Acquire) != generation {
+            EXACT_ALIASES.invalidate(&key);
         }
     }
+    found
 }
 
 /// Rewrite a URI to a new path while preserving query string.
@@ -565,10 +576,8 @@ async fn answer(
 /// ([`crate::services::reserved_path::is_reserved`]), and kernel routes are
 /// matched before any live route, so no alias shadows one.
 ///
-/// Each stage's answer comes from a per server cache, so a request with no
-/// alias costs one cache read on Live once warm, and one more for a session
-/// that names a stage. The viewer is loaded, to check that it may read that
-/// stage, only when the stage has an alias at the path.
+/// A single cache entry holds both candidates. Stage access is checked only
+/// when a staged alias exists.
 ///
 /// # Errors
 ///
@@ -582,30 +591,24 @@ pub async fn alias_before_gather_route(
     let asked = Asked::of(state, &request);
     let lookup_language = asked.lookup_language();
     let default_language = state.default_language();
-    let exact = |stage| {
-        cached_exact_alias(
-            state.db(),
-            &asked.path,
-            stage,
-            lookup_language,
-            &default_language,
-        )
-    };
-
-    let mut found = None;
-    if let Some(stage) = crate::routes::helpers::session_stage(session)
+    let stage = crate::routes::helpers::session_stage(session)
         .await
-        .filter(|stage| *stage != LIVE_STAGE_ID)
-        && let Some(staged) = exact(stage).await
-    {
+        .unwrap_or(LIVE_STAGE_ID);
+    let candidates = cached_exact_alias(
+        state.db(),
+        &asked.path,
+        stage,
+        lookup_language,
+        &default_language,
+    )
+    .await;
+    let mut found = candidates.live;
+    if let Some(staged) = candidates.staged {
         let viewer = crate::routes::helpers::get_user_context(session, state).await;
         let readable = crate::routes::helpers::read_stages(state, &viewer, Some(stage)).await;
         if readable.first() == Some(&stage) {
             found = Some(staged);
         }
-    }
-    if found.is_none() {
-        found = exact(LIVE_STAGE_ID).await;
     }
     let Some(found) = found else {
         return Err(request);
@@ -698,7 +701,7 @@ mod tests {
             .unwrap();
         let stage = Uuid::now_v7();
         let found = cached_exact_alias(&pool, "/b415-unreachable", stage, "it", "en").await;
-        assert!(found.is_none());
+        assert!(found.staged.is_none() && found.live.is_none());
         let key = (
             None,
             "/b415-unreachable".to_string(),

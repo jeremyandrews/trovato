@@ -141,10 +141,10 @@ alias is forwarded to. Only an alias in the language the request is read in
 or in the site's default language is looked for, so an alias in another
 language neither wins nor hides one that may. The session's stage is looked
 up first, for a viewer who may read it (the viewer is loaded only when that
-stage has an alias at the path), then Live. Each stage's answer comes from a
+stage has an alias at the path), then Live. Both candidates share one entry in a
 per server cache, cleared at once on a `url_alias` write here and on the next
 generation poll for a write on another server, so a gather route request
-costs one cache read once warm, two for a session that names a stage.
+costs one cache read, including for a session that names a stage.
 A request matches in this order:
 
 1. Kernel routes, and gather routes with no parameter, which are exact paths.
