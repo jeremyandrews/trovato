@@ -1,4 +1,7 @@
 //! Public contract for plugin money operations.
+// A fixture construction failure should fail the test at its source.
+#![expect(clippy::expect_used)]
+
 use proptest::prelude::*;
 use trovato_money::*;
 

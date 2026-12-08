@@ -6920,6 +6920,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "trovato-money"
+version = "0.107.0"
+dependencies = [
+ "serde",
+]
+
+[[package]]
 name = "trovato-pagefind-harness"
 version = "0.0.0"
 dependencies = [
@@ -6942,6 +6949,7 @@ version = "0.107.0"
 dependencies = [
  "serde",
  "serde_json",
+ "trovato-money",
  "trovato-sdk-macros",
  "uuid",
 ]
