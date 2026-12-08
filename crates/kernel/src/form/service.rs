@@ -17,6 +17,50 @@ use super::ajax::AjaxResponse;
 use super::csrf::{generate_csrf_token, verify_csrf_token};
 use super::types::Form;
 
+/// The library `trovato_ai`'s AI Assist buttons need, and the class each
+/// button carries.
+const ASSIST_LIBRARY: &str = "ai_assist";
+const ASSIST_BUTTON: &str = "class=\"ai-assist-btn\"";
+
+/// Take the AI Assist buttons a plugin added, and their script, off `form`
+/// while the AI switch refuses generation (B409b): a control that would only
+/// be refused is not shown. Asks the switch only when the form has some.
+async fn hide_assist_when_off(form: &mut Form, state: &RequestState) {
+    fn strip(elements: &mut std::collections::BTreeMap<String, super::FormElement>) {
+        for element in elements.values_mut() {
+            if element
+                .suffix
+                .as_deref()
+                .is_some_and(|s| s.contains(ASSIST_BUTTON))
+            {
+                element.suffix = None;
+            }
+            strip(&mut element.children);
+        }
+    }
+    let has_assist = form.libraries.iter().any(|l| l == ASSIST_LIBRARY)
+        || form.all_elements().iter().any(|(_, e)| {
+            e.suffix
+                .as_deref()
+                .is_some_and(|s| s.contains(ASSIST_BUTTON))
+        });
+    if !has_assist {
+        return;
+    }
+    let refused = match state.services().and_then(|s| s.ai_providers.as_ref()) {
+        Some(ai) => ai
+            .ai_refusal(crate::services::ai_switch::AiFeature::Generation)
+            .await
+            .is_some(),
+        // No AI service to ask: nothing could answer the buttons.
+        None => true,
+    };
+    if refused {
+        form.libraries.retain(|l| l != ASSIST_LIBRARY);
+        strip(&mut form.elements);
+    }
+}
+
 /// Form service for managing forms.
 pub struct FormService {
     pool: PgPool,
@@ -99,6 +143,8 @@ impl FormService {
                 }
             }
         }
+
+        hide_assist_when_off(&mut form, state).await;
 
         if get {
             return Ok(form);

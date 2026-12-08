@@ -1023,6 +1023,38 @@ impl AiProviderService {
         self.switch.status().await
     }
 
+    /// The effective refusal for `feature`, if any, without recording a
+    /// warning: for an interface deciding whether to show a control.
+    pub async fn ai_refusal(
+        &self,
+        feature: super::ai_switch::AiFeature,
+    ) -> Option<super::ai_switch::AiDisabled> {
+        self.switch.peek(Some(feature)).await
+    }
+
+    /// The effective policy and the restrictions in force, for an `ai_switch`
+    /// value the caller has already read (`None` when the row is absent), so
+    /// a page that loaded the site settings asks no second question.
+    pub(crate) fn switch_view(
+        &self,
+        value: Option<&serde_json::Value>,
+    ) -> (
+        super::ai_switch::SwitchStatus,
+        Vec<super::ai_switch::OffNotice>,
+    ) {
+        let site = super::ai_switch::parse_site(value);
+        (
+            self.switch.status_of(site.as_ref()),
+            self.switch.notices(site.as_ref()),
+        )
+    }
+
+    /// Whether the operator setting covers `feature`, or all AI for `None`:
+    /// nothing a site administrator does can change what it covers.
+    pub fn operator_covers(&self, feature: Option<super::ai_switch::AiFeature>) -> bool {
+        self.switch.operator_covers(feature)
+    }
+
     /// Get the connection-test circuit breaker for monitoring.
     pub fn circuit_breaker(&self) -> &CircuitBreaker {
         &self.circuit_breaker

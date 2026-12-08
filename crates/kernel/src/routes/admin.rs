@@ -1758,6 +1758,8 @@ pub fn router() -> Router<AppState> {
         .merge(super::admin_ai_chat::router())
         // The assistant, beside the other AI screens it shares a provider with.
         .merge(super::admin_ai_assistant::router())
+        // Turning AI off and on (B409b).
+        .merge(super::admin_ai_switch::router())
         // Site configuration
         .merge(super::admin_config::router())
         // Password policy (B351)

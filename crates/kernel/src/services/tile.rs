@@ -63,6 +63,9 @@ pub struct TileRenderContext<'a> {
     /// to. `None` on a page that is no gather route. A `gather_query` tile
     /// whose config sets `"route_args": true` runs its gather with them.
     pub route_args: Option<&'a HashMap<String, String>>,
+    /// Whether the AI switch allows visitor chat (B409b): a `chat` tile is
+    /// left off the page while it does not, rather than drawn and refused.
+    pub visitor_chat: bool,
     /// The stylesheets and modules the tiles' spreads need, collected while
     /// the regions are drawn and attached to the page once
     /// ([`crate::routes::helpers::merge_page_assets`]).
@@ -220,6 +223,7 @@ async fn render_tile_html(tile: &Tile, render: &TileRenderContext<'_>) -> Option
         "language_switcher" => render_language_switcher_tile(tile, render)?,
         "user_login" => render_login_tile(tile, render).await?,
         "search_form" => render_search_form_tile(tile, render).await?,
+        "chat" if !render.visitor_chat => return None,
         "chat" => chat_widget(&tile.machine_name),
         _ => "<p>Unknown tile type</p>".to_string(),
     };

@@ -1110,9 +1110,11 @@ impl AppState {
 
         // Create AI provider service (also backs gather semantic search and
         // item-index embedding generation, so it is built before both).
-        let ai_providers = Arc::new(services::ai_provider::AiProviderService::from_env(
+        let ai_providers = Arc::new(services::ai_provider::AiProviderService::with_operator(
             db.clone(),
+            &config.ai_operator,
         )?);
+        tracing::info!(operator = %config.ai_operator, "loaded TROVATO_AI");
 
         // Create the pgvector store. Always constructable; it self-reports
         // availability (false when the extension is absent) and degrades

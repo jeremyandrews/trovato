@@ -678,6 +678,12 @@ pub struct Config {
     /// Mail outbox, worker and limit settings (BG18). See [`MailConfig`].
     pub mail: MailConfig,
 
+    /// The operator's AI setting (`TROVATO_AI`: `on`, the default, `off`, or
+    /// `off:<features>`), fixed for the life of the process. The AI services
+    /// are built from it; a test steers one app's setting here rather than
+    /// through the environment, which every app in the process reads.
+    pub ai_operator: String,
+
     /// The configuration request handling reads. See [`RuntimeConfig`].
     pub runtime: RuntimeConfig,
 
@@ -1100,6 +1106,7 @@ impl Config {
         };
         let shutdown_drain =
             Duration::from_secs(parse_or(get, "SHUTDOWN_DRAIN_SECS", default_drain));
+        let ai_operator = get("TROVATO_AI").unwrap_or_else(|| "on".to_string());
         let health_token = get("HEALTH_TOKEN").filter(|t| !t.trim().is_empty());
         // The probes have no rate limit, so the token must not be guessable.
         if let Some(token) = &health_token
@@ -1222,6 +1229,7 @@ impl Config {
             migrate_on_start,
             shutdown_drain,
             health_token,
+            ai_operator,
             mail: MailConfig::from_lookup(get),
             runtime,
             cache: CacheConfig::from_lookup(get),

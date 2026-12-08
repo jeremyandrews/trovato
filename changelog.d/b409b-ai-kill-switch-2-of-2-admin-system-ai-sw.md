@@ -1,0 +1,5 @@
+An administrator can now turn all AI, or one AI feature, off and back on from the browser at `/admin/system/ai` (Extend, AI on and off), the page the `trovato ai` command had no counterpart for. Turning everything off takes a reason and a confirmation, two plain form posts that work without JavaScript, and each feature has its own switch. Every change writes the same audited `ai_switch` log entry the command line writes, and the page lists the last ten. While the server's `TROVATO_AI` setting has AI off, the page explains that and offers no switch, and a change posted anyway is refused.
+
+While any AI is off, every admin page opens with a notice naming what is off, at which level, who turned it off, when and why. Visitors and editors are no longer shown AI controls that would only be refused: the chat tile, the Assistant link on item pages, the AI Assist buttons on editing forms, and the search page's AI expansion and summary are each left out while their feature is off.
+
+A change to the switch now also purges pages cached at the edge, as any other site setting change does; before, a cached page could keep showing an AI control after AI was turned off.

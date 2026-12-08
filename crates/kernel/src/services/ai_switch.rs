@@ -52,6 +52,76 @@ impl AiFeature {
         Self::Search,
         Self::ExternalAgents,
     ];
+
+    /// The name the command line, `TROVATO_AI` and the admin page use.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::VisitorChat => "visitor_chat",
+            Self::Assistant => "assistant",
+            Self::Generation => "generation",
+            Self::Search => "search",
+            Self::ExternalAgents => "external_agents",
+        }
+    }
+
+    /// The feature named `name`, as [`Self::name`] spells it.
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|f| f.name() == name)
+    }
+
+    /// What the admin page and banner call the feature (English source text).
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::VisitorChat => "Visitor chat",
+            Self::Assistant => "Assistant",
+            Self::Generation => "Writing and generation",
+            Self::Search => "AI search",
+            Self::ExternalAgents => "External agents",
+        }
+    }
+
+    /// One plain sentence on what turning the feature off stops.
+    pub const fn description(self) -> &'static str {
+        match self {
+            Self::VisitorChat => "The chat box visitors use to ask the site questions.",
+            Self::Assistant => {
+                "The assistant that helps editors configure the site, and its link on item pages."
+            }
+            Self::Generation => {
+                "The AI Assist buttons on editing forms, generated field values, and text plugins ask AI to write."
+            }
+            Self::Search => {
+                "Query expansion, result summaries, semantic search and the embeddings behind them. Keyword search keeps working."
+            }
+            Self::ExternalAgents => "AI agents that connect from outside through the MCP server.",
+        }
+    }
+}
+
+/// One restriction in force, as the admin banner and switch page show it.
+#[derive(Debug, Clone, Serialize)]
+pub struct OffNotice {
+    /// Where the restriction is set.
+    pub level: AiLevel,
+    /// The features it covers; empty when it covers all AI.
+    pub features: Vec<AiFeature>,
+    /// Who set it: a person, the command line, a config import, or
+    /// `TROVATO_AI` for the operator setting.
+    pub changed_by: String,
+    /// Epoch seconds it was set: for the operator setting, when this process
+    /// started.
+    pub changed_at: i64,
+    /// The reason given.
+    pub reason: String,
+}
+
+/// The site setting as stored, or `None` when it does not parse: a value a
+/// switch would refuse everything for.
+pub(crate) fn parse_site(value: Option<&serde_json::Value>) -> Option<SwitchConfig> {
+    match value {
+        None => Some(SwitchConfig::default()),
+        Some(value) => serde_json::from_value(value.clone()).ok(),
+    }
 }
 
 /// Which restriction refused a call.
@@ -390,9 +460,73 @@ impl AiSwitch {
         } else {
             self.site().await.ok()
         };
+        self.status_of(site.as_ref())
+    }
+
+    /// Whether the operator setting covers `feature`, or all AI for `None`.
+    pub(crate) fn operator_covers(&self, feature: Option<AiFeature>) -> bool {
+        self.operator_off(feature)
+    }
+
+    /// The restrictions in force with `site` as the site setting (`None`
+    /// when it could not be read), most sweeping first.
+    pub(crate) fn notices(&self, site: Option<&SwitchConfig>) -> Vec<OffNotice> {
+        let operator = &self.operator;
+        let as_notice = |level, features: Vec<AiFeature>, config: &SwitchConfig| OffNotice {
+            level,
+            features,
+            changed_by: config.changed_by.clone(),
+            changed_at: config.changed_at,
+            reason: config.reason.clone(),
+        };
+        let operator_notice = |features| OffNotice {
+            changed_by: "TROVATO_AI".into(),
+            ..as_notice(AiLevel::Operator, features, operator)
+        };
+        if operator.emergency_off {
+            return vec![operator_notice(Vec::new())];
+        }
+        let mut notices = Vec::new();
+        if !operator.features_off.is_empty() {
+            notices.push(operator_notice(
+                operator.features_off.iter().copied().collect(),
+            ));
+        }
+        let Some(site) = site else {
+            notices.push(OffNotice {
+                level: AiLevel::Emergency,
+                features: Vec::new(),
+                changed_by: String::new(),
+                changed_at: 0,
+                reason: UNAVAILABLE_REASON.into(),
+            });
+            return notices;
+        };
+        if site.emergency_off {
+            notices.push(as_notice(AiLevel::Emergency, Vec::new(), site));
+        } else {
+            let features: Vec<AiFeature> = site
+                .features_off
+                .difference(&operator.features_off)
+                .copied()
+                .collect();
+            if !features.is_empty() {
+                notices.push(as_notice(AiLevel::Feature, features, site));
+            }
+        }
+        notices
+    }
+
+    /// [`Self::status`] for a site setting the caller has already read.
+    pub(crate) fn status_of(&self, site: Option<&SwitchConfig>) -> SwitchStatus {
+        let site = if self.operator.emergency_off {
+            None
+        } else {
+            site
+        };
         let mut features = std::collections::BTreeMap::new();
         for feature in AiFeature::ALL {
-            let refusal = self.refusal(Some(feature), site.as_ref());
+            let refusal = self.refusal(Some(feature), site);
             features.insert(
                 feature,
                 FeatureStatus {
@@ -403,7 +537,7 @@ impl AiSwitch {
         }
         let state = if site.is_none() && !self.operator.emergency_off {
             "unknown"
-        } else if self.refusal(None, site.as_ref()).is_some() {
+        } else if self.refusal(None, site).is_some() {
             "off"
         } else if features.values().any(|f| !f.allowed) {
             "partial"
@@ -505,6 +639,8 @@ impl AiSwitch {
             .bind(change).bind(config.changed_at).execute(&mut *tx).await?;
         tx.commit().await?;
         crate::models::site_config::bump_for_key("ai_switch");
+        // Pages cached with an AI control on them must not outlive the change.
+        crate::models::site_config::purge_for_key("ai_switch");
         Ok(())
     }
 }

@@ -468,9 +468,27 @@ pub async fn inject_site_context_for(
         .get(crate::services::ai_assistant::CONFIG_KEY)
         .and_then(|value| serde_json::from_value(value.clone()).ok())
         .unwrap_or_default();
-    context.insert("assistant_enabled", &assistant_config.enabled);
+    // The AI switch (B409b), from the same loaded config: a control whose
+    // feature is off is not drawn, rather than drawn and refused. A template
+    // reads `ai_allowed.<feature>` (`visitor_chat`, `assistant`, ...).
+    let (ai_status, _) = state
+        .ai_providers()
+        .switch_view(all_config.get("ai_switch"));
+    let ai_allowed: std::collections::BTreeMap<&str, bool> = ai_status
+        .features
+        .iter()
+        .map(|(feature, status)| (feature.name(), status.allowed))
+        .collect();
+    let allowed = |feature: crate::services::ai_switch::AiFeature| {
+        ai_allowed.get(feature.name()).copied().unwrap_or(false)
+    };
+    let visitor_chat = allowed(crate::services::ai_switch::AiFeature::VisitorChat);
+    let assistant_enabled =
+        assistant_config.enabled && allowed(crate::services::ai_switch::AiFeature::Assistant);
+    context.insert("ai_allowed", &ai_allowed);
+    context.insert("assistant_enabled", &assistant_enabled);
     let mut assistant_scopes: std::collections::BTreeMap<String, String> = Default::default();
-    if assistant_config.enabled
+    if assistant_enabled
         && (viewer.is_admin()
             || (viewer.has_permission("use ai") && viewer.has_permission("use ai assistant")))
     {
@@ -548,6 +566,7 @@ pub async fn inject_site_context_for(
         current_item: current_item.as_ref(),
         route_args: route_args.as_ref(),
         assets: &tile_assets,
+        visitor_chat,
     };
     for region in &["header", "navigation", "sidebar", "footer"] {
         let region_html = state
