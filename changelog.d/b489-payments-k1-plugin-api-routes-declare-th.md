@@ -15,3 +15,7 @@ session or credentials went into. `ApiResponse::redirect` and
 other location is served as 500. Before, a plugin could not read a provider's
 signature header, name a download's file or redirect after a POST, and the
 `ApiResponse` docs promised headers it had no field for.
+
+`ApiResponse` is now past clippy's `result_large_err` threshold, so a plugin
+returning `Result<_, ApiResponse>` under `-D warnings` allows that lint or
+boxes the error, as `trovato_book` and `trovato_groups` now do.

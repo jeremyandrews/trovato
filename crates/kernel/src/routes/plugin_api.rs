@@ -75,6 +75,11 @@
 //!   response body — a plugin that emits HTML is responsible for escaping it,
 //!   the same contract view taps have — and `content_type` defaults to
 //!   `application/json` for that reason.
+//! - **Headers and redirects (B489).** A route is handed only the request
+//!   headers it declares, never `cookie`, `authorization` or
+//!   `proxy-authorization`; a response sets only the headers on
+//!   [`PLUGIN_RESPONSE_HEADERS`]; a redirect goes only to a path on this site
+//!   or an `https://` URL, and anything else is served as 500.
 //! - **Body size.** Capped at [`MAX_REQUEST_BODY`] — [`trovato_sdk::abi::
 //!   PLUGIN_IO_MAX_BYTES`], the one ceiling the whole tap/route memory
 //!   protocol shares (B181) — because the body crosses the WASM boundary
