@@ -97,6 +97,9 @@ pub struct FormBuilder {
     /// The field kinds the loaded plugins declare: what a plugin kind's
     /// parts are. Empty unless the route says (`with_field_kinds`).
     field_kinds: crate::content::field_kinds::FieldKinds,
+    /// What the person the form is for may upload, shown on a file field
+    /// (`with_upload_limit`). `None` shows no size.
+    upload_limit: Option<crate::file::UploadLimitSummary>,
 }
 
 /// Weight of the title element: first.
@@ -122,7 +125,16 @@ impl FormBuilder {
             field_modes: std::collections::HashMap::new(),
             publish_allowed: false,
             field_kinds: Default::default(),
+            upload_limit: None,
         }
+    }
+
+    /// Tell a file field what the person the form is for may upload, so it
+    /// shows the limit the server enforces for them and a script can check a
+    /// chosen file against it.
+    pub fn with_upload_limit(mut self, limit: crate::file::UploadLimitSummary) -> Self {
+        self.upload_limit = Some(limit);
+        self
     }
 
     /// Give the builder the field kinds the loaded plugins declare, so a
@@ -691,7 +703,16 @@ impl FormBuilder {
                     .attribute("data-placeholder", self.default_placeholder.clone())
                     .default_value(text)
             }
-            FieldType::File => FormElement::widget("file").default_value(text),
+            FieldType::File => {
+                let mut element = FormElement::widget("file").default_value(text);
+                if let Some(limit) = &self.upload_limit {
+                    element = element
+                        .attribute("data-max-size", limit.max)
+                        .attribute("data-max-size-text", limit.max_text())
+                        .attribute("data-max-size-by-mime", limit.by_mime_json());
+                }
+                element
+            }
             FieldType::Blocks => FormElement::widget("blocks").default_value(text),
             FieldType::PageBuilder => FormElement::widget("page_builder").default_value(text),
             FieldType::Compound {

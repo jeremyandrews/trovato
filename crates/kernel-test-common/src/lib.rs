@@ -442,7 +442,7 @@ impl TestApp {
             .merge(trovato_kernel::routes::plugin_admin::router())
             .merge(trovato_kernel::routes::search::router())
             .merge(trovato_kernel::routes::cron::router())
-            .merge(trovato_kernel::routes::file::router())
+            .merge(trovato_kernel::routes::file::router(state.files().upload_body_limit()))
             .merge(trovato_kernel::routes::metrics::router())
             .merge(trovato_kernel::routes::api_token::router())
             .merge(trovato_kernel::routes::assistant::router())

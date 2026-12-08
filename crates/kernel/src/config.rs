@@ -93,6 +93,31 @@ pub(crate) fn parse_or<T: std::str::FromStr>(lookup: Lookup<'_>, name: &str, def
         .unwrap_or(default)
 }
 
+/// The upload ceiling from `UPLOAD_MAX_FILE_SIZE`: bytes or a `KiB`, `MiB` or
+/// `GiB` suffix, 10 MiB when unset or empty. A value that is not a size, or is
+/// above 1 GiB (an upload is held in memory), stops the process starting with
+/// a message that says why, rather than quietly running with another number.
+pub(crate) fn upload_ceiling_from(lookup: Lookup<'_>) -> Result<u64> {
+    use crate::file::limits::{
+        DEFAULT_UPLOAD_MAX_FILE_SIZE, MAX_UPLOAD_CEILING, UPLOAD_CEILING_VARIABLE, format_size,
+        parse_size,
+    };
+    let Some(raw) = lookup(UPLOAD_CEILING_VARIABLE).filter(|v| !v.trim().is_empty()) else {
+        return Ok(DEFAULT_UPLOAD_MAX_FILE_SIZE);
+    };
+    let bytes = parse_size(&raw).map_err(|e| anyhow::anyhow!("{UPLOAD_CEILING_VARIABLE}: {e}"))?;
+    if bytes > MAX_UPLOAD_CEILING {
+        anyhow::bail!(
+            "{UPLOAD_CEILING_VARIABLE} is {}, above the {} limit: an upload is held in memory, \
+             so a larger ceiling is refused (use a value up to {})",
+            format_size(bytes),
+            format_size(MAX_UPLOAD_CEILING),
+            format_size(MAX_UPLOAD_CEILING),
+        );
+    }
+    Ok(bytes)
+}
+
 /// The shortest `HEALTH_TOKEN` accepted: it is checked on requests that no
 /// rate limit slows down.
 const MIN_HEALTH_TOKEN_LEN: usize = 32;
@@ -460,6 +485,13 @@ pub struct RuntimeConfig {
     /// `EDGE_CACHE_S_MAXAGE` and `EDGE_CACHE_TAG_HEADER`. See
     /// `crate::middleware::edge_cache`.
     pub edge_cache: crate::middleware::EdgeCacheConfig,
+
+    /// The largest upload the process accepts, in bytes (`UPLOAD_MAX_FILE_SIZE`,
+    /// bytes or a `KiB`, `MiB` or `GiB` suffix; default 10 MiB, at most 1 GiB).
+    /// An administrator can set lower limits on `/admin/config/media`, never
+    /// higher ones. An upload is held in memory, so concurrent uploads times
+    /// this must fit in it.
+    pub upload_max_file_size: u64,
 
     /// Process-level overrides of the timer throttles (B278):
     /// `TIMER_MAX_CONCURRENT`, `TIMER_MAX_PER_PLUGIN`, `TIMER_MIN_REPEAT_SECS`
@@ -1100,6 +1132,7 @@ impl Config {
                 .transpose()
                 .context("CRON_INTERVAL_SECS must be a valid non-negative integer")?,
             edge_cache: crate::middleware::EdgeCacheConfig::from_lookup(get)?,
+            upload_max_file_size: upload_ceiling_from(get)?,
             timer_overrides: crate::timer::TimerOverrides::from_lookup(get)?,
             serve_unmanaged_files,
         };
@@ -1909,5 +1942,50 @@ mod config_tests {
             ])
             .unwrap_or_else(|e| panic!("{good} must start up, got: {e}"));
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod upload_ceiling_tests {
+    use super::upload_ceiling_from;
+
+    fn ceiling(value: Option<&str>) -> anyhow::Result<u64> {
+        let value = value.map(str::to_string);
+        upload_ceiling_from(&move |name| {
+            assert_eq!(name, "UPLOAD_MAX_FILE_SIZE");
+            value.clone()
+        })
+    }
+
+    #[test]
+    fn unset_is_ten_mebibytes() {
+        assert_eq!(ceiling(None).unwrap(), 10 * 1024 * 1024);
+        assert_eq!(ceiling(Some("  ")).unwrap(), 10 * 1024 * 1024);
+    }
+
+    #[test]
+    fn bytes_and_suffixes_are_read() {
+        assert_eq!(ceiling(Some("2048")).unwrap(), 2048);
+        assert_eq!(ceiling(Some("64 KiB")).unwrap(), 64 * 1024);
+        assert_eq!(ceiling(Some("30MiB")).unwrap(), 30 * 1024 * 1024);
+        assert_eq!(ceiling(Some("1GiB")).unwrap(), 1024 * 1024 * 1024);
+    }
+
+    #[test]
+    fn above_a_gibibyte_or_not_a_size_stops_startup_with_a_message() {
+        let message = ceiling(Some("2 GiB")).unwrap_err().to_string();
+        assert!(
+            message.contains("UPLOAD_MAX_FILE_SIZE") && message.contains("1 GiB"),
+            "{message}"
+        );
+        assert!(ceiling(Some("1025 MiB")).is_err());
+        assert!(
+            ceiling(Some("lots"))
+                .unwrap_err()
+                .to_string()
+                .contains("UPLOAD_MAX_FILE_SIZE")
+        );
+        assert!(ceiling(Some("0")).is_err());
     }
 }

@@ -98,6 +98,32 @@ applied, so `trovato migrate` finds nothing to do.
 
 ## Unreleased
 
+### The largest upload is configurable
+
+**Who is affected:** every site; nothing changes unless you act. **Check before
+you upgrade:** nothing to look up. A site that sets nothing accepts 10 MiB per
+file, exactly as before.
+
+**What changed.** The 10 MiB limit was a constant. It is now the ceiling,
+`UPLOAD_MAX_FILE_SIZE` (bytes, or a `KiB`, `MiB` or `GiB` suffix; default
+`10MiB`), and the server refuses to start when it is above `1GiB` or is not a
+size. Under it, an administrator can set lower limits on `/admin/config/media`:
+site wide, per file type group and per role. No limit there can be above the
+ceiling, and the forms say so. Config import holds a file to the ceiling only.
+
+**Memory.** An upload is held in memory while it is read and checked. Raise
+`UPLOAD_MAX_FILE_SIZE` only as far as concurrent uploads times the ceiling fit
+in the memory of the process; `INSTALL.md` has the variable.
+
+**`trovato import`.** A `file` record over the limit of its owner and type is
+now refused on its own, the rest of the file is imported, and the command exits
+nonzero. Before, no size was checked. `--skip-upload-limits` registers such a
+file with a warning. A migration that brings in files over 10 MiB needs the
+ceiling raised or that flag.
+
+**No migration, no new table.** The limits are one `site_config` row,
+`upload_limits`. Rolling back the binary leaves the row unread.
+
 ### Groups are per blog: planned downtime
 
 **Who is affected:** anyone who upgrades by rolling image replacement rather

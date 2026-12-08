@@ -458,7 +458,10 @@ impl AppState {
             &config.uploads_dir,
             &config.files_url,
         )?;
-        let files = Arc::new(FileService::new(db.clone(), file_storage));
+        let files = Arc::new(
+            FileService::new(db.clone(), file_storage)
+                .with_upload_ceiling(config.runtime.upload_max_file_size),
+        );
 
         let direct_storage =
             Arc::new(DirectConfigStorage::new(db.clone()).with_files(files.clone()));

@@ -636,6 +636,13 @@ pub trait ConfigStorage: Send + Sync {
         None
     }
 
+    /// The largest file a `file` entity may carry: the process's upload
+    /// ceiling (`UPLOAD_MAX_FILE_SIZE`). A config set has no uploader, so the
+    /// limits an administrator sets per role and type do not apply to it.
+    fn upload_ceiling(&self) -> u64 {
+        crate::file::DEFAULT_UPLOAD_MAX_FILE_SIZE
+    }
+
     /// The field kinds the loaded plugins declare, when this storage runs
     /// (or the command line import that loaded them). `None` cannot check the
     /// values of a plugin kind, so an import refuses them.

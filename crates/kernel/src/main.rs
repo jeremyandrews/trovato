@@ -204,6 +204,12 @@ enum Commands {
         /// network's own site.
         #[arg(long)]
         blog: Option<String>,
+        /// Register a `file` record even when its file is over the upload
+        /// limit that applies to its owner and type, with a warning in the
+        /// summary. Without it such a record is refused on its own and the
+        /// rest of the file is imported. Runs in this process.
+        #[arg(long)]
+        skip_upload_limits: bool,
     },
     /// Apply pending kernel and plugin migrations, under one lock.
     ///
@@ -756,7 +762,17 @@ async fn main() -> Result<()> {
             dry_run,
             in_process,
             blog,
-        }) => run_import_command(&file, dry_run, in_process, blog.as_deref()).await,
+            skip_upload_limits,
+        }) => {
+            run_import_command(
+                &file,
+                dry_run,
+                in_process,
+                blog.as_deref(),
+                import::ImportOptions { skip_upload_limits },
+            )
+            .await
+        }
         Some(Commands::Migrate {
             status,
             dry_run,
@@ -1200,7 +1216,7 @@ async fn run_server(log_receiver: system_log::SystemLogReceiver) -> Result<()> {
         .merge(routes::plugin_admin::router())
         .merge(routes::search::router())
         .merge(routes::cron::router())
-        .merge(routes::file::router())
+        .merge(routes::file::router(state.files().upload_body_limit()))
         .merge(routes::metrics::router())
         .merge(routes::api_token::router())
         // The AI Assistant's themed page (its API routes are in api_v1).
@@ -1825,14 +1841,17 @@ async fn run_config_command(action: ConfigAction) -> Result<()> {
     prepare_schema_for_cli(&pool, &config).await?;
 
     // `file` config entities carry bytes, which go to the site's file storage.
-    let files = std::sync::Arc::new(trovato_kernel::file::FileService::new(
-        pool.clone(),
-        trovato_kernel::file::build_storage(
-            &config.file_storage,
-            &config.uploads_dir,
-            &config.files_url,
-        )?,
-    ));
+    let files = std::sync::Arc::new(
+        trovato_kernel::file::FileService::new(
+            pool.clone(),
+            trovato_kernel::file::build_storage(
+                &config.file_storage,
+                &config.uploads_dir,
+                &config.files_url,
+            )?,
+        )
+        .with_upload_ceiling(config.runtime.upload_max_file_size),
+    );
     // Plugin config tables are named in the manifests on disk.
     let plugins = config_storage::PluginConfigSet::discover(&config.plugins_dirs).await;
     let storage = config_storage::DirectConfigStorage::new(pool.clone())
@@ -2231,9 +2250,12 @@ async fn run_import_command(
     dry_run: bool,
     in_process: bool,
     blog: Option<&str>,
+    options: import::ImportOptions,
 ) -> Result<()> {
     let config = Config::from_env().context("failed to load configuration")?;
     let name = file.display().to_string();
+    // The flag is not carried to a server's import job, so it runs here.
+    let in_process = in_process || options.skip_upload_limits;
 
     // Read once, for both paths, only when it is stdin: a file is opened
     // again by whichever path runs.
@@ -2254,7 +2276,7 @@ async fn run_import_command(
         {
             Some(report) => {
                 print_import_report(&name, &report);
-                return Ok(());
+                return refusals_are_a_failure(&report);
             }
             None => println!("No server is running for this site; importing in this process."),
         }
@@ -2266,13 +2288,13 @@ async fn run_import_command(
     let tenant = blog_tenant(state.db(), blog).await?;
     let run = async {
         if let Some(data) = &stdin_data {
-            import::import(&state, data.as_slice(), dry_run).await
+            import::import_with(&state, data.as_slice(), dry_run, options).await
         } else if name == "-" {
-            import::import(&state, std::io::stdin().lock(), dry_run).await
+            import::import_with(&state, std::io::stdin().lock(), dry_run, options).await
         } else {
             let opened =
                 std::fs::File::open(file).with_context(|| format!("cannot open {name}"))?;
-            import::import(&state, std::io::BufReader::new(opened), dry_run).await
+            import::import_with(&state, std::io::BufReader::new(opened), dry_run, options).await
         }
     };
     // In the same scope a server's job for the same site runs in, so the
@@ -2290,7 +2312,7 @@ async fn run_import_command(
     };
     let report = tenant_scope::scope(scope, run).await?;
     print_import_report(&name, &report);
-    Ok(())
+    refusals_are_a_failure(&report)
 }
 
 /// The tenant `--blog` names, `None` for the network's own site.
@@ -2469,6 +2491,24 @@ fn print_import_report(name: &str, report: &import::ImportReport) {
     for warning in &report.file_cleanup_warnings {
         println!("Warning: {warning}");
     }
+    for warning in &report.warnings {
+        println!("Warning: {warning}");
+    }
+    for refused in &report.refused {
+        println!("Refused line {}: {}", refused.line, refused.message);
+    }
+}
+
+/// The exit status of an import that refused records: the rest of the file was
+/// imported, but a script must not read a partial import as a clean one.
+fn refusals_are_a_failure(report: &import::ImportReport) -> Result<()> {
+    if report.refused.is_empty() {
+        return Ok(());
+    }
+    anyhow::bail!(
+        "{} record(s) were refused for their size and not imported (see above)",
+        report.refused.len()
+    )
 }
 
 /// `trovato item`: an operator acting directly on an item, the same database
