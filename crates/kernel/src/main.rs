@@ -1391,14 +1391,6 @@ async fn run_server(log_receiver: system_log::SystemLogReceiver) -> Result<()> {
         // default otherwise (B108). Outside the error-page layer, so an error
         // page is drawn in the request's theme too.
         .layer(axum::middleware::from_fn(trovato_kernel::middleware::scope_theme))
-        // A disabled blog answers 503 to all but its members (hosted tenancy
-        // part 8): right after tenant resolution, inside the session layer
-        // it reads the member from, outside the error pages and everything
-        // else. A no-op outside `host` mode.
-        .layer(axum::middleware::from_fn_with_state(
-            state.clone(),
-            trovato_kernel::middleware::check_blog_available,
-        ))
         .layer(session_layer)
         // Which blog this request is for: a no-op in `Default` mode (the only
         // mode an install that never sets `TENANT_RESOLUTION_METHOD` ever

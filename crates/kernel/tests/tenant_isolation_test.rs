@@ -7208,6 +7208,26 @@ fn membership_never_reveals_the_networks_accounts() {
             failures.push(format!("A's owner is not listed as its owner: {members:?}"));
         }
 
+        // Deleting an account takes its roles on every blog with it.
+        let leaving = account(app, "leaving").await;
+        blog_roles::add_member(&app.db, &machine_a, &leaving.name, &[blog_roles::AUTHOR])
+            .await
+            .expect("add the leaving member");
+        sqlx::query("DELETE FROM users WHERE id = $1")
+            .bind(leaving.id)
+            .execute(&app.db)
+            .await
+            .expect("delete the account");
+        let left: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM user_tenant_role WHERE user_id = $1")
+                .bind(leaving.id)
+                .fetch_one(&app.db)
+                .await
+                .expect("count the deleted account's roles");
+        if left != 0 {
+            failures.push(format!("a deleted account kept {left} blog roles"));
+        }
+
         // The network's account list stays the network's, on A's host,
         // even when A's owner role is given the permission behind the
         // service's back.

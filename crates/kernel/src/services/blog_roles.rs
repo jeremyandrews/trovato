@@ -375,7 +375,7 @@ pub async fn list_roles(pool: &PgPool, tenant: Uuid) -> Result<Vec<String>> {
 /// Disable (`enabled = false`) or enable the blog `machine_name`.
 ///
 /// A disabled blog answers `503` "not available" to everyone but its own
-/// members (`crate::middleware::tenant::check_blog_available`). The change
+/// members (`crate::middleware::tenant::refuse_on_disabled_blog`). The change
 /// bumps the domain map's generation, which carries which blogs are
 /// disabled and who their members are, so every server applies it at once,
 /// with no restart. Returns whether the blog's state changed.

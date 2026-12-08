@@ -103,7 +103,7 @@ struct Directory {
     disabled: HashMap<uuid::Uuid, DisabledBlog>,
 }
 
-/// What [`check_blog_available`] knows about one disabled blog: who may still
+/// What [`refuse_on_disabled_blog`] knows about one disabled blog: who may still
 /// use it. A struct rather than a bare set so a later reason (billing,
 /// abuse) is one more field here, read by the same gate.
 #[derive(Default)]
@@ -308,43 +308,39 @@ pub async fn resolve_tenant(
 
 /// The disable gate (hosted tenancy part 8): a request for a disabled blog
 /// answers `503` with a plain "not available" page unless the session is one
-/// of the blog's members, who still sign in and read its content.
+/// of the blog's members, who still sign in and read its content. `Some` is
+/// that refusal; `None` lets the request go on.
 ///
-/// Runs right after tenant resolution, just inside the session layer (it
-/// needs the session to tell a member), before the error pages and every
-/// handler, so no route of a disabled blog answers anyone else. Reads the
-/// in-memory directory only: no query per request, and for an enabled blog
-/// or outside `host` mode it reads nothing at all beyond the scope. The
-/// sign in form and sign out (and the static files they draw on) stay
-/// reachable, or a member could never sign in on the blog's own host, where
-/// the session cookie lives.
-pub async fn check_blog_available(
-    State(state): State<AppState>,
-    request: Request<Body>,
-    next: Next,
-) -> Response {
-    let Some(scope) = crate::tenant_scope::current() else {
-        return next.run(request).await;
-    };
+/// Called first thing by [`crate::middleware::check_maintenance`], the
+/// layer that already answers a site wide 503: inside the session layer (the
+/// gate reads the member from the session) and outside every handler, so no
+/// route of a disabled blog answers anyone else, and a request costs no
+/// layer of its own. Reads the in-memory directory only: no query per
+/// request, and for an enabled blog or outside `host` mode nothing beyond
+/// the scope. The sign in and sign out routes (exactly those) and the
+/// static files stay reachable, or a member could never sign in on the
+/// blog's own host, where the session cookie lives.
+pub async fn refuse_on_disabled_blog(
+    state: &AppState,
+    session: &tower_sessions::Session,
+    path: &str,
+) -> Option<Response> {
+    let scope = crate::tenant_scope::current()?;
     if scope.network_host || !state.tenant_domains().is_disabled(scope.tenant) {
-        return next.run(request).await;
+        return None;
     }
-    let path = request.uri().path();
     if is_sign_in_route(path) || path.starts_with("/static/") {
-        return next.run(request).await;
+        return None;
     }
-    let user = match request.extensions().get::<tower_sessions::Session>() {
-        Some(session) => session
-            .get::<uuid::Uuid>(crate::routes::auth::SESSION_USER_ID)
-            .await
-            .ok()
-            .flatten(),
-        None => None,
-    };
+    let user = session
+        .get::<uuid::Uuid>(crate::routes::auth::SESSION_USER_ID)
+        .await
+        .ok()
+        .flatten();
     if state.tenant_domains().admits(scope.tenant, user) {
-        return next.run(request).await;
+        return None;
     }
-    not_available()
+    Some(not_available())
 }
 
 /// The sign in and sign out routes a disabled blog's members need on its own

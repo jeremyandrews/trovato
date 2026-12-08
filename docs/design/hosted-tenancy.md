@@ -554,11 +554,15 @@ suspensions reuse later — deliberately just a boolean flip on `tenant.status`
 plus the one gate, no new column, no new state machine, so a later run adds
 a *reason* field without changing this gate's shape.
 
-**Built in part 8 (BG4i).** The gate is `middleware::check_blog_available`,
-just inside the session layer (it reads the session's user) and outside the
-error pages and every handler; tenant resolution runs outside the session
-layer, so "right after tenant resolution" is right after the session is
-loaded. It reads the domain directory only: a reload loads the disabled
+**Built in part 8 (BG4i).** The gate is
+`middleware::tenant::refuse_on_disabled_blog`, called first by the
+maintenance layer (`check_maintenance`), which already answers a site wide
+503: inside the session layer (it reads the session's user) and outside
+every handler, before any content lookup. Tenant resolution runs outside
+the session layer, so the gate cannot sit right beside it; a layer of its
+own was tried and pushed a deep test's future past its stack in debug
+builds, so it shares the maintenance layer, which costs no layer of its own.
+It reads the domain directory only: a reload loads the disabled
 blogs and their active members with the hostnames, so the gate costs no
 query, and a disable, enable or membership change bumps
 `CacheKind::TenantDomains`. A member is any active `user_tenant` row of the
@@ -1267,7 +1271,7 @@ keeps the network wide role names apart for the rate limit. The network's
 role lookups (`Role::list`, `find_by_name`, `find_by_id`, update, delete, and
 the config export and import) see network roles only, so a blog's role never
 becomes a config entity or appears on the network's role screens. The gate
-is `middleware::check_blog_available`.
+is `middleware::tenant::refuse_on_disabled_blog`, run first by the maintenance layer.
 
 **Left for later.** The admin screens for members, roles and disabling
 (BG4j). Adding a member by name is an operator or owner action with no
