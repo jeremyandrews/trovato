@@ -6760,6 +6760,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "trovato-money"
+version = "0.107.0"
+dependencies = [
+ "proptest",
+ "serde",
+]
+
+[[package]]
 name = "trovato-phase0"
 version = "0.107.0"
 dependencies = [
@@ -6780,6 +6788,7 @@ version = "0.107.0"
 dependencies = [
  "serde",
  "serde_json",
+ "trovato-money",
  "trovato-sdk-macros",
  "uuid",
 ]

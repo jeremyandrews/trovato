@@ -24,6 +24,7 @@ For the signatures on one page (taps, host calls, field types, builders), see
 15. [Testing](#testing)
 16. [Deployment](#deployment)
 17. [Best Practices](#best-practices)
+18. [Money](#money)
 
 ---
 
@@ -3044,6 +3045,12 @@ Plugins can be enabled or disabled at `/admin/plugins` or with `trovato plugin e
 3. **Check permissions**: Before modifying data
 4. **Sanitize output**: Use `filtered_markup` for user content
 5. **Don't expose sensitive data**: In error messages
+
+---
+
+## Money
+
+Use `trovato_sdk::money` for amounts, checked arithmetic, percentage shares, allocation and locale aware input and display. Store `amount_minor` in a `BIGINT` and the ISO 4217 currency code in a `CHAR(3)`. When applying a rate, store its basis points and the named rounding rule on the line. See the [money crate example](../crates/money/README.md).
 
 ---
 
