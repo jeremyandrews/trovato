@@ -173,9 +173,10 @@ an axiom beyond Lean's standard three, or the Rust rule and the model disagree
 on some generated facts. The next section says what to do about each.
 
 `lean.yml` also runs on its own every night with a million cases, outside CI,
-so the nightly does not rerun the rest of CI. A red nightly is a disagreement
-the 20,000 cases did not reach, or a change on `main` since the last CI run;
-treat it as a failing test on `main`. Run it by hand with
+so the nightly does not rerun the rest of CI. Read the failed step first. If the differential
+test reports a disagreement, the larger sample may have reached a case the CI
+run missed. Use the printed facts to reproduce it. For an installer, build or
+timeout failure, start with that step's log. Run it by hand with
 `gh workflow run lean.yml --ref <branch>` (add `-f cases=<n>` for another
 case count).
 
