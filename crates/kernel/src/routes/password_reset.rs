@@ -41,6 +41,19 @@ use crate::tap::UserContext;
 /// or whether a limit was reached.
 const GENERIC_ANSWER: &str = "If an account with that email exists, a reset link has been sent.";
 
+/// What a request gets when the site cannot send the mail (`crate::site_problems`).
+/// Still the same for every address, so it reveals nothing about accounts.
+const MAIL_UNAVAILABLE_ANSWER: &str = "This site cannot send email right now, so no reset link was sent. Please let the site's owner know.";
+
+/// The answer to a reset request, and whether to go on and mail a link.
+fn answer_for(state: &AppState) -> (&'static str, bool) {
+    if state.account_mail_unavailable() {
+        (MAIL_UNAVAILABLE_ANSWER, false)
+    } else {
+        (GENERIC_ANSWER, true)
+    }
+}
+
 /// What the login page says after a reset.
 const RESET_DONE_NOTICE: &str = "Your password has been reset. Sign in with your new password.";
 
@@ -162,6 +175,7 @@ async fn render_request_page(
     let mut context = tera::Context::new();
     context.insert("stage", "form");
     context.insert("reset_form", &form);
+    super::helpers::add_site_mail_notice(state, &mut context);
     let status = if errors.is_empty() {
         StatusCode::OK
     } else {
@@ -195,10 +209,13 @@ async fn request_reset(
             Ok(input) => input,
             Err(rejection) => return rejection.into_response(),
         };
-        queue_reset_mail(&state, client_ip.0, input.email).await;
+        let (answer, send) = answer_for(&state);
+        if send {
+            queue_reset_mail(&state, client_ip.0, input.email).await;
+        }
         return Json(JsonSuccess {
             success: true,
-            message: GENERIC_ANSWER.to_string(),
+            message: answer.to_string(),
         })
         .into_response();
     }
@@ -224,7 +241,10 @@ async fn request_reset(
         Err(Ok(errors)) => return render_request_page(&state, &session, &errors).await,
     };
     let email = posted.get("email").unwrap_or_default().to_string();
-    queue_reset_mail(&state, client_ip.0, email).await;
+    let (answer, send) = answer_for(&state);
+    if send {
+        queue_reset_mail(&state, client_ip.0, email).await;
+    }
     state
         .forms()
         .submitted(
@@ -237,7 +257,7 @@ async fn request_reset(
 
     let mut context = tera::Context::new();
     context.insert("stage", "sent");
-    context.insert("message", GENERIC_ANSWER);
+    context.insert("message", answer);
     render_page(
         &state,
         &session,

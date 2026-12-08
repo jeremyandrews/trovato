@@ -797,6 +797,27 @@ async fn finish(
     if parsed.theme {
         parsed.body = state.theme().render_plugin_output(&parsed.body);
     }
+    // A page of a plugin that sends mail says so when the site cannot send it:
+    // the same notice the kernel's own mail forms show.
+    if parsed.theme
+        && state.visible_site_problems().is_some()
+        && !crate::theme::ThemeEngine::is_admin_path(&request.path)
+        && state
+            .plugin_runtime()
+            .get_plugin(plugin)
+            .is_some_and(|p| p.declares_host_interface("mail"))
+    {
+        let mut notice = tera::Context::new();
+        notice.insert("site_mail_notice", &true);
+        match state
+            .theme()
+            .tera()
+            .render("elements/site-mail-notice.html", &notice)
+        {
+            Ok(html) => parsed.body.insert_str(0, &html),
+            Err(e) => tracing::error!(error = %e, "failed to render the site mail notice"),
+        }
+    }
     if let Some(html) = form_html {
         parsed.body.push_str(&html);
         if !parsed.theme {

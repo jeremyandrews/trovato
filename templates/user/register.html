@@ -13,6 +13,7 @@
     {% endif %}
 
     {% if not success %}
+    {% include "elements/site-mail-notice.html" %}
     {% include "user/external-buttons.html" %}
     {{ register_form | safe }} {# SAFE: kernel form renderer output — every value in it is escaped by the form templates #}
     {% endif %}
