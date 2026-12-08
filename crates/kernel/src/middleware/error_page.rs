@@ -87,7 +87,12 @@ pub async fn render_error_pages(
     if !response.status().is_client_error() && !response.status().is_server_error() {
         return response;
     }
-    if response.extensions().get::<PluginBody>().is_some() {
+    if response.extensions().get::<PluginBody>().is_some()
+        || response
+            .extensions()
+            .get::<crate::services::ai_switch::AiDisabled>()
+            .is_some()
+    {
         return response;
     }
 

@@ -210,6 +210,14 @@ fn tap_queue_worker(job: Value) -> Value {
 
     let response = match trovato_sdk::host::ai_request(&request) {
         Ok(response) => response,
+        Err(trovato_sdk::host_errors::ERR_AI_DISABLED) => {
+            trovato_sdk::host::log(
+                "info",
+                PLUGIN,
+                "Skipping classification because AI is turned off.",
+            );
+            return json!({"status":"skipped","reason":"ai_disabled"});
+        }
         Err(code) => {
             trovato_sdk::host::log(
                 "warn",

@@ -75,6 +75,10 @@ async fn main() -> Result<()> {
 
     tracing::info!("Kernel state initialized");
 
+    state
+        .ai_providers()
+        .ai_allowed(trovato_kernel::services::ai_switch::AiFeature::ExternalAgents)
+        .await?;
     // Resolve API token to user
     let holder = auth::resolve_holder(&state, &raw_token)
         .await

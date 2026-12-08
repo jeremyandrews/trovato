@@ -121,6 +121,11 @@ impl TrovatoMcpServer {
     /// This catches token revocation and user deactivation during
     /// long-running STDIO sessions.
     async fn revalidate_session(&self) -> Result<(), McpError> {
+        self.state
+            .ai_providers()
+            .ai_allowed(trovato_kernel::services::ai_switch::AiFeature::ExternalAgents)
+            .await
+            .map_err(|e| McpError::invalid_request(e.to_string(), None))?;
         let needs_check = self.validated_at.lock().ok().is_none_or(|v| {
             v.elapsed() >= std::time::Duration::from_secs(SESSION_REVALIDATION_SECS)
         });
@@ -229,6 +234,16 @@ fn object_of(schema: serde_json::Value) -> rmcp::model::JsonObject {
 }
 
 impl ServerHandler for TrovatoMcpServer {
+    async fn initialize(
+        &self,
+        request: InitializeRequestParams,
+        context: rmcp::service::RequestContext<RoleServer>,
+    ) -> Result<InitializeResult, McpError> {
+        self.revalidate_session().await?;
+        context.peer.set_peer_info(request.clone());
+        self.negotiate_initialize(&request)
+    }
+
     fn get_info(&self) -> ServerConfig {
         // server_info defaults to Implementation::from_build_env()
         // which uses CARGO_CRATE_NAME ("trovato_mcp") and CARGO_PKG_VERSION

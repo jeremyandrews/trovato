@@ -2905,3 +2905,76 @@ fn a_copied_proposal_stays_decided_for_the_previous_release() {
         assert_eq!(widget_color(app).await, None);
     });
 }
+
+#[test]
+fn disabled_assistant_turn_returns_503_without_contacting_provider() {
+    common::run_test(async {
+        let app = app();
+        common::hold_until_cleanup(SITE_LOCK.lock().await);
+        for key in [
+            "ai_switch",
+            "ai_assistant_config",
+            "ai_providers",
+            "ai_defaults",
+        ] {
+            let old = SiteConfig::get(&app.db, key).await.unwrap();
+            let db = app.db.clone();
+            common::defer_cleanup(move || async move {
+                match old {
+                    Some(value) => SiteConfig::set(&db, key, value).await.unwrap(),
+                    None => {
+                        SiteConfig::delete(&db, key).await.unwrap();
+                    }
+                }
+            });
+        }
+        set_config(app, base_config()).await;
+        let recorder = use_provider(app, "open_ai_compatible").await;
+        let name = common::username("ai_switch_assistant");
+        let admin = app
+            .create_and_login_admin(&name, "Password123!", &format!("{name}@test.local"))
+            .await;
+        let user = user_id_of(app, &name).await;
+        let cleanup = app.db.clone();
+        common::defer_cleanup(move || async move {
+            sqlx::query("DELETE FROM users WHERE id=$1")
+                .bind(user)
+                .execute(&cleanup)
+                .await
+                .unwrap();
+        });
+        let id = open_conversation(app, &admin, "w-switch").await;
+        let db = app.db.clone();
+        common::defer_cleanup(move || async move {
+            sqlx::query("DELETE FROM ai_conversation WHERE id=$1")
+                .bind(id)
+                .execute(&db)
+                .await
+                .unwrap();
+        });
+        for config in [
+            serde_json::json!({"emergency_off":true}),
+            serde_json::json!({"features_off":["assistant"]}),
+        ] {
+            SiteConfig::set(&app.db, "ai_switch", config).await.unwrap();
+            let token = csrf_token(app, &admin).await;
+            let response = app
+                .request_with_cookies(
+                    Request::post(format!("/api/v1/assistant/{id}/message"))
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .header("X-CSRF-Token", token)
+                        .body(Body::from(r#"{"message":"hello"}"#))
+                        .unwrap(),
+                    &admin,
+                )
+                .await;
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert!(
+                body_string(response)
+                    .await
+                    .contains("AI is turned off on this site.")
+            );
+            assert_eq!(recorder.request_count(), 0);
+        }
+    });
+}

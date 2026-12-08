@@ -24,7 +24,14 @@ use trovato_sdk::types::{AiMessage, AiRequest};
 /// Issues a minimal Chat `ai-request` and reports the host result verbatim so the
 /// test can assert the exact authorization outcome.
 #[plugin_tap]
-fn tap_cron(_input: serde_json::Value) -> serde_json::Value {
+fn tap_cron(input: serde_json::Value) -> serde_json::Value {
+    if let Some(url) = input.get("http_url").and_then(|value| value.as_str()) {
+        let request = trovato_sdk::types::HttpRequest::get(url);
+        return match trovato_sdk::host::http_request(&request) {
+            Ok(response) => json!({ "http_status": response.status }),
+            Err(code) => json!({ "http_code": code }),
+        };
+    }
     let request = AiRequest::chat(vec![AiMessage::user("ping")]);
 
     match trovato_sdk::host::ai_request(&request) {

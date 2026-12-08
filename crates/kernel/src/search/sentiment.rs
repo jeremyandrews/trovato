@@ -30,7 +30,9 @@ pub const QUEUE_CAPACITY: usize = 256;
 const MAX_MESSAGE_CHARS: usize = 2000;
 
 /// What the usage log records the classifier's calls as.
-pub const SENTIMENT_USAGE_SOURCE: &str = "kernel_search_sentiment";
+pub const SENTIMENT_USAGE_SOURCE: &str = crate::services::ai_provider::KernelAiSource::Sentiment
+    .entry()
+    .0;
 
 /// Who a classification is made for: the anonymous search traffic that
 /// produced it, off the request path (so it takes the background timeout).

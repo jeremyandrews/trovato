@@ -50,7 +50,7 @@ def snake (s : String) : String :=
     else acc ++ [c]) [])
 
 /-- serde's `rename_all = "lowercase"`: `Public` → `public`. -/
-def lower (s : String) : String := s.toLower
+def lower (s : String) : String := String.ofList (s.toList.map Char.toLower)
 
 open Trovato.Access
 

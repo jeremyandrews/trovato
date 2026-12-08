@@ -25,6 +25,10 @@ on:
     - cron: '17 3 * * *'
   workflow_dispatch:
     inputs:
+      independent_check:
+        description: Run the pinned proof checkers
+        type: boolean
+        default: false
       cases:
         description: PROPTEST_CASES for the differential test
         type: number
@@ -104,3 +108,36 @@ jobs:
         env:
           TROVATO_SPEC_BIN: ${{ github.workspace }}/verification/.lake/build/bin/trovato_spec
         run: cargo test -p trovato-kernel --test access_lean_differential_test -- --nocapture
+
+
+      - name: Cache proof checkers
+        if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.independent_check)
+        id: checker-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/checker-bin
+          key: proof-checkers-${{ runner.os }}-${{ runner.arch }}-611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9-7aa17cf6d5aca6a298db935f5a317076db2d1e25-${{ hashFiles('verification/scripts/checkers/build.sh', 'verification/scripts/checkers/Replay.lean', 'verification/scripts/checkers/lakefile.toml') }}
+
+      - name: Check out nanoda
+        if: steps.checker-cache.outcome == 'success' && steps.checker-cache.outputs.cache-hit != 'true'
+        uses: actions/checkout@v5
+        with:
+          repository: ammkrn/nanoda_lib
+          ref: 7aa17cf6d5aca6a298db935f5a317076db2d1e25
+          path: checker-src/nanoda
+          persist-credentials: false
+
+      - name: Build proof checkers
+        if: steps.checker-cache.outcome == 'success' && steps.checker-cache.outputs.cache-hit != 'true'
+        working-directory: verification
+        run: scripts/checkers/build.sh "$RUNNER_TEMP/checker-bin" "$GITHUB_WORKSPACE/checker-src/nanoda"
+
+      - name: Replay compiled declarations
+        if: steps.checker-cache.outcome == 'success'
+        working-directory: verification
+        run: lake env python3 scripts/checkers/run.py "$RUNNER_TEMP/checker-bin" replay
+
+      - name: Independently type check exported proofs
+        if: steps.checker-cache.outcome == 'success'
+        working-directory: verification
+        run: lake env python3 scripts/checkers/run.py "$RUNNER_TEMP/checker-bin" nanoda

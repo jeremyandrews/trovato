@@ -744,7 +744,9 @@ async fn json_ai_response_with_key(
 const SEARCH_MAX_TOKENS: u32 = 500;
 
 /// What the usage log records the search endpoints' calls as.
-pub(crate) const SEARCH_USAGE_SOURCE: &str = "kernel_search";
+pub(crate) const SEARCH_USAGE_SOURCE: &str = crate::services::ai_provider::KernelAiSource::Search
+    .entry()
+    .0;
 
 /// Who an AI search call is made for, or the refusal for a visitor who may
 /// not make one.
@@ -817,6 +819,7 @@ pub(crate) async fn send_prompt(
     let request = ChatRequest::system_and_user(system_prompt, user_prompt, SEARCH_MAX_TOKENS);
     match ai_providers.chat_once(resolved, caller, &request).await {
         Ok(completion) => Ok(completion.text.unwrap_or_default()),
+        Err(e @ AiCallError::Disabled(_)) => Err(e),
         Err(e) => {
             tracing::warn!(error = %e, source = %caller.source, "AI search request failed");
             Err(e)

@@ -3142,6 +3142,23 @@ impl GatherService {
                 continue;
             }
 
+            if let Some(ai) = &self.ai_providers
+                && ai
+                    .ai_allowed(crate::services::ai_switch::AiFeature::Search)
+                    .await
+                    .is_err()
+            {
+                let mut keyword = filter;
+                if keyword
+                    .value
+                    .as_string()
+                    .is_some_and(|text| text.chars().any(char::is_alphanumeric))
+                {
+                    keyword.operator = FilterOperator::FullTextSearch;
+                }
+                resolved_filters.push(keyword);
+                continue;
+            }
             match self
                 .semantic_candidate_ids(&filter, definition_network_wide)
                 .await
@@ -3174,7 +3191,10 @@ impl GatherService {
     }
 
     /// What the usage log records a semantic filter's query embedding as.
-    const SEMANTIC_SEARCH_USAGE_SOURCE: &'static str = "kernel_semantic_search";
+    const SEMANTIC_SEARCH_USAGE_SOURCE: &'static str =
+        crate::services::ai_provider::KernelAiSource::SemanticFilter
+            .entry()
+            .0;
 
     /// Embed a semantic filter's query text and return the ranked candidate
     /// item ids from pgvector, or `None` on any degradation path.

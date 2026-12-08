@@ -142,6 +142,23 @@ Rust by testing, which shows agreement on the cases tried, not on every input:
   to `AccessFacts` or a variant to `AccessStep` fails `cargo test` until the
   model follows. The differential test checks the file against the oracle.
 
+## What the JSON checks establish
+
+`facts_roundtrip` proves that decoding an encoded Lean request returns every original
+field, provided the three UUIDs already have their canonical spelling.
+`canonicalUuid_idem` proves that normalizing an accepted UUID a second time preserves it.
+`decision_roundtrip` covers every decision. Each enum has a constructor round trip
+and a proof that its renamed constructor names are distinct.
+
+The echo property feeds serde output through the Lean decoder and encoder and compares
+the resulting JSON values on every generated case. This tests round trip consistency
+with serde. The direct decode test checks field correspondence by inspecting Lean
+projections before encoding. Its thirteen serde fixtures distinguish Boolean fields
+by giving each its own true row and exercise every enum constructor. A matching swap
+in both codecs passes the echo and fails the projection test. A mistake confined to
+the encoder can pass the projection test and fail the echo. Serde, the test harness
+and its expected fixture values remain trusted. Generated cases provide sampled evidence.
+
 ## Building and running locally
 
 Install elan (`curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh`);
@@ -198,3 +215,33 @@ case count).
   Add it to the Lean structure (and to `Trovato/Json.lean`), regenerate
   `schema.txt`, and decide whether the rule reads the new fact; if it does, the
   model's steps change too.
+
+
+## Nightly kernel checks
+
+The replay checker bundled with Lean rechecks each compiled project module in a
+fresh process, including its private declarations. The independent Rust kernel
+nanoda checks every project theorem and its transitive dependencies exported by
+Lean's bundled lean4export. The axiom allowlist contains `propext`,
+`Classical.choice` and `Quot.sound`. The nightly job caches binaries by source
+revision. A manual Lean workflow run enables the same steps with
+`-f independent_check=true`.
+
+From the verification directory, with elan, git, Python 3 and Cargo installed,
+run the following commands. The build verifies the Lean and nanoda commit pins.
+
+```sh
+lake build
+scratch=$(mktemp -d)
+git clone https://github.com/ammkrn/nanoda_lib "$scratch/nanoda"
+git -C "$scratch/nanoda" checkout --detach 7aa17cf6d5aca6a298db935f5a317076db2d1e25
+scripts/checkers/build.sh "$scratch/bin" "$scratch/nanoda"
+lake env python3 scripts/checkers/run.py "$scratch/bin" replay
+lake env python3 scripts/checkers/run.py "$scratch/bin" nanoda
+```
+
+A replay rejection names the declaration that Lean could not reconstruct.
+A nanoda rejection identifies the first rejected declaration in the exported
+dependency order. Reproduce with the pinned versions before changing a proof.
+A resource limit means the checker could not finish. An installation or export
+failure means the downstream kernel check did not run.
