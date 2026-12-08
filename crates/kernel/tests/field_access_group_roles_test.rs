@@ -634,3 +634,62 @@ fn the_cache_never_shares_an_answer_between_two_groups() {
         assert_eq!(fx.leftovers().await, 0);
     });
 }
+
+/// A tool, not a check (ignored unless asked for): loads the fixture, serves
+/// the app on a local port for a browser, and removes everything when
+/// `$B485B_DONE` appears. It writes the address, the pages and the viewers'
+/// cookies to `$B485B_FIXTURE`, which the screenshot script reads.
+///
+/// ```text
+/// B485B_FIXTURE=/tmp/b485b.json B485B_DONE=/tmp/b485b.done \
+///   cargo test -p trovato-kernel --test field_access_group_roles_test \
+///   -- --ignored --nocapture serve_the_fixture
+/// ```
+#[test]
+#[ignore = "a screenshot tool, run by hand"]
+fn serve_the_fixture() {
+    run_test(async {
+        let app = app();
+        let fx = Fixture::new(app).await;
+        fx.save_trip_type().await;
+        let (trip_a, a) = fx.trip_with_day(app, "a", 1).await;
+        let (trip_b, b) = fx.trip_with_day(app, "b", 1).await;
+        let (_trip_c, c) = fx.trip_with_day(app, "c", 0).await;
+        let u = fx.person(app, "b485bu", "U").await;
+        let n = fx.person(app, "b485bn", "N").await;
+        fx.member(trip_a, &u, &["crew", "trip_editor"]).await;
+        fx.member(trip_b, &u, &["family"]).await;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let router = axum::Router::new().fallback(move |request: Request<Body>| async move {
+            self::app().request(request).await
+        });
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+        let page = |d: &Day| format!("/item/{}", d.id);
+        std::fs::write(
+            std::env::var("B485B_FIXTURE").expect("B485B_FIXTURE"),
+            serde_json::json!({
+                "port": port,
+                "a": page(&a), "b": page(&b), "c": page(&c),
+                "values": {
+                    "public": a.public, "family": a.family, "private": a.private,
+                    "b_public": b.public, "b_family": b.family, "b_private": b.private,
+                },
+                "u": u.cookies, "n": n.cookies,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let done = std::env::var("B485B_DONE").expect("B485B_DONE");
+        for _ in 0..900 {
+            if std::path::Path::new(&done).exists() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        }
+        assert_eq!(fx.leftovers().await, 0);
+    });
+}
