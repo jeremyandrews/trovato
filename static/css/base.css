@@ -141,14 +141,14 @@ a {
 
 .message--error {
     background: var(--message-error-bg);
-    color: var(--danger);
+    color: var(--ink-error);
     border: 1px solid var(--message-error-border);
 }
 
 .message--success,
 .message--status {
     background: var(--message-ok-bg);
-    color: var(--success);
+    color: var(--ink-ok);
     border: 1px solid var(--message-ok-border);
 }
 
@@ -172,12 +172,13 @@ a {
 }
 
 .button--primary {
-    background: var(--primary);
+    /* The darker shade: white on --primary is under 4.5:1. */
+    background: var(--primary-dark);
     color: var(--on-primary);
 }
 
 .button--primary:hover {
-    background: var(--primary-dark);
+    background: var(--primary-darker, var(--gray-900));
     text-decoration: none;
 }
 
@@ -745,7 +746,7 @@ a {
 }
 
 .comments__empty {
-    color: var(--gray-400);
+    color: var(--gray-600);
     font-style: italic;
     padding: 2rem;
     text-align: center;

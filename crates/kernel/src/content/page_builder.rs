@@ -23,6 +23,14 @@
 //! expresses a variant as a declared class, never as inline CSS. The page
 //! wrapper template is kernel-controlled and trusted.
 
+/// Permission to compose page layouts.
+pub const USE_PAGE_BUILDER: &str = "use page builder";
+
+/// Whether this writer may change a layout.
+pub fn may_edit_layout(user: &crate::tap::UserContext) -> bool {
+    user.is_background() || user.can(USE_PAGE_BUILDER)
+}
+
 use std::collections::HashMap;
 use std::sync::LazyLock;
 

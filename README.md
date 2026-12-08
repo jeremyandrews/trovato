@@ -54,6 +54,8 @@ For accounts with fewer than 1,000 items and no uploaded files, the direct JSON 
 
 Start with [Building Your First Site](docs/building-your-first-site.md), then the [Plugin Development Guide](docs/plugin-development.md). The [docs/design](docs/design/) directory covers how each part works, and [Terminology](docs/design/Terminology.md) defines the words Trovato uses.
 
+See [Page builder](docs/page-builder.md) for composing Landing pages and granting layout access.
+
 ## License
 
 Dual licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option.

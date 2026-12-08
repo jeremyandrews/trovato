@@ -32,6 +32,7 @@ set -euo pipefail
 
 PLUGINS=(
   trovato_blog
+  trovato_page_builder
   trovato_search
   test_e2e_caller
   test_e2e_callee

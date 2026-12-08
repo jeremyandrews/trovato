@@ -264,6 +264,7 @@ fn parse_field_type(
             max_items: None,
         },
         "blocks" => FieldType::Blocks,
+        "page_builder" => FieldType::PageBuilder,
         "link" => FieldType::Link,
         "list" => FieldType::List,
         "telephone" => FieldType::Telephone,
@@ -409,6 +410,14 @@ impl ContentTypeRegistry {
             if let Some(problem) = crate::content::field_values::field_definition_problem(field) {
                 anyhow::bail!("field '{}': {problem}", field.field_name);
             }
+        }
+        // A stock Landing page is an install default. Existing sites may
+        // already use this machine name for an unrelated content model.
+        if plugin_name == "trovato_page_builder"
+            && let Some(row) = ItemType::find_by_type(&self.inner.pool, &def.machine_name).await?
+            && row.plugin != plugin_name
+        {
+            return Ok(());
         }
         let input = CreateItemType {
             type_name: def.machine_name.clone(),

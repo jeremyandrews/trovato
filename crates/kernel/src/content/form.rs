@@ -94,6 +94,7 @@ pub struct FormBuilder {
     /// missing checkbox reads as "unpublished" on submit, so the honest default
     /// is to omit it and let the submission say nothing about status.
     publish_allowed: bool,
+    layout_allowed: bool,
     /// The field kinds the loaded plugins declare: what a plugin kind's
     /// parts are. Empty unless the route says (`with_field_kinds`).
     field_kinds: crate::content::field_kinds::FieldKinds,
@@ -124,6 +125,7 @@ impl FormBuilder {
             owner_hint: "Choose the owner first".to_string(),
             field_modes: std::collections::HashMap::new(),
             publish_allowed: false,
+            layout_allowed: false,
             field_kinds: Default::default(),
             upload_limit: None,
         }
@@ -157,6 +159,12 @@ impl FormBuilder {
     /// status rather than saying "unpublished".
     pub fn with_publish_allowed(mut self, allowed: bool) -> Self {
         self.publish_allowed = allowed;
+        self
+    }
+
+    /// Configure access to the page builder from the loaded viewer.
+    pub fn with_layout_access(mut self, user: &crate::tap::UserContext) -> Self {
+        self.layout_allowed = super::page_builder::may_edit_layout(user);
         self
     }
 
@@ -714,6 +722,12 @@ impl FormBuilder {
                 element
             }
             FieldType::Blocks => FormElement::widget("blocks").default_value(text),
+            FieldType::PageBuilder if !self.layout_allowed || mode == FieldMode::ReadOnly => {
+                FormElement::textarea(4)
+                    .default_value(text)
+                    .disabled()
+                    .description("You do not have permission to edit this layout.")
+            }
             FieldType::PageBuilder => FormElement::widget("page_builder").default_value(text),
             FieldType::Compound {
                 allowed_types,
