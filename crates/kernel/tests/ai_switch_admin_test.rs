@@ -411,32 +411,247 @@ fn a_user_without_the_permission_gets_403() {
     });
 }
 
-/// A change without the form's CSRF token is refused and changes nothing.
+/// `body` without its `_token` pair.
+fn without_token(body: &str) -> String {
+    body.split('&')
+        .filter(|pair| !pair.starts_with("_token="))
+        .collect::<Vec<_>>()
+        .join("&")
+}
+
+/// Post the form `form_id` on `html` to `action` without its CSRF token, and
+/// assert the token check refused it.
+async fn post_without_token(
+    app: &TestApp,
+    cookies: &str,
+    html: &str,
+    form_id: &str,
+    action: &str,
+    fields: &str,
+) {
+    let body = format!(
+        "{}{fields}",
+        without_token(&common::form_fields(html, form_id))
+    );
+    assert!(body.contains("_form_build_id="), "{form_id}: {body}");
+    let (status, _, refused) = post(app, cookies, action, body).await;
+    assert_ne!(status, StatusCode::SEE_OTHER, "{action}");
+    assert!(
+        refused.contains("Invalid or expired form token"),
+        "{action} is refused for its missing token: {status} {refused:.600}"
+    );
+}
+
+/// Each change, posted from its own valid form with only the CSRF token
+/// left out, is refused by the token check and changes nothing.
 #[test]
 fn a_missing_csrf_token_is_refused() {
     run_test(async {
         let app = shared_app().await;
         let (name, cookies) = ai_admin(app, "aisw_csrf").await;
         own_the_switch(app, &name).await;
+        let reason = format!("&reason={}", enc("No token here"));
 
+        // All AI off, first step, and one feature off.
         let (_, html) = get(app, &cookies, PAGE).await;
-        let build = common::form_build_id(&html, "ai_switch_off_form");
-        let reason = enc("No token here");
-        for path in [
+        post_without_token(
+            app,
+            &cookies,
+            &html,
+            "ai_switch_off_form",
             "/admin/system/ai/off",
-            "/admin/system/ai/off/confirm",
+            &reason,
+        )
+        .await;
+        post_without_token(
+            app,
+            &cookies,
+            &html,
+            "ai_switch_feature_off_search",
             "/admin/system/ai/feature/search/off",
-        ] {
-            let body = format!("_form_build_id={}&reason={reason}", enc(&build));
-            let (status, _, _) = post(app, &cookies, path, body).await;
-            assert_ne!(status, StatusCode::SEE_OTHER, "{path}");
-            assert!(
-                status.is_client_error(),
-                "{path} refuses a missing token: {status}"
-            );
-        }
+            &reason,
+        )
+        .await;
+
+        // The confirmation, staged by a valid first step.
+        let (_, html) = get(app, &cookies, PAGE).await;
+        let (status, _, confirm) = submit(
+            app,
+            &cookies,
+            &html,
+            "ai_switch_off_form",
+            "/admin/system/ai/off",
+            &[("reason", "Staged for the token check")],
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{confirm:.400}");
+        post_without_token(
+            app,
+            &cookies,
+            &confirm,
+            "ai_switch_confirm_form",
+            "/admin/system/ai/off/confirm",
+            "",
+        )
+        .await;
         assert_eq!(app.state.ai_providers().ai_status().await.state, "on");
         assert!(stored(app).await.get("changed_by").is_none());
+
+        // Turning back on, all AI and one feature, from a site with both off.
+        let ai = app.state.ai_providers();
+        let actor = format!("test {name}");
+        ai.set_ai_off(true, Some(AiFeature::Search), &actor, "Staged")
+            .await
+            .unwrap();
+        ai.set_ai_off(true, None, &actor, "Staged").await.unwrap();
+        let (_, html) = get(app, &cookies, PAGE).await;
+        post_without_token(
+            app,
+            &cookies,
+            &html,
+            "ai_switch_on_form",
+            "/admin/system/ai/on",
+            "",
+        )
+        .await;
+        post_without_token(
+            app,
+            &cookies,
+            &html,
+            "ai_switch_feature_on_search",
+            "/admin/system/ai/feature/search/on",
+            "",
+        )
+        .await;
+        let status = ai.ai_status().await;
+        assert_eq!(status.state, "off");
+        let row = stored(app).await;
+        assert_eq!(row["emergency_off"], true);
+        assert_eq!(row["features_off"], serde_json::json!(["search"]));
+    });
+}
+
+/// Two confirmations open at once in one session each turn AI off with the
+/// reason they showed, not with the one given last.
+#[test]
+fn each_confirmation_keeps_the_reason_it_showed() {
+    run_test(async {
+        let app = shared_app().await;
+        let (name, cookies) = ai_admin(app, "aisw_twotabs").await;
+        own_the_switch(app, &name).await;
+
+        let mut confirmations = Vec::new();
+        for tab in ["first", "second"] {
+            let (_, html) = get(app, &cookies, PAGE).await;
+            let reason = format!("Reason from the {tab} tab {name}");
+            let (status, _, confirm) = submit(
+                app,
+                &cookies,
+                &html,
+                "ai_switch_off_form",
+                "/admin/system/ai/off",
+                &[("reason", &reason)],
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{confirm:.400}");
+            assert!(confirm.contains(&reason));
+            confirmations.push((reason, confirm));
+        }
+
+        let (reason, confirm) = &confirmations[0];
+        let (status, _, _) = submit(
+            app,
+            &cookies,
+            confirm,
+            "ai_switch_confirm_form",
+            "/admin/system/ai/off/confirm",
+            &[],
+        )
+        .await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        let refusal = app.state.ai_providers().ai_status().await.features[&AiFeature::Search]
+            .refusal
+            .clone()
+            .expect("all AI is off");
+        assert_eq!(
+            &refusal.reason, reason,
+            "the first tab's confirmation records its own reason"
+        );
+        assert_eq!(last_audit(app, &name).await["reason"], reason.as_str());
+    });
+}
+
+/// A switch setting that cannot be read refuses every feature, and the page
+/// says so and offers no switch rather than showing features as on.
+#[test]
+fn an_unreadable_setting_shows_no_switch() {
+    run_test(async {
+        let app = shared_app().await;
+        let (name, cookies) = ai_admin(app, "aisw_unread").await;
+        own_the_switch(app, &name).await;
+        SiteConfig::set(&app.db, "ai_switch", serde_json::json!("not a switch"))
+            .await
+            .unwrap();
+
+        let (status, html) = get(app, &cookies, PAGE).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            html.contains("The AI switch setting could not be read"),
+            "{html:.3000}"
+        );
+        assert!(
+            !html.contains("<form id=\"ai_switch_"),
+            "no switch is offered for a setting that cannot be read"
+        );
+        assert!(
+            !html.contains("badge--success"),
+            "no feature is shown as on"
+        );
+    });
+}
+
+/// The page lists the ten newest changes, newest first.
+#[test]
+fn the_page_lists_the_ten_newest_changes() {
+    run_test(async {
+        let app = shared_app().await;
+        let (name, cookies) = ai_admin(app, "aisw_recent").await;
+        own_the_switch(app, &name).await;
+        let ai = app.state.ai_providers();
+        let actor = format!("test {name}");
+        let reasons: Vec<String> = (1..=12).map(|n| format!("Change {n:02} {name}")).collect();
+        for (n, reason) in reasons.iter().enumerate() {
+            ai.set_ai_off(n % 2 == 0, Some(AiFeature::Search), &actor, reason)
+                .await
+                .unwrap();
+        }
+
+        let (_, html) = get(app, &cookies, PAGE).await;
+        let at = html
+            .find("ai-switch-recent-heading")
+            .expect("the recent changes");
+        let table = &html[at..at + html[at..].find("</table>").expect("a table")];
+        assert_eq!(table.matches("<tr><td>").count(), 10, "{table}");
+        assert!(
+            !table.contains(&reasons[0]),
+            "the oldest change is not listed"
+        );
+        assert!(
+            !table.contains(&reasons[1]),
+            "the second oldest is not listed"
+        );
+        let positions: Vec<usize> = reasons[2..]
+            .iter()
+            .map(|r| {
+                table
+                    .find(r.as_str())
+                    .unwrap_or_else(|| panic!("{r} is listed"))
+            })
+            .collect();
+        assert!(
+            positions.windows(2).all(|w| w[0] > w[1]),
+            "newest first: {positions:?}"
+        );
     });
 }
 
@@ -529,6 +744,36 @@ fn every_admin_page_carries_the_banner_while_anything_is_off() {
         assert!(!shown.contains("All AI is off"), "{shown}");
         assert!(shown.contains(&reason), "{shown}");
         assert!(shown.contains(&actor), "{shown}");
+
+        // A later change to another feature, by someone else, leaves the
+        // record of the first as it was.
+        let other = format!("other {name}");
+        let other_reason = format!("Search reindex {name}");
+        ai.set_ai_off(true, Some(AiFeature::Search), &other, &other_reason)
+            .await
+            .unwrap();
+        let (_, html) = get(app, &cookies, "/admin/content").await;
+        let shown = banner(&html).expect("a banner while two features are off");
+        let generation = shown
+            .split("<p")
+            .find(|line| line.contains("Writing and generation"))
+            .expect("a line for generation");
+        assert!(generation.contains(&reason), "{shown}");
+        assert!(generation.contains(&actor), "{shown}");
+        assert!(!generation.contains(&other_reason), "{shown}");
+        let search = shown
+            .split("<p")
+            .find(|line| line.contains(&other_reason))
+            .expect("a line for search");
+        assert!(search.contains(&other), "{shown}");
+        let refusal = ai.ai_status().await.features[&AiFeature::Generation]
+            .refusal
+            .clone()
+            .unwrap();
+        assert_eq!(refusal.reason, reason);
+        ai.set_ai_off(false, Some(AiFeature::Search), &other, "back on")
+            .await
+            .unwrap();
 
         ai.set_ai_off(false, Some(AiFeature::Generation), &actor, "back on")
             .await

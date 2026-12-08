@@ -4,7 +4,7 @@
     Every control is a plain form post, so the page works without JavaScript. -#}
 
 {% block page_title %}{{ t(s="AI on and off") }}{% endblock page_title %}
-{% block page_intro %}<p class="page-intro">{{ t(s="Turn all AI, or one AI feature, off and back on. Nothing is deleted: conversations, embeddings, usage records and queued work wait until AI is on again.") }}</p>{% endblock page_intro %}
+{% block page_intro %}<p class="page-intro">{{ t(s="Turn all AI, or one AI feature, off and back on. Turning AI off deletes nothing: conversations, embeddings and usage records are kept. Queued AI work that comes due while its feature is off is skipped, not held: embeddings it missed are picked up by the embedding backfill once search is on again, but a skipped spam check is not repeated.") }}</p>{% endblock page_intro %}
 
 {% block content %}
 <section class="admin-card ai-switch-state" aria-labelledby="ai-switch-state-heading">
@@ -31,6 +31,8 @@
     <h2 id="ai-switch-all-heading">{{ t(s="All AI") }}</h2>
     {% if operator_all %}
     <p class="ai-switch-operator">{{ t(s="All AI is turned off where this site is deployed, by the server's TROVATO_AI setting, so it cannot be turned on here. To turn it on, change TROVATO_AI to on (or remove it) on every server and restart them.") }}</p>
+    {% elif unknown %}
+    <p class="ai-switch-unknown">{{ t(s="The AI switch setting could not be read, so every AI feature is refused until it can be. Nothing can be turned on or off here until then; see the system log.") }}</p>
     {% elif emergency %}
     <p>{{ t(s="All AI is off for the whole site. No request reaches an AI provider, and visitors and editors are not shown AI controls.") }}</p>
     {% if stored_reason %}<p><strong>{{ t(s="Reason given:") }}</strong> {{ stored_reason }}</p>{% endif %}
@@ -50,11 +52,13 @@
             <h3><span id="feature-{{ f.name }}-title">{{ t(s=f.label) }}</span>
                 {% if f.state == "on" %}<span class="badge badge--success">{{ t(s="On") }}</span>
                 {% elif f.state == "all_off" %}<span class="badge badge--warning">{{ t(s="Off with all AI") }}</span>
+                {% elif f.state == "unknown" %}<span class="badge badge--warning">{{ t(s="Refused: setting unreadable") }}</span>
                 {% else %}<span class="badge badge--warning">{{ t(s="Off") }}</span>{% endif %}
             </h3>
             <p>{{ t(s=f.description) }}</p>
             {% if f.state == "operator" %}
             <p class="ai-switch-operator">{{ t(s="Turned off where this site is deployed, by the server's TROVATO_AI setting. It cannot be turned on here.") }}</p>
+            {% elif f.state == "unknown" %}
             {% else %}
             {{ f.form | safe }} {# SAFE: rendered by the theme engine from a kernel-built Form; every value is escaped by the form templates #}
             {% endif %}
@@ -65,7 +69,9 @@
 
 <section class="admin-card ai-switch-recent" aria-labelledby="ai-switch-recent-heading">
     <h2 id="ai-switch-recent-heading">{{ t(s="Recent changes") }}</h2>
-    {% if recent %}
+    {% if recent_unreadable %}
+    <p class="ai-switch-recent-unreadable">{{ t(s="The recent changes could not be read from the system log.") }}</p>
+    {% elif recent %}
     <table class="table">
         <caption class="visually-hidden">{{ t(s="The last ten changes to the AI switch, newest first") }}</caption>
         <thead><tr><th scope="col">{{ t(s="When") }}</th><th scope="col">{{ t(s="Who") }}</th><th scope="col">{{ t(s="What") }}</th><th scope="col">{{ t(s="Reason") }}</th></tr></thead>

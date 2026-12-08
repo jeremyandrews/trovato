@@ -20,31 +20,59 @@ use super::types::Form;
 /// The library `trovato_ai`'s AI Assist buttons need, and the class each
 /// button carries.
 const ASSIST_LIBRARY: &str = "ai_assist";
-const ASSIST_BUTTON: &str = "class=\"ai-assist-btn\"";
+/// The class token an AI Assist button carries.
+const ASSIST_CLASS: &str = "ai-assist-btn";
+
+/// `html` without its AI Assist buttons: each `<button>` whose class list
+/// holds [`ASSIST_CLASS`], through its `</button>`. Any other markup stays.
+fn strip_assist_buttons(html: &str) -> String {
+    let mut out = String::with_capacity(html.len());
+    let mut rest = html;
+    while let Some(start) = rest.find("<button") {
+        let Some(open_end) = rest[start..].find('>').map(|i| start + i + 1) else {
+            break;
+        };
+        let tag = &rest[start..open_end];
+        let is_assist = tag
+            .split("class=\"")
+            .nth(1)
+            .and_then(|value| value.split('"').next())
+            .is_some_and(|classes| classes.split_whitespace().any(|c| c == ASSIST_CLASS));
+        let close = rest[open_end..]
+            .find("</button>")
+            .map(|i| open_end + i + "</button>".len());
+        match (is_assist, close) {
+            (true, Some(close)) => {
+                out.push_str(&rest[..start]);
+                rest = &rest[close..];
+            }
+            _ => {
+                out.push_str(&rest[..open_end]);
+                rest = &rest[open_end..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
 
 /// Take the AI Assist buttons a plugin added, and their script, off `form`
 /// while the AI switch refuses generation (B409b): a control that would only
-/// be refused is not shown. Asks the switch only when the form has some.
+/// be refused is not shown. The buttons work only through their script, so
+/// only a form that names it asks the switch.
 async fn hide_assist_when_off(form: &mut Form, state: &RequestState) {
     fn strip(elements: &mut std::collections::BTreeMap<String, super::FormElement>) {
         for element in elements.values_mut() {
-            if element
-                .suffix
-                .as_deref()
-                .is_some_and(|s| s.contains(ASSIST_BUTTON))
+            if let Some(suffix) = element.suffix.as_deref()
+                && suffix.contains(ASSIST_CLASS)
             {
-                element.suffix = None;
+                let kept = strip_assist_buttons(suffix);
+                element.suffix = (!kept.trim().is_empty()).then_some(kept);
             }
             strip(&mut element.children);
         }
     }
-    let has_assist = form.libraries.iter().any(|l| l == ASSIST_LIBRARY)
-        || form.all_elements().iter().any(|(_, e)| {
-            e.suffix
-                .as_deref()
-                .is_some_and(|s| s.contains(ASSIST_BUTTON))
-        });
-    if !has_assist {
+    if !form.libraries.iter().any(|l| l == ASSIST_LIBRARY) {
         return;
     }
     let refused = match state.services().and_then(|s| s.ai_providers.as_ref()) {
@@ -691,6 +719,54 @@ pub(crate) fn values_of_rendered(
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    /// Only the AI Assist button leaves a suffix; markup around it, and a
+    /// button of another class, stay.
+    #[test]
+    fn stripping_assist_buttons_keeps_other_suffix_markup() {
+        let button =
+            r#"<button type="button" class="ai-assist-btn" data-field="title">AI Assist</button>"#;
+        let other = r#"<button type="button" class="ai-assist-btn-help">Help</button>"#;
+        assert_eq!(strip_assist_buttons(button), "");
+        assert_eq!(
+            strip_assist_buttons(&format!(
+                r#"<span class="hint">Max 80</span>{button}{other}"#
+            )),
+            format!(r#"<span class="hint">Max 80</span>{other}"#)
+        );
+        assert_eq!(
+            strip_assist_buttons(r#"<button class="small ai-assist-btn">AI</button> <em>tip</em>"#),
+            " <em>tip</em>"
+        );
+    }
+
+    /// A form that names the assist script loses the buttons and the script
+    /// when nothing can answer them; a form that does not name it is left
+    /// alone, whatever its suffixes say.
+    #[tokio::test]
+    async fn assist_buttons_go_only_from_a_form_that_loads_their_script() {
+        let state = RequestState::without_services(crate::tap::UserContext::anonymous());
+        let suffix = r#"<small>Shown on cards</small><button type="button" class="ai-assist-btn" data-field="title">AI Assist</button>"#;
+        let form = || {
+            Form::new("test_form").element(
+                "title",
+                super::super::FormElement::textfield().suffix(suffix),
+            )
+        };
+
+        let mut plain = form();
+        hide_assist_when_off(&mut plain, &state).await;
+        assert_eq!(plain.elements["title"].suffix.as_deref(), Some(suffix));
+
+        let mut assisted = form();
+        assisted.libraries.push(ASSIST_LIBRARY.to_string());
+        hide_assist_when_off(&mut assisted, &state).await;
+        assert!(assisted.libraries.is_empty());
+        assert_eq!(
+            assisted.elements["title"].suffix.as_deref(),
+            Some("<small>Shown on cards</small>")
+        );
+    }
 
     #[test]
     fn a_name_with_empty_brackets_is_a_list_of_its_values() {

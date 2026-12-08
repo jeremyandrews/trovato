@@ -1106,7 +1106,15 @@ impl Config {
         };
         let shutdown_drain =
             Duration::from_secs(parse_or(get, "SHUTDOWN_DRAIN_SECS", default_drain));
-        let ai_operator = get("TROVATO_AI").unwrap_or_else(|| "on".to_string());
+        // A value that is set but not Unicode is refused, as the switch itself
+        // refuses it, rather than read as unset and so as AI on.
+        let ai_operator = match get("TROVATO_AI") {
+            Some(value) => value,
+            None if (settings.get_os)("TROVATO_AI").is_some() => {
+                anyhow::bail!("invalid TROVATO_AI: the value is not valid Unicode")
+            }
+            None => "on".to_string(),
+        };
         let health_token = get("HEALTH_TOKEN").filter(|t| !t.trim().is_empty());
         // The probes have no rate limit, so the token must not be guessable.
         if let Some(token) = &health_token
@@ -1368,6 +1376,29 @@ mod config_tests {
         let mut pairs = vec![("DATABASE_URL", "postgres://localhost/x")];
         pairs.extend_from_slice(extra);
         config_from(&pairs).expect("config resolves")
+    }
+
+    /// `TROVATO_AI`: unset is on; a value that is set but not Unicode fails
+    /// startup instead of being read as unset, which would turn AI on.
+    #[cfg(unix)]
+    #[test]
+    fn ai_operator_setting_refuses_a_non_unicode_value() {
+        use std::os::unix::ffi::OsStringExt;
+        assert_eq!(with_db(&[]).ai_operator, "on");
+        assert_eq!(with_db(&[("TROVATO_AI", "off")]).ai_operator, "off");
+        let get =
+            |name: &str| (name == "DATABASE_URL").then(|| "postgres://localhost/x".to_string());
+        let get_os = |name: &str| match name {
+            "DATABASE_URL" => Some(std::ffi::OsString::from("postgres://localhost/x")),
+            "TROVATO_AI" => Some(std::ffi::OsString::from_vec(b"of\xfff".to_vec())),
+            _ => None,
+        };
+        let err = Config::from_settings(&Settings {
+            get: &get,
+            get_os: &get_os,
+        })
+        .expect_err("a non-Unicode TROVATO_AI is refused");
+        assert!(err.to_string().contains("TROVATO_AI"), "{err:#}");
     }
 
     /// `CRON_INTERVAL_SECS` (B178): unset or empty leaves the site setting in

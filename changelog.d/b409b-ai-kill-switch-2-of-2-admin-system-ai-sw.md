@@ -2,4 +2,6 @@ An administrator can now turn all AI, or one AI feature, off and back on from th
 
 While any AI is off, every admin page opens with a notice naming what is off, at which level, who turned it off, when and why. Visitors and editors are no longer shown AI controls that would only be refused: the chat tile, the Assistant link on item pages, the AI Assist buttons on editing forms, and the search page's AI expansion and summary are each left out while their feature is off.
 
-A change to the switch now also purges pages cached at the edge, as any other site setting change does; before, a cached page could keep showing an AI control after AI was turned off.
+A change to the switch made by a running server now also purges pages cached at the edge, as any other site setting change does; before, a cached page could keep showing an AI control after AI was turned off. A change made with `trovato ai` still leaves cached pages to expire, since the command does not load the purge plugins; purge them from the Performance page when that matters.
+
+Each restriction now keeps who set it, when and why: turning one feature off or on no longer rewrites the reason shown for another feature, or for all AI, that was already off. `TROVATO_AI` set to a value that is not valid Unicode now stops startup instead of being read as on.

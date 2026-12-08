@@ -41,8 +41,9 @@ const OFF_PATH: &str = "/admin/system/ai/off";
 const CONFIRM_PATH: &str = "/admin/system/ai/off/confirm";
 const ON_PATH: &str = "/admin/system/ai/on";
 
-/// The session key the reason waits under between the two steps.
-const PENDING_REASON: &str = "ai_switch_pending_reason";
+/// The key the reason waits under, in the saved state of the confirmation
+/// form it was shown with, between the two steps.
+const PENDING_REASON: &str = "ai_switch_reason";
 /// The field error for a missing reason.
 const REASON_REQUIRED: &str = "Say why AI is being turned off.";
 /// The field error for an over long reason.
@@ -112,8 +113,8 @@ struct FeatureRow {
     name: &'static str,
     label: &'static str,
     description: &'static str,
-    /// `on`, `off`, `operator` (off by `TROVATO_AI`) or `all_off` (on, but
-    /// all AI is off).
+    /// `on`, `off`, `operator` (off by `TROVATO_AI`), `all_off` (on, but
+    /// all AI is off) or `unknown` (the site setting cannot be read).
     state: &'static str,
     /// The form that changes it; empty when nothing here can.
     form: String,
@@ -173,9 +174,10 @@ impl AuditView {
     }
 }
 
-/// The last [`RECENT`] switch changes, newest first.
-async fn recent_changes(state: &AppState, tz: chrono_tz::Tz) -> Vec<AuditView> {
-    let rows: Vec<AuditRow> = sqlx::query_as(
+/// The last [`RECENT`] switch changes, newest first; `None` when the log
+/// could not be read, which the page must not show as no changes at all.
+async fn recent_changes(state: &AppState, tz: chrono_tz::Tz) -> Option<Vec<AuditView>> {
+    let rows: Vec<AuditRow> = match sqlx::query_as(
         "SELECT created, context FROM system_log \
          WHERE level = 'warn' AND log_type = 'ai_switch' \
          ORDER BY created DESC, id DESC LIMIT $1",
@@ -183,13 +185,18 @@ async fn recent_changes(state: &AppState, tz: chrono_tz::Tz) -> Vec<AuditView> {
     .bind(RECENT)
     .fetch_all(state.db())
     .await
-    .unwrap_or_else(|e| {
-        tracing::warn!(error = %e, "could not read the AI switch changes");
-        Vec::new()
-    });
-    rows.into_iter()
-        .map(|row| AuditView::new(row, tz))
-        .collect()
+    {
+        Ok(rows) => rows,
+        Err(e) => {
+            tracing::warn!(error = %e, "could not read the AI switch changes");
+            return None;
+        }
+    };
+    Some(
+        rows.into_iter()
+            .map(|row| AuditView::new(row, tz))
+            .collect(),
+    )
 }
 
 /// The form that turns all AI off: the first step, the reason.
@@ -284,11 +291,18 @@ async fn render_page(
     context.insert("emergency", &emergency);
     context.insert(
         "stored_reason",
-        &site.as_ref().map(|s| s.reason.clone()).unwrap_or_default(),
+        &site
+            .as_ref()
+            .filter(|s| s.emergency_off)
+            .map(|s| s.emergency_meta().reason)
+            .unwrap_or_default(),
     );
-    context.insert("unknown", &site.is_none());
+    // An unreadable setting refuses every AI call; nothing here can change
+    // it until it reads again, since a change starts from what is stored.
+    let unknown = site.is_none();
+    context.insert("unknown", &unknown);
 
-    if !operator_all {
+    if !operator_all && !unknown {
         let (form, form_id) = if emergency {
             (
                 crate::form::Form::new(ON_FORM)
@@ -314,6 +328,8 @@ async fn render_page(
             .is_some_and(|s| s.features_off.contains(&feature));
         let (state_word, form) = if ai.operator_covers(Some(feature)) {
             ("operator", None)
+        } else if unknown {
+            ("unknown", None)
         } else if site_off {
             ("off", Some(feature_form(feature, false, "")))
         } else {
@@ -343,7 +359,10 @@ async fn render_page(
         });
     }
     context.insert("features", &features);
-    context.insert("recent", &recent_changes(state, tz).await);
+    match recent_changes(state, tz).await {
+        Some(recent) => context.insert("recent", &recent),
+        None => context.insert("recent_unreadable", &true),
+    }
 
     render_admin_template(state, &viewer, "admin/ai-switch.html", context).await
 }
@@ -395,12 +414,9 @@ async fn off(
         return super::helpers::render_not_found();
     };
 
-    // The reason waits in the session for the confirmation, so the second
-    // step posts only its token and cannot change what the first checked.
-    if let Err(e) = session.insert(PENDING_REASON, &reason).await {
-        tracing::error!(error = %e, "failed to keep the reason for the confirmation");
-        return super::helpers::render_server_error("The confirmation could not be shown.");
-    }
+    // The reason waits in the saved state of this one confirmation, so the
+    // second step posts only its token and cannot change what the first
+    // checked, and two confirmations open at once each keep their own.
     let viewer = user_context_for(&state, &user).await;
     let text = AdminText::for_page(&state, &viewer, PATH).await;
     let form = crate::form::Form::new(CONFIRM_FORM)
@@ -415,9 +431,20 @@ async fn off(
                 ))
                 .weight(1),
         );
-    let form_html = match admin_form::render_in(&state, &session, &viewer, &text, form, &[]).await {
-        Ok(html) => html,
+    let extra = std::collections::HashMap::from([(
+        PENDING_REASON.to_string(),
+        serde_json::Value::from(reason.clone()),
+    )]);
+    let form = match admin_form::build_with(&state, &session, &viewer, form, extra).await {
+        Ok(form) => form,
         Err(response) => return response,
+    };
+    let form_html = match text.scope(|| state.theme().render_form_with_errors(&form, &[])) {
+        Ok(html) => html,
+        Err(e) => {
+            tracing::error!(error = %e, "failed to render the confirmation");
+            return super::helpers::render_server_error("The confirmation could not be shown.");
+        }
     };
     let mut context = tera::Context::new();
     context.insert("path", PATH);
@@ -446,9 +473,13 @@ async fn confirm(
             Err(Ok(errors)) => return admin_form::refused(&errors),
             Err(Err(response)) => return response,
         };
-    let pending: Option<String> = session.remove(PENDING_REASON).await.ok().flatten();
+    let pending = form_state
+        .extra
+        .get(PENDING_REASON)
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
     let Some(reason) = pending.filter(|r| !r.trim().is_empty()) else {
-        // No reason waiting (another tab confirmed first): start again.
+        // No reason saved with this confirmation: start again.
         return render_page(
             &state,
             &session,
