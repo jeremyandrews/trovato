@@ -97,3 +97,89 @@ test('a link to another site is followed, not loaded in place', async () => {
   assert.equal(event.prevented, false);
   assert.equal(p.fetched.length, 0);
 });
+
+test('the next page of a spread continues its list instead of adding a second', async () => {
+  const appendedToList = [];
+  const appendedToTarget = [];
+  const list = { tagName: 'UL', className: 'spread spread--grid', append: (...rows) => appendedToList.push(...rows) };
+  const row = (n) => ({ id: n, setAttribute() {}, focus() {} });
+  const nextList = { tagName: 'UL', className: 'spread spread--grid', children: [row(3), row(4)] };
+  let onClick = null;
+  const link = {
+    href: 'https://site.test/blog?page=2',
+    dataset: { target: '#rows' },
+    addEventListener(type, fn) { if (type === 'click') onClick = fn; },
+    setAttribute() {},
+    getAttribute(name) { return name === 'href' ? this.href : null; },
+    removeAttribute() {},
+    remove() {},
+  };
+  const target = { lastElementChild: list, append: (...nodes) => appendedToTarget.push(...nodes) };
+  const context = {
+    URL,
+    window: { location: { origin: 'https://site.test', href: 'https://site.test/blog' } },
+    document: {
+      baseURI: 'https://site.test/blog',
+      querySelectorAll: (s) => (s === '[data-behaviour="load_more"]' ? [link] : []),
+      querySelector: (s) => (s === '#rows' ? target : null),
+    },
+    DOMParser: class {
+      parseFromString() {
+        return { querySelector: (s) => (s === '#rows' ? { children: [nextList] } : null) };
+      }
+    },
+    fetch: async () => ({ ok: true, text: async () => '<html></html>' }),
+  };
+  vm.createContext(context);
+  vm.runInContext(SOURCE, context);
+  await onClick({ preventDefault() {} });
+  assert.deepEqual(appendedToList.map((r) => r.id), [3, 4], 'the rows join the last list');
+  assert.equal(appendedToTarget.length, 0, 'no second list');
+});
+
+test('the result summary counts every row shown after a page is loaded', async () => {
+  let onClick = null;
+  const link = {
+    href: 'https://site.test/blog?page=2',
+    dataset: { target: '#rows' },
+    addEventListener(type, fn) { if (type === 'click') onClick = fn; },
+    setAttribute() {},
+    getAttribute(name) { return name === 'href' ? this.href : null; },
+    removeAttribute() {},
+    remove() {},
+  };
+  const summary = {
+    dataset: { from: '1', to: '2', total: '3', template: 'Showing {from} to {to} of {total}' },
+    textContent: 'Showing 1 to 2 of 3',
+  };
+  const wrapper = (found) => ({ querySelector: () => found });
+  const target = {
+    append() {},
+    closest: (s) => (s === '.gather-query' ? wrapper(summary) : null),
+  };
+  const loadedSummary = { dataset: { from: '3', to: '3', total: '3' } };
+  const nextRows = {
+    children: [{ setAttribute() {}, focus() {} }],
+    closest: (s) => (s === '.gather-query' ? wrapper(loadedSummary) : null),
+  };
+  const context = {
+    URL,
+    window: { location: { origin: 'https://site.test', href: 'https://site.test/blog' } },
+    document: {
+      baseURI: 'https://site.test/blog',
+      querySelectorAll: (s) => (s === '[data-behaviour="load_more"]' ? [link] : []),
+      querySelector: (s) => (s === '#rows' ? target : null),
+    },
+    DOMParser: class {
+      parseFromString() {
+        return { querySelector: (s) => (s === '#rows' ? nextRows : null) };
+      }
+    },
+    fetch: async () => ({ ok: true, text: async () => '<html></html>' }),
+  };
+  vm.createContext(context);
+  vm.runInContext(SOURCE, context);
+  await onClick({ preventDefault() {} });
+  assert.equal(summary.textContent, 'Showing 1 to 3 of 3');
+  assert.equal(summary.dataset.to, '3');
+});

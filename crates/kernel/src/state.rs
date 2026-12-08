@@ -603,6 +603,10 @@ impl AppState {
             .map(|(name, (_, dir))| (name.clone(), dir.clone()))
             .collect();
         enabled_plugin_dirs.sort();
+        // The kernel's spreads are compiled in: one that does not load, or a
+        // name declared twice, stops the start. Plugin `spreads/`
+        // directories are reserved for B478i and not read yet.
+        crate::display::spread::check_kernel().context("failed to load the kernel spreads")?;
         let page_builder_components = Arc::new(
             crate::content::page_builder_components::ComponentRegistry::load(
                 &enabled_plugin_dirs

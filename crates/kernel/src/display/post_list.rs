@@ -156,6 +156,37 @@ pub fn term_candidates(rows: &[Row]) -> Vec<(Uuid, Vec<Uuid>)> {
         .collect()
 }
 
+/// The groups of `rows` under `shape`: by year for `titles`, by the
+/// categories with the newest posts for `sections` (one more batched load,
+/// for the category labels the viewer may read), one group otherwise.
+pub async fn shape_groups(
+    state: &crate::state::AppState,
+    viewer: &crate::tap::UserContext,
+    shape: Shape,
+    rows: &[Row],
+) -> Vec<Group> {
+    let category_of: HashMap<Uuid, String> = if shape.post_list == Some(PostList::Sections) {
+        // Each row's first term the viewer may read, through the same
+        // loader (tenant scoped, owned vocabularies checked) the category
+        // looks use.
+        let candidates = term_candidates(rows);
+        let ids: Vec<Uuid> = candidates
+            .iter()
+            .flat_map(|(_, c)| c.iter().copied())
+            .collect();
+        let terms = super::listing::load_terms(state, viewer, &ids, false).await;
+        candidates
+            .into_iter()
+            .filter_map(|(row, c)| {
+                Some((row, c.iter().find_map(|id| terms.get(id))?.label.clone()))
+            })
+            .collect()
+    } else {
+        HashMap::new()
+    };
+    groups(shape, rows, &category_of)
+}
+
 /// A list of posts drawn: its markup and the behaviour modules its page
 /// attaches.
 #[derive(Debug, Clone, Default)]
@@ -182,26 +213,7 @@ pub async fn render(
     }
     let settings = state.theme().current_settings();
     let shape = Shape::of(settings.post_list, settings.featured_images);
-    let category_of: HashMap<Uuid, String> = if shape.post_list == Some(PostList::Sections) {
-        // Each row's first term the viewer may read, through the same
-        // loader (tenant scoped, owned vocabularies checked) the category
-        // looks use.
-        let candidates = term_candidates(&rows);
-        let ids: Vec<Uuid> = candidates
-            .iter()
-            .flat_map(|(_, c)| c.iter().copied())
-            .collect();
-        let terms = super::listing::load_terms(state, viewer, &ids, false).await;
-        candidates
-            .into_iter()
-            .filter_map(|(row, c)| {
-                Some((row, c.iter().find_map(|id| terms.get(id))?.label.clone()))
-            })
-            .collect()
-    } else {
-        HashMap::new()
-    };
-    let groups = groups(shape, &rows, &category_of);
+    let groups = shape_groups(state, viewer, shape, &rows).await;
     let grouped = groups.iter().any(|g| g.label.is_some());
     let mut options = super::listing::Options::new(shape.lens(), language, stage_ids);
     // Under a group heading each post's title is one level further down.

@@ -1,0 +1,932 @@
+//! Spreads: how a gather's results are laid out (`docs/design/display.md`,
+//! section 4).
+//!
+//! A spread is declared in `<name>.spread.toml`: a label and description,
+//! the rows it accepts (`items`, `records` or `both`), how its rows are
+//! drawn (`lens`, `fields` or `both`), its settings schema in the shared
+//! kinds ([`crate::settings_schema`]), its template under `spreads/`, its
+//! stylesheets, at most one same origin ES module, the classes it may add,
+//! and `cell_width`, an expression over its settings giving one cell's width
+//! per breakpoint (for image `sizes`, read by image sets, B478h).
+//!
+//! The kernel's declarations are compiled in from `crates/kernel/spreads/`,
+//! the way the standard page builder components are, and read with
+//! `deny_unknown_fields`. [`load`] takes any number of sources, so plugin
+//! spreads (B478i) are a second source; a plugin's `spreads/` directory is
+//! reserved for them ([`PLUGIN_SPREADS_DIR`]) and not read yet. A kernel
+//! declaration that does not parse, or a name declared twice, stops the
+//! server at start ([`check_kernel`]); from a plugin it will disable the
+//! declaration instead, naming the file.
+//!
+//! A gather's display names its spread (`display.spread`); a display
+//! without one is read from its `format` ([`effective`]).
+
+use std::collections::{BTreeMap, HashMap};
+use std::sync::LazyLock;
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+
+use crate::gather::types::{
+    DisplayFormat, GatherQuery, QueryDisplay, RowChoice, RowField, SpreadChoice,
+};
+use crate::settings_schema::constraint::Constraint;
+use crate::settings_schema::kind::RawField;
+use crate::settings_schema::{RawSettingsSchema, SettingsSchema, ValidationContext};
+use crate::theme::tokens::{Breakpoint, ThemeTokens};
+
+/// The `list` spread.
+pub const LIST: &str = "list";
+/// The `grid` spread.
+pub const GRID: &str = "grid";
+/// The `table` spread.
+pub const TABLE: &str = "table";
+/// The spread a `custom` format is read as: the named template, drawn as
+/// before spreads.
+pub const LEGACY_TEMPLATE: &str = "legacy_template";
+
+/// The directory a plugin will declare spreads in (B478i). Reserved: no
+/// plugin's `spreads/` is read by this release.
+pub const PLUGIN_SPREADS_DIR: &str = "spreads";
+
+/// Which rows a spread accepts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RowsAccepted {
+    /// Items only.
+    Items,
+    /// Records (and aggregate rows) only.
+    Records,
+    /// Either.
+    Both,
+}
+
+/// How a spread's rows may be drawn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RowModes {
+    /// Each row an item through a lens.
+    Lens,
+    /// Each row its values through looks.
+    Fields,
+    /// Either.
+    Both,
+}
+
+impl RowModes {
+    /// Whether rows through a lens are allowed.
+    pub fn lens(self) -> bool {
+        matches!(self, RowModes::Lens | RowModes::Both)
+    }
+
+    /// Whether rows of fields are allowed.
+    pub fn fields(self) -> bool {
+        matches!(self, RowModes::Fields | RowModes::Both)
+    }
+}
+
+/// A spread declaration as written.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawSpread {
+    label: String,
+    #[serde(default)]
+    description: String,
+    rows: RowsAccepted,
+    row_mode: RowModes,
+    #[serde(default)]
+    template: Option<String>,
+    #[serde(default)]
+    stylesheets: Vec<String>,
+    #[serde(default)]
+    module: Option<String>,
+    #[serde(default)]
+    classes: Vec<String>,
+    cell_width: String,
+    #[serde(default = "yes")]
+    offered: bool,
+    #[serde(default)]
+    settings: Vec<RawField>,
+    #[serde(default)]
+    constraints: Vec<Constraint>,
+}
+
+fn yes() -> bool {
+    true
+}
+
+/// One cell's width as `cell_width` declares it: the viewport width,
+/// divided by an integer setting (plain or `responsive`) when one is named.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CellWidth {
+    /// The setting the width is divided by, if any.
+    pub divided_by: Option<String>,
+}
+
+impl CellWidth {
+    /// Read `100vw` or `100vw / <setting>`.
+    fn parse(text: &str) -> Result<Self, String> {
+        let mut parts = text.split('/').map(str::trim);
+        if parts.next() != Some("100vw") {
+            return Err(format!(
+                "cell_width '{text}' must be 100vw, or 100vw / <an integer setting>"
+            ));
+        }
+        let divided_by = parts.next().map(str::to_string);
+        if parts.next().is_some() {
+            return Err(format!("cell_width '{text}' divides more than once"));
+        }
+        Ok(Self { divided_by })
+    }
+}
+
+/// One spread: its name, what it draws and its settings.
+#[derive(Debug, Clone)]
+pub struct Spread {
+    name: String,
+    label: String,
+    description: String,
+    rows: RowsAccepted,
+    row_mode: RowModes,
+    template: String,
+    stylesheets: Vec<String>,
+    module: Option<String>,
+    classes: Vec<String>,
+    cell_width: CellWidth,
+    offered: bool,
+    schema: SettingsSchema,
+    source: String,
+}
+
+impl Spread {
+    /// Its name.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Its label, for the admin.
+    pub fn label(&self) -> &str {
+        &self.label
+    }
+
+    /// What it is, for the admin.
+    pub fn description(&self) -> &str {
+        &self.description
+    }
+
+    /// The rows it accepts.
+    pub fn rows(&self) -> RowsAccepted {
+        self.rows
+    }
+
+    /// How its rows may be drawn.
+    pub fn row_mode(&self) -> RowModes {
+        self.row_mode
+    }
+
+    /// Its template, `spreads/<name>.html` unless it names another.
+    pub fn template(&self) -> &str {
+        &self.template
+    }
+
+    /// The templates a gather drawn through it tries, in order: one for
+    /// that gather alone (`spreads/<name>--<gather id>.html`), then its
+    /// declared template.
+    pub fn template_suggestions(&self, query_id: &str) -> [String; 2] {
+        [
+            format!("spreads/{}--{query_id}.html", self.name),
+            self.template.clone(),
+        ]
+    }
+
+    /// Its stylesheets, each a path under `/static/`.
+    pub fn stylesheets(&self) -> &[String] {
+        &self.stylesheets
+    }
+
+    /// Its ES module, a path under `/static/`, if it ships one.
+    pub fn module(&self) -> Option<&str> {
+        self.module.as_deref()
+    }
+
+    /// The classes its templates and settings may add.
+    pub fn classes(&self) -> &[String] {
+        &self.classes
+    }
+
+    /// One cell's width.
+    pub fn cell_width(&self) -> &CellWidth {
+        &self.cell_width
+    }
+
+    /// Whether the gather builder offers it.
+    pub fn offered(&self) -> bool {
+        self.offered
+    }
+
+    /// Its settings schema.
+    pub fn schema(&self) -> &SettingsSchema {
+        &self.schema
+    }
+
+    /// The file it was declared in, with its source.
+    pub fn source(&self) -> &str {
+        &self.source
+    }
+
+    /// One cell's width at each breakpoint `settings` sets, for image
+    /// `sizes`: `100vw`, or `100vw` divided by the named setting's value
+    /// there (`33.33vw` for 3 columns).
+    pub fn cell_widths(
+        &self,
+        settings: &Map<String, Value>,
+        tokens: &ThemeTokens,
+    ) -> Vec<(Breakpoint, String)> {
+        let Some(name) = &self.cell_width.divided_by else {
+            return vec![(Breakpoint::Base, "100vw".to_string())];
+        };
+        let value = settings.get(name).cloned().unwrap_or(Value::Null);
+        let per_breakpoint = if value.is_object() {
+            crate::settings_schema::resolve_responsive(&value, tokens)
+        } else {
+            vec![(Breakpoint::Base, value)]
+        };
+        per_breakpoint
+            .into_iter()
+            .map(|(bp, v)| {
+                let n = v.as_u64().unwrap_or(1).max(1);
+                let width = if n == 1 {
+                    "100vw".to_string()
+                } else {
+                    format!("{:.2}vw", 100.0 / n as f64)
+                };
+                (bp, width)
+            })
+            .collect()
+    }
+}
+
+/// Where spread declarations come from: the kernel's compiled in set, or
+/// (from B478i) a plugin's `spreads/` directory.
+#[derive(Debug, Clone)]
+pub struct SpreadSource {
+    /// Who declares them (`kernel`, a plugin's name), for error messages.
+    pub origin: String,
+    /// `(file name, contents)` of each `<name>.spread.toml`.
+    pub files: Vec<(String, String)>,
+}
+
+/// The kernel's spread declarations, compiled in.
+macro_rules! kernel_spreads {
+    ($($name:literal),* $(,)?) => {
+        &[$(($name, include_str!(concat!("../../spreads/", $name, ".spread.toml")))),*]
+    };
+}
+
+/// Every `crates/kernel/spreads/<name>.spread.toml`, by name, in the order
+/// the gather builder offers them.
+pub const KERNEL_SPREAD_FILES: &[(&str, &str)] =
+    kernel_spreads!["list", "grid", "table", "legacy_template"];
+
+/// The kernel's source.
+pub fn kernel_source() -> SpreadSource {
+    SpreadSource {
+        origin: "kernel".to_string(),
+        files: KERNEL_SPREAD_FILES
+            .iter()
+            .map(|(name, text)| (format!("{name}.spread.toml"), (*text).to_string()))
+            .collect(),
+    }
+}
+
+/// Whether `path` is a relative path of plain segments ending in `ext`.
+fn is_asset_path(path: &str, ext: &str) -> bool {
+    path.ends_with(ext)
+        && !path.starts_with('/')
+        && path.split('/').all(|part| {
+            !part.is_empty()
+                && part != "."
+                && part != ".."
+                && part
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        })
+}
+
+/// Read one declaration.
+fn parse(origin: &str, file: &str, text: &str) -> Result<Spread, String> {
+    let name = file
+        .strip_suffix(".spread.toml")
+        .ok_or_else(|| "a spread file is named <name>.spread.toml".to_string())?;
+    if !crate::settings_schema::kind::is_machine_name(name) {
+        return Err(format!("'{name}' is not a machine name"));
+    }
+    let raw: RawSpread = toml::from_str(text).map_err(|e| e.to_string())?;
+    if let Some(bad) = raw.classes.iter().find(|c| {
+        c.is_empty()
+            || !c
+                .chars()
+                .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '-' || ch == '_')
+    }) {
+        return Err(format!("class '{bad}' is not a plain class name"));
+    }
+    if let Some(bad) = raw.stylesheets.iter().find(|s| !is_asset_path(s, ".css")) {
+        return Err(format!("stylesheet '{bad}' is not a relative .css path"));
+    }
+    if let Some(bad) = raw.module.as_ref().filter(|m| !is_asset_path(m, ".js")) {
+        return Err(format!("module '{bad}' is not a relative .js path"));
+    }
+    let schema = SettingsSchema::from_raw(RawSettingsSchema {
+        settings: raw.settings,
+        constraints: raw.constraints,
+    })
+    .map_err(|e| e.to_string())?;
+    let cell_width = CellWidth::parse(&raw.cell_width)?;
+    if let Some(setting) = &cell_width.divided_by {
+        let integer = schema.setting(setting).is_some_and(|s| {
+            use crate::settings_schema::FieldKind;
+            match &s.kind {
+                FieldKind::Integer { .. } => true,
+                FieldKind::Number { integer, .. } => *integer,
+                FieldKind::Responsive { of } => matches!(
+                    of.as_ref(),
+                    FieldKind::Integer { .. } | FieldKind::Number { integer: true, .. }
+                ),
+                _ => false,
+            }
+        });
+        if !integer {
+            return Err(format!(
+                "cell_width divides by '{setting}', which is not an integer setting"
+            ));
+        }
+    }
+    let template = match raw.template {
+        Some(t) if t.starts_with("spreads/") && t.ends_with(".html") => t,
+        Some(t) => return Err(format!("template '{t}' is not under spreads/")),
+        None => format!("spreads/{name}.html"),
+    };
+    Ok(Spread {
+        name: name.to_string(),
+        label: raw.label,
+        description: raw.description,
+        rows: raw.rows,
+        row_mode: raw.row_mode,
+        template,
+        stylesheets: raw.stylesheets,
+        module: raw.module,
+        classes: raw.classes,
+        cell_width,
+        offered: raw.offered,
+        schema,
+        source: format!("{origin}: {file}"),
+    })
+}
+
+/// Load every declaration of `sources`. A file that does not parse or
+/// validate is left out, and two declarations of one name are both left
+/// out; each refusal is returned, naming the file (and both files for a
+/// duplicate).
+pub fn load(sources: &[SpreadSource]) -> (Vec<Spread>, Vec<String>) {
+    let mut errors = Vec::new();
+    let mut by_name: BTreeMap<String, Vec<Spread>> = BTreeMap::new();
+    let mut order = Vec::new();
+    for source in sources {
+        for (file, text) in &source.files {
+            match parse(&source.origin, file, text) {
+                Ok(spread) => {
+                    if !by_name.contains_key(&spread.name) {
+                        order.push(spread.name.clone());
+                    }
+                    by_name.entry(spread.name.clone()).or_default().push(spread);
+                }
+                Err(e) => errors.push(format!("{}: {file}: {e}; disabled", source.origin)),
+            }
+        }
+    }
+    let mut spreads = Vec::new();
+    for name in order {
+        let Some(mut found) = by_name.remove(&name) else {
+            continue;
+        };
+        if found.len() == 1 {
+            spreads.extend(found.pop());
+        } else {
+            let all: Vec<&str> = found.iter().map(|s| s.source.as_str()).collect();
+            errors.push(format!(
+                "spread '{name}' is declared more than once ({}); every declaration is disabled",
+                all.join(", ")
+            ));
+        }
+    }
+    (spreads, errors)
+}
+
+static LOADED: LazyLock<(Vec<Spread>, Vec<String>)> = LazyLock::new(|| load(&[kernel_source()]));
+
+static BY_NAME: LazyLock<HashMap<String, usize>> = LazyLock::new(|| {
+    LOADED
+        .0
+        .iter()
+        .enumerate()
+        .map(|(i, s)| (s.name.clone(), i))
+        .collect()
+});
+
+/// Refuse to start when a kernel spread declaration was refused: a broken
+/// or duplicated kernel spread is a build error, not a site's state.
+///
+/// # Errors
+///
+/// Every refusal, joined.
+pub fn check_kernel() -> anyhow::Result<()> {
+    if LOADED.1.is_empty() {
+        Ok(())
+    } else {
+        anyhow::bail!("kernel spreads refused: {}", LOADED.1.join("; "))
+    }
+}
+
+/// Every spread, in the order the builder offers them.
+pub fn all() -> &'static [Spread] {
+    &LOADED.0
+}
+
+/// The spread named `name`.
+pub fn find(name: &str) -> Option<&'static Spread> {
+    BY_NAME.get(name).map(|i| &LOADED.0[*i])
+}
+
+/// The `list` spread, which a display naming a spread that does not exist
+/// falls back to.
+///
+/// # Panics
+///
+/// Never on a built kernel: `list` is compiled in, and [`check_kernel`]
+/// stops the server at start when it does not load.
+#[allow(clippy::expect_used)] // A compiled in declaration, checked at start and by a unit test.
+pub fn list() -> &'static Spread {
+    find(LIST).expect("the kernel's list spread is compiled in")
+}
+
+/// How each row of a gather is drawn, after reading `format` and the
+/// stored `row`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum RowPlan {
+    /// Through a lens, the first `first.0` rows through `first.1`.
+    Lens {
+        /// The lens.
+        lens: String,
+        /// The lead rows' count and lens.
+        first: Option<(u32, String)>,
+        /// The theme's `post_list` decides the lens, the list image and the
+        /// grouping: a `list` format over items, as before spreads.
+        theme_shape: bool,
+    },
+    /// Each row's values through looks, in order.
+    Fields(Vec<RowField>),
+}
+
+/// A gather's display as the spread mechanism reads it: the spread, its
+/// stored settings, and how its rows are drawn.
+#[derive(Debug, Clone)]
+pub struct Effective {
+    /// The spread.
+    pub spread: &'static Spread,
+    /// Its stored settings, read leniently by the plan.
+    pub settings: Value,
+    /// How each row is drawn.
+    pub row: RowPlan,
+    /// For a `custom` format, the gather template it names.
+    pub legacy_template: Option<String>,
+}
+
+/// The gather as its spread fetches it for rows drawn as `row`. A lens
+/// draws each row from the whole item, so its rows are fetched without the
+/// gather's field list, which may leave out the `id` a lens needs or the
+/// fields it shows; filters, sorts, the page and item access are the
+/// gather's own. Rows drawn through looks read the gather's fields, so the
+/// gather is fetched as it is.
+pub fn fetched<'a>(query: &'a GatherQuery, row: &RowPlan) -> std::borrow::Cow<'a, GatherQuery> {
+    if matches!(row, RowPlan::Lens { .. }) && !query.definition.fields.is_empty() {
+        let mut whole = query.clone();
+        whole.definition.fields.clear();
+        std::borrow::Cow::Owned(whole)
+    } else {
+        std::borrow::Cow::Borrowed(query)
+    }
+}
+
+/// Whether a gather's rows are items a lens can draw: an `item` gather with
+/// no summary clause.
+pub fn rows_are_items(query: &GatherQuery) -> bool {
+    query.definition.base_table == "item" && !query.definition.aggregation.is_set()
+}
+
+/// The `fields` rows of a gather: each projected field by its result key
+/// and label, the group keys and aggregates after them; an empty list when
+/// the gather names no fields (its columns are then the rows' own keys).
+pub fn gather_fields(query: &GatherQuery) -> Vec<RowField> {
+    let field = |key: &str, label: Option<&str>| RowField {
+        field: key.to_string(),
+        look: None,
+        settings: Map::new(),
+        label: label.map(str::to_string),
+    };
+    let definition = &query.definition;
+    let mut out: Vec<RowField> = definition
+        .fields
+        .iter()
+        .map(|f| field(f.result_key(), Some(f.display_label())))
+        .collect();
+    for key in &definition.aggregation.group_by {
+        if !out.iter().any(|f| f.field == *key) {
+            out.push(field(key, None));
+        }
+    }
+    for aggregate in &definition.aggregation.aggregates {
+        out.push(field(&aggregate.label, None));
+    }
+    out
+}
+
+/// How `query`'s display is drawn (`docs/design/display.md`, section 4,
+/// "Gather display"): the stored `spread` and `row` when it has them, else
+/// `format` read as a spread for this release:
+///
+/// - `table`: `table`, `fields` rows over the gather's fields;
+/// - `list` over items: `list`, each row through the lens the theme's
+///   `post_list` asks for (`summary` for a theme without the option);
+/// - `list` over records or aggregates: `list`, `fields` rows over the
+///   projected columns, so their values, grouping and row count stay;
+/// - `grid`: `grid` with the `card` lens (fields rows when the rows are not
+///   items);
+/// - `custom`: `legacy_template`, the named template drawn as before.
+///
+/// A stored spread that does not exist is drawn as `list` with a logged
+/// warning; a row mode the spread does not allow is replaced by one it does.
+pub fn effective(query: &GatherQuery) -> Effective {
+    let display: &QueryDisplay = &query.display;
+    let items = rows_are_items(query);
+    let fields_rows = || RowPlan::Fields(gather_fields(query));
+    let (spread, settings, legacy_template, default_row) = match &display.layout.spread {
+        Some(SpreadChoice { name, settings }) => match find(name) {
+            Some(spread) => (spread, settings.clone(), None, None),
+            None => {
+                tracing::warn!(gather = %query.query_id, spread = %name, "gather names a spread that does not exist; drawn as a list");
+                (list(), Value::Null, None, None)
+            }
+        },
+        None => match &display.format {
+            DisplayFormat::Table => (find(TABLE).unwrap_or_else(list), Value::Null, None, None),
+            DisplayFormat::List if items => (
+                list(),
+                Value::Null,
+                None,
+                Some(RowPlan::Lens {
+                    lens: super::lens::SUMMARY.to_string(),
+                    first: None,
+                    theme_shape: true,
+                }),
+            ),
+            DisplayFormat::List => (list(), Value::Null, None, Some(fields_rows())),
+            DisplayFormat::Grid => (find(GRID).unwrap_or_else(list), Value::Null, None, None),
+            DisplayFormat::Custom(template) => (
+                find(LEGACY_TEMPLATE).unwrap_or_else(list),
+                serde_json::json!({ "template": template }),
+                Some(template.clone()),
+                None,
+            ),
+        },
+    };
+    let stored_row = display.layout.row.as_ref().and_then(row_plan);
+    let mut row = stored_row.or(default_row).unwrap_or_else(|| {
+        if items && spread.row_mode().lens() {
+            RowPlan::Lens {
+                lens: if spread.name() == GRID {
+                    super::lens::CARD
+                } else {
+                    super::lens::SUMMARY
+                }
+                .to_string(),
+                first: None,
+                theme_shape: false,
+            }
+        } else {
+            fields_rows()
+        }
+    });
+    // A lens needs items; a spread may refuse a mode.
+    let lens_allowed = items && spread.row_mode().lens();
+    if matches!(row, RowPlan::Lens { .. }) && !lens_allowed {
+        row = fields_rows();
+    }
+    if matches!(row, RowPlan::Fields(_)) && !spread.row_mode().fields() && items {
+        row = RowPlan::Lens {
+            lens: super::lens::CARD.to_string(),
+            first: None,
+            theme_shape: false,
+        };
+    }
+    Effective {
+        spread,
+        settings,
+        row,
+        legacy_template,
+    }
+}
+
+/// A stored `row` as a plan: its lens, or its fields; `None` when it names
+/// neither.
+fn row_plan(row: &RowChoice) -> Option<RowPlan> {
+    if let Some(fields) = &row.fields {
+        return Some(RowPlan::Fields(fields.clone()));
+    }
+    row.lens.as_ref().map(|lens| RowPlan::Lens {
+        lens: lens.clone(),
+        first: row
+            .first
+            .as_ref()
+            .filter(|f| f.count > 0)
+            .map(|f| (f.count, f.lens.clone())),
+        theme_shape: false,
+    })
+}
+
+/// The spread a stored `format` is read as when the display names none.
+pub fn spread_for_format(format: &DisplayFormat) -> &'static str {
+    match format {
+        DisplayFormat::Table => TABLE,
+        DisplayFormat::List => LIST,
+        DisplayFormat::Grid => GRID,
+        DisplayFormat::Custom(_) => LEGACY_TEMPLATE,
+    }
+}
+
+/// The `format` written beside `spread` for this release, so the release
+/// before it, which reads only `format`, draws the gather the nearest way
+/// it can: a spread of the same name, `list` for anything else.
+pub fn format_for(spread: &str) -> DisplayFormat {
+    match spread {
+        TABLE => DisplayFormat::Table,
+        GRID => DisplayFormat::Grid,
+        _ => DisplayFormat::List,
+    }
+}
+
+/// Strict on write: check a display's `spread` and `row` for a save, and
+/// return the display to store, its settings normalised (defaults filled
+/// in) and `format` written to match. Every problem at once, each naming
+/// the setting or key.
+pub fn validate_display(
+    display: &mut QueryDisplay,
+    query: &GatherQuery,
+    tokens: &ThemeTokens,
+) -> Vec<String> {
+    let mut errors = Vec::new();
+    let Some(choice) = display.layout.spread.clone() else {
+        if let Some(row) = &display.layout.row {
+            errors.extend(check_row(row, None, query));
+        }
+        errors.extend(check_wrapper(display));
+        return errors;
+    };
+    let Some(spread) = find(&choice.name).filter(|s| s.offered()) else {
+        errors.push(format!("spread '{}' does not exist", choice.name));
+        return errors;
+    };
+    match (spread.rows(), rows_are_items(query)) {
+        (RowsAccepted::Items, false) => errors.push(format!(
+            "spread '{}' draws items; this gather's rows are records or summaries",
+            choice.name
+        )),
+        (RowsAccepted::Records, true) => errors.push(format!(
+            "spread '{}' draws records; this gather's rows are items",
+            choice.name
+        )),
+        _ => {}
+    }
+    let lenses = super::lens::lens_names();
+    let mut ctx = ValidationContext::new(tokens);
+    ctx.lenses = Some(&lenses);
+    match spread.schema().validate(&choice.settings, &ctx) {
+        Ok(settings) => {
+            display.layout.spread = Some(SpreadChoice {
+                name: choice.name.clone(),
+                settings: Value::Object(settings),
+            });
+        }
+        Err(problems) => errors.extend(
+            problems
+                .into_iter()
+                .map(|e| format!("spread '{}' setting {e}", choice.name)),
+        ),
+    }
+    if let Some(row) = &display.layout.row {
+        errors.extend(check_row(row, Some(spread), query));
+    }
+    errors.extend(check_wrapper(display));
+    display.format = format_for(&choice.name);
+    errors
+}
+
+/// A stored `row`'s problems.
+fn check_row(row: &RowChoice, spread: Option<&Spread>, query: &GatherQuery) -> Vec<String> {
+    let mut errors = Vec::new();
+    match (&row.lens, &row.fields) {
+        (Some(_), Some(_)) => errors.push("row names both a lens and fields".to_string()),
+        (None, None) => errors.push("row names neither a lens nor fields".to_string()),
+        _ => {}
+    }
+    for lens in row.lens.iter().chain(row.first.as_ref().map(|f| &f.lens)) {
+        if !super::lens::is_lens_name(lens) {
+            errors.push(format!("row lens '{lens}' is not a lens name"));
+        }
+    }
+    if row.lens.is_some() && !rows_are_items(query) {
+        errors.push("row lens needs a gather of items without a summary".to_string());
+    }
+    if let Some(spread) = spread {
+        if row.lens.is_some() && !spread.row_mode().lens() {
+            errors.push(format!("spread '{}' draws fields rows only", spread.name()));
+        }
+        if row.fields.is_some() && !spread.row_mode().fields() {
+            errors.push(format!(
+                "spread '{}' draws rows through a lens only",
+                spread.name()
+            ));
+        }
+    }
+    for field in row.fields.iter().flatten() {
+        if let Some(look) = &field.look {
+            match super::looks::find(look) {
+                Some(found) => {
+                    if let Err(problems) = found.schema().validate(
+                        &Value::Object(field.settings.clone()),
+                        &ValidationContext::default(),
+                    ) {
+                        for e in problems {
+                            errors.push(format!("row field '{}' look setting {e}", field.field));
+                        }
+                    }
+                }
+                None => errors.push(format!(
+                    "row field '{}' names look '{look}', which does not exist",
+                    field.field
+                )),
+            }
+        }
+    }
+    errors
+}
+
+/// The wrapper's problems: too many grouping levels, a heading level out
+/// of range.
+fn check_wrapper(display: &QueryDisplay) -> Vec<String> {
+    let wrapper = &display.layout.wrapper;
+    let mut errors = Vec::new();
+    if wrapper.grouping.len() > crate::gather::types::MAX_GROUPING_LEVELS {
+        errors.push(format!(
+            "wrapper groups by {} levels; at most {}",
+            wrapper.grouping.len(),
+            crate::gather::types::MAX_GROUPING_LEVELS
+        ));
+    }
+    for level in &wrapper.grouping {
+        if !(2..=6).contains(&level.heading_level) {
+            errors.push(format!(
+                "grouping by '{}' has heading level {}; 2 to 6",
+                level.field, level.heading_level
+            ));
+        }
+    }
+    errors
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_kernel_spreads_load_without_a_refusal() {
+        check_kernel().unwrap();
+        let names: Vec<&str> = all().iter().map(Spread::name).collect();
+        assert_eq!(names, [LIST, GRID, TABLE, LEGACY_TEMPLATE]);
+        assert!(find(TABLE).unwrap().row_mode().fields());
+        assert!(!find(TABLE).unwrap().row_mode().lens());
+        assert!(!find(LEGACY_TEMPLATE).unwrap().offered());
+    }
+
+    #[test]
+    fn a_name_declared_twice_is_refused_naming_both_files() {
+        let text = KERNEL_SPREAD_FILES[0].1.to_string();
+        let (spreads, errors) = load(&[
+            kernel_source(),
+            SpreadSource {
+                origin: "plugin_x".into(),
+                files: vec![("list.spread.toml".into(), text)],
+            },
+        ]);
+        assert!(!spreads.iter().any(|s| s.name() == LIST));
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].contains("kernel: list.spread.toml"), "{errors:?}");
+        assert!(
+            errors[0].contains("plugin_x: list.spread.toml"),
+            "{errors:?}"
+        );
+    }
+
+    #[test]
+    fn unknown_keys_and_bad_paths_are_refused() {
+        let base = "label = \"X\"\nrows = \"items\"\nrow_mode = \"lens\"\ncell_width = \"100vw\"\n";
+        let one = |extra: &str| {
+            load(&[SpreadSource {
+                origin: "t".into(),
+                files: vec![("x.spread.toml".into(), format!("{base}{extra}"))],
+            }])
+        };
+        assert!(one("").1.is_empty());
+        assert!(!one("mystery = 1\n").1.is_empty());
+        assert!(!one("stylesheets = [\"../x.css\"]\n").1.is_empty());
+        assert!(!one("module = \"https://cdn.example/x.js\"\n").1.is_empty());
+        assert!(!one("template = \"gather/x.html\"\n").1.is_empty());
+        let (_, errors) = load(&[SpreadSource {
+            origin: "t".into(),
+            files: vec![(
+                "x.spread.toml".into(),
+                base.replace("100vw", "100vw / nothing"),
+            )],
+        }]);
+        assert!(errors[0].contains("not an integer setting"), "{errors:?}");
+    }
+
+    #[test]
+    fn a_spread_is_drawn_through_the_template_it_declares() {
+        let base = "label = \"X\"\nrows = \"items\"\nrow_mode = \"lens\"\ncell_width = \"100vw\"\n";
+        let (spreads, errors) = load(&[SpreadSource {
+            origin: "t".into(),
+            files: vec![(
+                "mosaic.spread.toml".into(),
+                format!("{base}template = \"spreads/tiles.html\"\n"),
+            )],
+        }]);
+        assert!(errors.is_empty(), "{errors:?}");
+        let mosaic = spreads.iter().find(|s| s.name() == "mosaic").unwrap();
+        assert_eq!(
+            mosaic.template_suggestions("news"),
+            [
+                "spreads/mosaic--news.html".to_string(),
+                "spreads/tiles.html".to_string()
+            ]
+        );
+        assert_eq!(
+            find(GRID).unwrap().template_suggestions("news")[1],
+            "spreads/grid.html"
+        );
+    }
+
+    #[test]
+    fn a_spread_is_refused_for_rows_it_does_not_accept() {
+        let mut query = GatherQuery::default();
+        query.definition.base_table = "redirect".to_string();
+        let mut display = QueryDisplay::default();
+        display.layout.spread = Some(SpreadChoice {
+            name: GRID.to_string(),
+            settings: serde_json::json!({}),
+        });
+        let errors = validate_display(&mut display, &query, &ThemeTokens::default());
+        assert!(
+            errors.iter().any(|e| e.contains("draws items")),
+            "{errors:?}"
+        );
+
+        query.definition.base_table = "item".to_string();
+        let mut display = QueryDisplay::default();
+        display.layout.spread = Some(SpreadChoice {
+            name: GRID.to_string(),
+            settings: serde_json::json!({}),
+        });
+        let errors = validate_display(&mut display, &query, &ThemeTokens::default());
+        assert!(errors.is_empty(), "{errors:?}");
+    }
+
+    #[test]
+    fn the_grid_cell_width_divides_by_its_columns() {
+        let grid = find(GRID).unwrap();
+        let settings = grid.schema().defaults();
+        let widths = grid.cell_widths(&settings, &ThemeTokens::default());
+        let as_text: Vec<(String, String)> = widths
+            .into_iter()
+            .map(|(b, w)| (b.as_str().to_string(), w))
+            .collect();
+        assert_eq!(
+            as_text,
+            [
+                ("base".to_string(), "100vw".to_string()),
+                ("md".to_string(), "50.00vw".to_string()),
+                ("lg".to_string(), "33.33vw".to_string()),
+            ]
+        );
+    }
+}

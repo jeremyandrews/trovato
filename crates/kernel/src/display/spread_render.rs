@@ -1,0 +1,715 @@
+//! A gather's page drawn through its spread: the rows loaded and drawn
+//! through their lens or looks, the spread planned ([`super::spread_plan`]),
+//! then its template and the one wrapper template drawn
+//! (`docs/design/display.md`, section 4).
+//!
+//! A page of N rows costs what the rows' lenses cost in
+//! [`super::listing`] (one batch per kind of supporting data), plus, for the
+//! theme's `sections` shape, one batch of category labels: never a statement
+//! or a plugin call per row. A `fields` row reads only the gather's own row,
+//! already cut by its field access pass, so it costs nothing more at all.
+//!
+//! Templates: the spread draws through the first of
+//! `spreads/<name>--<gather id>.html` and its declared template
+//! (`spreads/<name>.html` unless it names another) the theme has, linted like every display template, inside `gather/spread.html`,
+//! the wrapper (title, exposed form, header, summary, empty text, footer,
+//! pager).
+
+use std::collections::BTreeSet;
+
+use serde_json::{Map, Value};
+use uuid::Uuid;
+
+use super::behaviour::Behaviour;
+use super::lens::{LabelPosition, LensConfig, LensField, ResolvedLens};
+use super::listing::{self, Options, Row};
+use super::plan::{
+    Context, DisplayInput, FieldVisibility, ItemData, ItemMeta, Support, TraversalPath,
+};
+use super::spread::{self, Effective, RowPlan};
+use super::spread_plan::{self, Cell, Column, PagerInput, PlannedRow, SpreadInput, SpreadTree};
+use crate::gather::types::{GatherQuery, GatherResult, PagerKind, RowField, SortDirection};
+use crate::state::AppState;
+use crate::tap::UserContext;
+
+/// The sort a page was asked for with `?sort=` and `?order=`, already
+/// checked against the gather's exposed sorts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChosenSort {
+    /// The field.
+    pub field: String,
+    /// The direction.
+    pub direction: SortDirection,
+}
+
+/// Where a spread's links point.
+#[derive(Debug, Clone, Default)]
+pub struct Links {
+    /// The page links as `templates/gather/pager.html` reads them; `Null`
+    /// with one page.
+    pub pager: Value,
+    /// The gather's own page.
+    pub more_url: Option<String>,
+    /// The address a sort link adds `sort=` and `order=` to (ending in `?`
+    /// or `&`), keeping the page's filters; empty for no sort links.
+    pub sort_prefix: String,
+    /// The sort the page shows, when the visitor chose one.
+    pub sort: Option<ChosenSort>,
+}
+
+/// One gather page to draw.
+#[derive(Debug, Clone)]
+pub struct Page<'a> {
+    /// The gather, its display already overridden by a tile or reference.
+    pub query: &'a GatherQuery,
+    /// The page of results.
+    pub result: &'a GatherResult,
+    /// Who it is drawn for.
+    pub viewer: &'a UserContext,
+    /// The page's language.
+    pub language: &'a str,
+    /// The stages read.
+    pub stage_ids: &'a [Uuid],
+    /// The heading level of the place it is drawn (1 under a page's `h1`).
+    pub heading_level: u8,
+    /// Its links.
+    pub links: Links,
+    /// The term a term page is about.
+    pub term: Option<&'a Value>,
+    /// The gather route argument the page was reached with, for `{argument}`.
+    pub argument: Option<String>,
+    /// The exposed filter form, already drawn; empty for none.
+    pub exposed_form: String,
+    /// Whether the wrapper draws a title (a gather page does; a tile, under
+    /// its own title, does not unless one is configured).
+    pub default_title: bool,
+    /// What tells this drawing apart from the same gather drawn elsewhere on
+    /// the page (a tile's machine name, a page builder reference); none for
+    /// the gather's own page. It makes the rows' element id unique.
+    pub instance: Option<String>,
+}
+
+/// A spread drawn, with what its page attaches.
+#[derive(Debug, Clone, Default)]
+pub struct Rendered {
+    /// The wrapper and the spread.
+    pub html: String,
+    /// The spread's stylesheets, each once.
+    pub stylesheets: Vec<String>,
+    /// The ES modules the page attaches: the behaviours the rows and the
+    /// wrapper need, then the spread's own module.
+    pub scripts: Vec<String>,
+    /// Whether nothing is drawn: an empty result set to hide.
+    pub hidden: bool,
+}
+
+/// The value at `key` of a gather row: a top level key, else a key of its
+/// `fields` (`fields.<name>` or a bare field name).
+pub fn row_value(row: &Value, key: &str) -> Value {
+    if let Some(v) = row.get(key) {
+        return v.clone();
+    }
+    let name = key.strip_prefix("fields.").unwrap_or(key);
+    let name = name.split('.').next().unwrap_or(name);
+    row.get("fields")
+        .and_then(|f| f.get(name))
+        .or_else(|| row.get(name))
+        .cloned()
+        .unwrap_or(Value::Null)
+}
+
+/// Replace the wrapper tokens in `text`: `{term.label}`,
+/// `{term.description}`, `{argument}`, `{total}`. `escape` is applied to
+/// each value (HTML escaping for text that goes through a text format).
+fn tokens(text: &str, page: &Page<'_>, escape: &dyn Fn(&str) -> String) -> String {
+    let term = |key: &str| {
+        page.term
+            .and_then(|t| t.get(key))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string()
+    };
+    text.replace("{term.label}", &escape(&term("label")))
+        .replace("{term.description}", &escape(&term("description")))
+        .replace(
+            "{argument}",
+            &escape(page.argument.as_deref().unwrap_or("")),
+        )
+        .replace("{total}", &page.result.total.to_string())
+}
+
+/// The context every row of a page is planned in.
+fn context(state: &AppState, page: &Page<'_>, heading_level: u8) -> Context {
+    Context {
+        tenant: crate::tenant_scope::tenant().unwrap_or(crate::models::tenant::DEFAULT_TENANT_ID),
+        theme: state.theme().current_theme_name(),
+        theme_settings: Some(state.theme().current_settings()),
+        stage: page.stage_ids.first().copied(),
+        heading_level,
+        now: chrono::Utc::now().timestamp(),
+    }
+}
+
+/// The theme `post_list` shape a legacy list took: its preset groups (each a
+/// label and the indexes of its rows), when the shape groups, and its classes.
+type ThemeShape = (Option<Vec<(Option<String>, Vec<usize>)>>, Vec<String>);
+
+/// The rows of a lens spread drawn, in order, with the groups the theme's
+/// `post_list` shape decided (when the shape decides them) and its class.
+/// `None` when a row is not an item a lens can draw (a gather whose fields
+/// leave out `id`): the caller draws fields rows instead.
+#[allow(clippy::too_many_arguments)] // The page's parts, each needed by the lens listing.
+async fn lens_rows(
+    state: &AppState,
+    page: &Page<'_>,
+    lens: &str,
+    first: Option<&(u32, String)>,
+    theme_shape: bool,
+    row_level: u8,
+    behaviours: &mut BTreeSet<Behaviour>,
+    shape_out: &mut ThemeShape,
+) -> Option<Vec<PlannedRow>> {
+    let item_type = page.query.definition.item_type.as_deref();
+    let rows: Vec<Row> = page
+        .result
+        .items
+        .iter()
+        .map(|r| Row::from_gather(r, item_type))
+        .collect::<Option<Vec<_>>>()?;
+    let mut lens = lens.to_string();
+    let mut image = None;
+    let mut level = row_level;
+    if theme_shape {
+        let settings = state.theme().current_settings();
+        let shape = super::post_list::Shape::of(settings.post_list, settings.featured_images);
+        lens = shape.lens().to_string();
+        image = Some(shape.image);
+        let groups = super::post_list::shape_groups(state, page.viewer, shape, &rows).await;
+        if groups.iter().any(|g| g.label.is_some()) {
+            level = crate::settings_schema::resolve_heading_level(2, row_level);
+            shape_out.0 = Some(groups.into_iter().map(|g| (g.label, g.rows)).collect());
+        }
+        shape_out.1 = vec![shape.class()];
+    }
+    // The lead rows lead the gather, not each page: later pages are drawn
+    // through the row lens alone.
+    let first = first.filter(|_| page.result.page <= 1);
+    let (lead, rest): (Vec<Row>, Vec<Row>) = match first {
+        Some((count, _)) => {
+            let mut rows = rows;
+            let rest = rows.split_off((*count as usize).min(rows.len()));
+            (rows, rest)
+        }
+        None => (Vec::new(), rows),
+    };
+    let mut planned = Vec::new();
+    for (rows, lens) in [
+        (
+            lead,
+            first.map(|(_, l)| l.as_str()).unwrap_or(lens.as_str()),
+        ),
+        (rest, lens.as_str()),
+    ] {
+        if rows.is_empty() {
+            continue;
+        }
+        let mut options = Options::new(lens, page.language, page.stage_ids);
+        options.heading_level = level;
+        options.image = image;
+        let drawn = listing::render(state, page.viewer, rows, options).await;
+        behaviours.extend(drawn.behaviours.iter().copied());
+        planned.extend(drawn.rows.into_iter().map(|row| PlannedRow {
+            id: row.id,
+            lens: Some(row.tree.lens.lens.clone()),
+            html: row.html,
+            cells: Vec::new(),
+            group_values: Vec::new(),
+        }));
+    }
+    Some(planned)
+}
+
+/// The columns of a `fields` spread: the configured fields, else the
+/// gather's, else the first row's keys (a gather that names none).
+fn field_list(effective_fields: &[RowField], result: &GatherResult) -> Vec<RowField> {
+    if !effective_fields.is_empty() {
+        return effective_fields.to_vec();
+    }
+    result
+        .items
+        .first()
+        .and_then(Value::as_object)
+        .map(|row| {
+            row.keys()
+                .filter(|k| !matches!(k.as_str(), "url" | "author" | "files"))
+                .map(|k| RowField {
+                    field: k.clone(),
+                    look: None,
+                    settings: Map::new(),
+                    label: None,
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The rows of a `fields` spread, each value through its look: the row
+/// read as an item of the gather's typed columns
+/// ([`super::columns::row_schema`]), drawn through a lens of those
+/// columns. Nothing is loaded: the row is the gather's, already cut by its
+/// field access pass.
+fn field_rows(
+    state: &AppState,
+    page: &Page<'_>,
+    fields: &[RowField],
+    heading_level: u8,
+    behaviours: &mut BTreeSet<Behaviour>,
+) -> Vec<PlannedRow> {
+    let item_fields = page
+        .query
+        .definition
+        .item_type
+        .as_deref()
+        .and_then(|t| state.content_types().get(t))
+        .map(|ct| ct.fields.clone())
+        .unwrap_or_default();
+    let mut schema = super::columns::row_schema(&page.query.definition, &item_fields);
+    for field in fields {
+        schema
+            .entry(field.field.clone())
+            .or_insert_with(|| super::columns::kernel_column(&field.field));
+    }
+    let definitions = super::columns::definitions(&schema);
+    let config = LensConfig {
+        fields: fields
+            .iter()
+            .map(|f| {
+                let kind = schema.get(&f.field).cloned().flatten();
+                let look = f
+                    .look
+                    .as_deref()
+                    .filter(|l| super::columns::allows(&kind, l))
+                    .map(str::to_string)
+                    .unwrap_or_else(|| match &kind {
+                        Some(kind) => super::looks::default_look_for_type(kind).to_string(),
+                        None => "text_plain".to_string(),
+                    });
+                let mut entry = LensField::new(
+                    &f.field,
+                    Some(&look),
+                    if f.look.as_deref() == Some(look.as_str()) {
+                        f.settings.clone()
+                    } else {
+                        Map::new()
+                    },
+                    LabelPosition::Hidden,
+                );
+                entry.label_text = f.label.clone();
+                entry
+            })
+            .collect(),
+        ..LensConfig::default()
+    };
+    let resolved = ResolvedLens {
+        lens: "fields".to_string(),
+        config,
+        generated: false,
+        version: 0,
+    };
+    let ctx = context(state, page, heading_level);
+    let mut support = Support {
+        image_styles: state.image_styles().is_some(),
+        field_kinds: state.field_kinds().clone(),
+        ..Support::default()
+    };
+    for row in &page.result.items {
+        for file in row
+            .get("files")
+            .and_then(Value::as_object)
+            .into_iter()
+            .flat_map(|by_field| by_field.values())
+            .filter_map(Value::as_array)
+            .flatten()
+        {
+            if let Some(id) = file
+                .get("id")
+                .and_then(Value::as_str)
+                .and_then(|s| Uuid::parse_str(s).ok())
+            {
+                support.files.insert(id, file.clone());
+            }
+        }
+    }
+    let theme = state.theme();
+    page.result
+        .items
+        .iter()
+        .map(|row| {
+            let values: Map<String, Value> = fields
+                .iter()
+                .map(|f| (f.field.clone(), row_value(row, &f.field)))
+                .filter(|(_, v)| !v.is_null())
+                .collect();
+            let id = row
+                .get("id")
+                .and_then(Value::as_str)
+                .and_then(|s| Uuid::parse_str(s).ok());
+            let item = ItemData {
+                id,
+                item_type: row
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .or(page.query.definition.item_type.as_deref())
+                    .unwrap_or("")
+                    .to_string(),
+                title: row
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string(),
+                fields: Value::Object(values),
+                definitions: definitions.clone(),
+                meta: ItemMeta {
+                    url: row.get("url").and_then(Value::as_str).map(str::to_string),
+                    ..ItemMeta::default()
+                },
+            };
+            let visibility = FieldVisibility::of_filtered(&item.fields);
+            let input = DisplayInput {
+                item: &item,
+                lens: &resolved,
+                visibility: &visibility,
+                locale: page.language,
+                support: &support,
+                context: &ctx,
+                path: TraversalPath::starting_at(item.id),
+            };
+            let mut tree = super::plan_display(&input);
+            super::draw::draw(&mut tree, theme);
+            behaviours.extend(tree.behaviours.iter().copied());
+            let drawn: Vec<&super::tree::FieldNode> = tree.lens.fields().collect();
+            let cells: Vec<Cell> = fields
+                .iter()
+                .map(|f| Cell {
+                    field: f.field.clone(),
+                    label: f.label.clone().unwrap_or_else(|| f.field.clone()),
+                    html: drawn
+                        .iter()
+                        .find(|n| n.field == f.field)
+                        .map(|n| n.html.clone())
+                        .unwrap_or_default(),
+                })
+                .collect();
+            let mut html = String::from("<div class=\"spread-row\">");
+            for cell in cells.iter().filter(|c| !c.html.trim().is_empty()) {
+                html.push_str(&format!(
+                    "<div class=\"spread-row__value spread-row__value--{}\">{}</div>",
+                    spread_plan::dom_id(&cell.field),
+                    cell.html
+                ));
+            }
+            html.push_str("</div>");
+            PlannedRow {
+                id,
+                lens: None,
+                html,
+                cells,
+                group_values: Vec::new(),
+            }
+        })
+        .collect()
+}
+
+/// The columns of a `fields` spread, each with its sort link when it is an
+/// exposed sort.
+fn columns(fields: &[RowField], page: &Page<'_>) -> Vec<Column> {
+    let sorts = &page.query.display.layout.exposed_sorts;
+    let first_sort = page.query.definition.sorts.first();
+    fields
+        .iter()
+        .map(|f| {
+            let exposed = sorts.iter().find(|s| {
+                s.field == f.field || s.field.strip_prefix("fields.") == Some(f.field.as_str())
+            });
+            let (current, direction) = match &page.links.sort {
+                Some(chosen) => (
+                    exposed.is_some_and(|s| s.field == chosen.field),
+                    chosen.direction.clone(),
+                ),
+                None => (
+                    first_sort.is_some_and(|s| {
+                        s.field == f.field
+                            || s.field.strip_prefix("fields.") == Some(f.field.as_str())
+                    }),
+                    first_sort.map(|s| s.direction.clone()).unwrap_or_default(),
+                ),
+            };
+            // No sort links where nothing says where they lead.
+            let exposed = exposed.filter(|_| !page.links.sort_prefix.is_empty());
+            let sort_url = exposed.map(|s| {
+                // Asking again reverses a sorted column.
+                let next = if current && direction == SortDirection::Asc {
+                    SortDirection::Desc
+                } else {
+                    SortDirection::Asc
+                };
+                let next = if s.allows(&next) {
+                    next
+                } else {
+                    s.directions.first().cloned().unwrap_or_default()
+                };
+                format!(
+                    "{}sort={}&order={}",
+                    page.links.sort_prefix,
+                    urlencoding::encode(&s.field),
+                    match next {
+                        SortDirection::Asc => "asc",
+                        SortDirection::Desc => "desc",
+                    }
+                )
+            });
+            Column {
+                field: f.field.clone(),
+                label: f.label.clone().unwrap_or_else(|| f.field.clone()),
+                sort_url,
+                aria_sort: current.then(|| match direction {
+                    SortDirection::Asc => "ascending".to_string(),
+                    SortDirection::Desc => "descending".to_string(),
+                }),
+                low_priority: false,
+            }
+        })
+        .collect()
+}
+
+/// Draw `page` through its spread. `effective` is what [`spread::effective`]
+/// read from the gather's display (with a tile's or reference's override).
+pub async fn render(state: &AppState, page: Page<'_>, effective: &Effective) -> Rendered {
+    let display = &page.query.display;
+    let wrapper = &display.layout.wrapper;
+    let mut behaviours = BTreeSet::new();
+    // Rows sit below the title when the wrapper draws one (as `plan_spread`
+    // places the group headings), else below the place they are drawn in.
+    let titled = wrapper.title.as_ref().is_some_and(|t| !t.trim().is_empty()) || page.default_title;
+    let base = if titled {
+        crate::settings_schema::resolve_heading_level(2, page.heading_level)
+    } else {
+        page.heading_level
+    };
+    let row_level = spread_plan::row_heading_level(&wrapper.grouping, base);
+    let mut shape: ThemeShape = (None, Vec::new());
+
+    let (mut rows, fields_used) = match &effective.row {
+        RowPlan::Lens {
+            lens,
+            first,
+            theme_shape,
+        } => match lens_rows(
+            state,
+            &page,
+            lens,
+            first.as_ref(),
+            *theme_shape,
+            row_level,
+            &mut behaviours,
+            &mut shape,
+        )
+        .await
+        {
+            Some(rows) => (rows, None),
+            None => {
+                let fields = field_list(&spread::gather_fields(page.query), page.result);
+                (
+                    field_rows(state, &page, &fields, row_level, &mut behaviours),
+                    Some(fields),
+                )
+            }
+        },
+        RowPlan::Fields(fields) => {
+            let fields = field_list(fields, page.result);
+            (
+                field_rows(state, &page, &fields, row_level, &mut behaviours),
+                Some(fields),
+            )
+        }
+    };
+    // Each row's grouping keys, from the gather's own row.
+    for (row, raw) in rows.iter_mut().zip(&page.result.items) {
+        row.group_values = wrapper
+            .grouping
+            .iter()
+            .map(|level| row_value(raw, &level.field))
+            .collect();
+    }
+
+    let escape_text = |s: &str| s.to_string();
+    let escape_html = |s: &str| crate::routes::helpers::html_escape(s);
+    let title = match &wrapper.title {
+        Some(title) => Some(tokens(title, &page, &escape_text)),
+        None if page.default_title => Some(
+            page.term
+                .and_then(|t| t.get("label"))
+                .and_then(Value::as_str)
+                .unwrap_or(&page.query.label)
+                .to_string(),
+        ),
+        None => None,
+    };
+    let filtered = |text: &Option<String>| {
+        text.as_ref().map(|t| {
+            crate::content::FilterPipeline::for_format("filtered_html").process(&tokens(
+                t,
+                &page,
+                &escape_html,
+            ))
+        })
+    };
+    let tokens_theme = state.theme().current_tokens();
+    let columns = fields_used
+        .as_ref()
+        .map(|f| columns(f, &page))
+        .unwrap_or_default();
+    let pager_kind = wrapper
+        .pager
+        .unwrap_or_else(|| PagerKind::from_config(&display.pager));
+    let input = SpreadInput {
+        spread: effective.spread,
+        settings: &effective.settings,
+        tokens: &tokens_theme,
+        gather: &page.query.query_id,
+        instance: page.instance.as_deref(),
+        rows,
+        fields_rows: fields_used.is_some(),
+        columns,
+        grouping: &wrapper.grouping,
+        preset_groups: shape.0,
+        wrapper,
+        title,
+        header_html: filtered(&display.header),
+        footer_html: filtered(&display.footer),
+        empty_text: display
+            .empty_text
+            .as_ref()
+            .map(|t| tokens(t, &page, &escape_text)),
+        pager: PagerInput {
+            kind: Some(pager_kind),
+            page: page.result.page,
+            total_pages: page.result.total_pages,
+            total: page.result.total,
+            per_page: page.result.per_page,
+            links: page.links.pager.clone(),
+            more_url: page.links.more_url.clone(),
+            show_more_count: wrapper.show_more_count.unwrap_or(5),
+        },
+        heading_level: page.heading_level,
+        extra_classes: shape.1,
+    };
+    let mut tree = spread_plan::plan_spread(input);
+    finish_columns(&mut tree);
+    behaviours.extend(tree.behaviours.iter().copied());
+    for tag in &tree.cache_tags {
+        crate::edge_cache::tags::record_tag(tag);
+    }
+    // A visitor who filtered down to nothing keeps the form to widen the
+    // filter (and its Clear link): an exposed form is never hidden.
+    if tree.hidden && !page.exposed_form.trim().is_empty() {
+        tree.hidden = false;
+    }
+    if tree.hidden {
+        return Rendered {
+            hidden: true,
+            ..Rendered::default()
+        };
+    }
+    let html = draw(state, effective.spread, &tree, &page);
+    let mut scripts = super::behaviour::scripts(&behaviours);
+    if let Some(module) = effective.spread.module() {
+        scripts.push(format!("/static/{module}"));
+    }
+    Rendered {
+        html,
+        stylesheets: effective
+            .spread
+            .stylesheets()
+            .iter()
+            .map(|s| format!("/static/{s}"))
+            .collect(),
+        scripts,
+        hidden: false,
+    }
+}
+
+/// The table's column settings applied: sort links only when its headings
+/// sort, low priority columns marked.
+fn finish_columns(tree: &mut SpreadTree) {
+    let sortable = tree
+        .settings
+        .get("sortable")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let low: Vec<String> = tree
+        .settings
+        .get("low_priority")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .split(',')
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    for column in &mut tree.columns {
+        if !sortable {
+            column.sort_url = None;
+        }
+        column.low_priority = low.contains(&column.field);
+    }
+}
+
+/// The spread through its template, inside the wrapper.
+fn draw(state: &AppState, spread: &spread::Spread, tree: &SpreadTree, page: &Page<'_>) -> String {
+    let theme = state.theme();
+    let tera = theme.tera();
+    let suggestions = spread.template_suggestions(&page.query.query_id);
+    let mut context = tera::Context::new();
+    context.insert("display", tree);
+    context.insert("query", page.query);
+    let spread_html = suggestions
+        .iter()
+        .find(|name| tera.get_template(name).is_ok())
+        .and_then(|template| {
+            tera.render(template, &context)
+                .inspect_err(|e| tracing::warn!(template = %template, error = ?e, "spread template failed; its rows are drawn bare"))
+                .ok()
+        })
+        .unwrap_or_else(|| bare(tree));
+    context.insert("spread_html", &spread_html);
+    context.insert("exposed_filter_form", &page.exposed_form);
+    if let Some(term) = page.term {
+        context.insert("term", term);
+    }
+    match tera.render("gather/spread.html", &context) {
+        Ok(html) => html,
+        Err(e) => {
+            tracing::warn!(error = ?e, "the spread wrapper failed; the spread is drawn alone");
+            spread_html
+        }
+    }
+}
+
+/// A spread without a template that draws it: its rows in a list, so no
+/// row is lost.
+fn bare(tree: &SpreadTree) -> String {
+    let mut html = format!(
+        "<ul class=\"spread spread--{}\" id=\"{}\">",
+        crate::routes::helpers::html_escape(&tree.spread),
+        crate::routes::helpers::html_escape(&tree.rows_id)
+    );
+    for section in &tree.sections {
+        for row in &section.rows {
+            html.push_str("<li>");
+            html.push_str(&row.html);
+            html.push_str("</li>");
+        }
+    }
+    html.push_str("</ul>");
+    html
+}

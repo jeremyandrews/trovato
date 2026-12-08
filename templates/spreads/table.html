@@ -1,0 +1,33 @@
+{#
+  The `table` spread (crates/kernel/spreads/table.spread.toml): one row per
+  result, one column per value. A column whose heading sorts is a real link
+  to the exposed sort, with `aria-sort` on the sorted one. Below the chosen
+  breakpoint each row stacks as a card, every value under its label
+  (`data-label`).
+#}
+<div class="spread__rows spread-table-wrap" id="{{ display.rows_id }}">
+{% for section in display.sections %}
+    {% for heading in section.headings %}
+    <h{{ heading.level }} class="spread__group-heading">{{ heading.label }}</h{{ heading.level }}>
+    {% endfor %}
+    <table class="table gather-table {{ display.classes | join(sep=" ") }}">
+        <caption{% if not display.settings.caption_visible %} class="visually-hidden"{% endif %}>{% if display.settings.caption %}{{ display.settings.caption }}{% elif display.title %}{{ display.title.label }}{% else %}{{ query.label }}{% endif %}{% for heading in section.headings %}: {{ heading.label }}{% endfor %}</caption>
+        <thead>
+            <tr>
+                {% for column in display.columns %}
+                <th{% if column.aria_sort %} aria-sort="{{ column.aria_sort }}"{% endif %}{% if column.low_priority %} class="spread-table__low"{% endif %}>{% if column.sort_url %}<a href="{{ column.sort_url }}" class="spread-table__sort">{{ column.label }}</a>{% else %}{{ column.label }}{% endif %}</th>
+                {% endfor %}
+            </tr>
+        </thead>
+        <tbody>
+            {% for row in section.rows %}
+            <tr{% if row.id %} data-id="{{ row.id }}"{% endif %}{% if row.more %} data-more{% endif %}>
+                {% for cell in row.cells %}
+                <td data-label="{{ cell.label }}"{% if display.columns[loop.index0].low_priority %} class="spread-table__low"{% endif %}>{{ cell.html | safe }}</td> {# SAFE: plan produced cell html, the value drawn by its look #}
+                {% endfor %}
+            </tr>
+            {% endfor %}
+        </tbody>
+    </table>
+{% endfor %}
+</div>

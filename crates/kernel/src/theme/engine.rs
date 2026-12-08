@@ -1434,6 +1434,18 @@ impl ThemeEngine {
             .unwrap_or(&self.tera)
     }
 
+    /// The breakpoints, gap scale and colour tokens of the theme this request
+    /// renders with: what display settings are read against
+    /// (`theme::tokens`). The stock tokens for the stock theme.
+    pub fn current_tokens(&self) -> super::tokens::ThemeTokens {
+        let name = self.current_theme_name();
+        self.themes
+            .iter()
+            .find(|(info, _)| info.machine_name == name)
+            .map(|(info, _)| info.schema.tokens.clone())
+            .unwrap_or_default()
+    }
+
     /// The stock theme's Tera instance, whatever theme is active.
     pub fn stock_tera(&self) -> &Tera {
         &self.tera
@@ -1704,6 +1716,13 @@ impl ThemeEngine {
     /// Get a mutable reference to Tera (for adding templates at runtime).
     pub fn tera_mut(&mut self) -> &mut Tera {
         &mut self.tera
+    }
+
+    /// Whether the active templates hold `name` (a theme's or the stock
+    /// one), looked up directly: no suggestion cache, so a template that is
+    /// usually absent costs no cache miss.
+    pub fn has_template(&self, name: &str) -> bool {
+        self.tera().get_template(name).is_ok()
     }
 
     /// Resolve the best template from a list of suggestions.

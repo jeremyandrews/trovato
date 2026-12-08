@@ -687,12 +687,12 @@ async fn archive_round_trip(s3: bool) {
 
 #[test]
 fn local_archive_preserves_files_and_expires() {
-    run_test(archive_round_trip(false));
+    run_test(Box::pin(archive_round_trip(false)));
 }
 
 #[test]
 fn s3_archive_preserves_files_for_a_member_without_email() {
-    run_test(archive_round_trip(true));
+    run_test(Box::pin(archive_round_trip(true)));
 }
 
 /// Report a storage failure, then clean up a later successful export when

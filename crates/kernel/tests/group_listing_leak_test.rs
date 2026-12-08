@@ -289,6 +289,7 @@ async fn gather_ids(app: &common::TestApp, viewer: &UserContext, marker: &str) -
         canonical_url: None,
         routes: Vec::new(),
         feed: None,
+        layout: Default::default(),
     };
     let ctx = QueryContext {
         current_user_id: viewer.authenticated.then_some(viewer.id),

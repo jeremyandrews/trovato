@@ -601,6 +601,7 @@ async fn view_item(
     let crate::display::load::Rendered {
         tree: display,
         stylesheets: page_stylesheets,
+        scripts: page_scripts,
         page_root,
     } = crate::display::load::render(
         &state,
@@ -751,6 +752,9 @@ async fn view_item(
         &crate::display::behaviour::scripts(&display.behaviours),
     );
     context.insert("page_stylesheets", &page_stylesheets);
+    // What the page builder's gather references draw needs, after the
+    // item's own behaviours.
+    super::helpers::merge_page_assets(&mut context, &[], &page_scripts);
     // The page's root values (declared defaults when it has no page builder
     // content), for the item and page templates and every tile on the page.
     context.insert(
@@ -2474,6 +2478,7 @@ async fn preview_revision(
     let crate::display::load::Rendered {
         tree,
         stylesheets: page_stylesheets,
+        scripts: page_scripts,
         page_root,
     } = render_item_fields(
         &state,
@@ -2506,6 +2511,7 @@ async fn preview_revision(
     context.insert("current_revision_id", &item.current_revision_id);
     context.insert("fields_html", &fields_html);
     context.insert("page_stylesheets", &page_stylesheets);
+    super::helpers::merge_page_assets(&mut context, &[], &page_scripts);
     if let Some(page_root) = &page_root {
         context.insert("page_root", page_root);
     }
@@ -2577,6 +2583,7 @@ async fn latest_version(
     let crate::display::load::Rendered {
         tree,
         stylesheets: page_stylesheets,
+        scripts: page_scripts,
         page_root,
     } = render_item_fields(
         &state,
@@ -2615,6 +2622,7 @@ async fn latest_version(
     context.insert("latest_state", &latest_state);
     context.insert("fields_html", &fields_html);
     context.insert("page_stylesheets", &page_stylesheets);
+    super::helpers::merge_page_assets(&mut context, &[], &page_scripts);
     if let Some(page_root) = &page_root {
         context.insert("page_root", page_root);
     }

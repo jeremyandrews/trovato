@@ -422,6 +422,7 @@ async fn gather_rows(app: &TestApp, fx: &Fixture, viewer: &UserContext) -> HashM
         canonical_url: None,
         routes: Vec::new(),
         feed: None,
+        layout: Default::default(),
     };
     let ctx = QueryContext {
         current_user_id: viewer.authenticated.then_some(viewer.id),
