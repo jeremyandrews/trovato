@@ -665,6 +665,7 @@ async fn preview_page_builder_component(
         Ok(rendered) => Json(serde_json::json!({
             "html": rendered.html,
             "stylesheets": rendered.stylesheets,
+            "scripts": rendered.scripts,
             "errors": errors,
         }))
         .into_response(),

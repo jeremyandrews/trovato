@@ -831,7 +831,12 @@ these paths and differences:
   keeps it (and a blog list's theme shape). The new parts are read
   tolerantly: an unknown key is ignored and an unknown value is read as its
   default with a warning, so a display a later release writes never makes
-  a gather unreadable after a rollback.
+  a gather unreadable after a rollback. A display read to be saved (the
+  builder's save) is read strictly instead
+  (`QueryDisplay::from_value_strict`), so a value this release cannot read
+  is refused there rather than stored as its default. A spread is refused
+  on save for rows it does not accept: a `grid`, which draws items, over
+  records or a summary.
 - **`exposed_sorts` and `offset` are on the display**, not the definition the
   section names: both are about what a page shows, the definition is shared
   by the JSON API, feeds and plugins, and the display already travels with
@@ -839,7 +844,9 @@ these paths and differences:
   first row for `offset` plus the rows of the pages up to the one shown, and
   drops the first `offset` (`routes::gather::run_gather`), so it stays
   correct with every access pass the engine applies. The window is bounded
-  by the engine's largest page (`MAX_ITEMS_PER_PAGE`, 100 rows).
+  by the engine's largest page (`MAX_ITEMS_PER_PAGE`, 100 rows), and the
+  total counts only the rows after the offset within it, the same on every
+  page, so the pager ends where the rows do.
 - **Reading `format`** (`spread::effective`) is as section 4 says, with one
   addition: a `list` of items with no stored spread keeps the theme's
   `post_list` shape (lens, image, year or category groups, the `post-list`
@@ -852,6 +859,10 @@ these paths and differences:
   unit tested. It is a separate tree from `plan_display`'s, which plans one
   item; `display/spread_render.rs` fills it (rows through `listing::render`
   for a lens, or each field through its look for fields rows) and draws it.
+  A lens draws each row from the whole item, so a gather drawn through a
+  lens is fetched without its field list (`spread::fetched`); its filters,
+  sorts and access are unchanged. The first rows lens leads the gather: it
+  draws the first rows of page one only.
 - **Grouping.** Up to three levels (`MAX_GROUPING_LEVELS`). `order: "rows"`
   orders groups by their first row in the gather's order, which is the
   newest row when the gather sorts newest first; `order: "key"` sorts by the
@@ -879,37 +890,44 @@ these paths and differences:
   the stock breakpoint widths in `static/css/spreads/grid.css`; a theme that
   moves its breakpoints moves them in its own stylesheet. The builder checks
   settings against the stock theme tokens.
-- **Templates.** `templates/spreads/{list,grid,table}.html`, under the
-  template lint (`| safe` only on a row's or a cell's plan made html).
+- **Templates.** A spread draws through `spreads/<name>--<gather id>.html`
+  when the theme has it, else the template its declaration names
+  (`Spread::template_suggestions`). `templates/spreads/{list,grid,table}.html`,
+  under the template lint (`| safe` only on a row's or a cell's plan made html).
   `templates/gather/query.html` no longer prints `content`; the stock
   `query--list.html` and `query--table.html` are gone. A gather's own
   `gather/query--{id}.html`, and a theme's `gather/query--{format}.html` for a
   display that names no spread, still render as before.
 - **Tiles and page builder references.** A gather tile reads `spread`, `row`
   and `offset` from its own config (`models::tile::gather_tile_layout`) and
-  draws through a spread when its gather stores one or the tile names one; a
-  gather with only a `format` keeps the tile's list of linked titles, because
-  a `table` chosen for a gather's own page is no sidebar, and a tile with no
-  rows and no empty text draws nothing under its title. Each drawing of a
+  draws through a spread when its gather stores a spread or a row, is a
+  `grid`, or the tile names a spread or row; a gather with only a `list` or
+  `table` format keeps the tile's list of linked titles, because a `table`
+  chosen for a gather's own page is no sidebar, and a tile with no rows and
+  no empty text draws nothing under its title. A table in a tile or a
+  reference links its sortable headings to the gather's own page, sorted. Each drawing of a
   gather has its own rows id, so a tile and the gather's page do not share
   one. Both run their
   gather with their row count as the page size, so only the rows shown are
   fetched (`routes::helpers::resolve_gather_reference`). A page builder
-  reference gives its template `html` beside `rows`; it attaches no scripts,
-  having no pager. References are not yet counted in the shared traversal
-  budget of section 6.
+  reference gives its template `html` beside `rows`, and the page attaches
+  the modules its rows' behaviours need (`RenderedPage::scripts`).
+  References take no per reference overrides and are not yet counted in the
+  shared traversal budget of section 6.
 - **Assets.** Each spread's stylesheets and its behaviours' modules are
   collected per page (tiles included, through `TileAssets`) and printed once
   each by `base.html`, modules as `type="module"`; nothing is inline.
 - **Cost.** A grid of 5 or 20 posts through `card`, and a table of 5 or 20,
   run the same statements the same number of times with no plugin calls
   (`performance_test`, `a_grid_and_a_table_cost_the_same_at_5_and_20_rows`).
-- **Not yet:** the exposed form placed in a tile; the result summary as a
-  live region updated when `load_more` appends rows; behaviours attached to
-  rows `load_more` appends (a trimmed text's toggle in a new row); the row
-  lenses' behaviours in a page builder reference; checking `exposed_sorts`
-  fields against the gather and field access when saved (a visitor's choice
-  is already limited to the list).
+- **`load_more`** appends the next page's rows and recounts the result
+  summary, a polite live region, from the page it loaded.
+- **Not yet:** the exposed form placed in a tile; behaviours attached to
+  rows `load_more` appends (a trimmed text's toggle in a new row); checking
+  `exposed_sorts` fields against the gather and field access when saved (a
+  visitor's choice is already limited to the list); page builder references
+  in the shared traversal budget, and their own spread or row; rows past
+  the engine's largest page for a gather with an `offset`.
 
 ---
 
@@ -1102,13 +1120,15 @@ Departures from the text above:
 - The JSON-LD blocks follow the cleaned markup, printed with `<`, `>` and `&`
   as JSON escapes and their keys in the parsed value's order.
 - `tabs` and `accordion` groups are drawn as headed sections until the
-  behaviours exist; pseudo fields and page builder gather references in the
-  shared budget come with spreads (B478e). Until spreads, no gather draws an
-  item through a lens, so no traversal passes through a gather yet.
+  behaviours exist. Pseudo fields and page builder gather references in the
+  shared budget were left for spreads, and B478e did not take them on (see
+  "Where it is (B478e)", section 4): a gather draws its rows through a lens
+  from B478e, each row planned with its own budget, and a reference's
+  gather is not counted in the page's.
 - An item drawn through a nested lens draws its fields, links and files,
   but not its own record reference template or page builder fields: those
-  need the item's own page resolution and gathers, which come with spreads
-  and the shared budget (B478e).
+  need the item's own page resolution and gathers, and wait for the shared
+  budget, which spreads (B478e) did not add.
 - `lens_config` is not tenant scoped, as `text_format` is not.
 - The byte identity proof is a set of snapshots taken on the old renderer
   before any of this changed (`crates/kernel/tests/item_render_parity_test.rs`,

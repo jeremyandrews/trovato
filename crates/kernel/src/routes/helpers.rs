@@ -1750,6 +1750,7 @@ pub async fn render_page_builder_field(
         serde_json::from_value(value.clone()).context("failed to parse page builder JSON")?;
     let mut resolved = ResolvedReferences::default();
     let mut spread_stylesheets: Vec<String> = Vec::new();
+    let mut spread_scripts: Vec<String> = Vec::new();
     for key in collect_references(&page, state.theme().components())
         .iter()
         .take(MAX_PAGE_REFERENCES)
@@ -1795,17 +1796,22 @@ pub async fn render_page_builder_field(
                 );
             }
             ReferenceTarget::Gather => {
-                let Some((value, stylesheets)) =
+                let Some(reference) =
                     resolve_gather_reference(state, viewer, &key.id, key.limit).await
                 else {
                     continue;
                 };
-                for sheet in stylesheets {
+                for sheet in reference.stylesheets {
                     if !spread_stylesheets.contains(&sheet) {
                         spread_stylesheets.push(sheet);
                     }
                 }
-                resolved.insert(key, value);
+                for script in reference.scripts {
+                    if !spread_scripts.contains(&script) {
+                        spread_scripts.push(script);
+                    }
+                }
+                resolved.insert(key, reference.value);
             }
         }
     }
@@ -1817,12 +1823,28 @@ pub async fn render_page_builder_field(
             rendered.stylesheets.push(sheet);
         }
     }
+    // Only when something was drawn, as the components' own stylesheets.
+    if !rendered.html.trim().is_empty() {
+        rendered.scripts = spread_scripts;
+    }
     Ok(rendered)
 }
 
+/// A page builder gather reference resolved: what its template receives,
+/// and what the page attaches for its spread.
+#[derive(Debug, Clone)]
+pub struct GatherReference {
+    /// `{ id, label, url, total, rows, html }`.
+    pub value: serde_json::Value,
+    /// The stylesheets its spread needs.
+    pub stylesheets: Vec<String>,
+    /// The ES modules its rows' behaviours and its spread need.
+    pub scripts: Vec<String>,
+}
+
 /// A page builder gather reference as `viewer` sees it: `{ id, label, url,
-/// total, rows, html }` and the stylesheets its spread needs, or `None` when
-/// the gather does not exist or `viewer` may not run it.
+/// total, rows, html }` and the stylesheets and modules its spread needs, or
+/// `None` when the gather does not exist or `viewer` may not run it.
 ///
 /// The reference's `limit` is the page size the gather runs with, so only the
 /// rows shown are fetched (`LIMIT` in the query, not a cut afterwards). `rows`
@@ -1833,7 +1855,7 @@ pub async fn resolve_gather_reference(
     viewer: &UserContext,
     query_id: &str,
     limit: u32,
-) -> Option<(serde_json::Value, Vec<String>)> {
+) -> Option<GatherReference> {
     let query = state.gather().get_query(query_id)?;
     if crate::gather::authorize_gather(viewer, &query).is_err() {
         return None;
@@ -1845,9 +1867,13 @@ pub async fn resolve_gather_reference(
         language: None,
         ..Default::default()
     };
+    let mut shown = query.clone();
+    shown.display.layout.wrapper.pager = Some(crate::gather::PagerKind::None);
+    let effective = crate::display::spread::effective(&shown);
+    let fetched = crate::display::spread::fetched(&shown, &effective.row);
     let result = super::gather::run_gather(
         state,
-        &query,
+        &fetched,
         1,
         std::collections::HashMap::new(),
         &[LIVE_STAGE_ID],
@@ -1871,11 +1897,9 @@ pub async fn resolve_gather_reference(
         }
     }
     // The rows drawn through the gather's spread, as its own page draws
-    // them, without a pager: the same plan, the same cost.
-    let mut shown = query.clone();
-    shown.display.layout.wrapper.pager = Some(crate::gather::PagerKind::None);
+    // them, without a pager: the same plan, the same cost. A sortable
+    // heading leads to the gather's own page, sorted.
     let language = crate::i18n::request_language().unwrap_or_else(|| state.default_language());
-    let effective = crate::display::spread::effective(&shown);
     let drawn = crate::display::spread_render::render(
         state,
         crate::display::spread_render::Page {
@@ -1885,7 +1909,10 @@ pub async fn resolve_gather_reference(
             language: &language,
             stage_ids: &[LIVE_STAGE_ID],
             heading_level: 2,
-            links: crate::display::spread_render::Links::default(),
+            links: crate::display::spread_render::Links {
+                sort_prefix: format!("{}?", super::gather::gather_page_path(&query)),
+                ..Default::default()
+            },
             term: None,
             argument: None,
             exposed_form: String::new(),
@@ -1895,8 +1922,8 @@ pub async fn resolve_gather_reference(
         &effective,
     )
     .await;
-    Some((
-        serde_json::json!({
+    Some(GatherReference {
+        value: serde_json::json!({
             "id": query.query_id,
             "label": query.label,
             "url": format!("/gather/{}", query.query_id),
@@ -1904,8 +1931,9 @@ pub async fn resolve_gather_reference(
             "rows": rows,
             "html": drawn.html,
         }),
-        drawn.stylesheets,
-    ))
+        stylesheets: drawn.stylesheets,
+        scripts: drawn.scripts,
+    })
 }
 
 /// An item's own address on the live site: its canonical alias when it has

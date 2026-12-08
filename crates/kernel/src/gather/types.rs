@@ -1036,16 +1036,47 @@ fn is_zero(n: &u32) -> bool {
 /// a gather unreadable, because one gather that fails to parse stops the
 /// rest loading (expand then contract,
 /// `docs/design/upgrades-and-probes.md`, section 3).
+///
+/// A display read to be saved ([`QueryDisplay::from_value_strict`]) is
+/// read strictly instead: a part this release cannot read is an error, so a
+/// mistake is refused rather than stored as the default.
 fn lenient<'de, D, T>(deserializer: D) -> Result<T, D::Error>
 where
     D: serde::Deserializer<'de>,
     T: serde::de::DeserializeOwned + Default,
 {
     let value = serde_json::Value::deserialize(deserializer)?;
-    Ok(serde_json::from_value(value).unwrap_or_else(|e| {
-        tracing::warn!(error = %e, "a gather display part is not one this release reads; its default is used");
-        T::default()
-    }))
+    match serde_json::from_value(value) {
+        Ok(parsed) => Ok(parsed),
+        Err(e) if STRICT_DISPLAY_READ.with(std::cell::Cell::get) => {
+            Err(serde::de::Error::custom(e))
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "a gather display part is not one this release reads; its default is used");
+            Ok(T::default())
+        }
+    }
+}
+
+thread_local! {
+    /// Set while [`QueryDisplay::from_value_strict`] reads a display.
+    static STRICT_DISPLAY_READ: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+impl QueryDisplay {
+    /// Read a display to be saved: as a stored display is read, except that
+    /// a spread, row, wrapper, exposed sort or offset this release cannot
+    /// read is an error naming it, not its default.
+    pub fn from_value_strict(value: serde_json::Value) -> Result<Self, serde_json::Error> {
+        struct Reset(bool);
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                STRICT_DISPLAY_READ.with(|strict| strict.set(self.0));
+            }
+        }
+        let _reset = Reset(STRICT_DISPLAY_READ.with(|strict| strict.replace(true)));
+        serde_json::from_value(value)
+    }
 }
 
 /// A spread by name with its settings, as stored. The settings are read
@@ -2593,5 +2624,31 @@ mod tests {
         assert_eq!(layout.wrapper.grouping[0].order, GroupOrder::Rows);
         assert!(layout.exposed_sorts[0].directions.is_empty());
         assert_eq!(layout.offset, 0);
+    }
+
+    #[test]
+    fn a_display_read_to_save_refuses_what_it_cannot_read() {
+        for bad in [
+            serde_json::json!({ "format": "list", "offset": "three" }),
+            serde_json::json!({ "format": "list", "spread": { "settings": {} } }),
+            serde_json::json!({ "format": "list", "wrapper": { "pager": "sideways" } }),
+        ] {
+            let error = QueryDisplay::from_value_strict(bad.clone()).unwrap_err();
+            assert!(!error.to_string().is_empty(), "{bad}");
+            // Read as stored, the same display still reads.
+            serde_json::from_value::<QueryDisplay>(bad).unwrap();
+        }
+        let good = QueryDisplay::from_value_strict(serde_json::json!({
+            "format": "list",
+            "offset": 2,
+            "spread": { "name": "grid" },
+        }))
+        .unwrap();
+        assert_eq!(good.layout.offset, 2);
+        // Strictness ends with the read.
+        let after: QueryDisplay =
+            serde_json::from_value(serde_json::json!({ "format": "list", "offset": "three" }))
+                .unwrap();
+        assert_eq!(after.layout.offset, 0);
     }
 }

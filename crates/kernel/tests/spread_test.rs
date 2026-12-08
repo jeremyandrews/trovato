@@ -6,7 +6,8 @@
 //! and reads the markup back. Three of them pin display bugs at their root:
 //!
 //! - bug 3, a `grid` gather fell back to a raw table: the `media_browser`
-//!   gather's display, drawn here over conferences, is a grid of cards;
+//!   gather's display, read from its migration and drawn here over
+//!   conferences, is a grid of cards;
 //! - bug 4, "Unformatted" could not be saved: the builder's save of it is
 //!   read as the `list` spread (the type layer has its own unit test);
 //! - bug 5, a header and footer were never printed: the wrapper template
@@ -135,6 +136,19 @@ async fn get(app: &TestApp, path: &str) -> String {
     String::from_utf8_lossy(&bytes).replace("&#x2F;", "/")
 }
 
+/// The gather's own wrapper up to the sidebar or the end of the page's
+/// main content, whichever comes first: another test's tile may be drawn
+/// in the sidebar.
+fn main_part<'a>(html: &'a str, query_id: &str) -> &'a str {
+    let drawn = wrapper(html, query_id);
+    let end = ["<aside", "</main>"]
+        .iter()
+        .filter_map(|marker| drawn.find(marker))
+        .min()
+        .unwrap_or(drawn.len());
+    &drawn[..end]
+}
+
 /// The markup of the gather's own wrapper on a page.
 fn wrapper<'a>(html: &'a str, query_id: &str) -> &'a str {
     let start = html
@@ -143,10 +157,28 @@ fn wrapper<'a>(html: &'a str, query_id: &str) -> &'a str {
     &html[start..]
 }
 
+/// The `media_browser` gather's definition and display, read from the
+/// migration that ships it, so the test follows the gather as it is.
+fn media_browser() -> (serde_json::Value, serde_json::Value) {
+    let sql = include_str!("../../../plugins/trovato_media/migrations/001_gather_queries.sql");
+    let from = sql
+        .find("'media_browser'")
+        .expect("the media_browser gather");
+    let mut literals = sql[from..].split("'::jsonb").map(|part| {
+        let start = part.rfind("'{").expect("a JSON literal") + 1;
+        serde_json::from_str::<serde_json::Value>(&part[start..]).expect("JSON")
+    });
+    let definition = literals.next().expect("its definition");
+    let display = literals.next().expect("its display");
+    (definition, display)
+}
+
 /// **Bug 3, closed.** The `media_browser` gather's display (a `grid` over
-/// items, no fields, 24 a page, a full pager, empty text) is drawn as the
-/// `grid` spread with each row through the `card` lens; nothing falls back
-/// to a table of raw columns.
+/// items, no fields, 24 a page, a full pager, empty text), read from its
+/// migration, is drawn as the `grid` spread with each row through the
+/// `card` lens; nothing falls back to a table of raw columns. Its rows here
+/// are conferences: a media item needs the media plugin, whose type and
+/// files are beside the point of how the grid is drawn.
 #[test]
 fn a_grid_gather_is_drawn_as_a_grid_of_cards() {
     run_test(async {
@@ -160,23 +192,17 @@ fn a_grid_gather_is_drawn_as_a_grid_of_cards() {
             )
             .await;
         }
+        let (definition, display) = media_browser();
         let query_id = gather(
             app,
             &marker,
-            serde_json::json!({ "fields": [] }),
-            serde_json::json!({
-                "format": "grid",
-                "items_per_page": 24,
-                "pager": { "enabled": true, "style": "full", "show_count": true },
-                "empty_text": "No media items yet.",
-                "header": null,
-                "footer": null
-            }),
+            serde_json::json!({ "fields": definition["fields"] }),
+            display,
         )
         .await;
 
         let html = get(app, &format!("/gather/{query_id}")).await;
-        let drawn = wrapper(&html, &query_id);
+        let drawn = main_part(&html, &query_id);
 
         assert!(
             drawn.contains("spread--grid"),
@@ -305,7 +331,7 @@ fn a_gather_page_prints_its_header_and_footer() {
         .await;
 
         let html = get(app, &format!("/gather/{query_id}")).await;
-        let drawn = wrapper(&html, &query_id);
+        let drawn = main_part(&html, &query_id);
         assert!(
             drawn.contains("gather-query__header") && drawn.contains("<em>2</em>"),
             "the header is printed with its token filled:\n{drawn}"
@@ -407,7 +433,7 @@ fn a_table_spread_links_its_sortable_headings() {
         .await;
 
         let html = get(app, &format!("/gather/{query_id}")).await;
-        let drawn = wrapper(&html, &query_id);
+        let drawn = main_part(&html, &query_id);
         assert!(
             drawn.contains("spread--table") && drawn.contains("spread-table--stack-md"),
             "{drawn}"
@@ -434,7 +460,7 @@ fn a_table_spread_links_its_sortable_headings() {
 
         // The exposed sort, chosen, reverses the rows.
         let html = get(app, &format!("/gather/{query_id}?sort=title&order=desc")).await;
-        let drawn = wrapper(&html, &query_id);
+        let drawn = main_part(&html, &query_id);
         let a = drawn.find(&format!("Table conf {marker} A")).unwrap();
         let b = drawn.find(&format!("Table conf {marker} B")).unwrap();
         assert!(b < a, "the chosen sort wins:\n{drawn}");
@@ -472,7 +498,7 @@ fn a_list_grouped_by_year_heads_each_year() {
         .await;
 
         let html = get(app, &format!("/gather/{query_id}")).await;
-        let drawn = wrapper(&html, &query_id);
+        let drawn = main_part(&html, &query_id);
         let y2024 = drawn
             .find(">2024</h3>")
             .unwrap_or_else(|| panic!("a 2024 heading:\n{drawn}"));
@@ -515,7 +541,7 @@ fn a_load_more_pager_links_the_next_page() {
         .await;
 
         let html = get(app, &format!("/gather/{query_id}")).await;
-        let drawn = wrapper(&html, &query_id);
+        let drawn = main_part(&html, &query_id);
         assert!(drawn.contains("data-behaviour=\"load_more\""), "{drawn}");
         assert!(drawn.contains("page=2"), "the next page:\n{drawn}");
         assert!(
@@ -523,10 +549,60 @@ fn a_load_more_pager_links_the_next_page() {
             "the summary:\n{drawn}"
         );
         assert!(
+            drawn.contains("data-to=\"2\"")
+                && drawn.contains("data-template=\"Showing {from} to {to} of {total}\""),
+            "what the behaviour recounts the summary from:\n{drawn}"
+        );
+        assert!(
             html.contains("type=\"module\"") && html.contains("load-more.js"),
             "the behaviour's module is on the page"
         );
         assert_eq!(html.matches("load-more.js").count(), 1, "once a page");
+    });
+}
+
+/// The first rows lens leads the gather: page one draws its first row
+/// through it, page two draws every row through the row lens.
+#[test]
+fn the_first_rows_lens_leads_only_the_first_page() {
+    run_test(async {
+        let app = shared_app().await;
+        let marker = stamp();
+        for n in 1..=4 {
+            conference(
+                app,
+                &format!("Lead conf {marker} {n}"),
+                serde_json::json!({}),
+            )
+            .await;
+        }
+        let query_id = gather(
+            app,
+            &marker,
+            serde_json::json!({}),
+            serde_json::json!({
+                "format": "list",
+                "items_per_page": 2,
+                "spread": { "name": "list" },
+                "row": { "lens": "summary", "first": { "count": 1, "lens": "card" } },
+                "wrapper": { "pager": "full" }
+            }),
+        )
+        .await;
+
+        let html = get(app, &format!("/gather/{query_id}")).await;
+        let first = main_part(&html, &query_id);
+        assert_eq!(first.matches("lens--card ").count(), 1, "{first}");
+        assert_eq!(first.matches("lens--summary ").count(), 1, "{first}");
+
+        let html = get(app, &format!("/gather/{query_id}?page=2")).await;
+        let second = main_part(&html, &query_id);
+        assert!(
+            second.contains(&format!("Lead conf {marker} 3")),
+            "page two:\n{second}"
+        );
+        assert_eq!(second.matches("lens--card ").count(), 0, "{second}");
+        assert_eq!(second.matches("lens--summary ").count(), 2, "{second}");
     });
 }
 
@@ -641,7 +717,7 @@ fn a_page_builder_reference_fetches_only_its_limit_and_draws_its_spread() {
         )
         .await;
 
-        let (value, stylesheets) = trovato_kernel::routes::helpers::resolve_gather_reference(
+        let reference = trovato_kernel::routes::helpers::resolve_gather_reference(
             &app.state,
             &admin(),
             &query_id,
@@ -649,6 +725,7 @@ fn a_page_builder_reference_fetches_only_its_limit_and_draws_its_spread() {
         )
         .await
         .expect("the reference resolves");
+        let (value, stylesheets) = (reference.value, reference.stylesheets);
         assert_eq!(value["total"], 5, "{value}");
         assert_eq!(value["rows"].as_array().map(Vec::len), Some(2), "{value}");
         let html = value["html"].as_str().expect("html");
@@ -658,6 +735,212 @@ fn a_page_builder_reference_fetches_only_its_limit_and_draws_its_spread() {
         assert!(
             stylesheets.iter().any(|s| s.ends_with("spreads/grid.css")),
             "{stylesheets:?}"
+        );
+    });
+}
+
+/// A page builder gather reference carries the modules its rows need: rows
+/// whose title is trimmed behind a "Show more" button attach that
+/// behaviour's script to the page.
+#[test]
+fn a_page_builder_reference_carries_its_rows_scripts() {
+    run_test(async {
+        let app = shared_app().await;
+        let marker = stamp();
+        conference(
+            app,
+            &format!("Scripted reference conference {marker}"),
+            serde_json::json!({}),
+        )
+        .await;
+        let query_id = gather(
+            app,
+            &marker,
+            serde_json::json!({}),
+            serde_json::json!({
+                "format": "list",
+                "items_per_page": 10,
+                "spread": { "name": "list" },
+                "row": { "fields": [{
+                    "field": "title",
+                    "look": "text_trimmed",
+                    "settings": { "length": 5, "show_more": true }
+                }] }
+            }),
+        )
+        .await;
+
+        let reference = trovato_kernel::routes::helpers::resolve_gather_reference(
+            &app.state,
+            &admin(),
+            &query_id,
+            5,
+        )
+        .await
+        .expect("the reference resolves");
+        let html = reference.value["html"].as_str().expect("html");
+        assert!(html.contains("data-behaviour=\"show_more\""), "{html}");
+        assert!(
+            reference
+                .scripts
+                .iter()
+                .any(|s| s.ends_with("show-more.js")),
+            "{:?}",
+            reference.scripts
+        );
+    });
+}
+
+/// A lens draws each row from the whole item: a gather whose field list
+/// names only the title (no `id`) is still drawn through its lens, not
+/// replaced by fields rows.
+#[test]
+fn a_lens_spread_draws_whole_items_whatever_the_field_list() {
+    run_test(async {
+        let app = shared_app().await;
+        let marker = stamp();
+        for n in 1..=2 {
+            conference(
+                app,
+                &format!("Projected conf {marker} {n}"),
+                serde_json::json!({}),
+            )
+            .await;
+        }
+        let query_id = gather(
+            app,
+            &marker,
+            serde_json::json!({ "fields": [{ "field_name": "title", "label": "Title" }] }),
+            serde_json::json!({
+                "format": "grid",
+                "items_per_page": 10,
+                "spread": { "name": "grid" },
+                "row": { "lens": "card" }
+            }),
+        )
+        .await;
+
+        let html = get(app, &format!("/gather/{query_id}")).await;
+        let drawn = main_part(&html, &query_id);
+        assert_eq!(drawn.matches("lens--card ").count(), 2, "{drawn}");
+        assert!(
+            drawn.contains(&format!("Projected conf {marker} 1")),
+            "{drawn}"
+        );
+    });
+}
+
+/// A tile in a sidebar, over `config`, on an empty gather's page; removed
+/// when the test ends. Returns the page and the tile's markup onward.
+async fn tile_page(app: &TestApp, marker: &str, config: serde_json::Value) -> (String, usize) {
+    let page = gather(
+        app,
+        &format!("nosuchtitle{marker}"),
+        serde_json::json!({}),
+        serde_json::json!({ "format": "list", "items_per_page": 10 }),
+    )
+    .await;
+    let machine_name = format!("spread_tile_{marker}");
+    let tile = Tile::create(
+        &app.db,
+        CreateTile {
+            machine_name: machine_name.clone(),
+            label: format!("Tile {machine_name}"),
+            region: Some("sidebar".to_string()),
+            tile_type: Some("gather_query".to_string()),
+            config: Some(config),
+            visibility: Some(serde_json::json!({})),
+            weight: Some(0),
+            status: Some(1),
+            plugin: None,
+            stage_id: Some(LIVE_STAGE_ID),
+        },
+    )
+    .await
+    .expect("create tile");
+    let pool = app.db.clone();
+    let id = tile.id;
+    defer_cleanup(move || async move {
+        let _ = Tile::delete(&pool, id).await;
+    });
+    let html = get(app, &format!("/gather/{page}")).await;
+    let start = html
+        .find(&format!("id=\"tile-{machine_name}\""))
+        .unwrap_or_else(|| panic!("no tile:\n{html}"));
+    (html, start)
+}
+
+/// A tile over a gather stored only as a `grid` format draws the grid, as
+/// the gather's own page does.
+#[test]
+fn a_tile_over_a_grid_format_draws_the_grid() {
+    run_test(async {
+        let app = shared_app().await;
+        let marker = stamp();
+        for n in 1..=2 {
+            conference(
+                app,
+                &format!("Format tile conf {marker} {n}"),
+                serde_json::json!({}),
+            )
+            .await;
+        }
+        let query_id = gather(
+            app,
+            &marker,
+            serde_json::json!({}),
+            serde_json::json!({ "format": "grid", "items_per_page": 20 }),
+        )
+        .await;
+        let (html, start) = tile_page(
+            app,
+            &marker,
+            serde_json::json!({ "query_id": query_id, "items": 2 }),
+        )
+        .await;
+        let drawn = &html[start..];
+        assert!(drawn.contains("spread--grid"), "{drawn}");
+        assert_eq!(drawn.matches("spread-grid__cell").count(), 2, "{drawn}");
+    });
+}
+
+/// A table drawn in a tile links its sortable headings to the gather's own
+/// page, sorted, not to the page the tile is on.
+#[test]
+fn a_table_tile_links_its_sorts_to_the_gather_page() {
+    run_test(async {
+        let app = shared_app().await;
+        let marker = stamp();
+        conference(
+            app,
+            &format!("Sorted tile conf {marker}"),
+            serde_json::json!({}),
+        )
+        .await;
+        let query_id = gather(
+            app,
+            &marker,
+            serde_json::json!({ "fields": [{ "field_name": "title", "label": "Conference" }] }),
+            serde_json::json!({
+                "format": "table",
+                "items_per_page": 20,
+                "spread": { "name": "table" },
+                "exposed_sorts": [{ "field": "title", "label": "Conference" }]
+            }),
+        )
+        .await;
+        let (html, start) = tile_page(
+            app,
+            &marker,
+            serde_json::json!({ "query_id": query_id, "items": 2 }),
+        )
+        .await;
+        let drawn = &html[start..];
+        assert!(
+            drawn.contains(&format!(
+                "href=\"/gather/{query_id}?sort=title&amp;order=desc\""
+            )),
+            "{drawn}"
         );
     });
 }

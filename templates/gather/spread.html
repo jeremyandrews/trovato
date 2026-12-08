@@ -30,7 +30,8 @@
     {% endif %}
 
     {% if display.summary %}
-    <p class="gather-query__summary">{{ t(s="Showing {from} to {to} of {total}", from=display.summary.from, to=display.summary.to, total=display.summary.total) }}</p>
+    {# The data attributes let the load_more behaviour recount the rows shown after it appends a page. #}
+    <p class="gather-query__summary" aria-live="polite" data-from="{{ display.summary.from }}" data-to="{{ display.summary.to }}" data-total="{{ display.summary.total }}" data-template="{{ t(s="Showing {from} to {to} of {total}", from="{from}", to="{to}", total="{total}") }}">{{ t(s="Showing {from} to {to} of {total}", from=display.summary.from, to=display.summary.to, total=display.summary.total) }}</p>
     {% endif %}
 
     {% if display.empty %}

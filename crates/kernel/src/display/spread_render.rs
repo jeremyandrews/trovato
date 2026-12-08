@@ -10,8 +10,8 @@
 //! already cut by its field access pass, so it costs nothing more at all.
 //!
 //! Templates: the spread draws through the first of
-//! `spreads/<name>--<gather id>.html` and `spreads/<name>.html` the theme
-//! has, linted like every display template, inside `gather/spread.html`,
+//! `spreads/<name>--<gather id>.html` and its declared template
+//! (`spreads/<name>.html` unless it names another) the theme has, linted like every display template, inside `gather/spread.html`,
 //! the wrapper (title, exposed form, header, summary, empty text, footer,
 //! pager).
 
@@ -51,7 +51,7 @@ pub struct Links {
     /// The gather's own page.
     pub more_url: Option<String>,
     /// The address a sort link adds `sort=` and `order=` to (ending in `?`
-    /// or `&`), keeping the page's filters.
+    /// or `&`), keeping the page's filters; empty for no sort links.
     pub sort_prefix: String,
     /// The sort the page shows, when the visitor chose one.
     pub sort: Option<ChosenSort>,
@@ -191,6 +191,9 @@ async fn lens_rows(
         }
         shape_out.1 = vec![shape.class()];
     }
+    // The lead rows lead the gather, not each page: later pages are drawn
+    // through the row lens alone.
+    let first = first.filter(|_| page.result.page <= 1);
     let (lead, rest): (Vec<Row>, Vec<Row>) = match first {
         Some((count, _)) => {
             let mut rows = rows;
@@ -441,6 +444,8 @@ fn columns(fields: &[RowField], page: &Page<'_>) -> Vec<Column> {
                     first_sort.map(|s| s.direction.clone()).unwrap_or_default(),
                 ),
             };
+            // No sort links where nothing says where they lead.
+            let exposed = exposed.filter(|_| !page.links.sort_prefix.is_empty());
             let sort_url = exposed.map(|s| {
                 // Asking again reverses a sorted column.
                 let next = if current && direction == SortDirection::Asc {
@@ -616,7 +621,7 @@ pub async fn render(state: &AppState, page: Page<'_>, effective: &Effective) -> 
             ..Rendered::default()
         };
     }
-    let html = draw(state, &tree, &page);
+    let html = draw(state, effective.spread, &tree, &page);
     let mut scripts = super::behaviour::scripts(&behaviours);
     if let Some(module) = effective.spread.module() {
         scripts.push(format!("/static/{module}"));
@@ -660,13 +665,10 @@ fn finish_columns(tree: &mut SpreadTree) {
 }
 
 /// The spread through its template, inside the wrapper.
-fn draw(state: &AppState, tree: &SpreadTree, page: &Page<'_>) -> String {
+fn draw(state: &AppState, spread: &spread::Spread, tree: &SpreadTree, page: &Page<'_>) -> String {
     let theme = state.theme();
     let tera = theme.tera();
-    let suggestions = [
-        format!("spreads/{}--{}.html", tree.spread, page.query.query_id),
-        format!("spreads/{}.html", tree.spread),
-    ];
+    let suggestions = spread.template_suggestions(&page.query.query_id);
     let mut context = tera::Context::new();
     context.insert("display", tree);
     context.insert("query", page.query);

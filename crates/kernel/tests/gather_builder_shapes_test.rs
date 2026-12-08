@@ -546,5 +546,20 @@ fn a_spread_saves_with_its_settings_and_a_bad_one_is_refused() {
             stored.is_none(),
             "a setting outside its schema saves nothing: {html}"
         );
+
+        // A display part the release cannot read is refused, not stored as
+        // its default.
+        let (status, html, stored) = save_display(
+            app,
+            &cookies,
+            "b478e-spr",
+            &query_id(),
+            &json!({"format": "list", "offset": "three"}),
+            "",
+        )
+        .await;
+        assert!(stored.is_none(), "a malformed offset saves nothing: {html}");
+        assert_eq!(status, axum::http::StatusCode::OK, "the form again");
+        assert!(html.contains("Invalid display JSON"), "{html}");
     });
 }

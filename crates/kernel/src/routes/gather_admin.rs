@@ -612,7 +612,9 @@ fn read_query(
     // and footer.
     let display = match stored {
         Some(stored) => display_over_stored(&stored.display, &values.display_json),
-        None => serde_json::from_str(&values.display_json),
+        None => {
+            serde_json::from_str(&values.display_json).and_then(QueryDisplay::from_value_strict)
+        }
     };
     let mut display: QueryDisplay = match display {
         Ok(d) => d,
@@ -1053,9 +1055,9 @@ fn display_over_stored(
         }
     } else {
         // Not an object: let deserialization say what is wrong with it.
-        return serde_json::from_value(submitted);
+        return QueryDisplay::from_value_strict(submitted);
     }
-    serde_json::from_value(merged)
+    QueryDisplay::from_value_strict(merged)
 }
 
 /// Clone a gather query.

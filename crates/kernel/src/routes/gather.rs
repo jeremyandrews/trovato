@@ -677,10 +677,35 @@ pub async fn execute_and_render(
     )
     .await;
 
+    // A gather with its own template (`gather/query--{id}.html`), or a
+    // theme's template for its format when it names no spread, keeps
+    // rendering it exactly as before spreads. Every other gather is drawn
+    // through its spread (`crate::display::spread_render`), and fetched as
+    // its rows are drawn.
+    let mut legacy_suggestions = vec![format!("gather/query--{}.html", gather_query.query_id)];
+    if gather_query.display.layout.spread.is_none() {
+        legacy_suggestions.push(format!(
+            "gather/query--{}.html",
+            gather_query.display.format.as_str()
+        ));
+    }
+    // A direct lookup, not `resolve_template`: that caches only a template
+    // found, so the usual answer here (none) would miss its cache on every
+    // request.
+    let legacy_template = legacy_suggestions
+        .into_iter()
+        .find(|name| state.theme().has_template(name));
+    let effective = crate::display::spread::effective(&gather_query);
+    let fetched = if legacy_template.is_none() {
+        crate::display::spread::fetched(&gather_query, &effective.row)
+    } else {
+        std::borrow::Cow::Borrowed(&gather_query)
+    };
+
     let sort = chosen_sort(&gather_query, &params.filters);
     let result = run_gather(
         state,
-        &gather_query,
+        &fetched,
         params.page,
         exposed_filters,
         &stage_ids,
@@ -731,28 +756,11 @@ pub async fn execute_and_render(
         None => String::new(),
     };
 
-    // A gather with its own template (`gather/query--{id}.html`), or a
-    // theme's template for its format when it names no spread, keeps
-    // rendering it exactly as before spreads. Every other gather is drawn
-    // through its spread (`crate::display::spread_render`).
     let language = query_context
         .language
         .clone()
         .unwrap_or_else(|| state.default_language());
     let term = params.term.as_ref();
-    let mut legacy_suggestions = vec![format!("gather/query--{}.html", gather_query.query_id)];
-    if gather_query.display.layout.spread.is_none() {
-        legacy_suggestions.push(format!(
-            "gather/query--{}.html",
-            gather_query.display.format.as_str()
-        ));
-    }
-    // A direct lookup, not `resolve_template`: that caches only a template
-    // found, so the usual answer here (none) would miss its cache on every
-    // request.
-    let legacy_template = legacy_suggestions
-        .into_iter()
-        .find(|name| state.theme().has_template(name));
     let mut page_assets = crate::display::spread_render::Rendered::default();
     let content_html = match legacy_template {
         Some(template) => {
@@ -794,7 +802,6 @@ pub async fn execute_and_render(
         None => {
             let anonymous = UserContext::anonymous();
             let viewer = query_context.viewer.as_ref().unwrap_or(&anonymous);
-            let effective = crate::display::spread::effective(&gather_query);
             let page = crate::display::spread_render::Page {
                 query: &gather_query,
                 result: &result,
@@ -1000,15 +1007,7 @@ pub async fn run_gather(
         .execute_definition_with_stages(&definition, window, 1, exposed_filters, stage_ids, context)
         .await?;
     let capped = result.access_capped;
-    // The engine caps the window at its largest page: rows past it are out
-    // of reach, so the total (and the pager) stops where they do instead of
-    // linking pages that would show nothing.
-    let reachable = if result.per_page < start.saturating_add(size) {
-        result.total.min(u64::from(result.per_page))
-    } else {
-        result.total
-    };
-    let total = reachable.saturating_sub(u64::from(offset));
+    let total = offset_total(result.total, offset);
     let items = result
         .items
         .into_iter()
@@ -1016,6 +1015,16 @@ pub async fn run_gather(
         .take(size as usize)
         .collect();
     Ok(crate::gather::GatherResult::new(items, total, page, size).with_access_capped(capped))
+}
+
+/// The rows an offset gather pages through: those after its offset within
+/// the engine's largest page ([`crate::gather::MAX_ITEMS_PER_PAGE`]), the
+/// window every page reads. The same on every page, so the pager stops
+/// where the rows do and never links a page that would show nothing.
+fn offset_total(total: u64, offset: u32) -> u64 {
+    total
+        .min(u64::from(crate::gather::MAX_ITEMS_PER_PAGE))
+        .saturating_sub(u64::from(offset))
 }
 
 /// Where a gather's own page is: its canonical URL, else its first route
@@ -2366,5 +2375,20 @@ mod widget_tests {
         let html =
             render_exposed_filter_form(&query, &HashMap::new(), "/gather/test_q", &empty_preload());
         assert!(html.is_empty(), "expected empty string, got: {html}");
+    }
+}
+
+#[cfg(test)]
+mod offset_tests {
+    use super::offset_total;
+
+    #[test]
+    fn an_offset_gathers_total_is_the_same_on_every_page() {
+        // 250 rows, 3 skipped: the window holds the first 100.
+        assert_eq!(offset_total(250, 3), 97);
+        // Fewer rows than the window: all after the offset.
+        assert_eq!(offset_total(40, 3), 37);
+        // An offset past the rows: none.
+        assert_eq!(offset_total(2, 3), 0);
     }
 }

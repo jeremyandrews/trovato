@@ -1,8 +1,9 @@
 // Kernel behaviour `load_more` (docs/design/display.md, section 2): a pager's
 // next link marked [data-behaviour="load_more"] loads the next page in
 // place, appending its rows to the list named by `data-target` (a CSS
-// selector) and moving focus to the first new row. Without this module it
-// is an ordinary link to the next page.
+// selector), moving focus to the first new row and recounting the gather's
+// result summary. Without this module it is an ordinary link to the next
+// page.
 // Only a page of this site is loaded in place: a link elsewhere is followed.
 for (const link of document.querySelectorAll('[data-behaviour="load_more"]')) {
   const target = link.dataset.target && document.querySelector(link.dataset.target);
@@ -44,6 +45,20 @@ for (const link of document.querySelectorAll('[data-behaviour="load_more"]')) {
       }
       if (nodes.length) target.append(...nodes);
       added.push(...nodes);
+      // The result summary counts the rows now shown: from this page's
+      // first row to the loaded page's last, of the loaded page's total.
+      const summary = target.closest?.(".gather-query")
+        ?.querySelector(".gather-query__summary[data-template]");
+      const loaded = rows?.closest?.(".gather-query")
+        ?.querySelector(".gather-query__summary[data-to]");
+      if (summary && loaded) {
+        summary.dataset.to = loaded.dataset.to;
+        summary.dataset.total = loaded.dataset.total;
+        summary.textContent = summary.dataset.template
+          .replace("{from}", summary.dataset.from)
+          .replace("{to}", loaded.dataset.to)
+          .replace("{total}", loaded.dataset.total);
+      }
       // Focus moves to the first new row, so a keyboard or screen reader
       // user continues where the appended rows start.
       if (added.length) {

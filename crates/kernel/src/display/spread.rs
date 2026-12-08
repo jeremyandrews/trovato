@@ -189,6 +189,16 @@ impl Spread {
         &self.template
     }
 
+    /// The templates a gather drawn through it tries, in order: one for
+    /// that gather alone (`spreads/<name>--<gather id>.html`), then its
+    /// declared template.
+    pub fn template_suggestions(&self, query_id: &str) -> [String; 2] {
+        [
+            format!("spreads/{}--{query_id}.html", self.name),
+            self.template.clone(),
+        ]
+    }
+
     /// Its stylesheets, each a path under `/static/`.
     pub fn stylesheets(&self) -> &[String] {
         &self.stylesheets
@@ -491,6 +501,22 @@ pub struct Effective {
     pub legacy_template: Option<String>,
 }
 
+/// The gather as its spread fetches it for rows drawn as `row`. A lens
+/// draws each row from the whole item, so its rows are fetched without the
+/// gather's field list, which may leave out the `id` a lens needs or the
+/// fields it shows; filters, sorts, the page and item access are the
+/// gather's own. Rows drawn through looks read the gather's fields, so the
+/// gather is fetched as it is.
+pub fn fetched<'a>(query: &'a GatherQuery, row: &RowPlan) -> std::borrow::Cow<'a, GatherQuery> {
+    if matches!(row, RowPlan::Lens { .. }) && !query.definition.fields.is_empty() {
+        let mut whole = query.clone();
+        whole.definition.fields.clear();
+        std::borrow::Cow::Owned(whole)
+    } else {
+        std::borrow::Cow::Borrowed(query)
+    }
+}
+
 /// Whether a gather's rows are items a lens can draw: an `item` gather with
 /// no summary clause.
 pub fn rows_are_items(query: &GatherQuery) -> bool {
@@ -669,6 +695,17 @@ pub fn validate_display(
         errors.push(format!("spread '{}' does not exist", choice.name));
         return errors;
     };
+    match (spread.rows(), rows_are_items(query)) {
+        (RowsAccepted::Items, false) => errors.push(format!(
+            "spread '{}' draws items; this gather's rows are records or summaries",
+            choice.name
+        )),
+        (RowsAccepted::Records, true) => errors.push(format!(
+            "spread '{}' draws records; this gather's rows are items",
+            choice.name
+        )),
+        _ => {}
+    }
     let lenses = super::lens::lens_names();
     let mut ctx = ValidationContext::new(tokens);
     ctx.lenses = Some(&lenses);
@@ -822,6 +859,56 @@ mod tests {
             )],
         }]);
         assert!(errors[0].contains("not an integer setting"), "{errors:?}");
+    }
+
+    #[test]
+    fn a_spread_is_drawn_through_the_template_it_declares() {
+        let base = "label = \"X\"\nrows = \"items\"\nrow_mode = \"lens\"\ncell_width = \"100vw\"\n";
+        let (spreads, errors) = load(&[SpreadSource {
+            origin: "t".into(),
+            files: vec![(
+                "mosaic.spread.toml".into(),
+                format!("{base}template = \"spreads/tiles.html\"\n"),
+            )],
+        }]);
+        assert!(errors.is_empty(), "{errors:?}");
+        let mosaic = spreads.iter().find(|s| s.name() == "mosaic").unwrap();
+        assert_eq!(
+            mosaic.template_suggestions("news"),
+            [
+                "spreads/mosaic--news.html".to_string(),
+                "spreads/tiles.html".to_string()
+            ]
+        );
+        assert_eq!(
+            find(GRID).unwrap().template_suggestions("news")[1],
+            "spreads/grid.html"
+        );
+    }
+
+    #[test]
+    fn a_spread_is_refused_for_rows_it_does_not_accept() {
+        let mut query = GatherQuery::default();
+        query.definition.base_table = "redirect".to_string();
+        let mut display = QueryDisplay::default();
+        display.layout.spread = Some(SpreadChoice {
+            name: GRID.to_string(),
+            settings: serde_json::json!({}),
+        });
+        let errors = validate_display(&mut display, &query, &ThemeTokens::default());
+        assert!(
+            errors.iter().any(|e| e.contains("draws items")),
+            "{errors:?}"
+        );
+
+        query.definition.base_table = "item".to_string();
+        let mut display = QueryDisplay::default();
+        display.layout.spread = Some(SpreadChoice {
+            name: GRID.to_string(),
+            settings: serde_json::json!({}),
+        });
+        let errors = validate_display(&mut display, &query, &ThemeTokens::default());
+        assert!(errors.is_empty(), "{errors:?}");
     }
 
     #[test]

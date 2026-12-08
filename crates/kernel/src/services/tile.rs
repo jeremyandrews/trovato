@@ -307,12 +307,16 @@ async fn render_gather_tile(tile: &Tile, render: &TileRenderContext<'_>) -> Opti
             return None;
         }
     };
-    // A tile draws through a spread when its gather stores one or the tile
-    // names one. A gather that only has a `format` keeps the tile's own
-    // compact list of linked titles: its `format` was chosen for its own
-    // page, and a `table` of every column is no sidebar.
-    let through_spread =
-        query.display.layout.spread.is_some() || layout.spread.is_some() || layout.row.is_some();
+    // A tile draws through a spread when its gather stores a spread or a
+    // row, is a `grid`, or the tile names a spread or row. A gather that
+    // only has a `list` or `table` format keeps the tile's own compact list
+    // of linked titles: that format was chosen for its own page, and a
+    // `table` of every column is no sidebar.
+    let through_spread = query.display.layout.spread.is_some()
+        || query.display.layout.row.is_some()
+        || query.display.format == crate::gather::types::DisplayFormat::Grid
+        || layout.spread.is_some()
+        || layout.row.is_some();
     let mut query = query;
     if let Some(spread) = layout.spread {
         query.display.layout.spread = Some(spread);
@@ -345,9 +349,15 @@ async fn render_gather_tile(tile: &Tile, render: &TileRenderContext<'_>) -> Opti
     }
     let stage_ids = crate::routes::helpers::read_stages(state, render.viewer, None).await;
     let exposed = crate::routes::gather::exposed_filter_values(&arguments);
+    let effective = crate::display::spread::effective(&query);
+    let fetched = if through_spread {
+        crate::display::spread::fetched(&query, &effective.row)
+    } else {
+        std::borrow::Cow::Borrowed(&query)
+    };
     let result = match crate::routes::gather::run_gather(
         state,
-        &query,
+        &fetched,
         1,
         exposed,
         &stage_ids,
@@ -388,7 +398,6 @@ async fn render_gather_tile(tile: &Tile, render: &TileRenderContext<'_>) -> Opti
     }
     if through_spread && !nothing_to_say {
         let page_language = language.unwrap_or_else(|| state.default_language());
-        let effective = crate::display::spread::effective(&query);
         let drawn = crate::display::spread_render::render(
             state,
             crate::display::spread_render::Page {
@@ -398,8 +407,14 @@ async fn render_gather_tile(tile: &Tile, render: &TileRenderContext<'_>) -> Opti
                 language: &page_language,
                 stage_ids: &stage_ids,
                 heading_level: 3,
+                // A sortable heading leads to the gather's own page, sorted.
                 links: crate::display::spread_render::Links {
                     more_url: (!more_url.is_empty()).then(|| more_url.clone()),
+                    sort_prefix: if more_url.is_empty() {
+                        String::new()
+                    } else {
+                        format!("{more_url}?")
+                    },
                     ..Default::default()
                 },
                 term: None,
