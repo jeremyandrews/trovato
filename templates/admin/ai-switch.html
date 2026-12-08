@@ -47,7 +47,7 @@
     <ul class="ai-switch-features__list">
         {% for f in features %}
         <li class="ai-switch-feature" id="feature-{{ f.name }}">
-            <h3>{{ t(s=f.label) }}
+            <h3><span id="feature-{{ f.name }}-title">{{ t(s=f.label) }}</span>
                 {% if f.state == "on" %}<span class="badge badge--success">{{ t(s="On") }}</span>
                 {% elif f.state == "all_off" %}<span class="badge badge--warning">{{ t(s="Off with all AI") }}</span>
                 {% else %}<span class="badge badge--warning">{{ t(s="Off") }}</span>{% endif %}

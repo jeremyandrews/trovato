@@ -239,7 +239,12 @@ fn feature_form(feature: AiFeature, off: bool, reason: &str) -> crate::form::For
     form.element(
         format!("op_{}", feature.name()),
         FormElement::submit(label)
-            .attribute("aria-label", format!("{label}: {}", feature.label()))
+            // Named by the button's own words and the feature's heading,
+            // both translated: "Turn off" alone repeats five times.
+            .attribute(
+                "aria-labelledby",
+                format!("op_{name} feature-{name}-title", name = feature.name()),
+            )
             .weight(1),
     )
 }
