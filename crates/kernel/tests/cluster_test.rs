@@ -1084,8 +1084,14 @@ async fn s05_cache_invalidated_on_a_misses_on_b() {
         // config block is Pagefind mode's (B284), which an administrator never
         // gets.
         let page = c.admin.get_html(on, "/admin/config/search").await;
-        let re = Regex::new(r#"name="max_followups" value="(\d+)""#).unwrap();
-        let found = re.captures(&page.body).expect("max_followups field")[1]
+        // Any attribute order: find the input tag, then its value.
+        let tag = Regex::new(r#"<input[^>]*name="max_followups"[^>]*>"#).unwrap();
+        let tag = tag
+            .find(&page.body)
+            .unwrap_or_else(|| panic!("max_followups field: {}", page.body))
+            .as_str();
+        let re = Regex::new(r#"value="(\d+)(?:\.0+)?""#).unwrap();
+        let found = re.captures(tag).expect("max_followups value")[1]
             .parse::<u64>()
             .unwrap();
         json!(found)
