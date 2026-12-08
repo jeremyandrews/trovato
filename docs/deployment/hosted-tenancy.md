@@ -161,8 +161,8 @@ What each cache, Redis key family, plugin storage call and job is:
 | Group grants cache (Redis `group:grants:...`) | per blog on a blog (`group:grants:blog:{blog}:...`), today's keys on the network; the user epoch stays per user and is replaced by a change on any blog (part 7) |
 
 Still shared between blogs until later parts land: plugin timers, the cron
-cycle itself, imports and the CLI (which write to the default blog);
-blog roles; and the admin screen
+cycle itself, imports and the CLI (which write to the default blog); and
+the admin screen
 for blog creation (the CLI is the only way to create a blog today). Do not point real traffic from several
 owners at one install in `host` mode until those parts land, even though
 resolution itself refuses an unrecognised host cleanly.
@@ -285,7 +285,9 @@ that belong to one blog. Every blog starts with three:
 - `owner`: everything on the blog's content (create, edit and delete any
   item, publish, revisions, moderation transitions), its categories,
   comments, redirects and groups, `bypass group access` on the blog, and adding and removing its members. `trovato blog create --owner`
-  makes the owner a member holding it.
+  makes the owner a member holding it. Blogs created before this release
+  get the three roles when the release migrates, and their owners hold
+  `owner`.
 - `author`: create content, edit and delete their own, publish it, and
   comment.
 - `moderator`: moderate comments.
@@ -325,6 +327,7 @@ A disabled blog still resolves (it is not a `404`), but answers `503` "not
 available" on every path to everyone except its own members, who sign in on
 the blog's own host (the sign in routes, by password, passkey or an
 external provider, and sign out stay reachable, exactly those routes) and read its
-content as before. Its feeds, sitemap, search and API answer `503` too. The
+content as before; a member whose account is blocked is refused like
+anyone else. Its feeds, sitemap, search and API answer `503` too. The
 change reaches every server within a poll, with no restart. Enabling the
 blog restores everything.

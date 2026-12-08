@@ -465,8 +465,10 @@ with roles and assignments optionally scoped to a blog:
   part 8) or on one blog (`user_tenant_role (user_id, tenant_id, role_id)`,
   which needs the user's `user_tenant` membership and goes with it). A blog
   role is assigned on its own blog only and never network wide; two triggers
-  refuse either, whatever writes the row. A network role may be assigned on
-  one blog only too. Keeping blog assignments out of `user_roles` (rather
+  refuse either, whatever writes the row, and only a blog's own roles are
+  assigned on it (a network role is the network's, assigned network wide).
+  Blogs created before part 8 get the seeded roles from the migration, and
+  their members, each the blog's creator, hold `owner`. Keeping blog assignments out of `user_roles` (rather
   than widening its key with a nullable `tenant_id`) means every path that
   is not on a blog, a single site above all, reads exactly the statements it
   always did, and the previous release never sees a blog assignment.

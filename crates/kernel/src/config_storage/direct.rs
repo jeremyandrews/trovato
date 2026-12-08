@@ -1284,6 +1284,21 @@ impl DirectConfigStorage {
     /// arrives under the id its file names.
     async fn save_role(&self, role: &crate::models::Role) -> Result<()> {
         let mut tx = self.pool.begin().await?;
+        // A blog's own role is the blog's, never a config entity: an import
+        // naming its id is refused before anything is written, or the rekey
+        // below would move a network role's grants onto the blog's role.
+        let blog: Option<Option<Uuid>> =
+            sqlx::query_scalar("SELECT tenant_id FROM roles WHERE id = $1 FOR UPDATE")
+                .bind(role.id)
+                .fetch_optional(&mut *tx)
+                .await
+                .context("failed to look up the role by id")?;
+        if let Some(Some(_)) = blog {
+            anyhow::bail!(
+                "role {} is a blog's own role and is not imported as a network role",
+                role.id
+            );
+        }
         let old: Option<Uuid> = sqlx::query_scalar(
             "SELECT id FROM roles WHERE name = $1 AND id <> $2 AND tenant_id IS NULL",
         )

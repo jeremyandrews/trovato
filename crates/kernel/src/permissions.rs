@@ -130,6 +130,7 @@ impl PermissionService {
             return Ok(cached);
         }
 
+        let on_blog = self.blog_assignments(user_id, anonymous).await?;
         let mut permissions = self.load_permissions(user_id, anonymous).await?;
         let network_roles = if anonymous {
             vec![well_known::ANONYMOUS_ROLE_NAME.to_string()]
@@ -143,13 +144,8 @@ impl PermissionService {
             names
         };
         let network_roles = Arc::new(network_roles);
-        // On a blog (a `host` mode request, never the network host's default
-        // tenant, which holds no assignments), add what the user is assigned
-        // there. Outside a blog nothing more is read, so a single site's
-        // load is exactly the statements it always ran.
-        let roles = match key.0 {
-            Some(blog) if !anonymous && blog != DEFAULT_TENANT_ID => {
-                let on_blog = Role::blog_assignments(&self.inner.pool, user_id, blog).await?;
+        let roles = match on_blog {
+            Some(on_blog) => {
                 permissions.extend(on_blog.permissions);
                 let mut names = network_roles.to_vec();
                 for role in on_blog.roles {
@@ -159,7 +155,7 @@ impl PermissionService {
                 }
                 Arc::new(names)
             }
-            _ => Arc::clone(&network_roles),
+            None => Arc::clone(&network_roles),
         };
         let access = UserAccess {
             permissions,
@@ -177,8 +173,34 @@ impl PermissionService {
     /// [`UserContext`](crate::tap::UserContext) for an administrator pass the
     /// set to [`UserContext::administrator`](crate::tap::UserContext::administrator),
     /// which carries the column rather than adding anything to the set.
+    ///
+    /// On a blog the set includes what the user is assigned there, exactly as
+    /// the cached [`user_permissions`](Self::user_permissions) does.
     pub async fn load_user_permissions(&self, user: &User) -> Result<HashSet<String>> {
-        self.load_permissions(user.id, user.is_anonymous()).await
+        let anonymous = user.is_anonymous();
+        let on_blog = self.blog_assignments(user.id, anonymous).await?;
+        let mut permissions = self.load_permissions(user.id, anonymous).await?;
+        if let Some(on_blog) = on_blog {
+            permissions.extend(on_blog.permissions);
+        }
+        Ok(permissions)
+    }
+
+    /// What the user is assigned on the request's blog, or `None` outside a
+    /// blog (a single site, the network host's default tenant, which holds no
+    /// assignments) and for an anonymous visitor: then nothing is read, so a
+    /// single site's load is exactly the statements it always ran.
+    async fn blog_assignments(
+        &self,
+        user_id: Uuid,
+        anonymous: bool,
+    ) -> Result<Option<crate::models::role::BlogAssignments>> {
+        match crate::tenant_scope::tenant() {
+            Some(blog) if !anonymous && blog != DEFAULT_TENANT_ID => Ok(Some(
+                Role::blog_assignments(&self.inner.pool, user_id, blog).await?,
+            )),
+            _ => Ok(None),
+        }
     }
 
     /// The permission set behind [`load_user_permissions`](Self::load_user_permissions),

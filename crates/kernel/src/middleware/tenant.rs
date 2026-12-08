@@ -315,9 +315,9 @@ pub async fn resolve_tenant(
 /// layer that already answers a site wide 503: inside the session layer (the
 /// gate reads the member from the session) and outside every handler, so no
 /// route of a disabled blog answers anyone else, and a request costs no
-/// layer of its own. Reads the in-memory directory only: no query per
-/// request, and for an enabled blog or outside `host` mode nothing beyond
-/// the scope. The sign in and sign out routes (exactly those) and the
+/// layer of its own. For an enabled blog, or outside `host` mode, it reads
+/// nothing beyond the scope and the in-memory directory; only on a disabled
+/// blog does it load the session's account, to refuse a blocked one. The sign in and sign out routes (exactly those) and the
 /// static files stay reachable, or a member could never sign in on the
 /// blog's own host, where the session cookie lives.
 pub async fn refuse_on_disabled_blog(
@@ -332,11 +332,12 @@ pub async fn refuse_on_disabled_blog(
     if is_sign_in_route(path) || path.starts_with("/static/") {
         return None;
     }
-    let user = session
-        .get::<uuid::Uuid>(crate::routes::auth::SESSION_USER_ID)
+    // The signed in account as every handler sees it: a blocked or deleted
+    // account is no one, so a member blocked since signing in is refused
+    // like a visitor. Read only on a disabled blog.
+    let user = crate::routes::helpers::session_user(state, session)
         .await
-        .ok()
-        .flatten();
+        .map(|user| user.id);
     if state.tenant_domains().admits(scope.tenant, user) {
         return None;
     }

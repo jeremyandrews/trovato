@@ -160,17 +160,24 @@ pub async fn create_role_in(
 ) -> Result<Uuid> {
     validate_role_name(name)?;
     refuse_network_only(permissions)?;
-    let id: Uuid = sqlx::query_scalar(
+    // An existing row of the storage name is this blog's role only when it
+    // belongs to this blog: a network role that happens to hold the name is
+    // never updated, so it can never be given the blog role's permissions.
+    let id: Option<Uuid> = sqlx::query_scalar(
         "INSERT INTO roles (id, name, tenant_id, local_name) VALUES ($1, $2, $3, $4) \
-         ON CONFLICT (name) DO UPDATE SET name = EXCLUDED.name RETURNING id",
+         ON CONFLICT (name) DO UPDATE SET name = EXCLUDED.name \
+         WHERE roles.tenant_id = EXCLUDED.tenant_id RETURNING id",
     )
     .bind(Uuid::now_v7())
     .bind(storage_name(tenant, name))
     .bind(tenant)
     .bind(name)
-    .fetch_one(&mut *conn)
+    .fetch_optional(&mut *conn)
     .await
     .context("failed to create the blog role")?;
+    let id = id.with_context(|| {
+        format!("the role name {name:?} is taken by a network role on this install")
+    })?;
     for permission in permissions {
         crate::models::Role::add_permission(&mut *conn, id, permission).await?;
     }
@@ -220,38 +227,38 @@ pub async fn add_role(
     Ok(id)
 }
 
-/// The id of the blog's role named `name`: the blog's own, or a network
-/// role of that name (assigned on this blog only). `None` when neither
-/// exists.
+/// The id of the blog's own role named `name`, `None` when it has none. A
+/// network role is never assigned on a blog: it is the network's, assigned
+/// network wide.
 async fn role_on_blog(pool: &PgPool, tenant: Uuid, name: &str) -> Result<Option<Uuid>> {
-    sqlx::query_scalar(
-        "SELECT id FROM roles \
-         WHERE (tenant_id = $1 AND local_name = $2) OR (tenant_id IS NULL AND name = $2) \
-         ORDER BY tenant_id NULLS LAST LIMIT 1",
-    )
-    .bind(tenant)
-    .bind(name)
-    .fetch_optional(pool)
-    .await
-    .context("failed to find the role")
+    sqlx::query_scalar("SELECT id FROM roles WHERE tenant_id = $1 AND local_name = $2")
+        .bind(tenant)
+        .bind(name)
+        .fetch_optional(pool)
+        .await
+        .context("failed to find the role")
 }
 
 /// Add the account named `username_or_email` (its exact username or email
 /// address, either case) to the blog `machine_name` as a member holding
-/// `roles` there, each one of the blog's roles.
+/// `roles` there: one or more of the blog's own roles.
 ///
 /// The answer says nothing about whether such an account exists: an unknown
-/// name and a known one both return `Ok(())`, and both run the same
-/// statements (each resolves the account inside the statement that writes,
-/// which writes nothing for an unknown name), so neither the answer nor its
-/// timing tells one from the other. An unknown role or blog is an error,
-/// before any account is looked at. The anonymous account is never a member.
+/// name and a known one both return `Ok(())`, and both run the same three
+/// statements (the account is resolved once, and each write is conditional
+/// on it, writing nothing for an unknown name), so neither the answer nor
+/// its timing tells one from the other. An empty role list, an unknown role
+/// or an unknown blog is an error, before any account is looked at. The
+/// anonymous account is never a member.
 pub async fn add_member(
     pool: &PgPool,
     machine_name: &str,
     username_or_email: &str,
     roles: &[&str],
 ) -> Result<()> {
+    if roles.is_empty() {
+        bail!("a member holds at least one of the blog's roles");
+    }
     let tenant = find_blog(pool, machine_name).await?;
     let mut role_ids = Vec::with_capacity(roles.len());
     for role in roles {
@@ -261,35 +268,35 @@ pub async fn add_member(
                 .with_context(|| format!("no role {role:?} on blog {machine_name}"))?,
         );
     }
-    // Both statements resolve one account at most inside themselves (the
-    // exact username first, then the address), so an unknown name runs the
-    // same two statements and writes nothing.
     let mut tx = pool.begin().await?;
-    sqlx::query(
-        "INSERT INTO user_tenant (user_id, tenant_id, is_active, created) \
-         SELECT account.id, $2, TRUE, EXTRACT(EPOCH FROM NOW())::BIGINT FROM \
-           (SELECT id FROM users \
-            WHERE id <> '00000000-0000-0000-0000-000000000000' \
-              AND (LOWER(name) = LOWER($1) OR (TRIM($1) <> '' AND LOWER(mail) = LOWER($1))) \
-            ORDER BY (LOWER(name) = LOWER($1)) DESC LIMIT 1) account \
-         ON CONFLICT (user_id, tenant_id) DO UPDATE SET is_active = TRUE",
+    // One account at most: the exact username first, then the address. Both
+    // writes use this one id, so a rename meanwhile cannot split them.
+    let account: Option<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM users \
+         WHERE id <> '00000000-0000-0000-0000-000000000000' \
+           AND (LOWER(name) = LOWER($1) OR (TRIM($1) <> '' AND LOWER(mail) = LOWER($1))) \
+         ORDER BY (LOWER(name) = LOWER($1)) DESC LIMIT 1 FOR SHARE",
     )
     .bind(username_or_email)
+    .fetch_optional(&mut *tx)
+    .await
+    .context("failed to look up the account")?;
+    sqlx::query(
+        "INSERT INTO user_tenant (user_id, tenant_id, is_active, created) \
+         SELECT $1, $2, TRUE, EXTRACT(EPOCH FROM NOW())::BIGINT WHERE $1 IS NOT NULL \
+         ON CONFLICT (user_id, tenant_id) DO UPDATE SET is_active = TRUE",
+    )
+    .bind(account)
     .bind(tenant.id)
     .execute(&mut *tx)
     .await
     .context("failed to add the member")?;
     sqlx::query(
         "INSERT INTO user_tenant_role (user_id, tenant_id, role_id) \
-         SELECT account.id, $2, role_id FROM \
-           (SELECT id FROM users \
-            WHERE id <> '00000000-0000-0000-0000-000000000000' \
-              AND (LOWER(name) = LOWER($1) OR (TRIM($1) <> '' AND LOWER(mail) = LOWER($1))) \
-            ORDER BY (LOWER(name) = LOWER($1)) DESC LIMIT 1) account, \
-           UNNEST($3::uuid[]) role_id \
+         SELECT $1, $2, role_id FROM UNNEST($3::uuid[]) role_id WHERE $1 IS NOT NULL \
          ON CONFLICT DO NOTHING",
     )
-    .bind(username_or_email)
+    .bind(account)
     .bind(tenant.id)
     .bind(&role_ids)
     .execute(&mut *tx)
@@ -297,7 +304,10 @@ pub async fn add_member(
     .context("failed to assign the member's roles")?;
     tx.commit().await?;
     bump(CacheKind::Permissions);
-    bump(CacheKind::TenantDomains);
+    // The domain directory holds the members of disabled blogs only.
+    if !tenant.status {
+        bump(CacheKind::TenantDomains);
+    }
     Ok(())
 }
 
@@ -314,7 +324,9 @@ pub async fn remove_member(pool: &PgPool, machine_name: &str, user_id: Uuid) -> 
         .rows_affected()
         > 0;
     bump(CacheKind::Permissions);
-    bump(CacheKind::TenantDomains);
+    if !tenant.status {
+        bump(CacheKind::TenantDomains);
+    }
     Ok(removed)
 }
 
@@ -419,10 +431,41 @@ mod tests {
             "administer users",
             "administer themes",
             "use stages",
+            "use ai",
         ] {
             assert!(refuse_network_only(&[p]).is_err(), "{p} was accepted");
         }
         assert!(refuse_network_only(&["edit any content", "use filtered_html"]).is_ok());
+    }
+
+    /// Blogs that existed before blog roles get them from the migration,
+    /// which lists the seeded roles in SQL: the two lists must agree, or an
+    /// existing blog's owner holds something other than a new blog's owner.
+    #[test]
+    fn the_migration_seeds_existing_blogs_with_the_same_roles() {
+        let migration = include_str!("../../migrations/20261231000500_blog_roles.sql");
+        let seeded: std::collections::BTreeSet<(String, String)> = migration
+            .lines()
+            .filter_map(|line| {
+                let row = line.trim().strip_prefix("('")?;
+                let row = row.trim_end_matches([',', ';']).strip_suffix("')")?;
+                let (role, permission) = row.split_once("', '")?;
+                Some((role.to_string(), permission.to_string()))
+            })
+            .collect();
+        let expected: std::collections::BTreeSet<(String, String)> = SEEDED_ROLES
+            .iter()
+            .flat_map(|(role, permissions)| {
+                permissions
+                    .iter()
+                    .map(|p| ((*role).to_string(), (*p).to_string()))
+            })
+            .collect();
+        assert_eq!(seeded, expected);
+        assert!(
+            migration.contains(&DEFAULT_TENANT_ID.to_string()),
+            "the migration must skip the default tenant"
+        );
     }
 
     #[test]

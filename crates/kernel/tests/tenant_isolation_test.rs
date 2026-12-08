@@ -7048,6 +7048,179 @@ fn a_blogs_own_role_is_its_own_and_never_a_network_role() {
     });
 }
 
+/// A blog assigns its own roles and nothing else, and nothing that writes
+/// network roles can reach one of a blog's: a network role is never
+/// assigned on a blog (by the service or by a raw row), a member holds at
+/// least one role, a blog role never takes over a network role holding its
+/// storage name, a config import naming a blog role's id is refused before
+/// it moves anything, `use ai` (which a text format named `ai` would share)
+/// is never a blog permission, and the uncached permission loader reads the
+/// same blog assignments as the cached one.
+#[test]
+fn a_blog_assigns_only_its_own_roles_and_keeps_the_networks() {
+    run_test(async {
+        use trovato_kernel::config_storage::ConfigEntity;
+        use trovato_kernel::models::Role;
+
+        let app = host_app();
+        let _turn = CACHE_TURN.read().await;
+        let (admin, _) = admin_on(app, NETWORK_HOST).await;
+        let writer = account(app, "nwriter").await;
+        let (_host_a, tenant_a) = seed_blog(app, "bg4i-na", admin).await;
+        let machine_a = machine_name_of(app, tenant_a).await;
+        member_of(app, tenant_a, &writer, &[blog_roles::AUTHOR]).await;
+
+        // Two network roles: one named like a network role, one holding the
+        // storage name A's `editor` would take.
+        let suffix = &Uuid::now_v7().simple().to_string()[20..];
+        let network = Role::create(&app.db, &format!("bg4i_net_{suffix}"))
+            .await
+            .expect("a network role");
+        let squatter = Role::create(&app.db, &format!("editor@{tenant_a}"))
+            .await
+            .expect("a network role holding A's storage name");
+        Role::add_permission(&app.db, network.id, "access content")
+            .await
+            .expect("grant the network role");
+        for id in [network.id, squatter.id] {
+            let db = app.db.clone();
+            defer_cleanup(move || async move {
+                let _ = sqlx::query("DELETE FROM roles WHERE id = $1")
+                    .bind(id)
+                    .execute(&db)
+                    .await;
+            });
+        }
+
+        let mut failures = Vec::new();
+        // A network role is never assigned on a blog.
+        if blog_roles::add_member(&app.db, &machine_a, &writer.name, &[&network.name])
+            .await
+            .is_ok()
+        {
+            failures.push("a network role was assigned on A by name".to_string());
+        }
+        if sqlx::query(
+            "INSERT INTO user_tenant_role (user_id, tenant_id, role_id) VALUES ($1, $2, $3)",
+        )
+        .bind(writer.id)
+        .bind(tenant_a)
+        .bind(network.id)
+        .execute(&app.db)
+        .await
+        .is_ok()
+        {
+            failures.push("a raw row assigned a network role on A".into());
+        }
+        if blog_roles::add_member(&app.db, &machine_a, &writer.name, &[])
+            .await
+            .is_ok()
+        {
+            failures.push("a member was added holding no role".into());
+        }
+
+        // A blog role never takes over the network role holding its name.
+        if blog_roles::add_role(&app.db, &machine_a, "editor", &["edit any content"])
+            .await
+            .is_ok()
+        {
+            failures.push("A's editor was created over a network role".into());
+        }
+        let squatter_grants = Role::get_permissions(&app.db, squatter.id)
+            .await
+            .expect("the network role's grants");
+        if !squatter_grants.is_empty() {
+            failures.push(format!("the network role gained {squatter_grants:?}"));
+        }
+        let squatter_tenant: Option<Uuid> =
+            sqlx::query_scalar("SELECT tenant_id FROM roles WHERE id = $1")
+                .bind(squatter.id)
+                .fetch_one(&app.db)
+                .await
+                .expect("the network role");
+        if squatter_tenant.is_some() {
+            failures.push("the network role became A's".into());
+        }
+
+        // `use ai` is never a blog permission.
+        if blog_roles::add_role(&app.db, &machine_a, blog_roles::AUTHOR, &["use ai"])
+            .await
+            .is_ok()
+        {
+            failures.push("a blog role was granted use ai".into());
+        }
+
+        // A config import naming a blog role's id moves nothing onto it.
+        let author_id: Uuid =
+            sqlx::query_scalar("SELECT id FROM roles WHERE tenant_id = $1 AND local_name = $2")
+                .bind(tenant_a)
+                .bind(blog_roles::AUTHOR)
+                .fetch_one(&app.db)
+                .await
+                .expect("A's author role");
+        let author_before = Role::get_permissions(&app.db, author_id)
+            .await
+            .expect("A's author grants");
+        let mut imported: Role = sqlx::query_as("SELECT * FROM roles WHERE id = $1")
+            .bind(author_id)
+            .fetch_one(&app.db)
+            .await
+            .expect("A's author row");
+        imported.name.clone_from(&network.name);
+        if app
+            .state
+            .config_storage()
+            .save(&ConfigEntity::Role(imported))
+            .await
+            .is_ok()
+        {
+            failures.push("a config import saved over A's author role".into());
+        }
+        let author_after = Role::get_permissions(&app.db, author_id)
+            .await
+            .expect("A's author grants");
+        if author_after != author_before {
+            failures.push(format!(
+                "A's author grants changed: {author_before:?} to {author_after:?}"
+            ));
+        }
+        let network_grants = Role::get_permissions(&app.db, network.id)
+            .await
+            .expect("the network role's grants");
+        if network_grants != ["access content"] {
+            failures.push(format!(
+                "the network role lost its grants: {network_grants:?}"
+            ));
+        }
+
+        // The uncached loader reads what the cached one does, on A.
+        app.state.permissions().invalidate_all();
+        let (cached, uncached) = tenant_scope::scope(scope_of(tenant_a), async {
+            let cached = app
+                .state
+                .permissions()
+                .user_permissions(&writer)
+                .await
+                .expect("cached permissions");
+            let uncached = app
+                .state
+                .permissions()
+                .load_user_permissions(&writer)
+                .await
+                .expect("uncached permissions");
+            (cached, uncached)
+        })
+        .await;
+        if !uncached.contains("create content") || cached != uncached {
+            failures.push(format!(
+                "the loaders disagree on A: cached {cached:?}, uncached {uncached:?}"
+            ));
+        }
+
+        assert!(failures.is_empty(), "{failures:#?}");
+    });
+}
+
 /// A group type on A whose insider role maps to the site role `author`
 /// admits A's authors (an author of A, read on A) and not B's (an author of
 /// B, read on A, a member of the same group); A's owner bypasses group rules
@@ -7265,9 +7438,24 @@ fn membership_never_reveals_the_networks_accounts() {
     });
 }
 
+/// Wait until this server's domain directory holds `tenant` as `disabled`
+/// (or not), which the generation bump of `blog_roles::set_enabled` brings
+/// within a poll.
+async fn wait_for_disabled(app: &TestApp, tenant: Uuid, disabled: bool) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while app.state.tenant_domains().is_disabled(tenant) != disabled {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{tenant} never became disabled = {disabled}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+}
+
 /// A disabled blog answers 503 "not available" (never 410) to anonymous
 /// visitors on every path and to signed in non members, while its own
-/// owner signs in and reads its content; other blogs and the network host
+/// owner signs in and reads its content, until their account is blocked;
+/// other blogs and the network host
 /// are untouched; enabling it again restores everything, with no restart.
 #[test]
 fn a_disabled_blog_answers_503_to_all_but_its_members() {
@@ -7298,11 +7486,9 @@ fn a_disabled_blog_answers_503_to_all_but_its_members() {
                 .await
                 .expect("disable B")
         );
-        app.state
-            .tenant_domains()
-            .reload_from_db(&app.db)
-            .await
-            .expect("reload the domain map");
+        // The service's generation bump reaches this server, as it reaches
+        // every other one: no reload by hand.
+        wait_for_disabled(app, tenant_b, true).await;
 
         let paths = [
             "/".to_string(),
@@ -7377,17 +7563,34 @@ fn a_disabled_blog_answers_503_to_all_but_its_members() {
             failures.push("the network host answered 503".into());
         }
 
+        // A member blocked since signing in is no one: refused like anyone,
+        // on the session they already hold.
+        sqlx::query("UPDATE users SET status = 0 WHERE id = $1")
+            .bind(owner.id)
+            .execute(&app.db)
+            .await
+            .expect("block B's owner");
+        app.state.users().invalidate(owner.id);
+        let (status, body) = send(
+            app,
+            &host_b,
+            &owner_cookies,
+            Method::GET,
+            &format!("/item/{item_b}"),
+            None,
+        )
+        .await;
+        if status != StatusCode::SERVICE_UNAVAILABLE || body.contains("bg4i disabled B") {
+            failures.push(format!("B's blocked owner read B's item: {status}"));
+        }
+
         // Enabled again: everything is back for everyone.
         assert!(
             blog_roles::set_enabled(&app.db, &machine_b, true)
                 .await
                 .expect("enable B")
         );
-        app.state
-            .tenant_domains()
-            .reload_from_db(&app.db)
-            .await
-            .expect("reload the domain map");
+        wait_for_disabled(app, tenant_b, false).await;
         let (status, body) = send(
             app,
             &host_b,

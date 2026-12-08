@@ -241,8 +241,8 @@ that blog: they grant their permissions on that blog only, and a group
 type maps to them by name there.
 
 - `member add` makes the account with that exact username or email a member
-  of the blog holding each `--role` (one of the blog's own, or a network role
-  assigned on this blog only). It prints the same line whether or not such
+  of the blog holding each `--role` (at least one, each one of the blog's
+  own roles). It prints the same line whether or not such
   an account exists, so it never tells anyone which accounts the network
   has. An unknown role or blog is an error.
 - `member list` prints each active member's username, email and roles on

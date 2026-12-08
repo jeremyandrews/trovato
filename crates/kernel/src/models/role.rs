@@ -250,7 +250,9 @@ pub const NETWORK_ONLY_PERMISSIONS: &[&str] = &[
 /// format the network adds later) is network only.
 pub const BLOG_USABLE_FORMAT_PERMISSIONS: &[&str] = &[
     "use filtered_html",
-    "use ai",
+    // Not `use ai`: a text format may be named `ai`, and its permission would
+    // be the same string. Every name below has a space, which no format's
+    // machine name has.
     "use ai chat",
     "use ai assistant",
     "use ai embeddings",
@@ -274,8 +276,7 @@ pub fn is_network_only(permission: &str) -> bool {
 /// and the permissions they grant, network only permissions already removed.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BlogAssignments {
-    /// The roles' names on the blog: a blog role's own name, a network role's
-    /// name.
+    /// The names of the blog's own roles the user holds there (`local_name`).
     pub roles: Vec<String>,
     /// What the roles grant on the blog, never a network only permission.
     pub permissions: Vec<String>,
@@ -658,9 +659,10 @@ impl Role {
     }
 
     /// A user's assignments on `tenant` (`user_tenant_role`), one query: the
-    /// roles assigned there to an active member, and what they grant there.
-    /// A role of another blog is never read, whatever the row says, and a
-    /// network only permission ([`is_network_only`]) is dropped.
+    /// blog's own roles assigned there to an active member, and what they
+    /// grant there. A role that is not the blog's own is never read, whatever
+    /// the row says, and a network only permission ([`is_network_only`]) is
+    /// dropped.
     pub async fn blog_assignments<'e, E: sqlx::PgExecutor<'e>>(
         pool: E,
         user_id: Uuid,
@@ -672,7 +674,7 @@ impl Role {
             FROM user_tenant_role utr
             JOIN user_tenant ut
               ON ut.user_id = utr.user_id AND ut.tenant_id = utr.tenant_id AND ut.is_active
-            JOIN roles r ON r.id = utr.role_id AND (r.tenant_id IS NULL OR r.tenant_id = utr.tenant_id)
+            JOIN roles r ON r.id = utr.role_id AND r.tenant_id = utr.tenant_id
             LEFT JOIN role_permissions rp ON rp.role_id = r.id
             WHERE utr.user_id = $1 AND utr.tenant_id = $2
             "#,
@@ -683,21 +685,20 @@ impl Role {
         .await
         .context("failed to get the user's roles on the blog")?;
 
-        let mut assignments = BlogAssignments::default();
+        let mut roles = std::collections::BTreeSet::new();
+        let mut permissions = std::collections::BTreeSet::new();
         for (role, permission) in rows {
-            if !assignments.roles.contains(&role) {
-                assignments.roles.push(role);
-            }
+            roles.insert(role);
             if let Some(permission) = permission
                 && !is_network_only(&permission)
-                && !assignments.permissions.contains(&permission)
             {
-                assignments.permissions.push(permission);
+                permissions.insert(permission);
             }
         }
-        assignments.roles.sort();
-        assignments.permissions.sort();
-        Ok(assignments)
+        Ok(BlogAssignments {
+            roles: roles.into_iter().collect(),
+            permissions: permissions.into_iter().collect(),
+        })
     }
 
     /// Get all permissions for a user (aggregated from all their roles).
