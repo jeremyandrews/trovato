@@ -1005,6 +1005,12 @@ async fn serve_feed(
     // the document, so an alias write that changes it must change the ETag
     // and, through `home_path_changed`, `Last-Modified`.
     let (home_path, home_path_changed) = resolve_home_path(&state, config, &filled).await;
+    // The gather's own item type, for rows that do not carry theirs: what
+    // the `feed` lens is resolved for, and what its version is read for.
+    let item_type = state
+        .gather()
+        .get_query(&config.query_id)
+        .and_then(|query| query.definition.item_type);
     let validators = Validators::compute(
         config,
         format,
@@ -1015,7 +1021,8 @@ async fn serve_feed(
         &rows,
         &meta,
         &terms,
-    );
+    )
+    .with_lens_versions(&feed_lens_versions(item_type.as_deref(), &rows));
     let cache_headers = validators.headers(&cache_control);
     if validators.matches(&headers) {
         return (StatusCode::NOT_MODIFIED, cache_headers).into_response();
@@ -1025,10 +1032,6 @@ async fn serve_feed(
     // summary, the rest its content), with one batched load for the whole
     // document. The rows went through the field access filter in the gather
     // service, so a field this viewer may not see is in neither.
-    let item_type = state
-        .gather()
-        .get_query(&config.query_id)
-        .and_then(|query| query.definition.item_type);
     let texts = entry_texts(
         &state,
         &viewer,
@@ -1376,6 +1379,11 @@ async fn entry_texts(
     let mut options =
         crate::display::listing::Options::new(crate::display::lens::FEED, &language, &stages);
     options.templates = false;
+    // Without full content an entry is its summary alone: the fields after
+    // the first are never planned or formatted.
+    if !full_content {
+        options.first_entries = Some(1);
+    }
     crate::display::listing::render(state, viewer, rows, options)
         .await
         .rows
@@ -1385,6 +1393,26 @@ async fn entry_texts(
                 drawn.id?,
                 EntryText::from_lens(&drawn.tree.lens, full_content),
             ))
+        })
+        .collect()
+}
+
+/// The version of the `feed` lens each entry's type is drawn with, by type,
+/// in type order: the gather's own type, else each row's.
+fn feed_lens_versions(item_type: Option<&str>, rows: &[&serde_json::Value]) -> Vec<(String, i64)> {
+    let types: std::collections::BTreeSet<String> = match item_type {
+        Some(t) => std::iter::once(t.to_string()).collect(),
+        None => rows
+            .iter()
+            .filter_map(|row| row.get("type").and_then(|t| t.as_str()))
+            .map(str::to_string)
+            .collect(),
+    };
+    types
+        .into_iter()
+        .map(|t| {
+            let version = crate::display::store::stored_version(&t, crate::display::lens::FEED);
+            (t, version)
         })
         .collect()
 }
@@ -1489,6 +1517,27 @@ impl Validators {
         Validators {
             etag: format!("\"{hex}\""),
             last_modified: Some(newest),
+        }
+    }
+
+    /// These validators moved by the `feed` lens each entry type is drawn
+    /// with, `(item type, version)`: a stored lens's version is its change
+    /// time, so editing only the lens changes the `ETag` and, when it is the
+    /// newest change, `Last-Modified`. A generated lens is version 0 and
+    /// moves nothing but the hash.
+    fn with_lens_versions(self, versions: &[(String, i64)]) -> Self {
+        let mut hasher = Sha256::new();
+        hasher.update(self.etag.as_bytes());
+        let mut newest = self.last_modified;
+        for (item_type, version) in versions {
+            hasher.update(format!("\nlens:{item_type}={version}").as_bytes());
+            newest = newest.max(Some(*version));
+        }
+        let digest = hasher.finalize();
+        let hex: String = digest[..16].iter().map(|b| format!("{b:02x}")).collect();
+        Validators {
+            etag: format!("\"{hex}\""),
+            last_modified: newest,
         }
     }
 
@@ -2470,6 +2519,37 @@ mod tests {
         assert_ne!(
             before.etag, no_name.etag,
             "an author gaining or losing a publishable name changes the document"
+        );
+    }
+
+    /// The `feed` lens decides each entry's text, so editing only the lens
+    /// is a new document: a new `ETag`, and a `Last-Modified` no older than
+    /// the edit, while nothing else the hash covers moved.
+    #[test]
+    fn a_feed_lens_edit_changes_the_validators() {
+        let row = blog_row();
+        let rows = vec![&row];
+        let base = compute(
+            &config(),
+            FeedFormat::Rss,
+            "https://e",
+            "/rss/q.xml",
+            "/blog",
+            None,
+            &rows,
+            &meta(Some("jeremy"), 10),
+        );
+        let generated = base.clone().with_lens_versions(&[("blog".into(), 0)]);
+        let edited = base
+            .clone()
+            .with_lens_versions(&[("blog".into(), 4_102_444_800)]);
+        let edited_again = base.with_lens_versions(&[("blog".into(), 4_102_444_801)]);
+        assert_ne!(generated.etag, edited.etag);
+        assert_ne!(edited.etag, edited_again.etag);
+        assert_eq!(edited.last_modified, Some(4_102_444_800));
+        assert_eq!(
+            generated.last_modified,
+            generated.clone().with_lens_versions(&[]).last_modified
         );
     }
 

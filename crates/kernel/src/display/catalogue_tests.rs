@@ -211,6 +211,14 @@ fn cases() -> Vec<Case> {
             .html(&["The harbour at..."])
             .absent(&["<strong>", "Second"]),
         // Numbers.
+        // An integer beyond a float's 53 bits keeps every digit.
+        case(
+            "number",
+            FieldType::Integer,
+            json!(9_007_199_254_740_993_u64),
+        )
+        .plan(&["9,007,199,254,740,993"])
+        .html(&["9,007,199,254,740,993"]),
         case("number", FieldType::Float, json!(1234567.891))
             .settings(json!({ "scale": 2, "prefix": "~", "suffix": " kg" }))
             .plan(&["~1,234,567.89 kg"])
@@ -810,5 +818,145 @@ fn the_summary_shows_without_its_body_and_a_carousel_asks_for_its_lightbox() {
     assert!(
         behaviours.contains("lightbox") && behaviours.contains("carousel"),
         "{behaviours}"
+    );
+}
+
+/// Planning reads the registry's lens names only for a look with a lens
+/// setting, not once per field drawn.
+#[test]
+fn planning_reads_the_lens_names_only_for_a_lens_setting() {
+    let definitions = vec![
+        FieldDefinition::new("field_body", FieldType::TextLong).label("Body"),
+        FieldDefinition::new("field_summary", text()).label("Summary"),
+        FieldDefinition::new("field_when", FieldType::Date).label("When"),
+    ];
+    let item = ItemData {
+        id: Some(uuid(ITEM)),
+        item_type: "t".into(),
+        title: "Visible".into(),
+        fields: json!({
+            "field_body": long("<p>The body</p>"),
+            "field_summary": "The summary",
+            "field_when": 1_894_708_800,
+        }),
+        definitions: definitions.clone(),
+        meta: ItemMeta::default(),
+    };
+    let support = support();
+    let context = Context::default();
+    let visibility = plan::FieldVisibility::allow(["field_body", "field_summary", "field_when"]);
+    let before = super::store::NAME_READS.with(std::cell::Cell::get);
+    for name in lens::KERNEL_LENSES {
+        let lens = ResolvedLens::generated(name, &definitions);
+        plan::plan_display(&DisplayInput {
+            item: &item,
+            lens: &lens,
+            visibility: &visibility,
+            locale: "en",
+            support: &support,
+            context: &context,
+            path: TraversalPath::starting_at(item.id),
+        });
+    }
+    assert_eq!(super::store::NAME_READS.with(std::cell::Cell::get), before);
+}
+
+/// A row whose lens template is missing, or fails, is drawn bare: its
+/// fields in the lens's article, never left out of the list.
+#[test]
+fn a_row_without_a_working_template_is_drawn_bare() {
+    let theme = engine();
+    let definitions = vec![FieldDefinition::new("field_summary", text()).label("Summary")];
+    let item = ItemData {
+        id: Some(uuid(ITEM)),
+        item_type: "t".into(),
+        title: "Visible".into(),
+        fields: json!({ "field_summary": "The summary" }),
+        definitions: definitions.clone(),
+        meta: ItemMeta::default(),
+    };
+    let lens = ResolvedLens::generated(lens::SUMMARY, &definitions);
+    let support = support();
+    let context = Context::default();
+    let mut tree = plan::plan_display(&DisplayInput {
+        item: &item,
+        lens: &lens,
+        visibility: &plan::FieldVisibility::allow(["field_summary"]),
+        locale: "en",
+        support: &support,
+        context: &context,
+        path: TraversalPath::starting_at(item.id),
+    });
+    draw::draw(&mut tree, &theme);
+
+    let missing = super::listing::render_row(&tera::Tera::default(), &tree, &item);
+    let mut failing = tera::Tera::default();
+    // Parses, then fails to render: the variable is undefined.
+    failing
+        .add_raw_template("lens/summary.html", "{{ missing.value }}")
+        .unwrap();
+    let failed = super::listing::render_row(&failing, &tree, &item);
+    for html in [missing, failed] {
+        assert!(
+            html.starts_with("<article class=\"lens lens--summary lens--summary--t\">"),
+            "{html}"
+        );
+        assert!(
+            html.contains("The summary") && html.contains("Visible"),
+            "{html}"
+        );
+    }
+}
+
+/// An image look naming a style draws the style's derivative only when
+/// the image styles plugin serves derivatives; without it, the original.
+#[test]
+fn an_image_style_is_drawn_only_when_something_serves_it() {
+    let theme = engine();
+    let definitions = vec![FieldDefinition::new("field_image", FieldType::File).label("Image")];
+    let item = ItemData {
+        id: Some(uuid(ITEM)),
+        item_type: "t".into(),
+        title: "Visible".into(),
+        fields: json!({ "field_image": IMAGE }),
+        definitions: definitions.clone(),
+        meta: ItemMeta::default(),
+    };
+    let config: LensConfig = serde_json::from_value(json!({
+        "fields": [{ "field": "field_image", "look": "image", "settings": { "image_style": "thumbnail" } }]
+    }))
+    .unwrap();
+    let lens = ResolvedLens {
+        lens: lens::FULL.into(),
+        config,
+        generated: false,
+        version: 1,
+    };
+    let context = Context::default();
+    let drawn = |image_styles: bool| {
+        let mut support = support();
+        support.image_styles = image_styles;
+        if let Some(file) = support.files.get_mut(&uuid(IMAGE)) {
+            file["path"] = json!("2026/12/harbour.jpg");
+        }
+        let mut tree = plan::plan_display(&DisplayInput {
+            item: &item,
+            lens: &lens,
+            visibility: &plan::FieldVisibility::allow(["field_image"]),
+            locale: "en",
+            support: &support,
+            context: &context,
+            path: TraversalPath::starting_at(item.id),
+        });
+        draw::draw(&mut tree, &theme);
+        tree.lens.html().replace("&#x2F;", "/")
+    };
+    let without = drawn(false);
+    assert!(without.contains("src=\"/files/harbour.jpg\""), "{without}");
+    assert!(!without.contains("/files/styles/"), "{without}");
+    let with = drawn(true);
+    assert!(
+        with.contains("src=\"/files/styles/thumbnail/2026/12/harbour.jpg\""),
+        "{with}"
     );
 }

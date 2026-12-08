@@ -1402,3 +1402,108 @@ fn a_lens_listing_costs_the_same_at_5_and_20_rows() {
         }
     });
 }
+
+/// The stock front page draws its promoted items through a lens at one cost
+/// whatever their number: 5 promoted items and the full page of 10 run the
+/// same statements, the same number of times. Its promoted selection, author
+/// bylines and addresses are each one batch. The site's front page is set
+/// back, and the posts demoted, when the test ends.
+#[test]
+fn the_promoted_front_page_costs_the_same_at_5_and_10_items() {
+    use trovato_kernel::models::SiteConfig;
+    run_test(async {
+        let site = shared_site();
+        let app = &site.app;
+        let alone = site.alone().await;
+        let configured = SiteConfig::front_page(&app.db)
+            .await
+            .expect("read the front page")
+            .unwrap_or_default();
+        let posts: Vec<uuid::Uuid> = sqlx::query_scalar(
+            "SELECT id FROM item WHERE type = 'blog' AND status = 1 AND promote = 0 \
+             ORDER BY created DESC LIMIT 15",
+        )
+        .fetch_all(&app.db)
+        .await
+        .expect("the posts");
+        assert_eq!(posts.len(), 15, "the generated site has the posts");
+        {
+            let pool = app.db.clone();
+            let state = app.state.clone();
+            let posts = posts.clone();
+            let configured = configured.clone();
+            common::defer_cleanup(move || async move {
+                let _ = sqlx::query("UPDATE item SET promote = 0 WHERE id = ANY($1)")
+                    .bind(&posts)
+                    .execute(&pool)
+                    .await;
+                let _ = SiteConfig::set_front_page(&pool, &configured).await;
+                state.front_page().clear();
+            });
+        }
+        SiteConfig::set_front_page(&app.db, "")
+            .await
+            .expect("serve the stock front page");
+        app.state.front_page().clear();
+
+        let promote = |ids: &[uuid::Uuid]| {
+            sqlx::query("UPDATE item SET promote = 1 WHERE id = ANY($1)")
+                .bind(ids.to_vec())
+                .execute(&app.db)
+        };
+        let mut visits = Vec::new();
+        promote(&posts[..5]).await.expect("promote 5");
+        for caches in BOTH {
+            visits.push(
+                alone
+                    .visit("promoted_front_5", Visitor::Anonymous, caches, "/")
+                    .await,
+            );
+        }
+        // More promoted than the page lists: it draws its 10.
+        promote(&posts[5..]).await.expect("promote 10 more");
+        for caches in BOTH {
+            visits.push(
+                alone
+                    .visit("promoted_front_10", Visitor::Anonymous, caches, "/")
+                    .await,
+            );
+        }
+
+        sqlx::query("UPDATE item SET promote = 0 WHERE id = ANY($1)")
+            .bind(&posts)
+            .execute(&app.db)
+            .await
+            .expect("demote the posts");
+        SiteConfig::set_front_page(&app.db, &configured)
+            .await
+            .expect("restore the front page");
+        app.state.front_page().clear();
+        drop(alone);
+
+        for (i, visit) in visits.iter().enumerate() {
+            let want = if i < 2 { 5 } else { 10 };
+            assert_eq!(
+                visit
+                    .body
+                    .matches("<article class=\"lens lens--summary")
+                    .count(),
+                want,
+                "{}: {}",
+                visit.key,
+                visit.body
+            );
+            check(visit);
+        }
+        for (five, ten) in [(0, 2), (1, 3)] {
+            let (a, b) = (&visits[five].counts, &visits[ten].counts);
+            assert_eq!(
+                a.statements, b.statements,
+                "{} and {} run different statements",
+                visits[five].key, visits[ten].key
+            );
+            assert_eq!(a.queries, b.queries, "{}", visits[ten].key);
+            assert_eq!(a.plugin_calls, b.plugin_calls, "{}", visits[ten].key);
+        }
+    });
+}

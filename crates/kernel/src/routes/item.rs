@@ -581,6 +581,8 @@ async fn view_item(
             lens: crate::display::lens::FULL,
             language: &active_language,
             stage: Some(item.stage_id),
+            created: Some(item.created),
+            changed: Some(item.changed),
         },
         &page,
     )
@@ -2452,6 +2454,8 @@ async fn preview_revision(
             lens: crate::display::lens::FULL,
             language: &item.language,
             stage: None,
+            created: Some(item.created),
+            changed: Some(revision.created),
         },
     )
     .await;
@@ -2553,6 +2557,8 @@ async fn latest_version(
             lens: crate::display::lens::FULL,
             language: &item.language,
             stage: None,
+            created: Some(item.created),
+            changed: Some(revision.created),
         },
     )
     .await;

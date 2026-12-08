@@ -9,6 +9,9 @@ for (const link of document.querySelectorAll('[data-behaviour="load_more"]')) {
   link.addEventListener("click", async (event) => {
     if (new URL(link.href, document.baseURI).origin !== window.location.origin) return;
     event.preventDefault();
+    // One page at a time: a second activation while one loads does nothing,
+    // so no page is fetched or appended twice.
+    if (link.getAttribute("aria-disabled") === "true") return;
     link.setAttribute("aria-disabled", "true");
     try {
       const response = await fetch(link.href, { credentials: "same-origin" });

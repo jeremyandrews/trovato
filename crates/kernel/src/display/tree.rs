@@ -256,6 +256,57 @@ pub enum Prepared {
     Empty,
 }
 
+impl FieldNode {
+    /// What the field says as plain text, values joined with `, `, for a
+    /// reader that is not a page (the static search index): the text its
+    /// look draws, without the markup. Telephone numbers, files and other
+    /// items say nothing here.
+    pub fn plain_text(&self) -> String {
+        let text = crate::content::page_meta::plain_text;
+        let separator = self
+            .settings
+            .get("separator")
+            .and_then(Value::as_str)
+            .unwrap_or(" – ");
+        let parts: Vec<String> = match &self.values {
+            Prepared::Formatted { html } | Prepared::PageBuilder { html } => vec![text(html)],
+            Prepared::Plain { text: t } | Prepared::ListLabels { text: t } => vec![text(t)],
+            Prepared::Links { links } => links.iter().map(|l| text(&l.title)).collect(),
+            Prepared::Emails { addresses } => addresses.clone(),
+            Prepared::Values { values } => values
+                .iter()
+                .filter_map(|v| value_text(v, separator))
+                .collect(),
+            _ => Vec::new(),
+        };
+        parts
+            .into_iter()
+            .map(|p| p.trim().to_string())
+            .filter(|p| !p.is_empty())
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+}
+
+/// One prepared value's text: its `text`, a range's start and end joined
+/// by `separator`, or its markup's text.
+fn value_text(value: &Value, separator: &str) -> Option<String> {
+    if let Some(start) = value.get("start_text").and_then(Value::as_str) {
+        return Some(match value.get("end_text").and_then(Value::as_str) {
+            Some(end) => format!("{start}{separator}{end}"),
+            None => start.to_string(),
+        });
+    }
+    // A value's `text` is the text itself, not markup.
+    if let Some(t) = value.get("text").and_then(Value::as_str) {
+        return Some(t.to_string());
+    }
+    value
+        .get("html")
+        .and_then(Value::as_str)
+        .map(crate::content::page_meta::plain_text)
+}
+
 /// One stored Link value.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct LinkValue {

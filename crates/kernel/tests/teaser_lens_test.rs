@@ -53,6 +53,17 @@ const SEED_LOCK: i64 = 0x_B478_D000_0001;
 async fn ensure_blog(app: &TestApp) {
     common::ensure_plugin_tables(app, "trovato_blog");
     if !app.state.content_types().exists("blog") {
+        // Created here, so removed here when the test ends: the database
+        // and the registry go back to having no `blog` type. Registered
+        // first so it runs after the cleanups of what the test makes.
+        let pool = app.db.clone();
+        let types = std::sync::Arc::clone(app.state.content_types());
+        common::defer_cleanup(move || async move {
+            let _ = sqlx::query("DELETE FROM item_type WHERE type = 'blog'")
+                .execute(&pool)
+                .await;
+            let _ = types.reload_from_db().await;
+        });
         let settings = serde_json::json!({ "fields": [] });
         sqlx::query(
             "INSERT INTO item_type (type, label, description, has_title, title_label, plugin, settings) \

@@ -312,10 +312,48 @@ async fn search_html(
     let ids: Vec<String> = results.results.iter().map(|r| r.id.to_string()).collect();
     let urls = UrlAlias::canonical_urls_for_ids(state.db(), &ids, &stage_ids, &language).await;
     // Each result drawn through the `search_result` lens: its title linked,
-    // the highlighted snippet as its excerpt, its type and its date, every
-    // one from the result row, so nothing more is loaded and no field of
-    // the item is read (the snippet was redacted above for a field the
-    // viewer may not see).
+    // the highlighted snippet as its excerpt, its type and its date, from
+    // the result row (the snippet was redacted above for a field the viewer
+    // may not see). A type whose lens a site builder gave item fields has
+    // its results' items loaded, one batch for the page, each cut by the
+    // viewer's item and field access; the generated lens reads no field and
+    // loads nothing.
+    let mut fields_of: HashMap<Uuid, serde_json::Value> = HashMap::new();
+    let types_with_fields: std::collections::HashSet<String> = results
+        .results
+        .iter()
+        .map(|r| r.item_type.clone())
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .filter(|item_type| {
+            let definitions = state
+                .content_types()
+                .get(item_type)
+                .map(|t| t.fields.clone())
+                .unwrap_or_default();
+            crate::display::store::resolve(
+                item_type,
+                crate::display::lens::SEARCH_RESULT,
+                &definitions,
+            )
+            .config
+            .fields
+            .iter()
+            .any(|f| crate::display::lens::pseudo_type(&f.field, &definitions).is_none())
+        })
+        .collect();
+    if !types_with_fields.is_empty() {
+        let ids: Vec<Uuid> = results
+            .results
+            .iter()
+            .filter(|r| types_with_fields.contains(&r.item_type))
+            .map(|r| r.id)
+            .collect();
+        let items = state.items().load_many(&ids).await.unwrap_or_default();
+        for item in state.items().filter_viewable(items, &viewer, "view").await {
+            fields_of.insert(item.id, item.fields);
+        }
+    }
     let mut type_labels: HashMap<String, String> = HashMap::new();
     let rows: Vec<crate::display::listing::Row> = results
         .results
@@ -339,7 +377,9 @@ async fn search_html(
                 id: Some(r.id),
                 item_type: r.item_type.clone(),
                 title: r.title.clone(),
-                fields: serde_json::Value::Object(serde_json::Map::new()),
+                fields: fields_of
+                    .remove(&r.id)
+                    .unwrap_or_else(|| serde_json::Value::Object(serde_json::Map::new())),
                 meta: crate::display::plan::ItemMeta {
                     url: Some(url),
                     created: Some(r.created),

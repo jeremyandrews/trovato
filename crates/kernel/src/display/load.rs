@@ -58,6 +58,11 @@ pub struct Request<'a> {
     pub language: &'a str,
     /// The stage the item is read from.
     pub stage: Option<Uuid>,
+    /// When the item was created, Unix seconds, for the `created` pseudo
+    /// field; `None` for an unsaved item.
+    pub created: Option<i64>,
+    /// When the shown revision was saved, Unix seconds, for `changed`.
+    pub changed: Option<i64>,
 }
 
 /// The field names of `fields` drawn by `resolved`, in the order the plan
@@ -120,6 +125,7 @@ pub(crate) async fn render(
         files: page.files.clone(),
         references: page.references.clone(),
         field_kinds: state.field_kinds().clone(),
+        image_styles: state.image_styles().is_some(),
         ..Support::default()
     };
 
@@ -188,6 +194,26 @@ pub(crate) async fn render(
         }
     }
 
+    // The category terms a category look draws, when the lens has one:
+    // one batch, each vocabulary through the viewer's read rule.
+    let mut term_ids: Vec<Uuid> = Vec::new();
+    let mut trail = false;
+    for (name, look) in &walk {
+        let Some(look) = look.as_deref().filter(|l| l.starts_with("category_")) else {
+            continue;
+        };
+        if !visibility.allows(name) {
+            continue;
+        }
+        trail |= look == "category_trail";
+        term_ids.extend(crate::content::file_refs::uuid_values(
+            request.fields.get(name),
+        ));
+    }
+    if !term_ids.is_empty() {
+        support.terms = super::listing::load_terms(state, viewer, &term_ids, trail).await;
+    }
+
     // Items drawn through a reference look: loaded only when the lens in use
     // has one, a batch per depth, each access checked before it is kept.
     let wanted = targets_of(&resolved, request.fields, request.definitions);
@@ -199,7 +225,11 @@ pub(crate) async fn render(
         title: request.title.to_string(),
         fields: request.fields.clone(),
         definitions: request.definitions.to_vec(),
-        meta: super::plan::ItemMeta::default(),
+        meta: super::plan::ItemMeta {
+            created: request.created,
+            changed: request.changed,
+            ..super::plan::ItemMeta::default()
+        },
     };
     let context = Context {
         tenant: crate::tenant_scope::tenant().unwrap_or(crate::models::tenant::DEFAULT_TENANT_ID),
@@ -333,7 +363,11 @@ pub(crate) async fn load_targets(
                     title: item.title.clone(),
                     fields: item.fields.clone(),
                     definitions,
-                    meta: super::plan::ItemMeta::default(),
+                    meta: super::plan::ItemMeta {
+                        created: Some(item.created),
+                        changed: Some(item.changed),
+                        ..super::plan::ItemMeta::default()
+                    },
                 },
             );
         }

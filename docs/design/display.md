@@ -445,8 +445,11 @@ can only use `text_plain`. The `field` setting kind resolves against this row
 schema, not only against an item type.
 
 **Migrating field settings.** A RecordReference field's `settings.image_style`
-becomes the lens configuration of that field in `full`: `reference_lens` with
-the image look on the named style. The setting is still read for one release.
+becomes the lens configuration of that field in `full`: the
+`record_reference_template` look that draws it today, with the style as its
+`image_style` setting, so the item page stays byte identical. A site builder
+who wants the target drawn through a lens chooses `reference_lens` with an
+image look on that style. The field setting is still read for one release.
 
 **Referenced items are access checked first.** A referenced item reaches
 `DisplayInput` only after the viewer's item access allows viewing it, the
@@ -502,7 +505,7 @@ A lens configuration holds:
 | `hero` | First image as background, eager and `fetchpriority="high"`, title and summary overlaid. | A first row, a page builder hero. |
 | `embed` | Title, first image, summary, in a bordered box. | An item referenced inside another. |
 | `feed` | Title, summary; the body too when the feed asks for full content. | RSS and Atom. |
-| `search_result` | Title linked, highlighted excerpt, type, date. | The server drawn search page, and the client side results. The excerpt and its highlighting depend on the search terms, so they stay query time work (the server's snippet renderer, Pagefind's excerpt in the browser). What the lens decides beyond them (which fields show, their looks' text, such as the formatted date and the type label) is written into the index as each item's result metadata by B478d, and the client draws title, metadata and the query time excerpt in the lens's order. No rendered markup is stored in the index. |
+| `search_result` | Title linked, highlighted excerpt, type, date. | The server drawn search page, and the client side results. The excerpt and its highlighting depend on the search terms, so they stay query time work (the server's snippet renderer, Pagefind's excerpt in the browser). What the lens decides beyond them (which fields show, their looks' text, such as the formatted date and the type label) is written into the index as each item's result metadata by B478d, and the client draws title, metadata and the query time excerpt in the lens's order. No rendered markup is stored in the index. The server drawn page loads the results' items, in one batch and cut by the viewer's item and field access, only for a type whose lens names an item field. |
 
 Site builders add lens names in the admin (for example `sidebar_teaser`); a
 new name starts with the `summary` default for every type.
@@ -605,11 +608,11 @@ The catalogue above shipped as written, with these paths and differences:
 - **Behaviours.** `behaviour.rs` and `static/js/behaviours/*.js`; a page
   attaches the modules its tree needs through `display_behaviours` in
   `base.html`.
-- **The RecordReference migration** keeps the look that drew the field,
-  `record_reference_template`, with the style as its `image_style` setting,
-  rather than `reference_lens` with an image look, so `full` stays byte
-  identical; the field setting is still read for one release.
-- **Images** draw the original file (or the named image style) until image
+- **The RecordReference migration** is as "Migrating field settings" in
+  section 2 records it: the look that drew the field,
+  `record_reference_template`, with the style as its `image_style` setting.
+- **Images** draw the original file (or the named image style, when the
+  image styles plugin is enabled to serve it) until image
   sets (B478h); `image_set` is declared and not read yet.
 - **Alt text.** An image whose file has no alt text is decorative
   (`alt=""`), unless it is the only content of a link (`link` set to

@@ -82,6 +82,20 @@ fn number(value: &Value) -> Option<f64> {
         .or_else(|| inner.as_str().and_then(|s| s.trim().parse().ok()))
 }
 
+/// A stored whole number, exactly: JSON integers beyond 2^53 lose digits
+/// as a float.
+fn integer(value: &Value) -> Option<i128> {
+    let inner = value.get("value").unwrap_or(value);
+    match inner {
+        Value::Number(n) => n
+            .as_i64()
+            .map(i128::from)
+            .or_else(|| n.as_u64().map(i128::from)),
+        Value::String(s) => s.trim().parse().ok(),
+        _ => None,
+    }
+}
+
 /// A stored flag.
 fn flag(value: &Value) -> Option<bool> {
     let inner = value.get("value").unwrap_or(value);
@@ -156,8 +170,18 @@ fn images(input: &DisplayInput<'_>, values: &[Value], settings: &Map<String, Val
                         input.item.title.clone()
                     }
                 });
+            // The style's derivative only when there is something to serve
+            // it; otherwise the original file (`docs/design/display.md`,
+            // "Without the image styles plugin").
+            let style = text_setting(settings, "image_style", "");
+            let src = if input.support.image_styles && !style.is_empty() {
+                crate::services::image_style::style_url_for_entry(file, Some(style))
+            } else {
+                url.to_string()
+            };
             json!({
                 "url": url,
+                "src": src,
                 "alt": alt,
                 "file": file,
                 "mime": file.get("mime").cloned().unwrap_or(Value::Null),
@@ -258,8 +282,12 @@ pub fn prepare(
             let prefix = text_setting(settings, "prefix", "");
             let suffix = text_setting(settings, "suffix", "");
             each(&|v| {
-                let n = number(v)?;
-                Some(json!({ "text": format!("{prefix}{}{suffix}", format::number(n, scale, thousands, locale)) }))
+                // An integer shown without decimals keeps every digit.
+                let text = match integer(v) {
+                    Some(i) if scale.unwrap_or(0) == 0 => format::integer(i, thousands, locale),
+                    _ => format::number(number(v)?, scale, thousands, locale),
+                };
+                Some(json!({ "text": format!("{prefix}{text}{suffix}") }))
             })
         }
         "number_compact" => {

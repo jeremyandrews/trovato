@@ -209,6 +209,9 @@ pub struct Support {
     pub plugin_html: HashMap<(String, usize), String>,
     /// Every category term a category look names, by id.
     pub terms: HashMap<Uuid, Term>,
+    /// Whether the image styles plugin serves derivatives: without it an
+    /// image look draws the original file whatever style it names.
+    pub image_styles: bool,
 }
 
 /// What the response is drawn for, beyond the item: the parts of a
@@ -551,8 +554,18 @@ fn plan_field(
         return None;
     }
     let mut ctx = ValidationContext::default();
-    let lenses = super::lens::lens_names();
-    ctx.lenses = Some(&lenses);
+    // The lens names are read from the registry only for a look with a
+    // lens setting (`reference_lens`), not for every field drawn.
+    let lenses;
+    if look
+        .schema()
+        .settings()
+        .iter()
+        .any(|s| matches!(s.kind, crate::settings_schema::FieldKind::Lens))
+    {
+        lenses = super::lens::lens_names();
+        ctx.lenses = Some(&lenses);
+    }
     let owner = format!(
         "lens.{}.{} field {}",
         input.item.item_type, input.lens.lens, entry.field

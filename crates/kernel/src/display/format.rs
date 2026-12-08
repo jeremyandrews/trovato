@@ -35,11 +35,13 @@ pub fn trim_text(text: &str, length: usize, unit: Unit, ellipsis: &str) -> (Stri
     let length = length.max(1);
     match unit {
         Unit::Words => {
-            let words: Vec<&str> = text.split_whitespace().collect();
-            if words.len() <= length {
+            // Only the words kept, and one more to tell whether it was cut.
+            let mut words = text.split_whitespace();
+            let kept: Vec<&str> = words.by_ref().take(length).collect();
+            if words.next().is_none() {
                 return (text.to_string(), false);
             }
-            (format!("{}{ellipsis}", words[..length].join(" ")), true)
+            (format!("{}{ellipsis}", kept.join(" ")), true)
         }
         Unit::Characters => {
             if text.chars().count() <= length {
@@ -291,7 +293,6 @@ pub fn separators(locale: &str) -> (char, char) {
 /// `value` with `scale` decimals (as stored when `None`), the locale's
 /// decimal separator and, with `thousands`, its grouping.
 pub fn number(value: f64, scale: Option<u32>, thousands: bool, locale: &str) -> String {
-    let (decimal, group) = separators(locale);
     let raw = match scale {
         Some(scale) => format!("{value:.*}", scale as usize),
         None => {
@@ -303,6 +304,20 @@ pub fn number(value: f64, scale: Option<u32>, thousands: bool, locale: &str) -> 
             }
         }
     };
+    group_number(&raw, thousands, locale)
+}
+
+/// A stored integer, every digit kept (a float holds only 53 bits), with the
+/// locale's grouping when `thousands`.
+pub fn integer(value: i128, thousands: bool, locale: &str) -> String {
+    group_number(&value.to_string(), thousands, locale)
+}
+
+/// `raw`, a number written with `.` and no grouping, in the locale's
+/// separators.
+fn group_number(raw: &str, thousands: bool, locale: &str) -> String {
+    let (decimal, group) = separators(locale);
+    let raw = raw.to_string();
     let (sign, raw) = match raw.strip_prefix('-') {
         Some(rest) => ("-", rest.to_string()),
         None => ("", raw),
@@ -593,6 +608,30 @@ pub fn granularity_seconds(granularity: &str) -> i64 {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_word_trim_cuts_only_past_its_length() {
+        let long = format!("one two three {}", "word ".repeat(10_000));
+        assert_eq!(
+            trim_text(&long, 2, Unit::Words, "…"),
+            ("one two…".to_string(), true)
+        );
+        assert_eq!(
+            trim_text("one two", 2, Unit::Words, "…"),
+            ("one two".to_string(), false)
+        );
+        assert!(!trim_text("one two three", 3, Unit::Words, "…").1);
+    }
+
+    #[test]
+    fn an_integer_keeps_every_digit() {
+        assert_eq!(
+            integer(9_007_199_254_740_993, true, "en"),
+            "9,007,199,254,740,993"
+        );
+        assert_eq!(integer(-1234, false, "de"), "-1234");
+        assert_eq!(integer(-1234567, true, "de"), "-1.234.567");
+    }
 
     #[test]
     fn a_trim_ends_at_a_word_boundary_with_the_ellipsis() {

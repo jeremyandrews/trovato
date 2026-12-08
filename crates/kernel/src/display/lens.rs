@@ -1094,10 +1094,6 @@ pub fn read_lenient(
         }
         known
     });
-    let mut seen = HashSet::new();
-    config
-        .fields
-        .retain(|entry| seen.insert(entry.field.clone()));
     for entry in &mut config.fields {
         let type_name = match fields.iter().find(|f| f.field_name == entry.field) {
             Some(def) => field_type_name(&def.field_type),
@@ -1144,6 +1140,20 @@ pub fn read_lenient(
         }
         group.heading_level = group.heading_level.clamp(2, 6);
     }
+    // As validation keys it: a field listed again through another look
+    // stays (the `feed` lens's summary and content are both the body); the
+    // same field the same way again is left out.
+    let mut seen = HashSet::new();
+    config.fields.retain(|entry| {
+        let look = entry.look.clone().unwrap_or_else(|| {
+            fields
+                .iter()
+                .find(|f| f.field_name == entry.field)
+                .map(|d| looks::default_look(lens, &d.field_type).to_string())
+                .unwrap_or_default()
+        });
+        seen.insert((entry.field.clone(), look))
+    });
     config
 }
 
@@ -1285,6 +1295,18 @@ mod tests {
         assert_eq!(read.fields.len(), 1);
         assert_eq!(read.fields[0].look, None);
         assert_eq!(read.fields[0].group, None);
+    }
+
+    /// A saved lens showing one field through two looks keeps both when it
+    /// is read back, as validation accepted it: the saved `feed` keeps its
+    /// summary and its content.
+    #[test]
+    fn a_saved_field_under_two_looks_reads_back_whole() {
+        let generated = generated_config(FEED, &blog());
+        assert_eq!(generated.fields.len(), 2, "{:?}", generated.fields);
+        assert!(validate(FEED, &generated, &blog()).is_empty());
+        let read = read_lenient("blog", FEED, generated.clone(), &blog());
+        assert_eq!(read.fields, generated.fields);
     }
 
     fn blog() -> Vec<FieldDefinition> {

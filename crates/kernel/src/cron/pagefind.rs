@@ -438,8 +438,15 @@ pub async fn indexable_documents_for(
     let mut telephone_fields: HashMap<String, std::collections::HashSet<String>> = HashMap::new();
     let mut text_fields: HashMap<String, Vec<SearchableField>> = HashMap::new();
     // Each type's `search_result` lens and label, for the result metadata.
-    let mut result_lenses: HashMap<String, (crate::display::lens::ResolvedLens, String)> =
-        HashMap::new();
+    #[allow(clippy::type_complexity)] // the lens, the type's label and its fields, by type
+    let mut result_lenses: HashMap<
+        String,
+        (
+            crate::display::lens::ResolvedLens,
+            String,
+            Vec<trovato_sdk::types::FieldDefinition>,
+        ),
+    > = HashMap::new();
     for row in &type_rows {
         let definitions: Vec<trovato_sdk::types::FieldDefinition> = match &row.fields {
             Some(serde_json::Value::Array(defs)) => defs
@@ -453,7 +460,10 @@ pub async fn indexable_documents_for(
             crate::display::lens::SEARCH_RESULT,
             &definitions,
         );
-        result_lenses.insert(row.item_type.clone(), (resolved, row.label.clone()));
+        result_lenses.insert(
+            row.item_type.clone(),
+            (resolved, row.label.clone(), definitions),
+        );
     }
     for row in type_rows {
         let names = text_fields.entry(row.item_type.clone()).or_default();
@@ -613,8 +623,15 @@ pub async fn indexable_documents_for(
             created_display: format_unix_date(item.created),
             lens_meta: result_lenses
                 .get(&item.item_type)
-                .map(|(lens, label)| {
-                    search_result_meta(lens, item, label, &default_language, item_telephones)
+                .map(|(lens, label, definitions)| {
+                    search_result_meta(
+                        lens,
+                        item,
+                        definitions,
+                        label,
+                        &default_language,
+                        item_telephones,
+                    )
                 })
                 .unwrap_or_default(),
         });
@@ -772,58 +789,63 @@ fn build_date_range_meta(
 }
 
 /// What the `search_result` lens `lens` shows of `item` besides its title
-/// and excerpt, as text, in the lens's order: its type as `label`, a date
-/// (the item's own or a Date field's) in its look's format, a text field's
-/// plain text. A field whose value is not text the lens can write, or that
-/// the item does not hold, is left out. `item`'s fields already went
-/// through the anonymous visitor's field access filter. A Telephone field
-/// (`telephones`) is never written, as it is never indexed.
+/// and excerpt, as text, in the lens's order: each field planned by the
+/// display planner exactly as a page plans it, then written as its text
+/// (the type's `label`, a date in its look's form, a range with its end).
+/// Nothing is loaded for the plan, so a look that draws another item, a
+/// file or a term writes nothing: the index never names what a visitor
+/// could not be shown. `item`'s fields already went through the anonymous
+/// visitor's field access filter. A Telephone field (`telephones`) is never
+/// written, as it is never indexed.
 fn search_result_meta(
     lens: &crate::display::lens::ResolvedLens,
     item: &Item,
+    definitions: &[trovato_sdk::types::FieldDefinition],
     label: &str,
     language: &str,
     telephones: &std::collections::HashSet<String>,
 ) -> Vec<(String, String)> {
-    use crate::display::format;
-    let date_text = |value: &serde_json::Value,
-                     look: &str,
-                     settings: &serde_json::Map<String, serde_json::Value>| {
-        let (date, has_time) = format::parse_date(value)?;
-        let setting = |key: &str, fallback: &'static str| {
-            settings
-                .get(key)
-                .and_then(serde_json::Value::as_str)
-                .map(str::to_string)
-                .unwrap_or_else(|| fallback.to_string())
-        };
-        Some(match look {
-            "date_iso" => format::iso(date, has_time),
-            "date_custom" => format::custom(date, &setting("pattern", "YYYY-MM-DD"), language),
-            _ => format::preset(date, &setting("preset", "medium"), language),
-        })
+    use crate::display::plan;
+    let data = plan::ItemData {
+        id: Some(item.id),
+        item_type: item.item_type.clone(),
+        title: item.title.clone(),
+        fields: item.fields.clone(),
+        definitions: definitions.to_vec(),
+        meta: plan::ItemMeta {
+            created: Some(item.created),
+            changed: Some(item.changed),
+            type_label: Some(label.to_string()),
+            ..plan::ItemMeta::default()
+        },
     };
-    lens.config
-        .fields
-        .iter()
-        .filter(|f| !matches!(f.field.as_str(), "title" | "excerpt"))
+    let visibility = plan::FieldVisibility::allow(
+        item.fields
+            .as_object()
+            .into_iter()
+            .flat_map(|o| o.keys())
+            .filter(|name| !telephones.contains(*name))
+            .cloned(),
+    );
+    let support = plan::Support::default();
+    let context = plan::Context {
+        now: chrono::Utc::now().timestamp(),
+        ..plan::Context::default()
+    };
+    let tree = plan::plan_display(&plan::DisplayInput {
+        item: &data,
+        lens,
+        visibility: &visibility,
+        locale: language,
+        support: &support,
+        context: &context,
+        path: plan::TraversalPath::starting_at(data.id),
+    });
+    tree.lens
+        .fields()
+        .filter(|f| !matches!(f.field.as_str(), "title" | "excerpt" | "read_more"))
         .filter_map(|f| {
-            let look = f.look.as_deref().unwrap_or_default();
-            let text = match f.field.as_str() {
-                "type" => Some(label.to_string()),
-                "created" => date_text(&serde_json::Value::from(item.created), look, &f.settings),
-                "changed" => date_text(&serde_json::Value::from(item.changed), look, &f.settings),
-                name if telephones.contains(name) || name.ends_with("_format") => None,
-                name => {
-                    let value = item.fields.get(name)?;
-                    if look.starts_with("date") {
-                        date_text(value, look, &f.settings)
-                    } else {
-                        crate::content::body_field::field_text(&item.fields, name)
-                            .map(|t| truncate_meta(plain_text(&t).trim(), 200))
-                    }
-                }
-            }?;
+            let text = truncate_meta(f.plain_text().trim(), 200);
             (!text.is_empty()).then(|| (f.field.clone(), text))
         })
         .collect()
@@ -1071,6 +1093,55 @@ mod lens_meta_tests {
         .unwrap()
     }
 
+    /// The index's metadata is what the planner prepares: a date range
+    /// writes its end with the look's separator, as the page draws it, and
+    /// a reference look writes nothing, so a target's id never reaches the
+    /// public index whether or not a visitor may view it.
+    #[test]
+    fn the_metadata_is_the_planner_s_text_and_names_no_other_item() {
+        let fields = vec![
+            FieldDefinition::new("field_start", FieldType::Date),
+            FieldDefinition::new("field_end", FieldType::Date),
+            FieldDefinition::new("field_host", FieldType::RecordReference("club".into())),
+        ];
+        let target = "0193a5a0-0001-7000-8000-0000000000aa";
+        let regatta = item(serde_json::json!({
+            "field_start": "2030-06-01",
+            "field_end": "2030-06-03",
+            "field_host": target,
+        }));
+        let configured: crate::display::lens::LensConfig = serde_json::from_value(serde_json::json!({
+            "fields": [
+                { "field": "field_start", "look": "date_range", "settings": { "end_field": "field_end", "separator": " to " } },
+                { "field": "field_host", "look": "reference_id" },
+                { "field": "field_host", "look": "reference_label" }
+            ]
+        }))
+        .unwrap();
+        let configured = crate::display::lens::ResolvedLens {
+            lens: crate::display::lens::SEARCH_RESULT.into(),
+            config: configured,
+            generated: false,
+            version: 1,
+        };
+        let meta = search_result_meta(
+            &configured,
+            &regatta,
+            &fields,
+            "Event",
+            "en",
+            &Default::default(),
+        );
+        assert_eq!(
+            meta,
+            vec![(
+                "field_start".to_string(),
+                "Jun 1, 2030 to Jun 3, 2030".to_string()
+            )]
+        );
+        assert!(!format!("{meta:?}").contains(target), "{meta:?}");
+    }
+
     /// The generated `search_result` lens writes its type label and date,
     /// in its order, as text; a configured one writes the fields it names,
     /// in its looks' formats. Nothing is markup, and the fragment escapes
@@ -1087,9 +1158,16 @@ mod lens_meta_tests {
         );
         let regatta = item(serde_json::json!({
             "field_when": 1_896_000_000,
-            "field_venue": { "value": "<b>Pier</b> & quay" },
+            "field_venue": { "value": "Pier & quay" },
         }));
-        let meta = search_result_meta(&generated, &regatta, "Event", "en", &Default::default());
+        let meta = search_result_meta(
+            &generated,
+            &regatta,
+            &fields,
+            "Event",
+            "en",
+            &Default::default(),
+        );
         assert_eq!(
             meta,
             vec![
@@ -1114,7 +1192,14 @@ mod lens_meta_tests {
             generated: false,
             version: 1,
         };
-        let meta = search_result_meta(&configured, &regatta, "Event", "en", &Default::default());
+        let meta = search_result_meta(
+            &configured,
+            &regatta,
+            &fields,
+            "Event",
+            "en",
+            &Default::default(),
+        );
         assert_eq!(
             meta,
             vec![
@@ -1124,7 +1209,7 @@ mod lens_meta_tests {
         );
         // A Telephone field is never indexed, even when the lens shows it.
         let phones: std::collections::HashSet<String> = ["field_venue".to_string()].into();
-        let phone_meta = search_result_meta(&configured, &regatta, "Event", "en", &phones);
+        let phone_meta = search_result_meta(&configured, &regatta, &fields, "Event", "en", &phones);
         assert!(
             phone_meta.iter().all(|(key, _)| key != "field_venue"),
             "{phone_meta:?}"

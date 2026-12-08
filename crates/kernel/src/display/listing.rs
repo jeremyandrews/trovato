@@ -143,6 +143,10 @@ pub struct Options<'a> {
     /// `Some(false)` takes every image out of it; a stored configuration is
     /// drawn as stored.
     pub image: Option<bool>,
+    /// Only the lens's first so many entries are planned and drawn: a feed
+    /// without full content reads the summary alone, so the content after
+    /// it is never formatted. `None` draws every entry.
+    pub first_entries: Option<usize>,
 }
 
 impl<'a> Options<'a> {
@@ -156,6 +160,7 @@ impl<'a> Options<'a> {
             heading_level: 1,
             templates: true,
             image: None,
+            first_entries: None,
         }
     }
 }
@@ -336,11 +341,14 @@ pub async fn render(
     {
         let of_type: Vec<&Row> = rows.iter().filter(|r| r.item_type == item_type).collect();
         let definitions = definitions_for(state, &item_type, &of_type);
-        let resolved = with_image_rule(
+        let mut resolved = with_image_rule(
             store::resolve(&item_type, options.lens, &definitions),
             options.image,
             &definitions,
         );
+        if let Some(first) = options.first_entries {
+            resolved.config.fields.truncate(first);
+        }
         let label = state
             .content_types()
             .get(&item_type)
@@ -354,7 +362,10 @@ pub async fn render(
     }
 
     // What the lenses in use draw, across every row.
-    let mut support = Support::default();
+    let mut support = Support {
+        image_styles: state.image_styles().is_some(),
+        ..Support::default()
+    };
     let mut file_ids: Vec<Uuid> = Vec::new();
     let mut term_ids: Vec<Uuid> = Vec::new();
     let mut trail = false;
@@ -516,14 +527,14 @@ pub fn lens_template_suggestions(lens: &str, item_type: &str, id: Option<Uuid>) 
 /// One row through the first of its lens templates that the theme has.
 /// Resolved against the theme's templates directly: a listing does not
 /// spend a suggestion cache lookup per row.
-fn render_row(tera: &tera::Tera, tree: &DisplayTree, item: &ItemData) -> String {
+pub(super) fn render_row(tera: &tera::Tera, tree: &DisplayTree, item: &ItemData) -> String {
     let suggestions = lens_template_suggestions(&tree.lens.lens, &item.item_type, item.id);
     let Some(template) = suggestions
         .iter()
         .find(|name| tera.get_template(name).is_ok())
     else {
         tracing::warn!(lens = %tree.lens.lens, "no lens template; the row's fields are drawn bare");
-        return String::new();
+        return bare_row(tree);
     };
     let mut context = tera::Context::new();
     context.insert("display", tree);
@@ -539,10 +550,24 @@ fn render_row(tera: &tera::Tera, tree: &DisplayTree, item: &ItemData) -> String 
     match tera.render(template, &context) {
         Ok(html) => html,
         Err(e) => {
-            tracing::warn!(template = %template, error = ?e, "lens template failed; the row is left out");
-            String::new()
+            tracing::warn!(template = %template, error = ?e, "lens template failed; the row's fields are drawn bare");
+            bare_row(tree)
         }
     }
+}
+
+/// A row without a template that draws it: its lens's drawn fields in
+/// order, each already escaped or sanitized by its look, in the lens's
+/// article, so the row is never left out of the list.
+fn bare_row(tree: &DisplayTree) -> String {
+    let lens = &tree.lens;
+    let fields: String = lens.fields().map(|f| f.html.as_str()).collect();
+    format!(
+        "<article class=\"lens lens--{} lens--{}--{}\">{fields}</article>",
+        crate::routes::helpers::html_escape(&lens.lens),
+        crate::routes::helpers::html_escape(&lens.lens),
+        crate::routes::helpers::html_escape(&lens.item_type),
+    )
 }
 
 /// The category terms `ids` name that `viewer` may read: through the tag
@@ -551,7 +576,7 @@ fn render_row(tera: &tera::Tera, tree: &DisplayTree, item: &ItemData) -> String 
 /// categories and, for a trail, their ancestors in one recursive query. The
 /// rule and the queries are the item page's (`ItemService::referenced_tags`).
 /// An id that names no readable term is absent.
-pub(crate) async fn load_terms(
+pub async fn load_terms(
     state: &AppState,
     viewer: &UserContext,
     ids: &[Uuid],
@@ -568,22 +593,21 @@ pub(crate) async fn load_terms(
             return HashMap::new();
         }
     };
-    let mut readable: HashMap<String, bool> = HashMap::new();
-    for category in tags.iter().map(|t| t.category_id.clone()) {
-        if readable.contains_key(&category) {
-            continue;
+    // Every vocabulary's owner decided at once (one decision per distinct
+    // owner, never per row or per vocabulary), each category read from the
+    // category cache.
+    let tags = match crate::content::owned_vocabulary::visible_terms(state, viewer, tags, |t| {
+        t.category_id.as_str()
+    })
+    .await
+    {
+        Ok(tags) => tags,
+        Err(e) => {
+            tracing::warn!(error = %e, "failed to decide category term access");
+            return HashMap::new();
         }
-        let may = crate::content::owned_vocabulary::visible_category(state, viewer, &category)
-            .await
-            .ok()
-            .flatten()
-            .is_some();
-        readable.insert(category, may);
-    }
-    let tags: Vec<crate::models::Tag> = tags
-        .into_iter()
-        .filter(|t| readable.get(&t.category_id).copied().unwrap_or(false))
-        .collect();
+    };
+    let readable: HashSet<&str> = tags.iter().map(|t| t.category_id.as_str()).collect();
     let ancestors = if trail {
         let found: Vec<Uuid> = tags.iter().map(|t| t.id).collect();
         crate::models::Tag::get_ancestors_of(state.db(), &found)
@@ -612,7 +636,7 @@ pub(crate) async fn load_terms(
             let trail = above
                 .iter()
                 .map(|a| &a.tag)
-                .filter(|a| readable.get(&a.category_id).copied().unwrap_or(false))
+                .filter(|a| readable.contains(a.category_id.as_str()))
                 .chain(std::iter::once(tag))
                 .map(|t| TrailStep {
                     label: t.label.clone(),
