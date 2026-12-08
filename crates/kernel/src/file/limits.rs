@@ -91,7 +91,7 @@ pub fn format_size(bytes: u64) -> String {
         (1024 * 1024, "MiB"),
         (1024, "KiB"),
     ] {
-        if bytes >= unit && bytes % unit == 0 {
+        if bytes >= unit && bytes.is_multiple_of(unit) {
             return format!("{} {name}", bytes / unit);
         }
     }

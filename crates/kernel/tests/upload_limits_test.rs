@@ -671,7 +671,10 @@ fn the_admin_page_saves_and_validates_the_limits() {
                 &format!("&upload_limit_default={bad}"),
             )
             .await;
-            assert!(!status.is_redirection(), "{bad} shows the form again: {status}");
+            assert!(
+                !status.is_redirection(),
+                "{bad} shows the form again: {status}"
+            );
             let kept = SiteConfig::get(&app.db, KEY).await.unwrap().unwrap();
             assert_eq!(kept["default"], json!(8 * MIB), "{bad} saved nothing");
         }
