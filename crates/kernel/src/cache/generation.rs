@@ -184,7 +184,9 @@ impl CacheKind {
         let table = table.trim_matches('"').rsplit('.').next().unwrap_or(table);
         Some(match table {
             "users" => CacheKind::Users,
-            "roles" | "role_permissions" | "user_roles" => CacheKind::Permissions,
+            "roles" | "role_permissions" | "user_roles" | "user_tenant_role" => {
+                CacheKind::Permissions
+            }
             "item" | "item_revision" | "item_translation" => CacheKind::Items,
             "item_type" => CacheKind::ContentTypes,
             "category" | "category_tag" | "category_tag_hierarchy" => CacheKind::Categories,
