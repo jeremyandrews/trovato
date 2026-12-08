@@ -96,7 +96,6 @@ use std::sync::Arc;
 
 use axum::{
     Extension, Router,
-    body::Bytes,
     extract::{DefaultBodyLimit, FromRequest, Multipart, OriginalUri, Path, Query, Request, State},
     http::{HeaderMap, HeaderValue, Method, StatusCode, header},
     response::{IntoResponse, Response},
@@ -381,12 +380,20 @@ async fn serve(
             Err(response) => return response,
         }
     } else {
-        let body = match Bytes::from_request(http_request, &state).await {
+        // Read at most `MAX_REQUEST_BODY` off the wire: the router's layered
+        // limit is the upload body limit, which a raised ceiling makes far
+        // larger than a non-upload request may ever use.
+        let body = match axum::body::to_bytes(http_request.into_body(), MAX_REQUEST_BODY).await {
             Ok(body) => body,
-            // `Bytes` only rejects when the body exceeds the router's layered
-            // limit or fails to read off the wire; its `IntoResponse` already
-            // answers with the right status.
-            Err(rejection) => return rejection.into_response(),
+            Err(e) => {
+                let too_large = std::error::Error::source(&e)
+                    .is_some_and(|s| s.is::<http_body_util::LengthLimitError>());
+                return if too_large {
+                    error_response(StatusCode::PAYLOAD_TOO_LARGE, "Request body too large")
+                } else {
+                    error_response(StatusCode::BAD_REQUEST, "Failed to read request body")
+                };
+            }
         };
 
         // CSRF, with the bearer exemption argued in the module docs.
@@ -1020,6 +1027,24 @@ struct RawMultipart {
     files: Vec<(String, String, Option<String>, Vec<u8>)>,
 }
 
+/// Whether a multipart read failed because the body crossed a size limit,
+/// whether the router's layer or the request's own bound stopped it: either
+/// can sit anywhere in the error's chain of causes.
+fn hit_body_limit(error: &axum::extract::multipart::MultipartError) -> bool {
+    if error.status() == StatusCode::PAYLOAD_TOO_LARGE {
+        return true;
+    }
+    let error: &(dyn std::error::Error + 'static) = error;
+    let mut current = Some(error);
+    while let Some(e) = current {
+        if e.is::<http_body_util::LengthLimitError>() {
+            return true;
+        }
+        current = e.source();
+    }
+    false
+}
+
 /// Read every part of a multipart body into memory, without storing any file
 /// yet.
 ///
@@ -1035,7 +1060,7 @@ async fn read_raw_multipart(
         let field = match multipart.next_field().await {
             Ok(Some(field)) => field,
             Ok(None) => break,
-            Err(e) if e.status() == StatusCode::PAYLOAD_TOO_LARGE => {
+            Err(e) if hit_body_limit(&e) => {
                 return Err(error_response(
                     StatusCode::PAYLOAD_TOO_LARGE,
                     &format!(
@@ -1056,7 +1081,7 @@ async fn read_raw_multipart(
             let content_type = field.content_type().map(str::to_string);
             let data = match field.bytes().await {
                 Ok(bytes) => bytes.to_vec(),
-                Err(e) if e.status() == StatusCode::PAYLOAD_TOO_LARGE => {
+                Err(e) if hit_body_limit(&e) => {
                     return Err(error_response(
                         StatusCode::PAYLOAD_TOO_LARGE,
                         &format!(
@@ -1074,11 +1099,23 @@ async fn read_raw_multipart(
             };
             raw.files.push((name, filename, content_type, data));
         } else {
-            let Ok(value) = field.text().await else {
-                return Err(error_response(
-                    StatusCode::BAD_REQUEST,
-                    "Failed to read multipart data",
-                ));
+            let value = match field.text().await {
+                Ok(value) => value,
+                Err(e) if hit_body_limit(&e) => {
+                    return Err(error_response(
+                        StatusCode::PAYLOAD_TOO_LARGE,
+                        &format!(
+                            "Request body too large (max {})",
+                            crate::file::format_size(ceiling)
+                        ),
+                    ));
+                }
+                Err(_) => {
+                    return Err(error_response(
+                        StatusCode::BAD_REQUEST,
+                        "Failed to read multipart data",
+                    ));
+                }
             };
             if name == crate::routes::helpers::CSRF_FORM_FIELD {
                 raw.token_values.push(value.clone());
@@ -1108,6 +1145,11 @@ async fn read_multipart_fields(
     uploader: uuid::Uuid,
     http_request: Request,
 ) -> Result<(String, Vec<UploadedFile>), Response> {
+    // Bound the whole request, not each part: several valid files must not add
+    // up to more than the body limit.
+    let limit = state.files().upload_body_limit();
+    let http_request =
+        http_request.map(|body| axum::body::Body::new(http_body_util::Limited::new(body, limit)));
     let mut multipart = match Multipart::from_request(http_request, state).await {
         Ok(multipart) => multipart,
         Err(rejection) => return Err(rejection.into_response()),

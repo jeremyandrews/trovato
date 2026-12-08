@@ -36,6 +36,15 @@
     function initFileUploadWidgets() {
         var widgets = document.querySelectorAll('.file-upload-widget');
         widgets.forEach(initWidget);
+        // The standalone dropzone template: its hint names the limit the server
+        // reports for this person when the page did not supply one.
+        document.querySelectorAll('[data-fill-upload-limit]').forEach(function (note) {
+            requestLimit().then(function (found) {
+                if (found && found.max_size_text) {
+                    note.textContent = '\u00b7 ' + tr('Max {size}', { size: found.max_size_text });
+                }
+            });
+        });
     }
 
     function initWidget(widget) {

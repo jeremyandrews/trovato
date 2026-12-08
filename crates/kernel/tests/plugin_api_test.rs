@@ -1702,7 +1702,17 @@ fn a_plugin_upload_route_enforces_the_uploaders_limit() {
         let previous = SiteConfig::get(&app.db, "upload_limits").await.unwrap();
         let db = app.db.clone();
         let uid = user.id;
+        let state = app.state.clone();
         common::defer_cleanup(move || async move {
+            let uris: Vec<String> =
+                sqlx::query_scalar("SELECT uri FROM file_managed WHERE owner_id = $1")
+                    .bind(uid)
+                    .fetch_all(&db)
+                    .await
+                    .unwrap_or_default();
+            for uri in uris {
+                let _ = state.files().storage().delete(&uri).await;
+            }
             match previous {
                 Some(v) => SiteConfig::set(&db, "upload_limits", v).await.unwrap(),
                 None => {

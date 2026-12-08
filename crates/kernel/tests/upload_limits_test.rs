@@ -70,8 +70,19 @@ async fn user_with_roles(app: &TestApp, roles: &[Uuid]) -> (Uuid, String, String
         Role::assign_to_user(&app.db, user.id, *role).await.unwrap();
     }
     let db = app.db.clone();
+    let state = app.state.clone();
     let id = user.id;
     defer_cleanup(move || async move {
+        // The bytes of what this user uploaded go with its rows.
+        let uris: Vec<String> =
+            sqlx::query_scalar("SELECT uri FROM file_managed WHERE owner_id = $1")
+                .bind(id)
+                .fetch_all(&db)
+                .await
+                .unwrap_or_default();
+        for uri in uris {
+            let _ = state.files().storage().delete(&uri).await;
+        }
         let _ = sqlx::query("DELETE FROM file_managed WHERE owner_id = $1")
             .bind(id)
             .execute(&db)
@@ -445,14 +456,38 @@ fn the_block_editor_upload_enforces_the_limit() {
         )
         .await;
         let (id, cookies, token) = user_with_roles(app, &[editor.id]).await;
-        // An image is the only thing this route takes: a real PNG padded to size.
+        // An image is the only thing this route takes: a real PNG, padded to
+        // the exact size with a text chunk (a valid, ignorable chunk, so the
+        // file stays well formed at any size).
         let png = |n: usize| {
+            fn crc32(bytes: &[u8]) -> u32 {
+                let mut crc = !0u32;
+                for byte in bytes {
+                    crc ^= u32::from(*byte);
+                    for _ in 0..8 {
+                        crc = if crc & 1 == 1 {
+                            (crc >> 1) ^ 0xEDB8_8320
+                        } else {
+                            crc >> 1
+                        };
+                    }
+                }
+                !crc
+            }
             let img = image::RgbImage::from_fn(8, 8, |x, y| image::Rgb([x as u8, y as u8, 1]));
             let mut out = std::io::Cursor::new(Vec::new());
             img.write_to(&mut out, image::ImageFormat::Png).unwrap();
             let mut bytes = out.into_inner();
-            assert!(bytes.len() < n);
-            bytes.resize(n, 0);
+            let iend = bytes.split_off(bytes.len() - 12);
+            let data_len = n - bytes.len() - iend.len() - 12;
+            let mut chunk = b"tEXt".to_vec();
+            chunk.extend_from_slice(b"k\0");
+            chunk.resize(4 + data_len, b'a');
+            bytes.extend_from_slice(&(data_len as u32).to_be_bytes());
+            bytes.extend_from_slice(&chunk);
+            bytes.extend_from_slice(&crc32(&chunk).to_be_bytes());
+            bytes.extend_from_slice(&iend);
+            assert_eq!(bytes.len(), n);
             bytes
         };
         let session = (cookies, token);
@@ -476,11 +511,12 @@ fn the_block_editor_upload_enforces_the_limit() {
             &png(5000),
         )
         .await;
-        assert_ne!(
+        assert_eq!(
             status,
-            StatusCode::PAYLOAD_TOO_LARGE,
-            "a file at the limit is not refused for size: {json}"
+            StatusCode::OK,
+            "a file at the limit is stored: {json}"
         );
+        assert_eq!(json["success"], 1, "{json}");
         assert_eq!(app.state.files().upload_limit(id, "image/png").await, 5000);
     });
 }
@@ -586,6 +622,59 @@ fn import_refuses_an_over_limit_file_per_record_and_continues() {
             .await
             .unwrap();
         assert_eq!(rows, 2);
+    });
+}
+
+/// A refused file record wrote nothing, so a later delete of the same file in
+/// the same import still goes through.
+#[test]
+fn a_refused_file_record_does_not_block_its_later_deletion() {
+    run_test(async {
+        let app = shared_app().await;
+        own_the_limits(app).await;
+        set_limits(app, json!({ "default": 100 })).await;
+        let (owner, _, _) = user_with_roles(app, &[]).await;
+        let dir = format!("b381a_import_{}", Uuid::now_v7().simple());
+        let id = Uuid::now_v7();
+        place_file(app, &format!("{dir}/big.txt"), &text(101)).await;
+        let lines = format!(
+            "{}{}\n",
+            file_line(id, owner, &format!("{dir}/big.txt"), "big.txt"),
+            json!({ "type": "delete", "kind": "file", "id": id })
+        );
+        let report = import_with(
+            &app.state,
+            lines.as_bytes(),
+            false,
+            ImportOptions::default(),
+        )
+        .await
+        .expect("the delete is not refused for the earlier refusal");
+        assert_eq!(report.refused.len(), 1, "{report:?}");
+    });
+}
+
+/// The size a form shows is one a file can reach: with every type group capped
+/// below a role's limit, it is the largest of those caps.
+#[test]
+fn the_shown_limit_is_reachable_by_some_allowed_type() {
+    run_test(async {
+        let app = shared_app().await;
+        own_the_limits(app).await;
+        let editor = role(app, "b381a_editor").await;
+        set_limits(
+            app,
+            json!({
+                "roles": { editor.name.clone(): 9000 },
+                "types": { "image": 1000, "document": 2000, "archive": 1000, "text": 1500 },
+            }),
+        )
+        .await;
+        let (id, _, _) = user_with_roles(app, &[editor.id]).await;
+        let summary = app.state.files().upload_limit_summary(id).await.unwrap();
+        assert_eq!(summary.max, 2000);
+        assert_eq!(summary.by_mime.get("image/png"), Some(&1000));
+        assert!(!summary.by_mime.contains_key("application/pdf"));
     });
 }
 
@@ -695,9 +784,10 @@ fn the_admin_page_saves_and_validates_the_limits() {
 // The forms show the limit that is enforced
 // ---------------------------------------------------------------------------
 
-/// What the server tells a form (`/file/upload-limit`) is `upload_limit`.
+/// What the server tells a form (`/file/upload-limit`) is the boundary the
+/// upload route enforces: one byte over is refused, the number itself stored.
 #[test]
-fn the_limit_a_form_shows_is_the_one_enforced() {
+fn the_limit_the_server_reports_to_a_form_is_the_one_enforced() {
     run_test(async {
         let app = shared_app().await;
         own_the_limits(app).await;
@@ -708,7 +798,7 @@ fn the_limit_a_form_shows_is_the_one_enforced() {
         )
         .await;
         for (roles, expect) in [(vec![editor.id], "25 MiB"), (vec![], "3 MiB")] {
-            let (_, cookies, _) = user_with_roles(app, &roles).await;
+            let (_, cookies, token) = user_with_roles(app, &roles).await;
             let response = app
                 .request_with_cookies(
                     Request::get("/file/upload-limit")
@@ -731,7 +821,10 @@ fn the_limit_a_form_shows_is_the_one_enforced() {
                 },
                 "{json}"
             );
-            assert!(json["max_size_text"].as_str().unwrap().contains("MiB"));
+            let text = json["max_size_text"].as_str().unwrap().to_string();
+            assert!(text.contains("MiB"));
+            let session = (cookies, token);
+            assert_edge(app, &session, "/file/upload", shown, &format!("max {text}")).await;
         }
     });
 }

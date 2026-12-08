@@ -129,6 +129,13 @@ impl UploadLimits {
         }
     }
 
+    /// Whether no entry sets a limit, so a lookup needs no role.
+    pub fn sets_nothing(&self) -> bool {
+        self.default.is_none()
+            && self.types.values().all(Option::is_none)
+            && self.roles.values().all(Option::is_none)
+    }
+
     /// The setting as stored.
     pub fn to_value(&self) -> Value {
         json!({ "default": self.default, "types": self.types, "roles": self.roles })

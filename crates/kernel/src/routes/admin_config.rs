@@ -1046,6 +1046,15 @@ fn role_limit_field(id: uuid::Uuid) -> String {
 
 impl MediaValues {
     async fn load(state: &AppState) -> Self {
+        let roles = crate::models::Role::list(state.db())
+            .await
+            .unwrap_or_default();
+        Self::load_with(state, roles).await
+    }
+
+    /// The values over a role list the caller already holds, so a save can
+    /// refuse to go on when the list could not be read.
+    async fn load_with(state: &AppState, roles: Vec<crate::models::Role>) -> Self {
         let pool = state.db();
         let policy = SiteConfig::get(pool, crate::models::site_config::FILE_METADATA_POLICY_KEY)
             .await
@@ -1070,7 +1079,6 @@ impl MediaValues {
             .map(|v| crate::file::UploadLimits::from_value(&v))
             .unwrap_or_default();
         let shown = |limit: Option<u64>| limit.map(crate::file::format_size).unwrap_or_default();
-        let roles = crate::models::Role::list(pool).await.unwrap_or_default();
         Self {
             policy,
             keep_location,
@@ -1353,7 +1361,16 @@ async fn media_config_submit(
         Err(redirect) => return redirect,
     };
     let ceiling = state.files().upload_ceiling();
-    let values = MediaValues::load(&state).await.posted(&posted);
+    // The role fields are chosen from the roles read here; saving with a list
+    // that failed to load would replace every stored role limit with none.
+    let roles = match crate::models::Role::list(state.db()).await {
+        Ok(roles) => roles,
+        Err(error) => {
+            tracing::error!(%error, "failed to read the roles for the upload limits");
+            return render_server_error("Failed to save file settings.");
+        }
+    };
+    let values = MediaValues::load_with(&state, roles).await.posted(&posted);
     let mut errors = Vec::new();
     if !MEDIA_POLICIES.contains(&values.policy.as_str()) {
         errors.push(ValidationError::field(

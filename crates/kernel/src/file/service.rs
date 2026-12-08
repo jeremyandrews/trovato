@@ -452,13 +452,26 @@ impl FileService {
             .await
             .context("no database connection")?;
         let (limits, roles) = self.limits_and_roles(&mut conn, owner_id).await?;
-        let max = limits.limit_for(&roles, None, self.upload_ceiling);
-        let by_mime = MIME_TYPE_GROUPS
+        // The widget's number is the largest file any allowed type can reach,
+        // so it is never a size every allowed type is capped below.
+        let per_mime: Vec<(&str, u64)> = MIME_TYPE_GROUPS
             .iter()
-            .filter_map(|(mime, group)| {
-                let limit = limits.limit_for(&roles, Some(group), self.upload_ceiling);
-                (limit < max).then(|| ((*mime).to_string(), limit))
+            .map(|(mime, group)| {
+                (
+                    *mime,
+                    limits.limit_for(&roles, Some(group), self.upload_ceiling),
+                )
             })
+            .collect();
+        let max = per_mime
+            .iter()
+            .map(|(_, limit)| *limit)
+            .max()
+            .unwrap_or_else(|| limits.limit_for(&roles, None, self.upload_ceiling));
+        let by_mime = per_mime
+            .into_iter()
+            .filter(|(_, limit)| *limit < max)
+            .map(|(mime, limit)| (mime.to_string(), limit))
             .collect();
         Ok(UploadLimitSummary { max, by_mime })
     }
@@ -482,7 +495,7 @@ impl FileService {
             .as_ref()
             .map(UploadLimits::from_value)
             .unwrap_or_default();
-        if limits == UploadLimits::default() {
+        if limits.sets_nothing() {
             return Ok((limits, Vec::new()));
         }
         let mut roles: Vec<String> = sqlx::query_scalar(
@@ -1487,6 +1500,28 @@ mod tests {
     //! findings from Epic 27. Do not remove without security review.
 
     use super::*;
+
+    /// Every allowed MIME type has a file type group, or its group limit would
+    /// silently not apply.
+    #[test]
+    fn every_allowed_mime_type_has_a_group() {
+        for mime in ALLOWED_MIME_TYPES {
+            assert!(
+                mime_type_group(mime).is_some(),
+                "{mime} is allowed but belongs to no type group"
+            );
+        }
+        for (mime, group) in MIME_TYPE_GROUPS {
+            assert!(
+                ALLOWED_MIME_TYPES.contains(mime),
+                "{mime} is grouped but not allowed"
+            );
+            assert!(
+                crate::file::TYPE_GROUPS.iter().any(|(g, _)| g == group),
+                "{mime} is in an unknown group {group}"
+            );
+        }
+    }
 
     /// Baseline regression (P06): the storage URI must embed the FULL UUIDv7, so
     /// two same-named uploads within the same millisecond cannot collide on

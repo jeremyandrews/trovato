@@ -318,6 +318,7 @@ pub(crate) async fn import_from<R: BufRead>(
         let record: Record = serde_json::from_str(text).map_err(|e| fail(e.to_string()))?;
         let bucket = record.bucket().map_err(|e| fail(e.to_string()))?;
         let key = (bucket, record.id());
+        let mut newly_touched = false;
         if let Record::Delete(_) = &record {
             if run.touched.contains(&key) {
                 return Err(fail(format!(
@@ -337,12 +338,16 @@ pub(crate) async fn import_from<R: BufRead>(
                 ))
                 .into());
             }
-            run.touched.insert(key);
+            newly_touched = run.touched.insert(key);
         }
         let outcome = match apply(&mut run, record).await {
             Ok(outcome) => outcome,
             // A file over its limit wrote nothing: refuse it, keep going.
             Err(e) if e.downcast_ref::<UploadLimitRefused>().is_some() => {
+                // Nothing was written, so a later delete of it is still allowed.
+                if newly_touched {
+                    run.touched.remove(&key);
+                }
                 report.refused.push(ImportRefusal {
                     line: number,
                     message: format!("{e:#}"),
