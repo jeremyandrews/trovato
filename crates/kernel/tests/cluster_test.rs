@@ -1588,3 +1588,59 @@ async fn s13_plugin_disable_waits_for_restart() {
     restart_node(&c.url, "node-a", On::A).await;
     restart_node(&c.url, "node-b", On::B).await;
 }
+
+/// A database CLI switch on node A stops real chat requests served by node B.
+#[tokio::test]
+async fn emergency_ai_off_reaches_the_other_node() {
+    let _serial = SERIAL.lock().await;
+    let Some(c) = cluster().await else { return };
+    let csrf = c.admin.csrf(On::B).await;
+    let previous: Option<Value> = sqlx::query_scalar(
+        "SELECT value FROM site_config WHERE key = 'ai_switch' AND tenant_id = $1",
+    )
+    .bind(trovato_kernel::models::tenant::DEFAULT_TENANT_ID)
+    .fetch_optional(&c.db)
+    .await
+    .unwrap();
+    let start = std::time::Instant::now();
+    compose(&[
+        "exec",
+        "-T",
+        "node-a",
+        "./trovato",
+        "ai",
+        "off",
+        "--reason",
+        "cluster propagation test",
+    ]);
+    let refused = eventually(Duration::from_secs(5), || async {
+        let reply = c
+            .admin
+            .send_json(
+                On::B,
+                Method::POST,
+                "/api/v1/chat",
+                &json!({"message":"hello"}),
+                &csrf,
+            )
+            .await;
+        reply.status == StatusCode::SERVICE_UNAVAILABLE
+            && reply.body.contains("AI is turned off on this site.")
+    })
+    .await;
+    let elapsed = start.elapsed();
+    if let Some(value) = previous {
+        trovato_kernel::models::SiteConfig::set(&c.db, "ai_switch", value)
+            .await
+            .unwrap();
+    } else {
+        trovato_kernel::models::SiteConfig::delete(&c.db, "ai_switch")
+            .await
+            .unwrap();
+    }
+    assert!(
+        refused && elapsed <= Duration::from_secs(5),
+        "node B refusal after {elapsed:?}"
+    );
+    println!("node B refused after {elapsed:?}");
+}
