@@ -98,6 +98,19 @@ struct Directory {
     /// Each blog's address host (hosted tenancy part 5): its primary domain,
     /// or its first domain (oldest, then by name) when none is primary.
     addresses: HashMap<uuid::Uuid, Arc<str>>,
+    /// The disabled blogs (`tenant.status = false`, hosted tenancy part 8),
+    /// each with what the gate needs to know about it.
+    disabled: HashMap<uuid::Uuid, DisabledBlog>,
+}
+
+/// What [`check_blog_available`] knows about one disabled blog: who may still
+/// use it. A struct rather than a bare set so a later reason (billing,
+/// abuse) is one more field here, read by the same gate.
+#[derive(Default)]
+struct DisabledBlog {
+    /// The blog's active members (`user_tenant`), who still sign in and read
+    /// its content.
+    members: std::collections::HashSet<uuid::Uuid>,
 }
 
 impl TenantDirectory {
@@ -118,6 +131,21 @@ impl TenantDirectory {
     /// reference count, no allocation.
     pub fn address_of(&self, tenant: uuid::Uuid) -> Option<Arc<str>> {
         self.map.read().addresses.get(&tenant).cloned()
+    }
+
+    /// Whether `tenant` is a disabled blog.
+    pub fn is_disabled(&self, tenant: uuid::Uuid) -> bool {
+        self.map.read().disabled.contains_key(&tenant)
+    }
+
+    /// Whether a request for `tenant` by `user` (`None`: nobody signed in)
+    /// may go on: always for an enabled blog, and for a disabled one only
+    /// when `user` is one of its members.
+    pub fn admits(&self, tenant: uuid::Uuid, user: Option<uuid::Uuid>) -> bool {
+        match self.map.read().disabled.get(&tenant) {
+            None => true,
+            Some(blog) => user.is_some_and(|user| blog.members.contains(&user)),
+        }
     }
 
     /// How many hostnames are currently routed, for tests and diagnostics.
@@ -159,6 +187,22 @@ impl TenantDirectory {
                 )
             })
             .collect();
+        // The disabled blogs and their members: few blogs, read only on a
+        // reload, never per request.
+        let disabled_rows = sqlx::query_as::<_, (uuid::Uuid, Option<uuid::Uuid>)>(
+            "SELECT t.id, ut.user_id FROM tenant t \
+             LEFT JOIN user_tenant ut ON ut.tenant_id = t.id AND ut.is_active \
+             WHERE NOT t.status",
+        )
+        .fetch_all(pool)
+        .await?;
+        let mut disabled: HashMap<uuid::Uuid, DisabledBlog> = HashMap::new();
+        for (tenant, member) in disabled_rows {
+            let blog = disabled.entry(tenant).or_default();
+            if let Some(member) = member {
+                blog.members.insert(member);
+            }
+        }
         // The old snapshot is taken out under the write lock and dropped after
         // it is released, so readers never wait on freeing every old entry.
         let old = std::mem::replace(
@@ -166,6 +210,7 @@ impl TenantDirectory {
             Arc::new(Directory {
                 hosts: map,
                 addresses,
+                disabled,
             }),
         );
         drop(old);
@@ -259,6 +304,68 @@ pub async fn resolve_tenant(
 
     request.extensions_mut().insert(tenant_context);
     next.run(request).await
+}
+
+/// The disable gate (hosted tenancy part 8): a request for a disabled blog
+/// answers `503` with a plain "not available" page unless the session is one
+/// of the blog's members, who still sign in and read its content.
+///
+/// Runs right after tenant resolution, just inside the session layer (it
+/// needs the session to tell a member), before the error pages and every
+/// handler, so no route of a disabled blog answers anyone else. Reads the
+/// in-memory directory only: no query per request, and for an enabled blog
+/// or outside `host` mode it reads nothing at all beyond the scope. The
+/// sign in form and sign out (and the static files they draw on) stay
+/// reachable, or a member could never sign in on the blog's own host, where
+/// the session cookie lives.
+pub async fn check_blog_available(
+    State(state): State<AppState>,
+    request: Request<Body>,
+    next: Next,
+) -> Response {
+    let Some(scope) = crate::tenant_scope::current() else {
+        return next.run(request).await;
+    };
+    if scope.network_host || !state.tenant_domains().is_disabled(scope.tenant) {
+        return next.run(request).await;
+    }
+    let path = request.uri().path();
+    if path == "/user/login"
+        || path.starts_with("/user/login/")
+        || path == "/user/logout"
+        || path.starts_with("/static/")
+    {
+        return next.run(request).await;
+    }
+    let user = match request.extensions().get::<tower_sessions::Session>() {
+        Some(session) => session
+            .get::<uuid::Uuid>(crate::routes::auth::SESSION_USER_ID)
+            .await
+            .ok()
+            .flatten(),
+        None => None,
+    };
+    if state.tenant_domains().admits(scope.tenant, user) {
+        return next.run(request).await;
+    }
+    not_available()
+}
+
+/// The answer for a disabled blog: a bare `503` "not available", never a
+/// `410`, marked [`PluginBody`](crate::middleware::PluginBody) so no themed
+/// page (the blog's name, its menus) is drawn around it, and never stored by
+/// a cache.
+fn not_available() -> Response {
+    let mut response = (
+        StatusCode::SERVICE_UNAVAILABLE,
+        [(header::CACHE_CONTROL, "no-store")],
+        "not available",
+    )
+        .into_response();
+    response
+        .extensions_mut()
+        .insert(crate::middleware::PluginBody);
+    response
 }
 
 /// The answer for a host no blog claims: a bare `404`. Marked

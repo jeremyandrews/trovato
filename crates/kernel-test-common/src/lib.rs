@@ -562,6 +562,11 @@ impl TestApp {
             .layer(axum::middleware::from_fn(
                 trovato_kernel::middleware::scope_theme,
             ))
+            // The disable gate, just inside the session layer as in `main.rs`.
+            .layer(axum::middleware::from_fn_with_state(
+                state.clone(),
+                trovato_kernel::middleware::check_blog_available,
+            ))
             .layer(session_layer)
             // Tenant resolution, outside the session layer as in `main.rs`.
             // A no-op for every test in `Default` mode; the host-mode tests

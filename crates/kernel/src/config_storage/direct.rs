@@ -1269,7 +1269,7 @@ impl DirectConfigStorage {
     async fn load_role(&self, id: &str) -> Result<Option<ConfigEntity>> {
         let uuid = id.parse::<Uuid>().context("invalid role UUID")?;
         let row = sqlx::query_as::<_, crate::models::Role>(
-            "SELECT id, name, created FROM roles WHERE id = $1",
+            "SELECT id, name, created FROM roles WHERE id = $1 AND tenant_id IS NULL",
         )
         .bind(uuid)
         .fetch_optional(&self.pool)
@@ -1285,7 +1285,9 @@ impl DirectConfigStorage {
     async fn save_role(&self, role: &crate::models::Role) -> Result<()> {
         let mut tx = self.pool.begin().await?;
         let old: Option<Uuid> =
-            sqlx::query_scalar("SELECT id FROM roles WHERE name = $1 AND id <> $2")
+            sqlx::query_scalar(
+                "SELECT id FROM roles WHERE name = $1 AND id <> $2 AND tenant_id IS NULL",
+            )
                 .bind(&role.name)
                 .bind(role.id)
                 .fetch_optional(&mut *tx)
@@ -1300,7 +1302,8 @@ impl DirectConfigStorage {
         }
         sqlx::query(
             "INSERT INTO roles (id, name, created) VALUES ($1, $2, $3) \
-             ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name, created = EXCLUDED.created",
+             ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name, created = EXCLUDED.created \
+             WHERE roles.tenant_id IS NULL",
         )
         .bind(role.id)
         .bind(&role.name)
@@ -1337,7 +1340,8 @@ impl DirectConfigStorage {
 
     async fn delete_role(&self, id: &str) -> Result<bool> {
         let uuid = id.parse::<Uuid>().context("invalid role UUID")?;
-        let r = sqlx::query("DELETE FROM roles WHERE id = $1")
+        // A blog's own role is the blog's, never a config entity.
+        let r = sqlx::query("DELETE FROM roles WHERE id = $1 AND tenant_id IS NULL")
             .bind(uuid)
             .execute(&self.pool)
             .await
@@ -1347,7 +1351,9 @@ impl DirectConfigStorage {
 
     async fn list_roles(&self, _filter: Option<&ConfigFilter>) -> Result<Vec<ConfigEntity>> {
         let rows: Vec<crate::models::Role> =
-            sqlx::query_as("SELECT id, name, created FROM roles ORDER BY name")
+            sqlx::query_as(
+                "SELECT id, name, created FROM roles WHERE tenant_id IS NULL ORDER BY name",
+            )
                 .fetch_all(&self.pool)
                 .await
                 .context("failed to list roles")?;

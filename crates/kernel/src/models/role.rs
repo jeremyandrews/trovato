@@ -97,6 +97,10 @@ pub const KERNEL_PERMISSIONS: &[&str] = &[
     // The network's log and suppression list stay `administer site`. Granted
     // by no migration.
     "view own blog mail",
+    // Add and remove a blog's members and the roles they hold there (hosted
+    // tenancy part 8, `services::blog_roles`): what a blog's owner role
+    // holds. Granted by no migration.
+    "administer blog members",
     // Content moderation (B158, `content::moderation`): one permission per
     // transition of the Editorial workflow, named as Drupal names them, and
     // the latest (draft) revision of an item ahead of its published one, with
@@ -185,6 +189,84 @@ pub const KERNEL_PERMISSIONS: &[&str] = &[
     "view ai usage",
 ];
 
+/// Permissions no blog role ever holds (hosted tenancy part 8): what reaches
+/// the network's shared definitions (item types, gathers, text formats,
+/// plugins, access rules, stages, themes and templates, languages), every
+/// account on the network, or the running install. Refused when granted to a
+/// blog's own role, and dropped from what any assignment on a blog grants, so
+/// a blog role named anything holds none of them.
+///
+/// `use <format>` permissions are listed separately: a blog role may use
+/// only the formats in [`BLOG_USABLE_FORMAT_PERMISSIONS`], never an
+/// unfiltered one.
+pub const NETWORK_ONLY_PERMISSIONS: &[&str] = &[
+    "administer site",
+    "administer site configuration",
+    "access site reports",
+    "bypass maintenance mode",
+    "administer content",
+    "administer content types",
+    "administer gathers",
+    "administer text formats",
+    "administer themes",
+    "administer templates",
+    "administer plugins",
+    "administer access rules",
+    "administer users",
+    "access user profiles",
+    "administer languages",
+    "administer locale",
+    "administer image styles",
+    "administer oauth clients",
+    "administer external login",
+    "administer webhooks",
+    "administer captcha",
+    "administer seo",
+    "use stages",
+    "publish stages",
+    "apply proposals",
+    "clear caches",
+    "run cron",
+    "view timers",
+    "administer timers",
+    "configure ai",
+    "view ai usage",
+    "view audit log",
+    "view pii",
+];
+
+/// The `use ...` permissions a blog role may hold. Every other permission
+/// starting `use ` (an unfiltered text format such as `use full_html`, or a
+/// format the network adds later) is network only.
+pub const BLOG_USABLE_FORMAT_PERMISSIONS: &[&str] = &[
+    "use filtered_html",
+    "use ai",
+    "use ai chat",
+    "use ai assistant",
+    "use ai embeddings",
+    "use ai image generation",
+    "use block editor",
+];
+
+/// Whether `permission` is one no blog role holds
+/// ([`NETWORK_ONLY_PERMISSIONS`], or a `use ...` permission outside
+/// [`BLOG_USABLE_FORMAT_PERMISSIONS`]).
+pub fn is_network_only(permission: &str) -> bool {
+    NETWORK_ONLY_PERMISSIONS.contains(&permission)
+        || (permission.starts_with("use ") && !BLOG_USABLE_FORMAT_PERMISSIONS.contains(&permission))
+}
+
+/// A user's assignments on one blog: the names of the roles assigned there
+/// and the permissions they grant, network only permissions already removed.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BlogAssignments {
+    /// The roles' names on the blog: a blog role's own name, a network role's
+    /// name.
+    pub roles: Vec<String>,
+    /// What the roles grant on the blog, never a network only permission.
+    pub permissions: Vec<String>,
+}
+
 /// The permissions to add and to remove to make `current` equal `desired`.
 ///
 /// Pulled out as a pure function so the set arithmetic is testable without a
@@ -237,12 +319,16 @@ pub struct Role {
 }
 
 impl Role {
-    /// Find a role by ID.
+    /// Find a network role by ID. A blog's own role (hosted tenancy part 8)
+    /// is not found here: it is reached through
+    /// [`crate::services::blog_roles`] only.
     pub async fn find_by_id<'e, E: sqlx::PgExecutor<'e>>(
         pool: E,
         id: Uuid,
     ) -> Result<Option<Self>> {
-        let role = sqlx::query_as::<_, Role>("SELECT * FROM roles WHERE id = $1")
+        let role = sqlx::query_as::<_, Role>(
+            "SELECT id, name, created FROM roles WHERE id = $1 AND tenant_id IS NULL",
+        )
             .bind(id)
             .fetch_optional(pool)
             .await
@@ -251,9 +337,11 @@ impl Role {
         Ok(role)
     }
 
-    /// Find a role by name.
+    /// Find a network role by name (never a blog's own role).
     pub async fn find_by_name(pool: &PgPool, name: &str) -> Result<Option<Self>> {
-        let role = sqlx::query_as::<_, Role>("SELECT * FROM roles WHERE name = $1")
+        let role = sqlx::query_as::<_, Role>(
+            "SELECT id, name, created FROM roles WHERE name = $1 AND tenant_id IS NULL",
+        )
             .bind(name)
             .fetch_optional(pool)
             .await
@@ -262,9 +350,11 @@ impl Role {
         Ok(role)
     }
 
-    /// List all roles.
+    /// List the network's roles: every role but the blogs' own.
     pub async fn list(pool: &PgPool) -> Result<Vec<Self>> {
-        let roles = sqlx::query_as::<_, Role>("SELECT * FROM roles ORDER BY name")
+        let roles = sqlx::query_as::<_, Role>(
+            "SELECT id, name, created FROM roles WHERE tenant_id IS NULL ORDER BY name",
+        )
             .fetch_all(pool)
             .await
             .context("failed to list roles")?;
@@ -294,7 +384,7 @@ impl Role {
         name: &str,
     ) -> Result<Option<Self>> {
         let result =
-            sqlx::query_as::<_, Role>("UPDATE roles SET name = $1 WHERE id = $2 RETURNING *")
+            sqlx::query_as::<_, Role>("UPDATE roles SET name = $1 WHERE id = $2 AND tenant_id IS NULL RETURNING *")
                 .bind(name)
                 .bind(id)
                 .fetch_optional(pool)
@@ -311,7 +401,7 @@ impl Role {
             anyhow::bail!("cannot delete built-in role");
         }
 
-        let result = sqlx::query("DELETE FROM roles WHERE id = $1")
+        let result = sqlx::query("DELETE FROM roles WHERE id = $1 AND tenant_id IS NULL")
             .bind(id)
             .execute(pool)
             .await
@@ -541,6 +631,49 @@ impl Role {
             .context("failed to remove role from user")?;
 
         Ok(result.rows_affected() > 0)
+    }
+
+    /// A user's assignments on `tenant` (`user_tenant_role`), one query: the
+    /// roles assigned there to an active member, and what they grant there.
+    /// A role of another blog is never read, whatever the row says, and a
+    /// network only permission ([`is_network_only`]) is dropped.
+    pub async fn blog_assignments<'e, E: sqlx::PgExecutor<'e>>(
+        pool: E,
+        user_id: Uuid,
+        tenant: Uuid,
+    ) -> Result<BlogAssignments> {
+        let rows = sqlx::query_as::<_, (String, Option<String>)>(
+            r#"
+            SELECT COALESCE(r.local_name, r.name), rp.permission
+            FROM user_tenant_role utr
+            JOIN user_tenant ut
+              ON ut.user_id = utr.user_id AND ut.tenant_id = utr.tenant_id AND ut.is_active
+            JOIN roles r ON r.id = utr.role_id AND (r.tenant_id IS NULL OR r.tenant_id = utr.tenant_id)
+            LEFT JOIN role_permissions rp ON rp.role_id = r.id
+            WHERE utr.user_id = $1 AND utr.tenant_id = $2
+            "#,
+        )
+        .bind(user_id)
+        .bind(tenant)
+        .fetch_all(pool)
+        .await
+        .context("failed to get the user's roles on the blog")?;
+
+        let mut assignments = BlogAssignments::default();
+        for (role, permission) in rows {
+            if !assignments.roles.contains(&role) {
+                assignments.roles.push(role);
+            }
+            if let Some(permission) = permission
+                && !is_network_only(&permission)
+                && !assignments.permissions.contains(&permission)
+            {
+                assignments.permissions.push(permission);
+            }
+        }
+        assignments.roles.sort();
+        assignments.permissions.sort();
+        Ok(assignments)
     }
 
     /// Get all permissions for a user (aggregated from all their roles).
