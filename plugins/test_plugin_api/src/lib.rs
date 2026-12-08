@@ -137,6 +137,10 @@ pub fn tap_menu() -> Vec<MenuRoute> {
             "X-Kept",
         ]),
         MenuRoute::api("GET", "/tpa/download", "download"),
+        // Lazy CSRF tokens (B549): a cacheable page with no form, and one
+        // that writes the token twice and also leaks it into a header.
+        MenuRoute::api("GET", "/tpa/public", "public_page"),
+        MenuRoute::api("GET", "/tpa/stand-in", "stand_in"),
         MenuRoute::api("GET", "/tpa/redirect", "redirect"),
         MenuRoute::api("POST", "/tpa/checkout", "checkout"),
         // A page entry, to prove the kernel routes only `api` entries here.
@@ -172,6 +176,18 @@ pub fn tap_api(request: ApiRequest) -> ApiResponse {
         "echo_headers" => ApiResponse::json(&request.headers)
             .unwrap_or_else(|_| ApiResponse::error(500, "serialize failed")),
         "download" => download(&request),
+        "public_page" => ApiResponse::with_status(200, "no form here")
+            .content_type("text/html; charset=utf-8")
+            .with_header("Cache-Control", "public, s-maxage=600"),
+        "stand_in" => ApiResponse::with_status(
+            200,
+            format!(
+                "first=[{token}] second=[{token}]",
+                token = request.csrf_token
+            ),
+        )
+        .content_type("text/html; charset=utf-8")
+        .with_header("ETag", &request.csrf_token),
         "redirect" => redirect(&request),
         "checkout" => ApiResponse::redirect("/tpa/themed")
             .with_message(StatusMessage::status("Payment started.")),
@@ -220,8 +236,9 @@ fn show_pipeline_form(request: &ApiRequest) -> ApiResponse {
     ApiResponse::themed(
         "A pipeline form",
         format!(
-            "<p id=\"tpa-pipeline-intro\" data-accept-language=\"{}\">Leave a note.</p>",
-            escape_html(request.header("accept-language").unwrap_or_default())
+            "<p id=\"tpa-pipeline-intro\" data-accept-language=\"{}\" data-token=\"{}\">Leave a note.</p>",
+            escape_html(request.header("accept-language").unwrap_or_default()),
+            escape_html(&request.csrf_token)
         ),
     )
     .with_form(serde_json::json!({
@@ -543,10 +560,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_menu_declares_twenty_two_api_routes_with_callbacks() {
+    fn the_menu_declares_twenty_four_api_routes_with_callbacks() {
         let menus = __inner_tap_menu();
         let api: Vec<&MenuRoute> = menus.iter().filter(|m| m.handler_type == "api").collect();
-        assert_eq!(api.len(), 22);
+        assert_eq!(api.len(), 24);
         assert!(api.iter().all(|m| !m.callback.is_empty()));
         assert_eq!(
             api.iter()
