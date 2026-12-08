@@ -261,18 +261,26 @@ fn choose_engine(
     index_published: bool,
     anonymous_may_search: bool,
 ) -> Engine {
-    let live_only = visibility.stage_ids == [crate::models::stage::LIVE_STAGE_ID];
-    if !visibility.admin_bypass
-        && live_only
-        && visibility.own_unpublished_author.is_none()
-        && engine_flag != Some("server")
-        && index_published
-        && anonymous_may_search
-    {
+    if same_as_anonymous(visibility, engine_flag) && index_published && anonymous_may_search {
         Engine::Pagefind
     } else {
         Engine::Server
     }
+}
+
+/// The part of [`choose_engine`]'s rule that needs no lookup: the viewer is
+/// not an administrator, reads Live and nothing else, has no right to their
+/// own unpublished items, and did not ask for `engine=server`. The handler
+/// asks this first, so a request that fails it pays for no file or
+/// permission check.
+fn same_as_anonymous(
+    visibility: &crate::search::SearchVisibility,
+    engine_flag: Option<&str>,
+) -> bool {
+    !visibility.admin_bypass
+        && visibility.stage_ids == [crate::models::stage::LIVE_STAGE_ID]
+        && visibility.own_unpublished_author.is_none()
+        && engine_flag != Some("server")
 }
 
 /// HTML search page.
@@ -315,7 +323,10 @@ async fn search_html(
     // engine's work is done below.
     let forced_server = params.engine.as_deref() == Some("server");
     let engine = match &visibility {
-        Some(visibility) if !crate::cron::static_index_off(state.runtime().tenant_resolution) => {
+        Some(visibility)
+            if !crate::cron::static_index_off(state.runtime().tenant_resolution)
+                && same_as_anonymous(visibility, params.engine.as_deref()) =>
+        {
             let index_published = tokio::fs::metadata(
                 state
                     .runtime()
@@ -324,11 +335,14 @@ async fn search_html(
             )
             .await
             .is_ok_and(|m| m.is_file());
-            let anonymous_may_search = state
-                .permissions()
-                .anonymous_permissions()
-                .await
-                .is_ok_and(|p| p.contains(SEARCH_PERMISSION) && p.contains(ACCESS_CONTENT));
+            // Read only when an index is published, so a site with none pays
+            // nothing for it.
+            let anonymous_may_search = index_published
+                && state
+                    .permissions()
+                    .anonymous_permissions()
+                    .await
+                    .is_ok_and(|p| p.contains(SEARCH_PERMISSION) && p.contains(ACCESS_CONTENT));
             choose_engine(
                 visibility,
                 params.engine.as_deref(),
