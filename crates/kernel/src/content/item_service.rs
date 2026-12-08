@@ -358,22 +358,8 @@ pub struct FieldAccessBatchResult {
     pub decisions: HashMap<String, FieldAccessResult>,
 }
 
-/// Aggregate `tap_field_access` plugin results **deny-wins** with a **fail-open**
-/// default, per design §2.3.
-///
-/// For each requested field, fold every implementing plugin's vote:
-/// 1. any `Deny` ⇒ Deny;
-/// 2. else any `Allow` ⇒ Allow;
-/// 3. else (all `NoOpinion`, no implementer, or all outputs unparseable) ⇒ the
-///    shipped default **ALLOW** (fail-open — field access refines item access).
-///
-/// A plugin whose output does not parse as a batch result, a JSON object with a
-/// `decisions` object, contributes no vote (mirrors the dispatcher skipping a
-/// trapped handler). Within a batch that does parse, each field's vote is read
-/// on its own, so a vote this kernel cannot read hides that field
-/// ([`field_access_denies`] fails closed) and never costs the batch's other
-/// votes, a Deny among them. The returned map has an entry for every field in
-/// `fields`.
+/// A deny or unreadable vote hides its field. An unreadable batch hides all
+/// requested fields because the kernel cannot determine which votes it contains.
 fn aggregate_field_decisions(fields: &[String], results: &[TapResult]) -> HashMap<String, bool> {
     /// A batch result whose votes are read one field at a time.
     #[derive(serde::Deserialize)]
@@ -381,48 +367,27 @@ fn aggregate_field_decisions(fields: &[String], results: &[TapResult]) -> HashMa
         decisions: HashMap<String, serde_json::Value>,
     }
 
-    // Parse each plugin's batch once; unparseable output = no vote. A vote
-    // this kernel cannot read, such as a verdict a newer SDK added, denies.
-    let parsed: Vec<HashMap<String, bool>> = results
-        .iter()
-        .filter_map(|r| {
-            let batch = serde_json::from_str::<RawBatch>(&r.output).ok()?;
-            Some(
-                batch
-                    .decisions
-                    .into_iter()
-                    .map(|(field, vote)| {
-                        let denies = match serde_json::from_value::<FieldAccessResult>(vote) {
-                            Ok(vote) => field_access_denies(&vote),
-                            Err(error) => {
-                                tracing::warn!(
-                                    plugin = %r.plugin_name,
-                                    field = %field,
-                                    error = %error,
-                                    "tap_field_access returned a vote this kernel cannot read; hiding the field"
-                                );
-                                true
-                            }
-                        };
-                        (field, denies)
-                    })
-                    .collect(),
-            )
-        })
-        .collect();
-
-    let mut out = HashMap::with_capacity(fields.len());
-    for field in fields {
-        // Deny-wins: a field is hidden only if some plugin explicitly denies it.
-        // An explicit `Allow`, a `NoOpinion`/absent vote, no implementer, and an
-        // unparseable output all resolve to the same fail-open default (visible),
-        // so the aggregated boolean reduces to "no plugin said Deny".
-        let denied = parsed
-            .iter()
-            .any(|p| p.get(field).copied().unwrap_or(false));
-        out.insert(field.clone(), !denied);
+    let mut visible: HashMap<_, _> = fields.iter().cloned().map(|name| (name, true)).collect();
+    for result in results {
+        let Ok(batch) = serde_json::from_str::<RawBatch>(&result.output) else {
+            crate::access::warn_unreadable(&result.plugin_name, "tap_field_access");
+            visible.values_mut().for_each(|value| *value = false);
+            continue;
+        };
+        for (field, vote) in batch.decisions {
+            let denies = match serde_json::from_value::<FieldAccessResult>(vote) {
+                Ok(vote) => field_access_denies(&vote),
+                Err(_) => {
+                    crate::access::warn_unreadable(&result.plugin_name, "tap_field_access");
+                    true
+                }
+            };
+            if denies && let Some(value) = visible.get_mut(&field) {
+                *value = false;
+            }
+        }
     }
-    out
+    visible
 }
 
 /// Whether one plugin's `tap_field_access` vote hides the field.
@@ -3686,12 +3651,7 @@ impl ItemService {
             .chain(
                 results
                     .iter()
-                    .filter_map(|r| {
-                        serde_json::from_str::<AccessResult>(&r.output)
-                            .ok()
-                            .map(|a| (r, a))
-                    })
-                    .map(|(r, a)| plugin_verdict(r, a, grant_counts, operation)),
+                    .map(|r| plugin_verdict(r, grant_counts, operation)),
             )
             .collect())
     }
@@ -4958,14 +4918,17 @@ impl IgnoredGrants {
     }
 }
 
-/// The verdict one plugin's `tap_item_access` answer `a` counts as, logging
+/// The verdict one plugin's `tap_item_access` answer counts as, logging
 /// a grant the kernel ignores ([`warn_ignored_grant`]).
 fn plugin_verdict(
     r: &crate::tap::TapResult,
-    a: AccessResult,
     grant_counts: bool,
     operation: &str,
 ) -> crate::access::PluginVerdict {
+    let Ok(a) = serde_json::from_str::<AccessResult>(&r.output) else {
+        crate::access::warn_unreadable(&r.plugin_name, "tap_item_access");
+        return crate::access::PluginVerdict::Deny;
+    };
     let verdict = access_result_verdict(&a);
     if matches!(
         verdict,
@@ -5535,27 +5498,68 @@ mod tests {
     }
 
     #[test]
-    fn aggregate_unparseable_output_is_skipped() {
-        // A plugin returning garbage contributes no vote (mirrors a trapped
-        // handler being dropped by the dispatcher). The lone Deny still wins.
-        let fields = vec!["ssn".to_string()];
-        let results = vec![
-            TapResult {
-                plugin_name: "broken".to_string(),
-                output: "not json".to_string(),
-            },
-            field_result("p2", &[("ssn", FieldAccessResult::Deny)]),
-        ];
-        let d = aggregate_field_decisions(&fields, &results);
-        assert_eq!(d.get("ssn"), Some(&false));
+    fn aggregate_unreadable_batch_hides_every_requested_field() {
+        let fields = vec!["ssn".to_string(), "salary".to_string()];
+        for output in ["not json", r#"{"decisions":[]}"#] {
+            for others in [
+                vec![],
+                vec![field_result(
+                    "p2",
+                    &[
+                        ("ssn", FieldAccessResult::Deny),
+                        ("salary", FieldAccessResult::Allow),
+                    ],
+                )],
+            ] {
+                let broken = TapResult {
+                    plugin_name: "broken".into(),
+                    output: output.into(),
+                };
+                let results = std::iter::once(broken).chain(others).collect::<Vec<_>>();
+                let decisions = aggregate_field_decisions(&fields, &results);
+                for field in &fields {
+                    assert_eq!(decisions.get(field), Some(&false));
+                }
+            }
+        }
+    }
 
-        // If the ONLY plugin errors, the field falls to the fail-open default.
-        let only_broken = vec![TapResult {
-            plugin_name: "broken".to_string(),
-            output: "not json".to_string(),
-        }];
-        let d = aggregate_field_decisions(&fields, &only_broken);
-        assert_eq!(d.get("ssn"), Some(&true));
+    #[test]
+    fn unreadable_item_vote_beats_a_grant() {
+        use crate::access::*;
+        for output in [r#""FutureVote""#, "not json"] {
+            let mut facts = AccessFacts {
+                operation: "view".into(),
+                viewer: ViewerFacts {
+                    id: Uuid::nil(),
+                    authenticated: false,
+                    admin: false,
+                    background: false,
+                    permissions: vec![],
+                    site_roles: vec![],
+                },
+                item: ItemFacts {
+                    id: Uuid::from_u128(1),
+                    item_type: "page".into(),
+                    author_id: Uuid::from_u128(2),
+                    published: true,
+                },
+                stage: StageFacts::live(),
+                groups: GroupAccessFacts::none(),
+                plugins: vec![],
+            };
+            for (name, answer) in [("granter", r#""Grant""#), ("broken", output)] {
+                facts.plugins.push(plugin_verdict(
+                    &TapResult {
+                        plugin_name: name.into(),
+                        output: answer.into(),
+                    },
+                    true,
+                    "view",
+                ));
+                assert_eq!(decide_item_access(&facts).allowed, name == "granter");
+            }
+        }
     }
 
     // ---- Field-filtering primitive for the seams (Story 3.2) ----

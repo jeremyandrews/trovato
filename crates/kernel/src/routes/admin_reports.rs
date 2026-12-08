@@ -833,6 +833,13 @@ async fn status_report(State(state): State<AppState>, session: Session) -> Respo
         crate::update_status::running_version(),
         "ok",
     )];
+    for (plugin, tap) in crate::access::unreadable_access_answers() {
+        rows.push(Requirement::new(
+            "Unreadable plugin access decision",
+            format!("{plugin} ({tap})"),
+            "warning",
+        ));
+    }
     rows.push(update_requirement(&state).await);
     rows.extend(database_requirements(&state).await);
     rows.push(redis_requirement(&state).await);

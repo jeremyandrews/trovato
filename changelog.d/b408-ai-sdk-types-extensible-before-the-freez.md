@@ -25,10 +25,7 @@ did not know.
 
 The access verdicts `AccessResult` and `FieldAccessResult` are
 `#[non_exhaustive]` too, with their variants and JSON unchanged: a plugin returns
-them as before and matches them with a wildcard arm. The kernel fails closed on a
-verdict it does not map, the opposite of the AI rule on purpose: an unknown
-`AccessResult` from `tap_item_access` or `tap_comment_access` counts as Deny, and
-an unknown `FieldAccessResult` hides the field, while the other votes in that
-plugin's answer still count. A kernel test names every current
-variant of both enums and checks it against the SDK's declaration, so a variant
-added later fails a test until it is mapped on purpose.
+them as before and matches them with a wildcard arm. Unreadable item and comment access answers count as Deny, including unknown
+variants and malformed JSON. An unreadable field vote hides that field. An
+unreadable batch hides every requested field because its coverage is unknown.
+These rules keep a broken or newer plugin from opening access.

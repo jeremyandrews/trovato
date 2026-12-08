@@ -305,7 +305,11 @@ impl CommentService {
             .dispatch("tap_comment_access", &input_json, state)
             .await;
 
-        match comment_tap_verdict(results.iter().map(|r| r.output.as_str())) {
+        match comment_tap_verdict(
+            results
+                .iter()
+                .map(|r| (r.plugin_name.as_str(), r.output.as_str())),
+        ) {
             Some(allowed) => Ok(allowed),
             None => Ok(permission_allows(comment, operation, user)),
         }
@@ -314,26 +318,34 @@ impl CommentService {
 
 /// The `tap_comment_access` answers aggregated: a Deny wins (`Some(false)`),
 /// then a Grant (`Some(true)`); `None` leaves it to the permissions. An
-/// answer that cannot be read counts for nothing.
+/// unreadable answer denies.
 ///
 /// [`AccessResult::GrantUnpublished`] is Neutral here. It is the item tap's
 /// grant past an unpublished status; a comment has no such status, and a
 /// plugin that returns it from the comment tap has mistaken the tap, so it
 /// grants nothing. A verdict this kernel does not map denies.
-fn comment_tap_verdict<'a>(outputs: impl IntoIterator<Item = &'a str>) -> Option<bool> {
+fn comment_tap_verdict<'a>(outputs: impl IntoIterator<Item = (&'a str, &'a str)>) -> Option<bool> {
     let mut has_grant = false;
-    for output in outputs {
+    let mut denied = false;
+    for (plugin, output) in outputs {
         match serde_json::from_str::<AccessResult>(output) {
-            Ok(AccessResult::Deny) => return Some(false),
+            Ok(AccessResult::Deny) => denied = true,
             Ok(AccessResult::Grant) => has_grant = true,
-            Ok(AccessResult::GrantUnpublished | AccessResult::Neutral) | Err(_) => {}
+            Ok(AccessResult::GrantUnpublished | AccessResult::Neutral) => {}
             // A verdict this kernel does not map, one a newer SDK added,
             // fails closed: it denies, as Deny does. Access never opens by
             // accident.
-            Ok(_) => return Some(false),
+            Ok(_) | Err(_) => {
+                crate::access::warn_unreadable(plugin, "tap_comment_access");
+                denied = true;
+            }
         }
     }
-    has_grant.then_some(true)
+    if denied {
+        Some(false)
+    } else {
+        has_grant.then_some(true)
+    }
 }
 
 /// The permission rule for one operation on one comment, with no tap asked.
@@ -383,17 +395,71 @@ mod tests {
 
     #[test]
     fn the_unpublished_grant_is_neutral_for_a_comment() {
-        assert_eq!(comment_tap_verdict(["\"GrantUnpublished\""]), None);
+        fn aggregate<const N: usize>(outputs: [&str; N]) -> Option<bool> {
+            comment_tap_verdict(
+                outputs
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, output)| (if i == 0 { "first" } else { "second" }, output)),
+            )
+        }
+        assert_eq!(aggregate(["\"GrantUnpublished\""]), None);
+        assert_eq!(aggregate(["\"GrantUnpublished\"", "\"Neutral\""]), None);
+        assert_eq!(aggregate(["\"GrantUnpublished\"", "\"Grant\""]), Some(true));
+        assert_eq!(aggregate(["\"Grant\"", "\"Deny\""]), Some(false));
+        assert_eq!(aggregate(["not json"]), Some(false));
+        for output in [r#""FutureVote""#, "not json"] {
+            assert_eq!(aggregate([r#""Grant""#, output]), Some(false));
+        }
+    }
+
+    #[test]
+    fn repeated_unreadable_comment_answers_warn_once() {
+        use std::sync::{Arc, Mutex};
+        #[derive(Clone, Default)]
+        struct Captured(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Captured {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Captured {
+            type Writer = Captured;
+            fn make_writer(&'a self) -> Self::Writer {
+                self.clone()
+            }
+        }
+
+        let captured = Captured::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(captured.clone())
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            for _ in 0..3 {
+                assert_eq!(
+                    comment_tap_verdict([("warning_capture_plugin", "bad")]),
+                    Some(false)
+                );
+            }
+        });
+        let log = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
         assert_eq!(
-            comment_tap_verdict(["\"GrantUnpublished\"", "\"Neutral\""]),
-            None
+            log.lines()
+                .filter(|line| line.contains("WARN")
+                    && line.contains("warning_capture_plugin")
+                    && line.contains("tap_comment_access"))
+                .count(),
+            1,
+            "{log}"
         );
-        assert_eq!(
-            comment_tap_verdict(["\"GrantUnpublished\"", "\"Grant\""]),
-            Some(true)
-        );
-        assert_eq!(comment_tap_verdict(["\"Grant\"", "\"Deny\""]), Some(false));
-        assert_eq!(comment_tap_verdict(["not json"]), None);
     }
 
     fn make_comment(author_id: Uuid) -> Comment {
