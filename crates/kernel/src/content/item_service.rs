@@ -2418,12 +2418,29 @@ impl ItemService {
         // become searchable via the SemanticSimilarity gather operator. Both an
         // embedding provider and a vector store must be wired; otherwise there
         // is nothing to embed into (the same gate the sync path always had).
-        let (Some(_ai), Some(store)) = (&self.inner.ai_providers, &self.inner.vector_store) else {
+        let (Some(ai), Some(store)) = (&self.inner.ai_providers, &self.inner.vector_store) else {
             return;
         };
 
         let text = item_embedding_text(item);
         if text.trim().is_empty() {
+            return;
+        }
+
+        if ai
+            .ai_allowed(crate::services::ai_switch::AiFeature::Search)
+            .await
+            .is_err()
+        {
+            if let Err(e) = embed_index::mark_pending(
+                &self.inner.pool,
+                item.id,
+                &embed_index::embed_content_hash(&text),
+            )
+            .await
+            {
+                warn!(item_id=%item.id,error=%e,"failed to mark an item for embedding later");
+            }
             return;
         }
 
@@ -2524,6 +2541,17 @@ impl ItemService {
                         &embed_index::embed_content_hash(text),
                     )
                     .await;
+                }
+            }
+            Err(e) if crate::services::ai_switch::is_disabled(&e) => {
+                if let Err(e) = embed_index::mark_pending(
+                    &self.inner.pool,
+                    item.id,
+                    &embed_index::embed_content_hash(text),
+                )
+                .await
+                {
+                    warn!(item_id=%item.id,error=%e,"failed to mark an item for embedding later");
                 }
             }
             // No embedding provider configured — nothing to store.

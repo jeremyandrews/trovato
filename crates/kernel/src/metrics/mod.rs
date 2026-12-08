@@ -25,6 +25,13 @@ pub struct AiBreakerLabels {
     pub operation: &'static str,
 }
 
+/// AI switch gauge labels.
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+pub struct AiFeatureLabels {
+    /// Stable feature name.
+    pub feature: String,
+}
+
 /// Cache labels: which kernel cache a hit or miss belongs to.
 #[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
 pub struct CacheLabels {
@@ -198,6 +205,9 @@ pub struct Metrics {
     /// series per breaker: every operation's, and the connection test's.
     pub ai_circuit_breaker_state: Family<AiBreakerLabels, Gauge>,
 
+    /// Whether a feature may use AI.
+    pub ai_feature_enabled: Family<AiFeatureLabels, Gauge>,
+
     /// Email SMTP circuit breaker state (0=closed, 1=open, 2=half_open).
     pub email_circuit_breaker_state: Gauge,
 }
@@ -347,6 +357,12 @@ impl Metrics {
             permission_load_failures.clone(),
         );
 
+        let ai_feature_enabled = Family::<AiFeatureLabels, Gauge>::default();
+        registry.register(
+            "trovato_ai_feature_enabled",
+            "Whether this AI feature is enabled",
+            ai_feature_enabled.clone(),
+        );
         let ai_circuit_breaker_state = Family::<AiBreakerLabels, Gauge>::default();
         registry.register(
             "trovato_circuit_breaker_ai",
@@ -384,6 +400,7 @@ impl Metrics {
             rate_limit_rejections,
             permission_load_failures,
             ai_circuit_breaker_state,
+            ai_feature_enabled,
             email_circuit_breaker_state,
         }
     }

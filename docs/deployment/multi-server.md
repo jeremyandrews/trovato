@@ -229,3 +229,8 @@ or `b` goes to that server, and every response names the server that answered
 in `X-Trovato-Served-By`. Without `TROVATO_CLUSTER_URL` the cluster tests skip
 themselves, so `cargo test --all` does not need the harness. CI runs it in the
 `cluster` job.
+
+
+## Turning AI off
+
+Set `TROVATO_AI` identically on every kernel and MCP process, since each reads it once at startup. The site settings that `trovato ai off` and `trovato ai on` write reach every node through the same cache invalidation as other site configuration, and each node also rereads them every second, so a change takes effect cluster wide within about a second even if a notification is lost. The levels, their precedence, what users see and how to backfill embeddings are described in [Turning AI off](../design/ai-integration.md#turning-ai-off).

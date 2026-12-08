@@ -412,6 +412,9 @@ pub const ERR_AI_PERMISSION_DENIED: i32 = -27;
 /// denials are separable in logs and tests.
 pub const ERR_AI_BACKGROUND_DENIED: i32 = -28;
 
+/// AI was disabled by the operator or the site. Skip this work.
+pub const ERR_AI_DISABLED: i32 = -29;
+
 /// The requested [`crate::types::AiOperationType`] has no route on this
 /// provider — either the kernel does not serve that operation yet
 /// (`ImageGeneration`, `SpeechToText`, `TextToSpeech`, `Moderation`), or the

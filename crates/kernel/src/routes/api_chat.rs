@@ -75,7 +75,9 @@ pub struct ChatInput {
 }
 
 /// What the usage log records the chatbot's calls as.
-const CHAT_USAGE_SOURCE: &str = "kernel_chat";
+const CHAT_USAGE_SOURCE: &str = crate::services::ai_provider::KernelAiSource::VisitorChat
+    .entry()
+    .0;
 
 /// Session key for conversation history.
 const CHAT_HISTORY_KEY: &str = "chat_history";
@@ -146,6 +148,14 @@ async fn chat_handler(
     }
     if message.len() > 4096 {
         return AppError::bad_request("Message too long (max 4096 characters)").into_response();
+    }
+
+    if let Err(e) = state
+        .ai_providers()
+        .ai_allowed(crate::services::ai_switch::AiFeature::VisitorChat)
+        .await
+    {
+        return e.into_response();
     }
 
     // Load config
@@ -241,6 +251,9 @@ async fn chat_handler(
     {
         Ok(s) => s,
         // The send path holds the call to the person's budget before it leaves.
+        Err(AiCallError::Disabled(disabled)) => {
+            return disabled.into_response();
+        }
         Err(AiCallError::BudgetExceeded) => {
             return (AppError::RateLimited {
                 retry_after_secs: 3600,
@@ -333,10 +346,15 @@ async fn chat_handler(
                 ChatStreamEvent::Error(msg) => {
                     // Log the full provider error server-side but send a generic
                     // message to the client to avoid leaking provider details.
-                    tracing::warn!(error = %msg, "AI chat stream error");
+                    let public_message = if msg == crate::services::ai_switch::DISABLED_MESSAGE {
+                        crate::services::ai_switch::DISABLED_MESSAGE
+                    } else {
+                        tracing::warn!(error = %msg, "AI chat stream error");
+                        "An error occurred while generating the response."
+                    };
                     let data = serde_json::json!({
                         "type": "error",
-                        "message": "An error occurred while generating the response."
+                        "message": public_message
                     });
                     // Infallible: serde_json::Value to string cannot fail.
                     let json_str = serde_json::to_string(&data).unwrap_or_default();

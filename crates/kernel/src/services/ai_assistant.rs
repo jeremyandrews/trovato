@@ -71,7 +71,9 @@ pub const CONFIG_KEY: &str = "ai_assistant_config";
 
 /// The plugin name usage is logged under, so assistant spend is separable from
 /// the visitor chatbot's (`kernel_chat`) and from any plugin's.
-pub const USAGE_PLUGIN: &str = "kernel_assistant";
+pub const USAGE_PLUGIN: &str = crate::services::ai_provider::KernelAiSource::Assistant
+    .entry()
+    .0;
 
 /// The stock core prompt.
 ///
@@ -810,6 +812,10 @@ pub fn run_turn(
                 .await
             {
                 Ok(completion) => completion,
+                Err(crate::services::ai_provider::AiCallError::Disabled(disabled)) => {
+                    yield event("error",json!({"message":disabled.to_string()}));
+                    break 'turn;
+                }
                 Err(e) => {
                     // The detail is for the log; the person gets a sentence.
                     warn!(
