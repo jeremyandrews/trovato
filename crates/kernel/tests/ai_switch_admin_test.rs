@@ -212,7 +212,7 @@ fn an_admin_turns_all_ai_off_with_a_reason_and_back_on() {
         .await;
         assert_ne!(status, StatusCode::SEE_OTHER);
         assert!(
-            html.contains("aria-describedby=\"error-reason\""),
+            html.contains("id=\"reason-error\"") && html.contains("aria-invalid=\"true\""),
             "the error is tied to the reason field: {html:.2000}"
         );
         assert!(html.contains("Say why AI is being turned off."));
