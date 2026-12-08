@@ -1664,8 +1664,11 @@ pub struct ApiRequest {
     ///
     /// A plugin serving an HTML form has to put a valid token in it, and
     /// `tap_api` is one call with no way to ask the kernel for one. The kernel
-    /// mints a token per request and hands it over here. Write it into a hidden
-    /// `_token` input and the POST is accepted without any JavaScript:
+    /// hands over a stand in here: write it into the page verbatim (escaping is
+    /// fine, hashing or splitting is not) and the kernel replaces it with a real
+    /// token when the page is served; a page that never writes it opens no
+    /// session. Put it in a hidden `_token` input and the POST is accepted
+    /// without any JavaScript:
     ///
     /// ```ignore
     /// format!(
@@ -1680,7 +1683,7 @@ pub struct ApiRequest {
     ///
     /// Present on a POST as well as a GET: a token is single-use, so a submission
     /// that fails the plugin's own validation has already spent the one it
-    /// arrived with, and re-rendering the form needs this one.
+    /// arrived with, and re-rendering the form needs a fresh one.
     ///
     /// **Empty when the caller authenticated with an `Authorization: Bearer`
     /// token**, which needs no CSRF token and is not being served a form. Treat
