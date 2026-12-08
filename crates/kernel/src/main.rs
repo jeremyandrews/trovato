@@ -310,6 +310,64 @@ enum BlogAction {
         #[arg(long)]
         domain: Option<String>,
     },
+    /// A blog's members: add one, or list them.
+    Member {
+        #[command(subcommand)]
+        action: BlogMemberAction,
+    },
+    /// A blog's own roles.
+    Role {
+        #[command(subcommand)]
+        action: BlogRoleAction,
+    },
+    /// Disable a blog: it answers 503 "not available" to everyone but its
+    /// own members, live without a restart.
+    Disable {
+        /// The blog's machine name.
+        machine_name: String,
+    },
+    /// Enable a disabled blog again, live without a restart.
+    Enable {
+        /// The blog's machine name.
+        machine_name: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum BlogMemberAction {
+    /// Add an account to a blog as a member holding one or more of the
+    /// blog's roles. The answer is the same whether or not such an account
+    /// exists.
+    Add {
+        /// The blog's machine name.
+        machine_name: String,
+        /// The account's exact username or email address.
+        username_or_email: String,
+        /// A role of the blog's (`owner`, `author`, `moderator` or one it
+        /// added); repeat for more than one.
+        #[arg(long = "role", required = true)]
+        roles: Vec<String>,
+    },
+    /// List a blog's members and their roles there.
+    List {
+        /// The blog's machine name.
+        machine_name: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum BlogRoleAction {
+    /// Add a role of the blog's own, or add permissions to one it has. A
+    /// network only permission is refused.
+    Add {
+        /// The blog's machine name.
+        machine_name: String,
+        /// The role's name on the blog.
+        role: String,
+        /// A permission the role holds on the blog; repeat for more.
+        #[arg(long = "permission")]
+        permissions: Vec<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -952,6 +1010,7 @@ async fn run_server(log_receiver: system_log::SystemLogReceiver) -> Result<()> {
     // Load configuration from environment
     let config = Config::from_env().context("failed to load configuration")?;
     info!(port = config.port, "Configuration loaded");
+    trovato_kernel::config::warn_unwritable_dirs(&config);
 
     // Refuse to start on a file store this server cannot use (see
     // `file::startup_check`: a directory must pass in full; a remote store
@@ -2064,8 +2123,30 @@ async fn run_user_command(action: UserAction) -> Result<()> {
     Ok(())
 }
 
-/// `trovato blog create`: one call into `services::tenant_service`, the same
-/// path the admin blog-creation screen a later part adds calls through.
+/// `trovato blog disable` and `enable`: one call into
+/// `services::blog_roles::set_enabled`, then the bump that tells every server.
+async fn set_blog_enabled(
+    pool: &sqlx::PgPool,
+    config: &Config,
+    machine_name: &str,
+    enable: bool,
+) -> Result<()> {
+    let changed = services::blog_roles::set_enabled(pool, machine_name, enable).await?;
+    println!(
+        "{machine_name} is {}{}.",
+        if enable { "enabled" } else { "disabled" },
+        if changed { "" } else { " (it already was)" }
+    );
+    println!(
+        "{}",
+        bump_from_cli(config, &[CacheKind::TenantDomains]).await
+    );
+    Ok(())
+}
+
+/// `trovato blog`: `create` calls into `services::tenant_service`, the rest
+/// into `services::blog_roles`, the same paths the admin screens a later
+/// part adds call through.
 async fn run_blog_command(action: BlogAction) -> Result<()> {
     let config = Config::from_env().context("failed to load configuration")?;
     let pool = db::create_pool(&config)
@@ -2107,6 +2188,62 @@ async fn run_blog_command(action: BlogAction) -> Result<()> {
                 "{}",
                 bump_from_cli(&config, &[CacheKind::TenantDomains]).await
             );
+        }
+        BlogAction::Member {
+            action:
+                BlogMemberAction::Add {
+                    machine_name,
+                    username_or_email,
+                    roles,
+                },
+        } => {
+            let roles: Vec<&str> = roles.iter().map(String::as_str).collect();
+            services::blog_roles::add_member(&pool, &machine_name, &username_or_email, &roles)
+                .await?;
+            println!(
+                "If an account {username_or_email:?} exists, it is now a member of {machine_name} \
+                 holding {}.",
+                roles.join(", ")
+            );
+            println!(
+                "{}",
+                bump_from_cli(&config, &[CacheKind::Permissions, CacheKind::TenantDomains]).await
+            );
+        }
+        BlogAction::Member {
+            action: BlogMemberAction::List { machine_name },
+        } => {
+            let blog = services::blog_roles::find_blog(&pool, &machine_name).await?;
+            for member in services::blog_roles::list_members(&pool, blog.id).await? {
+                println!(
+                    "{}\t{}\t{}",
+                    member.name,
+                    member.mail,
+                    member.roles.join(",")
+                );
+            }
+        }
+        BlogAction::Role {
+            action:
+                BlogRoleAction::Add {
+                    machine_name,
+                    role,
+                    permissions,
+                },
+        } => {
+            let permissions: Vec<&str> = permissions.iter().map(String::as_str).collect();
+            services::blog_roles::add_role(&pool, &machine_name, &role, &permissions).await?;
+            println!("Role {role:?} on {machine_name} holds what it held and {permissions:?}.");
+            println!(
+                "{}",
+                bump_from_cli(&config, &[CacheKind::Permissions]).await
+            );
+        }
+        BlogAction::Disable { machine_name } => {
+            set_blog_enabled(&pool, &config, &machine_name, false).await?;
+        }
+        BlogAction::Enable { machine_name } => {
+            set_blog_enabled(&pool, &config, &machine_name, true).await?;
         }
     }
     Ok(())

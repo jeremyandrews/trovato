@@ -8,7 +8,7 @@ use anyhow::{Context, Result};
 use redis::Client as RedisClient;
 use sqlx::PgPool;
 
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 
 use crate::middleware::language::LanguageSet;
 
@@ -35,7 +35,7 @@ use crate::search::SearchService;
 use crate::search::sentiment::SentimentQueue;
 use crate::services;
 use crate::stage::StageService;
-use crate::tap::{RequestServices, TapDispatcher, TapRegistry};
+use crate::tap::{DispatchOutcome, RequestServices, TapDispatcher, TapRegistry};
 use crate::theme::ThemeEngine;
 
 /// Shared application state.
@@ -876,22 +876,26 @@ impl AppState {
                     install_services.set_gather_service(&gather);
                     let install_state =
                         RequestState::new(UserContext::anonymous(), install_services);
-                    // dispatch_to_plugin returns None when the plugin does not
-                    // export tap_install (harmless) OR when the WASM call fails
-                    // (the dispatcher already logs an error in that case). The
-                    // claim stands either way — to retry, set
+                    // The claim stands whatever happens; to retry, set
                     // tap_install_called = FALSE in plugin_status and restart.
-                    let result = tap_install_dispatcher
-                        .dispatch_to_plugin("tap_install", "{}", plugin_name, install_state)
-                        .await;
-                    if result.is_some() {
-                        info!(plugin = %plugin_name, "tap_install dispatched");
-                    } else {
-                        warn!(
-                            plugin = %plugin_name,
-                            "tap_install not implemented or failed — check error log; \
-                             reset tap_install_called = FALSE in plugin_status to retry"
-                        );
+                    match tap_install_dispatcher
+                        .dispatch_to_plugin_outcome("tap_install", "{}", plugin_name, install_state)
+                        .await
+                    {
+                        DispatchOutcome::Ok(_) => {
+                            info!(plugin = %plugin_name, "tap_install dispatched");
+                        }
+                        DispatchOutcome::NoHandler => {
+                            debug!(plugin = %plugin_name, "plugin does not export tap_install");
+                        }
+                        failed => {
+                            warn!(
+                                plugin = %plugin_name,
+                                outcome = ?failed,
+                                "tap_install failed; reset tap_install_called = FALSE in \
+                                 plugin_status to retry"
+                            );
+                        }
                     }
                 }
             });
@@ -1551,7 +1555,9 @@ impl AppState {
                     None
                 }
                 None => {
-                    tracing::error!("JWT_SECRET is not configured; OAuth2 disabled");
+                    tracing::info!(
+                        "OAuth2 is off: set JWT_SECRET (32 bytes or more) to turn it on"
+                    );
                     None
                 }
             }

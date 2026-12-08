@@ -2,8 +2,9 @@
 //!
 //! One function, called from both `trovato blog create` (the CLI) and the
 //! admin screen a later part adds: it is the one code path that inserts the
-//! `tenant` row, its `tenant_domain` row(s), and the `user_tenant` row for
-//! the owner, and bumps `CacheKind::TenantDomains` so a host-mode server
+//! `tenant` row, its `tenant_domain` row(s), the `user_tenant` row for
+//! the owner, the blog's seeded roles with the owner holding `owner`
+//! (`services::blog_roles`), and bumps `CacheKind::TenantDomains` so a host-mode server
 //! serves the new blog at once, with no restart.
 
 use anyhow::{Context, Result, bail};
@@ -133,6 +134,10 @@ pub async fn create_blog(
     .execute(&mut *tx)
     .await
     .context("failed to add the owner's membership")?;
+
+    // The blog's own owner, author and moderator roles, the owner holding
+    // the first (hosted tenancy part 8).
+    crate::services::blog_roles::seed_blog_in(&mut tx, tenant.id, owner_user_id).await?;
 
     tx.commit().await?;
 

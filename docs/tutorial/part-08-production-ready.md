@@ -40,10 +40,10 @@ EOF
 
 - **`JWT_SECRET`** signs the tokens of the bundled OAuth2 plugin,
   `trovato_oauth2`, which is enabled by default. Without it the plugin is loaded
-  but OAuth2 is off, and every start logs
-  `JWT_SECRET is not configured; OAuth2 disabled`: that is the entry you have
-  seen on the dashboard since Part 1. The kernel needs at least 32 bytes and
-  switches OAuth2 off with a shorter one.
+  but OAuth2 is off, and every start logs the INFO line
+  `OAuth2 is off: set JWT_SECRET (32 bytes or more) to turn it on`. The kernel
+  needs at least 32 bytes and switches OAuth2 off with a shorter one, which it
+  logs as an error.
 - **`METRICS_TOKEN`** opens `/metrics` to whoever sends it as a bearer token.
   Without it, `/metrics` answers 404 to everyone outside the container.
 - **`HEALTH_TOKEN`** does the same for the detailed health report.

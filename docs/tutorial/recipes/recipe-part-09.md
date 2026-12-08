@@ -236,7 +236,7 @@ DATABASE_URL=postgres://trovato:trovato@127.0.0.1:55433/ritrovo \
 INFO trovato_mcp: Authenticated MCP user user_id=... username=editor_alice is_admin=false permissions=20
 ```
 
-Before it, `loaded enabled plugins ... failed=0`. Ignore the WARN lines and `JWT_SECRET is not configured; OAuth2 disabled`. It ends with `Error: failed to start MCP server` and `connection closed: initialize request`, which means no client connected. `invalid or expired API token` means the token file is wrong.
+Before it, `loaded enabled plugins ... failed=0`. Ignore the WARN lines and the INFO line `OAuth2 is off`. It ends with `Error: failed to start MCP server` and `connection closed: initialize request`, which means no client connected. `invalid or expired API token` means the token file is wrong.
 
 ### 5.6 Add it to your MCP client
 

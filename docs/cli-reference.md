@@ -19,6 +19,10 @@ and `trovato <command> --help` print the same, from the binary.
 | `trovato user create <user> [--mail <address>] [--role <role>]... [--blocked] [--no-password]` | Create an account, as the admin "Add user" form does; the password is read from stdin. |
 | `trovato user reset-password <user> [<password>]` | Set a password (read from stdin if omitted) and end the user's sessions. |
 | `trovato user role-add <user> <role>` / `role-remove <user> <role>` / `roles <user>` | Manage a user's roles. |
+| `trovato blog create <machine_name> --owner <user> [--name <name>] [--domain <host>]` | Create a blog, seed its owner, author and moderator roles, and make the owner its member holding `owner`. |
+| `trovato blog member add <machine_name> <username_or_email> --role <role>...` / `member list <machine_name>` | Add an account to a blog holding one or more of its roles (the same answer whether or not the account exists); list the blog's members. |
+| `trovato blog role add <machine_name> <role> [--permission <p>]...` | Add a role of the blog's own, or permissions to one; a network only permission is refused. |
+| `trovato blog disable <machine_name>` / `enable <machine_name>` | Disable a blog (503 "not available" to all but its members) or enable it again, live. |
 | `trovato mail limits [<blog>] [--hourly <n>] [--daily <n>] [--transactional-hourly <n>] [--clear]` | List the blogs, or show or set one blog's own sending limits. |
 | `trovato mail suppress <address> [--detail <note>]` / `suppressed <address>` / `unsuppress <address>` | Stop all mail to an address from every blog, say whether it is stopped, or allow it again. |
 | `trovato queue-runner enable [--poll-interval-secs <n>]` / `disable` / `show` | Turn the resident queue runner on or off, as **Reports > Cron** does. |
@@ -209,8 +213,9 @@ trovato blog create <machine_name> --owner <user> [--name <name>] [--domain <hos
 
 Creates a blog (BG4 part a, hosted tenancy): a tenant row, its primary domain
 under `BASE_DOMAIN` (`{machine_name}.{BASE_DOMAIN}`, when `BASE_DOMAIN` is
-set), an optional custom domain, and a membership for `--owner` (an existing
-username). Serves at once, with no restart, see
+set), an optional custom domain, the blog's own `owner`, `author` and
+`moderator` roles, and a membership for `--owner` (an existing username)
+holding `owner` there. Serves at once, with no restart, see
 [`docs/deployment/hosted-tenancy.md`](deployment/hosted-tenancy.md). Only
 meaningful once `TENANT_RESOLUTION_METHOD=host`; a single-site install never
 needs this command.
@@ -219,6 +224,40 @@ needs this command.
 domain is refused if it is `BASE_DOMAIN`, a subdomain of it, `NETWORK_HOST`,
 or a reserved name. There is no admin screen for this yet; the CLI is the
 only way to create a blog today.
+
+## `trovato blog member`, `role`, `disable` and `enable`
+
+```
+trovato blog member add <machine_name> <username_or_email> --role <role> [--role <role>]...
+trovato blog member list <machine_name>
+trovato blog role add <machine_name> <role> [--permission <permission>]...
+trovato blog disable <machine_name>
+trovato blog enable <machine_name>
+```
+
+Hosted tenancy part 8, through `services::blog_roles`, the functions the
+admin screens will call. A blog's roles are ordinary roles that belong to
+that blog: they grant their permissions on that blog only, and a group
+type maps to them by name there.
+
+- `member add` makes the account with that exact username or email a member
+  of the blog holding each `--role` (at least one, each one of the blog's
+  own roles). It prints the same line whether or not such
+  an account exists, so it never tells anyone which accounts the network
+  has. An unknown role or blog is an error.
+- `member list` prints each active member's username, email and roles on
+  the blog, from the blog's own memberships only.
+- `role add` creates the blog's role, or adds permissions to it. A network
+  only permission (`administer site`, `administer users`, `administer text
+  formats`, `administer themes`, `use full_html`, stages, and the rest of
+  `models::role::NETWORK_ONLY_PERMISSIONS`) is refused, and nothing is
+  written.
+- `disable` makes the blog answer `503` "not available" to every visitor but
+  its own members, who still sign in on its host and read its content;
+  `enable` restores it. Both are live on every server within a poll.
+
+The default tenant is the network itself and is refused by all of these;
+its roles are the network's (`trovato user role-add`).
 
 ## `trovato cache clear`
 
