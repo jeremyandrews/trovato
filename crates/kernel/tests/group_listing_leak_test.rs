@@ -245,6 +245,16 @@ async fn get(app: &common::TestApp, path: &str, cookies: &str) -> (StatusCode, S
     (status, String::from_utf8_lossy(&body).into_owned())
 }
 
+/// Every item chunk of the sitemap, joined: `/sitemap.xml` is an index of them.
+async fn sitemap(app: &common::TestApp) -> (StatusCode, String) {
+    let (status, index) = get(app, "/sitemap.xml", "").await;
+    let mut all = String::new();
+    for path in common::sitemap_chunk_paths(&index) {
+        all.push_str(&get(app, &path, "").await.1);
+    }
+    (status, all)
+}
+
 fn page(body: &str) -> (BTreeSet<Uuid>, u64) {
     let v: serde_json::Value = serde_json::from_str(body).expect("page json");
     let ids = v["data"]
@@ -442,7 +452,7 @@ fn a_private_group_item_never_leaks_through_a_listing() {
         }
 
         // The anonymous visitor: the sitemap and the static index.
-        let (status, xml) = get(app, "/sitemap.xml", "").await;
+        let (status, xml) = sitemap(app).await;
         assert_eq!(status, StatusCode::OK);
         assert!(
             !xml.contains(&format!("/item/{private}")),

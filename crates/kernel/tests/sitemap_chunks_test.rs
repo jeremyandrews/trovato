@@ -1,0 +1,448 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+//! The sitemap is an index of bounded chunks (B501).
+//!
+//! `/sitemap.xml` lists `/sitemap-items-<n>.xml` chunks and
+//! `/sitemap-pages.xml`. Every item test runs inside a blog of its own (a
+//! fresh `tenant`), so the counts are exact however many items other tests
+//! left in the shared database; the chunk size is passed in, 3 here, as
+//! production passes 50,000.
+//!
+//! Requires Postgres + Redis (the shared `TestApp`); runs in CI.
+
+mod common;
+
+use axum::body::{Body, to_bytes};
+use axum::http::{Request, StatusCode, header};
+use common::{TestApp, defer_cleanup, run_test, shared_app};
+use trovato_kernel::gather::types::{GatherQuery, QueryDefinition, QueryDisplay};
+use trovato_kernel::models::CreateItem;
+use trovato_kernel::models::stage::LIVE_STAGE_ID;
+use trovato_kernel::routes::sitemap::{chunk_xml, index_xml, pages_xml};
+use trovato_kernel::tap::UserContext;
+use trovato_kernel::tenant_scope::{Scope, scope};
+use uuid::Uuid;
+
+/// 2023-11-14 and a day each: every item gets a `lastmod` of its own.
+const DAY: i64 = 86_400;
+const FIRST_CHANGE: i64 = 1_700_000_000;
+
+fn admin() -> UserContext {
+    UserContext::administrator(Uuid::nil(), vec!["administer site".to_string()])
+}
+
+/// A blog nothing else uses, removed with everything on it when the test ends.
+async fn blog(app: &TestApp) -> Uuid {
+    let id = Uuid::now_v7();
+    sqlx::query("INSERT INTO tenant (id, name, machine_name) VALUES ($1, $2, $2)")
+        .bind(id)
+        .bind(format!("b501-{}", id.simple()))
+        .execute(&app.db)
+        .await
+        .expect("create a blog");
+    let db = app.db.clone();
+    defer_cleanup(move || async move {
+        for sql in [
+            "DELETE FROM item_revision WHERE tenant_id = $1",
+            "DELETE FROM item WHERE tenant_id = $1",
+            "DELETE FROM url_alias WHERE tenant_id = $1",
+            "DELETE FROM tenant WHERE id = $1",
+        ] {
+            let _ = sqlx::query(sql).bind(id).execute(&db).await;
+        }
+    });
+    id
+}
+
+/// `fut` inside blog `tenant`'s request scope, boxed to keep the test's stack
+/// small.
+async fn on<F: std::future::Future>(tenant: Uuid, fut: F) -> F::Output {
+    scope(
+        Scope {
+            tenant,
+            network_host: false,
+        },
+        Box::pin(fut),
+    )
+    .await
+}
+
+/// A type of this test's own, removed when it ends.
+async fn item_type(app: &TestApp, name: &str, settings: serde_json::Value) {
+    app.cleanup_content_type_on_exit(name);
+    app.state
+        .content_types()
+        .replace(name, name, None, settings)
+        .await
+        .expect("create the type");
+}
+
+/// A published Live item on blog `tenant`, changed `changed`.
+async fn item(
+    app: &TestApp,
+    tenant: Uuid,
+    item_type: &str,
+    changed: i64,
+    fields: serde_json::Value,
+) -> Uuid {
+    let id = on(
+        tenant,
+        app.state.items().create(
+            CreateItem {
+                item_type: item_type.to_string(),
+                title: "Chunk fixture".to_string(),
+                author_id: Uuid::nil(),
+                status: Some(1),
+                promote: Some(0),
+                sticky: Some(0),
+                fields: Some(fields),
+                stage_id: Some(LIVE_STAGE_ID),
+                language: Some("en".to_string()),
+                log: None,
+            },
+            &admin(),
+        ),
+    )
+    .await
+    .expect("create item")
+    .id;
+    set_changed(app, id, changed).await;
+    id
+}
+
+async fn set_changed(app: &TestApp, id: Uuid, changed: i64) {
+    sqlx::query("UPDATE item SET changed = $2 WHERE id = $1")
+        .bind(id)
+        .bind(changed)
+        .execute(&app.db)
+        .await
+        .expect("set changed");
+}
+
+async fn body(response: axum::response::Response) -> String {
+    let bytes = to_bytes(response.into_body(), 8 * 1024 * 1024)
+        .await
+        .expect("read body");
+    String::from_utf8(bytes.to_vec()).expect("utf-8")
+}
+
+/// The text of every `<tag>` in `xml`, in order.
+fn texts<'a>(xml: &'a str, tag: &str) -> Vec<&'a str> {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    xml.split(&open)
+        .skip(1)
+        .filter_map(|part| part.split(&close).next())
+        .collect()
+}
+
+/// The ids of the items a chunk lists, in order.
+fn listed(xml: &str) -> Vec<Uuid> {
+    texts(xml, "loc")
+        .iter()
+        .filter_map(|loc| loc.rsplit("/item/").next())
+        .filter_map(|id| Uuid::parse_str(id).ok())
+        .collect()
+}
+
+/// Chunk `n` of `size` on `tenant` as the ids it lists, `None` for a 404.
+async fn chunk(app: &TestApp, tenant: Uuid, n: usize, size: usize) -> Option<Vec<Uuid>> {
+    let response = on(tenant, chunk_xml(&app.state, n, size)).await;
+    if response.status() == StatusCode::NOT_FOUND {
+        return None;
+    }
+    assert_eq!(response.status(), StatusCode::OK);
+    Some(listed(&body(response).await))
+}
+
+/// Eight items changed a day apart, oldest first.
+async fn eight_items(app: &TestApp, tenant: Uuid, item_type: &str) -> Vec<Uuid> {
+    let mut ids = Vec::new();
+    for day in 0..8 {
+        ids.push(
+            item(
+                app,
+                tenant,
+                item_type,
+                FIRST_CHANGE + day * DAY,
+                serde_json::json!({}),
+            )
+            .await,
+        );
+    }
+    ids
+}
+
+#[test]
+fn the_index_lists_one_chunk_per_chunk_size_items_with_the_newest_change() {
+    run_test(async {
+        let app = shared_app().await;
+        let tenant = blog(app).await;
+        item_type(app, "b501_index", serde_json::json!({ "fields": [] })).await;
+        eight_items(app, tenant, "b501_index").await;
+
+        let response = on(tenant, index_xml(&app.state, 3)).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers()[header::CONTENT_TYPE],
+            "application/xml; charset=utf-8"
+        );
+        let xml = body(response).await;
+
+        assert!(xml.contains("<sitemapindex "), "{xml}");
+        let chunks: Vec<&str> = texts(&xml, "loc")
+            .into_iter()
+            .filter(|loc| loc.contains("/sitemap-items-"))
+            .collect();
+        assert_eq!(chunks.len(), 3, "{xml}");
+        assert!(chunks[0].ends_with("/sitemap-items-1.xml"), "{xml}");
+        assert!(chunks[2].ends_with("/sitemap-items-3.xml"), "{xml}");
+        // The newest change of each chunk: days 7, 4 and 1.
+        let day = |n: i64| {
+            chrono::DateTime::from_timestamp(FIRST_CHANGE + n * DAY, 0)
+                .unwrap()
+                .format("%Y-%m-%d")
+                .to_string()
+        };
+        assert_eq!(
+            texts(&xml, "lastmod"),
+            vec![day(7), day(4), day(1)],
+            "{xml}"
+        );
+    });
+}
+
+#[test]
+fn the_chunks_together_list_each_item_once_newest_change_first() {
+    run_test(async {
+        let app = shared_app().await;
+        let tenant = blog(app).await;
+        item_type(app, "b501_once", serde_json::json!({ "fields": [] })).await;
+        let ids = eight_items(app, tenant, "b501_once").await;
+
+        let newest_first: Vec<Uuid> = ids.iter().rev().copied().collect();
+        assert_eq!(
+            chunk(app, tenant, 1, 3).await,
+            Some(newest_first[0..3].to_vec())
+        );
+        assert_eq!(
+            chunk(app, tenant, 2, 3).await,
+            Some(newest_first[3..6].to_vec())
+        );
+        assert_eq!(
+            chunk(app, tenant, 3, 3).await,
+            Some(newest_first[6..8].to_vec())
+        );
+        assert_eq!(
+            chunk(app, tenant, 4, 3).await,
+            None,
+            "past the end is a 404"
+        );
+    });
+}
+
+#[test]
+fn an_item_edited_between_two_chunk_reads_is_not_listed_twice() {
+    run_test(async {
+        let app = shared_app().await;
+        let tenant = blog(app).await;
+        item_type(app, "b501_edit", serde_json::json!({ "fields": [] })).await;
+        let ids = eight_items(app, tenant, "b501_edit").await;
+
+        let mut seen = chunk(app, tenant, 1, 3).await.expect("chunk 1");
+        // The oldest item is edited: it is now the newest, ahead of chunk 1.
+        set_changed(app, ids[0], FIRST_CHANGE + 9 * DAY).await;
+        seen.extend(chunk(app, tenant, 2, 3).await.expect("chunk 2"));
+        seen.extend(chunk(app, tenant, 3, 3).await.expect("chunk 3"));
+
+        let mut unique = seen.clone();
+        unique.sort();
+        unique.dedup();
+        assert_eq!(
+            unique.len(),
+            seen.len(),
+            "an item was listed twice: {seen:?}"
+        );
+    });
+}
+
+#[test]
+fn a_type_left_out_of_the_sitemap_lists_none_of_its_items() {
+    run_test(async {
+        let app = shared_app().await;
+        let tenant = blog(app).await;
+        item_type(app, "b501_listed", serde_json::json!({ "fields": [] })).await;
+        item_type(
+            app,
+            "b501_hidden",
+            serde_json::json!({ "fields": [], "sitemap": false }),
+        )
+        .await;
+        let shown = item(
+            app,
+            tenant,
+            "b501_listed",
+            FIRST_CHANGE,
+            serde_json::json!({}),
+        )
+        .await;
+        item(
+            app,
+            tenant,
+            "b501_hidden",
+            FIRST_CHANGE + DAY,
+            serde_json::json!({}),
+        )
+        .await;
+
+        assert_eq!(chunk(app, tenant, 1, 3).await, Some(vec![shown]));
+        assert_eq!(
+            chunk(app, tenant, 2, 3).await,
+            None,
+            "the hidden item is no chunk of its own"
+        );
+    });
+}
+
+#[test]
+fn an_item_whose_exclusion_field_is_checked_is_left_out_and_its_siblings_are_not() {
+    run_test(async {
+        let app = shared_app().await;
+        let tenant = blog(app).await;
+        item_type(
+            app,
+            "b501_flag",
+            serde_json::json!({
+                "sitemap_exclude_field": "hide",
+                "fields": [{
+                    "field_name": "hide", "field_type": "Boolean", "label": "Hide",
+                    "required": false, "cardinality": 1, "settings": {}, "personal_data": false
+                }],
+            }),
+        )
+        .await;
+        let hidden = item(
+            app,
+            tenant,
+            "b501_flag",
+            FIRST_CHANGE,
+            serde_json::json!({ "hide": true }),
+        )
+        .await;
+        let unchecked = item(
+            app,
+            tenant,
+            "b501_flag",
+            FIRST_CHANGE + DAY,
+            serde_json::json!({ "hide": false }),
+        )
+        .await;
+        let unset = item(
+            app,
+            tenant,
+            "b501_flag",
+            FIRST_CHANGE + 2 * DAY,
+            serde_json::json!({}),
+        )
+        .await;
+        // A stored empty string, which a cast to boolean would refuse.
+        let empty = item(
+            app,
+            tenant,
+            "b501_flag",
+            FIRST_CHANGE + 3 * DAY,
+            serde_json::json!({ "hide": "" }),
+        )
+        .await;
+
+        let listed = chunk(app, tenant, 1, 10).await.expect("chunk 1");
+        assert!(!listed.contains(&hidden), "{listed:?}");
+        assert_eq!(listed, vec![empty, unset, unchecked]);
+    });
+}
+
+fn gather(id: &str, canonical: &str, permission: Option<&str>) -> GatherQuery {
+    GatherQuery {
+        query_id: id.to_string(),
+        label: "Sitemap page".to_string(),
+        description: None,
+        definition: QueryDefinition {
+            base_table: "item".to_string(),
+            access: permission.map(|p| {
+                serde_json::from_value(serde_json::json!({ "permission": p })).expect("access")
+            }),
+            ..Default::default()
+        },
+        display: QueryDisplay {
+            canonical_url: Some(canonical.to_string()),
+            ..Default::default()
+        },
+        plugin: "core".to_string(),
+        created: 0,
+        changed: 0,
+    }
+}
+
+#[test]
+fn the_pages_sitemap_lists_the_gather_pages_an_anonymous_visitor_may_run() {
+    run_test(async {
+        let app = shared_app().await;
+        let run = Uuid::now_v7().simple().to_string();
+        let open = format!("/conferences-{run}");
+        let gated = format!("/members-{run}");
+        let argument = format!("/topics-{run}/{{slug}}");
+        for (id, canonical, permission) in [
+            (format!("b501-open-{run}"), &open, None),
+            (format!("b501-gated-{run}"), &gated, Some("administer site")),
+            (format!("b501-arg-{run}"), &argument, None),
+        ] {
+            app.state
+                .gather()
+                .register_query(gather(&id, canonical, permission))
+                .await
+                .expect("register gather");
+            let (db, state) = (app.db.clone(), app.state.clone());
+            defer_cleanup(move || async move {
+                let _ = state.gather().delete_query(&id).await;
+                let _ = sqlx::query("DELETE FROM redirect WHERE source = $1")
+                    .bind(format!("/gather/{id}"))
+                    .execute(&db)
+                    .await;
+            });
+        }
+
+        let response = pages_xml(&app.state).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let xml = body(response).await;
+        assert!(xml.contains(&format!("{open}</loc>")), "{xml}");
+        assert!(
+            !xml.contains(&gated),
+            "a gather anonymous may not run is listed: {xml}"
+        );
+        assert!(
+            !xml.contains("topics-"),
+            "a gather with an argument is listed: {xml}"
+        );
+
+        let index = body(index_xml(&app.state, 3).await).await;
+        assert!(index.contains("/sitemap-pages.xml</loc>"), "{index}");
+    });
+}
+
+#[test]
+fn the_routes_serve_the_index_and_refuse_a_chunk_that_is_no_number() {
+    run_test(async {
+        let app = shared_app().await;
+        for (path, status) in [
+            ("/sitemap.xml", StatusCode::OK),
+            ("/sitemap-pages.xml", StatusCode::OK),
+            ("/sitemap-items-0.xml", StatusCode::NOT_FOUND),
+            ("/sitemap-items-x.xml", StatusCode::NOT_FOUND),
+            ("/sitemap-items-999999.xml", StatusCode::NOT_FOUND),
+        ] {
+            let response = app
+                .request(Request::get(path).body(Body::empty()).unwrap())
+                .await;
+            assert_eq!(response.status(), status, "{path}");
+        }
+    });
+}

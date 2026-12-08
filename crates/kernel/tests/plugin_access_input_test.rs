@@ -269,6 +269,16 @@ async fn get(path: &str, cookies: &str, accept: &str) -> (StatusCode, String) {
     (status, String::from_utf8_lossy(&body).into_owned())
 }
 
+/// Every item chunk of the sitemap, joined: `/sitemap.xml` is an index of them.
+async fn sitemap() -> (StatusCode, String) {
+    let (status, index) = get("/sitemap.xml", "", "application/xml").await;
+    let mut all = String::new();
+    for path in common::sitemap_chunk_paths(&index) {
+        all.push_str(&get(&path, "", "application/xml").await.1);
+    }
+    (status, all)
+}
+
 async fn page(path: &str, cookies: &str) -> StatusCode {
     get(path, cookies, "text/html").await.0
 }
@@ -685,7 +695,7 @@ fn the_sitemap_leaves_out_an_item_a_plugin_denies_the_anonymous_visitor() {
         let denied = item(&made, DENY_TYPE, "Sitemap denied", author, true).await;
         let shown = item(&made, NEUTRAL_TYPE, "Sitemap shown", author, true).await;
 
-        let (status, body) = get("/sitemap.xml", "", "application/xml").await;
+        let (status, body) = sitemap().await;
         assert_eq!(status, StatusCode::OK);
         assert!(
             !body.contains(&denied.to_string()),
@@ -707,7 +717,7 @@ fn the_sitemap_lists_only_what_the_anonymous_visitor_may_open() {
         let shown = item(&made, NEUTRAL_TYPE, "Sitemap shown", author, true).await;
         let granted = item(&made, PLAIN_TYPE, "Sitemap granted", author, true).await;
 
-        let (status, body) = get("/sitemap.xml", "", "application/xml").await;
+        let (status, body) = sitemap().await;
         assert_eq!(status, StatusCode::OK);
         assert!(body.contains(&shown.to_string()), "{body}");
 

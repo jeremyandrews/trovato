@@ -1,7 +1,9 @@
-//! Sitemap.xml and robots.txt routes.
+//! Sitemap and robots.txt routes.
 //!
-//! Generates an XML sitemap of all published items (with URL alias
-//! resolution) and a robots.txt pointing to the sitemap.
+//! `/sitemap.xml` is a sitemap index ([`index`]): the item chunks
+//! `/sitemap-items-<n>.xml` ([`items`], at most [`SITEMAP_CHUNK`] items each,
+//! one bounded query each) and `/sitemap-pages.xml` ([`pages`], the gather
+//! listing pages). `robots.txt` names `/sitemap.xml`.
 //!
 //! # Absolute addresses
 //!
@@ -22,17 +24,24 @@
 //! same function the item and front pages use for their `<head>` tags, so a
 //! crawler cannot be told two different stories about the same page.
 
-use std::collections::HashMap;
+mod index;
+mod items;
+mod pages;
+
+pub use items::{
+    SITEMAP_CHECK_CHUNK, SITEMAP_CHUNK, sitemap_item_rows, sitemap_item_rows_in_chunks,
+};
+#[doc(hidden)]
+pub use {index::index_xml, items::chunk_xml, pages::pages_xml};
 
 use axum::Router;
-use axum::extract::State;
+use axum::extract::{Path, State};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 
 use crate::menu::MenuDefinition;
 use crate::models::SiteConfig;
-use crate::models::stage::LIVE_STAGE_ID;
-use crate::routes::helpers::{TranslationLink, build_hreflang_links, xml_escape};
+use crate::routes::helpers::xml_escape;
 use crate::state::AppState;
 
 /// The paths this module serves.
@@ -43,7 +52,31 @@ use crate::state::AppState;
 /// plugin), and before this check a plugin claiming one reached `Router::merge`,
 /// which panics on an overlapping route — a plugin taking the process down at
 /// boot with axum's message rather than the kernel's.
-pub const RESERVED_PATHS: [&str; 2] = ["/sitemap.xml", "/robots.txt"];
+///
+/// An item chunk, `/sitemap-items-<n>.xml`, is reserved too ([`chunk_number`]).
+pub const RESERVED_PATHS: [&str; 3] = ["/sitemap.xml", "/sitemap-pages.xml", "/robots.txt"];
+
+/// `n` of an item chunk's file name `<n>.xml`, from 1.
+fn chunk_number(file: &str) -> Option<usize> {
+    file.strip_suffix(".xml")?.parse().ok().filter(|n| *n >= 1)
+}
+
+/// A sitemap document: `application/xml; charset=utf-8`.
+fn xml_response(xml: String) -> Response {
+    (
+        axum::http::StatusCode::OK,
+        [("content-type", "application/xml; charset=utf-8")],
+        xml,
+    )
+        .into_response()
+}
+
+/// A `<lastmod>` date from a `changed` timestamp, empty when unrepresentable.
+fn lastmod(changed: i64) -> String {
+    chrono::DateTime::from_timestamp(changed, 0)
+        .map(|dt| dt.format("%Y-%m-%d").to_string())
+        .unwrap_or_default()
+}
 
 /// Refuse at startup when a plugin menu entry claims a path this module serves.
 ///
@@ -57,12 +90,16 @@ pub fn reserved_path_claims(menus: &[MenuDefinition]) -> Vec<(String, String)> {
             RESERVED_PATHS
                 .iter()
                 .any(|reserved| path.eq_ignore_ascii_case(reserved))
+                || path
+                    .to_ascii_lowercase()
+                    .strip_prefix("/sitemap-items-")
+                    .is_some_and(|file| chunk_number(file).is_some())
         })
         .map(|menu| (menu.plugin.clone(), menu.path.clone()))
         .collect()
 }
 
-/// Startup gate: a plugin may not serve `/sitemap.xml` or `/robots.txt`.
+/// Startup gate: a plugin may not serve a path of the sitemap or `/robots.txt`.
 ///
 /// # Errors
 ///
@@ -81,32 +118,11 @@ pub fn ensure_reserved_paths_unclaimed(menus: &[MenuDefinition]) -> anyhow::Resu
 
     anyhow::bail!(
         "a plugin claims a path the kernel serves and cannot yield:\n{detail}\n\
-         {} are served by the kernel because they render query results under the \
+         {} and /sitemap-items-<n>.xml are served by the kernel because they render query results under the \
          stage and access filters, which plugin space has no seam onto. Change the \
          plugin's menu path, or disable the plugin.",
-        RESERVED_PATHS.join(" and ")
+        RESERVED_PATHS.join(", ")
     )
-}
-
-/// Row type for sitemap item queries.
-#[derive(sqlx::FromRow)]
-struct SitemapRow {
-    id: uuid::Uuid,
-    changed: i64,
-}
-
-/// Row type for URL alias lookup.
-#[derive(sqlx::FromRow)]
-struct AliasRow {
-    source: String,
-    alias: String,
-}
-
-/// Row type for the bulk translation-existence lookup.
-#[derive(sqlx::FromRow)]
-struct TranslationRow {
-    item_id: uuid::Uuid,
-    language: String,
 }
 
 /// One `<url>` entry, rendered.
@@ -149,227 +165,6 @@ fn render_url_entry(
     entry.push_str("  </url>\n");
     entry
 }
-
-/// The sitemap's item query: published Live items (`$1`), newest change
-/// first, restricted by `group`, the anonymous visitor's group predicate,
-/// when there is one. Without one it is the statement the sitemap ran before
-/// groups.
-fn sitemap_items_sql(group: Option<&str>) -> String {
-    // The request's blog only, in `host` mode (hosted tenancy part 5);
-    // nothing added outside a scope.
-    let tenant = crate::tenant_scope::sql_filter("tenant_id");
-    match group {
-        None => format!(
-            "SELECT id, changed FROM item WHERE status = 1 AND stage_id = $1{tenant} \
-             ORDER BY changed DESC"
-        ),
-        Some(g) => format!(
-            "SELECT id, changed FROM item WHERE status = 1 AND stage_id = $1{tenant} AND {g} \
-             ORDER BY changed DESC"
-        ),
-    }
-}
-
-/// The items the sitemap lists, as `(id, changed)`, newest change first:
-/// the published Live items `anonymous` may view.
-///
-/// Group rules (B298b) are in the query: a private group's content, or
-/// content its group shows only to members, is never fetched. For an
-/// ungrouped published Live item the item check answers from `access
-/// content` alone (its published fast path, which no plugin can deny), so
-/// when the anonymous role holds it the query is the whole answer. When it
-/// does not, the candidates go through the item check as the anonymous
-/// visitor, [`SITEMAP_CHECK_CHUNK`] items at a time
-/// ([`ItemService::access_batch`], the decision of a single check in a
-/// fixed number of statements a chunk), so the sitemap never names an
-/// address the visitor would be refused, and holds at most one chunk of
-/// loaded items however large the site.
-///
-/// [`ItemService::access_batch`]: crate::content::ItemService::access_batch
-#[doc(hidden)]
-pub async fn sitemap_item_rows(
-    state: &AppState,
-    anonymous: &crate::tap::UserContext,
-) -> anyhow::Result<Vec<(uuid::Uuid, i64)>> {
-    sitemap_item_rows_in_chunks(state, anonymous, SITEMAP_CHECK_CHUNK).await
-}
-
-/// [`sitemap_item_rows`], checking `chunk` candidates at a time (at least
-/// one), so a test can cross a chunk boundary with a few items.
-#[doc(hidden)]
-pub async fn sitemap_item_rows_in_chunks(
-    state: &AppState,
-    anonymous: &crate::tap::UserContext,
-    chunk: usize,
-) -> anyhow::Result<Vec<(uuid::Uuid, i64)>> {
-    let group = state
-        .items()
-        .listing_group_predicate(anonymous, None)
-        .await
-        .map(|p| p.to_sql());
-    // A fixed statement and the group predicate, whose names the query
-    // builder escaped: no request input reaches the text.
-    let rows =
-        sqlx::query_as::<_, SitemapRow>(sqlx::AssertSqlSafe(sitemap_items_sql(group.as_deref())))
-            .bind(LIVE_STAGE_ID)
-            .fetch_all(state.db())
-            .await?;
-    if anonymous.is_admin() || anonymous.has_permission("access content") {
-        return Ok(rows.into_iter().map(|r| (r.id, r.changed)).collect());
-    }
-    let mut visible: Vec<(uuid::Uuid, i64)> = Vec::new();
-    for chunk in rows.chunks(chunk.max(1)) {
-        let ids: Vec<uuid::Uuid> = chunk.iter().map(|r| r.id).collect();
-        let items = crate::models::Item::find_by_ids(state.db(), &ids).await?;
-        let allowed = state.items().access_batch(&items, "view", anonymous).await;
-        let allowed: std::collections::HashSet<uuid::Uuid> = items
-            .iter()
-            .zip(allowed)
-            .filter_map(|(item, allowed)| allowed.then_some(item.id))
-            .collect();
-        visible.extend(
-            chunk
-                .iter()
-                .filter(|r| allowed.contains(&r.id))
-                .map(|r| (r.id, r.changed)),
-        );
-    }
-    Ok(visible)
-}
-
-/// How many sitemap candidates are loaded and checked at a time when the
-/// anonymous visitor lacks `access content` ([`sitemap_item_rows`]).
-pub const SITEMAP_CHECK_CHUNK: usize = 1_000;
-
-/// Generate sitemap.xml listing the published live-stage items an anonymous
-/// visitor may view ([`sitemap_item_rows`]).
-async fn sitemap_xml(State(state): State<AppState>) -> Response {
-    let anonymous = crate::routes::helpers::anonymous_user_context(&state).await;
-    let items: Vec<SitemapRow> = match sitemap_item_rows(&state, &anonymous).await {
-        Ok(rows) => rows
-            .into_iter()
-            .map(|(id, changed)| SitemapRow { id, changed })
-            .collect(),
-        Err(e) => {
-            tracing::error!(error = %e, "failed to query items for sitemap");
-            return (
-                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-                "Sitemap generation failed",
-            )
-                .into_response();
-        }
-    };
-
-    // Bulk-load URL aliases for item sources so we can emit friendly URLs.
-    // The blog's own aliases only (hosted tenancy part 5): another blog's
-    // alias of the same path must not name this blog's page.
-    let aliases: std::collections::HashMap<String, String> = match sqlx::query_as::<_, AliasRow>(
-        sqlx::AssertSqlSafe(crate::tenant_scope::scoped_sql(
-            "SELECT source, alias FROM url_alias WHERE source LIKE '/item/%' AND stage_id = $1/*TENANT*/",
-        )),
-    )
-    .bind(LIVE_STAGE_ID)
-    .fetch_all(state.db())
-    .await
-    {
-        Ok(rows) => rows.into_iter().map(|r| (r.source, r.alias)).collect(),
-        Err(_) => std::collections::HashMap::new(),
-    };
-
-    // Which items exist in which languages, in one query rather than one per
-    // item: `available_translations` asks per item, which is fine for a page
-    // rendering itself and is an N+1 across the whole site.
-    let item_ids: Vec<uuid::Uuid> = items.iter().map(|row| row.id).collect();
-    let mut translated: HashMap<uuid::Uuid, Vec<String>> = HashMap::new();
-    match sqlx::query_as::<_, TranslationRow>(
-        "SELECT item_id, language FROM item_translation \
-         WHERE item_id = ANY($1) ORDER BY item_id, language",
-    )
-    .bind(&item_ids)
-    .fetch_all(state.db())
-    .await
-    {
-        Ok(rows) => {
-            for row in rows {
-                translated
-                    .entry(row.item_id)
-                    .or_default()
-                    .push(row.language);
-            }
-        }
-        Err(e) => {
-            // A sitemap of default-language addresses is worth serving; one that
-            // 500s because the translation table was unreadable is not.
-            tracing::warn!(error = %e, "failed to load translations for sitemap, omitting alternates");
-        }
-    }
-
-    // The blog's own address (hosted tenancy part 5), `SITE_URL` on a single
-    // site; never the request's `Host`.
-    let base_url = state.base_url();
-    let base_url = base_url.as_ref();
-    let default_language = &state.default_language();
-    // The default language's own prefix, on a site that prefixes it (B161).
-    let default_prefix = state.languages().prefix(default_language);
-
-    let mut xml = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
-    xml.push_str(
-        "<urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\" \
-         xmlns:xhtml=\"http://www.w3.org/1999/xhtml\">\n",
-    );
-
-    for row in &items {
-        let source = format!("/item/{}", row.id);
-        let canonical_path = aliases.get(&source).cloned().unwrap_or(source);
-        let lastmod = chrono::DateTime::from_timestamp(row.changed, 0)
-            .map(|dt| dt.format("%Y-%m-%d").to_string())
-            .unwrap_or_default();
-
-        // The same shape `routes::helpers::available_translations` builds: the
-        // canonical address in the default language, then that address behind a
-        // `/{lang}` prefix for every other language the item exists in and the
-        // site still configures.
-        let mut translations = vec![TranslationLink {
-            language: default_language.to_string(),
-            path: format!("{default_prefix}{canonical_path}"),
-        }];
-        for language in translated.get(&row.id).into_iter().flatten() {
-            if language == default_language || !state.known_languages().contains(language) {
-                continue;
-            }
-            translations.push(TranslationLink {
-                path: format!("/{language}{canonical_path}"),
-                language: language.clone(),
-            });
-        }
-
-        // One entry per address, each carrying the whole alternate set. A page in
-        // one language gets no alternates at all.
-        let alternates = if translations.len() > 1 {
-            build_hreflang_links(&translations, default_language)
-        } else {
-            Vec::new()
-        };
-        for translation in &translations {
-            xml.push_str(&render_url_entry(
-                base_url,
-                &translation.path,
-                &lastmod,
-                &alternates,
-            ));
-        }
-    }
-
-    xml.push_str("</urlset>");
-
-    (
-        axum::http::StatusCode::OK,
-        [("content-type", "application/xml; charset=utf-8")],
-        xml,
-    )
-        .into_response()
-}
-
 /// Known AI search engine crawlers and their `site_config` toggle keys.
 const AI_CRAWLERS: [(&str, &str); 8] = [
     ("GPTBot", "gptbot_blocked"),
@@ -439,10 +234,28 @@ async fn robots_txt(State(state): State<AppState>) -> Response {
         .into_response()
 }
 
+async fn sitemap_index(State(state): State<AppState>) -> Response {
+    index_xml(&state, SITEMAP_CHUNK).await
+}
+
+async fn sitemap_pages(State(state): State<AppState>) -> Response {
+    pages_xml(&state).await
+}
+
+/// `/sitemap-items-<n>.xml`; any other name under that prefix is a 404.
+async fn sitemap_item_chunk(State(state): State<AppState>, Path(file): Path<String>) -> Response {
+    match chunk_number(&file) {
+        Some(n) => chunk_xml(&state, n, SITEMAP_CHUNK).await,
+        None => axum::http::StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
 /// Build the sitemap/robots router.
 pub fn router() -> Router<AppState> {
     Router::new()
-        .route("/sitemap.xml", get(sitemap_xml))
+        .route("/sitemap.xml", get(sitemap_index))
+        .route("/sitemap-pages.xml", get(sitemap_pages))
+        .route("/sitemap-items-{file}", get(sitemap_item_chunk))
         .route("/robots.txt", get(robots_txt))
 }
 
@@ -450,20 +263,6 @@ pub fn router() -> Router<AppState> {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
-
-    /// Without group rules the sitemap's item query is the one it ran before
-    /// groups (B298b).
-    #[test]
-    fn without_group_rules_the_sitemap_query_is_unchanged() {
-        assert_eq!(
-            sitemap_items_sql(None),
-            "SELECT id, changed FROM item WHERE status = 1 AND stage_id = $1 ORDER BY changed DESC"
-        );
-        assert_eq!(
-            sitemap_items_sql(Some("(G)")),
-            "SELECT id, changed FROM item WHERE status = 1 AND stage_id = $1 AND (G) ORDER BY changed DESC"
-        );
-    }
 
     fn menu(plugin: &str, path: &str) -> MenuDefinition {
         MenuDefinition {
@@ -622,6 +421,28 @@ mod tests {
         assert_eq!(reserved_path_claims(&[menu("p", "/Sitemap.XML")]).len(), 1);
         assert!(reserved_path_claims(&[menu("p", "/sitemap.xml.gz")]).is_empty());
         assert!(reserved_path_claims(&[menu("p", "/api/sitemap.xml")]).is_empty());
+    }
+
+    /// The index, the listing pages and every item chunk are the kernel's.
+    #[test]
+    fn every_sitemap_document_is_reserved() {
+        for path in [
+            "/sitemap-pages.xml",
+            "/sitemap-items-1.xml",
+            "/Sitemap-Items-120.xml",
+        ] {
+            assert_eq!(reserved_path_claims(&[menu("p", path)]).len(), 1, "{path}");
+        }
+        for path in [
+            "/sitemap-items-0.xml",
+            "/sitemap-items-x.xml",
+            "/sitemap-items-1.xml.gz",
+        ] {
+            assert!(
+                reserved_path_claims(&[menu("p", path)]).is_empty(),
+                "{path}"
+            );
+        }
     }
 
     #[test]

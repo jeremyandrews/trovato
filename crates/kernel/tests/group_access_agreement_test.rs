@@ -810,6 +810,16 @@ mod every_listing_surface {
         (status, String::from_utf8_lossy(&body).into_owned())
     }
 
+    /// Every item chunk of the sitemap, joined: `/sitemap.xml` is an index of them.
+    async fn sitemap(app: &common::TestApp) -> (StatusCode, String) {
+        let (status, index) = get(app, "/sitemap.xml", "").await;
+        let mut all = String::new();
+        for path in common::sitemap_chunk_paths(&index) {
+            all.push_str(&get(app, &path, "").await.1);
+        }
+        (status, all)
+    }
+
     /// The ids in a `Page` answer, and its total.
     fn page_ids(body: &str) -> (BTreeSet<Uuid>, u64) {
         let v: serde_json::Value = serde_json::from_str(body).expect("page json");
@@ -1318,7 +1328,7 @@ mod every_listing_surface {
                 // The anonymous visitor's surfaces: the sitemap and the
                 // Pagefind export.
                 if !user.authenticated {
-                    let (status, xml) = get(app, "/sitemap.xml", "").await;
+                    let (status, xml) = sitemap(app).await;
                     assert_eq!(status, StatusCode::OK, "sitemap served");
                     let aliases: Vec<(String, String)> = sqlx::query_as(
                         "SELECT source, alias FROM url_alias WHERE source = ANY($1)",
