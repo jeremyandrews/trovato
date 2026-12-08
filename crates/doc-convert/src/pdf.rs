@@ -91,7 +91,11 @@ impl FontInfo<'_> {
     fn show(&self, bytes: &[u8]) -> (String, f32) {
         let text = match &self.encoding {
             Some(e) => Document::decode_text(e, bytes).unwrap_or_default(),
-            None => bytes.iter().filter(|b| b.is_ascii_graphic() || **b == b' ').map(|b| *b as char).collect(),
+            None => bytes
+                .iter()
+                .filter(|b| b.is_ascii_graphic() || **b == b' ')
+                .map(|b| *b as char)
+                .collect(),
         };
         let em = match &self.widths {
             Some((first, w)) => bytes
@@ -205,7 +209,9 @@ impl<'a> Walker<'a> {
 /// Convert a PDF to the document model.
 pub(crate) fn read(bytes: &[u8], limits: &Limits) -> Result<(Doc, u32), ConvertError> {
     let opts = LoadOptions {
-        max_decompressed_size: Some(usize::try_from(limits.max_uncompressed_bytes).unwrap_or(usize::MAX)),
+        max_decompressed_size: Some(
+            usize::try_from(limits.max_uncompressed_bytes).unwrap_or(usize::MAX),
+        ),
         ..LoadOptions::default()
     };
     let pdf = Document::load_mem_with_options(bytes, opts).map_err(|e| map_load_error(&e))?;
@@ -237,19 +243,25 @@ pub(crate) fn read(bytes: &[u8], limits: &Limits) -> Result<(Doc, u32), ConvertE
         let remaining = usize::try_from(budget).unwrap_or(usize::MAX);
         let content = match pdf.get_page_content_with_limit(*id, remaining) {
             Ok(c) => c,
-            Err(lopdf::Error::Decompress(lopdf::DecompressError::MemoryLimitExceeded { .. })) => {
+            Err(lopdf::Error::Decompress(lopdf::DecompressError::MemoryLimitExceeded {
+                ..
+            })) => {
                 return Err(ConvertError::TooLarge);
             }
             Err(_) => {
                 warnings.push(format!("page {number}: the page content could not be read"));
-                pages.push(PageData { number, ..PageData::default() });
+                pages.push(PageData {
+                    number,
+                    ..PageData::default()
+                });
                 continue;
             }
         };
         budget = budget.saturating_sub(content.len() as u64);
 
         // Fonts and XObjects by resource name.
-        let font_dicts: BTreeMap<Vec<u8>, &Dictionary> = pdf.get_page_fonts(*id).unwrap_or_default();
+        let font_dicts: BTreeMap<Vec<u8>, &Dictionary> =
+            pdf.get_page_fonts(*id).unwrap_or_default();
         let fonts: HashMap<Vec<u8>, FontInfo<'_>> = font_dicts
             .into_iter()
             .map(|(k, d)| (k, font_info(&pdf, d)))
@@ -257,18 +269,25 @@ pub(crate) fn read(bytes: &[u8], limits: &Limits) -> Result<(Doc, u32), ConvertE
         let xobjects = page_xobjects(&pdf, *id);
 
         let mut w = Walker::new();
-        let mut page = PageData { number, ..PageData::default() };
+        let mut page = PageData {
+            number,
+            ..PageData::default()
+        };
         let mut form_skipped = false;
         let mut image_k = 0usize;
         let mut ops = 0usize;
         for op in Content::decode_iter(&content) {
             let Ok(op) = op else {
-                warnings.push(format!("page {number}: the content stream is damaged after this point"));
+                warnings.push(format!(
+                    "page {number}: the content stream is damaged after this point"
+                ));
                 break;
             };
             ops += 1;
             if ops > 5_000_000 {
-                warnings.push(format!("page {number}: the content stream was cut at 5000000 operations"));
+                warnings.push(format!(
+                    "page {number}: the content stream was cut at 5000000 operations"
+                ));
                 break;
             }
             let a = &op.operands;
@@ -293,7 +312,9 @@ pub(crate) fn read(bytes: &[u8], limits: &Limits) -> Result<(Doc, u32), ConvertE
                     w.tlm = IDENTITY;
                 }
                 "Tf" => {
-                    if let (Some(Object::Name(name)), Some(sz)) = (a.first(), a.get(1).and_then(num)) {
+                    if let (Some(Object::Name(name)), Some(sz)) =
+                        (a.first(), a.get(1).and_then(num))
+                    {
                         w.font = fonts.get(name);
                         w.size = sz;
                     }
@@ -328,7 +349,8 @@ pub(crate) fn read(bytes: &[u8], limits: &Limits) -> Result<(Doc, u32), ConvertE
                     w.show(a);
                 }
                 "\"" => {
-                    if let (Some(aw), Some(ac)) = (a.first().and_then(num), a.get(1).and_then(num)) {
+                    if let (Some(aw), Some(ac)) = (a.first().and_then(num), a.get(1).and_then(num))
+                    {
                         w.tw = aw;
                         w.tc = ac;
                     }
@@ -336,8 +358,12 @@ pub(crate) fn read(bytes: &[u8], limits: &Limits) -> Result<(Doc, u32), ConvertE
                     w.show(a.get(2..).unwrap_or_default());
                 }
                 "Do" => {
-                    let Some(Object::Name(name)) = a.first() else { continue };
-                    let Some(oid) = xobjects.get(name) else { continue };
+                    let Some(Object::Name(name)) = a.first() else {
+                        continue;
+                    };
+                    let Some(oid) = xobjects.get(name) else {
+                        continue;
+                    };
                     let Ok(stream) = pdf.get_object(*oid).and_then(Object::as_stream) else {
                         continue;
                     };
@@ -378,15 +404,20 @@ pub(crate) fn read(bytes: &[u8], limits: &Limits) -> Result<(Doc, u32), ConvertE
                                 let x1 = xs.iter().copied().fold(f32::NEG_INFINITY, f32::max);
                                 let y_top = ys.iter().copied().fold(f32::NEG_INFINITY, f32::max);
                                 if x0.is_finite() && x1.is_finite() && y_top.is_finite() {
-                                    page.images.push(PageImage { name, x0, x1, y_top });
+                                    page.images.push(PageImage {
+                                        name,
+                                        x0,
+                                        x1,
+                                        y_top,
+                                    });
                                 }
                             }
                         }
-                        Ok(b"Form") => {
-                            if !form_skipped {
-                                form_skipped = true;
-                                warnings.push(format!("page {number}: text inside a form object was skipped"));
-                            }
+                        Ok(b"Form") if !form_skipped => {
+                            form_skipped = true;
+                            warnings.push(format!(
+                                "page {number}: text inside a form object was skipped"
+                            ));
                         }
                         _ => {}
                     }
@@ -395,10 +426,14 @@ pub(crate) fn read(bytes: &[u8], limits: &Limits) -> Result<(Doc, u32), ConvertE
             }
         }
         if w.rotated {
-            warnings.push(format!("page {number}: rotated or mirrored text was skipped"));
+            warnings.push(format!(
+                "page {number}: rotated or mirrored text was skipped"
+            ));
         }
         if w.runs.len() >= MAX_RUNS_PER_PAGE {
-            warnings.push(format!("page {number}: text was cut at {MAX_RUNS_PER_PAGE} runs"));
+            warnings.push(format!(
+                "page {number}: text was cut at {MAX_RUNS_PER_PAGE} runs"
+            ));
         }
         total_chars += w
             .runs
@@ -459,7 +494,16 @@ fn channels(pdf: &Document, cs: &Object) -> Option<u8> {
         Object::Array(a) => match a.first()? {
             Object::Name(n) if n == b"ICCBased" => {
                 let id = a.get(1)?.as_reference().ok()?;
-                let n = pdf.get_object(id).ok()?.as_stream().ok()?.dict.get(b"N").ok()?.as_i64().ok()?;
+                let n = pdf
+                    .get_object(id)
+                    .ok()?
+                    .as_stream()
+                    .ok()?
+                    .dict
+                    .get(b"N")
+                    .ok()?
+                    .as_i64()
+                    .ok()?;
                 u8::try_from(n).ok().filter(|n| matches!(n, 1 | 3))
             }
             first => channels(pdf, first),
@@ -496,7 +540,12 @@ fn extract_image(
             return skip("too large");
         }
         *budget -= len;
-        return Some(add_image(images, index, &format!("page{page}-image{k}.jpg"), stream.content.clone()));
+        return Some(add_image(
+            images,
+            index,
+            &format!("page{page}-image{k}.jpg"),
+            stream.content.clone(),
+        ));
     }
     if !(filters.is_empty() || (filters.len() == 1 && filters[0] == b"FlateDecode")) {
         return skip("unsupported encoding");
@@ -520,8 +569,15 @@ fn extract_image(
         .ok()
         .and_then(|v| u8::try_from(v).ok())
         .unwrap_or(8);
-    let ch = stream.dict.get(b"ColorSpace").ok().and_then(|cs| channels(pdf, cs));
-    let (Some(ch), true) = (ch, matches!((ch, bpc), (Some(1), 1 | 2 | 4 | 8 | 16) | (Some(3), 8 | 16))) else {
+    let ch = stream
+        .dict
+        .get(b"ColorSpace")
+        .ok()
+        .and_then(|cs| channels(pdf, cs));
+    let (Some(ch), true) = (
+        ch,
+        matches!((ch, bpc), (Some(1), 1 | 2 | 4 | 8 | 16) | (Some(3), 8 | 16)),
+    ) else {
         return skip("colour space not supported");
     };
     let row = (u64::from(w) * u64::from(ch) * u64::from(bpc)).div_ceil(8);
@@ -543,7 +599,11 @@ fn extract_image(
     let mut png_bytes = Vec::new();
     {
         let mut enc = png::Encoder::new(&mut png_bytes, w, h);
-        enc.set_color(if ch == 1 { png::ColorType::Grayscale } else { png::ColorType::Rgb });
+        enc.set_color(if ch == 1 {
+            png::ColorType::Grayscale
+        } else {
+            png::ColorType::Rgb
+        });
         enc.set_depth(match bpc {
             1 => png::BitDepth::One,
             2 => png::BitDepth::Two,
@@ -560,6 +620,10 @@ fn extract_image(
         }
     }
     *budget = budget.saturating_sub(need);
-    Some(add_image(images, index, &format!("page{page}-image{k}.png"), png_bytes))
+    Some(add_image(
+        images,
+        index,
+        &format!("page{page}-image{k}.png"),
+        png_bytes,
+    ))
 }
-

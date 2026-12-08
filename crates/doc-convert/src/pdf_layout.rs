@@ -90,7 +90,7 @@ fn find_gutter(runs: &[Run]) -> Option<f32> {
         .map(|r| r.x + r.w)
         .fold(f32::NEG_INFINITY, f32::max);
     let width = max_x - min_x;
-    if !(width > 100.0) || runs.len() < 6 {
+    if width.is_nan() || width <= 100.0 || runs.len() < 6 {
         return None;
     }
     let total = runs.len();
@@ -157,9 +157,7 @@ fn make_lines(mut runs: Vec<&Run>) -> Vec<Line> {
             if let Some(c) = cells.last_mut()
                 && r.x - c.x1 <= gap_limit
             {
-                if r.x - c.x1 > 0.12 * r.size
-                    && !c.text.ends_with(' ')
-                    && !r.text.starts_with(' ')
+                if r.x - c.x1 > 0.12 * r.size && !c.text.ends_with(' ') && !r.text.starts_with(' ')
                 {
                     c.text.push(' ');
                 }
@@ -256,7 +254,7 @@ fn normalize(s: &str) -> String {
 }
 
 /// Drop lines at the top or bottom of most pages that repeat.
-fn drop_headers_footers(pages: &[Vec<Elem>], drop: &mut Vec<BTreeSet<usize>>) {
+fn drop_headers_footers(pages: &[Vec<Elem>], drop: &mut [BTreeSet<usize>]) {
     if pages.len() < 3 {
         return;
     }
@@ -303,7 +301,10 @@ fn list_marker(text: &str) -> Option<(bool, &str)> {
     let mut chars = text.chars();
     let first = chars.next()?;
     let rest = chars.as_str();
-    if matches!(first, '•' | '◦' | '▪' | '▫' | '●' | '○' | '■' | '□' | '‣' | '∙' | '·') {
+    if matches!(
+        first,
+        '•' | '◦' | '▪' | '▫' | '●' | '○' | '■' | '□' | '‣' | '∙' | '·'
+    ) {
         return Some((false, rest.trim_start())).filter(|(_, t)| !t.is_empty());
     }
     if matches!(first, '-' | '–' | '—' | '*') && rest.starts_with(char::is_whitespace) {
@@ -318,12 +319,17 @@ fn list_marker(text: &str) -> Option<(bool, &str)> {
             return Some((true, after[1..].trim_start())).filter(|(_, t)| !t.is_empty());
         }
     }
-    if first.is_ascii_alphabetic() && rest.starts_with(')') && rest[1..].starts_with(char::is_whitespace)
+    if first.is_ascii_alphabetic()
+        && rest.starts_with(')')
+        && rest[1..].starts_with(char::is_whitespace)
     {
         return Some((true, rest[1..].trim_start())).filter(|(_, t)| !t.is_empty());
     }
     if first == '(' {
-        let inner: String = rest.chars().take_while(|c| c.is_ascii_alphanumeric()).collect();
+        let inner: String = rest
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric())
+            .collect();
         let after = &rest[inner.len()..];
         if (1..=3).contains(&inner.len())
             && (inner.chars().all(|c| c.is_ascii_digit()) || inner.len() == 1)
@@ -339,9 +345,25 @@ fn list_marker(text: &str) -> Option<(bool, &str)> {
 /// What is being built from consecutive lines.
 enum Cur {
     None,
-    Para { text: String, last_y: f32, size: f32 },
-    Heading { text: String, last_y: f32, size: f32, key: i32 },
-    Item { ordered: bool, depth: usize, x0: f32, text: String, last_y: f32, size: f32 },
+    Para {
+        text: String,
+        last_y: f32,
+        size: f32,
+    },
+    Heading {
+        text: String,
+        last_y: f32,
+        size: f32,
+        key: i32,
+    },
+    Item {
+        ordered: bool,
+        depth: usize,
+        x0: f32,
+        text: String,
+        last_y: f32,
+        size: f32,
+    },
 }
 
 /// Join a following line to a running text, repairing a hyphenated break.
@@ -381,9 +403,16 @@ impl Builder<'_> {
                     .iter()
                     .position(|k| *k == key)
                     .map_or(3, |i| (i + 1).min(3));
-                self.doc.blocks.push(Block::Heading(level as u8, escape(&text)));
+                self.doc
+                    .blocks
+                    .push(Block::Heading(level as u8, escape(&text)));
             }
-            Cur::Item { ordered, depth, text, .. } => {
+            Cur::Item {
+                ordered,
+                depth,
+                text,
+                ..
+            } => {
                 self.doc.blocks.push(Block::Item {
                     depth,
                     ordered,
@@ -415,7 +444,12 @@ impl Builder<'_> {
         let key = size_key(size);
         let is_heading = size >= body * 1.2 && text.chars().count() <= 100;
         if is_heading {
-            if let Cur::Heading { text: t, last_y, size: s, key: k } = &mut self.cur
+            if let Cur::Heading {
+                text: t,
+                last_y,
+                size: s,
+                key: k,
+            } = &mut self.cur
                 && *k == key
                 && *last_y - l.y > 0.0
                 && *last_y - l.y <= 1.7 * *s
@@ -425,7 +459,12 @@ impl Builder<'_> {
                 return;
             }
             self.flush();
-            self.cur = Cur::Heading { text, last_y: l.y, size, key };
+            self.cur = Cur::Heading {
+                text,
+                last_y: l.y,
+                size,
+                key,
+            };
             return;
         }
         if let Some((ordered, rest)) = list_marker(&text) {
@@ -442,19 +481,31 @@ impl Builder<'_> {
             return;
         }
         match &mut self.cur {
-            Cur::Para { text: t, last_y, size: s } if *last_y - l.y > 0.0 && *last_y - l.y <= 1.7 * *s => {
+            Cur::Para {
+                text: t,
+                last_y,
+                size: s,
+            } if *last_y - l.y > 0.0 && *last_y - l.y <= 1.7 * *s => {
                 join_line(t, &text);
                 *last_y = l.y;
             }
-            Cur::Item { x0, text: t, last_y, size: s, .. }
-                if *last_y - l.y > 0.0 && *last_y - l.y <= 1.7 * *s && l.x0 > *x0 + 1.0 =>
-            {
+            Cur::Item {
+                x0,
+                text: t,
+                last_y,
+                size: s,
+                ..
+            } if *last_y - l.y > 0.0 && *last_y - l.y <= 1.7 * *s && l.x0 > *x0 + 1.0 => {
                 join_line(t, &text);
                 *last_y = l.y;
             }
             _ => {
                 self.flush();
-                self.cur = Cur::Para { text, last_y: l.y, size };
+                self.cur = Cur::Para {
+                    text,
+                    last_y: l.y,
+                    size,
+                };
             }
         }
     }
@@ -462,7 +513,9 @@ impl Builder<'_> {
 
 /// Whether the lines from `start` form aligned rows; returns the row count.
 fn table_rows(elems: &[Elem], start: usize) -> usize {
-    let Elem::Line(first) = &elems[start] else { return 0 };
+    let Elem::Line(first) = &elems[start] else {
+        return 0;
+    };
     let n = first.cells.len();
     if n < 2 {
         return 0;

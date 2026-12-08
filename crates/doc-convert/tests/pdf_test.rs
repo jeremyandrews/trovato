@@ -55,7 +55,14 @@ fn place_image(ops: &mut Vec<Operation>, x: f32, y: f32, size: f32) {
     ops.push(Operation::new("q", vec![]));
     ops.push(Operation::new(
         "cm",
-        vec![size.into(), 0.into(), 0.into(), size.into(), x.into(), y.into()],
+        vec![
+            size.into(),
+            0.into(),
+            0.into(),
+            size.into(),
+            x.into(),
+            y.into(),
+        ],
     ));
     ops.push(Operation::new("Do", vec!["Im1".into()]));
     ops.push(Operation::new("Q", vec![]));
@@ -107,13 +114,31 @@ fn one_column() -> Vec<u8> {
     let mut o = Vec::new();
     text(&mut o, 72.0, 740.0, 24.0, "Annual Report");
     text(&mut o, 72.0, 700.0, 16.0, "Overview");
-    text(&mut o, 72.0, 670.0, 11.0, "The quick brown fox jumps over the lazy dog and keeps run-");
-    text(&mut o, 72.0, 656.0, 11.0, "ning through the quiet field until the evening comes down.");
+    text(
+        &mut o,
+        72.0,
+        670.0,
+        11.0,
+        "The quick brown fox jumps over the lazy dog and keeps run-",
+    );
+    text(
+        &mut o,
+        72.0,
+        656.0,
+        11.0,
+        "ning through the quiet field until the evening comes down.",
+    );
     text(&mut o, 72.0, 620.0, 11.0, "• First point of the list");
     text(&mut o, 72.0, 606.0, 11.0, "• Second point of the list");
     text(&mut o, 90.0, 592.0, 11.0, "• A nested point below it");
     text(&mut o, 72.0, 578.0, 11.0, "• Third point of the list");
-    text(&mut o, 72.0, 540.0, 11.0, "A closing paragraph sits here after the list, long enough to count.");
+    text(
+        &mut o,
+        72.0,
+        540.0,
+        11.0,
+        "A closing paragraph sits here after the list, long enough to count.",
+    );
     bytes(build(vec![(o, None)]))
 }
 
@@ -142,15 +167,31 @@ fn two_column() -> Vec<u8> {
 
 fn table() -> Vec<u8> {
     let mut o = Vec::new();
-    text(&mut o, 72.0, 740.0, 11.0, "The figures for the quarter are in the table below.");
-    let rows = [["Name", "Region", "Total"], ["Alpha", "North", "10"], ["Beta", "South", "25"]];
+    text(
+        &mut o,
+        72.0,
+        740.0,
+        11.0,
+        "The figures for the quarter are in the table below.",
+    );
+    let rows = [
+        ["Name", "Region", "Total"],
+        ["Alpha", "North", "10"],
+        ["Beta", "South", "25"],
+    ];
     for (i, r) in rows.iter().enumerate() {
         let y = 700.0 - 16.0 * i as f32;
         for (c, cell) in r.iter().enumerate() {
             text(&mut o, 72.0 + 150.0 * c as f32, y, 11.0, cell);
         }
     }
-    text(&mut o, 72.0, 620.0, 11.0, "That is all the data we have for this quarter so far.");
+    text(
+        &mut o,
+        72.0,
+        620.0,
+        11.0,
+        "That is all the data we have for this quarter so far.",
+    );
     bytes(build(vec![(o, None)]))
 }
 
@@ -191,7 +232,10 @@ fn aligned_rows_become_a_table() {
 #[test]
 fn misaligned_rows_stay_paragraphs_with_a_warning() {
     let mut o = Vec::new();
-    for (i, xs) in [[72.0, 220.0], [72.0, 300.0], [72.0, 260.0]].iter().enumerate() {
+    for (i, xs) in [[72.0, 220.0], [72.0, 300.0], [72.0, 260.0]]
+        .iter()
+        .enumerate()
+    {
         let y = 700.0 - 16.0 * i as f32;
         text(&mut o, xs[0], y, 11.0, "left cell");
         text(&mut o, xs[1], y, 11.0, "right cell");
@@ -221,15 +265,30 @@ fn image_only_pdf_needs_ocr() {
 #[test]
 fn images_are_extracted_and_referenced_in_place() {
     let mut o = Vec::new();
-    text(&mut o, 72.0, 740.0, 11.0, "Text above the picture, enough characters to be a real page.");
+    text(
+        &mut o,
+        72.0,
+        740.0,
+        11.0,
+        "Text above the picture, enough characters to be a real page.",
+    );
     place_image(&mut o, 72.0, 600.0, 100.0);
-    text(&mut o, 72.0, 560.0, 11.0, "Text below the picture, also enough characters for a real page.");
+    text(
+        &mut o,
+        72.0,
+        560.0,
+        11.0,
+        "Text below the picture, also enough characters for a real page.",
+    );
     let out = run(&bytes(build(vec![(o, Some(rgb_image()))])));
     assert_eq!(out.images.len(), 1);
     assert_eq!(out.images[0].mime, "image/png");
     assert!(out.images[0].bytes.starts_with(b"\x89PNG"));
     let a = out.markdown.find("Text above").expect("above");
-    let i = out.markdown.find("![image](page1-image1.png)").expect("image");
+    let i = out
+        .markdown
+        .find("![image](page1-image1.png)")
+        .expect("image");
     let b = out.markdown.find("Text below").expect("below");
     assert!(a < i && i < b, "{}", out.markdown);
 }
@@ -237,7 +296,13 @@ fn images_are_extracted_and_referenced_in_place() {
 #[test]
 fn jpeg_images_pass_through() {
     let mut o = Vec::new();
-    text(&mut o, 72.0, 740.0, 11.0, "A page with a JPEG on it and enough text to count as text.");
+    text(
+        &mut o,
+        72.0,
+        740.0,
+        11.0,
+        "A page with a JPEG on it and enough text to count as text.",
+    );
     place_image(&mut o, 72.0, 600.0, 100.0);
     let jpeg = Stream::new(
         dictionary! {
@@ -258,13 +323,23 @@ fn repeated_headers_and_footers_are_dropped() {
         .map(|n| {
             let mut o = Vec::new();
             text(&mut o, 72.0, 760.0, 9.0, "Quarterly Review");
-            text(&mut o, 72.0, 700.0, 11.0, &format!("Body text of page number {n} sits in the middle."));
+            text(
+                &mut o,
+                72.0,
+                700.0,
+                11.0,
+                &format!("Body text of page number {n} sits in the middle."),
+            );
             text(&mut o, 300.0, 30.0, 9.0, &format!("Page {n}"));
             (o, None)
         })
         .collect();
     let out = run(&bytes(build(pages)));
-    assert!(!out.markdown.contains("Quarterly Review"), "{}", out.markdown);
+    assert!(
+        !out.markdown.contains("Quarterly Review"),
+        "{}",
+        out.markdown
+    );
     assert!(!out.markdown.contains("Page 2"), "{}", out.markdown);
     for n in 1..=4 {
         assert!(out.markdown.contains(&format!("page number {n}")));
@@ -291,16 +366,25 @@ fn page_limit_is_refused() {
     let b = bytes(build(pages));
     let err = convert(&b, DocKind::Pdf, &Limits::default()).expect_err("too many");
     assert_eq!(err, ConvertError::TooManyPages(500));
-    let limits = Limits { max_pages: 600, ..Limits::default() };
+    let limits = Limits {
+        max_pages: 600,
+        ..Limits::default()
+    };
     assert_eq!(
-        convert(&b, DocKind::Pdf, &limits).expect("at the limit").report.pages,
+        convert(&b, DocKind::Pdf, &limits)
+            .expect("at the limit")
+            .report
+            .pages,
         Some(600)
     );
 }
 
 #[test]
 fn input_size_limit_applies_before_parsing() {
-    let limits = Limits { max_input_bytes: 100, ..Limits::default() };
+    let limits = Limits {
+        max_input_bytes: 100,
+        ..Limits::default()
+    };
     assert_eq!(
         convert(&one_column(), DocKind::Pdf, &limits).expect_err("too large"),
         ConvertError::TooLarge
@@ -321,7 +405,10 @@ fn a_content_stream_that_inflates_past_the_limit_is_refused() {
         .set("Contents", id);
     let b = bytes(doc);
     assert!(b.len() < 100_000);
-    let limits = Limits { max_uncompressed_bytes: 1024 * 1024, ..Limits::default() };
+    let limits = Limits {
+        max_uncompressed_bytes: 1024 * 1024,
+        ..Limits::default()
+    };
     assert_eq!(
         convert(&b, DocKind::Pdf, &limits).expect_err("bomb"),
         ConvertError::TooLarge
@@ -384,7 +471,9 @@ fn mutated_pdfs_never_panic() {
             }
             _ => {
                 let at = rng.gen_range(0..b.len());
-                let junk: Vec<u8> = (0..rng.gen_range(1..32)).map(|_| rng.gen_range(0..=255u8)).collect();
+                let junk: Vec<u8> = (0..rng.gen_range(1..32))
+                    .map(|_| rng.gen_range(0..=255u8))
+                    .collect();
                 b.splice(at..at, junk);
             }
         }
