@@ -109,6 +109,7 @@ async fn build_app(smtp_port: u16) -> TestApp {
         config.smtp_port = smtp_port;
         config.smtp_encryption = "none".to_string();
         config.smtp_from_email = SITE_FROM.to_string();
+        config.site_url = "http://localhost:3000".to_string();
     })
     .await
 }
@@ -257,6 +258,32 @@ fn a_visitor_with_no_account_sends_a_message_to_the_site_owner() {
             "{}",
             message.data
         );
+    });
+}
+
+/// A plugin page whose plugin declares the `mail` host interface carries the
+/// visitor notice when the site, reached at a public address, cannot mail a
+/// working link (here: `SITE_URL` is loopback); a developer on localhost does
+/// not see it.
+#[test]
+fn the_form_tells_a_public_visitor_when_the_site_is_misconfigured() {
+    common::run_test(async {
+        let _grants = GRANTS.read().await;
+        let app = &fixture().app;
+        let notice = "This website is misconfigured and cannot send email right now";
+        for (host, shown) in [("example.com", true), ("localhost", false)] {
+            let response = app
+                .request(
+                    Request::get("/contact")
+                        .header(header::HOST, host)
+                        .header("x-forwarded-for", common::test_ip_for(BUCKET))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await;
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(text_body(response).await.contains(notice), shown, "{host}");
+        }
     });
 }
 
