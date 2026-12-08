@@ -1048,7 +1048,7 @@ these places, and the code was followed (each amended above):
 | Plugin mail unsubscribe link | `host/mail.rs` | network wide (accounts) |
 | WebAuthn relying party | `state.rs` (`build_webauthn`) | network wide |
 | Form action origin kept by `full_html` | `content/filter.rs` `set_site_origin` | network wide (follow up) |
-| Boot warning for an unusable `SITE_URL` | `main.rs` (`feed::warn_if_site_url_unusable`) | network wide |
+| Boot warning for an unusable `SITE_URL` | `main.rs` (`SiteProblems::log`) | network wide |
 
 **What changed.** `AppState::base_url` gives the request's blog its
 address from the in-memory directory (`TenantDirectory::address_of`, filled

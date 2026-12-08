@@ -147,9 +147,12 @@ fn an_administrator_on_a_public_host_sees_both_banners() {
 fn a_member_without_administer_site_sees_no_banner() {
     run_test(async {
         let app = app();
-        let (id, cookies) = common::user_holding(app, "b497member", &["access content"]).await;
+        let (id, cookies) =
+            common::user_holding(app, "b497member", &["access administration pages"]).await;
         forget(app, id);
-        let (_, html) = get(app, PUBLIC, "/admin", &cookies).await;
+        let (status, html) = get(app, PUBLIC, "/admin", &cookies).await;
+        assert_eq!(status, StatusCode::OK, "the member reached the dashboard");
+        assert!(html.contains("admin-sidebar"), "{html}");
         assert!(!html.contains(SITE_ADDRESS_BANNER));
         assert!(!html.contains(MAIL_BANNER));
     });
@@ -254,28 +257,42 @@ fn a_reset_with_no_mail_transport_on_a_public_host_says_no_link_was_sent() {
 fn a_reset_with_a_loopback_site_url_on_a_public_host_queues_no_mail() {
     run_test(async {
         let app = app_with_transport();
-        let name = common::username("b497reset");
-        let email = format!("{name}@b497.example.test");
-        app.create_test_user(&name, PASSWORD, &email).await;
-        forget(app, common::user_id_of(app, &name).await);
+        // Two accounts, so the mail each request queued can be told apart.
+        let mut emails = Vec::new();
+        for prefix in ["b497public", "b497local"] {
+            let name = common::username(prefix);
+            let email = format!("{name}@b497.example.test");
+            app.create_test_user(&name, PASSWORD, &email).await;
+            forget(app, common::user_id_of(app, &name).await);
+            let (pool, recipient) = (app.db.clone(), email.clone());
+            defer_cleanup(move || async move {
+                let _ = sqlx::query("DELETE FROM mail_outbox WHERE recipient = $1")
+                    .bind(recipient)
+                    .execute(&pool)
+                    .await;
+            });
+            emails.push(email);
+        }
+        let (public_email, local_email) = (&emails[0], &emails[1]);
 
-        let answer = post_reset(app, PUBLIC, &email).await;
+        let answer = post_reset(app, PUBLIC, public_email).await;
         assert!(answer.contains(NOT_SENT), "{answer}");
-        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-        assert_eq!(queued_for(app, &email).await, 0);
 
         // A developer on localhost still gets a mail queued, as before.
-        let answer = post_reset(app, LOCAL, &email).await;
+        let email = local_email;
+        let answer = post_reset(app, LOCAL, email).await;
         assert!(answer.contains(SENT), "{answer}");
         let mut queued = 0;
         for _ in 0..50 {
-            queued = queued_for(app, &email).await;
+            queued = queued_for(app, email).await;
             if queued > 0 {
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         }
         assert_eq!(queued, 1, "the localhost request queued the mail");
+        // Its mail is queued, so a public request's would be by now.
+        assert_eq!(queued_for(app, public_email).await, 0);
     });
 }
 
@@ -286,7 +303,9 @@ fn the_status_report_names_both_problems_whatever_the_host() {
         let cookies = admin(app).await;
         let (_, html) = get(app, LOCAL, "/admin/reports/status", &cookies).await;
         for row in ["Site address", "Outgoing email"] {
-            assert!(html.contains(row), "{row}");
+            let after = &html[html.find(&format!(">{row}</th>")).expect(row)..];
+            let status = &after[..after.find("</td>").expect("status cell")];
+            assert!(status.contains("badge--error"), "{row}: {status}");
         }
         assert!(html.contains("Set SITE_URL to the address visitors use"));
         assert!(html.contains("choose a mail transport provider with SLOT_MAIL_TRANSPORT"));

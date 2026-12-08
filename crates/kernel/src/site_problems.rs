@@ -95,19 +95,23 @@ pub fn public_host(host: Option<&str>) -> Option<String> {
 }
 
 tokio::task_local! {
-    /// The public host name the request being handled reached the site at.
-    static PUBLIC_HOST: Option<String>;
+    /// The `Host` of the request being handled, as sent. It is only parsed
+    /// when a notice is due, so a site with no problems never pays for it.
+    static REQUEST_HOST: Option<String>;
 }
 
 /// Run `f`, a request whose `Host` header is `host`.
 pub async fn scope_request<F: Future>(host: Option<&str>, f: F) -> F::Output {
-    PUBLIC_HOST.scope(public_host(host), f).await
+    REQUEST_HOST.scope(host.map(str::to_string), f).await
 }
 
 /// The public host name the request being handled reached the site at; none
 /// for a loopback request and outside a request.
 pub fn request_public_host() -> Option<String> {
-    PUBLIC_HOST.try_with(Clone::clone).ok().flatten()
+    REQUEST_HOST
+        .try_with(|host| public_host(host.as_deref()))
+        .ok()
+        .flatten()
 }
 
 #[cfg(test)]

@@ -1354,7 +1354,7 @@ async fn do_register(
     tx.commit().await?;
     if let Some(email_service) = email {
         email_service.wake();
-    } else {
+    } else if state.email().is_none() {
         tracing::warn!(user_id=%user.id,"SMTP not configured; verification email not sent");
     }
     let committed_user = approval.as_ref().map_or(&user, |update| &update.user);

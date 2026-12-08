@@ -701,21 +701,7 @@ pub async fn render_admin_template(
         let token = crate::form::csrf::generate_csrf_token(&session).await;
         context.insert("csrf_token", &token);
     }
-    // A site reached at a public address whose settings cannot work says so on
-    // every admin page, to the people who can fix it (`crate::site_problems`).
-    if viewer.can("administer site")
-        && let Some(problems) = state.visible_site_problems()
-    {
-        context.insert(
-            "site_problems",
-            &serde_json::json!({
-                "site_address": problems.site_address,
-                "no_mail": problems.no_mail,
-                "site_url": problems.site_url,
-                "host": crate::site_problems::request_public_host(),
-            }),
-        );
-    }
+    add_site_problems_banner(state, viewer, &mut context);
     // Ensure "errors" is always available for form templates that use form::errors().
     if context.get("errors").is_none() {
         let empty: Vec<String> = Vec::new();
@@ -729,6 +715,29 @@ pub async fn render_admin_template(
             tracing::error!(error = %e, template = %template, "failed to render template");
             render_server_error("This page could not be displayed.")
         }
+    }
+}
+
+/// Tell the people who can fix them (`administer site`) that a site reached at
+/// a public address has settings that cannot work, on every admin page
+/// (`crate::site_problems`): sets `site_problems` for `page--admin.html`.
+pub fn add_site_problems_banner(
+    state: &AppState,
+    viewer: &UserContext,
+    context: &mut tera::Context,
+) {
+    if viewer.can("administer site")
+        && let Some(problems) = state.visible_site_problems()
+    {
+        context.insert(
+            "site_problems",
+            &serde_json::json!({
+                "site_address": problems.site_address,
+                "no_mail": problems.no_mail,
+                "site_url": problems.site_url,
+                "host": crate::site_problems::request_public_host(),
+            }),
+        );
     }
 }
 

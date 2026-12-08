@@ -46,11 +46,11 @@ const GENERIC_ANSWER: &str = "If an account with that email exists, a reset link
 const MAIL_UNAVAILABLE_ANSWER: &str = "This site cannot send email right now, so no reset link was sent. Please let the site's owner know.";
 
 /// The answer to a reset request, and whether to go on and mail a link.
-fn answer_for(state: &AppState) -> (&'static str, bool) {
+fn answer_for(state: &AppState) -> (String, bool) {
     if state.account_mail_unavailable() {
-        (MAIL_UNAVAILABLE_ANSWER, false)
+        (crate::i18n::text(MAIL_UNAVAILABLE_ANSWER, &[]), false)
     } else {
-        (GENERIC_ANSWER, true)
+        (GENERIC_ANSWER.to_string(), true)
     }
 }
 
@@ -215,7 +215,7 @@ async fn request_reset(
         }
         return Json(JsonSuccess {
             success: true,
-            message: answer.to_string(),
+            message: answer,
         })
         .into_response();
     }
@@ -257,7 +257,7 @@ async fn request_reset(
 
     let mut context = tera::Context::new();
     context.insert("stage", "sent");
-    context.insert("message", answer);
+    context.insert("message", &answer);
     context.insert("link_sent", &send);
     render_page(
         &state,

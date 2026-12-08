@@ -2,6 +2,7 @@
 
 use crate::redis_conn::BoundedRedis;
 use std::path::PathBuf;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, OnceLock};
 
 use anyhow::{Context, Result};
@@ -274,6 +275,8 @@ struct AppStateInner {
 
     /// What is wrong with the startup settings (`crate::site_problems`).
     site_problems: crate::site_problems::SiteProblems,
+    /// When account mail last logged that it was withheld (Unix seconds).
+    mail_warned_at: std::sync::atomic::AtomicI64,
 
     /// What the email service above was built from, without the secrets, for
     /// the site settings page to show.
@@ -1759,6 +1762,7 @@ impl AppState {
                 session_registry,
                 recovery_flows,
                 recovery_providers,
+                mail_warned_at: std::sync::atomic::AtomicI64::new(0),
                 site_problems: crate::site_problems::detect(
                     &config.site_url,
                     email.is_some(),
@@ -2359,12 +2363,24 @@ impl AppState {
         let Some(problems) = self.visible_site_problems() else {
             return false;
         };
-        tracing::warn!(
-            site_url = %problems.site_url,
-            site_address_unusable = problems.site_address,
-            no_mail_transport = problems.no_mail,
-            "account mail not sent: SITE_URL is unset or loopback, or no mail transport is configured"
-        );
+        // An anonymous visitor can trigger this on every attempt, so the
+        // warning is given at most once a minute.
+        let now = chrono::Utc::now().timestamp();
+        let last = self.inner.mail_warned_at.load(Ordering::Relaxed);
+        if now - last >= 60
+            && self
+                .inner
+                .mail_warned_at
+                .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+        {
+            tracing::warn!(
+                site_url = %problems.site_url,
+                site_address_unusable = problems.site_address,
+                no_mail_transport = problems.no_mail,
+                "account mail not sent: SITE_URL is unset or loopback, or no mail transport is configured"
+            );
+        }
         true
     }
 

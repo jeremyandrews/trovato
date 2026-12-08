@@ -175,7 +175,7 @@
             <div class="notice notice--warning" role="status"><strong class="notice__label">{{ t(s="Warning:") }}</strong> {{ t(s="This site cannot send email: no mail transport is configured. Set SMTP_HOST (with SMTP_PORT, SMTP_FROM_EMAIL and the credentials it needs) or choose a mail transport provider with SLOT_MAIL_TRANSPORT, then restart the server.") }}</div>
             {% endif %}
         </div>
-        {% endif %}
+        {% endif -%}
         {% if messages or error_message %}
         <div class="admin-messages">
             {% for message in messages | default(value=[]) %}

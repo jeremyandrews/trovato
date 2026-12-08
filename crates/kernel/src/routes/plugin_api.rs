@@ -797,27 +797,31 @@ async fn finish(
     if parsed.theme {
         parsed.body = state.theme().render_plugin_output(&parsed.body);
     }
-    // A page of a plugin that sends mail says so when the site cannot send it:
-    // the same notice the kernel's own mail forms show.
-    if parsed.theme
-        && state.visible_site_problems().is_some()
-        && !crate::theme::ThemeEngine::is_admin_path(&request.path)
-        && state
-            .plugin_runtime()
-            .get_plugin(plugin)
-            .is_some_and(|p| p.declares_host_interface("mail"))
-    {
-        let mut notice = tera::Context::new();
-        notice.insert("site_mail_notice", &true);
+    // A form of a plugin that sends mail says so when the site cannot send it:
+    // the same notice the kernel's own mail forms show, above the form.
+    let form_html = form_html.map(|html| {
+        let notice_due = parsed.theme
+            && !crate::theme::ThemeEngine::is_admin_path(&request.path)
+            && state.visible_site_problems().is_some_and(|p| p.no_mail)
+            && state
+                .plugin_runtime()
+                .get_plugin(plugin)
+                .is_some_and(|p| p.declares_host_interface("mail"));
+        if !notice_due {
+            return html;
+        }
         match state
             .theme()
             .tera()
-            .render("elements/site-mail-notice.html", &notice)
+            .render("elements/site-mail-notice.html", &tera::Context::new())
         {
-            Ok(html) => parsed.body.insert_str(0, &html),
-            Err(e) => tracing::error!(error = %e, "failed to render the site mail notice"),
+            Ok(notice) => notice + &html,
+            Err(e) => {
+                tracing::error!(error = %e, "failed to render the site mail notice");
+                html
+            }
         }
-    }
+    });
     if let Some(html) = form_html {
         parsed.body.push_str(&html);
         if !parsed.theme {
@@ -1482,6 +1486,7 @@ async fn themed_response(
     // pick `page--admin.html` as a suggestion and the themed error page uses
     // to decide the same thing.
     let shell = if crate::theme::ThemeEngine::is_admin_path(path) {
+        crate::routes::helpers::add_site_problems_banner(state, &viewer, &mut context);
         Some(crate::routes::admin_nav::insert_context(state, &viewer, path, &mut context).await)
     } else {
         None

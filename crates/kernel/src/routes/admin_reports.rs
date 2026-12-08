@@ -911,20 +911,20 @@ fn site_problem_requirements(state: &AppState) -> [Requirement; 2] {
             "The site cannot send email. Set SMTP_HOST (with SMTP_PORT, SMTP_FROM_EMAIL and the credentials it needs) or choose a mail transport provider with SLOT_MAIL_TRANSPORT, then restart the server.",
         )
     } else {
-        let provider = state
+        // In the order the mail worker tries them.
+        let how = state
             .slots()
             .providers(crate::slots::MAIL_TRANSPORT)
             .iter()
-            .find_map(|p| match p {
-                crate::slots::Provider::Plugin(name) => Some(name.clone()),
-                crate::slots::Provider::Builtin => None,
-            });
-        let how = provider.unwrap_or_else(|| {
-            format!(
-                "SMTP ({})",
-                state.smtp_summary().host.as_deref().unwrap_or_default()
-            )
-        });
+            .map(|p| match p {
+                crate::slots::Provider::Plugin(name) => name.clone(),
+                crate::slots::Provider::Builtin => format!(
+                    "SMTP ({})",
+                    state.smtp_summary().host.as_deref().unwrap_or_default()
+                ),
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
         if problems.from_on_localhost {
             Requirement::new("Outgoing email", how, "warning").because(
                 "SMTP_FROM_EMAIL is on a localhost domain, so mail will likely be refused or marked as spam. Set it to an address on the site's own domain.",
