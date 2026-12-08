@@ -1096,6 +1096,19 @@ impl UserService {
         user.verify_password(password)
     }
 
+    /// After a successful password sign in with a Drupal hash an import
+    /// stored (`User::has_legacy_password`), store Argon2id's hash of the
+    /// same password in its place and drop the cached copy.
+    ///
+    /// No security event: the credential is unchanged, so neither
+    /// `password.set` nor `password.changed` would be true.
+    pub async fn upgrade_legacy_password(&self, user: &User, password: &str) -> Result<()> {
+        if User::upgrade_legacy_password(&self.inner.pool, user.id, &user.pass, password).await? {
+            self.invalidate(user.id);
+        }
+        Ok(())
+    }
+
     /// Invalidate a cached user, here and on every other server (which clear
     /// their whole user cache). Call it after the write commits.
     pub fn invalidate(&self, id: Uuid) {

@@ -643,6 +643,19 @@ async fn attempt_login(
         tracing::warn!(error = %e, user_id = %user.id, "failed to clear login attempts");
     }
 
+    // An account an import brought over with its Drupal hash: the password is
+    // proven, so store its Argon2id hash in the hash's place (in this same
+    // request). A failure keeps the legacy hash, which still verifies, and
+    // the next sign in tries again.
+    if user.has_legacy_password()
+        && let Err(e) = state
+            .users()
+            .upgrade_legacy_password(&user, &request.password)
+            .await
+    {
+        tracing::warn!(error = %e, user_id = %user.id, "failed to upgrade a legacy password hash");
+    }
+
     // Whether the password just used has outlived the site's maximum age.
     // Asked here, on a password login only: the one path that proves the
     // account used the password the policy times (passkey and recovery

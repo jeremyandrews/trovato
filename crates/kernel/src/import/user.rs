@@ -6,8 +6,10 @@
 //! another account, ignoring case. `display_name` is optional and never
 //! unique: it names nobody, it only shows a reader a name in place of
 //! `name`. A password arrives only as a hash, and
-//! only as an Argon2 PHC string, the one format
-//! `User::verify_password` accepts; anything else is refused, never stored,
+//! only as an Argon2 PHC string or a Drupal hash
+//! (`models::legacy_password`), the formats `User::verify_password` accepts;
+//! a Drupal hash is stored as given and replaced by an Argon2id hash on the
+//! account's first sign in. Anything else is refused, never stored,
 //! and never echoed. No `tap_user_register`: a migrated account gets no
 //! welcome mail. Roles are granted by name; none is taken away, and the
 //! superuser flag is not something a file can set.
@@ -50,12 +52,14 @@ const USER_REFERENCES: &[(&str, &str, &str)] = &[
 /// The column limit of `users.name` and `users.mail`.
 const MAX_LENGTH: usize = 255;
 
-/// Whether `hash` is an Argon2 PHC string the kernel can verify a password
-/// against.
+/// Whether `hash` is one the kernel can verify a password against: an Argon2
+/// PHC string, or a Drupal hash (`models::legacy_password`), which the
+/// account's first sign in replaces with Argon2id.
 fn is_verifiable_hash(hash: &str) -> bool {
-    argon2::PasswordHash::new(hash).is_ok_and(|h| {
-        matches!(h.algorithm.as_str(), "argon2id" | "argon2i" | "argon2d") && h.hash.is_some()
-    })
+    crate::models::legacy_password::is_legacy_hash(hash)
+        || argon2::PasswordHash::new(hash).is_ok_and(|h| {
+            matches!(h.algorithm.as_str(), "argon2id" | "argon2i" | "argon2d") && h.hash.is_some()
+        })
 }
 
 /// A stored account, as a record would describe it.
@@ -120,8 +124,9 @@ pub(crate) async fn import_user(run: &mut Run<'_>, r: UserRecord) -> Result<Outc
     {
         // The value is not repeated: it is a credential.
         anyhow::bail!(
-            "password_hash is not an Argon2 PHC string ($argon2id$...), the only format \
-             Trovato verifies; leave it out, and set a password with \
+            "password_hash is not a format Trovato verifies (an Argon2 PHC string \
+             $argon2id$..., or a Drupal hash: $2y$ bcrypt, $S$ SHA 512, $P$ or $H$ MD5, \
+             or a U$ prefixed one); leave it out, and set a password with \
              `trovato user reset-password` after the import"
         );
     }
