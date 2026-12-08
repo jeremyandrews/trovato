@@ -324,6 +324,7 @@ impl Fixture {
             .await
             .ok();
         let _ = self.groups.delete_type(&self.trip_type).await;
+        let _ = ItemType::delete(&self.db, &self.trip_type).await;
         let _ = ItemType::delete(&self.db, &self.day_type).await;
         sqlx::query("DELETE FROM users WHERE id = ANY($1)")
             .bind(&users)
@@ -357,7 +358,7 @@ impl Fixture {
              + (SELECT COUNT(*) FROM group_relationship \
                 WHERE target_type = 'user' AND target_id = ANY($2)) \
              + (SELECT COUNT(*) FROM group_type WHERE machine_name = $3) \
-             + (SELECT COUNT(*) FROM item_type WHERE type = $4) \
+             + (SELECT COUNT(*) FROM item_type WHERE type = $4 OR type = $3) \
              + (SELECT COUNT(*) FROM users WHERE id = ANY($2))",
         )
         .bind(format!("%{}%", self.marker))
