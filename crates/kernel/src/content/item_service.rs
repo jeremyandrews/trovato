@@ -358,37 +358,50 @@ pub struct FieldAccessBatchResult {
     pub decisions: HashMap<String, FieldAccessResult>,
 }
 
-/// Aggregate `tap_field_access` plugin results **deny-wins** with a **fail-open**
-/// default, per design §2.3.
-///
-/// For each requested field, fold every implementing plugin's vote:
-/// 1. any `Deny` ⇒ Deny;
-/// 2. else any `Allow` ⇒ Allow;
-/// 3. else (all `NoOpinion`, no implementer, or all outputs unparseable) ⇒ the
-///    shipped default **ALLOW** (fail-open — field access refines item access).
-///
-/// A plugin whose output does not parse as a [`FieldAccessBatchResult`]
-/// contributes no vote (mirrors the dispatcher skipping a trapped handler). The
-/// returned map has an entry for every field in `fields`.
+/// A deny or unreadable vote hides its field. An unreadable batch hides all
+/// requested fields because the kernel cannot determine which votes it contains.
 fn aggregate_field_decisions(fields: &[String], results: &[TapResult]) -> HashMap<String, bool> {
-    // Parse each plugin's batch result once; unparseable output = no vote.
-    let parsed: Vec<FieldAccessBatchResult> = results
-        .iter()
-        .filter_map(|r| serde_json::from_str::<FieldAccessBatchResult>(&r.output).ok())
-        .collect();
-
-    let mut out = HashMap::with_capacity(fields.len());
-    for field in fields {
-        // Deny-wins: a field is hidden only if some plugin explicitly denies it.
-        // An explicit `Allow`, a `NoOpinion`/absent vote, no implementer, and an
-        // unparseable output all resolve to the same fail-open default (visible),
-        // so the aggregated boolean reduces to "no plugin said Deny".
-        let denied = parsed
-            .iter()
-            .any(|p| matches!(p.decisions.get(field), Some(FieldAccessResult::Deny)));
-        out.insert(field.clone(), !denied);
+    /// A batch result whose votes are read one field at a time.
+    #[derive(serde::Deserialize)]
+    struct RawBatch {
+        decisions: HashMap<String, serde_json::Value>,
     }
-    out
+
+    let mut visible: HashMap<_, _> = fields.iter().cloned().map(|name| (name, true)).collect();
+    for result in results {
+        let Ok(batch) = serde_json::from_str::<RawBatch>(&result.output) else {
+            crate::access::warn_unreadable(&result.plugin_name, "tap_field_access");
+            visible.values_mut().for_each(|value| *value = false);
+            continue;
+        };
+        for (field, vote) in batch.decisions {
+            let denies = match serde_json::from_value::<FieldAccessResult>(vote) {
+                Ok(vote) => field_access_denies(&vote),
+                Err(_) => {
+                    crate::access::warn_unreadable(&result.plugin_name, "tap_field_access");
+                    true
+                }
+            };
+            if denies && let Some(value) = visible.get_mut(&field) {
+                *value = false;
+            }
+        }
+    }
+    visible
+}
+
+/// Whether one plugin's `tap_field_access` vote hides the field.
+///
+/// Fails closed: a verdict this kernel does not map, one a newer SDK added,
+/// hides the field exactly as [`FieldAccessResult::Deny`] does. Access never
+/// opens by accident. `field_access_result_mapping_names_every_variant` fails
+/// when the SDK gains a variant, so a new one gets a deliberate mapping here.
+fn field_access_denies(vote: &FieldAccessResult) -> bool {
+    match vote {
+        FieldAccessResult::Allow | FieldAccessResult::NoOpinion => false,
+        FieldAccessResult::Deny => true,
+        _ => true,
+    }
 }
 
 /// Remove from a `fields` JSON object every key whose decision is `false`
@@ -3638,12 +3651,7 @@ impl ItemService {
             .chain(
                 results
                     .iter()
-                    .filter_map(|r| {
-                        serde_json::from_str::<AccessResult>(&r.output)
-                            .ok()
-                            .map(|a| (r, a))
-                    })
-                    .map(|(r, a)| plugin_verdict(r, a, grant_counts, operation)),
+                    .map(|r| plugin_verdict(r, grant_counts, operation)),
             )
             .collect())
     }
@@ -4910,27 +4918,47 @@ impl IgnoredGrants {
     }
 }
 
-/// The verdict one plugin's `tap_item_access` answer `a` counts as, logging
+/// The verdict one plugin's `tap_item_access` answer counts as, logging
 /// a grant the kernel ignores ([`warn_ignored_grant`]).
 fn plugin_verdict(
     r: &crate::tap::TapResult,
-    a: AccessResult,
     grant_counts: bool,
     operation: &str,
 ) -> crate::access::PluginVerdict {
+    let Ok(a) = serde_json::from_str::<AccessResult>(&r.output) else {
+        crate::access::warn_unreadable(&r.plugin_name, "tap_item_access");
+        return crate::access::PluginVerdict::Deny;
+    };
+    let verdict = access_result_verdict(&a);
+    if matches!(
+        verdict,
+        crate::access::PluginVerdict::Grant | crate::access::PluginVerdict::GrantUnpublished
+    ) && !grant_counts
+    {
+        let _ = warn_ignored_grant(&r.plugin_name, operation);
+    }
+    verdict
+}
+
+/// The kernel verdict a plugin's [`AccessResult`] maps to.
+///
+/// Fails closed: a verdict this kernel does not map, one a newer SDK added,
+/// is [`crate::access::PluginVerdict::Deny`], never a grant. Access never opens
+/// by accident. `access_result_mapping_names_every_variant` fails when the SDK
+/// gains a variant, so a new one gets a deliberate mapping here.
+fn access_result_verdict(a: &AccessResult) -> crate::access::PluginVerdict {
     match a {
-        AccessResult::Grant | AccessResult::GrantUnpublished => {
-            if !grant_counts {
-                let _ = warn_ignored_grant(&r.plugin_name, operation);
-            }
-            if a == AccessResult::Grant {
-                crate::access::PluginVerdict::Grant
-            } else {
-                crate::access::PluginVerdict::GrantUnpublished
-            }
-        }
+        AccessResult::Grant => crate::access::PluginVerdict::Grant,
+        AccessResult::GrantUnpublished => crate::access::PluginVerdict::GrantUnpublished,
         AccessResult::Deny => crate::access::PluginVerdict::Deny,
         AccessResult::Neutral => crate::access::PluginVerdict::Neutral,
+        other => {
+            tracing::warn!(
+                verdict = ?other,
+                "tap_item_access returned a verdict this kernel does not map; denying"
+            );
+            crate::access::PluginVerdict::Deny
+        }
     }
 }
 
@@ -4978,6 +5006,136 @@ fn log_ignored_grant(seen: &IgnoredGrants, plugin: &str, operation: &str) -> boo
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    /// The variant names, sorted, of `pub enum {name}` in the SDK's `types.rs`, read
+    /// from its source so a variant added there without a mapping update here
+    /// fails the mapping tests below.
+    fn sdk_enum_variants(name: &str) -> Vec<String> {
+        let source = include_str!("../../../plugin-sdk/src/types.rs");
+        let start = source
+            .find(&format!("pub enum {name} {{"))
+            .unwrap_or_else(|| panic!("pub enum {name} in the SDK"));
+        let body = &source[start..];
+        let body = &body[body.find('{').unwrap() + 1..body.find("\n}").unwrap()];
+        enum_variant_names(body)
+    }
+
+    /// The variant names in an enum body: the identifier that opens each
+    /// line at nesting depth zero, skipping comments and attributes, so the
+    /// fields of a struct or tuple variant written over several lines are
+    /// not taken for variants. Sorted.
+    fn enum_variant_names(body: &str) -> Vec<String> {
+        let mut depth = 0usize;
+        let mut names = std::collections::BTreeSet::new();
+        for line in body.lines().map(str::trim) {
+            let code = line.split("//").next().unwrap_or("");
+            if depth == 0 && !code.is_empty() && !code.starts_with('#') {
+                let name: String = code
+                    .chars()
+                    .take_while(|c| c.is_alphanumeric() || *c == '_')
+                    .collect();
+                if !name.is_empty() {
+                    names.insert(name);
+                }
+            }
+            for c in code.chars() {
+                match c {
+                    '{' | '(' | '[' => depth += 1,
+                    '}' | ')' | ']' => depth = depth.saturating_sub(1),
+                    _ => {}
+                }
+            }
+        }
+        names.into_iter().collect()
+    }
+
+    /// The variant parser takes each variant once, whatever shape it has.
+    #[test]
+    fn enum_variant_names_skip_the_fields_of_multiline_variants() {
+        let body = r#"
+    /// A unit variant.
+    Grant,
+    #[serde(rename = "x")]
+    Deny(String),
+    Detailed {
+        /// Why.
+        reason: String,
+        codes: Vec<(u8, u8)>,
+    },
+    Tuple(
+        String,
+        u32,
+    ),
+    Neutral, // trailing comment
+"#;
+        assert_eq!(
+            enum_variant_names(body),
+            ["Deny", "Detailed", "Grant", "Neutral", "Tuple"]
+        );
+    }
+
+    /// Every current `AccessResult` variant, named, with the verdict it maps
+    /// to; and the list is the SDK's whole list, so a new variant fails here
+    /// until it is mapped on purpose rather than silently denying.
+    #[test]
+    fn access_result_mapping_names_every_variant() {
+        use crate::access::PluginVerdict;
+        let mapping = [
+            ("Grant", AccessResult::Grant, PluginVerdict::Grant),
+            (
+                "GrantUnpublished",
+                AccessResult::GrantUnpublished,
+                PluginVerdict::GrantUnpublished,
+            ),
+            ("Deny", AccessResult::Deny, PluginVerdict::Deny),
+            ("Neutral", AccessResult::Neutral, PluginVerdict::Neutral),
+        ];
+        assert_eq!(
+            sdk_enum_variants("AccessResult"),
+            mapping
+                .iter()
+                .map(|(n, ..)| n.to_string())
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
+                .collect::<Vec<_>>(),
+            "AccessResult gained or lost a variant: map it in access_result_verdict"
+        );
+        for (name, result, verdict) in mapping {
+            assert_eq!(
+                serde_json::to_string(&result).unwrap(),
+                format!("\"{name}\"")
+            );
+            assert_eq!(access_result_verdict(&result), verdict, "{name}");
+        }
+    }
+
+    /// Every current `FieldAccessResult` variant, named, with whether it
+    /// hides the field; and the list is the SDK's whole list.
+    #[test]
+    fn field_access_result_mapping_names_every_variant() {
+        let mapping = [
+            ("Allow", FieldAccessResult::Allow, false),
+            ("Deny", FieldAccessResult::Deny, true),
+            ("NoOpinion", FieldAccessResult::NoOpinion, false),
+        ];
+        assert_eq!(
+            sdk_enum_variants("FieldAccessResult"),
+            mapping
+                .iter()
+                .map(|(n, ..)| n.to_string())
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
+                .collect::<Vec<_>>(),
+            "FieldAccessResult gained or lost a variant: map it in field_access_denies"
+        );
+        for (name, result, hides) in mapping {
+            assert_eq!(
+                serde_json::to_string(&result).unwrap(),
+                format!("\"{name}\"")
+            );
+            assert_eq!(field_access_denies(&result), hides, "{name}");
+        }
+    }
 
     /// Each plugin is sent the fields it declared for the item's type and no
     /// other: two plugins declaring different fields of one type get two
@@ -5230,6 +5388,22 @@ mod tests {
 
     /// Build a `TapResult` whose output is a serialized `FieldAccessBatchResult`
     /// from a list of `(field, decision)` pairs.
+    /// A vote this kernel cannot read, such as a verdict a newer SDK added,
+    /// hides that field and leaves the batch's other votes standing: a Deny
+    /// beside it still hides its own field.
+    #[test]
+    fn an_unreadable_field_vote_hides_its_field_and_keeps_the_other_votes() {
+        let fields = vec!["ssn".to_string(), "salary".to_string(), "title".to_string()];
+        let newer = TapResult {
+            plugin_name: "newer".to_string(),
+            output: r#"{"decisions":{"ssn":"Deny","salary":"Redact","title":"Allow"}}"#.to_string(),
+        };
+        let decisions = aggregate_field_decisions(&fields, &[newer]);
+        assert!(!decisions["ssn"], "the Deny beside the unknown vote counts");
+        assert!(!decisions["salary"], "the unknown vote hides its field");
+        assert!(decisions["title"], "an Allow beside it is unchanged");
+    }
+
     fn field_result(plugin: &str, votes: &[(&str, FieldAccessResult)]) -> TapResult {
         let decisions = votes
             .iter()
@@ -5324,27 +5498,68 @@ mod tests {
     }
 
     #[test]
-    fn aggregate_unparseable_output_is_skipped() {
-        // A plugin returning garbage contributes no vote (mirrors a trapped
-        // handler being dropped by the dispatcher). The lone Deny still wins.
-        let fields = vec!["ssn".to_string()];
-        let results = vec![
-            TapResult {
-                plugin_name: "broken".to_string(),
-                output: "not json".to_string(),
-            },
-            field_result("p2", &[("ssn", FieldAccessResult::Deny)]),
-        ];
-        let d = aggregate_field_decisions(&fields, &results);
-        assert_eq!(d.get("ssn"), Some(&false));
+    fn aggregate_unreadable_batch_hides_every_requested_field() {
+        let fields = vec!["ssn".to_string(), "salary".to_string()];
+        for output in ["not json", r#"{"decisions":[]}"#] {
+            for others in [
+                vec![],
+                vec![field_result(
+                    "p2",
+                    &[
+                        ("ssn", FieldAccessResult::Deny),
+                        ("salary", FieldAccessResult::Allow),
+                    ],
+                )],
+            ] {
+                let broken = TapResult {
+                    plugin_name: "broken".into(),
+                    output: output.into(),
+                };
+                let results = std::iter::once(broken).chain(others).collect::<Vec<_>>();
+                let decisions = aggregate_field_decisions(&fields, &results);
+                for field in &fields {
+                    assert_eq!(decisions.get(field), Some(&false));
+                }
+            }
+        }
+    }
 
-        // If the ONLY plugin errors, the field falls to the fail-open default.
-        let only_broken = vec![TapResult {
-            plugin_name: "broken".to_string(),
-            output: "not json".to_string(),
-        }];
-        let d = aggregate_field_decisions(&fields, &only_broken);
-        assert_eq!(d.get("ssn"), Some(&true));
+    #[test]
+    fn unreadable_item_vote_beats_a_grant() {
+        use crate::access::*;
+        for output in [r#""FutureVote""#, "not json"] {
+            let mut facts = AccessFacts {
+                operation: "view".into(),
+                viewer: ViewerFacts {
+                    id: Uuid::nil(),
+                    authenticated: false,
+                    admin: false,
+                    background: false,
+                    permissions: vec![],
+                    site_roles: vec![],
+                },
+                item: ItemFacts {
+                    id: Uuid::from_u128(1),
+                    item_type: "page".into(),
+                    author_id: Uuid::from_u128(2),
+                    published: true,
+                },
+                stage: StageFacts::live(),
+                groups: GroupAccessFacts::none(),
+                plugins: vec![],
+            };
+            for (name, answer) in [("granter", r#""Grant""#), ("broken", output)] {
+                facts.plugins.push(plugin_verdict(
+                    &TapResult {
+                        plugin_name: name.into(),
+                        output: answer.into(),
+                    },
+                    true,
+                    "view",
+                ));
+                assert_eq!(decide_item_access(&facts).allowed, name == "granter");
+            }
+        }
     }
 
     // ---- Field-filtering primitive for the seams (Story 3.2) ----
