@@ -4,6 +4,7 @@ members = [
     "crates/kernel",
     "crates/doc-convert",
     "crates/mcp-server",
+    "crates/money",
     "crates/plugin-sdk",
     "crates/plugin-sdk-macros",
     "crates/test-utils",
@@ -143,6 +144,7 @@ default-members = [
     "crates/kernel",
     "crates/doc-convert",
     "crates/mcp-server",
+    "crates/money",
     "crates/plugin-sdk",
     "crates/plugin-sdk-macros",
     "crates/test-utils",
@@ -166,6 +168,8 @@ repository = "https://github.com/jeremyandrews/trovato"
 homepage = "https://github.com/jeremyandrews/trovato"
 
 [workspace.dependencies]
+trovato-money = { path = "crates/money" }
+proptest = "1"
 axum = { version = "0.8", features = ["multipart"] }
 tokio = { version = "1", features = ["full"] }
 tower = "0.5"
