@@ -1379,6 +1379,7 @@ mod tests {
         let message = system_message(
             &config,
             config.scope_prompt(&scope),
+            None,
             &conversation("Widget 7 has color teal.", Some("7")),
         );
         assert!(message.starts_with("You are Trovato's configuration assistant."));
@@ -1386,8 +1387,88 @@ mod tests {
         assert!(message.contains("=== CONTEXT ===\nWidget 7 has color teal.\n=== END CONTEXT ==="));
         assert!(message.ends_with("Scope: test_widget (id 7)"));
 
-        let no_id = system_message(&config, "p", &conversation("s", None));
+        let no_id = system_message(&config, "p", None, &conversation("s", None));
         assert!(no_id.ends_with("Scope: test_widget"));
+    }
+
+    /// B407a: a site that never set a profile gets the system message it got
+    /// before profiles existed, byte for byte.
+    #[test]
+    fn an_empty_profile_leaves_the_system_message_as_it_was() {
+        use crate::services::ai_profile::{AiProfile, ReplyLanguage, Surface};
+        let config = AssistantConfig::default();
+        let scope = registered();
+        let language = ReplyLanguage {
+            request: "it",
+            site_default: "en",
+        };
+        let guidance =
+            AiProfile::default().render(Surface::Assistant, Some("test_widget"), &language);
+        assert_eq!(guidance, None);
+        let message = system_message(
+            &config,
+            config.scope_prompt(&scope),
+            guidance.as_deref(),
+            &conversation("Widget 7 has color teal.", Some("7")),
+        );
+        let before = format!(
+            "{DEFAULT_CORE_PROMPT}\n\nYou configure a test widget.\n\n=== CONTEXT ===\n\
+             Widget 7 has color teal.\n=== END CONTEXT ===\nScope: test_widget (id 7)"
+        );
+        assert_eq!(message, before);
+    }
+
+    #[test]
+    fn site_guidance_sits_after_the_scope_prompt_and_before_the_context() {
+        use crate::services::ai_profile::{ReplyLanguage, Surface, fixtures::full_profile};
+        let config = AssistantConfig::default();
+        let scope = registered();
+        let language = ReplyLanguage {
+            request: "it",
+            site_default: "en",
+        };
+        let guidance = full_profile()
+            .render(Surface::Assistant, Some("test_widget"), &language)
+            .unwrap();
+        let message = system_message(
+            &config,
+            config.scope_prompt(&scope),
+            Some(&guidance),
+            &conversation("Widget 7 has color teal.", Some("7")),
+        );
+        let core = message
+            .find("You are Trovato's configuration assistant.")
+            .unwrap();
+        let scope_prompt = message.find("You configure a test widget.").unwrap();
+        let open = message.find("=== SITE GUIDANCE ===").unwrap();
+        let close = message.find("=== END SITE GUIDANCE ===").unwrap();
+        let context = message.find("=== CONTEXT ===").unwrap();
+        assert!(core == 0 && core < scope_prompt, "{message}");
+        assert!(
+            scope_prompt < open && open < close && close < context,
+            "{message}"
+        );
+        assert!(message.contains("You configure a test widget.\n\n=== SITE GUIDANCE ===\n"));
+        assert!(message.contains("=== END SITE GUIDANCE ===\n\n=== CONTEXT ===\n"));
+        assert!(message.contains("\nReply in Italian.\n"));
+        assert!(message.contains("\nYour name is Max.\n"));
+        assert!(
+            !message.contains("Ada"),
+            "the chatbot persona stays out: {message}"
+        );
+        assert!(message.ends_with("Scope: test_widget (id 7)"));
+
+        let messages = build_messages(
+            &config,
+            config.scope_prompt(&scope),
+            Some(&guidance),
+            &conversation("s", None),
+            &[user("hello")],
+        );
+        match &messages[0] {
+            ChatMessage::System(text) => assert!(text.contains("=== SITE GUIDANCE ===")),
+            other => panic!("expected the system message first, got {other:?}"),
+        }
     }
 
     #[test]
@@ -1439,7 +1520,7 @@ mod tests {
             ..AssistantConfig::default()
         };
         let entries = vec![user("one"), user("two")];
-        let messages = build_messages(&config, "p", &conversation("s", None), &entries);
+        let messages = build_messages(&config, "p", None, &conversation("s", None), &entries);
 
         assert!(matches!(messages[0], ChatMessage::System(_)));
         match &messages[1] {
