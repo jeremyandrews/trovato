@@ -263,6 +263,7 @@ pub fn router() -> Router<AppState> {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+    use crate::routes::helpers::{TranslationLink, build_hreflang_links};
 
     fn menu(plugin: &str, path: &str) -> MenuDefinition {
         MenuDefinition {

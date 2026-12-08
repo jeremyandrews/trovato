@@ -115,7 +115,7 @@ fn boundary_sql(exclusions: &Exclusions, size: usize) -> String {
         .column(Alias::new("changed"))
         .column(Alias::new("id"))
         .from_subquery(inner, Alias::new("t"))
-        .and_where(Expr::cust_with_values("(rn - 1) % ? = 0", [size as i64]))
+        .and_where(Expr::cust_with_values("(rn - 1) % $1 = 0", [size as i64]))
         .order_by(Alias::new("rn"), Order::Asc)
         .to_string(PostgresQueryBuilder)
 }
@@ -142,19 +142,19 @@ fn chunk_sql(
     }
     for (item_type, field) in &exclusions.fields {
         query.and_where(Expr::cust_with_values(
-            "NOT (type = ? AND coalesce(fields->? = 'true'::jsonb, false))",
+            "NOT (type = $1 AND coalesce(fields->$2 = 'true'::jsonb, false))",
             [item_type.as_str(), field.as_str()],
         ));
     }
     if let Some(start) = start {
         query.and_where(Expr::cust_with_values(
-            "(changed, id) <= (?, ?)",
+            "(changed, id) <= ($1, $2)",
             [sea_query::Value::from(start.changed), start.id.into()],
         ));
     }
     if let Some(next) = next {
         query.and_where(Expr::cust_with_values(
-            "(changed, id) > (?, ?)",
+            "(changed, id) > ($1, $2)",
             [sea_query::Value::from(next.changed), next.id.into()],
         ));
     }
@@ -188,15 +188,15 @@ async fn boundaries(
         .into_iter()
         .map(|(changed, id)| ChunkStart { changed, id })
         .collect();
-    state
-        .cache()
-        .set(
-            &key,
-            &serde_json::to_string(&list)?,
-            BOUNDARY_LIFETIME_SECS,
-            &[],
-        )
-        .await;
+    // An empty list is not kept: the walk of no rows is free, and a site's
+    // first items would otherwise wait out the lifetime to be listed.
+    if !list.is_empty() {
+        let json = serde_json::to_string(&list)?;
+        state
+            .cache()
+            .set(&key, &json, BOUNDARY_LIFETIME_SECS, &[])
+            .await;
+    }
     Ok(list)
 }
 
