@@ -192,10 +192,16 @@ async fn list_content(
         if !editor && !allowed(&state, &item, "view", &viewer).await {
             continue;
         }
-        // The admin form where the viewer is admitted to it, else the item page's.
-        let edit = allowed(&state, &item, "edit", &viewer)
-            .await
-            .then_some(if admitted { "admin" } else { "item" });
+        // The admin form where the viewer is admitted to it, else the item
+        // page's. `edit any content` is offered without a decision per row, as
+        // before; the form asks it when opened.
+        let edit = if editor {
+            Some("admin")
+        } else {
+            allowed(&state, &item, "edit", &viewer)
+                .await
+                .then_some(if admitted { "admin" } else { "item" })
+        };
         let delete = deleter || allowed(&state, &item, "delete", &viewer).await;
         operations.insert(
             item.id.to_string(),
@@ -993,7 +999,7 @@ fn write_refusal(e: &anyhow::Error) -> Option<Vec<crate::form::ValidationError>>
 /// opened this form, admits a user to ask, and the item's own edit decision answers, on the stage's version, before any of the body is
 /// read. A user who may neither edit nor view it gets a 404, so a 403 never
 /// confirms an item they cannot see. `writing` picks the stage a save builds on
-/// rather than the one the form shows, and is returned.
+/// rather than the one the form shows; the stage is returned.
 async fn edit_gate(
     state: &AppState,
     session: &Session,
@@ -1001,7 +1007,6 @@ async fn edit_gate(
     writing: bool,
 ) -> Result<
     (
-        crate::models::User,
         crate::tap::UserContext,
         crate::models::Item,
         Option<uuid::Uuid>,
@@ -1038,14 +1043,28 @@ async fn edit_gate(
             return Err(render_server_error("The item could not be read."));
         }
     };
-    if !allowed(state, &item, "edit", &user_ctx).await {
-        return Err(if allowed(state, &item, "view", &user_ctx).await {
+    // A check that fails is a server error, not a refusal.
+    let decide = |op: &'static str| {
+        let (item, user_ctx) = (&item, &user_ctx);
+        async move {
+            state
+                .items()
+                .check_access(item, op, user_ctx)
+                .await
+                .map_err(|e| {
+                    tracing::error!(error = %e, item_id = %item_id, op, "access check failed");
+                    render_server_error("The item's access could not be checked.")
+                })
+        }
+    };
+    if !decide("edit").await? {
+        return Err(if decide("view").await? {
             render_forbidden("You may not edit this item.")
         } else {
             render_not_found()
         });
     }
-    Ok((user, user_ctx, item, stage))
+    Ok((user_ctx, item, stage))
 }
 
 /// Show edit content form.
@@ -1056,7 +1075,7 @@ async fn edit_content_form(
     session: Session,
     Path(item_id): Path<uuid::Uuid>,
 ) -> Response {
-    let (_user, user_ctx, item, _) = match edit_gate(&state, &session, item_id, false).await {
+    let (user_ctx, item, _) = match edit_gate(&state, &session, item_id, false).await {
         Ok(gate) => gate,
         Err(refusal) => return refusal,
     };
@@ -1115,7 +1134,7 @@ async fn edit_content_submit(
     Form(pairs): Form<Vec<(String, String)>>,
 ) -> Response {
     let posted = PostedForm(pairs);
-    let (_user, user_ctx, item, stage) = match edit_gate(&state, &session, item_id, true).await {
+    let (user_ctx, item, stage) = match edit_gate(&state, &session, item_id, true).await {
         Ok(gate) => gate,
         Err(refusal) => return refusal,
     };

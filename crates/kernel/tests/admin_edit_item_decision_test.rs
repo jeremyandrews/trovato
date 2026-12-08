@@ -235,6 +235,10 @@ fn the_content_list_links_editable_rows_to_the_admin_form() {
         let (status, html) = get(app, &cookies, "/admin/content").await;
         assert_eq!(status, StatusCode::OK);
         assert!(html.contains(&format!("href=\"/admin/content/{}/edit\"", mine.id)));
+        assert!(
+            html.contains(&page.id.to_string()),
+            "the viewable page row is listed"
+        );
         assert!(!html.contains(&format!("id=\"act-edit-{}\"", page.id)));
         assert!(!html.contains(&format!("/admin/content/{}/edit", page.id)));
         assert!(!html.contains(&format!("/item/{}/edit", mine.id)));
