@@ -131,9 +131,11 @@ fn detect_uses_magic_and_extension() {
 }
 
 #[test]
-fn pdf_is_unsupported_here() {
-    let err = convert(b"%PDF-1.7", DocKind::Pdf, &Limits::default()).expect_err("unsupported");
-    assert_eq!(err, ConvertError::Unsupported(DocKind::Pdf));
+fn pdf_header_alone_is_malformed() {
+    // PDF used to be refused as unsupported; it is converted now, so a bare
+    // header with no body is a damaged document.
+    let err = convert(b"%PDF-1.7", DocKind::Pdf, &Limits::default()).expect_err("malformed");
+    assert!(matches!(err, ConvertError::Malformed(_)), "{err:?}");
 }
 
 #[test]

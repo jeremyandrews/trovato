@@ -29,7 +29,7 @@ and `trovato <command> --help` print the same, from the binary.
 | `trovato stage list` / `review <stage> [--json] [--overwrite <entity>]... [--cancel-on-conflict]` | List the stages; show what publishing one would change, and the fingerprint to publish it. |
 | `trovato stage publish <stage> --fingerprint <hex> [--overwrite <entity>]... [--cancel-on-conflict] [--json]` | Publish a stage exactly as reviewed; refused, with the new review, if anything changed since. |
 | `trovato stage discard <stage> <entity>` / `publishes <stage> [--id <record>]` | Remove one entry from a stage, never touching Live; read the stage's publish records. |
-| `trovato import <file> [--dry-run] [--in-process] [--blog <name>]` | Import content from another site (users, items and their revisions, comments, aliases, redirects, tiles), keeping each record's id and dates; inside the running server when there is one. |
+| `trovato import <file> [--dry-run] [--in-process] [--blog <name>] [--skip-upload-limits]` | Import content from another site (users, items and their revisions, comments, aliases, redirects, tiles), keeping each record's id and dates; inside the running server when there is one. |
 | `trovato generate --items <N> --admin-password <PASSWORD>` | Write a deterministic test site of a given size (for performance tests and benchmarks). |
 | `trovato files migrate-to-s3 [--from <dir>] [--parallel <n>]` | Copy every uploaded file into the S3 bucket `FILE_STORAGE=s3` names, checked by SHA-256 and resumable. |
 
@@ -455,7 +455,7 @@ above.
 ## `trovato import`
 
 ```
-trovato import <file> [--dry-run] [--in-process] [--blog <machine_name>]
+trovato import <file> [--dry-run] [--in-process] [--blog <machine_name>] [--skip-upload-limits]
 ```
 
 Imports content from another site, keeping each record's id and its created
@@ -508,6 +508,18 @@ are in [`docs/design/import.md`](design/import.md); a worked example is in
   first. A server is running when one holds the import workers' advisory lock
   in the site's database, so a command pointed at another database never
   hands its file to this site's server.
+- **Upload limits.** A `file` record's file is held to the limit an upload by
+  its `owner_id` would meet: the owner's role limits or the site wide limit,
+  capped by the limit of the file's type group and by the ceiling
+  (`UPLOAD_MAX_FILE_SIZE`; see `/admin/config/media`). A file over it is
+  refused on its own: the summary prints `Refused line <n>: ...` naming the
+  size and the limit, the rest of the file is imported as usual, and the
+  command exits nonzero so a script does not read a partial import as a clean
+  one. `--skip-upload-limits` registers such a file anyway and prints a
+  `Warning:` line for each; the files are already in the store, so the limit
+  only decides whether they are registered. The flag runs the import in the
+  command's own process, as `--in-process` does, because a server's import job
+  does not carry it.
 - `--in-process` imports in the command's own process even when a server is
   running (an offline load, a fresh install). The database ends the same
   either way.

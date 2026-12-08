@@ -11,17 +11,13 @@ use sqlx::{AssertSqlSafe, PgPool};
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
+use super::limits::{
+    DEFAULT_UPLOAD_MAX_FILE_SIZE, UPLOAD_LIMITS_KEY, UploadLimitSummary, UploadLimits,
+    body_limit_for, format_size,
+};
 use super::metadata::{self, MetadataPolicy};
 use super::storage::FileStorage;
 use crate::models::site_config::{FILE_METADATA_KEEP_LOCATION_KEY, FILE_METADATA_POLICY_KEY};
-
-/// Maximum file size (10 MB).
-pub const MAX_FILE_SIZE: usize = 10 * 1024 * 1024;
-
-/// The request body limit of the upload routes: [`MAX_FILE_SIZE`] plus room for
-/// the multipart boundaries and part headers, so a file at the limit reaches
-/// [`FileService`]'s own size check, which is the one that answers.
-pub const MAX_UPLOAD_BODY_SIZE: usize = MAX_FILE_SIZE + 64 * 1024;
 
 /// The one table from filename extension to MIME type. Upload refuses a name
 /// whose extension does not map to the file's validated type; serving uses it
@@ -79,7 +75,7 @@ pub fn resolve_mime_type(content_type: Option<&str>, filename: &str) -> String {
 /// [`FileService::upload`] is a server error.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UploadRejected {
-    /// Larger than [`MAX_FILE_SIZE`].
+    /// Larger than the limit that applies to the uploader and the file ([`FileService::upload_limit`]).
     TooLarge(String),
     /// A type outside the allowlist, content that is not the declared type, or
     /// a filename extension that disagrees with it.
@@ -115,6 +111,41 @@ pub const ALLOWED_MIME_TYPES: &[&str] = &[
     "application/zip",
     "application/gzip",
 ];
+
+/// The one table from an allowed MIME type to its file type group, the unit an
+/// administrator sets a size limit for (`image`, `document`, `archive`,
+/// `text`; [`super::limits::TYPE_GROUPS`]). Every entry of
+/// [`ALLOWED_MIME_TYPES`] is here: a unit test fails when one is added to
+/// one table and not the other.
+pub const MIME_TYPE_GROUPS: &[(&str, &str)] = &[
+    ("image/jpeg", "image"),
+    ("image/png", "image"),
+    ("image/gif", "image"),
+    ("image/webp", "image"),
+    ("application/pdf", "document"),
+    ("application/msword", "document"),
+    (
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "document",
+    ),
+    ("application/vnd.ms-excel", "document"),
+    (
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "document",
+    ),
+    ("text/plain", "text"),
+    ("text/csv", "text"),
+    ("application/zip", "archive"),
+    ("application/gzip", "archive"),
+];
+
+/// The file type group of `mime`, `None` for a type that is not allowed.
+pub fn mime_type_group(mime: &str) -> Option<&'static str> {
+    MIME_TYPE_GROUPS
+        .iter()
+        .find(|(m, _)| *m == mime)
+        .map(|(_, group)| *group)
+}
 
 /// Whether `viewer` administers files: an administrator, or a holder of
 /// `access files` or `administer files`. Such a viewer lists every file
@@ -337,12 +368,153 @@ pub struct UploadResult {
 pub struct FileService {
     pool: PgPool,
     storage: Arc<dyn FileStorage>,
+    /// The largest upload this process accepts (`UPLOAD_MAX_FILE_SIZE`).
+    upload_ceiling: u64,
 }
 
 impl FileService {
-    /// Create a new file service.
+    /// Create a new file service, with the default upload ceiling (10 MiB).
     pub fn new(pool: PgPool, storage: Arc<dyn FileStorage>) -> Self {
-        Self { pool, storage }
+        Self {
+            pool,
+            storage,
+            upload_ceiling: DEFAULT_UPLOAD_MAX_FILE_SIZE,
+        }
+    }
+
+    /// The same service with `ceiling` bytes as the largest upload it accepts.
+    #[must_use]
+    pub fn with_upload_ceiling(mut self, ceiling: u64) -> Self {
+        self.upload_ceiling = ceiling;
+        self
+    }
+
+    /// The largest upload this process accepts: no limit an administrator sets
+    /// can raise the limit above it.
+    pub fn upload_ceiling(&self) -> u64 {
+        self.upload_ceiling
+    }
+
+    /// The request body limit of the upload routes: the ceiling plus room for
+    /// the multipart boundaries and part headers, so a file at the ceiling
+    /// reaches this service's own size check, which is the one that answers.
+    pub fn upload_body_limit(&self) -> usize {
+        body_limit_for(self.upload_ceiling)
+    }
+
+    /// The largest file `owner_id` may upload of type `mime`: the largest limit
+    /// among the owner's roles that have one, or the site wide limit, then
+    /// capped by the limit of `mime`'s type group and by the ceiling. The
+    /// anonymous user holds the `anonymous user` role, everyone else
+    /// `authenticated user` and the roles assigned to them.
+    ///
+    /// A failure to read the limits answers with the ceiling, so a form can
+    /// still show a number; [`Self::store`] reads them with
+    /// [`Self::try_upload_limit`] and refuses the upload instead.
+    pub async fn upload_limit(&self, owner_id: Uuid, mime: &str) -> u64 {
+        match self.try_upload_limit(owner_id, mime).await {
+            Ok(limit) => limit,
+            Err(error) => {
+                warn!(%error, "failed to read the upload limits");
+                self.upload_ceiling
+            }
+        }
+    }
+
+    /// [`Self::upload_limit`], with a failure to read the limits as an error.
+    pub async fn try_upload_limit(&self, owner_id: Uuid, mime: &str) -> Result<u64> {
+        let mut conn = self
+            .pool
+            .acquire()
+            .await
+            .context("no database connection")?;
+        self.upload_limit_in(&mut conn, owner_id, mime).await
+    }
+
+    /// [`Self::try_upload_limit`] on `conn`, so a caller inside a transaction
+    /// sees the roles it has not yet committed.
+    pub async fn upload_limit_in(
+        &self,
+        conn: &mut sqlx::PgConnection,
+        owner_id: Uuid,
+        mime: &str,
+    ) -> Result<u64> {
+        let (limits, roles) = self.limits_and_roles(conn, owner_id).await?;
+        Ok(limits.limit_for(&roles, mime_type_group(mime), self.upload_ceiling))
+    }
+
+    /// What `owner_id` may upload, for a form to show: the limit that applies
+    /// to a file of any type, and the lower ones of the types a limit caps.
+    pub async fn upload_limit_summary(&self, owner_id: Uuid) -> Result<UploadLimitSummary> {
+        let mut conn = self
+            .pool
+            .acquire()
+            .await
+            .context("no database connection")?;
+        let (limits, roles) = self.limits_and_roles(&mut conn, owner_id).await?;
+        // The widget's number is the largest file any allowed type can reach,
+        // so it is never a size every allowed type is capped below.
+        let per_mime: Vec<(&str, u64)> = MIME_TYPE_GROUPS
+            .iter()
+            .map(|(mime, group)| {
+                (
+                    *mime,
+                    limits.limit_for(&roles, Some(group), self.upload_ceiling),
+                )
+            })
+            .collect();
+        let max = per_mime
+            .iter()
+            .map(|(_, limit)| *limit)
+            .max()
+            .unwrap_or_else(|| limits.limit_for(&roles, None, self.upload_ceiling));
+        let by_mime = per_mime
+            .into_iter()
+            .filter(|(_, limit)| *limit < max)
+            .map(|(mime, limit)| (mime.to_string(), limit))
+            .collect();
+        Ok(UploadLimitSummary { max, by_mime })
+    }
+
+    /// The site's limits and the names of `owner_id`'s roles: the roles
+    /// assigned to them and the one every anonymous or signed in user holds.
+    async fn limits_and_roles(
+        &self,
+        conn: &mut sqlx::PgConnection,
+        owner_id: Uuid,
+    ) -> Result<(UploadLimits, Vec<String>)> {
+        use crate::models::role::well_known::{ANONYMOUS_ROLE_NAME, AUTHENTICATED_ROLE_NAME};
+        let setting: Option<serde_json::Value> =
+            sqlx::query_scalar("SELECT value FROM site_config WHERE tenant_id = $1 AND key = $2")
+                .bind(crate::models::tenant::DEFAULT_TENANT_ID)
+                .bind(UPLOAD_LIMITS_KEY)
+                .fetch_optional(&mut *conn)
+                .await
+                .context("failed to read the upload limits")?;
+        let limits = setting
+            .as_ref()
+            .map(UploadLimits::from_value)
+            .unwrap_or_default();
+        if limits.sets_nothing() {
+            return Ok((limits, Vec::new()));
+        }
+        let mut roles: Vec<String> = sqlx::query_scalar(
+            "SELECT r.name FROM roles r JOIN user_roles ur ON ur.role_id = r.id \
+             WHERE ur.user_id = $1",
+        )
+        .bind(owner_id)
+        .fetch_all(&mut *conn)
+        .await
+        .context("failed to read the uploader's roles")?;
+        roles.push(
+            if owner_id == crate::models::user::ANONYMOUS_USER_ID {
+                ANONYMOUS_ROLE_NAME
+            } else {
+                AUTHENTICATED_ROLE_NAME
+            }
+            .to_string(),
+        );
+        Ok((limits, roles))
     }
 
     /// The storage's local directory, if it is one ([`FileStorage::local_dir`]).
@@ -472,21 +644,26 @@ impl FileService {
         Ok(Some(stripped))
     }
 
-    /// Check a file before it is stored: size, the type allowlist, the content's
-    /// magic bytes against the declared type, and the filename's extension
-    /// against that same type. The one copy of these checks: [`Self::store`]
-    /// runs it, and config import runs it while validating a set, before
-    /// anything is written. A failure is an [`UploadRejected`].
-    pub fn validate_file(filename: &str, mime_type: &str, data: &[u8]) -> Result<()> {
-        if data.len() > MAX_FILE_SIZE {
+    /// Refuse `size` bytes when they exceed `limit`: the one size check, with
+    /// the message every upload path answers 413 with.
+    pub fn check_size(size: usize, limit: u64) -> Result<()> {
+        if size as u64 > limit {
             return Err(UploadRejected::TooLarge(format!(
-                "File too large: {} bytes (max {} bytes)",
-                data.len(),
-                MAX_FILE_SIZE
+                "File too large: {size} bytes (max {})",
+                format_size(limit)
             ))
             .into());
         }
+        Ok(())
+    }
 
+    /// Check a file before it is stored: the type allowlist, the content's
+    /// magic bytes against the declared type, and the filename's extension
+    /// against that same type. Not the size, which depends on who uploads
+    /// ([`Self::check_size`]). The one copy of these checks: [`Self::store`]
+    /// runs it, and config import runs it while validating a set, before
+    /// anything is written. A failure is an [`UploadRejected`].
+    pub fn validate_file(filename: &str, mime_type: &str, data: &[u8]) -> Result<()> {
         if !ALLOWED_MIME_TYPES.contains(&mime_type) {
             return Err(UploadRejected::Type(format!("File type not allowed: {mime_type}")).into());
         }
@@ -508,15 +685,30 @@ impl FileService {
         Ok(())
     }
 
-    /// Validate a file ([`Self::validate_file`]), write it to storage and
-    /// upsert its `file_managed` row under the caller's id and status. Upload
-    /// passes a new id and `Temporary`; config import passes the id its set
-    /// declares and `Permanent`.
+    /// Validate a file ([`Self::check_size`] against the limit that applies to
+    /// its owner and type, then [`Self::validate_file`]), write it to storage
+    /// and upsert its `file_managed` row under the caller's id and status.
+    /// Upload passes a new id and `Temporary`; config import passes the id its
+    /// set declares and `Permanent`, through [`Self::store_within_ceiling`].
     ///
     /// Storing an id that already exists keeps its storage URI, rewrites the
     /// bytes only when they changed, and touches the row only when something in
     /// it changed, so re-importing an unchanged config set changes nothing.
     pub async fn store(&self, file: StoreFile<'_>) -> Result<UploadResult> {
+        let limit = self.try_upload_limit(file.owner_id, file.mime_type).await?;
+        Self::check_size(file.data.len(), limit)?;
+        self.store_checked(file).await
+    }
+
+    /// [`Self::store`] for config import, which has no acting user: the size
+    /// is held to the ceiling only, not to the limits of the roles the
+    /// file's owner happens to hold.
+    pub async fn store_within_ceiling(&self, file: StoreFile<'_>) -> Result<UploadResult> {
+        Self::check_size(file.data.len(), self.upload_ceiling)?;
+        self.store_checked(file).await
+    }
+
+    async fn store_checked(&self, file: StoreFile<'_>) -> Result<UploadResult> {
         Self::validate_file(file.filename, file.mime_type, file.data)?;
 
         // The one place metadata is removed: whatever the caller, an image is
@@ -1308,6 +1500,28 @@ mod tests {
     //! findings from Epic 27. Do not remove without security review.
 
     use super::*;
+
+    /// Every allowed MIME type has a file type group, or its group limit would
+    /// silently not apply.
+    #[test]
+    fn every_allowed_mime_type_has_a_group() {
+        for mime in ALLOWED_MIME_TYPES {
+            assert!(
+                mime_type_group(mime).is_some(),
+                "{mime} is allowed but belongs to no type group"
+            );
+        }
+        for (mime, group) in MIME_TYPE_GROUPS {
+            assert!(
+                ALLOWED_MIME_TYPES.contains(mime),
+                "{mime} is grouped but not allowed"
+            );
+            assert!(
+                crate::file::TYPE_GROUPS.iter().any(|(g, _)| g == group),
+                "{mime} is in an unknown group {group}"
+            );
+        }
+    }
 
     /// Baseline regression (P06): the storage URI must embed the FULL UUIDv7, so
     /// two same-named uploads within the same millisecond cannot collide on

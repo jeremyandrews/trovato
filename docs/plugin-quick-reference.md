@@ -320,6 +320,15 @@ let user = host::find_user_by_name("jsmith")?;           // Option<UserSummary>
 let matches = host::find_users_by_name_prefix("js")?;    // Vec<UserSummary>
 ```
 
+### Shared queues
+Needs `queue` in `host_interfaces`. The owner lists who may push in its
+`tap_queue_info`; anyone else gets `Err(-42)`. The worker receives
+`{sender, queue, payload}` for such a job and the bare payload for its own.
+```rust
+// owner: [{ "name": "notify", "concurrency": 2, "shared_with": ["ritrovo_cfp"] }]
+host::queue_push_to("owner_plugin", "notify", &payload)?;   // Err(-42) when refused
+```
+
 ### Mail
 Needs `mail` in `host_interfaces`. Mailing a member also needs `mail_users = true`
 under [capabilities]; the kernel resolves the address and adds an unsubscribe link.

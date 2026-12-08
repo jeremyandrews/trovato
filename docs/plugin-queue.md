@@ -67,6 +67,36 @@ that many jobs **in parallel** per plugin, **clamped to a kernel cap of 4**. A
 plugin that declares nothing (or exports no `tap_queue_info`) drains at
 concurrency 1.
 
+## Sharing a queue with other plugins
+
+A queue belongs to the plugin that declares it. To let named plugins push into
+one, list them in `shared_with` in that queue's `tap_queue_info` entry:
+
+```rust
+serde_json::json!([{ "name": "notify", "concurrency": 2, "shared_with": ["ritrovo_cfp"] }])
+```
+
+A listed plugin pushes with `host::queue_push_to(owner, queue, &payload)`, which
+needs `queue` in its `host_interfaces`. The default is deny: the kernel reads the
+owner's declaration at the moment of the push and refuses with
+`ERR_QUEUE_PUSH_REFUSED` (`-42`) when the owner is not loaded, does not declare
+the queue, or does not list the caller. Nothing is stored for a refused push.
+`push` and `enqueue` are unchanged and still reach only the caller's own queues.
+
+The job is stored under the **owner's** name, so the owner's claim, concurrency,
+retry and dead-lettering apply exactly as for its own jobs. The row records the
+caller in `plugin_queue.sender`; the kernel writes it from the calling plugin's
+identity and a guest cannot set it. A job with a sender reaches the owner's
+`tap_queue_worker` wrapped:
+
+```json
+{ "sender": "ritrovo_cfp", "queue": "notify", "payload": { "...": "..." } }
+```
+
+A job without a sender, one the owner pushed itself, is the bare payload as
+before. Check `sender` before trusting the payload's contents: the payload is
+the sender's to write.
+
 ## Delivery guarantee: at-least-once — workers MUST be idempotent
 
 > **The queue delivers each job _at least once_.** A job whose worker is

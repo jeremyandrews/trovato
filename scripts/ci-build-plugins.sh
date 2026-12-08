@@ -44,6 +44,8 @@ PLUGINS=(
   test_recovery_bystander
   test_queue_result
   test_queue_worker
+  test_queue_owner
+  test_queue_sender
   test_item_writer
   test_site_queries
   test_item_deny

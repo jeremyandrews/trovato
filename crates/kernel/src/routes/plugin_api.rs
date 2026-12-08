@@ -78,7 +78,7 @@
 //! - **Body size.** Capped at [`MAX_REQUEST_BODY`] — [`trovato_sdk::abi::
 //!   PLUGIN_IO_MAX_BYTES`], the one ceiling the whole tap/route memory
 //!   protocol shares (B181) — because the body crosses the WASM boundary
-//!   through that same channel. Axum refuses a [`Bytes`] body over 2 MB by
+//!   through that same channel. Axum refuses a `Bytes` body over 2 MB by
 //!   default, below this cap, so the router raises its limit explicitly
 //!   ([`build_plugin_api_router`]) rather than silently capping every plugin
 //!   route at the framework default. A `multipart/form-data` request is the
@@ -87,7 +87,7 @@
 //!   same size limit, MIME allowlist and magic-byte check `/file/upload` gets —
 //!   and hands the plugin [`ApiRequest::files`], a list of ids and metadata, in
 //!   place of the bytes. No file's bytes cross the WASM boundary; the overall
-//!   request is capped at [`crate::file::MAX_UPLOAD_BODY_SIZE`] by the router's
+//!   request is capped at the upload ceiling plus the multipart overhead ([`crate::file::FileService::upload_body_limit`]) by the router's
 //!   own body limit, same as a direct upload. The request's other fields still
 //!   reach the plugin, re-encoded as a JSON object in [`ApiRequest::body`].
 
@@ -96,7 +96,6 @@ use std::sync::Arc;
 
 use axum::{
     Extension, Router,
-    body::Bytes,
     extract::{DefaultBodyLimit, FromRequest, Multipart, OriginalUri, Path, Query, Request, State},
     http::{HeaderMap, HeaderValue, Method, StatusCode, header},
     response::{IntoResponse, Response},
@@ -105,7 +104,6 @@ use axum::{
 use tower_sessions::Session;
 
 use crate::content::submission::PostedForm;
-use crate::file::MAX_UPLOAD_BODY_SIZE;
 use crate::form::{ElementType, Form, FormElement, FormState, ProcessError, ValidationError};
 use crate::menu::MenuDefinition;
 use crate::middleware::api_token::ApiTokenAuth;
@@ -174,7 +172,10 @@ pub fn warn_unreachable_callbacks(menus: &[MenuDefinition]) {
 /// handler), a path that is not absolute, an unsupported method, or a path that
 /// collides with one already registered — axum panics on a route conflict, and a
 /// plugin must not be able to take the process down by declaring a duplicate.
-pub fn build_plugin_api_router(menus: &[MenuDefinition]) -> Router<AppState> {
+pub fn build_plugin_api_router(
+    menus: &[MenuDefinition],
+    upload_body_limit: usize,
+) -> Router<AppState> {
     let mut router = Router::new();
     let (served, skipped) = served_api_entries(menus);
 
@@ -242,12 +243,12 @@ pub fn build_plugin_api_router(menus: &[MenuDefinition]) -> Router<AppState> {
     // Axum refuses a body over its 2 MB framework default before any handler
     // runs, whatever this module checks later, so the ceiling is raised here
     // to admit both cases `serve` handles: a body up to `MAX_REQUEST_BODY`
-    // (B181), and a `multipart/form-data` upload up to `MAX_UPLOAD_BODY_SIZE`,
+    // (B181), and a `multipart/form-data` upload up to the upload body limit,
     // the number `/file/upload` is layered with. Neither is loosened: `serve`
     // still enforces `MAX_REQUEST_BODY` on a non-multipart body and
-    // `MAX_UPLOAD_BODY_SIZE` on a multipart one, after this layer admits it.
+    // the upload body limit on a multipart one, after this layer admits it.
     router.layer(DefaultBodyLimit::max(
-        MAX_REQUEST_BODY.max(MAX_UPLOAD_BODY_SIZE),
+        MAX_REQUEST_BODY.max(upload_body_limit),
     ))
 }
 
@@ -379,12 +380,20 @@ async fn serve(
             Err(response) => return response,
         }
     } else {
-        let body = match Bytes::from_request(http_request, &state).await {
+        // Read at most `MAX_REQUEST_BODY` off the wire: the router's layered
+        // limit is the upload body limit, which a raised ceiling makes far
+        // larger than a non-upload request may ever use.
+        let body = match axum::body::to_bytes(http_request.into_body(), MAX_REQUEST_BODY).await {
             Ok(body) => body,
-            // `Bytes` only rejects when the body exceeds the router's layered
-            // limit or fails to read off the wire; its `IntoResponse` already
-            // answers with the right status.
-            Err(rejection) => return rejection.into_response(),
+            Err(e) => {
+                let too_large = std::error::Error::source(&e)
+                    .is_some_and(|s| s.is::<http_body_util::LengthLimitError>());
+                return if too_large {
+                    error_response(StatusCode::PAYLOAD_TOO_LARGE, "Request body too large")
+                } else {
+                    error_response(StatusCode::BAD_REQUEST, "Failed to read request body")
+                };
+            }
         };
 
         // CSRF, with the bearer exemption argued in the module docs.
@@ -1018,22 +1027,46 @@ struct RawMultipart {
     files: Vec<(String, String, Option<String>, Vec<u8>)>,
 }
 
+/// Whether a multipart read failed because the body crossed a size limit,
+/// whether the router's layer or the request's own bound stopped it: either
+/// can sit anywhere in the error's chain of causes.
+fn hit_body_limit(error: &axum::extract::multipart::MultipartError) -> bool {
+    if error.status() == StatusCode::PAYLOAD_TOO_LARGE {
+        return true;
+    }
+    let error: &(dyn std::error::Error + 'static) = error;
+    let mut current = Some(error);
+    while let Some(e) = current {
+        if e.is::<http_body_util::LengthLimitError>() {
+            return true;
+        }
+        current = e.source();
+    }
+    false
+}
+
 /// Read every part of a multipart body into memory, without storing any file
 /// yet.
 ///
 /// A body past the router's layered limit, or a malformed stream, fails here;
 /// either way the answer is the same shape `read_upload_part` in
 /// `routes::file` gives: 413 when the limit is what stopped it, 400 otherwise.
-async fn read_raw_multipart(multipart: &mut Multipart) -> Result<RawMultipart, Response> {
+async fn read_raw_multipart(
+    multipart: &mut Multipart,
+    ceiling: u64,
+) -> Result<RawMultipart, Response> {
     let mut raw = RawMultipart::default();
     loop {
         let field = match multipart.next_field().await {
             Ok(Some(field)) => field,
             Ok(None) => break,
-            Err(e) if e.status() == StatusCode::PAYLOAD_TOO_LARGE => {
+            Err(e) if hit_body_limit(&e) => {
                 return Err(error_response(
                     StatusCode::PAYLOAD_TOO_LARGE,
-                    &format!("Request body too large (max {MAX_UPLOAD_BODY_SIZE} bytes)"),
+                    &format!(
+                        "Request body too large (max {})",
+                        crate::file::format_size(ceiling)
+                    ),
                 ));
             }
             Err(_) => {
@@ -1048,10 +1081,13 @@ async fn read_raw_multipart(multipart: &mut Multipart) -> Result<RawMultipart, R
             let content_type = field.content_type().map(str::to_string);
             let data = match field.bytes().await {
                 Ok(bytes) => bytes.to_vec(),
-                Err(e) if e.status() == StatusCode::PAYLOAD_TOO_LARGE => {
+                Err(e) if hit_body_limit(&e) => {
                     return Err(error_response(
                         StatusCode::PAYLOAD_TOO_LARGE,
-                        &format!("Request body too large (max {MAX_UPLOAD_BODY_SIZE} bytes)"),
+                        &format!(
+                            "Request body too large (max {})",
+                            crate::file::format_size(ceiling)
+                        ),
                     ));
                 }
                 Err(_) => {
@@ -1063,11 +1099,23 @@ async fn read_raw_multipart(multipart: &mut Multipart) -> Result<RawMultipart, R
             };
             raw.files.push((name, filename, content_type, data));
         } else {
-            let Ok(value) = field.text().await else {
-                return Err(error_response(
-                    StatusCode::BAD_REQUEST,
-                    "Failed to read multipart data",
-                ));
+            let value = match field.text().await {
+                Ok(value) => value,
+                Err(e) if hit_body_limit(&e) => {
+                    return Err(error_response(
+                        StatusCode::PAYLOAD_TOO_LARGE,
+                        &format!(
+                            "Request body too large (max {})",
+                            crate::file::format_size(ceiling)
+                        ),
+                    ));
+                }
+                Err(_) => {
+                    return Err(error_response(
+                        StatusCode::BAD_REQUEST,
+                        "Failed to read multipart data",
+                    ));
+                }
             };
             if name == crate::routes::helpers::CSRF_FORM_FIELD {
                 raw.token_values.push(value.clone());
@@ -1097,11 +1145,16 @@ async fn read_multipart_fields(
     uploader: uuid::Uuid,
     http_request: Request,
 ) -> Result<(String, Vec<UploadedFile>), Response> {
+    // Bound the whole request, not each part: several valid files must not add
+    // up to more than the body limit.
+    let limit = state.files().upload_body_limit();
+    let http_request =
+        http_request.map(|body| axum::body::Body::new(http_body_util::Limited::new(body, limit)));
     let mut multipart = match Multipart::from_request(http_request, state).await {
         Ok(multipart) => multipart,
         Err(rejection) => return Err(rejection.into_response()),
     };
-    let raw = read_raw_multipart(&mut multipart).await?;
+    let raw = read_raw_multipart(&mut multipart, state.files().upload_ceiling()).await?;
 
     if needs_csrf {
         let token = match raw.token_values.as_slice() {
@@ -1521,7 +1574,7 @@ mod tests {
             menu("/patch", "PATCH", "handler", "api"), // unsupported method
             menu("/ok", "GET", "handler", "api"),      // same path, other method
         ];
-        let _router = build_plugin_api_router(&menus);
+        let _router = build_plugin_api_router(&menus, 1024);
     }
 
     /// The defect two shipped plugins had: a callback on a page-style entry. The

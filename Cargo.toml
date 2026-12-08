@@ -4,6 +4,7 @@ members = [
     "crates/kernel",
     "crates/doc-convert",
     "crates/mcp-server",
+    "crates/money",
     "crates/plugin-sdk",
     "crates/plugin-sdk-macros",
     "crates/test-utils",
@@ -73,6 +74,9 @@ members = [
     # built with --target wasm32-wasip1 like the other plugin cdylibs.
     "plugins/test_queue_result",
     "plugins/test_queue_worker",
+    # B81a shared queue fixtures: an owner declaring `shared_with`, and a sender.
+    "plugins/test_queue_owner",
+    "plugins/test_queue_sender",
     # B68 item-write fixture: records the item write taps it receives, rewrites
     # an item from tap_item_update (the re-entrancy bound) and drives the
     # item-api SDK bindings; built with --target wasm32-wasip1.
@@ -143,6 +147,7 @@ default-members = [
     "crates/kernel",
     "crates/doc-convert",
     "crates/mcp-server",
+    "crates/money",
     "crates/plugin-sdk",
     "crates/plugin-sdk-macros",
     "crates/test-utils",
@@ -166,6 +171,8 @@ repository = "https://github.com/jeremyandrews/trovato"
 homepage = "https://github.com/jeremyandrews/trovato"
 
 [workspace.dependencies]
+trovato-money = { path = "crates/money" }
+proptest = { version = "1", default-features = false, features = ["std"] }
 axum = { version = "0.8", features = ["multipart"] }
 tokio = { version = "1", features = ["full"] }
 tower = "0.5"

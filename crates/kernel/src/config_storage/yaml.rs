@@ -49,7 +49,7 @@ use super::{
     ConfigEntity, ConfigItem, ConfigStorage, RUNTIME_STATE_KEYS, SECRET_VARIABLE_COLUMN,
     SECRET_VARIABLE_KEYS, SearchFieldConfig, entity_types,
 };
-use crate::file::{FileService, MAX_FILE_SIZE};
+use crate::file::{DEFAULT_UPLOAD_MAX_FILE_SIZE, FileService, format_size};
 use crate::gather::types::GatherQuery;
 use crate::models::tile::Tile;
 use crate::models::{Category, ItemType, Language, MenuLink, Role, Stage, Tag, UrlAlias};
@@ -826,8 +826,14 @@ pub async fn import_config_with_env(
         .unwrap_or_default();
     let mut seen = HashSet::new();
     table_names.retain(|t| seen.insert(t.clone()));
-    let mut parsed =
-        read_and_validate_files(dir, &table_names, &mut result.warnings, &mut failures).await?;
+    let mut parsed = read_and_validate_files_within(
+        dir,
+        &table_names,
+        &mut result.warnings,
+        &mut failures,
+        storage.upload_ceiling(),
+    )
+    .await?;
     let parsed_total: usize = parsed.values().map(|v| v.len()).sum();
     debug!(
         files = parsed_total,
@@ -2092,6 +2098,25 @@ async fn read_and_validate_files(
     warnings: &mut Vec<String>,
     failures: &mut Vec<ConfigImportFailure>,
 ) -> Result<BTreeMap<String, Vec<ParsedEntity>>> {
+    read_and_validate_files_within(
+        dir,
+        plugin_tables,
+        warnings,
+        failures,
+        DEFAULT_UPLOAD_MAX_FILE_SIZE,
+    )
+    .await
+}
+
+/// [`read_and_validate_files`], holding a file entity's bytes to `upload_ceiling`
+/// (the process's `UPLOAD_MAX_FILE_SIZE`).
+async fn read_and_validate_files_within(
+    dir: &Path,
+    plugin_tables: &[String],
+    warnings: &mut Vec<String>,
+    failures: &mut Vec<ConfigImportFailure>,
+    upload_ceiling: u64,
+) -> Result<BTreeMap<String, Vec<ParsedEntity>>> {
     let mut grouped: BTreeMap<String, Vec<ParsedEntity>> = BTreeMap::new();
 
     let mut entries = tokio::fs::read_dir(dir)
@@ -2179,7 +2204,7 @@ async fn read_and_validate_files(
         // A file entity's bytes are read and validated now, with the rest of
         // the set, so a bad file fails the import before anything is written.
         if let ConfigEntity::File(file) = &mut parsed.entity {
-            match read_file_bytes(dir, file).await {
+            match read_file_bytes(dir, file, upload_ceiling).await {
                 Ok(data) => file.data = Some(data),
                 Err(e) => {
                     failures.push(ConfigImportFailure {
@@ -2245,7 +2270,11 @@ async fn read_and_validate_files(
 /// The path must be relative and name only ordinary components (no `..`, no
 /// root, no `.`), and once symlinks are resolved it must still lie inside
 /// `dir`. The size is checked before anything is read.
-async fn read_file_bytes(dir: &Path, file: &super::ConfigFile) -> Result<Vec<u8>> {
+async fn read_file_bytes(
+    dir: &Path,
+    file: &super::ConfigFile,
+    upload_ceiling: u64,
+) -> Result<Vec<u8>> {
     let rel = file.bytes_path();
     let rel_path = Path::new(&rel);
     if rel_path.is_absolute()
@@ -2270,10 +2299,11 @@ async fn read_file_bytes(dir: &Path, file: &super::ConfigFile) -> Result<Vec<u8>
     if !metadata.is_file() {
         anyhow::bail!("file path '{rel}' is not a file");
     }
-    if metadata.len() > MAX_FILE_SIZE as u64 {
+    if metadata.len() > upload_ceiling {
         anyhow::bail!(
-            "'{rel}' is {} bytes, over the {MAX_FILE_SIZE} byte limit",
-            metadata.len()
+            "'{rel}' is {} bytes, over the {} limit",
+            metadata.len(),
+            format_size(upload_ceiling)
         );
     }
     let data = tokio::fs::read(&resolved)
