@@ -698,8 +698,13 @@ async fn finish(
     // A refused redirect is a 500 that shows none of the plugin's messages.
     let redirect = match parsed.location.take() {
         Some(location) => match redirect_response(state, plugin, &parsed, &location) {
-            Ok(response) => Some(response),
-            Err(response) => return response,
+            Some(response) => Some(response),
+            None => {
+                return error_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Plugin returned an invalid redirect",
+                );
+            }
         },
         None => None,
     };
@@ -1460,14 +1465,14 @@ async fn themed_response(
     response
 }
 
-/// The redirect a plugin asked for, or 500 when its status or location is
-/// not one the kernel follows.
+/// The redirect a plugin asked for, or `None`, logged, when its status or
+/// location is not one the kernel follows.
 fn redirect_response(
     state: &AppState,
     plugin: &str,
     parsed: &ApiResponse,
     location: &str,
-) -> Result<Response, Response> {
+) -> Option<Response> {
     let status = StatusCode::from_u16(parsed.status)
         .ok()
         .filter(|status| matches!(status.as_u16(), 301 | 302 | 303 | 307 | 308));
@@ -1483,10 +1488,7 @@ fn redirect_response(
             "refusing a plugin redirect: the status must be 301, 302, 303, 307 or 308 and \
              the location a path on this site or an https:// URL"
         );
-        return Err(error_response(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "Plugin returned an invalid redirect",
-        ));
+        return None;
     };
     let mut response = status.into_response();
     response.headers_mut().insert(header::LOCATION, value);
@@ -1494,7 +1496,7 @@ fn redirect_response(
         .extensions_mut()
         .insert(crate::middleware::PluginBody);
     apply_plugin_headers(plugin, &parsed.headers, false, &mut response);
-    Ok(response)
+    Some(response)
 }
 
 /// Whether a plugin may send a visitor to `location`: a path starting with
