@@ -7,10 +7,12 @@ When a percentage becomes money, save the basis points and the rounding rule on 
 ```rust
 use trovato_money::{Currency, Money, Rate, Rounding, format};
 
-let price = Money { amount_minor: 125, currency: Currency::from_code("EUR")? };
-let tax = price.apply_rate(Rate(2200), Rounding::HalfEven)?;
-assert_eq!(format(tax, "it"), "0,28 €");
-# Ok::<(), Box<dyn std::error::Error>>(())
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let price = Money { amount_minor: 125, currency: Currency::from_code("EUR")? };
+    let tax = price.apply_rate(Rate(2200), Rounding::HalfEven)?;
+    assert_eq!(format(tax, "it"), "0,28 €");
+    Ok(())
+}
 ```
 
 Currency codes come from ISO 4217 List One. Codes with no defined minor unit use whole units. Locale lookup falls back to the language and then to English. Parsing rejects excess fraction digits.

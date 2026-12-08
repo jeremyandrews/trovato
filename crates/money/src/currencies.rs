@@ -1,5 +1,5 @@
 //! ISO 4217 List One, published 2026-09-17.
-//! https://www.six-group.com/dam/download/financial-information/data-center/iso-currrency/lists/list-one.xml
+//! <https://www.six-group.com/dam/download/financial-information/data-center/iso-currrency/lists/list-one.xml>
 //! Entries marked N.A. use whole units.
 
 pub(super) const CURRENCIES: &[(&str, u8)] = &[

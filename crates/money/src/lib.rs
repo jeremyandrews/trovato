@@ -161,7 +161,9 @@ impl Money {
 }
 /// Tax already included in gross. Subtract the returned amount to obtain net.
 pub fn tax_included_in(gross: Money, rate: Rate, rounding: Rounding) -> Result<Money, MoneyError> {
-    gross.share(rate, 10000 + i128::from(rate.0), rounding)
+    let tax = gross.share(rate, 10000 + i128::from(rate.0), rounding)?;
+    gross.checked_sub(tax)?;
+    Ok(tax)
 }
 /// Why there is no recipient for an allocation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -170,10 +172,13 @@ pub enum AllocateError {
     EmptyWeights,
     /// Every supplied weight was zero.
     ZeroTotalWeight,
+    /// The parts or remainder table exceed available capacity.
+    Capacity,
 }
 impl fmt::Display for AllocateError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
+            Self::Capacity => "insufficient allocation capacity",
             Self::EmptyWeights => "no allocation weights",
             Self::ZeroTotalWeight => "all allocation weights are zero",
         })
@@ -186,6 +191,7 @@ impl std::error::Error for AllocateError {}
 /// # Errors
 /// Returns [`AllocateError::EmptyWeights`] for no lines or
 /// [`AllocateError::ZeroTotalWeight`] when every weight is zero, even for a zero amount.
+/// Returns [`AllocateError::Capacity`] if the line storage cannot be reserved.
 pub fn allocate(money: Money, weights: &[u32]) -> Result<Vec<Money>, AllocateError> {
     if weights.is_empty() {
         return Err(AllocateError::EmptyWeights);
@@ -195,8 +201,14 @@ pub fn allocate(money: Money, weights: &[u32]) -> Result<Vec<Money>, AllocateErr
         return Err(AllocateError::ZeroTotalWeight);
     }
     let mut left = i128::from(money.amount_minor);
-    let mut parts = Vec::with_capacity(weights.len());
-    let mut remainders = Vec::with_capacity(weights.len());
+    let mut parts = Vec::new();
+    let mut remainders = Vec::new();
+    parts
+        .try_reserve_exact(weights.len())
+        .map_err(|_| AllocateError::Capacity)?;
+    remainders
+        .try_reserve_exact(weights.len())
+        .map_err(|_| AllocateError::Capacity)?;
     for (index, &weight) in weights.iter().enumerate() {
         let product = i128::from(money.amount_minor) * i128::from(weight);
         let share = product / total;

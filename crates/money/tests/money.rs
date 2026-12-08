@@ -128,6 +128,10 @@ fn reference(n: i128, d: i128, rule: Rounding) -> i128 {
 }
 #[test]
 fn receipt_tax_is_the_rounded_inclusive_share() {
+    assert_eq!(
+        tax_included_in(money(i64::MAX, "EUR"), Rate(-5000), Rounding::Down),
+        Err(MoneyError::Overflow)
+    );
     for bp in [2200, 1000, 500, 400] {
         for gross in 1000..1010 {
             for rule in RULES {
@@ -161,6 +165,10 @@ fn allocation_requires_a_positive_total_weight() {
 }
 #[test]
 fn largest_remainders_win_with_earlier_lines_first() {
+    assert_eq!(
+        allocate(money(1, "EUR"), &[1, 3]),
+        Ok(vec![money(0, "EUR"), money(1, "EUR")])
+    );
     for sign in [-1, 1] {
         assert_eq!(
             allocate(money(2 * sign, "EUR"), &[0, 1, 1, 2]),
@@ -173,53 +181,69 @@ fn largest_remainders_win_with_earlier_lines_first() {
         );
     }
 }
+
 proptest! {
     #[test]
     fn amounts_round_trip(n in any::<i64>()) {
-        for &(locale,_) in EXAMPLES {
-            for code in ["JPY","EUR","KWD","CLF","CHF","GBP","USD"] {
-                let m=money(n,code);
-                prop_assert_eq!(parse(&format(m,locale),m.currency,locale),Ok(m));
+        for &(locale, _) in EXAMPLES {
+            for code in ["JPY", "EUR", "KWD", "CLF", "CHF", "GBP", "USD"] {
+                let m = money(n, code);
+                prop_assert_eq!(parse(&format(m, locale), m.currency, locale), Ok(m));
             }
         }
     }
+
     #[test]
     fn arithmetic_matches_checked_integers(a in any::<i64>(), b in any::<i64>()) {
-        let m=money(a,"EUR");
-        let other=money(b,"EUR");
-        for (got,want) in [(m.checked_add(other),a.checked_add(b)),(m.checked_sub(other),a.checked_sub(b)),(m.checked_mul_int(b),a.checked_mul(b)),(m.checked_neg(),a.checked_neg())] {
-            prop_assert_eq!(got.ok(),want.map(|n|money(n,"EUR")));
+        let m = money(a, "EUR");
+        let other = money(b, "EUR");
+        for (result, expected) in [
+            (m.checked_add(other), a.checked_add(b)),
+            (m.checked_sub(other), a.checked_sub(b)),
+            (m.checked_mul_int(b), a.checked_mul(b)),
+            (m.checked_neg(), a.checked_neg()),
+        ] {
+            prop_assert_eq!(result.ok(), expected.map(|n| money(n, "EUR")));
         }
     }
+
     #[test]
     fn rounding_matches_exact_distances(a in any::<i64>(), bp in any::<i64>(), k in -1000i64..1000) {
-        for (amount,rate) in [(a,bp),(a,2200),(4*k+1,5000)] {
+        for (amount, rate) in [(a, bp), (a, 2200), (4 * k + 1, 5000)] {
             for rule in RULES {
-                let want=reference(i128::from(amount)*i128::from(rate),10000,rule);
-                prop_assert_eq!(money(amount,"EUR").apply_rate(Rate(rate),rule).ok(),i64::try_from(want).ok().map(|n|money(n,"EUR")));
+                let expected = reference(i128::from(amount) * i128::from(rate), 10000, rule);
+                let result = money(amount, "EUR").apply_rate(Rate(rate), rule);
+                prop_assert_eq!(result.ok(), i64::try_from(expected).ok().map(|n| money(n, "EUR")));
             }
         }
     }
+
     #[test]
-    fn weighted_parts_preserve_the_amount(n in any::<i64>(), weights in prop::collection::vec(0u32..100,1..32)) {
-        let total:i128=weights.iter().copied().map(i128::from).sum();
-        prop_assume!(total>0);
-        let m=money(n,"EUR");
-        let parts=allocate(m,&weights)?;
-        prop_assert_eq!(&parts,&allocate(m,&weights)?);
-        prop_assert_eq!(parts.len(),weights.len());
-        prop_assert_eq!(parts.iter().map(|p|i128::from(p.amount_minor)).sum::<i128>(),i128::from(n));
-        for (p,w) in parts.iter().zip(&weights) {
-            prop_assert_eq!(p.currency,m.currency);
-            prop_assert!((i128::from(p.amount_minor)*total-i128::from(n)*i128::from(*w)).abs()<total);
+    fn weighted_parts_preserve_the_amount(
+        n in any::<i64>(),
+        weights in prop::collection::vec(0u32..100, 1..32),
+    ) {
+        let total: i128 = weights.iter().copied().map(i128::from).sum();
+        prop_assume!(total > 0);
+        let m = money(n, "EUR");
+        let parts = allocate(m, &weights)?;
+        prop_assert_eq!(&parts, &allocate(m, &weights)?);
+        prop_assert_eq!(parts.len(), weights.len());
+        let sum: i128 = parts.iter().map(|p| i128::from(p.amount_minor)).sum();
+        prop_assert_eq!(sum, i128::from(n));
+        for (part, &weight) in parts.iter().zip(&weights) {
+            prop_assert_eq!(part.currency, m.currency);
+            let error = i128::from(part.amount_minor) * total - i128::from(n) * i128::from(weight);
+            prop_assert!(error.abs() < total);
         }
-        if let Some(opposite)=n.checked_neg() {
-            for (p,q) in parts.iter().zip(allocate(money(opposite,"EUR"),&weights)?) {
-                prop_assert_eq!(i128::from(p.amount_minor),-i128::from(q.amount_minor));
+        if let Some(opposite) = n.checked_neg() {
+            for (p, q) in parts.iter().zip(allocate(money(opposite, "EUR"), &weights)?) {
+                prop_assert_eq!(i128::from(p.amount_minor), -i128::from(q.amount_minor));
             }
         }
-        let equal=allocate(m,&vec![1;weights.len()])?;
-        let (min,max)=equal.iter().map(|p|i128::from(p.amount_minor)).fold((i128::MAX,i128::MIN),|(lo,hi),v|(lo.min(v),hi.max(v)));
-        prop_assert!(max-min<=1);
+        let equal = allocate(m, &vec![1; weights.len()])?;
+        let amounts = equal.iter().map(|p| i128::from(p.amount_minor));
+        prop_assert!(amounts.clone().max().expect("positive length")
+            - amounts.min().expect("positive length") <= 1);
     }
 }

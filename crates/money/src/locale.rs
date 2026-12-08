@@ -16,20 +16,26 @@ struct Locale {
 impl Locale {
     fn for_tag(tag: &str) -> Self {
         use Position::*;
-        let (decimal, group, position) = if tag.eq_ignore_ascii_case("de-CH") {
-            ('.', '’', BeforeSpace)
-        } else if tag.eq_ignore_ascii_case("pt-BR") {
-            (',', '.', BeforeSpace)
-        } else {
-            let language = tag.split('-').next().unwrap_or("").to_ascii_lowercase();
-            match language.as_str() {
-                "it" | "de" | "es" => (',', '.', AfterSpace),
-                "fr" => (',', ' ', AfterSpace),
-                "pt" => (',', ' ', AfterSpace),
-                "nl" => (',', '.', BeforeSpace),
-                _ => ('.', ',', Before),
-            }
-        };
+        const LOCALES: &[(&str, char, char, Position)] = &[
+            ("en", '.', ',', Before),
+            ("en-GB", '.', ',', Before),
+            ("it", ',', '.', AfterSpace),
+            ("de", ',', '.', AfterSpace),
+            ("de-CH", '.', '’', BeforeSpace),
+            ("fr", ',', ' ', AfterSpace),
+            ("es", ',', '.', AfterSpace),
+            ("nl", ',', '.', BeforeSpace),
+            ("pt", ',', ' ', AfterSpace),
+            ("pt-BR", ',', '.', BeforeSpace),
+            ("ja", '.', ',', Before),
+        ];
+        let lookup = |tag: &str| LOCALES.iter().find(|row| row.0.eq_ignore_ascii_case(tag));
+        let &(_, decimal, group, position) = lookup(tag)
+            .or_else(|| {
+                tag.split_once('-')
+                    .and_then(|(language, _)| lookup(language))
+            })
+            .unwrap_or(&("en", '.', ',', Before));
         Self {
             decimal,
             group,
@@ -56,7 +62,7 @@ pub fn format(money: Money, locale: &str) -> String {
     let mut number = String::new();
     for (index, digit) in whole.char_indices() {
         if index != 0 && (whole.len() - index).is_multiple_of(3) {
-            number.push(locale.group)
+            number.push(locale.group);
         }
         number.push(digit);
     }
@@ -143,14 +149,14 @@ pub fn parse(input: &str, currency: Currency, locale: &str) -> Result<Money, Par
             return Err(ParseError::InvalidAmount);
         }
         for b in group.bytes() {
-            append(b)?
+            append(b)?;
         }
     }
     for b in fraction
         .bytes()
         .chain(std::iter::repeat_n(b'0', precision - fraction.len()))
     {
-        append(b)?
+        append(b)?;
     }
     Ok(Money {
         amount_minor: amount,

@@ -169,7 +169,7 @@ homepage = "https://github.com/jeremyandrews/trovato"
 
 [workspace.dependencies]
 trovato-money = { path = "crates/money" }
-proptest = "1"
+proptest = { version = "1", default-features = false, features = ["std"] }
 axum = { version = "0.8", features = ["multipart"] }
 tokio = { version = "1", features = ["full"] }
 tower = "0.5"
