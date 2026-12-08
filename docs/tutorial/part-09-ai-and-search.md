@@ -468,7 +468,7 @@ INFO trovato_mcp: Authenticated MCP user user_id=... username=editor_alice is_ad
 That line means the token works and the server loaded the site's plugins and
 templates. Before it, `loaded enabled plugins ... failed=0` says every plugin
 loaded. Ignore the WARN lines and
-`JWT_SECRET is not configured; OAuth2 disabled`: the MCP server does not use
+`OAuth2 is off: set JWT_SECRET (32 bytes or more) to turn it on`: the MCP server does not use
 OAuth2. It ends with `Error: failed to start MCP server` and
 `connection closed: initialize request`, which only means no client connected.
 If it ends with `invalid or expired API token` instead, the token file is wrong.

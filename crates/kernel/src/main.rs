@@ -1010,6 +1010,7 @@ async fn run_server(log_receiver: system_log::SystemLogReceiver) -> Result<()> {
     // Load configuration from environment
     let config = Config::from_env().context("failed to load configuration")?;
     info!(port = config.port, "Configuration loaded");
+    trovato_kernel::config::warn_unwritable_dirs(&config);
 
     // Refuse to start on a file store this server cannot use (see
     // `file::startup_check`: a directory must pass in full; a remote store
