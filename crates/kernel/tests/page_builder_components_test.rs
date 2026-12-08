@@ -820,3 +820,18 @@ fn a_page_saved_before_root_fields_validates_and_renders_the_same_html() {
         create(page).await.expect("the old page saves");
     });
 }
+
+#[test]
+fn component_list_requires_layout_permission() {
+    run_test(async {
+        let response = app()
+            .request(
+                Request::get("/api/v1/page-builder/components")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        let _: Value = serde_json::from_str(&body_string(response).await).expect("JSON refusal");
+    });
+}
