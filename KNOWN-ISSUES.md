@@ -254,23 +254,12 @@ floods regardless of who set it going. The limit is tested in
 
 ### The display layer is only partly built
 
-Gathers render as a table, a fixed list or a raw fallback table. The item page
-draws through the display plan and the `full` lens (B478c), but `full` is the
-only lens, so nothing shows an item as a card or a slide, and a site builder
-chooses only through the config set. [docs/design/display.md](docs/design/display.md) designs
-the layer (spreads, lenses, looks) and says which run fixes each of these:
+Gathers are drawn through spreads (`list`, `grid`, `table`, B478e), items
+through lenses and their values through looks
+([docs/design/display.md](docs/design/display.md)). The interactive spreads
+(carousel, gallery, accordion, tabs and the rest), image sets, plugin spreads
+and the no code admin with a live preview are later runs, and one bug remains:
 
-- A gather in `grid` format, or a custom format with no template of its own,
-  shows a raw table of row keys: `templates/gather/query.html` prints a
-  `content` variable nothing provides, so rendering fails and falls back.
-  `trovato_media`'s grid gather hits it. Fixed by B478e.
-- The gather builder offers "Unformatted", which the display cannot parse, so
-  saving a gather with it fails. Fixed by B478e.
-- A gather's `header` and `footer` are stored and never printed, and its
-  `empty_text` is ignored by the stock list, table and blog listing templates,
-  which print fixed text. Fixed by B478e.
-- A gather's pager `style` (`full`, `mini`, `infinite`) is stored and never
-  read. Fixed by B478e.
 - The `responsive_image` filter points its AVIF and WebP sources at files that
   are never made; a derivative's content type is guessed from the original's
   extension; derivatives are never refreshed after a style changes; and the

@@ -61,7 +61,7 @@ settings, palettes and tokens see [themes.md](themes.md).
 ## What exists today
 
 Each item here is a fact at `ddfc48d3`. The ones marked **bug** are listed in
-[KNOWN-ISSUES.md](../../KNOWN-ISSUES.md#the-display-layer-is-not-built) with
+[KNOWN-ISSUES.md](../../KNOWN-ISSUES.md#the-display-layer-is-only-partly-built) with
 the plan item that fixes them.
 
 ### Gather display
@@ -801,6 +801,98 @@ first and last slides with `inert` and `aria-hidden="true"`, moves by buttons,
 keys and swipe, and when a move lands on a clone, re-centres on the real slide
 on `scrollend` without animation. The visible count is always the real
 slide's index plus one. Without a loop, arrows are disabled at the ends.
+
+
+### Where it is (B478e)
+
+The mechanism and the three core spreads shipped as section 4 describes, with
+these paths and differences:
+
+- **Declarations.** `crates/kernel/spreads/<name>.spread.toml`, compiled in
+  (`display/spread.rs`, `kernel_spreads!`) and read with
+  `deny_unknown_fields`: the keys of the table above, plus `offered` (false
+  for `legacy_template`, which the builder never lists). `spread::load`
+  takes a list of sources and refuses a name declared twice, naming both
+  files; the kernel set is checked at startup (`spread::check_kernel`, from
+  `AppState::new`). A plugin's `spreads/` directory is reserved
+  (`PLUGIN_SPREADS_DIR`) and not read until B478i. `cell_width` accepts
+  `100vw` or `100vw / <integer setting>`, resolved per breakpoint
+  (`Spread::cell_widths`) for image sets to read.
+- **Stored display.** `QueryDisplay` gains, by addition and flattened into
+  the same JSON object, `spread`, `row`, `wrapper` (`title`, `grouping`,
+  `summary`, `hide_empty`, `pager`, `show_more_count`), `exposed_sorts` and
+  `offset` (`gather/types.rs`, `DisplayLayout`). Each is omitted when unset,
+  so a display that names none serializes as before. Every writer writes
+  `format` beside `spread` (`spread::format_for`), so the previous release
+  draws the same gather in its old format. `format: "unformatted"` reads as
+  `list`; the builder saves a posted "Unformatted" as `list` with style
+  `plain`.
+- **`exposed_sorts` and `offset` are on the display**, not the definition the
+  section names: both are about what a page shows, the definition is shared
+  by the JSON API, feeds and plugins, and the display already travels with
+  every reader that draws. An `offset` is a window: the gather runs from its
+  first row for `offset` plus the rows of the pages up to the one shown, and
+  drops the first `offset` (`routes::gather::run_gather`), so it stays
+  correct with every access pass the engine applies. The window is bounded
+  by the engine's largest page (`MAX_ITEMS_PER_PAGE`, 100 rows).
+- **Reading `format`** (`spread::effective`) is as section 4 says, with one
+  addition: a `list` of items with no stored spread keeps the theme's
+  `post_list` shape (lens, image, year or category groups, the `post-list`
+  classes), so every blog listing looks as it did under B478d.
+- **Planning.** `display/spread_plan.rs` turns the rows into a `SpreadTree`
+  (`plan_spread`): settings read leniently (a bad value logged once and its
+  default used, never an error page), the classes the settings produce, the
+  grouping sections with their headings, columns with sort links and
+  `aria-sort`, the summary, the empty state and the pager. It is pure and
+  unit tested. It is a separate tree from `plan_display`'s, which plans one
+  item; `display/spread_render.rs` fills it (rows through `listing::render`
+  for a lens, or each field through its look for fields rows) and draws it.
+- **Grouping.** Up to three levels (`MAX_GROUPING_LEVELS`). `order: "rows"`
+  orders groups by their first row in the gather's order, which is the
+  newest row when the gather sorts newest first; `order: "key"` sorts by the
+  key. Month and day keys read `2026-12` and `2026-12-08`. Headings are
+  relative: the first level sits one below the wrapper's title.
+- **The wrapper** is `templates/gather/spread.html`: title (with tokens),
+  description, exposed form (its "Clear" link is the reset), header,
+  summary, the spread or the empty text, the pager and the footer. Header
+  and footer go through `filtered_html` after their tokens are filled with
+  escaped values. `PagerStyle::Infinite` reads as `load_more`. `show_more`
+  draws every fetched row, hides those after the first N with
+  `data-more`, and the `show_more` behaviour reveals them and focuses the
+  first; without JavaScript every row shows. `load_more` appends the next
+  page's rows into the same list or table.
+- **The table** takes its default sort from the gather's first sort; it has
+  no separate `default_sort` setting. Its caption is always present: the
+  `caption` setting, else the title, else the gather's label, visually
+  hidden unless `caption_visible`.
+- **Grid classes** (`spread-grid--md-cols-3` and the like) are written for
+  the stock breakpoint widths in `static/css/spreads/grid.css`; a theme that
+  moves its breakpoints moves them in its own stylesheet. The builder checks
+  settings against the stock theme tokens.
+- **Templates.** `templates/spreads/{list,grid,table}.html`, under the
+  template lint (`| safe` only on a row's or a cell's plan made html).
+  `templates/gather/query.html` no longer prints `content`; the stock
+  `query--list.html` and `query--table.html` are gone. A gather's own
+  `gather/query--{id}.html`, and a theme's `gather/query--{format}.html` for a
+  display that names no spread, still render as before.
+- **Tiles and page builder references.** A gather tile reads `spread`, `row`
+  and `offset` from its own config (`models::tile::gather_tile_layout`) and
+  draws through a spread when its gather stores one or the tile names one; a
+  gather with only a `format` keeps the tile's list of linked titles, because
+  a `table` chosen for a gather's own page is no sidebar. Both run their
+  gather with their row count as the page size, so only the rows shown are
+  fetched (`routes::helpers::resolve_gather_reference`). A page builder
+  reference gives its template `html` beside `rows`; it attaches no scripts,
+  having no pager. References are not yet counted in the shared traversal
+  budget of section 6.
+- **Assets.** Each spread's stylesheets and its behaviours' modules are
+  collected per page (tiles included, through `TileAssets`) and printed once
+  each by `base.html`, modules as `type="module"`; nothing is inline.
+- **Cost.** A grid of 5 or 20 posts through `card`, and a table of 5 or 20,
+  run the same statements the same number of times with no plugin calls
+  (`performance_test`, `a_grid_and_a_table_cost_the_same_at_5_and_20_rows`).
+- **Not yet:** the exposed form placed in a tile, and the result summary as a
+  live region updated when `load_more` appends rows.
 
 ---
 

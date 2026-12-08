@@ -153,17 +153,25 @@ the access pass, loads `includes`, and returns a `GatherResult` with the rows,
 A viewer reaches a stored gather in these places:
 
 - `/gather/{query_id}`, and a gather's own `canonical_url` and route aliases,
-  render HTML. The renderer picks the first template that exists of
-  `gather/query--{query_id}.html`, `gather/query--{format}.html` and
-  `gather/query.html`, and falls back to plain HTML when the theme has none.
-  How rows are to be laid out and drawn, and the bugs in this path today, are
-  in [display.md](display.md).
+  render HTML. The page draws the gather through its spread (`list`, `grid`,
+  `table`) inside the kernel wrapper (`gather/spread.html`: title, exposed
+  form, header, summary, rows or empty text, pager, footer), each row through
+  a lens or as fields through looks; a display with only a `format` is read
+  as a spread. A gather with its own `gather/query--{query_id}.html`, or a
+  theme's `gather/query--{format}.html` for a display that names no spread,
+  keeps rendering that template as before. See [display.md](display.md),
+  section 4.
+- The display may also name `exposed_sorts` (the fields a visitor may sort
+  by, as `?sort=` and `?order=`, anything else meaning the gather's own sort)
+  and an `offset` (rows skipped before the first page).
 - `/api/v1/query/{query_id}/execute` returns JSON, `/api/v1/queries` lists the
   gathers the caller may run, and `POST /api/v1/gather/query` runs an unsaved
   definition for an administrator.
 - A declared `feed` serves RSS and Atom.
-- A tile, a route alias, the MCP tools and a plugin through the `query` host
-  interface run the same pipeline.
+- A tile, a page builder gather reference, a route alias, the MCP tools and a
+  plugin through the `query` host interface run the same pipeline. A tile and
+  a page builder reference fetch only the rows they show: their row count is
+  the page size the gather runs with.
 
 Gather definitions and distinct value lists are cached in memory per server
 and cleared across servers by the `Gather` cache generation. Result rows are

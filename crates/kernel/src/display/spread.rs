@@ -573,7 +573,7 @@ pub fn effective(query: &GatherQuery) -> Effective {
             ),
         },
     };
-    let stored_row = display.layout.row.as_ref().and_then(|r| row_plan(r));
+    let stored_row = display.layout.row.as_ref().and_then(row_plan);
     let mut row = stored_row.or(default_row).unwrap_or_else(|| {
         if items && spread.row_mode().lens() {
             RowPlan::Lens {

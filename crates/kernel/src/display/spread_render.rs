@@ -146,6 +146,10 @@ fn context(state: &AppState, page: &Page<'_>, heading_level: u8) -> Context {
     }
 }
 
+/// The theme `post_list` shape a legacy list took: its preset groups (each a
+/// label and the indexes of its rows), when the shape groups, and its classes.
+type ThemeShape = (Option<Vec<(Option<String>, Vec<usize>)>>, Vec<String>);
+
 /// The rows of a lens spread drawn, in order, with the groups the theme's
 /// `post_list` shape decided (when the shape decides them) and its class.
 /// `None` when a row is not an item a lens can draw (a gather whose fields
@@ -159,7 +163,7 @@ async fn lens_rows(
     theme_shape: bool,
     row_level: u8,
     behaviours: &mut BTreeSet<Behaviour>,
-    shape_out: &mut (Option<Vec<(Option<String>, Vec<usize>)>>, Vec<String>),
+    shape_out: &mut ThemeShape,
 ) -> Option<Vec<PlannedRow>> {
     let item_type = page.query.definition.item_type.as_deref();
     let rows: Vec<Row> = page
@@ -476,7 +480,7 @@ pub async fn render(state: &AppState, page: Page<'_>, effective: &Effective) -> 
     let wrapper = &display.layout.wrapper;
     let mut behaviours = BTreeSet::new();
     let row_level = spread_plan::row_heading_level(&wrapper.grouping, page.heading_level);
-    let mut shape: (Option<Vec<(Option<String>, Vec<usize>)>>, Vec<String>) = (None, Vec::new());
+    let mut shape: ThemeShape = (None, Vec::new());
 
     let (mut rows, fields_used) = match &effective.row {
         RowPlan::Lens {
