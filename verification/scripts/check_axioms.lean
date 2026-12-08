@@ -1,3 +1,4 @@
+import Trovato.JsonTheorems
 import Lean
 import Trovato.AccessTheorems
 
@@ -20,7 +21,7 @@ open Lean Elab Command
 
 def allowedAxioms : List Name := [``propext, ``Classical.choice, ``Quot.sound]
 
-def checkedModules : List Name := [`Trovato.AccessTheorems, `Trovato.Access]
+def checkedModules : List Name := [`Trovato.JsonTheorems, `Trovato.AccessTheorems, `Trovato.Access]
 
 #eval show CommandElabM Unit from do
   let env ← getEnv
