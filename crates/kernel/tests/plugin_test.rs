@@ -689,6 +689,8 @@ async fn every_known_host_interface_except_pending_is_registered() {
         (func (param i32 i32) (result i32)))
       (import "trovato:kernel/group-api" "is-member"
         (func (param i32 i32) (result i32)))
+      (import "trovato:kernel/geo" "geocode"
+        (func (param i32 i32 i32 i32) (result i32)))
       (memory (export "memory") 1))
     "#;
 
@@ -721,6 +723,7 @@ async fn every_known_host_interface_except_pending_is_registered() {
         "vocabulary",
         "timer",
         "group-api",
+        "geo",
     ]
     .into_iter()
     .collect();

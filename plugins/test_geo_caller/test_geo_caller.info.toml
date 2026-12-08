@@ -1,0 +1,15 @@
+name = "test_geo_caller"
+description = "Fixture for the geo host interface: an address field kind that fills a point on save"
+version = "0.107.0"
+api_version = "0.107"
+default_enabled = false
+dependencies = []
+
+[taps]
+implements = ["tap_field_kinds", "tap_field_validate"]
+weight = 0
+
+# Declares `geo` so tap_field_validate may geocode. A copy of this manifest
+# without it must not load (the geo interface is deny unless declared).
+[capabilities]
+host_interfaces = ["geo", "logging"]
