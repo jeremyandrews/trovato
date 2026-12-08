@@ -27,6 +27,15 @@ use crate::state::AppState;
 /// ([`crate::routes::route_metadata::RouteRegistry`]) are built from, so the
 /// document lists exactly what is served.
 pub fn kernel_api() -> ApiRoutes {
+    kernel_api_for(crate::file::body_limit_for(
+        crate::file::DEFAULT_UPLOAD_MAX_FILE_SIZE,
+    ))
+}
+
+/// [`kernel_api`] with the request body limit the upload routes are served
+/// with ([`crate::file::FileService::upload_body_limit`]). The limit changes
+/// no route or document entry.
+pub fn kernel_api_for(upload_body_limit: usize) -> ApiRoutes {
     ApiRoutes::new("api")
         .get(
             "/openapi.json",
@@ -103,13 +112,13 @@ pub fn kernel_api() -> ApiRoutes {
         .merge(super::comment::api())
         .merge(super::lock::api())
         .merge(super::admin_redirect::api())
-        .merge(super::file::block_editor_api())
+        .merge(super::file::block_editor_api(upload_body_limit))
 }
 
 /// Create the v1 API router: [`kernel_api`] under `/api/v1`, with the
 /// deprecated unversioned aliases.
 pub fn router(state: &AppState) -> Router<AppState> {
-    kernel_api().into_router(state)
+    kernel_api_for(state.files().upload_body_limit()).into_router(state)
 }
 
 // -------------------------------------------------------------------------
@@ -665,8 +674,8 @@ mod tests {
             for (decl, call) in [
                 ("pub fn api() -> super::api::ApiRoutes", "api()"),
                 (
-                    "pub fn block_editor_api() -> super::api::ApiRoutes",
-                    "block_editor_api()",
+                    "pub fn block_editor_api(upload_body_limit: usize) -> super::api::ApiRoutes",
+                    "block_editor_api(upload_body_limit)",
                 ),
             ] {
                 if text.contains(decl) && !kernel_api.contains(&format!("super::{name}::{call}")) {

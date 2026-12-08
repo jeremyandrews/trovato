@@ -20,6 +20,8 @@ tempfile = "3"
 axum = { workspace = true }
 tokio = { workspace = true }
 tower = { workspace = true }
+# Bounds a plugin request body while it streams (see `routes::plugin_api`).
+http-body-util = "0.1"
 tower-http = { workspace = true }
 tower-sessions = { workspace = true }
 tower-sessions-redis-store = { workspace = true }
@@ -108,7 +110,6 @@ opentelemetry_sdk = { version = "0.33", default-features = false, features = ["t
 # Parses the RSS and Atom the feed routes emit, so the feed tests check them
 # with a real reader's parser rather than by string matching alone.
 feed-rs = "2"
-http-body-util = "0.1"
 uuid = { workspace = true }
 # `trovato_test_utils::env` is the workspace's one mechanism for touching the
 # process environment from a test (guard, restore-on-drop, one shared lock).

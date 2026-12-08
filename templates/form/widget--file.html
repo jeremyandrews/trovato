@@ -6,7 +6,10 @@
     <label for="{{ name }}{% if in_admin %}-file{% endif %}" class="form-item__label{% if element.required %} form-item__label--required{% endif %}">{{ element.title }}</label>
     {% endif %}
     {% set file_val = element.default_value | default(value='') %}
-    <div class="file-upload-widget" data-field="{{ name }}">
+    {#- The limit that applies to the person the form is for, from the server (content::form::FormBuilder::with_upload_limit); a script fills it in when the form carries none. -#}
+    {% set max_bytes = element.attributes['data-max-size'] | default(value='') %}
+    {% set max_text = element.attributes['data-max-size-text'] | default(value='') %}
+    <div class="file-upload-widget" data-field="{{ name }}"{% if max_bytes %} data-max-size="{{ max_bytes }}" data-max-size-by-mime="{{ element.attributes['data-max-size-by-mime'] | default(value='{}') }}"{% endif %}>
         <input type="hidden" id="{{ name }}" name="{{ name }}" value="{{ file_val }}"{% if element.disabled %} disabled{% endif %}>
         <div class="file-upload-widget__preview"{% if not file_val %} style="display:none"{% endif %}>
             {% if file_val %}<span class="file-upload-widget__filename">{{ t(s="File attached") }}</span>{% endif %}
@@ -17,7 +20,7 @@
             <button type="button" class="button button--small media-picker-browse" data-target="{{ name }}">{{ t(s="Browse media") }}</button>
             <span class="file-upload-widget__status"></span>
         </div>
-        <p class="form-item__description">{{ t(s="Max 10 MB. Allowed: images, PDFs, documents, archives.") }}</p>
+        <p class="form-item__description">{% if max_text %}<span class="file-upload-widget__max">{{ t(s="Max {size}.", size=max_text) }}</span> {% endif %}{{ t(s="Allowed: images, PDFs, documents, archives.") }}</p>
     </div>
     {% if field_error %}<div id="error-{{ name }}" class="form-item__error" role="alert">{{ t(s=field_error) }}</div>{% endif %}
 </div>
