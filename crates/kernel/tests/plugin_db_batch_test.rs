@@ -1,0 +1,331 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+//! B491: `db.batch`, up to 50 structured writes in one transaction.
+//!
+//! A WAT probe calls the real host function with the allowlist of a plugin
+//! that owns three tables (`b491_ledger`, `b491_balance`, `b491_grant`) and
+//! `group_type`, a kernel table whose cache generation a write bumps.
+//!
+//! Requires Postgres and Redis.
+
+mod common;
+
+use std::sync::Arc;
+
+use common::{TestApp, run_test};
+use serde_json::{Value, json};
+use trovato_kernel::cache::generation::{self, CacheKind};
+use trovato_kernel::host;
+use trovato_kernel::plugin::limits::ResourceLimits;
+use trovato_kernel::plugin::{DbPolicy, PluginInfo, PluginState};
+use trovato_kernel::tap::{RequestState, UserContext};
+use trovato_sdk::host_errors::{
+    ERR_DB_BATCH_TOO_LARGE, ERR_DB_CONSTRAINT, ERR_DB_GUARD_UNMATCHED, ERR_PARAM_DESERIALIZE,
+    ERR_TABLE_NOT_DECLARED,
+};
+use uuid::Uuid;
+use wasmtime::{Engine, Linker, Module, Store};
+
+const SETUP_LOCK: i64 = 0x_B491_0000_0001;
+
+/// The probe: `db.batch(ops)` with the ops at 0 and the output buffer at 512 KiB.
+fn batch_wat(ops: &str) -> String {
+    let data = ops.replace('\\', "\\\\").replace('"', "\\\"");
+    format!(
+        r#"(module
+  (import "trovato:kernel/db" "batch" (func $f (param i32 i32 i32 i32) (result i32)))
+  (memory (export "memory") 16)
+  (data (i32.const 0) "{data}")
+  (func (export "run") (result i32)
+    (call $f (i32.const 0) (i32.const {}) (i32.const 524288) (i32.const 262144))))"#,
+        ops.len()
+    )
+}
+
+fn policy() -> DbPolicy {
+    let manifest = "name = \"batch_probe\"\ndescription = \"probe\"\nversion = \"0.1.0\"\n\
+         [capabilities]\nhost_interfaces = [\"db\"]\n\
+         db_tables = [\"b491_ledger\", \"b491_balance\", \"b491_grant\", \"group_type\"]\n";
+    let info = PluginInfo::parse_str(manifest, std::path::Path::new("batch_probe.info.toml"))
+        .expect("probe manifest parses");
+    DbPolicy::derive(&info, std::path::Path::new("."))
+}
+
+/// What the probe returned: the host code, and the output when it wrote some.
+struct Answer {
+    code: i32,
+    body: Value,
+}
+
+async fn batch(app: &TestApp, ops: &Value) -> Answer {
+    let engine = Engine::new(&wasmtime::Config::new()).unwrap();
+    let mut linker: Linker<PluginState> = Linker::new(&engine);
+    host::register_all(&mut linker).expect("register host functions");
+    let module = Module::new(&engine, batch_wat(&ops.to_string())).expect("compile probe");
+    let request = RequestState::new(UserContext::anonymous(), app.state.tap_services().clone());
+    let state = PluginState::with_db_policy(
+        request,
+        "batch_probe".to_string(),
+        Arc::new(policy()),
+        ResourceLimits::default(),
+    );
+    let mut store = Store::new(&engine, state);
+    let instance = linker
+        .instantiate_async(&mut store, &module)
+        .await
+        .expect("the probe instantiates against the kernel linker");
+    let run = instance
+        .get_typed_func::<(), i32>(&mut store, "run")
+        .unwrap();
+    let code = run.call_async(&mut store, ()).await.expect("run completes");
+    let body = if code > 0 {
+        let memory = instance.get_memory(&mut store, "memory").unwrap();
+        let mut buf = vec![0u8; code as usize];
+        memory.read(&store, 524288, &mut buf).unwrap();
+        serde_json::from_slice(&buf).expect("the host wrote JSON")
+    } else {
+        Value::Null
+    };
+    Answer { code, body }
+}
+
+/// A run's own rows in the plugin's tables, removed when the test ends.
+struct Run {
+    id: String,
+}
+
+impl Run {
+    async fn new(app: &TestApp) -> Self {
+        let mut tx = app.db.begin().await.expect("begin table create");
+        sqlx::query("SELECT pg_advisory_xact_lock($1)")
+            .bind(SETUP_LOCK)
+            .execute(&mut *tx)
+            .await
+            .expect("take table create lock");
+        for ddl in [
+            "CREATE TABLE IF NOT EXISTS b491_ledger \
+             (id text PRIMARY KEY, run text NOT NULL, note text)",
+            "CREATE TABLE IF NOT EXISTS b491_balance \
+             (id text PRIMARY KEY, run text NOT NULL, refundable bigint NOT NULL, \
+              provider_synced_at bigint NOT NULL DEFAULT 0)",
+            "CREATE TABLE IF NOT EXISTS b491_grant (id text PRIMARY KEY, run text NOT NULL)",
+        ] {
+            sqlx::query(ddl).execute(&mut *tx).await.expect("create table");
+        }
+        tx.commit().await.expect("commit table create");
+        let id = Uuid::now_v7().simple().to_string();
+        let (pool, run) = (app.db.clone(), id.clone());
+        common::defer_cleanup(move || async move {
+            for table in ["b491_ledger", "b491_balance", "b491_grant"] {
+                sqlx::query(&format!("DELETE FROM {table} WHERE run = $1"))
+                    .bind(&run)
+                    .execute(&pool)
+                    .await
+                    .ok();
+            }
+            sqlx::query("DELETE FROM group_type WHERE machine_name LIKE $1")
+                .bind(format!("b491_{run}%"))
+                .execute(&pool)
+                .await
+                .ok();
+        });
+        Self { id }
+    }
+
+    fn key(&self, name: &str) -> String {
+        format!("{}-{name}", self.id)
+    }
+
+    fn ledger(&self, name: &str) -> Value {
+        json!({"op": "insert", "table": "b491_ledger",
+               "data": {"id": self.key(name), "run": self.id}})
+    }
+
+    async fn seed_balance(&self, app: &TestApp, refundable: i64, synced_at: i64) {
+        sqlx::query(
+            "INSERT INTO b491_balance (id, run, refundable, provider_synced_at) \
+             VALUES ($1, $2, $3, $4) \
+             ON CONFLICT (id) DO UPDATE SET refundable = $3, provider_synced_at = $4",
+        )
+        .bind(self.key("bal"))
+        .bind(&self.id)
+        .bind(refundable)
+        .bind(synced_at)
+        .execute(&app.db)
+        .await
+        .expect("seed balance");
+    }
+
+    /// Reserve `amount` from the balance only if that much is left, and record it.
+    fn reserve(&self, name: &str, amount: i64) -> Value {
+        json!([
+            {"op": "update", "table": "b491_balance", "add": {"refundable": -amount}, "guard": true,
+             "where": [{"field": "id", "op": "=", "value": self.key("bal")},
+                       {"field": "refundable", "op": ">=", "value": amount}]},
+            self.ledger(name),
+        ])
+    }
+
+    async fn count(&self, app: &TestApp, table: &str) -> i64 {
+        sqlx::query_scalar(&format!("SELECT count(*) FROM {table} WHERE run = $1"))
+            .bind(&self.id)
+            .fetch_one(&app.db)
+            .await
+            .expect("count rows")
+    }
+
+    async fn refundable(&self, app: &TestApp) -> i64 {
+        sqlx::query_scalar("SELECT refundable FROM b491_balance WHERE id = $1")
+            .bind(self.key("bal"))
+            .fetch_one(&app.db)
+            .await
+            .expect("read balance")
+    }
+}
+
+#[test]
+fn inserts_on_two_tables_commit_together() {
+    run_test(async {
+        let app = TestApp::new().await;
+        let run = Run::new(&app).await;
+        let ops = json!([
+            run.ledger("a"),
+            run.ledger("b"),
+            {"op": "insert", "table": "b491_grant", "data": {"id": run.key("g"), "run": run.id}},
+        ]);
+        let answer = batch(&app, &ops).await;
+        assert!(answer.code > 0, "batch refused with {}", answer.code);
+        let results = answer.body.as_array().expect("one entry per op");
+        assert_eq!(results.len(), 3);
+        assert_eq!(results[0]["id"], run.key("a"));
+        assert_eq!(run.count(&app, "b491_ledger").await, 2);
+        assert_eq!(run.count(&app, "b491_grant").await, 1);
+    });
+}
+
+#[test]
+fn a_unique_violation_leaves_earlier_ops_unwritten() {
+    run_test(async {
+        let app = TestApp::new().await;
+        let run = Run::new(&app).await;
+        let ops = json!([run.ledger("a"), run.ledger("b"), run.ledger("a")]);
+        assert_eq!(batch(&app, &ops).await.code, ERR_DB_CONSTRAINT);
+        assert_eq!(run.count(&app, "b491_ledger").await, 0);
+    });
+}
+
+#[test]
+fn a_guarded_add_aborts_the_batch_when_the_balance_is_short() {
+    run_test(async {
+        let app = TestApp::new().await;
+        for (balance, aborts, left, ledger_rows) in [(300, true, 300, 0), (800, false, 300, 1)] {
+            let run = Run::new(&app).await;
+            run.seed_balance(&app, balance, 0).await;
+            let answer = batch(&app, &run.reserve("refund", 500)).await;
+            if aborts {
+                assert_eq!(answer.code, ERR_DB_GUARD_UNMATCHED);
+            } else {
+                assert_eq!(
+                    answer.body,
+                    json!([{"rows": 1}, {"id": run.key("refund"), "run": run.id, "note": null}])
+                );
+            }
+            assert_eq!(run.refundable(&app).await, left, "balance {balance}");
+            assert_eq!(run.count(&app, "b491_ledger").await, ledger_rows, "balance {balance}");
+        }
+    });
+}
+
+#[test]
+fn two_reservations_started_together_let_exactly_one_through() {
+    run_test(async {
+        let app = TestApp::new().await;
+        let run = Run::new(&app).await;
+        for round in 0..50 {
+            run.seed_balance(&app, 1000, 0).await;
+            sqlx::query("DELETE FROM b491_ledger WHERE run = $1")
+                .bind(&run.id)
+                .execute(&app.db)
+                .await
+                .expect("clear ledger");
+            let (a, b) = tokio::join!(
+                batch(&app, &run.reserve(&format!("a{round}"), 600)),
+                batch(&app, &run.reserve(&format!("b{round}"), 600)),
+            );
+            let mut codes = [a.code > 0, b.code > 0];
+            codes.sort();
+            assert_eq!(codes, [false, true], "round {round}: {} and {}", a.code, b.code);
+            assert_eq!(run.refundable(&app).await, 400, "round {round}");
+            assert_eq!(run.count(&app, "b491_ledger").await, 1, "round {round}");
+        }
+    });
+}
+
+#[test]
+fn a_stale_snapshot_drops_the_grant_written_with_it() {
+    run_test(async {
+        let app = TestApp::new().await;
+        let run = Run::new(&app).await;
+        run.seed_balance(&app, 100, 10).await;
+        let ops = json!([
+            {"op": "update", "table": "b491_balance", "set": {"refundable": 0}, "guard": true,
+             "where": [{"field": "id", "op": "=", "value": run.key("bal")},
+                       {"field": "provider_synced_at", "op": "<", "value": 5}]},
+            {"op": "insert", "table": "b491_grant", "data": {"id": run.key("g"), "run": run.id}},
+        ]);
+        assert_eq!(batch(&app, &ops).await.code, ERR_DB_GUARD_UNMATCHED);
+        assert_eq!(run.count(&app, "b491_grant").await, 0);
+        assert_eq!(run.refundable(&app).await, 100);
+    });
+}
+
+#[test]
+fn a_refused_batch_writes_nothing() {
+    run_test(async {
+        let app = TestApp::new().await;
+        let run = Run::new(&app).await;
+        let fifty_one: Vec<Value> = (0..51).map(|i| run.ledger(&format!("n{i}"))).collect();
+        let cases: [(&str, Value, i32); 6] = [
+            ("table outside the allowlist", json!({"op": "insert", "table": "b491_other", "data": {"a": 1}}), ERR_TABLE_NOT_DECLARED),
+            ("protected table", json!({"op": "delete", "table": "users", "where": {"name": "x"}}), ERR_TABLE_NOT_DECLARED),
+            ("update with neither set nor add", json!({"op": "update", "table": "b491_balance", "where": {"id": "x"}}), ERR_PARAM_DESERIALIZE),
+            ("unknown op", json!({"op": "truncate", "table": "b491_ledger"}), ERR_PARAM_DESERIALIZE),
+            ("add that is not an integer", json!({"op": "update", "table": "b491_balance", "add": {"refundable": 1.5}, "where": {"id": "x"}}), ERR_PARAM_DESERIALIZE),
+            ("empty where", json!({"op": "delete", "table": "b491_ledger", "where": {}}), ERR_PARAM_DESERIALIZE),
+        ];
+        for (name, bad, code) in cases {
+            let ops = json!([run.ledger("first"), bad]);
+            assert_eq!(batch(&app, &ops).await.code, code, "{name}");
+        }
+        assert_eq!(batch(&app, &json!(fifty_one)).await.code, ERR_DB_BATCH_TOO_LARGE, "51 ops");
+        assert_eq!(batch(&app, &json!([])).await.code, ERR_PARAM_DESERIALIZE, "no ops");
+        assert_eq!(run.count(&app, "b491_ledger").await, 0);
+    });
+}
+
+#[test]
+fn cache_generations_bump_once_after_a_commit_and_not_after_a_rollback() {
+    run_test(async {
+        let app = TestApp::new().await;
+        let run = Run::new(&app).await;
+        let group = |name: &str| {
+            json!({"op": "insert", "table": "group_type",
+                   "data": {"machine_name": format!("b491_{}{name}", run.id),
+                            "label": "b491", "created": 0, "changed": 0}})
+        };
+        let generation = || async {
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            generation::current(app.state.redis(), CacheKind::GroupTypes)
+                .await
+                .unwrap_or(0)
+        };
+
+        let before = generation().await;
+        let rolled_back = json!([group("a"), run.ledger("x"), run.ledger("x")]);
+        assert_eq!(batch(&app, &rolled_back).await.code, ERR_DB_CONSTRAINT);
+        assert_eq!(generation().await, before, "a rolled back batch bumps nothing");
+
+        let committed = json!([group("a"), group("b")]);
+        assert!(batch(&app, &committed).await.code > 0);
+        assert_eq!(generation().await, before + 1, "one bump for two writes");
+    });
+}
