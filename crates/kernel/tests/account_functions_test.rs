@@ -555,7 +555,7 @@ fn an_account_page_shows_the_name_and_history_to_those_allowed() {
             .unwrap();
         assert_eq!(
             get(app, &format!("/user/{id}"), &reader).await.status,
-            StatusCode::NOT_FOUND
+            StatusCode::FORBIDDEN
         );
         let (_, admin_cookies) = admin(app, "b156-profile-admin").await;
         assert_eq!(
@@ -563,6 +563,63 @@ fn an_account_page_shows_the_name_and_history_to_those_allowed() {
                 .await
                 .status,
             StatusCode::OK
+        );
+    });
+}
+
+#[test]
+fn a_blocked_accounts_page_answers_403_with_the_login_form() {
+    run_test(async {
+        let app = shared_app().await;
+        let name = common::username("b481-blocked");
+        app.create_test_user(&name, PASSWORD, &format!("{name}@example.com"))
+            .await;
+        let id = common::user_id_of(app, &name).await;
+        delete_user_on_exit(app, id);
+        app.state
+            .users()
+            .update(
+                id,
+                UpdateUser {
+                    status: Some(0),
+                    ..Default::default()
+                },
+                &UserContext::administrator(Uuid::nil(), vec![]),
+            )
+            .await
+            .unwrap();
+        let (_, reader) = member(app, "b481-reader", &["access user profiles"]).await;
+        let (_, admin_cookies) = admin(app, "b481-admin").await;
+
+        for path in [format!("/user/{id}"), format!("/users/{name}")] {
+            let a = get(app, &path, "").await;
+            assert_eq!(a.status, StatusCode::FORBIDDEN, "{path}: {}", a.body);
+            assert!(
+                a.body.contains("name=\"password\""),
+                "{path}: login form: {}",
+                a.body
+            );
+            assert!(
+                a.body.contains(&format!("destination={}", enc(&path)))
+                    || a.body.contains(&path)
+                    || a.body.contains(&path.replace('/', "&#x2F;")),
+                "{path}: destination: {}",
+                a.body
+            );
+
+            let a = get(app, &path, &reader).await;
+            assert_eq!(a.status, StatusCode::FORBIDDEN, "{path}");
+            assert!(
+                !a.body.contains("name=\"password\""),
+                "{path}: no login form"
+            );
+
+            let a = get(app, &path, &admin_cookies).await;
+            assert_eq!(a.status, StatusCode::OK, "{path}");
+        }
+        assert_eq!(
+            get(app, "/users/b481-nobody-at-all", &reader).await.status,
+            StatusCode::NOT_FOUND
         );
     });
 }
