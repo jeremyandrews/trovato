@@ -78,7 +78,7 @@
 //! - **Body size.** Capped at [`MAX_REQUEST_BODY`] — [`trovato_sdk::abi::
 //!   PLUGIN_IO_MAX_BYTES`], the one ceiling the whole tap/route memory
 //!   protocol shares (B181) — because the body crosses the WASM boundary
-//!   through that same channel. Axum refuses a [`Bytes`] body over 2 MB by
+//!   through that same channel. Axum refuses a `Bytes` body over 2 MB by
 //!   default, below this cap, so the router raises its limit explicitly
 //!   ([`build_plugin_api_router`]) rather than silently capping every plugin
 //!   route at the framework default. A `multipart/form-data` request is the
