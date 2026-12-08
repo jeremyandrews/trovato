@@ -126,10 +126,10 @@ impl Fixture {
             .iter()
             .map(|n| {
                 trovato_sdk::types::FieldDefinition::new(
-                    *n,
+                    n,
                     trovato_sdk::types::FieldType::Text { max_length: None },
                 )
-                .label(*n)
+                .label(n)
             })
             .collect::<Vec<_>>();
         app.state

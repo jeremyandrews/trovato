@@ -796,7 +796,7 @@ pub fn roles_held(t: &GroupTypeFacts, viewer: &ViewerFacts, standing: &Standing)
                     && (r.site_roles.iter().any(|s| s == ANONYMOUS_ROLE) || (!member && mapped(r)))
             }
             RoleScope::Insider => member && mapped(r),
-            RoleScope::Individual => member && standing.roles.iter().any(|n| *n == r.name),
+            RoleScope::Individual => member && standing.roles.contains(&r.name),
         })
         .map(|r| r.name.clone())
         .collect()

@@ -156,15 +156,17 @@ fn block(
     set.field_block(&facts, viewer)
 }
 
-fn arb_world() -> impl Strategy<
-    Value = (
-        GroupType,
-        Vec<(bool, Vec<String>)>,
-        Vec<usize>,
-        Vec<String>,
-        ViewerFacts,
-    ),
-> {
+/// A group type, the viewer's standing in each of its two to four groups, the
+/// groups one item is held by, a rule and a viewer.
+type World = (
+    GroupType,
+    Vec<(bool, Vec<String>)>,
+    Vec<usize>,
+    Vec<String>,
+    ViewerFacts,
+);
+
+fn arb_world() -> impl Strategy<Value = World> {
     (arb_type(), 2usize..=4).prop_flat_map(|(t, n)| {
         (
             Just(t),
