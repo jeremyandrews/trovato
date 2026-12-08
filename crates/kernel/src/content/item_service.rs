@@ -905,37 +905,76 @@ impl ItemService {
     }
 
     /// Refuse a write whose page builder fields hold a page the registry does
-    /// not accept, with every error at once.
+    /// not accept, or change a layout the writer may not edit, with every
+    /// error at once.
     ///
     /// Only a value the write changes is checked: a page stored before a
     /// rule existed does not make an unrelated edit to its item unsaveable,
-    /// and the next edit of the page itself is checked in full.
+    /// and the next edit of the page itself is checked in full. A value equal
+    /// to the one in `existing` is unchanged, and so, where `existing` holds
+    /// none, is one equal to the value in `source`: what a translation that
+    /// has no layout of its own yet starts from.
+    ///
+    /// For a writer without `use page builder`
+    /// ([`super::page_builder::may_edit_layout`]) a layout the submission
+    /// leaves out is copied back from `existing`, as a denied field is in
+    /// [`Self::gate_field_writes`], so a partial `fields` object keeps the
+    /// stored layout rather than erasing it; any other change is refused.
     async fn validate_page_builder_fields(
         &self,
         item_type: &str,
-        fields: Option<&serde_json::Value>,
+        fields: Option<&mut serde_json::Value>,
         existing: Option<&serde_json::Value>,
+        source: Option<&serde_json::Value>,
+        user: &UserContext,
     ) -> Result<()> {
-        let Some(fields) = fields.and_then(|f| f.as_object()) else {
+        let Some(fields) = fields else {
             return Ok(());
         };
         let mut conn = self.inner.pool.acquire().await?;
         let definitions = file_refs::load_field_definitions(&mut conn, item_type).await?;
         drop(conn);
+        let may_edit = super::page_builder::may_edit_layout(user);
         let registry = self.page_builder_components();
         let mut refused = Vec::new();
         for def in definitions
             .iter()
             .filter(|d| matches!(d.field_type, trovato_sdk::types::FieldType::PageBuilder))
         {
-            let Some(value) = fields.get(&def.field_name) else {
-                continue;
-            };
-            if value.is_null() || existing.and_then(|e| e.get(&def.field_name)) == Some(value) {
+            let name = &def.field_name;
+            let previous = existing.and_then(|stored| stored.get(name));
+            if !may_edit
+                && let Some(previous) = previous
+                && let Some(submitted) = fields.as_object_mut()
+                && !submitted.contains_key(name)
+            {
+                submitted.insert(name.clone(), previous.clone());
+            }
+            let value = fields.get(name);
+            if value == previous
+                || (previous.is_none()
+                    && value.is_some()
+                    && value == source.and_then(|from| from.get(name)))
+            {
                 continue;
             }
+            if !may_edit {
+                refused.push((
+                    name.clone(),
+                    super::page_builder_components::FieldError {
+                        location: String::new(),
+                        component: String::new(),
+                        field: String::new(),
+                        message: "You do not have permission to edit this layout.".into(),
+                    },
+                ));
+                continue;
+            }
+            let Some(value) = value.filter(|value| !value.is_null()) else {
+                continue;
+            };
             for error in registry.validate_page(value) {
-                refused.push((def.field_name.clone(), error));
+                refused.push((name.clone(), error));
             }
         }
         if refused.is_empty() {
@@ -1170,8 +1209,14 @@ impl ItemService {
         }
 
         // Pages are checked after presave, so what is stored is what passed.
-        self.validate_page_builder_fields(&input.item_type, input.fields.as_ref(), None)
-            .await?;
+        self.validate_page_builder_fields(
+            &input.item_type,
+            input.fields.as_mut(),
+            None,
+            None,
+            user,
+        )
+        .await?;
         self.validate_owned_terms(&input.item_type, input.fields.as_ref(), None)
             .await?;
 
@@ -1238,8 +1283,14 @@ impl ItemService {
         fields: &mut serde_json::Value,
         previous: Option<&serde_json::Value>,
     ) -> Result<FileReferences> {
-        self.validate_page_builder_fields(item_type, Some(fields), previous)
-            .await?;
+        self.validate_page_builder_fields(
+            item_type,
+            Some(fields),
+            previous,
+            None,
+            &UserContext::background(),
+        )
+        .await?;
         self.validate_owned_terms(item_type, Some(fields), previous)
             .await?;
         self.checked_file_references(item_type, Some(fields), previous)
@@ -1724,14 +1775,26 @@ impl ItemService {
                     .await?
                     .map(|t| t.fields);
                 let block = self.field_access_block(item.id, user).await;
-                self.gate_field_writes_for(
-                    user,
+                let mut gated = self
+                    .gate_field_writes_for(
+                        user,
+                        &item.item_type,
+                        Some(fields),
+                        stored.as_ref(),
+                        block.as_ref(),
+                    )
+                    .await?;
+                // A first translation starts from the item's own layout, so
+                // carrying it over unchanged is not a change to it.
+                self.validate_page_builder_fields(
                     &item.item_type,
-                    Some(fields),
+                    gated.as_mut(),
                     stored.as_ref(),
-                    block.as_ref(),
+                    Some(&item.fields),
+                    user,
                 )
-                .await?
+                .await?;
+                gated
             }
             None => None,
         };
@@ -2203,6 +2266,7 @@ impl ItemService {
         // Field-level and publish gates, after item-level access and before the
         // presave tap. A denied field the submission left out is copied back
         // here, so a partial `fields` object cannot erase it.
+        let mut draft_fields = None;
         let mut moderated_state = None;
         let mut forward = false;
         if self.is_moderated(&existing.item_type).await {
@@ -2233,6 +2297,7 @@ impl ItemService {
             {
                 input.title.get_or_insert_with(|| latest.title.clone());
                 input.fields.get_or_insert_with(|| latest.fields.clone());
+                draft_fields = Some(latest.fields.clone());
             }
             forward = to == moderation::DRAFT && existing.is_published();
             input.status = Some(if forward {
@@ -2267,6 +2332,7 @@ impl ItemService {
         if in_stage.is_some() && Self::changes_live_only(&input, &existing) {
             return Err(WriteDenied::LiveOnlyInStage.into());
         }
+        let prior_fields = draft_fields.as_ref().unwrap_or(&existing.fields);
         let block = self.field_access_block(existing.id, user).await;
         let gated_fields = self
             .gate_field_writes_for(
@@ -2308,8 +2374,10 @@ impl ItemService {
 
         self.validate_page_builder_fields(
             &existing.item_type,
-            input.fields.as_ref(),
-            Some(&existing.fields),
+            input.fields.as_mut(),
+            Some(prior_fields),
+            None,
+            user,
         )
         .await?;
         self.validate_owned_terms(

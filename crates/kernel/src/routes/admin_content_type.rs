@@ -793,10 +793,14 @@ fn field_add_form(
     values: &FieldFormData,
     category_options: Vec<(String, String)>,
     plugin_kinds: &crate::content::field_kinds::FieldKinds,
+    page_builder_enabled: bool,
 ) -> crate::form::Form {
     // The built in kinds, then each kind an enabled plugin declares, as
     // `plugin:<kind>`, labelled with the kind's label and its plugin.
     let mut type_options = options(FIELD_TYPE_OPTIONS);
+    if page_builder_enabled {
+        type_options.push(("page_builder".into(), "Page layout (page builder)".into()));
+    }
     type_options.extend(plugin_kinds.iter().map(|k| {
         (
             format!("plugin:{}", k.kind.name),
@@ -879,6 +883,7 @@ async fn render_field_list(
             values,
             category_options(state).await,
             state.field_kinds(),
+            state.is_plugin_enabled("trovato_page_builder"),
         ),
         errors,
     )
@@ -2591,4 +2596,34 @@ pub fn router() -> Router<AppState> {
             "/admin/structure/types/{type}/search/reindex",
             post(reindex_content_type),
         )
+}
+
+#[cfg(test)]
+mod page_layout_choice_tests {
+    use super::*;
+
+    #[test]
+    fn page_layout_choice_follows_the_plugin() {
+        for enabled in [false, true] {
+            let form = field_add_form(
+                "page",
+                &FieldFormData::default(),
+                vec![],
+                &Default::default(),
+                enabled,
+            );
+            let crate::form::ElementType::Select { options, .. } =
+                &form.elements["field_type"].element_type
+            else {
+                panic!("field type selector");
+            };
+            assert_eq!(
+                options
+                    .iter()
+                    .any(|(key, label)| key == "page_builder"
+                        && label == "Page layout (page builder)"),
+                enabled
+            );
+        }
+    }
 }

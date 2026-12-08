@@ -7,6 +7,48 @@ here needs nothing beyond the ordinary upgrade.
 Each entry says what changed, who it affects, and how to find out whether that
 is you **before** you upgrade.
 
+## Page builder access
+
+**Who this affects:** every site. Fresh installations enable the
+`trovato_page_builder` plugin and get a Landing page content type. An existing
+site keeps the plugin state it recorded; a site that never recorded one gets
+the new default and so the plugin enabled.
+
+**What changed:** changing a layout now takes the `use page builder`
+permission on the item form, on the component list the editor loads
+(`GET /api/v1/page-builder/components`) and on every item write, whether or
+not the plugin is enabled. Without it, an editor sees the layout read only and
+can still change the title and other fields: the stored layout is kept. A
+tool write that changes the layout is refused with an error on the field.
+
+**The grant:** the upgrade grants `use page builder` once to every role that
+holds `create content`, `edit own content`, `edit any content`, a
+`create <type> content` permission, or an `edit own <type>` or
+`edit any <type>` permission, so no such role loses a layout it could edit.
+Administrators hold every permission already. A role whose edit access comes
+only from a plugin rule (a blog author's right to edit their own post, for
+example) is not granted it: select **use page builder** for that role on the
+People permissions screen and save.
+
+**To find out before upgrading** which roles the grant leaves out, list them;
+any role here whose members edit layouts through a plugin rule needs the
+permission granted by hand:
+
+```sql
+SELECT name FROM roles r WHERE NOT EXISTS (
+  SELECT 1 FROM role_permissions p WHERE p.role_id = r.id AND (
+    p.permission IN ('create content', 'edit own content', 'edit any content')
+    OR p.permission LIKE 'create % content'
+    OR p.permission LIKE 'edit % content'
+    OR p.permission LIKE 'edit own %'
+    OR p.permission LIKE 'edit any %'));
+```
+
+**To keep the old behaviour:** run `trovato plugin disable trovato_page_builder`
+to keep the plugin off (no Landing page type, no "Page layout" field choice),
+and grant `use page builder` to `authenticated user` to give every signed in
+editor the layout editor as before.
+
 ## Upgrading with no downtime, and rolling back
 
 These hold for every release from the one that added `trovato migrate` on.

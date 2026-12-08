@@ -682,7 +682,7 @@ served.
 
 **Where.** `crates/kernel/src/content/page_builder.rs`,
 `content/page_builder_components.rs`, `templates/pb/`,
-`plugins/trovato_page_builder` (off by default).
+`plugins/trovato_page_builder` (enabled on fresh installations).
 
 An editor supplies values that land inside a `style=` attribute on four
 components: `backgroundImage` and `backgroundColor` on hero, `backgroundColor`

@@ -180,11 +180,14 @@ async fn body_string(response: axum::response::Response) -> String {
 fn the_registry_lists_the_plugin_components() {
     run_test(async {
         let app = app();
+        let (_, cookies) =
+            common::user_holding(app, "layout-registry", &["use page builder"]).await;
         let response = app
-            .request(
+            .request_with_cookies(
                 Request::get("/api/v1/page-builder/components")
                     .body(Body::empty())
                     .unwrap(),
+                &cookies,
             )
             .await;
         assert_eq!(response.status(), StatusCode::OK);
@@ -561,11 +564,14 @@ fn page_with_root(root: Value) -> Value {
 fn the_registry_serves_the_page_root_fields() {
     run_test(async {
         let app = app();
+        let (_, cookies) =
+            common::user_holding(app, "layout-registry", &["use page builder"]).await;
         let response = app
-            .request(
+            .request_with_cookies(
                 Request::get("/api/v1/page-builder/components")
                     .body(Body::empty())
                     .unwrap(),
+                &cookies,
             )
             .await;
         assert_eq!(response.status(), StatusCode::OK);
@@ -818,5 +824,322 @@ fn a_page_saved_before_root_fields_validates_and_renders_the_same_html() {
             })
         );
         create(page).await.expect("the old page saves");
+    });
+}
+
+#[test]
+fn component_list_requires_layout_permission() {
+    run_test(async {
+        let app = app();
+        let (_, cookies) = common::user_holding(app, "layout-reader", &["access content"]).await;
+        let response = app
+            .request_with_cookies(
+                Request::get("/api/v1/page-builder/components")
+                    .body(Body::empty())
+                    .unwrap(),
+                &cookies,
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        let _: Value = serde_json::from_str(&body_string(response).await).expect("JSON refusal");
+    });
+}
+
+#[test]
+fn layout_permission_controls_the_editor_and_changes_to_stored_fields() {
+    run_test(async {
+        let app = app();
+        let page = landing_page();
+        let id = create(page.clone()).await.unwrap();
+        let mut reader_id = None;
+        for allowed in [false, true] {
+            let mut perms = vec!["access content", "edit any content"];
+            if allowed {
+                perms.push("use page builder");
+            }
+            let (user_id, cookies) = common::user_holding(app, "layout-editor", &perms).await;
+            if !allowed {
+                reader_id = Some(user_id);
+            }
+            let response = app
+                .request_with_cookies(
+                    Request::get(format!("/item/{id}/edit"))
+                        .body(Body::empty())
+                        .unwrap(),
+                    &cookies,
+                )
+                .await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let html = body_string(response).await;
+            assert_eq!(html.contains("data-page-builder-input"), allowed);
+            assert_eq!(
+                html.contains("You do not have permission to edit this layout."),
+                !allowed
+            );
+        }
+        let viewer =
+            UserContext::authenticated(reader_id.unwrap(), vec!["edit any content".into()]);
+        let update = |layout: Value| {
+            serde_json::from_value(json!({"fields":{"field_layout":layout}})).unwrap()
+        };
+        app.state
+            .items()
+            .update(id, update(page), &viewer)
+            .await
+            .unwrap();
+        let err = app
+            .state
+            .items()
+            .update(id, update(json!({"root":{}, "content":[]})), &viewer)
+            .await
+            .unwrap_err();
+        let invalid = err
+            .downcast_ref::<PageBuilderInvalid>()
+            .expect("field error");
+        assert_eq!(invalid.0[0].0, "field_layout");
+    });
+}
+
+/// The CSRF token the edit page of `id` carries, for a JSON write.
+async fn edit_page_token(app: &TestApp, cookies: &str, id: Uuid) -> String {
+    let response = app
+        .request_with_cookies(
+            Request::get(format!("/item/{id}/edit"))
+                .body(Body::empty())
+                .unwrap(),
+            cookies,
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let html = body_string(response).await;
+    let marker = r#"<meta name="csrf-token" content=""#;
+    let start = html.find(marker).expect("a csrf-token meta tag") + marker.len();
+    let end = start + html[start..].find('"').unwrap();
+    html[start..end].to_string()
+}
+
+async fn stored_item(id: Uuid) -> (String, Value) {
+    sqlx::query_as("SELECT title, fields FROM item WHERE id = $1")
+        .bind(id)
+        .fetch_one(&app().db)
+        .await
+        .expect("read the item")
+}
+
+/// A JSON write that changes the layout without `use page builder` is refused
+/// with an error on the field; one that sends it unchanged, or leaves it out,
+/// saves and keeps it.
+#[test]
+fn a_json_write_without_layout_permission_keeps_the_layout() {
+    run_test(async {
+        let app = app();
+        let page = landing_page();
+        let id = create(page.clone()).await.unwrap();
+        let (_, cookies) =
+            common::user_holding(app, "layout-json", &["access content", "edit any content"]).await;
+        let post = |body: Value| {
+            let cookies = cookies.clone();
+            async move {
+                let token = edit_page_token(app, &cookies, id).await;
+                app.request_with_cookies(
+                    Request::post(format!("/item/{id}/edit"))
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .header("x-csrf-token", token)
+                        .body(Body::from(body.to_string()))
+                        .unwrap(),
+                    &cookies,
+                )
+                .await
+            }
+        };
+
+        let changed = post(json!({
+            "title": "Changed layout",
+            "fields": { "field_layout": { "root": {}, "content": [] } }
+        }))
+        .await;
+        assert_eq!(changed.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let body: Value = serde_json::from_str(&body_string(changed).await).expect("JSON error");
+        assert!(
+            body.to_string().contains("field_layout")
+                && body
+                    .to_string()
+                    .contains("You do not have permission to edit this layout."),
+            "{body}"
+        );
+        assert_eq!(stored_item(id).await.1["field_layout"], page);
+
+        for fields in [json!({ "field_layout": page }), json!({})] {
+            let response = post(json!({ "title": "Kept layout", "fields": fields })).await;
+            assert!(
+                response.status().is_success() || response.status().is_redirection(),
+                "{}",
+                response.status()
+            );
+            let (title, stored) = stored_item(id).await;
+            assert_eq!(title, "Kept layout");
+            assert_eq!(stored["field_layout"], page, "the layout is kept");
+        }
+    });
+}
+
+/// The edit form of an editor without `use page builder` posts no layout,
+/// and the save keeps the stored one while the title changes.
+#[test]
+fn the_item_form_saves_a_title_and_keeps_a_read_only_layout() {
+    run_test(async {
+        let app = app();
+        let page = landing_page();
+        let id = create(page.clone()).await.unwrap();
+        let (_, cookies) =
+            common::user_holding(app, "layout-form", &["access content", "edit any content"]).await;
+        let response = app
+            .request_with_cookies(
+                Request::get(format!("/item/{id}/edit"))
+                    .body(Body::empty())
+                    .unwrap(),
+                &cookies,
+            )
+            .await;
+        let html = body_string(response).await;
+        let body = format!(
+            "{}&title=Retitled&op=Save",
+            common::form_fields(&html, &format!("item_edit_{TYPE}"))
+        );
+        let response = app
+            .request_with_cookies(
+                Request::post(format!("/item/{id}/edit"))
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from(body))
+                    .unwrap(),
+                &cookies,
+            )
+            .await;
+        assert!(
+            response.status().is_redirection(),
+            "{}: {}",
+            response.status(),
+            body_string(response).await
+        );
+        let (title, fields) = stored_item(id).await;
+        assert_eq!(title, "Retitled");
+        assert_eq!(fields["field_layout"], page);
+    });
+}
+
+/// A translator without `use page builder` may carry the item's layout into a
+/// first translation unchanged, and may not change it.
+#[test]
+fn a_first_translation_may_carry_the_layout_unchanged() {
+    run_test(async {
+        let app = app();
+        let page = landing_page();
+        let id = create(page.clone()).await.unwrap();
+        let pool = app.db.clone();
+        common::defer_cleanup(move || async move {
+            sqlx::query("DELETE FROM item_translation WHERE item_id = $1")
+                .bind(id)
+                .execute(&pool)
+                .await
+                .ok();
+        });
+        let (user_id, _) =
+            common::user_holding(app, "layout-translator", &["edit any content"]).await;
+        let translator = UserContext::authenticated(user_id, vec!["edit any content".into()]);
+        let items = app.state.items();
+
+        let err = items
+            .save_translation(
+                id,
+                "it",
+                "Atterraggio",
+                &json!({ "field_layout": { "root": {}, "content": [] } }),
+                &translator,
+            )
+            .await
+            .unwrap_err();
+        let invalid = err
+            .downcast_ref::<PageBuilderInvalid>()
+            .expect("field error");
+        assert_eq!(invalid.0[0].0, "field_layout");
+
+        let saved = items
+            .save_translation(
+                id,
+                "it",
+                "Atterraggio",
+                &json!({ "field_layout": page }),
+                &translator,
+            )
+            .await
+            .expect("the unchanged layout is carried over");
+        assert_eq!(saved.fields["field_layout"], page);
+    });
+}
+
+/// The stock Landing page the plugin declares: registered at boot with its
+/// required layout, and shown by its full lens without a field label.
+#[test]
+fn the_landing_page_type_is_registered_and_shows_its_layout_unlabelled() {
+    run_test(async {
+        let app = app();
+        let (plugin, settings): (String, Value) =
+            sqlx::query_as("SELECT plugin, settings FROM item_type WHERE type = 'landing_page'")
+                .fetch_one(&app.db)
+                .await
+                .expect("the Landing page type is registered");
+        assert_eq!(plugin, "trovato_page_builder");
+        let layout = settings["fields"]
+            .as_array()
+            .and_then(|f| f.iter().find(|f| f["field_name"] == "layout"))
+            .expect("the layout field");
+        assert_eq!(layout["field_type"], "PageBuilder");
+        assert_eq!(layout["required"], true);
+
+        let item = app
+            .state
+            .items()
+            .create(
+                CreateItem {
+                    item_type: "landing_page".to_string(),
+                    title: format!("Landing {}", Uuid::now_v7()),
+                    author_id: Uuid::nil(),
+                    status: Some(1),
+                    promote: Some(0),
+                    sticky: Some(0),
+                    fields: Some(json!({ "layout": { "root": {}, "content": [
+                        { "type": "TextBlock", "props": {
+                            "id": "TextBlock-1", "content": "Composed for **B537**." } }
+                    ] } })),
+                    stage_id: Some(LIVE_STAGE_ID),
+                    language: Some("en".to_string()),
+                    log: None,
+                },
+                &admin(),
+            )
+            .await
+            .expect("a Landing page saves");
+        let pool = app.db.clone();
+        let id = item.id;
+        common::defer_cleanup(move || async move {
+            sqlx::query("DELETE FROM item WHERE id = $1")
+                .bind(id)
+                .execute(&pool)
+                .await
+                .ok();
+        });
+        let (_, cookies) = common::user_holding(app, "landing-reader", &["access content"]).await;
+        let response = app
+            .request_with_cookies(
+                Request::get(format!("/item/{id}"))
+                    .body(Body::empty())
+                    .unwrap(),
+                &cookies,
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let html = body_string(response).await;
+        assert!(html.contains("Composed for"), "the layout renders");
+        assert!(!html.contains("Page layout"), "no field label: {html}");
     });
 }
