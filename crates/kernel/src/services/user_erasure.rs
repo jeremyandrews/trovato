@@ -222,6 +222,12 @@ pub const REGISTRY: &[Entry] = &[
         reason: "The account owns this row through its foreign key.",
     },
     Entry {
+        column: "user_tenant_role.user_id",
+        action: Action::Cascade,
+        reason: "A role held on a blog goes with the account's membership of the blog, \
+                 which its foreign key owns.",
+    },
+    Entry {
         column: "users.mail",
         action: Action::DeleteRows,
         reason: "The address goes with its account.",

@@ -118,8 +118,8 @@ and a membership, whoever the member is, is stored on the group's blog
 groups and the cached group grants behind every listing (keyed by blog in
 Redis) are per blog. In every listing the blog filter comes first and the
 group rules only narrow what it admits. Deleting a blog deletes its own
-group types and, with its items, its groups. Group roles still map from the
-network's roles until blog roles land. The migration is `_incompatible_`
+group types and, with its items, its groups. Group roles map from the
+viewer's roles on the blog (part 8, below). The migration is `_incompatible_`
 (see `UPGRADING.md`): stop every server of the previous release before it
 runs.
 
@@ -161,8 +161,8 @@ What each cache, Redis key family, plugin storage call and job is:
 | Group grants cache (Redis `group:grants:...`) | per blog on a blog (`group:grants:blog:{blog}:...`), today's keys on the network; the user epoch stays per user and is replaced by a change on any blog (part 7) |
 
 Still shared between blogs until later parts land: plugin timers, the cron
-cycle itself, imports and the CLI (which write to the default blog);
-blog roles; and the admin screen
+cycle itself, imports and the CLI (which write to the default blog); and
+the admin screen
 for blog creation (the CLI is the only way to create a blog today). Do not point real traffic from several
 owners at one install in `host` mode until those parts land, even though
 resolution itself refuses an unrecognised host cleanly.
@@ -274,3 +274,60 @@ polls every 250&nbsp;ms.
 
 There is no admin screen for this yet (a follow-up part); `trovato blog
 create` is the only way today.
+
+## Roles and membership
+
+An account is the network's and signs in on every blog, but what it may do
+on a blog depends on the roles it holds there. Blog roles are ordinary
+Trovato roles (the same roles, permissions and checks a single site uses)
+that belong to one blog. Every blog starts with three:
+
+- `owner`: everything on the blog's content (create, edit and delete any
+  item, publish, revisions, moderation transitions), its categories,
+  comments, redirects and groups, `bypass group access` on the blog, and adding and removing its members. `trovato blog create --owner`
+  makes the owner a member holding it. Blogs created before this release
+  get the three roles when the release migrates, and their owners hold
+  `owner`.
+- `author`: create content, edit and delete their own, publish it, and
+  comment.
+- `moderator`: moderate comments.
+
+A blog may add its own roles, and add permissions to any of its roles:
+
+```sh
+trovato blog role add jibnotes editor --permission "edit any content"
+trovato blog member add jibnotes carol --role editor
+trovato blog member add jibnotes dave@example.com --role author --role moderator
+trovato blog member list jibnotes
+```
+
+A role held on one blog grants nothing on another, and a blog's own role is
+invisible to every other blog. No blog role ever holds a network only
+permission: the network's item types (and group types, whose saving
+creates an item type, until item types are per blog), gathers and text
+formats, plugins,
+access rules, stages, themes and templates, the network's account list, or
+an unfiltered text format. Such a permission is refused when given to a blog
+role and ignored if a row grants it anyway. The network's administrators
+(`users.is_admin`, and roles assigned network wide with `trovato user
+role-add`) keep everything on every blog.
+
+`member add` answers the same whether or not an account of that name or
+address exists, and a blog's member list shows its own members only. Group
+types inside a blog map to its roles by name ([groups](../groups.md)).
+
+## Disabling a blog
+
+```sh
+trovato blog disable jibnotes
+trovato blog enable jibnotes
+```
+
+A disabled blog still resolves (it is not a `404`), but answers `503` "not
+available" on every path to everyone except its own members, who sign in on
+the blog's own host (the sign in routes, by password, passkey or an
+external provider, and sign out stay reachable, exactly those routes) and read its
+content as before; a member whose account is blocked is refused like
+anyone else. Its feeds, sitemap, search and API answer `503` too. The
+change reaches every server within a poll, with no restart. Enabling the
+blog restores everything.

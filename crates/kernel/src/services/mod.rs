@@ -15,6 +15,7 @@ pub mod ai_token_budget;
 pub mod ai_tools;
 pub mod api_token;
 pub mod audit;
+pub mod blog_roles;
 pub mod comment;
 pub mod content_lock;
 pub mod crypto_keys;

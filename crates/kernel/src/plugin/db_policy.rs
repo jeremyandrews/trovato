@@ -197,6 +197,9 @@ const PROTECTED_TABLES: &[&str] = &[
     "user_roles",
     "user_mail_preference",
     "user_tenant",
+    // Who holds which role on which blog (hosted tenancy part 8): a write
+    // here is a grant.
+    "user_tenant_role",
     "users",
     "webauthn_credentials",
     "webhook",

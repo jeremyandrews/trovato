@@ -476,9 +476,14 @@ join, count, list or reason about another blog's group or grouped item.
   (Gather, search, the sitemap) puts the blog filter before it. The blog
   filter is the wall and group rules only narrow what it admits: failing
   closed, a group rule never has to hide another blog's row.
-- **Roles.** A group role still maps from the network's site roles, and
-  `bypass group access` is the network's permission, until blog roles land
-  with the next part of hosted tenancy.
+- **Roles.** Group role mapping and `bypass group access` read the
+  viewer's roles on the current blog: their network wide roles plus the
+  roles they hold on that blog (hosted tenancy part 8). A type on a blog
+  whose outsider or insider role maps to `author` admits that blog's
+  authors, and an author of another blog is not one there. A blog's owner
+  holds `bypass group access` on their blog and not on any other. The rule
+  itself is unchanged: it reads the site role names and permissions of the
+  viewer it is given, which are the blog's.
 - **Plugins.** A plugin's own SQL over the group tables is refused on a blog
   host, as over every per blog table; the `group-api` host calls answer per
   blog. The `trovato_groups` directory, content tab and counts read the

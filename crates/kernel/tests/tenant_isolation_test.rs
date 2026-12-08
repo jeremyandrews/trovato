@@ -6653,3 +6653,962 @@ fn a_group_never_holds_another_blogs_item_and_its_rows_stay_on_its_blog() {
         assert!(!on_b.member, "B answered from A's grants: {on_b:?}");
     });
 }
+
+// ---------------------------------------------------------------------------
+// Part 8 (BG4i): blog roles, group roles read on the current blog, membership
+// and disabling a blog.
+// ---------------------------------------------------------------------------
+
+use trovato_kernel::services::blog_roles;
+
+/// An account with [`PASSWORD`] that is no administrator, removed when the
+/// test ends (its memberships and assignments go with it).
+async fn account(app: &TestApp, tag: &str) -> trovato_kernel::models::User {
+    let name = format!("bg4i_{tag}_{}", &Uuid::now_v7().simple().to_string()[20..]);
+    app.create_test_user(
+        &name,
+        PASSWORD,
+        &format!("{name}@tenant-isolation-test.invalid"),
+    )
+    .await;
+    let user = trovato_kernel::models::User::find_by_name(&app.db, &name)
+        .await
+        .expect("load the account")
+        .expect("the account exists");
+    let (db, id) = (app.db.clone(), user.id);
+    defer_cleanup(move || async move {
+        let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+            .bind(id)
+            .execute(&db)
+            .await;
+    });
+    user
+}
+
+/// The machine name of the blog `tenant`.
+async fn machine_name_of(app: &TestApp, tenant: Uuid) -> String {
+    sqlx::query_scalar("SELECT machine_name FROM tenant WHERE id = $1")
+        .bind(tenant)
+        .fetch_one(&app.db)
+        .await
+        .expect("the blog's machine name")
+}
+
+/// `user` added to the blog `tenant` holding `roles`, through the service
+/// the CLI uses, with this server's permission cache cleared after.
+async fn member_of(
+    app: &TestApp,
+    tenant: Uuid,
+    user: &trovato_kernel::models::User,
+    roles: &[&str],
+) {
+    let machine = machine_name_of(app, tenant).await;
+    blog_roles::add_member(&app.db, &machine, &user.name, roles)
+        .await
+        .expect("add the member");
+    app.state.permissions().invalidate_all();
+}
+
+/// `user`'s context as the real permission service builds it on `tenant`'s
+/// blog (`None`: outside any blog, as a single site builds it).
+async fn context_on(
+    app: &TestApp,
+    tenant: Option<Uuid>,
+    user: &trovato_kernel::models::User,
+) -> UserContext {
+    let build = app.state.permissions().user_context(user);
+    match tenant {
+        Some(tenant) => tenant_scope::scope(scope_of(tenant), build).await,
+        None => build.await,
+    }
+    .expect("build the user's context")
+}
+
+/// Whether `ctx` may `op` the item `id` of the blog `tenant`.
+async fn may(app: &TestApp, tenant: Uuid, id: Uuid, op: &str, ctx: &UserContext) -> bool {
+    tenant_scope::scope(scope_of(tenant), async {
+        let item = Item::find_by_id(&app.db, id)
+            .await
+            .expect("load the item")
+            .expect("the item is on this blog");
+        app.state
+            .items()
+            .check_access(&item, op, ctx)
+            .await
+            .expect("check access")
+    })
+    .await
+}
+
+/// A blog's owner, author and moderator hold their roles on their blog and
+/// nothing on another: an owner of A edits, deletes, moderates and manages
+/// members on A and none of it on B; an author edits their own item on A and
+/// not another author's; a moderator of A moderates A and not B; and outside
+/// any blog (a single site's request) none of it is held.
+#[test]
+fn a_blog_role_grants_on_its_own_blog_and_nowhere_else() {
+    run_test(async {
+        let app = host_app();
+        let _turn = CACHE_TURN.read().await;
+        ensure_item_type(app).await;
+        let (admin, _) = admin_on(app, NETWORK_HOST).await;
+        let owner = account(app, "owner").await;
+        let author = account(app, "author").await;
+        let other_author = account(app, "author2").await;
+        let moderator = account(app, "mod").await;
+        // Every account that authors an item is made before the blogs, so
+        // it is removed after them (cleanups run last first, and an item
+        // holds its author).
+        let b_author = account(app, "bauthor").await;
+        let (host_a, tenant_a) = seed_blog(app, "bg4i-ra", owner.id).await;
+        let (host_b, tenant_b) = seed_blog(app, "bg4i-rb", admin).await;
+        member_of(app, tenant_a, &author, &[blog_roles::AUTHOR]).await;
+        member_of(app, tenant_a, &other_author, &[blog_roles::AUTHOR]).await;
+        member_of(app, tenant_a, &moderator, &[blog_roles::MODERATOR]).await;
+        // B's author too, so B has members of its own.
+        member_of(app, tenant_b, &b_author, &[blog_roles::AUTHOR]).await;
+
+        let a_item = item_on(app, tenant_a, "bg4i A item", other_author.id, json!({}))
+            .await
+            .expect("A's item");
+        let a_own = item_on(app, tenant_a, "bg4i A own item", author.id, json!({}))
+            .await
+            .expect("the author's item");
+        let b_item = item_on(app, tenant_b, "bg4i B item", b_author.id, json!({}))
+            .await
+            .expect("B's item");
+
+        let mut failures = Vec::new();
+        let owner_a = context_on(app, Some(tenant_a), &owner).await;
+        let owner_b = context_on(app, Some(tenant_b), &owner).await;
+        let owner_site = context_on(app, None, &owner).await;
+        for (what, held) in [
+            (
+                "owner edits A's item on A",
+                may(app, tenant_a, a_item, "edit", &owner_a).await,
+            ),
+            (
+                "owner deletes A's item on A",
+                may(app, tenant_a, a_item, "delete", &owner_a).await,
+            ),
+            ("owner moderates on A", owner_a.can("administer comments")),
+            (
+                "owner manages A's members",
+                owner_a.can("administer blog members"),
+            ),
+            (
+                "owner bypasses group rules on A",
+                owner_a.can("bypass group access"),
+            ),
+        ] {
+            if !held {
+                failures.push(format!("not held: {what}"));
+            }
+        }
+        for (what, held) in [
+            (
+                "owner of A edits B's item",
+                may(app, tenant_b, b_item, "edit", &owner_b).await,
+            ),
+            (
+                "owner of A deletes B's item",
+                may(app, tenant_b, b_item, "delete", &owner_b).await,
+            ),
+            ("owner of A moderates B", owner_b.can("administer comments")),
+            (
+                "owner of A manages B's members",
+                owner_b.can("administer blog members"),
+            ),
+            (
+                "owner of A bypasses group rules on B",
+                owner_b.can("bypass group access"),
+            ),
+            (
+                "owner of A edits any content outside a blog",
+                owner_site.can("edit any content"),
+            ),
+            (
+                "owner of A moderates outside a blog",
+                owner_site.can("administer comments"),
+            ),
+        ] {
+            if held {
+                failures.push(format!("held: {what}"));
+            }
+        }
+        if owner_b.roles().iter().any(|r| r == blog_roles::OWNER) {
+            failures.push(format!("A's owner role read on B: {:?}", owner_b.roles()));
+        }
+
+        let author_a = context_on(app, Some(tenant_a), &author).await;
+        if !may(app, tenant_a, a_own, "edit", &author_a).await {
+            failures.push("an author cannot edit their own item on A".into());
+        }
+        if may(app, tenant_a, a_item, "edit", &author_a).await {
+            failures.push("an author edits another author's item on A".into());
+        }
+        if may(app, tenant_a, a_item, "delete", &author_a).await {
+            failures.push("an author deletes another author's item on A".into());
+        }
+
+        let moderator_a = context_on(app, Some(tenant_a), &moderator).await;
+        let moderator_b = context_on(app, Some(tenant_b), &moderator).await;
+        if !moderator_a.can("administer comments") {
+            failures.push("A's moderator cannot moderate A".into());
+        }
+        if moderator_b.can("administer comments") {
+            failures.push("A's moderator moderates B".into());
+        }
+
+        // Over HTTP, signed in on each blog's own host: A's owner opens A's
+        // edit form and the comment queue there, and neither on B.
+        let on_a = login_as(app, &host_a, &owner.name).await;
+        let on_b = login_as(app, &host_b, &owner.name).await;
+        let (status, _) = send(
+            app,
+            &host_a,
+            &on_a,
+            Method::GET,
+            &format!("/item/{a_item}/edit"),
+            None,
+        )
+        .await;
+        if status != StatusCode::OK {
+            failures.push(format!("owner's edit form on A answered {status}"));
+        }
+        let (status, body) = send(
+            app,
+            &host_b,
+            &on_b,
+            Method::GET,
+            &format!("/item/{b_item}/edit"),
+            None,
+        )
+        .await;
+        if status == StatusCode::OK || body.contains("bg4i B item") {
+            failures.push(format!("A's owner opened B's edit form: {status}"));
+        }
+        let (status, _) = send(
+            app,
+            &host_a,
+            &on_a,
+            Method::GET,
+            "/admin/content/comments",
+            None,
+        )
+        .await;
+        if status != StatusCode::OK {
+            failures.push(format!("owner's comment queue on A answered {status}"));
+        }
+        let (status, _) = send(
+            app,
+            &host_b,
+            &on_b,
+            Method::GET,
+            "/admin/content/comments",
+            None,
+        )
+        .await;
+        if status == StatusCode::OK {
+            failures.push("A's owner opened B's comment queue".into());
+        }
+
+        assert!(failures.is_empty(), "{failures:#?}");
+    });
+}
+
+/// A role a blog defines itself grants its permissions on that blog alone,
+/// is invisible to every other blog, and never holds a network only
+/// permission: refused when granted, and dropped when read even if a row
+/// says otherwise. A blog role is never assigned network wide, nor on
+/// another blog.
+#[test]
+fn a_blogs_own_role_is_its_own_and_never_a_network_role() {
+    run_test(async {
+        let app = host_app();
+        let _turn = CACHE_TURN.read().await;
+        ensure_item_type(app).await;
+        let (admin, _) = admin_on(app, NETWORK_HOST).await;
+        // Made before the blogs, so removed after their items.
+        let editor = account(app, "editor").await;
+        let writer = account(app, "writer").await;
+        let (_host_a, tenant_a) = seed_blog(app, "bg4i-ea", admin).await;
+        let (_host_b, tenant_b) = seed_blog(app, "bg4i-eb", admin).await;
+        let machine_a = machine_name_of(app, tenant_a).await;
+        let machine_b = machine_name_of(app, tenant_b).await;
+        // The editor is a member of B too, as an author there.
+        member_of(app, tenant_b, &editor, &[blog_roles::AUTHOR]).await;
+
+        let role = blog_roles::add_role(&app.db, &machine_a, "editor", &["edit any content"])
+            .await
+            .expect("A adds its own editor role");
+        member_of(app, tenant_a, &editor, &["editor"]).await;
+        member_of(app, tenant_a, &writer, &[blog_roles::AUTHOR]).await;
+        let a_item = item_on(app, tenant_a, "bg4i editor A", writer.id, json!({}))
+            .await
+            .expect("A's item");
+        let b_item = item_on(app, tenant_b, "bg4i editor B", admin, json!({}))
+            .await
+            .expect("B's item");
+
+        let mut failures = Vec::new();
+        let on_a = context_on(app, Some(tenant_a), &editor).await;
+        let on_b = context_on(app, Some(tenant_b), &editor).await;
+        if !may(app, tenant_a, a_item, "edit", &on_a).await {
+            failures.push("A's editor cannot edit on A".to_string());
+        }
+        if !on_a.roles().iter().any(|r| r == "editor") {
+            failures.push(format!(
+                "the editor role is not read on A: {:?}",
+                on_a.roles()
+            ));
+        }
+        if may(app, tenant_b, b_item, "edit", &on_b).await {
+            failures.push("A's editor edits B's item".into());
+        }
+        if on_b.roles().iter().any(|r| r == "editor") {
+            failures.push(format!("A's editor role read on B: {:?}", on_b.roles()));
+        }
+        // Invisible to B: not listed there, and not assignable there.
+        let b_roles = blog_roles::list_roles(&app.db, tenant_b)
+            .await
+            .expect("B's roles");
+        if b_roles.iter().any(|r| r == "editor") {
+            failures.push(format!("B lists A's role: {b_roles:?}"));
+        }
+        if blog_roles::add_member(&app.db, &machine_b, &editor.name, &["editor"])
+            .await
+            .is_ok()
+        {
+            failures.push("B assigned A's editor role".into());
+        }
+        // Not a network role either.
+        let network = trovato_kernel::models::Role::list(&app.db)
+            .await
+            .expect("network roles");
+        if network.iter().any(|r| r.id == role) {
+            failures.push("A's role is listed among the network's".into());
+        }
+        // Never assigned network wide, nor on another blog, whatever writes the row.
+        if trovato_kernel::models::Role::assign_to_user(&app.db, writer.id, role)
+            .await
+            .is_ok()
+        {
+            failures.push("A's role was assigned network wide".into());
+        }
+        if sqlx::query(
+            "INSERT INTO user_tenant_role (user_id, tenant_id, role_id) VALUES ($1, $2, $3)",
+        )
+        .bind(editor.id)
+        .bind(tenant_b)
+        .bind(role)
+        .execute(&app.db)
+        .await
+        .is_ok()
+        {
+            failures.push("A's role was assigned on B".into());
+        }
+
+        // Network only permissions: refused when granted ...
+        for permission in [
+            "administer site",
+            "administer text formats",
+            "use full_html",
+            "administer themes",
+            "administer users",
+            "administer access rules",
+            "use stages",
+        ] {
+            if blog_roles::add_role(&app.db, &machine_a, "editor", &[permission])
+                .await
+                .is_ok()
+            {
+                failures.push(format!("a blog role was granted {permission}"));
+            }
+        }
+        // ... and dropped when read, even when a row grants one.
+        for permission in ["administer site", "use full_html", "administer users"] {
+            sqlx::query("INSERT INTO role_permissions (role_id, permission) VALUES ($1, $2)")
+                .bind(role)
+                .bind(permission)
+                .execute(&app.db)
+                .await
+                .expect("grant behind the service's back");
+        }
+        app.state.permissions().invalidate_all();
+        let on_a = context_on(app, Some(tenant_a), &editor).await;
+        for permission in ["administer site", "use full_html", "administer users"] {
+            if on_a.has_permission(permission) {
+                failures.push(format!("a blog role holds {permission} on its blog"));
+            }
+        }
+        assert!(!on_a.is_admin());
+
+        assert!(failures.is_empty(), "{failures:#?}");
+    });
+}
+
+/// A blog assigns its own roles and nothing else, and nothing that writes
+/// network roles can reach one of a blog's: a network role is never
+/// assigned on a blog (by the service or by a raw row), a member holds at
+/// least one role, a blog role never takes over a network role holding its
+/// storage name, a config import naming a blog role's id is refused before
+/// it moves anything, `use ai` (which a text format named `ai` would share)
+/// is never a blog permission, and the uncached permission loader reads the
+/// same blog assignments as the cached one.
+#[test]
+fn a_blog_assigns_only_its_own_roles_and_keeps_the_networks() {
+    run_test(async {
+        use trovato_kernel::config_storage::ConfigEntity;
+        use trovato_kernel::models::Role;
+
+        let app = host_app();
+        let _turn = CACHE_TURN.read().await;
+        let (admin, _) = admin_on(app, NETWORK_HOST).await;
+        let writer = account(app, "nwriter").await;
+        let (_host_a, tenant_a) = seed_blog(app, "bg4i-na", admin).await;
+        let machine_a = machine_name_of(app, tenant_a).await;
+        member_of(app, tenant_a, &writer, &[blog_roles::AUTHOR]).await;
+
+        // Two network roles: one named like a network role, one holding the
+        // storage name A's `editor` would take.
+        let suffix = &Uuid::now_v7().simple().to_string()[20..];
+        let network = Role::create(&app.db, &format!("bg4i_net_{suffix}"))
+            .await
+            .expect("a network role");
+        let squatter = Role::create(&app.db, &format!("editor@{tenant_a}"))
+            .await
+            .expect("a network role holding A's storage name");
+        Role::add_permission(&app.db, network.id, "access content")
+            .await
+            .expect("grant the network role");
+        for id in [network.id, squatter.id] {
+            let db = app.db.clone();
+            defer_cleanup(move || async move {
+                let _ = sqlx::query("DELETE FROM roles WHERE id = $1")
+                    .bind(id)
+                    .execute(&db)
+                    .await;
+            });
+        }
+
+        let mut failures = Vec::new();
+        // A network role is never assigned on a blog.
+        if blog_roles::add_member(&app.db, &machine_a, &writer.name, &[&network.name])
+            .await
+            .is_ok()
+        {
+            failures.push("a network role was assigned on A by name".to_string());
+        }
+        if sqlx::query(
+            "INSERT INTO user_tenant_role (user_id, tenant_id, role_id) VALUES ($1, $2, $3)",
+        )
+        .bind(writer.id)
+        .bind(tenant_a)
+        .bind(network.id)
+        .execute(&app.db)
+        .await
+        .is_ok()
+        {
+            failures.push("a raw row assigned a network role on A".into());
+        }
+        if blog_roles::add_member(&app.db, &machine_a, &writer.name, &[])
+            .await
+            .is_ok()
+        {
+            failures.push("a member was added holding no role".into());
+        }
+
+        // A blog role never takes over the network role holding its name.
+        if blog_roles::add_role(&app.db, &machine_a, "editor", &["edit any content"])
+            .await
+            .is_ok()
+        {
+            failures.push("A's editor was created over a network role".into());
+        }
+        let squatter_grants = Role::get_permissions(&app.db, squatter.id)
+            .await
+            .expect("the network role's grants");
+        if !squatter_grants.is_empty() {
+            failures.push(format!("the network role gained {squatter_grants:?}"));
+        }
+        let squatter_tenant: Option<Uuid> =
+            sqlx::query_scalar("SELECT tenant_id FROM roles WHERE id = $1")
+                .bind(squatter.id)
+                .fetch_one(&app.db)
+                .await
+                .expect("the network role");
+        if squatter_tenant.is_some() {
+            failures.push("the network role became A's".into());
+        }
+
+        // `use ai` is never a blog permission.
+        if blog_roles::add_role(&app.db, &machine_a, blog_roles::AUTHOR, &["use ai"])
+            .await
+            .is_ok()
+        {
+            failures.push("a blog role was granted use ai".into());
+        }
+
+        // A config import naming a blog role's id moves nothing onto it.
+        let author_id: Uuid =
+            sqlx::query_scalar("SELECT id FROM roles WHERE tenant_id = $1 AND local_name = $2")
+                .bind(tenant_a)
+                .bind(blog_roles::AUTHOR)
+                .fetch_one(&app.db)
+                .await
+                .expect("A's author role");
+        let author_before = Role::get_permissions(&app.db, author_id)
+            .await
+            .expect("A's author grants");
+        let mut imported: Role = sqlx::query_as("SELECT * FROM roles WHERE id = $1")
+            .bind(author_id)
+            .fetch_one(&app.db)
+            .await
+            .expect("A's author row");
+        imported.name.clone_from(&network.name);
+        if app
+            .state
+            .config_storage()
+            .save(&ConfigEntity::Role(imported))
+            .await
+            .is_ok()
+        {
+            failures.push("a config import saved over A's author role".into());
+        }
+        let author_after = Role::get_permissions(&app.db, author_id)
+            .await
+            .expect("A's author grants");
+        if author_after != author_before {
+            failures.push(format!(
+                "A's author grants changed: {author_before:?} to {author_after:?}"
+            ));
+        }
+        let network_grants = Role::get_permissions(&app.db, network.id)
+            .await
+            .expect("the network role's grants");
+        if network_grants != ["access content"] {
+            failures.push(format!(
+                "the network role lost its grants: {network_grants:?}"
+            ));
+        }
+
+        // The uncached loader reads what the cached one does, on A.
+        app.state.permissions().invalidate_all();
+        let (cached, uncached) = tenant_scope::scope(scope_of(tenant_a), async {
+            let cached = app
+                .state
+                .permissions()
+                .user_permissions(&writer)
+                .await
+                .expect("cached permissions");
+            let uncached = app
+                .state
+                .permissions()
+                .load_user_permissions(&writer)
+                .await
+                .expect("uncached permissions");
+            (cached, uncached)
+        })
+        .await;
+        if !uncached.contains("create content") || cached != uncached {
+            failures.push(format!(
+                "the loaders disagree on A: cached {cached:?}, uncached {uncached:?}"
+            ));
+        }
+
+        assert!(failures.is_empty(), "{failures:#?}");
+    });
+}
+
+/// A group type on A whose insider role maps to the site role `author`
+/// admits A's authors (an author of A, read on A) and not B's (an author of
+/// B, read on A, a member of the same group); A's owner bypasses group rules
+/// on A and not on B.
+#[test]
+fn group_roles_and_bypass_read_the_viewers_roles_on_the_current_blog() {
+    run_test(async {
+        let app = host_app();
+        let _turn = CACHE_TURN.read().await;
+        ensure_item_type(app).await;
+        let name = group_type_name(app, "role");
+        let (admin, _) = admin_on(app, NETWORK_HOST).await;
+        let owner = account(app, "gowner").await;
+        let (_host_a, tenant_a) = seed_blog(app, "bg4i-ga", owner.id).await;
+        let (_host_b, tenant_b) = seed_blog(app, "bg4i-gb", admin).await;
+        let a_author = account(app, "gaauthor").await;
+        let b_author = account(app, "gbauthor").await;
+        member_of(app, tenant_a, &a_author, &[blog_roles::AUTHOR]).await;
+        member_of(app, tenant_b, &b_author, &[blog_roles::AUTHOR]).await;
+
+        // A private type on each blog; A's lets the members who are the
+        // blog's authors see.
+        let groups = app.state.groups();
+        let mut a_type = group_type_named(&name, GroupVisibility::Private);
+        a_type.roles = vec![GroupRole {
+            name: "reader".into(),
+            label: "reader".into(),
+            scope: RoleScope::Insider,
+            site_roles: vec![blog_roles::AUTHOR.to_string()],
+            admin: false,
+            permissions: vec!["view group".into(), "view content".into()],
+        }];
+        tenant_scope::scope(scope_of(tenant_a), groups.save_type(&a_type))
+            .await
+            .expect("A's type");
+        let mut b_type = group_type_named(&name, GroupVisibility::Private);
+        b_type.roles.clear();
+        tenant_scope::scope(scope_of(tenant_b), groups.save_type(&b_type))
+            .await
+            .expect("B's type");
+        let group_a = group_on(app, tenant_a, &name, "bg4i group A").await;
+        let group_b = group_on(app, tenant_b, &name, "bg4i group B").await;
+        let item_a = item_on(app, tenant_a, "bg4i grouped A", admin, json!({}))
+            .await
+            .expect("A's item");
+        let item_b = item_on(app, tenant_b, "bg4i grouped B", admin, json!({}))
+            .await
+            .expect("B's item");
+        tenant_scope::scope(scope_of(tenant_a), groups.add_content(group_a, item_a))
+            .await
+            .expect("A's item in A's group");
+        tenant_scope::scope(scope_of(tenant_b), groups.add_content(group_b, item_b))
+            .await
+            .expect("B's item in B's group");
+
+        // Both authors are members of A's group: only the one who is an
+        // author on A holds the insider role that lets them see.
+        for user in [&a_author, &b_author] {
+            tenant_scope::scope(
+                scope_of(tenant_a),
+                groups.add_member(group_a, user.id, MemberState::Active),
+            )
+            .await
+            .expect("join A's group");
+        }
+
+        let mut failures = Vec::new();
+        let a_author_on_a = context_on(app, Some(tenant_a), &a_author).await;
+        let b_author_on_a = context_on(app, Some(tenant_a), &b_author).await;
+        if !may(app, tenant_a, item_a, "view", &a_author_on_a).await {
+            failures.push("A's type does not admit A's author".to_string());
+        }
+        if may(app, tenant_a, item_a, "view", &b_author_on_a).await {
+            failures.push("A's type admits B's author".into());
+        }
+        let owner_on_a = context_on(app, Some(tenant_a), &owner).await;
+        let owner_on_b = context_on(app, Some(tenant_b), &owner).await;
+        if !may(app, tenant_a, item_a, "view", &owner_on_a).await {
+            failures.push("A's owner does not bypass group rules on A".into());
+        }
+        if may(app, tenant_b, item_b, "view", &owner_on_b).await {
+            failures.push("A's owner bypasses group rules on B".into());
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+    });
+}
+
+/// Membership reveals nothing about the network's accounts: adding an
+/// unknown name and a known non member's name give the same answer from
+/// the same statements, a blog's member list holds its own members only, and
+/// a blog role never lists or searches the network's accounts, even when a
+/// row grants it the permission that would.
+#[test]
+fn membership_never_reveals_the_networks_accounts() {
+    run_test(async {
+        let app = host_app();
+        let _turn = CACHE_TURN.read().await;
+        let (admin, _) = admin_on(app, NETWORK_HOST).await;
+        let owner = account(app, "mowner").await;
+        let (host_a, tenant_a) = seed_blog(app, "bg4i-ma", owner.id).await;
+        let (_host_b, tenant_b) = seed_blog(app, "bg4i-mb", admin).await;
+        let machine_a = machine_name_of(app, tenant_a).await;
+        let b_member = account(app, "bmember").await;
+        member_of(app, tenant_b, &b_member, &[blog_roles::AUTHOR]).await;
+        let stranger = account(app, "stranger").await;
+
+        let mut failures = Vec::new();
+        // The same answer, and the same timing class: each statement the
+        // add runs for a known name, it runs for an unknown one.
+        let mut known = Vec::new();
+        let mut unknown = Vec::new();
+        for round in 0..5 {
+            let someone = account(app, &format!("known{round}")).await;
+            let start = std::time::Instant::now();
+            let a =
+                blog_roles::add_member(&app.db, &machine_a, &someone.name, &[blog_roles::AUTHOR])
+                    .await;
+            known.push(start.elapsed());
+            let start = std::time::Instant::now();
+            let b = blog_roles::add_member(
+                &app.db,
+                &machine_a,
+                &format!("bg4i_nobody_{}", Uuid::now_v7().simple()),
+                &[blog_roles::AUTHOR],
+            )
+            .await;
+            unknown.push(start.elapsed());
+            if format!("{a:?}") != format!("{b:?}") {
+                failures.push(format!("known {a:?} and unknown {b:?} answer differently"));
+            }
+        }
+        known.sort();
+        unknown.sort();
+        let (k, u) = (known[2], unknown[2]);
+        let slack = std::time::Duration::from_millis(50);
+        if k > u * 3 + slack || u > k * 3 + slack {
+            failures.push(format!(
+                "median add took {k:?} for a known name, {u:?} for an unknown one"
+            ));
+        }
+
+        // A's members are A's: never B's member, never a stranger.
+        let members = blog_roles::list_members(&app.db, tenant_a)
+            .await
+            .expect("A's members");
+        for (who, user) in [("B's member", &b_member), ("a stranger", &stranger)] {
+            if members
+                .iter()
+                .any(|m| m.user_id == user.id || m.mail == user.mail)
+            {
+                failures.push(format!("A lists {who}"));
+            }
+        }
+        if !members
+            .iter()
+            .any(|m| m.user_id == owner.id && m.roles == vec![blog_roles::OWNER.to_string()])
+        {
+            failures.push(format!("A's owner is not listed as its owner: {members:?}"));
+        }
+
+        // Deleting an account takes its roles on every blog with it.
+        let leaving = account(app, "leaving").await;
+        blog_roles::add_member(&app.db, &machine_a, &leaving.name, &[blog_roles::AUTHOR])
+            .await
+            .expect("add the leaving member");
+        sqlx::query("DELETE FROM users WHERE id = $1")
+            .bind(leaving.id)
+            .execute(&app.db)
+            .await
+            .expect("delete the account");
+        let left: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM user_tenant_role WHERE user_id = $1")
+                .bind(leaving.id)
+                .fetch_one(&app.db)
+                .await
+                .expect("count the deleted account's roles");
+        if left != 0 {
+            failures.push(format!("a deleted account kept {left} blog roles"));
+        }
+
+        // The network's account list stays the network's, on A's host,
+        // even when A's owner role is given the permission behind the
+        // service's back.
+        let owner_role: Uuid = sqlx::query_scalar(
+            "SELECT id FROM roles WHERE tenant_id = $1 AND local_name = 'owner'",
+        )
+        .bind(tenant_a)
+        .fetch_one(&app.db)
+        .await
+        .expect("A's owner role");
+        for permission in ["administer users", "access user profiles"] {
+            sqlx::query("INSERT INTO role_permissions (role_id, permission) VALUES ($1, $2)")
+                .bind(owner_role)
+                .bind(permission)
+                .execute(&app.db)
+                .await
+                .expect("grant behind the service's back");
+        }
+        app.state.permissions().invalidate_all();
+        let cookies = login_as(app, &host_a, &owner.name).await;
+        for path in [
+            "/admin/people".to_string(),
+            format!("/admin/people?name={}", stranger.name),
+            format!("/user/{}", stranger.id),
+        ] {
+            let (status, body) = send(app, &host_a, &cookies, Method::GET, &path, None).await;
+            if status == StatusCode::OK
+                || body.contains(&stranger.mail)
+                || body.contains(&stranger.name)
+            {
+                failures.push(format!("A's owner read {path}: {status}"));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+    });
+}
+
+/// Wait until this server's domain directory holds `tenant` as `disabled`
+/// (or not), which the generation bump of `blog_roles::set_enabled` brings
+/// within a poll.
+async fn wait_for_disabled(app: &TestApp, tenant: Uuid, disabled: bool) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while app.state.tenant_domains().is_disabled(tenant) != disabled {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{tenant} never became disabled = {disabled}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+}
+
+/// A disabled blog answers 503 "not available" (never 410) to anonymous
+/// visitors on every path and to signed in non members, while its own
+/// owner signs in and reads its content, until their account is blocked;
+/// other blogs and the network host
+/// are untouched; enabling it again restores everything, with no restart.
+#[test]
+fn a_disabled_blog_answers_503_to_all_but_its_members() {
+    run_test(async {
+        let app = host_app();
+        let _turn = CACHE_TURN.read().await;
+        ensure_item_type(app).await;
+        let (admin, _) = admin_on(app, NETWORK_HOST).await;
+        let owner = account(app, "downer").await;
+        let stranger = account(app, "dstranger").await;
+        let (host_a, tenant_a) = seed_blog(app, "bg4i-da", admin).await;
+        let (host_b, tenant_b) = seed_blog(app, "bg4i-db", owner.id).await;
+        let machine_b = machine_name_of(app, tenant_b).await;
+        let item_b = item_on(app, tenant_b, "bg4i disabled B", owner.id, json!({}))
+            .await
+            .expect("B's item");
+        let item_a = item_on(app, tenant_a, "bg4i enabled A", admin, json!({}))
+            .await
+            .expect("A's item");
+        let stranger_cookies = login_as(app, &host_b, &stranger.name).await;
+        let reenable = (app.db.clone(), machine_b.clone());
+        defer_cleanup(move || async move {
+            let _ = blog_roles::set_enabled(&reenable.0, &reenable.1, true).await;
+        });
+
+        assert!(
+            blog_roles::set_enabled(&app.db, &machine_b, false)
+                .await
+                .expect("disable B")
+        );
+        // The service's generation bump reaches this server, as it reaches
+        // every other one: no reload by hand.
+        wait_for_disabled(app, tenant_b, true).await;
+
+        let paths = [
+            "/".to_string(),
+            format!("/item/{item_b}"),
+            format!("/item/{item_b}/edit"),
+            "/rss.xml".to_string(),
+            "/sitemap.xml".to_string(),
+            "/search?q=disabled".to_string(),
+            "/api/v1/search?q=disabled".to_string(),
+            "/user/register".to_string(),
+            "/user/password".to_string(),
+            "/admin".to_string(),
+            "/admin/content".to_string(),
+            "/no/such/path".to_string(),
+            "/files/nothing.txt".to_string(),
+        ];
+        let mut failures = Vec::new();
+        for path in &paths {
+            for (who, cookies) in [
+                ("anonymous", ""),
+                ("a non member", stranger_cookies.as_str()),
+            ] {
+                let response = app
+                    .request_with_cookies(
+                        Request::get(path.as_str())
+                            .header(header::HOST, &host_b)
+                            .body(Body::empty())
+                            .unwrap(),
+                        cookies,
+                    )
+                    .await;
+                let status = response.status();
+                let body = text_of(response).await;
+                if status != StatusCode::SERVICE_UNAVAILABLE
+                    || !body.contains("not available")
+                    || body.contains("bg4i disabled B")
+                {
+                    failures.push(format!("{who} on {path}: {status}"));
+                }
+            }
+        }
+
+        // B's owner signs in on B's own host and reads B's content.
+        let owner_cookies = login_as(app, &host_b, &owner.name).await;
+        let (status, body) = send(
+            app,
+            &host_b,
+            &owner_cookies,
+            Method::GET,
+            &format!("/item/{item_b}"),
+            None,
+        )
+        .await;
+        if status != StatusCode::OK || !body.contains("bg4i disabled B") {
+            failures.push(format!("B's owner could not read B's item: {status}"));
+        }
+        // A and the network host are untouched.
+        let (status, _) = send(
+            app,
+            &host_a,
+            "",
+            Method::GET,
+            &format!("/item/{item_a}"),
+            None,
+        )
+        .await;
+        if status != StatusCode::OK {
+            failures.push(format!("A answered {status} while B was disabled"));
+        }
+        let (status, _) = send(app, NETWORK_HOST, "", Method::GET, "/", None).await;
+        if status == StatusCode::SERVICE_UNAVAILABLE {
+            failures.push("the network host answered 503".into());
+        }
+
+        // A member blocked since signing in is no one: refused like anyone,
+        // on the session they already hold.
+        sqlx::query("UPDATE users SET status = 0 WHERE id = $1")
+            .bind(owner.id)
+            .execute(&app.db)
+            .await
+            .expect("block B's owner");
+        app.state.users().invalidate(owner.id);
+        let (status, body) = send(
+            app,
+            &host_b,
+            &owner_cookies,
+            Method::GET,
+            &format!("/item/{item_b}"),
+            None,
+        )
+        .await;
+        if status != StatusCode::SERVICE_UNAVAILABLE || body.contains("bg4i disabled B") {
+            failures.push(format!("B's blocked owner read B's item: {status}"));
+        }
+
+        // Enabled again: everything is back for everyone.
+        assert!(
+            blog_roles::set_enabled(&app.db, &machine_b, true)
+                .await
+                .expect("enable B")
+        );
+        wait_for_disabled(app, tenant_b, false).await;
+        let (status, body) = send(
+            app,
+            &host_b,
+            "",
+            Method::GET,
+            &format!("/item/{item_b}"),
+            None,
+        )
+        .await;
+        if status != StatusCode::OK || !body.contains("bg4i disabled B") {
+            failures.push(format!(
+                "re-enabled B answered {status} to an anonymous visitor"
+            ));
+        }
+        let (status, _) = send(app, &host_b, &stranger_cookies, Method::GET, "/", None).await;
+        if status == StatusCode::SERVICE_UNAVAILABLE {
+            failures.push("re-enabled B still refused a non member".into());
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+    });
+}
