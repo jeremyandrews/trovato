@@ -22,18 +22,19 @@ pub fn tap_item_info() -> Vec<ContentTypeDefinition> {
     }]
 }
 
-/// Register page builder permissions.
+/// The Landing page type's permissions, in the names the kernel's access
+/// rules read: `create <type> content`, and `edit`/`delete` with `own` or
+/// `any` and the type. `use page builder` is the kernel's own permission,
+/// enforced whether or not this plugin is enabled.
 #[plugin_tap]
 pub fn tap_perm() -> Vec<PermissionDefinition> {
-    let mut permissions = vec![PermissionDefinition {
-        name: "use page builder".into(),
-        description: "Create and edit pages using the visual drag-and-drop page builder".into(),
-    }];
-    permissions.push(PermissionDefinition::new(
-        "create landing_page content",
-        "Create Landing pages",
-    ));
-    permissions
+    vec![
+        PermissionDefinition::new("create landing_page content", "Create Landing pages"),
+        PermissionDefinition::new("edit own landing_page", "Edit own Landing pages"),
+        PermissionDefinition::new("edit any landing_page", "Edit any Landing page"),
+        PermissionDefinition::new("delete own landing_page", "Delete own Landing pages"),
+        PermissionDefinition::new("delete any landing_page", "Delete any Landing page"),
+    ]
 }
 
 /// Register page builder menu items.

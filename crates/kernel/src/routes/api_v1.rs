@@ -592,20 +592,36 @@ async fn browse_media(
 /// plugins declare (`components/<name>.root.toml`), in the same field format
 /// plus each one's `source`: the editor's page settings form, after the
 /// built in title.
+///
+/// Requires `use page builder`: the list is the editor's, and only a viewer
+/// who may compose a layout gets the editor.
 async fn list_page_builder_components(
     State(state): State<AppState>,
     session: Session,
 ) -> axum::response::Response {
-    if let Err(refusal) = crate::routes::helpers::require_permission_json(
-        &state,
-        &session,
-        crate::content::page_builder::USE_PAGE_BUILDER,
-    )
-    .await
-    {
+    let viewer = crate::routes::item::get_user_context(&session, &state).await;
+    if let Some(refusal) = layout_refusal(&viewer) {
         return refusal.into_response();
     }
     Json(state.page_builder_components().api_response()).into_response()
+}
+
+/// The refusal for a viewer who may not compose layouts, decided from the
+/// permissions already loaded for the request: `401` for nobody signed in,
+/// `403` for someone who may not. An anonymous role granted
+/// `use page builder` is admitted, as the item form admits it.
+fn layout_refusal(viewer: &crate::tap::UserContext) -> Option<crate::error::AppError> {
+    if crate::content::page_builder::may_edit_layout(viewer) {
+        None
+    } else {
+        Some(crate::routes::helpers::refusal_for(
+            viewer,
+            format!(
+                "Permission required: {}",
+                crate::content::page_builder::USE_PAGE_BUILDER
+            ),
+        ))
+    }
 }
 
 /// Body of `POST /api/v1/page-builder/preview`.
@@ -634,16 +650,10 @@ async fn preview_page_builder_component(
     session: Session,
     Json(request): Json<PreviewRequest>,
 ) -> axum::response::Response {
-    if let Err(refusal) = crate::routes::helpers::require_permission_json(
-        &state,
-        &session,
-        crate::content::page_builder::USE_PAGE_BUILDER,
-    )
-    .await
-    {
+    let viewer = crate::routes::item::get_user_context(&session, &state).await;
+    if let Some(refusal) = layout_refusal(&viewer) {
         return refusal.into_response();
     }
-    let viewer = crate::routes::item::get_user_context(&session, &state).await;
     let page = serde_json::json!({ "root": {}, "content": [request.component] });
     let errors = state.page_builder_components().validate_page(&page);
     match crate::routes::helpers::render_page_builder_field(&state, &viewer, &page).await {

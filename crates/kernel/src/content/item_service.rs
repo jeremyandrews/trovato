@@ -856,16 +856,27 @@ impl ItemService {
     }
 
     /// Refuse a write whose page builder fields hold a page the registry does
-    /// not accept, with every error at once.
+    /// not accept, or change a layout the writer may not edit, with every
+    /// error at once.
     ///
     /// Only a value the write changes is checked: a page stored before a
     /// rule existed does not make an unrelated edit to its item unsaveable,
-    /// and the next edit of the page itself is checked in full.
+    /// and the next edit of the page itself is checked in full. A value equal
+    /// to the one in `existing` is unchanged, and so, where `existing` holds
+    /// none, is one equal to the value in `source`: what a translation that
+    /// has no layout of its own yet starts from.
+    ///
+    /// For a writer without `use page builder`
+    /// ([`super::page_builder::may_edit_layout`]) a layout the submission
+    /// leaves out is copied back from `existing`, as a denied field is in
+    /// [`Self::gate_field_writes`], so a partial `fields` object keeps the
+    /// stored layout rather than erasing it; any other change is refused.
     async fn validate_page_builder_fields(
         &self,
         item_type: &str,
-        fields: Option<&serde_json::Value>,
+        fields: Option<&mut serde_json::Value>,
         existing: Option<&serde_json::Value>,
+        source: Option<&serde_json::Value>,
         user: &UserContext,
     ) -> Result<()> {
         let Some(fields) = fields else {
@@ -874,20 +885,33 @@ impl ItemService {
         let mut conn = self.inner.pool.acquire().await?;
         let definitions = file_refs::load_field_definitions(&mut conn, item_type).await?;
         drop(conn);
+        let may_edit = super::page_builder::may_edit_layout(user);
         let registry = self.page_builder_components();
         let mut refused = Vec::new();
         for def in definitions
             .iter()
             .filter(|d| matches!(d.field_type, trovato_sdk::types::FieldType::PageBuilder))
         {
-            let value = fields.get(&def.field_name);
-            let previous = existing.and_then(|stored| stored.get(&def.field_name));
-            if value == previous {
+            let name = &def.field_name;
+            let previous = existing.and_then(|stored| stored.get(name));
+            if !may_edit
+                && let Some(previous) = previous
+                && let Some(submitted) = fields.as_object_mut()
+                && !submitted.contains_key(name)
+            {
+                submitted.insert(name.clone(), previous.clone());
+            }
+            let value = fields.get(name);
+            if value == previous
+                || (previous.is_none()
+                    && value.is_some()
+                    && value == source.and_then(|from| from.get(name)))
+            {
                 continue;
             }
-            if !super::page_builder::may_edit_layout(user) {
+            if !may_edit {
                 refused.push((
-                    def.field_name.clone(),
+                    name.clone(),
                     super::page_builder_components::FieldError {
                         location: String::new(),
                         component: String::new(),
@@ -901,7 +925,7 @@ impl ItemService {
                 continue;
             };
             for error in registry.validate_page(value) {
-                refused.push((def.field_name.clone(), error));
+                refused.push((name.clone(), error));
             }
         }
         if refused.is_empty() {
@@ -1124,8 +1148,14 @@ impl ItemService {
         }
 
         // Pages are checked after presave, so what is stored is what passed.
-        self.validate_page_builder_fields(&input.item_type, input.fields.as_ref(), None, user)
-            .await?;
+        self.validate_page_builder_fields(
+            &input.item_type,
+            input.fields.as_mut(),
+            None,
+            None,
+            user,
+        )
+        .await?;
         self.validate_owned_terms(&input.item_type, input.fields.as_ref(), None)
             .await?;
 
@@ -1196,6 +1226,7 @@ impl ItemService {
             item_type,
             Some(fields),
             previous,
+            None,
             &UserContext::background(),
         )
         .await?;
@@ -1682,13 +1713,16 @@ impl ItemService {
                     .load_translation(item_id, language)
                     .await?
                     .map(|t| t.fields);
-                let gated = self
+                let mut gated = self
                     .gate_field_writes(user, &item.item_type, Some(fields), stored.as_ref())
                     .await?;
+                // A first translation starts from the item's own layout, so
+                // carrying it over unchanged is not a change to it.
                 self.validate_page_builder_fields(
                     &item.item_type,
-                    gated.as_ref(),
+                    gated.as_mut(),
                     stored.as_ref(),
+                    Some(&item.fields),
                     user,
                 )
                 .await?;
@@ -2275,8 +2309,9 @@ impl ItemService {
 
         self.validate_page_builder_fields(
             &existing.item_type,
-            input.fields.as_ref(),
+            input.fields.as_mut(),
             Some(prior_fields),
+            None,
             user,
         )
         .await?;

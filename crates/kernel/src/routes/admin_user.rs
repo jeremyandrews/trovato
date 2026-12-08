@@ -2346,17 +2346,6 @@ fn grid_permissions(state: &AppState) -> Vec<GridPermission> {
         });
     }
 
-    if !rows
-        .iter()
-        .any(|row| row.name == crate::content::page_builder::USE_PAGE_BUILDER)
-    {
-        rows.push(GridPermission {
-            name: crate::content::page_builder::USE_PAGE_BUILDER.into(),
-            provider: "Kernel".into(),
-            description: "Edit page layouts".into(),
-        });
-    }
-
     rows
 }
 

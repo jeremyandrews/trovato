@@ -1151,3 +1151,35 @@ fn proposal_get() -> Tool {
         },
     )
 }
+
+#[cfg(test)]
+mod write_error_tests {
+    use super::{ToolError, item_error};
+    use crate::content::PageBuilderInvalid;
+    use crate::content::page_builder_components::FieldError;
+
+    /// A layout refused on an item write is an input error at the field, not
+    /// an internal failure or a "not found".
+    #[test]
+    fn a_refused_layout_is_an_input_error_at_its_field() {
+        let refused = PageBuilderInvalid(vec![(
+            "field_layout".to_string(),
+            FieldError {
+                location: String::new(),
+                component: String::new(),
+                field: String::new(),
+                message: "You do not have permission to edit this layout.".to_string(),
+            },
+        )]);
+        match item_error(refused.into(), uuid::Uuid::nil()) {
+            ToolError::InvalidInput { pointer, message } => {
+                assert_eq!(pointer, "/fields/field_layout");
+                assert!(
+                    message.contains("permission to edit this layout"),
+                    "{message}"
+                );
+            }
+            other => panic!("expected an input error, got {other:?}"),
+        }
+    }
+}

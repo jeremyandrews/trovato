@@ -1,3 +1,3 @@
-* Enable the page builder by default and provide the Landing page type. [#539](https://github.com/jeremyandrews/trovato/pull/539)
-* Offer Page layout in the field UI while the plugin is enabled. [#539](https://github.com/jeremyandrews/trovato/pull/539)
-* **behavior change** Require layout permission for the editor, component list and layout writes. Existing site role editing grants retain access. [#539](https://github.com/jeremyandrews/trovato/pull/539)
+* The page builder is enabled on fresh installs and provides a Landing page content type. [#539](https://github.com/jeremyandrews/trovato/pull/539)
+* The add field form offers "Page layout (page builder)" while the page builder is enabled. [#539](https://github.com/jeremyandrews/trovato/pull/539)
+* **behavior change** Changing a layout requires `use page builder` on the item form, the component list and every item write; an upgrade grants it to each role that could already create or edit content. [#539](https://github.com/jeremyandrews/trovato/pull/539)

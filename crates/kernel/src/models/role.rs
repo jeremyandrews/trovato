@@ -69,6 +69,13 @@ pub const KERNEL_PERMISSIONS: &[&str] = &[
     // existing site loses the ability to publish on upgrade; nothing implies it
     // afterwards.
     "publish content",
+    // Compose an item's layout with the page builder: the editor on the item
+    // form, its component list and preview, and any write that changes a page
+    // builder field (`content::page_builder::may_edit_layout`). The kernel
+    // enforces it whether or not `trovato_page_builder` is enabled. A
+    // migration grants it once to every role that could already create or
+    // edit content; nothing implies it afterwards.
+    "use page builder",
     // An item's author and authored on time, and its promote and sticky flags
     // whatever else the user holds. Without it an editor's item is always
     // their own, dated when they made it. Granted by no migration; an

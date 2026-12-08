@@ -9,11 +9,45 @@ is you **before** you upgrade.
 
 ## Page builder access
 
-Fresh installations enable the page builder. An existing site keeps its recorded plugin state. A site with no recorded state uses the new default.
+**Who this affects:** every site. Fresh installations enable the
+`trovato_page_builder` plugin and get a Landing page content type. An existing
+site keeps the plugin state it recorded; a site that never recorded one gets
+the new default and so the plugin enabled.
 
-The item form, component list and item writes now require `use page builder` to edit layouts, including on sites that disable the plugin. Editors can still change a title or body while keeping the stored layout.
+**What changed:** changing a layout now takes the `use page builder`
+permission on the item form, on the component list the editor loads
+(`GET /api/v1/page-builder/components`) and on every item write, whether or
+not the plugin is enabled. Without it, an editor sees the layout read only and
+can still change the title and other fields: the stored layout is kept. A
+tool write that changes the layout is refused with an error on the field.
 
-The upgrade grants the permission once to site roles that could create content or edit it through a role permission, including grants for individual types. Administrators already have access. Roles whose editing access comes solely from a plugin rule, such as a blog author's right to edit their own post, need an explicit grant to keep editing layouts. On the People permissions screen, select **use page builder** for each affected role and save. This also lets its members read the component list.
+**The grant:** the upgrade grants `use page builder` once to every role that
+holds `create content`, `edit own content`, `edit any content`, a
+`create <type> content` permission, or an `edit own <type>` or
+`edit any <type>` permission, so no such role loses a layout it could edit.
+Administrators hold every permission already. A role whose edit access comes
+only from a plugin rule (a blog author's right to edit their own post, for
+example) is not granted it: select **use page builder** for that role on the
+People permissions screen and save.
+
+**To find out before upgrading** which roles the grant leaves out, list them;
+any role here whose members edit layouts through a plugin rule needs the
+permission granted by hand:
+
+```sql
+SELECT name FROM roles r WHERE NOT EXISTS (
+  SELECT 1 FROM role_permissions p WHERE p.role_id = r.id AND (
+    p.permission IN ('create content', 'edit own content', 'edit any content')
+    OR p.permission LIKE 'create % content'
+    OR p.permission LIKE 'edit % content'
+    OR p.permission LIKE 'edit own %'
+    OR p.permission LIKE 'edit any %'));
+```
+
+**To keep the old behaviour:** run `trovato plugin disable trovato_page_builder`
+to keep the plugin off (no Landing page type, no "Page layout" field choice),
+and grant `use page builder` to `authenticated user` to give every signed in
+editor the layout editor as before.
 
 ## Upgrading with no downtime, and rolling back
 
