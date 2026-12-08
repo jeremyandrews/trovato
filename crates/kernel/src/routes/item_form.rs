@@ -54,8 +54,7 @@ pub(crate) async fn build(
     let moderation = moderation_context(state, session, user, type_name, item).await;
     let working = moderation.as_ref().and_then(|m| m.working.as_ref());
     let item = working.or(item);
-    let modes =
-        super::item::field_modes_for(state, user, type_name, content_type, item.is_none()).await;
+    let modes = super::item::field_modes_for(state, user, type_name, content_type, item).await;
     let titles = match item {
         Some(item) => reference_titles(state, user, content_type, item, &modes).await,
         None => HashMap::new(),

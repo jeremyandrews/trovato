@@ -229,6 +229,30 @@ and individual roles.
 outsider role whose site roles include `anonymous user`. Every permission it
 grants is now granted to every viewer of that type's groups.
 
+### `tap_field_access` input gains an optional `item` block; field decisions carry group roles
+
+**Who is affected:** a plugin that implements `tap_field_access`, and a site
+that enables one. Nobody else.
+
+**What changed.** The `tap_field_access` input has a new optional field,
+`item`, present when the decision is about a real item: `{ groups: [{ group_id,
+group_type, relation, member, roles }] }`, the groups holding the item and the
+viewer's roles in each. It is skipped when absent and has a serde default, so a
+plugin built before it parses the input unchanged, and no existing field moved.
+The stock `trovato_field_access_ref` plugin adds `group_role_rules` to its
+`field_rules` (`{ "<item_type>": { "<field>": ["<group_type>/<role>"] } }`);
+existing rules are unchanged.
+
+The field access decision cache key now holds a hash of that block, so two
+items whose groups or viewer roles differ never share an entry. Every key
+changes: the cache is in memory, so nothing is migrated, and the first reads
+after the upgrade each ask the plugins once.
+
+**What to do.** Nothing. A plugin that wants per group tiers reads `item`.
+Rebuild a plugin against the new SDK to get the typed `FieldAccessItem`.
+
+**How to find out.** `git grep tap_field_access` in your plugins.
+
 ### Geocoding through a plugin: the `geo.geocode` slot, `geocode_cache`, `GEOCODE_CACHE_DAYS`
 
 **What changed.** A plugin can now turn an address into coordinates through the

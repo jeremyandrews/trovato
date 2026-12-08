@@ -307,13 +307,18 @@ async fn autocomplete_terms(
     if let Some(rule) = &limit_rule {
         names.push(rule.owner_field.clone());
     }
+    // Decided on the item's own group context when the form edits one.
+    let block = match &existing {
+        Some(item) => state.items().field_access_block(item.id, user).await,
+        None => None,
+    };
     let may_view = state
         .items()
-        .field_access_decisions(user, item_type, &names, "view")
+        .field_access_decisions_for(user, item_type, &names, "view", block.as_ref())
         .await;
     let may_edit = state
         .items()
-        .field_access_decisions(user, item_type, &names, "edit")
+        .field_access_decisions_for(user, item_type, &names, "edit", block.as_ref())
         .await;
     let editable = |name: &str| {
         may_view.get(name).copied().unwrap_or(true) && may_edit.get(name).copied().unwrap_or(true)

@@ -977,6 +977,11 @@ pub(crate) struct GroupSeed {
 }
 
 impl GroupSeed {
+    /// The group the new item is content of, when it is not itself a group.
+    pub(crate) fn content_group(&self) -> Option<Uuid> {
+        self.into_group
+    }
+
     /// Write the counts and the membership of the new group `group_id`.
     pub(crate) async fn write(
         &self,
