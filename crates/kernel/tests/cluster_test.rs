@@ -1080,12 +1080,21 @@ async fn s05_cache_invalidated_on_a_misses_on_b() {
     let Some(c) = cluster().await else { return };
 
     async fn followups(c: &Cluster, on: On) -> Value {
-        let page = c.admin.get(on, "/search").await;
-        let open = r#"<script id="scolta-config" type="application/json">"#;
-        let start = page.body.find(open).expect("config block") + open.len();
-        let end = page.body[start..].find("</script>").unwrap();
-        let config: Value = serde_json::from_str(page.body[start..start + end].trim()).unwrap();
-        config["scoring"]["AI_MAX_FOLLOWUPS"].clone()
+        // The settings form shows the cached settings. The search page's own
+        // config block is Pagefind mode's (B284), which an administrator never
+        // gets.
+        let page = c.admin.get_html(on, "/admin/config/search").await;
+        // Any attribute order: find the input tag, then its value.
+        let tag = Regex::new(r#"<input[^>]*name="max_followups"[^>]*>"#).unwrap();
+        let tag = tag
+            .find(&page.body)
+            .unwrap_or_else(|| panic!("max_followups field: {}", page.body))
+            .as_str();
+        let re = Regex::new(r#"value="(\d+)(?:\.0+)?""#).unwrap();
+        let found = re.captures(tag).expect("max_followups value")[1]
+            .parse::<u64>()
+            .unwrap();
+        json!(found)
     }
 
     let before = followups(&c, On::B).await;

@@ -41,7 +41,19 @@ Each indexed page holds the item's title (weight A, also its Pagefind title), ev
 
 A changed weight reaches the browser at the next index build. Values are indexed as plain text, never as markup.
 
-The browser loads the index only when the `trovato_search` plugin is enabled and an index exists. Without JavaScript, or when the index fails to load, the search form submits to the server and `/search` answers from PostgreSQL.
+The browser loads the index only when the `trovato_search` plugin is enabled and an index exists. When the index cannot serve the viewer or fails to load, `/search` answers from PostgreSQL, as the next section describes.
+
+#### One engine per viewer on `/search`
+
+For each `/search` request the server decides once which engine serves it, and does only that engine's work (`choose_engine` in `routes/search.rs`).
+
+- **Pagefind mode.** The viewer may see exactly what the anonymous visitor the index is built for sees: not an administrator, reading Live and nothing else, with no right to their own unpublished items, no `engine=server` in the address, `pagefind-entry.json` published in the output directory, and the anonymous role holding both `access content` and `search content`. The server runs no search query and renders no results. The page carries the Scolta container and configuration, and the browser searches the index. A signed in viewer qualifies only when they hold exactly the anonymous role's permissions, because any difference may open or withhold rows or fields the index treats the other way. Group and plugin access rules are not tested, since they apply to anonymous visitors too.
+- **Server mode.** Everyone else, an author with their own drafts, a stage user and an administrator among them, gets the server's results and no Pagefind, because the index cannot hold what only they may see. The page loads no Scolta script or style.
+
+Every `/search` page carries `<meta name="robots" content="noindex">`.
+
+Two paths lead from Pagefind mode to server mode through one flag, `engine=server`. Without JavaScript, a `noscript` meta refresh in the head, and a "Show results without JavaScript" link in the body for a browser that ignores the refresh, go to `/search?q=...&engine=server`. With JavaScript, `search-init.js` calls `location.replace` with the current address plus `engine=server` when `Scolta.init` rejects, or when Pagefind has not started within 8 seconds (`PAGEFIND_INIT_TIMEOUT_MS` in `scolta.js`). The timeout is aimed at a hung init, such as a missing `pagefind-entry.json` or WASM file, but any start slower than 8 seconds, a slow download included, is also sent to the server. A server mode pager keeps the flag when the request had it.
+
 
 #### How the index is built
 

@@ -872,6 +872,17 @@ fn the_search_page_drops_its_ai_steps_while_search_is_off() {
         let app = shared_app().await;
         let name = common::username("aisw_search");
         own_the_switch(app, &name).await;
+        // The AI steps are the browser search's, served once an index is
+        // published (B284): publish its pointer, as a built index does.
+        let dir = app.state.runtime().pagefind_output_dir.clone();
+        let pointer = dir.join("pagefind-entry.json");
+        if !pointer.exists() {
+            std::fs::create_dir_all(&dir).expect("create the output directory");
+            std::fs::write(&pointer, "{}").expect("write the pointer");
+            common::defer_cleanup(move || async move {
+                let _ = std::fs::remove_file(pointer);
+            });
+        }
 
         let (_, html) = get(app, "", "/search?q=aisw").await;
         assert!(html.contains("\"AI_EXPAND_QUERY\":true"), "on: {html:.200}");

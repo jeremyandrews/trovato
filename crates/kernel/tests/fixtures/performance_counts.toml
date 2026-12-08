@@ -2659,7 +2659,7 @@ sql = "select * from users where lower(mail) = lower($?)"
 
 ["search.anonymous.cold"]
 queries = 16
-cache_gets = 13
+cache_gets = 12
 cache_misses = 7
 cache_sets = 1
 plugin_calls = 0
@@ -2713,7 +2713,7 @@ sql = "select * from users where id = $?"
 
 ["search.anonymous.warm"]
 queries = 12
-cache_gets = 13
+cache_gets = 12
 cache_misses = 0
 cache_sets = 0
 plugin_calls = 0
@@ -2755,7 +2755,7 @@ sql = "select * from users where id = $?"
 
 ["search.user.cold"]
 queries = 18
-cache_gets = 14
+cache_gets = 13
 cache_misses = 7
 cache_sets = 1
 plugin_calls = 0
@@ -2817,7 +2817,7 @@ sql = "select * from users where id = $?"
 
 ["search.user.warm"]
 queries = 12
-cache_gets = 14
+cache_gets = 13
 cache_misses = 0
 cache_sets = 0
 plugin_calls = 0

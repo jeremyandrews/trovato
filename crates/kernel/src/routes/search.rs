@@ -190,6 +190,10 @@ pub struct SearchQuery {
     /// Results per page.
     #[serde(default = "default_limit")]
     pub limit: i64,
+    /// `server` asks for the server's results even where the browser search
+    /// would serve the page (B284).
+    #[serde(default)]
+    pub engine: Option<String>,
 }
 
 fn default_page() -> i64 {
@@ -229,6 +233,65 @@ struct SearchResultView {
     url: String,
 }
 
+/// The engine that serves one `/search` request (B284).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Engine {
+    /// The in browser Pagefind search; the server runs no query.
+    Pagefind,
+    /// The server's results; the page loads no Pagefind.
+    Server,
+}
+
+/// Which engine serves this request: [`Engine::Pagefind`] when the viewer may
+/// see exactly what the anonymous visitor the static index is built for sees,
+/// else [`Engine::Server`].
+///
+/// The rule: Pagefind when the viewer is not an administrator, reads Live and
+/// nothing else, has no right to their own unpublished items, did not ask for
+/// `engine=server`, the index is published (`pagefind-entry.json` exists),
+/// and the anonymous role holds `access content` and `search content` (the
+/// index is empty otherwise). Server mode for everyone else.
+///
+/// A signed in viewer must also hold exactly the anonymous role's
+/// permissions (`same_permissions`): a grant they have that anonymous lacks
+/// may open rows or fields the index does not hold, and a grant anonymous has
+/// that they lack may withhold a field the index shows. One known
+/// imprecision: group membership and plugin access rules are not tested here
+/// because they apply to anonymous visitors too, and would end Pagefind mode
+/// on any site that has them.
+fn choose_engine(
+    visibility: &crate::search::SearchVisibility,
+    engine_flag: Option<&str>,
+    index_published: bool,
+    anonymous_may_search: bool,
+    same_permissions: bool,
+) -> Engine {
+    if same_as_anonymous(visibility, engine_flag)
+        && index_published
+        && anonymous_may_search
+        && same_permissions
+    {
+        Engine::Pagefind
+    } else {
+        Engine::Server
+    }
+}
+
+/// The part of [`choose_engine`]'s rule that needs no lookup: the viewer is
+/// not an administrator, reads Live and nothing else, has no right to their
+/// own unpublished items, and did not ask for `engine=server`. The handler
+/// asks this first, so a request that fails it pays for no file or
+/// permission check.
+fn same_as_anonymous(
+    visibility: &crate::search::SearchVisibility,
+    engine_flag: Option<&str>,
+) -> bool {
+    !visibility.admin_bypass
+        && visibility.stage_ids == [crate::models::stage::LIVE_STAGE_ID]
+        && visibility.own_unpublished_author.is_none()
+        && engine_flag != Some("server")
+}
+
 /// HTML search page.
 async fn search_html(
     State(state): State<AppState>,
@@ -258,24 +321,104 @@ async fn search_html(
     let stage_ids = read_stages(&state, &viewer, session_stage(&session).await).await;
     // The one statement of what this viewer may be shown (B248): the count
     // and the page below are both built from it, so they agree by
-    // construction.
-    // A query that is too long searches nothing, so it builds no visibility.
-    // Execute search (not for a query that is too long)
-    let searched = if too_long {
-        Ok(crate::search::SearchResults {
+    // construction. A query that is too long searches nothing, so it builds
+    // no visibility and the page is the server's, with its message.
+    let visibility = if too_long {
+        None
+    } else {
+        Some(state.items().search_visibility(&viewer, &stage_ids).await)
+    };
+    // One engine per request (B284): decided once here, and only that
+    // engine's work is done below.
+    let forced_server = params.engine.as_deref() == Some("server");
+    let engine = match &visibility {
+        Some(visibility)
+            if !crate::cron::static_index_off(state.runtime().tenant_resolution)
+                && same_as_anonymous(visibility, params.engine.as_deref()) =>
+        {
+            let index_published = tokio::fs::metadata(
+                state
+                    .runtime()
+                    .pagefind_output_dir
+                    .join("pagefind-entry.json"),
+            )
+            .await
+            .is_ok_and(|m| m.is_file());
+            // Read only when an index is published, so a site with none pays
+            // nothing for it.
+            let anonymous = if index_published {
+                state.permissions().anonymous_permissions().await.ok()
+            } else {
+                None
+            };
+            let anonymous_may_search = anonymous
+                .as_ref()
+                .is_some_and(|p| p.contains(SEARCH_PERMISSION) && p.contains(ACCESS_CONTENT));
+            let same_permissions = anonymous.as_ref().is_some_and(|anon| {
+                !viewer.authenticated
+                    || (viewer.permissions.iter().all(|p| anon.contains(p))
+                        && anon.iter().all(|p| viewer.permissions.contains(p)))
+            });
+            choose_engine(
+                visibility,
+                params.engine.as_deref(),
+                index_published,
+                anonymous_may_search,
+                same_permissions,
+            )
+        }
+        _ => Engine::Server,
+    };
+    if engine == Engine::Pagefind {
+        // The browser searches: no query, no result pipeline, no form.
+        let mut context = Context::new();
+        context.insert("query", &query);
+        context.insert("engine", "pagefind");
+        context.insert("keep_engine_flag", &false);
+        super::helpers::inject_site_context(&state, &session, &mut context, "/search").await;
+        let site_name = context
+            .get("site_name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("Trovato")
+            .to_string();
+        let settings = crate::search::SearchSettings::load(state.db(), state.cache()).await;
+        let mut scolta = settings.scolta_config(&site_name);
+        // The AI switch (B409b), as the site context just read it: with search
+        // AI off the browser asks for no expansion, summary or follow up.
+        let search_ai = context
+            .get("ai_allowed")
+            .and_then(|allowed| allowed.get("search"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        if !search_ai {
+            scolta.scoring.ai_expand_query = false;
+            scolta.scoring.ai_summarize = false;
+            scolta.scoring.ai_max_followups = 0;
+        }
+        context.insert("scolta_config", &scolta);
+        return match state.theme().tera().render("search.html", &context) {
+            Ok(html) => Html(html).into_response(),
+            Err(e) => {
+                tracing::error!(error = ?e, "failed to render search template");
+                super::helpers::render_server_error("Search results could not be displayed.")
+            }
+        };
+    }
+    let searched = match (&visibility, engine) {
+        (Some(visibility), Engine::Server) => {
+            state
+                .search()
+                .search(&query, visibility, limit, offset)
+                .await
+        }
+        _ => Ok(crate::search::SearchResults {
             query: String::new(),
             results: Vec::new(),
             total: 0,
             offset,
             limit,
             no_terms: false,
-        })
-    } else {
-        let visibility = state.items().search_visibility(&viewer, &stage_ids).await;
-        state
-            .search()
-            .search(&query, &visibility, limit, offset)
-            .await
+        }),
     };
     let mut results = match searched {
         Ok(r) => r,
@@ -464,36 +607,9 @@ async fn search_html(
     // Inject site context for page layout (header, nav, footer)
     super::helpers::inject_site_context(&state, &session, &mut context, "/search").await;
 
-    // The browser's ranking and AI settings, from the one settings model (read
-    // through the cache). The site name comes from the context just injected
-    // rather than a second read.
-    let site_name = context
-        .get("site_name")
-        .and_then(|v| v.as_str())
-        .unwrap_or("Trovato")
-        .to_string();
-    let settings = crate::search::SearchSettings::load(state.db(), state.cache()).await;
-    let mut scolta = settings.scolta_config(&site_name);
-    // The AI switch (B409b), as the site context just read it: with search AI
-    // off the browser asks for no expansion, summary or follow up.
-    let search_ai = context
-        .get("ai_allowed")
-        .and_then(|allowed| allowed.get("search"))
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-    if !search_ai {
-        scolta.scoring.ai_expand_query = false;
-        scolta.scoring.ai_summarize = false;
-        scolta.scoring.ai_max_followups = 0;
-    }
-    context.insert("scolta_config", &scolta);
-    // In `host` tenancy mode there is no static index to load (hosted
-    // tenancy part 6): the page is the server's results, filtered to the
-    // request's blog, and the browser search is not started.
-    context.insert(
-        "static_index",
-        &!crate::cron::static_index_off(state.runtime().tenant_resolution),
-    );
+    context.insert("engine", "server");
+    // The pager keeps the flag when the request had it.
+    context.insert("keep_engine_flag", &forced_server);
 
     // Render template
     match state.theme().tera().render("search.html", &context) {
@@ -635,5 +751,55 @@ mod tests {
         assert!(!may_search(&anon));
         anon.permissions = vec![SEARCH_PERMISSION.to_string(), ACCESS_CONTENT.to_string()];
         assert!(may_search(&anon));
+    }
+}
+
+#[cfg(test)]
+mod engine_tests {
+    use super::*;
+    use crate::models::stage::LIVE_STAGE_ID;
+    use crate::search::SearchVisibility;
+    use uuid::Uuid;
+
+    fn visibility(admin: bool, stages: Vec<Uuid>, own: Option<Uuid>) -> SearchVisibility {
+        SearchVisibility {
+            admin_bypass: admin,
+            stage_ids: stages,
+            own_unpublished_author: own,
+            group: None,
+            site_rule: None,
+            plugins: None,
+        }
+    }
+
+    fn choose(v: &SearchVisibility, flag: Option<&str>, index: bool, anon: bool) -> Engine {
+        choose_engine(v, flag, index, anon, true)
+    }
+
+    #[test]
+    fn a_viewer_who_sees_what_anonymous_sees_gets_pagefind() {
+        let v = visibility(false, vec![LIVE_STAGE_ID], None);
+        assert_eq!(choose(&v, None, true, true), Engine::Pagefind);
+    }
+
+    #[test]
+    fn each_condition_alone_sends_the_request_to_the_server() {
+        let live = visibility(false, vec![LIVE_STAGE_ID], None);
+        assert_eq!(choose(&live, Some("server"), true, true), Engine::Server);
+        assert_eq!(choose(&live, None, false, true), Engine::Server);
+        assert_eq!(choose(&live, None, true, false), Engine::Server);
+        let admin = visibility(true, vec![LIVE_STAGE_ID], None);
+        assert_eq!(choose(&admin, None, true, true), Engine::Server);
+        let author = visibility(false, vec![LIVE_STAGE_ID], Some(Uuid::now_v7()));
+        assert_eq!(choose(&author, None, true, true), Engine::Server);
+        let staged = visibility(false, vec![Uuid::now_v7(), LIVE_STAGE_ID], None);
+        assert_eq!(choose(&staged, None, true, true), Engine::Server);
+        let no_stage = visibility(false, vec![], None);
+        assert_eq!(choose(&no_stage, None, true, true), Engine::Server);
+        // A signed in viewer whose permissions differ from anonymous's.
+        assert_eq!(
+            choose_engine(&live, None, true, true, false),
+            Engine::Server
+        );
     }
 }
