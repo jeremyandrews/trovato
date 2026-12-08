@@ -10,10 +10,12 @@
 //! - `editor`: signs in as the generated administrator, views
 //!   `/admin/content`, opens an item's edit form and saves it with a changed
 //!   title, all through the real forms pipeline (`_form_build_id`, the
-//!   single-use `_token`). A save counts as a success only when the response
-//!   proves the title changed (the redirect lands on `/admin/content` and
-//!   that page shows the new title); a bare `200` is never enough, because a
-//!   stale form answers one too (see `save` below).
+//!   single-use `_token`). Each virtual user claims an item of its own when
+//!   it starts, so no two users save the same row. A save counts as a
+//!   success only when the response proves it saved: the redirect left the
+//!   edit form and the page it landed on says the item with the new title
+//!   "has been updated". A bare `200` is never enough, because a validation
+//!   error answers one too (`trovato_loadtest::save_succeeded`).
 //!
 //! Every request carries a stable name for the metrics and both reports
 //! (`--report-file report.md`, `.json`, `.html`): `front`, `item`, `tag`,
@@ -36,11 +38,17 @@
 //! Goose's own latency numbers are time to first byte (its `client.execute()`
 //! returns once the response headers arrive, before the body is read), not
 //! full response time; `scripts/bench.sh`'s numbers, which time the whole
-//! body, are not directly comparable to these.
+//! body, are not directly comparable to these. Goose follows redirects the
+//! way a browser does, so `save` is the form post plus the item page it
+//! redirects to, up to that page's headers.
 
 use goose::goose::GooseResponse;
 use goose::prelude::*;
 use rand::Rng;
+use trovato_loadtest::{
+    edit_links, first_item_link, form_block, is_signed_in_page, save_succeeded, scrape_form_fields,
+    set_field,
+};
 
 /// A tag slug every generated site has (`trovato generate` writes
 /// `topic-1`..`topic-6`, `crates/kernel/src/generate.rs`).
@@ -85,6 +93,10 @@ struct AnonymousState {
 #[tokio::main]
 async fn main() -> Result<(), GooseError> {
     GooseAttack::initialize()?
+        // A load test here runs unattended and needs no telnet controller
+        // (the WebSocket one is already off by default), and two runs on one
+        // machine would otherwise collide on its fixed port.
+        .set_default(GooseDefault::NoTelnet, true)?
         .register_scenario(
             scenario!("anonymous")
                 .register_transaction(transaction!(resolve_item_link).set_on_start())
@@ -96,7 +108,7 @@ async fn main() -> Result<(), GooseError> {
         .register_scenario(scenario!("search").register_transaction(transaction!(search_page)))
         .register_scenario(
             scenario!("editor")
-                .register_transaction(transaction!(sign_in).set_on_start())
+                .register_transaction(transaction!(sign_in_and_claim).set_on_start())
                 .register_transaction(transaction!(browse_and_save)),
         )
         .execute()
@@ -114,31 +126,6 @@ async fn body_of(goose: GooseResponse) -> String {
         Ok(response) => response.text().await.unwrap_or_default(),
         Err(_) => String::new(),
     }
-}
-
-/// Every `href="..."` value in `html`, decoded (Tera's default autoescape
-/// entity-encodes `/` as `&#x2F;` in an attribute it did not mark `safe`, so
-/// a plain link's `href` needs the same unescape a form field's value does).
-fn hrefs(html: &str) -> Vec<String> {
-    let mut links = Vec::new();
-    let mut rest = html;
-    while let Some(start) = rest.find("href=\"") {
-        let value_start = start + "href=\"".len();
-        let Some(end) = rest[value_start..].find('"') else {
-            break;
-        };
-        links.push(unescape(&rest[value_start..value_start + end]));
-        rest = &rest[value_start + end..];
-    }
-    links
-}
-
-/// The first `/item/<id>` (or URL-alias) link in `html`: the newest item, as
-/// the front page links to it.
-fn first_item_link(html: &str) -> Option<String> {
-    hrefs(html)
-        .into_iter()
-        .find(|href| href.starts_with("/item/"))
 }
 
 async fn resolve_item_link(user: &mut GooseUser) -> TransactionResult {
@@ -191,150 +178,21 @@ async fn search_page(user: &mut GooseUser) -> TransactionResult {
     Ok(())
 }
 
-/// The value of `tag`'s first `attr="..."` attribute (`attr` wanted without
-/// its own quote or leading space, e.g. `"value"`, `"name"`).
-fn attr<'a>(tag: &'a str, attr: &str) -> Option<&'a str> {
-    let needle = format!(" {attr}=\"");
-    let start = tag.find(&needle)? + needle.len();
-    let end = tag[start..].find('"')?;
-    Some(&tag[start..start + end])
-}
-
-/// Tera's default autoescape (`tera::utils::escape_html`) turns `&`, `<`,
-/// `>`, `"`, `'` and `/` into `&amp;`, `&lt;`, `&gt;`, `&quot;`, `&#x27;` and
-/// `&#x2F;` in every attribute value and element body it writes that is not
-/// explicitly marked `safe` (`templates/form/form.html`'s form action is the
-/// one exception this tool relies on). Undoing exactly those six (`&amp;`
-/// last, so it cannot re-create an entity the others already resolved) reads
-/// a field's value, or a link's `href`, back the way a browser would.
-fn unescape(s: &str) -> String {
-    s.replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&#x27;", "'")
-        .replace("&#x2F;", "/")
-        .replace("&amp;", "&")
-}
-
-/// The `<form ...>...</form>` block whose `action` is `path`: the one form
-/// this page's edit (or sign-in) belongs to, isolated from any other form on
-/// the page (the site's logout button, a search box). Tera's admin form
-/// template leaves `action` to plain autoescape (so its slashes come back
-/// `&#x2F;`-encoded) while the public one explicitly keeps them literal
-/// (`escape_xml`, `templates/form/form.html`), so `action` is read through
-/// `unescape` either way rather than matched as a literal substring.
-fn form_block<'a>(html: &'a str, path: &str) -> &'a str {
-    let mut search_from = 0;
-    while let Some(rel_start) = html[search_from..].find("<form") {
-        let form_start = search_from + rel_start;
-        let Some(tag_end) = html[form_start..].find('>') else {
-            break;
-        };
-        let tag = &html[form_start..form_start + tag_end];
-        let content_start = form_start + tag_end + 1;
-        if attr(tag, "action").map(unescape).as_deref() == Some(path) {
-            let form_end = html[content_start..]
-                .find("</form>")
-                .map(|i| content_start + i + "</form>".len())
-                .unwrap_or_else(|| panic!("no </form> closing the form posting to {path:?}"));
-            return &html[form_start..form_end];
-        }
-        search_from = content_start;
-    }
-    panic!("no form posts to {path:?} on this page")
-}
-
-/// Every `(name, value)` a browser would post back for `block`, read the way
-/// it reads them: a checkbox or radio only when `checked`, a `<select>`'s
-/// `selected` option(s), a `<textarea>`'s text, every other `<input>` by its
-/// `value` (or empty, Tera's own rule for a field with nothing in it).
-/// Submit buttons, files and resets are never posted.
-fn scrape_form_fields(block: &str) -> Vec<(String, String)> {
-    let mut fields: Vec<(String, String)> = Vec::new();
-
-    let mut rest = block;
-    while let Some(start) = rest.find("<input") {
-        let Some(end) = rest[start..].find('>') else {
-            break;
-        };
-        let tag = &rest[start..start + end];
-        rest = &rest[start + end + 1..];
-        let kind = attr(tag, "type").unwrap_or("text");
-        if matches!(kind, "submit" | "button" | "image" | "reset" | "file") {
-            continue;
-        }
-        let Some(name) = attr(tag, "name") else {
-            continue;
-        };
-        if matches!(kind, "checkbox" | "radio") && !tag.contains(" checked") {
-            continue;
-        }
-        let value = attr(tag, "value").unwrap_or("");
-        fields.push((name.to_string(), unescape(value)));
-    }
-
-    let mut rest = block;
-    while let Some(start) = rest.find("<textarea") {
-        let Some(tag_end) = rest[start..].find('>') else {
-            break;
-        };
-        let tag = &rest[start..start + tag_end];
-        let content_start = start + tag_end + 1;
-        let Some(close) = rest[content_start..].find("</textarea>") else {
-            break;
-        };
-        if let Some(name) = attr(tag, "name") {
-            fields.push((
-                name.to_string(),
-                unescape(&rest[content_start..content_start + close]),
-            ));
-        }
-        rest = &rest[content_start + close + "</textarea>".len()..];
-    }
-
-    let mut rest = block;
-    while let Some(start) = rest.find("<select") {
-        let Some(tag_end) = rest[start..].find('>') else {
-            break;
-        };
-        let tag = &rest[start..start + tag_end];
-        let content_start = start + tag_end + 1;
-        let Some(close) = rest[content_start..].find("</select>") else {
-            break;
-        };
-        let content = &rest[content_start..content_start + close];
-        if let Some(name) = attr(tag, "name") {
-            let mut options = content;
-            while let Some(opt_start) = options.find("<option") {
-                let Some(opt_end) = options[opt_start..].find('>') else {
-                    break;
-                };
-                let option = &options[opt_start..opt_start + opt_end];
-                if option.contains(" selected")
-                    && let Some(value) = attr(option, "value")
-                {
-                    fields.push((name.to_string(), unescape(value)));
-                }
-                options = &options[opt_start + opt_end + 1..];
-            }
-        }
-        rest = &rest[content_start + close + "</select>".len()..];
-    }
-
-    fields
-}
-
-/// Replace every `name` entry in `fields` with one `value`, or add it.
-fn set_field(fields: &mut Vec<(String, String)>, name: &str, value: String) {
-    fields.retain(|(k, _)| k != name);
-    fields.push((name.to_string(), value));
+/// Read the form posting to `path` off `html`, or end the run: a page
+/// without its form means the site is not the one this tool was written for.
+fn fields_of_form(html: &str, path: &str) -> Vec<(String, String)> {
+    let Some(block) = form_block(html, path) else {
+        eprintln!("no form posting to {path} on its page; is this a generated Trovato site?");
+        std::process::exit(1);
+    };
+    scrape_form_fields(block)
 }
 
 async fn sign_in(user: &mut GooseUser) -> TransactionResult {
     let form_path = "/user/login";
-    let goose = user.get(form_path).await?;
+    let goose = user.get_named(form_path, "login_form").await?;
     let html = body_of(goose).await;
-    let mut fields = scrape_form_fields(form_block(&html, form_path));
+    let mut fields = fields_of_form(&html, form_path);
     set_field(&mut fields, "username", admin_user());
     set_field(&mut fields, "password", admin_password());
 
@@ -344,13 +202,14 @@ async fn sign_in(user: &mut GooseUser) -> TransactionResult {
     let goose_request = GooseRequest::builder()
         .method(GooseMethod::Post)
         .path(form_path)
+        .name("login")
         .set_request_builder(request_builder)
         .build();
     let goose = user.request(goose_request).await?;
     let body = body_of(goose).await;
-    if !body.contains("site_logout_form") {
+    if !is_signed_in_page(&body) {
         eprintln!(
-            "signing in as {:?} did not reach a signed-in page; is TROVATO_ADMIN_PASSWORD right \
+            "signing in as {:?} did not reach a signed in page; is TROVATO_ADMIN_PASSWORD right \
              for this site?",
             admin_user()
         );
@@ -359,44 +218,59 @@ async fn sign_in(user: &mut GooseUser) -> TransactionResult {
     Ok(())
 }
 
-/// Every `/admin/content/<id>/edit` link `html` lists.
-fn edit_links(html: &str) -> Vec<String> {
-    hrefs(html)
-        .into_iter()
-        .filter(|href| href.starts_with("/admin/content/") && href.ends_with("/edit"))
-        .collect()
+/// Every edit path a virtual user has claimed, across all of them.
+static CLAIMED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// The first of `links` nobody has claimed yet, now claimed by the caller.
+fn claim_first_unclaimed(claimed: &mut Vec<String>, links: &[String]) -> Option<String> {
+    let link = links.iter().find(|l| !claimed.contains(l))?.clone();
+    claimed.push(link.clone());
+    Some(link)
 }
 
-/// Whether a save of the edit form really happened: the response landed on
-/// the content list (not back on the edit form, which a stale
-/// `_form_build_id` or a rejected `_token` both answer at `200` too, the
-/// forms pipeline's own inline error or "This form has expired" page), and
-/// that list shows the title this save set. Neither alone is proof: the list
-/// page can be reached without this save (another one just landed there),
-/// and the title alone can appear on a re-displayed, unsaved edit form
-/// (`value="..."` echoes back whatever was posted). A bare success status is
-/// never checked here on its own, because both failure pages answer `200`.
-fn save_succeeded(landed_on_list: bool, body: &str, new_title: &str) -> bool {
-    landed_on_list && body.contains(new_title)
+/// Per-user state of the `editor` scenario: the one item this virtual user
+/// edits, claimed once in `on_start` so no two users ever save the same row.
+/// Two editors on one item would race each other: one opens the form, the
+/// other saves, and the first save then works against a changed item, so the
+/// scenario would measure its own collisions instead of the save path.
+#[derive(Clone)]
+struct EditorState {
+    edit_path: String,
+}
+
+/// Sign in, then claim an item of this user's own off the content list.
+async fn sign_in_and_claim(user: &mut GooseUser) -> TransactionResult {
+    sign_in(user).await?;
+    let goose = user.get_named("/admin/content", "admin_content").await?;
+    let list_html = body_of(goose).await;
+    let links = edit_links(&list_html);
+    let claimed = {
+        let mut claimed = CLAIMED.lock().unwrap_or_else(|p| p.into_inner());
+        claim_first_unclaimed(&mut claimed, &links)
+    };
+    let Some(edit_path) = claimed else {
+        eprintln!(
+            "/admin/content listed {} editable items, fewer than the editor users; \
+             generate a bigger site or run fewer users",
+            links.len()
+        );
+        std::process::exit(1);
+    };
+    user.set_session_data(EditorState { edit_path });
+    Ok(())
 }
 
 async fn browse_and_save(user: &mut GooseUser) -> TransactionResult {
     let goose = user.get_named("/admin/content", "admin_content").await?;
-    let list_html = body_of(goose).await;
-    let links = edit_links(&list_html);
-    if links.is_empty() {
-        eprintln!(
-            "/admin/content listed no editable item; generate a site with at least one post first"
-        );
-        std::process::exit(1);
-    }
-    // A stable item per virtual user, so concurrent editors save different
-    // rows instead of racing the same one.
-    let edit_path = links[user.weighted_users_index % links.len()].to_string();
+    body_of(goose).await;
+    let edit_path = user
+        .get_session_data::<EditorState>()
+        .map(|s| s.edit_path.clone())
+        .unwrap_or_default();
 
     let goose = user.get_named(&edit_path, "edit_form").await?;
     let form_html = body_of(goose).await;
-    let mut fields = scrape_form_fields(form_block(&form_html, &edit_path));
+    let mut fields = fields_of_form(&form_html, &edit_path);
 
     let title = format!(
         "TP6 load test save {}-{}",
@@ -416,21 +290,22 @@ async fn browse_and_save(user: &mut GooseUser) -> TransactionResult {
         .build();
     let mut goose = user.request(goose_request).await?;
 
-    // A save counts only when the response proves it: the redirect landed on
-    // the content list, and that page shows the new title. A stale
-    // `_form_build_id` answers its own page at 200 too (the forms pipeline's
-    // "This form has expired" error), so a bare 200 is never enough on its
-    // own; see `save_succeeded`, the module docs and
-    // docs/performance/PLAN.md's Method.
+    // A save counts only when the response proves it (`save_succeeded`):
+    // a validation error answers 200 with the posted title echoed back, so
+    // neither the status nor the title alone is proof.
     match goose.response {
         Ok(response) => {
-            let landed_on_list = response.url().path() == "/admin/content";
+            let status = response.status().as_u16();
+            let final_path = response.url().path().to_string();
             let body = response.text().await.unwrap_or_default();
-            if save_succeeded(landed_on_list, &body, &title) {
+            if save_succeeded(status, &final_path, &edit_path, &body, &title) {
                 user.set_success(&mut goose.request)?;
             } else {
                 return user.set_failure(
-                    "save did not redirect to the content list with the new title",
+                    &format!(
+                        "save of {title:?} answered {status} at {final_path} \
+                         without saying the item was updated"
+                    ),
                     &mut goose.request,
                     None,
                     Some(&body),
@@ -449,116 +324,24 @@ mod tests {
     use super::*;
 
     #[test]
-    fn finds_the_newest_item_link() {
-        let html = r#"<article><a href="/item/abc-123">Title</a></article>"#;
-        assert_eq!(first_item_link(html), Some("/item/abc-123".to_string()));
-        assert_eq!(first_item_link("<p>no items here</p>"), None);
-    }
-
-    #[test]
-    fn scrapes_text_hidden_and_unchecked_fields() {
-        let html = r#"<form id="f" action="/user/login" method="post">
-            <input type="hidden" name="_token" value="tok-1">
-            <input type="hidden" name="_form_build_id" value="build-1">
-            <input type="text" id="username" name="username" value="">
-            <input type="checkbox" name="remember_me" value="1">
-            <input type="submit" name="op" value="Sign in">
-        </form>"#;
-        let fields = scrape_form_fields(form_block(html, "/user/login"));
-        assert!(fields.contains(&("_token".to_string(), "tok-1".to_string())));
-        assert!(fields.contains(&("_form_build_id".to_string(), "build-1".to_string())));
-        assert!(fields.contains(&("username".to_string(), String::new())));
-        // Unchecked, so never posted, exactly like a browser.
-        assert!(!fields.iter().any(|(k, _)| k == "remember_me"));
-        // A submit button is never posted either.
-        assert!(!fields.iter().any(|(k, _)| k == "op"));
-    }
-
-    #[test]
-    fn scrapes_checked_boxes_selected_options_and_textareas() {
-        let html = r#"<form id="f" action="/admin/content/1/edit" method="post">
-            <input type="checkbox" id="status" name="status" value="1" checked>
-            <select name="field_mode"><option value="a">A</option><option value="b" selected>B</option></select>
-            <textarea name="field_body">Hello &amp; welcome</textarea>
-        </form>"#;
-        let fields = scrape_form_fields(form_block(html, "/admin/content/1/edit"));
-        assert!(fields.contains(&("status".to_string(), "1".to_string())));
-        assert!(fields.contains(&("field_mode".to_string(), "b".to_string())));
-        assert!(fields.contains(&("field_body".to_string(), "Hello & welcome".to_string())));
-    }
-
-    #[test]
-    fn isolates_the_named_form_from_others_on_the_page() {
-        let html = r#"<form id="logout" action="/user/logout" method="post">
-            <input type="hidden" name="_token" value="logout-token">
-            </form>
-            <form id="edit" action="/admin/content/42/edit" method="post">
-            <input type="hidden" name="_token" value="edit-token">
-            </form>"#;
-        let fields = scrape_form_fields(form_block(html, "/admin/content/42/edit"));
+    fn every_user_claims_a_different_item() {
+        let links: Vec<String> = ["/a", "/b", "/c"].map(String::from).to_vec();
+        let mut claimed = Vec::new();
         assert_eq!(
-            fields,
-            vec![("_token".to_string(), "edit-token".to_string())]
+            claim_first_unclaimed(&mut claimed, &links).as_deref(),
+            Some("/a")
         );
-    }
-
-    #[test]
-    fn lists_edit_links_from_the_content_page() {
-        let html = r#"<a href="/admin/content/11/edit">Edit</a>
-            <a href="/admin/content/11/revisions">Revisions</a>
-            <a href="/admin/content/22/edit">Edit</a>"#;
+        // The list reordered between two users' starts (a save moved /b up):
+        // the second user still gets an item nobody holds.
+        let reordered: Vec<String> = ["/a", "/c", "/b"].map(String::from).to_vec();
         assert_eq!(
-            edit_links(html),
-            vec!["/admin/content/11/edit", "/admin/content/22/edit"]
+            claim_first_unclaimed(&mut claimed, &reordered).as_deref(),
+            Some("/c")
         );
-    }
-
-    /// Tera's default autoescape entity-encodes `/` as `&#x2F;` in any `href`
-    /// it did not explicitly mark `safe` (confirmed live against the admin
-    /// content list and the front page while writing this tool), so a link
-    /// scraper that does not decode it finds nothing on a real page.
-    #[test]
-    fn finds_links_tera_has_entity_encoded() {
-        let html = r#"<a href="&#x2F;item&#x2F;0940c26c-1e81-ba17-9efb-bf47da95393e">Title</a>"#;
         assert_eq!(
-            first_item_link(html),
-            Some("/item/0940c26c-1e81-ba17-9efb-bf47da95393e".to_string())
+            claim_first_unclaimed(&mut claimed, &links).as_deref(),
+            Some("/b")
         );
-
-        let html = r#"<a href="&#x2F;admin&#x2F;content&#x2F;11&#x2F;edit">Edit</a>"#;
-        assert_eq!(edit_links(html), vec!["/admin/content/11/edit"]);
-    }
-
-    /// A stale `_form_build_id` (or a rejected `_token`) answers its own page
-    /// at `200`, echoing back whatever title was posted in a `value="..."`
-    /// field: a save check that accepted any `200`, or a bare title match
-    /// with no redirect check, would call this a successful save. It is not
-    /// one: the edit form never redirected anywhere.
-    #[test]
-    fn save_succeeded_rejects_a_stale_form_token_page() {
-        let title = "TP6 load test save 3-123456";
-        let stale_form_page = format!(
-            r#"<p>This form has expired. Reload the page and submit again.</p>
-               <input type="hidden" name="title" value="{title}">"#
-        );
-        assert!(
-            !save_succeeded(false, &stale_form_page, title),
-            "a 200 that echoes the title back on the same edit form is not a save"
-        );
-    }
-
-    #[test]
-    fn save_succeeded_requires_both_the_redirect_and_the_title() {
-        let title = "TP6 load test save 3-123456";
-        let list_with_old_titles = "<table><tr><td>Some other post</td></tr></table>";
-        let list_with_new_title = format!("<table><tr><td>{title}</td></tr></table>");
-
-        // Landed on the list, but it does not show this save's title (a
-        // concurrent save to the same row could have overwritten it first).
-        assert!(!save_succeeded(true, list_with_old_titles, title));
-        // Shows the title, but only because it never left the edit form.
-        assert!(!save_succeeded(false, &list_with_new_title, title));
-        // Both: a real save.
-        assert!(save_succeeded(true, &list_with_new_title, title));
+        assert_eq!(claim_first_unclaimed(&mut claimed, &links), None);
     }
 }

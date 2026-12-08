@@ -1,176 +1,199 @@
 # Measuring a performance fix: before and after
 
 Every performance fix in `docs/performance/PLAN.md`'s First fixes ships with
-before and after numbers from the same host, the same database, the same
-pod, for the scenario the fix targets (the Guardrails rule). This page is the
-exact command line for that: two builds, one database, warm and cold runs of
+before and after numbers for the scenario it targets, taken on one machine
+against one database (the Guardrails rule). This page is the exact set of
+commands for that: two builds, one database, warm and cold runs of
 `scripts/bench.sh`, and the Goose scenarios at fixed users and run time, in
-an order that also shows how much the numbers drift with nothing changed.
+the order before, after, before, so the reader also sees how much the
+numbers move with nothing changed.
 
 ## One time setup
 
+Two checkouts side by side: `after` is the fix's branch, `before` is the
+commit it starts from. Each builds into its own target directory, so one
+build can never overwrite the other's binary, and each server runs from its
+own checkout, so it renders its own templates.
+
 ```sh
-rustup target add wasm32-wasip1
-cargo build --release -p trovato-kernel
+cd after                                   # the fix's branch
+git worktree add ../before "$(git merge-base origin/main HEAD)"
+for dir in . ../before; do
+  (cd "$dir" &&
+   CARGO_TARGET_DIR="$PWD/target" cargo build --release -p trovato-kernel &&
+   CARGO_TARGET_DIR="$PWD/target" ./scripts/ci-build-plugins.sh)
+done
+BEFORE="$(cd ../before && pwd)"
+AFTER="$(pwd)"
+```
 
-# The plugins a bench run needs (the same two every fixture site uses,
-# docs/performance-tests.md): built the way CI builds them
-# (scripts/ci-build-plugins.sh), copied where PLUGINS_DIR points.
-cargo build -p trovato_blog -p trovato_search --target wasm32-wasip1 --release
-mkdir -p plugins/trovato_blog plugins/trovato_search
-cp target/wasm32-wasip1/release/trovato_blog.wasm plugins/trovato_blog/
-cp target/wasm32-wasip1/release/trovato_search.wasm plugins/trovato_search/
+`scripts/ci-build-plugins.sh` builds the plugins (the blog and search ones
+among them) the way CI does and copies each into `plugins/`, where the
+server's default `PLUGINS_DIR` finds it.
 
-# One database per scale point, kept: a second generate against the same
-# site is a no-op, any other non-empty database is refused.
+One database and one Redis for both builds, kept between runs. Every command
+below reads these two variables, the server's and the tools' alike:
+
+```sh
+export DATABASE_URL=postgres://localhost/bench_10k
+export REDIS_URL=redis://127.0.0.1:6379     # a Redis only this site uses
 createdb bench_10k
-DATABASE_URL=postgres://localhost/bench_10k \
-  target/release/trovato generate --items 10000 --seed 1 --admin-password bench-password-1
+"$AFTER/target/release/trovato" generate --items 10000 --seed 1 \
+  --admin-password bench-password-1
 ```
 
-## The before build
+`--cold` deletes every Redis key but the cache generations and the sessions
+(a cold request as [the performance tests](../performance-tests.md#keeping-the-counts-deterministic)
+define it), so
+`REDIS_URL` must name a Redis that holds nothing but this site.
 
-From the merge base of the fix's branch (the commit the fix changes, before
-its own changes land):
+## Start the server
+
+The build being measured, from its own checkout. Every rate limit bucket a
+run would hit is raised (`login` and `forms` for the signed in pages and the
+saves), and `SERVER_TIMING=all` adds the per request breakdown to every
+response's `Server-Timing` header:
 
 ```sh
-git worktree add /tmp/before <merge-base-sha>
-(cd /tmp/before && cargo build --release -p trovato-kernel)
+serve() {   # serve "$BEFORE" or serve "$AFTER"
+  (cd "$1" &&
+   TROVATO_RATE_LIMIT_PAGE=100000000 TROVATO_RATE_LIMIT_STATIC=100000000 \
+   TROVATO_RATE_LIMIT_SEARCH=100000000 TROVATO_RATE_LIMIT_LOGIN=100000000 \
+   TROVATO_RATE_LIMIT_FORMS=100000000 TROVATO_RATE_LIMIT_API=100000000 \
+   SERVER_TIMING=all PORT=3000 \
+   exec target/release/trovato serve)
+}
 ```
 
-## Start the server, both builds the same way
+Start it in its own terminal (or in the background) and stop it before
+starting the other build.
 
-Raise every rate-limit bucket a bench run would otherwise hit, turn on the
-full `Server-Timing` breakdown, and point at the kept database. `page`,
-`static` and `search` bound the read scenarios; the `editor` Goose scenario
-and `--login` also need `login` (default 5 a minute, which a handful of
-virtual users signing in at once already exceeds) and `forms` (default 30 a
-minute, which `POST /admin/content/{id}/edit` falls under) raised too, or
-the run measures the rate limiter instead of the save path:
+## One round: every scenario against the running build
 
-```sh
-TROVATO_RATE_LIMIT_PAGE=100000000 TROVATO_RATE_LIMIT_STATIC=100000000 \
-TROVATO_RATE_LIMIT_SEARCH=100000000 TROVATO_RATE_LIMIT_LOGIN=100000000 \
-TROVATO_RATE_LIMIT_FORMS=100000000 TROVATO_RATE_LIMIT_API=100000000 \
-SERVER_TIMING=all \
-DATABASE_URL=postgres://localhost/bench_10k PLUGINS_DIR=./plugins \
-  <build>/target/release/trovato serve
-```
-
-`<build>` is `/tmp/before` for the before run and the repository checkout for
-the after run.
-
-## Warm and cold, scripts/bench.sh
-
-Run **before, after, before** in that order: three runs of the same
-unchanged scenario show how much the numbers move with nothing to measure,
-so a gap between the two "before" runs is read as noise, not the fix's own
-effect.
+`<ID>` is the fix's own name, `<label>` one of `before-1`, `after`,
+`before-2`, and `<build>` the checkout of the build that is running
+(`$BEFORE` or `$AFTER`). The tools always come from the `after` checkout;
+only the server and the cache clear change with the build.
 
 ```sh
-# Warm: steady state, 2000 requests, 3 runs.
-scripts/bench.sh --pages "front item feed category" --runs 3 --requests 2000 \
-  --label before-1 --out benchmarks/results/<ID>/warm-before-1.json
-scripts/bench.sh --pages "front item feed category" --runs 3 --requests 2000 \
-  --label after --out benchmarks/results/<ID>/warm-after.json
-scripts/bench.sh --pages "front item feed category" --runs 3 --requests 2000 \
-  --label before-2 --out benchmarks/results/<ID>/warm-before-2.json
+measure() {   # measure <label> <build>
+  label=$1 build=$2 out=benchmarks/results/<ID>
+  mkdir -p "$out"
 
-# The editor page needs a signed-in session.
-scripts/bench.sh --pages admin --login gen_admin:bench-password-1 --runs 3 \
-  --label before-1 --out benchmarks/results/<ID>/admin-before-1.json
-scripts/bench.sh --pages admin --login gen_admin:bench-password-1 --runs 3 \
-  --label after --out benchmarks/results/<ID>/admin-after.json
-scripts/bench.sh --pages admin --login gen_admin:bench-password-1 --runs 3 \
-  --label before-2 --out benchmarks/results/<ID>/admin-before-2.json
+  # Warm, anonymous: steady state, 200 untimed then 2000 timed requests
+  # from 8 workers, 3 runs.
+  scripts/bench.sh --pages "front item feed category" --runs 3 \
+    --label "$label" --out "$out/warm-$label.json"
 
-# Cold: one request at a time, a full cache clear and settle wait before
-# each, 200 requests.
-scripts/bench.sh --pages "item front category admin" --cold \
-  --login gen_admin:bench-password-1 --runs 3 \
-  --label before-1 --out benchmarks/results/<ID>/cold-before-1.json
-scripts/bench.sh --pages "item front category admin" --cold \
-  --login gen_admin:bench-password-1 --runs 3 \
-  --label after --out benchmarks/results/<ID>/cold-after.json
-scripts/bench.sh --pages "item front category admin" --cold \
-  --login gen_admin:bench-password-1 --runs 3 \
-  --label before-2 --out benchmarks/results/<ID>/cold-before-2.json
-```
+  # Warm, signed in: the editor's content list as the administrator
+  # (performance_counts.toml's admin_content.admin rows).
+  scripts/bench.sh --pages admin --login gen_admin:bench-password-1 --runs 3 \
+    --label "$label" --out "$out/warm-admin-$label.json"
 
-`--cold` also needs `target/release/trovato` on the path its
-`--clear-command` default names (`target/release/trovato cache clear`); pass
-`--clear-command "/tmp/before/target/release/trovato cache clear"` when
-measuring the before build from a worktree, so the clear binary matches the
-server it is clearing, not whichever `target/release/trovato` the shell
-finds first.
+  # Cold, anonymous: one request at a time, each after a full clear by the
+  # running build's own binary and a settle wait (about 2 s a request).
+  scripts/bench.sh --pages "item front category" --cold --runs 1 \
+    --clear-command "$build/target/release/trovato cache clear" \
+    --label "$label" --out "$out/cold-$label.json"
 
-## The Goose scenarios, fixed users and run time
+  # Cold, signed in.
+  scripts/bench.sh --pages admin --cold --runs 1 \
+    --login gen_admin:bench-password-1 \
+    --clear-command "$build/target/release/trovato cache clear" \
+    --label "$label" --out "$out/cold-admin-$label.json"
 
-Also before, after, before:
-
-```sh
-for label in before-1 after before-2; do
-  cargo run --release -p trovato-loadtest -- --host http://127.0.0.1:3000 \
-    --scenarios anonymous --users 8 --run-time 2m \
-    --report-file benchmarks/results/<ID>/anonymous-8-$label.md \
-    --report-file benchmarks/results/<ID>/anonymous-8-$label.json
-
-  cargo run --release -p trovato-loadtest -- --host http://127.0.0.1:3000 \
-    --scenarios anonymous --users 100 --run-time 2m \
-    --report-file benchmarks/results/<ID>/anonymous-100-$label.md \
-    --report-file benchmarks/results/<ID>/anonymous-100-$label.json
-
+  # Goose: fixed users and run time.
+  for users in 8 100; do
+    cargo run --release -p trovato-loadtest -- --host http://127.0.0.1:3000 \
+      --scenarios anonymous --users "$users" --increase-rate "$users" \
+      --run-time 120s \
+      --report-file "$out/anonymous-$users-$label.md" \
+      --report-file "$out/anonymous-$users-$label.json"
+  done
   TROVATO_ADMIN_PASSWORD=bench-password-1 \
     cargo run --release -p trovato-loadtest -- --host http://127.0.0.1:3000 \
-    --scenarios editor --users 8 --run-time 2m \
-    --report-file benchmarks/results/<ID>/editor-8-$label.md \
-    --report-file benchmarks/results/<ID>/editor-8-$label.json
-done
+      --scenarios editor --users 8 --increase-rate 8 --run-time 120s \
+      --report-file "$out/editor-8-$label.md" \
+      --report-file "$out/editor-8-$label.json"
+}
 ```
 
-Each run reports success and failure counts and p50/p95/p99 per named
-request (`front`, `item`, `tag`, `feed`, `search`, `admin_content`,
-`edit_form`, `save`); `save`'s own success rate is the item-save target's
-proof, not just its latency, since a rejected form answers `200` too.
+`--login` signs every page of its run in, which is why the anonymous and the
+signed in pages are separate runs: an item page measured with the
+administrator's cookie is a different page from the one a visitor gets.
+
+## The order: before, after, before
+
+```sh
+serve "$BEFORE" &   # wait for http://127.0.0.1:3000/health/live
+measure before-1 "$BEFORE"
+kill %1
+serve "$AFTER" &
+measure after "$AFTER"
+kill %1
+serve "$BEFORE" &
+measure before-2 "$BEFORE"
+kill %1
+```
+
+Two runs of one unchanged build always differ a little; the gap between
+`before-1` and `before-2` is that noise, and a change smaller than it is not
+the fix's effect.
+
+The `editor` scenario's saves change titles in the database, which every
+later round then reads. That is the same for each round, so the comparison
+holds, but generate a new database before the next fix's rounds.
+
+## What each report says
+
+`scripts/bench.sh` prints, and writes with `--out`, the median and p99 per
+page over the runs, every run's figures, the error count and whether the run
+was cold. `--compare` compares with `benchmarks/baseline.json` instead,
+which this page never writes.
+
+Goose reports, per named request (`front`, `item`, `tag`, `feed`, `search`,
+`admin_content`, `edit_form`, `save`), how many succeeded and failed, the
+rate and the latency percentiles, in Markdown and JSON. A `save` counts only
+when the page it lands on says the item with the new title has been
+updated, so its failure count is part of the item save target, not only its
+latency. Goose times each request to its response headers; `scripts/bench.sh`
+times the whole body, so the two are not compared with each other.
+
+Any error in a run means its timing cannot be trusted until the error is
+explained.
 
 ## Record
 
-Under `benchmarks/results/<ID>/` (`<ID>` the fix's own name, as the `TP6`
-run's own reports sit under `benchmarks/results/TP6/`): every JSON and
-Markdown report above, `system-info.txt` from the host both builds ran on:
+Under `benchmarks/results/<ID>/`: every report above, a `system-info.txt`
+from the machine both builds ran on, and a short `RESULTS.md`: one table of
+median and p99 per page or scenario for `before-1`, `after` and `before-2`,
+with the error counts.
 
 ```sh
-lscpu > benchmarks/results/<ID>/system-info.txt
-nproc >> benchmarks/results/<ID>/system-info.txt
-free -h >> benchmarks/results/<ID>/system-info.txt
-uname -a >> benchmarks/results/<ID>/system-info.txt
-rustc --version >> benchmarks/results/<ID>/system-info.txt
-cargo --version >> benchmarks/results/<ID>/system-info.txt
-postgres --version >> benchmarks/results/<ID>/system-info.txt
+{ uname -a
+  sysctl -n machdep.cpu.brand_string hw.ncpu hw.memsize 2>/dev/null ||
+    { lscpu; free -h; }
+  rustc --version; cargo --version
+  psql "$DATABASE_URL" -Atc 'select version()'
+  git -C "$BEFORE" rev-parse HEAD; git -C "$AFTER" rev-parse HEAD
+} > benchmarks/results/<ID>/system-info.txt
 ```
 
-and a short `RESULTS.md`: one table of median and p99 per page or scenario,
-before (both runs, so the reader sees the drift), after, and the change; the
-error count per page or scenario, since a non-zero one means the timing
-cannot be trusted until it is explained (BL-164's feed failures are the
-known case).
+`benchmarks/results/TP6/` is the first such folder: the runs that proved
+these tools, one build only, not a baseline.
 
-## Why this order, and these pieces
+## Next phases
 
-- **Before, after, before**, never just before and after: two numbers always
-  differ a little, and without a second before run there is no way to tell a
-  real regression or win from the pod's own noise.
-- **The same database both builds.** `trovato generate` is deterministic for
-  the same arguments, but two different databases (even with the same
-  arguments) are two different sets of random identifiers, timings and query
-  plans PostgreSQL chose; the fix's own effect must be the only thing that
-  changed.
-- **`--out` and `--report-file` are repeatable** (`bench`'s `--out`, Goose's
-  own `--report-file`), so one run writes both the fix's own numbered report
-  and, when asked, `benchmarks/baseline.json` at the same time; this page
-  never asks for `benchmarks/baseline.json` itself, which stays whatever a
-  standing baseline run last wrote (`docs/performance/PLAN.md`'s Baseline
-  run section).
-- **Cold and warm are separate runs**, not one run reading both: a cold
-  request's own clear and settle wait would otherwise land inside a warm
-  run's timed window.
+This is the first step of load testing as a regular check, not the last:
+
+- **Wider scenarios.** More page kinds (a gather with filters, comments,
+  the API), other roles than the administrator, uploads, and the 1 million
+  and 10 million item scale points `PLAN.md` names.
+- **Load runs in CI.** A scheduled job on a fixed runner that runs these
+  scenarios and compares with the last accepted run, with the reports as
+  artifacts. The stable request names and the JSON reports are what such a
+  job reads.
+- **Why a request was slow.** The kernel's request telemetry (tracing
+  target `trovato::telemetry`) joined to the slow requests of a run, so a
+  slow result arrives with its queries, cache misses and plugin calls
+  instead of only a number.

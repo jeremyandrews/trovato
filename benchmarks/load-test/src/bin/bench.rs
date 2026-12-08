@@ -57,6 +57,7 @@ use std::time::{Duration, Instant};
 use clap::Parser;
 use reqwest::cookie::{CookieStore, Jar};
 use serde::{Deserialize, Serialize};
+use trovato_loadtest::{field, form_block, is_signed_in_page, resp, scrape_form_fields, set_field};
 
 /// The settle wait after a cache clear: four polls of
 /// `crates/kernel/src/cache/generation.rs`'s `POLL_INTERVAL` (250 ms), the
@@ -161,6 +162,10 @@ struct Report {
     label: String,
     requests: usize,
     concurrency: usize,
+    /// Whether every timed request was a cold one. Defaults to `false` when
+    /// reading a report written before cold mode existed (the checked in
+    /// `benchmarks/baseline.json` is one), which were all warm.
+    #[serde(default)]
     cold: bool,
     pages: BTreeMap<String, Page>,
 }
@@ -187,23 +192,15 @@ fn median(values: &[f64]) -> f64 {
     }
 }
 
-/// The value of the first `name="<marker>" value="` attribute in `html`: how
-/// the forms pipeline's hidden fields (`templates/form/form.html`,
-/// `templates/admin/form/form.html`) are scraped, the same way a browser
-/// would read them before posting the form back.
-fn scrape_value<'a>(html: &'a str, marker: &str) -> Option<&'a str> {
-    let needle = format!("name=\"{marker}\" value=\"");
-    let start = html.find(&needle)? + needle.len();
-    let end = html[start..].find('"')?;
-    Some(&html[start..start + end])
-}
-
-/// Sign in through the real login form (GET it, read `_form_build_id` and
-/// the CSRF `_token`, POST username and password), confirm the response is a
-/// signed-in page, and return the session cookie's value so a cold clear can
-/// keep it. Fails loudly (`expect`/`assert`) rather than silently measuring
-/// as an anonymous visitor.
-async fn login(client: &reqwest::Client, jar: &Jar, base_url: &str, login: &str) -> String {
+/// Sign in through the real login form (GET it, read its fields, the
+/// `_form_build_id` and the single use `_token` among them, POST them back
+/// with username and password, follow the redirect) and
+/// confirm the response is a signed in page carrying a session cookie.
+/// `client` follows redirects and shares its cookie jar `jar` with the
+/// client that measures, so every timed request after carries the session.
+/// Fails loudly (`expect`/`assert`) rather than silently measuring as an
+/// anonymous visitor.
+async fn login(client: &reqwest::Client, jar: &Jar, base_url: &str, login: &str) {
     let (name, password) = login
         .split_once(':')
         .unwrap_or_else(|| panic!("--login wants NAME:PASSWORD, got {login:?}"));
@@ -216,32 +213,28 @@ async fn login(client: &reqwest::Client, jar: &Jar, base_url: &str, login: &str)
         .text()
         .await
         .expect("read the login form");
-    let form_build_id = scrape_value(&form_html, "_form_build_id")
-        .expect("no _form_build_id on the login form")
-        .to_string();
-    let token = scrape_value(&form_html, "_token")
-        .expect("no _token on the login form")
-        .to_string();
+    let mut fields = scrape_form_fields(
+        form_block(&form_html, "/user/login").expect("no form posts to /user/login"),
+    );
+    assert!(
+        field(&fields, "_form_build_id").is_some() && field(&fields, "_token").is_some(),
+        "the login form carries no _form_build_id or _token"
+    );
+    set_field(&mut fields, "username", name.to_string());
+    set_field(&mut fields, "password", password.to_string());
 
-    let params = [
-        ("username", name),
-        ("password", password),
-        ("_token", token.as_str()),
-        ("_form_build_id", form_build_id.as_str()),
-        ("op", "Sign in"),
-    ];
     let response = client
         .post(&form_url)
-        .form(&params)
+        .form(&fields)
         .send()
         .await
         .expect("POST the login form");
     let status = response.status();
-    let body = response.text().await.expect("read the signed-in page");
+    let body = response.text().await.expect("read the signed in page");
     assert!(
-        status.is_success() && body.contains("site_logout_form"),
-        "signing in as {name:?} did not reach a signed-in page (status {status}); \
-         the response did not carry the logged-in navigation's logout form:\n{body}"
+        status.is_success() && is_signed_in_page(&body),
+        "signing in as {name:?} did not reach a signed in page (status {status}); \
+         the response did not carry the signed in navigation's logout form:\n{body}"
     );
 
     let url = reqwest::Url::parse(base_url).expect("--base-url is not a URL");
@@ -251,36 +244,37 @@ async fn login(client: &reqwest::Client, jar: &Jar, base_url: &str, login: &str)
         .to_str()
         .expect("the session cookie is not valid text")
         .to_string();
-    cookie_header
-        .split(';')
-        .find_map(|kv| kv.trim().strip_prefix("id="))
-        .unwrap_or_else(|| {
-            panic!("no `id` session cookie after signing in (got {cookie_header:?})")
-        })
-        .to_string()
+    assert!(
+        cookie_header
+            .split(';')
+            .any(|kv| kv.trim().starts_with("id=")),
+        "no `id` session cookie after signing in (got {cookie_header:?})"
+    );
 }
 
-/// Every Redis key `--cold` lists, one per line, from `redis-cli --scan`.
-fn redis_keys(redis_url: &str) -> Vec<String> {
-    let output = Command::new("redis-cli")
-        .args(["-u", redis_url, "--scan"])
-        .output()
-        .unwrap_or_else(|e| panic!("list Redis keys at {redis_url}: {e}"));
-    assert!(
-        output.status.success(),
-        "redis-cli --scan against {redis_url} failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    String::from_utf8_lossy(&output.stdout)
-        .lines()
-        .map(str::to_string)
-        .collect()
+/// Whether `--cold`'s Redis wipe keeps `key`: the cache generation counters
+/// (`cache:gen`, which the clear itself just bumped), every user's session
+/// index (`user_sessions:<id>`) and every session record. A tower-sessions
+/// record is keyed by its bare session id, which is 16 bytes in URL-safe
+/// base64 without padding, so 22 characters of `A-Za-z0-9-_` and nothing
+/// else; the kernel's own Redis keys all carry a `prefix:`. Keeping every
+/// session, not just this tool's own, means a cold run never signs out
+/// anyone else using the same Redis.
+fn keep_redis_key(key: &str) -> bool {
+    key == "cache:gen"
+        || key.starts_with("user_sessions:")
+        || (key.len() == 22
+            && key
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'))
 }
+
+/// Keys deleted per `DEL` command.
+const DEL_BATCH: usize = 500;
 
 /// A full cache clear, cold and settled: run `--clear-command`, then empty
-/// every Redis key but the generation counters, the session index and
-/// `keep_session` (the caller's own session, if signed in), then wait
-/// `SETTLE` so every server has read the new generation counters.
+/// every Redis key [`keep_redis_key`] does not keep, then wait `SETTLE` so
+/// every server has read the new generation counters.
 ///
 /// # Why a direct Redis wipe
 ///
@@ -291,22 +285,22 @@ fn redis_keys(redis_url: &str) -> Vec<String> {
 /// values addressed by their own keys rather than a generation (the stage
 /// cache, the AI assistant cache, a plugin tap's request-scoped state), so
 /// after `cache clear` alone those can still answer from Redis on a request
-/// this tool calls cold. `crates/kernel/tests/common/perf.rs`'s `make_cold`
-/// faces the same gap and closes it the same way: delete every Redis key
-/// except `cache:gen`, `user_sessions:*` and the session itself. This
+/// this tool calls cold. `crates/kernel-test-common/src/perf.rs`'s
+/// `make_cold` faces the same gap and closes it the same way: delete every
+/// Redis key except `cache:gen`, `user_sessions:*` and the sessions. This
 /// function does exactly that, so a `--cold` run here is cold the same way
 /// the performance tests' cold visits are.
 ///
 /// This also empties whatever else is in that Redis, queued background jobs
-/// included (`crate::cron::queue`'s own keys are not on the keep list): fine
-/// against a generated benchmark site with nothing queued, but `--cold`
-/// should never run against a live site's Redis.
+/// and rate limit counters included: fine against a generated benchmark
+/// site with nothing queued, but `--cold` should never run against a live
+/// site's Redis.
 ///
 /// `redis_url` is `None` only in this tool's own test of the clear-command
 /// invocation and timing behavior, which has no real Redis to wipe; the CLI
 /// always resolves one (`--redis-url`, `REDIS_URL`, or the kernel's own
 /// default) and passes it.
-async fn clear_cold(clear_command: &str, redis_url: Option<&str>, keep_session: Option<&str>) {
+async fn clear_cold(clear_command: &str, redis_url: Option<&str>) {
     let mut parts = clear_command.split_whitespace();
     let program = parts
         .next()
@@ -321,22 +315,20 @@ async fn clear_cold(clear_command: &str, redis_url: Option<&str>, keep_session: 
     );
 
     if let Some(redis_url) = redis_url {
-        for key in redis_keys(redis_url) {
-            if key == "cache:gen"
-                || key.starts_with("user_sessions:")
-                || Some(key.as_str()) == keep_session
-            {
-                continue;
-            }
-            let output = Command::new("redis-cli")
-                .args(["-u", redis_url, "DEL", &key])
-                .output()
-                .unwrap_or_else(|e| panic!("delete Redis key {key} at {redis_url}: {e}"));
-            assert!(
-                output.status.success(),
-                "redis-cli DEL {key} failed: {}",
-                String::from_utf8_lossy(&output.stderr)
-            );
+        let mut redis = resp::Conn::connect(redis_url)
+            .unwrap_or_else(|e| panic!("connect to Redis at {redis_url}: {e}"));
+        let doomed: Vec<String> = redis
+            .keys()
+            .unwrap_or_else(|e| panic!("list Redis keys at {redis_url}: {e}"))
+            .into_iter()
+            .filter(|key| !keep_redis_key(key))
+            .collect();
+        for batch in doomed.chunks(DEL_BATCH) {
+            let mut del = vec!["DEL"];
+            del.extend(batch.iter().map(String::as_str));
+            redis
+                .command(&del)
+                .unwrap_or_else(|e| panic!("delete Redis keys at {redis_url}: {e}"));
         }
     }
 
@@ -345,6 +337,21 @@ async fn clear_cold(clear_command: &str, redis_url: Option<&str>, keep_session: 
     // waits inside `trovato cache clear`, so a custom `--clear-command`
     // cannot race the next timed request.
     tokio::time::sleep(SETTLE).await;
+}
+
+/// One timed GET: the latency in milliseconds when the page answered `2xx`
+/// and its whole body was read, `None` otherwise. The client follows no
+/// redirect, so a signed in page whose session was lost (answered with a
+/// redirect to the login form) is an error, never a fast success.
+async fn timed_get(client: &reqwest::Client, url: &str) -> Option<f64> {
+    let started = Instant::now();
+    let response = client.get(url).send().await.ok()?;
+    if !response.status().is_success() {
+        return None;
+    }
+    // The body is part of the page.
+    response.bytes().await.ok()?;
+    Some(started.elapsed().as_secs_f64() * 1000.0)
 }
 
 /// `count` requests to `url` from `concurrency` workers, the signed-in
@@ -363,19 +370,9 @@ async fn hammer(
         workers.spawn(async move {
             let (mut times, mut errors) = (Vec::new(), 0usize);
             while next.fetch_add(1, Ordering::Relaxed) < count {
-                let started = Instant::now();
-                let ok = match client.get(&url).send().await {
-                    Ok(response) => {
-                        let ok = response.status().is_success();
-                        // The body is part of the page.
-                        ok && response.bytes().await.is_ok()
-                    }
-                    Err(_) => false,
-                };
-                if ok {
-                    times.push(started.elapsed().as_secs_f64() * 1000.0);
-                } else {
-                    errors += 1;
+                match timed_get(&client, &url).await {
+                    Some(ms) => times.push(ms),
+                    None => errors += 1,
                 }
             }
             (times, errors)
@@ -391,33 +388,23 @@ async fn hammer(
     (times, errors)
 }
 
-/// One cold request to `url`: clear, settle, then time only the request
-/// itself, never the clear or the wait. `client`'s cookie jar sends the
-/// signed-in session's cookie (if any) automatically; `keep_session` is the
-/// same session's raw value, kept out of the Redis wipe.
+/// `count` cold requests to `url`, one at a time: before each, clear and
+/// settle, then time only the request itself, never the clear or the wait.
+/// `client`'s cookie jar sends the signed in session's cookie (if any),
+/// which the clear keeps.
 async fn hammer_cold(
     client: &reqwest::Client,
     url: &str,
-    keep_session: Option<&str>,
     count: usize,
     clear_command: &str,
     redis_url: Option<&str>,
 ) -> (Vec<f64>, usize) {
     let (mut times, mut errors) = (Vec::with_capacity(count), 0);
     for _ in 0..count {
-        clear_cold(clear_command, redis_url, keep_session).await;
-        let started = Instant::now();
-        let ok = match client.get(url).send().await {
-            Ok(response) => {
-                let ok = response.status().is_success();
-                ok && response.bytes().await.is_ok()
-            }
-            Err(_) => false,
-        };
-        if ok {
-            times.push(started.elapsed().as_secs_f64() * 1000.0);
-        } else {
-            errors += 1;
+        clear_cold(clear_command, redis_url).await;
+        match timed_get(client, url).await {
+            Some(ms) => times.push(ms),
+            None => errors += 1,
         }
     }
     times.sort_by(f64::total_cmp);
@@ -447,6 +434,15 @@ async fn main() {
         WARM_REQUESTS
     });
     let concurrency = if args.cold { 1 } else { args.concurrency };
+    if let Some(b) = &baseline
+        && b.cold != args.cold
+    {
+        eprintln!(
+            "warning: the baseline is a {} run and this one is {}; the comparison mixes cold and warm",
+            if b.cold { "cold" } else { "warm" },
+            if args.cold { "cold" } else { "warm" }
+        );
+    }
     if args.cold {
         eprintln!(
             "--cold: concurrency forced to 1, no warmup, {requests} requests per page per run"
@@ -465,18 +461,25 @@ async fn main() {
         .unwrap_or_else(|| "redis://127.0.0.1:6379".to_string());
 
     let jar = Arc::new(Jar::default());
+    // Timed requests follow no redirect: see `timed_get`.
     let client = reqwest::Client::builder()
         .cookie_provider(jar.clone())
+        .redirect(reqwest::redirect::Policy::none())
         .pool_max_idle_per_host(concurrency.max(1))
         .timeout(Duration::from_secs(60))
         .build()
         .expect("HTTP client");
 
-    let session_cookie = if let Some(login_arg) = &args.login {
-        Some(login(&client, &jar, &args.base_url, login_arg).await)
-    } else {
-        None
-    };
+    if let Some(login_arg) = &args.login {
+        // Signing in is a form post answered by a redirect, so it has its
+        // own client that follows one, sharing the measuring client's jar.
+        let login_client = reqwest::Client::builder()
+            .cookie_provider(jar.clone())
+            .timeout(Duration::from_secs(60))
+            .build()
+            .expect("HTTP client");
+        login(&login_client, &jar, &args.base_url, login_arg).await;
+    }
 
     let pages: Vec<(String, String)> = args
         .pages
@@ -485,7 +488,7 @@ async fn main() {
             let (name, path) = p
                 .split_once('=')
                 .unwrap_or_else(|| panic!("--page wants name=path, got {p:?}"));
-            if name == "admin" && session_cookie.is_none() {
+            if name == "admin" && args.login.is_none() {
                 panic!("--page admin=... needs --login NAME:PASSWORD: it is a signed-in page");
             }
             (name.to_string(), path.to_string())
@@ -507,7 +510,6 @@ async fn main() {
                 hammer_cold(
                     &client,
                     &url,
-                    session_cookie.as_deref(),
                     requests,
                     &args.clear_command,
                     Some(&redis_url),
@@ -605,13 +607,44 @@ mod tests {
         assert_eq!(median(&[4.0, 1.0, 2.0, 3.0]), 2.5);
     }
 
+    /// The cold wipe keeps the generation counters, every user's session
+    /// index and every session record (a tower-sessions id: 22 characters
+    /// of URL-safe base64), so no one using the same Redis is signed out,
+    /// and deletes every cache key.
     #[test]
-    fn scrapes_hidden_form_fields() {
-        let html = r#"<input type="hidden" name="_token" value="abc123">
-            <input type="hidden" name="_form_build_id" value="form-xyz">"#;
-        assert_eq!(scrape_value(html, "_token"), Some("abc123"));
-        assert_eq!(scrape_value(html, "_form_build_id"), Some("form-xyz"));
-        assert_eq!(scrape_value(html, "_missing"), None);
+    fn the_cold_wipe_keeps_every_session_and_nothing_cached() {
+        for kept in [
+            "cache:gen",
+            "user_sessions:0194f3a1-7c2e-7d4b-9a1e-3f6c2b8d9e10",
+            "bHvPEdFRovNvFT7KhI4bqQ",
+            "A-_0aZ9zA-_0aZ9zA-_0aZ",
+        ] {
+            assert!(keep_redis_key(kept), "{kept} must survive a cold clear");
+        }
+        for wiped in [
+            "stage:live:item:a591c6c4-50e5-480f-1005-e982d8a76703",
+            "search:settings",
+            "rate_limit:page:127.0.0.1",
+            "bHvPEdFRovNvFT7KhI4bq",
+            "bHvPEdFRovNvFT7KhI4bqQQ",
+            "bHvPEdFRovNvFT7K:I4bqQ",
+        ] {
+            assert!(!keep_redis_key(wiped), "{wiped} must be wiped");
+        }
+    }
+
+    /// A report written before cold mode existed (the checked in
+    /// `benchmarks/baseline.json` is one) still reads, as a warm run, so
+    /// `scripts/bench.sh --compare` works against it.
+    #[test]
+    fn a_report_from_before_cold_mode_reads_as_warm() {
+        let text = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../baseline.json"),
+        );
+        assert!(text.is_ok(), "read benchmarks/baseline.json");
+        let report: Result<Report, _> = serde_json::from_str(&text.unwrap_or_default());
+        assert!(report.is_ok(), "parse benchmarks/baseline.json: {report:?}");
+        assert!(report.is_ok_and(|r| !r.cold && !r.pages.is_empty()));
     }
 
     /// A minimal HTTP/1.1 server answering every request `200 OK` with an
@@ -655,7 +688,7 @@ mod tests {
         let clear_command = format!("sh {} {}", script.display(), counter.display());
 
         let client = reqwest::Client::new();
-        let (times, errors) = hammer_cold(&client, &url, None, 3, &clear_command, None).await;
+        let (times, errors) = hammer_cold(&client, &url, 3, &clear_command, None).await;
 
         let calls = std::fs::read_to_string(&counter).unwrap_or_default();
         assert_eq!(

@@ -2,8 +2,8 @@
 # Timing benchmark of a running Trovato server: median and p99 per page.
 #
 #   scripts/bench.sh [--base-url URL] [--runs N] [--requests N] [--pages "front item ..."]
-#                    [--cold] [--login NAME:PASSWORD] [--save | --compare | --out FILE]
-#                    [--label TEXT]
+#                    [--cold [--clear-command CMD]] [--login NAME:PASSWORD]
+#                    [--save | --compare] [--out FILE] [--label TEXT]
 #
 # Measures pages of a site made by `trovato generate` (the default seed):
 # `front` (the front page), `item` (the newest post with its comments), `feed`,
@@ -14,13 +14,22 @@
 # --requests timed requests from 8 workers, --runs times over; the result is
 # the median over the runs.
 #
-#   --cold              measure the first request after every cache is
+#   --cold               measure the first request after every cache is
 #                        emptied instead: no warm-up, one request at a time,
 #                        --requests defaults to 200 instead of 2000. See
 #                        "a cold request" in docs/performance-tests.md.
+#                        The clear also deletes every Redis key but the
+#                        cache generations and the sessions: run it only
+#                        against a benchmark site's Redis (REDIS_URL).
+#   --clear-command CMD  what --cold runs to clear every server's caches;
+#                        default "$CARGO_TARGET_DIR/release/trovato cache
+#                        clear" (target/ when CARGO_TARGET_DIR is unset).
+#                        Name the binary of the build being measured.
 #   --login NAME:PASS    sign in once through the real login form and send
 #                        the session's cookie with every request; required
-#                        for --pages admin (a signed-in page).
+#                        for --pages admin (a signed in page). Every page in
+#                        the run is then measured signed in, so measure
+#                        anonymous pages in a run of their own.
 #   --save               write the result to benchmarks/baseline.json
 #   --compare            show the change against benchmarks/baseline.json
 #   --out FILE           write the result to FILE (with --save or --compare
@@ -50,6 +59,7 @@ mode=""
 out=""
 pages="front item feed category"
 cold=""
+clear_command="${CARGO_TARGET_DIR:-target}/release/trovato cache clear"
 login=""
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -59,6 +69,7 @@ while [ $# -gt 0 ]; do
     --label) label="$2"; shift 2 ;;
     --pages) pages="$2"; shift 2 ;;
     --cold) cold=1; shift ;;
+    --clear-command) clear_command="$2"; shift 2 ;;
     --login) login="$2"; shift 2 ;;
     --save) mode=save; shift ;;
     --compare) mode=compare; shift ;;
@@ -69,7 +80,7 @@ while [ $# -gt 0 ]; do
 done
 
 if [[ " $pages " == *" admin "* ]] && [ -z "$login" ]; then
-  echo "--pages admin needs --login NAME:PASSWORD: /admin/content is a signed-in page" >&2
+  echo "--pages admin needs --login NAME:PASSWORD: /admin/content is a signed in page" >&2
   exit 2
 fi
 
@@ -89,7 +100,7 @@ fi
 baseline=benchmarks/baseline.json
 args=(--base-url "$base_url" --label "$label" --runs "$runs")
 [ -n "$requests" ] && args+=(--requests "$requests")
-[ -n "$cold" ] && args+=(--cold)
+[ -n "$cold" ] && args+=(--cold --clear-command "$clear_command")
 [ -n "$login" ] && args+=(--login "$login")
 for page in $pages; do
   case "$page" in
