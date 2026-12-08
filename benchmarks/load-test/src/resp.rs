@@ -43,7 +43,29 @@ fn invalid(message: String) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message)
 }
 
-/// Parse `redis://[[user]:password@]host[:port][/db]`.
+/// `%XX` escapes decoded, as a URL's user and password may carry them.
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && let Some(hex) = s.get(i + 1..i + 3)
+            && let Ok(byte) = u8::from_str_radix(hex, 16)
+        {
+            out.push(byte);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Parse `redis://[user[:password]@]host[:port][/db][?query]`. The host may
+/// be a bracketed IPv6 address; the query (client options such as
+/// `protocol=resp3`) is ignored.
 ///
 /// # Errors
 ///
@@ -55,6 +77,7 @@ pub fn parse_url(url: &str) -> io::Result<Target> {
             "{url:?}: only plain redis:// URLs are supported (no TLS, no Unix socket)"
         ))
     })?;
+    let rest = rest.split_once('?').map_or(rest, |(before, _)| before);
     let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
     let (userinfo, hostport) = match authority.rsplit_once('@') {
         Some((userinfo, hostport)) => (Some(userinfo), hostport),
@@ -64,10 +87,11 @@ pub fn parse_url(url: &str) -> io::Result<Target> {
         None => (None, None),
         Some(info) => match info.split_once(':') {
             Some((user, password)) => (
-                (!user.is_empty()).then(|| user.to_string()),
-                Some(password.to_string()),
+                (!user.is_empty()).then(|| percent_decode(user)),
+                Some(percent_decode(password)),
             ),
-            None => (None, Some(info.to_string())),
+            // A user with no password: nothing to AUTH with.
+            None => (Some(percent_decode(info)), None),
         },
     };
     let hostport = if hostport.is_empty() {
@@ -75,13 +99,12 @@ pub fn parse_url(url: &str) -> io::Result<Target> {
     } else {
         hostport
     };
-    let addr = if hostport
-        .rsplit_once(':')
-        .is_some_and(|(_, p)| !p.is_empty())
-    {
-        hostport.to_string()
-    } else {
-        format!("{}:6379", hostport.trim_end_matches(':'))
+    // The port is whatever follows the last `:` after the host, which for
+    // a bracketed IPv6 address means after its closing `]`.
+    let host_end = hostport.rfind(']').map_or(0, |i| i + 1);
+    let addr = match hostport[host_end..].rsplit_once(':') {
+        Some((_, port)) if !port.is_empty() => hostport.to_string(),
+        _ => format!("{}:6379", hostport.trim_end_matches(':')),
     };
     let db = path.trim_matches('/');
     let db = if db.is_empty() {
@@ -163,6 +186,8 @@ impl Conn {
         writer.set_read_timeout(Some(Duration::from_secs(30)))?;
         let reader = BufReader::new(writer.try_clone()?);
         let mut conn = Self { reader, writer };
+        // A user without a password is not authenticated: Redis's AUTH
+        // takes a password, with or without a user.
         if let Some(password) = &target.password {
             match &target.user {
                 Some(user) => conn.command(&["AUTH", user, password])?,
@@ -260,6 +285,32 @@ mod tests {
                 .ok()
                 .map(|t| t.user),
             Some(Some("bench".to_string()))
+        );
+        assert_eq!(
+            parse_url("redis://bench@redis")
+                .ok()
+                .map(|t| (t.user, t.password)),
+            Some((Some("bench".to_string()), None))
+        );
+        assert_eq!(
+            parse_url("redis://:p%40ss%3Aword@redis")
+                .ok()
+                .map(|t| t.password),
+            Some(Some("p@ss:word".to_string()))
+        );
+        assert_eq!(
+            parse_url("redis://redis:6380/1?protocol=resp3")
+                .ok()
+                .map(|t| (t.addr, t.db)),
+            Some(("redis:6380".to_string(), 1))
+        );
+        assert_eq!(
+            parse_url("redis://[::1]").ok().map(|t| t.addr),
+            Some("[::1]:6379".to_string())
+        );
+        assert_eq!(
+            parse_url("redis://[::1]:6380").ok().map(|t| t.addr),
+            Some("[::1]:6380".to_string())
         );
         assert!(parse_url("rediss://redis:6380").is_err());
         assert!(parse_url("redis://redis/x").is_err());

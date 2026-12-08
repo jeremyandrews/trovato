@@ -167,6 +167,10 @@ struct Report {
     /// `benchmarks/baseline.json` is one), which were all warm.
     #[serde(default)]
     cold: bool,
+    /// Whether every request carried a signed in session (`--login`).
+    /// Defaults to `false` for the same reports, which were all anonymous.
+    #[serde(default)]
+    signed_in: bool,
     pages: BTreeMap<String, Page>,
 }
 
@@ -296,11 +300,14 @@ const DEL_BATCH: usize = 500;
 /// site with nothing queued, but `--cold` should never run against a live
 /// site's Redis.
 ///
+/// `signed_in` says this run holds a session, which then must be in that
+/// Redis (see the check below).
+///
 /// `redis_url` is `None` only in this tool's own test of the clear-command
 /// invocation and timing behavior, which has no real Redis to wipe; the CLI
 /// always resolves one (`--redis-url`, `REDIS_URL`, or the kernel's own
 /// default) and passes it.
-async fn clear_cold(clear_command: &str, redis_url: Option<&str>) {
+async fn clear_cold(clear_command: &str, redis_url: Option<&str>, signed_in: bool) {
     let mut parts = clear_command.split_whitespace();
     let program = parts
         .next()
@@ -317,12 +324,19 @@ async fn clear_cold(clear_command: &str, redis_url: Option<&str>) {
     if let Some(redis_url) = redis_url {
         let mut redis = resp::Conn::connect(redis_url)
             .unwrap_or_else(|e| panic!("connect to Redis at {redis_url}: {e}"));
-        let doomed: Vec<String> = redis
+        let (kept, doomed): (Vec<String>, Vec<String>) = redis
             .keys()
             .unwrap_or_else(|e| panic!("list Redis keys at {redis_url}: {e}"))
             .into_iter()
-            .filter(|key| !keep_redis_key(key))
-            .collect();
+            .partition(|key| keep_redis_key(key));
+        // Signed in, this tool's own session record is in the server's
+        // Redis. Not finding any session at all means `REDIS_URL` names a
+        // Redis the server does not use, where clearing makes nothing cold.
+        assert!(
+            !signed_in || kept.iter().any(|key| !key.contains(':')),
+            "no session record in the Redis at {redis_url}, though this run is signed in: \
+             is it the server's Redis? Set REDIS_URL (or --redis-url) to the one the server uses"
+        );
         for batch in doomed.chunks(DEL_BATCH) {
             let mut del = vec!["DEL"];
             del.extend(batch.iter().map(String::as_str));
@@ -398,10 +412,11 @@ async fn hammer_cold(
     count: usize,
     clear_command: &str,
     redis_url: Option<&str>,
+    signed_in: bool,
 ) -> (Vec<f64>, usize) {
     let (mut times, mut errors) = (Vec::with_capacity(count), 0);
     for _ in 0..count {
-        clear_cold(clear_command, redis_url).await;
+        clear_cold(clear_command, redis_url, signed_in).await;
         match timed_get(client, url).await {
             Some(ms) => times.push(ms),
             None => errors += 1,
@@ -434,14 +449,27 @@ async fn main() {
         WARM_REQUESTS
     });
     let concurrency = if args.cold { 1 } else { args.concurrency };
-    if let Some(b) = &baseline
-        && b.cold != args.cold
-    {
-        eprintln!(
-            "warning: the baseline is a {} run and this one is {}; the comparison mixes cold and warm",
-            if b.cold { "cold" } else { "warm" },
-            if args.cold { "cold" } else { "warm" }
-        );
+    assert!(
+        args.runs >= 1 && requests >= 1,
+        "--runs and --requests must be at least 1"
+    );
+    let signed_in = args.login.is_some();
+    if let Some(b) = &baseline {
+        let kind = |cold: bool, signed_in: bool| {
+            format!(
+                "{} {}",
+                if cold { "cold" } else { "warm" },
+                if signed_in { "signed in" } else { "anonymous" }
+            )
+        };
+        if (b.cold, b.signed_in) != (args.cold, signed_in) {
+            eprintln!(
+                "warning: the baseline is a {} run and this one is {}; \
+                 the comparison is not like for like",
+                kind(b.cold, b.signed_in),
+                kind(args.cold, signed_in)
+            );
+        }
     }
     if args.cold {
         eprintln!(
@@ -500,6 +528,7 @@ async fn main() {
         requests,
         concurrency,
         cold: args.cold,
+        signed_in,
         pages: BTreeMap::new(),
     };
     for (name, path) in &pages {
@@ -513,6 +542,7 @@ async fn main() {
                     requests,
                     &args.clear_command,
                     Some(&redis_url),
+                    signed_in,
                 )
                 .await
             } else {
@@ -585,11 +615,40 @@ async fn main() {
             page.median_ms, page.p99_ms
         );
     }
+    // A run with no successful request has no figures (its median is NaN,
+    // which JSON writes as null and cannot read back), so such a report is
+    // never written: a baseline it replaced would break every later
+    // `--compare`.
+    let empty: Vec<&str> = report
+        .pages
+        .iter()
+        .filter(|(_, page)| page.runs.iter().any(|r| r.median_ms.is_nan()))
+        .map(|(name, _)| name.as_str())
+        .collect();
+    if !empty.is_empty() {
+        eprintln!(
+            "no request succeeded in a run of {}: no report written",
+            empty.join(", ")
+        );
+        std::process::exit(1);
+    }
     if !args.out.is_empty() {
         let json = serde_json::to_string_pretty(&report).expect("serialize");
         for out in &args.out {
             std::fs::write(out, &json).unwrap_or_else(|e| panic!("write {}: {e}", out.display()));
         }
+    }
+    // The report keeps the error counts, but a run with errors is not one
+    // to trust as it stands: say so in the exit status too.
+    let errors: usize = report
+        .pages
+        .values()
+        .flat_map(|page| &page.runs)
+        .map(|r| r.errors)
+        .sum();
+    if errors > 0 {
+        eprintln!("{errors} requests failed; the timings above leave them out");
+        std::process::exit(1);
     }
 }
 
@@ -644,7 +703,7 @@ mod tests {
         assert!(text.is_ok(), "read benchmarks/baseline.json");
         let report: Result<Report, _> = serde_json::from_str(&text.unwrap_or_default());
         assert!(report.is_ok(), "parse benchmarks/baseline.json: {report:?}");
-        assert!(report.is_ok_and(|r| !r.cold && !r.pages.is_empty()));
+        assert!(report.is_ok_and(|r| !r.cold && !r.signed_in && !r.pages.is_empty()));
     }
 
     /// A minimal HTTP/1.1 server answering every request `200 OK` with an
@@ -688,7 +747,7 @@ mod tests {
         let clear_command = format!("sh {} {}", script.display(), counter.display());
 
         let client = reqwest::Client::new();
-        let (times, errors) = hammer_cold(&client, &url, 3, &clear_command, None).await;
+        let (times, errors) = hammer_cold(&client, &url, 3, &clear_command, None, false).await;
 
         let calls = std::fs::read_to_string(&counter).unwrap_or_default();
         assert_eq!(

@@ -35,6 +35,11 @@
 //! `TROVATO_ADMIN_PASSWORD` (no silent default beyond the one documented in
 //! `docs/performance/MEASURING.md` for a site this repo generated itself).
 //!
+//! Start the server with its rate limits raised, the `login` and `forms`
+//! buckets too for `editor` (`docs/performance/MEASURING.md` lists them):
+//! otherwise the defaults answer `429` within seconds, and the run measures
+//! the rate limiter instead of the pages and the saves.
+//!
 //! Goose's own latency numbers are time to first byte (its `client.execute()`
 //! returns once the response headers arrive, before the body is read), not
 //! full response time; `scripts/bench.sh`'s numbers, which time the whole
@@ -109,7 +114,8 @@ async fn main() -> Result<(), GooseError> {
         .register_scenario(
             scenario!("editor")
                 .register_transaction(transaction!(sign_in_and_claim).set_on_start())
-                .register_transaction(transaction!(browse_and_save)),
+                .register_transaction(transaction!(browse_and_save))
+                .register_transaction(transaction!(release_claim).set_on_stop()),
         )
         .execute()
         .await?;
@@ -257,6 +263,16 @@ async fn sign_in_and_claim(user: &mut GooseUser) -> TransactionResult {
         std::process::exit(1);
     };
     user.set_session_data(EditorState { edit_path });
+    Ok(())
+}
+
+/// Give this user's item back when it stops, so a test plan that ramps
+/// users down and up again does not run out of unclaimed items.
+async fn release_claim(user: &mut GooseUser) -> TransactionResult {
+    if let Some(state) = user.get_session_data::<EditorState>() {
+        let mut claimed = CLAIMED.lock().unwrap_or_else(|p| p.into_inner());
+        claimed.retain(|path| *path != state.edit_path);
+    }
     Ok(())
 }
 
