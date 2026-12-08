@@ -14,6 +14,11 @@ hanging. Each answer is flushed
 at once, so a caller may write a case and read its answer in turn.
 
 `trovato_spec --schema` prints `Trovato.Schema.schema` instead.
+
+`trovato_spec --echo` decodes each line as `AccessFacts` and writes back
+`toJson` of the decoded facts, without running the decision. The echo
+differential test compares that answer with serde's output, which ties the
+Lean encoder, and so the proven round trip, to serde's shape.
 -/
 
 open Lean (Json toJson fromJson?)
