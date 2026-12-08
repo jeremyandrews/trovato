@@ -416,14 +416,17 @@ pub async fn cmd_plugin_install(pool: &PgPool, plugins_dirs: &[PathBuf], name: &
                 wasm_dest.display()
             )
         })?;
-        println!("Installed WASM: {}", wasm_dest.display());
-    } else {
-        println!(
-            "Warning: WASM not found at '{}'. Build it first with:\n  \
-             cargo build --target wasm32-wasip1 -p {name} --release",
-            wasm_src.display()
-        );
     }
+    println!(
+        "{}",
+        wasm_message(
+            name,
+            wasm_src.exists(),
+            wasm_dest.exists(),
+            &wasm_src,
+            &wasm_dest
+        )
+    );
 
     // Run any pending migrations (safe to call whether or not already installed;
     // idempotent via ON CONFLICT DO NOTHING in the migration tracker).
@@ -452,9 +455,13 @@ pub async fn cmd_plugin_install(pool: &PgPool, plugins_dirs: &[PathBuf], name: &
     } else {
         // Ensure the plugin is enabled (it may have been disabled or auto-inserted
         // with default_enabled=false). Always update version to match current build.
+        let was_disabled = status::get_all_statuses(pool)
+            .await?
+            .iter()
+            .any(|s| s.name == name && s.status == status::STATUS_DISABLED);
         status::set_status(pool, name, status::STATUS_ENABLED).await?;
         status::install_plugin(pool, name, &info.version).await?;
-        println!("Plugin '{}' v{} re-enabled.", name, info.version);
+        println!("{}", enable_message(name, &info.version, was_disabled));
     }
     Ok(())
 }
@@ -580,4 +587,86 @@ fn describe_search_path(dirs: &[PathBuf]) -> String {
         .map(|d| d.display().to_string())
         .collect::<Vec<_>>()
         .join(", ")
+}
+
+/// What `plugin install` says about the plugin's WASM file.
+fn wasm_message(name: &str, built: bool, installed: bool, src: &Path, dest: &Path) -> String {
+    if built {
+        format!("Installed WASM: {}", dest.display())
+    } else if installed {
+        format!("Using the installed WASM: {}", dest.display())
+    } else {
+        format!(
+            "Warning: WASM not found at '{}'. Build it first with:\n  \
+             cargo build --target wasm32-wasip1 -p {name} --release",
+            src.display()
+        )
+    }
+}
+
+/// What `plugin install` says once an installed plugin is enabled.
+fn enable_message(name: &str, version: &str, was_disabled: bool) -> String {
+    if was_disabled {
+        format!("Plugin '{name}' v{version} re-enabled.")
+    } else {
+        format!("Plugin '{name}' v{version} is installed and enabled.")
+    }
+}
+
+#[cfg(test)]
+mod message_tests {
+    use super::*;
+
+    #[test]
+    fn built_wasm_is_reported_as_installed() {
+        let m = wasm_message(
+            "p",
+            true,
+            true,
+            Path::new("/s/p.wasm"),
+            Path::new("/d/p.wasm"),
+        );
+        assert_eq!(m, "Installed WASM: /d/p.wasm");
+    }
+
+    #[test]
+    fn installed_wasm_without_build_output_is_used_without_a_warning() {
+        let m = wasm_message(
+            "p",
+            false,
+            true,
+            Path::new("/s/p.wasm"),
+            Path::new("/d/p.wasm"),
+        );
+        assert_eq!(m, "Using the installed WASM: /d/p.wasm");
+    }
+
+    #[test]
+    fn missing_wasm_warns_with_the_build_command() {
+        let m = wasm_message(
+            "p",
+            false,
+            false,
+            Path::new("/s/p.wasm"),
+            Path::new("/d/p.wasm"),
+        );
+        assert!(m.starts_with("Warning: WASM not found at '/s/p.wasm'"));
+        assert!(m.contains("cargo build --target wasm32-wasip1 -p p --release"));
+    }
+
+    #[test]
+    fn enabled_plugin_is_not_said_to_be_re_enabled() {
+        assert_eq!(
+            enable_message("p", "1.0", false),
+            "Plugin 'p' v1.0 is installed and enabled."
+        );
+    }
+
+    #[test]
+    fn disabled_plugin_is_said_to_be_re_enabled() {
+        assert_eq!(
+            enable_message("p", "1.0", true),
+            "Plugin 'p' v1.0 re-enabled."
+        );
+    }
 }

@@ -866,6 +866,43 @@ pub(crate) fn split_search_path_value(
     }
 }
 
+/// Log one WARN for each directory the server will write that it cannot
+/// create or write to, naming the setting to change. Never fails: search and
+/// uploads report the same problem when they run.
+pub fn warn_unwritable_dirs(config: &Config) {
+    let pagefind = &config.runtime.pagefind_output_dir;
+    // The index is built in a directory beside the output directory.
+    let build_parent = pagefind
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map_or_else(|| PathBuf::from("."), PathBuf::from);
+    let mut dirs = vec![(pagefind.clone(), "PAGEFIND_OUTPUT_DIR")];
+    dirs.push((
+        build_parent,
+        "PAGEFIND_OUTPUT_DIR (the build directory beside it)",
+    ));
+    if matches!(config.file_storage, crate::file::StorageConfig::Local) {
+        dirs.push((config.uploads_dir.clone(), "UPLOADS_DIR"));
+    }
+    for (dir, setting) in dirs {
+        if let Err(e) = dir_is_writable(&dir) {
+            tracing::warn!(
+                path = %dir.display(),
+                error = %e,
+                "{setting} is not writable; set it, or DATA_DIR, to a writable directory"
+            );
+        }
+    }
+}
+
+/// Create `dir` if missing, then prove a file can be written in it.
+fn dir_is_writable(dir: &std::path::Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    let probe = dir.join(format!(".trovato-write-check-{}", std::process::id()));
+    std::fs::write(&probe, b"")?;
+    std::fs::remove_file(&probe)
+}
+
 impl Config {
     /// Load configuration from environment variables.
     ///
@@ -920,8 +957,12 @@ impl Config {
         let templates_dirs = settings.search_path("TEMPLATES_DIR", "./templates");
         let themes_dirs = settings.search_path("THEMES_DIR", "./themes");
         let static_dirs = settings.search_path("STATIC_DIR", "./static");
+        // `DATA_DIR` moves both writable defaults under one directory; an
+        // explicit `UPLOADS_DIR` or `PAGEFIND_OUTPUT_DIR` still wins.
+        let data_dir = get("DATA_DIR").map(PathBuf::from);
         let pagefind_output_dir = get("PAGEFIND_OUTPUT_DIR")
             .map(PathBuf::from)
+            .or_else(|| data_dir.as_ref().map(|d| d.join("pagefind")))
             .unwrap_or_else(|| {
                 static_dirs
                     .first()
@@ -932,6 +973,7 @@ impl Config {
 
         let uploads_dir = get("UPLOADS_DIR")
             .map(PathBuf::from)
+            .or_else(|| data_dir.as_ref().map(|d| d.join("uploads")))
             .unwrap_or_else(|| PathBuf::from("./uploads"));
 
         let files_url = get("FILES_URL").unwrap_or_else(|| "/files".to_string());
@@ -1462,6 +1504,50 @@ mod config_tests {
             err.contains("CLIENT_IP_STORAGE") && err.contains("hashed"),
             "{err}"
         );
+    }
+
+    /// `DATA_DIR` unset leaves both writable defaults where they have always
+    /// been.
+    #[test]
+    fn data_dir_unset_keeps_the_defaults() {
+        let config = with_db(&[]);
+        assert_eq!(config.uploads_dir, PathBuf::from("./uploads"));
+        assert_eq!(
+            config.runtime.pagefind_output_dir,
+            PathBuf::from("./static/pagefind")
+        );
+    }
+
+    /// `DATA_DIR` set moves uploads and the search index under it.
+    #[test]
+    fn data_dir_moves_uploads_and_the_search_index() {
+        let config = with_db(&[("DATA_DIR", "/data")]);
+        assert_eq!(config.uploads_dir, PathBuf::from("/data/uploads"));
+        assert_eq!(
+            config.runtime.pagefind_output_dir,
+            PathBuf::from("/data/pagefind")
+        );
+    }
+
+    /// An explicit `UPLOADS_DIR` or `PAGEFIND_OUTPUT_DIR` wins over `DATA_DIR`.
+    #[test]
+    fn explicit_dirs_win_over_data_dir() {
+        let config = with_db(&[
+            ("DATA_DIR", "/data"),
+            ("UPLOADS_DIR", "/up"),
+            ("PAGEFIND_OUTPUT_DIR", "/pf"),
+        ]);
+        assert_eq!(config.uploads_dir, PathBuf::from("/up"));
+        assert_eq!(config.runtime.pagefind_output_dir, PathBuf::from("/pf"));
+    }
+
+    /// A directory that cannot be created is reported, not fatal.
+    #[test]
+    fn unwritable_dir_is_an_error_not_a_panic() {
+        assert!(dir_is_writable(std::path::Path::new("/proc/trovato-no")).is_err());
+        let tmp = std::env::temp_dir().join(format!("trovato-dd-{}", std::process::id()));
+        assert!(dir_is_writable(&tmp.join("a/b")).is_ok());
+        std::fs::remove_dir_all(&tmp).expect("cleanup");
     }
 
     /// `PAGEFIND_OUTPUT_DIR` moves the index, say onto a volume every server

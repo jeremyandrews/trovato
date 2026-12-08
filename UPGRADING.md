@@ -2525,3 +2525,12 @@ The plugin creates its identity link table when enabled. Each provider starts
 disabled and email linking requires an explicit trust setting. Client secrets
 are resolved from the server environment. Set `COOKIE_SAME_SITE=lax` for the
 return from the provider. See [External login](docs/external-login.md).
+
+## `DATA_DIR`
+
+**Who this affects:** only a site that sets the new `DATA_DIR`. Nothing moves
+without it: with `DATA_DIR` unset, uploads and the search index stay where
+they are today. A site that sets it must move its existing `uploads` and
+`static/pagefind` directories under `$DATA_DIR` first (as `uploads` and
+`pagefind`), or set `UPLOADS_DIR` and `PAGEFIND_OUTPUT_DIR` to the old places.
+See [read only root](docs/deployment/read-only-root.md).
