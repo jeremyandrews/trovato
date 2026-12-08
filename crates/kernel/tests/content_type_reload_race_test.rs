@@ -237,10 +237,12 @@ fn external_changes_arrive_and_client_listings_survive_a_delayed_reload() {
         assert!(rules.types().await.unwrap().get("elsewhere").is_none());
         sqlx::query("INSERT INTO group_type (machine_name, label, created, changed) VALUES ('elsewhere', 'Elsewhere', 0, 0)")
             .execute(&app.db).await.unwrap();
-        sqlx::query("INSERT INTO item_type (type, label) VALUES ('elsewhere', 'Elsewhere')")
-            .execute(&app.db)
-            .await
-            .unwrap();
+        sqlx::query(
+            "INSERT INTO item_type (type, label, plugin) VALUES ('elsewhere', 'Elsewhere', 'core')",
+        )
+        .execute(&app.db)
+        .await
+        .unwrap();
         assert!(wait_for(registry, |r| has(r, "elsewhere")).await);
         assert!(registry.get("elsewhere").is_some());
         tokio::time::timeout(INTERVAL + Duration::from_millis(400), async {
