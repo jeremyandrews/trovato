@@ -1249,16 +1249,18 @@ fn upload_limits_fieldset(text: &AdminText, values: &MediaValues, ceiling: u64) 
         .child(
             "upload_limits_help",
             FormElement::markup(format!(
-                r#"<p class="description">{}</p><p class="description"><strong>{}</strong> {}. {}</p>"#,
+                r#"<p class="description">{}</p><p class="description"><strong>{}</strong> {}</p>"#,
                 text.html(
                     "The largest file a person can upload. The most specific rule wins: a role's limit (the largest one among a person's roles) replaces the site wide limit, then the limit of the file's type caps it, and the server's ceiling caps everything. Leave a field empty for no limit of its own. Write a size such as 25 MiB; KiB, MiB and GiB are understood.",
                     &[]
                 ),
                 text.html("Server ceiling (read only):", &[]),
-                ceiling_text,
                 text.html(
-                    "Set by the environment variable {variable} when the server starts. No limit here can be higher.",
-                    &[("variable", crate::file::UPLOAD_CEILING_VARIABLE)]
+                    "{size}. Set by the environment variable {variable} when the server starts. No limit here can be higher.",
+                    &[
+                        ("size", ceiling_text.as_str()),
+                        ("variable", crate::file::UPLOAD_CEILING_VARIABLE)
+                    ]
                 ),
             ))
             .weight(0),
