@@ -195,6 +195,7 @@ trovato-kernel::gather_test 0.0
 trovato-kernel::gather_tile_test 9.9
 trovato-kernel::gather_translation_overlay_test 3.8
 trovato-kernel::gather_wrapped_field_values_test 4.4
+trovato-kernel::geo_slot_test 20.0
 trovato-kernel::group_access_agreement_test 8.4
 trovato-kernel::group_anonymous_floor_test 6.2
 trovato-kernel::group_flows_test 9.4

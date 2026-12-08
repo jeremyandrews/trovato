@@ -5785,6 +5785,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "test_geo_caller"
+version = "0.107.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "trovato-sdk",
+]
+
+[[package]]
+name = "test_geo_provider"
+version = "0.107.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "trovato-sdk",
+]
+
+[[package]]
 name = "test_item_access_facts"
 version = "0.107.0"
 dependencies = [
@@ -6806,6 +6824,15 @@ dependencies = [
 name = "trovato_field_kind_ref"
 version = "0.107.0"
 dependencies = [
+ "serde_json",
+ "trovato-sdk",
+]
+
+[[package]]
+name = "trovato_geo_nominatim"
+version = "0.107.0"
+dependencies = [
+ "serde",
  "serde_json",
  "trovato-sdk",
 ]
