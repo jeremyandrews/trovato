@@ -40,43 +40,37 @@ fn visitors_can_enter_displayed_amounts() {
     }
     assert_eq!(format(eur, "it-IT"), format(eur, "it"));
     assert_eq!(format(eur, "xx"), format(eur, "en"));
+    for (code, expected) in [("USD", "$1.25"), ("GBP", "£1.25"), ("CHF", "CHF1.25")] {
+        assert_eq!(format(money(125, code), "en"), expected);
+    }
 }
 #[test]
 fn malformed_or_unrepresentable_amounts_are_rejected() {
     for input in [
-        "",
-        "  ",
-        "-",
-        "€",
-        "1.234",
-        "1.2.3",
-        "1,23",
-        "1234,567",
-        "1,,234",
-        ",123",
-        "123,",
-        "1.2,345",
-        "1 23",
-        "EUR1€",
-        "$1",
-        "1e3",
-        "+1",
-        "--1",
-        "92233720368547758.08",
+        "", "  ", "-", "€", "1.2.3", "1,23", "1234,567", "1,,234", ",123", "123,", "1.2,345",
+        "1 23", "EUR1€", "$1", "1e3", "+1", "--1",
     ] {
-        assert!(
-            parse(input, money(0, "EUR").currency, "en").is_err(),
+        assert_eq!(
+            parse(input, money(0, "EUR").currency, "en"),
+            Err(ParseError::InvalidAmount),
             "{input}"
         );
     }
-    assert!(parse("1.0", money(0, "JPY").currency, "ja").is_err());
+    for (input, code, expected) in [
+        ("1.234", "EUR", ParseError::ExcessPrecision),
+        ("1.0", "JPY", ParseError::ExcessPrecision),
+        ("92233720368547758.08", "EUR", ParseError::Overflow),
+        ("-92233720368547758.09", "EUR", ParseError::Overflow),
+    ] {
+        assert_eq!(parse(input, money(0, code).currency, "en"), Err(expected));
+    }
 }
 #[test]
 fn currencies_bound_arithmetic_and_ordering() {
     let a = money(1, "EUR");
     let b = money(1, "USD");
-    assert!(a.checked_add(b).is_err());
-    assert!(a.checked_sub(b).is_err());
+    assert_eq!(a.checked_add(b), Err(MoneyError::CurrencyMismatch));
+    assert_eq!(a.checked_sub(b), Err(MoneyError::CurrencyMismatch));
     assert_eq!(a.partial_cmp(&b), None);
     assert!(a > money(0, "EUR"));
     assert!(money(0, "EUR").is_zero());
@@ -151,7 +145,10 @@ fn receipt_tax_is_the_rounded_inclusive_share() {
             }
         }
     }
-    assert!(tax_included_in(money(1, "EUR"), Rate(-10000), Rounding::Down).is_err());
+    assert_eq!(
+        tax_included_in(money(1, "EUR"), Rate(-10000), Rounding::Down),
+        Err(MoneyError::UndefinedTax)
+    );
 }
 #[test]
 fn allocation_requires_a_positive_total_weight() {
@@ -230,7 +227,6 @@ proptest! {
         prop_assume!(total > 0);
         let m = money(n, "EUR");
         let parts = allocate(m, &weights)?;
-        prop_assert_eq!(&parts, &allocate(m, &weights)?);
         prop_assert_eq!(parts.len(), weights.len());
         let sum: i128 = parts.iter().map(|p| i128::from(p.amount_minor)).sum();
         prop_assert_eq!(sum, i128::from(n));

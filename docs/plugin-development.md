@@ -24,6 +24,7 @@ For the signatures on one page (taps, host calls, field types, builders), see
 15. [Testing](#testing)
 16. [Deployment](#deployment)
 17. [Best Practices](#best-practices)
+18. [Money](#money)
 
 ---
 
@@ -3047,6 +3048,12 @@ Plugins can be enabled or disabled at `/admin/plugins` or with `trovato plugin e
 
 ---
 
+## Money
+
+Use `trovato_sdk::money` for amounts, checked arithmetic, percentage shares, allocation and locale aware input and display. Store `amount_minor` in a `BIGINT` and the ISO 4217 currency code in a `CHAR(3)`. When applying a rate, store its basis points and the named rounding rule on the line. See the [money crate example](../crates/money/README.md).
+
+---
+
 ## Appendix: Complete Example
 
 Here's a complete blog plugin example. It is a teaching example: the shipped
@@ -3193,7 +3200,3 @@ weight = 0
 [capabilities]
 host_interfaces = []
 ```
-
-## Money
-
-Use `trovato_sdk::money` for amounts, checked arithmetic, percentage shares, allocation and locale aware input and display. Store `amount_minor` in a `BIGINT` and the ISO 4217 currency code in a `CHAR(3)`. When applying a rate, store its basis points and the named rounding rule on the line. See the [money crate example](../crates/money/README.md).

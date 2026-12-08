@@ -182,3 +182,12 @@ pub(super) const CURRENCIES: &[(&str, u8)] = &[
     ("ZMW", 2),
     ("ZWG", 2),
 ];
+
+#[cfg(test)]
+mod tests {
+    // Currency::from_code binary searches this table.
+    #[test]
+    fn codes_are_sorted_and_unique() {
+        assert!(super::CURRENCIES.windows(2).all(|w| w[0].0 < w[1].0));
+    }
+}

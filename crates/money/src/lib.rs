@@ -1,4 +1,4 @@
-//! Currency amounts in integer minor units.
+#![doc = include_str!("../README.md")]
 mod currencies;
 mod locale;
 pub use locale::{ParseError, format, parse};
