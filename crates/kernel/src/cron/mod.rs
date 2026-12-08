@@ -576,6 +576,31 @@ fn parse_queue_concurrency(output: &str) -> BTreeMap<String, usize> {
     widths
 }
 
+/// Whether a `tap_queue_info` result declares `queue` shared with `sender`.
+///
+/// Each entry may carry `"shared_with": [plugin name, ...]`. Deny by default: a
+/// queue that is not declared, or declares no `shared_with`, or does not list
+/// `sender`, is not shared with it. A duplicated name is shared only when every
+/// declaration of it lists `sender`, the safe reading of a contradiction, as
+/// for `concurrency`.
+pub(crate) fn queue_shared_with(output: &str, queue: &str, sender: &str) -> bool {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(output) else {
+        return false;
+    };
+    let mut declared = value
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|q| q.get("name").and_then(serde_json::Value::as_str) == Some(queue))
+        .peekable();
+    declared.peek().is_some()
+        && declared.all(|q| {
+            q.get("shared_with")
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(|names| names.iter().any(|n| n.as_str() == Some(sender)))
+        })
+}
+
 /// Dispatch `tap_queue_worker` for one claimed job and record its terminal
 /// outcome (P11d). Runs as an independent task so a plugin's declared
 /// concurrency actually executes in parallel.
@@ -663,6 +688,8 @@ async fn run_queue_job_inner(
     job: ClaimedJob,
     invocation_sink: Arc<AtomicU64>,
 ) -> Result<JobOutcome> {
+    // A job another plugin pushed was stored already wrapped in the sender
+    // envelope by `push-to`, so every payload is delivered as stored.
     // Infallible: payload came from JSONB and round-trips to a string.
     let input_json = serde_json::to_string(&job.payload).unwrap_or_else(|_| "{}".to_string());
 

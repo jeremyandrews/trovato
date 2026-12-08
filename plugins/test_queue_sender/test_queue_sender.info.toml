@@ -1,0 +1,13 @@
+name = "test_queue_sender"
+description = "Pushes into another plugin's queue for integration tests"
+version = "0.107.0"
+api_version = "0.107"
+default_enabled = false
+dependencies = []
+
+[taps]
+implements = ["tap_cron"]
+weight = 0
+
+[capabilities]
+host_interfaces = ["logging", "queue"]
