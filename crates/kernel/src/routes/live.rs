@@ -442,7 +442,10 @@ fn build_router(
             };
             let others = Router::new()
                 .merge(super::feed::build_feed_router(queries))
-                .merge(super::plugin_api::build_plugin_api_router(menus, state.files().upload_body_limit()))
+                .merge(super::plugin_api::build_plugin_api_router(
+                    menus,
+                    state.files().upload_body_limit(),
+                ))
                 .merge(super::owned_vocabulary::router(state));
             let live = gather.clone().merge(others.clone());
             (gather, others, live)
