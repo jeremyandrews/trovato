@@ -30,6 +30,9 @@ pub(crate) struct PageImage {
 #[derive(Debug, Default)]
 pub(crate) struct PageData {
     pub number: u32,
+    /// Lower edge and height of the page in page space.
+    pub bottom: f32,
+    pub height: f32,
     pub runs: Vec<Run>,
     pub images: Vec<PageImage>,
 }
@@ -94,19 +97,38 @@ fn find_gutter(runs: &[Run]) -> Option<f32> {
         return None;
     }
     let total = runs.len();
-    let valid = |g: f32| -> bool {
-        let (mut cross, mut left, mut right) = (0usize, 0usize, 0usize);
-        for r in runs {
-            let long = r.text.chars().count() >= 15;
+    // Characters and baseline of every run, worked out once.
+    let chars: Vec<usize> = runs.iter().map(|r| r.text.chars().count()).collect();
+    let mut order: Vec<usize> = (0..total).collect();
+    order.sort_by(|a, b| runs[*b].y.total_cmp(&runs[*a].y));
+    let mut line_of = vec![0usize; total];
+    let mut lines = 0usize;
+    let mut last_y = f32::NAN;
+    for i in order {
+        let r = &runs[i];
+        if lines == 0 || (last_y - r.y).abs() > 0.5 * r.size.max(1.0) {
+            lines += 1;
+            last_y = r.y;
+        }
+        line_of[i] = lines - 1;
+    }
+    // A side holds text when at least three baselines carry 15 characters of
+    // it, however the producer split those characters into runs.
+    let mut by_line = vec![[0usize; 2]; lines];
+    let mut valid = |g: f32| -> bool {
+        by_line.iter_mut().for_each(|l| *l = [0, 0]);
+        let mut cross = 0usize;
+        for (i, r) in runs.iter().enumerate() {
             if r.x + r.w <= g {
-                left += usize::from(long);
+                by_line[line_of[i]][0] += chars[i];
             } else if r.x >= g {
-                right += usize::from(long);
+                by_line[line_of[i]][1] += chars[i];
             } else {
                 cross += 1;
             }
         }
-        left >= 3 && right >= 3 && cross * 10 <= total
+        let side = |k: usize| by_line.iter().filter(|l| l[k] >= 15).count() >= 3;
+        side(0) && side(1) && cross * 10 <= total
     };
     let mut best: Option<(f32, f32)> = None;
     let mut start: Option<f32> = None;
@@ -256,19 +278,21 @@ fn normalize(s: &str) -> String {
         .join(" ")
 }
 
-/// Drop lines at the top or bottom of most pages that repeat.
-fn drop_headers_footers(pages: &[Vec<Elem>], drop: &mut [BTreeSet<usize>]) {
+/// Drop lines in the top or bottom band of most pages that repeat.
+fn drop_headers_footers(data: &[PageData], pages: &[Vec<Elem>], drop: &mut [BTreeSet<usize>]) {
     if pages.len() < 3 {
         return;
     }
     let mut seen: HashMap<String, usize> = HashMap::new();
     let mut edges: Vec<Vec<(usize, String)>> = Vec::new();
-    for elems in pages {
-        let mut lines: Vec<(usize, f32, String)> = elems
+    for (elems, d) in pages.iter().zip(data) {
+        let height = if d.height > 1.0 { d.height } else { 792.0 };
+        let (top_band, bottom_band) = (d.bottom + height * 0.88, d.bottom + height * 0.12);
+        let mut lines: Vec<(usize, f32, &Line)> = elems
             .iter()
             .enumerate()
             .filter_map(|(i, e)| match e {
-                Elem::Line(l) => Some((i, l.y, normalize(&l.text()))),
+                Elem::Line(l) => Some((i, l.y, l)),
                 Elem::Image(_) => None,
             })
             .collect();
@@ -277,9 +301,15 @@ fn drop_headers_footers(pages: &[Vec<Elem>], drop: &mut [BTreeSet<usize>]) {
         // A short page has nothing but a header and a footer at its edges.
         let edge = if n >= 6 { 2 } else { 1 };
         let mut e: Vec<(usize, String)> = Vec::new();
-        for (k, (i, _, t)) in lines.into_iter().enumerate() {
-            if (k < edge || k + edge >= n) && !t.is_empty() {
-                e.push((i, t));
+        // Only the few lines at the edges are ever turned into strings.
+        for (k, (i, y, l)) in lines.into_iter().enumerate() {
+            let at_top = k < edge && y >= top_band;
+            let at_bottom = k + edge >= n && y <= bottom_band;
+            if at_top || at_bottom {
+                let t = normalize(&l.text());
+                if !t.is_empty() {
+                    e.push((i, t));
+                }
             }
         }
         let keys: BTreeSet<&String> = e.iter().map(|(_, t)| t).collect();
@@ -343,6 +373,11 @@ fn list_marker(text: &str) -> Option<(bool, &str)> {
         }
     }
     None
+}
+
+/// Whether a line is set as a heading: short and clearly larger than the body.
+fn is_heading(l: &Line, body: f32) -> bool {
+    l.size >= body * 1.2 && l.text().chars().count() <= 100
 }
 
 /// What is being built from consecutive lines.
@@ -445,8 +480,7 @@ impl Builder<'_> {
         let text = l.text();
         let size = l.size;
         let key = size_key(size);
-        let is_heading = size >= body * 1.2 && text.chars().count() <= 100;
-        if is_heading {
+        if is_heading(l, body) {
             if let Cur::Heading {
                 text: t,
                 last_y,
@@ -514,6 +548,11 @@ impl Builder<'_> {
     }
 }
 
+/// Most columns and rows read as one table, which bounds what a sparse
+/// table can allocate.
+const MAX_TABLE_COLS: usize = 32;
+const MAX_TABLE_ROWS: usize = 2000;
+
 /// The rows of an aligned table starting at `start`, each cell placed under
 /// the x stop of the first row, so a blank cell does not break the table.
 fn table_rows(elems: &[Elem], start: usize) -> Vec<Vec<String>> {
@@ -522,7 +561,7 @@ fn table_rows(elems: &[Elem], start: usize) -> Vec<Vec<String>> {
     };
     let n = first.cells.len();
     // A list marker set apart from its text is not a column.
-    if n < 2 || is_bare_marker(&first.cells[0].text) {
+    if !(2..=MAX_TABLE_COLS).contains(&n) || is_bare_marker(&first.cells[0].text) {
         return Vec::new();
     }
     let tol = (first.size * 0.6).max(3.0);
@@ -539,6 +578,9 @@ fn table_rows(elems: &[Elem], start: usize) -> Vec<Vec<String>> {
     let mut rows = vec![row_of(first).unwrap_or_default()];
     let mut prev_y = first.y;
     while let Some(Elem::Line(l)) = elems.get(start + rows.len()) {
+        if rows.len() >= MAX_TABLE_ROWS {
+            break;
+        }
         let gap = prev_y - l.y;
         if l.cells.len() < 2 || gap <= 0.0 || gap > 3.0 * first.size {
             break;
@@ -560,18 +602,14 @@ pub(crate) fn layout(pages: &[PageData], doc: &mut Doc) {
     let body = body_size(pages);
     let page_elems: Vec<Vec<Elem>> = pages.iter().map(page_elems).collect();
     let mut drop: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); pages.len()];
-    drop_headers_footers(&page_elems, &mut drop);
+    drop_headers_footers(pages, &page_elems, &mut drop);
     let heading_keys: Vec<i32> = {
         let set: BTreeSet<i32> = page_elems
             .iter()
             .enumerate()
             .flat_map(|(p, es)| es.iter().enumerate().map(move |(i, e)| (p, i, e)))
             .filter_map(|(p, i, e)| match e {
-                Elem::Line(l)
-                    if l.size >= body * 1.2
-                        && l.text().chars().count() <= 100
-                        && !drop[p].contains(&i) =>
-                {
+                Elem::Line(l) if is_heading(l, body) && !drop[p].contains(&i) => {
                     Some(size_key(l.size))
                 }
                 _ => None,

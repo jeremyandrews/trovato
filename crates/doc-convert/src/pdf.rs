@@ -17,6 +17,8 @@ use crate::{ConvertError, Limits, add_image};
 const MAX_IMAGES: usize = 2000;
 /// Most text runs kept for one page.
 const MAX_RUNS_PER_PAGE: usize = 200_000;
+/// Most image placements kept for one document.
+const MAX_PLACEMENTS: usize = 20_000;
 /// Most nested `q` saves honoured.
 const MAX_GS_DEPTH: usize = 64;
 
@@ -40,8 +42,16 @@ fn num(o: &Object) -> Option<f32> {
     v.is_finite().then_some(v)
 }
 
-fn nums(ops: &[Object]) -> Option<Vec<f32>> {
-    ops.iter().map(num).collect()
+/// Exactly `N` numeric operands, or `None`.
+fn nums<const N: usize>(ops: &[Object]) -> Option<[f32; N]> {
+    if ops.len() != N {
+        return None;
+    }
+    let mut out = [0.0; N];
+    for (slot, o) in out.iter_mut().zip(ops) {
+        *slot = num(o)?;
+    }
+    Some(out)
 }
 
 fn map_load_error(e: &lopdf::Error) -> ConvertError {
@@ -113,10 +123,22 @@ impl FontInfo<'_> {
     }
 }
 
+/// What `q` saves and `Q` restores: the matrix and the text state.
+#[derive(Clone, Copy)]
+struct Saved<'a> {
+    ctm: Matrix,
+    size: f32,
+    leading: f32,
+    tc: f32,
+    tw: f32,
+    hscale: f32,
+    font: Option<&'a FontInfo<'a>>,
+}
+
 /// The state of one text walk over a page.
 struct Walker<'a> {
     ctm: Matrix,
-    stack: Vec<Matrix>,
+    stack: Vec<Saved<'a>>,
     /// `q` saves past the cap, so their `Q` restores nothing.
     overflow: usize,
     tm: Matrix,
@@ -240,6 +262,7 @@ pub(crate) fn read(bytes: &[u8], limits: &Limits) -> Result<(Doc, u32), ConvertE
     let mut index = crate::ImageIndex::default();
     let mut by_object: HashMap<ObjectId, Option<String>> = HashMap::new();
     let mut any_image = false;
+    let mut placements = 0usize;
 
     for (n, id) in page_ids.iter().enumerate() {
         let number = n as u32 + 1;
@@ -272,8 +295,11 @@ pub(crate) fn read(bytes: &[u8], limits: &Limits) -> Result<(Doc, u32), ConvertE
         let xobjects = page_xobjects(&pdf, *id);
 
         let mut w = Walker::new();
+        let (bottom, height) = media_box(&pdf, *id);
         let mut page = PageData {
             number,
+            bottom,
+            height,
             ..PageData::default()
         };
         let mut form_skipped = false;
@@ -297,20 +323,34 @@ pub(crate) fn read(bytes: &[u8], limits: &Limits) -> Result<(Doc, u32), ConvertE
             match op.operator.as_str() {
                 "q" => {
                     if w.stack.len() < MAX_GS_DEPTH {
-                        w.stack.push(w.ctm);
+                        w.stack.push(Saved {
+                            ctm: w.ctm,
+                            size: w.size,
+                            leading: w.leading,
+                            tc: w.tc,
+                            tw: w.tw,
+                            hscale: w.hscale,
+                            font: w.font,
+                        });
                     } else {
                         w.overflow += 1;
                     }
                 }
                 "Q" if w.overflow > 0 => w.overflow -= 1,
                 "Q" => {
-                    if let Some(m) = w.stack.pop() {
-                        w.ctm = m;
+                    if let Some(s) = w.stack.pop() {
+                        w.ctm = s.ctm;
+                        w.size = s.size;
+                        w.leading = s.leading;
+                        w.tc = s.tc;
+                        w.tw = s.tw;
+                        w.hscale = s.hscale;
+                        w.font = s.font;
                     }
                 }
                 "cm" => {
-                    if let Some(v) = nums(a).filter(|v| v.len() == 6) {
-                        w.ctm = mul(&[v[0], v[1], v[2], v[3], v[4], v[5]], &w.ctm);
+                    if let Some(v) = nums::<6>(a) {
+                        w.ctm = mul(&v, &w.ctm);
                     }
                 }
                 "BT" => {
@@ -330,7 +370,7 @@ pub(crate) fn read(bytes: &[u8], limits: &Limits) -> Result<(Doc, u32), ConvertE
                 "Tw" => w.tw = a.first().and_then(num).unwrap_or(w.tw),
                 "Tz" => w.hscale = a.first().and_then(num).map_or(w.hscale, |v| v / 100.0),
                 "Td" | "TD" => {
-                    if let Some(v) = nums(a).filter(|v| v.len() == 2) {
+                    if let Some(v) = nums::<2>(a) {
                         if op.operator == "TD" {
                             w.leading = -v[1];
                         }
@@ -338,8 +378,8 @@ pub(crate) fn read(bytes: &[u8], limits: &Limits) -> Result<(Doc, u32), ConvertE
                     }
                 }
                 "Tm" => {
-                    if let Some(v) = nums(a).filter(|v| v.len() == 6) {
-                        w.tm = [v[0], v[1], v[2], v[3], v[4], v[5]];
+                    if let Some(v) = nums::<6>(a) {
+                        w.tm = v;
                         w.tlm = w.tm;
                     }
                 }
@@ -403,7 +443,15 @@ pub(crate) fn read(bytes: &[u8], limits: &Limits) -> Result<(Doc, u32), ConvertE
                                     n
                                 }
                             };
-                            if let Some(name) = name {
+                            if name.is_some() && placements >= MAX_PLACEMENTS {
+                                if placements == MAX_PLACEMENTS {
+                                    placements += 1;
+                                    warnings.push(format!(
+                                        "page {number}: more than {MAX_PLACEMENTS} image placements, the rest were skipped"
+                                    ));
+                                }
+                            } else if let Some(name) = name {
+                                placements += 1;
                                 let c = w.ctm;
                                 let xs = [c[4], c[4] + c[0], c[4] + c[2], c[4] + c[0] + c[2]];
                                 let ys = [c[5], c[5] + c[1], c[5] + c[3], c[5] + c[1] + c[3]];
@@ -455,11 +503,10 @@ pub(crate) fn read(bytes: &[u8], limits: &Limits) -> Result<(Doc, u32), ConvertE
         pages.push(page);
     }
 
-    if any_image && total_chars < 20 * page_ids.len() {
+    // No text layer at all (scans, outlined lettering, text kept in forms)
+    // is never an empty success.
+    if total_chars == 0 || (any_image && total_chars < 20 * page_ids.len()) {
         return Err(ConvertError::NeedsOcr);
-    }
-    if total_chars == 0 {
-        warnings.push("the PDF has no text".into());
     }
     layout(&pages, &mut doc);
     doc.images = images;
@@ -467,6 +514,29 @@ pub(crate) fn read(bytes: &[u8], limits: &Limits) -> Result<(Doc, u32), ConvertE
         doc.warn(&w);
     }
     Ok((doc, page_count))
+}
+
+/// `(bottom, height)` of a page's media box, inherited from its parents.
+fn media_box(pdf: &Document, page: ObjectId) -> (f32, f32) {
+    let mut id = page;
+    for _ in 0..16 {
+        let Ok(d) = pdf.get_dictionary(id) else { break };
+        if let Ok(Object::Array(a)) = d.get_deref(b"MediaBox", pdf)
+            && a.len() == 4
+            && let (Some(y0), Some(y1)) = (a.get(1).and_then(num), a.get(3).and_then(num))
+        {
+            let (lo, hi) = (y0.min(y1), y0.max(y1));
+            if hi - lo > 1.0 {
+                return (lo, hi - lo);
+            }
+            break;
+        }
+        match d.get(b"Parent").and_then(Object::as_reference) {
+            Ok(p) => id = p,
+            Err(_) => break,
+        }
+    }
+    (0.0, 792.0)
 }
 
 /// The image and form XObjects a page's resources name.
@@ -495,7 +565,11 @@ fn page_xobjects(pdf: &Document, page: ObjectId) -> BTreeMap<Vec<u8>, ObjectId> 
 }
 
 /// Channels of a colour space, when the image can be re-encoded as PNG.
-fn channels(pdf: &Document, cs: &Object) -> Option<u8> {
+fn channels(pdf: &Document, cs: &Object, depth: u8) -> Option<u8> {
+    // A colour space that names itself would otherwise recurse forever.
+    if depth > 4 {
+        return None;
+    }
     match cs {
         Object::Name(n) => match n.as_slice() {
             b"DeviceGray" | b"CalGray" | b"G" => Some(1),
@@ -517,9 +591,9 @@ fn channels(pdf: &Document, cs: &Object) -> Option<u8> {
                     .ok()?;
                 u8::try_from(n).ok().filter(|n| matches!(n, 1 | 3))
             }
-            first => channels(pdf, first),
+            first => channels(pdf, first, depth + 1),
         },
-        Object::Reference(r) => channels(pdf, pdf.get_object(*r).ok()?),
+        Object::Reference(r) => channels(pdf, pdf.get_object(*r).ok()?, depth + 1),
         _ => None,
     }
 }
@@ -584,7 +658,7 @@ fn extract_image(
         .dict
         .get(b"ColorSpace")
         .ok()
-        .and_then(|cs| channels(pdf, cs));
+        .and_then(|cs| channels(pdf, cs, 0));
     let (Some(ch), true) = (
         ch,
         matches!((ch, bpc), (Some(1), 1 | 2 | 4 | 8 | 16) | (Some(3), 8 | 16)),
@@ -596,10 +670,37 @@ fn extract_image(
     if need > *budget {
         return skip("too large");
     }
+    let parms = stream.dict.get(b"DecodeParms").ok().and_then(|p| match p {
+        Object::Dictionary(d) => Some(d),
+        Object::Array(a) => a.first().and_then(|o| o.as_dict().ok()),
+        _ => None,
+    });
+    let parm = |key: &[u8], default: i64| {
+        parms
+            .and_then(|d| d.get(key).ok())
+            .and_then(|o| o.as_i64().ok())
+            .unwrap_or(default)
+    };
+    let predictor = if filters.is_empty() {
+        1
+    } else {
+        parm(b"Predictor", 1)
+    };
+    // Row predictors put one filter byte before each row in the inflated data.
+    let inflated = if predictor >= 10 {
+        need + u64::from(h)
+    } else {
+        need
+    };
+    if inflated > *budget {
+        return skip("too large");
+    }
     let data = if filters.is_empty() {
         stream.content.clone()
     } else {
-        match stream.decompressed_content_with_limit(usize::try_from(need).unwrap_or(usize::MAX)) {
+        match stream
+            .decompressed_content_with_limit(usize::try_from(inflated).unwrap_or(usize::MAX))
+        {
             Ok(d) => d,
             Err(_) => return skip("damaged data"),
         }
@@ -629,6 +730,11 @@ fn extract_image(
         if !ok {
             return skip("could not be encoded");
         }
+    }
+    if stream.dict.has(b"SMask") || stream.dict.has(b"Mask") {
+        warnings.push(format!(
+            "page {page}: an image has transparency, which was dropped"
+        ));
     }
     *budget = budget.saturating_sub(need);
     Some(add_image(

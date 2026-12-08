@@ -524,7 +524,7 @@ fn a_dropped_running_header_does_not_claim_a_heading_level() {
     let pages: Vec<_> = (1..=4)
         .map(|n| {
             let mut o = Vec::new();
-            text(&mut o, 72.0, 760.0, 14.0, "Running Title");
+            text(&mut o, 72.0, 760.0, 20.0, "Running Title");
             if n == 1 {
                 text(&mut o, 72.0, 720.0, 18.0, "Real Heading");
             }
@@ -593,12 +593,27 @@ fn unbalanced_saves_past_the_cap_still_restore() {
     text(
         &mut o,
         72.0,
+        686.0,
+        11.0,
+        "• Second item drawn after the saves are all restored",
+    );
+    let mut first = Vec::new();
+    text(
+        &mut first,
+        72.0,
         700.0,
         11.0,
-        "Text drawn after the saves are all restored to the page.",
+        "• First item drawn before the saves",
     );
-    let out = run(&bytes(build(vec![(o, None)])));
-    assert!(out.markdown.contains("Text drawn"));
+    first.extend(o);
+    let out = run(&bytes(build(vec![(first, None)])));
+    // A translation that was never undone would nest the second item.
+    assert!(
+        out.markdown
+            .contains("- First item drawn before the saves\n- Second item"),
+        "{}",
+        out.markdown
+    );
 }
 
 #[test]
@@ -631,5 +646,260 @@ fn ordered_lists_and_three_heading_levels() {
     assert_eq!(
         out.markdown,
         "# Top\n\n## Middle\n\n### Lower\n\n### Smaller still\n\n1. First step of the plan\n2. Second step of the plan\n    1. A sub step of the second\n"
+    );
+}
+
+fn op(name: &str, args: Vec<Object>) -> Operation {
+    Operation::new(name, args)
+}
+
+fn show(s: &str) -> Operation {
+    op(
+        "Tj",
+        vec![Object::String(s.as_bytes().to_vec(), StringFormat::Literal)],
+    )
+}
+
+#[test]
+fn q_restores_the_font_size_for_text_after_it() {
+    let mut o = Vec::new();
+    for k in 0..4 {
+        text(
+            &mut o,
+            72.0,
+            700.0 - 14.0 * k as f32,
+            11.0,
+            "Body text line that sets the body size.",
+        );
+    }
+    o.extend([
+        op("BT", vec![]),
+        op("Tf", vec!["F1".into(), 11.into()]),
+        op("q", vec![]),
+        op("Tf", vec!["F1".into(), 30.into()]),
+        op("Q", vec![]),
+        op("Td", vec![72.into(), 600.into()]),
+        show("Drawn after the restore with no new size"),
+        op("ET", vec![]),
+    ]);
+    let out = run(&bytes(build(vec![(o, None)])));
+    assert!(!out.markdown.contains('#'), "{}", out.markdown);
+    assert!(out.markdown.contains("Drawn after the restore"));
+}
+
+#[test]
+fn a_cyclic_colour_space_is_skipped_not_followed() {
+    let mut doc = build(vec![(
+        {
+            let mut o = Vec::new();
+            text(
+                &mut o,
+                72.0,
+                740.0,
+                11.0,
+                "Text above the picture, enough characters to be a page.",
+            );
+            place_image(&mut o, 72.0, 600.0, 100.0);
+            o
+        },
+        Some(rgb_image()),
+    )]);
+    let cyc = doc.new_object_id();
+    doc.objects
+        .insert(cyc, Object::Array(vec![Object::Reference(cyc)]));
+    for obj in doc.objects.values_mut() {
+        if let Object::Stream(s) = obj
+            && s.dict
+                .get(b"Subtype")
+                .and_then(Object::as_name)
+                .is_ok_and(|n| n == b"Image")
+        {
+            s.dict.set("ColorSpace", Object::Reference(cyc));
+        }
+    }
+    let out = run(&bytes(doc));
+    assert!(out.images.is_empty());
+    assert!(
+        out.report
+            .warnings
+            .iter()
+            .any(|w| w.contains("page 1") && w.contains("colour space")),
+        "{:?}",
+        out.report.warnings
+    );
+}
+
+#[test]
+fn a_page_with_no_text_and_no_image_needs_ocr() {
+    let o = vec![
+        op("re", vec![72.into(), 600.into(), 200.into(), 40.into()]),
+        op("f", vec![]),
+    ];
+    let err = convert(
+        &bytes(build(vec![(o, None)])),
+        DocKind::Pdf,
+        &Limits::default(),
+    )
+    .expect_err("needs ocr");
+    assert_eq!(err, ConvertError::NeedsOcr);
+}
+
+#[test]
+fn two_columns_drawn_one_word_at_a_time_read_the_same() {
+    let want = run(&two_column()).markdown;
+    let mut o = Vec::new();
+    text(&mut o, 72.0, 750.0, 20.0, "Two Columns");
+    let words = |o: &mut Vec<Operation>, x: f32, y: f32, s: &str| {
+        let mut at = x;
+        for w in s.split(' ') {
+            text(o, at, y, 11.0, w);
+            at += 5.5 * (w.len() + 1) as f32;
+        }
+    };
+    let n = ["one", "two", "three", "four"];
+    let ends = ["is here", "follows", "stays", "ends it"];
+    for i in 0..4 {
+        let y = 700.0 - 14.0 * i as f32;
+        words(
+            &mut o,
+            72.0,
+            y,
+            &format!("Left column line {} {}", n[i], ends[i]),
+        );
+        words(
+            &mut o,
+            330.0,
+            y,
+            &format!("Right column line {} {}", n[i], ends[i]),
+        );
+    }
+    let got = run(&bytes(build(vec![(o, None)]))).markdown;
+    assert_eq!(got, want);
+}
+
+#[test]
+fn centred_numbered_statements_are_not_running_headers() {
+    let pages: Vec<_> = (1..=3)
+        .map(|n| {
+            let mut o = Vec::new();
+            text(&mut o, 250.0, 400.0, 11.0, &format!("Amount {n}"));
+            (o, None)
+        })
+        .collect();
+    let out = run(&bytes(build(pages)));
+    for n in 1..=3 {
+        assert!(
+            out.markdown.contains(&format!("Amount {n}")),
+            "{}",
+            out.markdown
+        );
+    }
+}
+
+#[test]
+fn a_wide_sparse_table_is_not_expanded() {
+    let mut o = Vec::new();
+    for c in 0..40 {
+        text(&mut o, 10.0 + 14.0 * c as f32, 700.0, 6.0, "ab");
+    }
+    for r in 1..4 {
+        text(&mut o, 10.0, 700.0 - 10.0 * r as f32, 6.0, "ab");
+        text(&mut o, 150.0, 700.0 - 10.0 * r as f32, 6.0, "cd");
+    }
+    let out = run(&bytes(build(vec![(o, None)])));
+    assert!(
+        out.markdown.lines().all(|l| l.matches('|').count() <= 4),
+        "{}",
+        out.markdown
+    );
+}
+
+#[test]
+fn repeated_placements_of_one_image_are_capped() {
+    let mut o = Vec::new();
+    text(
+        &mut o,
+        72.0,
+        740.0,
+        11.0,
+        "Text above the pictures, enough characters to be a page.",
+    );
+    for _ in 0..20_050 {
+        place_image(&mut o, 72.0, 600.0, 10.0);
+    }
+    let out = run(&bytes(build(vec![(o, Some(rgb_image()))])));
+    assert_eq!(out.markdown.matches("![image]").count(), 20_000);
+    assert!(
+        out.report
+            .warnings
+            .iter()
+            .any(|w| w.contains("image placements")),
+        "{:?}",
+        out.report.warnings
+    );
+}
+
+#[test]
+fn flate_images_with_row_predictors_are_extracted() {
+    // Row 0 uses Sub, row 1 uses Up; the inflated data carries a filter byte per row.
+    let mut raw = vec![1, 10, 10, 10];
+    raw.extend([0; 21]);
+    for _ in 1..8 {
+        raw.push(2);
+        raw.extend([1; 24]);
+    }
+    let mut s = Stream::new(
+        dictionary! {
+            "Type" => "XObject", "Subtype" => "Image", "Width" => 8, "Height" => 8,
+            "ColorSpace" => "DeviceRGB", "BitsPerComponent" => 8,
+        },
+        raw,
+    );
+    s.compress().expect("compress");
+    s.dict.set(
+        "DecodeParms",
+        dictionary! { "Predictor" => 15, "Colors" => 3, "Columns" => 8, "BitsPerComponent" => 8 },
+    );
+    let mut o = Vec::new();
+    text(
+        &mut o,
+        72.0,
+        740.0,
+        11.0,
+        "Text above the picture, enough characters to be a page.",
+    );
+    place_image(&mut o, 72.0, 600.0, 100.0);
+    let out = run(&bytes(build(vec![(o, Some(s))])));
+    assert_eq!(out.images.len(), 1, "{:?}", out.report.warnings);
+    let dec = png::Decoder::new(std::io::Cursor::new(out.images[0].bytes.clone()));
+    let mut r = dec.read_info().expect("png");
+    let mut buf = vec![0; r.output_buffer_size().expect("size")];
+    r.next_frame(&mut buf).expect("frame");
+    let want: Vec<u8> = (0..8u8).flat_map(|r| vec![10 + r; 24]).collect();
+    assert_eq!(buf, want);
+}
+
+#[test]
+fn a_masked_image_warns_that_transparency_is_lost() {
+    let mut img = rgb_image();
+    img.dict.set("SMask", 99);
+    let mut o = Vec::new();
+    text(
+        &mut o,
+        72.0,
+        740.0,
+        11.0,
+        "Text above the picture, enough characters to be a page.",
+    );
+    place_image(&mut o, 72.0, 600.0, 100.0);
+    let out = run(&bytes(build(vec![(o, Some(img))])));
+    assert_eq!(out.images.len(), 1);
+    assert!(
+        out.report
+            .warnings
+            .iter()
+            .any(|w| w.contains("page 1") && w.contains("transparency")),
+        "{:?}",
+        out.report.warnings
     );
 }
