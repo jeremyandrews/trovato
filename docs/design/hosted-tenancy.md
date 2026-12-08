@@ -1,6 +1,6 @@
 # Hosted Tenancy: One Install, Many Blogs by Host Name
 
-**Status:** Design, parts 1 to 5 landed (see "What this run built" and the
+**Status:** Design, parts 1 to 8 landed (see "What this run built" and the
 "What part N built" sections at the end).
 **Read against:** `origin/main` at `0833f5e`, re-verified fact by fact (see
 "Problem statement recheck" below) and re-confirmed still current at
@@ -82,7 +82,8 @@ plugin-owned as first written here), the group tables (`group_relationship`,
 `group_type`, the network's or one blog's own; part 7), tables that hold blog content
 (`config_revision`, `file_reference`, `category_tag_hierarchy`, plugin tables
 under `trovato_blog`, `trovato_comments`, etc.), per-blog membership
-(`user_tenant` plus its new role column), every in-process cache keyed by
+(`user_tenant`, and since part 8 the blog's own roles and the assignments
+on it, `user_tenant_role`), every in-process cache keyed by
 content or settings (`RedirectCache`, the item/field-access/gather/category/
 navigation moka caches, `permissions.rs`'s `user_cache`), plugin cache keys
 and variables that are about one blog's content, queue/cron jobs that act on
@@ -441,32 +442,72 @@ Tenant reaches plugin code through additive fields only:
 
 ### Roles
 
-- `users`, `sessions`, site-wide administrator stay global, unchanged.
-- `user_tenant` gains a `role` column (`owner`, `author`, `moderator`),
-  migrated with a default of `owner` for every existing row (today's only
-  rows are "every user on the default tenant", seeded by migration
-  `20260330000008`, and under single-site semantics that grouping has no
-  visible effect since there is only one tenant to be an owner of).
-- Every permission check that touches blog content (`content/item_service.rs`
-  `check_access`, `gather/access.rs`, the comment moderation queue,
-  `trovato_blog`'s `tap_item_access`) grows a blog-role check alongside its
-  existing user-permission check: a user's site-wide permission
-  (`post comments`, etc.) still gates *that* capability network-wide, and the
-  blog-role check additionally gates it to blogs where `user_tenant.role`
-  for that user permits it. Shared definitions (item types, shared gathers,
-  text formats, plugins, access rules, stages) are never exposed to any
-  blog-role write path — no blog role reaches `administer content types` or
-  equivalent, enforced by the allowlist in "Per-blog settings" plus the fact
-  that none of those tables carry a blog-role check at all (they are
-  reachable only through the existing site-wide-administrator permission
-  gate, unchanged).
-- Member lookup by username/email for adding someone to a blog reveals
-  nothing about account existence beyond the blog's own membership: the
-  service function that resolves "add this username or email to blog X"
-  returns the same generic "no such member" response whether the account
-  does not exist or exists but is already excluded, and a blog role's
-  member-listing endpoint is scoped to `user_tenant` rows for that one
-  tenant — never a lookup against the global `users` table directly.
+**Replaced in part 8 (BG4i).** The first version of this section planned a
+fixed `role` column (`owner`, `author`, `moderator`) on `user_tenant`, checked
+beside every permission check. Jeremy ruled against it on 2026-12-02: it is a
+second role system beside the one every permission check and group type
+already use, and a group type, which maps site roles by name, could never
+name it, so a group could not say "authors of this blog" and a blog owner
+could never bypass group rules on their own blog. There is one role system,
+with roles and assignments optionally scoped to a blog:
+
+- `users`, `sessions` and the network's administrators (`users.is_admin`,
+  roles assigned network wide) stay global and keep everything.
+- A role is the network's (`roles.tenant_id` NULL, every row before part 8)
+  or one blog's own. A blog's role is an ordinary role: `role_permissions`
+  rows, the same permission names, the same checks. Its name on the blog is
+  `roles.local_name`; `roles.name` holds `<local_name>@<tenant id>` as a
+  storage key, because `roles (name)` is the key every plugin migration's
+  `ON CONFLICT (name)` names and must stay unique (a key of name per tenant,
+  as first planned, breaks every such migration). Each blog's names are
+  unique among its own; two blogs each have an `author`.
+- An assignment is network wide (`user_roles`, unchanged, every row before
+  part 8) or on one blog (`user_tenant_role (user_id, tenant_id, role_id)`,
+  which needs the user's `user_tenant` membership and goes with it). A blog
+  role is assigned on its own blog only and never network wide; two triggers
+  refuse either, whatever writes the row, and only a blog's own roles are
+  assigned on it (a network role is the network's, assigned network wide).
+  Blogs created before part 8 get the seeded roles from the migration, and
+  their members, each the blog's creator, hold `owner`. Keeping blog assignments out of `user_roles` (rather
+  than widening its key with a nullable `tenant_id`) means every path that
+  is not on a blog, a single site above all, reads exactly the statements it
+  always did, and the previous release never sees a blog assignment.
+- **Effective roles.** A user's roles on a request are their network wide
+  assignments plus their assignments on the request's blog, nothing else.
+  `PermissionService` loads both into the one cache entry per (blog, user)
+  it already keeps (part 4), invalidated by the same `Permissions`
+  generation, so a warm request costs no query and the anonymous read path
+  never queries for roles at all. Every permission check (item access,
+  Gather, comments, `tap_item_access` plugins through the context they are
+  given) reads the context built from that entry, and so does the group
+  rule: its `site_roles` are the context's role names and `bypass group
+  access` its permission, so group types map to blog roles by name with no
+  change to the group rule. Outside a blog (a single site, the network host,
+  the CLI) nothing beyond the network wide assignments is read. Network
+  settings that name roles (the per-user rate limit) read the network wide
+  roles alone, so a blog role named like a network role is never mistaken
+  for it there.
+- **Seeded roles.** `trovato blog create` seeds `owner` (everything on the
+  blog's content, its categories, comments, redirects and groups, `bypass
+  group access`, `administer blog members`; not `administer group types`,
+  which is network only until item types are per blog, because saving a
+  group type creates its item type), `author` (create
+  content, edit and delete and publish their own, comments) and `moderator`
+  (moderate comments), and assigns `owner` to the owner. A blog adds its own
+  roles, or permissions to one, through `services::blog_roles::add_role`.
+- **Network only permissions.** No blog role ever reaches the network's
+  shared definitions (item types, gathers and text formats, plugins, access
+  rules, stages), the network's accounts, an unfiltered text format, or
+  theme and template editing, whatever it is named:
+  `models::role::NETWORK_ONLY_PERMISSIONS` (and every `use <format>` beyond
+  a short allowlist) is refused when granted to a blog role and dropped from
+  what any assignment on a blog grants when it is read.
+- **Members.** `services::blog_roles::add_member` adds an account by its
+  exact username or email with one or more of the blog's roles; it answers
+  the same, from the same statements, whether or not the account exists.
+  `list_members` reads the blog's `user_tenant` rows, never the network's
+  account list. A blog role cannot reach `/admin/people` or any account
+  search (`administer users` and `access user profiles` are network only).
 
 ### Startup-only routers
 
@@ -515,6 +556,28 @@ suspensions reuse later — deliberately just a boolean flip on `tenant.status`
 plus the one gate, no new column, no new state machine, so a later run adds
 a *reason* field without changing this gate's shape.
 
+**Built in part 8 (BG4i).** The gate is
+`middleware::tenant::refuse_on_disabled_blog`, called first by the
+maintenance layer (`check_maintenance`), which already answers a site wide
+503: inside the session layer (it reads the session's user) and outside
+every handler, before any content lookup. Tenant resolution runs outside
+the session layer, so the gate cannot sit right beside it; a layer of its
+own was tried and pushed a deep test's future past its stack in debug
+builds, so it shares the maintenance layer, which costs no layer of its own.
+It reads the domain directory only: a reload loads the disabled
+blogs and their active members with the hostnames, so the gate costs no
+query, and a disable, enable or membership change bumps
+`CacheKind::TenantDomains`. A member is any active `user_tenant` row of the
+blog, whatever their roles. Exactly the sign in routes (`/user/login`,
+`/user/login/json`, the passkey login pair, an external provider's start and
+callback), sign out and `/static/` stay reachable, or a member could never
+sign in on the blog's own host, where its session cookie lives; never a
+prefix, so nothing else stored under them (an owner's redirect) answers.
+These are account routes, which no redirect or alias may take. Every other path
+answers a bare `503` "not available" (never `410`), not drawn in the blog's
+theme. Each disabled blog's entry is a struct, so a reason is one more
+field.
+
 ### Creating a blog
 
 One service function, `TenantService::create_blog(machine_name, owner_user_id,
@@ -524,8 +587,9 @@ custom_domain: Option<String>)`, called from both:
 - A new admin screen (`/admin/network/blogs`, site-wide-administrator only).
 
 Both go through the same function so there is exactly one code path that
-inserts the `tenant` row, the `tenant_domain` row(s), and the
-`user_tenant` row for the owner with role `owner`, and bumps the
+inserts the `tenant` row, the `tenant_domain` row(s), the `user_tenant` row
+for the owner, the blog's seeded roles and the owner's `owner` assignment
+(part 8: `user_tenant_role`, not a column), and bumps the
 `CacheKind::TenantDomains` generation (and `CacheKind::Gather` if the new
 blog needs its own feed route) — "live without a restart" falls out of
 reusing the generation-bump/rebuild mechanism above rather than being a
@@ -581,7 +645,7 @@ is on `main`; the others follow it in order, each standing alone behind
 6. Search and its tables scoped by blog (landed, BG4h; see "What part 6 built").
 7. Groups per blog (landed, BG4k; see "What part 7 built").
 8. Blog roles, group role mapping to them, per blog `bypass group access`
-   and disabling a blog (BG4i).
+   and disabling a blog (landed, BG4i; see "What part 8 built").
 9. The admin screen, the route coverage test, screenshots and the benchmark
    (BG4j).
 10. Per blog item types, gather definitions and text formats (BG4l).
@@ -1177,3 +1241,44 @@ those three show nothing until the plugin reads them through host calls
 `group-api` and work). `tap_group_relationship` carries no blog field; it
 runs inside the request's scope. Outside a blog scope in `host` mode (the CLI, a network
 wide job) the item check and predicate see the network's types only.
+
+## What part 8 built (BG4i)
+
+Re-verified against `main` first (`b5356190` was the check of 2026-12-02;
+`51629ba3` the recheck). The recheck differed from the plan in these places,
+and the code was followed:
+
+- `PermissionService`'s cache was already keyed by (blog, user) since part
+  4, so effective roles needed no new cache, only a second source on a blog.
+- `roles (name)` is the `ON CONFLICT` arbiter of every plugin migration that
+  seeds a role (`trovato_comments`, `trovato_media`, `trovato_categories`,
+  `trovato_redirects`, `trovato_oauth2`, `trovato_image_styles`, `goose`)
+  and of the test fixture, so the planned "unique name per tenant" key would
+  have broken them; the key stays and a blog role's `name` is a storage key.
+- `performance_test` pins the text of the three statements that load an
+  authenticated user's roles, so assignments on a blog went to a table of
+  their own instead of a `tenant_id` on `user_roles`, which leaves those
+  statements, and a single site, untouched.
+- No permission gates a blog's own settings yet (the settings screens ask for
+  `administer site`, which is network only); the owner's allowlisted
+  settings arrive with the admin screens (BG4j).
+
+**What changed.** Migration `20261231000500` (expand only) adds
+`roles.tenant_id`, `roles.local_name` and `user_tenant_role`, with the two
+triggers above. `services::blog_roles` seeds, adds roles, adds, lists and
+removes members, and disables and enables a blog; `trovato blog member`,
+`role`, `disable` and `enable` call it. `PermissionService` adds the blog's
+assignments to the network's on a blog (one statement on a cold entry), and
+keeps the network wide role names apart for the rate limit. The network's
+role lookups (`Role::list`, `find_by_name`, `find_by_id`, update, delete, and
+the config export and import) see network roles only, so a blog's role never
+becomes a config entity or appears on the network's role screens. The gate
+is `middleware::tenant::refuse_on_disabled_blog`, run first by the maintenance layer.
+
+**Left for later.** The admin screens for members, roles and disabling
+(BG4j). Adding a member by name is an operator or owner action with no
+invitation, so the member list shows the account once it is added; an
+invitation flow is out of scope. A network setting that names a role (a
+tile's role list, the field access reference plugin's role rules) matches a
+blog role of the same name on that blog; the rate limit and upload limits
+read network roles only.
