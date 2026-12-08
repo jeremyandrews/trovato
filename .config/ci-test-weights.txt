@@ -377,7 +377,7 @@ trovato-kernel::translation_write_test 5.4
 trovato-kernel::trovato_ai_field_rules_test 4.6
 trovato-kernel::tutorial_test 7.0
 trovato-kernel::update_banner_test 4.6
-trovato-kernel::update_status_test 39.8
+trovato-kernel::update_status_test 8.0
 trovato-kernel::url_alias_test 4.5
 trovato-kernel::user_context_test 4.8
 trovato-kernel::user_data_coverage_test 4.6
