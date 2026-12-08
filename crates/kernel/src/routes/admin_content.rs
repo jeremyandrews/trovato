@@ -190,18 +190,11 @@ async fn list_content(
         if !editor && !allowed(&state, &item, "view", &viewer).await {
             continue;
         }
-        // Which edit form the row links to: the admin one, the item page's, or none.
-        let edit = if editor {
-            Some("admin")
-        } else if allowed(&state, &item, "edit", &viewer).await {
-            Some("item")
-        } else {
-            None
-        };
+        let edit = allowed(&state, &item, "edit", &viewer).await;
         let delete = deleter || allowed(&state, &item, "delete", &viewer).await;
         operations.insert(
             item.id.to_string(),
-            serde_json::json!({ "edit": edit, "delete": delete }),
+            serde_json::json!({ "edit": edit, "translate": editor, "delete": delete }),
         );
         shown.push(item);
     }
@@ -990,6 +983,66 @@ fn write_refusal(e: &anyhow::Error) -> Option<Vec<crate::form::ValidationError>>
         })
 }
 
+/// Who may edit item `id`, and the item as the route shows it: the admin
+/// section's `access administration pages` admits a user to ask, and the item's
+/// own edit decision answers, on the stage's version, before any of the body is
+/// read. A user who may neither edit nor view it gets a 404, so a 403 never
+/// confirms an item they cannot see. `writing` picks the stage a save builds on
+/// rather than the one the form shows, and is returned.
+async fn edit_gate(
+    state: &AppState,
+    session: &Session,
+    item_id: uuid::Uuid,
+    writing: bool,
+) -> Result<
+    (
+        crate::models::User,
+        crate::tap::UserContext,
+        crate::models::Item,
+        Option<uuid::Uuid>,
+    ),
+    Response,
+> {
+    let user = require_permission(state, session, "access administration pages").await?;
+    let user_ctx = admin_user_context(state, &user).await;
+    let stage = if writing {
+        // A stage that cannot be read fails the save rather than sending it to Live.
+        match super::helpers::write_stage(state, &user_ctx, session).await {
+            Ok(stage) => stage,
+            Err(e) => {
+                if let Some(refused) = e.downcast_ref::<super::helpers::StageWriteRefused>() {
+                    return Err(super::helpers::error_page(
+                        axum::http::StatusCode::CONFLICT,
+                        refused.0,
+                    ));
+                }
+                tracing::error!(error = %e, item_id = %item_id, "the stage of a save could not be read");
+                return Err(render_server_error(
+                    "The stage you are working in could not be read.",
+                ));
+            }
+        }
+    } else {
+        super::helpers::viewer_stage(state, &user_ctx, session).await
+    };
+    let item = match state.items().load_in_stage(item_id, stage).await {
+        Ok(Some(item)) => item,
+        Ok(None) => return Err(render_not_found()),
+        Err(e) => {
+            tracing::error!(error = %e, item_id = %item_id, "failed to load the item to edit");
+            return Err(render_server_error("The item could not be read."));
+        }
+    };
+    if !allowed(state, &item, "edit", &user_ctx).await {
+        return Err(if allowed(state, &item, "view", &user_ctx).await {
+            render_forbidden("You may not edit this item.")
+        } else {
+            render_not_found()
+        });
+    }
+    Ok((user, user_ctx, item, stage))
+}
+
 /// Show edit content form.
 ///
 /// GET /admin/content/{id}/edit
@@ -998,41 +1051,14 @@ async fn edit_content_form(
     session: Session,
     Path(item_id): Path<uuid::Uuid>,
 ) -> Response {
-    let user = match require_permission(&state, &session, "edit any content").await {
-        Ok(user) => user,
-        Err(redirect) => return redirect,
-    };
-
-    // In a stage the form shows the stage's version of the item (B441).
-    let viewer = admin_user_context(&state, &user).await;
-    let stage = super::helpers::viewer_stage(&state, &viewer, &session).await;
-    let Some(item) = state
-        .items()
-        .load_in_stage(item_id, stage)
-        .await
-        .ok()
-        .flatten()
-    else {
-        return render_not_found();
+    let (_user, user_ctx, item, _) = match edit_gate(&state, &session, item_id, false).await {
+        Ok(gate) => gate,
+        Err(refusal) => return refusal,
     };
 
     let Some(content_type) = state.content_types().get(&item.item_type) else {
         return render_server_error("Content type not found.");
     };
-
-    let user_ctx = admin_user_context(&state, &user).await;
-
-    // `edit any content` admits a user to the screen; whether they may edit
-    // this item is the access seam's decision, a plugin's Deny included. Asked
-    // before anything of the item is rendered, and answered as the submit is.
-    match state.items().check_access(&item, "edit", &user_ctx).await {
-        Ok(true) => {}
-        Ok(false) => return render_forbidden("You may not edit this item."),
-        Err(e) => {
-            tracing::error!(error = %e, item_id = %item_id, "edit access check failed");
-            return render_server_error("Could not check access to this item.");
-        }
-    }
 
     render_content_form(
         &state,
@@ -1084,34 +1110,9 @@ async fn edit_content_submit(
     Form(pairs): Form<Vec<(String, String)>>,
 ) -> Response {
     let posted = PostedForm(pairs);
-    let user = match require_permission(&state, &session, "edit any content").await {
-        Ok(user) => user,
-        Err(redirect) => return redirect,
-    };
-    let user_ctx = admin_user_context(&state, &user).await;
-
-    // A save in a stage is a revision of the item pending in that stage
-    // (B441), built over the stage's version of it, as on the item's own
-    // edit form. A stage that cannot be read fails the save rather than
-    // sending it to Live.
-    let stage = match super::helpers::write_stage(&state, &user_ctx, &session).await {
-        Ok(stage) => stage,
-        Err(e) => {
-            if let Some(refused) = e.downcast_ref::<super::helpers::StageWriteRefused>() {
-                return super::helpers::error_page(axum::http::StatusCode::CONFLICT, refused.0);
-            }
-            tracing::error!(error = %e, item_id = %item_id, "the stage of a save could not be read");
-            return render_server_error("The stage you are working in could not be read.");
-        }
-    };
-    // The stage's version of the item; the overlay keeps the row's own stage.
-    let item = match state.items().load_in_stage(item_id, stage).await {
-        Ok(Some(item)) => item,
-        Ok(None) => return render_not_found(),
-        Err(e) => {
-            tracing::error!(error = %e, item_id = %item_id, "failed to load the item to save");
-            return render_server_error("The item could not be read; nothing was saved.");
-        }
+    let (_user, user_ctx, item, stage) = match edit_gate(&state, &session, item_id, true).await {
+        Ok(gate) => gate,
+        Err(refusal) => return refusal,
     };
     let row_stage = item.stage_id;
 

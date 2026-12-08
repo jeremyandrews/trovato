@@ -1,0 +1,3 @@
+Editors who may edit an item through a per type or own permission (`edit {type} content`, `edit own content`, `edit own {type}`, or a plugin's grant) can now open and save it on the admin edit form, and the content list links them there instead of to the item page's form.
+
+The admin edit routes required `edit any content` before asking the item's own edit decision, so every grant narrower than that was refused. They now admit anyone holding `access administration pages` to ask, and the decision answers: a 404 when the user may neither edit nor view the item, a 403 when they may view it, both before any of the body is read.
