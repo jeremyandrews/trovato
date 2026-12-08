@@ -15,3 +15,4 @@ weight = 0
 [capabilities]
 host_interfaces = ["db", "logging", "variables"]
 raw_sql = true
+db_tables = ["item"]
