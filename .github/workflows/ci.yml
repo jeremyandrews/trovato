@@ -81,6 +81,17 @@ jobs:
       - name: Model check
         run: ./scripts/tla-check.sh
 
+  # The Lean model of the item access rule (B400a): lake build, the no sorry
+  # grep, the axiom check and the differential test with 20,000 cases. The job
+  # is defined once, in lean.yml, which also runs nightly with a million cases
+  # on its own. Called from here so a red proof turns this CI run red (B482);
+  # it inherits this workflow's triggers and Markdown filter. The check reads
+  # "Lean / Lean proofs and differential test": this job's name, then the name
+  # of the job inside lean.yml.
+  lean:
+    name: Lean
+    uses: ./.github/workflows/lean.yml
+
   clippy:
     name: Clippy
     runs-on: ubuntu-latest

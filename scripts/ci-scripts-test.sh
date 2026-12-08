@@ -42,6 +42,10 @@ has() {
   if grep -qxF -- "$3" "$2"; then pass "$1"; else fail "$1"; echo "     wanted: $3"; sed 's/^/     got:    /' "$2"; fi
 }
 
+expect "Lean rejects zero generated cases" 1 env REQUESTED_CASES=0 python3 "$ROOT/scripts/lean-case-count.py"
+expect "Lean accepts the CI case count" 0 env REQUESTED_CASES=20000 python3 "$ROOT/scripts/lean-case-count.py"
+has "Lean passes the requested count to proptest" "$WORK/out" "PROPTEST_CASES=20000"
+
 timings() { # timings <MINE> <input>, writing $WORK/targets and $WORK/tests
   rm -f "$WORK/targets" "$WORK/tests"
   MINE="$1" awk -v targets="$WORK/targets" -v tests="$WORK/tests" \
