@@ -35,17 +35,4 @@ if [ "$unit" -ne 0 ] || [ "$integration" -ne 0 ]; then
   [ "$integration" -ne 0 ] && echo "::error::the shard's integration tests failed (exit $integration)"
   exit 1
 fi
-# A test that kills a child process at a random moment (incremental.rs) can leave
-# a profile file with a corrupt header, and one bad file fails the whole merge.
-# Drop only the files llvm-profdata itself refuses to read.
-PROFDATA=$(find "$(rustc --print sysroot)" -name llvm-profdata -type f 2>/dev/null | head -n 1)
-if [ -n "$PROFDATA" ]; then
-  find "$ROOT/target/llvm-cov-target" -name '*.profraw' -type f 2>/dev/null | while read -r f; do
-    if ! "$PROFDATA" show "$f" >/dev/null 2>&1; then
-      echo "::warning::dropping unreadable profile file $f"
-      rm -f "$f"
-    fi
-  done
-fi
-
 cargo llvm-cov report --lcov --output-path lcov.info
