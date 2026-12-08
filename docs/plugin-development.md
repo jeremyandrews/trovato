@@ -3160,3 +3160,7 @@ weight = 0
 [capabilities]
 host_interfaces = []
 ```
+
+## Money
+
+Use `trovato_sdk::money` for amounts, checked arithmetic, percentage shares, allocation and locale aware input and display. Store `amount_minor` in a `BIGINT` and the ISO 4217 currency code in a `CHAR(3)`. When applying a rate, store its basis points and the named rounding rule on the line. See the [money crate example](../crates/money/README.md).

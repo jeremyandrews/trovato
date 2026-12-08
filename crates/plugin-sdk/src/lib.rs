@@ -12,6 +12,17 @@ pub mod types;
 
 pub use render::escape_html;
 
+/// Currency amounts, locale formatting and named rounding for plugins.
+///
+/// ```
+/// use trovato_sdk::money::{Currency, Money, Rate, Rounding};
+/// let fee = Money { amount_minor: 125, currency: Currency::from_code("EUR")? };
+/// let share = fee.apply_rate(Rate(2000), Rounding::HalfEven)?;
+/// assert_eq!(trovato_sdk::serde_json::to_string(&share)?, r#"{"amount_minor":25,"currency":"EUR"}"#);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+pub use trovato_money as money;
+
 /// Failure strings for a queue worker exported with [`plugin_tap_result`].
 pub struct QueueError;
 
