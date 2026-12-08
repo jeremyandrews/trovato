@@ -2978,3 +2978,95 @@ fn disabled_assistant_turn_returns_503_without_contacting_provider() {
         }
     });
 }
+
+/// The Assistant's system message carries the site guidance for this
+/// conversation's scope, in the person's admin interface language rather than
+/// the site default, and the scope's own layer wins over the Assistant's.
+#[test]
+fn the_site_guidance_follows_the_scope_and_the_admin_language() {
+    use trovato_kernel::services::ai_profile::{
+        AiProfile, CONFIG_KEY, LanguagePolicy, SurfaceLayers,
+    };
+    common::run_test(async {
+        let app = app();
+        common::hold_until_cleanup(SITE_LOCK.lock().await);
+        set_config(app, base_config()).await;
+        clear_widget_color(app).await;
+
+        let old = SiteConfig::get(&app.db, CONFIG_KEY).await.unwrap();
+        let db = app.db.clone();
+        common::defer_cleanup(move || async move {
+            match old {
+                Some(value) => SiteConfig::set(&db, CONFIG_KEY, value).await.unwrap(),
+                None => {
+                    SiteConfig::delete(&db, CONFIG_KEY).await.unwrap();
+                }
+            }
+        });
+        let mut profile = AiProfile {
+            language: LanguagePolicy::FollowVisitor,
+            ..AiProfile::default()
+        };
+        let mut assistant = SurfaceLayers::default();
+        assistant.persona.name = "Max".into();
+        assistant.persona.tone = "brisk".into();
+        profile.surfaces.insert("assistant".into(), assistant);
+        let mut scoped = SurfaceLayers::default();
+        scoped.persona.tone = "patient with widgets".into();
+        profile
+            .surfaces
+            .insert(format!("assistant:{SCOPE}"), scoped);
+        let mut other = SurfaceLayers::default();
+        other.persona.tone = "for conferences only".into();
+        profile
+            .surfaces
+            .insert(format!("assistant:{ITEM_SCOPE}"), other);
+        let mut chatbot = SurfaceLayers::default();
+        chatbot.persona.name = "Ada".into();
+        profile.surfaces.insert("chatbot".into(), chatbot);
+        app.state.ai_profile().save(&profile).await.unwrap();
+
+        let recorder = use_provider(app, "open_ai_compatible").await;
+        recorder.push(says("Va bene."));
+        let admin = admin_who_may_configure(app, "asst_guidance").await;
+        let user = user_id_of(app, "asst_guidance").await;
+        // The admin works in Italian; the site default stays English.
+        sqlx::query(
+            "INSERT INTO admin_preference (user_id, prefs, changed) \
+             VALUES ($1, '{\"language\": \"it\"}'::jsonb, now()) \
+             ON CONFLICT (user_id) DO UPDATE SET prefs = EXCLUDED.prefs, changed = now()",
+        )
+        .bind(user)
+        .execute(&app.db)
+        .await
+        .unwrap();
+        let db = app.db.clone();
+        common::defer_cleanup(move || async move {
+            sqlx::query("DELETE FROM admin_preference WHERE user_id = $1")
+                .bind(user)
+                .execute(&db)
+                .await
+                .ok();
+        });
+        assert_eq!(app.state.default_language(), "en");
+
+        let conversation = open_conversation(app, &admin, "w-guidance").await;
+        send_message(app, &admin, conversation, "che colore?").await;
+
+        let sent = &recorder.requests()[0];
+        let system = sent["messages"][0]["content"].as_str().unwrap_or_default();
+        let scope_prompt = system.find("You configure a test widget.").unwrap();
+        let open = system.find("=== SITE GUIDANCE ===").unwrap();
+        let context = system.find("=== CONTEXT ===").unwrap();
+        assert!(scope_prompt < open && open < context, "{system}");
+        assert!(system.contains("\nReply in Italian.\n"), "{system}");
+        assert!(system.contains("\nYour name is Max.\n"), "{system}");
+        assert!(
+            system.contains("\nTone: patient with widgets\n"),
+            "{system}"
+        );
+        assert!(!system.contains("brisk"), "the scope's tone wins: {system}");
+        assert!(!system.contains("for conferences only"), "{system}");
+        assert!(!system.contains("Ada"), "{system}");
+    });
+}

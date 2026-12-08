@@ -83,8 +83,12 @@ pub struct ChatInput {
 /// The visitor's language for a chat request: the page's language when the
 /// client sent one the site knows, else the session's chosen language, else
 /// the first known language in `Accept-Language`, else the site default.
-/// The order a page's own negotiation uses, with the page standing in for
-/// its URL prefix.
+///
+/// This deliberately differs from page negotiation (`select_language`), which
+/// puts the session before the URL prefix: the page language already came out
+/// of that negotiation, session included, so it is the language the visitor
+/// is reading, and the reply should match it even when the session has since
+/// changed. The fallbacks are the page order without its URL step.
 pub(crate) fn chat_language(
     asked: Option<&str>,
     session: Option<&str>,
@@ -260,11 +264,11 @@ async fn chat_handler(
 
     // The site's guidance, below the core prompt. A profile that cannot be
     // read is logged and the chat goes on under the core rules alone.
-    let profile = match state.ai_profile().load().await {
+    let profile = match state.ai_profile().load_shared().await {
         Ok(profile) => profile,
         Err(e) => {
             tracing::warn!(error = %e, "could not load the AI profile; no site guidance");
-            crate::services::ai_profile::AiProfile::default()
+            std::sync::Arc::default()
         }
     };
     let site_default = state.default_language();

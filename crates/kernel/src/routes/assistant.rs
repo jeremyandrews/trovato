@@ -118,7 +118,7 @@ struct Resolved {
 /// guidance: the core rules still hold.
 async fn site_guidance(state: &AppState, user: &UserContext, scope: &str) -> Option<String> {
     use crate::services::ai_profile::{ReplyLanguage, Surface};
-    let profile = match state.ai_profile().load().await {
+    let profile = match state.ai_profile().load_shared().await {
         Ok(profile) => profile,
         Err(e) => {
             tracing::warn!(error = %e, "could not load the AI profile; no site guidance");

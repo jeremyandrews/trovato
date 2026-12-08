@@ -1061,10 +1061,22 @@ fn the_chat_route_sends_the_site_guidance_in_the_visitors_language() {
     run_test(async {
         let app = shared_app().await;
         common::hold_until_cleanup(SERIAL.lock().await);
-        for key in ["ai_providers", "ai_defaults", "ai_switch", "ai_profile"] {
+        for key in [
+            "ai_providers",
+            "ai_defaults",
+            "ai_switch",
+            "ai_profile",
+            "ai_chat_config",
+        ] {
             preserve_config(app, key).await;
         }
         SiteConfig::set(&app.db, "ai_switch", json!({}))
+            .await
+            .unwrap();
+        // The stock chat settings, whatever another test left behind.
+        app.state
+            .ai_chat()
+            .save_config(&trovato_kernel::services::ai_chat::ChatConfig::default())
             .await
             .unwrap();
 

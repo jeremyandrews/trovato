@@ -45,6 +45,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -74,12 +75,6 @@ pub const PERSONA_TONE_MAX_CHARS: usize = 500;
 
 /// Most characters each boundaries text (decline, handoff) may hold.
 pub const BOUNDARY_TEXT_MAX_CHARS: usize = 1_000;
-
-/// Most characters a persona's name may hold.
-pub const PERSONA_NAME_MAX_CHARS: usize = 100;
-
-/// Most characters the handoff link may hold.
-pub const HANDOFF_URL_MAX_CHARS: usize = 2_000;
 
 /// Surface key of the visitor chatbot.
 pub const SURFACE_CHATBOT: &str = "chatbot";
@@ -421,19 +416,7 @@ impl AiProfile {
                 BOUNDARY_TEXT_MAX_CHARS,
             ),
         ];
-        if let Some(url) = self.boundaries.handoff_url.as_mut() {
-            fields.push((
-                "boundaries.handoff_url".to_string(),
-                url,
-                HANDOFF_URL_MAX_CHARS,
-            ));
-        }
         for (key, layers) in &mut self.surfaces {
-            fields.push((
-                format!("surfaces.{key}.persona.name"),
-                &mut layers.persona.name,
-                PERSONA_NAME_MAX_CHARS,
-            ));
             fields.push((
                 format!("surfaces.{key}.persona.tone"),
                 &mut layers.persona.tone,
@@ -530,8 +513,25 @@ impl Format {
     }
 }
 
+/// The names the site gave its own languages, code to label, as the
+/// languages were last read (`LanguageSet::load`). A language the languages
+/// page does not offer (a custom code) is named by its label.
+static SITE_LANGUAGE_NAMES: std::sync::LazyLock<
+    parking_lot::RwLock<std::collections::HashMap<String, String>>,
+> = std::sync::LazyLock::new(Default::default);
+
+/// Record the site's languages and their labels, replacing the last set.
+pub fn set_site_language_names(names: impl IntoIterator<Item = (String, String)>) {
+    *SITE_LANGUAGE_NAMES.write() = names
+        .into_iter()
+        .map(|(code, label)| (code.to_ascii_lowercase(), label))
+        .filter(|(_, label)| !label.trim().is_empty())
+        .collect();
+}
+
 /// A language's English name, for a reply language rule: the name the
-/// languages page offers for the code, else the code itself.
+/// languages page offers for the code, else the label the site gave the
+/// language, else the code itself.
 pub fn language_name(code: &str) -> String {
     let lower = code.to_ascii_lowercase();
     crate::routes::admin_language::PREDEFINED_LANGUAGES
@@ -544,10 +544,14 @@ pub fn language_name(code: &str) -> String {
                 .iter()
                 .find(|(c, _, _)| *c == primary)
         })
-        .map_or_else(
-            || format!("the language with the code {code}"),
-            |(_, name, _)| (*name).to_string(),
-        )
+        .map(|(_, name, _)| (*name).to_string())
+        .or_else(|| {
+            SITE_LANGUAGE_NAMES
+                .read()
+                .get(&lower)
+                .map(|label| label.trim().to_string())
+        })
+        .unwrap_or_else(|| format!("the language with the code {code}"))
 }
 
 // =============================================================================
@@ -571,7 +575,7 @@ pub(crate) fn invalidate() {
 /// Reads and writes [`AiProfile`]. Held on `AppState`.
 pub struct AiProfileService {
     db: PgPool,
-    cache: Mutex<Option<(u64, Instant, AiProfile)>>,
+    cache: Mutex<Option<(u64, Instant, Arc<AiProfile>)>>,
 }
 
 impl std::fmt::Debug for AiProfileService {
@@ -596,6 +600,16 @@ impl AiProfileService {
     ///
     /// Returns an error when the row cannot be read or is not a profile.
     pub async fn load(&self) -> Result<AiProfile> {
+        Ok(self.load_shared().await?.as_ref().clone())
+    }
+
+    /// [`Self::load`], sharing the cached profile rather than copying it: what
+    /// a request that only renders from it uses.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the row cannot be read or is not a profile.
+    pub async fn load_shared(&self) -> Result<Arc<AiProfile>> {
         // Read the revision before the row: a write committed during the read
         // bumps it afterwards, so the next load reads again.
         let revision = REVISION.load(std::sync::atomic::Ordering::SeqCst);
@@ -603,16 +617,16 @@ impl AiProfileService {
             && *at_revision == revision
             && at.elapsed() < REFRESH
         {
-            return Ok(profile.clone());
+            return Ok(Arc::clone(profile));
         }
         let value = SiteConfig::get(&self.db, CONFIG_KEY)
             .await
             .context("failed to read ai_profile")?;
-        let profile = match value {
+        let profile = Arc::new(match value {
             Some(value) => AiProfile::from_stored(value)?.0,
             None => AiProfile::default(),
-        };
-        *self.cache.lock() = Some((revision, Instant::now(), profile.clone()));
+        });
+        *self.cache.lock() = Some((revision, Instant::now(), Arc::clone(&profile)));
         Ok(profile)
     }
 
@@ -1106,6 +1120,36 @@ mod tests {
     }
 
     #[test]
+    fn a_custom_language_is_named_by_the_label_the_site_gave_it() {
+        // A code no languages page offers, so no other test reads it.
+        set_site_language_names([
+            ("x-b407a".to_string(), "Welsh".to_string()),
+            ("it".to_string(), "Italiano".to_string()),
+        ]);
+        let profile = AiProfile {
+            language: LanguagePolicy::FollowVisitor,
+            ..AiProfile::default()
+        };
+        let custom = ReplyLanguage {
+            request: "x-b407a",
+            site_default: "en",
+        };
+        assert_eq!(
+            profile.render(Surface::Chatbot, None, &custom).unwrap(),
+            block("Language:\nReply in Welsh.")
+        );
+        assert_eq!(
+            language_name("it"),
+            "Italian",
+            "a language the page offers keeps its English name"
+        );
+        assert_eq!(
+            language_name("x-unknown"),
+            "the language with the code x-unknown"
+        );
+    }
+
+    #[test]
     fn fixed_always_renders_its_language_and_unset_renders_nothing() {
         let fixed = AiProfile {
             language: LanguagePolicy::Fixed("fr".into()),
@@ -1170,6 +1214,22 @@ mod tests {
             at_cap.validate().is_empty(),
             "exactly the cap, in two byte characters, is allowed"
         );
+    }
+
+    #[test]
+    fn only_the_text_fields_are_capped() {
+        let mut long = with_surface("chatbot", surface(|s| s.persona.name = "N".repeat(5_000)));
+        let url = format!("https://example.com/{}", "p".repeat(5_000));
+        long.boundaries.handoff_url = Some(url.clone());
+        assert!(long.validate().is_empty(), "{:?}", long.validate());
+        let (loaded, cut) = AiProfile::from_stored(serde_json::to_value(&long).unwrap()).unwrap();
+        assert!(cut.is_empty());
+        assert_eq!(
+            loaded.boundaries.handoff_url,
+            Some(url),
+            "a link is never cut"
+        );
+        assert_eq!(loaded.surfaces["chatbot"].persona.name.len(), 5_000);
     }
 
     #[test]
