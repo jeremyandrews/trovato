@@ -206,6 +206,9 @@ pub const NETWORK_ONLY_PERMISSIONS: &[&str] = &[
     "bypass maintenance mode",
     "administer content",
     "administer content types",
+    // Saving a group type creates its item type, which is the network's until
+    // item types are per blog (BG4l).
+    "administer group types",
     "administer gathers",
     "administer text formats",
     "administer themes",

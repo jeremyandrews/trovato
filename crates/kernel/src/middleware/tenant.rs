@@ -330,11 +330,7 @@ pub async fn check_blog_available(
         return next.run(request).await;
     }
     let path = request.uri().path();
-    if path == "/user/login"
-        || path.starts_with("/user/login/")
-        || path == "/user/logout"
-        || path.starts_with("/static/")
-    {
+    if is_sign_in_route(path) || path.starts_with("/static/") {
         return next.run(request).await;
     }
     let user = match request.extensions().get::<tower_sessions::Session>() {
@@ -349,6 +345,37 @@ pub async fn check_blog_available(
         return next.run(request).await;
     }
     not_available()
+}
+
+/// The sign in and sign out routes a disabled blog's members need on its own
+/// host: exactly these routes, never a prefix, so nothing else stored under
+/// them (an owner's redirect, say) answers on a disabled blog. Each is an
+/// account route, which no redirect or alias may take.
+fn is_sign_in_route(path: &str) -> bool {
+    const EXACT: &[&str] = &[
+        "/user/login",
+        "/user/login/json",
+        "/user/logout",
+        "/user/webauthn/login/start",
+        "/user/webauthn/login/finish",
+    ];
+    if EXACT.contains(&path) {
+        return true;
+    }
+    // `/user/external/{provider}/start` and `.../callback`.
+    let mut segments = path.split('/');
+    matches!(
+        (
+            segments.next(),
+            segments.next(),
+            segments.next(),
+            segments.next(),
+            segments.next(),
+            segments.next(),
+        ),
+        (Some(""), Some("user"), Some("external"), Some(provider), Some("start" | "callback"), None)
+            if !provider.is_empty()
+    )
 }
 
 /// The answer for a disabled blog: a bare `503` "not available", never a
@@ -453,6 +480,33 @@ fn resolve_from_header(request: &Request<Body>) -> TenantContext {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_disabled_blog_lets_through_the_sign_in_routes_exactly() {
+        for open in [
+            "/user/login",
+            "/user/login/json",
+            "/user/logout",
+            "/user/webauthn/login/start",
+            "/user/webauthn/login/finish",
+            "/user/external/github/start",
+            "/user/external/github/callback",
+        ] {
+            assert!(is_sign_in_route(open), "{open} should be reachable");
+        }
+        for closed in [
+            "/user/login/promo",
+            "/user/login/json/x",
+            "/user/logoutx",
+            "/user/external//start",
+            "/user/external/github/start/x",
+            "/user/webauthn/register/start",
+            "/user/register",
+            "/",
+        ] {
+            assert!(!is_sign_in_route(closed), "{closed} should be refused");
+        }
+    }
 
     /// Resolve the strategy from an explicit settings map, no globals involved.
     fn from_map(value: Option<&str>) -> TenantResolution {

@@ -6756,13 +6756,16 @@ fn a_blog_role_grants_on_its_own_blog_and_nowhere_else() {
         let author = account(app, "author").await;
         let other_author = account(app, "author2").await;
         let moderator = account(app, "mod").await;
+        // Every account that authors an item is made before the blogs, so
+        // it is removed after them (cleanups run last first, and an item
+        // holds its author).
+        let b_author = account(app, "bauthor").await;
         let (host_a, tenant_a) = seed_blog(app, "bg4i-ra", owner.id).await;
         let (host_b, tenant_b) = seed_blog(app, "bg4i-rb", admin).await;
         member_of(app, tenant_a, &author, &[blog_roles::AUTHOR]).await;
         member_of(app, tenant_a, &other_author, &[blog_roles::AUTHOR]).await;
         member_of(app, tenant_a, &moderator, &[blog_roles::MODERATOR]).await;
         // B's author too, so B has members of its own.
-        let b_author = account(app, "bauthor").await;
         member_of(app, tenant_b, &b_author, &[blog_roles::AUTHOR]).await;
 
         let a_item = item_on(app, tenant_a, "bg4i A item", other_author.id, json!({}))
@@ -6926,12 +6929,13 @@ fn a_blogs_own_role_is_its_own_and_never_a_network_role() {
         let _turn = CACHE_TURN.read().await;
         ensure_item_type(app).await;
         let (admin, _) = admin_on(app, NETWORK_HOST).await;
+        // Made before the blogs, so removed after their items.
+        let editor = account(app, "editor").await;
+        let writer = account(app, "writer").await;
         let (_host_a, tenant_a) = seed_blog(app, "bg4i-ea", admin).await;
         let (_host_b, tenant_b) = seed_blog(app, "bg4i-eb", admin).await;
         let machine_a = machine_name_of(app, tenant_a).await;
         let machine_b = machine_name_of(app, tenant_b).await;
-        let editor = account(app, "editor").await;
-        let writer = account(app, "writer").await;
         // The editor is a member of B too, as an author there.
         member_of(app, tenant_b, &editor, &[blog_roles::AUTHOR]).await;
 

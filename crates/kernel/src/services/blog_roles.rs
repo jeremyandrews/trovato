@@ -69,7 +69,6 @@ pub const OWNER_PERMISSIONS: &[&str] = &[
     "skip comment approval",
     "administer redirects",
     "administer groups",
-    "administer group types",
     "bypass group access",
     "view own blog mail",
     "administer blog members",

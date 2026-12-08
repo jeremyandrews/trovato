@@ -118,8 +118,8 @@ and a membership, whoever the member is, is stored on the group's blog
 groups and the cached group grants behind every listing (keyed by blog in
 Redis) are per blog. In every listing the blog filter comes first and the
 group rules only narrow what it admits. Deleting a blog deletes its own
-group types and, with its items, its groups. Group roles still map from the
-network's roles until blog roles land. The migration is `_incompatible_`
+group types and, with its items, its groups. Group roles map from the
+viewer's roles on the blog (part 8, below). The migration is `_incompatible_`
 (see `UPGRADING.md`): stop every server of the previous release before it
 runs.
 
@@ -284,8 +284,7 @@ that belong to one blog. Every blog starts with three:
 
 - `owner`: everything on the blog's content (create, edit and delete any
   item, publish, revisions, moderation transitions), its categories,
-  comments, redirects, groups and group types, `bypass group access` on the
-  blog, and adding and removing its members. `trovato blog create --owner`
+  comments, redirects and groups, `bypass group access` on the blog, and adding and removing its members. `trovato blog create --owner`
   makes the owner a member holding it.
 - `author`: create content, edit and delete their own, publish it, and
   comment.
@@ -302,7 +301,9 @@ trovato blog member list jibnotes
 
 A role held on one blog grants nothing on another, and a blog's own role is
 invisible to every other blog. No blog role ever holds a network only
-permission: the network's item types, gathers and text formats, plugins,
+permission: the network's item types (and group types, whose saving
+creates an item type, until item types are per blog), gathers and text
+formats, plugins,
 access rules, stages, themes and templates, the network's account list, or
 an unfiltered text format. Such a permission is refused when given to a blog
 role and ignored if a row grants it anyway. The network's administrators
@@ -322,7 +323,8 @@ trovato blog enable jibnotes
 
 A disabled blog still resolves (it is not a `404`), but answers `503` "not
 available" on every path to everyone except its own members, who sign in on
-the blog's own host (the sign in form stays reachable) and read its
+the blog's own host (the sign in routes, by password, passkey or an
+external provider, and sign out stay reachable, exactly those routes) and read its
 content as before. Its feeds, sitemap, search and API answer `503` too. The
 change reaches every server within a poll, with no restart. Enabling the
 blog restores everything.

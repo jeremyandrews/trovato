@@ -486,8 +486,10 @@ with roles and assignments optionally scoped to a blog:
   roles alone, so a blog role named like a network role is never mistaken
   for it there.
 - **Seeded roles.** `trovato blog create` seeds `owner` (everything on the
-  blog's content, its categories, comments, redirects, groups and group
-  types, `bypass group access`, `administer blog members`), `author` (create
+  blog's content, its categories, comments, redirects and groups, `bypass
+  group access`, `administer blog members`; not `administer group types`,
+  which is network only until item types are per blog, because saving a
+  group type creates its item type), `author` (create
   content, edit and delete and publish their own, comments) and `moderator`
   (moderate comments), and assigns `owner` to the owner. A blog adds its own
   roles, or permissions to one, through `services::blog_roles::add_role`.
@@ -560,9 +562,12 @@ loaded. It reads the domain directory only: a reload loads the disabled
 blogs and their active members with the hostnames, so the gate costs no
 query, and a disable, enable or membership change bumps
 `CacheKind::TenantDomains`. A member is any active `user_tenant` row of the
-blog, whatever their roles. The sign in form (`/user/login` and below it),
-sign out and `/static/` stay reachable, or a member could never sign in on
-the blog's own host, where its session cookie lives. Every other path
+blog, whatever their roles. Exactly the sign in routes (`/user/login`,
+`/user/login/json`, the passkey login pair, an external provider's start and
+callback), sign out and `/static/` stay reachable, or a member could never
+sign in on the blog's own host, where its session cookie lives; never a
+prefix, so nothing else stored under them (an owner's redirect) answers.
+These are account routes, which no redirect or alias may take. Every other path
 answers a bare `503` "not available" (never `410`), not drawn in the blog's
 theme. Each disabled blog's entry is a struct, so a reason is one more
 field.
