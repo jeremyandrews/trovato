@@ -2592,3 +2592,33 @@ pub fn router() -> Router<AppState> {
             post(reindex_content_type),
         )
 }
+
+#[cfg(test)]
+mod page_layout_choice_tests {
+    use super::*;
+
+    #[test]
+    fn page_layout_choice_follows_the_plugin() {
+        for enabled in [false, true] {
+            let form = field_add_form(
+                "page",
+                &FieldFormData::default(),
+                vec![],
+                &Default::default(),
+                enabled,
+            );
+            let crate::form::ElementType::Select { options, .. } =
+                &form.elements["field_type"].element_type
+            else {
+                panic!("field type selector");
+            };
+            assert_eq!(
+                options
+                    .iter()
+                    .any(|(key, label)| key == "page_builder"
+                        && label == "Page layout (page builder)"),
+                enabled
+            );
+        }
+    }
+}
