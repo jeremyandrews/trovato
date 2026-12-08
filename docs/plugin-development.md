@@ -2128,9 +2128,9 @@ line break or another control character is dropped with a warning. A themed
 response ignores `content-disposition`. `cache-control` is kept only on a
 response no visitor's session or credentials went into: when the request
 carries the session cookie or an `Authorization` header, or the response sets
-a cookie, the kernel serves `private, no-store` instead. A route served to a
-browser mints a CSRF token into the visitor's session, so in practice that is
-every response a browser gets.
+a cookie, the kernel serves `private, no-store` instead. Every request not
+authenticated by a bearer token mints a CSRF token into the visitor's session,
+and a bearer request carries `Authorization`, so today that is every response.
 
 A response may redirect. `ApiResponse::redirect(location)` answers 303, and
 `redirect_with_status(location, status)` takes 301, 302, 303, 307 or 308. A

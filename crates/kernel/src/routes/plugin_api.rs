@@ -78,7 +78,7 @@
 //! - **Headers and redirects (B489).** A route is handed only the request
 //!   headers it declares, never `cookie`, `authorization` or
 //!   `proxy-authorization`; a response sets only the headers on
-//!   [`PLUGIN_RESPONSE_HEADERS`]; a redirect goes only to a path on this site
+//!   `PLUGIN_RESPONSE_HEADERS`; a redirect goes only to a path on this site
 //!   or an `https://` URL, and anything else is served as 500.
 //! - **Body size.** Capped at [`MAX_REQUEST_BODY`] — [`trovato_sdk::abi::
 //!   PLUGIN_IO_MAX_BYTES`], the one ceiling the whole tap/route memory
@@ -626,6 +626,7 @@ async fn serve(
         &menu.plugin,
         &tap_state,
         &request,
+        &menu.request_headers,
         parsed,
         None,
     )
@@ -690,9 +691,18 @@ async fn finish(
     plugin: &str,
     tap_state: &RequestState,
     request: &ApiRequest,
+    declared_headers: &[String],
     mut parsed: ApiResponse,
     failed: Option<FailedForm<'_>>,
 ) -> Response {
+    // A refused redirect is a 500 that shows none of the plugin's messages.
+    let redirect = match parsed.location.take() {
+        Some(location) => match redirect_response(state, plugin, &parsed, &location) {
+            Ok(response) => Some(response),
+            Err(response) => return response,
+        },
+        None => None,
+    };
     // The plugin's status messages, kept for the next page this visitor sees:
     // the themed page below takes them at once (`inject_site_context`).
     for message in parsed.messages.take().map(|m| *m).unwrap_or_default() {
@@ -706,13 +716,22 @@ async fn finish(
         let text = crate::i18n::UiMessage::new("{text}").arg("text", message.text);
         super::flash::set(session, level, text).await;
     }
-    if let Some(location) = parsed.location.take() {
-        return redirect_response(state, plugin, &parsed, &location);
+    if let Some(response) = redirect {
+        return response;
     }
     let form_html = match parsed.form.take() {
         Some(value) => {
-            match render_plugin_form(state, session, plugin, tap_state, request, value, failed)
-                .await
+            match render_plugin_form(
+                state,
+                session,
+                plugin,
+                tap_state,
+                request,
+                declared_headers,
+                value,
+                failed,
+            )
+            .await
             {
                 Ok(html) => Some(html),
                 Err(response) => return response,
@@ -897,16 +916,11 @@ async fn show_failed_form(
     request.params = map("params");
     request.query = map("query");
     request.csrf_token = csrf_token.to_string();
-    let page_route = state.menu_registry().all().find(|menu| {
-        menu.plugin == plugin
-            && menu.handler_type == API_HANDLER_TYPE
-            && menu.callback == request.callback
-            && menu.method.eq_ignore_ascii_case(&request.method)
-    });
-    if let Some(route) = page_route {
-        let (declared, _) = declared_request_headers(&route.request_headers);
-        request.headers = forwarded_headers(failed.headers, &declared);
-    }
+    let declared: Vec<String> = page
+        .and_then(|p| p.get("request_headers"))
+        .and_then(|v| serde_json::from_value(v.clone()).ok())
+        .unwrap_or_default();
+    request.headers = forwarded_headers(failed.headers, &declared);
 
     let mut parsed = match dispatch_api(state, plugin, &request, tap_state).await {
         Ok(parsed) => parsed,
@@ -932,6 +946,7 @@ async fn show_failed_form(
         plugin,
         tap_state,
         &request,
+        &declared,
         parsed,
         Some(failed),
     )
@@ -947,6 +962,7 @@ async fn render_plugin_form(
     plugin: &str,
     tap_state: &RequestState,
     request: &ApiRequest,
+    declared_headers: &[String],
     value: serde_json::Value,
     failed: Option<FailedForm<'_>>,
 ) -> Result<String, Response> {
@@ -993,6 +1009,7 @@ async fn render_plugin_form(
             "path": request.path,
             "params": request.params,
             "query": request.query,
+            "request_headers": declared_headers,
         }),
     );
 
@@ -1450,7 +1467,7 @@ fn redirect_response(
     plugin: &str,
     parsed: &ApiResponse,
     location: &str,
-) -> Response {
+) -> Result<Response, Response> {
     let status = StatusCode::from_u16(parsed.status)
         .ok()
         .filter(|status| matches!(status.as_u16(), 301 | 302 | 303 | 307 | 308));
@@ -1466,10 +1483,10 @@ fn redirect_response(
             "refusing a plugin redirect: the status must be 301, 302, 303, 307 or 308 and \
              the location a path on this site or an https:// URL"
         );
-        return error_response(
+        return Err(error_response(
             StatusCode::INTERNAL_SERVER_ERROR,
             "Plugin returned an invalid redirect",
-        );
+        ));
     };
     let mut response = status.into_response();
     response.headers_mut().insert(header::LOCATION, value);
@@ -1477,7 +1494,7 @@ fn redirect_response(
         .extensions_mut()
         .insert(crate::middleware::PluginBody);
     apply_plugin_headers(plugin, &parsed.headers, false, &mut response);
-    response
+    Ok(response)
 }
 
 /// Whether a plugin may send a visitor to `location`: a path starting with
@@ -1509,18 +1526,17 @@ fn apply_plugin_headers(
     response: &mut Response,
 ) {
     /// The (plugin, header) pairs already warned about, so a plugin setting a
-    /// refused header on every response logs it once per process.
+    /// refused header on every response logs it once per process. Bounded,
+    /// because a plugin may make up names from request data.
+    const MAX_WARNED: usize = 1024;
     static WARNED: std::sync::Mutex<std::collections::BTreeSet<(String, String)>> =
         std::sync::Mutex::new(std::collections::BTreeSet::new());
 
     for (name, value) in headers {
         let name = name.to_ascii_lowercase();
         let Some(&allowed) = PLUGIN_RESPONSE_HEADERS.iter().find(|h| **h == name) else {
-            if WARNED
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert((plugin.to_string(), name.clone()))
-            {
+            let mut warned = WARNED.lock().unwrap_or_else(|e| e.into_inner());
+            if warned.len() < MAX_WARNED && warned.insert((plugin.to_string(), name.clone())) {
                 tracing::warn!(plugin = %plugin, header = %name, "ignoring a response header plugins may not set");
             }
             continue;

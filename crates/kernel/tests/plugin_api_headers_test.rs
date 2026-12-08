@@ -105,6 +105,30 @@ async fn logged<F: std::future::Future>(future: F) -> (F::Output, String) {
     (output, log)
 }
 
+/// A visitor's session cookies and a CSRF token minted for it.
+async fn session() -> (String, String) {
+    let response = app()
+        .request(Request::get("/tpa/form").body(Body::empty()).unwrap())
+        .await;
+    let cookies = common::extract_cookies(&response);
+    let html = text_body(response).await;
+    let needle = r#"name="_token" value=""#;
+    let start = html.find(needle).unwrap() + needle.len();
+    let token = html[start..start + html[start..].find('"').unwrap()].to_string();
+    (cookies, token)
+}
+
+/// The text of the page `cookies` get next, messages and all.
+async fn next_page(cookies: &str) -> String {
+    let response = app()
+        .request_with_cookies(
+            Request::get("/tpa/themed").body(Body::empty()).unwrap(),
+            cookies,
+        )
+        .await;
+    text_body(response).await
+}
+
 /// GET `path` with `headers`, answering the status and the plugin's echo of
 /// the request headers it received.
 async fn echoed(path: &str, headers: &[(&str, &str)]) -> (StatusCode, serde_json::Value) {
@@ -160,12 +184,7 @@ fn a_route_declaring_nothing_receives_no_headers() {
 fn credential_headers_never_reach_a_plugin_and_are_refused_at_registration() {
     common::run_test(async {
         let app = app();
-        let response = app
-            .request(Request::get("/tpa/form").body(Body::empty()).unwrap())
-            .await;
-        let cookies = common::extract_cookies(&response);
-        assert!(!cookies.is_empty());
-
+        let (cookies, _) = session().await;
         let response = app
             .request_with_cookies(
                 Request::get("/tpa/headers/credentials")
@@ -331,6 +350,7 @@ fn a_redirect_answers_with_its_status_and_location() {
 #[test]
 fn an_unsafe_redirect_is_served_as_500_and_logged() {
     common::run_test(async {
+        let (cookies, _) = session().await;
         for query in [
             "to=//evil.example",
             "to=javascript:alert(1)",
@@ -339,10 +359,11 @@ fn an_unsafe_redirect_is_served_as_500_and_logged() {
             "to=/thanks&status=200",
         ] {
             let (response, log) = logged(
-                app().request(
+                app().request_with_cookies(
                     Request::get(format!("/tpa/redirect?{query}"))
                         .body(Body::empty())
                         .unwrap(),
+                    &cookies,
                 ),
             )
             .await;
@@ -357,6 +378,11 @@ fn an_unsafe_redirect_is_served_as_500_and_logged() {
                 "{query}: {log}"
             );
         }
+        let html = next_page(&cookies).await;
+        assert!(
+            !html.contains("Redirected."),
+            "a refused redirect's message is not shown: {html}"
+        );
     });
 }
 
@@ -364,14 +390,7 @@ fn an_unsafe_redirect_is_served_as_500_and_logged() {
 fn a_checked_post_that_redirects_keeps_its_message_for_the_next_page() {
     common::run_test(async {
         let app = app();
-        let response = app
-            .request(Request::get("/tpa/form").body(Body::empty()).unwrap())
-            .await;
-        let cookies = common::extract_cookies(&response);
-        let html = text_body(response).await;
-        let needle = r#"name="_token" value=""#;
-        let start = html.find(needle).unwrap() + needle.len();
-        let token = &html[start..start + html[start..].find('"').unwrap()];
+        let (cookies, token) = session().await;
 
         let checkout = |body: String| {
             Request::post("/tpa/checkout")
@@ -394,14 +413,44 @@ fn a_checked_post_that_redirects_keeps_its_message_for_the_next_page() {
             Some("/tpa/themed")
         );
 
-        let response = app
+        let html = next_page(&cookies).await;
+        assert!(html.contains("Payment started."), "{html}");
+    });
+}
+
+/// A failed submission is answered with the page the form was served on,
+/// which gets the headers that page's route declares, not the POST route's.
+#[test]
+fn a_form_shown_again_gets_the_headers_its_page_declares() {
+    common::run_test(async {
+        let response = app()
+            .request(Request::get("/tpa/pipeline").body(Body::empty()).unwrap())
+            .await;
+        let cookies = common::extract_cookies(&response);
+        let html = text_body(response).await;
+        let hidden = |name: &str| {
+            let needle = format!(r#"name="{name}" value=""#);
+            let start = html.find(&needle).unwrap() + needle.len();
+            html[start..start + html[start..].find('"').unwrap()].to_string()
+        };
+        let body = format!(
+            "_token={}&_form_build_id={}&message=",
+            hidden("_token"),
+            hidden("_form_build_id")
+        );
+        let response = app()
             .request_with_cookies(
-                Request::get("/tpa/themed").body(Body::empty()).unwrap(),
+                Request::post("/tpa/pipeline")
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .header(header::ACCEPT_LANGUAGE, "it")
+                    .body(Body::from(body))
+                    .unwrap(),
                 &cookies,
             )
             .await;
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
         let html = text_body(response).await;
-        assert!(html.contains("Payment started."), "{html}");
+        assert!(html.contains(r#"data-accept-language="it""#), "{html}");
     });
 }
 

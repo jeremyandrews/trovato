@@ -82,7 +82,9 @@ pub fn tap_menu() -> Vec<MenuRoute> {
         MenuRoute::api("POST", "/tpa/mail", "send_mail").title("Send mail"),
         // A form the kernel builds, renders and checks (`ApiResponse::form`,
         // B83b). The POST callback hears only of a submission that passed.
-        MenuRoute::api("GET", "/tpa/pipeline", "show_pipeline_form").title("A pipeline form"),
+        MenuRoute::api("GET", "/tpa/pipeline", "show_pipeline_form")
+            .title("A pipeline form")
+            .request_headers(["Accept-Language"]),
         MenuRoute::api("POST", "/tpa/pipeline", "submit_pipeline_form")
             .title("Submit the pipeline form"),
         // A render tree as a themed page's body, drawn by the theme (B83b).
@@ -156,7 +158,7 @@ pub fn tap_api(request: ApiRequest) -> ApiResponse {
         "show_form" => show_form(&request),
         "submit_form" => submit_form(&request),
         "send_mail" => send_mail(&request),
-        "show_pipeline_form" => show_pipeline_form(),
+        "show_pipeline_form" => show_pipeline_form(&request),
         "submit_pipeline_form" => submit_pipeline_form(&request),
         "show_tree" => show_tree(),
         "show_themed" => show_themed(),
@@ -212,11 +214,15 @@ fn submit_form(request: &ApiRequest) -> ApiResponse {
 }
 
 /// A themed page with a form the kernel builds: one required message and an
-/// optional mood.
-fn show_pipeline_form() -> ApiResponse {
+/// optional mood. The intro carries the visitor's `Accept-Language`, which
+/// the page route declares.
+fn show_pipeline_form(request: &ApiRequest) -> ApiResponse {
     ApiResponse::themed(
         "A pipeline form",
-        "<p id=\"tpa-pipeline-intro\">Leave a note.</p>",
+        format!(
+            "<p id=\"tpa-pipeline-intro\" data-accept-language=\"{}\">Leave a note.</p>",
+            escape_html(request.header("accept-language").unwrap_or_default())
+        ),
     )
     .with_form(serde_json::json!({
         "form_id": PIPELINE_FORM,
@@ -458,6 +464,7 @@ fn redirect(request: &ApiRequest) -> ApiResponse {
         Some(status) => ApiResponse::redirect_with_status(to, status),
         None => ApiResponse::redirect(to),
     }
+    .with_message(StatusMessage::status("Redirected."))
 }
 
 /// Write a note owned by the authenticated caller — the write that had no
