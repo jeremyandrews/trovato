@@ -2090,6 +2090,74 @@ an unknown or missing level is `status`.
 `MessageLevel` were added in 0.106.0 (B85b). The field is optional, so a
 plugin built before it is unchanged.
 
+### Request and Response Headers
+
+A route names the request headers it needs, and receives those and no others:
+
+```rust
+MenuRoute::api("POST", "/shop/webhook", "webhook")
+    .request_headers(["Stripe-Signature"]),
+MenuRoute::api("GET", "/shop/catalogue", "catalogue")
+    .request_headers(["Accept-Language"]),
+```
+
+`request.headers` holds the declared names the request carried, keyed by
+lowercase name; `request.header("Accept-Language")` reads one whatever its
+case. A header sent more than once arrives as one value joined with `, `, and a
+value that is not UTF-8 is left out. A route that declares nothing gets an
+empty map. The kernel lowercases the names when the routes are registered and
+refuses, with a warning naming the plugin, the route and the header, any name
+that is not a valid header name, any past the first 16, and `cookie`,
+`authorization` and `proxy-authorization`, which never reach a plugin. Reading
+a header changes nothing about CSRF: a state changing request still needs its
+token or a bearer token.
+
+A response may set headers from this list, and only these:
+`cache-control`, `content-disposition`, `content-language`, `etag`, `expires`,
+`last-modified`, `link`, `retry-after`, `vary`, `x-robots-tag`.
+
+```rust
+ApiResponse::with_status(200, csv)
+    .content_type("text/csv; charset=utf-8")
+    .with_header("Content-Disposition", "attachment; filename=\"orders.csv\"")
+```
+
+Any other name (`set-cookie`, `location`, `content-type`, `content-length`, the
+security headers the kernel sets) is ignored and logged once. A value holding a
+line break or another control character is dropped with a warning. A themed
+response ignores `content-disposition`. `cache-control` is kept only on a
+response no visitor's session or credentials went into: when the request
+carries the session cookie or an `Authorization` header, or the response sets
+a cookie, the kernel serves `private, no-store` instead. Every request not
+authenticated by a bearer token mints a CSRF token into the visitor's session,
+and a bearer request carries `Authorization`, so today that is every response.
+
+A response may redirect. `ApiResponse::redirect(location)` answers 303, and
+`redirect_with_status(location, status)` takes 301, 302, 303, 307 or 308. A
+location is a path on this site starting with one `/` (not `//`, not `/\`), or
+an absolute `https://` URL with a host; `http://` only when the site's own URL
+is `http://`. No whitespace or control character anywhere. Anything else, or a
+location with any other status, is served as 500 and logged with the plugin's
+name, never followed. A redirect ignores the body, `theme`, `title` and `form`,
+and keeps its status messages for the page the visitor lands on.
+
+POST then redirect, the shape a checkout takes:
+
+```rust
+fn start_checkout(request: &ApiRequest) -> ApiResponse {
+    // The kernel checked the CSRF token before this ran.
+    let session_url = create_provider_session(request); // https://pay.example.com/...
+    ApiResponse::redirect(session_url)
+        .with_message(StatusMessage::status("Taking you to the payment page."))
+}
+```
+
+`MenuRoute::request_headers`, `ApiRequest::headers`, `ApiRequest::header`,
+`ApiResponse::headers`, `ApiResponse::location`, `ApiResponse::with_header`,
+`ApiResponse::redirect` and `ApiResponse::redirect_with_status` were added in
+0.107.0 (B489). Every field is optional, so a plugin built before them is
+unchanged.
+
 ### Escaping HTML
 
 Anything a visitor or an editor typed goes through `render::escape_html`
