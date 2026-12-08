@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 
 use axum::response::Response;
 
-use super::{render_url_entry, xml_response};
+use super::sitemap::{render_url_entry, xml_response};
 use crate::state::AppState;
 
 /// The addresses of the gathers on this blog that have a `canonical_url`

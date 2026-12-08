@@ -1,8 +1,8 @@
 //! Sitemap and robots.txt routes.
 //!
-//! `/sitemap.xml` is a sitemap index ([`index`]): the item chunks
-//! `/sitemap-items-<n>.xml` ([`items`], at most [`SITEMAP_CHUNK`] items each,
-//! one bounded query each) and `/sitemap-pages.xml` ([`pages`], the gather
+//! `/sitemap.xml` is a sitemap index (`sitemap_index.rs`): the item chunks
+//! `/sitemap-items-<n>.xml` (`sitemap_items.rs`, at most [`SITEMAP_CHUNK`] items each,
+//! one bounded query each) and `/sitemap-pages.xml` (`sitemap_pages.rs`, the gather
 //! listing pages). `robots.txt` names `/sitemap.xml`.
 //!
 //! # Absolute addresses
@@ -24,15 +24,11 @@
 //! same function the item and front pages use for their `<head>` tags, so a
 //! crawler cannot be told two different stories about the same page.
 
-mod index;
-mod items;
-mod pages;
-
-pub use items::{
+pub use super::sitemap_items::{
     SITEMAP_CHECK_CHUNK, SITEMAP_CHUNK, sitemap_item_rows, sitemap_item_rows_in_chunks,
 };
 #[doc(hidden)]
-pub use {index::index_xml, items::chunk_xml, pages::pages_xml};
+pub use super::{sitemap_index::index_xml, sitemap_items::chunk_xml, sitemap_pages::pages_xml};
 
 use axum::Router;
 use axum::extract::{Path, State};
@@ -53,16 +49,22 @@ use crate::state::AppState;
 /// which panics on an overlapping route — a plugin taking the process down at
 /// boot with axum's message rather than the kernel's.
 ///
-/// An item chunk, `/sitemap-items-<n>.xml`, is reserved too ([`chunk_number`]).
+/// An item chunk, `/sitemap-items-<n>.xml`, is reserved too (see `chunk_number`).
 pub const RESERVED_PATHS: [&str; 3] = ["/sitemap.xml", "/sitemap-pages.xml", "/robots.txt"];
 
 /// `n` of an item chunk's file name `<n>.xml`, from 1.
 fn chunk_number(file: &str) -> Option<usize> {
-    file.strip_suffix(".xml")?.parse().ok().filter(|n| *n >= 1)
+    let n: usize = file
+        .strip_suffix(".xml")?
+        .parse()
+        .ok()
+        .filter(|n| *n >= 1)?;
+    // `007` and `+7` parse but are not the chunk's address.
+    (file == format!("{n}.xml")).then_some(n)
 }
 
 /// A sitemap document: `application/xml; charset=utf-8`.
-fn xml_response(xml: String) -> Response {
+pub(super) fn xml_response(xml: String) -> Response {
     (
         axum::http::StatusCode::OK,
         [("content-type", "application/xml; charset=utf-8")],
@@ -72,7 +74,7 @@ fn xml_response(xml: String) -> Response {
 }
 
 /// A `<lastmod>` date from a `changed` timestamp, empty when unrepresentable.
-fn lastmod(changed: i64) -> String {
+pub(super) fn lastmod(changed: i64) -> String {
     chrono::DateTime::from_timestamp(changed, 0)
         .map(|dt| dt.format("%Y-%m-%d").to_string())
         .unwrap_or_default()
@@ -130,7 +132,7 @@ pub fn ensure_reserved_paths_unclaimed(menus: &[MenuDefinition]) -> anyhow::Resu
 /// `alternates` is empty for a page that exists in one language: a lone
 /// `xhtml:link` pointing at the entry's own address says nothing and is noise in
 /// every entry of a monolingual site's sitemap.
-fn render_url_entry(
+pub(super) fn render_url_entry(
     base_url: &str,
     path: &str,
     lastmod: &str,

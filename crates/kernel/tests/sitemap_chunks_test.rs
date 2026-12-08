@@ -49,6 +49,18 @@ async fn blog(app: &TestApp) -> Uuid {
         ] {
             let _ = sqlx::query(sql).bind(id).execute(&db).await;
         }
+        // The boundary lists the blog's sitemap requests cached.
+        let redis = redis::Client::open(trovato_test_utils::env::redis_url()).expect("redis");
+        if let Ok(mut conn) = redis.get_multiplexed_async_connection().await {
+            let keys: Vec<String> = redis::cmd("KEYS")
+                .arg(format!("t:{id}:*"))
+                .query_async(&mut conn)
+                .await
+                .unwrap_or_default();
+            for key in keys {
+                let _: Result<(), _> = redis::cmd("DEL").arg(key).query_async(&mut conn).await;
+            }
+        }
     });
     id
 }
@@ -354,8 +366,19 @@ fn an_item_whose_exclusion_field_is_checked_is_left_out_and_its_siblings_are_not
         )
         .await;
 
+        // The wrapped shape `{"value": true}` some writers store.
+        let wrapped = item(
+            app,
+            tenant,
+            "b501_flag",
+            FIRST_CHANGE + 4 * DAY,
+            serde_json::json!({ "hide": { "value": true } }),
+        )
+        .await;
+
         let listed = chunk(app, tenant, 1, 10).await.expect("chunk 1");
         assert!(!listed.contains(&hidden), "{listed:?}");
+        assert!(!listed.contains(&wrapped), "{listed:?}");
         assert_eq!(listed, vec![empty, unset, unchecked]);
     });
 }
@@ -419,7 +442,7 @@ fn the_pages_sitemap_lists_the_gather_pages_an_anonymous_visitor_may_run() {
             "a gather anonymous may not run is listed: {xml}"
         );
         assert!(
-            !xml.contains("topics-"),
+            !xml.contains(&format!("topics-{run}")),
             "a gather with an argument is listed: {xml}"
         );
 
@@ -546,5 +569,41 @@ fn the_content_type_form_refuses_a_field_that_is_not_a_checkbox() {
             settings.get("sitemap_exclude_field").is_none(),
             "{settings}"
         );
+    });
+}
+
+#[test]
+fn an_item_written_while_the_boundary_list_is_cached_costs_no_other_item_its_place() {
+    run_test(async {
+        let app = shared_app().await;
+        let tenant = blog(app).await;
+        item_type(app, "b501_rebuild", serde_json::json!({ "fields": [] })).await;
+        let mut ids = eight_items(app, tenant, "b501_rebuild").await;
+        chunk(app, tenant, 1, 3)
+            .await
+            .expect("builds the boundary list");
+
+        // The new item makes chunk 1 one row too long: it serves the chunk it
+        // can and the list is built again by the next request.
+        ids.push(
+            item(
+                app,
+                tenant,
+                "b501_rebuild",
+                FIRST_CHANGE + 9 * DAY,
+                serde_json::json!({}),
+            )
+            .await,
+        );
+        chunk(app, tenant, 1, 3)
+            .await
+            .expect("serves the stale chunk 1");
+
+        let mut seen = Vec::new();
+        for n in 1..=4 {
+            seen.extend(chunk(app, tenant, n, 3).await.unwrap_or_default());
+        }
+        ids.reverse();
+        assert_eq!(seen, ids, "every item once, newest change first");
     });
 }

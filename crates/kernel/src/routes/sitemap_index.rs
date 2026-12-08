@@ -3,7 +3,8 @@
 
 use axum::response::{IntoResponse, Response};
 
-use super::{items, lastmod, pages, xml_response};
+use super::sitemap::{lastmod, xml_response};
+use super::{sitemap_items as items, sitemap_pages as pages};
 use crate::routes::helpers::xml_escape;
 use crate::state::AppState;
 

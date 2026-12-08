@@ -22,7 +22,7 @@ use sea_query::{Alias, Expr, Order, PostgresQueryBuilder, Query, SelectStatement
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use super::render_url_entry;
+use super::sitemap::render_url_entry;
 use crate::models::stage::LIVE_STAGE_ID;
 use crate::models::tenant::DEFAULT_TENANT_ID;
 use crate::routes::helpers::{TranslationLink, build_hreflang_links};
@@ -136,13 +136,13 @@ fn chunk_sql(
         .column(Alias::new("changed"))
         .order_by(Alias::new("changed"), Order::Desc)
         .order_by(Alias::new("id"), Order::Desc)
-        .limit(size as u64);
+        .limit(size as u64 + 1);
     if let Some(group) = group {
         query.and_where(group.expr());
     }
     for (item_type, field) in &exclusions.fields {
         query.and_where(Expr::cust_with_values(
-            "NOT (type = $1 AND coalesce(fields->$2 = 'true'::jsonb, false))",
+            "NOT (type = $1 AND coalesce(coalesce(fields->$2->'value', fields->$2) = 'true'::jsonb, false))",
             [item_type.as_str(), field.as_str()],
         ));
     }
@@ -161,6 +161,15 @@ fn chunk_sql(
     query.to_string(PostgresQueryBuilder)
 }
 
+/// The cache entry of the boundary list for chunks of `size`.
+fn boundary_key(exclusions: &Exclusions, size: usize) -> String {
+    crate::cache::CacheLayer::tenant_stage_key(
+        &format!("sitemap:items:{size}:{}", exclusions.types.join(",")),
+        crate::tenant_scope::tenant(),
+        Some(LIVE_STAGE_ID),
+    )
+}
+
 /// The start of every chunk of `size`, read from the cache or walked and
 /// cached. Keyed by the type exclusions the walk applied, so changing one
 /// takes effect at once.
@@ -169,11 +178,7 @@ async fn boundaries(
     exclusions: &Exclusions,
     size: usize,
 ) -> anyhow::Result<Vec<ChunkStart>> {
-    let key = crate::cache::CacheLayer::tenant_stage_key(
-        &format!("sitemap:items:{size}:{}", exclusions.types.join(",")),
-        crate::tenant_scope::tenant(),
-        Some(LIVE_STAGE_ID),
-    );
+    let key = boundary_key(exclusions, size);
     if let Some(cached) = state.cache().get(&key).await
         && let Ok(list) = serde_json::from_str(&cached)
     {
@@ -248,9 +253,19 @@ async fn chunk_rows(
         size,
     );
     // A fixed shape whose values the query builder escaped.
-    let rows = sqlx::query_as::<_, SitemapRow>(sqlx::AssertSqlSafe(sql))
+    let mut rows = sqlx::query_as::<_, SitemapRow>(sqlx::AssertSqlSafe(sql))
         .fetch_all(state.db())
         .await?;
+    // One row more than a chunk holds means the cached list is out of date (a
+    // row was written since it was built): serve the chunk and have the next
+    // request build the list again.
+    if rows.len() > size {
+        rows.truncate(size);
+        state
+            .cache()
+            .invalidate(&boundary_key(&exclusions, size))
+            .await;
+    }
     if anonymous.is_admin() || anonymous.has_permission("access content") {
         return Ok(Some(rows.into_iter().map(|r| (r.id, r.changed)).collect()));
     }
@@ -391,7 +406,7 @@ pub async fn chunk_xml(state: &AppState, n: usize, size: usize) -> Response {
     for (id, changed) in &items {
         let source = format!("/item/{id}");
         let canonical_path = aliases.get(&source).cloned().unwrap_or(source);
-        let lastmod = super::lastmod(*changed);
+        let lastmod = super::sitemap::lastmod(*changed);
 
         // The same shape `routes::helpers::available_translations` builds: the
         // canonical address in the default language, then that address behind a
@@ -429,7 +444,7 @@ pub async fn chunk_xml(state: &AppState, n: usize, size: usize) -> Response {
     }
 
     xml.push_str("</urlset>");
-    super::xml_response(xml)
+    super::sitemap::xml_response(xml)
 }
 
 #[cfg(test)]
@@ -460,7 +475,8 @@ mod tests {
             sql.contains("ORDER BY \"changed\" DESC, \"id\" DESC"),
             "{sql}"
         );
-        assert!(sql.ends_with("LIMIT 3"), "{sql}");
+        // One more than a chunk holds, to tell a cached list that is out of date.
+        assert!(sql.ends_with("LIMIT 4"), "{sql}");
         assert!(!sql.contains("OFFSET"), "{sql}");
     }
 
