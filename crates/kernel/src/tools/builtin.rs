@@ -168,6 +168,11 @@ fn internal(e: anyhow::Error) -> ToolError {
 
 /// A write one of the item write gates refused, or the error as it is.
 fn write_error(e: anyhow::Error) -> ToolError {
+    if let Some(invalid) = e.downcast_ref::<crate::content::PageBuilderInvalid>()
+        && let Some((field, _)) = invalid.0.first()
+    {
+        return ToolError::invalid(format!("/fields/{field}"), invalid.to_string());
+    }
     match e.downcast_ref::<WriteDenied>() {
         Some(denied) => ToolError::forbidden(denied.to_string()),
         None => internal(e),
@@ -177,7 +182,7 @@ fn write_error(e: anyhow::Error) -> ToolError {
 /// An item-level access denial answers as "not found" so existence is not
 /// revealed; a write gate refusal is the permission error it is.
 fn item_error(e: anyhow::Error, id: Uuid) -> ToolError {
-    if e.downcast_ref::<WriteDenied>().is_some() {
+    if e.is::<WriteDenied>() || e.is::<crate::content::PageBuilderInvalid>() {
         return write_error(e);
     }
     if e.to_string().contains("access denied") {

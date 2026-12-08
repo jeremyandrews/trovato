@@ -14,13 +14,9 @@ fn existing_role_grants_survive_upgrade() {
             .execute(&mut *tx).await.expect("create private permission table");
         sqlx::query("INSERT INTO role_permissions VALUES (1,'access content'),(1,'edit page content'),(2,'access content'),(3,'create page content'),(4,'edit own page'),(5,'edit any page')")
             .execute(&mut *tx).await.expect("seed role permissions");
-        let sql = std::fs::read_to_string(
-            common::project_root()
-                .join("crates/kernel/migrations/20261231000400_grant_use_page_builder.sql"),
-        )
-        .expect("read shipped migration");
+        let sql = include_str!("../migrations/20261231000400_grant_use_page_builder.sql");
         for _ in 0..2 {
-            sqlx::raw_sql(&sql)
+            sqlx::raw_sql(sql)
                 .execute(&mut *tx)
                 .await
                 .expect("apply migration");

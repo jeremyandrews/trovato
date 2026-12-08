@@ -851,12 +851,16 @@ fn layout_permission_controls_the_editor_and_changes_to_stored_fields() {
         let app = app();
         let page = landing_page();
         let id = create(page.clone()).await.unwrap();
+        let mut reader_id = None;
         for allowed in [false, true] {
             let mut perms = vec!["access content", "edit any content"];
             if allowed {
                 perms.push("use page builder");
             }
-            let (_, cookies) = common::user_holding(app, "layout-editor", &perms).await;
+            let (user_id, cookies) = common::user_holding(app, "layout-editor", &perms).await;
+            if !allowed {
+                reader_id = Some(user_id);
+            }
             let response = app
                 .request_with_cookies(
                     Request::get(format!("/item/{id}/edit"))
@@ -873,7 +877,8 @@ fn layout_permission_controls_the_editor_and_changes_to_stored_fields() {
                 !allowed
             );
         }
-        let viewer = UserContext::authenticated(Uuid::now_v7(), vec!["edit any content".into()]);
+        let viewer =
+            UserContext::authenticated(reader_id.unwrap(), vec!["edit any content".into()]);
         let update = |layout: Value| {
             serde_json::from_value(json!({"fields":{"field_layout":layout}})).unwrap()
         };
