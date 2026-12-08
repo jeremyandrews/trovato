@@ -117,45 +117,6 @@ async fn list_and_get_never_come_up_empty_across_reloads() {
     );
 }
 
-/// The reload, not a clock, is what carries a change made behind this server's
-/// back (another server whose generation bump was missed, an import, a direct
-/// database write): a row inserted straight into the database appears in
-/// `list()` within one reload interval, and a row deleted straight from it
-/// leaves within one.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_type_written_straight_to_the_database_arrives_and_leaves_with_the_reload() {
-    let (db, registry) = registry_with_interval("ct_reload_external", INTERVAL).await;
-    let _task = spawn_reload_task(registry.clone(), INTERVAL);
-    let pool = db.pool().clone();
-
-    sqlx::query(
-        "INSERT INTO item_type (type, label, description, has_title, title_label, plugin, settings) \
-         VALUES ('elsewhere', 'Elsewhere', '', true, 'Title', 'core', '{}'::jsonb)",
-    )
-    .execute(&pool)
-    .await
-    .expect("insert a type row directly");
-    assert!(
-        wait_for(&registry, |r| has(r, "elsewhere")).await,
-        "a type inserted straight into the database never appeared in list()"
-    );
-    assert!(registry.get("elsewhere").is_some());
-
-    sqlx::query("DELETE FROM item_type WHERE type = 'elsewhere'")
-        .execute(&pool)
-        .await
-        .expect("delete the type row directly");
-    assert!(
-        wait_for(&registry, |r| !has(r, "elsewhere")).await,
-        "a type deleted straight from the database stayed in list()"
-    );
-    assert!(registry.get("elsewhere").is_none());
-    assert!(
-        registry.get("known").is_some(),
-        "a type still stored left the registry with the deleted one"
-    );
-}
-
 /// With no clock expiring entries, the reload is the only thing that drops a
 /// type deleted behind this server's back, so nothing may stop it: not one
 /// row whose `settings` is NULL (the column allows it, and one such row used to
@@ -169,7 +130,6 @@ async fn a_reload_drops_a_deleted_type_beside_a_null_settings_row_at_interval_ze
         !interval.is_zero(),
         "the registry took a reload interval of zero"
     );
-    let _task = spawn_reload_task(registry.clone(), interval);
     let pool = db.pool().clone();
 
     registry
@@ -183,6 +143,9 @@ async fn a_reload_drops_a_deleted_type_beside_a_null_settings_row_at_interval_ze
     .execute(&pool)
     .await
     .expect("insert a type row with NULL settings");
+    assert!(registry.get("nullish").is_none());
+    let definition = registry.get_or_load("nullish").await.unwrap().unwrap();
+    assert!(definition.fields.is_empty());
     sqlx::query("DELETE FROM item_type WHERE type = 'doomed'")
         .execute(&pool)
         .await
@@ -210,7 +173,7 @@ async fn wait_for(
     registry: &ContentTypeRegistry,
     done: impl Fn(&ContentTypeRegistry) -> bool,
 ) -> bool {
-    let deadline = Instant::now() + INTERVAL + Duration::from_millis(1500);
+    let deadline = Instant::now() + INTERVAL + Duration::from_millis(400);
     while Instant::now() < deadline {
         if done(registry) {
             return true;
@@ -251,63 +214,90 @@ async fn json(app: &TestApp, request: Request<Body>) -> (StatusCode, serde_json:
     (status, serde_json::from_slice(&bytes).unwrap_or_default())
 }
 
-/// The surfaces a client lists content types through, the Ritrovo finding's
-/// among them: `content_type_list` over `POST /api/v1/tools/{name}` (the tool
-/// the MCP server serves) and `GET /api/v1/content-types`, asked again and again
-/// on an app whose `CACHE_TTL_CONTENT_TYPES` is [`INTERVAL`], across the first
-/// expiry window (boot caches the types well before it spawns the reload task)
-/// and [`PERIODS`] periods in all. A call every 15 ms or more keeps the
-/// user under the tools' 600 reads a minute. Reliable alone; in a bundle,
-/// another test's content type write makes this app reload, which can close
-/// the window, so `list_and_get_never_come_up_empty_across_reloads` is the
-/// check that never depends on timing.
+/// Exercise both production reload tasks and both client surfaces on a private
+/// database, so delaying a reload cannot block another test's writes.
 #[test]
-fn the_content_type_listing_a_client_calls_never_answers_empty() {
+fn external_changes_arrive_and_client_listings_survive_a_delayed_reload() {
     run_test(async {
-        let app = TestApp::with_config(|config| config.cache.ttl_content_types = INTERVAL).await;
-        let token = reader_token(&app).await;
-        let mut calls = 0u32;
-        let started = Instant::now();
-        while started.elapsed() < INTERVAL * PERIODS + INTERVAL / 2 {
-            let ip = format!("10.33.{}.{}", calls / 250 % 250, calls % 250 + 1);
-            let (status, body) = json(
-                &app,
-                Request::builder()
-                    .method("POST")
-                    .uri("/api/v1/tools/content_type_list")
-                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .header("x-forwarded-for", &ip)
-                    .body(Body::from("{}"))
-                    .unwrap(),
-            )
-            .await;
-            assert_eq!(status, StatusCode::OK, "content_type_list: {body}");
-            let total = body["total"].as_u64().unwrap_or(0);
-            assert!(
-                total > 0,
-                "content_type_list answered no types {:?} after the app was built: {body}",
-                started.elapsed()
-            );
+        // TestApp migrates the shared database once per binary. Initialize that
+        // fixture before giving this app a database of its own.
+        let shared_url = std::env::var("DATABASE_URL").unwrap();
+        common::ensure_database_migrated(&shared_url).await;
+        let db = ScratchDb::create("ct_reload_app").await;
+        let url = db.url();
+        trovato_kernel::db::run_migrations(db.pool()).await.unwrap();
+        common::defer_cleanup(move || async move { drop(db) });
+        let app = TestApp::with_config(|config| {
+            config.database_url = url;
+            config.cache.ttl_content_types = Duration::ZERO;
+        })
+        .await;
+        let registry = app.state.content_types();
+        let rules = app.state.items().group_rules();
+        assert!(rules.types().await.unwrap().get("elsewhere").is_none());
+        sqlx::query("INSERT INTO group_type (machine_name, label, created, changed) VALUES ('elsewhere', 'Elsewhere', 0, 0)")
+            .execute(&app.db).await.unwrap();
+        sqlx::query("INSERT INTO item_type (type, label) VALUES ('elsewhere', 'Elsewhere')")
+            .execute(&app.db)
+            .await
+            .unwrap();
+        assert!(wait_for(registry, |r| has(r, "elsewhere")).await);
+        assert!(registry.get("elsewhere").is_some());
+        tokio::time::timeout(INTERVAL + Duration::from_millis(400), async {
+            while rules.types().await.unwrap().get("elsewhere").is_none() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("group rules should reload at interval zero");
 
-            let (status, body) = json(
-                &app,
-                Request::builder()
-                    .uri("/api/v1/content-types")
-                    .header("x-forwarded-for", &ip)
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await;
-            assert_eq!(status, StatusCode::OK, "/api/v1/content-types: {body}");
-            assert!(
-                body["total"].as_u64().unwrap_or(0) > 0,
-                "/api/v1/content-types answered no types {:?} after the app was built: {body}",
-                started.elapsed()
-            );
-            calls += 1;
-            tokio::time::sleep(Duration::from_millis(15)).await;
-        }
-        assert!(calls > 50, "called only {calls} times");
+        let token = reader_token(&app).await;
+        // Hold the next reload at its SELECT until both requests finish.
+        // Every cached entry is older than its former lifetime at that point.
+        let mut tx = app.db.begin().await.unwrap();
+        sqlx::query("LOCK TABLE item_type IN ACCESS EXCLUSIVE MODE")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        tokio::time::sleep(INTERVAL + Duration::from_millis(100)).await;
+        let (status, body) = json(
+            &app,
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/tools/content_type_list")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from("{}"))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "content_type_list: {body}");
+        let total = body["total"].as_u64().unwrap_or(0);
+        assert!(
+            total > 0,
+            "content_type_list answered no types during the delayed reload: {body}"
+        );
+
+        let (status, body) = json(
+            &app,
+            Request::builder()
+                .uri("/api/v1/content-types")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "/api/v1/content-types: {body}");
+        assert!(
+            body["total"].as_u64().unwrap_or(0) > 0,
+            "/api/v1/content-types answered no types during the delayed reload: {body}"
+        );
+        tx.rollback().await.unwrap();
+        sqlx::query("DELETE FROM item_type WHERE type = 'elsewhere'")
+            .execute(&app.db)
+            .await
+            .unwrap();
+        assert!(wait_for(registry, |r| !has(r, "elsewhere")).await);
+        assert!(registry.get("elsewhere").is_none());
+        assert!(!registry.list().is_empty());
     });
 }

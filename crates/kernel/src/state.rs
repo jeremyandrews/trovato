@@ -1593,7 +1593,7 @@ impl AppState {
             if let Err(e) = rules.reload().await {
                 warn!(error = %e, "failed to load group types");
             }
-            let interval = cache_config.ttl_content_types;
+            let interval = content_types.reload_interval();
             tokio::spawn(async move {
                 let mut tick = tokio::time::interval(interval);
                 tick.tick().await; // skip immediate first tick

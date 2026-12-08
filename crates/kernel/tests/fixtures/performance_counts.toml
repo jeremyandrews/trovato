@@ -1011,7 +1011,7 @@ sql = "select id, current_revision_id, type, title, author_id, status, created, 
 
 ["comment.admin.post".statements."select:item_type:4deef075"]
 count = 1
-sql = "select type as type_name, label, description, has_title, title_label, plugin, settings from item_type where type = $?"
+sql = "select type as type_name, label, description, has_title, title_label, plugin, coalesce(settings, ?::jsonb) as settings from item_type where type = $?"
 
 ["comment.admin.post".statements."select:site_config:897f0424"]
 count = 4
@@ -1385,7 +1385,7 @@ sql = "select language from item_translation where item_id = $? order by languag
 
 ["item.anonymous.cold".statements."select:item_type:4deef075"]
 count = 1
-sql = "select type as type_name, label, description, has_title, title_label, plugin, settings from item_type where type = $?"
+sql = "select type as type_name, label, description, has_title, title_label, plugin, coalesce(settings, ?::jsonb) as settings from item_type where type = $?"
 
 ["item.anonymous.cold".statements."select:menu_link:17337ab4"]
 count = 1
@@ -1443,7 +1443,7 @@ sql = "select language from item_translation where item_id = $? order by languag
 
 ["item.anonymous.warm".statements."select:item_type:4deef075"]
 count = 1
-sql = "select type as type_name, label, description, has_title, title_label, plugin, settings from item_type where type = $?"
+sql = "select type as type_name, label, description, has_title, title_label, plugin, coalesce(settings, ?::jsonb) as settings from item_type where type = $?"
 
 ["item.anonymous.warm".statements."select:site_config:5ae99b77"]
 count = 1
@@ -1497,7 +1497,7 @@ sql = "select language from item_translation where item_id = $? order by languag
 
 ["item.user.cold".statements."select:item_type:4deef075"]
 count = 1
-sql = "select type as type_name, label, description, has_title, title_label, plugin, settings from item_type where type = $?"
+sql = "select type as type_name, label, description, has_title, title_label, plugin, coalesce(settings, ?::jsonb) as settings from item_type where type = $?"
 
 ["item.user.cold".statements."select:menu_link:17337ab4"]
 count = 1
@@ -1563,7 +1563,7 @@ sql = "select language from item_translation where item_id = $? order by languag
 
 ["item.user.warm".statements."select:item_type:4deef075"]
 count = 1
-sql = "select type as type_name, label, description, has_title, title_label, plugin, settings from item_type where type = $?"
+sql = "select type as type_name, label, description, has_title, title_label, plugin, coalesce(settings, ?::jsonb) as settings from item_type where type = $?"
 
 ["item.user.warm".statements."select:site_config:5ae99b77"]
 count = 1
@@ -1685,7 +1685,7 @@ sql = "select language from item_translation where item_id = $? order by languag
 
 ["media_refs_1.anonymous.cold".statements."select:item_type:4deef075"]
 count = 1
-sql = "select type as type_name, label, description, has_title, title_label, plugin, settings from item_type where type = $?"
+sql = "select type as type_name, label, description, has_title, title_label, plugin, coalesce(settings, ?::jsonb) as settings from item_type where type = $?"
 
 ["media_refs_1.anonymous.cold".statements."select:menu_link:17337ab4"]
 count = 1
@@ -1747,7 +1747,7 @@ sql = "select language from item_translation where item_id = $? order by languag
 
 ["media_refs_1.anonymous.warm".statements."select:item_type:4deef075"]
 count = 1
-sql = "select type as type_name, label, description, has_title, title_label, plugin, settings from item_type where type = $?"
+sql = "select type as type_name, label, description, has_title, title_label, plugin, coalesce(settings, ?::jsonb) as settings from item_type where type = $?"
 
 ["media_refs_1.anonymous.warm".statements."select:site_config:5ae99b77"]
 count = 1
@@ -1809,7 +1809,7 @@ sql = "select language from item_translation where item_id = $? order by languag
 
 ["media_refs_10.anonymous.cold".statements."select:item_type:4deef075"]
 count = 1
-sql = "select type as type_name, label, description, has_title, title_label, plugin, settings from item_type where type = $?"
+sql = "select type as type_name, label, description, has_title, title_label, plugin, coalesce(settings, ?::jsonb) as settings from item_type where type = $?"
 
 ["media_refs_10.anonymous.cold".statements."select:menu_link:17337ab4"]
 count = 1
@@ -1871,7 +1871,7 @@ sql = "select language from item_translation where item_id = $? order by languag
 
 ["media_refs_10.anonymous.warm".statements."select:item_type:4deef075"]
 count = 1
-sql = "select type as type_name, label, description, has_title, title_label, plugin, settings from item_type where type = $?"
+sql = "select type as type_name, label, description, has_title, title_label, plugin, coalesce(settings, ?::jsonb) as settings from item_type where type = $?"
 
 ["media_refs_10.anonymous.warm".statements."select:site_config:5ae99b77"]
 count = 1

@@ -49,7 +49,7 @@ impl ItemType {
     /// Find a content type by machine name.
     pub async fn find_by_type(pool: &PgPool, type_name: &str) -> Result<Option<Self>> {
         let item_type = sqlx::query_as::<_, ItemType>(
-            "SELECT type as type_name, label, description, has_title, title_label, plugin, settings FROM item_type WHERE type = $1"
+            "SELECT type as type_name, label, description, has_title, title_label, plugin, COALESCE(settings, '{}'::jsonb) AS settings FROM item_type WHERE type = $1"
         )
         .bind(type_name)
         .fetch_optional(pool)

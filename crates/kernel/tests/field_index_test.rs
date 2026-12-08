@@ -135,21 +135,13 @@ fn fields_setting(note_filterable: Option<bool>) -> Value {
 }
 
 async fn site(label: &str) -> Site {
-    site_with_ttl(label, Duration::from_secs(60)).await
-}
-
-/// A site whose content type registry takes `type_ttl` as its reload interval.
-///
-/// Its own database, a copy of the seeded [`template`]: every test still
-/// changes only its own items, settings and indexes.
-async fn site_with_ttl(label: &str, type_ttl: Duration) -> Site {
     install_capture();
     let db = ScratchDb::create_from_template(label, template().await).await;
     let pool = db.pool().clone();
 
     let types = Arc::new(ContentTypeRegistry::new(
         pool.clone(),
-        type_ttl,
+        Duration::from_secs(60),
         Default::default(),
     ));
     types.reload_from_db().await.unwrap();
@@ -165,7 +157,7 @@ async fn site_with_ttl(label: &str, type_ttl: Duration) -> Site {
 /// The label of the seeded database the tests copy.
 const TEMPLATE: &str = "field_index_template";
 
-/// The name of the seeded database every [`site_with_ttl`] copies, built on
+/// The name of the seeded database every [`site`] copies, built on
 /// first use.
 ///
 /// Seeded once per test binary rather than once per test (B396): migrating

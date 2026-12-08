@@ -27,8 +27,8 @@ const MIN_RELOAD_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Maximum entries in the content type cache.
 ///
-/// Far above any real site's type count (a large site has dozens), so the
-/// cache never evicts by size and the registry always holds every stored type.
+/// Far above the dozens of types typical of a large site. Sites exceeding
+/// this capacity can still evict entries by size.
 const MAX_CAPACITY: u64 = 500;
 
 /// Registry of content types.
@@ -530,6 +530,10 @@ impl ContentTypeRegistry {
         // insert below, which would put the deleted type back until the next
         // reload. No caller holds `writes` here.
         let _load = self.inner.writes.lock().await;
+        // A preceding load or write may have filled the cache while we waited.
+        if let Some(def) = self.inner.types.get(type_name) {
+            return Ok(Some(def));
+        }
         let db_type = ItemType::find_by_type(&self.inner.pool, type_name).await?;
         if let Some(db_type) = db_type {
             let def = self.definition_from_row(&db_type);
