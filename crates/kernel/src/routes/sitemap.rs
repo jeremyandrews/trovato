@@ -478,6 +478,7 @@ mod tests {
             method: "GET".to_string(),
             handler_type: "page".to_string(),
             local_task: false,
+            request_headers: Vec::new(),
         }
     }
 
