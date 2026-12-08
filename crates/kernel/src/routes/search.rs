@@ -253,8 +253,11 @@ enum Engine {
 /// index is empty otherwise). Server mode for everyone else.
 ///
 /// One known imprecision: a signed in viewer who may see more fields than
-/// anonymous gets fewer matches from Pagefind than the server would give.
-/// Fewer results, never a leak.
+/// anonymous (or a member of a group, or a viewer a plugin opens rows for)
+/// gets fewer matches from Pagefind than the server would give. Fewer
+/// results, never a leak. Group and plugin rules are not tested here because
+/// they apply to anonymous visitors too, and would end Pagefind mode on any
+/// site that has them.
 fn choose_engine(
     visibility: &crate::search::SearchVisibility,
     engine_flag: Option<&str>,
