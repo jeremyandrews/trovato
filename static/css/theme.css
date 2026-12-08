@@ -373,6 +373,12 @@ html {
     font-size: 0.875rem;
 }
 
+/* primary-dark: the primary link colour is 4.47:1 on white, just under
+   WCAG AA at this size. */
+.tile-gather__more a {
+    color: var(--primary-dark);
+}
+
 /* ═══════════════════════════════════════════════════════════════
    HERO SECTION — Full-bleed with animated orbs and grid
    ═══════════════════════════════════════════════════════════════ */
@@ -1130,7 +1136,8 @@ html {
     font-size: 0.6875rem;
     text-transform: uppercase;
     letter-spacing: 0.06em;
-    color: var(--gray-400);
+    /* gray-600: gray-400 on white is 2.6:1, under WCAG AA's 4.5:1. */
+    color: var(--gray-600);
     margin: 0 0 1rem 0;
     padding-bottom: 0.75rem;
     border-bottom: 2px solid var(--primary-light);

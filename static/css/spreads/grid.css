@@ -12,6 +12,9 @@
 
 .spread-grid__cell {
     min-width: 0;
+    /* A narrow cell (a sidebar grid) breaks a word longer than it is wide
+       instead of letting it run out of the card. */
+    overflow-wrap: break-word;
 }
 .spread-grid--cols-1 { grid-template-columns: repeat(1, minmax(0, 1fr)); }
 .spread-grid--cols-2 { grid-template-columns: repeat(2, minmax(0, 1fr)); }

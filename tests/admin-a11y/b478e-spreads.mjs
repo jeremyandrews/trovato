@@ -41,7 +41,8 @@ async function axe(page, label) {
 const browser = await chromium.launch();
 try {
   for (const shot of SHOTS) {
-    const page = await browser.newPage({ viewport: { width: shot.width, height: 900 } });
+    const context = await browser.newContext({ viewport: { width: shot.width, height: 900 } });
+    const page = await context.newPage();
     const response = await page.goto(BASE + shot.path, { waitUntil: 'networkidle' });
     if (!response || response.status() !== 200) throw new Error(`${shot.path}: ${response && response.status()}`);
     await axe(page, shot.name);
@@ -54,12 +55,13 @@ try {
       await page.locator('.gather-query').first().screenshot({ path: file });
     }
     console.log(`wrote ${file}`);
-    await page.close();
+    await context.close();
   }
 
   // Load more, after one click: the next page's rows join the grid, and
   // focus moves to the first of them.
-  const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+  const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+  const page = await context.newPage();
   await page.goto(`${BASE}/gather/stories_more`, { waitUntil: 'networkidle' });
   const before = await page.locator('.spread-grid__cell').count();
   await page.locator('[data-behaviour="load_more"]').click();
@@ -71,7 +73,7 @@ try {
   if (after <= before || lists !== 1 || !focused) failures.push('load more did not continue the grid with focus on a new row');
   await axe(page, 'load-more-after-one-click');
   await page.locator('.gather-query').first().screenshot({ path: `${OUT}load-more-after-one-click-1440.png` });
-  await page.close();
+  await context.close();
 } finally {
   await browser.close();
 }
