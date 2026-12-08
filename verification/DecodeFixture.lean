@@ -8,6 +8,15 @@ open Trovato.Access Trovato.Json
 private def field [BEq α] [Repr α] (name : String) (actual expected : α) : Except String Unit :=
   unless actual == expected do throw s!"{name}: expected {repr expected}, decoded {repr actual}"
 
+private def steps : Array AccessStep := #[
+  .Bypass, .StageMissing, .InternalStageAnonymous, .GroupUnreadable, .GroupAllow,
+  .GroupDeny, .PublishedFastPath, .PluginDeny, .PluginGrant, .RoleAny, .RoleOwn,
+  .RoleOwnUnpublished, .NoGrant]
+
+private def memberships : Array Trovato.Access.Membership := #[.NotMember, .Pending, .Invited, .Active]
+private def visibilities : Array StageVisibilityFact := #[.Public, .Accessible, .Internal]
+private def scopes : Array RoleScope := #[.Outsider, .Insider, .Individual]
+
 /-- Each Boolean has a separate row in which it alone is true. -/
 private def checkFixture (i : Nat) (j : Json) : Except String Unit := do
   let f ← j.getObjValAs? AccessFacts "facts"
@@ -25,19 +34,19 @@ private def checkFixture (i : Nat) (j : Json) : Except String Unit := do
   field "item.published" f.item.published (i == 3)
   field "plugins" f.plugins [.Neutral, .Deny, .GrantUnpublished, .Grant]
   field "decision.allowed" d.allowed (i == 7)
-  field "decision.step" d.step (AccessStep.ofNat i)
+  field "decision.step" d.step steps[i]!
   match f.stage with
   | .Missing => field "stage.kind" i 12
   | .Found name vis =>
     if i == 12 then throw "expected missing stage"
     field "stage.machine_name" name "stage name"
-    field "stage.visibility" vis (StageVisibilityFact.ofNat (i % 3))
+    field "stage.visibility" vis visibilities[i % 3]!
   match f.groups with
   | .Unreadable => field "groups.kind" i 12
   | .Read own standing listed groups =>
     if i == 12 then throw "expected unreadable groups"
     field "listed_as_content" listed (i == 6)
-    field "own_standing.membership" standing.membership (Trovato.Access.Membership.ofNat (i % 4))
+    field "own_standing.membership" standing.membership memberships[i % 4]!
     field "own_standing.roles" standing.roles ["own role"]
     match own with
     | none => field "own_type" i 11
@@ -48,7 +57,7 @@ private def checkFixture (i : Nat) (j : Json) : Except String Unit := do
       field "own_type.governs" t.governs ["own operation"]
       let [role] := t.roles | throw "expected one own role"
       field "role.name" role.name "role name"
-      field "role.scope" role.scope (RoleScope.ofNat (i % 3))
+      field "role.scope" role.scope scopes[i % 3]!
       field "role.site_roles" role.site_roles ["mapped role"]
       field "role.admin" role.admin (i == 5)
       field "role.permissions" role.permissions ["role permission"]
@@ -57,13 +66,14 @@ private def checkFixture (i : Nat) (j : Json) : Except String Unit := do
     field "group_type.private" g.group_type.«private» (i == 8)
     field "group_type.governs" g.group_type.governs ["listed operation"]
     field "group_type.roles" g.group_type.roles.length 0
-    field "standing.membership" g.standing.membership (Trovato.Access.Membership.ofNat ((i+1) % 4))
+    field "standing.membership" g.standing.membership memberships[(i + 1) % 4]!
     field "standing.roles" g.standing.roles ["listed role"]
 
 def main : IO Unit := do
   let stdin ← IO.getStdin
-  for i in [:13] do
+  for i in [:steps.size] do
     let line ← stdin.getLine
     match Json.parse line >>= checkFixture i with
     | .ok () => pure ()
     | .error msg => throw <| IO.userError s!"fixture {i}: {msg}"
+  unless (← stdin.getLine).isEmpty do throw <| IO.userError "unexpected extra fixture"
