@@ -252,10 +252,10 @@ mod tests {
         ("$P$712345678fCTPDEK5pWc9v/SzXbiP60", "phpass-pw"),
         ("$H$6saltsaltS6PsuTt5wlCGAro3AVVcD/", "phpbb-pw"),
         (
-            "U$S$9abcdefghEoR2dCnjhyzrsFM0GdNCVmy87ynlkTbPIaVtwChnDjJ",
-            "drupal6",
+            "U$S$9abcdefghZG.oWloBvzyWdnp4x.SdsGO0Xd27zN4aCkoQ//FM87x",
+            "oldsite6",
         ),
-        ("U$P$9abcdefghSgkeECbP3VG5V3Uri340S.", "drupal6"),
+        ("U$P$9abcdefgha8SFJQbGAZsLtB1EE.84h0", "oldsite6"),
     ];
 
     #[test]
