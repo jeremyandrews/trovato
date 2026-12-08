@@ -1795,89 +1795,17 @@ pub async fn render_page_builder_field(
                 );
             }
             ReferenceTarget::Gather => {
-                let Some(query) = state.gather().get_query(&key.id) else {
-                    continue;
-                };
-                if crate::gather::authorize_gather(viewer, &query).is_err() {
-                    continue;
-                }
-                let context = crate::gather::QueryContext {
-                    current_user_id: viewer.authenticated.then_some(viewer.id),
-                    viewer: Some(viewer.clone()),
-                    url_args: std::collections::HashMap::new(),
-                    language: None,
-                    ..Default::default()
-                };
-                // The reference's limit is the page size the gather runs
-                // with: only the rows shown are fetched.
-                let Ok(result) = super::gather::run_gather(
-                    state,
-                    &query,
-                    1,
-                    std::collections::HashMap::new(),
-                    &[LIVE_STAGE_ID],
-                    &context,
-                    None,
-                    Some(key.limit.max(1)),
-                )
-                .await
+                let Some((value, stylesheets)) =
+                    resolve_gather_reference(state, viewer, &key.id, key.limit).await
                 else {
                     continue;
                 };
-                let mut rows: Vec<serde_json::Value> = result.items.clone();
-                for row in &mut rows {
-                    if let Some(id) = row.get("id").and_then(|v| v.as_str()).map(String::from)
-                        && let Some(obj) = row.as_object_mut()
-                    {
-                        obj.entry("url").or_insert_with(|| {
-                            serde_json::Value::String(format!(
-                                "{}/item/{id}",
-                                crate::i18n::request_language_prefix()
-                            ))
-                        });
-                    }
-                }
-                // The rows drawn through the gather's spread, as its own page
-                // draws them, without a pager: the same plan, the same cost.
-                let mut shown = query.clone();
-                shown.display.layout.wrapper.pager = Some(crate::gather::PagerKind::None);
-                let language =
-                    crate::i18n::request_language().unwrap_or_else(|| state.default_language());
-                let effective = crate::display::spread::effective(&shown);
-                let drawn = crate::display::spread_render::render(
-                    state,
-                    crate::display::spread_render::Page {
-                        query: &shown,
-                        result: &result,
-                        viewer,
-                        language: &language,
-                        stage_ids: &[LIVE_STAGE_ID],
-                        heading_level: 2,
-                        links: crate::display::spread_render::Links::default(),
-                        term: None,
-                        argument: None,
-                        exposed_form: String::new(),
-                        default_title: false,
-                    },
-                    &effective,
-                )
-                .await;
-                for sheet in drawn.stylesheets {
+                for sheet in stylesheets {
                     if !spread_stylesheets.contains(&sheet) {
                         spread_stylesheets.push(sheet);
                     }
                 }
-                resolved.insert(
-                    key,
-                    serde_json::json!({
-                        "id": query.query_id,
-                        "label": query.label,
-                        "url": format!("/gather/{}", query.query_id),
-                        "total": result.total,
-                        "rows": rows,
-                        "html": drawn.html,
-                    }),
-                );
+                resolved.insert(key, value);
             }
         }
     }
@@ -1890,6 +1818,93 @@ pub async fn render_page_builder_field(
         }
     }
     Ok(rendered)
+}
+
+/// A page builder gather reference as `viewer` sees it: `{ id, label, url,
+/// total, rows, html }` and the stylesheets its spread needs, or `None` when
+/// the gather does not exist or `viewer` may not run it.
+///
+/// The reference's `limit` is the page size the gather runs with, so only the
+/// rows shown are fetched (`LIMIT` in the query, not a cut afterwards). `rows`
+/// each carry a `url`; `html` is the rows drawn through the gather's spread,
+/// without a pager, under a level 2 heading.
+pub async fn resolve_gather_reference(
+    state: &AppState,
+    viewer: &UserContext,
+    query_id: &str,
+    limit: u32,
+) -> Option<(serde_json::Value, Vec<String>)> {
+    let query = state.gather().get_query(query_id)?;
+    if crate::gather::authorize_gather(viewer, &query).is_err() {
+        return None;
+    }
+    let context = crate::gather::QueryContext {
+        current_user_id: viewer.authenticated.then_some(viewer.id),
+        viewer: Some(viewer.clone()),
+        url_args: std::collections::HashMap::new(),
+        language: None,
+        ..Default::default()
+    };
+    let result = super::gather::run_gather(
+        state,
+        &query,
+        1,
+        std::collections::HashMap::new(),
+        &[LIVE_STAGE_ID],
+        &context,
+        None,
+        Some(limit.max(1)),
+    )
+    .await
+    .ok()?;
+    let mut rows: Vec<serde_json::Value> = result.items.clone();
+    for row in &mut rows {
+        if let Some(id) = row.get("id").and_then(|v| v.as_str()).map(String::from)
+            && let Some(obj) = row.as_object_mut()
+        {
+            obj.entry("url").or_insert_with(|| {
+                serde_json::Value::String(format!(
+                    "{}/item/{id}",
+                    crate::i18n::request_language_prefix()
+                ))
+            });
+        }
+    }
+    // The rows drawn through the gather's spread, as its own page draws
+    // them, without a pager: the same plan, the same cost.
+    let mut shown = query.clone();
+    shown.display.layout.wrapper.pager = Some(crate::gather::PagerKind::None);
+    let language = crate::i18n::request_language().unwrap_or_else(|| state.default_language());
+    let effective = crate::display::spread::effective(&shown);
+    let drawn = crate::display::spread_render::render(
+        state,
+        crate::display::spread_render::Page {
+            query: &shown,
+            result: &result,
+            viewer,
+            language: &language,
+            stage_ids: &[LIVE_STAGE_ID],
+            heading_level: 2,
+            links: crate::display::spread_render::Links::default(),
+            term: None,
+            argument: None,
+            exposed_form: String::new(),
+            default_title: false,
+        },
+        &effective,
+    )
+    .await;
+    Some((
+        serde_json::json!({
+            "id": query.query_id,
+            "label": query.label,
+            "url": format!("/gather/{}", query.query_id),
+            "total": result.total,
+            "rows": rows,
+            "html": drawn.html,
+        }),
+        drawn.stylesheets,
+    ))
 }
 
 /// An item's own address on the live site: its canonical alias when it has

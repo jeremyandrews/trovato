@@ -612,3 +612,52 @@ fn a_tile_draws_its_gather_through_the_spread_it_names() {
         );
     });
 }
+
+/// A page builder gather reference runs its gather with the reference's
+/// limit as the page size, and draws those rows through the gather's spread.
+#[test]
+fn a_page_builder_reference_fetches_only_its_limit_and_draws_its_spread() {
+    run_test(async {
+        let app = shared_app().await;
+        let marker = stamp();
+        for n in 1..=5 {
+            conference(
+                app,
+                &format!("Ref conf {marker} {n}"),
+                serde_json::json!({}),
+            )
+            .await;
+        }
+        let query_id = gather(
+            app,
+            &marker,
+            serde_json::json!({}),
+            serde_json::json!({
+                "format": "list",
+                "items_per_page": 20,
+                "spread": { "name": "grid" },
+                "row": { "lens": "card" }
+            }),
+        )
+        .await;
+
+        let (value, stylesheets) = trovato_kernel::routes::helpers::resolve_gather_reference(
+            &app.state,
+            &admin(),
+            &query_id,
+            2,
+        )
+        .await
+        .expect("the reference resolves");
+        assert_eq!(value["total"], 5, "{value}");
+        assert_eq!(value["rows"].as_array().map(Vec::len), Some(2), "{value}");
+        let html = value["html"].as_str().expect("html");
+        assert_eq!(html.matches("spread-grid__cell").count(), 2, "{html}");
+        assert!(html.contains(&format!("Ref conf {marker} 1")), "{html}");
+        assert!(!html.contains(&format!("Ref conf {marker} 3")), "{html}");
+        assert!(
+            stylesheets.iter().any(|s| s.ends_with("spreads/grid.css")),
+            "{stylesheets:?}"
+        );
+    });
+}
