@@ -20,8 +20,9 @@ use common::perf::{Caches, PerfSite, Visitor, check, check_answered, expected, s
 use common::run_test;
 
 /// Held by a test that adds a comment row for a while (the measured comment
-/// post, BG18) and by the test that counts the generated site's comments: the
-/// tests in a target run in parallel.
+/// post, BG18), by the test that adds items for a while (the media reference
+/// pages, B459) and by the test that counts the generated site's comments and
+/// revisions: the tests in a target run in parallel.
 static COMMENT_ROWS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 const BOTH: [Caches; 2] = [Caches::Cold, Caches::Warm];
@@ -170,6 +171,201 @@ fn item_page_with_comments() {
     });
 }
 
+/// A small but real PNG: 8x8 pixels.
+fn small_png() -> Vec<u8> {
+    let img = image::RgbImage::from_fn(8, 8, |x, y| image::Rgb([x as u8 * 30, y as u8 * 30, 90]));
+    let mut out = std::io::Cursor::new(Vec::new());
+    img.write_to(&mut out, image::ImageFormat::Png).unwrap();
+    out.into_inner()
+}
+
+/// A page whose `RecordReference` field points at media items, each holding
+/// an image (B459), costs the same with one reference as with ten: the
+/// referenced items load in one statement (none warm) and their files in the
+/// one file lookup the page makes, so neither grows with the references.
+///
+/// The generator makes no media, and a type with a reference field makes every
+/// item page look for referrers, so the test holds the site alone while the
+/// types and items exist, and removes them before it lets go. The counts are
+/// checked after that, so a failed check cannot leave them behind.
+#[test]
+fn page_with_media_references() {
+    run_test(async {
+        let _rows = COMMENT_ROWS.lock().await;
+        let site = shared_site();
+        let app = &site.app;
+        let admin = trovato_kernel::tap::UserContext::administrator(
+            uuid::Uuid::nil(),
+            vec!["administer site".to_string()],
+        );
+        let media_type = "perf_media";
+        let page_type = "perf_media_page";
+
+        let alone = site.alone().await;
+        // A fallback should the setup itself fail: the explicit removal below
+        // is what the other tests rely on.
+        for name in [page_type, media_type] {
+            app.cleanup_content_type_on_exit(name);
+            let pool = app.db.clone();
+            let name = name.to_string();
+            common::defer_cleanup(move || async move {
+                let _ = sqlx::query("DELETE FROM item WHERE type = $1")
+                    .bind(&name)
+                    .execute(&pool)
+                    .await;
+            });
+        }
+        let media_fields = vec![
+            trovato_sdk::types::FieldDefinition::new(
+                "field_file",
+                trovato_sdk::types::FieldType::File,
+            ),
+            trovato_sdk::types::FieldDefinition::new(
+                "field_alt_text",
+                trovato_sdk::types::FieldType::Text { max_length: None },
+            ),
+        ];
+        let mut reference = trovato_sdk::types::FieldDefinition::new(
+            "field_media",
+            trovato_sdk::types::FieldType::RecordReference(media_type.to_string()),
+        );
+        reference.cardinality = -1;
+        for (name, fields) in [(media_type, media_fields), (page_type, vec![reference])] {
+            app.state
+                .content_types()
+                .replace(
+                    name,
+                    "Media reference probe",
+                    None,
+                    serde_json::json!({ "fields": serde_json::to_value(fields).unwrap() }),
+                )
+                .await
+                .unwrap();
+        }
+        let create = |item_type: &'static str, title: String, fields: serde_json::Value| {
+            let admin = admin.clone();
+            async move {
+                app.state
+                    .items()
+                    .create(
+                        trovato_kernel::models::CreateItem {
+                            item_type: item_type.to_string(),
+                            title,
+                            author_id: uuid::Uuid::nil(),
+                            status: Some(1),
+                            promote: Some(0),
+                            sticky: Some(0),
+                            fields: Some(fields),
+                            stage_id: Some(trovato_kernel::models::stage::LIVE_STAGE_ID),
+                            language: Some("en".to_string()),
+                            log: None,
+                        },
+                        &admin,
+                    )
+                    .await
+                    .unwrap()
+                    .id
+            }
+        };
+        let mut files = Vec::new();
+        let mut media = Vec::new();
+        for n in 1..=10 {
+            let up = app
+                .state
+                .files()
+                .upload(
+                    uuid::Uuid::nil(),
+                    &format!("perf-media-{n}.png"),
+                    "image/png",
+                    &small_png(),
+                )
+                .await
+                .unwrap();
+            let file_id = up.id;
+            let store = app.state.files().clone();
+            common::defer_cleanup(move || async move {
+                let _ = store.delete(file_id).await;
+            });
+            files.push(file_id);
+            media.push(
+                create(
+                    media_type,
+                    format!("Perf media {n}"),
+                    serde_json::json!({
+                        "field_file": file_id.to_string(),
+                        "field_alt_text": format!("Perf media alt {n}"),
+                    }),
+                )
+                .await,
+            );
+        }
+        let one = create(
+            page_type,
+            "Perf page with one media".to_string(),
+            serde_json::json!({ "field_media": [media[0].to_string()] }),
+        )
+        .await;
+        let ten = create(
+            page_type,
+            "Perf page with ten media".to_string(),
+            serde_json::json!({
+                "field_media": media.iter().map(|id| id.to_string()).collect::<Vec<_>>(),
+            }),
+        )
+        .await;
+
+        let mut visits = Vec::new();
+        for (page, id) in [("media_refs_1", one), ("media_refs_10", ten)] {
+            for caches in BOTH {
+                visits.push(
+                    alone
+                        .visit(page, Visitor::Anonymous, caches, &format!("/item/{id}"))
+                        .await,
+                );
+            }
+        }
+
+        // Remove everything before any other test may visit.
+        for id in [one, ten].into_iter().chain(media.iter().copied()) {
+            app.state.items().delete(id, &admin).await.unwrap();
+        }
+        for name in [page_type, media_type] {
+            sqlx::query("DELETE FROM item_type WHERE type = $1")
+                .bind(name)
+                .execute(&app.db)
+                .await
+                .unwrap();
+            app.state.content_types().invalidate(name);
+        }
+        for id in files {
+            app.state.files().delete(id).await.unwrap();
+        }
+        common::settle_cache_generations().await;
+        drop(alone);
+
+        for visit in &visits {
+            assert_eq!(visit.status, 200, "{}", visit.key);
+            assert!(
+                visit.body.contains("Perf media alt 1"),
+                "{} shows no image",
+                visit.key
+            );
+        }
+        assert!(visits[2].body.contains("Perf media alt 10"));
+        assert!(visits[3].body.contains("Perf media alt 10"));
+        for (with_one, with_ten) in [(&visits[0], &visits[2]), (&visits[1], &visits[3])] {
+            assert_eq!(
+                with_one.counts.queries, with_ten.counts.queries,
+                "{} and {} must cost the same statements",
+                with_one.key, with_ten.key
+            );
+        }
+        for visit in &visits {
+            check(visit);
+        }
+    });
+}
+
 #[test]
 fn category_page() {
     run_test(async {
@@ -248,6 +444,100 @@ fn admin_content_list() {
             &[Visitor::Admin],
             "/admin/content",
             &["Post 1:"],
+            &[],
+        )
+        .await;
+    });
+}
+
+/// The Files listing as the administrator (B246): twelve files owned by four
+/// generated accounts, half of them JPEG images, so the owner lookup and the
+/// image rows both show. The perf site does not enable
+/// `trovato_image_styles`, so the thumbnails are off here. The rows are
+/// removed again, whatever the outcome.
+#[test]
+fn admin_files_list() {
+    run_test(async {
+        let site = shared_site();
+        let db = &site.app.db;
+        let clear = || async {
+            sqlx::query("DELETE FROM file_managed WHERE uri LIKE 'local://perf-files/%'")
+                .execute(db)
+                .await
+                .unwrap();
+        };
+        clear().await;
+        for n in 1..=12_i64 {
+            let (mime, ext) = if n % 2 == 0 {
+                ("image/jpeg", "jpg")
+            } else {
+                ("application/pdf", "pdf")
+            };
+            sqlx::query(
+                "INSERT INTO file_managed (id, owner_id, filename, uri, filemime, filesize, \
+                 status, created, changed) \
+                 VALUES (md5('perf-file:' || $1::text)::uuid, \
+                         md5('1:user:' || (1 + $1 % 4)::text)::uuid, \
+                         'perf-file-' || $1 || '.' || $2, \
+                         'local://perf-files/perf-file-' || $1 || '.' || $2, \
+                         $3, 1000 + $1, 1, 1700000000 + $1, 1700000000 + $1)",
+            )
+            .bind(n)
+            .bind(ext)
+            .bind(mime)
+            .execute(db)
+            .await
+            .unwrap();
+        }
+        let outcome = tokio::spawn(async move {
+            measure(
+                shared_site(),
+                "admin_files",
+                &[Visitor::Admin],
+                "/admin/content/files",
+                &["perf-file-12.jpg", "perf-file-1.pdf"],
+                &[],
+            )
+            .await;
+        })
+        .await;
+        clear().await;
+        if let Err(e) = outcome {
+            std::panic::resume_unwind(e.into_panic());
+        }
+    });
+}
+
+/// The comments listing as the administrator. Another test adds a comment for
+/// a while, so this holds the comment rows still for the whole measure.
+#[test]
+fn admin_comments_list() {
+    run_test(async {
+        let _rows = COMMENT_ROWS.lock().await;
+        let site = shared_site();
+        measure(
+            site,
+            "admin_comments",
+            &[Visitor::Admin],
+            "/admin/content/comments",
+            &["gen_user_"],
+            &[],
+        )
+        .await;
+    });
+}
+
+/// The people listing as the administrator, sorted by name (its default).
+#[test]
+fn admin_people_list() {
+    run_test(async {
+        let site = shared_site();
+        measure(
+            site,
+            "admin_people",
+            &[Visitor::Admin],
+            "/admin/people",
+            &["gen_user_1"],
             &[],
         )
         .await;
@@ -441,6 +731,23 @@ fn generate_refuses_a_database_it_did_not_generate() {
     });
 }
 
+/// Every account the generator writes records when its password was set,
+/// as any other new account does, so a maximum age switched on later counts
+/// from that time.
+#[test]
+fn generated_accounts_record_when_their_password_was_set() {
+    run_test(async {
+        let site = shared_site();
+        let missing: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM users WHERE name LIKE 'gen\\_%' AND pass_changed IS NULL",
+        )
+        .fetch_one(&site.app.db)
+        .await
+        .unwrap();
+        assert_eq!(missing, 0, "generated accounts with no pass_changed");
+    });
+}
+
 /// Every account the generator writes, the administrator too, has exactly one
 /// `account.created` event, shaped as the other creation paths shape theirs:
 /// `path` `generate`, `by` `operator`, no actor, no address, a v7 id, and
@@ -526,7 +833,7 @@ fn generate_records_every_account_it_creates() {
 #[test]
 fn signup() {
     run_test(async {
-        // Registration was opened when the site was built (common/perf.rs).
+        // Registration was opened when the site was built (crates/kernel-test-common/src/perf.rs).
         let site = shared_site();
         let name = format!("perf_{}", uuid::Uuid::now_v7().simple());
         let mail = format!("{name}@perf.example.test");
@@ -685,7 +992,7 @@ fn create_token(html: &str) -> axum::http::Request<axum::body::Body> {
 #[test]
 fn registration_form() {
     run_test(async {
-        // Registration was opened when the site was built (common/perf.rs).
+        // Registration was opened when the site was built (crates/kernel-test-common/src/perf.rs).
         let site = shared_site();
         let name = format!("perf_form_{}", uuid::Uuid::now_v7().simple());
         let written = site
@@ -972,5 +1279,231 @@ fn security_event_write_latency() {
             }
         })
         .await;
+    });
+}
+
+/// A gather of the blog's posts, `items` a page, served at
+/// `/gather/<id>` and with a feed of `items` entries at `feed`.
+fn lens_listing(query_id: &str, items: u32, feed: &str) -> trovato_kernel::gather::GatherQuery {
+    use trovato_kernel::gather::{
+        DisplayFormat, GatherQuery, QueryDefinition, QueryDisplay, QuerySort, SortDirection,
+    };
+    GatherQuery {
+        query_id: query_id.to_string(),
+        label: "Lens listing".to_string(),
+        description: None,
+        definition: QueryDefinition {
+            base_table: "item".to_string(),
+            item_type: Some("blog".to_string()),
+            filters: vec![
+                serde_json::from_value(serde_json::json!({
+                    "field": "status", "operator": "equals", "value": 1,
+                    "exposed": false, "exposed_label": null,
+                }))
+                .expect("status filter"),
+            ],
+            sorts: vec![QuerySort {
+                table_alias: None,
+                field: "created".to_string(),
+                direction: SortDirection::Desc,
+                nulls: None,
+            }],
+            ..Default::default()
+        },
+        display: QueryDisplay {
+            format: DisplayFormat::List,
+            items_per_page: Some(items),
+            feed: Some(
+                serde_json::from_value(serde_json::json!({
+                    "path": feed,
+                    "title": "Lens feed",
+                    "items": items,
+                    "full_content": true,
+                }))
+                .expect("feed config"),
+            ),
+            ..Default::default()
+        },
+        plugin: "core".to_string(),
+        created: 0,
+        changed: 0,
+    }
+}
+
+/// Teasers drawn through lenses cost the same whatever the number of rows
+/// (B478d): a listing and a feed of 20 posts run the same statements, the
+/// same number of times, as the same listing and feed of 5. Every row's
+/// files, references, terms and aliases are loaded in one batch.
+#[test]
+fn a_lens_listing_costs_the_same_at_5_and_20_rows() {
+    run_test(async {
+        let site = shared_site();
+        let app = &site.app;
+        let alone = site.alone().await;
+        let queries = [
+            lens_listing("perf_lens_5", 5, "/perf-lens/5.xml"),
+            lens_listing("perf_lens_20", 20, "/perf-lens/20.xml"),
+        ];
+        for query in &queries {
+            let gather = std::sync::Arc::clone(app.state.gather());
+            let id = query.query_id.clone();
+            common::defer_cleanup(move || async move {
+                let _ = gather.delete_query(&id).await;
+            });
+            app.state
+                .gather()
+                .register_query(query.clone())
+                .await
+                .expect("register the listing");
+        }
+        let mut visits = Vec::new();
+        for (page, path) in [
+            ("lens_listing_5", "/gather/perf_lens_5"),
+            ("lens_listing_20", "/gather/perf_lens_20"),
+            ("lens_feed_5", "/perf-lens/5.xml"),
+            ("lens_feed_20", "/perf-lens/20.xml"),
+        ] {
+            for caches in BOTH {
+                visits.push(alone.visit(page, Visitor::Anonymous, caches, path).await);
+            }
+        }
+        for query in &queries {
+            app.state
+                .gather()
+                .delete_query(&query.query_id)
+                .await
+                .expect("remove the listing");
+        }
+        drop(alone);
+
+        let rows = |visit: &common::perf::Visit, marker: &str| visit.body.matches(marker).count();
+        // listing 5 cold, warm; listing 20 cold, warm; feed 5 cold, warm; feed 20 cold, warm.
+        for (i, visit) in visits.iter().enumerate() {
+            let (marker, want) = if i < 4 {
+                (
+                    "<article class=\"lens lens--summary",
+                    if i < 2 { 5 } else { 20 },
+                )
+            } else {
+                ("<item>", if i < 6 { 5 } else { 20 })
+            };
+            assert_eq!(rows(visit, marker), want, "{}: {}", visit.key, visit.body);
+            check(visit);
+        }
+        for (five, twenty) in [(0, 2), (1, 3), (4, 6), (5, 7)] {
+            let (a, b) = (&visits[five].counts, &visits[twenty].counts);
+            assert_eq!(
+                a.statements, b.statements,
+                "{} and {} run different statements",
+                visits[five].key, visits[twenty].key
+            );
+            assert_eq!(a.queries, b.queries, "{}", visits[twenty].key);
+            assert_eq!(a.plugin_calls, b.plugin_calls, "{}", visits[twenty].key);
+        }
+    });
+}
+
+/// The stock front page draws its promoted items through a lens at one cost
+/// whatever their number: 5 promoted items and the full page of 10 run the
+/// same statements, the same number of times. Its promoted selection, author
+/// bylines and addresses are each one batch. The site's front page is set
+/// back, and the posts demoted, when the test ends.
+#[test]
+fn the_promoted_front_page_costs_the_same_at_5_and_10_items() {
+    use trovato_kernel::models::SiteConfig;
+    run_test(async {
+        let site = shared_site();
+        let app = &site.app;
+        let alone = site.alone().await;
+        let configured = SiteConfig::front_page(&app.db)
+            .await
+            .expect("read the front page")
+            .unwrap_or_default();
+        let posts: Vec<uuid::Uuid> = sqlx::query_scalar(
+            "SELECT id FROM item WHERE type = 'blog' AND status = 1 AND promote = 0 \
+             ORDER BY created DESC LIMIT 15",
+        )
+        .fetch_all(&app.db)
+        .await
+        .expect("the posts");
+        assert_eq!(posts.len(), 15, "the generated site has the posts");
+        {
+            let pool = app.db.clone();
+            let state = app.state.clone();
+            let posts = posts.clone();
+            let configured = configured.clone();
+            common::defer_cleanup(move || async move {
+                let _ = sqlx::query("UPDATE item SET promote = 0 WHERE id = ANY($1)")
+                    .bind(&posts)
+                    .execute(&pool)
+                    .await;
+                let _ = SiteConfig::set_front_page(&pool, &configured).await;
+                state.front_page().clear();
+            });
+        }
+        SiteConfig::set_front_page(&app.db, "")
+            .await
+            .expect("serve the stock front page");
+        app.state.front_page().clear();
+
+        let promote = |ids: &[uuid::Uuid]| {
+            sqlx::query("UPDATE item SET promote = 1 WHERE id = ANY($1)")
+                .bind(ids.to_vec())
+                .execute(&app.db)
+        };
+        let mut visits = Vec::new();
+        promote(&posts[..5]).await.expect("promote 5");
+        for caches in BOTH {
+            visits.push(
+                alone
+                    .visit("promoted_front_5", Visitor::Anonymous, caches, "/")
+                    .await,
+            );
+        }
+        // More promoted than the page lists: it draws its 10.
+        promote(&posts[5..]).await.expect("promote 10 more");
+        for caches in BOTH {
+            visits.push(
+                alone
+                    .visit("promoted_front_10", Visitor::Anonymous, caches, "/")
+                    .await,
+            );
+        }
+
+        sqlx::query("UPDATE item SET promote = 0 WHERE id = ANY($1)")
+            .bind(&posts)
+            .execute(&app.db)
+            .await
+            .expect("demote the posts");
+        SiteConfig::set_front_page(&app.db, &configured)
+            .await
+            .expect("restore the front page");
+        app.state.front_page().clear();
+        drop(alone);
+
+        for (i, visit) in visits.iter().enumerate() {
+            let want = if i < 2 { 5 } else { 10 };
+            assert_eq!(
+                visit
+                    .body
+                    .matches("<article class=\"lens lens--summary")
+                    .count(),
+                want,
+                "{}: {}",
+                visit.key,
+                visit.body
+            );
+            check(visit);
+        }
+        for (five, ten) in [(0, 2), (1, 3)] {
+            let (a, b) = (&visits[five].counts, &visits[ten].counts);
+            assert_eq!(
+                a.statements, b.statements,
+                "{} and {} run different statements",
+                visits[five].key, visits[ten].key
+            );
+            assert_eq!(a.queries, b.queries, "{}", visits[ten].key);
+            assert_eq!(a.plugin_calls, b.plugin_calls, "{}", visits[ten].key);
+        }
     });
 }

@@ -35,8 +35,14 @@ pub fn tap_item_access(input: ItemAccessInput) -> AccessResult {
     if input.item_type != "media" {
         return AccessResult::Neutral;
     }
-    if input.user_id == input.author_id {
-        return AccessResult::Grant;
+    // The author's own media, for a signed-in author only. The anonymous
+    // visitor's id is the nil uuid, which is also the author of every media
+    // item written without one (config import, the CLI), so comparing ids
+    // alone granted every such draft, and its file, to anonymous visitors.
+    // The explicit unpublished grant: the author's own drafts too, which a
+    // plain Grant does not open (B411).
+    if input.user_authenticated && input.user_id == input.author_id {
+        return AccessResult::GrantUnpublished;
     }
     AccessResult::Neutral
 }
@@ -97,6 +103,8 @@ mod tests {
             user_permissions: vec![],
             stage_id: None,
             stage_machine_name: None,
+            status: Some(0),
+            fields: Default::default(),
         }
     }
 
@@ -104,7 +112,19 @@ mod tests {
     fn access_grant_for_author() {
         let author = Uuid::nil();
         let input = access_input("media", "edit", author, author);
-        assert_eq!(__inner_tap_item_access(input), AccessResult::Grant);
+        assert_eq!(
+            __inner_tap_item_access(input),
+            AccessResult::GrantUnpublished
+        );
+    }
+
+    #[test]
+    fn access_neutral_for_anonymous_on_media_without_an_author() {
+        // Anonymous carries the nil id, the author of media written with no
+        // author: that is no authorship, so the role rules decide.
+        let mut input = access_input("media", "view", Uuid::nil(), Uuid::nil());
+        input.user_authenticated = false;
+        assert_eq!(__inner_tap_item_access(input), AccessResult::Neutral);
     }
 
     #[test]

@@ -1,423 +1,299 @@
 # Trovato Design: Web Layer & Sessions
 
-*Sections 1-2 of the v2.1 Design Document*
+The web layer is an Axum router wrapped in a stack of Tower middleware. Axum
+is built on Tokio and Tower, so each concern (timing, security headers,
+sessions, rate limits, language) is one layer around the routes, and handlers
+take typed extractors for what they need. Sessions live in Redis, and the
+permission model is roles over named permission strings, with one `is_admin`
+column as the escape hatch.
 
 ---
 
-## 1. The Web Layer (Axum) & Observability
+## The Web Layer (Axum) and Observability
 
-### Why Axum
+### Application state
 
-Axum is built on Tokio and Tower. Tower's middleware model maps well to Drupal's request lifecycle (bootstrap → init → route → handler → response). Axum's extractors give us type-safe access to request data. It's the most actively maintained async web framework in Rust.
+Every handler receives `AppState` (`crates/kernel/src/state.rs`). It is a cheap
+clone of an `Arc` around one inner struct, built once at startup. It holds:
 
-We wrap the entire application in a custom profiling middleware ("Gander") to catch bottlenecks early.
+- the PostgreSQL pool and the Redis client;
+- the two tier cache (`CacheLayer`: an in process Moka tier over Redis);
+- the plugin runtime, the tap registry and the tap dispatcher;
+- the menu registry, built from `tap_menu` at startup;
+- the services: items, categories, gather, search, files, forms, tiles, users,
+  roles, aliases, redirects, menu links, stages, comments, mail and the AI
+  services;
+- the `ThemeEngine` ([Design-Render-Theme.md](Design-Render-Theme.md) and
+  [themes.md](themes.md)).
 
-### Application State
+The plugin runtime holds compiled WebAssembly modules, which are `Send` and
+`Sync`. A request gets its own instance state through the tap dispatcher, so
+nothing mutable is shared between requests.
 
-Every Axum handler gets access to shared state via an `Arc<AppState>`. Note that `PluginRegistry` holds *compiled* plugins (which are `Send + Sync`), not active instances. Per-request instances are managed by `RequestState` (see Section 3).
+Permissions are not a global map. `PermissionService` (`permissions.rs`) caches
+one entry per user in a Moka cache, holding the user's permission set and role
+names. The entry lives for `CACHE_TTL_PERMISSIONS` seconds (default: the global
+`CACHE_TTL`, 60) and is also invalidated by `RoleService` on every role or
+permission change.
 
-```rust
-use std::sync::Arc;
-use dashmap::DashMap;
-use sqlx::PgPool;
-use wasmtime::Engine;
+### Gander: request timing
 
-pub struct AppState {
-    pub db: PgPool,
-    pub redis: redis::Client,
-    pub wasm_engine: Engine,
-    pub plugin_registry: PluginRegistry,  // Holds CompiledPlugin, not Stores
-    pub tap_registry: TapRegistry,
-    pub menu_registry: MenuRegistry,
-    pub permissions: DashMap<(Uuid, String), bool>,
-    pub theme_engine: ThemeEngine,
-    pub cache: CacheLayer,
-    pub file_storage: Box<dyn FileStorage>,
-}
-```
+`track_request_timing` (`middleware/query_profiler.rs`) is the outermost
+middleware besides the trace layer, so it measures the whole request. It runs
+the request inside a `RequestProfile` (`telemetry/profile.rs`), a set of
+counters in a task local scope. Every database statement, cache call, plugin
+call, host function call, gather, template render and outgoing HTTP request
+the request makes on its own task passes through a small number of choke
+points that bump those counters. No call site wraps itself.
 
-`DashMap` is a concurrent HashMap. We use it for permission lookups because these are read-heavy and rarely written (only when an admin changes permissions or a plugin is enabled/disabled).
+When the request ends the middleware:
 
-### Profiling Middleware
+- adds a `Server-Timing` header. Everyone gets `total;dur=N`. The counts and
+  durations go only to whoever `SERVER_TIMING` allows (`admin` by default,
+  `all` or `off` otherwise), because per request counts are a timing oracle;
+- counts the request into the HTTP metrics by route template;
+- logs a request over `QUERY_SLOW_THRESHOLD_MS` (default 100) at WARN with its
+  breakdown, and one over five times that at ERROR;
+- leaves a `RequestProfileSnapshot` in the response extensions, which is how
+  the performance tests read a request's numbers.
 
-```rust
-use axum::{extract::State, response::Response, middleware::Next};
-use std::time::Instant;
+Spans use the tracing target `gander` and can be exported over OTLP. With
+export off those callsites are disabled and cost an atomic load. The design of
+the counters, the export and the performance tests is in
+[tracing-and-performance-tests.md](tracing-and-performance-tests.md).
 
-pub async fn profiling_middleware(
-    State(_state): State<Arc<AppState>>,
-    mut request: axum::extract::Request,
-    next: Next,
-) -> Response {
-    let start = Instant::now();
+### The middleware stack
 
-    // Initialize request-scoped profile in extensions
-    request.extensions_mut().insert(RequestProfile::new());
+`main.rs` builds the router and adds layers. The last layer added runs first.
+A request passes through, outermost first: the trace layer, request timing,
+security headers, CORS, edge cache headers, tenant resolution, the session
+layer, the theme scope, the error page renderer, client address resolution,
+per IP rate limiting, bearer token and API token authentication, the per user
+rate limit, the installation check, the maintenance check, language
+negotiation, the required action gate, session tracking, the audit actor
+scope, and the redirect check. Then the route runs.
 
-    let response = next.run(request).await;
+Two orderings matter:
 
-    let duration = start.elapsed();
-    tracing::info!(
-        target: "gander",
-        path = %request.uri().path(),
-        duration_ms = %duration.as_millis(),
-        "Request Complete"
-    );
-    response
-}
-```
+- Error pages render inside the session layer, because the themed page needs
+  the viewer's navigation, and outside the other layers, so a rate limit or
+  authentication refusal renders the same way as any other error.
+- Tenant resolution sits outside the session and everything that reads
+  credentials, so a request for an unknown host gets a bare 404 without
+  touching a session.
 
-The profiler logs detailed JSON traces for slow requests, including breakdown of DB query duration, WASM tap invocation duration, and template rendering duration. This data is structured for ingestion by tools like Jaeger or Honeycomb.
+### Routes
 
-### Route Setup
+There are three kinds of route.
 
-Drupal 6 had two kinds of routes: system routes (login, admin pages) and content routes (anything handled by a plugin's `tap_menu`). We replicate this with static routes plus a fallback handler:
+1. **Static routes.** Each module under `routes/` has a `router()` that
+   `main.rs` merges: the front page, install, login and account pages, admin,
+   items (`/item/{id}`, `/item/add/{type}`, `/item/{id}/edit`,
+   `/item/{id}/revisions`, and others), files, search, health probes
+   (`/health`, `/health/live`, `/health/ready`), metrics, the JSON API and
+   static assets. A unit test fails if a module has a `router()` that nothing
+   mounts.
+2. **Plugin gated routes.** Routes that belong to an in tree plugin, such as
+   categories, comments, translation, image styles, OAuth, the audit log and
+   redirects, are always registered. A per plugin `route_layer` checks at
+   request time that the plugin is enabled and answers 404 when it is not
+   (`routes::gated_plugin_routes`).
+3. **Plugin served routes.** A plugin declares a path, a method, a permission
+   and a callback in `tap_menu`. When the entry's `handler_type` is `api`, the
+   kernel registers an Axum route for it at startup
+   (`routes::plugin_api::build_plugin_api_router`). A request is authorized
+   against the entry's permission, then dispatched to the owning plugin's
+   `tap_api` with the authenticated user. State changing methods need a CSRF
+   token, except when an `Authorization: Bearer` API token authenticated the
+   request, because a browser never attaches that header by itself. Entries
+   that are unusable, such as a missing callback, a relative path or a path
+   that collides with another route, are skipped with a warning. A callback on
+   an entry whose `handler_type` is not `api` is logged at startup, because the
+   kernel never dispatches it.
 
-```rust
-use axum::{Router, routing::{get, post}};
+Gather queries add their own routes the same way, built once from the query
+set (`routes::gather_routes`, `routes::feed`).
 
-pub fn build_router(state: Arc<AppState>) -> Router {
-    Router::new()
-        .route("/user/login", get(user_login_form).post(user_login_submit))
-        .route("/user/logout", get(user_logout))
-        .route("/user/{id}", get(user_profile))
-        .route("/admin/plugins", get(admin_plugins).post(admin_plugins_submit))
-        .route("/admin/content/types", get(admin_content_types))
-        .route("/item/add/{type}", get(item_add_form).post(item_add_submit))
-        .route("/item/{id}", get(item_view))
-        .route("/item/{id}/edit", get(item_edit_form).post(item_edit_submit))
-        .route("/item/{id}/revisions", get(item_revisions))
-        .route("/file/upload", post(file_upload))
-        .route("/search", get(search_page))
-        .route("/health", get(health_check))
-        .route("/metrics", get(metrics_endpoint))
-        .fallback(dynamic_route_handler)
-        .layer(axum::middleware::from_fn_with_state(
-            state.clone(), profiling_middleware
-        ))
-        .with_state(state)
-}
-```
+### Path aliases
 
-### The Dynamic Route Handler
+Axum matches a route before layers run, so a layer cannot rewrite the path
+and change which route matches. The router therefore has a fallback
+(`middleware::path_alias_fallback`). A request that matches no route reaches
+it. The fallback strips any language prefix, looks the path up in `url_alias`
+for the viewer's language and stage, and on a hit forwards the request to the
+inner router at the alias's source path, such as `/item/{id}`. Aliases are
+looked up in the viewer's stage first, then in Live. A request whose alias is
+not the item's canonical one is redirected. System paths (`/admin`, `/api`,
+`/static`, `/files`, `/install`, `/user`, `/item`, the health probes and `/`)
+skip the lookup.
 
-This is the equivalent of Drupal's menu system. When a request doesn't match any static route, we look it up in a registry populated by plugins:
+A gather route with a parameter (`/trips/{year}`) is a real route, so axum
+would match it before the fallback ever ran, and `/trips/paris-2026`, an
+item's alias, would be the gather for `year = paris-2026`. So before the live
+routes see a `GET` or `HEAD`, `routes::live` asks a probe of the same routes,
+whose handlers never run, whether a gather route with a parameter would
+answer it. If one would, `middleware::path_alias::alias_before_gather_route`
+looks the path up with the fallback's stage and language rules and serves an
+exact alias's target the way the fallback would. The check runs before
+routing, not in a layer on the gather routes, because a routed request
+carries the route's parameters and axum adds them to those of the route the
+alias is forwarded to. Only an alias in the language the request is read in
+or in the site's default language is looked for, so an alias in another
+language neither wins nor hides one that may. The session's stage is looked
+up first, for a viewer who may read it (the viewer is loaded only when that
+stage has an alias at the path), then Live. Both candidates share one entry in a
+per server cache, cleared at once on a `url_alias` write here and on the next
+generation poll for a write on another server, so a gather route request
+costs one cache read, including for a session that names a stage.
+A request matches in this order:
 
-```rust
-use axum::extract::{Path, State};
-use axum::response::Response;
+1. Kernel routes, and gather routes with no parameter, which are exact paths.
+   A kernel path cannot be aliased (`services::reserved_path::is_reserved`),
+   so no alias shadows one.
+2. An exact URL alias on the viewer's stage (or Live beneath it), in the
+   request's language or the default language.
+3. Gather routes with parameters.
+4. The fallback: an alias matched ignoring case or in another language, an
+   item task under an alias, a language prefix stripped, then 404.
 
-async fn dynamic_route_handler(
-    Path(path): Path<String>,
-    State(state): State<Arc<AppState>>,
-) -> Response {
-    if let Some(menu_item) = state.menu_registry.resolve(&path) {
-        if !check_access(&state, &menu_item.permission).await {
-            return Response::builder()
-                .status(403)
-                .body("Access denied".into())
-                .unwrap();
-        }
+### The menu registry
 
-        let result = state.plugin_registry
-            .invoke(&menu_item.plugin, &menu_item.callback, &path)
-            .await;
+`tap_menu` returns a list of `MenuDefinition` values. `MenuRegistry`
+(`menu/registry.rs`) collects them at startup. It is fixed for the life of the
+process, so a change to the set of enabled plugins shows at the next start.
 
-        match result {
-            Ok(html) => Response::builder()
-                .status(200)
-                .header("content-type", "text/html")
-                .body(html.into())
-                .unwrap(),
-            Err(e) => {
-                tracing::error!("Plugin error: {e}");
-                Response::builder()
-                    .status(500)
-                    .body("Internal error".into())
-                    .unwrap()
-            }
-        }
-    } else {
-        Response::builder()
-            .status(404)
-            .body("Not found".into())
-            .unwrap()
-    }
-}
-```
+A definition has a path pattern (a parameter segment is written `:name`, as in
+`/blog/:slug`), a title, a permission (empty means public), a parent path, a
+weight, a visibility flag, a method, a handler type (`page`, `api` or `form`),
+a callback and a local task flag. The registry keeps every registration for
+routing, because `GET /contact` and `POST /contact` share a path. A second
+index keeps one definition per path for navigation and page lookup, and
+prefers the `GET` one. `match_path` tries patterns with fewer parameters
+first. `children_of`, `root_menus_for` and `local_tasks` build the navigation
+trees. Which entries a viewer sees is decided by `nav_entry_for`
+(see "Menus in the Render Context" in [Design-Render-Theme.md](Design-Render-Theme.md)).
 
-### The Menu Registry
+Menu entries are global. They are not stage aware.
 
-In Drupal 6, `tap_menu` returned an array of path patterns mapped to callback functions and access arguments. We store this in memory, rebuilt on cache clear or plugin enable/disable:
+### Breadcrumbs
 
-```rust
-use std::collections::HashMap;
-
-pub struct MenuItem {
-    pub path_pattern: String,
-    pub plugin: String,
-    pub callback: String,
-    pub permission: String,
-    pub title: String,
-    pub parent: Option<String>,  // path of parent menu item; enables breadcrumb generation
-}
-
-pub struct MenuRegistry {
-    exact: HashMap<String, MenuItem>,
-    patterns: Vec<(Vec<PathSegment>, MenuItem)>,
-}
-
-enum PathSegment {
-    Literal(String),
-    Wildcard(String),
-}
-
-impl MenuRegistry {
-    pub fn resolve(&self, path: &str) -> Option<&MenuItem> {
-        if let Some(item) = self.exact.get(path) {
-            return Some(item);
-        }
-
-        let segments: Vec<&str> = path.trim_start_matches('/').split('/').collect();
-        for (pattern, item) in &self.patterns {
-            if pattern.len() == segments.len() {
-                let matches = pattern.iter().zip(segments.iter()).all(|(p, s)| {
-                    match p {
-                        PathSegment::Literal(lit) => lit == s,
-                        PathSegment::Wildcard(_) => true,
-                    }
-                });
-                if matches {
-                    return Some(item);
-                }
-            }
-        }
-        None
-    }
-
-    pub fn breadcrumb(&self, path: &str) -> Vec<BreadcrumbItem> {
-        let mut crumbs = Vec::new();
-        let mut current = self.resolve(path);
-
-        while let Some(item) = current {
-            crumbs.push(BreadcrumbItem {
-                title: item.title.clone(),
-                path: item.path_pattern.clone(),
-            });
-            current = item.parent.as_ref()
-                .and_then(|p| self.resolve(p));
-        }
-
-        crumbs.reverse();
-        crumbs
-    }
-}
-
-pub struct BreadcrumbItem {
-    pub title: String,
-    pub path: String,
-}
-
-**Stage-aware menu resolution (Phase 3+):** Menu items registered by plugins via `tap_menu` are currently static (rebuilt on plugin enable/disable). For stage support, menu items created in a non-live stage need a similar override mechanism to items. This is deferred to when menu items become first-class stage-able entities with their own revision table. For MVP, menus are globally visible regardless of stage.
-```
-
-### Breadcrumb Generation
-
-The `MenuRegistry` supports breadcrumb generation by walking up the parent chain. A breadcrumb walks from the root of the menu hierarchy to the current page:
-
-```rust
-let breadcrumbs = menu_registry.breadcrumb("/blog/tech/rust");
-// Returns: [BreadcrumbItem("Home", "/"), BreadcrumbItem("Blog", "/blog"), BreadcrumbItem("Tech", "/blog/tech"), BreadcrumbItem("Rust", "/blog/tech/rust")]
-```
-
-Note: Category-aware breadcrumbs (item → term → vocabulary) are content-aware logic and belong in the item plugin or a dedicated breadcrumb plugin, not in the framework. Such breadcrumbs query the item's category field, walk the term hierarchy, and prepend those items to the menu-based breadcrumbs.
+The kernel does not build breadcrumbs from the menu parent chain.
+`routes::helpers::breadcrumb_trail` builds them from the page's address: one
+crumb per parent path that is a page the viewer may open (an item alias, a
+gather page, or a plugin `page` route with no parameters). See "Breadcrumbs"
+in [Design-Render-Theme.md](Design-Render-Theme.md). A breadcrumb that follows
+an item's categories is content aware, so it belongs in a plugin, not in the
+framework.
 
 ---
 
-## 2. Sessions and Authentication
+## Sessions and Authentication
 
-### Session Architecture
+### Session architecture
 
-Drupal 6 stored sessions in a database table. We use Redis instead — sessions are ephemeral and Redis handles TTL expiration natively.
+Sessions are stored in Redis through `tower-sessions` and
+`tower-sessions-redis-store` (`session.rs`), because they are short lived and
+Redis expires them natively. The Redis connection reconnects after a restart
+and gives up on a stuck command after a bounded time, so a Redis outage does
+not hang requests forever.
 
-```rust
-use tower_sessions::{SessionManagerLayer, Expiry, cookie::SameSite};
-use tower_sessions_redis_store::RedisStore;
-use time::Duration;
+The session cookie is named `id`. It is the only cookie the kernel sets: the
+CSRF token, the signed in user and the active stage all live inside the
+session. Its flags are:
 
-pub async fn session_layer(redis_url: &str) -> SessionManagerLayer<RedisStore> {
-    let client = redis::Client::open(redis_url).unwrap();
-    let conn = client.get_multiplexed_async_connection().await.unwrap();
-    let store = RedisStore::new(conn);
+| Flag | Value |
+|---|---|
+| `HttpOnly` | Always on. |
+| `Secure` | On by default. `COOKIE_SECURE=never` turns it off for a plain HTTP LAN or development site, and is refused when `SITE_URL` is `https://`. |
+| `SameSite` | `Strict` by default. `COOKIE_SAME_SITE` may relax it to `lax` or `none`. |
+| Expiry | 24 hours of inactivity. |
 
-    SessionManagerLayer::new(store)
-        .with_expiry(Expiry::OnInactivity(Duration::hours(24)))
-        .with_secure(true)
-        .with_http_only(true)
-        .with_same_site(SameSite::Strict)
-}
-```
+An operator who relaxes `Secure` or `SameSite` gives up the protection that
+setting provides.
 
-The session cookie is HttpOnly (no JavaScript access), Secure (HTTPS only), and SameSite=Strict. This eliminates most session hijacking vectors that plagued Drupal 6.
+### Stage awareness
 
-### Stage Awareness
+A user who holds the `use stages` permission can switch the session to a stage
+with `POST /admin/stage/switch` (CSRF protected). The id is stored in the
+session under `active_stage`, and `GET /admin/stage/current` reads it back. A
+stage that does not exist is refused.
 
-The user's session also tracks their active **Stage**. If a user is in the "Spring Campaign" stage, all item loads must reflect that state.
+The stage comes from the session and not from the URL, so `/item/{id}` shows
+the stage version to someone working in the stage and the live version to
+everyone else. `routes::helpers::read_stages` is the one decision: a viewer
+without `use stages`, or who names a stage that does not exist, reads Live. A
+viewer in a stage reads that stage with Live beneath it. Path alias lookup,
+search and gathers all use it. The stage model is described in
+[stage-workflow.md](stage-workflow.md).
 
-```rust
-pub async fn get_active_stage(
-    session: &tower_sessions::Session,
-) -> Option<String> {
-    session.get::<String>("active_stage").await.ok().flatten()
-}
-```
+### The user record
 
-### Stage Switching
+The `User` model (`models/user.rs`) maps the `users` table. The fields the web
+layer relies on:
 
-Users switch stages via an admin toolbar or API endpoint. The switch updates the session:
+| Field | Meaning |
+|---|---|
+| `id` | UUID. The anonymous visitor is the row with the nil UUID (`ANONYMOUS_USER_ID`). |
+| `name` | The account name, used to sign in. |
+| `display_name` | The name shown to readers when set. |
+| `pass` | The Argon2id hash, never serialized. Empty for an account with no password. |
+| `mail`, `timezone`, `language` | Contact and preference fields. |
+| `is_admin` | Administrator flag. |
+| `status` | `1` is active. |
+| `created`, `access`, `login` | Timestamps. |
+| `data` | JSON for plugin and kernel extras. |
 
-```rust
-pub async fn set_active_stage(
-    session: &tower_sessions::Session,
-    stage_id: &str,
-) {
-    session.insert("active_stage", stage_id.to_string()).await.ok();
-}
-```
+There is no magic user id that bypasses permission checks. An administrator is
+a user whose `is_admin` column is true, and the first one is created by the
+installer. The anonymous user has its own row, so content authored by a
+deleted account can be reattributed to it.
 
-**Preview URL scheme:** When a user is in a non-live stage, they see stage content at normal URLs. The stage context comes from the session, not the URL. This means `/item/{id}` shows the stage version automatically — no special preview URLs needed. Sharing a URL with someone not in the stage shows the live version.
+### Authentication
 
-For shareable preview links (e.g., sending to a reviewer), use a query parameter: `/item/{id}?stage=spring_campaign&preview_token=abc123`. The preview token is a time-limited HMAC that grants read-only stage access without a session.
+Passwords are hashed with Argon2id at 64 MiB, 3 iterations and 4 lanes. Sign
+in loads the user by name and verifies the password. When there is no such user,
+the account is blocked or it has no password, the code verifies against a
+dummy hash with the same cost, so the response time does not reveal which
+names exist. Failed attempts feed an account lockout service. A successful
+sign in updates `login` and `access` through `User::touch_login` and
+`User::touch_access`.
 
-### The User Record
+Besides the password flow the kernel offers WebAuthn passkeys, OAuth sign in
+through the `trovato_oauth2` plugin, bearer and API tokens for non browser
+clients, and a recovery flow. Their routes live in `routes/auth.rs`,
+`routes/webauthn.rs`, `routes/oauth.rs`, `routes/api_token.rs` and
+`routes/recovery.rs`.
 
-```rust
-use serde::{Deserialize, Serialize};
-use uuid::Uuid;
+### Permission system
 
-#[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
-pub struct User {
-    pub id: Uuid,
-    pub name: String,
-    #[serde(skip_serializing)]
-    pub pass: String,
-    pub mail: Option<String>,
-    pub is_admin: bool,
-    pub created: i64,
-    pub access: i64,
-    pub login: i64,
-    pub status: i16,
-    pub timezone: Option<String>,
-    pub language: Option<String>,
-    pub data: serde_json::Value,
-}
+Three tables (migration `20260212000002_create_roles.sql`) hold the model:
 
-impl User {
-    pub fn is_anonymous(&self) -> bool { self.id == Uuid::nil() }
-    pub fn is_superuser(&self) -> bool { self.is_admin }
-}
-```
+| Table | Columns |
+|---|---|
+| `roles` | `id` UUID, `name`, `created` |
+| `role_permissions` | `role_id`, `permission`; primary key on both |
+| `user_roles` | `user_id`, `role_id`; primary key on both |
 
-In Drupal 6, User 1 bypasses all permission checks. We replace this magic number with an explicit `is_admin` boolean column. The anonymous (not-logged-in) user is represented by `Uuid::nil()`. The `is_admin` flag is set during initial installation and is useful for setup and disaster recovery.
+Two roles are seeded with fixed ids: `anonymous user`
+(`00000000-0000-0000-0000-000000000001`) and `authenticated user`
+(`00000000-0000-0000-0000-000000000002`). The anonymous user row is assigned
+the anonymous role.
 
-### Authentication Flow
+`PermissionService::user_has_permission` answers in this order:
 
-```rust
-use argon2::{Argon2, PasswordHash, PasswordVerifier, PasswordHasher};
-use argon2::password_hash::SaltString;
-use rand::rngs::OsRng;
+1. An administrator (`is_admin`) has every permission.
+2. The anonymous user has only the anonymous role's permissions.
+3. Any other user has the permissions of their assigned roles plus those of
+   `authenticated user`.
 
-pub async fn authenticate(
-    db: &PgPool, username: &str, password: &str,
-) -> Result<User, AuthError> {
-    let user: Option<User> = sqlx::query_as(
-        "SELECT * FROM users WHERE name = $1 AND status = 1"
-    )
-    .bind(username)
-    .fetch_optional(db)
-    .await?;
+The permission set and the role names are loaded together and cached per user
+(see Application state). Permission names are strings. The kernel defines
+its own in `models/role.rs` (`KERNEL_PERMISSIONS`), and plugins declare more
+through `tap_perm`, stored in `plugin_permission`.
 
-    let user = user.ok_or(AuthError::InvalidCredentials)?;
-
-    let parsed_hash = PasswordHash::new(&user.pass)
-        .map_err(|_| AuthError::InvalidCredentials)?;
-    Argon2::default()
-        .verify_password(password.as_bytes(), &parsed_hash)
-        .map_err(|_| AuthError::InvalidCredentials)?;
-
-    sqlx::query("UPDATE users SET login = $1, access = $1 WHERE id = $2")
-        .bind(chrono::Utc::now().timestamp())
-        .bind(user.id)
-        .execute(db)
-        .await?;
-
-    Ok(user)
-}
-
-pub fn hash_password(password: &str) -> Result<String, argon2::password_hash::Error> {
-    let salt = SaltString::generate(&mut OsRng);
-    let hash = Argon2::default().hash_password(password.as_bytes(), &salt)?;
-    Ok(hash.to_string())
-}
-```
-
-### Permission System
-
-```sql
-CREATE TABLE role (
-    id UUID PRIMARY KEY,
-    name VARCHAR(64) NOT NULL UNIQUE
-);
-INSERT INTO role (id, name) VALUES ('00000000-0000-0000-0000-000000000001', 'anonymous user');
-INSERT INTO role (id, name) VALUES ('00000000-0000-0000-0000-000000000002', 'authenticated user');
-
-CREATE TABLE role_permission (
-    role_id UUID NOT NULL REFERENCES role(id),
-    permission VARCHAR(128) NOT NULL,
-    PRIMARY KEY (role_id, permission)
-);
-
-CREATE TABLE users_roles (
-    user_id UUID NOT NULL REFERENCES users(id),
-    role_id UUID NOT NULL REFERENCES role(id),
-    PRIMARY KEY (user_id, role_id)
-);
-```
-
-Permissions are loaded into a `DashMap` at startup for fast lookups:
-
-```rust
-/// Well-known role UUIDs (set during installation)
-const ANONYMOUS_ROLE_ID: &str = "00000000-0000-0000-0000-000000000001";
-const AUTHENTICATED_ROLE_ID: &str = "00000000-0000-0000-0000-000000000002";
-
-pub async fn user_has_permission(
-    state: &AppState, user: &User, permission: &str,
-) -> bool {
-    if user.is_superuser() { return true; }
-
-    let anon_id: Uuid = ANONYMOUS_ROLE_ID.parse().unwrap();
-    let auth_id: Uuid = AUTHENTICATED_ROLE_ID.parse().unwrap();
-
-    if user.is_anonymous() {
-        return state.permissions.get(&(anon_id, permission.to_string()))
-            .map(|v| *v).unwrap_or(false);
-    }
-
-    if state.permissions.get(&(auth_id, permission.to_string()))
-        .map(|v| *v).unwrap_or(false)
-    { return true; }
-
-    let roles: Vec<Uuid> = sqlx::query_scalar(
-        "SELECT role_id FROM users_roles WHERE user_id = $1"
-    ).bind(user.id).fetch_all(&state.db).await.unwrap_or_default();
-
-    roles.iter().any(|role_id| {
-        state.permissions.get(&(*role_id, permission.to_string()))
-            .map(|v| *v).unwrap_or(false)
-    })
-}
-```
-
----
+A request's viewer is a `UserContext` built from the loaded user and these
+real permissions by one function. Code never builds a context from a literal
+permission list. Templates receive a much smaller view of the viewer; see
+"The Viewer in the Render Context" in
+[Design-Render-Theme.md](Design-Render-Theme.md).
 

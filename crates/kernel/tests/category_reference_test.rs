@@ -784,6 +784,7 @@ fn gather_finds_an_item_by_an_ancestor_tag() {
             item_type: Some(PROBE.to_string()),
             filters: vec![
                 QueryFilter {
+                    table_alias: None,
                     field: "fields.field_topics".to_string(),
                     operator: FilterOperator::HasTagOrDescendants,
                     value: FilterValue::Uuid(t.languages),
@@ -792,6 +793,7 @@ fn gather_finds_an_item_by_an_ancestor_tag() {
                     widget: Default::default(),
                 },
                 QueryFilter {
+                    table_alias: None,
                     field: "title".to_string(),
                     operator: FilterOperator::Contains,
                     value: FilterValue::String(marker.clone()),

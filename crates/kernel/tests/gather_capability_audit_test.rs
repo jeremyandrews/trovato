@@ -132,6 +132,7 @@ async fn create_item(app: &TestApp, marker: &str, label: &str, fields: serde_jso
 
 fn marker_filter(marker: &str) -> QueryFilter {
     QueryFilter {
+        table_alias: None,
         field: "title".to_string(),
         operator: FilterOperator::Contains,
         value: FilterValue::String(marker.to_string()),
@@ -203,6 +204,7 @@ fn pagination_reports_the_true_total_across_every_page() {
             item_type: Some(ITEM_TYPE.to_string()),
             filters: vec![marker_filter(&marker)],
             sorts: vec![QuerySort {
+                table_alias: None,
                 field: "title".to_string(),
                 direction: SortDirection::Asc,
                 nulls: None,
@@ -397,6 +399,7 @@ fn a_plural_include_lists_a_table_of_contents_in_weight_order() {
                     base_table: "item".to_string(),
                     item_type: Some(ITEM_TYPE.to_string()),
                     sorts: vec![QuerySort {
+                        table_alias: None,
                         field: "fields.field_weight".to_string(),
                         direction: SortDirection::Asc,
                         nulls: None,
@@ -414,6 +417,7 @@ fn a_plural_include_lists_a_table_of_contents_in_weight_order() {
             base_table: "item".to_string(),
             item_type: Some(ITEM_TYPE.to_string()),
             filters: vec![QueryFilter {
+                table_alias: None,
                 field: "title".to_string(),
                 operator: FilterOperator::Equals,
                 value: FilterValue::String(format!("{marker} book")),
@@ -454,64 +458,11 @@ fn a_plural_include_lists_a_table_of_contents_in_weight_order() {
 // text.
 // ---------------------------------------------------------------------------
 
-/// Rows 7 (a teaser list with images) and 17 (an image field's file URL and
-/// alt text): **missing**. The item page resolves a File field into
-/// `{id, url, filename, mime, alt}` (`ItemService::referenced_files`,
-/// `item_service.rs`), but Gather's row pipeline has no equivalent: a gather's
-/// row still carries only the bare `file_managed` id it was stored with, for
-/// every row in the page, so a teaser list cannot render an `<img>` without a
-/// hand-rolled relationship and a URL the template has no filter to build from
-/// `file_managed.uri` (`local://...`, not a servable path).
-#[test]
-fn a_gather_row_carries_only_the_bare_file_id_no_url_or_alt() {
-    run_test(async {
-        let app = shared_app().await;
-        let marker = format!("imggap{}", Uuid::now_v7().simple());
+// Fixed in Part 3 of the series: a row now carries `files.<field>`, proven in
+// `gather_row_files_test.rs`. What remains here is the relationship gap, which
+// that enrichment makes unnecessary for this row but does not close.
 
-        let files = app.state.files();
-        let photo = files
-            .upload(Uuid::nil(), "stage.png", "image/png", &png_bytes())
-            .await
-            .expect("upload");
-        files
-            .set_alt_text(photo.id, Some("A worked example, so it isn't missed"))
-            .await
-            .expect("set alt text");
-
-        create_item(
-            app,
-            &marker,
-            "illustrated",
-            serde_json::json!({ "field_photo": photo.id.to_string() }),
-        )
-        .await;
-
-        let definition = QueryDefinition {
-            base_table: "item".to_string(),
-            item_type: Some(ITEM_TYPE.to_string()),
-            filters: vec![marker_filter(&marker)],
-            stage_aware: true,
-            ..Default::default()
-        };
-        let result = run(app, definition, &display(), 1).await;
-        assert_eq!(result.items.len(), 1);
-        let row = &result.items[0];
-        let photo_value = &row["fields"]["field_photo"];
-        assert_eq!(
-            photo_value.as_str(),
-            Some(photo.id.to_string().as_str()),
-            "the row carries the bare file id, got {photo_value:?}"
-        );
-        assert!(
-            row.get("field_photo_url").is_none()
-                && !format!("{row}").contains("stage.png")
-                && !format!("{row}").contains("A worked example"),
-            "no automatic enrichment resolves the id to a URL or alt text: {row:?}"
-        );
-    });
-}
-
-/// Row 7/17 continued: a hand-written `relationship` cannot reach
+/// Rows 7/17: a hand-written `relationship` cannot reach
 /// `file_managed` at all when the local side is a File field, because
 /// `QueryRelationship.local_field` joins on a literal base-table *column*
 /// (`add_joins`, `query_builder.rs`) — the same `field_expr`/JSONB-extraction
@@ -550,6 +501,9 @@ fn a_manual_relationship_cannot_join_on_a_jsonb_field_value() {
             item_type: Some(ITEM_TYPE.to_string()),
             filters: vec![marker_filter(&marker)],
             relationships: vec![QueryRelationship {
+                mode: Default::default(),
+                conditions: Vec::new(),
+                local_table: None,
                 name: "photo".to_string(),
                 target_table: "file_managed".to_string(),
                 join_type: Default::default(),
@@ -655,6 +609,7 @@ fn a_literal_epoch_range_filters_created_but_a_bare_year_does_not() {
             filters: vec![
                 marker_filter(&marker),
                 QueryFilter {
+                    table_alias: None,
                     field: "created".to_string(),
                     operator: FilterOperator::GreaterOrEqual,
                     value: FilterValue::Integer(year_2020_start),
@@ -663,6 +618,7 @@ fn a_literal_epoch_range_filters_created_but_a_bare_year_does_not() {
                     widget: Default::default(),
                 },
                 QueryFilter {
+                    table_alias: None,
                     field: "created".to_string(),
                     operator: FilterOperator::LessThan,
                     value: FilterValue::Integer(year_2021_start),
@@ -694,6 +650,7 @@ fn a_literal_epoch_range_filters_created_but_a_bare_year_does_not() {
             filters: vec![
                 marker_filter(&marker),
                 QueryFilter {
+                    table_alias: None,
                     field: "created".to_string(),
                     operator: FilterOperator::GreaterOrEqual,
                     value: FilterValue::Contextual(ContextualValue::UrlArg("year".to_string())),
@@ -702,6 +659,14 @@ fn a_literal_epoch_range_filters_created_but_a_bare_year_does_not() {
                     widget: Default::default(),
                 },
             ],
+            // The assertion below compares two rows in order; without a sort
+            // the order is the plan's, and CI has seen it swap.
+            sorts: vec![QuerySort {
+                table_alias: None,
+                field: "created".to_string(),
+                direction: SortDirection::Asc,
+                nulls: None,
+            }],
             stage_aware: true,
             ..Default::default()
         };
@@ -726,8 +691,13 @@ fn a_literal_epoch_range_filters_created_but_a_bare_year_does_not() {
             )
             .await
             .expect("the filter executes; it is simply useless, not an error");
+        // The definition carries no sort, so the two rows can come back in
+        // either order; it is the set that matters here, not which one is
+        // first (unlike the tests above that name their own row order).
+        let mut got = titles(&result.items);
+        got.sort();
         assert_eq!(
-            titles(&result.items),
+            got,
             vec![format!("{marker} in-2020"), format!("{marker} in-2021")],
             "`created >= 2020` (the year number, not an epoch second) matches \
              both fixture years — the definition grammar has no way to turn a \
@@ -765,11 +735,13 @@ fn featured_first_works_via_sticky_then_created_random_order_has_no_variant() {
             filters: vec![marker_filter(&marker)],
             sorts: vec![
                 QuerySort {
+                    table_alias: None,
                     field: "sticky".to_string(),
                     direction: SortDirection::Desc,
                     nulls: None,
                 },
                 QuerySort {
+                    table_alias: None,
                     field: "created".to_string(),
                     direction: SortDirection::Desc,
                     nulls: None,
@@ -854,104 +826,4 @@ fn the_shipped_tile_template_prints_the_configured_empty_text() {
         !html.contains("tile-gather__item"),
         "no row markup is printed for an empty result: {html}"
     );
-}
-
-// ---------------------------------------------------------------------------
-// B331 (broken): an admin entity listing over a non-item kernel table.
-// ---------------------------------------------------------------------------
-
-/// B331: `/gather/core.url_aliases` and `/gather/comment_admin_list` answer
-/// 500 ("base table is not a content table"). `check_base_table`
-/// (`gather_service.rs`) accepts only `base_table == "item"` or a resolved
-/// `record_type` — every other base, however safe (`comment`, `url_alias`,
-/// `category` are kernel tables with no secret column, already trusted as
-/// join targets or `GATHER_JOIN_TABLES` members), is refused outright. This
-/// reproduces the defect directly against `comment`, a plain kernel table
-/// with no plugin involved, so the fix does not depend on a plugin fixture.
-#[test]
-fn b331_a_non_item_base_table_is_refused_even_when_safe() {
-    run_test(async {
-        let app = shared_app().await;
-        let definition = QueryDefinition {
-            base_table: "comment".to_string(),
-            stage_aware: false,
-            ..Default::default()
-        };
-        let error = run_raw(app, &definition)
-            .await
-            .expect_err("a non-item, non-record base table is refused");
-        assert!(
-            format!("{error:#}").contains("is not a content table"),
-            "got: {error:#}"
-        );
-    });
-}
-
-/// B331 continued: `check_base_table` is not the only thing standing between
-/// `comment_admin_list`/`category_admin_list` and a working listing. Neither
-/// migration sets `stage_aware: false` (it defaults to `true`), and `comment`
-/// and `category` have no `stage_id` column at all. This builds the SQL
-/// `GatherQueryBuilder` would actually emit for `category_admin_list`'s own
-/// definition shape — bypassing `check_base_table` the way the builder itself
-/// does, to isolate this second, independent defect — and runs it against the
-/// real database: a fix that only widens `check_base_table` and leaves
-/// `stage_aware` untouched trades one 500 for another.
-#[test]
-fn b331_the_stage_aware_default_would_break_these_tables_too() {
-    run_test(async {
-        let app = shared_app().await;
-        let definition: QueryDefinition = serde_json::from_value(serde_json::json!({
-            "base_table": "category",
-            "sorts": [{"field": "weight", "direction": "asc", "nulls": null}]
-        }))
-        .expect("definition parses");
-        assert!(
-            definition.stage_aware,
-            "the plugin migration's JSON never sets stage_aware, so it defaults to true"
-        );
-
-        let sql = trovato_kernel::gather::GatherQueryBuilder::new(definition, LIVE_STAGE_ID)
-            .with_viewer(Some(admin()))
-            .build(1, 10);
-        assert!(
-            sql.contains("stage_id"),
-            "the emitted SQL filters by stage_id even though `category` has no such column: {sql}"
-        );
-
-        let error = sqlx::query(sqlx::AssertSqlSafe(sql))
-            .fetch_all(&app.db)
-            .await
-            .expect_err("category has no stage_id column");
-        assert!(
-            format!("{error}").to_lowercase().contains("stage_id"),
-            "got: {error}"
-        );
-    });
-}
-
-/// Runs `definition` exactly as a registered site gather would (not a
-/// plugin's own table), to reproduce what `/gather/{query_id}` actually does.
-async fn run_raw(
-    app: &TestApp,
-    definition: &QueryDefinition,
-) -> anyhow::Result<trovato_kernel::gather::GatherResult> {
-    let ctx = QueryContext {
-        current_user_id: None,
-        viewer: Some(admin()),
-        url_args: HashMap::new(),
-        current_item_id: None,
-        current_item_fields: None,
-        language: None,
-    };
-    app.state
-        .gather()
-        .execute_definition(
-            definition,
-            &display(),
-            1,
-            HashMap::new(),
-            LIVE_STAGE_ID,
-            &ctx,
-        )
-        .await
 }

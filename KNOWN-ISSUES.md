@@ -1,7 +1,7 @@
 # Known issues
 
 <!-- version:begin -->
-What is outstanding in 0.106.0.
+What is outstanding in 0.107.0.
 <!-- version:end -->
 This is the list that would otherwise be a surprise, so it is written down
 rather than discovered.
@@ -25,23 +25,12 @@ independent review of those findings is welcome; the brief written for one is
 [docs/security/REVIEW-BRIEF.md](docs/security/REVIEW-BRIEF.md). It does not
 block 1.0.
 
-### Page-builder components accept arbitrary inline CSS
-
-`crates/kernel/src/content/page_builder.rs:91` carries a TODO to restrict
-allowed CSS properties to an allowlist. The Ammonia sanitizer currently permits
-the `style` attribute wholesale, so a component's markup can carry any
-declaration it likes. HTML tags and non-style attributes are constrained; CSS
-properties are not.
-
-This is related to the item below and the two should be fixed together.
-
 ### Content-Security-Policy still allows inline styles
 
 `style-src` keeps `'unsafe-inline'`
 (`crates/kernel/src/middleware/security_headers.rs`) because the base template
 and the admin screens carry inline `style=` attributes, 305 of them across 44
-templates. Extracting the styles allows the directive to be tightened, which is
-also what makes the page-builder allowlist above worth having.
+templates. Extracting the styles allows the directive to be tightened.
 
 `script-src` does not carry `'unsafe-inline'`, but not because nothing needs it:
 four templates still depend on inline `<script>` blocks (account recovery,
@@ -56,22 +45,10 @@ be recorded, with its reasoning and a review date. Its ignore list is empty:
 every advisory against a crate in `Cargo.lock` has been fixed by upgrading the
 dependency.
 
-Every wasmtime and cranelift advisory was **fixed rather than suppressed**:
-RUSTSEC-2026-0085 through -0096, -0114 and -0222 all cleared by upgrading the
-runtime to wasmtime 47.0.3, RUSTSEC-2026-0268 and -0269 by 47.0.4, and
-RUSTSEC-2026-0315, -0316, -0325, -0326 and -0327 by 49.0.2, which is what the
-runtime is on. No 47.x release fixed that last batch, which is why the major
-version moved. Nothing about the plugin sandbox is being carried on a
-justification.
-
-The last suppressions went with the sqlx 0.9.1 upgrade. RUSTSEC-2026-0459
-(libsqlite3-sys, never compiled because Trovato uses PostgreSQL only) cleared
-when sqlx 0.9.1 lifted the version cap that kept libsqlite3-sys below the fixed
-release; it was never suppressed. RUSTSEC-2023-0071 (rsa) left `Cargo.lock`
-with the same upgrade, since sqlx 0.9 makes rsa an opt-in MySQL feature. The
-lettre (RUSTSEC-2026-0141) and quick-xml (RUSTSEC-2026-0194, -0195) entries no
-longer matched any crate in the lock and were removed. The rmcp advisory
-(RUSTSEC-2026-0189) was fixed earlier by moving `trovato-mcp` to rmcp 3.10.
+The plugin runtime is wasmtime 51.0.1, the version `Cargo.lock` holds, and no
+advisory against it or any other locked crate is carried on a justification.
+`sqlx` 0.9 makes `rsa` an opt-in MySQL feature, so it is not in the lock file,
+and `libsqlite3-sys` is not compiled because Trovato uses PostgreSQL only.
 
 ## Completeness
 
@@ -87,39 +64,8 @@ telling someone where the directory is.
 an application can keep its plugins, templates and assets in its own repository
 rather than inside a Trovato checkout. That is the mechanism a package format
 would eventually build on. Each directory still has to be named in the search
-path by hand; a plugin's own `static/` and `templates/` subdirectories are not
-discovered automatically.
-
-### The committed reference plugin is a binary artifact
-
-`plugins/ritrovo_importer/ritrovo_importer.wasm` is a compiled binary in a source
-repository, which is something to resolve rather than keep. It is now at least
-**reproducible from public sources**, which it was not: the header of
-`crates/kernel/tests/ritrovo_paired_consumer_test.rs` records the sha256 (asserted by
-a test in that file), the Ritrovo commit it was built from, and the revision of *this*
-repository that commit pins its SDK at. The recipe there was run from a fresh clone
-and produced the artifact byte for byte.
-
-Two corrections to what this entry used to say. It claimed the artifact "is checked in
-so the tutorial works without a second repository", and that is not true in either
-half: the directory holds the `.wasm` and **no `.info.toml` and no migrations**, so the
-plugin loader skips it —
-
-```
-WARN trovato::plugin::runtime: no .info.toml file found, skipping
-     dir=…/trovato/plugins/ritrovo_importer
-```
-
-— and `docs/tutorial/part-02-ritrovo-importer.md` has been stale since Ritrovo moved to
-its own repository. It tells the reader to read the plugin's source (not here), to run
-`cargo build -p ritrovo_importer` (not a workspace member), and that the manifest
-declares `default_enabled = true` (there is no manifest here, and the real one says
-false). Rewriting that tutorial part is its own piece of work.
-
-What the artifact is actually for is the paired-consumer test: a real external plugin,
-built from public sources against the published SDK, loading on this kernel and running
-through the plugin-queue drain. That is worth having. Whether it is worth having as a
-committed binary, rather than fetched from a Ritrovo release, is the open question.
+path by hand. A plugin's own `static/` and `templates/` subdirectories are
+discovered automatically for every plugin enabled at startup.
 
 ### Languages are configuration import only, on purpose
 
@@ -175,10 +121,20 @@ every config entity type there either names a screen that must serve or names th
 sentence above, and a new config entity type fails that test until somebody decides
 which it is.
 
+### Lens configurations are configuration import only, for now
+
+A lens configuration has no admin screen yet: `lens.{item_type}.{lens}.yml` is how
+a site sets the fields, groups and layout an item type is shown with, through
+`trovato config import`, and the screen that edits it comes with B478j
+([docs/design/display.md](docs/design/display.md)). Until then a type with no
+configuration is drawn through its generated default, every field in the type's
+field order, which is what every item page did before lenses, in that order.
+
 ### What is configuration import only, in full
 
-**Fifteen of the sixteen kernel config entity types have an admin screen** (files have
-the media screen at `/admin/content/files`, plugin status `/admin/plugins`), and the sixteenth (`language`) is import-only by the decision above.
+**Sixteen of the eighteen kernel config entity types have an admin screen** (files have
+the media screen at `/admin/content/files`, plugin status `/admin/plugins`); `language`
+is import-only by the decision above, and `lens` until its screen exists (below).
 A plugin's config tables (`[config] tables` in its manifest) are entity types too,
 managed on that plugin's own screens. That leaves the
 `variable` type, which is a key/value store rather than one thing, and so is
@@ -215,30 +171,12 @@ success, which meant an entity that never arrived with nothing that said why.
 
 `tap_perm` is dispatched at boot and its result stored, so every plugin enabled
 at startup has its permissions in the grid and nameable in a `role.*.yml` file.
-Enabling a plugin from `/admin/plugins` also refreshes its declarations
-immediately, but only if that plugin's module was already compiled: the runtime
-loads the plugins that were enabled at boot and builds the tap registry from
-that set once, so a plugin enabled afterwards has nothing to dispatch to until
-the next restart. Its permissions then appear on the next start. This is the
-same restart boundary `plugin enable` on the CLI already documents and the one
-`tap_install` already waits for.
-
-### A plugin's permissions cannot be granted by config import (fixed)
-
-`tap_perm` was declared in the WIT and not dispatched, so the kernel had no list
-of a plugin's permissions. Three things followed at once: the permission grid
-could not show or grant one, `config import` refused to name one, and saving the
-grid **revoked** any that SQL or a migration had inserted, because the save
-rebuilt each role's whole set from the kernel's list and anything absent from
-that list looked deliberately unchecked.
-
-All three are fixed. The kernel dispatches `tap_perm` at boot and stores what it
-gets in `plugin_permission`, which is a cache of declarations and never a grant.
-The grid renders those beside the kernel's own with a column naming the plugin
-that declared each. `config import` accepts a declared permission, and still
-accepts one some role already holds, which covers a site whose plugin is
-currently disabled. The save now replaces only the permissions the form actually
-rendered, so a permission the grid did not show keeps whatever it had.
+Enabling a plugin from `/admin/plugins` changes only its stored status: the
+runtime loads the plugins that were enabled at boot and builds the tap registry
+from that set once, so a plugin enabled afterwards has nothing to dispatch to,
+and its permissions appear on the next start of every server. This is the same
+restart boundary `plugin enable` on the CLI documents and the one `tap_install`
+already waits for.
 
 ### Semantic search has no approximate index
 
@@ -260,17 +198,16 @@ a template change needs a restart in development and production alike.
 ### A revision's authorship can change, and nothing else about it can
 
 `item_revision` rows are immutable by database trigger: a revision is a snapshot,
-and a snapshot that can be edited is not a history. That invariant is now narrowed
+and a snapshot that can be edited is not a history. That invariant is narrowed
 by one case. When an account is deleted, its revisions' `author_id` is set to the
 anonymous author; every other column must be byte-identical or the trigger still
 refuses.
 
-The narrowing is not a convenience. `item_revision.author_id` is
-`NOT NULL REFERENCES users(id)` with no `ON DELETE` action, so the trigger and the
-foreign key together made an account that had ever saved an item **undeletable** —
-which is what self-service account deletion ran into, and which the admin delete
-screen had been quietly failing on all along. The alternatives were deleting other
-people's content history or refusing erasure to anyone who ever wrote anything.
+The narrowing is needed because `item_revision.author_id` is
+`NOT NULL REFERENCES users(id)` with no `ON DELETE` action: without it the
+trigger and the foreign key together would make an account that had ever saved
+an item undeletable. The alternatives are deleting other people's content
+history or refusing erasure to anyone who ever wrote anything.
 
 The enforcement compares whole rows (`to_jsonb(NEW) - 'author_id'` against the same
 of `OLD`) rather than listing columns, so a column added to that table in future is
@@ -285,9 +222,10 @@ Each needs a decision first, and neither is what a plugin-served page uses to re
 the theme — that is the `theme` field on the `tap_api` response, added at 0.101 and
 used by `plugins/trovato_contact`.
 
-`tap_theme` is `() -> string` and nothing consumes what it would return. In Drupal
-the equivalent registers templates, which needs template discovery and override
-resolution the kernel does not have.
+`tap_theme` is `() -> string` and nothing consumes what it would return. A tap that
+registered templates would need a rule for where its answer sits among the
+template roots the kernel already assembles from enabled plugins, and nothing
+defines one.
 
 `tap_preprocess_item` would let a plugin alter an item's render context, and the
 open question is which keys it may overwrite. `csrf_token`, `user_is_admin` and
@@ -296,28 +234,47 @@ what a plugin would legitimately want to change, so a blanket deny-list is wrong
 too. `crates/kernel/tests/plugin_surfaces_test.rs` pins the current state, so this
 entry cannot drift out of date without a test failing.
 
-### A plugin's outgoing mail works only while serving a request
+### A plugin's mail reaches only the site's contact address and its own members
 
-The `mail` host interface refuses to send anywhere except the site's own contact
-address, so it cannot be used to reach strangers.
+`send-to-site-contacts` refuses to send anywhere except the site's own contact
+address. A plugin that declares `mail_users = true` may also call `send-to-user`
+for one eligible member of the site, never for an arbitrary address; that path
+is bounded by the `mail_users` bucket per plugin and the `mail_recipient`
+bucket per plugin and member, and refuses a member who opted out. Neither
+reaches strangers.
 
-How *often* a plugin may send is now bounded on every path by the `mail`
-rate-limit bucket, checked inside the host function and keyed by plugin: 100
-messages an hour by default, configurable like every other bucket
-(`TROVATO_RATE_LIMIT_MAIL`, or the `rate_limit.mail` site config key). Keyed by
-plugin rather than by client because the mailbox being protected is the site's
-own, which a plugin in a loop floods regardless of who set it going. It is checked
-before the SMTP-handle test, so the answer does not depend on which path the call
-arrived on.
+How *often* a plugin may send to the contact address is bounded on every path, request, `tap_cron`,
+`tap_queue_worker` and `tap_install` alike, by the `mail` rate-limit bucket,
+checked inside the host function and keyed by plugin: 100 messages an hour by
+default, configurable like every other bucket (`TROVATO_RATE_LIMIT_MAIL`, or the
+`rate_limit.mail` site config key). Keyed by plugin rather than by client
+because the mailbox being protected is the site's own, which a plugin in a loop
+floods regardless of who set it going. The limit is tested in
+`crates/kernel/tests/plugin_mail_rate_limit_test.rs`.
 
-What remains is the *delivery* half: background dispatch builds its services
-without the email handle (`RequestServices::for_background` in
-`crates/kernel/src/tap/request_state.rs`), so plugin mail from `tap_cron` or
-`tap_queue_worker` still fails with `ERR_MAIL_NOT_CONFIGURED` and logs that the
-site has no SMTP host, whether it has one or not. The limit that enabling
-background mail would need is therefore already in place and tested
-(`crates/kernel/tests/plugin_mail_rate_limit_test.rs`); enabling the delivery is
-BL-72 in [docs/BACKLOG.md](docs/BACKLOG.md).
+### The display layer is only partly built
+
+Gathers render as a table, a fixed list or a raw fallback table. The item page
+draws through the display plan and the `full` lens (B478c), but `full` is the
+only lens, so nothing shows an item as a card or a slide, and a site builder
+chooses only through the config set. [docs/design/display.md](docs/design/display.md) designs
+the layer (spreads, lenses, looks) and says which run fixes each of these:
+
+- A gather in `grid` format, or a custom format with no template of its own,
+  shows a raw table of row keys: `templates/gather/query.html` prints a
+  `content` variable nothing provides, so rendering fails and falls back.
+  `trovato_media`'s grid gather hits it. Fixed by B478e.
+- The gather builder offers "Unformatted", which the display cannot parse, so
+  saving a gather with it fails. Fixed by B478e.
+- A gather's `header` and `footer` are stored and never printed, and its
+  `empty_text` is ignored by the stock list, table and blog listing templates,
+  which print fixed text. Fixed by B478e.
+- A gather's pager `style` (`full`, `mini`, `infinite`) is stored and never
+  read. Fixed by B478e.
+- The `responsive_image` filter points its AVIF and WebP sources at files that
+  are never made; a derivative's content type is guessed from the original's
+  extension; derivatives are never refreshed after a style changes; and the
+  image styles admin page does not exist (BL-115). Fixed by B478h.
 
 ## Contract and versioning
 
@@ -341,7 +298,7 @@ not a provenance check, and it is worth knowing which of the two it is.
 
 ### The local test gate is stronger than CI
 
-CI splits the integration tests across three shards with three separate
+CI splits the integration tests across four shards with four separate
 databases. A local `cargo test --all` runs every target against one database, so
 it catches cross-file interference through shared fixtures that CI can miss. The
 local run is the stronger gate; see CONTRIBUTING.md.
@@ -355,25 +312,30 @@ has to prepare it. A single local `cargo test --all` demonstrates neither.
 
 Re-inventoried 2026-10-05, when `cargo test --all` was made runnable twice:
 
-**No test reaches the network.** Postgres and Redis are the only services, and
-everything else is served in-process: `update_status_test` and
+**No test reaches the network.** Postgres and Redis are required, and the S3
+storage tests use an S3 store at `TROVATO_TEST_S3_ENDPOINT` when set (CI starts
+a throwaway MinIO) and an in-process fake otherwise. Everything else is served
+in-process: `update_status_test` and
 `ai_cost_pricing_test` bind an axum app to `127.0.0.1:0` and point the kernel at
 it, which is why `RuntimeConfig::update_check_endpoint` is configurable at all.
 `embed_async_test` names `http://10.255.255.1`, which is deliberate and opens no
-socket — it is rejected by the SSRF guard inside `embed` before the request is
-made. An earlier version of this list named two tests in `argus_notify_test.rs`
-and `argus_pipeline_test.rs`; Argus has its own repository and those files are
-gone. There are therefore no `#[ignore]`d network tests either: the only two
-`#[ignore]`s in the tree are the volume benchmarks in
-`record_reference_bench.rs`.
+socket; it is rejected by the SSRF guard inside `embed` before the request is
+made. No `#[ignore]`d test needs the network either: the `#[ignore]`s in the tree
+are benchmarks and timings run by hand, a screenshot seeder, and the
+`plugin_access_input_test` tests held pending a ruling.
 
-**Two tests sleep, both bounded.** `url_alias_test` waits 10ms so that two
+**Some tests sleep, each bounded.** `url_alias_test` waits 10ms so that two
 aliases get different UUIDv7 milliseconds, which is a real ordering dependency on
 the clock rather than a guess about speed. `cron_disconnect_test` polls a Redis
 key every 100ms for at most 100 tries, which is a poll with a ceiling rather than
-a fixed wait. Neither is a timing assumption that a loaded machine can break.
+a fixed wait. Those two are not timing assumptions that a loaded machine can break.
+`image_metadata_test` waits 1.1s so that a second store lands in a later second
+than the first, and `timer_test` waits 4s to show that a timer that must not
+start has not.
 
-**Three assertions do measure elapsed time**, all in `plugin_queue_v2_test`: that
+**Some assertions do measure elapsed time.** `zero_downtime_test` bounds its
+drain and shutdown waits with ceilings of 2 to 15 seconds and floors of 2 and 4
+seconds. Three more are in `plugin_queue_v2_test`: that
 a CPU-burning job really ran to its 5-second budget (floor 3.5s), that a drain
 pass stops at its own budget (ceiling 12.5s), and that the drain abandons a job
 that will not return (ceiling 5s). Measured on an 18-core machine at load

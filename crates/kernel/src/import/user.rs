@@ -3,7 +3,9 @@
 //! Checked as the admin "Add user" form and `trovato user create` check an
 //! account (`routes::admin_user::new_account_problems`): a name is required,
 //! an email address is not, and whichever of them is given may not belong to
-//! another account, ignoring case. A password arrives only as a hash, and
+//! another account, ignoring case. `display_name` is optional and never
+//! unique: it names nobody, it only shows a reader a name in place of
+//! `name`. A password arrives only as a hash, and
 //! only as an Argon2 PHC string, the one format
 //! `User::verify_password` accepts; anything else is refused, never stored,
 //! and never echoed. No `tap_user_register`: a migrated account gets no
@@ -14,18 +16,36 @@
 //! transaction), but with the same security events it writes, built by the
 //! same functions: `account.created` (path `import`), `user.name_changed`,
 //! `user.mail_changed`, `user.status_changed`, `password.set` or
-//! `password.changed` (via `import`), and `user.roles_changed` for each role
-//! granted. They are queued on the [`Run`] and written once the
-//! import commits, so a dry run or a run rolled back records nothing.
+//! `password.changed` (via `import`), `user.roles_changed` for each role
+//! granted, and `account.deleted` for a `delete` record. They are queued on
+//! the [`Run`] and written once the import commits, so a dry run or a run
+//! rolled back records nothing.
 
 use anyhow::{Context, Result};
 use uuid::Uuid;
 
 use super::record::UserRecord;
 use super::{Outcome, Run, require_id};
+use crate::models::User;
 use crate::services::user::{
-    AccountFields, account_change_events, account_created_event, password_event,
+    AccountFields, account_change_events, account_created_event, account_deleted_event,
+    password_event,
 };
+
+/// Tables and columns a stored user's id may still sit in, with what to call
+/// it in the refusal. The same ones [`User::reattribute_content`] hands to the
+/// anonymous author, or clears, on every other delete path: an import
+/// `delete` refuses instead, on every one of them, so a migration never
+/// silently reattributes a site's content to "Anonymous", nor erases who did
+/// an administrative act, without being told.
+const USER_REFERENCES: &[(&str, &str, &str)] = &[
+    ("item", "author_id", "an item's author"),
+    ("item_revision", "author_id", "a revision's author"),
+    ("comment", "author_id", "a comment's author"),
+    ("file_managed", "owner_id", "a file's owner"),
+    ("config_revision", "author_id", "a config revision's author"),
+    ("stage_deletion", "deleted_by", "a stage deletion's actor"),
+];
 
 /// The column limit of `users.name` and `users.mail`.
 const MAX_LENGTH: usize = 255;
@@ -43,6 +63,7 @@ fn is_verifiable_hash(hash: &str) -> bool {
 struct StoredUser {
     name: String,
     mail: String,
+    display_name: String,
     status: i16,
     created: i64,
     pass: String,
@@ -61,16 +82,36 @@ impl StoredUser {
     }
 }
 
+/// Refuse an account record in a run for one blog. Accounts are the whole
+/// network's, not one blog's (`users` has no `tenant_id`): a job for blog A
+/// that could create, change or delete an account could change one blog B's
+/// people sign in with. Accounts are imported in a run for the network's own
+/// site, the default tenant, which is what `trovato import` is without a blog.
+fn require_network(run: &Run<'_>) -> Result<()> {
+    if run.tenant != crate::models::tenant::DEFAULT_TENANT_ID {
+        anyhow::bail!(
+            "accounts belong to the whole network, not one blog; import user records for the \
+             network's own site"
+        );
+    }
+    Ok(())
+}
+
 /// Import one `user` record.
 pub(crate) async fn import_user(run: &mut Run<'_>, r: UserRecord) -> Result<Outcome> {
     require_id(r.id, "id")?;
+    require_network(run)?;
     let name = r.name.trim().to_string();
     let mail = r.mail.trim().to_string();
+    let display_name = r.display_name.trim().to_string();
     if name.is_empty() {
         anyhow::bail!("Username is required.");
     }
     if name.chars().count() > MAX_LENGTH || mail.chars().count() > MAX_LENGTH {
         anyhow::bail!("name and mail are at most {MAX_LENGTH} characters");
+    }
+    if let Err(msg) = crate::routes::helpers::validate_display_name(&display_name) {
+        anyhow::bail!("{msg}");
     }
     let status = r.status.unwrap_or(1);
     super::require_flag(status, "status")?;
@@ -86,8 +127,8 @@ pub(crate) async fn import_user(run: &mut Run<'_>, r: UserRecord) -> Result<Outc
     }
 
     let stored: Option<StoredUser> = sqlx::query_as(
-        "SELECT name, mail, status, extract(epoch FROM created)::bigint AS created, pass \
-         FROM users WHERE id = $1 FOR UPDATE",
+        "SELECT name, mail, display_name, status, extract(epoch FROM created)::bigint AS created, \
+         pass FROM users WHERE id = $1 FOR UPDATE",
     )
     .bind(r.id)
     .fetch_optional(&mut *run.tx)
@@ -143,6 +184,7 @@ pub(crate) async fn import_user(run: &mut Run<'_>, r: UserRecord) -> Result<Outc
     let wanted = StoredUser {
         name,
         mail,
+        display_name,
         status,
         created: r.created,
         pass,
@@ -161,9 +203,17 @@ pub(crate) async fn import_user(run: &mut Run<'_>, r: UserRecord) -> Result<Outc
     }
 
     if stored.is_some() {
+        // `pass_changed` only moves when the hash actually changes (compared
+        // to `pass` as the row held it before this statement, which is what
+        // every expression in its `SET` list reads from); a re-import that
+        // repeats the same hash, or changes an unrelated field, leaves it
+        // alone.
         sqlx::query(
             "UPDATE users SET name = $2, mail = $3, status = $4, created = to_timestamp($5), \
-             pass = $6 WHERE id = $1",
+             pass = $6, display_name = $7, \
+             pass_changed = CASE WHEN pass = $6 THEN pass_changed \
+                                  WHEN $6 = '' THEN NULL ELSE NOW() END \
+             WHERE id = $1",
         )
         .bind(r.id)
         .bind(&wanted.name)
@@ -171,13 +221,16 @@ pub(crate) async fn import_user(run: &mut Run<'_>, r: UserRecord) -> Result<Outc
         .bind(wanted.status)
         .bind(wanted.created as f64)
         .bind(&wanted.pass)
+        .bind(&wanted.display_name)
         .execute(&mut *run.tx)
         .await
         .context("failed to update the user")?;
     } else {
         sqlx::query(
-            "INSERT INTO users (id, name, pass, mail, is_admin, status, created) \
-             VALUES ($1, $2, $3, $4, false, $5, to_timestamp($6))",
+            "INSERT INTO users (id, name, pass, mail, is_admin, status, created, display_name, \
+             pass_changed) \
+             VALUES ($1, $2, $3, $4, false, $5, to_timestamp($6), $7, \
+                      CASE WHEN $3 = '' THEN NULL ELSE NOW() END)",
         )
         .bind(r.id)
         .bind(&wanted.name)
@@ -185,6 +238,7 @@ pub(crate) async fn import_user(run: &mut Run<'_>, r: UserRecord) -> Result<Outc
         .bind(&wanted.mail)
         .bind(wanted.status)
         .bind(wanted.created as f64)
+        .bind(&wanted.display_name)
         .execute(&mut *run.tx)
         .await
         .context("failed to insert the user")?;
@@ -237,4 +291,61 @@ pub(crate) async fn import_user(run: &mut Run<'_>, r: UserRecord) -> Result<Outc
     } else {
         Outcome::Created
     })
+}
+
+/// Import one `delete` record naming a user: remove the account, unless
+/// something stored still points at it (an item, a revision, a comment, a
+/// file it owns, or one of the two administrative provenance columns
+/// `User::delete_in` otherwise clears silently) or it is the site's one
+/// remaining active superuser, in which case the import fails naming the
+/// record, and nothing is written (`docs/design/import.md`, "Delete"). Every
+/// other deletion path (`UserService::delete`, the admin delete button) hands
+/// referencing rows to the anonymous author instead of refusing; import does
+/// not, so a migration never reattributes content, or erases who did an
+/// administrative act, without the operator choosing to. The account's
+/// sessions are queued for revocation and its `account.deleted` event for
+/// writing, both after the import commits, the same as every other
+/// non-transactional consequence of a commit here (`Run::file_bytes_to_remove`,
+/// the cache clear). An id that is not a stored user is unchanged, so a rerun
+/// is idempotent.
+pub(crate) async fn delete_user(run: &mut Run<'_>, id: Uuid) -> Result<Outcome> {
+    require_id(id, "id")?;
+    require_network(run)?;
+    let stored: Option<(bool, i16)> =
+        sqlx::query_as("SELECT is_admin, status FROM users WHERE id = $1 FOR UPDATE")
+            .bind(id)
+            .fetch_optional(&mut *run.tx)
+            .await
+            .context("failed to look up the user")?;
+    let Some((is_admin, status)) = stored else {
+        return Ok(Outcome::Unchanged);
+    };
+    // The same guard the admin delete button applies
+    // (`routes::user_delete::blocks_last_admin`): a site with no active
+    // administrator cannot be administered back into having one. A count
+    // that cannot be read refuses, the same fail-closed choice that guard
+    // makes.
+    if is_admin && status == 1 {
+        let active_admins = run.state.users().active_admin_count().await.unwrap_or(0);
+        if crate::routes::user_delete::blocks_last_admin(true, active_admins) {
+            anyhow::bail!(
+                "user {id} is the site's last active superuser and cannot be deleted by import"
+            );
+        }
+    }
+    for (table, column, what) in USER_REFERENCES {
+        let sql = format!("SELECT 1 FROM {table} WHERE {column} = $1 LIMIT 1");
+        let referenced: Option<i32> = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+            .bind(id)
+            .fetch_optional(&mut *run.tx)
+            .await
+            .with_context(|| format!("failed to check {table}.{column}"))?;
+        if referenced.is_some() {
+            anyhow::bail!("user {id} is still {what} and cannot be deleted by import");
+        }
+    }
+    User::delete_in(&mut run.tx, id).await?;
+    run.security_events.push(account_deleted_event(id));
+    run.users_to_revoke_sessions.push(id);
+    Ok(Outcome::Deleted)
 }

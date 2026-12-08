@@ -1,9 +1,11 @@
 //! Content type registry.
 //!
 //! Manages content type definitions collected from plugins via tap_item_info
-//! and synced to the database. Uses a TTL-based Moka cache with a background
-//! reload task so that external database changes (CLI config import, second
-//! server instance) become visible within a bounded window.
+//! and synced to the database. Holds them in a Moka cache whose entries never
+//! expire on a clock (B332): every write updates the cache and bumps the
+//! cross-server generation, and a background reload task rereads the rows so
+//! that a change this server missed (a config import, a second server, a direct
+//! database write) becomes visible within one reload interval.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -18,7 +20,15 @@ use crate::models::{CreateItemType, ItemType};
 use crate::tap::TapDispatcher;
 use trovato_sdk::types::{ContentTypeDefinition, FieldDefinition, FieldType};
 
+/// The shortest reload interval the registry accepts. `tokio::time::interval`
+/// panics on zero, which would end the reload task and leave a type deleted
+/// behind this server's back cached until a restart.
+const MIN_RELOAD_INTERVAL: Duration = Duration::from_secs(1);
+
 /// Maximum entries in the content type cache.
+///
+/// Far above the dozens of types typical of a large site. Sites exceeding
+/// this capacity can still evict entries by size.
 const MAX_CAPACITY: u64 = 500;
 
 /// Registry of content types.
@@ -33,7 +43,25 @@ pub struct ContentTypeRegistry {
 
 struct ContentTypeRegistryInner {
     pool: PgPool,
+
+    /// Every stored content type, by machine name.
+    ///
+    /// Not time-to-live bounded: freshness comes from the explicit insert or
+    /// invalidate every write does here (with a generation bump that makes every
+    /// other server reload), and from the periodic background reload
+    /// (`AppState::new`'s spawned task, which calls [`ContentTypeRegistry::reload_from_db`]
+    /// every [`ContentTypeRegistry::reload_interval`]) for a bump a server
+    /// missed. The reload removes an entry only once it confirms the row is
+    /// gone. Before B332 the cache's time to live was the reload interval, so
+    /// every entry expired at about the moment the reload that would refill it
+    /// was due, and between the two `list()` answered empty and `get()` said
+    /// "unknown type", as the gather query registry did before B349. The one
+    /// other way out is `MAX_CAPACITY` eviction, which no real site reaches.
     types: Cache<String, ContentTypeDefinition>,
+
+    /// How often the background task in `AppState::new` rereads the types
+    /// (`CACHE_TTL_CONTENT_TYPES`).
+    reload_interval: Duration,
 
     /// Serializes this server's writes with its reloads. A write holds it from
     /// its database write until its definition is cached; a reload holds it
@@ -44,6 +72,28 @@ struct ContentTypeRegistryInner {
 
     /// Counts `types` hits and misses.
     metrics: Arc<Metrics>,
+
+    /// The kinds of field the loaded plugins declare (B314), which the add
+    /// field form accepts as `plugin:<kind>`. Set once at startup.
+    field_kinds: std::sync::OnceLock<crate::content::field_kinds::FieldKinds>,
+}
+
+/// One edit of a field from the admin field form, applied in one write by
+/// [`ContentTypeRegistry::edit_field`].
+pub struct FieldEdit<'a> {
+    /// The field's label.
+    pub label: &'a str,
+    /// Whether the field is required.
+    pub required: bool,
+    /// How many values it holds; `-1` for unlimited.
+    pub cardinality: i32,
+    /// A `CategoryReference` field's category, which must exist.
+    pub category: Option<&'a str>,
+    /// A `List` field's allowed values, as `(key, label)`, replacing what it
+    /// held.
+    pub allowed_values: Option<&'a [(String, String)]>,
+    /// Other `settings` keys to set, keeping the rest.
+    pub settings: &'a [(&'a str, serde_json::Value)],
 }
 
 /// Why a field could not be added to a content type.
@@ -186,7 +236,16 @@ fn merge_declared_fields_sql(declared_param: &str) -> String {
 /// `None` for anything unrecognised: the caller refuses rather than guessing.
 /// The strings are the `value` attributes of the Type select in
 /// `templates/admin/field-list.html`.
-fn parse_field_type(field_type: &str) -> Option<trovato_sdk::types::FieldType> {
+fn parse_field_type(
+    field_type: &str,
+    kinds: &crate::content::field_kinds::FieldKinds,
+) -> Option<trovato_sdk::types::FieldType> {
+    if let Some(kind) = field_type.strip_prefix("plugin:") {
+        // A kind of a plugin that is loaded and declared it, and no other.
+        return kinds.get(kind).map(|_| FieldType::Plugin {
+            kind: kind.to_string(),
+        });
+    }
     Some(match field_type {
         "text" => FieldType::Text { max_length: None },
         "text_long" => FieldType::TextLong,
@@ -205,6 +264,10 @@ fn parse_field_type(field_type: &str) -> Option<trovato_sdk::types::FieldType> {
             max_items: None,
         },
         "blocks" => FieldType::Blocks,
+        "page_builder" => FieldType::PageBuilder,
+        "link" => FieldType::Link,
+        "list" => FieldType::List,
+        "telephone" => FieldType::Telephone,
         _ => return None,
     })
 }
@@ -242,18 +305,34 @@ fn normalize_label(s: &str) -> Option<String> {
 
 impl ContentTypeRegistry {
     /// Create a new content type registry.
-    pub fn new(pool: PgPool, ttl: Duration, metrics: Arc<Metrics>) -> Self {
+    ///
+    /// `reload_interval` (`CACHE_TTL_CONTENT_TYPES`) is how often the caller's
+    /// background task should call [`Self::reload_from_db`], at least
+    /// one second; the registry's entries never expire on a clock.
+    pub fn new(pool: PgPool, reload_interval: Duration, metrics: Arc<Metrics>) -> Self {
         Self {
             inner: Arc::new(ContentTypeRegistryInner {
                 pool,
-                types: Cache::builder()
-                    .max_capacity(MAX_CAPACITY)
-                    .time_to_live(ttl)
-                    .build(),
+                // No `time_to_live` here (deliberately, see the field doc): a
+                // time to live on this cache raced the very reload meant to
+                // refresh it (B332).
+                types: Cache::builder().max_capacity(MAX_CAPACITY).build(),
+                reload_interval: reload_interval.max(MIN_RELOAD_INTERVAL),
                 writes: tokio::sync::Mutex::new(()),
                 metrics,
+                field_kinds: std::sync::OnceLock::new(),
             }),
         }
+    }
+
+    /// The field kinds the loaded plugins declare, as held here.
+    pub fn field_kinds(&self) -> crate::content::field_kinds::FieldKinds {
+        self.inner.field_kinds.get().cloned().unwrap_or_default()
+    }
+
+    /// Hold the field kinds the loaded plugins declare. Set once, at startup.
+    pub fn set_field_kinds(&self, kinds: crate::content::field_kinds::FieldKinds) {
+        let _ = self.inner.field_kinds.set(kinds);
     }
 
     /// Sync content types from plugins via tap_item_info.
@@ -324,6 +403,22 @@ impl ContentTypeRegistry {
     /// every other saved key and every admin-added field, and reset the title
     /// label to "Title".
     async fn register_type(&self, def: &ContentTypeDefinition, plugin_name: &str) -> Result<()> {
+        // A declaration the kernel cannot hold is refused whole, as the admin
+        // field form and a config import refuse it, rather than registered
+        // with a field its forms would lose on every save.
+        for field in &def.fields {
+            if let Some(problem) = crate::content::field_values::field_definition_problem(field) {
+                anyhow::bail!("field '{}': {problem}", field.field_name);
+            }
+        }
+        // A stock Landing page is an install default. Existing sites may
+        // already use this machine name for an unrelated content model.
+        if plugin_name == "trovato_page_builder"
+            && let Some(row) = ItemType::find_by_type(&self.inner.pool, &def.machine_name).await?
+            && row.plugin != plugin_name
+        {
+            return Ok(());
+        }
         let input = CreateItemType {
             type_name: def.machine_name.clone(),
             label: def.label.clone(),
@@ -396,10 +491,18 @@ impl ContentTypeRegistry {
         }
     }
 
+    /// How often the background task in `AppState::new` calls
+    /// [`Self::reload_from_db`].
+    pub fn reload_interval(&self) -> Duration {
+        self.inner.reload_interval
+    }
+
     /// Reload all content types from the database into cache.
     ///
-    /// Called periodically by the background reload task to keep the
-    /// cache fresh so that external database changes become visible.
+    /// Called periodically by the background reload task, and on another
+    /// server's generation bump, so that external database changes become
+    /// visible. With no time to live on the cache, this is the only thing that
+    /// drops a type deleted behind this server's back.
     pub async fn reload_from_db(&self) -> Result<()> {
         let _reload = self.inner.writes.lock().await;
         let db_types = ItemType::list(&self.inner.pool).await?;
@@ -431,7 +534,15 @@ impl ContentTypeRegistry {
             return Ok(Some(def));
         }
 
-        // Cache miss — load from database
+        // Cache miss: load from the database, holding `writes` so a reload
+        // cannot drop a type deleted elsewhere between this read and the
+        // insert below, which would put the deleted type back until the next
+        // reload. No caller holds `writes` here.
+        let _load = self.inner.writes.lock().await;
+        // A preceding load or write may have filled the cache while we waited.
+        if let Some(def) = self.inner.types.get(type_name) {
+            return Ok(Some(def));
+        }
         let db_type = ItemType::find_by_type(&self.inner.pool, type_name).await?;
         if let Some(db_type) = db_type {
             let def = self.definition_from_row(&db_type);
@@ -480,6 +591,7 @@ impl ContentTypeRegistry {
     fn cache_written(&self, row: &ItemType) {
         self.cache_row(row);
         crate::cache::generation::bump(crate::cache::generation::CacheKind::ContentTypes);
+        crate::edge_cache::purge([crate::edge_cache::tags::SITE]);
     }
 
     /// The row input `create` and `replace` both write.
@@ -662,10 +774,13 @@ impl ContentTypeRegistry {
             });
         }
 
-        let field_type =
-            parse_field_type(field_type).ok_or_else(|| AddFieldError::UnknownFieldType {
-                field_type: field_type.to_string(),
-            })?;
+        let field_type = parse_field_type(
+            field_type,
+            &self.inner.field_kinds.get().cloned().unwrap_or_default(),
+        )
+        .ok_or_else(|| AddFieldError::UnknownFieldType {
+            field_type: field_type.to_string(),
+        })?;
         let field_type = match field_type {
             FieldType::CategoryReference(_) => {
                 let category = category
@@ -706,6 +821,17 @@ impl ContentTypeRegistry {
     /// cannot carry a "fields" key, and leaving it alone is how a field edit
     /// used to report success while writing nothing.
     async fn persist_fields(&self, type_name: &str, def: &ContentTypeDefinition) -> Result<()> {
+        // Held from the write to the cache update; see `writes`.
+        let _write = self.inner.writes.lock().await;
+        self.persist_fields_locked(type_name, def).await
+    }
+
+    /// [`Self::persist_fields`] for a caller already holding `writes`.
+    async fn persist_fields_locked(
+        &self,
+        type_name: &str,
+        def: &ContentTypeDefinition,
+    ) -> Result<()> {
         let patch = serde_json::json!({
             "fields": serde_json::to_value(&def.fields).context("serialize fields")?,
         });
@@ -714,8 +840,6 @@ impl ContentTypeRegistry {
             "UPDATE item_type SET settings = {merge} WHERE type = $1 {RETURNING_ITEM_TYPE}",
             merge = merge_settings_sql("$2"),
         );
-        // Held from the write to the cache update; see `writes`.
-        let _write = self.inner.writes.lock().await;
         let row = sqlx::query_as::<_, ItemType>(AssertSqlSafe(sql))
             .bind(type_name)
             .bind(&patch)
@@ -786,35 +910,88 @@ impl ContentTypeRegistry {
         Ok(())
     }
 
-    /// Point a `CategoryReference` field at another category, which must
-    /// exist. Values already stored are not rewritten; the next write of the
-    /// field is checked against the new category.
-    pub async fn set_field_category(
+    /// Apply the admin field form's whole edit to one field in one write:
+    /// its label, required flag and cardinality, and, when given, its
+    /// category (a `CategoryReference` field, which must exist), its allowed
+    /// values (a `List` field, replacing what it held) and its other
+    /// `settings` keys.
+    ///
+    /// The type is read and written while `writes` is held, so a refused edit
+    /// changes nothing and two edits on this server never write over each
+    /// other from the same stale read. Values already stored are not
+    /// rewritten: the next write of the field is checked against its new
+    /// definition, and the item page shows the escaped key for a List value
+    /// no longer on the list.
+    ///
+    /// Returns whether a `List` field's labels changed for a key it already
+    /// had or lost a key, the change that leaves stored search text stale:
+    /// the caller reindexes the type ([`crate::search::SearchService::reindex_bundle`]).
+    pub async fn edit_field(
         &self,
         type_name: &str,
         field_name: &str,
-        category: &str,
-    ) -> Result<(), AddFieldError> {
-        let category = self.existing_category(category.trim()).await?;
-        let mut def = self
-            .get_or_load(type_name)
+        edit: FieldEdit<'_>,
+    ) -> Result<bool, AddFieldError> {
+        let category = match edit.category {
+            Some(category) => Some(self.existing_category(category.trim()).await?),
+            None => None,
+        };
+
+        // Held from the read to the cache update; see `writes`.
+        let _write = self.inner.writes.lock().await;
+        let row = ItemType::find_by_type(&self.inner.pool, type_name)
             .await?
             .context("content type not found")?;
+        let mut def = self.definition_from_row(&row);
         let field = def
             .fields
             .iter_mut()
             .find(|f| f.field_name == field_name)
             .context("field not found")?;
-        let FieldType::CategoryReference(current) = &mut field.field_type else {
-            return Err(anyhow::anyhow!("field '{field_name}' is not a category reference").into());
-        };
-        if *current == category {
-            return Ok(());
+
+        field.label = edit.label.to_string();
+        field.required = edit.required;
+        field.cardinality = edit.cardinality;
+        if let Some(category) = category {
+            let FieldType::CategoryReference(current) = &mut field.field_type else {
+                return Err(
+                    anyhow::anyhow!("field '{field_name}' is not a category reference").into(),
+                );
+            };
+            *current = category;
         }
-        *current = category;
-        self.persist_fields(type_name, &def).await?;
-        info!(type_name = %type_name, field = %field_name, "field category changed");
-        Ok(())
+        if !field.settings.is_object() {
+            field.settings = serde_json::Value::Object(serde_json::Map::new());
+        }
+        let mut labels_changed = false;
+        if let Some(values) = edit.allowed_values {
+            if !matches!(field.field_type, FieldType::List) {
+                return Err(anyhow::anyhow!("field '{field_name}' is not a list").into());
+            }
+            let before = crate::content::field_value::list_options(&field.settings);
+            labels_changed = before
+                .iter()
+                .any(|(key, label)| !values.iter().any(|(k, l)| k == key && l == label));
+            let array: Vec<serde_json::Value> = values
+                .iter()
+                .map(|(key, label)| serde_json::json!({ "key": key, "label": label }))
+                .collect();
+            if let Some(settings) = field.settings.as_object_mut() {
+                settings.insert("allowed_values".into(), serde_json::Value::Array(array));
+            }
+        }
+        if let Some(settings) = field.settings.as_object_mut() {
+            for (key, value) in edit.settings {
+                settings.insert((*key).to_string(), value.clone());
+            }
+        }
+        if let Some(problem) = crate::content::field_values::field_definition_problem(field) {
+            return Err(anyhow::anyhow!("field '{field_name}': {problem}").into());
+        }
+
+        self.persist_fields_locked(type_name, &def).await?;
+        info!(type_name = %type_name, field = %field_name, "field updated");
+        Ok(labels_changed)
     }
 
     /// `category` if a category with that machine name exists.
@@ -899,5 +1076,34 @@ mod tests {
     fn content_type_registry_placeholder() {
         // Full tests require database connection.
         // See tests/item_test.rs for ContentTypeDefinition tests.
+    }
+
+    /// The add field form's `plugin:<kind>` is accepted for a kind a loaded
+    /// plugin declared, and refused for any other.
+    #[test]
+    fn plugin_kinds_parse_only_when_declared() {
+        use super::parse_field_type;
+        use crate::content::field_kinds::FieldKinds;
+        use trovato_sdk::types::{FieldKind, FieldKindPart, FieldType, PartInput};
+
+        let kind = FieldKind::new("geo:point", "Point").part(FieldKindPart::new(
+            "lat",
+            "Latitude",
+            PartInput::number(),
+        ));
+        let (kinds, problems) = FieldKinds::build(vec![("geo".to_string(), vec![kind])]);
+        assert!(problems.is_empty());
+
+        assert!(matches!(
+            parse_field_type("plugin:geo:point", &kinds),
+            Some(FieldType::Plugin { kind }) if kind == "geo:point"
+        ));
+        assert!(parse_field_type("plugin:geo:other", &kinds).is_none());
+        assert!(parse_field_type("plugin:geo:point", &FieldKinds::default()).is_none());
+        assert!(parse_field_type("plugin:", &kinds).is_none());
+        assert!(matches!(
+            parse_field_type("text", &FieldKinds::default()),
+            Some(FieldType::Text { .. })
+        ));
     }
 }

@@ -27,8 +27,9 @@ use trovato_kernel::config::MailConfig;
 use trovato_kernel::models::CreateUser;
 use trovato_kernel::services::email::{EmailService, MailSecret, NewMail, SECRET_MARKER};
 use trovato_kernel::services::mail_transport::SmtpTransport;
-use trovato_kernel::services::mail_worker::{DrainScope, Lane, MailWorker};
+use trovato_kernel::services::mail_worker::{self, DrainScope, Lane, MailWorker};
 use trovato_kernel::tap::UserContext;
+use trovato_test_utils::ports::ReservedPort;
 use uuid::Uuid;
 
 const FROM: &str = "noreply@bg18.example.test";
@@ -182,8 +183,10 @@ fn reset_path(message: &Envelope) -> String {
 #[test]
 fn a_password_reset_waits_out_a_mail_server_outage() {
     run_test(async {
-        let port = SmtpSink::free_port().await;
-        let app = app_mailing(port).await;
+        // Reserved: the mail server is down (every connection is closed), and
+        // no other test can take the port before the sink comes back on it.
+        let port = ReservedPort::new();
+        let app = app_mailing(port.port()).await;
         let name = common::username("bg18reset");
         let email = format!("{name}@bg18.example.test");
         app.create_test_user(&name, "Bg18-Password-123", &email)
@@ -247,10 +250,11 @@ fn a_password_reset_waits_out_a_mail_server_outage() {
 fn temporary_failures_stop_at_the_attempt_cap_and_stay_visible() {
     run_test(async {
         let app = shared_app().await;
-        let port = SmtpSink::free_port().await;
+        // Held until the test ends: every connection to it is closed.
+        let port = ReservedPort::new();
         let mail = outbox(
             &app.db,
-            port,
+            port.port(),
             MailConfig {
                 max_attempts: 2,
                 ..MailConfig::default()
@@ -348,6 +352,7 @@ fn a_registration_queues_its_verification_with_the_account() {
             password: "Bg18-Password-123".to_string(),
             mail: email.to_string(),
             is_admin: false,
+            display_name: String::new(),
         };
         let users_named = |name: String| {
             let pool = app.db.clone();
@@ -987,6 +992,58 @@ fn a_bounced_or_complaining_address_is_suppressed() {
     });
 }
 
+/// An address suppressed by hand, through what `trovato mail suppress`
+/// calls (B341), gets no mail from any blog; taken off the list again, it
+/// does.
+#[test]
+fn an_address_suppressed_by_hand_is_not_mailed() {
+    run_test(async {
+        let app = shared_app().await;
+        let sink = SmtpSink::start().await;
+        let mail = outbox(&app.db, sink.port, MailConfig::default());
+        let tenant = blog(&app.db, None).await;
+        let to = address("byhand");
+        assert_eq!(
+            mail_worker::suppress_address(&app.db, &to, Some("asked by support"))
+                .await
+                .unwrap(),
+            mail_worker::Suppressed::Added
+        );
+        let pool = app.db.clone();
+        let cleanup = to.clone();
+        defer_cleanup(move || async move {
+            let _ = mail_worker::unsuppress_address(&pool, &cleanup).await;
+        });
+
+        mail.queue_now(NewMail::account("test", &to, "First", "Body").tenant(tenant))
+            .await
+            .unwrap();
+        let stats = MailWorker::new(&mail, Lane::Any, DrainScope::Tenant(tenant))
+            .drain()
+            .await
+            .unwrap();
+        assert_eq!(stats.suppressed, 1, "{stats:?}");
+        assert!(mail_to(&sink, &to).is_empty(), "nothing reaches it");
+
+        assert_eq!(
+            mail_worker::unsuppress_address(&app.db, &to)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("manual")
+        );
+        mail.queue_now(NewMail::account("test", &to, "Second", "Body").tenant(tenant))
+            .await
+            .unwrap();
+        let stats = MailWorker::new(&mail, Lane::Any, DrainScope::Tenant(tenant))
+            .drain()
+            .await
+            .unwrap();
+        assert_eq!(stats.sent, 1, "{stats:?}");
+        assert_eq!(mail_to(&sink, &to).len(), 1);
+    });
+}
+
 // ---------------------------------------------------------------------------
 // Priority and limits
 // ---------------------------------------------------------------------------
@@ -1116,13 +1173,18 @@ fn a_blog_over_its_limit_is_held_not_dropped() {
             .await
             .unwrap();
 
-        // The network raises the blog's limit; the held mail goes.
-        sqlx::query("UPDATE tenant SET data = $2 WHERE id = $1")
-            .bind(tenant)
-            .bind(serde_json::json!({ "mail_limits": { "hourly": 10 } }))
-            .execute(&app.db)
-            .await
-            .unwrap();
+        // The network raises the blog's limit, through what `trovato mail
+        // limits` calls (B341); the held mail goes.
+        mail_worker::set_blog_mail_limits(
+            &app.db,
+            tenant,
+            &mail_worker::BlogMailLimits {
+                hourly: Some(10),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
         let stats = MailWorker::new(&mail, Lane::Any, DrainScope::Tenant(tenant))
             .drain()
             .await
@@ -1136,13 +1198,116 @@ fn a_blog_over_its_limit_is_held_not_dropped() {
 // Retention
 // ---------------------------------------------------------------------------
 
+/// The purge is network wide, so the two retention tests take turns: one's
+/// purge would otherwise act on the other's rows mid-test.
+static PURGE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// A row requeued (an administrator's Retry) while the purge waits on its
+/// lock is rechecked on the row itself: its body is not cleared and the row
+/// is not deleted.
+#[test]
+fn retention_skips_a_row_requeued_while_it_waited() {
+    run_test(async {
+        let _turn = PURGE_LOCK.lock().await;
+        let app = shared_app().await;
+        let dead = ReservedPort::new();
+        let mail = outbox(&app.db, dead.port(), MailConfig::default());
+        let tenant = blog(&app.db, None).await;
+        // 8 days, body held: a body to clear. 91 days, body cleared: a row to delete.
+        for (days, purged) in [(8_i32, false), (91, true)] {
+            let id = mail
+                .queue_now(
+                    NewMail::notification("test", &address("requeued"), "Kept", "Body")
+                        .tenant(tenant),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            sqlx::query(
+                "UPDATE mail_outbox SET status = 'failed',
+                        finished_at = now() - make_interval(days => $2),
+                        body_purged_at = CASE WHEN $3 THEN now() END,
+                        next_attempt_at = now() + interval '1 day'
+                 WHERE id = $1",
+            )
+            .bind(id)
+            .bind(days)
+            .bind(purged)
+            .execute(&app.db)
+            .await
+            .unwrap();
+
+            // A Retry holding the row, not yet committed.
+            let mut retry = app.db.begin().await.unwrap();
+            let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+                .fetch_one(&mut *retry)
+                .await
+                .unwrap();
+            sqlx::query(
+                "UPDATE mail_outbox SET status = 'queued', finished_at = NULL WHERE id = $1",
+            )
+            .bind(id)
+            .execute(&mut *retry)
+            .await
+            .unwrap();
+
+            let pool = app.db.clone();
+            let purge = tokio::spawn(async move {
+                trovato_kernel::services::mail_worker::purge(
+                    &pool,
+                    &MailConfig::default(),
+                    1_000_000,
+                )
+                .await
+            });
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            loop {
+                let blocked: bool = sqlx::query_scalar(
+                    "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
+                     WHERE $1 = ANY(pg_blocking_pids(pid)))",
+                )
+                .bind(pid)
+                .fetch_one(&app.db)
+                .await
+                .unwrap();
+                if blocked {
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the purge never waited on the row"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            retry.commit().await.unwrap();
+            purge.await.unwrap().unwrap();
+
+            let kept: Option<(String, bool, bool)> = sqlx::query_as(
+                "SELECT status, text_body IS NOT NULL, body_purged_at IS NOT NULL
+                 FROM mail_outbox WHERE id = $1",
+            )
+            .bind(id)
+            .fetch_optional(&app.db)
+            .await
+            .unwrap();
+            assert_eq!(
+                kept,
+                Some(("queued".to_string(), true, purged)),
+                "the purge cleared or deleted a row requeued while it waited ({days} days)"
+            );
+        }
+    });
+}
+
 /// Retention clears the bodies of finished mail after a week and deletes
 /// finished rows after 90 days; unfinished mail is never touched.
 #[test]
 fn retention_clears_old_bodies_and_deletes_old_rows() {
     run_test(async {
+        let _turn = PURGE_LOCK.lock().await;
         let app = shared_app().await;
-        let mail = outbox(&app.db, SmtpSink::free_port().await, MailConfig::default());
+        let dead = ReservedPort::new();
+        let mail = outbox(&app.db, dead.port(), MailConfig::default());
         let tenant = blog(&app.db, None).await;
         let mut ids = Vec::new();
         for tag in ["fresh", "old", "ancient", "waiting"] {

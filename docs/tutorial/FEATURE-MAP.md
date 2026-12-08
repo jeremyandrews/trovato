@@ -174,6 +174,7 @@ it.
 | `menu` tile rendered on the server | user | `templates/elements/tile--menu.html` | no | not taught: Ritrovo draws menus in page.html |
 | Language switcher tile | user | `templates/elements/tile--language_switcher.html` | no | not taught: Ritrovo's conference template draws its own switcher (P7.3) |
 | Login form tile (`user_login`) | user | `crates/kernel/src/services/tile.rs` | no | not taught: Ritrovo has no login tile |
+| Search form tile (`search_form`), and `full_html` keeping a plain GET search form | user/admin | `crates/kernel/src/services/tile.rs` | no | not taught: Ritrovo draws no search box |
 | Tile visibility (roles, paths, audience, content types) | admin | `crates/kernel/src/models/tile.rs` | yes: tile ...0009.yml (roles, paths_exclude) | P3.5 |
 | Menus admin (tree editing of menu links) | admin | `crates/kernel/src/routes/admin_menu.rs` | yes: demo/config/menu_link.*.yml | P3.5 |
 | Menu links filtered by access and localized with the language prefix | user | `crates/kernel/src/menu/navigation.rs` | yes: menu_link.*.yml on an en/it site | P7.5 |
@@ -203,14 +204,15 @@ it.
 | Plugin templates and static files (`/static/plugins/<plugin>/`) | developer | `crates/kernel/src/routes/static_files.rs` | no | not taught: plugin authors' reference, in plugin-development.md |
 | Asset manifest hashing and static MIME types | operator | `crates/kernel/src/routes/static_files.rs` | no | not taught: internal (no user or developer action) |
 | Admin CSS layering (`admin.css` over `base.css`), light and dark, RTL | admin/developer | `static/css/admin.css` | no | not taught: internal (no user or developer action) |
-| Page builder editor (Puck) and rendering | user/developer | `plugins/trovato_page_builder/trovato_page_builder.info.toml` | no | not taught: Ritrovo does not use the page builder |
+| Page builder editor (Puck) and rendering (default on) | user/developer | `plugins/trovato_page_builder/trovato_page_builder.info.toml` | no | not taught: Ritrovo does not use the page builder |
 | `format_date` in the request's language, `time=true`, RFC 3339 input | developer | `crates/kernel/src/theme/engine.rs` | no | not taught: Ritrovo's templates call no `format_date` |
+| `plain_text` for teasers and previews (`{{ body.value \| plain_text \| truncate(length=200) }}`): tags stripped, references decoded, escaped once; never `striptags`, which keeps a stored `&amp;` for autoescape to escape again (`&amp;amp;`) | developer | `crates/kernel/src/theme/engine.rs` | no | not taught: Ritrovo's templates print no teaser of stored markup |
 
 ## Search
 
 | Feature | Kind | Code | Ritrovo uses it | Taught |
 | :- | :- | :- | :- | :- |
-| Server-side full-text search page (Postgres tsvector, websearch syntax) | user | `crates/kernel/src/routes/search.rs` | yes: scripts/verify-demo.sh:150 | P9.1 |
+| Server-side full-text search page (Postgres tsvector, websearch-style syntax: a bare word matches as a prefix, a "quoted phrase" matches exactly) | user | `crates/kernel/src/routes/search.rs` | yes: scripts/verify-demo.sh:150 | P9.1 |
 | Search field weights per type (`search_field_config`) | admin | `crates/kernel/src/routes/admin_search.rs` | yes: demo/config/search_field_config.*.yml | P9.1 |
 | Per-type search switches (include type, include comments) | admin | `crates/kernel/src/routes/admin_search.rs` | no | P9.1 |
 | Search settings screen (ranking, boosts, AI stages) | admin | `crates/kernel/src/search/settings.rs` | yes: demo/config/variable.search.yml | P9.1 |
@@ -329,7 +331,7 @@ it.
 | Provider tool calling (OpenAI and Anthropic) | developer | `crates/kernel/src/services/ai_tools.rs` | yes: ritrovo_cfp assistant tools | P9.4 |
 | `ai-api` host interface and `ai_background` capability | developer | `crates/kernel/src/host/ai.rs` | yes: ritrovo_translate.info.toml (ai_background) | not taught: plugin authors' reference, in plugin-development.md |
 | `use ai` and `use ai assistant` permissions | admin | `crates/kernel/src/models/role.rs` | maybe: role.*.yml | P9.4; P10 |
-| trovato_ai field rules, form assist, content intelligence | admin | `plugins/trovato_ai/trovato_ai.info.toml` | yes: demo/config/variable.trovato_ai.field_rules.yml | P9.4 |
+| trovato_ai field rules, form assist, content intelligence | admin | `plugins/trovato_ai/trovato_ai.info.toml` | yes: demo/config/variable.plugin.trovato_ai.field_rules.yml | P9.4 |
 | AI spam moderation of comments | admin | `plugins/trovato_spam/trovato_spam.info.toml` | no | not taught: trovato_spam stays off in Ritrovo |
 | AI provider Test button (URL-encoded post, the provider's answer shown) | admin | `static/js/ai-admin.js` | no | P9.2 |
 
@@ -381,7 +383,7 @@ it.
 | URL aliases admin and resolution (case and percent tolerant) | admin/user | `crates/kernel/src/routes/admin_alias.rs` | yes: demo/config/url_alias.*.yml | P1.4 |
 | Redirects admin, API, loops refused, query matches | admin | `crates/kernel/src/routes/admin_redirect.rs` | no | P8.6 |
 | Redirects listing on the shared pager | admin | `crates/kernel/src/routes/admin_redirect.rs` | no | not taught: the redirects list in P8.6 fits on one page |
-| Legacy `?q=` redirects | user/operator | `crates/kernel/src/middleware/redirect.rs` | no | not taught: legacy Drupal URLs, no story step |
+| Legacy `?q=` redirects | user/operator | `crates/kernel/src/middleware/redirect.rs` | no | not taught: old style URLs from a previous site, no story step |
 | `trovato import` (NDJSON content migration, ids kept) | operator | `crates/kernel/src/import/mod.rs` | no | not taught: migrating another site's content, no story step |
 | Tutorial config set (kernel fixture) | developer | `crates/kernel/tests/fixtures/config-set` | n/a (Ritrovo ships its own demo/config) | not taught: a kernel test fixture; the tutorial imports Ritrovo's set (P2.4) |
 
@@ -403,7 +405,7 @@ it.
 | Built-in cron scheduler (`CRON_INTERVAL_SECS`, default 300) | operator | `crates/kernel/src/cron/mod.rs` | no: demo-cron.sh:5 says the kernel has no scheduler (stale) | P2.3; P2.6 |
 | Cron report and Run now, scheduler settings | admin | `crates/kernel/src/routes/admin_reports.rs` | no | P2.6; P8.3; P8.4 |
 | Cron locks, heartbeat, task timeouts, bounded Redis | operator | `crates/kernel/src/redis_conn.rs` | no | not taught: internal (no user or developer action) |
-| Plugin queue v2 (per-queue width, max_attempts, reaper, drain budget, outcome logs) | operator/developer | `crates/kernel/src/cron/queue.rs` | yes: ritrovo_importer (tap_queue_worker) | P2.6 |
+| Plugin queue v2 (per-queue width, max_attempts, reaper, drain budget, outcome logs) | operator/developer | `crates/kernel/src/cron/mod.rs` | yes: ritrovo_importer (tap_queue_worker) | P2.6 |
 | Dead letter queue admin and API | admin | `crates/kernel/src/routes/admin_queue.rs` | no | not taught: no import job fails in the story |
 | Precise timers admin (list, edit, cancel, settings) | admin | `crates/kernel/src/routes/admin_timers.rs` | no | not taught: Ritrovo sets no timer |
 | Batch API (create, poll, cancel) | developer | `crates/kernel/src/batch/service.rs` | no | not taught: nothing in the kernel runs a batch |
@@ -510,7 +512,7 @@ it.
 | trovato_locale: interface strings with .po import | admin | `plugins/trovato_locale/trovato_locale.info.toml` | yes: demo/config/locale/it.po | P7.6 |
 | trovato_media: media entity over file_managed | admin | `plugins/trovato_media/trovato_media.info.toml` | no | not taught: Ritrovo uses file fields, not media entities |
 | trovato_oauth2: OAuth2 server with JWT (missing migration fixed in 0.105) | developer | `plugins/trovato_oauth2/trovato_oauth2.info.toml` | no | not taught: Ritrovo issues no OAuth2 tokens; P8.1 sets its `JWT_SECRET` |
-| trovato_page_builder: Puck page composition (default off) | user | `plugins/trovato_page_builder/trovato_page_builder.info.toml` | no | not taught: Ritrovo does not use the page builder |
+| trovato_page_builder: Puck page composition (default on) | user | `plugins/trovato_page_builder/trovato_page_builder.info.toml` | no | not taught: Ritrovo does not use the page builder |
 | trovato_record_ref: reference lightweight-record type (default off) | developer | `plugins/trovato_record_ref/trovato_record_ref.info.toml` | no | not taught: reference plugin for record types |
 | trovato_recovery_ref: reference tap_account_recovery (default off) | developer | `plugins/trovato_recovery_ref/trovato_recovery_ref.info.toml` | no | not taught: reference plugin for account recovery |
 | trovato_redirects: redirects with alias-change tracking | admin | `plugins/trovato_redirects/trovato_redirects.info.toml` | no | P8.6 |
@@ -530,7 +532,7 @@ it.
 | test_assistant_scope: assistant scope fixture. Not taught: test plugin | internal | `plugins/test_assistant_scope` | no | not taught: test plugin |
 | test_e2e_bystander, test_e2e_callee, test_e2e_caller, test_e2e_nocaps: plugin-to-plugin invoke and sandbox. Not taught: test plugins | internal | `plugins/test_e2e_caller` | no | not taught: test plugin |
 | test_form_taps, test_form_taps_b: form alter, validate and submit. Not taught: test plugins | internal | `plugins/test_form_taps` | no | not taught: test plugin |
-| test_item_background, test_item_deny, test_item_writer: item-api fixtures. Not taught: test plugins | internal | `plugins/test_item_writer` | no | not taught: test plugin |
+| test_item_background, test_item_deny, test_item_grant, test_item_writer: item-api fixtures. Not taught: test plugins | internal | `plugins/test_item_writer` | no | not taught: test plugin |
 | test_members: user directory and mail by id. Not taught: test plugin | internal | `plugins/test_members` | no | not taught: test plugin |
 | test_menu_entries: /user menu entries. Not taught: test plugin | internal | `plugins/test_menu_entries` | no | not taught: test plugin |
 | test_owned_vocabulary: clubs owning vocabularies. Not taught: test plugin | internal | `plugins/test_owned_vocabulary` | no | not taught: test plugin |

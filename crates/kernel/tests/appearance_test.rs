@@ -440,6 +440,169 @@ fn switching_the_default_theme_applies_without_a_restart() {
     });
 }
 
+/// What every server does when it sees a `Themes` bump (reload the stored
+/// choice), racing a save on the same server, never leaves the older choice
+/// active once both are done. The reload here gets its own one-connection
+/// pool that holds it between reading the default theme and reading the admin
+/// theme, which is where a reload waiting for a connection in CI sat while a
+/// save stored and applied stock; it then applied the Lakeside it had read,
+/// and `switching_the_default_theme_applies_without_a_restart` saw Lakeside
+/// right after switching back to stock.
+#[test]
+fn a_reload_racing_a_save_never_undoes_it() {
+    run_test(async {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::sync::Semaphore;
+        let app = themed_app();
+        common::hold_until_cleanup(THEMES.lock().await);
+        restore_stock_on_exit(app);
+        let lakeside = ActiveThemes {
+            default: "lakeside".into(),
+            admin: "stock".into(),
+        };
+        registry::save_active(&app.db, app.state.theme(), &lakeside)
+            .await
+            .unwrap();
+
+        // The reload's first read returns its connection and stops there
+        // until `go`, so its second read waits for the connection.
+        let (paused, go) = (Arc::new(Semaphore::new(0)), Arc::new(Semaphore::new(0)));
+        let releases = Arc::new(AtomicUsize::new(0));
+        let pool = {
+            let (paused, go, releases) = (paused.clone(), go.clone(), releases.clone());
+            sqlx::postgres::PgPoolOptions::new()
+                .max_connections(1)
+                .after_release(move |_, _| {
+                    let (paused, go, releases) = (paused.clone(), go.clone(), releases.clone());
+                    Box::pin(async move {
+                        if releases.fetch_add(1, Ordering::SeqCst) == 0 {
+                            paused.add_permits(1);
+                            go.acquire().await.unwrap().forget();
+                        }
+                        Ok(true)
+                    })
+                })
+                .connect_with((*app.db.connect_options()).clone())
+                .await
+                .unwrap()
+        };
+        let reload = tokio::spawn({
+            let pool = pool.clone();
+            async move { registry::load_active(&pool, app.state.theme()).await }
+        });
+        paused.acquire().await.unwrap().forget();
+
+        // The reload has read Lakeside. Save stock while it is held, and let
+        // the reload go once the save has either finished (nothing ordered it
+        // after the reload, which then applies the Lakeside it read) or is
+        // waiting for the reload to apply. Both are events, not a moment, so
+        // the outcome does not depend on how long the save takes.
+        let stock = ActiveThemes::default();
+        let save =
+            tokio::spawn(
+                async move { registry::save_active(&app.db, app.state.theme(), &stock).await },
+            );
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            while !save.is_finished() && app.state.theme().waiting_to_apply() == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the save neither finished nor waited for the reload");
+        go.add_permits(1);
+        reload.await.unwrap();
+        save.await.unwrap().unwrap();
+
+        assert_eq!(
+            app.state.theme().active().default,
+            "stock",
+            "the reload that read Lakeside before the save applied it after"
+        );
+        pool.close().await;
+    });
+}
+
+/// The two theme keys are stored together or not at all.
+///
+/// A save wrote the default theme and then the admin theme as two separate
+/// statements. Any other server reading between them saw a pair no one chose,
+/// and a failed second write left half the new choice stored for good. Here
+/// the admin row is locked by another transaction, so the save stops at its
+/// second write; while it waits there, the default theme it has written must
+/// not be visible.
+#[test]
+fn a_theme_save_stores_both_keys_together() {
+    run_test(async {
+        let app = themed_app();
+        common::hold_until_cleanup(THEMES.lock().await);
+        restore_stock_on_exit(app);
+        let before = ActiveThemes {
+            default: "stock".into(),
+            admin: "stock".into(),
+        };
+        registry::save_active(&app.db, app.state.theme(), &before)
+            .await
+            .unwrap();
+
+        let mut blocker = app.db.begin().await.unwrap();
+        sqlx::query("SELECT 1 FROM site_config WHERE key = $1 FOR UPDATE")
+            .bind(ADMIN_THEME_KEY)
+            .execute(&mut *blocker)
+            .await
+            .unwrap();
+
+        let after = ActiveThemes {
+            default: "lakeside".into(),
+            admin: "lakeside".into(),
+        };
+        let save =
+            tokio::spawn(
+                async move { registry::save_active(&app.db, app.state.theme(), &after).await },
+            );
+
+        // Wait until the save is blocked on the locked admin row: by then it
+        // has written the default theme, in whatever transaction it uses.
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            loop {
+                let waiting: i64 = sqlx::query_scalar(
+                    "SELECT count(*) FROM pg_stat_activity \
+                     WHERE datname = current_database() AND wait_event_type = 'Lock' \
+                       AND query LIKE '%INSERT INTO site_config%'",
+                )
+                .fetch_one(&app.db)
+                .await
+                .unwrap();
+                if waiting > 0 || save.is_finished() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the save never reached the locked admin row");
+
+        let default: Option<serde_json::Value> =
+            SiteConfig::get(&app.db, DEFAULT_THEME_KEY).await.unwrap();
+        blocker.rollback().await.unwrap();
+        save.await.unwrap().unwrap();
+
+        assert_eq!(
+            default,
+            Some(serde_json::json!("stock")),
+            "half the new choice was visible before the save had stored the other half"
+        );
+        assert_eq!(
+            SiteConfig::get(&app.db, ADMIN_THEME_KEY).await.unwrap(),
+            Some(serde_json::json!("lakeside"))
+        );
+        assert_eq!(
+            SiteConfig::get(&app.db, DEFAULT_THEME_KEY).await.unwrap(),
+            Some(serde_json::json!("lakeside"))
+        );
+    });
+}
+
 /// A stored theme is applied when a server starts, and a stored name that is
 /// no longer installed falls back to the stock theme.
 #[test]

@@ -20,6 +20,7 @@ use crate::models::stage::LIVE_STAGE_ID;
 use crate::plugin::PluginRuntime;
 use crate::services::ai_provider::AiProviderService;
 use crate::services::ai_token_budget::AiTokenBudgetService;
+use crate::services::crypto_keys::CryptoKeyRegistry;
 
 /// Build a field-access decision cache with the canonical FR-8 sizing
 /// (10k entries, 5-minute TTL — design §3).
@@ -29,7 +30,7 @@ use crate::services::ai_token_budget::AiTokenBudgetService;
 /// (`variables::set`) can flush the *same* cache the read paths consult
 /// (design amendment α — config-driven field-rule changes take effect on the
 /// next request instead of riding the ≤5-minute TTL).
-pub fn new_field_access_cache() -> Cache<String, bool> {
+pub fn new_field_access_cache() -> Cache<(Option<Uuid>, String), bool> {
     Cache::builder()
         .max_capacity(10_000)
         .time_to_live(Duration::from_secs(300))
@@ -264,6 +265,12 @@ pub struct RequestServices {
     pub ai_budgets: Option<Arc<AiTokenBudgetService>>,
     /// Shared HTTP client for outbound requests from plugins.
     pub http: reqwest::Client,
+    /// The operator allowlist (`PLUGIN_HTTP_PRIVATE_ALLOW`) letting one named
+    /// plugin reach one named private/loopback destination over `http`.
+    /// Defaults to empty (today's behaviour: no plugin reaches one);
+    /// production dispatch paths attach the one built from `Config` via
+    /// [`RequestServices::with_http_allow`].
+    pub(crate) http_allow: Arc<crate::host::http::PluginHttpAllowRuntime>,
     /// Plugin runtime handle, enabling plugin-to-plugin invocation (FR-4a) from
     /// host functions. `None` in serviceless/test contexts; populated via
     /// [`RequestServices::with_plugin_runtime`] on production dispatch paths. When
@@ -275,7 +282,7 @@ pub struct RequestServices {
     /// have the next request reflect the change. Each constructor defaults to a
     /// fresh cache; production overrides it with the one shared instance via
     /// [`RequestServices::with_field_access_cache`] on the `AppState` template.
-    pub field_access_cache: Arc<Cache<String, bool>>,
+    pub field_access_cache: Arc<Cache<(Option<Uuid>, String), bool>>,
     /// Email delivery, for the `mail` host interface.
     ///
     /// `None` when the site has no `SMTP_HOST` configured, which is the same
@@ -314,6 +321,15 @@ pub struct RequestServices {
     /// gather service holds the item service, which holds a `RequestServices`.
     pub(crate) gather_service: Arc<std::sync::OnceLock<std::sync::Weak<GatherService>>>,
 
+    /// The group service, for the `group-api` host interface (B298c). `Weak` and
+    /// late-bound for the reason [`Self::item_service`] is.
+    pub(crate) group_service: Arc<std::sync::OnceLock<std::sync::Weak<crate::group::GroupService>>>,
+
+    /// The geocoding service, for the `geo` host interface (B320). `Weak` and
+    /// late-bound for the reason [`Self::item_service`] is.
+    pub(crate) geo_service:
+        Arc<std::sync::OnceLock<std::sync::Weak<crate::services::geo::GeoService>>>,
+
     /// The site's rate limiter, for the per-plugin `mail` bucket.
     ///
     /// Carried on **every** dispatch path rather than only the request one,
@@ -323,6 +339,12 @@ pub struct RequestServices {
     /// the limiter fails open on a Redis error for the same reason, and a mail
     /// bucket that refuses when it cannot count would take mail down with Redis.
     pub rate_limiter: Option<Arc<crate::middleware::RateLimiter>>,
+
+    /// The registry of operator-held signing keys, for `crypto-api`'s
+    /// `sign-jwt-es256` (B273). `None` in serviceless and test contexts, where
+    /// the host function reports the key as unmapped rather than pretending
+    /// one is configured — see [`CryptoKeyRegistry`].
+    pub crypto_keys: Option<Arc<CryptoKeyRegistry>>,
 }
 
 impl RequestServices {
@@ -343,12 +365,16 @@ impl RequestServices {
             ai_providers,
             ai_budgets,
             http,
+            http_allow: Arc::new(crate::host::http::PluginHttpAllowRuntime::empty()),
             plugin_runtime: None,
             field_access_cache: Arc::new(new_field_access_cache()),
             email: None,
             rate_limiter: None,
             item_service: Arc::new(std::sync::OnceLock::new()),
             gather_service: Arc::new(std::sync::OnceLock::new()),
+            group_service: Arc::new(std::sync::OnceLock::new()),
+            geo_service: Arc::new(std::sync::OnceLock::new()),
+            crypto_keys: None,
         }
     }
 
@@ -366,12 +392,16 @@ impl RequestServices {
             ai_providers,
             ai_budgets,
             http,
+            http_allow: Arc::new(crate::host::http::PluginHttpAllowRuntime::empty()),
             plugin_runtime: None,
             field_access_cache: Arc::new(new_field_access_cache()),
             email: None,
             rate_limiter: None,
             item_service: Arc::new(std::sync::OnceLock::new()),
             gather_service: Arc::new(std::sync::OnceLock::new()),
+            group_service: Arc::new(std::sync::OnceLock::new()),
+            geo_service: Arc::new(std::sync::OnceLock::new()),
+            crypto_keys: None,
         }
     }
 
@@ -389,7 +419,10 @@ impl RequestServices {
     /// production tap dispatch — and the `variables::set` flush — operate on the
     /// same cache `ItemService` reads.
     #[must_use]
-    pub fn with_field_access_cache(mut self, cache: Arc<Cache<String, bool>>) -> Self {
+    pub fn with_field_access_cache(
+        mut self,
+        cache: Arc<Cache<(Option<Uuid>, String), bool>>,
+    ) -> Self {
         self.field_access_cache = cache;
         self
     }
@@ -431,6 +464,26 @@ impl RequestServices {
         let _ = self.gather_service.set(Arc::downgrade(gather));
     }
 
+    /// Late-bind the group service the `group-api` host interface runs with.
+    pub fn set_group_service(&self, groups: &Arc<crate::group::GroupService>) {
+        let _ = self.group_service.set(Arc::downgrade(groups));
+    }
+
+    /// Late-bind the geocoding service the `geo` host interface runs with.
+    pub fn set_geo_service(&self, geo: &Arc<crate::services::geo::GeoService>) {
+        let _ = self.geo_service.set(Arc::downgrade(geo));
+    }
+
+    /// The geocoding service, if one was bound and is still alive.
+    pub fn geo_service(&self) -> Option<Arc<crate::services::geo::GeoService>> {
+        self.geo_service.get().and_then(std::sync::Weak::upgrade)
+    }
+
+    /// The group service, if one was bound and is still alive.
+    pub fn group_service(&self) -> Option<Arc<crate::group::GroupService>> {
+        self.group_service.get().and_then(std::sync::Weak::upgrade)
+    }
+
     /// The gather service, if one was bound and is still alive.
     pub fn gather_service(&self) -> Option<Arc<GatherService>> {
         self.gather_service.get().and_then(std::sync::Weak::upgrade)
@@ -447,6 +500,34 @@ impl RequestServices {
     #[must_use]
     pub fn with_rate_limiter(mut self, limiter: Arc<crate::middleware::RateLimiter>) -> Self {
         self.rate_limiter = Some(limiter);
+        self
+    }
+
+    /// Attach the site's `PLUGIN_HTTP_PRIVATE_ALLOW` runtime, so a plugin named
+    /// in it reaches the one destination and port it grants.
+    ///
+    /// Builder-style, applied on the `AppState` template and on every
+    /// background dispatch path, the same way [`Self::with_rate_limiter`] is.
+    /// Without it [`Self::http_allow`] stays empty, which is today's
+    /// behaviour: no plugin reaches a private or loopback address.
+    #[must_use]
+    pub(crate) fn with_http_allow(
+        mut self,
+        allow: Arc<crate::host::http::PluginHttpAllowRuntime>,
+    ) -> Self {
+        self.http_allow = allow;
+        self
+    }
+
+    /// Attach the registry of operator-held signing keys, enabling
+    /// `crypto-api`'s `sign-jwt-es256` (B273).
+    ///
+    /// Builder-style, applied on the `AppState` template so every production
+    /// tap dispatch shares the one registry — and therefore its parsed-key
+    /// cache, the same reason [`Self::with_email`] shares one `EmailService`.
+    #[must_use]
+    pub fn with_crypto_keys(mut self, crypto_keys: Arc<CryptoKeyRegistry>) -> Self {
+        self.crypto_keys = Some(crypto_keys);
         self
     }
 
@@ -471,12 +552,17 @@ impl std::fmt::Debug for RequestServices {
                 &self.ai_budgets.as_ref().map(|_| "AiTokenBudgetService"),
             )
             .field("http", &"reqwest::Client")
+            .field("http_allow", &"PluginHttpAllowRuntime")
             .field(
                 "plugin_runtime",
                 &self.plugin_runtime.as_ref().map(|_| "PluginRuntime"),
             )
-            .field("field_access_cache", &"Cache<String, bool>")
+            .field("field_access_cache", &"Cache<(Option<Uuid>, String), bool>")
             .field("email", &self.email.as_ref().map(|_| "EmailService"))
+            .field(
+                "crypto_keys",
+                &self.crypto_keys.as_ref().map(|_| "CryptoKeyRegistry"),
+            )
             .finish()
     }
 }

@@ -1,673 +1,428 @@
 # Trovato Design: Content Model
 
-*Sections 6-8 of the v2.1 Design Document*
+Content in Trovato is an item: one row with its fields in a single JSONB
+column, a revision row for every save, a stage that says who sees it, and
+category tags that classify it. This page describes how those parts are
+stored and how a save moves through them. The shape follows one choice: keep
+every custom field in one column so that loading an item never joins a table
+per field.
 
 ---
 
-## 6. Items and the Content Type System (CCK)
+## Items and the content type system
 
-### The Core Problem
+### Why fields live in JSONB
 
-In Drupal 6, each CCK field created a separate database table, and loading an item meant joining all those tables together. An item type with 15 fields meant 15 JOINs. This was the single biggest performance bottleneck.
+A system that lets a site add custom fields to any kind of item needs
+somewhere to put them. A table per field means that loading an item joins
+every table that holds one of its fields, and that cost grows with each field
+a type gains. Trovato stores all custom fields of an item in one JSONB column,
+`item.fields`, so a load is one row read. A GIN index on the column
+(`idx_item_fields`) serves containment queries. Comparisons on a single field
+are served by the field indexes in the [Gather query engine](Design-Query-Engine.md#indexes-for-field-queries).
 
-### The Solution: JSONB
+The trade is the reverse of a table per field. Loading is cheap, and a
+filter or sort on one field needs an expression index, which the kernel builds
+for fields a site marks as filterable.
 
-We store custom fields in a single JSONB column. This eliminates JOINs entirely for field loading. PostgreSQL's GIN indexing on JSONB provides reasonable query performance for Gather-style filtering.
+### Tables
 
-### Database Schema
+| Table | Holds |
+|---|---|
+| `item_type` | One row per content type: `type` (the machine name, the primary key), `label`, `description`, `has_title`, `title_label`, `plugin` (the plugin that declared it) and `settings` (JSONB). |
+| `item` | One row per item. |
+| `item_revision` | One row per saved version of an item. |
 
-```sql
-CREATE TABLE item_type (
-    type VARCHAR(32) PRIMARY KEY,
-    name VARCHAR(255) NOT NULL,
-    description TEXT,
-    has_title BOOLEAN NOT NULL DEFAULT true,
-    title_label VARCHAR(255) DEFAULT 'Title',
-    plugin VARCHAR(64) NOT NULL
-);
+The field definitions of a type are not rows of their own. They are the
+`fields` array inside `item_type.settings`, each entry a `FieldDefinition`
+from `trovato-sdk` (name, `FieldType`, label, required, cardinality and
+settings). A plugin declares them from `tap_item_info`; an administrator edits
+them on the content type screens; `config export` and `config import` carry
+them with the type.
 
-CREATE TABLE field_config (
-    id UUID PRIMARY KEY,
-    field_name VARCHAR(32) NOT NULL UNIQUE,
-    field_type VARCHAR(32) NOT NULL,
-    cardinality INTEGER NOT NULL DEFAULT 1,
-    settings JSONB DEFAULT '{}'::jsonb
-);
+`item` has these columns:
 
-CREATE TABLE field_instance (
-    id UUID PRIMARY KEY,
-    field_name VARCHAR(32) NOT NULL
-        REFERENCES field_config(field_name),
-    bundle VARCHAR(32) NOT NULL
-        REFERENCES item_type(type),
-    label VARCHAR(255) NOT NULL,
-    required BOOLEAN NOT NULL DEFAULT false,
-    weight INTEGER NOT NULL DEFAULT 0,
-    widget_settings JSONB DEFAULT '{}'::jsonb,
-    display_settings JSONB DEFAULT '{}'::jsonb,
-    UNIQUE (field_name, bundle)
-);
+| Column | Type | Meaning |
+|---|---|---|
+| `id` | UUID | UUIDv7 primary key. |
+| `current_revision_id` | UUID | The revision the row currently shows. |
+| `type` | VARCHAR(32) | References `item_type(type)`. |
+| `title` | VARCHAR(255) | The title. |
+| `author_id` | UUID | References `users(id)`. |
+| `status` | SMALLINT | 0 unpublished, 1 published. |
+| `created`, `changed` | BIGINT | Unix timestamps. |
+| `promote`, `sticky` | SMALLINT | Front page and list placement flags. |
+| `fields` | JSONB | The custom fields. |
+| `search_vector` | tsvector | Full text search column, kept by database triggers. |
+| `stage_id` | UUID | References `category_tag(id)`: the stage the row is on. |
+| `language` | VARCHAR(12) | References `language(id)`, default `en`. |
+| `item_group_id` | UUID | Ties the copies of one logical item together. |
+| `filter_values` | JSONB | A copy of the filterable fields, kept by a trigger. |
+| `comment_mode` | TEXT | A per item override of the type's comment setting. |
+| `retention_days` | INTEGER | A per item retention period. |
+| `tenant_id` | UUID | The blog the row belongs to. |
 
-CREATE TABLE item (
-    id UUID PRIMARY KEY,
-    current_revision_id UUID,
-    type VARCHAR(32) NOT NULL REFERENCES item_type(type),
-    title VARCHAR(255) NOT NULL,
-    author_id UUID NOT NULL REFERENCES users(id),
-    status INTEGER NOT NULL DEFAULT 1,
-    created BIGINT NOT NULL,
-    changed BIGINT NOT NULL,
-    promote INTEGER NOT NULL DEFAULT 0,
-    sticky INTEGER NOT NULL DEFAULT 0,
-    fields JSONB DEFAULT '{}'::jsonb,
-    search_vector tsvector,
-    stage_id VARCHAR(64) NOT NULL DEFAULT 'live' REFERENCES stage(id)
-);
+Beside the GIN indexes there are B-tree indexes on `type`, `author_id`,
+`status`, `created`, `changed`, `stage_id`, `language` and `item_group_id`.
 
-CREATE INDEX idx_item_type ON item(type);
-CREATE INDEX idx_item_author ON item(author_id);
-CREATE INDEX idx_item_status ON item(status);
-CREATE INDEX idx_item_created ON item(created);
-CREATE INDEX idx_item_fields ON item USING GIN (fields);
-CREATE INDEX idx_item_search ON item USING GIN (search_vector);
-CREATE INDEX idx_item_stage ON item(stage_id);
+`item_revision` copies `title`, `status` and `fields` for each save, with
+`author_id`, `created`, a `log` message, a `moderation_state` (`draft`,
+`published` or `archived`, set on a moderated type), `change_summary`,
+`ai_generated`, `stage_id` and `tenant_id`. A database trigger refuses every
+update of a revision row. The one exception is that deleting a user may
+replace the revision's `author_id` with the nil UUID, which anonymizes it.
+Revisions are append only, so history cannot be rewritten.
 
-CREATE TABLE system (
-    name VARCHAR(255) NOT NULL,
-    type VARCHAR(32) NOT NULL DEFAULT 'plugin',
-    status INTEGER NOT NULL DEFAULT 0,
-    weight INTEGER NOT NULL DEFAULT 0,
-    info JSONB DEFAULT '{}'::jsonb,
-    PRIMARY KEY (name, type)
-);
-```
+### The Item struct
 
-### The Item Struct
+The kernel's `Item` (`crates/kernel/src/models/item.rs`) maps the columns
+above onto one row, and `ItemRevision` maps a revision row. Neither carries
+revision fields on the item: to see the history, the kernel reads
+`item_revision`. A revert is a new save whose values are an old revision's, so
+history only grows.
 
-This struct represents a *loaded* Item — the result of joining `item` with its current `item_revision`. It is not a 1:1 map of the `item` table; `revision_author_id`, `revision_log`, and `revision_created` come from the revision row. The `sqlx::FromRow` derive works because the load query always joins both tables.
+### Field storage format
 
-```rust
-#[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
-pub struct Item {
-    // From item table
-    pub id: Uuid,
-    pub current_revision_id: Uuid,
-    pub r#type: String,
-    pub title: String,
-    pub author_id: Uuid,
-    pub status: i32,
-    pub created: i64,
-    pub changed: i64,
-    pub promote: i32,
-    pub sticky: i32,
-    pub fields: serde_json::Value,
-    // From item_revision table (via JOIN on current_revision_id)
-    pub revision_author_id: Uuid,
-    pub revision_log: Option<String>,
-    pub revision_created: i64,
-}
+The `fields` object is keyed by field name. A field's `FieldType` decides the
+stored shape, and the one place that knows each shape is
+`content::field_value`. The kinds are `Text`, `TextLong`, `Integer`, `Float`,
+`Boolean`, `RecordReference`, `CategoryReference`, `File`, `Date`, `Email`,
+`Link`, `List`, `Telephone`, `Plugin` (a kind a plugin declares: one JSON object of named parts), `Compound`, `Blocks` and `PageBuilder`.
+`FieldType` is `#[non_exhaustive]`, so a new kind is an addition.
 
-impl Item {
-    pub fn new(item_type: &str, title: &str, author_id: Uuid) -> Self {
-        let now = chrono::Utc::now().timestamp();
-        Self {
-            id: Uuid::now_v7(),
-            current_revision_id: Uuid::nil(),
-            r#type: item_type.to_string(),
-            title: title.to_string(), author_id,
-            status: 1, created: now, changed: now,
-            promote: 0, sticky: 0,
-            fields: serde_json::json!({}),
-            revision_author_id: author_id,
-            revision_log: None,
-            revision_created: now,
-        }
-    }
+| Kind | Stored as |
+|---|---|
+| `Text`, `Email`, `Date`, `List` | A JSON string. A `List` stores the chosen key. |
+| `TextLong` | A JSON string, or `{"value": "...", "format": "filtered_html"}` when a text format was chosen. |
+| `Integer`, `Float`, `Boolean` | A JSON number or boolean. |
+| `RecordReference` | A UUID string, or an object holding `target_id`. |
+| `CategoryReference(category)` | A JSON array of tag UUID strings, whatever the field's cardinality. |
+| `Link` | `{"uri": "...", "title": "...", "new_tab": true}`, the last two left out when empty. |
+| `Telephone` | `{"value": "as entered", "e164": "+..."}`, `e164` left out when no country prefix is recognisable. |
+| `Compound`, `Blocks` | A JSON array of `{type, weight, data}` sections. |
+| `PageBuilder` | A component tree: `{"root": {...}, "content": [...]}`. |
 
-    pub fn get_field(
-        &self, field_name: &str,
-    ) -> Option<&serde_json::Value> {
-        self.fields.get(field_name)
-    }
+Readers are tolerant of the older `{"value": ...}` wrapper and of a reference
+written as `{"target_id": ...}`. A save that changes nothing keeps the stored
+value exactly as it was, so what a field holds does not depend on which form
+last saved it.
 
-    pub fn set_field(
-        &mut self, field_name: &str, value: serde_json::Value,
-    ) {
-        self.fields.as_object_mut()
-            .expect("fields must be a JSON object")
-            .insert(field_name.to_string(), value);
-    }
-}
-```
+### Field validation
 
-### Field Storage Format
+Validation runs in Rust in the kernel, not in a plugin. It has three layers.
 
-Fields in the JSONB column follow a consistent structure:
+1. **Shape.** `check_json` and `check_value_shape` judge each value against
+   its field type: a number for `Integer`, a permitted text format for
+   `TextLong`, a valid address for `Link`, an allowed key for `List`, digits
+   and separators for `Telephone`.
+2. **Counts and references.** `check_field_values`
+   (`crates/kernel/src/content/field_values.rs`) checks the number of values
+   against the field's `cardinality`, and checks that every value of a
+   `CategoryReference` names a tag of that field's category. One query answers
+   the tag lookup for the whole set.
+3. **Files and pages.** File references are checked and recorded in the same
+   transaction as the save, and page builder content is validated against its
+   component registry.
+
+Every write path reaches the same checks: the admin forms, the item JSON API,
+plugin `save-item`, config import and `trovato import`. They judge writes
+only. A field that a write leaves as it was is not judged again, so an item
+saved before a field's cardinality was lowered stays editable. The refusal
+is `InvalidFieldValues`, which the item API answers with 422 and plugin
+`save-item` answers with `ERR_ITEM_INVALID_FIELDS`.
+
+### Saving an item
+
+`ItemService` (`crates/kernel/src/content/item_service.rs`) is the one path
+for item writes. A create or update runs in this order:
+
+1. Check access for the operation and the gates on the values: `publish
+   content` for a status change, the promotion and authoring gates, and field
+   level write access.
+2. Fire `tap_item_presave` with the title, fields and status. Each plugin may
+   return changed fields, which are merged into the input.
+3. Check the page builder content, owned category references, field values
+   and file references, after presave so that what is stored is what passed.
+4. Write the `item` row and a new `item_revision` row in one transaction, and
+   point `current_revision_id` at the new revision.
+5. Write the URL alias, purge the CDN tags for the item, and fire
+   `tap_item_insert` or `tap_item_update`. These are notifications: a
+   handler's answer is not read and a failure is logged.
+6. Fire `tap_item_update_index` and refresh the item's embedding so search
+   and semantic gather filters see the change.
+7. Drop the item from the cache and write the audit entry.
+
+A plugin whose handler is already running a write is not called again for the
+writes that handler causes, so a plugin cannot re-enter itself through a write tap.
+
+On a moderated type a save over a published item may only add a draft
+revision. Then the item row, its alias, its file references and the search
+index keep the published revision, and the update taps do not fire.
+
+Loading goes through the same service. Items are cached per server in
+memory. A write drops its item from the cache of its own server and bumps the
+`Items` cache generation, which tells every other server to clear its item
+cache; see [cache-invalidation.md](cache-invalidation.md).
+
+### Item Access: One Rule
+
+Whether a viewer may view, update or delete an item is decided in one place:
+`crate::access::decide_item_access` (`crates/kernel/src/access/decide.rs`), a
+pure function over plain facts (`AccessFacts`: the viewer, the item, its
+stage, its groups and the viewer's standing in them, and the plugins'
+`tap_item_access` answers). It reads nothing else, so a later proof model can
+mirror it step for step. `ItemService::check_access` gathers the facts and
+returns its answer; `GroupRules::decide` asks the same function and reports
+which group step, if any, it decided by. There is no second decision
+function.
+
+The decision order, each step a small named function; the first that decides
+is the answer:
+
+1. **Bypass.** The site administrator and the kernel's background principal
+   are allowed everything.
+2. **Stage.** An item whose stage cannot be found is denied. An item on an
+   Internal stage is denied to the anonymous visitor.
+3. **Groups.** An item a group type governs for the operation (it is in a
+   group of such a type, or is such a group) is decided by group rules alone:
+   an active member holds the type's insider roles and their individual
+   roles, anyone else (a pending or invited member included) its outsider
+   roles, and nothing in a private type. `bypass group access` skips this
+   step. Group facts that cannot be read deny.
+4. **Published fast path.** Viewing a published item on a stage that is not
+   Internal is allowed with `access content`. Plugins are not asked, so a
+   plugin cannot deny such an item: unpublish it instead.
+5. **Plugins.** A plugin's Deny denies; otherwise a plugin's Grant allows.
+   A Grant of anything but `view` to a viewer who is not signed in counts as
+   Neutral (B378).
+6. **Roles.** `{op} any content`, `{op} any {type}` and `{op} {type} content`
+   allow on anyone's item; `{op} own content` and `{op} own {type}` on a
+   signed in viewer's own (the anonymous visitor is nobody's author, though
+   their nil id is the author of every config imported item); `view own
+   unpublished content` lets a signed in author view their own unpublished
+   item. Nothing granting is a deny.
+
+`check_access` reads each fact only when the steps before the one that needs
+it have not decided: an administrator costs no read, the stage row is read off
+Live only, the group facts past step 2, and plugins are asked past step 4.
+
+#### The SQL predicates
+
+Listings pre select visible items in SQL. Each is either **exact** (it admits
+exactly what the rule allows, within the listing's own scope) or an **over
+approximation** that a `check_access` pass then narrows. The site rule's SQL
+(`crate::access::sql::site_rule_sql`) is generated from the same table of role
+grants (`ROLE_GRANTS`) step 6 reads; the group predicate
+(`GroupRules::predicate_expr`) from the same group clause table step 3 reads.
+
+| Listing | Predicate | Kind |
+|---|---|---|
+| Search pages, `/api/v1/search`, MCP search, AI chat retrieval | `ItemService::search_visibility` and `SearchVisibility` (`crates/kernel/src/search/mod.rs`) | exact over the requested stages, plugin answers included (below); `filter_search_results` checks each page |
+| MCP `trovato://recent-items` | `ItemService::recent_published_for` | exact over published Live items: the group predicate in the query, which is the whole answer for a caller holding `access content` (the resource requires it); any other caller's rows go through `check_access` |
+| Sitemap | `routes::sitemap::sitemap_item_rows` | exact over published Live items when the anonymous role holds `access content`; otherwise an over approximation, then `check_access` |
+| Pagefind static index | `cron::indexable_documents_for` | over approximation (published Live, group predicate), then `check_access` |
+| Gather | `GatherQueryBuilder::add_access_predicate`, `add_access_columns` | over approximation (group predicate; `status = 1` for an anonymous viewer whose role grants, read from `ROLE_GRANTS`, give nothing beyond the published fast path), then `check_access` |
+| `GET /api/v1/items`, MCP `list_items` | `ItemService::list_filtered` | over approximation of the published items (group predicate), then `check_access` |
+| `GET /api/v1/items/{type}` | `Item::list_of_type` | over approximation (group predicate), then `check_access` |
+| `/api/v1/items/autocomplete` | `ItemService::title_prefix_candidates` | over approximation of the published items (group predicate), then `check_access` |
+| Front page | `Item::list_promoted` | over approximation (published, promoted, Live), then `check_access` |
+| Plugin `query-items` | `Item::list_filtered_on_stages` | over approximation (requested stages), then `check_access` for a user |
+| Dashboard "your content" panel | `routes::admin_dashboard::your_content` | not a visibility predicate: the viewer's own items (`author_id`), each checked for `edit` then `view` before it is linked; its two counts are of the viewer's own items |
+
+Administration listings (`/admin/content`, moderation, reports) are gated by
+administration permissions and are not in this table.
+
+**Plugins.** A plugin's `tap_item_access` answer cannot be written in SQL. The
+over approximations leave it to their `check_access` pass, except that Gather's
+anonymous `status = 1` does not foresee a plugin granting the anonymous
+visitor an unpublished item (no in-tree plugin does). Search asks the plugins
+itself: when a plugin answers the tap, it finds the matching rows a plugin may
+decide (`crate::access::sql::plugin_region_sql`: ungoverned, on a stage the
+viewer may read, not opened by the published fast path), runs the rule over
+each with and without the plugins' answers, and adds the rows a plugin grants
+to both statements and takes out the rows a plugin denies, so its total and
+pages match the check. A search matching more such rows than
+`crate::search::PLUGIN_REGION_LIMIT` leaves them to the per page check.
+
+`crates/kernel/tests/access_agreement_test.rs` holds every row of this table
+but the dashboard to the rule: 2,000 generated items and 30 viewers, the exact
+ones compared for equality and the over approximations for containing every
+item the rule allows. The sitemap and Pagefind are compared on what they
+finally list, which shows they never leave out an item the rule allows; the
+items are of types no plugin answers for.
+`crates/kernel/tests/search_plugin_access_test.rs` holds search's plugin
+answers, a Grant and a Deny, to the check. `crates/kernel/tests/access_properties_test.rs` checks properties of
+the rule itself, and `crates/kernel/tests/fixtures/access_cases.json` holds 29
+hand written cases with their answers.
+
+#### Proven properties
+
+A Lean 4 model of the rule (`verification/Trovato/Access.lean`, B400a) mirrors
+`decide_item_access` step for step, and the Lean kernel proves six properties
+of it (`verification/Trovato/AccessTheorems.lean`): default deny; the anonymous
+visitor never gets an item on an Internal stage; exactly which steps can show an
+unpublished item; a plugin's Deny beats every role grant unless the bypass, the
+stage, group rules or the published fast path decided first; private groups
+hide their content from outsiders, pending and invited members, a group listed
+in them included, unless another group it is in allows them or the viewer is an
+active member of that group item;
+and more grants, `bypass group access` among them, never take access away. One
+principle holds across group rules: an exemption from them (the bypass
+permission, or active membership of a group item for the groups it is listed
+in) drops a group's Deny but never its Allow (B480). The administrator and the
+background principal skip group rules, and a type that does not govern `view`
+hides nothing. The proofs are about the model. A differential test
+(`crates/kernel/tests/access_lean_differential_test.rs`) holds the Rust function
+to it, comparing the two on generated facts in CI: agreement on every case
+tried, not a proof of equality. [verification/README.md](../../verification/README.md) states each
+property in full and says what to do when either side fails.
+
+---
+
+## Stages and revisions
+
+### Why stages and not a published flag
+
+Revisions give version history. Stages give separate working states: Live, a
+draft stage and a campaign stage can exist at once, each with its own version
+of the same item. That is more than a published flag, and the item table has
+carried a stage from the start so that adding stages did not mean migrating
+the most important table.
+
+### What a stage is
+
+A stage is a category tag in the built in `stages` category, so the stage
+screens reuse the category machinery. `stage_config` adds one row per stage
+tag with the stage's `machine_name`, its `visibility` and whether it
+`is_default`:
+
+| Visibility | Meaning |
+|---|---|
+| `public` | Visible to every visitor. At most one stage, Live, has it. |
+| `internal` | Visible only to people who hold `use stages`. |
+| `accessible` | Reachable by direct address, left out of listings. |
+
+Live is a seeded tag with the fixed id `0193a5a0-0000-7000-8000-000000000001`.
+At most one stage is the default for new content. `item.stage_id` holds the
+stage tag's UUID, and `url_alias`, `menu_link` and `tile` carry a stage the
+same way. Moves between stages follow the `workflow.editorial` variable, and
+the whole transition rule is in [stage-workflow.md](stage-workflow.md).
+
+### How a change is held
+
+Three tables hold what a stage changes, and none of them touches the Live
+row until a publish.
+
+- **A new item** is an `item` row whose `stage_id` is the stage. It is seen
+  only while reading that stage.
+- **An edit to a Live item** is a pending revision. `item_revision.stage_id`
+  names the stage a revision was written in, and `stage_item_revision`
+  (`stage_id`, `item_id`, `revision_id`, `base_revision_id`, `staged_by`,
+  `staged_at`) holds one row per stage and item pointing at the stage's
+  pending revision. `base_revision_id` is the item's current revision when the
+  stage first edited it, which lets a publish see whether Live moved since.
+  The `item` row, its search entry and every cache stay Live's.
+- **A deletion** is a `stage_deletion` row (`stage_id`, `entity_type`,
+  `entity_id`, `deleted_at`, `deleted_by`). The item is not removed until the
+  publish, and discarding the row undoes it. Aliases and menu links record
+  deletions the same way.
+
+`stage_published_revision` records each stage revision that a publish made
+current, with the time and a time ordered `publish_order`, so the history of a
+Live item can include published stage revisions in the order they went live.
+
+A revision holds a title, fields and a status. A save in a stage that would
+change promotion, sticky placement, author or authored on time is therefore
+refused rather than saved without it. The full account is
+[stage-workflow.md section 11](stage-workflow.md#11-an-edit-in-a-stage-is-a-stage-revision-of-the-item-b441).
+
+### Reading a stage
+
+A read in a stage asks for Live plus that stage. Item loads overlay the
+stage's pending revision on the Live row with one primary key lookup on
+`stage_item_revision` (`ItemService::load_in_stage`). A page of items does it
+in one query, and a gather adds one `LEFT JOIN` of the stage's pointers and
+revisions only when it is read in a stage. Live reads add no join and no
+condition, and no cache key contains a stage. Only a holder of `use stages`
+reads a stage; everyone else reads Live. See
+[stage-workflow.md section 8](stage-workflow.md#8-reading-a-stage-b69-part-3).
+
+Search holds one entry per item, Live's. A save in a stage does not reindex
+it, so a search inside a stage finds an item by its Live text.
+
+### Publishing
+
+A publish applies a stage to Live in one transaction. One pure function,
+`stage::plan::plan_publish`, turns a snapshot of the stage and Live into an
+ordered list of steps or a cancel. `stage::execute` loads the snapshot inside
+the publish transaction and carries out only the steps the plan names. The
+steps run in phases: items first (moves, then publishing pending revisions,
+then deletions), then dependents (alias and menu link deletions and moves).
+A new item moves by changing its `stage_id` to Live. A pending revision
+becomes the item's current revision. A deletion removes the item, along with
+the aliases and menu links that pointed at it.
+
+Before any write the plan reports conflicts: another stage holds the same
+logical item (`item_group_id`) or alias, Live changed after the stage's
+version was made, or a staged alias points at an item that will not be on
+Live. The publisher resolves each with Skip, Overwrite or Cancel. A review
+step shows what a publish would change and the publish then runs only if the
+snapshot still matches. If any step fails, the transaction rolls back and the
+stage is unchanged. Caches are invalidated after the commit. See
+[stage-workflow.md section 9](stage-workflow.md#9-publishing-a-stage-b400e).
+
+---
+
+## Categories
+
+### Data model
+
+A category is a named group of tags. The kernel calls them categories and
+tags.
+
+| Table | Holds |
+|---|---|
+| `category` | `id` (VARCHAR(32) machine name, the primary key), `label`, `description`, `hierarchy` (0 flat, 1 single parent, 2 multiple parents), `weight`, and an optional `owner_type` and `owner_id` pair for a vocabulary a plugin owns. |
+| `category_tag` | `id` (UUID), `category_id`, `label`, `description`, `slug` (unique within its category when set), `weight`, `created` and `changed`. |
+| `category_tag_hierarchy` | One row per parent link: `tag_id` and `parent_id`. A root tag has one row with a NULL parent. |
+
+A tag may have more than one parent when its category's `hierarchy` is 2, so
+the hierarchy is a graph rather than a tree. Two categories are seeded, `tags`
+(flat) and `topics` (multiple parents), and the `stages` category holds the
+stage tags. `CategoryService` (`crates/kernel/src/gather/category_service.rs`)
+reads and writes categories and tags, with a cache that is cleared across
+servers by the `Categories` cache generation. Its hierarchy reads, such as
+ancestors, descendants and breadcrumbs, use recursive CTEs over
+`category_tag_hierarchy`.
+
+### Tags on items
+
+A `CategoryReference(category)` field holds tags of one category as a JSON
+array of tag UUID strings:
 
 ```json
-{
-    "field_subtitle": { "value": "A great subtitle" },
-    "field_rating": { "value": 4 },
-    "field_tags": [
-        {"target_id": "550e8400-e29b-41d4-a716-446655440005", "target_type": "category_term"},
-        {"target_id": "550e8400-e29b-41d4-a716-446655440012", "target_type": "category_term"}
-    ],
-    "field_author_ref": {
-        "target_id": "550e8400-e29b-41d4-a716-446655440042", "target_type": "user"
-    },
-    "field_body": {
-        "value": "<p>The body text...</p>",
-        "format": "filtered_html"
-    },
-    "field_image": {
-        "file_id": "550e8400-e29b-41d4-a716-446655440099",
-        "uri": "public://images/photo.jpg",
-        "alt": "A photo of the office",
-        "title": "Office photo",
-        "width": 1200,
-        "height": 800
-    }
-}
+{ "field_topics": ["550e8400-e29b-41d4-a716-446655440005", "550e8400-e29b-41d4-a716-446655440012"] }
 ```
 
-### Field Validation
-
-When saving an item, the Kernel validates each field against its `field_config` definition. This validation logic resides in Rust, not WASM, for speed.
-
-```rust
-#[derive(Debug)]
-pub enum FieldType {
-    Text { max_length: Option<usize> },
-    Integer { min: Option<i64>, max: Option<i64> },
-    Decimal { precision: u32, scale: u32 },
-    Boolean,
-    RecordReference { target_type: String },
-    Date,
-    File { allowed_extensions: Vec<String>, max_size: u64 },
-}
-
-pub fn validate_field(
-    field_name: &str, value: &serde_json::Value,
-    field_type: &FieldType, cardinality: i32,
-    required: bool,
-) -> Result<(), Vec<String>> {
-    let mut errors = Vec::new();
-
-    if required
-        && (value.is_null()
-            || value == &serde_json::json!({}))
-    {
-        errors.push(format!("{field_name} is required"));
-        return Err(errors);
-    }
-
-    let values: Vec<&serde_json::Value> = if cardinality != 1 {
-        match value.as_array() {
-            Some(arr) => {
-                if cardinality > 0
-                    && arr.len() as i32 > cardinality
-                {
-                    errors.push(format!(
-                        "{field_name} allows at most {cardinality} values"
-                    ));
-                }
-                arr.iter().collect()
-            }
-            None => {
-                errors.push(format!(
-                    "{field_name} must be an array for multi-value fields"
-                ));
-                return Err(errors);
-            }
-        }
-    } else {
-        vec![value]
-    };
-
-    for v in values {
-        match field_type {
-            FieldType::Text { max_length } => {
-                if let Some(s) = v.get("value").and_then(|v| v.as_str()) {
-                    if let Some(max) = max_length {
-                        if s.len() > *max {
-                            errors.push(format!(
-                                "{field_name}: exceeds max length {max}"
-                            ));
-                        }
-                    }
-                } else {
-                    errors.push(format!("{field_name}: expected text value"));
-                }
-            }
-            FieldType::Integer { min, max } => {
-                if let Some(n) = v.get("value").and_then(|v| v.as_i64()) {
-                    if let Some(m) = min {
-                        if n < *m {
-                            errors.push(format!(
-                                "{field_name}: below minimum {m}"
-                            ));
-                        }
-                    }
-                    if let Some(m) = max {
-                        if n > *m {
-                            errors.push(format!(
-                                "{field_name}: above maximum {m}"
-                            ));
-                        }
-                    }
-                } else {
-                    errors.push(format!("{field_name}: expected integer value"));
-                }
-            }
-            FieldType::RecordReference { .. } => {
-                if v.get("target_id").and_then(|v| v.as_str())
-                    .and_then(|s| uuid::Uuid::parse_str(s).ok()).is_none()
-                {
-                    errors.push(format!("{field_name}: expected target_id as valid UUID"));
-                }
-            }
-            FieldType::Boolean => {
-                if v.get("value").and_then(|v| v.as_bool()).is_none() {
-                    errors.push(format!("{field_name}: expected boolean value"));
-                }
-            }
-            // TODO (Phase 3): Implement validation for remaining field types.
-            // Decimal: check precision/scale, parse as numeric.
-            // Date: validate ISO 8601 format or unix timestamp.
-            // File: verify fid exists in file_managed, check allowed_extensions.
-            // Email: validate RFC 5322 format.
-            _ => {}
-        }
-    }
-
-    if errors.is_empty() { Ok(()) } else { Err(errors) }
-}
-```
-
-### Item CRUD with Tap Invocations
-
-> **Note:** The code below illustrates the tap invocation flow using full JSON serialization for clarity. In production, presave/insert/update taps will use **handle-based data access** (see [SDK Spec §6](Design-Plugin-SDK.md)). The Kernel passes an `item-handle` to plugins; plugins read/write fields via host functions. The *flow* (validate → presave → save → postsave → cache invalidation) remains the same.
-
-```rust
-pub async fn item_save(
-    state: &mut AppState, item: &mut Item,
-) -> Result<(), ItemError> {
-    let is_new = item.current_revision_id.is_nil();
-
-    validate_item_fields(&state.db, item).await?;
-
-    let tap = if is_new { "tap_item_presave_insert" } else { "tap_item_presave_update" };
-    let item_json = serde_json::to_string(item)?;
-    for result in state.plugin_registry.invoke_all(tap, &item_json) {
-        if let Ok(modified) = result {
-            *item = serde_json::from_str(&modified)?;
-        }
-    }
-
-    item.changed = chrono::Utc::now().timestamp();
-    if is_new {
-        sqlx::query(
-            "INSERT INTO item (id, type, title, author_id, status,
-             created, changed, promote, sticky, fields)
-             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)"
-        )
-        .bind(item.id).bind(&item.r#type).bind(&item.title)
-        .bind(item.author_id).bind(item.status)
-        .bind(item.created).bind(item.changed)
-        .bind(item.promote).bind(item.sticky)
-        .bind(&item.fields)
-        .execute(&state.db).await?;
-    } else {
-        sqlx::query(
-            "UPDATE item SET title=$1, status=$2,
-             changed=$3, promote=$4, sticky=$5,
-             fields=$6 WHERE id=$7"
-        )
-        .bind(&item.title).bind(item.status)
-        .bind(item.changed).bind(item.promote)
-        .bind(item.sticky).bind(&item.fields)
-        .bind(item.id)
-        .execute(&state.db).await?;
-    }
-
-    save_revision(&state.db, item).await?;
-
-    let tap = if is_new { "tap_item_insert" } else { "tap_item_update" };
-    state.plugin_registry.invoke_all(tap, &serde_json::to_string(item)?);
-
-    // Invalidate cache tags
-    invalidate_tag(&state.cache, &format!("item:{}", item.id)).await;
-    invalidate_tag(&state.cache, &format!("item_list:{}", item.r#type)).await;
-    invalidate_tag(&state.cache, "item_list:all").await;
-
-    Ok(())
-}
-```
-
----
-
-## 7. Stages & Content Revisions
-
-### Why Stages Instead of Simple Revisions
-
-Revisions alone give you version history. Stages give you content staging — "Draft", "Live", "Spring Campaign" can all exist simultaneously with different versions of the same item. This is far more powerful than a boolean published/unpublished flag.
-
-More importantly, if you design the item table without stage support baked in, retrofitting it later means a data migration on your most critical table. Get the schema right from the start even if you defer the UI.
-
-### Schema
-
-```sql
-CREATE TABLE stage (
-    id VARCHAR(64) PRIMARY KEY,
-    label VARCHAR(255) NOT NULL,
-    owner_id UUID REFERENCES users(id),
-    created BIGINT NOT NULL,
-    upstream_id VARCHAR(64) REFERENCES stage(id) DEFAULT 'live'
-);
-
-INSERT INTO stage (id, label, created) VALUES ('live', 'Live', 0);
-
-CREATE TABLE item_revision (
-    id UUID PRIMARY KEY,
-    item_id UUID NOT NULL
-        REFERENCES item(id) ON DELETE CASCADE,
-    author_id UUID NOT NULL REFERENCES users(id),
-    title VARCHAR(255) NOT NULL,
-    status INTEGER NOT NULL DEFAULT 1,
-    created BIGINT NOT NULL,
-    log TEXT,
-    fields JSONB DEFAULT '{}'::jsonb
-);
-
-CREATE INDEX idx_revision_item ON item_revision(item_id);
-CREATE INDEX idx_revision_item_id ON item_revision(item_id, id DESC);
-
-ALTER TABLE item ADD CONSTRAINT fk_item_revision
-    FOREIGN KEY (current_revision_id) REFERENCES item_revision(id);
-
-CREATE TABLE stage_association (
-    stage_id VARCHAR(64) NOT NULL REFERENCES stage(id),
-    item_id UUID NOT NULL,
-    target_revision_id UUID NOT NULL REFERENCES item_revision(id),
-    PRIMARY KEY (stage_id, item_id)
-);
-
-CREATE TABLE stage_deletion (
-    stage_id VARCHAR(64) NOT NULL REFERENCES stage(id),
-    entity_type VARCHAR(32) NOT NULL,
-    entity_id UUID NOT NULL,
-    deleted_at BIGINT NOT NULL,
-    PRIMARY KEY (stage_id, entity_type, entity_id)
-);
-```
-
-### How It Works
-
-The stage system supports three operations: **creating** new content in a stage, **modifying** existing live content in a stage, and **deleting** live content in a stage. All three are reversible until publish.
-
-**Creating new content in a stage:**
-The item is inserted into the `item` table with `stage_id` set to the active stage (e.g., `'spring_campaign'`). The item only appears when viewing in that stage. An initial revision is created in `item_revision`. No `stage_association` entry is needed — the `stage_id` column on the item itself tracks ownership.
-
-**Modifying existing live content in a stage:**
-Insert a new row into `item_revision` with the modified field values. Create or update a `stage_association` entry mapping `(stage_id, item_id) → target_revision_id`. The live item table is not touched. When loading this item in the stage, the `stage_association` override takes precedence.
-
-**Deleting content in a stage:**
-Insert a row into `stage_deletion` with `(stage_id, 'item', item_id)`. The item is not actually deleted. When querying in that stage, items in the deletion table are excluded. The deletion is reversible by removing the `stage_deletion` row.
-
-**On revert (single item):** Copy the target revision's data back into the item table and update `current_revision_id`. Do not delete intermediate revisions.
-
-**On publish (stage → Live):**
-Publishing is an atomic operation that applies all stage changes to Live in a single transaction:
-
-1. **Modified items:** For each `stage_association` entry, copy the target revision's data into the `item` table (title, status, fields, etc.) and update `current_revision_id`. Delete the `stage_association` entry.
-2. **New items:** For each item where `stage_id` = this stage, set `stage_id = 'live'`. The item is now visible to everyone.
-3. **Deleted items:** For each `stage_deletion` entry where entity_type = 'item', actually delete the item (or mark it deleted, depending on policy). Delete the `stage_deletion` entry.
-4. **Cache invalidation:** Invalidate all cache tags for affected items.
-
-The entire publish runs in a single Postgres transaction. If any step fails, the transaction rolls back and the stage is unchanged.
-
-### Stage-Aware Item Listing
-
-When listing items (for Gather queries or admin pages), the query must account for three stage conditions: include items modified in the stage (use stage revision), exclude items deleted in the stage, and include items created in the stage.
-
-```rust
-pub async fn item_list_query_base(
-    stage_id: Option<&str>,
-) -> String {
-    if let Some(st) = stage_id {
-        // In a stage: include live items (not deleted in this stage)
-        // plus items created in this stage, using stage revision overrides
-        format!(
-            "SELECT i.*, COALESCE(sa.target_revision_id, i.current_revision_id) as effective_revision_id
-             FROM item i
-             LEFT JOIN stage_association sa
-                 ON sa.stage_id = '{st}' AND sa.item_id = i.id
-             WHERE (i.stage_id = 'live' OR i.stage_id = '{st}')
-               AND NOT EXISTS (
-                   SELECT 1 FROM stage_deletion sd
-                   WHERE sd.stage_id = '{st}'
-                     AND sd.entity_type = 'item'
-                     AND sd.entity_id = i.id
-               )"
-        )
-    } else {
-        // Live: only show live items
-        "SELECT i.* FROM item i WHERE i.stage_id = 'live'".to_string()
-    }
-}
-```
-
-### Stage-Aware Loading
-
-When loading an item, we check if the active stage has an override for this specific item.
-
-```rust
-pub async fn item_load(
-    db: &PgPool, item_id: Uuid, stage_id: Option<&str>,
-) -> Result<Item, Error> {
-    if let Some(st) = stage_id {
-        let override_rev: Option<Uuid> = sqlx::query_scalar(
-            "SELECT target_revision_id FROM stage_association
-             WHERE stage_id = $1 AND item_id = $2"
-        )
-        .bind(st).bind(item_id)
-        .fetch_optional(db).await?;
-
-        if let Some(rev_id) = override_rev {
-            return load_revision(db, item_id, rev_id).await;
-        }
-    }
-    // Fallback to live version (stored in main item table)
-    load_live_item(db, item_id).await
-}
-```
-
-### Stage Publish
-
-Publishing a stage atomically applies all changes to Live.
-
-```rust
-pub async fn stage_publish(
-    db: &PgPool, cache: &CacheLayer, stage_id: &str,
-) -> Result<PublishReport, StageError> {
-    if stage_id == "live" {
-        return Err(StageError::CannotPublishLive);
-    }
-
-    let mut tx = db.begin().await?;
-    let mut report = PublishReport::default();
-
-    // 1. Apply modified items (stage_association overrides)
-    let overrides: Vec<(Uuid, Uuid)> = sqlx::query_as(
-        "SELECT item_id, target_revision_id FROM stage_association
-         WHERE stage_id = $1"
-    ).bind(stage_id).fetch_all(&mut *tx).await?;
-
-    for (item_id, rev_id) in &overrides {
-        sqlx::query(
-            "UPDATE item SET
-                title = r.title, status = r.status, fields = r.fields,
-                changed = $3, current_revision_id = r.id
-             FROM item_revision r
-             WHERE r.id = $1 AND item.id = $2"
-        )
-        .bind(rev_id).bind(item_id)
-        .bind(chrono::Utc::now().timestamp())
-        .execute(&mut *tx).await?;
-        report.modified += 1;
-    }
-
-    // 2. Promote new items to live
-    let promoted = sqlx::query(
-        "UPDATE item SET stage_id = 'live' WHERE stage_id = $1"
-    ).bind(stage_id).execute(&mut *tx).await?.rows_affected();
-    report.created = promoted;
-
-    // 3. Apply deletions
-    let deletions: Vec<Uuid> = sqlx::query_scalar(
-        "SELECT entity_id FROM stage_deletion
-         WHERE stage_id = $1 AND entity_type = 'item'"
-    ).bind(stage_id).fetch_all(&mut *tx).await?;
-
-    for item_id in &deletions {
-        sqlx::query("DELETE FROM item WHERE id = $1")
-            .bind(item_id).execute(&mut *tx).await?;
-        report.deleted += 1;
-    }
-
-    // 4. Clean up stage state
-    sqlx::query("DELETE FROM stage_association WHERE stage_id = $1")
-        .bind(stage_id).execute(&mut *tx).await?;
-    sqlx::query("DELETE FROM stage_deletion WHERE stage_id = $1")
-        .bind(stage_id).execute(&mut *tx).await?;
-
-    tx.commit().await?;
-
-    // 5. Invalidate cache for all affected items
-    for (item_id, _) in &overrides {
-        invalidate_tag(cache, &format!("item:{item_id}")).await;
-    }
-    for item_id in &deletions {
-        invalidate_tag(cache, &format!("item:{item_id}")).await;
-    }
-    invalidate_tag(cache, "item_list:all").await;
-
-    Ok(report)
-}
-
-#[derive(Default)]
-pub struct PublishReport {
-    pub modified: u64,
-    pub created: u64,
-    pub deleted: u64,
-}
-```
-
-### Deferred Stage Features
-
-The following are explicitly deferred but the schema supports them: revision comparison (diff view), stage merge conflict resolution (MVP is "Last Publish Wins"), revision moderation (approval queues), revision pruning (should be configurable, not automatic — some sites need full audit trails).
-
-**Future stage-able entity types.** The stage pattern (revisions + stage_association + stage_deletion) can be extended to other entity types as needed: menu items, URL aliases, categories terms, and plugin configuration (variables). The `stage_deletion` table is already entity-type-generic. Each new entity type would need its own revision table and stage_association table (for proper FK constraints). This is post-MVP work but the architecture supports it.
-
----
-
-## 8. Categories System
-
-### Data Model
-
-```sql
-CREATE TABLE category_vocabulary (
-    id UUID PRIMARY KEY,
-    name VARCHAR(255) NOT NULL,
-    machine_name VARCHAR(64) NOT NULL UNIQUE,
-    description TEXT,
-    hierarchy SMALLINT NOT NULL DEFAULT 0,
-    weight INTEGER NOT NULL DEFAULT 0
-);
-
-CREATE TABLE category_term (
-    id UUID PRIMARY KEY,
-    vocabulary_id UUID NOT NULL REFERENCES category_vocabulary(id),
-    name VARCHAR(255) NOT NULL,
-    description TEXT,
-    weight INTEGER NOT NULL DEFAULT 0,
-    data JSONB DEFAULT '{}'::jsonb
-);
-
-CREATE TABLE category_term_hierarchy (
-    term_id UUID NOT NULL
-        REFERENCES category_term(id) ON DELETE CASCADE,
-    parent_id UUID NOT NULL DEFAULT '00000000-0000-0000-0000-000000000000',
-    PRIMARY KEY (term_id, parent_id)
-);
-
-CREATE INDEX idx_term_vocabulary ON category_term(vocabulary_id);
-CREATE INDEX idx_term_hierarchy_parent ON category_term_hierarchy(parent_id);
-```
-
-### Item-Term Relationship
-
-> **As built (B72):** a field of kind `CategoryReference(category_id)` holds
-> tags of one category, stored as a plain JSON array of tag uuid strings
-> whatever the field's cardinality (`"field_topics": ["<uuid>", "<uuid>"]`):
-> the shape gather's `has_tag`, `has_any_tag`, `has_all_tags` and
-> `has_tag_or_descendants` read. Every write checks that each value names a
-> tag of that category and that there are no more values than the field's
-> `cardinality` allows (`content::field_values`, run by the item service on
-> create, update and revert, by the item form, and by config import before it
-> writes anything). The item page resolves the field into `referenced_tags`
-> (labels, slugs, route URLs and ancestors, in two queries). The
-> `{target_id, target_type}` objects sketched below were the original design.
-
-Term references are stored as field values in the item's JSONB column, consistent with all other record references:
-
-```json
-{
-    "field_tags": [
-        {"target_id": "550e8400-e29b-41d4-a716-446655440005", "target_type": "category_term"},
-        {"target_id": "550e8400-e29b-41d4-a716-446655440012", "target_type": "category_term"}
-    ],
-    "field_category": {
-        "target_id": "550e8400-e29b-41d4-a716-446655440003", "target_type": "category_term"
-    }
-}
-```
-
-This eliminates the need for a separate `categories_index` table. Gather queries filter on JSONB containment:
-
-```sql
-WHERE fields @> '{"field_tags": [{"target_id": "550e8400-e29b-41d4-a716-446655440005"}]}'
-```
-
-The `@>` containment operator uses GIN indexes efficiently, unlike the path-based extraction operators.
-
-### Hierarchical Queries
-
-Drupal 6's categories hierarchy is a DAG because terms can have multiple parents. For "all items tagged with term X or any children," use a recursive CTE:
-
-```sql
-WITH RECURSIVE term_tree AS (
-    SELECT id FROM category_term WHERE id = $1
-    UNION ALL
-    SELECT h.term_id FROM category_term_hierarchy h
-    JOIN term_tree t ON h.parent_id = t.id
-)
-SELECT n.* FROM item n
-WHERE n.fields @> ANY(
-    SELECT jsonb_build_array(
-        jsonb_build_object(
-            'target_id', id::text,
-            'target_type', 'category_term'
-        )
-    ) FROM term_tree
-);
-```
-
-This is expensive. For high-traffic term pages, materialize the term tree into a flat lookup table (`category_term_descendants`) and rebuild it when terms are reparented.
-
-### Gather Integration
-
-The Gather query builder needs specific support for categories: term filters (JSONB containment WHERE clauses), hierarchical term filters (recursive CTE or materialized descendants table), term name display (JOIN to `category_term`), term arguments (contextual filter from URL), and vocabulary filters.
-
----
-
+There is no separate index table. The array is in `item.fields`, and Gather
+filters on it. Every write checks that each value names a tag of the field's
+category and that there are no more values than `cardinality` allows. The
+item page resolves the field into `referenced_tags` (labels, slugs, route
+URLs and ancestors) in two queries.
+
+### Filtering by tag
+
+Gather has four tag operators, all applied to a `CategoryReference` field:
+
+- `has_tag` matches items holding one tag.
+- `has_any_tag` matches items holding any of several tags.
+- `has_all_tags` matches items holding every one of several tags.
+- `has_tag_or_descendants` matches items holding a tag or any tag below it.
+
+The first three test array containment on the field, using the field's
+index when it is marked filterable. The last one runs a recursive CTE over
+`category_tag_hierarchy` from the chosen tag down, and tests whether the
+field contains any tag found. That is the costly one on a large site, and a
+route such as `/topics/{slug}` resolves the slug to a tag and passes it to a
+gather as a filter value. The filter operators and their SQL are in the
+[Gather query engine](Design-Query-Engine.md).

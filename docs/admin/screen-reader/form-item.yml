@@ -77,21 +77,26 @@
       - listitem:
         - link "Add content":
           - /url: /admin/content/add
-      - listitem: Create Blog Post
-  - heading "Create Blog Post" [level=1]
+      - listitem: Create Media
+  - heading "Create Media" [level=1]
   - paragraph: Fill in the fields and save to create the item.
   - text: Title (required)
   - textbox "Title (required)"
-  - text: Body (required)
-  - textbox "Body (required)"
+  - text: File *
+  - button "File *"
+  - button "Browse media"
+  - paragraph: "Max 10 MB. Allowed: images, PDFs, documents, archives."
+  - text: Alt Text
+  - textbox "Alt Text"
+  - text: Caption
+  - textbox "Caption"
   - text: Text format (required)
   - combobox "Text format (required)":
     - option "Filtered HTML" [selected]
     - option "Full HTML"
     - option "Plain Text"
-  - text: Tags
-  - textbox "Search terms..."
-  - button "Add another"
+  - text: Credit
+  - textbox "Credit"
   - checkbox "Published" [checked]
   - text: Published
   - group "Publishing options":
@@ -105,10 +110,23 @@
     - text: Authored on (UTC)
     - paragraph: Leave empty for now.
     - textbox "Authored on (UTC)"
+  - group "Comments":
+    - text: Comments Comment status
+    - paragraph: Overrides this content type's own setting, currently open.
+    - combobox "Comment status":
+      - option "- Select -"
+      - option "Use the content type's setting" [selected]
+      - option "Open"
+      - 'option "Closed: shown, no new comments"'
+      - 'option "Hidden: not shown, no new comments"'
+  - text: URL Alias
+  - paragraph: Human-readable URL path. Leave empty for the automatic alias, or /item/id when there is none.
+  - textbox "URL Alias":
+    - /placeholder: /about-us
   - button "Save"
   - button "Preview"
   - link "Cancel":
     - /url: /admin/content
   - paragraph:
     - link "Who can do this?":
-      - /url: /admin/people/who-can?path=/admin/content/add/blog
+      - /url: /admin/people/who-can?path=/admin/content/add/media

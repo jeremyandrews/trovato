@@ -2,10 +2,13 @@
 resolver = "2"
 members = [
     "crates/kernel",
+    "crates/doc-convert",
     "crates/mcp-server",
+    "crates/money",
     "crates/plugin-sdk",
     "crates/plugin-sdk-macros",
     "crates/test-utils",
+    "crates/kernel-test-common",
     "crates/search-index",
     "benchmarks/phase0",
     "benchmarks/load-test",
@@ -19,6 +22,7 @@ members = [
     "plugins/trovato_webhooks",
     "plugins/trovato_image_styles",
     "plugins/trovato_oauth2",
+    "plugins/trovato_oidc_login",
     "plugins/trovato_categories",
     "plugins/trovato_comments",
     "plugins/trovato_locale",
@@ -32,6 +36,14 @@ members = [
 "plugins/trovato_seo",
     "plugins/trovato_page_builder",
     "plugins/trovato_captcha",
+    "plugins/trovato_mail_postmark",
+    "plugins/trovato_geo_nominatim",
+    "plugins/test_geo_caller",
+    "plugins/test_geo_provider",
+    # Edge caching CDN purge (B303): one tap_cache_purge plugin per CDN. The
+    # plain HTTP POST plugin and the Cloudflare-specific one.
+    "plugins/trovato_cdn_purge_http",
+    "plugins/trovato_cdn_purge_cloudflare",
     "plugins/test_plugin_api",
     "plugins/test_form_taps",
     "plugins/test_form_taps_b",
@@ -44,6 +56,7 @@ members = [
     # Book-style page trees: ordered hierarchy with prev/next/up navigation.
     # Built with --target wasm32-wasip1 like the other plugin cdylibs.
     "plugins/trovato_book",
+    "plugins/trovato_groups",
     # A contact form: the first plugin to use the mail interface, the `_token`
     # form field and themed plugin pages, all added at 0.101.
     "plugins/trovato_contact",
@@ -59,12 +72,19 @@ members = [
     # P11d (D-45..D-48) plugin-queue-v2 e2e fixture: tap_queue_worker that can
     # trap, tap_queue_info declaring concurrency, tap_cron exercising `enqueue`;
     # built with --target wasm32-wasip1 like the other plugin cdylibs.
+    "plugins/test_queue_result",
     "plugins/test_queue_worker",
+    # B81a shared queue fixtures: an owner declaring `shared_with`, and a sender.
+    "plugins/test_queue_owner",
+    "plugins/test_queue_sender",
     # B68 item-write fixture: records the item write taps it receives, rewrites
     # an item from tap_item_update (the re-entrancy bound) and drives the
     # item-api SDK bindings; built with --target wasm32-wasip1.
     "plugins/test_item_writer",
     "plugins/test_item_deny",
+    # B411 fixture: decides item access from the status and declared fields.
+    "plugins/test_item_access_facts",
+    "plugins/test_item_grant",
     # U40 background item-api fixture: save-item and delete-item from tap_cron
     # and tap_queue_worker under item_background; built with --target wasm32-wasip1.
     "plugins/test_item_background",
@@ -86,10 +106,15 @@ members = [
     # code) and a landing page type to compose them on; built with
     # --target wasm32-wasip1.
     "plugins/test_page_builder_components",
+    # B478c fixture: a tap_item_view answering with a script, an inline
+    # handler and JSON-LD, to show the item page cleans it; built with
+    # --target wasm32-wasip1.
+    "plugins/test_view_output",
     # FR-8 (Story 3.8) reference plugin: the canonical tap_field_access
     # implementation (Cairn tier + Ritrovo role patterns). Real, enableable
     # plugin; built with --target wasm32-wasip1 like the other plugin cdylibs.
     "plugins/trovato_field_access_ref",
+    "plugins/trovato_field_kind_ref",
     # FR-7c (Story 4.5) recovery-tap freeze-gate fixtures: the canonical
     # tap_account_recovery reference (owner of trovato_recovery_ref:code) and a
     # rogue bystander that forges Verified (owner-scoped fold must ignore it);
@@ -107,6 +132,7 @@ members = [
     # B278 precise-timer fixture: tap_timer and the `timer` host interface,
     # confined to its own timers; built with --target wasm32-wasip1.
     "plugins/test_timer",
+    "plugins/test_mail_slot_faulty",
 ]
 # B216 dev tool: decodes Pagefind indexes and proves per page tokenizing
 # matches a full CLI build. Its own workspace and lockfile, not a member: the
@@ -119,7 +145,9 @@ exclude = ["crates/pagefind-harness"]
 # Plugin cdylibs (goose) excluded — build with --target wasm32-wasip1
 default-members = [
     "crates/kernel",
+    "crates/doc-convert",
     "crates/mcp-server",
+    "crates/money",
     "crates/plugin-sdk",
     "crates/plugin-sdk-macros",
     "crates/test-utils",
@@ -135,7 +163,7 @@ default-members = [
 # it with `version.workspace = true`, and the plugin manifests, the plugin API
 # tuple (KERNEL_API_VERSION) and the Docker tags all move with it in lock-step.
 # See docs/design/Versioning.md and docs/design/version-map.md.
-version = "0.106.0"
+version = "0.107.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 authors = ["Jeremiah Andrews"]
@@ -143,16 +171,20 @@ repository = "https://github.com/jeremyandrews/trovato"
 homepage = "https://github.com/jeremyandrews/trovato"
 
 [workspace.dependencies]
+trovato-money = { path = "crates/money" }
+proptest = { version = "1", default-features = false, features = ["std"] }
 axum = { version = "0.8", features = ["multipart"] }
 tokio = { version = "1", features = ["full"] }
 tower = "0.5"
 tower-http = { version = "0.6", features = ["trace", "timeout", "compression-gzip", "cors"] }
 tower-sessions = "0.14"
 tower-sessions-redis-store = "0.16"
-fred = { version = "10", features = ["subscriber-client"] }
-sqlx = { version = "0.9.1", features = ["runtime-tokio", "postgres", "json", "chrono", "uuid"] }
+# TLS (rustls with ring, already in the tree for mail and S3): managed Redis
+# and Postgres take only encrypted connections (BG16, docs/design/production-hosting.md).
+fred = { version = "10", features = ["subscriber-client", "enable-rustls-ring"] }
+sqlx = { version = "0.9.1", features = ["runtime-tokio", "tls-rustls-ring-webpki", "postgres", "json", "chrono", "uuid"] }
 sea-query = { version = "0.32", features = ["backend-postgres", "with-uuid"] }
-wasmtime = "49"
+wasmtime = "51"
 argon2 = "0.5"
 # FR-7a (D-34): the WebAuthn/passkey ceremony implementation. `danger-allow-state-
 # serialisation` is required to hold the in-flight PasskeyRegistration /
@@ -170,14 +202,18 @@ serde_json = "1"
 serde_yml = "=0.0.12"
 toml = "0.8"
 moka = { version = "0.12", features = ["future", "sync"] }
-redis = { version = "0.27", features = ["tokio-comp", "cluster-async"] }
+redis = { version = "0.27", features = ["tokio-comp", "tokio-rustls-comp", "cluster-async"] }
 dashmap = "6"
 tera = "1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 chrono = { version = "0.4", features = ["serde"] }
+# Admin dates in the viewer's timezone (B246); the version already in Cargo.lock.
+chrono-tz = "0.9"
+# Natural order for in-memory admin listings (B246); the version already in Cargo.lock.
+deunicode = "1.6"
 thiserror = "2"
-uuid = { version = "1", features = ["v7", "serde"] }
+uuid = { version = "1", features = ["v5", "v7", "serde"] }
 anyhow = "1"
 dotenvy = "0.15"
 hex = "0.4"
@@ -213,9 +249,13 @@ ammonia = "4"
 syntect = "5"
 parking_lot = "0.12"
 tokio-stream = "0.1"
-tokio-util = { version = "0.7", features = ["rt"] }
+tokio-util = { version = "0.7", features = ["rt", "io"] }
 async-stream = "0.3"
 futures-core = "0.3"
+# Already in the tree transitively (object_store, tokio, axum all depend on
+# it); declared directly so file/storage.rs can name `bytes::Bytes` for a
+# streamed read's chunks.
+bytes = "1"
 lettre = { version = "0.11", default-features = false, features = ["tokio1-rustls-tls", "smtp-transport", "builder", "pool"] }
 # Word and line diffs for the revision compare page. Default features (`std`,
 # `text`) pull in no other crate.
@@ -296,12 +336,16 @@ opt-level = 3
 # The search index (B218): tokenizing (the vendored fossick over lol_html), CBOR,
 # gzip and SHA-1 run for every page the index and gate tests build. Unoptimized
 # they took the crate's random update proof to 72 s on CI; optimized, 11 s
-# locally with every batch compared to a full build.
+# locally with every batch compared to a full build. The data export dependency
+# enables zlib-rs for flate2. Both gzip backends are listed so whichever one
+# flate2 uses stays optimized.
 [profile.dev.package.trovato-search-index]
 opt-level = 3
 [profile.dev.package.lol_html]
 opt-level = 3
 [profile.dev.package.miniz_oxide]
+opt-level = 3
+[profile.dev.package.zlib-rs]
 opt-level = 3
 [profile.dev.package.sha1]
 opt-level = 3

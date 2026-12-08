@@ -43,7 +43,7 @@ Trovato has two search backends and one AI layer.
 | Coverage (B106, merged in #218 and #219) | Every text field and every published comment. Two switches per type (`SearchSwitches`, `mod.rs:47`), edited at `/admin/structure/types/{type}/search` |
 | Snippets (B123, merged in #226) | `search::snippet::render` (`snippet.rs:62`): escaped exactly once |
 | Routes | `crates/kernel/src/routes/search.rs`: `/search` (the HTML page, and the no-JavaScript fallback), `/api/search`, `/api/v1/search` |
-| Access | The searching user's own access, and stages only for holders of `use stages` (`routes::helpers::read_stages`) |
+| Access | `ItemService::search_visibility` (the rule in `docs/admin-permissions.md#search`), and stages only for holders of `use stages` (`routes::helpers::read_stages`) |
 
 ### Browser side: a static Pagefind index
 
@@ -64,8 +64,8 @@ Trovato has two search backends and one AI layer.
 | Endpoints | `crates/kernel/src/routes/api_search.rs`: `POST /api/v1/search/expand`, `/summarize` and `/followup`. All three return plain JSON. |
 | Send path | `AiProviderService::chat_once` (B89), by way of the file's thin `complete`: the base URL check, the configured timeout and the chat circuit breaker, with the one request builder and parser in `services/ai_tools.rs` |
 | Prompts | `search/prompts.rs`: `EXPAND_QUERY`, `SUMMARIZE`, `FOLLOW_UP` ported from scolta-core, plus Trovato's own `CLASSIFY_SENTIMENT` |
-| Guards that exist | A stage switch on each endpoint (404 when the stage is off); the follow-up turn cap (`max_followups`); an expansion cache (`CACHE_TTL_SEARCH_EXPAND`, keyed on the normalized query plus site name and slogan); per-IP rate buckets of 30, 10 and 5 per minute (`middleware/rate_limit.rs:286-288`); the CSP already allows `'self'` and `'wasm-unsafe-eval'` (`middleware/security_headers.rs:43`) |
-| Guards | Since B89 each endpoint asks for `use ai` (granted to every role that may search), and every call goes through `AiProviderService::chat_once`: base URL check, the caller's budget (a member's own, or the site-level cap every anonymous visitor shares, set as the `anonymous user` role's limit), the configured timeout, the chat circuit breaker, and a usage row with real tokens and cost. The sentiment classifier goes through the same path and counts against the anonymous cap. |
+| Guards that exist | A stage switch on each endpoint (404 when the stage is off); the follow-up turn cap (`max_followups`), counted only on a `messages[].role` of `user` or `assistant`, anything else refused with 400 (B282); an expansion cache (`CACHE_TTL_SEARCH_EXPAND`, keyed on the normalized query plus site name and slogan); a query over `search::MAX_QUERY_LENGTH` refused with 400 on all three endpoints (B282); a 64 KiB request body limit on all three (B282); per-IP rate buckets of 30, 10 and 5 per minute (`middleware/rate_limit.rs:286-288`); the CSP already allows `'self'` and `'wasm-unsafe-eval'` (`middleware/security_headers.rs:43`) |
+| Guards | Since B89 each endpoint asks for `use ai` (granted to every role that may search), and every call goes through `AiProviderService::chat_once`: base URL check, the caller's budget (a member's own, or the site-level cap every anonymous visitor shares, set as the `anonymous user` role's limit, or `DEFAULT_ANONYMOUS_TOKEN_LIMIT` when the site has configured none at all, B282), the configured timeout, the chat circuit breaker, and a usage row with real tokens and cost. The sentiment classifier goes through the same path and counts against the anonymous cap. Since B282, `summarize` and `followup` build their own prompt: they take `results: [{url}]`, not text, resolve each URL through the item service and the caller's own view access, and read only what survives: nothing the browser sends as free text (`context`, `excerpts`, a message's content beyond the two roles above) reaches the model. |
 
 `trovato_scolta`, an earlier plugin attempt, was deleted (see `CHANGELOG.md`,
 "`trovato_scolta` is removed"). A WASM plugin cannot write files, run a
@@ -75,8 +75,9 @@ subprocess or hold the AI send path, so the plugin never served a request.
 
 ## 2. Scolta today
 
-Scolta is eleven packages. All of them are MIT except scolta-drupal, which is
-GPL-2.0-or-later. Each package is versioned independently with semver, and
+Scolta ships as a core engine plus bindings for several platforms, each its
+own package. All but one are MIT; one binding is GPL-2.0-or-later. Each
+package is versioned independently with semver, and
 compatibility between packages is expressed only through dependency constraints
 (`scolta-core/VERSIONING.md`). Here is what matters for Trovato.
 
@@ -140,26 +141,19 @@ The bundle contains no `eval` and no inline `<script>`. It does write inline
 `style=` attributes.
 
 **How sites get the bundle.** The WordPress, Node and Python packages each commit
-a copy. The Drupal and Laravel packages read it from scolta-php in `vendor/` and
-deploy it at run time (`scolta-core/ASSETS.md`).
+a copy. The Laravel package and the other PHP adapter read it from
+scolta-php in `vendor/` and deploy it at run time (`scolta-core/ASSETS.md`).
 
-**Drupal (`scolta-drupal`), the closest analogue to Trovato.**
+**What a server side binding has to settle.** Any binding that writes the
+index for a content system decides four things. The sections below answer each
+one for Trovato, or name the queued work that will:
 
-- Content writes (`hook_entity_insert`, `_update`, `_delete`) queue an
-  incremental rebuild on the `scolta_rebuild` queue, which an external
-  `drush queue:run` processes.
-- `hook_rebuild` redeploys the bundle to `public://scolta-assets`.
-- The AI routes require `use scolta ai`, which only authenticated users get by
-  default, and are flood limited per IP and site-wide.
-- The API key comes only from the environment or `settings.php`.
-- **Its access control is weaker than Trovato's.** `ScoltaContentGatherer`
-  queries with `accessCheck(FALSE)` and decides what is indexed by published
-  status alone. It renders the body as anonymous but takes the title and mapped
-  fields straight from storage, and it never consults node access grants. Its
-  README says so (`README.md:429`).
-
-Trovato should not copy that gatherer. Its own `indexable_documents` is already
-stricter.
+- when the index is rebuilt after a content write, and what process does it;
+- which permission the AI routes require, and how they are rate limited;
+- where the API key comes from;
+- which content reaches the index. For Trovato the answer is the access rule
+  in section 5: `indexable_documents` runs every candidate through the same
+  item and field access checks a page view uses, as the anonymous visitor.
 
 **Release cadence.** scolta-core was tagged five times from May to June 2026 and
 not since. scolta-php's newest tag is v1.3.0 (2026-08-20) with `2.0.0-dev` on
@@ -276,13 +270,12 @@ Scolta never decides what that is.**
   item page shows them.
 - **Scolta reads the index; it never writes it.** Under D, no Scolta code runs
   server side except pure functions over a query and its text. The browser
-  bundle can only fetch files the kernel already chose to publish. That is the
-  difference from scolta-drupal, whose gatherer decides by status alone.
+  bundle can only fetch files the kernel already chose to publish.
 - **No per-role indexes.** A static index cannot be partly private. Pagefind
   fetches chunks with plain GETs, so a role index would need authenticated
   serving of every chunk, a second build per role, and invalidation on every
   role change. Content that only some users can see stays on server search,
-  which applies the searcher's own access and stages. The search page already
+  which applies the rule in `docs/admin-permissions.md#search`. The search page already
   links to it as the fallback. If per-role static search is ever wanted, it is
   its own design.
 - **AI context.** Summaries and follow-ups are built from text the browser
@@ -432,8 +425,8 @@ The demo repositories were read for their README only.
 | Repository | Commit |
 |---|---|
 | scolta-core | `8b3a8f6c3ab6ed25daa35eee36ab168a696778e4` |
+| the GPL-licensed binding | `476497ba7e44c41d12390aa092a20e4457665341` |
 | scolta-php | `c11f6a32e29092e398c53752ec0dc6c3b0af9354` |
-| scolta-drupal | `476497ba7e44c41d12390aa092a20e4457665341` |
 | scolta-wp | `17760f53dd7add188933961ecaf874d1da577eda` |
 | scolta-laravel | `3a0aa7c8e7e89a6282783deb84bfe7f340e184f6` |
 | scolta-python | `f6e39f002f15f16d6075633df6dfd5f974748295` |

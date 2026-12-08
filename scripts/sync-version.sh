@@ -194,4 +194,15 @@ write_block "$root/docs/RELEASING.md" "$body"
 rewrite "$root/.github/ISSUE_TEMPLATE/config.yml" \
     -e "s/What is already known to be outstanding in [0-9][0-9.]*, before you file it\./What is already known to be outstanding in ${version}, before you file it./"
 
+# --- AGENTS.md -----------------------------------------------------------
+#
+# The version lines of the agent guide's generated facts block, which
+# `agent_guide_test` compares with what it generates from the source. Only
+# lines inside that block are rewritten.
+if [ -f "$root/AGENTS.md" ]; then
+    rewrite "$root/AGENTS.md" \
+        -e "/<!-- BEGIN GENERATED: agent facts -->/,/<!-- END GENERATED: agent facts -->/s/^\(- Kernel version, .*: \`\)[0-9][0-9.]*\`\$/\1${version}\`/" \
+        -e "/<!-- BEGIN GENERATED: agent facts -->/,/<!-- END GENERATED: agent facts -->/s/^\(- Plugin API, .*: \`\)([0-9]*, [0-9]*)\(\`, declared in a manifest as \`api_version = \"\)[0-9.]*\"\`\$/\1(${major}, ${minor})\2${api}\"\`/"
+fi
+
 echo "done"

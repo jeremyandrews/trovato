@@ -90,7 +90,8 @@ struct RedirectDisplay {
     destination: String,
     status_code: i16,
     language: String,
-    created_display: String,
+    /// Unix seconds; the template writes it with `admin_time`.
+    created: i64,
 }
 
 // =============================================================================
@@ -135,9 +136,7 @@ async fn list_redirects(
             destination: r.destination,
             status_code: r.status_code,
             language: r.language,
-            created_display: chrono::DateTime::from_timestamp(r.created, 0)
-                .map(|dt| dt.format("%Y-%m-%d %H:%M").to_string())
-                .unwrap_or_else(|| "Unknown".to_string()),
+            created: r.created,
         })
         .collect();
 
@@ -289,6 +288,25 @@ fn read_redirect(posted: &PostedForm) -> (RedirectValues, Option<i16>, Vec<Valid
     (values, status_code, errors)
 }
 
+/// Whether `error` is the write refused because this blog already redirects
+/// the source in that language (the unique `(tenant_id, source, language)`).
+fn is_duplicate_source(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause
+            .downcast_ref::<sqlx::Error>()
+            .and_then(sqlx::Error::as_database_error)
+            .is_some_and(|db| db.constraint() == Some("uq_redirect_tenant_source_language"))
+    })
+}
+
+/// The form error for a source and language this blog already redirects.
+fn duplicate_source_error() -> Vec<ValidationError> {
+    vec![ValidationError::field(
+        "source",
+        "A redirect from this path in this language already exists.",
+    )]
+}
+
 /// Render the add form, or the edit form of the redirect `editing`.
 async fn render_redirect_form(
     state: &AppState,
@@ -367,7 +385,14 @@ async fn add_redirect_submit(
         Ok(user) => user,
         Err(refusal) => return refusal,
     };
-    let (values, status_code, errors) = read_redirect(&posted);
+    let (values, status_code, mut errors) = read_redirect(&posted);
+    crate::services::reserved_path::check_form_field(
+        state.db(),
+        "source",
+        &values.source,
+        &mut errors,
+    )
+    .await;
     let form_state =
         match admin_form::check(&state, &session, &user, &posted, REDIRECT_FORM_ID, errors).await {
             Ok(form_state) => form_state,
@@ -393,6 +418,17 @@ async fn add_redirect_submit(
         Ok(_) => {
             admin_form::submitted(&state, &user, &form_state, &posted).await;
             Redirect::to(BASE).into_response()
+        }
+        Err(e) if is_duplicate_source(&e) => {
+            render_redirect_form(
+                &state,
+                &session,
+                &user,
+                None,
+                &values,
+                &duplicate_source_error(),
+            )
+            .await
         }
         Err(e) => {
             tracing::error!(error = %e, "failed to create redirect");
@@ -440,7 +476,14 @@ async fn edit_redirect_submit(
         Ok(user) => user,
         Err(refusal) => return refusal,
     };
-    let (values, status_code, errors) = read_redirect(&posted);
+    let (values, status_code, mut errors) = read_redirect(&posted);
+    crate::services::reserved_path::check_form_field(
+        state.db(),
+        "source",
+        &values.source,
+        &mut errors,
+    )
+    .await;
     let form_state =
         match admin_form::check(&state, &session, &user, &posted, REDIRECT_FORM_ID, errors).await {
             Ok(form_state) => form_state,
@@ -477,6 +520,17 @@ async fn edit_redirect_submit(
             Redirect::to(BASE).into_response()
         }
         Ok(None) => render_not_found(),
+        Err(e) if is_duplicate_source(&e) => {
+            render_redirect_form(
+                &state,
+                &session,
+                &user,
+                Some(redirect_id),
+                &values,
+                &duplicate_source_error(),
+            )
+            .await
+        }
         Err(e) => {
             tracing::error!(error = %e, "failed to update redirect");
             render_server_error(&format!("Failed to update redirect: {e}"))

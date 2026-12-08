@@ -78,12 +78,12 @@ async fn rendered_snippet(query: &str) -> String {
 
     // The page writes its results once (B160): exactly one snippet, which also
     // proves the unique term matched a single item.
-    let open = "<div class=\"result-snippet\">";
+    let open = "<p class=\"lens__excerpt\">";
     let snippets: Vec<&str> = html
         .match_indices(open)
         .map(|(i, _)| {
             let start = i + open.len();
-            let end = start + html[start..].find("</div>").expect("snippet closes");
+            let end = start + html[start..].find("</p>").expect("snippet closes");
             html[start..end].trim()
         })
         .collect();
@@ -276,6 +276,29 @@ fn bare_string_body_is_still_text() {
         assert!(
             snippet.contains(&format!("Stored bare <mark>{term}</mark> words.")),
             "got: {snippet}"
+        );
+    });
+}
+
+/// B307: a bare word that matches a longer word only as a prefix highlights
+/// that whole longer word, not just the typed prefix.
+#[test]
+fn a_prefix_match_highlights_the_whole_matched_word() {
+    run_test(async {
+        let base = unique_term("zqprefixsnip");
+        let suffix = unique_term("zqsuffixsnip");
+        publish(
+            "Prefix snippet holder",
+            &format!("<p>Running {base}{suffix} today.</p>"),
+        )
+        .await;
+
+        let snippet = rendered_snippet(&base).await;
+
+        assert!(
+            snippet.contains(&format!("<mark>{base}{suffix}</mark>")),
+            "the typed prefix {base:?} should highlight the whole word {base}{suffix}, \
+             not just the prefix; got: {snippet}"
         );
     });
 }

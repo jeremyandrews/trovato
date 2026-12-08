@@ -40,10 +40,10 @@ EOF
 
 - **`JWT_SECRET`** signs the tokens of the bundled OAuth2 plugin,
   `trovato_oauth2`, which is enabled by default. Without it the plugin is loaded
-  but OAuth2 is off, and every start logs
-  `JWT_SECRET is not configured; OAuth2 disabled`: that is the entry you have
-  seen on the dashboard since Part 1. The kernel needs at least 32 bytes and
-  switches OAuth2 off with a shorter one.
+  but OAuth2 is off, and every start logs the INFO line
+  `OAuth2 is off: set JWT_SECRET (32 bytes or more) to turn it on`. The kernel
+  needs at least 32 bytes and switches OAuth2 off with a shorter one, which it
+  logs as an error.
 - **`METRICS_TOKEN`** opens `/metrics` to whoever sends it as a bearer token.
   Without it, `/metrics` answers 404 to everyone outside the container.
 - **`HEALTH_TOKEN`** does the same for the detailed health report.
@@ -195,21 +195,25 @@ The kernel does not cache rendered pages. Static files go out with
 
 A plugin's database writes go through the kernel too. When a plugin writes to
 `item`, `item_revision` or `item_translation`, with a structured call or with
-its own SQL, the kernel bumps the items counter, and every server drops its
-cached items within the same quarter of a second. So Ritrovo's editorial screen,
+its own SQL, the server that ran the write drops its cached items before the call returns, and the kernel bumps the items counter so every other server drops its
+cached items within a quarter of a second. So Ritrovo's editorial screen,
 which moves a conference to another stage with its own SQL through the `db` host
 interface, needs no help from the cache settings, and you leave them at their
 defaults. Ritrovo's own demo sets `CACHE_TTL_ITEMS=10` for a gap this kernel has
 closed.
 
 A change made behind the kernel's back is the exception: a row changed with
-`psql` bumps no counter. The kernel serves the old copy until it expires.
+`psql` bumps no counter. The kernel serves the old copy until it expires, or,
+for content types and gather queries, until the next reload: those two caches
+never expire their entries, so a type or query is never briefly missing, and
+each server instead rereads all of them from the database on a fixed interval.
 Environment variables set how long that takes:
 
 | Variable | Default |
 | :- | :- |
 | `CACHE_TTL` | 60 seconds |
-| `CACHE_TTL_CONTENT_TYPES`, `CACHE_TTL_GATHER_QUERIES`, `CACHE_TTL_PERMISSIONS` | `CACHE_TTL` |
+| `CACHE_TTL_CONTENT_TYPES`, `CACHE_TTL_GATHER_QUERIES` (reload interval, not an expiry) | `CACHE_TTL` |
+| `CACHE_TTL_PERMISSIONS` | `CACHE_TTL` |
 | `CACHE_TTL_ITEMS`, `CACHE_TTL_USERS`, `CACHE_TTL_CATEGORIES` | 300 seconds |
 
 When you change something behind the kernel's back, clear the caches instead

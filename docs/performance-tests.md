@@ -20,7 +20,7 @@ users and real signed-in saves. Both are run by hand or on a schedule, never
 on a pull request; `docs/performance/MEASURING.md` gives the exact commands.
 
 The tests live in `crates/kernel/tests/performance_test.rs`. The harness is
-`crates/kernel/tests/common/perf.rs`. The expected numbers are in
+`crates/kernel-test-common/src/perf.rs`. The expected numbers are in
 `crates/kernel/tests/fixtures/performance_counts.toml`.
 
 ## Writing a performance test
@@ -58,6 +58,14 @@ with what the request did:
 Visits run one at a time, even when the tests in the binary run in parallel,
 and each waits for the cache generation watcher to settle first, so nothing
 another test does lands inside the measured request.
+
+A test that adds content of a shape the generated site does not have takes
+the site to itself with `site.alone()`. No other test visits, submits or
+writes until the guard drops, and the test visits through the guard. A
+content type with a reference field is such a shape: every item page looks for
+items referring to it, once per reference field there is. The test removes
+what it added before it drops the guard, and checks its counts after that, so
+a failed check cannot leave the content behind (`page_with_media_references`).
 
 Each visit also checks that the visitor is who it says: a member's page shows
 the logout button and an anonymous visitor's does not. `measure` in the test

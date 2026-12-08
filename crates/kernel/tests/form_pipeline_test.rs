@@ -460,6 +460,96 @@ fn tap_form_submit_fires_once_per_save() {
     });
 }
 
+/// B326: `tap_form_validate`'s input carries `item_id`, so a plugin validating
+/// a field it owns can read the item's current stored state (e.g. scheduled
+/// publishing's "already published" check). An edit form names the real item;
+/// an add form, which edits nothing yet, names none.
+#[test]
+fn tap_form_validate_carries_the_item_id() {
+    run(|app| async move {
+        let (uid, cookies) = admin(app, "b71itemid").await;
+        let id = seed_item(app, PROBE, uid, json!({"field_note": "kept"})).await;
+
+        let edit_path = format!("/item/{id}/edit");
+        let html = get_page(app, &cookies, &edit_path).await;
+        let body = format!(
+            "{}&title=Pipeline+probe&field_note=name+the+item+id",
+            form_tokens(&html)
+        );
+        let (_status, text) = post_form(app, &cookies, &edit_path, body).await;
+        assert!(
+            text.contains(&format!("item_id was {id}")),
+            "the edit form must carry the real item id: {text}"
+        );
+
+        let add_path = format!("/item/add/{PROBE}");
+        let html = get_page(app, &cookies, &add_path).await;
+        let body = format!(
+            "{}&title=New+probe&field_note=name+the+item+id",
+            form_tokens(&html)
+        );
+        let (_status, text) = post_form(app, &cookies, &add_path, body).await;
+        assert!(
+            text.contains("no item_id"),
+            "an add form edits no item yet: {text}"
+        );
+    });
+}
+
+/// B326: the JSON item API shares the exact same `tap_form_validate` function
+/// the HTML form uses (`FormService::validate_fields`, dispatched with a
+/// synthetic `json_item_{type}` form id), so a plugin's one validation
+/// function guards both paths.
+#[test]
+fn json_item_api_shares_the_one_validate_function() {
+    run(|app| async move {
+        let (uid, cookies) = admin(app, "b71jsonvalid").await;
+        let id = seed_item(app, PROBE, uid, json!({"field_note": "kept"})).await;
+
+        let edit_path = format!("/item/{id}/edit");
+        let page = app
+            .request_with_cookies(
+                Request::builder()
+                    .uri(&edit_path)
+                    .body(Body::empty())
+                    .unwrap(),
+                &cookies,
+            )
+            .await;
+        let csrf = input_value(&body_string(page).await, "_token").unwrap();
+
+        let response = app
+            .request_with_cookies(
+                Request::builder()
+                    .method("POST")
+                    .uri(&edit_path)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header("X-CSRF-Token", &csrf)
+                    .body(Body::from(
+                        json!({
+                            "title": "Pipeline probe",
+                            "fields": {"field_note": "refuse me"}
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+                &cookies,
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let text = body_string(response).await;
+        assert!(
+            text.contains(REFUSED),
+            "the JSON path must see the same refusal as the form: {text}"
+        );
+        assert_eq!(
+            stored_fields(app, id).await["field_note"],
+            json!("kept"),
+            "a refused JSON save must not write"
+        );
+    });
+}
+
 /// **Item 8.** `/item/{id}/edit` for a type with a Blocks field carries the
 /// editor's scripts, pinned with SRI, and its glue script.
 #[test]
@@ -1644,9 +1734,24 @@ fn b83b_the_api_token_form_is_altered_and_a_refusal_creates_no_token() {
         .await;
         assert_eq!(status, StatusCode::OK, "{text}");
         assert_eq!(count().await, 1, "the token was not created");
-        assert!(
-            text.contains(r#"id="api-token-value" class="form-text" readonly value=""#),
-            "the new token is shown once"
+        // The value shown is the credential just issued: it authenticates as
+        // this user's new token. Read from the input by id, so its classes
+        // and attribute order do not matter.
+        let shown = regex::Regex::new(
+            r#"<input\b[^>]*\bid="api-token-value"[^>]*\breadonly\b[^>]*\bvalue="([0-9a-f]{64})""#,
+        )
+        .unwrap()
+        .captures(&text)
+        .map(|c| c[1].to_string())
+        .unwrap_or_else(|| panic!("the new token is shown once: {text}"));
+        let token = trovato_kernel::models::api_token::ApiToken::find_by_token(&app.db, &shown)
+            .await
+            .unwrap()
+            .expect("the shown value is a live token");
+        assert_eq!(token.user_id, id, "the shown token is this user's");
+        assert_eq!(
+            token.name, "b83b key",
+            "the shown token is the one just created"
         );
     });
 }
@@ -1707,6 +1812,48 @@ fn b83b_a_plugin_served_form_is_altered_refused_and_submitted() {
         assert_eq!(status, StatusCode::OK, "{text}");
         assert!(text.contains("tpa-pipeline-values"), "{text}");
         assert_eq!(submits().await, before + 1, "tap_form_submit ran once");
+    });
+}
+
+/// A plugin form callback that answers with a redirect is redirected, and
+/// `tap_form_submit` runs only for a redirect the kernel follows: one it
+/// refuses is a 500, and the submission did not happen.
+#[test]
+fn b489_a_plugin_form_redirect_is_submitted_only_when_followed() {
+    run(|app| async move {
+        common::hold_until_cleanup(B83B.lock().await);
+        const FORM: &str = "test_plugin_api_note";
+        let ip = common::test_ip_for("b489_plugin_form_redirect");
+        let submits = || async {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM b83b_form_submits WHERE form_id = $1",
+            )
+            .bind(FORM)
+            .fetch_one(&app.db)
+            .await
+            .unwrap()
+        };
+        accept(app, FORM).await;
+        let mut expected = submits().await;
+        for (message, status, submitted) in [
+            ("redirect 200", StatusCode::INTERNAL_SERVER_ERROR, 0),
+            ("redirect 303", StatusCode::SEE_OTHER, 1),
+        ] {
+            let (cookies, html) = visit(app, "", "/tpa/pipeline", &ip).await;
+            let (got, text) = submit(
+                app,
+                &cookies,
+                "/tpa/pipeline",
+                &ip,
+                &html,
+                FORM,
+                &[("message", message)],
+            )
+            .await;
+            assert_eq!(got, status, "{message}: {text}");
+            expected += submitted;
+            assert_eq!(submits().await, expected, "{message}");
+        }
     });
 }
 

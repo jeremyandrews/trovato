@@ -13,8 +13,12 @@
        copy in a <noscript>. #}
     <div id="scolta-search"></div>
 
-    <div id="search-fallback" class="search-fallback">
+    <div id="search-fallback" class="search-fallback"{% if query_too_long %} data-query-too-long{% endif %}>
         {{ search_form | safe }} {# SAFE: rendered by the theme engine from a kernel-built Form; every value is escaped by the form templates #}
+
+        {% if query_too_long %}
+            <p class="search-too-short messages error" role="alert">{{ t(s="Your search is too long. Searches can be at most {max} bytes.", max=max_query_length) }}</p>
+        {% endif %}
 
         {% if query %}
             {% if not no_terms %}
@@ -26,14 +30,12 @@
             {% elif results | length > 0 %}
                 <div class="search-results">
                     {% for result in results %}
-                    <article class="search-result">
-                        <h2><a href="{{ language_prefix | default(value="") }}/item/{{ result.id }}">{{ result.title }}</a></h2>
-                        <div class="result-meta">{{ result.item_type }}</div>
-                        {% if result.snippet %}
-                            {# SAFE: the one place a search snippet is printed unescaped. crate::search::snippet::render built it: tags stripped from the source before highlighting, the text escaped exactly once, then only its own markers turned into <mark>. Do not escape it again. #}
-                            <div class="result-snippet">{{ result.snippet | safe }}</div>
-                        {% endif %}
-                    </article>
+                    {# SAFE: `result.html` is the result drawn by the kernel through the
+                       `search_result` lens (crate::display::listing): its title and type
+                       escaped by their looks, its excerpt the snippet
+                       crate::search::snippet::render built (tags stripped, text escaped
+                       exactly once, only its own markers turned into <mark>). #}
+                    {{ result.html | safe }}
                     {% endfor %}
                 </div>
 
@@ -55,6 +57,7 @@
     </div>
 </div>
 
+{% if static_index | default(value=true) %}
 <link rel="stylesheet" href="/static/css/scolta.css">
 
 {# Scolta configuration, rendered from the search settings model
@@ -67,4 +70,5 @@
 </script>
 <script src="/static/js/scolta.js"></script>
 <script src="/static/js/search-init.js"></script>
+{% endif %}
 {% endblock %}

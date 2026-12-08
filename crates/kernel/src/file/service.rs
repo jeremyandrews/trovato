@@ -2,6 +2,7 @@
 //!
 //! Handles file uploads, metadata storage, and cleanup.
 
+use crate::tenant_scope::scoped_sql as tenant_scoped;
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
@@ -10,16 +11,13 @@ use sqlx::{AssertSqlSafe, PgPool};
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
+use super::limits::{
+    DEFAULT_UPLOAD_MAX_FILE_SIZE, UPLOAD_LIMITS_KEY, UploadLimitSummary, UploadLimits,
+    body_limit_for, format_size,
+};
+use super::metadata::{self, MetadataPolicy};
 use super::storage::FileStorage;
-use crate::models::stage::LIVE_STAGE_ID;
-
-/// Maximum file size (10 MB).
-pub const MAX_FILE_SIZE: usize = 10 * 1024 * 1024;
-
-/// The request body limit of the upload routes: [`MAX_FILE_SIZE`] plus room for
-/// the multipart boundaries and part headers, so a file at the limit reaches
-/// [`FileService`]'s own size check, which is the one that answers.
-pub const MAX_UPLOAD_BODY_SIZE: usize = MAX_FILE_SIZE + 64 * 1024;
+use crate::models::site_config::{FILE_METADATA_KEEP_LOCATION_KEY, FILE_METADATA_POLICY_KEY};
 
 /// The one table from filename extension to MIME type. Upload refuses a name
 /// whose extension does not map to the file's validated type; serving uses it
@@ -77,7 +75,7 @@ pub fn resolve_mime_type(content_type: Option<&str>, filename: &str) -> String {
 /// [`FileService::upload`] is a server error.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UploadRejected {
-    /// Larger than [`MAX_FILE_SIZE`].
+    /// Larger than the limit that applies to the uploader and the file ([`FileService::upload_limit`]).
     TooLarge(String),
     /// A type outside the allowlist, content that is not the declared type, or
     /// a filename extension that disagrees with it.
@@ -114,25 +112,135 @@ pub const ALLOWED_MIME_TYPES: &[&str] = &[
     "application/gzip",
 ];
 
-/// Which files a media listing may include.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MediaScope {
-    /// Every file: for viewers who administer files.
-    All,
-    /// Files this user uploaded, plus files referenced by at least one
-    /// published item on the live stage.
-    VisibleTo(Uuid),
+/// The one table from an allowed MIME type to its file type group, the unit an
+/// administrator sets a size limit for (`image`, `document`, `archive`,
+/// `text`; [`super::limits::TYPE_GROUPS`]). Every entry of
+/// [`ALLOWED_MIME_TYPES`] is here: a unit test fails when one is added to
+/// one table and not the other.
+pub const MIME_TYPE_GROUPS: &[(&str, &str)] = &[
+    ("image/jpeg", "image"),
+    ("image/png", "image"),
+    ("image/gif", "image"),
+    ("image/webp", "image"),
+    ("application/pdf", "document"),
+    ("application/msword", "document"),
+    (
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "document",
+    ),
+    ("application/vnd.ms-excel", "document"),
+    (
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "document",
+    ),
+    ("text/plain", "text"),
+    ("text/csv", "text"),
+    ("application/zip", "archive"),
+    ("application/gzip", "archive"),
+];
+
+/// The file type group of `mime`, `None` for a type that is not allowed.
+pub fn mime_type_group(mime: &str) -> Option<&'static str> {
+    MIME_TYPE_GROUPS
+        .iter()
+        .find(|(m, _)| *m == mime)
+        .map(|(_, group)| *group)
 }
 
-/// The SQL predicate for [`MediaScope::VisibleTo`], binding the viewer's id at
-/// `$first` and the live stage id at `$first + 1`.
-fn media_scope_clause(first: u8) -> String {
-    let stage = first + 1;
-    format!(
-        " AND (owner_id = ${first} OR EXISTS (\
-         SELECT 1 FROM file_reference fr JOIN item i ON i.id = fr.item_id \
-         WHERE fr.file_id = file_managed.id AND i.status = 1 AND i.stage_id = ${stage}))"
-    )
+/// Whether `viewer` administers files: an administrator, or a holder of
+/// `access files` or `administer files`. Such a viewer lists every file
+/// ([`MediaScope::All`]) and is served every file
+/// ([`crate::content::ItemService::file_access`]), as the admin file screens
+/// already show them every file (B437).
+pub fn administers_files(viewer: &crate::tap::UserContext) -> bool {
+    viewer.is_admin() || viewer.can("access files") || viewer.can("administer files")
+}
+
+/// Which files a media listing may include.
+#[derive(Debug, Clone)]
+pub enum MediaScope {
+    /// Every file: for viewers who administer files, and administrators.
+    All,
+    /// What one viewer may see (B437): the files they uploaded, and the files
+    /// at least one item they may view references, decided by the rule the
+    /// item check and search use ([`crate::access::sql::site_rule_sql`], the
+    /// group predicate, and the plugins' `tap_item_access` answers on the
+    /// rows they may decide) over the request's stages.
+    ///
+    /// The plugins are asked about at most
+    /// [`crate::search::PLUGIN_REGION_LIMIT`] rows per request. Past that, a
+    /// file whose only visible item is one a plugin decides is left out of
+    /// the listing, though it is still served
+    /// ([`crate::content::ItemService::file_access`] asks the plugins per
+    /// file).
+    VisibleTo(MediaViewer),
+}
+
+/// What [`MediaScope::VisibleTo`] needs, built once per request by
+/// [`crate::content::ItemService::media_viewer`].
+#[derive(Debug, Clone)]
+pub struct MediaViewer {
+    /// The viewer's id, bound at `$1`.
+    viewer_id: Uuid,
+    /// The stages a referencing item may be on, bound at `$2`.
+    stage_ids: Vec<Uuid>,
+    /// The item check's answer over the `item` row: the query builder's
+    /// escaped output, reading the viewer's id at `$1` when it reads it.
+    item_rule: String,
+}
+
+impl MediaViewer {
+    /// The media rule for `viewer_id` on `stage_ids`, given the item rule
+    /// search would use for them, which must read the viewer's id at `$1`.
+    pub(crate) fn new(viewer_id: Uuid, stage_ids: Vec<Uuid>, item_rule: String) -> Self {
+        Self {
+            viewer_id,
+            stage_ids,
+            item_rule,
+        }
+    }
+
+    /// The predicate over `file_managed`, binding the viewer's id at `$1` and
+    /// the stage list at `$2`.
+    fn clause(&self) -> String {
+        format!(
+            " AND (file_managed.owner_id = $1 OR EXISTS (\
+             SELECT 1 FROM file_reference fr JOIN item ON item.id = fr.item_id \
+             WHERE fr.file_id = file_managed.id AND item.tenant_id = file_managed.tenant_id \
+             AND item.stage_id = ANY($2) AND {}))",
+            self.item_rule
+        )
+    }
+}
+
+/// The `WHERE` of the media statements after `/*TENANT*/`, and the next free
+/// placeholder. A [`MediaScope::VisibleTo`] binds `$1` and `$2` before the
+/// filters.
+fn media_filters(
+    status: bool,
+    mime_prefix: bool,
+    search: bool,
+    scope: &MediaScope,
+) -> (String, u8) {
+    let mut sql = String::new();
+    let mut param_idx: u8 = 1;
+    if let MediaScope::VisibleTo(viewer) = scope {
+        sql.push_str(&viewer.clause());
+        param_idx = 3;
+    }
+    if status {
+        sql.push_str(&format!(" AND status = ${param_idx}"));
+        param_idx += 1;
+    }
+    if mime_prefix {
+        sql.push_str(&format!(" AND filemime LIKE ${param_idx}"));
+        param_idx += 1;
+    }
+    if search {
+        sql.push_str(&format!(" AND filename ILIKE ${param_idx}"));
+        param_idx += 1;
+    }
+    (sql, param_idx)
 }
 
 /// File status.
@@ -232,6 +340,17 @@ pub struct StoreFile<'a> {
     pub alt_text: Option<&'a str>,
     /// Tenant scoping for the storage URI.
     pub tenant_id: Option<Uuid>,
+    /// Which metadata policy applies to an image.
+    pub metadata: MetadataChoice,
+}
+
+/// How an upload chooses what happens to the metadata of an image.
+///
+/// One variant until the per upload choice exists: the site setting decides.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MetadataChoice {
+    /// The site setting (`file_metadata_policy`, `file_metadata_keep_location`).
+    SiteDefault,
 }
 
 /// File upload result.
@@ -249,12 +368,153 @@ pub struct UploadResult {
 pub struct FileService {
     pool: PgPool,
     storage: Arc<dyn FileStorage>,
+    /// The largest upload this process accepts (`UPLOAD_MAX_FILE_SIZE`).
+    upload_ceiling: u64,
 }
 
 impl FileService {
-    /// Create a new file service.
+    /// Create a new file service, with the default upload ceiling (10 MiB).
     pub fn new(pool: PgPool, storage: Arc<dyn FileStorage>) -> Self {
-        Self { pool, storage }
+        Self {
+            pool,
+            storage,
+            upload_ceiling: DEFAULT_UPLOAD_MAX_FILE_SIZE,
+        }
+    }
+
+    /// The same service with `ceiling` bytes as the largest upload it accepts.
+    #[must_use]
+    pub fn with_upload_ceiling(mut self, ceiling: u64) -> Self {
+        self.upload_ceiling = ceiling;
+        self
+    }
+
+    /// The largest upload this process accepts: no limit an administrator sets
+    /// can raise the limit above it.
+    pub fn upload_ceiling(&self) -> u64 {
+        self.upload_ceiling
+    }
+
+    /// The request body limit of the upload routes: the ceiling plus room for
+    /// the multipart boundaries and part headers, so a file at the ceiling
+    /// reaches this service's own size check, which is the one that answers.
+    pub fn upload_body_limit(&self) -> usize {
+        body_limit_for(self.upload_ceiling)
+    }
+
+    /// The largest file `owner_id` may upload of type `mime`: the largest limit
+    /// among the owner's roles that have one, or the site wide limit, then
+    /// capped by the limit of `mime`'s type group and by the ceiling. The
+    /// anonymous user holds the `anonymous user` role, everyone else
+    /// `authenticated user` and the roles assigned to them.
+    ///
+    /// A failure to read the limits answers with the ceiling, so a form can
+    /// still show a number; [`Self::store`] reads them with
+    /// [`Self::try_upload_limit`] and refuses the upload instead.
+    pub async fn upload_limit(&self, owner_id: Uuid, mime: &str) -> u64 {
+        match self.try_upload_limit(owner_id, mime).await {
+            Ok(limit) => limit,
+            Err(error) => {
+                warn!(%error, "failed to read the upload limits");
+                self.upload_ceiling
+            }
+        }
+    }
+
+    /// [`Self::upload_limit`], with a failure to read the limits as an error.
+    pub async fn try_upload_limit(&self, owner_id: Uuid, mime: &str) -> Result<u64> {
+        let mut conn = self
+            .pool
+            .acquire()
+            .await
+            .context("no database connection")?;
+        self.upload_limit_in(&mut conn, owner_id, mime).await
+    }
+
+    /// [`Self::try_upload_limit`] on `conn`, so a caller inside a transaction
+    /// sees the roles it has not yet committed.
+    pub async fn upload_limit_in(
+        &self,
+        conn: &mut sqlx::PgConnection,
+        owner_id: Uuid,
+        mime: &str,
+    ) -> Result<u64> {
+        let (limits, roles) = self.limits_and_roles(conn, owner_id).await?;
+        Ok(limits.limit_for(&roles, mime_type_group(mime), self.upload_ceiling))
+    }
+
+    /// What `owner_id` may upload, for a form to show: the limit that applies
+    /// to a file of any type, and the lower ones of the types a limit caps.
+    pub async fn upload_limit_summary(&self, owner_id: Uuid) -> Result<UploadLimitSummary> {
+        let mut conn = self
+            .pool
+            .acquire()
+            .await
+            .context("no database connection")?;
+        let (limits, roles) = self.limits_and_roles(&mut conn, owner_id).await?;
+        // The widget's number is the largest file any allowed type can reach,
+        // so it is never a size every allowed type is capped below.
+        let per_mime: Vec<(&str, u64)> = MIME_TYPE_GROUPS
+            .iter()
+            .map(|(mime, group)| {
+                (
+                    *mime,
+                    limits.limit_for(&roles, Some(group), self.upload_ceiling),
+                )
+            })
+            .collect();
+        let max = per_mime
+            .iter()
+            .map(|(_, limit)| *limit)
+            .max()
+            .unwrap_or_else(|| limits.limit_for(&roles, None, self.upload_ceiling));
+        let by_mime = per_mime
+            .into_iter()
+            .filter(|(_, limit)| *limit < max)
+            .map(|(mime, limit)| (mime.to_string(), limit))
+            .collect();
+        Ok(UploadLimitSummary { max, by_mime })
+    }
+
+    /// The site's limits and the names of `owner_id`'s roles: the roles
+    /// assigned to them and the one every anonymous or signed in user holds.
+    async fn limits_and_roles(
+        &self,
+        conn: &mut sqlx::PgConnection,
+        owner_id: Uuid,
+    ) -> Result<(UploadLimits, Vec<String>)> {
+        use crate::models::role::well_known::{ANONYMOUS_ROLE_NAME, AUTHENTICATED_ROLE_NAME};
+        let setting: Option<serde_json::Value> =
+            sqlx::query_scalar("SELECT value FROM site_config WHERE tenant_id = $1 AND key = $2")
+                .bind(crate::models::tenant::DEFAULT_TENANT_ID)
+                .bind(UPLOAD_LIMITS_KEY)
+                .fetch_optional(&mut *conn)
+                .await
+                .context("failed to read the upload limits")?;
+        let limits = setting
+            .as_ref()
+            .map(UploadLimits::from_value)
+            .unwrap_or_default();
+        if limits.sets_nothing() {
+            return Ok((limits, Vec::new()));
+        }
+        let mut roles: Vec<String> = sqlx::query_scalar(
+            "SELECT r.name FROM roles r JOIN user_roles ur ON ur.role_id = r.id \
+             WHERE ur.user_id = $1",
+        )
+        .bind(owner_id)
+        .fetch_all(&mut *conn)
+        .await
+        .context("failed to read the uploader's roles")?;
+        roles.push(
+            if owner_id == crate::models::user::ANONYMOUS_USER_ID {
+                ANONYMOUS_ROLE_NAME
+            } else {
+                AUTHENTICATED_ROLE_NAME
+            }
+            .to_string(),
+        );
+        Ok((limits, roles))
     }
 
     /// The storage's local directory, if it is one ([`FileStorage::local_dir`]).
@@ -269,13 +529,15 @@ impl FileService {
     /// spelling must get that file's access check, never be served as an
     /// unmanaged file. An object store's keys are exact, so there it never does.
     pub async fn is_other_spelling_of_managed(&self, uri: &str) -> Result<bool> {
-        if self.storage.local_dir().is_none() {
-            return Ok(false);
-        }
+        let local = self.storage.local_dir().is_some();
         sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM file_managed WHERE lower(uri) = lower($1) AND uri <> $1)",
+            "SELECT EXISTS (SELECT 1 FROM pending_file_erasure
+                            WHERE uri = $1 OR ($2 AND lower(uri) = lower($1)))
+                 OR ($2 AND EXISTS (SELECT 1 FROM file_managed
+                                     WHERE lower(uri) = lower($1) AND uri <> $1))",
         )
         .bind(uri)
+        .bind(local)
         .fetch_one(&self.pool)
         .await
         .context("failed to look up other spellings of a file")
@@ -292,8 +554,14 @@ impl FileService {
         mime_type: &str,
         data: &[u8],
     ) -> Result<UploadResult> {
-        self.upload_for_tenant(owner_id, filename, mime_type, data, None)
-            .await
+        self.upload_for_tenant(
+            owner_id,
+            filename,
+            mime_type,
+            data,
+            Some(crate::tenant_scope::write_tenant()),
+        )
+        .await
     }
 
     /// Upload a file with optional tenant scoping.
@@ -322,25 +590,80 @@ impl FileService {
             status: FileStatus::Temporary,
             alt_text: None,
             tenant_id,
+            metadata: MetadataChoice::SiteDefault,
         })
         .await
     }
 
-    /// Check a file before it is stored: size, the type allowlist, the content's
-    /// magic bytes against the declared type, and the filename's extension
-    /// against that same type. The one copy of these checks: [`Self::store`]
-    /// runs it, and config import runs it while validating a set, before
-    /// anything is written. A failure is an [`UploadRejected`].
-    pub fn validate_file(filename: &str, mime_type: &str, data: &[u8]) -> Result<()> {
-        if data.len() > MAX_FILE_SIZE {
+    /// The metadata policy in force for `choice`, from the site settings. Both
+    /// settings are read in one statement, once per store call, so an upload
+    /// sees the pair one save wrote. A failed read fails the upload: it never
+    /// falls back to a policy the site did not choose.
+    async fn metadata_policy(&self, choice: MetadataChoice) -> Result<MetadataPolicy> {
+        match choice {
+            MetadataChoice::SiteDefault => {
+                let rows = sqlx::query_as::<_, (String, serde_json::Value)>(
+                    "SELECT key, value FROM site_config WHERE tenant_id = $1 AND key = ANY($2)",
+                )
+                .bind(crate::models::tenant::DEFAULT_TENANT_ID)
+                .bind(vec![
+                    FILE_METADATA_POLICY_KEY.to_string(),
+                    FILE_METADATA_KEEP_LOCATION_KEY.to_string(),
+                ])
+                .fetch_all(&self.pool)
+                .await
+                .context("failed to read the image metadata settings")?;
+                let value = |key: &str| rows.iter().find(|(k, _)| k == key).map(|(_, v)| v);
+                let keep_location = value(FILE_METADATA_KEEP_LOCATION_KEY)
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                Ok(MetadataPolicy::from_settings(
+                    value(FILE_METADATA_POLICY_KEY).and_then(|v| v.as_str()),
+                    keep_location,
+                ))
+            }
+        }
+    }
+
+    /// The bytes of an image with its metadata removed as the policy says, or
+    /// `None` when `file` is not an image or the policy keeps the bytes as
+    /// they are. The result is checked again as the declared type: a stripper
+    /// that produced something else is a refusal, never a stored file.
+    async fn strip_metadata(&self, file: &StoreFile<'_>) -> Result<Option<Vec<u8>>> {
+        if !file.mime_type.starts_with("image/") {
+            return Ok(None);
+        }
+        let policy = self.metadata_policy(file.metadata).await?;
+        if policy == MetadataPolicy::KeepAll {
+            // Kept as uploaded, but a malformed image is still refused.
+            metadata::validate(file.mime_type, file.data)?;
+            return Ok(None);
+        }
+        let stripped = metadata::strip(file.mime_type, file.data, policy)?;
+        Self::validate_file(file.filename, file.mime_type, &stripped)?;
+        Ok(Some(stripped))
+    }
+
+    /// Refuse `size` bytes when they exceed `limit`: the one size check, with
+    /// the message every upload path answers 413 with.
+    pub fn check_size(size: usize, limit: u64) -> Result<()> {
+        if size as u64 > limit {
             return Err(UploadRejected::TooLarge(format!(
-                "File too large: {} bytes (max {} bytes)",
-                data.len(),
-                MAX_FILE_SIZE
+                "File too large: {size} bytes (max {})",
+                format_size(limit)
             ))
             .into());
         }
+        Ok(())
+    }
 
+    /// Check a file before it is stored: the type allowlist, the content's
+    /// magic bytes against the declared type, and the filename's extension
+    /// against that same type. Not the size, which depends on who uploads
+    /// ([`Self::check_size`]). The one copy of these checks: [`Self::store`]
+    /// runs it, and config import runs it while validating a set, before
+    /// anything is written. A failure is an [`UploadRejected`].
+    pub fn validate_file(filename: &str, mime_type: &str, data: &[u8]) -> Result<()> {
         if !ALLOWED_MIME_TYPES.contains(&mime_type) {
             return Err(UploadRejected::Type(format!("File type not allowed: {mime_type}")).into());
         }
@@ -362,23 +685,59 @@ impl FileService {
         Ok(())
     }
 
-    /// Validate a file ([`Self::validate_file`]), write it to storage and
-    /// upsert its `file_managed` row under the caller's id and status. Upload
-    /// passes a new id and `Temporary`; config import passes the id its set
-    /// declares and `Permanent`.
+    /// Validate a file ([`Self::check_size`] against the limit that applies to
+    /// its owner and type, then [`Self::validate_file`]), write it to storage
+    /// and upsert its `file_managed` row under the caller's id and status.
+    /// Upload passes a new id and `Temporary`; config import passes the id its
+    /// set declares and `Permanent`, through [`Self::store_within_ceiling`].
     ///
     /// Storing an id that already exists keeps its storage URI, rewrites the
     /// bytes only when they changed, and touches the row only when something in
     /// it changed, so re-importing an unchanged config set changes nothing.
     pub async fn store(&self, file: StoreFile<'_>) -> Result<UploadResult> {
+        let limit = self.try_upload_limit(file.owner_id, file.mime_type).await?;
+        Self::check_size(file.data.len(), limit)?;
+        self.store_checked(file).await
+    }
+
+    /// [`Self::store`] for config import, which has no acting user: the size
+    /// is held to the ceiling only, not to the limits of the roles the
+    /// file's owner happens to hold.
+    pub async fn store_within_ceiling(&self, file: StoreFile<'_>) -> Result<UploadResult> {
+        Self::check_size(file.data.len(), self.upload_ceiling)?;
+        self.store_checked(file).await
+    }
+
+    async fn store_checked(&self, file: StoreFile<'_>) -> Result<UploadResult> {
         Self::validate_file(file.filename, file.mime_type, file.data)?;
 
-        let existing: Option<String> =
-            sqlx::query_scalar("SELECT uri FROM file_managed WHERE id = $1")
-                .bind(file.id)
-                .fetch_optional(&self.pool)
-                .await
-                .context("failed to look up file")?;
+        // The one place metadata is removed: whatever the caller, an image is
+        // stored as the site setting says. Everything below (the byte
+        // comparison, the write, the row's size) sees the stripped bytes.
+        let stripped = self.strip_metadata(&file).await?;
+        let file = StoreFile {
+            data: stripped.as_deref().unwrap_or(file.data),
+            ..file
+        };
+
+        // Only this blog's own row counts: an id held by another blog's file
+        // is neither read nor overwritten.
+        // Outside a blog scope (config import) the row is found on whatever
+        // blog holds it, and stays on that blog.
+        let found: Option<(String, Uuid)> = sqlx::query_as(AssertSqlSafe(tenant_scoped(
+            "SELECT uri, tenant_id FROM file_managed WHERE id = $1 /*TENANT*/",
+        )))
+        .bind(file.id)
+        .fetch_optional(&self.pool)
+        .await
+        .context("failed to look up file")?;
+        let tenant = match &found {
+            Some((_, tenant)) => *tenant,
+            None => file
+                .tenant_id
+                .unwrap_or_else(crate::tenant_scope::write_tenant),
+        };
+        let existing = found.map(|(uri, _)| uri);
 
         let is_new = existing.is_none();
         let (uri, bytes_changed) = match existing {
@@ -389,10 +748,7 @@ impl FileService {
                 };
                 (uri, changed)
             }
-            None => (
-                self.new_storage_uri(file.filename, file.tenant_id).await?,
-                true,
-            ),
+            None => (self.new_storage_uri(file.filename, file.tenant_id)?, true),
         };
 
         if bytes_changed {
@@ -404,10 +760,12 @@ impl FileService {
 
         let now = chrono::Utc::now().timestamp();
         let alt_text = file.alt_text.map(|t| t.trim().to_string());
+        // An id another blog's file holds updates nothing (the tenant guard in
+        // the upsert), which is a refusal, with the new bytes taken back out.
         let written = sqlx::query(
             r#"
-            INSERT INTO file_managed (id, owner_id, filename, uri, filemime, filesize, status, created, changed, alt_text)
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $8, $9)
+            INSERT INTO file_managed (id, owner_id, filename, uri, filemime, filesize, status, created, changed, alt_text, tenant_id)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $8, $9, $11)
             ON CONFLICT (id) DO UPDATE SET
                 filename = EXCLUDED.filename,
                 filemime = EXCLUDED.filemime,
@@ -415,11 +773,12 @@ impl FileService {
                 status = EXCLUDED.status,
                 alt_text = EXCLUDED.alt_text,
                 changed = EXCLUDED.changed
-            WHERE $10
+            WHERE file_managed.tenant_id = EXCLUDED.tenant_id
+              AND ($10
                OR file_managed.filename IS DISTINCT FROM EXCLUDED.filename
                OR file_managed.filemime IS DISTINCT FROM EXCLUDED.filemime
                OR file_managed.status IS DISTINCT FROM EXCLUDED.status
-               OR file_managed.alt_text IS DISTINCT FROM EXCLUDED.alt_text
+               OR file_managed.alt_text IS DISTINCT FROM EXCLUDED.alt_text)
             "#,
         )
         .bind(file.id)
@@ -432,8 +791,18 @@ impl FileService {
         .bind(now)
         .bind(alt_text)
         .bind(bytes_changed)
+        .bind(tenant)
         .execute(&self.pool)
         .await;
+        let written = match written {
+            Ok(done) if done.rows_affected() == 0 && is_new => {
+                if let Err(cleanup) = self.storage.delete(&uri).await {
+                    warn!(error = %format!("{cleanup:#}"), uri = %uri, "failed to remove the bytes of a refused file");
+                }
+                bail!("file id {} is already in use", file.id);
+            }
+            other => other,
+        };
         if let Err(e) = written {
             // New bytes with no row would be served to anyone as an unmanaged
             // file: take them back out. (A failure here leaves an object under
@@ -466,23 +835,14 @@ impl FileService {
 
     /// A fresh storage URI for `filename`, under the tenant's prefix if it has
     /// one. The scheme is the storage's own.
-    async fn new_storage_uri(&self, filename: &str, tenant_id: Option<Uuid>) -> Result<String> {
+    fn new_storage_uri(&self, filename: &str, tenant_id: Option<Uuid>) -> Result<String> {
         // Determine tenant prefix for URI. Default tenant uses no prefix
         // (backward compatible with existing files).
         let tenant_prefix = match tenant_id {
+            // The blog's id, not its name: no lookup per upload, and a blog
+            // named like a reserved route (`styles`) cannot capture the path.
             Some(t) if t != crate::models::tenant::DEFAULT_TENANT_ID => {
-                // Look up tenant machine_name for a human-readable path.
-                // Fall back to UUID if lookup fails (e.g., during initial setup).
-                let machine_name = sqlx::query_scalar::<_, String>(
-                    "SELECT machine_name FROM tenant WHERE id = $1",
-                )
-                .bind(t)
-                .fetch_optional(&self.pool)
-                .await
-                .ok()
-                .flatten()
-                .unwrap_or_else(|| t.simple().to_string());
-                format!("{machine_name}/")
+                format!("{}/", t.simple())
             }
             _ => String::new(),
         };
@@ -508,9 +868,9 @@ impl FileService {
 
     /// List all files.
     pub async fn list(&self) -> Result<Vec<FileInfo>> {
-        let rows: Vec<FileRow> = sqlx::query_as(
-            "SELECT id, owner_id, filename, uri, filemime, filesize, status, created, changed, alt_text FROM file_managed ORDER BY created DESC"
-        )
+        let rows: Vec<FileRow> = sqlx::query_as(AssertSqlSafe(tenant_scoped(
+            "SELECT id, owner_id, filename, uri, filemime, filesize, status, created, changed, alt_text FROM file_managed WHERE true /*TENANT*/ ORDER BY created DESC"
+        )))
         .fetch_all(&self.pool)
         .await
         .context("failed to list files")?;
@@ -520,9 +880,9 @@ impl FileService {
 
     /// List files with pagination.
     pub async fn list_paginated(&self, limit: i64, offset: i64) -> Result<Vec<FileInfo>> {
-        let rows: Vec<FileRow> = sqlx::query_as(
-            "SELECT id, owner_id, filename, uri, filemime, filesize, status, created, changed, alt_text FROM file_managed ORDER BY created DESC LIMIT $1 OFFSET $2"
-        )
+        let rows: Vec<FileRow> = sqlx::query_as(AssertSqlSafe(tenant_scoped(
+            "SELECT id, owner_id, filename, uri, filemime, filesize, status, created, changed, alt_text FROM file_managed WHERE true /*TENANT*/ ORDER BY created DESC LIMIT $1 OFFSET $2"
+        )))
         .bind(limit)
         .bind(offset)
         .fetch_all(&self.pool)
@@ -541,9 +901,9 @@ impl FileService {
     ) -> Result<Vec<FileInfo>> {
         let rows: Vec<FileRow> = match status {
             Some(s) => {
-                sqlx::query_as(
-                    "SELECT id, owner_id, filename, uri, filemime, filesize, status, created, changed, alt_text FROM file_managed WHERE status = $1 ORDER BY created DESC LIMIT $2 OFFSET $3"
-                )
+                sqlx::query_as(AssertSqlSafe(tenant_scoped(
+                    "SELECT id, owner_id, filename, uri, filemime, filesize, status, created, changed, alt_text FROM file_managed WHERE status = $1 /*TENANT*/ ORDER BY created DESC LIMIT $2 OFFSET $3"
+                )))
                 .bind(s as i16)
                 .bind(limit)
                 .bind(offset)
@@ -552,9 +912,9 @@ impl FileService {
                 .context("failed to list files by status")?
             }
             None => {
-                sqlx::query_as(
-                    "SELECT id, owner_id, filename, uri, filemime, filesize, status, created, changed, alt_text FROM file_managed ORDER BY created DESC LIMIT $1 OFFSET $2"
-                )
+                sqlx::query_as(AssertSqlSafe(tenant_scoped(
+                    "SELECT id, owner_id, filename, uri, filemime, filesize, status, created, changed, alt_text FROM file_managed WHERE true /*TENANT*/ ORDER BY created DESC LIMIT $1 OFFSET $2"
+                )))
                 .bind(limit)
                 .bind(offset)
                 .fetch_all(&self.pool)
@@ -580,7 +940,7 @@ impl FileService {
         limit: i64,
         offset: i64,
     ) -> Result<(Vec<FileInfo>, i64)> {
-        let mut conditions = String::new();
+        let mut conditions = crate::tenant_scope::sql_filter("tenant_id");
         let mut n = 0;
         if status.is_some() {
             n += 1;
@@ -631,21 +991,25 @@ impl FileService {
 
     /// Count all files.
     pub async fn count(&self) -> Result<i64> {
-        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM file_managed")
-            .fetch_one(&self.pool)
-            .await
-            .context("failed to count files")?;
+        let count: i64 = sqlx::query_scalar(AssertSqlSafe(tenant_scoped(
+            "SELECT COUNT(*) FROM file_managed WHERE true /*TENANT*/",
+        )))
+        .fetch_one(&self.pool)
+        .await
+        .context("failed to count files")?;
 
         Ok(count)
     }
 
     /// Count files by status.
     pub async fn count_by_status(&self, status: FileStatus) -> Result<i64> {
-        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM file_managed WHERE status = $1")
-            .bind(status as i16)
-            .fetch_one(&self.pool)
-            .await
-            .context("failed to count files by status")?;
+        let count: i64 = sqlx::query_scalar(AssertSqlSafe(tenant_scoped(
+            "SELECT COUNT(*) FROM file_managed WHERE status = $1 /*TENANT*/",
+        )))
+        .bind(status as i16)
+        .fetch_one(&self.pool)
+        .await
+        .context("failed to count files by status")?;
 
         Ok(count)
     }
@@ -662,34 +1026,24 @@ impl FileService {
         status: Option<FileStatus>,
         mime_prefix: Option<&str>,
         search: Option<&str>,
-        scope: MediaScope,
+        scope: &MediaScope,
         sort: &str,
         limit: i64,
         offset: i64,
     ) -> Result<Vec<FileInfo>> {
-        // Build the query dynamically based on filters.
-        // All user-supplied values are bound as parameters (never interpolated).
-        let mut sql = String::from(
-            "SELECT id, owner_id, filename, uri, filemime, filesize, status, created, changed, alt_text FROM file_managed WHERE 1=1",
+        // Build the query dynamically based on filters. All user-supplied
+        // values are bound as parameters (never interpolated); the scope's
+        // item rule is the query builder's escaped output.
+        let mut sql = tenant_scoped(
+            "SELECT id, owner_id, filename, uri, filemime, filesize, status, created, changed, alt_text FROM file_managed WHERE 1=1/*TENANT*/",
         );
-        let mut param_idx: u8 = 1;
-
-        if status.is_some() {
-            sql.push_str(&format!(" AND status = ${param_idx}"));
-            param_idx += 1;
-        }
-        if mime_prefix.is_some() {
-            sql.push_str(&format!(" AND filemime LIKE ${param_idx}"));
-            param_idx += 1;
-        }
-        if search.is_some() {
-            sql.push_str(&format!(" AND filename ILIKE ${param_idx}"));
-            param_idx += 1;
-        }
-        if matches!(scope, MediaScope::VisibleTo(_)) {
-            sql.push_str(&media_scope_clause(param_idx));
-            param_idx += 2;
-        }
+        let (filters, mut param_idx) = media_filters(
+            status.is_some(),
+            mime_prefix.is_some(),
+            search.is_some(),
+            scope,
+        );
+        sql.push_str(&filters);
 
         let order = match sort {
             "oldest" => "ORDER BY created ASC",
@@ -703,6 +1057,9 @@ impl FileService {
 
         let mut query = sqlx::query_as::<_, FileRow>(AssertSqlSafe(sql));
 
+        if let MediaScope::VisibleTo(viewer) = scope {
+            query = query.bind(viewer.viewer_id).bind(&viewer.stage_ids);
+        }
         if let Some(s) = status {
             query = query.bind(s as i16);
         }
@@ -713,9 +1070,6 @@ impl FileService {
         if let Some(q) = search {
             let like_pattern = format!("%{}%", q.replace('%', "\\%").replace('_', "\\_"));
             query = query.bind(like_pattern);
-        }
-        if let MediaScope::VisibleTo(viewer_id) = scope {
-            query = query.bind(viewer_id).bind(LIVE_STAGE_ID);
         }
         query = query.bind(limit).bind(offset);
 
@@ -735,29 +1089,22 @@ impl FileService {
         status: Option<FileStatus>,
         mime_prefix: Option<&str>,
         search: Option<&str>,
-        scope: MediaScope,
+        scope: &MediaScope,
     ) -> Result<i64> {
-        let mut sql = String::from("SELECT COUNT(*) FROM file_managed WHERE 1=1");
-        let mut param_idx: u8 = 1;
-
-        if status.is_some() {
-            sql.push_str(&format!(" AND status = ${param_idx}"));
-            param_idx += 1;
-        }
-        if mime_prefix.is_some() {
-            sql.push_str(&format!(" AND filemime LIKE ${param_idx}"));
-            param_idx += 1;
-        }
-        if search.is_some() {
-            sql.push_str(&format!(" AND filename ILIKE ${param_idx}"));
-            param_idx += 1;
-        }
-        if matches!(scope, MediaScope::VisibleTo(_)) {
-            sql.push_str(&media_scope_clause(param_idx));
-        }
+        let mut sql = tenant_scoped("SELECT COUNT(*) FROM file_managed WHERE 1=1/*TENANT*/");
+        let (filters, _) = media_filters(
+            status.is_some(),
+            mime_prefix.is_some(),
+            search.is_some(),
+            scope,
+        );
+        sql.push_str(&filters);
 
         let mut query = sqlx::query_scalar::<_, i64>(AssertSqlSafe(sql));
 
+        if let MediaScope::VisibleTo(viewer) = scope {
+            query = query.bind(viewer.viewer_id).bind(&viewer.stage_ids);
+        }
         if let Some(s) = status {
             query = query.bind(s as i16);
         }
@@ -768,9 +1115,6 @@ impl FileService {
         if let Some(q) = search {
             let like_pattern = format!("%{}%", q.replace('%', "\\%").replace('_', "\\_"));
             query = query.bind(like_pattern);
-        }
-        if let MediaScope::VisibleTo(viewer_id) = scope {
-            query = query.bind(viewer_id).bind(LIVE_STAGE_ID);
         }
 
         let count = query
@@ -783,9 +1127,9 @@ impl FileService {
 
     /// Get file info by ID.
     pub async fn get(&self, id: Uuid) -> Result<Option<FileInfo>> {
-        let row = sqlx::query_as::<_, FileRow>(
-            "SELECT id, owner_id, filename, uri, filemime, filesize, status, created, changed, alt_text FROM file_managed WHERE id = $1"
-        )
+        let row = sqlx::query_as::<_, FileRow>(AssertSqlSafe(tenant_scoped(
+            "SELECT id, owner_id, filename, uri, filemime, filesize, status, created, changed, alt_text FROM file_managed WHERE id = $1 /*TENANT*/"
+        )))
         .bind(id)
         .fetch_optional(&self.pool)
         .await
@@ -808,27 +1152,30 @@ impl FileService {
     pub async fn set_alt_text(&self, id: Uuid, alt_text: Option<&str>) -> Result<bool> {
         let stored = alt_text.map(|text| text.trim().to_string());
 
-        let result =
-            sqlx::query("UPDATE file_managed SET alt_text = $1, changed = $2 WHERE id = $3")
-                .bind(stored)
-                .bind(chrono::Utc::now().timestamp())
-                .bind(id)
-                .execute(&self.pool)
-                .await
-                .context("failed to update file alt text")?;
+        let result = sqlx::query(AssertSqlSafe(tenant_scoped(
+            "UPDATE file_managed SET alt_text = $1, changed = $2 WHERE id = $3 /*TENANT*/",
+        )))
+        .bind(stored)
+        .bind(chrono::Utc::now().timestamp())
+        .bind(id)
+        .execute(&self.pool)
+        .await
+        .context("failed to update file alt text")?;
 
         Ok(result.rows_affected() > 0)
     }
 
     /// Mark a file as permanent (attached to content).
     pub async fn mark_permanent(&self, id: Uuid) -> Result<bool> {
-        let result = sqlx::query("UPDATE file_managed SET status = $1, changed = $2 WHERE id = $3")
-            .bind(FileStatus::Permanent as i16)
-            .bind(chrono::Utc::now().timestamp())
-            .bind(id)
-            .execute(&self.pool)
-            .await
-            .context("failed to update file status")?;
+        let result = sqlx::query(AssertSqlSafe(tenant_scoped(
+            "UPDATE file_managed SET status = $1, changed = $2 WHERE id = $3 /*TENANT*/",
+        )))
+        .bind(FileStatus::Permanent as i16)
+        .bind(chrono::Utc::now().timestamp())
+        .bind(id)
+        .execute(&self.pool)
+        .await
+        .context("failed to update file status")?;
 
         Ok(result.rows_affected() > 0)
     }
@@ -839,13 +1186,13 @@ impl FileService {
             return Ok(0);
         }
 
-        let result = sqlx::query(
+        let result = sqlx::query(AssertSqlSafe(tenant_scoped(
             r#"
             UPDATE file_managed
             SET status = $1, changed = $2
-            WHERE id = ANY($3)
+            WHERE id = ANY($3) /*TENANT*/
             "#,
-        )
+        )))
         .bind(FileStatus::Permanent as i16)
         .bind(chrono::Utc::now().timestamp())
         .bind(ids)
@@ -873,14 +1220,107 @@ impl FileService {
             .with_context(|| format!("failed to delete {} from storage", file.uri))?;
 
         // Delete database record
-        let result = sqlx::query("DELETE FROM file_managed WHERE id = $1")
-            .bind(id)
-            .execute(&self.pool)
-            .await
-            .context("failed to delete file record")?;
+        let result = sqlx::query(AssertSqlSafe(tenant_scoped(
+            "DELETE FROM file_managed WHERE id = $1 /*TENANT*/",
+        )))
+        .bind(id)
+        .execute(&self.pool)
+        .await
+        .context("failed to delete file record")?;
 
         debug!(id = %id, "file deleted");
         Ok(result.rows_affected() > 0)
+    }
+
+    /// Unregister a `file_managed` row inside the caller's transaction,
+    /// without touching storage.
+    ///
+    /// `trovato import`'s `delete` record uses this, not [`Self::delete`]:
+    /// storage deletion is not transactional (there is no rolling it back),
+    /// so running it inside the import's transaction could remove bytes a
+    /// later line's failure then has no way to put back. The caller queues
+    /// the bytes for removal once the whole import's transaction has
+    /// committed instead (`import::Run::file_bytes_to_remove`), so a rolled
+    /// back import never removes a byte, and a committed one still ends up
+    /// with no bytes kept behind a row that no longer exists to gate access
+    /// to them. `file_reference` rows for any item that referenced it
+    /// cascade, as they do for [`Self::delete`].
+    pub async fn delete_row_in(
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        id: Uuid,
+    ) -> Result<bool> {
+        let result = sqlx::query(AssertSqlSafe(tenant_scoped(
+            "DELETE FROM file_managed WHERE id = $1 /*TENANT*/",
+        )))
+        .bind(id)
+        .execute(&mut **tx)
+        .await
+        .context("failed to delete file record")?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    /// Serialize a new cached image with erasure of its managed original.
+    pub(crate) async fn store_managed_derivative(
+        &self,
+        original: &str,
+        copy: &str,
+        data: &[u8],
+    ) -> Result<()> {
+        let mut tx = self.pool.begin().await?;
+        let source: Option<Uuid> =
+            sqlx::query_scalar("SELECT id FROM file_managed WHERE uri=$1 FOR KEY SHARE")
+                .bind(original)
+                .fetch_optional(&mut *tx)
+                .await?;
+        if source.is_some() {
+            self.storage.write(copy, data).await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Remove objects queued by committed account deletions. A failure keeps
+    /// the path reserved for a later sweep. Workers claim disjoint rows.
+    pub async fn erase_pending_files(&self) -> Result<u64> {
+        let mut removed = 0;
+        loop {
+            let mut tx = self.pool.begin().await?;
+            let uris: Vec<String> = sqlx::query_scalar(
+                "SELECT uri FROM pending_file_erasure WHERE next_attempt <= now()
+                 ORDER BY next_attempt, uri LIMIT 64 FOR UPDATE SKIP LOCKED",
+            )
+            .fetch_all(&mut *tx)
+            .await?;
+            if uris.is_empty() {
+                tx.commit().await?;
+                return Ok(removed);
+            }
+            let styles = self.storage.stored_styles().await?;
+            let mut done = Vec::new();
+            for uri in &uris {
+                let remove = async {
+                    self.storage.delete(uri).await?;
+                    let path = uri.strip_prefix("local://").unwrap_or(uri);
+                    for name in &styles {
+                        let copy = crate::services::image_style::derivative_uri(name, path);
+                        self.storage.delete(&copy).await?;
+                    }
+                    anyhow::Ok(())
+                };
+                match remove.await {
+                    Ok(()) => done.push(uri.clone()),
+                    Err(error) => warn!(%uri, %error, "account file deletion deferred"),
+                }
+            }
+            sqlx::query("DELETE FROM pending_file_erasure WHERE uri = ANY($1)")
+                .bind(&done)
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query("UPDATE pending_file_erasure SET next_attempt = now() + interval '5 minutes' WHERE uri = ANY($1)")
+                .bind(&uris).execute(&mut *tx).await?;
+            tx.commit().await?;
+            removed += done.len() as u64;
+        }
     }
 
     /// Cleanup temporary files older than the given age.
@@ -1060,6 +1500,28 @@ mod tests {
     //! findings from Epic 27. Do not remove without security review.
 
     use super::*;
+
+    /// Every allowed MIME type has a file type group, or its group limit would
+    /// silently not apply.
+    #[test]
+    fn every_allowed_mime_type_has_a_group() {
+        for mime in ALLOWED_MIME_TYPES {
+            assert!(
+                mime_type_group(mime).is_some(),
+                "{mime} is allowed but belongs to no type group"
+            );
+        }
+        for (mime, group) in MIME_TYPE_GROUPS {
+            assert!(
+                ALLOWED_MIME_TYPES.contains(mime),
+                "{mime} is grouped but not allowed"
+            );
+            assert!(
+                crate::file::TYPE_GROUPS.iter().any(|(g, _)| g == group),
+                "{mime} is in an unknown group {group}"
+            );
+        }
+    }
 
     /// Baseline regression (P06): the storage URI must embed the FULL UUIDv7, so
     /// two same-named uploads within the same millisecond cannot collide on

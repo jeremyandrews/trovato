@@ -61,12 +61,10 @@
     - text: Light
     - radio "Dark"
     - text: Dark
-  - text: Administration language
+  - text: Administration language (required)
   - paragraph: The language these pages are shown in. It does not change the language of your content.
-  - combobox "Administration language":
+  - combobox "Administration language (required)":
     - option "English" [selected]
-    - option "Pseudo (accented, longer)"
-    - option "Pseudo (right to left)"
   - group "Search shortcuts":
     - text: Search shortcuts
     - checkbox "Open search with /" [checked]

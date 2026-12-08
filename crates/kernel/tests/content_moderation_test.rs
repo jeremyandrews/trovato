@@ -344,7 +344,7 @@ fn a_draft_over_a_published_item_leaves_the_published_version_live() {
         let (state, working) = app
             .state
             .items()
-            .load_for_moderation(&stored)
+            .load_for_moderation(&stored, None)
             .await
             .unwrap()
             .expect("a moderated type");
@@ -597,7 +597,12 @@ fn the_moderation_control_list_and_latest_version_pages() {
             form_pairs(&html)
         );
         let (status, page) = post_form(app, &author_cookies, &edit_path, body, &ip).await;
-        assert!(status.is_success(), "author save refused: {status} {page}");
+        // A browser's save lands on the item (B157b).
+        assert_eq!(
+            status,
+            StatusCode::SEE_OTHER,
+            "author save refused: {status} {page}"
+        );
         assert_eq!(row(app, item.id).await, ("Page probe live".to_string(), 1));
 
         // The editor's form edits the draft and offers Draft and Published:
@@ -656,8 +661,9 @@ fn the_moderation_control_list_and_latest_version_pages() {
             form_pairs(&html)
         );
         let (status, page) = post_form(app, &editor_cookies, &edit_path, body, &ip).await;
-        assert!(
-            status.is_success(),
+        assert_eq!(
+            status,
+            StatusCode::SEE_OTHER,
             "editor publish refused: {status} {page}"
         );
         assert_eq!(row(app, item.id).await, ("Page probe draft".to_string(), 1));

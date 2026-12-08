@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use dashmap::DashMap;
+use std::collections::HashMap;
 use tera::Tera;
 use tracing::debug;
 
@@ -43,25 +44,77 @@ impl tera::Filter for TextFormatFilter {
     }
 }
 
+/// What a render is for: an `/admin` page or not, and which blog.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RenderScope {
+    /// An `/admin` page, drawn by the network's admin theme.
+    pub admin: bool,
+    /// The blog whose theme draws every other page.
+    pub tenant: uuid::Uuid,
+}
+
 tokio::task_local! {
-    /// Whether the request being handled is for an `/admin` path, set by
-    /// [`scope_request`]; outside a request (a background task) it is unset,
-    /// and the default theme renders.
-    static ADMIN_REQUEST: bool;
+    /// The render scope of the request being handled, set by
+    /// [`scope_request`]; outside a request (a background task) it is
+    /// unset, and the stock theme renders with its own defaults, never the
+    /// default tenant's theme (themes part (b), "No default tenant
+    /// fallback").
+    static RENDER_SCOPE: RenderScope;
 }
 
 /// Run `f`, a request for `path`, with the theme chosen for that path: the
-/// admin theme for `/admin`, the default theme otherwise.
+/// admin theme for `/admin`, the blog's theme otherwise. The blog is the
+/// request's hosted tenancy scope (`crate::tenant_scope`), or the default
+/// tenant outside one, which is every request on a single site install.
 pub async fn scope_request<F: std::future::Future>(path: &str, f: F) -> F::Output {
-    ADMIN_REQUEST
-        .scope(ThemeEngine::is_admin_path(path), f)
-        .await
+    let tenant = crate::tenant_scope::tenant().unwrap_or(crate::models::tenant::DEFAULT_TENANT_ID);
+    scope_request_for(path, tenant, f).await
+}
+
+/// [`scope_request`] for a request resolved to `tenant`.
+pub async fn scope_request_for<F: std::future::Future>(
+    path: &str,
+    tenant: uuid::Uuid,
+    f: F,
+) -> F::Output {
+    let scope = RenderScope {
+        admin: ThemeEngine::is_admin_path(path),
+        tenant,
+    };
+    RENDER_SCOPE.scope(scope, f).await
+}
+
+/// The render scope `f` runs in, when one is current.
+pub fn current_render_scope() -> Option<RenderScope> {
+    RENDER_SCOPE.try_with(|scope| *scope).ok()
+}
+
+/// The current render scope's blog, as a front end (not `/admin`) scope:
+/// what a mail a request sends after its answer renders in.
+pub fn current_blog_scope() -> Option<RenderScope> {
+    current_render_scope().map(|scope| RenderScope {
+        admin: false,
+        ..scope
+    })
+}
+
+/// Run `f` in `scope`, or in no render scope for `None`: how a task spawned
+/// off a request (a mail sent after the response) names the blog it
+/// renders for, since a spawned task does not inherit the request's.
+pub async fn in_render_scope<F: std::future::Future>(
+    scope: Option<RenderScope>,
+    f: F,
+) -> F::Output {
+    match scope {
+        Some(scope) => RENDER_SCOPE.scope(scope, f).await,
+        None => f.await,
+    }
 }
 
 /// The themes in use: their machine names, `stock` for the stock theme.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct ActiveThemes {
-    /// Every page outside `/admin`.
+    /// Every page outside `/admin` on the default tenant.
     pub default: String,
     /// `/admin` pages.
     pub admin: String,
@@ -343,7 +396,7 @@ pub fn render_markdown(text: &str, min_heading: usize) -> String {
 /// Covers 14 languages with genitive forms where applicable (e.g.,
 /// Polish uses genitive case for month names in dates: "marca" not "marzec").
 /// Unknown locales fall back to English.
-fn localized_month_name(month: u32, locale: &str) -> &'static str {
+pub(crate) fn localized_month_name(month: u32, locale: &str) -> &'static str {
     let primary = locale.split('-').next().unwrap_or(locale);
     let idx = month.saturating_sub(1).min(11) as usize;
     static EN: [&str; 12] = [
@@ -523,7 +576,7 @@ fn localized_month_name(month: u32, locale: &str) -> &'static str {
 /// - German:  "30. März 2026"
 /// - Japanese: "2026年3月30日"
 /// - Arabic:  "30 مارس 2026"
-fn format_date_localized(dt: &chrono::DateTime<chrono::Utc>, locale: &str) -> String {
+pub(crate) fn format_date_localized(dt: &chrono::DateTime<chrono::Utc>, locale: &str) -> String {
     let primary = locale.split('-').next().unwrap_or(locale);
     let day = dt.format("%-d").to_string();
     let month_num = dt.format("%-m").to_string();
@@ -543,7 +596,7 @@ fn format_date_localized(dt: &chrono::DateTime<chrono::Utc>, locale: &str) -> St
 }
 /// `date` (already localized) with the time of day: `{date}, {time}` in
 /// most languages, the 24 hour clock everywhere but English.
-fn format_date_time_localized(
+pub(crate) fn format_date_time_localized(
     date: &str,
     dt: &chrono::DateTime<chrono::Utc>,
     locale: &str,
@@ -621,7 +674,7 @@ impl std::error::Error for TemplateParseError {}
 
 /// A Tera error and every error under it, as one string: Tera puts the
 /// parse message with its line in a source error, under a generic one.
-fn tera_error_text(e: &tera::Error) -> String {
+pub(crate) fn tera_error_text(e: &tera::Error) -> String {
     let mut text = e.to_string();
     let mut source = std::error::Error::source(e);
     while let Some(inner) = source {
@@ -661,6 +714,110 @@ fn check_templates_parse(files: &[(PathBuf, Option<String>)]) -> Result<(), Temp
     }
 }
 
+/// Whether a template may be loaded under the display template lint
+/// ([`crate::display::lint`]): a display template (`lens/`, `looks/`,
+/// `spreads/`) that prints anything but the tree's `html` or the sanitised
+/// plugin fragment unescaped is disabled with an error naming its file and
+/// line; so is one that does not parse. The template of that name it
+/// overrides is loaded in its place, or, with none, the page falls back to
+/// the next suggestion. Never a failed start. Any other template, and one
+/// that cannot be read (which the parse check reports), passes.
+fn lint_display_template(path: &Path, name: Option<&str>) -> bool {
+    if !name.is_some_and(crate::display::lint::applies_to) {
+        return true;
+    };
+    let Ok(source) = std::fs::read_to_string(path) else {
+        return true;
+    };
+    let name = name.unwrap_or_default();
+    if let Err(e) = tera::Template::new(name, Some(path.display().to_string()), &source) {
+        tracing::error!(
+            template = %path.display(),
+            error = %tera_error_text(&e),
+            "display template does not parse; disabled"
+        );
+        return false;
+    }
+    let problems = crate::display::lint::check(&source);
+    if problems.is_empty() {
+        return true;
+    }
+    tracing::error!(
+        template = %path.display(),
+        problems = %problems.join("; "),
+        "display template refused by the template lint; disabled"
+    );
+    false
+}
+
+/// The per blog theme map, shared by the engine and the Tera functions that
+/// read it.
+type SharedMap = Arc<std::sync::RwLock<Arc<super::choice::ThemeMap>>>;
+
+/// The map in `shared`, a poisoned lock read through.
+fn read_map(shared: &SharedMap) -> Arc<super::choice::ThemeMap> {
+    match shared.read() {
+        Ok(map) => map.clone(),
+        Err(poisoned) => poisoned.into_inner().clone(),
+    }
+}
+
+/// A theme's static files, each relative path with the content hash of the
+/// file served under it: the theme's own `static/` over its bases', the
+/// precedence `/static/themes/<machine name>/` serves with. Computed once,
+/// when the theme is loaded (themes are read at start).
+fn theme_file_hashes(info: &super::registry::ThemeInfo) -> HashMap<String, String> {
+    crate::routes::static_files::content_hashes(&info.chain_static_dirs())
+}
+
+/// The URL of a theme's static file, versioned by its content hash, or by
+/// the kernel version for a file the theme does not have (a stock static
+/// file it falls back to, which changes only with the kernel). The file's
+/// name never changes, so no versioned URL ever 404s.
+fn theme_asset_url(machine_name: &str, path: &str, hashes: &HashMap<String, String>) -> String {
+    let version = hashes
+        .get(path)
+        .map(|hash| hash[..16].to_string())
+        .unwrap_or_else(|| crate::update_status::running_version().to_string());
+    format!("/static/themes/{machine_name}/{path}?v={version}")
+}
+
+/// The stylesheets `base.html` links for `info` after `base.css`: each
+/// theme's own `static/css/<machine name>.css` along the `base` chain, the
+/// farthest base first and `info` last, where that theme has the file.
+/// Stock adds none.
+fn chain_stylesheets(info: &super::registry::ThemeInfo) -> Vec<String> {
+    info.chain_dirs()
+        .iter()
+        .filter_map(|dir| {
+            let name = dir.file_name()?.to_str()?;
+            if !super::registry::is_machine_name(name) {
+                return None;
+            }
+            let path = format!("css/{name}.css");
+            let file = dir.join("static").join(&path);
+            let content = std::fs::read(&file).ok()?;
+            let hash = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&content));
+            Some(format!("/static/themes/{name}/{path}?v={}", &hash[..16]))
+        })
+        .collect()
+}
+
+/// Whether `path` may name a theme static file in `theme_asset()`: a
+/// relative path of letters, digits, `.`, `_`, `-` and `/`, with no `..`
+/// anywhere (the static route refuses any path containing it, so a file
+/// named `logo..old.svg` could never be served) and no empty or `.` part, so
+/// the URL needs no escaping and is always one the route serves.
+fn is_asset_path(path: &str) -> bool {
+    !path.is_empty()
+        && !path.starts_with('/')
+        && path
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'/'))
+        && !path.contains("..")
+        && path.split('/').all(|part| !part.is_empty() && part != ".")
+}
+
 /// Theme engine for rendering templates.
 pub struct ThemeEngine {
     /// Tera template engine instance: the stock theme.
@@ -672,8 +829,30 @@ pub struct ThemeEngine {
     /// reason, paths relative to the theme directory (B138). Listed on the
     /// appearance screen as unusable; never active.
     refused: Vec<(super::registry::ThemeInfo, String)>,
-    /// The default and admin themes in use.
-    active: std::sync::RwLock<ActiveThemes>,
+    /// Which theme each blog renders with and its settings, and the admin
+    /// theme (`theme::choice`), rebuilt from `site_config` at start and on
+    /// every `Themes` generation bump: no query per request.
+    /// Shared with each template set's `blog_stylesheet()` function, which
+    /// links the request's blog's sheet.
+    map: SharedMap,
+    /// The compiled per blog stylesheets served at `/_theme/{sha256}.css`
+    /// (themes part (c)).
+    sheets: super::sheet::SheetCache,
+    /// The `(tenant, sha256)` rows a request has set out to bring up to
+    /// date since the map was last built, so a warm sheet asks for each
+    /// repair once rather than on every request; a failed one is forgotten
+    /// ([`Self::repair_failed`]) and asked for again.
+    repairs: parking_lot::Mutex<std::collections::HashSet<(uuid::Uuid, String)>>,
+    /// Each loaded theme's default settings, the stock theme's included.
+    defaults: std::collections::HashMap<String, Arc<super::settings::ThemeSettings>>,
+    /// Held while the stored theme choice is read and applied
+    /// (`registry::load_active`) and while it is stored and applied
+    /// (`registry::save_active`). Without it a reload started by a `Themes`
+    /// generation bump could read the stored choice, lose the race to a save
+    /// on this server, and then apply the older choice over the saved one.
+    applying: tokio::sync::Mutex<()>,
+    /// How many callers are waiting for `applying`.
+    applying_waiters: std::sync::atomic::AtomicUsize,
     /// Cache mapping suggestion lists to resolved template names.
     suggestion_cache: DashMap<String, String>,
     /// Counts `suggestion_cache` hits and misses.
@@ -710,23 +889,37 @@ impl ThemeEngine {
         // at construction time, and the whole engine falls back to empty, so
         // the site silently renders untemplated. One instance, names resolved
         // across all roots, is what makes an overlay usable at all.
-        let mut by_name: std::collections::HashMap<String, PathBuf> =
+        let mut by_name: std::collections::HashMap<String, Vec<PathBuf>> =
             std::collections::HashMap::new();
         let mut order: Vec<String> = Vec::new();
 
         for dir in template_dirs {
             for (path, name) in Self::collect_templates(dir) {
                 // A later root replaces an earlier template of the same name,
-                // which is how an app overrides a kernel template.
-                if by_name.insert(name.clone(), path).is_none() {
+                // which is how an app overrides a kernel template. Every
+                // candidate is kept, latest last.
+                let candidates = by_name.entry(name.clone()).or_default();
+                if candidates.is_empty() {
                     order.push(name);
                 }
+                candidates.push(path);
             }
         }
 
+        // The latest candidate of each name, except that a display template
+        // the lint refuses, or that does not parse, gives way to the one it
+        // overrides: a broken override never removes the stock template, and
+        // never stops a start.
         let files: Vec<(PathBuf, Option<String>)> = order
             .into_iter()
-            .filter_map(|name| by_name.get(&name).map(|p| (p.clone(), Some(name))))
+            .filter_map(|name| {
+                let candidates = by_name.get(&name)?;
+                candidates
+                    .iter()
+                    .rev()
+                    .find(|path| lint_display_template(path, Some(&name)))
+                    .map(|path| (path.clone(), Some(name)))
+            })
             .collect();
 
         // A syntax error is named with its file and Tera's message (B138).
@@ -760,12 +953,19 @@ impl ThemeEngine {
         locale: Option<Arc<LocaleService>>,
         metrics: Arc<Metrics>,
     ) -> Result<Self> {
-        let tera = Self::build_tera(template_dirs, locale)?;
+        let mut tera = Self::build_tera(template_dirs, locale)?;
+        let map = SharedMap::default();
+        Self::register_blog_stylesheet(&mut tera, map.clone());
         Ok(Self {
             tera,
             themes: Vec::new(),
             refused: Vec::new(),
-            active: std::sync::RwLock::new(ActiveThemes::default()),
+            map,
+            sheets: Default::default(),
+            repairs: Default::default(),
+            defaults: Self::stock_defaults(),
+            applying: tokio::sync::Mutex::new(()),
+            applying_waiters: std::sync::atomic::AtomicUsize::new(0),
             suggestion_cache: DashMap::new(),
             metrics,
             render_consumer: RenderTreeConsumer::new(),
@@ -823,7 +1023,12 @@ impl ThemeEngine {
             tera,
             themes: Vec::new(),
             refused: Vec::new(),
-            active: std::sync::RwLock::new(ActiveThemes::default()),
+            map: SharedMap::default(),
+            sheets: Default::default(),
+            repairs: Default::default(),
+            defaults: Self::stock_defaults(),
+            applying: tokio::sync::Mutex::new(()),
+            applying_waiters: std::sync::atomic::AtomicUsize::new(0),
             suggestion_cache: DashMap::new(),
             metrics,
             render_consumer: RenderTreeConsumer::new(),
@@ -831,8 +1036,89 @@ impl ThemeEngine {
         })
     }
 
+    /// Register `theme_name()` on `tera`, answering `name`.
+    fn register_theme_name(tera: &mut Tera, name: &str) {
+        let name = tera::Value::String(name.to_string());
+        tera.register_function(
+            "theme_name",
+            move |_: &std::collections::HashMap<String, tera::Value>| Ok(name.clone()),
+        );
+    }
+
+    /// Register `blog_stylesheet()` on `tera`: the URL of the per blog sheet
+    /// of the blog the current render is for (`/_theme/{sha256}.css`, themes
+    /// part (c)), read from the theme map, so no row is read. Empty outside
+    /// a blog's render scope (a render with no blog, an `/admin` page),
+    /// which links no per blog sheet.
+    fn register_blog_stylesheet(tera: &mut Tera, map: SharedMap) {
+        tera.register_function(
+            "blog_stylesheet",
+            move |_: &std::collections::HashMap<String, tera::Value>| {
+                let url = match current_render_scope() {
+                    Some(scope) if !scope.admin => {
+                        let sha256 = read_map(&map).blog(scope.tenant).sheet.sha256.clone();
+                        format!("/_theme/{sha256}.css")
+                    }
+                    _ => String::new(),
+                };
+                Ok(tera::Value::String(url))
+            },
+        );
+    }
+
+    /// Register `theme_stylesheets()` and `theme_asset(path=…)` on a theme's
+    /// template set: the theme sheets `base.html` links along the `base`
+    /// chain, and one of the theme's static files by URL, versioned by its
+    /// content hash. On the stock set (`info` is `None`) the first is empty
+    /// and the second refuses: the stock theme has no theme static files.
+    fn register_theme_assets(tera: &mut Tera, info: Option<&super::registry::ThemeInfo>) {
+        let sheets: Vec<tera::Value> = info
+            .map(chain_stylesheets)
+            .unwrap_or_default()
+            .into_iter()
+            .map(tera::Value::String)
+            .collect();
+        tera.register_function(
+            "theme_stylesheets",
+            move |_: &std::collections::HashMap<String, tera::Value>| {
+                Ok(tera::Value::Array(sheets.clone()))
+            },
+        );
+        let theme = info.map(|info| (info.machine_name.clone(), theme_file_hashes(info)));
+        tera.register_function(
+            "theme_asset",
+            move |args: &std::collections::HashMap<String, tera::Value>| {
+                let Some((machine_name, hashes)) = &theme else {
+                    return Err(tera::Error::msg(
+                        "theme_asset(): the stock theme has no theme static files",
+                    ));
+                };
+                let path = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
+                if !is_asset_path(path) {
+                    return Err(tera::Error::msg(format!(
+                        "theme_asset(): {path:?} is not a relative path of letters, digits, \
+                         '.', '_', '-' and '/'"
+                    )));
+                }
+                Ok(tera::Value::String(theme_asset_url(
+                    machine_name,
+                    path,
+                    hashes,
+                )))
+            },
+        );
+    }
+
     /// Register custom Tera filters.
     fn register_filters(tera: &mut Tera, locale: Option<Arc<LocaleService>>) {
+        // `theme_name()`: the machine name of the theme whose template set is
+        // rendering, `stock` here. [`Self::with_themes`] registers it again
+        // on each theme's set with that theme's name, so `base.html` links
+        // the stock look (`theme.css`) only for the stock theme
+        // (docs/design/themes.md, "Stock CSS split").
+        Self::register_theme_name(tera, super::registry::STOCK);
+        Self::register_theme_assets(tera, None);
+
         // `asset_version()`: the string a template appends to a kernel
         // stylesheet's URL (`?v=...`), so a release that changes the file is
         // fetched afresh rather than served from a day-old cache. The kernel
@@ -1044,6 +1330,25 @@ impl ThemeEngine {
             },
         );
 
+        // `image_style_url(file=..., style=...)`: the URL of a resolved file
+        // entry (`referenced_files`, or a file of `referenced_items`) in an
+        // image style, `/files/styles/<style>/<path>`, or the file's own URL
+        // when no style is named or the file is not an image. Built from the
+        // entry alone, so it costs no query: the style route checks access
+        // against the original and makes the derivative on first request.
+        tera.register_function(
+            "image_style_url",
+            |args: &std::collections::HashMap<String, tera::Value>| {
+                let Some(file) = args.get("file") else {
+                    return Err(tera::Error::msg("image_style_url(): `file` is required"));
+                };
+                let style = args.get("style").and_then(|v| v.as_str());
+                Ok(tera::Value::String(
+                    crate::services::image_style::style_url_for_entry(file, style),
+                ))
+            },
+        );
+
         // Filter for displaying FieldType enum variants as human-readable labels.
         // FieldType serializes as either a string ("Date", "Boolean", "Blocks") or
         // an object ({"Text": {"max_length": null}}). This filter extracts the
@@ -1076,6 +1381,10 @@ impl ThemeEngine {
             "t_message",
             crate::i18n::TranslateMessageFunction::new(locale.clone()),
         );
+        // `admin_time(ts)` and `admin_time_text(ts)`: an admin date in the
+        // viewer's timezone and language (see `crate::i18n::admin_time_text_for`).
+        tera.register_function("admin_time", crate::i18n::AdminTimeFunction);
+        tera.register_function("admin_time_text", crate::i18n::AdminTimeTextFunction);
         // `admin_render()`: whether this render is an admin page's (inside the
         // admin shell's translation scope). For a template the front end
         // shares, to fix something on admin pages while leaving front end
@@ -1113,8 +1422,9 @@ impl ThemeEngine {
     }
 
     /// The Tera instance of the theme this request renders with: the admin
-    /// theme inside [`scope_request`] for an `/admin` path, the default theme
-    /// otherwise, and the stock theme when the active one is not loaded.
+    /// theme inside [`scope_request`] for an `/admin` path, the blog's
+    /// theme otherwise, the stock theme outside any render scope, and the
+    /// stock theme when the chosen one is not loaded.
     pub fn tera(&self) -> &Tera {
         let name = self.current_theme_name();
         self.themes
@@ -1131,9 +1441,44 @@ impl ThemeEngine {
 
     /// The machine name of the theme this request renders with.
     pub fn current_theme_name(&self) -> String {
-        let admin = ADMIN_REQUEST.try_with(|admin| *admin).unwrap_or(false);
-        let active = self.active();
-        if admin { active.admin } else { active.default }
+        match current_render_scope() {
+            None => super::registry::STOCK.to_string(),
+            Some(scope) if scope.admin => self.map().admin.clone(),
+            Some(scope) => self.map().blog(scope.tenant).theme.clone(),
+        }
+    }
+
+    /// The settings this request renders with: the blog's for its theme,
+    /// the admin theme's defaults on `/admin`, and the stock theme's
+    /// defaults outside any render scope, never the default tenant's.
+    pub fn current_settings(&self) -> Arc<super::settings::ThemeSettings> {
+        match current_render_scope() {
+            None => self.theme_defaults(super::registry::STOCK),
+            Some(scope) if scope.admin => {
+                let admin = self.map().admin.clone();
+                self.theme_defaults(&admin)
+            }
+            Some(scope) => self.map().blog(scope.tenant).settings.clone(),
+        }
+    }
+
+    /// The theme `tenant` renders with, and its settings for it.
+    pub fn blog_theme(&self, tenant: uuid::Uuid) -> super::choice::BlogTheme {
+        self.map().blog(tenant).clone()
+    }
+
+    /// A theme's default settings; the stock theme's for a name not loaded.
+    pub fn theme_defaults(&self, machine_name: &str) -> Arc<super::settings::ThemeSettings> {
+        self.defaults
+            .get(machine_name)
+            .or_else(|| self.defaults.get(super::registry::STOCK))
+            .cloned()
+            .unwrap_or_else(|| Arc::new(super::settings::ThemeSettings::kernel_defaults()))
+    }
+
+    fn stock_defaults() -> std::collections::HashMap<String, Arc<super::settings::ThemeSettings>> {
+        let stock = super::registry::ThemeInfo::stock();
+        std::collections::HashMap::from([(stock.machine_name, Arc::new(stock.schema.defaults))])
     }
 
     /// Every theme: the stock theme first, then the deployment's.
@@ -1145,20 +1490,122 @@ impl ThemeEngine {
 
     /// One theme by machine name.
     pub fn theme(&self, machine_name: &str) -> Option<super::registry::ThemeInfo> {
-        self.themes()
-            .into_iter()
-            .find(|t| t.machine_name == machine_name)
+        if machine_name == super::registry::STOCK {
+            return Some(super::registry::ThemeInfo::stock());
+        }
+        self.loaded(machine_name).cloned()
     }
 
-    /// The default and admin themes in use.
+    /// A deployment theme by machine name, borrowed.
+    fn loaded(&self, machine_name: &str) -> Option<&super::registry::ThemeInfo> {
+        self.themes
+            .iter()
+            .map(|(info, _)| info)
+            .find(|info| info.machine_name == machine_name)
+    }
+
+    /// The `static/` directories a deployment theme's files are served from,
+    /// along its `base` chain, lowest precedence first; `None` for the stock
+    /// theme and for a theme that is not loaded. Looked up without copying
+    /// any theme, as every theme static file request asks.
+    pub fn theme_static_dirs(&self, machine_name: &str) -> Option<Vec<std::path::PathBuf>> {
+        self.loaded(machine_name)
+            .filter(|info| info.dir.is_some())
+            .map(super::registry::ThemeInfo::chain_static_dirs)
+    }
+
+    /// The default tenant's theme and the admin theme in use.
     pub fn active(&self) -> ActiveThemes {
-        match self.active.read() {
-            Ok(active) => active.clone(),
-            Err(poisoned) => poisoned.into_inner().clone(),
+        let map = self.map();
+        ActiveThemes {
+            default: map
+                .blog(crate::models::tenant::DEFAULT_TENANT_ID)
+                .theme
+                .clone(),
+            admin: map.admin.clone(),
         }
     }
 
-    /// Switch themes. A name that is not a loaded theme is the stock theme.
+    /// The per blog theme map in use.
+    pub fn map(&self) -> Arc<super::choice::ThemeMap> {
+        read_map(&self.map)
+    }
+
+    /// The compiled per blog stylesheets in memory.
+    pub fn sheets(&self) -> &super::sheet::SheetCache {
+        &self.sheets
+    }
+
+    /// What `/_theme/{requested}.css` answers on `tenant`'s host: the blog's
+    /// own current sheet, whatever was asked (themes part (c)).
+    pub fn serve_sheet(&self, tenant: uuid::Uuid, requested: &str) -> super::sheet::Answer {
+        let map = self.map();
+        let blog = map.blog(tenant);
+        let mut answer = super::sheet::answer(
+            &self.sheets,
+            tenant,
+            &blog.theme,
+            &blog.settings,
+            &blog.sheet,
+            requested,
+        );
+        if let Some(store) = &answer.store
+            && !self.repairs.lock().insert((tenant, store.sha256.clone()))
+        {
+            answer.store = None;
+        }
+        answer
+    }
+
+    /// A repair [`Self::serve_sheet`] asked for did not land: the next
+    /// request for the sheet asks again.
+    pub fn repair_failed(&self, tenant: uuid::Uuid, sha256: &str) {
+        self.repairs.lock().remove(&(tenant, sha256.to_string()));
+    }
+
+    /// Replace the per blog theme map.
+    pub(crate) fn set_map(&self, map: super::choice::ThemeMap) {
+        let map = Arc::new(map);
+        match self.map.write() {
+            Ok(mut guard) => *guard = map,
+            Err(poisoned) => *poisoned.into_inner() = map,
+        }
+        self.suggestion_cache.clear();
+        // The new map says afresh which rows need repairing.
+        self.repairs.lock().clear();
+    }
+
+    /// The lock that orders reading or storing the theme choice with applying
+    /// it; see the `applying` field.
+    pub(crate) async fn lock_applying(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        use std::sync::atomic::Ordering;
+        if let Ok(guard) = self.applying.try_lock() {
+            return guard;
+        }
+        // Counted down on drop, so a caller dropped while it waits is not
+        // counted forever.
+        struct Waiting<'a>(&'a std::sync::atomic::AtomicUsize);
+        impl Drop for Waiting<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+        self.applying_waiters.fetch_add(1, Ordering::SeqCst);
+        let _waiting = Waiting(&self.applying_waiters);
+        self.applying.lock().await
+    }
+
+    /// How many reloads and saves are waiting to read or store the theme
+    /// choice while another one applies it: a test's signal that a save is
+    /// held behind a reload, which no timing can give.
+    pub fn waiting_to_apply(&self) -> usize {
+        self.applying_waiters
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Switch the default tenant's theme and the admin theme. A name that is
+    /// not a loaded theme is the stock theme. Every other blog keeps its
+    /// entry.
     pub fn set_active(&self, active: ActiveThemes) {
         let known = |name: &str| {
             if self
@@ -1171,15 +1618,16 @@ impl ThemeEngine {
                 super::registry::STOCK.to_string()
             }
         };
-        let active = ActiveThemes {
-            default: known(&active.default),
-            admin: known(&active.admin),
+        let default = known(&active.default);
+        let mut map = (*self.map()).clone();
+        map.admin = known(&active.admin);
+        let tenant = crate::models::tenant::DEFAULT_TENANT_ID;
+        let entry = match map.blogs.get(&tenant) {
+            Some(entry) if entry.theme == default => entry.clone(),
+            _ => super::choice::BlogTheme::compiled(default.clone(), self.theme_defaults(&default)),
         };
-        match self.active.write() {
-            Ok(mut guard) => *guard = active,
-            Err(poisoned) => *poisoned.into_inner() = active,
-        }
-        self.suggestion_cache.clear();
+        map.blogs.insert(tenant, entry);
+        self.set_map(map);
     }
 
     /// Load each of `themes` (the stock theme is skipped) as `base_dirs`
@@ -1198,13 +1646,23 @@ impl ThemeEngine {
         locale: Option<Arc<LocaleService>>,
     ) -> Self {
         for info in themes {
-            let Some(templates) = info.templates_dir() else {
+            if info.templates_dir().is_none() {
                 continue;
-            };
+            }
+            // The theme's templates over its bases', over stock.
             let mut dirs = base_dirs.to_vec();
-            dirs.push(templates);
+            dirs.extend(info.chain_templates_dirs());
             match Self::build_tera(&dirs, locale.clone()) {
-                Ok(tera) => self.themes.push((info, tera)),
+                Ok(mut tera) => {
+                    Self::register_theme_name(&mut tera, &info.machine_name);
+                    Self::register_theme_assets(&mut tera, Some(&info));
+                    Self::register_blog_stylesheet(&mut tera, self.map.clone());
+                    self.defaults.insert(
+                        info.machine_name.clone(),
+                        Arc::new(info.schema.defaults.clone()),
+                    );
+                    self.themes.push((info, tera));
+                }
                 Err(e) => {
                     tracing::error!(
                         theme = %info.machine_name,
@@ -1222,8 +1680,15 @@ impl ThemeEngine {
         self
     }
 
-    /// The deployment's themes that were refused because their templates do
-    /// not load, each with the reason.
+    /// Add themes refused at discovery (`registry::discover_with_refusals`):
+    /// listed with the reason, never active.
+    pub fn with_refused(mut self, refused: Vec<(super::registry::ThemeInfo, String)>) -> Self {
+        self.refused.extend(refused);
+        self
+    }
+
+    /// The deployment's themes that were refused, because their templates
+    /// do not load or at discovery, each with the reason.
     pub fn refused_themes(&self) -> &[(super::registry::ThemeInfo, String)] {
         &self.refused
     }
@@ -1286,21 +1751,11 @@ impl ThemeEngine {
         None
     }
 
-    /// Generate template suggestions for an item.
-    ///
-    /// Returns suggestions from most specific to least:
-    /// - `item--{type}--{id}`
-    /// - `item--{type}`
-    /// - `item`
+    /// Template suggestions for an item, most specific first: at each level
+    /// a theme's `elements/item*` override, then the stock `lens/full*`
+    /// template ([`crate::display::item_template_suggestions`]).
     pub fn item_suggestions(item: &Item) -> Vec<String> {
-        let type_name = &item.item_type;
-        let id = item.id;
-
-        vec![
-            format!("elements/item--{}--{}", type_name, id),
-            format!("elements/item--{}", type_name),
-            "elements/item".to_string(),
-        ]
+        crate::display::item_template_suggestions(&item.item_type, item.id)
     }
 
     /// Render a RenderElement tree to HTML.
@@ -1338,6 +1793,32 @@ impl ThemeEngine {
         }
     }
 
+    /// A plugin's `tap_item_view` output as page HTML: a render tree drawn as
+    /// [`Self::render_plugin_output`] draws it, and anything else, which is a
+    /// string of HTML, cleaned by [`crate::display::plugin_output::sanitize`]
+    /// (`Policy::Display`, JSON-LD reprinted) so no string answer puts a
+    /// script, a form, a style or an event handler on an item page. A render
+    /// tree is drawn as it always was (`docs/design/display.md`, "Plugin view
+    /// output"), under the render element rules, not `Policy::Display`.
+    pub fn render_view_output(&self, raw: &str) -> String {
+        let trimmed = raw.trim();
+        if trimmed.starts_with('{')
+            && let Ok(element) = serde_json::from_str::<RenderElement>(trimmed)
+        {
+            return match self.render_element(&element, &mut tera::Context::new()) {
+                Ok(html) => html,
+                Err(e) => {
+                    tracing::warn!(error = %e, "failed to render a plugin's render tree");
+                    String::new()
+                }
+            };
+        }
+        if trimmed.is_empty() {
+            return String::new();
+        }
+        crate::display::plugin_output::sanitize(raw)
+    }
+
     /// Render an item using template suggestions.
     pub fn render_item(&self, item: &Item, element: &RenderElement) -> Result<String> {
         crate::telemetry::render("item", || self.render_item_inner(item, element))
@@ -1349,7 +1830,7 @@ impl ThemeEngine {
 
         let template = self
             .resolve_template(&suggestion_refs)
-            .unwrap_or_else(|| "elements/item.html".to_string());
+            .unwrap_or_else(|| "lens/full.html".to_string());
 
         let mut context = tera::Context::new();
         context.insert("item", item);
@@ -1358,6 +1839,22 @@ impl ThemeEngine {
         // Render children first, then the wrapper template
         let children_html = self.render_element(element, &mut context)?;
         context.insert("children", &children_html);
+        // The `lens/full*` templates walk a display tree: here it is the one
+        // the element drew, a stacked lens holding it as its only part.
+        context.insert(
+            "display",
+            &serde_json::json!({
+                "lens": {
+                    "lens": crate::display::lens::FULL,
+                    "layout": "stack",
+                    "regions": [{
+                        "name": "body",
+                        "items": [{ "kind": "field", "field": { "html": children_html } }],
+                    }],
+                },
+            }),
+        );
+        context.insert("plugin_output", "");
 
         self.tera()
             .render(&template, &context)
@@ -1744,6 +2241,28 @@ pub type SharedThemeEngine = Arc<ThemeEngine>;
 mod tests {
     use super::*;
 
+    /// `theme_asset()` takes only a path the static route serves: one with
+    /// `..` anywhere, even inside a file name, it refuses to read.
+    #[test]
+    fn theme_asset_takes_only_a_path_the_static_route_serves() {
+        for good in ["img/logo.svg", "css/keel.css", "a/b-c_d.1.png"] {
+            assert!(is_asset_path(good), "{good}");
+        }
+        for bad in [
+            "",
+            "/img/logo.svg",
+            "../x.css",
+            "img/../x.css",
+            "img/logo..old.svg",
+            "img//logo.svg",
+            "./img/logo.svg",
+            "img/logo svg",
+            "img/a\"b.css",
+        ] {
+            assert!(!is_asset_path(bad), "{bad}");
+        }
+    }
+
     /// A select, radio set or checkbox set with no default renders, with
     /// nothing chosen: `default_value` is left out of the serialized element
     /// when it is `None`, and the templates must not compare a missing value.
@@ -1815,13 +2334,17 @@ mod tests {
             created: 0,
             changed: 0,
             language: None,
+            comment_mode: None,
         };
 
         let suggestions = ThemeEngine::item_suggestions(&item);
-        assert_eq!(suggestions.len(), 3);
-        assert!(suggestions[0].contains("item--blog--"));
-        assert_eq!(suggestions[1], "elements/item--blog");
-        assert_eq!(suggestions[2], "elements/item");
+        assert_eq!(suggestions.len(), 6);
+        assert!(suggestions[0].starts_with("elements/item--blog--"));
+        assert!(suggestions[1].starts_with("lens/full--blog--"));
+        assert_eq!(suggestions[2], "elements/item--blog");
+        assert_eq!(suggestions[3], "lens/full--blog");
+        assert_eq!(suggestions[4], "elements/item");
+        assert_eq!(suggestions[5], "lens/full");
     }
 
     #[test]
@@ -2500,6 +3023,33 @@ mod tests {
         std::fs::remove_dir_all(&app).ok();
     }
 
+    /// A display override the lint refuses, or that does not parse, gives
+    /// way to the stock template it overrides, and the engine still builds.
+    #[test]
+    fn a_broken_display_override_falls_back_to_the_stock_template() {
+        let kernel = scratch_root("kernel_lens_fallback");
+        let app = scratch_root("app_lens_fallback");
+
+        write_template(&kernel, "lens/full.html", "STOCK");
+        write_template(&app, "lens/full.html", "{{ item.title | safe }}");
+        write_template(&app, "lens/full--x.html", "{% if %}broken");
+
+        let engine = ThemeEngine::new(&[kernel.clone(), app.clone()], None, Default::default())
+            .expect("a broken display override never stops a start");
+        let rendered = engine
+            .tera
+            .render("lens/full.html", &tera::Context::new())
+            .expect("the stock template is still there");
+        assert_eq!(rendered, "STOCK");
+        assert!(
+            engine.tera.get_template("lens/full--x.html").is_err(),
+            "the override that does not parse is not loaded"
+        );
+
+        std::fs::remove_dir_all(&kernel).ok();
+        std::fs::remove_dir_all(&app).ok();
+    }
+
     /// A single-element search path must load templates under exactly the
     /// names the old glob-based loader produced.
     #[test]
@@ -2647,6 +3197,7 @@ mod tests {
             description: String::new(),
             screenshot: None,
             dir: Some(dir.clone()),
+            ..Default::default()
         };
         let engine = ThemeEngine::new(std::slice::from_ref(&stock), None, Default::default())
             .expect("the stock theme builds")
@@ -2700,6 +3251,93 @@ mod tests {
         );
     }
 
+    /// Every line under `dir` that names `striptags`, as `path:line`.
+    ///
+    /// Any directory or file that cannot be read fails the caller rather than
+    /// being skipped, and a file is searched as bytes (lossily decoded), so a
+    /// template the walk cannot read or decode is never passed unchecked.
+    fn striptags_uses(dir: &std::path::Path) -> Vec<String> {
+        let mut found = Vec::new();
+        let entries =
+            std::fs::read_dir(dir).unwrap_or_else(|e| panic!("cannot read {}: {e}", dir.display()));
+        for entry in entries {
+            let path = entry
+                .unwrap_or_else(|e| panic!("cannot read an entry of {}: {e}", dir.display()))
+                .path();
+            if path.is_dir() {
+                found.extend(striptags_uses(&path));
+            } else {
+                let bytes = std::fs::read(&path)
+                    .unwrap_or_else(|e| panic!("cannot read {}: {e}", path.display()));
+                for (n, line) in String::from_utf8_lossy(&bytes).lines().enumerate() {
+                    if line.contains("striptags") {
+                        found.push(format!("{}:{}", path.display(), n + 1));
+                    }
+                }
+            }
+        }
+        found
+    }
+
+    /// B398: no stock template uses Tera's `striptags`. It drops tags but
+    /// keeps character references, and autoescape then escapes their `&`, so
+    /// a stored `Tom &amp; Jerry` printed as `Tom &amp;amp; Jerry`: the
+    /// comment admin list and delete page did exactly that. `plain_text`
+    /// decodes the references first and is escaped once. The kernel's
+    /// `templates/` and every plugin's `templates/` are walked.
+    #[test]
+    fn no_stock_template_uses_striptags() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let templates = root.join("templates");
+        assert!(
+            templates.join("admin").is_dir(),
+            "the stock templates are not where this test looks"
+        );
+        let mut dirs = vec![templates];
+        let plugins = std::fs::read_dir(root.join("plugins")).expect("read plugins/");
+        for plugin in plugins {
+            let dir = plugin
+                .expect("read a plugins/ entry")
+                .path()
+                .join("templates");
+            if dir.is_dir() {
+                dirs.push(dir);
+            }
+        }
+
+        let found: Vec<String> = dirs.iter().flat_map(|d| striptags_uses(d)).collect();
+        assert!(
+            found.is_empty(),
+            "`striptags` keeps character references, which autoescape then escapes \
+             again (`&amp;` prints as `&amp;amp;`); use `plain_text` for teasers and \
+             previews instead, e.g. `{{{{ body.value | plain_text | truncate(length=200) }}}}`:\n{}",
+            found.join("\n")
+        );
+    }
+
+    /// The walk behind the guard finds `striptags` in a nested file that is
+    /// not valid UTF-8, and fails on a directory it cannot read rather than
+    /// passing it unchecked.
+    #[test]
+    fn the_striptags_walk_checks_what_it_cannot_decode_or_read() {
+        let dir =
+            std::env::temp_dir().join(format!("b398_striptags_{}", uuid::Uuid::now_v7().simple()));
+        std::fs::create_dir_all(dir.join("nested")).unwrap();
+        std::fs::write(
+            dir.join("nested/bad.html"),
+            b"\xff\xfe {{ x | striptags }}\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("ok.html"), "{{ x | plain_text }}\n").unwrap();
+        let found = striptags_uses(&dir);
+        let missing = std::panic::catch_unwind(|| striptags_uses(&dir.join("absent")));
+        std::fs::remove_dir_all(&dir).ok();
+
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].ends_with("bad.html:1"), "{found:?}");
+        assert!(missing.is_err(), "an unreadable directory passed unchecked");
+    }
+
     /// Render `{{ v | render_blocks | safe }}` with `v` bound to `value`.
     fn render_blocks_filter(value: serde_json::Value) -> String {
         let mut tera = Tera::default();
@@ -2735,5 +3373,338 @@ mod tests {
             "data": { "text": "This is <b>bold</b> and <i>italic</i>." }
         }]));
         assert_eq!(html, "<p>This is <b>bold</b> and <i>italic</i>.</p>");
+    }
+
+    /// The stock templates directory.
+    fn stock_templates() -> std::path::PathBuf {
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../templates")
+    }
+
+    /// Every inline style in `files`, as `path:line`: a `style` attribute
+    /// (any case, after whitespace, a quote or a closing brace, then optional
+    /// spaces and `=`) or a `<style>` block. A Tera comment or prose that only
+    /// mentions inline styles does not match. A file that cannot be read
+    /// fails the caller.
+    fn inline_style_attributes(files: &[std::path::PathBuf]) -> Vec<String> {
+        let attribute = regex::Regex::new(r#"(?i)(?:[\s"'}]style\s*=|<style\b)"#)
+            .expect("the pattern compiles");
+        let mut found = Vec::new();
+        for path in files {
+            let bytes = std::fs::read(path)
+                .unwrap_or_else(|e| panic!("cannot read {}: {e}", path.display()));
+            let text = String::from_utf8_lossy(&bytes);
+            // Matched across the whole file, so an attribute alone on a
+            // continuation line, or after a line break, is still found.
+            for m in attribute.find_iter(&text) {
+                // The line of the word itself: the match may start with a
+                // newline or a multibyte space, and `style` is ASCII, so its
+                // offset is always a character boundary.
+                let word = m.start()
+                    + m.as_str()
+                        .to_ascii_lowercase()
+                        .find("style")
+                        .expect("every match holds the word");
+                let line = text[..word].matches('\n').count() + 1;
+                found.push(format!("{}:{line}", path.display()));
+            }
+        }
+        found
+    }
+
+    /// The public user templates (every file under `templates/user/`) and
+    /// the comment thread.
+    fn public_user_templates() -> Vec<std::path::PathBuf> {
+        fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            let entries = std::fs::read_dir(dir)
+                .unwrap_or_else(|e| panic!("cannot read {}: {e}", dir.display()));
+            for entry in entries {
+                let path = entry
+                    .unwrap_or_else(|e| panic!("cannot read an entry of {}: {e}", dir.display()))
+                    .path();
+                if path.is_dir() {
+                    walk(&path, out);
+                } else {
+                    out.push(path);
+                }
+            }
+        }
+        let templates = stock_templates();
+        let mut files = Vec::new();
+        walk(&templates.join("user"), &mut files);
+        files.push(templates.join("elements/comments.html"));
+        files
+    }
+
+    /// BG27a: no public user template and not the comment thread carries an
+    /// inline `style=`. Their look comes from classes in `static/css/base.css`
+    /// driven by custom properties, so a theme restyles them; an inline value
+    /// (`color: #777`, a computed indent) ignores every theme and failed
+    /// contrast. A script shows and hides with the `hidden` attribute.
+    #[test]
+    fn no_public_user_template_or_comment_thread_has_an_inline_style() {
+        let files = public_user_templates();
+        assert!(
+            files.iter().any(|f| f.ends_with("user/login.html")),
+            "the user templates are not where this test looks: {files:?}"
+        );
+        let found = inline_style_attributes(&files);
+        assert!(
+            found.is_empty(),
+            "an inline style= attribute in a public user template or the comment \
+             thread; use a class in static/css/base.css (docs/design/themes.md, \
+             \"Stock CSS split\"), and the hidden attribute for what a script \
+             shows:\n{}",
+            found.join("\n")
+        );
+    }
+
+    /// The scan behind that guard finds an attribute in any case, on a line
+    /// of its own and with spaces around `=`, and skips prose about styles.
+    #[test]
+    fn the_inline_style_scan_finds_every_form_of_the_attribute() {
+        let dir =
+            std::env::temp_dir().join(format!("bg27a_style_{}", uuid::Uuid::now_v7().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("probe.html");
+        std::fs::write(
+            &file,
+            "{# no inline style here #}\n<p style=\"x\">\n<div\n    STYLE = \"y\">\n\
+             <a data-style=\"z\">\n<b class=\"q\"style=\"w\">\n<style>p{}</style>\n\
+             <i\u{a0}style=\"v\">\n<u\n style=\"t\">\n",
+        )
+        .unwrap();
+        let found = inline_style_attributes(std::slice::from_ref(&file));
+        std::fs::remove_dir_all(&dir).ok();
+        let lines: Vec<&str> = found
+            .iter()
+            .map(|f| f.rsplit(':').next().unwrap())
+            .collect();
+        assert_eq!(lines, vec!["2", "4", "6", "7", "8", "10"], "{found:?}");
+    }
+
+    /// The account and login scripts show and hide with `hidden` and style
+    /// with classes: none of them writes an inline style again.
+    #[test]
+    fn no_account_script_writes_an_inline_style() {
+        let js = stock_templates().join("../static/js");
+        let inline =
+            regex::Regex::new(r"\.style\b\s*[.\[=]|cssText|setAttribute\(\s*.style").unwrap();
+        let mut found = Vec::new();
+        for name in [
+            "account-recover.js",
+            "account-delete.js",
+            "passkeys.js",
+            "passkey-login.js",
+            "sessions.js",
+            "api-tokens.js",
+            "comment-reply.js",
+            "comment-post.js",
+        ] {
+            let path = js.join(name);
+            let text = std::fs::read_to_string(&path)
+                .unwrap_or_else(|e| panic!("cannot read {}: {e}", path.display()));
+            for (n, line) in text.lines().enumerate() {
+                if inline.is_match(line) {
+                    found.push(format!("{}:{}", path.display(), n + 1));
+                }
+            }
+        }
+        assert!(
+            found.is_empty(),
+            "a script writes an inline style; toggle `hidden` or a class in \
+             static/css/base.css instead:\n{}",
+            found.join("\n")
+        );
+    }
+
+    /// The comment thread with one comment at each depth in `depths`.
+    fn render_comment_thread(depths: &[i16]) -> String {
+        let engine = ThemeEngine::new(&[stock_templates()], None, Default::default()).unwrap();
+        let comments: Vec<serde_json::Value> = depths
+            .iter()
+            .map(|depth| {
+                serde_json::json!({
+                    "id": format!("c{depth}"),
+                    "depth": depth,
+                    "created": 1_764_000_000,
+                    "author_name": "Ada",
+                    "author_url": "",
+                    "subject": "",
+                    "body_html": "<p>Hi</p>",
+                    "can_edit": false,
+                    "can_delete": false,
+                })
+            })
+            .collect();
+        let mut ctx = tera::Context::new();
+        ctx.insert("comments", &comments);
+        ctx.insert("total", &comments.len());
+        ctx.insert("comment_outcome", "");
+        ctx.insert("can_reply", &false);
+        ctx.insert("can_comment", &false);
+        ctx.insert("comments_open", &true);
+        ctx.insert("user_logged_in", &true);
+        ctx.insert("item_id", "i1");
+        ctx.insert("language_prefix", "");
+        ctx.insert("comment_page", &1);
+        ctx.insert("comment_pages", &1);
+        ctx.insert("current_path", "/item/i1");
+        ctx.insert("comment_form", "");
+        engine
+            .tera()
+            .render("elements/comments.html", &ctx)
+            .expect("the comment thread renders")
+    }
+
+    /// The `class` attribute of the comment with id `c{depth}`.
+    fn comment_class(html: &str, depth: i16) -> String {
+        let marker = format!("id=\"comment-c{depth}\"");
+        let at = html
+            .find(&marker)
+            .unwrap_or_else(|| panic!("no comment at depth {depth}: {html}"));
+        let open = html[..at].rfind("<article").expect("the comment's article");
+        let tag = &html[open..at];
+        let start = tag.find("class=\"").expect("a class attribute") + 7;
+        let end = start + tag[start..].find('"').expect("a closing quote");
+        tag[start..end].to_string()
+    }
+
+    /// BG27a: each comment carries its depth as a class
+    /// (`comment--depth-0` to `comment--depth-6`), which `base.css` indents,
+    /// not an inline margin. Beyond depth 6 the reply also carries
+    /// `comment--deep`, which holds the indent at depth 6.
+    #[test]
+    fn the_comment_depth_class_renders_for_depths_zero_to_six() {
+        let html = render_comment_thread(&[0, 1, 2, 3, 4, 5, 6, 7, 9]);
+        for depth in 0..=6 {
+            let class = comment_class(&html, depth);
+            assert_eq!(
+                class,
+                format!("comment comment--depth-{depth}"),
+                "depth {depth}"
+            );
+        }
+        for depth in [7, 9] {
+            assert_eq!(
+                comment_class(&html, depth),
+                format!("comment comment--depth-{depth} comment--deep"),
+                "depth {depth} is capped"
+            );
+        }
+        assert!(!html.contains("margin-left"), "no inline indent: {html}");
+
+        // Compared with runs of white space folded to one space, so a
+        // reformatted rule still matches.
+        let fold = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+        let css = fold(
+            &std::fs::read_to_string(stock_templates().join("../static/css/base.css"))
+                .expect("read base.css"),
+        );
+        for depth in 1..=5 {
+            let rule = format!(
+                ".comment--depth-{depth} {{ margin-inline-start: {}rem; }}",
+                depth * 2
+            );
+            assert!(css.contains(&rule), "base.css has `{rule}`");
+        }
+        let cap = ".comment--depth-6, .comment--deep { margin-inline-start: 12rem; }";
+        assert!(css.contains(cap), "base.css has `{cap}`");
+        assert_eq!(
+            css.matches(".comment--depth-").count(),
+            7,
+            "only the depth 0 colour and the six indent rules name a depth class, so nothing\
+             later overrides an indent"
+        );
+    }
+
+    /// BG27a: rules a theme that keeps the stock `page.html` and `site-nav.js`
+    /// depends on are kernel rules: they sit in `base.css`, which every theme
+    /// links, and not only in the stock look, which only the stock theme links.
+    #[test]
+    fn page_layout_and_menu_state_rules_are_in_the_kernel_sheet() {
+        let fold = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+        let read = |name: &str| {
+            fold(
+                &std::fs::read_to_string(stock_templates().join(format!("../static/css/{name}")))
+                    .unwrap_or_else(|e| panic!("read {name}: {e}")),
+            )
+        };
+        let base = read("base.css");
+        let stock = read("theme.css");
+        for rule in [
+            ".page-layout { display: flex;",
+            ".page-layout__main { flex: 1;",
+            ".page-layout__sidebar { width: var(--sidebar-width);",
+            ".site-nav.site-nav--closed { display: none; }",
+            ".field-field_body .field__label, .field-field_content .field__label { display: none; }",
+            ".search-form.form { display: flex;",
+        ] {
+            assert!(base.contains(rule), "base.css has `{rule}`");
+        }
+        for selector in [".page-layout", ".field-field_body", ".search-form.form"] {
+            assert!(
+                !stock.contains(selector),
+                "`{selector}` is a kernel rule and lives only in base.css"
+            );
+        }
+    }
+
+    /// BG27a: `base.html` links the stock look (`theme.css`) only when the
+    /// stock theme renders; a theme that keeps the stock `base.html` gets
+    /// `base.css` without it.
+    #[test]
+    fn theme_css_is_linked_only_by_the_stock_theme() {
+        let themes_root =
+            std::env::temp_dir().join(format!("bg27a_themes_{}", uuid::Uuid::now_v7().simple()));
+        let dir = themes_root.join("plainer");
+        std::fs::create_dir_all(dir.join("templates")).unwrap();
+        let info = super::super::registry::ThemeInfo {
+            machine_name: "plainer".into(),
+            name: "Plainer".into(),
+            description: String::new(),
+            screenshot: None,
+            dir: Some(dir.clone()),
+            ..Default::default()
+        };
+        let stock = stock_templates();
+        let engine = ThemeEngine::new(std::slice::from_ref(&stock), None, Default::default())
+            .unwrap()
+            .with_themes(vec![info], std::slice::from_ref(&stock), None);
+
+        let mut ctx = tera::Context::new();
+        ctx.insert("messages", &Vec::<String>::new());
+        ctx.insert("content", "");
+        // Inside a request's render scope: outside one every render is
+        // stock (themes part (b)).
+        let render = |engine: &ThemeEngine| {
+            tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap()
+                .block_on(scope_request("/", async {
+                    engine.tera().render("base.html", &ctx).unwrap()
+                }))
+        };
+
+        let stock_html = render(&engine);
+        assert!(
+            stock_html.contains("/static/css/base.css?v="),
+            "{stock_html}"
+        );
+        assert!(stock_html.contains("/static/css/theme.css"), "{stock_html}");
+
+        engine.set_active(ActiveThemes {
+            default: "plainer".into(),
+            admin: "stock".into(),
+        });
+        let theme_html = render(&engine);
+        std::fs::remove_dir_all(&themes_root).ok();
+        assert!(
+            theme_html.contains("/static/css/base.css?v="),
+            "{theme_html}"
+        );
+        assert!(
+            !theme_html.contains("/static/css/theme.css"),
+            "a non-stock theme does not get the stock look: {theme_html}"
+        );
     }
 }

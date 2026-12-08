@@ -50,6 +50,7 @@ struct SiteValues {
     front_page: String,
     items_per_page: String,
     registration_mode: String,
+    audit_handling: Option<String>,
     notify_admin_on_register: bool,
     update_check: bool,
     count_content_views: bool,
@@ -83,6 +84,11 @@ impl SiteValues {
                 .await
                 .as_str()
                 .to_string(),
+            audit_handling: SiteConfig::get(pool, "account_deletion_audit_handling")
+                .await
+                .ok()
+                .flatten()
+                .and_then(|v| v.as_str().map(str::to_owned)),
             notify_admin_on_register: SiteConfig::get(pool, "notify_admin_on_register")
                 .await
                 .ok()
@@ -104,6 +110,9 @@ impl SiteValues {
             front_page: text("front_page"),
             items_per_page: text("items_per_page"),
             registration_mode: text("registration_mode"),
+            audit_handling: posted
+                .get("account_deletion_audit_handling")
+                .map(str::to_owned),
             notify_admin_on_register: posted.contains("notify_admin_on_register"),
             update_check: posted.contains("update_check"),
             count_content_views: posted.contains("count_content_views"),
@@ -148,7 +157,17 @@ fn email_delivery_markup(state: &AppState, text: &AdminText) -> String {
             "smtp-host",
             "SMTP host",
             smtp.host.as_deref().map_or_else(
-                || text.html("not configured: mail is not sent", &[]),
+                || {
+                    // A mail transport plugin can carry the mail without SMTP.
+                    if state.email().is_some() {
+                        text.html(
+                            "not configured: mail goes through a mail transport plugin",
+                            &[],
+                        )
+                    } else {
+                        text.html("not configured: mail is not sent", &[])
+                    }
+                },
                 data_html,
             ),
         ),
@@ -338,6 +357,15 @@ fn site_form(
                 .title("User registration")
                 .default_value(registration)
                 .weight(2),
+        )
+        .element(
+            "account_deletion_audit_handling",
+            FormElement::radio(vec![
+                ("pseudonymize".into(), "Keep pseudonymized events for incident tracing".into()),
+                ("erase".into(), "Erase the account's plugin audit events".into()),
+            ]).title("Plugin audit records after account deletion")
+              .default_value(values.audit_handling.as_deref().unwrap_or("pseudonymize"))
+              .weight(3),
         )
         .element(
             "email_delivery",
@@ -583,6 +611,16 @@ async fn validate_site(
         }
     }
 
+    if values
+        .audit_handling
+        .as_deref()
+        .is_some_and(|v| !matches!(v, "pseudonymize" | "erase"))
+    {
+        errors.push(ValidationError::field(
+            "account_deletion_audit_handling",
+            "Choose a listed audit setting.",
+        ));
+    }
     if crate::models::RegistrationMode::parse(values.registration_mode.trim()).is_none() {
         errors.push(ValidationError::field(
             "registration_mode",
@@ -669,6 +707,18 @@ async fn site_config_submit(
     };
     if let Err(e) = mode.save(pool).await {
         tracing::error!(error = %e, "failed to save user_registration");
+        return render_server_error("Failed to save site settings.");
+    }
+
+    if let Some(mode) = &values.audit_handling
+        && let Err(error) = SiteConfig::set(
+            pool,
+            "account_deletion_audit_handling",
+            serde_json::json!(mode),
+        )
+        .await
+    {
+        tracing::error!(%error, "failed to save deletion audit setting");
         return render_server_error("Failed to save site settings.");
     }
 
@@ -816,6 +866,10 @@ pub fn router() -> Router<AppState> {
             "/admin/config/site",
             get(site_config_form).post(site_config_submit),
         )
+        .route(
+            "/admin/config/media",
+            get(media_config_form).post(media_config_submit),
+        )
         .route("/admin/config/site/test-email", post(test_email))
         .route("/admin/config/site/maintenance", post(maintenance_submit))
 }
@@ -959,4 +1013,417 @@ async fn maintenance_submit(
     };
     flash::set(&session, flash::Level::Status, notice).await;
     Redirect::to("/admin/config/site#maintenance").into_response()
+}
+
+// =============================================================================
+// Files and uploads
+// =============================================================================
+
+/// The page's address.
+const MEDIA_PATH: &str = "/admin/config/media";
+
+/// The form id of the files and uploads form.
+const MEDIA_FORM_ID: &str = "media_settings_form";
+
+/// The settings the form shows: the saved ones, or what was just submitted.
+#[derive(Debug)]
+struct MediaValues {
+    /// `strip`, `uploader_choice` or `keep`.
+    policy: String,
+    keep_location: bool,
+    /// The site wide upload limit as typed: a size, or empty for none.
+    default_limit: String,
+    /// The limit of each file type group as typed, by group.
+    type_limits: std::collections::BTreeMap<String, String>,
+    /// Every role with its limit as typed: `(id, name, text)`.
+    role_limits: Vec<(uuid::Uuid, String, String)>,
+}
+
+/// The name of the form field for a role's limit.
+fn role_limit_field(id: uuid::Uuid) -> String {
+    format!("upload_limit_role_{id}")
+}
+
+impl MediaValues {
+    async fn load(state: &AppState) -> Self {
+        let roles = crate::models::Role::list(state.db())
+            .await
+            .unwrap_or_default();
+        Self::load_with(state, roles).await
+    }
+
+    /// The values over a role list the caller already holds, so a save can
+    /// refuse to go on when the list could not be read.
+    async fn load_with(state: &AppState, roles: Vec<crate::models::Role>) -> Self {
+        let pool = state.db();
+        let policy = SiteConfig::get(pool, crate::models::site_config::FILE_METADATA_POLICY_KEY)
+            .await
+            .ok()
+            .flatten()
+            .and_then(|v| v.as_str().map(str::to_owned))
+            .filter(|p| MEDIA_POLICIES.contains(&p.as_str()))
+            .unwrap_or_else(|| "strip".to_string());
+        let keep_location = SiteConfig::get(
+            pool,
+            crate::models::site_config::FILE_METADATA_KEEP_LOCATION_KEY,
+        )
+        .await
+        .ok()
+        .flatten()
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+        let limits = SiteConfig::get(pool, crate::file::UPLOAD_LIMITS_KEY)
+            .await
+            .ok()
+            .flatten()
+            .map(|v| crate::file::UploadLimits::from_value(&v))
+            .unwrap_or_default();
+        let shown = |limit: Option<u64>| limit.map(crate::file::format_size).unwrap_or_default();
+        Self {
+            policy,
+            keep_location,
+            default_limit: shown(limits.default),
+            type_limits: crate::file::TYPE_GROUPS
+                .iter()
+                .map(|(group, _)| {
+                    (
+                        (*group).to_string(),
+                        shown(limits.types.get(*group).copied().flatten()),
+                    )
+                })
+                .collect(),
+            role_limits: roles
+                .into_iter()
+                .map(|r| {
+                    let text = shown(limits.roles.get(&r.name).copied().flatten());
+                    (r.id, r.name, text)
+                })
+                .collect(),
+        }
+    }
+
+    /// What was just submitted, over the roles these values hold.
+    fn posted(&self, posted: &PostedForm) -> Self {
+        let typed = |name: &str| posted.get(name).unwrap_or_default().trim().to_string();
+        Self {
+            policy: posted
+                .get("file_metadata_policy")
+                .unwrap_or_default()
+                .to_string(),
+            keep_location: posted.contains("file_metadata_keep_location"),
+            default_limit: typed("upload_limit_default"),
+            type_limits: crate::file::TYPE_GROUPS
+                .iter()
+                .map(|(group, _)| {
+                    (
+                        (*group).to_string(),
+                        typed(&format!("upload_limit_type_{group}")),
+                    )
+                })
+                .collect(),
+            role_limits: self
+                .role_limits
+                .iter()
+                .map(|(id, name, _)| (*id, name.clone(), typed(&role_limit_field(*id))))
+                .collect(),
+        }
+    }
+}
+
+/// The values `file_metadata_policy` may hold.
+const MEDIA_POLICIES: [&str; 3] = ["strip", "uploader_choice", "keep"];
+
+/// The files and uploads form.
+fn media_form(text: &AdminText, values: &MediaValues, ceiling: u64) -> crate::form::Form {
+    let options = vec![
+        (
+            "strip".to_string(),
+            "Always remove it: nothing is kept (recommended)".to_string(),
+        ),
+        (
+            "uploader_choice".to_string(),
+            "Let the uploader choose: until that choice exists on the upload forms, this removes it, as the first option does".to_string(),
+        ),
+        (
+            "keep".to_string(),
+            "Always keep it: the camera details, dates and other metadata stay in the stored image".to_string(),
+        ),
+    ];
+    crate::form::Form::new(MEDIA_FORM_ID)
+        .action(MEDIA_PATH)
+        .element(
+            "image_metadata",
+            FormElement::fieldset()
+                .title("Image metadata")
+                .weight(0)
+                .child(
+                    "metadata_help",
+                    FormElement::markup(format!(
+                        r#"<p class="description">{}</p>"#,
+                        text.html(
+                            "Photos carry hidden details: the GPS position they were taken at, the camera make, model and serial number, the time, a thumbnail and notes. Removing it deletes the EXIF, GPS, XMP, IPTC, comment and text data from JPEG, PNG, WebP and GIF files as they are uploaded, without changing a pixel. The color profile and the rotation of a photo are kept, and so is the looping of an animated GIF. Applies to every upload, and to files a config import brings in.",
+                            &[]
+                        )
+                    ))
+                    .weight(0),
+                )
+                .child(
+                    "file_metadata_policy",
+                    FormElement::radio(options)
+                        .title("Metadata in uploaded images")
+                        .default_value(values.policy.as_str())
+                        .weight(1),
+                )
+                .child(
+                    "file_metadata_keep_location",
+                    FormElement::checkbox()
+                        .title("Keep the location too")
+                        .description(
+                            "Only for \"always keep\". Off removes the GPS position, the IPTC city, state and country fields and the XMP packet (which often repeats the position) and keeps the rest. On stores the file exactly as uploaded, location included, and anyone who can open the file can read it.",
+                        )
+                        .default_value(values.keep_location)
+                        .weight(2),
+                ),
+        )
+        .element("upload_limits", upload_limits_fieldset(text, values, ceiling))
+        .element(
+            "effect",
+            FormElement::markup(format!(
+                r#"<p class="form__effect"><strong class="form__effect-label">{}</strong> {}</p>"#,
+                text.html("What this changes:", &[]),
+                text.html(
+                    "images uploaded from now on. Files already stored are not touched. Image styles never carry metadata, whatever is chosen here.",
+                    &[]
+                )
+            ))
+            .weight(9),
+        )
+        .element("op", FormElement::submit("Save settings").weight(10))
+}
+
+/// One typed limit: empty is no limit, otherwise a size no larger than the
+/// ceiling. The error is the message shown beside the field.
+fn parse_limit(text: &str, ceiling: u64) -> Result<Option<u64>, String> {
+    if text.trim().is_empty() {
+        return Ok(None);
+    }
+    let bytes = crate::file::parse_size(text)?;
+    if bytes > ceiling {
+        return Err(format!(
+            "At most {}, the ceiling the server was started with (UPLOAD_MAX_FILE_SIZE).",
+            crate::file::format_size(ceiling)
+        ));
+    }
+    Ok(Some(bytes))
+}
+
+/// The limits typed on the form, with an error on each field that is not a
+/// size or is above the ceiling. A field in error counts as no limit; nothing
+/// is saved while there is an error.
+fn check_upload_limits(
+    values: &MediaValues,
+    ceiling: u64,
+    errors: &mut Vec<ValidationError>,
+) -> crate::file::UploadLimits {
+    let mut check = |field: &str, text: &str| match parse_limit(text, ceiling) {
+        Ok(limit) => limit,
+        Err(message) => {
+            errors.push(ValidationError::field(field, &message));
+            None
+        }
+    };
+    let mut limits = crate::file::UploadLimits {
+        default: check("upload_limit_default", &values.default_limit),
+        ..Default::default()
+    };
+    for (group, text) in &values.type_limits {
+        let limit = check(&format!("upload_limit_type_{group}"), text);
+        limits.types.insert(group.clone(), limit);
+    }
+    for (id, name, text) in &values.role_limits {
+        let limit = check(&role_limit_field(*id), text);
+        limits.roles.insert(name.clone(), limit);
+    }
+    limits
+}
+
+/// The "Upload size limits" section: the ceiling read only, then the site
+/// wide limit, one field per type group and one per role.
+fn upload_limits_fieldset(text: &AdminText, values: &MediaValues, ceiling: u64) -> FormElement {
+    let ceiling_text = crate::file::format_size(ceiling);
+    let mut fieldset = FormElement::fieldset()
+        .title("Upload size limits")
+        .weight(5)
+        .child(
+            "upload_limits_help",
+            FormElement::markup(format!(
+                r#"<p class="description">{}</p><p class="description"><strong>{}</strong> {}</p>"#,
+                text.html(
+                    "The largest file a person can upload. The most specific rule wins: a role's limit (the largest one among a person's roles) replaces the site wide limit, then the limit of the file's type caps it, and the server's ceiling caps everything. Leave a field empty for no limit of its own. Write a size such as 25 MiB; KiB, MiB and GiB are understood.",
+                    &[]
+                ),
+                text.html("Server ceiling (read only):", &[]),
+                text.html(
+                    "{size}. Set by the environment variable {variable} when the server starts. No limit here can be higher.",
+                    &[
+                        ("size", ceiling_text.as_str()),
+                        ("variable", crate::file::UPLOAD_CEILING_VARIABLE)
+                    ]
+                ),
+            ))
+            .weight(0),
+        )
+        .child(
+            "upload_limit_default",
+            FormElement::textfield()
+                .title("Site wide limit")
+                .description("Applies to everyone whose roles have no limit of their own.")
+                .default_value(values.default_limit.clone())
+                .weight(1),
+        );
+    for (i, (group, label)) in crate::file::TYPE_GROUPS.iter().enumerate() {
+        fieldset = fieldset.child(
+            format!("upload_limit_type_{group}"),
+            FormElement::textfield()
+                .title(format!("{label}: limit by file type"))
+                .default_value(values.type_limits.get(*group).cloned().unwrap_or_default())
+                .weight(10 + i as i32),
+        );
+    }
+    for (i, (id, name, limit)) in values.role_limits.iter().enumerate() {
+        fieldset = fieldset.child(
+            role_limit_field(*id),
+            FormElement::textfield()
+                .title(format!("Role {name}: limit"))
+                .default_value(limit.clone())
+                .weight(100 + i as i32),
+        );
+    }
+    fieldset
+}
+
+async fn render_media(
+    state: &AppState,
+    session: &Session,
+    user: &crate::models::User,
+    values: &MediaValues,
+    errors: &[ValidationError],
+) -> Response {
+    let viewer = super::helpers::user_context_for(state, user).await;
+    let text = AdminText::for_page(state, &viewer, MEDIA_PATH).await;
+    let form_html = match admin_form::render(
+        state,
+        session,
+        user,
+        media_form(&text, values, state.files().upload_ceiling()),
+        errors,
+    )
+    .await
+    {
+        Ok(html) => html,
+        Err(response) => return response,
+    };
+    let mut context = tera::Context::new();
+    context.insert("media_form", &form_html);
+    context.insert("path", MEDIA_PATH);
+    render_admin_template(
+        state,
+        &crate::routes::helpers::get_user_context(session, state).await,
+        "admin/config/media.html",
+        context,
+    )
+    .await
+}
+
+/// Render the files and uploads form.
+///
+/// GET /admin/config/media
+async fn media_config_form(State(state): State<AppState>, session: Session) -> Response {
+    let user = match require_permission(&state, &session, "administer site").await {
+        Ok(user) => user,
+        Err(redirect) => return redirect,
+    };
+    let values = MediaValues::load(&state).await;
+    render_media(&state, &session, &user, &values, &[]).await
+}
+
+/// Save the files and uploads settings.
+///
+/// POST /admin/config/media
+async fn media_config_submit(
+    State(state): State<AppState>,
+    session: Session,
+    Form(pairs): Form<Vec<(String, String)>>,
+) -> Response {
+    let posted = PostedForm(pairs);
+    let user = match require_permission(&state, &session, "administer site").await {
+        Ok(user) => user,
+        Err(redirect) => return redirect,
+    };
+    let ceiling = state.files().upload_ceiling();
+    // The role fields are chosen from the roles read here; saving with a list
+    // that failed to load would replace every stored role limit with none.
+    let roles = match crate::models::Role::list(state.db()).await {
+        Ok(roles) => roles,
+        Err(error) => {
+            tracing::error!(%error, "failed to read the roles for the upload limits");
+            return render_server_error("Failed to save file settings.");
+        }
+    };
+    let values = MediaValues::load_with(&state, roles).await.posted(&posted);
+    let mut errors = Vec::new();
+    if !MEDIA_POLICIES.contains(&values.policy.as_str()) {
+        errors.push(ValidationError::field(
+            "file_metadata_policy",
+            "Choose what happens to the metadata of uploaded images.",
+        ));
+    }
+    let limits = check_upload_limits(&values, ceiling, &mut errors);
+    let form_state =
+        match admin_form::check(&state, &session, &user, &posted, MEDIA_FORM_ID, errors).await {
+            Ok(form_state) => form_state,
+            Err(Ok(errors)) => {
+                return render_media(&state, &session, &user, &values, &errors).await;
+            }
+            Err(Err(response)) => return response,
+        };
+
+    let pool = state.db();
+    // Two keys cannot be written in one statement, so the order keeps every
+    // state in between at most as permissive as the old or the new pair: the
+    // location is switched off before the policy can turn to keep, and
+    // switched on only after the policy has left it.
+    use crate::models::site_config::{FILE_METADATA_KEEP_LOCATION_KEY, FILE_METADATA_POLICY_KEY};
+    let policy = (FILE_METADATA_POLICY_KEY, serde_json::json!(values.policy));
+    let location = (
+        FILE_METADATA_KEEP_LOCATION_KEY,
+        serde_json::json!(values.keep_location),
+    );
+    let writes = if values.keep_location {
+        [policy, location]
+    } else {
+        [location, policy]
+    };
+    for (key, value) in writes {
+        if let Err(error) = SiteConfig::set(pool, key, value).await {
+            tracing::error!(%error, key, "failed to save a file setting");
+            return render_server_error("Failed to save file settings.");
+        }
+    }
+    if let Err(error) =
+        SiteConfig::set(pool, crate::file::UPLOAD_LIMITS_KEY, limits.to_value()).await
+    {
+        tracing::error!(%error, "failed to save the upload limits");
+        return render_server_error("Failed to save file settings.");
+    }
+
+    admin_form::submitted(&state, &user, &form_state, &posted).await;
+    flash::set(
+        &session,
+        flash::Level::Status,
+        "Settings saved successfully.",
+    )
+    .await;
+    tracing::info!("File settings updated");
+    Redirect::to(MEDIA_PATH).into_response()
 }

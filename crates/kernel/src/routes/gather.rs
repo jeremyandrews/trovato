@@ -27,19 +27,28 @@ use uuid::Uuid;
 use super::helpers::{html_escape as escape_html, require_permission_json};
 use crate::error::AppError;
 
-/// Determine the language for `QueryContext` from a resolved language extension.
+/// The language a gather runs in for a page in `language`: `Some` when the
+/// translation overlay applies, `None` when it does not.
 ///
-/// Returns `Some(lang)` when the active language differs from the site default,
-/// signalling that translation overlay should be applied.
-fn language_for_context(lang: &ResolvedLanguage, default: &str) -> Option<String> {
-    query_language(&lang.0, default)
+/// The overlay reads `item_translation`, which belongs to the content
+/// translation plugin, so it applies only where that plugin is on, and only
+/// in a language other than the site default. A site with two languages and
+/// no content translation used to JOIN the missing table on every gather page
+/// outside the default language and answer 500 (B371).
+pub fn query_language(state: &AppState, language: &str) -> Option<String> {
+    overlay_language(
+        language,
+        &state.default_language(),
+        state.is_plugin_enabled(TRANSLATION_PLUGIN),
+    )
 }
 
-/// The language a gather runs in for a page in `language`: `Some` when it
-/// differs from the site default, so the translation overlay applies, and
-/// `None` for the default language, which needs none.
-pub fn query_language(language: &str, default: &str) -> Option<String> {
-    (language != default).then(|| language.to_string())
+/// The plugin that owns `item_translation`.
+const TRANSLATION_PLUGIN: &str = "trovato_content_translation";
+
+/// [`query_language`] without the state it reads.
+fn overlay_language(language: &str, default: &str, translation_enabled: bool) -> Option<String> {
+    (translation_enabled && language != default).then(|| language.to_string())
 }
 
 /// Create the gather router.
@@ -145,6 +154,12 @@ pub struct ExecuteParams {
     /// and its templates read it as `term`. Never from the request.
     #[serde(skip)]
     term: Option<serde_json::Value>,
+    /// The arguments of the gather route the page was reached by: its path
+    /// segments by name, and the gather arguments they map to. Put in the
+    /// page context as `route_args`, for a gather tile set to take them
+    /// (`TileRenderContext::route_args`). Never from the request.
+    #[serde(skip)]
+    route_args: Option<HashMap<String, String>>,
 }
 
 impl ExecuteParams {
@@ -160,7 +175,15 @@ impl ExecuteParams {
             feeds: Vec::new(),
             link_base: None,
             term: None,
+            route_args: None,
         }
+    }
+
+    /// The page was reached by a gather route with these arguments (see
+    /// `route_args`).
+    pub fn with_route_args(mut self, args: HashMap<String, String>) -> Self {
+        self.route_args = Some(args);
+        self
     }
 
     /// The page is about this term: titled by its label (see `term`).
@@ -373,13 +396,17 @@ async fn execute_query(
     Query(params): Query<ExecuteParams>,
 ) -> Result<Response, AppError> {
     let viewer = crate::routes::item::get_user_context(&session, &state).await;
-    if let Some(query) = state.gather().get_query(&query_id)
-        && let Err(denied) = authorize_gather(&viewer, &query)
-    {
+    // An unknown gather, or one not served on this host (a network wide one
+    // on a blog host), is a 404, as `GET /query/{id}` answers.
+    let query = state
+        .gather()
+        .get_query(&query_id)
+        .ok_or_else(|| AppError::not_found_id("query", &query_id))?;
+    if let Err(denied) = authorize_gather(&viewer, &query) {
         return Ok(gather_denied_json(&denied));
     }
     let user_id = viewer.authenticated.then_some(viewer.id);
-    let language = language_for_context(&resolved_lang, &state.default_language());
+    let language = query_language(&state, &resolved_lang.0);
     let context = QueryContext {
         current_user_id: user_id,
         viewer: Some(viewer),
@@ -428,7 +455,7 @@ async fn execute_adhoc_query(
 
     let viewer = crate::routes::item::get_user_context(&session, &state).await;
     let user_id = viewer.authenticated.then_some(viewer.id);
-    let language = language_for_context(&resolved_lang, &state.default_language());
+    let language = query_language(&state, &resolved_lang.0);
     let context = QueryContext {
         current_user_id: user_id,
         viewer: Some(viewer),
@@ -495,7 +522,7 @@ async fn render_query_html(
         params = params.with_link_base(requested_path.clone());
     }
     let base_path = canonical.unwrap_or_else(|| format!("/gather/{query_id}"));
-    let language = language_for_context(&resolved_lang, &state.default_language());
+    let language = query_language(&state, &resolved_lang.0);
     match execute_and_render(
         &state,
         &session,
@@ -702,6 +729,40 @@ pub async fn execute_and_render(
         None => String::new(),
     };
 
+    // A list of items is a list of posts: each row drawn through a lens, as
+    // the theme's `post_list` asks ([`crate::display::post_list`]), with one
+    // batched load for the whole page. The rows already went through the
+    // field access filter in the gather service. A list holding any row that
+    // is not an item keeps the row template.
+    let language = query_context
+        .language
+        .clone()
+        .unwrap_or_else(|| state.default_language());
+    let post_list = match (
+        gather_query.definition.base_table.as_str(),
+        &gather_query.display.format,
+        query_context.viewer.as_ref(),
+    ) {
+        ("item", crate::gather::types::DisplayFormat::List, Some(viewer))
+            if !result.items.is_empty() =>
+        {
+            let item_type = gather_query.definition.item_type.as_deref();
+            let rows: Option<Vec<crate::display::listing::Row>> = result
+                .items
+                .iter()
+                .map(|row| crate::display::listing::Row::from_gather(row, item_type))
+                .collect();
+            match rows {
+                Some(rows) => Some(
+                    crate::display::post_list::render(state, viewer, rows, &language, &stage_ids)
+                        .await,
+                ),
+                None => None,
+            }
+        }
+        _ => None,
+    };
+
     // Render gather content (either via theme template or fallback HTML)
     let term = params.term.as_ref();
     let content_html = render_gather_with_theme(
@@ -713,6 +774,7 @@ pub async fn execute_and_render(
         &preload,
         &filter_form,
         term,
+        post_list.as_ref().map(|p| p.html.as_str()),
     )
     .unwrap_or_else(|| {
         render_gather_content_html(
@@ -749,6 +811,10 @@ pub async fn execute_and_render(
     if let Some(term) = term {
         context.insert("term", term);
     }
+    // For a gather tile set to take the page's route arguments.
+    if let Some(route_args) = &params.route_args {
+        context.insert("route_args", route_args);
+    }
     if let Some(ref lang) = query_context.language {
         context.insert("active_language", lang);
         context.insert(
@@ -757,18 +823,38 @@ pub async fn execute_and_render(
         );
     }
     super::helpers::inject_site_context(state, session, &mut context, base_path).await;
+    if let Some(post_list) = &post_list {
+        context.insert("display_behaviours", &post_list.scripts);
+    }
     if !params.feeds.is_empty() {
         let mut feeds = params.feeds.clone();
-        feeds.extend(state.feed_links().iter().cloned());
+        feeds.extend(state.feeds().links.iter().cloned());
         context.insert("feeds", &feeds);
     }
 
-    // Build breadcrumbs: Home > the page's title
-    let breadcrumbs = vec![
-        serde_json::json!({"path": "/", "title": "Home"}),
-        serde_json::json!({"path": null, "title": page_title}),
-    ];
-    context.insert("breadcrumbs", &breadcrumbs);
+    // The breadcrumb trail, walked from the address the page was asked at
+    // (its language prefix stripped, percent-decoded as aliases are stored);
+    // none on the front page.
+    let own_path = match requested_path {
+        Some(requested) => super::helpers::page_path(state, requested),
+        None => base_path.to_string(),
+    };
+    let anonymous = crate::tap::UserContext::anonymous();
+    let breadcrumbs = super::helpers::breadcrumb_trail(
+        state,
+        query_context.viewer.as_ref().unwrap_or(&anonymous),
+        &own_path,
+        &page_title,
+        &stage_ids,
+        query_context
+            .language
+            .as_deref()
+            .unwrap_or(&state.default_language()),
+    )
+    .await;
+    if !breadcrumbs.is_empty() {
+        context.insert("breadcrumbs", &breadcrumbs);
+    }
 
     let page_html = state
         .theme()
@@ -817,6 +903,9 @@ fn gather_columns(query: &GatherQuery, rows: &[serde_json::Value]) -> Vec<serde_
         .unwrap_or_default()
 }
 
+// The rendered parts of the page, each its own argument, as the page
+// template takes them.
+#[allow(clippy::too_many_arguments)]
 fn render_gather_with_theme(
     state: &AppState,
     query: &GatherQuery,
@@ -826,6 +915,7 @@ fn render_gather_with_theme(
     preload: &WidgetPreloadData,
     filter_form: &str,
     term: Option<&serde_json::Value>,
+    post_list: Option<&str>,
 ) -> Option<String> {
     // Try to find a template for this query
     let suggestions = [
@@ -841,6 +931,11 @@ fn render_gather_with_theme(
     let mut context = tera::Context::new();
     context.insert("query", query);
     context.insert("rows", &result.items);
+    // The rows drawn through their lens, when they are items
+    // (`execute_and_render`).
+    if let Some(post_list) = post_list {
+        context.insert("post_list", post_list);
+    }
     if let Some(term) = term {
         context.insert("term", term);
     }
@@ -894,6 +989,11 @@ struct WidgetPreloadData {
     category_options: HashMap<String, Vec<TagWithDepth>>,
     /// Distinct values for `DynamicOptions` widgets, keyed by source field path.
     dynamic_options: HashMap<String, Vec<String>>,
+    /// A `List` field's allowed values (key, label), keyed by the filter's
+    /// field path (`fields.<name>`), for a `Text` (the default) widget on a
+    /// `List` field of the query's `item_type`: no new `ExposedWidget`
+    /// variant, the field's own type decides the control.
+    list_options: HashMap<String, Vec<(String, String)>>,
 }
 
 /// Pre-fetch all widget data required by the exposed filters of `query`.
@@ -914,9 +1014,34 @@ async fn preload_widget_data(
     let all_exposed = &query.definition.filters;
     let mut category_options: HashMap<String, Vec<TagWithDepth>> = HashMap::new();
     let mut dynamic_options: HashMap<String, Vec<String>> = HashMap::new();
+    let mut list_options: HashMap<String, Vec<(String, String)>> = HashMap::new();
+    // The type's definition, read once for every exposed field filter and
+    // only when there is one.
+    let content_type = query
+        .definition
+        .filters
+        .iter()
+        .any(|f| f.exposed && f.field.starts_with("fields."))
+        .then(|| state.content_types().get(item_type))
+        .flatten();
 
     for filter in query.definition.filters.iter().filter(|f| f.exposed) {
         match &filter.widget {
+            ExposedWidget::Text => {
+                if let Some(field_name) = filter.field.strip_prefix("fields.")
+                    && let Some(content_type) = content_type.as_ref()
+                    && let Some(def) = content_type
+                        .fields
+                        .iter()
+                        .find(|f| f.field_name == field_name)
+                    && matches!(def.field_type, trovato_sdk::types::FieldType::List)
+                {
+                    list_options.insert(
+                        filter.field.clone(),
+                        crate::content::field_value::list_options(&def.settings),
+                    );
+                }
+            }
             ExposedWidget::CategorySelect { category } => {
                 if !category_options.contains_key(category) {
                     // No options from a vocabulary the viewer may not read
@@ -1004,13 +1129,14 @@ async fn preload_widget_data(
                     dynamic_options.insert(source_field.clone(), values);
                 }
             }
-            ExposedWidget::Text | ExposedWidget::Boolean => {}
+            ExposedWidget::Boolean => {}
         }
     }
 
     WidgetPreloadData {
         category_options,
         dynamic_options,
+        list_options,
     }
 }
 
@@ -1197,11 +1323,22 @@ fn collect_exposed_filters(
                         "is_autocomplete": is_autocomplete,
                     })
                 }
-                ExposedWidget::Text => serde_json::json!({
-                    "field": f.field,
-                    "label": label,
-                    "widget_type": "text",
-                }),
+                ExposedWidget::Text => match preload.list_options.get(&f.field) {
+                    Some(options) => serde_json::json!({
+                        "field": f.field,
+                        "label": label,
+                        "widget_type": "list_select",
+                        "options": options
+                            .iter()
+                            .map(|(key, label)| serde_json::json!({ "value": key, "label": label }))
+                            .collect::<Vec<_>>(),
+                    }),
+                    None => serde_json::json!({
+                        "field": f.field,
+                        "label": label,
+                        "widget_type": "text",
+                    }),
+                },
             }
         })
         .collect()
@@ -1223,9 +1360,10 @@ const EXPOSED_FILTER_SUBMIT: &str = "op";
 /// A boolean filter is a select of Yes and No; a category select lists the
 /// category's terms indented by depth; dynamic options are a select up to
 /// their threshold and, above it, a text field the browser completes from a
-/// datalist of the values; a text filter is a text field. Each field is
-/// named for its filter, so the query string the form sends is the one the
-/// gather reads.
+/// datalist of the values; a text filter on a `List` field is a select of its
+/// allowed values (labels shown, keys submitted, B302); any other text filter
+/// is a text field. Each field is named for its filter, so the query string
+/// the form sends is the one the gather reads.
 fn exposed_filter_form(
     query: &GatherQuery,
     filter_values: &HashMap<String, String>,
@@ -1303,7 +1441,20 @@ fn exposed_filter_form(
                         .placeholder("Any")
                 }
             }
-            ExposedWidget::Text => FormElement::textfield(),
+            // A List field left at the default Text widget: a select of its
+            // allowed values (labels shown, keys submitted) rather than a
+            // free text box, the same accommodation `CategorySelect` and
+            // `DynamicOptions` get above (B302).
+            ExposedWidget::Text => match preload.list_options.get(&filter.field) {
+                Some(options) => FormElement::select(
+                    options
+                        .iter()
+                        .map(|(key, label)| (key.clone(), label.clone()))
+                        .collect(),
+                )
+                .placeholder("Any"),
+                None => FormElement::textfield(),
+            },
         };
         form = form.element(
             filter.field.clone(),
@@ -1523,19 +1674,22 @@ mod pager_tests {
 
 #[cfg(test)]
 mod language_context_tests {
-    use super::language_for_context;
-    use crate::middleware::language::ResolvedLanguage;
+    use super::overlay_language;
 
     #[test]
-    fn none_when_resolved_matches_default() {
-        let lang = ResolvedLanguage("en".to_string());
-        assert_eq!(language_for_context(&lang, "en"), None);
+    fn none_in_the_default_language() {
+        assert_eq!(overlay_language("en", "en", true), None);
     }
 
     #[test]
-    fn some_when_resolved_differs_from_default() {
-        let lang = ResolvedLanguage("fr".to_string());
-        assert_eq!(language_for_context(&lang, "en"), Some("fr".to_string()));
+    fn some_in_another_language_with_translation_on() {
+        assert_eq!(overlay_language("fr", "en", true), Some("fr".to_string()));
+    }
+
+    /// Without the plugin there is no `item_translation` to read.
+    #[test]
+    fn none_in_another_language_with_translation_off() {
+        assert_eq!(overlay_language("fr", "en", false), None);
     }
 }
 
@@ -1575,6 +1729,7 @@ mod widget_tests {
 
     fn make_filter(field: &str, widget: ExposedWidget, label: &str) -> QueryFilter {
         QueryFilter {
+            table_alias: None,
             field: field.to_string(),
             operator: FilterOperator::Equals,
             value: FilterValue::Null(()),
@@ -1604,6 +1759,7 @@ mod widget_tests {
         WidgetPreloadData {
             category_options: HashMap::new(),
             dynamic_options: HashMap::new(),
+            list_options: HashMap::new(),
         }
     }
 

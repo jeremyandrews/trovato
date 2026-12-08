@@ -24,7 +24,19 @@ pub use profile::{RequestProfile, RequestProfileSnapshot};
 pub const TARGET: &str = "gander";
 
 /// The log filter when `RUST_LOG` is not set.
-pub const DEFAULT_LOG_FILTER: &str = "info,tower_http=debug,sqlx=warn";
+pub const DEFAULT_LOG_FILTER: &str = "info,sqlx=warn";
+
+/// The log filter the server runs with, given the value of `RUST_LOG`.
+///
+/// A `RUST_LOG` that parses wins in full; with none, or one that does not
+/// parse, the filter is [`DEFAULT_LOG_FILTER`], as `main` always chose.
+/// `RUST_LOG=info,tower_http=debug,sqlx=warn` logs every request at DEBUG,
+/// which the default does not.
+pub fn log_filter(rust_log: Option<&str>) -> tracing_subscriber::EnvFilter {
+    rust_log
+        .and_then(|value| tracing_subscriber::EnvFilter::builder().parse(value).ok())
+        .unwrap_or_else(|| tracing_subscriber::EnvFilter::new(DEFAULT_LOG_FILTER))
+}
 
 /// The server's `tracing` subscriber: the `fmt` log under `filter`, the query
 /// listener, the site log (`log`, at `INFO` and above), and, when `export`
@@ -153,9 +165,10 @@ pub fn method_label(method: &axum::http::Method) -> &'static str {
 /// The span `TraceLayer` makes for each request: the method and the matched
 /// route template, never the URI.
 ///
-/// `TraceLayer::new_for_http()` records `uri=` with its query string, and the
-/// default `RUST_LOG` prints that span on every log line inside a request, so
-/// a search term, a reset token or an email in a URL reached the log.
+/// `TraceLayer::new_for_http()` records `uri=` with its query string, and
+/// `RUST_LOG=tower_http=debug` (the default before B428) prints that span on
+/// every log line inside a request, so a search term, a reset token or an
+/// email in a URL reached the log.
 pub fn http_trace_span<B>(request: &axum::http::Request<B>) -> tracing::Span {
     let route = request
         .extensions()
@@ -164,7 +177,7 @@ pub fn http_trace_span<B>(request: &axum::http::Request<B>) -> tracing::Span {
             m.as_str()
         });
     // The target `tower_http` uses for its own span, so `RUST_LOG=tower_http=debug`
-    // (the default) keeps showing it exactly where it did.
+    // keeps showing it exactly where it did.
     tracing::debug_span!(
         target: "tower_http::trace::make_span",
         "request",
@@ -216,6 +229,70 @@ pub fn server_address(url: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tracing::level_filters::LevelFilter;
+    use tracing_subscriber::layer::Layer;
+
+    /// The most verbose level `filter` can enable anywhere.
+    fn most_verbose(filter: &tracing_subscriber::EnvFilter) -> Option<LevelFilter> {
+        <tracing_subscriber::EnvFilter as Layer<tracing_subscriber::Registry>>::max_level_hint(
+            filter,
+        )
+    }
+
+    #[test]
+    fn with_no_rust_log_the_filter_is_the_default_and_logs_nothing_at_debug() {
+        let filter = log_filter(None);
+        assert_eq!(filter.to_string(), default_filter_text());
+        assert_eq!(most_verbose(&filter), Some(LevelFilter::INFO));
+    }
+
+    #[test]
+    fn rust_log_wins_in_full() {
+        let filter = log_filter(Some("info,tower_http=debug,sqlx=warn"));
+        assert_eq!(most_verbose(&filter), Some(LevelFilter::DEBUG));
+        assert!(filter.to_string().contains("tower_http=debug"), "{filter}");
+        // Quieter than the default wins too.
+        assert_eq!(
+            most_verbose(&log_filter(Some("error"))),
+            Some(LevelFilter::ERROR)
+        );
+    }
+
+    #[test]
+    fn a_rust_log_that_does_not_parse_falls_back_to_the_default() {
+        assert_eq!(
+            log_filter(Some("info,tower_http=nonsense[")).to_string(),
+            default_filter_text()
+        );
+    }
+
+    /// Whether `filter` lets through an INFO event on the target sqlx gives a
+    /// PostgreSQL `NOTICE`, which is how a migration's `RAISE NOTICE` reaches
+    /// the log.
+    fn notice_enabled(filter: tracing_subscriber::EnvFilter) -> bool {
+        use tracing_subscriber::layer::SubscriberExt;
+        let subscriber = tracing_subscriber::registry().with(filter);
+        tracing::subscriber::with_default(
+            subscriber,
+            || tracing::event_enabled!(target: "sqlx::postgres::notice", tracing::Level::INFO),
+        )
+    }
+
+    #[test]
+    fn the_default_filter_hides_migration_notices_and_the_upgrade_override_shows_them() {
+        // UPGRADING.md tells an operator to run the stage copy conversion
+        // with this RUST_LOG, because its report is a `RAISE NOTICE`, which
+        // the default `sqlx=warn` drops.
+        assert!(!notice_enabled(log_filter(None)));
+        assert!(notice_enabled(log_filter(Some(
+            "info,sqlx=warn,sqlx::postgres::notice=info"
+        ))));
+    }
+
+    /// The default filter, as text.
+    fn default_filter_text() -> String {
+        tracing_subscriber::EnvFilter::new(DEFAULT_LOG_FILTER).to_string()
+    }
 
     #[test]
     fn a_cache_bin_is_the_name_segment_only() {

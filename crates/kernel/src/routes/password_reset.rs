@@ -69,14 +69,15 @@ fn build_request_form() -> crate::form::Form {
 }
 
 /// The set-password form (step 2), `user_password_reset`, posting to the
-/// link's own address.
-fn build_set_form(token: &str) -> crate::form::Form {
+/// link's own address. `min_length` is the site's minimum, as the fields'
+/// `minlength`.
+fn build_set_form(token: &str, min_length: &str) -> crate::form::Form {
     use crate::form::{Form, FormElement};
     let password = |title: &str, weight: i32| {
         FormElement::password()
             .title(title)
             .required()
-            .attribute("minlength", "12")
+            .attribute("minlength", min_length)
             .attribute("autocomplete", "new-password")
             .weight(weight)
     };
@@ -284,7 +285,12 @@ async fn queue_reset_mail(state: &AppState, client_id: String, email: String) {
         return;
     }
 
-    tokio::spawn(send_reset_mail(state.clone(), email, client_id));
+    // The mail renders in the request's blog's theme: a spawned task does
+    // not inherit the request's render scope.
+    tokio::spawn(crate::theme::in_render_scope(
+        crate::theme::current_blog_scope(),
+        send_reset_mail(state.clone(), email, client_id),
+    ));
 }
 
 /// Look `email` up and, if it belongs to an account, queue the reset mail with
@@ -381,8 +387,16 @@ async fn render_set_page(
     let mut context = tera::Context::new();
     let status = if valid {
         let viewer = super::helpers::get_user_context(session, state).await;
-        match super::admin_form::render_as(state, session, &viewer, build_set_form(token), errors)
-            .await
+        let min_length = super::helpers::password_minlength(state).await;
+        context.insert("password_min_length", &min_length);
+        match super::admin_form::render_as(
+            state,
+            session,
+            &viewer,
+            build_set_form(token, &min_length),
+            errors,
+        )
+        .await
         {
             Ok(html) => context.insert("reset_form", &html),
             Err(refusal) => return refusal,
@@ -446,8 +460,8 @@ async fn set_password(
             Ok(input) => input,
             Err(rejection) => return rejection.into_response(),
         };
-        if let Err(msg) = validate_password(&input.password) {
-            return AppError::bad_request(msg.to_string()).into_response();
+        if let Err(msg) = validate_password(&state, &input.password).await {
+            return AppError::bad_request(msg).into_response();
         }
         return match reset_password(&state, &token, &input.password).await {
             Ok(true) => Json(JsonSuccess {
@@ -470,7 +484,7 @@ async fn set_password(
     let mut errors = Vec::new();
     if password != posted.get("confirm_password").unwrap_or_default() {
         errors.push(ValidationError::form("Passwords do not match."));
-    } else if let Err(msg) = validate_password(password) {
+    } else if let Err(msg) = validate_password(&state, password).await {
         errors.push(ValidationError::form(msg));
     }
     let viewer = super::helpers::get_user_context(&session, &state).await;
@@ -556,15 +570,21 @@ async fn reset_password(state: &AppState, token: &str, password: &str) -> Result
     Ok(true)
 }
 
+/// The routes this module serves under `/user` (`super::account`).
+pub(crate) const ACCOUNT_ROUTES: &[super::account::AccountRoute] = &[
+    super::account::AccountRoute {
+        path: "/user/password-reset",
+        param: super::account::Param::Any,
+        methods: || get(request_form).post(request_reset),
+    },
+    super::account::AccountRoute {
+        path: "/user/password-reset/{token}",
+        param: super::account::Param::Any,
+        methods: || get(validate_token).post(set_password),
+    },
+];
+
 /// Create the password reset router.
 pub fn router() -> Router<AppState> {
-    Router::new()
-        .route(
-            "/user/password-reset",
-            get(request_form).post(request_reset),
-        )
-        .route(
-            "/user/password-reset/{token}",
-            get(validate_token).post(set_password),
-        )
+    super::account::serve(Router::new(), ACCOUNT_ROUTES)
 }

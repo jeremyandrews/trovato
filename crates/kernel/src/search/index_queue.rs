@@ -123,6 +123,38 @@ pub async fn enqueue<'e, E: PgExecutor<'e>>(
     }
 }
 
+/// The items whose visibility a change to group type `group_type` can
+/// change (B298b): its group items and every item in one of its groups,
+/// among those the index holds or may hold (published on Live, or with a
+/// page in the ledger). A type made private, or a role mapping that stops
+/// granting outsiders `view content`, queues them, so the next drain takes
+/// them out of the anonymous index as any other write to them would.
+///
+/// For a blog's own type (`owner`), only that blog's items: a group of a
+/// type of the same name on another blog is another type.
+pub async fn group_type_items<'e, E: PgExecutor<'e>>(
+    executor: E,
+    group_type: &str,
+    owner: Option<Uuid>,
+) -> Result<Vec<Uuid>> {
+    sqlx::query_scalar(
+        "SELECT i.id FROM item i \
+         WHERE (i.type = $1 \
+                OR EXISTS (SELECT 1 FROM group_relationship gc JOIN item g ON g.id = gc.group_id \
+                           WHERE gc.kind = 'content' AND gc.target_type = 'item' \
+                             AND gc.target_id = i.id AND g.type = $1)) \
+           AND ($3::uuid IS NULL OR i.tenant_id = $3) \
+           AND ((i.status = 1 AND i.stage_id = $2) \
+                OR EXISTS (SELECT 1 FROM search_page p WHERE p.item_id = i.id))",
+    )
+    .bind(group_type)
+    .bind(LIVE_STAGE_ID)
+    .bind(owner)
+    .fetch_all(executor)
+    .await
+    .context("find a group type's items for the search index")
+}
+
 /// Queue every item of `item_type` that the index holds or may hold: those
 /// published on the live stage, and those with a page in the ledger. For a
 /// change to the type's search switches or field weights, which can change
@@ -159,39 +191,30 @@ pub async fn pending<'e, E: PgExecutor<'e>>(executor: E) -> Result<i64> {
         .context("count the search index queue")
 }
 
-/// Queue everything publishing workspace `stage_id` to Live changes in the
-/// static index, inside the publish's own transaction (so the queue rows
-/// commit with the move): every item on the stage, every item the publish
-/// deletes, and every item whose URL alias moves or is deleted with it.
-/// Call before the items and aliases leave the stage.
+/// Queue what a workspace publish changes in the static index, inside the
+/// publish's own transaction (so the queue rows commit with the moves):
+/// `upserts` are the items the plan moves and those whose URL alias it moves
+/// or deletes, `deletes` the items it deletes (`stage::execute` derives both
+/// from the plan's steps). An item in both is queued as a delete. Call before
+/// the items and aliases leave the stage.
 ///
 /// It also sets the transaction's `trovato.search_index_reason` to
 /// `stage_publish`, so the rows the item, comment and alias triggers queue as
 /// the publish moves them carry that reason too.
-pub async fn enqueue_stage_publish(conn: &mut sqlx::PgConnection, stage_id: Uuid) -> Result<u64> {
+pub async fn enqueue_stage_publish(
+    conn: &mut sqlx::PgConnection,
+    upserts: &[Uuid],
+    deletes: &[Uuid],
+) -> Result<u64> {
     sqlx::query("SELECT set_config('trovato.search_index_reason', 'stage_publish', true)")
         .execute(&mut *conn)
         .await
         .context("name the workspace publish's search index reason")?;
     let result = sqlx::query(
         r#"
-        WITH deleted AS (
-            SELECT entity_id::uuid AS id FROM stage_deletion
-            WHERE stage_id = $1 AND entity_type = 'item'
-        ),
-        aliased AS (
-            SELECT substring(a.source FROM 7)::uuid AS id FROM url_alias a
-            -- A whole UUID: a looser pattern would let a malformed source
-            -- reach the cast, and its error would abort the publish.
-            WHERE a.source ~ '^/item/[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
-              AND (a.stage_id = $1 OR a.id IN (
-                  SELECT entity_id::uuid FROM stage_deletion
-                  WHERE stage_id = $1 AND entity_type = 'url_alias'))
-        ),
-        touched AS (
-            SELECT id, 1::smallint AS op FROM item WHERE stage_id = $1
-            UNION SELECT id, 1::smallint FROM aliased
-            UNION SELECT id, 2::smallint FROM deleted
+        WITH touched AS (
+            SELECT id, 1::smallint AS op FROM unnest($1::uuid[]) AS id
+            UNION SELECT id, 2::smallint FROM unnest($2::uuid[]) AS id
         )
         INSERT INTO search_index_queue (item_id, language, op, reason)
         SELECT DISTINCT ON (t.id) t.id, i.language, t.op, 'stage_publish'
@@ -202,7 +225,8 @@ pub async fn enqueue_stage_publish(conn: &mut sqlx::PgConnection, stage_id: Uuid
             seq = EXCLUDED.seq, enqueued_at = EXCLUDED.enqueued_at
         "#,
     )
-    .bind(stage_id)
+    .bind(upserts)
+    .bind(deletes)
     .execute(conn)
     .await
     .context("queue a workspace publish for the search index")?;

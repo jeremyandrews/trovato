@@ -1,0 +1,17 @@
+name = "test_mail_slot_faulty"
+description = "B315 fixture: a mail transport that traps, hangs or answers nonsense, by subject"
+version = "0.107.0"
+api_version = "0.107"
+default_enabled = false
+dependencies = []
+
+[taps]
+implements = ["tap_slot_mail_transport"]
+weight = 0
+
+[slots]
+provides = ["mail.transport"]
+
+# `logging` is referenced by the #[plugin_tap] macro's error paths.
+[capabilities]
+host_interfaces = ["logging"]

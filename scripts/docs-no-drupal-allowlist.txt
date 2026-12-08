@@ -1,0 +1,27 @@
+# Lines that may name Drupal, checked by scripts/docs-no-drupal-check.sh
+# (B355d). Only a line naming Drupal as a source system a tool reads (the
+# migrator, an import format) belongs here. One per line, the whole line:
+#
+#   <path> | <the whole line, exactly> | <why it stays>
+#
+docs/design/Design-Project-Meta.md | ## 17. Migration Strategy from Existing Drupal 6 | section on importing a Drupal 6 site, a source system the importer reads
+docs/design/Design-Project-Meta.md | Map Drupal 6's `term_item` table to JSONB field references. Vocabulary and term tables map almost directly. | section on importing a Drupal 6 site, a source system the importer reads
+docs/design/import.md | migrated from Drupal 6 maps `node.comment`: `0` (disabled) to `hidden`, `1` | import format: names the Drupal source the importer reads
+docs/design/import.md | already has. Older sites (Drupal 4 and 5) stored comments with a subject and | import format: names the Drupal source the importer reads
+docs/design/import.md | A hash from another system (Drupal's `$S$`, bcrypt, MD5) is not accepted and | import format: names the Drupal source the importer reads
+docs/cli-reference.md | ## `trovato drupal extract` | the migrator names the site it reads
+docs/cli-reference.md | trovato drupal extract --source <postgres url> --out <dir> [--site-key <key>] | the migrator names the site it reads
+docs/cli-reference.md | Reads a Drupal 10 or 11 site's content types, fields, vocabularies, roles and | the migrator names the site it reads
+docs/cli-reference.md | [`docs/design/drupal-migrator.md`](design/drupal-migrator.md). | the migrator names the site it reads
+docs/design/drupal-migrator.md | # The Drupal migrator | the migrator names the site it reads
+docs/design/drupal-migrator.md | `trovato drupal extract` reads the database of a Drupal 10 or 11 site, read | the migrator names the site it reads
+docs/design/drupal-migrator.md | trovato drupal extract --source <postgres url> --out <dir> [--site-key <key>] | the migrator names the site it reads
+docs/design/drupal-migrator.md | The shapes below were read from Drupal 10.3.14 (`2c5ca7aca6286a0cb14d26c046490f6db19c591a`), | the migrator names the site it reads
+docs/design/drupal-migrator.md | paths relative to `core/`. Drupal 11 keeps them. | the migrator names the site it reads
+docs/design/drupal-migrator.md | ## Where Drupal keeps config | the migrator names the site it reads
+docs/design/drupal-migrator.md | Each line below is the thing, what Drupal stores, and the file and lines cited. | the migrator names the site it reads
+docs/design/drupal-migrator.md | - The table: `config(collection, name, data)`, primary key `(collection, name)`, `data` a blob. Cite: `lib/Drupal/Core/Config/DatabaseStorage.php:198-226` | the migrator names the site it reads
+docs/design/drupal-migrator.md | - The encoding: `serialize($data)`, PHP's own format. Cite: `lib/Drupal/Core/Config/DatabaseStorage.php:264-266` | the migrator names the site it reads
+docs/design/drupal-migrator.md | machine name Drupal already has. Roles need a UUID, and so will every | the migrator names the site it reads
+docs/design/drupal-migrator.md | entity of the later parts: `uuid_v5(namespace, "<entity type>:<drupal id>")`, | the migrator names the site it reads
+docs/design/drupal-migrator.md | `crates/kernel/src/drupal/`, a module and not a crate: it is one command over | the migrator names the site it reads

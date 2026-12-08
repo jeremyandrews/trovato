@@ -49,7 +49,7 @@ use super::{
     ConfigEntity, ConfigItem, ConfigStorage, RUNTIME_STATE_KEYS, SECRET_VARIABLE_COLUMN,
     SECRET_VARIABLE_KEYS, SearchFieldConfig, entity_types,
 };
-use crate::file::{FileService, MAX_FILE_SIZE};
+use crate::file::{DEFAULT_UPLOAD_MAX_FILE_SIZE, FileService, format_size};
 use crate::gather::types::GatherQuery;
 use crate::models::tile::Tile;
 use crate::models::{Category, ItemType, Language, MenuLink, Role, Stage, Tag, UrlAlias};
@@ -80,6 +80,9 @@ pub const ENTITY_TYPE_ORDER: &[&str] = &[
     entity_types::TEXT_FORMAT,
     entity_types::ROLE,
     entity_types::ITEM_TYPE,
+    // After ITEM_TYPE: a lens configuration is checked against its type's
+    // fields when it is saved.
+    entity_types::LENS,
     entity_types::CATEGORY,
     entity_types::TAG,
     entity_types::SEARCH_FIELD_CONFIG,
@@ -357,6 +360,7 @@ fn serialize_entity(entity: &ConfigEntity, warnings: &mut Vec<String>) -> Option
         ConfigEntity::Tile(t) => serde_yml::to_string(t),
         ConfigEntity::MenuLink(m) => serde_yml::to_string(m),
         ConfigEntity::TextFormat(f) => serde_yml::to_string(f),
+        ConfigEntity::Lens(l) => serde_yml::to_string(l),
         // The bytes are written beside it by `export_config`; `data` is never
         // serialized.
         ConfigEntity::File(f) => serde_yml::to_string(f),
@@ -532,6 +536,21 @@ pub async fn export_config(
             // A secret is never written: its reference, or nothing when empty.
             if !redact_for_export(storage, &mut entity, &mut undeclared, &mut result.warnings) {
                 continue;
+            }
+
+            // A record gather is written as it runs: a field its record type
+            // does not declare, stored before saving refused one, is dropped,
+            // since an import would refuse it.
+            if let (ConfigEntity::GatherQuery(q), Some(plugins)) = (&mut entity, storage.plugins())
+            {
+                for removed in crate::gather::GatherService::strip_undeclared_record_fields(
+                    &mut q.definition,
+                    &|name| plugins.record_type(name),
+                ) {
+                    result.warnings.push(format!(
+                        "gather query '{id}' exported without a field: {removed}"
+                    ));
+                }
             }
 
             // A gather no import would accept (a plugin migration can seed one
@@ -807,8 +826,14 @@ pub async fn import_config_with_env(
         .unwrap_or_default();
     let mut seen = HashSet::new();
     table_names.retain(|t| seen.insert(t.clone()));
-    let mut parsed =
-        read_and_validate_files(dir, &table_names, &mut result.warnings, &mut failures).await?;
+    let mut parsed = read_and_validate_files_within(
+        dir,
+        &table_names,
+        &mut result.warnings,
+        &mut failures,
+        storage.upload_ceiling(),
+    )
+    .await?;
     let parsed_total: usize = parsed.values().map(|v| v.len()).sum();
     debug!(
         files = parsed_total,
@@ -818,7 +843,9 @@ pub async fn import_config_with_env(
     );
 
     // Phase 2: resolve every reference the set makes, before writing anything.
-    validate_references(storage, pool, &parsed, &mut failures).await;
+    validate_references(storage, pool, &mut parsed, &mut failures).await;
+    validate_gather_feeds(storage, &parsed, &mut failures).await;
+    validate_record_gather_fields(storage, &parsed, &mut failures);
     validate_plugins(storage, pool, &parsed, &mut result.warnings, &mut failures).await;
     resolve_secrets(storage, pool, &mut parsed, env, &mut failures).await;
 
@@ -969,6 +996,88 @@ pub async fn import_config_with_env(
     Ok(result)
 }
 
+/// Refuse a gather in the set whose feed path, or derived Atom path, another
+/// gather's feed already declares or derives: the check the admin form runs
+/// ([`crate::gather::GatherService::validate_feed_paths`]), against the
+/// gathers as they will stand once the set is written (the stored ones, each
+/// replaced by the set's copy of the same id, and the set's new ones).
+async fn validate_gather_feeds(
+    storage: &dyn ConfigStorage,
+    parsed: &BTreeMap<String, Vec<ParsedEntity>>,
+    failures: &mut Vec<ConfigImportFailure>,
+) {
+    let Some(incoming) = parsed.get(entity_types::GATHER_QUERY) else {
+        return;
+    };
+    let incoming: Vec<(&str, &GatherQuery)> = incoming
+        .iter()
+        .filter_map(|pe| Some((pe.filename.as_str(), pe.entity.as_gather_query()?)))
+        .collect();
+    if incoming.iter().all(|(_, q)| q.display.feed.is_none()) {
+        return;
+    }
+    let stored = match storage.list(entity_types::GATHER_QUERY, None).await {
+        Ok(stored) => stored,
+        Err(e) => {
+            failures.push(ConfigImportFailure {
+                filename: "(gather queries)".to_string(),
+                error: format!("failed to read the stored gathers: {e:#}"),
+            });
+            return;
+        }
+    };
+    let replaced: HashSet<&str> = incoming.iter().map(|(_, q)| q.query_id.as_str()).collect();
+    let mut after: Vec<GatherQuery> = stored
+        .into_iter()
+        .filter_map(ConfigEntity::into_gather_query)
+        .filter(|q| !replaced.contains(q.query_id.as_str()))
+        .collect();
+    after.extend(incoming.iter().map(|(_, q)| (*q).clone()));
+
+    for (filename, query) in &incoming {
+        for error in crate::gather::GatherService::validate_feed_paths(
+            &query.query_id,
+            &query.display,
+            &after,
+        ) {
+            failures.push(ConfigImportFailure {
+                filename: (*filename).to_string(),
+                error,
+            });
+        }
+    }
+}
+
+/// Refuse a record gather whose `fields` names something its record type does
+/// not declare, before anything is written. The record types are read from the
+/// manifests on disk; without them the check is left to the save.
+fn validate_record_gather_fields(
+    storage: &dyn ConfigStorage,
+    parsed: &BTreeMap<String, Vec<ParsedEntity>>,
+    failures: &mut Vec<ConfigImportFailure>,
+) {
+    let (Some(incoming), Some(plugins)) =
+        (parsed.get(entity_types::GATHER_QUERY), storage.plugins())
+    else {
+        return;
+    };
+    for pe in incoming {
+        let Some(query) = pe.entity.as_gather_query() else {
+            continue;
+        };
+        for error in
+            crate::gather::GatherService::undeclared_record_fields(&query.definition, &|name| {
+                plugins.record_type(name)
+            })
+        {
+            failures.push(ConfigImportFailure {
+                filename: pe.filename.clone(),
+                error,
+            });
+        }
+    }
+}
+
 /// Resolve every reference the import set makes, against the set and then the
 /// database. Reads only — this runs before the first write so that an
 /// unresolvable reference aborts the whole import instead of silently skipping
@@ -976,7 +1085,7 @@ pub async fn import_config_with_env(
 async fn validate_references(
     storage: &dyn ConfigStorage,
     pool: &PgPool,
-    parsed: &BTreeMap<String, Vec<ParsedEntity>>,
+    parsed: &mut BTreeMap<String, Vec<ParsedEntity>>,
     failures: &mut Vec<ConfigImportFailure>,
 ) {
     let known_categories: HashSet<String> = parsed
@@ -1086,36 +1195,113 @@ async fn validate_references(
     validate_menu_link_parents(storage, parsed, failures).await;
     validate_role_permissions(pool, parsed, failures).await;
     validate_workflow(pool, parsed, failures).await;
-    validate_item_field_values(pool, parsed, failures).await;
+    let none = crate::content::field_kinds::FieldKinds::default();
+    // A kind counts when its plugin is enabled once the set is imported.
+    let incoming: Vec<super::ConfigPluginStatus> = parsed
+        .get(entity_types::PLUGIN_STATUS)
+        .into_iter()
+        .flatten()
+        .filter_map(|pe| match &pe.entity {
+            ConfigEntity::PluginStatus(s) => Some(s.clone()),
+            _ => None,
+        })
+        .collect();
+    let kinds = match plugin_config::enabled_after(pool, &incoming).await {
+        Ok(enabled) => storage
+            .field_kinds()
+            .unwrap_or(&none)
+            .retain_plugins(|plugin| enabled.get(plugin).copied().unwrap_or(true)),
+        Err(_) => storage.field_kinds().unwrap_or(&none).clone(),
+    };
+    validate_item_type_fields(parsed, &kinds, failures);
+    validate_item_field_values(pool, parsed, &kinds, failures).await;
 }
 
-/// Run every imported item through the field value check the item service
-/// runs on every write ([`crate::content::field_values::check_field_values`]):
-/// cardinality, and that a `CategoryReference` field holds tags of its
-/// category. Before the first write, so a refused value imports nothing.
+/// Refuse an imported item type whose field definitions the kernel cannot
+/// hold ([`crate::content::field_values::field_definition_problem`]), as the
+/// admin field form and a plugin's declaration are refused.
+fn validate_item_type_fields(
+    parsed: &BTreeMap<String, Vec<ParsedEntity>>,
+    kinds: &crate::content::field_kinds::FieldKinds,
+    failures: &mut Vec<ConfigImportFailure>,
+) {
+    for pe in parsed.get(entity_types::ITEM_TYPE).into_iter().flatten() {
+        let Some(item_type) = pe.entity.as_item_type() else {
+            continue;
+        };
+        let definitions: Vec<FieldDefinition> = item_type
+            .settings
+            .get("fields")
+            .and_then(serde_json::Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|d| serde_json::from_value(d.clone()).ok())
+            .collect();
+        for field in &definitions {
+            // A plugin kind is accepted when its plugin is enabled, and
+            // refused otherwise, with the message every write gives.
+            if let trovato_sdk::types::FieldType::Plugin { kind } = &field.field_type
+                && kinds.get(kind).is_none()
+            {
+                failures.push(ConfigImportFailure {
+                    filename: pe.filename.clone(),
+                    error: format!(
+                        "field '{}': {}",
+                        field.field_name,
+                        crate::content::field_kinds::unavailable_message(kind)
+                    ),
+                });
+            }
+            if let Some(problem) = crate::content::field_values::field_definition_problem(field) {
+                failures.push(ConfigImportFailure {
+                    filename: pe.filename.clone(),
+                    error: format!("field '{}': {problem}", field.field_name),
+                });
+            }
+        }
+    }
+}
+
+/// Put every imported item's field values in their canonical shape
+/// ([`crate::content::field_value::canonicalize_field_values`]: a
+/// Telephone's `e164`, a Link without its empty members), as every other
+/// write path does, then run them through the field value check the item
+/// service runs on every write
+/// ([`crate::content::field_values::check_field_values`]): cardinality, and
+/// that a `CategoryReference` field holds tags of its category. Before the
+/// first write, so a refused value imports nothing, and what is written is
+/// what passed.
 ///
 /// A type and a tag count when they are in the set or already in the
 /// database; the set wins, as it is what the import is about to write. One
 /// query for the types the set does not carry and one for the tags.
 async fn validate_item_field_values(
     pool: &PgPool,
-    parsed: &BTreeMap<String, Vec<ParsedEntity>>,
+    parsed: &mut BTreeMap<String, Vec<ParsedEntity>>,
+    kinds: &crate::content::field_kinds::FieldKinds,
     failures: &mut Vec<ConfigImportFailure>,
 ) {
     use crate::content::field_values;
 
-    let items: Vec<(&ParsedEntity, &ConfigItem)> = parsed
+    let item_types: Vec<String> = parsed
         .get(entity_types::ITEM)
         .into_iter()
         .flatten()
         .filter_map(|pe| match &pe.entity {
-            ConfigEntity::Item(item) => Some((pe, item)),
+            ConfigEntity::Item(item) => Some(item.item_type.clone()),
             _ => None,
         })
         .collect();
-    if items.is_empty() {
+    if item_types.is_empty() {
         return;
     }
+    let Some(first_filename) = parsed
+        .get(entity_types::ITEM)
+        .and_then(|items| items.first())
+        .map(|pe| pe.filename.clone())
+    else {
+        return;
+    };
 
     let parse_fields = |fields: Option<&serde_json::Value>| -> Vec<FieldDefinition> {
         fields
@@ -1132,9 +1318,8 @@ async fn validate_item_field_values(
         .filter_map(|pe| pe.entity.as_item_type())
         .map(|t| (t.type_name.clone(), parse_fields(t.settings.get("fields"))))
         .collect();
-    let missing: Vec<String> = items
-        .iter()
-        .map(|(_, item)| item.item_type.clone())
+    let missing: Vec<String> = item_types
+        .into_iter()
         .filter(|t| !definitions.contains_key(t))
         .collect::<HashSet<_>>()
         .into_iter()
@@ -1153,13 +1338,36 @@ async fn validate_item_field_values(
             ),
             Err(e) => {
                 failures.push(ConfigImportFailure {
-                    filename: items[0].0.filename.clone(),
+                    filename: first_filename,
                     error: format!("failed to read the item types the items use: {e}"),
                 });
                 return;
             }
         }
     }
+
+    for pe in parsed.get_mut(entity_types::ITEM).into_iter().flatten() {
+        if let ConfigEntity::Item(item) = &mut pe.entity
+            && let Some(defs) = definitions.get(&item.item_type)
+        {
+            crate::content::field_value::canonicalize_field_values(
+                &mut item.fields,
+                defs,
+                None,
+                kinds,
+            );
+        }
+    }
+
+    let items: Vec<(&ParsedEntity, &ConfigItem)> = parsed
+        .get(entity_types::ITEM)
+        .into_iter()
+        .flatten()
+        .filter_map(|pe| match &pe.entity {
+            ConfigEntity::Item(item) => Some((pe, item)),
+            _ => None,
+        })
+        .collect();
 
     let mut categories: HashMap<Uuid, String> = parsed
         .get(entity_types::TAG)
@@ -1201,7 +1409,7 @@ async fn validate_item_field_values(
         let Some(defs) = definitions.get(&item.item_type) else {
             continue;
         };
-        let errors = field_values::check_field_values(&item.fields, defs, None, &categories);
+        let errors = field_values::check_field_values(&item.fields, defs, None, &categories, kinds);
         if !errors.is_empty() {
             failures.push(ConfigImportFailure {
                 filename: pe.filename.clone(),
@@ -1890,6 +2098,25 @@ async fn read_and_validate_files(
     warnings: &mut Vec<String>,
     failures: &mut Vec<ConfigImportFailure>,
 ) -> Result<BTreeMap<String, Vec<ParsedEntity>>> {
+    read_and_validate_files_within(
+        dir,
+        plugin_tables,
+        warnings,
+        failures,
+        DEFAULT_UPLOAD_MAX_FILE_SIZE,
+    )
+    .await
+}
+
+/// [`read_and_validate_files`], holding a file entity's bytes to `upload_ceiling`
+/// (the process's `UPLOAD_MAX_FILE_SIZE`).
+async fn read_and_validate_files_within(
+    dir: &Path,
+    plugin_tables: &[String],
+    warnings: &mut Vec<String>,
+    failures: &mut Vec<ConfigImportFailure>,
+    upload_ceiling: u64,
+) -> Result<BTreeMap<String, Vec<ParsedEntity>>> {
     let mut grouped: BTreeMap<String, Vec<ParsedEntity>> = BTreeMap::new();
 
     let mut entries = tokio::fs::read_dir(dir)
@@ -1977,7 +2204,7 @@ async fn read_and_validate_files(
         // A file entity's bytes are read and validated now, with the rest of
         // the set, so a bad file fails the import before anything is written.
         if let ConfigEntity::File(file) = &mut parsed.entity {
-            match read_file_bytes(dir, file).await {
+            match read_file_bytes(dir, file, upload_ceiling).await {
                 Ok(data) => file.data = Some(data),
                 Err(e) => {
                     failures.push(ConfigImportFailure {
@@ -2043,7 +2270,11 @@ async fn read_and_validate_files(
 /// The path must be relative and name only ordinary components (no `..`, no
 /// root, no `.`), and once symlinks are resolved it must still lie inside
 /// `dir`. The size is checked before anything is read.
-async fn read_file_bytes(dir: &Path, file: &super::ConfigFile) -> Result<Vec<u8>> {
+async fn read_file_bytes(
+    dir: &Path,
+    file: &super::ConfigFile,
+    upload_ceiling: u64,
+) -> Result<Vec<u8>> {
     let rel = file.bytes_path();
     let rel_path = Path::new(&rel);
     if rel_path.is_absolute()
@@ -2068,10 +2299,11 @@ async fn read_file_bytes(dir: &Path, file: &super::ConfigFile) -> Result<Vec<u8>
     if !metadata.is_file() {
         anyhow::bail!("file path '{rel}' is not a file");
     }
-    if metadata.len() > MAX_FILE_SIZE as u64 {
+    if metadata.len() > upload_ceiling {
         anyhow::bail!(
-            "'{rel}' is {} bytes, over the {MAX_FILE_SIZE} byte limit",
-            metadata.len()
+            "'{rel}' is {} bytes, over the {} limit",
+            metadata.len(),
+            format_size(upload_ceiling)
         );
     }
     let data = tokio::fs::read(&resolved)
@@ -2241,6 +2473,22 @@ fn deserialize_entity(entity_type: &str, content: &str) -> Result<ParsedFile> {
                     .map_err(|message| anyhow::anyhow!("invalid tile config: {message}"))?;
             }
             Ok(ParsedFile::plain(ConfigEntity::Tile(tile)))
+        }
+        entity_types::LENS => {
+            let lens: super::ConfigLens =
+                serde_yml::from_str(content).context("invalid lens YAML")?;
+            // Checked against the type's fields when it is saved, since the
+            // type may arrive in the same set; the name is checked here. A
+            // name that is not a kernel lens adds one (a site builder's).
+            if !crate::display::lens::is_lens_name(&lens.lens) {
+                anyhow::bail!(
+                    "invalid lens.{}.{}: '{}' is not a lens name",
+                    lens.item_type,
+                    lens.lens,
+                    lens.lens
+                );
+            }
+            Ok(ParsedFile::plain(ConfigEntity::Lens(lens)))
         }
         entity_types::MENU_LINK => {
             let link: MenuLink = serde_yml::from_str(content).context("invalid menu_link YAML")?;
@@ -2733,6 +2981,7 @@ mod tests {
             entity_types::TILE,
             entity_types::MENU_LINK,
             entity_types::TEXT_FORMAT,
+            entity_types::LENS,
         ]
         .into_iter()
         .collect();

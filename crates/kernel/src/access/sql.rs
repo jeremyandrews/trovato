@@ -1,0 +1,420 @@
+//! The site rule as SQL (B401): what [`super::decide_item_access`] answers
+//! for an item no group governs and no plugin has an opinion on, as a
+//! boolean expression over the `item` row.
+//!
+//! Built from the same pieces the pure rule reads: step 2's Internal stage
+//! rule, step 4's published fast path and step 6's [`ROLE_GRANTS`], each
+//! grant read back from the viewer's permissions with
+//! [`super::decide::RoleGrant::granted_types`]. The agreement test
+//! (`tests/access_agreement_test.rs`) holds the two to the same answers.
+//!
+//! What it leaves to its caller: group rules (a governed row is decided by
+//! the group predicate alone, [`crate::group::GroupPredicate`]), plugins
+//! (a plugin's answer cannot be known in SQL; [`plugin_region_sql`] names
+//! the rows one may decide, so a caller can ask the plugins about those),
+//! and the administrator bypass (an administrator needs no predicate).
+
+use sea_query::{Expr, PostgresQueryBuilder, Query, Value};
+use uuid::Uuid;
+
+use super::decide::{
+    ACCESS_CONTENT, GrantedTypes, ROLE_GRANTS, VIEW_OWN_UNPUBLISHED, ViewerFacts, has_permission,
+};
+
+/// What the viewer's role permissions grant `op` on, as SQL needs it.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+struct Grants {
+    /// Every item, whoever wrote it.
+    any_all: bool,
+    /// Every item of these types, whoever wrote it.
+    any_types: Vec<String>,
+    /// Every item the viewer wrote.
+    own_all: bool,
+    /// The items of these types the viewer wrote.
+    own_types: Vec<String>,
+}
+
+impl Grants {
+    fn of(viewer: &ViewerFacts, op: &str) -> Self {
+        let mut grants = Self::default();
+        // The "own" grants reach only a signed in viewer, as in step 6
+        // (B378): the anonymous visitor is nobody's author.
+        for grant in ROLE_GRANTS
+            .iter()
+            .filter(|g| !g.own || viewer.authenticated)
+        {
+            for permission in &viewer.permissions {
+                match (grant.granted_types(op, permission), grant.own) {
+                    (Some(GrantedTypes::All), false) => grants.any_all = true,
+                    (Some(GrantedTypes::All), true) => grants.own_all = true,
+                    (Some(GrantedTypes::Type(t)), false) => grants.any_types.push(t),
+                    (Some(GrantedTypes::Type(t)), true) => grants.own_types.push(t),
+                    (None, _) => {}
+                }
+            }
+        }
+        for list in [&mut grants.any_types, &mut grants.own_types] {
+            list.sort();
+            list.dedup();
+        }
+        grants
+    }
+
+    fn is_empty(&self) -> bool {
+        !self.any_all && !self.own_all && self.any_types.is_empty() && self.own_types.is_empty()
+    }
+}
+
+/// Whether step 6 can allow `viewer` `op` on any item at all: a role grant
+/// of some kind, or `view own unpublished content` for a signed in viewer.
+/// When it cannot, a viewer reaches an unpublished item only through a group
+/// or a plugin, so a listing that knows neither may narrow them to
+/// published rows.
+pub fn roles_may_grant(viewer: &ViewerFacts, op: &str) -> bool {
+    !Grants::of(viewer, op).is_empty()
+        || (op == "view" && viewer.authenticated && has_permission(viewer, VIEW_OWN_UNPUBLISHED))
+}
+
+/// A parenthesized `IN` list of `values`, each inlined and escaped by the
+/// query builder. (The query builder does not bind a placeholder inside
+/// `ARRAY[...]`.)
+fn list<T: Clone + Into<Value>>(values: &[T]) -> String {
+    let placeholders: Vec<String> = (1..=values.len()).map(|n| format!("${n}")).collect();
+    let template = format!("({})", placeholders.join(", "));
+    render(&template, values.iter().cloned().map(Into::into).collect())
+}
+
+/// A parenthesized `IN` list of item ids, each inlined and escaped by the
+/// query builder, for a caller that adds the plugins' answers on named rows
+/// to a rule (B437). `ids` must not be empty.
+pub(crate) fn id_list(ids: &[Uuid]) -> String {
+    list(ids)
+}
+
+/// One expression as SQL text, its values inlined and escaped.
+fn render(template: &str, values: Vec<Value>) -> String {
+    let rendered = Query::select()
+        .expr(Expr::cust_with_values(template, values))
+        .to_string(PostgresQueryBuilder);
+    rendered
+        .strip_prefix("SELECT ")
+        .unwrap_or(&rendered)
+        .to_string()
+}
+
+/// The site rule for one viewer, as [`site_rule_sql`] builds it: a SQL
+/// expression over the `item` row whose only parameter is the viewer's id,
+/// at the placeholder its caller chose. Only this file makes one, so the
+/// text in it is always the query builder's escaped output.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SiteRule {
+    sql: String,
+    reads_author: bool,
+}
+
+impl SiteRule {
+    /// The expression.
+    pub fn as_sql(&self) -> &str {
+        &self.sql
+    }
+
+    /// Whether the expression reads the author placeholder, so its caller
+    /// must bind the viewer's id there.
+    pub fn reads_author(&self) -> bool {
+        self.reads_author
+    }
+
+    /// Whether the rule is "published" and nothing else: what a viewer whose
+    /// only grant is `access content` gets on stages none of which is
+    /// Internal, and the status rule listings used before B401.
+    pub fn is_published_only(&self) -> bool {
+        self.sql == PUBLISHED_ONLY
+    }
+}
+
+/// What [`site_rule_sql`] gives a viewer whose only grant is `access
+/// content`, on stages none of which is Internal: published items, the
+/// status rule listings used before B401.
+pub const PUBLISHED_ONLY: &str = "(item.status = 1)";
+
+/// The site rule for `viewer` and `op` over the `item` row. Type names and
+/// stage ids are inlined and escaped by the query builder; the viewer's id
+/// is the placeholder `author_param` (such as `$3`), which the caller binds,
+/// so two viewers with the same permissions share one statement text.
+/// `internal_stages` names every Internal stage the rows may be on.
+///
+/// For a row whose stage exists, no group governs and no plugin answers, it
+/// is true exactly when [`super::decide_item_access`] allows:
+///
+/// - step 2: an anonymous viewer is refused every Internal stage;
+/// - step 4: viewing a published item on a stage that is not Internal, with
+///   `access content`;
+/// - step 6: a role grant for any author's items of the type, for the
+///   signed in viewer's own items of the type, or `view own unpublished
+///   content` on their own unpublished item when signed in.
+pub fn site_rule_sql(
+    viewer: &ViewerFacts,
+    op: &str,
+    internal_stages: &[Uuid],
+    author_param: &str,
+) -> SiteRule {
+    let not_internal = not_internal(internal_stages);
+    let mut reads_author = false;
+
+    let mut allowed = Vec::new();
+    if let Some(fast) = fast_path(viewer, op, not_internal.as_deref()) {
+        allowed.push(fast);
+    }
+    let grants = Grants::of(viewer, op);
+    if grants.any_all {
+        allowed.push("TRUE".to_string());
+    }
+    if !grants.any_types.is_empty() {
+        allowed.push(format!("item.type IN {}", list(&grants.any_types)));
+    }
+    // "own" compares the stored author with the viewer's id, as step 6
+    // does; `Grants::of` leaves them out for a viewer who is not signed in.
+    if grants.own_all {
+        reads_author = true;
+        allowed.push(format!("item.author_id = {author_param}"));
+    } else if !grants.own_types.is_empty() {
+        reads_author = true;
+        allowed.push(format!(
+            "(item.author_id = {author_param} AND item.type IN {})",
+            list(&grants.own_types)
+        ));
+    }
+    if op == "view" && viewer.authenticated && has_permission(viewer, VIEW_OWN_UNPUBLISHED) {
+        reads_author = true;
+        allowed.push(format!(
+            "(item.author_id = {author_param} AND item.status <> 1)"
+        ));
+    }
+
+    let allowed = if allowed.is_empty() {
+        "FALSE".to_string()
+    } else {
+        format!("({})", allowed.join(" OR "))
+    };
+    let sql = match (&not_internal, viewer.authenticated) {
+        (Some(n), false) => format!("({n} AND {allowed})"),
+        _ => allowed,
+    };
+    SiteRule { sql, reads_author }
+}
+
+/// The rows of an ungoverned item a plugin may decide for `viewer` and `op`:
+/// those the steps before the plugins leave open. Every row the stage step
+/// refuses must already be left out by the caller's stage list (an Internal
+/// stage for the anonymous visitor, a stage that does not exist); what is
+/// left is a row the published fast path does not allow. Asking the plugins
+/// about these rows alone, and the site rule about the rest, answers what
+/// [`super::decide_item_access`] answers for every ungoverned row.
+pub fn plugin_region_sql(viewer: &ViewerFacts, op: &str, internal_stages: &[Uuid]) -> String {
+    let not_internal = not_internal(internal_stages);
+    match fast_path(viewer, op, not_internal.as_deref()) {
+        Some(fast) => format!("NOT ({fast})"),
+        None => "TRUE".to_string(),
+    }
+}
+
+/// The item fields `tap_item_access` plugins declared they read (B411), as
+/// one SQL expression over a row: for a row whose type (`type_expr`) some
+/// plugin declared fields for, a JSON object of those declared keys of
+/// `fields_expr` that the row has; for any other row, NULL. Type and field
+/// names are inlined and escaped by the query builder. `None` when nothing
+/// is declared, so a caller selects nothing new.
+///
+/// A listing that rebuilds its rows without their fields selects this
+/// instead of the whole `fields` document: it reads only what a plugin will
+/// be sent, from the same expression the row shows (a stage's pending
+/// revision included), so each row, a repeated one too, carries its own.
+pub fn declared_fields_sql(
+    type_expr: &str,
+    fields_expr: &str,
+    declared: &std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
+) -> Option<String> {
+    let arms: Vec<String> = declared
+        .iter()
+        .filter(|(_, names)| !names.is_empty())
+        .map(|(item_type, names)| {
+            let names: Vec<String> = names.iter().cloned().collect();
+            format!(
+                "WHEN {} THEN (SELECT jsonb_object_agg(e.key, e.value) \
+                 FROM jsonb_each({fields_expr}) e WHERE e.key IN {})",
+                render("$1", vec![item_type.clone().into()]),
+                list(&names)
+            )
+        })
+        .collect();
+    (!arms.is_empty()).then(|| format!("(CASE {type_expr} {} END)", arms.join(" ")))
+}
+
+/// `item.stage_id NOT IN (...)` over `internal_stages`, when there are any.
+fn not_internal(internal_stages: &[Uuid]) -> Option<String> {
+    (!internal_stages.is_empty()).then(|| format!("item.stage_id NOT IN {}", list(internal_stages)))
+}
+
+/// Step 4 as SQL: viewing a published item on a stage that is not Internal,
+/// with `access content`. `None` when the step never allows this viewer.
+fn fast_path(viewer: &ViewerFacts, op: &str, not_internal: Option<&str>) -> Option<String> {
+    (op == "view" && has_permission(viewer, ACCESS_CONTENT)).then(|| match not_internal {
+        Some(n) => format!("(item.status = 1 AND {n})"),
+        None => "item.status = 1".to_string(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn viewer(authenticated: bool, perms: &[&str]) -> ViewerFacts {
+        ViewerFacts {
+            id: Uuid::from_u128(7),
+            authenticated,
+            admin: false,
+            background: false,
+            permissions: perms.iter().map(|s| s.to_string()).collect(),
+            site_roles: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn access_content_alone_is_the_published_rule() {
+        let rule = site_rule_sql(&viewer(false, &["access content"]), "view", &[], "$3");
+        assert_eq!(rule.as_sql(), PUBLISHED_ONLY);
+        assert!(rule.is_published_only());
+        assert!(!rule.reads_author());
+    }
+
+    #[test]
+    fn nothing_granted_admits_nothing() {
+        assert_eq!(
+            site_rule_sql(&viewer(true, &[]), "view", &[], "$3").as_sql(),
+            "FALSE"
+        );
+    }
+
+    #[test]
+    fn type_names_are_values_not_sql() {
+        let rule = site_rule_sql(
+            &viewer(true, &["view any x') OR TRUE --"]),
+            "view",
+            &[],
+            "$3",
+        );
+        assert_eq!(rule.as_sql(), r"(item.type IN (E'x\') OR TRUE --'))");
+    }
+
+    /// The viewer's id is a placeholder, never part of the text: two
+    /// viewers holding the same grants share one statement.
+    #[test]
+    fn the_viewer_id_is_bound_not_inlined() {
+        let perms = ["view own article", VIEW_OWN_UNPUBLISHED];
+        let one = site_rule_sql(&viewer(true, &perms), "view", &[], "$3");
+        let mut other_viewer = viewer(true, &perms);
+        other_viewer.id = Uuid::from_u128(8);
+        let other = site_rule_sql(&other_viewer, "view", &[], "$3");
+        assert_eq!(one, other);
+        assert!(one.reads_author());
+        assert!(one.as_sql().contains("item.author_id = $3"), "{one:?}");
+        assert!(!one.as_sql().contains(&Uuid::from_u128(7).to_string()));
+    }
+
+    #[test]
+    fn an_internal_stage_skips_the_fast_path_and_shuts_out_the_anonymous() {
+        let stage = Uuid::from_u128(3);
+        let signed_in = site_rule_sql(&viewer(true, &["access content"]), "view", &[stage], "$3");
+        assert!(
+            signed_in.as_sql().contains("item.stage_id NOT IN"),
+            "{signed_in:?}"
+        );
+        let anonymous = site_rule_sql(
+            &viewer(false, &["access content", "view any content"]),
+            "view",
+            &[stage],
+            "$3",
+        );
+        assert!(
+            anonymous.as_sql().starts_with("(item.stage_id NOT IN"),
+            "{anonymous:?}"
+        );
+    }
+
+    /// The "own" grants put no author clause in an anonymous viewer's rule
+    /// (B378): its nil id would match every config imported item.
+    #[test]
+    fn own_grants_give_the_anonymous_viewer_no_author_clause() {
+        let perms = ["edit own content", "edit own article"];
+        let anonymous = site_rule_sql(&viewer(false, &perms), "edit", &[], "$3");
+        assert!(!anonymous.reads_author(), "{anonymous:?}");
+        assert!(!anonymous.as_sql().contains("author_id"), "{anonymous:?}");
+        let article = site_rule_sql(&viewer(false, &["edit own article"]), "edit", &[], "$3");
+        assert_eq!(article.as_sql(), "FALSE");
+        let signed_in = site_rule_sql(&viewer(true, &perms), "edit", &[], "$3");
+        assert!(signed_in.reads_author(), "{signed_in:?}");
+    }
+
+    #[test]
+    fn the_plugin_region_is_what_the_fast_path_leaves() {
+        assert_eq!(
+            plugin_region_sql(&viewer(false, &["access content"]), "view", &[]),
+            "NOT (item.status = 1)"
+        );
+        assert_eq!(
+            plugin_region_sql(&viewer(true, &["access content"]), "edit", &[]),
+            "TRUE"
+        );
+        assert_eq!(plugin_region_sql(&viewer(true, &[]), "view", &[]), "TRUE");
+    }
+
+    #[test]
+    fn declared_fields_read_only_declared_types_and_keys() {
+        use std::collections::{BTreeMap, BTreeSet};
+        assert_eq!(
+            declared_fields_sql("item.type", "item.fields", &BTreeMap::new()),
+            None
+        );
+        let declared = BTreeMap::from([(
+            "trip".to_string(),
+            BTreeSet::from(["field_audience".to_string(), "x') OR TRUE --".to_string()]),
+        )]);
+        assert_eq!(
+            declared_fields_sql("item.type", "item.fields", &declared).as_deref(),
+            Some(
+                "(CASE item.type WHEN 'trip' THEN (SELECT jsonb_object_agg(e.key, e.value) \
+             FROM jsonb_each(item.fields) e WHERE e.key IN ('field_audience', E'x\\') OR TRUE --')) END)"
+            )
+        );
+    }
+
+    /// A type grant under its older name (`view article content`) lets the
+    /// roles step allow an unpublished item as much as `view any article`.
+    #[test]
+    fn every_role_grant_counts_for_unpublished_items() {
+        assert!(!roles_may_grant(
+            &viewer(false, &["access content"]),
+            "view"
+        ));
+        for perm in [
+            "view article content",
+            "view any article",
+            "view any content",
+        ] {
+            assert!(roles_may_grant(&viewer(false, &[perm]), "view"), "{perm}");
+        }
+        // The "own" grants reach a signed in viewer only (B378): the
+        // anonymous visitor is nobody's author.
+        for perm in ["view own content", "view own article"] {
+            assert!(roles_may_grant(&viewer(true, &[perm]), "view"), "{perm}");
+        }
+        assert!(!roles_may_grant(
+            &viewer(false, &["view own article"]),
+            "view"
+        ));
+        assert!(roles_may_grant(
+            &viewer(true, &[VIEW_OWN_UNPUBLISHED]),
+            "view"
+        ));
+    }
+}

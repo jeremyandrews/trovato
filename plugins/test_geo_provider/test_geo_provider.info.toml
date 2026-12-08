@@ -1,0 +1,16 @@
+name = "test_geo_provider"
+description = "Fixture: a scripted geo.geocode provider for the slot contract tests"
+version = "0.107.0"
+api_version = "0.107"
+default_enabled = false
+dependencies = []
+
+[taps]
+implements = ["tap_slot_geo_geocode"]
+weight = 0
+
+[slots]
+provides = ["geo.geocode"]
+
+[capabilities]
+host_interfaces = ["logging"]

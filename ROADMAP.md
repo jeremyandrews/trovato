@@ -1,7 +1,7 @@
 # Roadmap
 
 <!-- version:begin -->
-Trovato is at 0.106.0.
+Trovato is at 0.107.0.
 <!-- version:end -->
 This page says what stands between that and 1.0, and what comes after.
 [KNOWN-ISSUES.md](KNOWN-ISSUES.md) describes each item in more detail; this one
@@ -52,7 +52,7 @@ Those two are related and land together.
 
 ### Dependency advisories
 
-The wasmtime and cranelift batch is **done**: the runtime is on 49.0.2 and no
+The wasmtime and cranelift batch is **done**: the runtime is on 51.0.1 and no
 advisory against it remains. What is left is smaller. The quick-xml pair is
 blocked on an upstream `plist` release and is tracked rather than worked. The
 rmcp DNS-rebinding advisory does not apply to the STDIO transport Trovato uses,
@@ -101,8 +101,7 @@ is listed read-only beside it, because it is not rows.
 
 **Done.** A person can delete their own account (`/user/delete`) and download their
 own data (`/user/data-export`). Both were absent, which for a site operated from the
-EU with open registration made GDPR articles 15 and 17 unanswerable, and which Drupal
-6 had in core. Deleting an account reattributes its content to the anonymous author
+EU with open registration made GDPR articles 15 and 17 unanswerable. Deleting an account reattributes its content to the anonymous author
 rather than destroying it; KNOWN-ISSUES.md records the one invariant that had to be
 narrowed to make it possible at all.
 
@@ -122,10 +121,9 @@ URL, which the menu registry could not represent until it stopped being keyed by
 path alone. And a plugin could not render into the site theme, so a response can
 now ask to be wrapped in the site's page template.
 
-Two narrower things stayed undone and are in KNOWN-ISSUES.md rather than pretended
+One narrower thing stayed undone and is in KNOWN-ISSUES.md rather than pretended
 away: `tap_theme` and `tap_preprocess_item` are still declared and not dispatched,
-each for a stated reason, and a plugin's outgoing mail works only on the web-facing
-path, where it is rate-limited; from a cron tap or a queue worker it always fails.
+each for a stated reason.
 
 ### Test isolation
 
@@ -154,21 +152,6 @@ content type and never took it away, and three copies in, the
 content-translation form stopped rendering any of that type's fields. Each shard
 now snapshots the role count, the content type count and `page`'s field list
 between its two passes and fails if any of them climbed.
-
-### The committed plugin binary
-
-`plugins/ritrovo_importer/ritrovo_importer.wasm` is a compiled artifact checked into a
-source repository. It is now reproducible from public sources — Ritrovo builds against
-this repository's SDK, and the test header records the commit, the SDK revision and the
-sha256, verified from a fresh clone — so what remains is the binary itself, not its
-provenance. The right answer is either a build-from-source step in the tutorial or
-publishing the reference application so the artifact can be fetched rather than
-committed. Before 1.0, one of those.
-
-Two smaller things KNOWN-ISSUES.md now records alongside it: the committed directory has
-no manifest, so the loader skips it, and `docs/tutorial/part-02-ritrovo-importer.md` has
-been stale since Ritrovo moved out — it tells the reader to build a package that is not
-a workspace member and to read source that is not here. That tutorial part needs a pass.
 
 ## After 1.0
 

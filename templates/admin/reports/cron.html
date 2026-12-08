@@ -12,7 +12,7 @@
     <table class="table report-facts">
         <caption class="visually-hidden">{{ t(s="Last run") }}</caption>
         <tbody>
-            <tr><th scope="row">{{ t(s="When") }}</th><td>{{ t(s="{time} UTC", time=last_run.timestamp | format_date(format="%Y-%m-%d %H:%M:%S")) }}</td></tr>
+            <tr><th scope="row">{{ t(s="When") }}</th><td>{{ admin_time(ts=last_run.timestamp, seconds=true) }}</td></tr>
             <tr><th scope="row">{{ t(s="Server") }}</th><td>{{ last_run.hostname }}</td></tr>
             <tr><th scope="row">{{ t(s="Result") }}</th><td>{% if last_run.status %}{{ t(s=last_run.status) }}{% else %}{{ last_run.result }}{% endif %}</td></tr>
             {% if last_run.duration_ms is number %}
@@ -55,6 +55,25 @@
     <p>{{ t(s="Set by the CRON_INTERVAL_SECS environment variable, which overrides the site setting. Change or unset it and restart to change this.") }}</p>
     {% elif may_configure_scheduler %}
     {{ scheduler_form | safe }} {# SAFE: rendered by the theme engine from a kernel-built Form; every value is escaped by the form templates #}
+    {% else %}
+    <p>{{ t(s='Changing this needs "administer site".') }}</p>
+    {% endif %}
+</section>
+
+<section class="admin-card" aria-labelledby="cron-queue-runner">
+    <h2 id="cron-queue-runner" class="report-heading">{{ t(s="Resident queue runner") }}</h2>
+    {% if queue_runner_enabled and queue_runner_running %}
+    <p>{{ t(s="On: this server's runner drains queued jobs every {secs} seconds, and its cron leaves them to it.", secs=queue_runner_interval_secs) }}</p>
+    {% elif queue_runner_enabled %}
+    <p>{{ t(s="Saved as on, but this server has not started the runner: it starts when this server restarts. Until then cron keeps draining queued jobs.") }}</p>
+    {% elif queue_runner_running %}
+    <p>{{ t(s="Off: this server's runner is idle and queued jobs are drained at each cron run.") }}</p>
+    {% else %}
+    <p>{{ t(s="Off: queued jobs, such as plugin work and search embeddings, are drained at each cron run.") }}</p>
+    {% endif %}
+    <p>{{ t(s="Turn it on when queued work should finish within seconds rather than by the next cron run. It needs a server that keeps running between requests.") }}</p>
+    {% if queue_runner_form %}
+    {{ queue_runner_form | safe }} {# SAFE: rendered by the theme engine from a kernel-built Form; every value is escaped by the form templates #}
     {% else %}
     <p>{{ t(s='Changing this needs "administer site".') }}</p>
     {% endif %}

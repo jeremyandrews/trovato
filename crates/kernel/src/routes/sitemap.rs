@@ -109,15 +109,6 @@ struct TranslationRow {
     language: String,
 }
 
-/// The site's base URL with any trailing slash removed.
-///
-/// Every path this module emits already starts with `/`, so a `SITE_URL` stored
-/// as `https://example.com/` would otherwise produce `https://example.com//blog`
-/// — a different URL to a crawler, and a duplicate of one it already has.
-pub(crate) fn canonical_base(site_url: &str) -> &str {
-    site_url.trim_end_matches('/')
-}
-
 /// One `<url>` entry, rendered.
 ///
 /// `alternates` is empty for a page that exists in one language: a lone
@@ -159,16 +150,106 @@ fn render_url_entry(
     entry
 }
 
-/// Generate sitemap.xml listing all published live-stage items.
+/// The sitemap's item query: published Live items (`$1`), newest change
+/// first, restricted by `group`, the anonymous visitor's group predicate,
+/// when there is one. Without one it is the statement the sitemap ran before
+/// groups.
+fn sitemap_items_sql(group: Option<&str>) -> String {
+    // The request's blog only, in `host` mode (hosted tenancy part 5);
+    // nothing added outside a scope.
+    let tenant = crate::tenant_scope::sql_filter("tenant_id");
+    match group {
+        None => format!(
+            "SELECT id, changed FROM item WHERE status = 1 AND stage_id = $1{tenant} \
+             ORDER BY changed DESC"
+        ),
+        Some(g) => format!(
+            "SELECT id, changed FROM item WHERE status = 1 AND stage_id = $1{tenant} AND {g} \
+             ORDER BY changed DESC"
+        ),
+    }
+}
+
+/// The items the sitemap lists, as `(id, changed)`, newest change first:
+/// the published Live items `anonymous` may view.
+///
+/// Group rules (B298b) are in the query: a private group's content, or
+/// content its group shows only to members, is never fetched. For an
+/// ungrouped published Live item the item check answers from `access
+/// content` alone (its published fast path, which no plugin can deny), so
+/// when the anonymous role holds it the query is the whole answer. When it
+/// does not, the candidates go through the item check as the anonymous
+/// visitor, [`SITEMAP_CHECK_CHUNK`] items at a time
+/// ([`ItemService::access_batch`], the decision of a single check in a
+/// fixed number of statements a chunk), so the sitemap never names an
+/// address the visitor would be refused, and holds at most one chunk of
+/// loaded items however large the site.
+///
+/// [`ItemService::access_batch`]: crate::content::ItemService::access_batch
+#[doc(hidden)]
+pub async fn sitemap_item_rows(
+    state: &AppState,
+    anonymous: &crate::tap::UserContext,
+) -> anyhow::Result<Vec<(uuid::Uuid, i64)>> {
+    sitemap_item_rows_in_chunks(state, anonymous, SITEMAP_CHECK_CHUNK).await
+}
+
+/// [`sitemap_item_rows`], checking `chunk` candidates at a time (at least
+/// one), so a test can cross a chunk boundary with a few items.
+#[doc(hidden)]
+pub async fn sitemap_item_rows_in_chunks(
+    state: &AppState,
+    anonymous: &crate::tap::UserContext,
+    chunk: usize,
+) -> anyhow::Result<Vec<(uuid::Uuid, i64)>> {
+    let group = state
+        .items()
+        .listing_group_predicate(anonymous, None)
+        .await
+        .map(|p| p.to_sql());
+    // A fixed statement and the group predicate, whose names the query
+    // builder escaped: no request input reaches the text.
+    let rows =
+        sqlx::query_as::<_, SitemapRow>(sqlx::AssertSqlSafe(sitemap_items_sql(group.as_deref())))
+            .bind(LIVE_STAGE_ID)
+            .fetch_all(state.db())
+            .await?;
+    if anonymous.is_admin() || anonymous.has_permission("access content") {
+        return Ok(rows.into_iter().map(|r| (r.id, r.changed)).collect());
+    }
+    let mut visible: Vec<(uuid::Uuid, i64)> = Vec::new();
+    for chunk in rows.chunks(chunk.max(1)) {
+        let ids: Vec<uuid::Uuid> = chunk.iter().map(|r| r.id).collect();
+        let items = crate::models::Item::find_by_ids(state.db(), &ids).await?;
+        let allowed = state.items().access_batch(&items, "view", anonymous).await;
+        let allowed: std::collections::HashSet<uuid::Uuid> = items
+            .iter()
+            .zip(allowed)
+            .filter_map(|(item, allowed)| allowed.then_some(item.id))
+            .collect();
+        visible.extend(
+            chunk
+                .iter()
+                .filter(|r| allowed.contains(&r.id))
+                .map(|r| (r.id, r.changed)),
+        );
+    }
+    Ok(visible)
+}
+
+/// How many sitemap candidates are loaded and checked at a time when the
+/// anonymous visitor lacks `access content` ([`sitemap_item_rows`]).
+pub const SITEMAP_CHECK_CHUNK: usize = 1_000;
+
+/// Generate sitemap.xml listing the published live-stage items an anonymous
+/// visitor may view ([`sitemap_item_rows`]).
 async fn sitemap_xml(State(state): State<AppState>) -> Response {
-    let items = match sqlx::query_as::<_, SitemapRow>(
-        "SELECT id, changed FROM item WHERE status = 1 AND stage_id = $1 ORDER BY changed DESC",
-    )
-    .bind(LIVE_STAGE_ID)
-    .fetch_all(state.db())
-    .await
-    {
-        Ok(rows) => rows,
+    let anonymous = crate::routes::helpers::anonymous_user_context(&state).await;
+    let items: Vec<SitemapRow> = match sitemap_item_rows(&state, &anonymous).await {
+        Ok(rows) => rows
+            .into_iter()
+            .map(|(id, changed)| SitemapRow { id, changed })
+            .collect(),
         Err(e) => {
             tracing::error!(error = %e, "failed to query items for sitemap");
             return (
@@ -180,8 +261,12 @@ async fn sitemap_xml(State(state): State<AppState>) -> Response {
     };
 
     // Bulk-load URL aliases for item sources so we can emit friendly URLs.
+    // The blog's own aliases only (hosted tenancy part 5): another blog's
+    // alias of the same path must not name this blog's page.
     let aliases: std::collections::HashMap<String, String> = match sqlx::query_as::<_, AliasRow>(
-        "SELECT source, alias FROM url_alias WHERE source LIKE '/item/%' AND stage_id = $1",
+        sqlx::AssertSqlSafe(crate::tenant_scope::scoped_sql(
+            "SELECT source, alias FROM url_alias WHERE source LIKE '/item/%' AND stage_id = $1/*TENANT*/",
+        )),
     )
     .bind(LIVE_STAGE_ID)
     .fetch_all(state.db())
@@ -219,7 +304,10 @@ async fn sitemap_xml(State(state): State<AppState>) -> Response {
         }
     }
 
-    let base_url = canonical_base(&state.runtime().site_url);
+    // The blog's own address (hosted tenancy part 5), `SITE_URL` on a single
+    // site; never the request's `Host`.
+    let base_url = state.base_url();
+    let base_url = base_url.as_ref();
     let default_language = &state.default_language();
     // The default language's own prefix, on a site that prefixes it (B161).
     let default_prefix = state.languages().prefix(default_language);
@@ -339,7 +427,7 @@ async fn robots_txt(State(state): State<AppState>) -> Response {
     // Sitemap reference. Absolute for the same reason every `<loc>` is: the
     // robots.txt specification requires the sitemap address to be a full URL,
     // and a crawler reading a relative one has nothing to resolve it against.
-    let base_url = canonical_base(&state.runtime().site_url);
+    let base_url = state.base_url();
     sections.push(format!("Sitemap: {base_url}/sitemap.xml"));
 
     let body = sections.join("\n");
@@ -363,6 +451,20 @@ pub fn router() -> Router<AppState> {
 mod tests {
     use super::*;
 
+    /// Without group rules the sitemap's item query is the one it ran before
+    /// groups (B298b).
+    #[test]
+    fn without_group_rules_the_sitemap_query_is_unchanged() {
+        assert_eq!(
+            sitemap_items_sql(None),
+            "SELECT id, changed FROM item WHERE status = 1 AND stage_id = $1 ORDER BY changed DESC"
+        );
+        assert_eq!(
+            sitemap_items_sql(Some("(G)")),
+            "SELECT id, changed FROM item WHERE status = 1 AND stage_id = $1 AND (G) ORDER BY changed DESC"
+        );
+    }
+
     fn menu(plugin: &str, path: &str) -> MenuDefinition {
         MenuDefinition {
             path: path.to_string(),
@@ -376,6 +478,7 @@ mod tests {
             method: "GET".to_string(),
             handler_type: "page".to_string(),
             local_task: false,
+            request_headers: Vec::new(),
         }
     }
 
@@ -400,16 +503,11 @@ mod tests {
     /// `https://example.com//blog` is a different URL to a crawler.
     #[test]
     fn the_base_url_never_doubles_the_slash() {
-        assert_eq!(
-            canonical_base("https://example.com/"),
-            "https://example.com"
-        );
-        assert_eq!(canonical_base("https://example.com"), "https://example.com");
-        assert_eq!(
-            canonical_base("https://example.com/sub/"),
-            "https://example.com/sub"
-        );
-        let entry = render_url_entry(canonical_base("https://example.com/"), "/blog", "", &[]);
+        // The base a single site's sitemap is rendered under
+        // (`AppState::base_url` outside a blog).
+        let base = |site_url| crate::tenant_scope::base_url_for(site_url, None);
+        assert_eq!(base("https://example.com/sub/"), "https://example.com/sub");
+        let entry = render_url_entry(&base("https://example.com/"), "/blog", "", &[]);
         assert!(
             entry.contains("<loc>https://example.com/blog</loc>"),
             "got {entry}"

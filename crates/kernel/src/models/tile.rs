@@ -1,8 +1,9 @@
 //! Tile (block) model for placing content in page regions.
 
+use crate::tenant_scope::scoped_sql as scoped;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use sqlx::PgPool;
+use sqlx::{AssertSqlSafe, PgPool};
 use uuid::Uuid;
 
 use super::stage::LIVE_STAGE_ID;
@@ -73,8 +74,8 @@ impl Tile {
 
         let tile = sqlx::query_as::<_, Tile>(
             r#"
-            INSERT INTO tile (id, machine_name, label, region, tile_type, config, visibility, weight, status, plugin, stage_id, created, changed)
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+            INSERT INTO tile (id, machine_name, label, region, tile_type, config, visibility, weight, status, plugin, stage_id, created, changed, tenant_id)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
             RETURNING *
             "#,
         )
@@ -91,6 +92,7 @@ impl Tile {
         .bind(stage_id)
         .bind(now)
         .bind(now)
+        .bind(crate::tenant_scope::write_tenant())
         .fetch_one(pool)
         .await
         .context("failed to create tile")?;
@@ -100,31 +102,35 @@ impl Tile {
 
     /// Find a tile by ID.
     pub async fn find_by_id(pool: &PgPool, id: Uuid) -> Result<Option<Self>> {
-        let tile = sqlx::query_as::<_, Tile>("SELECT * FROM tile WHERE id = $1")
-            .bind(id)
-            .fetch_optional(pool)
-            .await
-            .context("failed to fetch tile by id")?;
+        let tile = sqlx::query_as::<_, Tile>(AssertSqlSafe(scoped(
+            "SELECT * FROM tile WHERE id = $1 /*TENANT*/",
+        )))
+        .bind(id)
+        .fetch_optional(pool)
+        .await
+        .context("failed to fetch tile by id")?;
 
         Ok(tile)
     }
 
     /// Find a tile by machine name.
     pub async fn find_by_machine_name(pool: &PgPool, machine_name: &str) -> Result<Option<Self>> {
-        let tile = sqlx::query_as::<_, Tile>("SELECT * FROM tile WHERE machine_name = $1")
-            .bind(machine_name)
-            .fetch_optional(pool)
-            .await
-            .context("failed to fetch tile by machine_name")?;
+        let tile = sqlx::query_as::<_, Tile>(AssertSqlSafe(scoped(
+            "SELECT * FROM tile WHERE machine_name = $1 /*TENANT*/",
+        )))
+        .bind(machine_name)
+        .fetch_optional(pool)
+        .await
+        .context("failed to fetch tile by machine_name")?;
 
         Ok(tile)
     }
 
     /// List all tiles, ordered by region then weight.
     pub async fn list_all(pool: &PgPool) -> Result<Vec<Self>> {
-        let tiles = sqlx::query_as::<_, Tile>(
-            "SELECT * FROM tile ORDER BY region ASC, weight ASC, label ASC",
-        )
+        let tiles = sqlx::query_as::<_, Tile>(AssertSqlSafe(scoped(
+            "SELECT * FROM tile WHERE true /*TENANT*/ ORDER BY region ASC, weight ASC, label ASC",
+        )))
         .fetch_all(pool)
         .await
         .context("failed to list tiles")?;
@@ -134,13 +140,13 @@ impl Tile {
 
     /// List active tiles for a region and stage, ordered by weight.
     pub async fn list_by_region(pool: &PgPool, region: &str, stage_id: Uuid) -> Result<Vec<Self>> {
-        let tiles = sqlx::query_as::<_, Tile>(
+        let tiles = sqlx::query_as::<_, Tile>(AssertSqlSafe(scoped(
             r#"
             SELECT * FROM tile
-            WHERE region = $1 AND stage_id = $2 AND status = 1
+            WHERE region = $1 AND stage_id = $2 AND status = 1 /*TENANT*/
             ORDER BY weight ASC, label ASC
             "#,
-        )
+        )))
         .bind(region)
         .bind(stage_id)
         .fetch_all(pool)
@@ -157,7 +163,7 @@ impl Tile {
     pub async fn update(pool: &PgPool, id: Uuid, input: UpdateTile) -> Result<Option<Self>> {
         let now = chrono::Utc::now().timestamp();
 
-        let updated = sqlx::query_as::<_, Tile>(
+        let updated = sqlx::query_as::<_, Tile>(AssertSqlSafe(scoped(
             r#"
             UPDATE tile
             SET label      = COALESCE($1, label),
@@ -170,10 +176,10 @@ impl Tile {
                 plugin     = COALESCE($8, plugin),
                 stage_id   = COALESCE($9, stage_id),
                 changed    = $10
-            WHERE id = $11
+            WHERE id = $11 /*TENANT*/
             RETURNING *
             "#,
-        )
+        )))
         .bind(input.label)
         .bind(input.region)
         .bind(input.tile_type)
@@ -194,11 +200,29 @@ impl Tile {
 
     /// Delete a tile.
     pub async fn delete(pool: &PgPool, id: Uuid) -> Result<bool> {
-        let result = sqlx::query("DELETE FROM tile WHERE id = $1")
-            .bind(id)
-            .execute(pool)
-            .await
-            .context("failed to delete tile")?;
+        let result = sqlx::query(AssertSqlSafe(scoped(
+            "DELETE FROM tile WHERE id = $1 /*TENANT*/",
+        )))
+        .bind(id)
+        .execute(pool)
+        .await
+        .context("failed to delete tile")?;
+
+        Ok(result.rows_affected() > 0)
+    }
+
+    /// [`Self::delete`] inside the caller's transaction.
+    pub async fn delete_in(
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        id: Uuid,
+    ) -> Result<bool> {
+        let result = sqlx::query(AssertSqlSafe(scoped(
+            "DELETE FROM tile WHERE id = $1 /*TENANT*/",
+        )))
+        .bind(id)
+        .execute(&mut **tx)
+        .await
+        .context("failed to delete tile")?;
 
         Ok(result.rows_affected() > 0)
     }
@@ -314,6 +338,16 @@ pub fn gather_tile_items(config: &serde_json::Value) -> std::result::Result<u32,
             .filter(|n| GATHER_TILE_ITEMS.contains(n))
             .ok_or(GATHER_TILE_ITEMS_ERROR),
     }
+}
+
+/// Whether a `gather_query` tile's config sets `"route_args": true`: its
+/// gather runs with the arguments of the gather route page it is shown on.
+/// Absent, or anything but `true`, is off.
+pub fn gather_tile_route_args(config: &serde_json::Value) -> bool {
+    config
+        .get("route_args")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false)
 }
 
 /// The item count typed into the tile form; left blank, the default.
@@ -536,6 +570,20 @@ mod tests {
         ] {
             assert!(gather_tile_items(&serde_json::json!({ "items": bad })).is_err());
         }
+    }
+
+    #[test]
+    fn gather_tile_route_args_is_off_unless_set_true() {
+        assert!(!gather_tile_route_args(&serde_json::json!({})));
+        assert!(!gather_tile_route_args(
+            &serde_json::json!({ "route_args": false })
+        ));
+        assert!(!gather_tile_route_args(
+            &serde_json::json!({ "route_args": "true" })
+        ));
+        assert!(gather_tile_route_args(
+            &serde_json::json!({ "route_args": true })
+        ));
     }
 
     #[test]

@@ -15,13 +15,25 @@ and `trovato <command> --help` print the same, from the binary.
 | `trovato plugin enable <name>` / `disable <name>` | Change a plugin's stored status (servers apply it on restart). |
 | `trovato config export [<dir>] [--clean]` | Export configuration to YAML. |
 | `trovato config import [<dir>] [--dry-run]` | Import configuration from YAML. |
+| `trovato install --admin-user <user> [--admin-mail <address>] --admin-password-stdin --site-name <name> [--site-mail <address>]` | Create the first administrator and complete the site step, with no browser involved. Idempotent: does nothing on an already installed site. |
 | `trovato user create <user> [--mail <address>] [--role <role>]... [--blocked] [--no-password]` | Create an account, as the admin "Add user" form does; the password is read from stdin. |
 | `trovato user reset-password <user> [<password>]` | Set a password (read from stdin if omitted) and end the user's sessions. |
 | `trovato user role-add <user> <role>` / `role-remove <user> <role>` / `roles <user>` | Manage a user's roles. |
+| `trovato blog create <machine_name> --owner <user> [--name <name>] [--domain <host>]` | Create a blog, seed its owner, author and moderator roles, and make the owner its member holding `owner`. |
+| `trovato blog member add <machine_name> <username_or_email> --role <role>...` / `member list <machine_name>` | Add an account to a blog holding one or more of its roles (the same answer whether or not the account exists); list the blog's members. |
+| `trovato blog role add <machine_name> <role> [--permission <p>]...` | Add a role of the blog's own, or permissions to one; a network only permission is refused. |
+| `trovato blog disable <machine_name>` / `enable <machine_name>` | Disable a blog (503 "not available" to all but its members) or enable it again, live. |
+| `trovato mail limits [<blog>] [--hourly <n>] [--daily <n>] [--transactional-hourly <n>] [--clear]` | List the blogs, or show or set one blog's own sending limits. |
+| `trovato mail suppress <address> [--detail <note>]` / `suppressed <address>` / `unsuppress <address>` | Stop all mail to an address from every blog, say whether it is stopped, or allow it again. |
+| `trovato queue-runner enable [--poll-interval-secs <n>]` / `disable` / `show` | Turn the resident queue runner on or off, as **Reports > Cron** does. |
 | `trovato locale import --language <lang> <file.po>` | Import a `.po` file's interface translations into one language. |
 | `trovato cache clear [--kind <kind>]...` | Tell every running server to drop its in-memory caches (all kinds, or the ones named). |
 | `trovato item revision-delete <item> <revision>` | Delete a past revision of an item. |
-| `trovato import <file> [--dry-run]` | Import content from another site (users, items and their revisions, comments, aliases, redirects, tiles), keeping each record's id and dates. |
+| `trovato item delete <id>...` | Delete items through the kernel's delete, as the admin delete button does. |
+| `trovato stage list` / `review <stage> [--json] [--overwrite <entity>]... [--cancel-on-conflict]` | List the stages; show what publishing one would change, and the fingerprint to publish it. |
+| `trovato stage publish <stage> --fingerprint <hex> [--overwrite <entity>]... [--cancel-on-conflict] [--json]` | Publish a stage exactly as reviewed; refused, with the new review, if anything changed since. |
+| `trovato stage discard <stage> <entity>` / `publishes <stage> [--id <record>]` | Remove one entry from a stage, never touching Live; read the stage's publish records. |
+| `trovato import <file> [--dry-run] [--in-process] [--blog <name>] [--skip-upload-limits]` | Import content from another site (users, items and their revisions, comments, aliases, redirects, tiles), keeping each record's id and dates; inside the running server when there is one. |
 | `trovato generate --items <N> --admin-password <PASSWORD>` | Write a deterministic test site of a given size (for performance tests and benchmarks). |
 | `trovato files migrate-to-s3 [--from <dir>] [--parallel <n>]` | Copy every uploaded file into the S3 bucket `FILE_STORAGE=s3` names, checked by SHA-256 and resumable. |
 
@@ -81,6 +93,77 @@ enable.
 
 See [docs/deployment/upgrades.md](deployment/upgrades.md).
 
+## `trovato install`
+
+```
+trovato install --admin-user <user> [--admin-mail <address>] --admin-password-stdin \
+  --site-name <name> [--site-mail <address>]
+```
+
+Takes a fresh database all the way to a working, installed site with no
+browser involved: it creates the first administrator and does the site step
+the web installer's second page does (site name, site mail, and marking the
+site installed), through the same service code both callers share. Meant to
+run once before `serve` in a container's start command, and safe to leave
+there on every start:
+
+- **Idempotent.** On a site that is already installed, it prints that and
+  exits 0, changing nothing. A site with an administrator but no site step
+  done yet (an interrupted earlier run, or the web installer's first step run
+  by hand) completes only the missing step; it never creates a second
+  administrator.
+- **Migrates first.** Like the other commands here, it runs pending kernel
+  migrations before touching anything else, or refuses with
+  `trovato migrate`'s own message when `MIGRATE_ON_START=false` and the schema
+  is behind.
+- **The password is never a command line argument.** Give
+  `--admin-password-stdin` and pipe it in, as `trovato user create` and
+  `trovato user reset-password` already ask for a password:
+
+  ```sh
+  printf '%s\n' "$ADMIN_PASSWORD" | trovato install \
+    --admin-user admin --admin-mail admin@example.com --admin-password-stdin \
+    --site-name "My Site"
+  ```
+
+  It must be 12 to 128 characters, the same rule the web form's password field
+  enforces.
+- **Every value also has an environment variable**, read when its flag is
+  left out (a flag wins over its variable): `TROVATO_INSTALL_ADMIN_USER`,
+  `TROVATO_INSTALL_ADMIN_MAIL`, `TROVATO_INSTALL_SITE_NAME`,
+  `TROVATO_INSTALL_SITE_MAIL`. The password has one too, but it names a file
+  rather than holding the password itself, so the password is still never
+  sitting in a bare environment variable: `TROVATO_INSTALL_ADMIN_PASSWORD_FILE`
+  points at a file whose contents are the password. Useful for a container
+  orchestrator that mounts a secret as a file:
+
+  ```yaml
+  command: ["sh", "-c", "trovato install && trovato serve"]
+  environment:
+    TROVATO_INSTALL_ADMIN_USER: admin
+    TROVATO_INSTALL_ADMIN_MAIL: admin@example.com
+    TROVATO_INSTALL_ADMIN_PASSWORD_FILE: /run/secrets/admin-password
+    TROVATO_INSTALL_SITE_NAME: My Site
+  ```
+
+`--admin-mail` (or `TROVATO_INSTALL_ADMIN_MAIL`) is optional, as the address
+is for any other account. Left out, the administrator is created with no
+email address, and the command says so on one line: such an account gets no
+mail and cannot reset its password by email, so keep its password somewhere
+safe or give it an address later from its edit page. An address that is
+given must be valid and not already in use; a malformed one exits nonzero
+with nothing created. The web installer's email field is optional in the
+same way.
+
+```sh
+printf '%s\n' "$ADMIN_PASSWORD" | trovato install \
+  --admin-user admin --admin-password-stdin --site-name "My Site"
+```
+
+The account is created through the same user service `trovato user create`
+uses, so an enabled plugin's `tap_user_register` and the audit trail see it
+exactly as they would see one the web installer created.
+
 ## `trovato user create`
 
 ```
@@ -122,6 +205,60 @@ the others, then exits 1, saying the account exists and printing the
 `trovato user role-add` command for each role it is missing. Running
 `user create` again would only be refused, since the name is now taken.
 
+## `trovato blog create`
+
+```
+trovato blog create <machine_name> --owner <user> [--name <name>] [--domain <host>]
+```
+
+Creates a blog (BG4 part a, hosted tenancy): a tenant row, its primary domain
+under `BASE_DOMAIN` (`{machine_name}.{BASE_DOMAIN}`, when `BASE_DOMAIN` is
+set), an optional custom domain, the blog's own `owner`, `author` and
+`moderator` roles, and a membership for `--owner` (an existing username)
+holding `owner` there. Serves at once, with no restart, see
+[`docs/deployment/hosted-tenancy.md`](deployment/hosted-tenancy.md). Only
+meaningful once `TENANT_RESOLUTION_METHOD=host`; a single-site install never
+needs this command.
+
+`machine_name` must be a lowercase slug (letters, digits, `-`, `_`). A custom
+domain is refused if it is `BASE_DOMAIN`, a subdomain of it, `NETWORK_HOST`,
+or a reserved name. There is no admin screen for this yet; the CLI is the
+only way to create a blog today.
+
+## `trovato blog member`, `role`, `disable` and `enable`
+
+```
+trovato blog member add <machine_name> <username_or_email> --role <role> [--role <role>]...
+trovato blog member list <machine_name>
+trovato blog role add <machine_name> <role> [--permission <permission>]...
+trovato blog disable <machine_name>
+trovato blog enable <machine_name>
+```
+
+Hosted tenancy part 8, through `services::blog_roles`, the functions the
+admin screens will call. A blog's roles are ordinary roles that belong to
+that blog: they grant their permissions on that blog only, and a group
+type maps to them by name there.
+
+- `member add` makes the account with that exact username or email a member
+  of the blog holding each `--role` (at least one, each one of the blog's
+  own roles). It prints the same line whether or not such
+  an account exists, so it never tells anyone which accounts the network
+  has. An unknown role or blog is an error.
+- `member list` prints each active member's username, email and roles on
+  the blog, from the blog's own memberships only.
+- `role add` creates the blog's role, or adds permissions to it. A network
+  only permission (`administer site`, `administer users`, `administer text
+  formats`, `administer themes`, `use full_html`, stages, and the rest of
+  `models::role::NETWORK_ONLY_PERMISSIONS`) is refused, and nothing is
+  written.
+- `disable` makes the blog answer `503` "not available" to every visitor but
+  its own members, who still sign in on its host and read its content;
+  `enable` restores it. Both are live on every server within a poll.
+
+The default tenant is the network itself and is refused by all of these;
+its roles are the network's (`trovato user role-add`).
+
 ## `trovato cache clear`
 
 ```
@@ -134,7 +271,9 @@ request instead of after the cache's time limit or a restart. With no `--kind`
 it clears every kind; `--kind` may be given more than once. The kinds are the
 fields of the Redis hash `cache:gen`: `permissions`, `users`, `items`,
 `field_access`, `content_types`, `categories`, `gather`, `redirects`,
-`locale`, `menus`, `text_formats`, `themes` and `site_config`. Clearing
+`locale`, `menus`, `text_formats`, `themes`, `site_config`, `languages`,
+`tenant_domains` (the host-to-blog map of hosted tenancy), `group_types` and
+`lenses` (the stored lens configurations). Clearing
 `site_config` also drops the search settings' copy in Redis.
 
 It adds one to each kind's counter in `cache:gen`; every server reads the hash
@@ -150,6 +289,51 @@ kinds they may have written.
 
 Which plugins run is not a cache: enabling or disabling one still takes a
 restart.
+
+## `trovato mail`
+
+```
+trovato mail limits [<blog>] [--hourly <n>] [--daily <n>] [--transactional-hourly <n>] [--clear]
+trovato mail suppress <address> [--detail <note>]
+trovato mail suppressed <address>
+trovato mail unsuppress <address>
+```
+
+Network mail settings, for the network's operator
+([mail](deployment/mail.md)). There is no admin page for them: they are set
+for the whole network, not by any one blog's administrators.
+
+`limits` with no blog lists the blogs by machine name. With a blog, it shows
+the limits that apply and whether each is the blog's own or the network
+default (`MAIL_BLOG_HOURLY_LIMIT` and its neighbours, as the shell running the
+command has them). Given a limit, it sets the blog's own and keeps the ones
+not given. 0 means no limit. `--clear` drops the blog's own limits, so the
+defaults apply again.
+
+`suppress` puts an address on the suppression list (reason `manual`, with the
+note), so no blog mails it; an address there for a complaint is widened to
+all mail. `suppressed` says whether an address is on the list and why.
+`unsuppress` takes it off. A malformed address is refused. Each change is
+written to the site log, with the address masked.
+
+## `trovato queue-runner`
+
+```
+trovato queue-runner enable [--poll-interval-secs <n>]
+trovato queue-runner disable
+trovato queue-runner show
+```
+
+The resident queue runner's setting, for a scripted setup; in the admin it is
+the **Resident queue runner** form on **Reports > Cron**
+(`/admin/reports/cron`). Both save through the same code, which refuses a
+cycle outside 1 to 3600 seconds, and both write a `config` entry to the site
+log. `enable` without `--poll-interval-secs` keeps the saved cycle (5 seconds
+when none was saved). Each server starts the runner when it next starts
+(unless it is still running one it started with), and its cron keeps
+draining the queue until then; `disable` takes effect within
+one cycle with no restart. What the runner does:
+[Cadence: when does the queue drain?](plugin-queue.md#cadence-when-does-the-queue-drain).
 
 ## `trovato locale import`
 
@@ -211,6 +395,40 @@ Comment text is not added to search. `--items 20000000`, with the default
 
 The blog plugin must be on the plugin path: the posts are its `blog` type.
 
+## `trovato item delete`
+
+```
+trovato item delete <id>...
+```
+
+Deletes each item named, through the same `ItemService::delete` the admin
+delete button calls: the item goes with its revisions, comments, URL aliases,
+menu links to it and file references, its search index entry is queued for
+removal, and `tap_item_delete` fires for every enabled plugin that listens.
+Each delete also writes an entry to the site log. Runs as an administrator,
+like every other command on this page, and asks for no confirmation, so check
+the ids before running it.
+
+One line per id, in the order given: `Item '<id>' deleted.`, or
+`Item '<id>' not found.` on stderr. An id that fails does not stop the
+others; the command exits nonzero if any id was not deleted.
+
+```sh
+$ trovato item delete 0193b0c4-1f2e-7a00-8000-000000000001 0193b0c4-1f2e-7a00-8000-000000000002
+Item '0193b0c4-1f2e-7a00-8000-000000000001' deleted.
+Item '0193b0c4-1f2e-7a00-8000-000000000002' deleted.
+```
+
+Before it exits it tells running servers to drop their cached copies (the
+`Items` and `Menus` cache generations, waiting for Redis to answer) and hands
+the edge cache purge to any enabled purge plugin. On a hosted network each
+item is deleted in the scope of its own blog, so the menu links it takes with
+it are that blog's only.
+
+There is no delete by type or by query. To delete many items, list their ids
+here, or give an import file one `delete` record per id
+(`docs/design/import.md`, "Delete").
+
 ## `trovato item revision-delete`
 
 ```
@@ -232,18 +450,62 @@ not this item's, or one that does not exist.
 Bumps the `Items` cache generation, the same as any other write to an item or
 its revisions, so a running server's cached copy of the item drops.
 
+## `trovato stage`
+
+```
+trovato stage list
+trovato stage review <stage> [--json] [--overwrite <entity>]... [--cancel-on-conflict]
+trovato stage publish <stage> --fingerprint <hex> [--overwrite <entity>]... [--cancel-on-conflict] [--json]
+trovato stage discard <stage> <entity>
+trovato stage publishes <stage> [--id <record>]
+```
+
+`<stage>` is a machine name or UUID. Every subcommand calls `StageService`
+as the administrator, like every other command on this page
+(`docs/design/stage-workflow.md`, section 10).
+
+- `list` prints each stage's machine name, id, label and whether it has
+  changes (an item, config, a URL alias, a menu link or a deletion).
+- `review` prints what publishing the stage would change, grouped as items,
+  URL aliases, menu links and deletions (each with the Live aliases and menu
+  links it removes), then each conflict with what Skip keeps and what
+  Overwrite loses, what is held back and why, and the fingerprint. It writes
+  nothing. Every conflict is skipped unless named with `--overwrite`
+  (`type:id`, as the review prints it); `--cancel-on-conflict` plans to
+  publish nothing if there is any conflict. `--json` prints the
+  `StageReview`.
+- `publish` publishes the stage exactly as the review with the same plan
+  showed it: give the `--overwrite` and `--cancel-on-conflict` the review
+  was given. When the stage or Live
+  changed since that review, nothing is written: it prints the new review
+  and exits nonzero. On success it prints the counts and the publish record
+  id.
+- `discard` removes one entry from the stage: `item:<id>` (with the stage's
+  aliases and menu links to it), `url_alias:<id>` or `url_alias:<path>`,
+  `menu_link:<id>`, or `deletion:<type>:<id>`. Live is never touched: a
+  staged menu link that a link not on the stage hangs under is refused.
+- `publishes` lists the stage's publish records, newest first; `--id` prints
+  one in full as JSON. A record outlives its stage: name a deleted stage by
+  its UUID.
+
+Log lines from `trovato stage` go to stderr, so stdout is only the output
+above.
+
 ## `trovato import`
 
 ```
-trovato import <file> [--dry-run]
+trovato import <file> [--dry-run] [--in-process] [--blog <machine_name>] [--skip-upload-limits]
 ```
 
 Imports content from another site, keeping each record's id and its created
 and changed dates: what a site migration writes instead of SQL. The file is
 newline delimited JSON, one record per line, each with a `type`, a caller
 chosen `id` (a UUID) and that type's keys; `-` reads stdin. Every record
-type in the format is imported: `user`, `item`, `revision`, `comment`, `alias`,
-`redirect` and `tile`. The format, every key and every rule
+type in the format is imported: `user`, `file`, `item`, `revision`, `comment`,
+`alias`, `redirect` and `tile`. A `file` record reads, measures and validates
+the file it registers through the site's own file store, so it works the same
+on a local directory (`UPLOADS_DIR`) and on an S3 compatible bucket
+(`FILE_STORAGE=s3`). The format, every key and every rule
 are in [`docs/design/import.md`](design/import.md); a worked example is in
 [`docs/migrating-a-site.md`](migrating-a-site.md).
 
@@ -266,9 +528,51 @@ are in [`docs/design/import.md`](design/import.md); a worked example is in
   asked: the file says what is stored.
 - `--dry-run` checks every record and prints what would change, and writes
   nothing.
+- **Inside the running server.** When a server is serving the site, the
+  command stores the file in the site's file storage as a private upload (no
+  route serves it), queues an import job, and waits: the server runs the
+  import in its own process, with the plugins and templates it already holds,
+  so the import adds only its per record memory to the server instead of a
+  second process's startup floor. The command prints `Handed to the running
+  server as import job <id>; waiting for it.`, the line it has reached every
+  few seconds, then the same result as an import in process, and exits
+  nonzero when a line fails. The upload is removed when the job ends; a
+  command interrupted after the server has started the job leaves it running
+  there, and its upload with it, until it ends. A server
+  runs one import at a time, and a site one at a time across every server; a
+  further job waits its turn. The command and the server must share the file
+  storage (`FILE_STORAGE`, and `UPLOADS_DIR` for a directory).
+- **No server running.** The command imports in its own process, as before,
+  and prints `No server is running for this site; importing in this process.`
+  first. A server is running when one holds the import workers' advisory lock
+  in the site's database, so a command pointed at another database never
+  hands its file to this site's server.
+- **Upload limits.** A `file` record's file is held to the limit an upload by
+  its `owner_id` would meet: the owner's role limits or the site wide limit,
+  capped by the limit of the file's type group and by the ceiling
+  (`UPLOAD_MAX_FILE_SIZE`; see `/admin/config/media`). A file over it is
+  refused on its own: the summary prints `Refused line <n>: ...` naming the
+  size and the limit, the rest of the file is imported as usual, and the
+  command exits nonzero so a script does not read a partial import as a clean
+  one. `--skip-upload-limits` registers such a file anyway and prints a
+  `Warning:` line for each; the files are already in the store, so the limit
+  only decides whether they are registered. The flag runs the import in the
+  command's own process, as `--in-process` does, because a server's import job
+  does not carry it.
+- `--in-process` imports in the command's own process even when a server is
+  running (an offline load, a fresh install). The database ends the same
+  either way.
+- `--blog <machine_name>` imports into that blog of a hosted network rather
+  than the network's own site: every row is read and written in that blog
+  only, a record naming another blog's id fails, and `user` records are
+  refused (accounts are the network's, not one blog's).
+- A job whose server stops while it runs is rolled back with that server's
+  connection, marked failed when next seen by any server or waiting command,
+  and never run again by itself; run the command again.
 
 Runs as the operator, like every command on this page; no web route, API or
-plugin host function can choose an id or a date.
+plugin host function can choose an id or a date, and no plugin may read or
+write the job table (`import_job` is a protected table).
 
 ```
 $ trovato import site.ndjson
@@ -326,3 +630,18 @@ every command. The design is in
 - **Output:** after its log lines, one summary line, `<total> files under <dir>: <n> copied, <n> already in
   s3://<bucket>[/<prefix>], <n> failed`, after a `failed: <key>: <reason>` line
   per failed file. Exits nonzero when any file failed.
+
+## `trovato drupal extract`
+
+```
+trovato drupal extract --source <postgres url> --out <dir> [--site-key <key>]
+```
+
+Reads a Drupal 10 or 11 site's content types, fields, vocabularies, roles and
+text formats from its `config` table and writes `<dir>/config/`, which
+`trovato config import <dir>/config` accepts, plus `<dir>/report.json` and
+`<dir>/report.md` listing everything that was not mapped, with counts. The
+source database is only read (every session is read only), and `DATABASE_URL`
+is never touched. Ids are derived from `--site-key` (default: the source
+database name), so a rerun writes identical files. What maps to what is in
+[`docs/design/drupal-migrator.md`](design/drupal-migrator.md).

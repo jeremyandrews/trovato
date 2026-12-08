@@ -36,7 +36,7 @@ env:
   # two independent guards rather than the only one.
   # Kept in lock-step with ci.yml's RUST_TOOLCHAIN and rust-toolchain.toml's
   # channel; dtolnay/rust-toolchain does not read rust-toolchain.toml.
-  RUST_TOOLCHAIN: "1.96.0"
+  RUST_TOOLCHAIN: "1.97.0"
   CARGO_INCREMENTAL: 0
   # The label that identifies this workflow's own issue. One open issue at a
   # time, found by label rather than by guessing at a title.

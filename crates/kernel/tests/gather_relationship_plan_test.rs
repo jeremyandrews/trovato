@@ -1,0 +1,121 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+//! The plans of relationship gathers at a smaller scale (B379b).
+//!
+//! Seeds 100,000 items, 10,000 users, the same skew (10% of users write 80% of
+//! the items) and the two viewer cohorts of
+//! `docs/benchmarks/gather-relationships.md`, then asserts on
+//! `EXPLAIN (FORMAT JSON)` of the follow feed (Q1) and the OR feed (Q3) built
+//! by the gather engine: the composite `item (author_id, created DESC, id DESC)`
+//! index and the follow table's unique index appear, and neither `item` nor a
+//! follow table is read by a sequential scan. No timing. A migration or a
+//! builder change that loses the index fails here.
+//!
+//! The seed lives in a schema this test creates and drops (`gather_relationship_seed`).
+//! Requires Postgres + Redis (the shared `TestApp`, for the migrated database).
+
+mod common;
+#[path = "gather_relationship_seed/mod.rs"]
+mod seed;
+
+use common::{defer_cleanup, run_test, shared_app};
+use seed::Scale;
+
+fn scale() -> Scale {
+    Scale {
+        users: 10_000,
+        items: 100_000,
+        terms: 500,
+        viewers: 50,
+    }
+}
+
+#[test]
+fn relationship_gathers_keep_their_indexes() {
+    run_test(async {
+        let app = shared_app().await;
+        let url = std::env::var("DATABASE_URL").expect("DATABASE_URL");
+        seed::register_tables();
+        let schema = seed::unique_schema("bench_gr_plan");
+        // Registered before the schema exists: a failed seed drops what it made.
+        let admin = app.db.clone();
+        let owned = schema.clone();
+        defer_cleanup(move || async move {
+            seed::drop_schema(&admin, &owned).await;
+        });
+        seed::seed(&app.db, &schema, scale()).await;
+        let pool = seed::scoped_pool(&url, &schema).await;
+
+        for cohort in ["active", "sparse"] {
+            let viewers = seed::viewers(&pool, cohort).await;
+            assert_eq!(viewers.len(), 50, "{cohort} viewers");
+            let follows: i64 = sqlx::query_scalar(
+                "SELECT min(c) FROM (SELECT count(*) c FROM bench_follow f \
+                 JOIN bench_viewer v ON v.id = f.follower_id WHERE v.cohort = $1 \
+                 GROUP BY f.follower_id) q",
+            )
+            .bind(cohort)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert!(
+                follows == seed::FOLLOWS,
+                "{cohort} viewers follow exactly 500, got {follows}"
+            );
+
+            let viewer = viewers[0].id;
+            for (name, sql) in seed::queries(viewer)
+                .into_iter()
+                .filter(|(name, _)| name.starts_with("Q1") || name.starts_with("Q3"))
+            {
+                let plan = seed::explain_json(&pool, &sql).await;
+                let mut scans = Vec::new();
+                seed::scans(&plan[0], &mut scans);
+                println!("{cohort} {name}:\n{sql}\n{scans:#?}\n{plan:#}\n");
+                for (kind, relation, _) in &scans {
+                    let rel = relation.as_deref().unwrap_or("");
+                    assert!(
+                        !(kind == "Seq Scan" && (rel == "item" || rel.starts_with("bench_"))),
+                        "{cohort} {name}: sequential scan on {rel}"
+                    );
+                }
+                let uses = |index: &str| scans.iter().any(|(_, _, i)| i.as_deref() == Some(index));
+                let required: &[&str] = if name.starts_with("Q1") {
+                    // The keyed page: one probe of the composite index per
+                    // followed author, never the backward walk of the plain
+                    // created index that EXISTS invites.
+                    assert!(
+                        !uses("idx_item_created"),
+                        "{cohort} {name}: walks idx_item_created backwards"
+                    );
+                    &["idx_item_author_published_created", "bench_follow_key"]
+                } else {
+                    &[
+                        "idx_item_created",
+                        "bench_follow_key",
+                        "bench_follow_term_key",
+                        "bench_item_term_by_term",
+                        "bench_mute_key",
+                    ]
+                };
+                for index in required {
+                    assert!(uses(index), "{cohort} {name}: {index} not in the plan");
+                }
+            }
+        }
+
+        // Leftover check: dropping the schema leaves nothing behind.
+        seed::drop_schema(&app.db, &schema).await;
+        assert!(
+            !seed::schema_exists(&app.db, &schema).await,
+            "schema left behind"
+        );
+        let tables: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
+             WHERE c.relname LIKE 'bench\\_%' AND n.nspname = 'public'",
+        )
+        .fetch_one(&app.db)
+        .await
+        .unwrap();
+        assert_eq!(tables, 0, "bench tables left in public");
+    });
+}

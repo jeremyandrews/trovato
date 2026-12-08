@@ -32,6 +32,7 @@ set -euo pipefail
 
 PLUGINS=(
   trovato_blog
+  trovato_page_builder
   trovato_search
   test_e2e_caller
   test_e2e_callee
@@ -39,30 +40,48 @@ PLUGINS=(
   test_e2e_nocaps
   test_ai_background
   trovato_field_access_ref
+  trovato_field_kind_ref
   trovato_recovery_ref
   test_recovery_bystander
+  test_queue_result
   test_queue_worker
+  test_queue_owner
+  test_queue_sender
   test_item_writer
   test_site_queries
   test_item_deny
+  test_item_access_facts
+  test_item_grant
   test_item_background
   test_search_enqueue
   trovato_scheduled_publishing
   test_members
   test_menu_entries
   test_page_builder_components
+  test_view_output
   trovato_record_ref
+  trovato_content_locking
+  trovato_audit_log
   trovato_spam
   trovato_series
   test_plugin_api
   test_assistant_scope
   trovato_book
   trovato_contact
+  trovato_oidc_login
   trovato_ai
   test_form_taps
   test_form_taps_b
   test_owned_vocabulary
+  trovato_cdn_purge_http
+  trovato_cdn_purge_cloudflare
   test_timer
+  trovato_groups
+  trovato_mail_postmark
+  trovato_geo_nominatim
+  test_geo_caller
+  test_geo_provider
+  test_mail_slot_faulty
 )
 
 if [ "${1:-}" = "--list" ]; then

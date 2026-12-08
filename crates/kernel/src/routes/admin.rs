@@ -263,7 +263,7 @@ async fn dashboard(State(state): State<AppState>, session: Session) -> Response 
 
 /// The file listing's sortable columns: key and SQL.
 const FILE_SORTS: &[(&str, &str)] = &[
-    ("name", "lower(filename)"),
+    ("name", super::admin_list::natural!("lower(filename)")),
     ("type", "filemime"),
     ("size", "filesize"),
     ("status", "status"),
@@ -311,13 +311,34 @@ async fn list_files(
         }
     };
 
-    // Get owners for display
-    let mut owners: std::collections::HashMap<String, String> = std::collections::HashMap::new();
-    for file in &files {
-        if !owners.contains_key(&file.owner_id.to_string())
-            && let Ok(Some(user)) = state.users().find_by_id(file.owner_id).await
-        {
-            owners.insert(file.owner_id.to_string(), user.name);
+    // The owners' names, through the user cache: one statement at most for
+    // the page's uncached accounts together, never one per owner.
+    let owner_ids: Vec<uuid::Uuid> = files.iter().map(|f| f.owner_id).collect();
+    let owners: std::collections::HashMap<String, String> = state
+        .users()
+        .find_many(&owner_ids)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(id, user)| (id.to_string(), user.name))
+        .collect();
+
+    // A 48px picture beside each image's name, from the seeded `thumbnail`
+    // style, when image styles are on. Both checks are in memory, and the
+    // address is built, never looked up: the style is read only when the
+    // picture is fetched.
+    let mut thumbnails: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
+    if state.is_plugin_enabled("trovato_image_styles") && state.image_styles().is_some() {
+        for file in &files {
+            if let Some(path) = file.uri.strip_prefix("local://")
+                && file.filemime.starts_with("image/")
+            {
+                thumbnails.insert(
+                    file.id.to_string(),
+                    format!("/files/styles/thumbnail/{path}"),
+                );
+            }
         }
     }
 
@@ -354,6 +375,18 @@ async fn list_files(
     let mut context = tera::Context::new();
     forms.insert_into(&mut context);
     context.insert("files", &files);
+    context.insert("thumbnails", &thumbnails);
+    // Each row's state, as every listing shows one (`ListState`).
+    let states: std::collections::HashMap<String, super::admin_list::StateView> = files
+        .iter()
+        .map(|f| {
+            (
+                f.id.to_string(),
+                super::admin_list::ListState::of_file(f.status).view(),
+            )
+        })
+        .collect();
+    context.insert("states", &states);
     context.insert("list", &list);
     context.insert("owners", &owners);
     context.insert("path", "/admin/content/files");
@@ -464,6 +497,10 @@ async fn render_file_details(
 
     let mut context = tera::Context::new();
     context.insert("file", &file);
+    context.insert(
+        "file_state",
+        &super::admin_list::ListState::of_file(file.status).view(),
+    );
     context.insert("owner", &owner);
     context.insert("public_url", &public_url);
     context.insert("alt_text_form", &form_html);
@@ -667,7 +704,7 @@ async fn media_library(
             Some(FileStatus::Permanent),
             mime_prefix,
             search,
-            MediaScope::All,
+            &MediaScope::All,
             "newest",
             PER_PAGE,
             query.offset(),
@@ -687,7 +724,7 @@ async fn media_library(
             Some(FileStatus::Permanent),
             mime_prefix,
             search,
-            MediaScope::All,
+            &MediaScope::All,
         )
         .await
         .unwrap_or(0);
@@ -898,7 +935,6 @@ async fn comment_edit_form(
             FormElement::textarea(6)
                 .title("Comment Body")
                 .default_value(values.body.clone())
-                .required()
                 .weight(1),
         )
         .element(
@@ -930,10 +966,8 @@ async fn comment_edit_form(
 struct CommentRow<'a> {
     #[serde(flatten)]
     comment: &'a Comment,
-    /// Human-readable status.
-    status_label: &'static str,
-    /// CSS class suffix for the status badge.
-    status_class: &'static str,
+    /// The comment's state, as every listing shows one (`ListState`).
+    state: super::admin_list::StateView,
     /// Whether the approve action applies.
     can_approve: bool,
     /// Whether the unpublish action applies.
@@ -949,8 +983,7 @@ impl<'a> CommentRow<'a> {
         let status = CommentStatus::from_i16(comment.status).unwrap_or(CommentStatus::Unpublished);
         Self {
             comment,
-            status_label: status.label(),
-            status_class: status.css_suffix(),
+            state: super::admin_list::ListState::of_comment(status).view(),
             can_approve: !status.is_visible(),
             can_unpublish: status.is_visible(),
             can_mark_spam: status != CommentStatus::Spam,
@@ -979,7 +1012,7 @@ const COMMENT_STATUS_FILTERS: [CommentStatus; 4] = [
 /// The comment listing's sortable columns: key and SQL (`c` is the comment,
 /// `u` its author).
 const COMMENT_SORTS: &[(&str, &str)] = &[
-    ("author", "lower(u.name)"),
+    ("author", super::admin_list::natural!("lower(u.name)")),
     ("status", "c.status"),
     ("posted", "c.created"),
 ];
@@ -1033,16 +1066,17 @@ async fn render_comments(
         }
     };
 
-    // Get author names
-    let mut authors: std::collections::HashMap<uuid::Uuid, String> =
-        std::collections::HashMap::new();
-    for comment in &comments {
-        if !authors.contains_key(&comment.author_id)
-            && let Ok(Some(author)) = state.users().find_by_id(comment.author_id).await
-        {
-            authors.insert(comment.author_id, author.name);
-        }
-    }
+    // The authors' names, through the user cache: one statement at most for
+    // the page's uncached accounts together, never one per author.
+    let author_ids: Vec<uuid::Uuid> = comments.iter().map(|c| c.author_id).collect();
+    let authors: std::collections::HashMap<uuid::Uuid, String> = state
+        .users()
+        .find_many(&author_ids)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(id, user)| (id, user.name))
+        .collect();
 
     // Get item titles
     let mut items: std::collections::HashMap<uuid::Uuid, String> = std::collections::HashMap::new();
@@ -1252,8 +1286,14 @@ async fn edit_comment_submit(
             None
         }
     };
-    if values.body.trim().is_empty() {
-        errors.push(ValidationError::field("body", "Comment Body is required."));
+    if errors.is_empty()
+        && crate::models::comment::require_subject_or_body(subject.as_deref(), &values.body)
+            .is_err()
+    {
+        errors.push(ValidationError::field(
+            "body",
+            crate::models::comment::NoSubjectOrBody::MESSAGE,
+        ));
     }
     // A status the model does not recognise is a malformed submission, not a new
     // state to store.
@@ -1344,7 +1384,7 @@ async fn update_comment_notifying(
             .await
             .ok()
             .flatten()
-            .map(|u| u.name);
+            .map(|u| u.shown_name().to_string());
         ctx = comment_mail_context(state, &item, commenter.as_deref()).await;
     }
     match (state.email(), ctx) {
@@ -1720,6 +1760,8 @@ pub fn router() -> Router<AppState> {
         .merge(super::admin_ai_assistant::router())
         // Site configuration
         .merge(super::admin_config::router())
+        // Password policy (B351)
+        .merge(super::admin_security::router())
         // Clear all caches (B161)
         .merge(super::admin_performance::router())
         // Languages (B161)
@@ -1730,8 +1772,10 @@ pub fn router() -> Router<AppState> {
         .merge(super::admin_search_report::router())
         // The cron report and the site log (B107)
         .merge(super::admin_reports::router())
+        .merge(super::admin_proposals::router())
         .merge(super::admin_timers::router())
         .merge(super::admin_who_can::router())
+        .merge(super::admin_mail::router())
         // Access rules (B108)
         .merge(super::admin_access_rules::router())
         // Text formats (B108)

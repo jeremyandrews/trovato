@@ -1,0 +1,836 @@
+//! The database side of a stage publish: load the [`PublishSnapshot`] the
+//! plan is decided from, and carry out the plan's steps.
+//!
+//! Both run inside the publish's one transaction. The loader locks what the
+//! steps will write (`FOR UPDATE`: the stage's items, aliases, menu links and
+//! deletion records, the items it deletes and the Live aliases and menu links
+//! those deletions remove) and holds a `FOR KEY SHARE` lock on every Live
+//! item a staged alias or menu link points at, so none of them can be deleted
+//! between the plan and the commit, and a `FOR SHARE` lock on every Live item
+//! the stage has a pending revision of (B441), so none can be edited in that
+//! time either. The stage's pending
+//! revision pointers (`stage_item_revision`) are locked `FOR UPDATE`.
+//! Conflict detection reads without locks.
+
+use std::collections::{BTreeSet, HashMap};
+
+use anyhow::{Context, Result, bail};
+// The only text spliced into these queries is a constant lock clause
+// (`for_update`, `for_key_share`), never a value.
+use sqlx::{AssertSqlSafe, Postgres, Row, Transaction};
+use tracing::debug;
+use uuid::Uuid;
+
+use super::PublishPhase;
+use super::plan::{
+    Deletion, LiveAlias, LiveConfig, LiveCurrent, LiveItem, LiveMenuLink, OtherStageTouch,
+    OtherTouch, PendingRevision, PublishSnapshot, PublishStep, StagedAlias, StagedConfig,
+    StagedItem, StagedMenuLink, item_of_path, item_paths,
+};
+use crate::models::stage::LIVE_STAGE_ID;
+
+/// ` FOR UPDATE` when `lock`, else nothing.
+fn for_update(lock: bool) -> &'static str {
+    if lock { " FOR UPDATE" } else { "" }
+}
+
+/// ` FOR SHARE` when `lock`, else nothing.
+fn for_share(lock: bool) -> &'static str {
+    if lock { " FOR SHARE" } else { "" }
+}
+
+/// `sql` with its `/*REVISION*/` marker made a condition that the settings
+/// revision is the current blog's (hosted tenancy part 4), or nothing
+/// outside a `host` mode request, so a single site runs the same statement
+/// it always ran. `revision` is how the statement reaches the revision: the
+/// tenant column of a revision it already joins (`Joined("r.tenant_id")`),
+/// or the id column of one it names without joining (`ById("b.target_revision_id")`).
+fn revision_scoped(sql: &str, revision: Revision<'_>) -> String {
+    let condition = match revision {
+        Revision::Joined(tenant_column) => crate::tenant_scope::sql_filter(tenant_column),
+        Revision::ById(id_column) => {
+            let filter = crate::tenant_scope::sql_filter("tenant_id");
+            if filter.is_empty() {
+                String::new()
+            } else {
+                format!(" AND {id_column} IN (SELECT id FROM config_revision WHERE TRUE{filter})")
+            }
+        }
+    };
+    sql.replace("/*REVISION*/", &condition)
+}
+
+/// How a statement reaches the settings revision [`revision_scoped`] limits.
+enum Revision<'a> {
+    /// The tenant column of a revision the statement joins.
+    Joined(&'a str),
+    /// The id column of a revision the statement does not join.
+    ById(&'a str),
+}
+
+/// ` FOR KEY SHARE` when `lock`, else nothing.
+fn for_key_share(lock: bool) -> &'static str {
+    if lock { " FOR KEY SHARE" } else { "" }
+}
+
+/// Load what publishing `source` onto `target` depends on. With `lock`, the
+/// rows the publish writes or depends on are locked as the file header says.
+pub(crate) async fn load_snapshot(
+    tx: &mut Transaction<'_, Postgres>,
+    source: Uuid,
+    target: Uuid,
+    lock: bool,
+) -> Result<PublishSnapshot> {
+    let mut snapshot = PublishSnapshot {
+        stage_id: source,
+        ..PublishSnapshot::default()
+    };
+
+    // The stage's own rows.
+    let rows = sqlx::query(AssertSqlSafe(format!(
+        "SELECT id, item_group_id, created, title FROM item WHERE stage_id = $1 ORDER BY id{}",
+        for_update(lock)
+    )))
+    .bind(source)
+    .fetch_all(&mut **tx)
+    .await
+    .context("failed to load the stage's items")?;
+    snapshot.items = rows
+        .iter()
+        .map(|r| StagedItem {
+            id: r.get("id"),
+            group: r.get("item_group_id"),
+            staged_at: r.get("created"),
+            title: r.get("title"),
+        })
+        .collect();
+
+    // The stage's pending revisions of existing items (B441), the pointers
+    // locked for the publish that consumes them. The items come first, as
+    // every writer of a pointer that also locks its item (an import) takes
+    // the item before the pointer: the same order, so neither waits on the
+    // other in a cycle.
+    if lock {
+        sqlx::query(
+            "SELECT id FROM item WHERE id IN \
+             (SELECT item_id FROM stage_item_revision WHERE stage_id = $1) ORDER BY id FOR SHARE",
+        )
+        .bind(source)
+        .fetch_all(&mut **tx)
+        .await
+        .context("failed to lock the items the stage has revisions of")?;
+    }
+    let rows = sqlx::query(AssertSqlSafe(format!(
+        "SELECT p.item_id, i.item_group_id, p.revision_id, p.base_revision_id, p.staged_at, \
+         r.title FROM stage_item_revision p \
+         JOIN item i ON i.id = p.item_id \
+         JOIN item_revision r ON r.id = p.revision_id \
+         WHERE p.stage_id = $1 ORDER BY p.item_id{}",
+        if lock { " FOR UPDATE OF p" } else { "" }
+    )))
+    .bind(source)
+    .fetch_all(&mut **tx)
+    .await
+    .context("failed to load the stage's pending revisions")?;
+    snapshot.revisions = rows
+        .iter()
+        .map(|r| PendingRevision {
+            item: r.get("item_id"),
+            group: r.get("item_group_id"),
+            revision: r.get("revision_id"),
+            base: r.get("base_revision_id"),
+            staged_at: r.get("staged_at"),
+            title: r.get("title"),
+        })
+        .collect();
+
+    let rows = sqlx::query(AssertSqlSafe(format!(
+        "SELECT id, alias, language, source, tenant_id FROM url_alias WHERE stage_id = $1 ORDER BY id{}",
+        for_update(lock)
+    )))
+    .bind(source)
+    .fetch_all(&mut **tx)
+    .await
+    .context("failed to load the stage's aliases")?;
+    snapshot.aliases = rows
+        .iter()
+        .map(|r| StagedAlias {
+            id: r.get("id"),
+            alias: r.get("alias"),
+            language: r.get("language"),
+            source: r.get("source"),
+            tenant: Some(r.get("tenant_id")),
+        })
+        .collect();
+
+    let rows = sqlx::query(AssertSqlSafe(format!(
+        "SELECT id, path, parent_id, tenant_id FROM menu_link WHERE stage_id = $1 ORDER BY id{}",
+        for_update(lock)
+    )))
+    .bind(source)
+    .fetch_all(&mut **tx)
+    .await
+    .context("failed to load the stage's menu links")?;
+    snapshot.menu_links = rows
+        .iter()
+        .map(|r| StagedMenuLink {
+            id: r.get("id"),
+            path: r.get("path"),
+            parent: r.get("parent_id"),
+            tenant: Some(r.get("tenant_id")),
+        })
+        .collect();
+
+    let rows = sqlx::query(AssertSqlSafe(format!(
+        "SELECT entity_type, entity_id, deleted_at FROM stage_deletion WHERE stage_id = $1 \
+         ORDER BY entity_type, entity_id{}",
+        for_update(lock)
+    )))
+    .bind(source)
+    .fetch_all(&mut **tx)
+    .await
+    .context("failed to load the stage's deletions")?;
+    // A record of a kind the publish applies must name a row by UUID; one
+    // that does not fails the publish and stays recorded, rather than being
+    // discarded unapplied.
+    snapshot.deletions = rows
+        .iter()
+        .map(|r| {
+            let entity_type: String = r.get("entity_type");
+            let entity_id: String = r.get("entity_id");
+            let deleted_at: i64 = r.get("deleted_at");
+            let id = || {
+                Uuid::parse_str(&entity_id).with_context(|| {
+                    format!("the stage's {entity_type} deletion record {entity_id:?} is not a UUID")
+                })
+            };
+            Ok(match entity_type.as_str() {
+                "item" => Deletion::Item {
+                    id: id()?,
+                    deleted_at,
+                },
+                "url_alias" => Deletion::UrlAlias { id: id()? },
+                "menu_link" => Deletion::MenuLink { id: id()? },
+                _ => Deletion::Other {
+                    entity_type,
+                    entity_id,
+                },
+            })
+        })
+        .collect::<Result<_>>()?;
+
+    let rows = sqlx::query(AssertSqlSafe(revision_scoped(
+        "SELECT s.entity_type, s.entity_id, r.created FROM config_stage_association s \
+         LEFT JOIN config_revision r ON r.id = s.target_revision_id \
+         WHERE s.stage_id = $1/*REVISION*/ ORDER BY s.entity_type, s.entity_id",
+        Revision::Joined("r.tenant_id"),
+    )))
+    .bind(source)
+    .fetch_all(&mut **tx)
+    .await
+    .context("failed to load the stage's config")?;
+    snapshot.config = rows
+        .iter()
+        .map(|r| StagedConfig {
+            entity_type: r.get("entity_type"),
+            entity_id: r.get("entity_id"),
+            staged_at: r.get("created"),
+        })
+        .collect();
+
+    load_live(tx, &mut snapshot, target, lock).await?;
+    load_other_stages(tx, &mut snapshot, target).await?;
+    Ok(snapshot)
+}
+
+/// The Live (target) rows the plan needs: the items deleted, referenced and
+/// copied, the aliases and menu links the deletions remove, and the newest
+/// Live revision of each staged config entity.
+async fn load_live(
+    tx: &mut Transaction<'_, Postgres>,
+    snapshot: &mut PublishSnapshot,
+    target: Uuid,
+    lock: bool,
+) -> Result<()> {
+    let deleted: Vec<Uuid> = snapshot
+        .deletions
+        .iter()
+        .filter_map(|d| match d {
+            Deletion::Item { id, .. } => Some(*id),
+            _ => None,
+        })
+        .collect();
+    let referenced: Vec<Uuid> = snapshot
+        .aliases
+        .iter()
+        .map(|a| a.source.as_str())
+        .chain(snapshot.menu_links.iter().map(|l| l.path.as_str()))
+        .filter_map(item_of_path)
+        .collect();
+
+    // Deleted items are locked for the delete; on any stage, as the delete
+    // is by id, but only those on the target are Live items.
+    let mut rows = sqlx::query(AssertSqlSafe(format!(
+        "SELECT id, item_group_id, changed, title, stage_id FROM item WHERE id = ANY($1) \
+         ORDER BY id{}",
+        for_update(lock)
+    )))
+    .bind(&deleted)
+    .fetch_all(&mut **tx)
+    .await
+    .context("failed to load the deleted items")?;
+    // Referenced Live items may not be deleted under the publish.
+    rows.extend(
+        sqlx::query(AssertSqlSafe(format!(
+            "SELECT id, item_group_id, changed, title, stage_id FROM item \
+             WHERE id = ANY($1) AND stage_id = $2 ORDER BY id{}",
+            for_key_share(lock)
+        )))
+        .bind(&referenced)
+        .bind(target)
+        .fetch_all(&mut **tx)
+        .await
+        .context("failed to load the referenced items")?,
+    );
+    // Live items the stage has pending revisions of: their current revision
+    // decides the live modified check, and they are locked against an edit
+    // until the publish commits, so a Live edit cannot land between the plan
+    // (and a reviewed publish's fingerprint) and the commit unseen: one in
+    // flight is waited for and then read.
+    let revised: Vec<Uuid> = snapshot.revisions.iter().map(|r| r.item).collect();
+    let current_rows = sqlx::query(AssertSqlSafe(format!(
+        "SELECT id, item_group_id, changed, title, stage_id, current_revision_id FROM item \
+         WHERE id = ANY($1) AND stage_id = $2 ORDER BY id{}",
+        for_share(lock)
+    )))
+    .bind(&revised)
+    .bind(target)
+    .fetch_all(&mut **tx)
+    .await
+    .context("failed to load the Live items of pending revisions")?;
+    snapshot.live.current = current_rows
+        .iter()
+        .map(|r| LiveCurrent {
+            item: r.get("id"),
+            revision: r.get("current_revision_id"),
+        })
+        .collect();
+    rows.extend(current_rows);
+    let mut seen = BTreeSet::new();
+    snapshot.live.items = rows
+        .iter()
+        .filter(|r| r.get::<Uuid, _>("stage_id") == target)
+        .filter(|r| seen.insert(r.get::<Uuid, _>("id")))
+        .map(|r| LiveItem {
+            id: r.get("id"),
+            group: r.get("item_group_id"),
+            changed: r.get("changed"),
+            title: r.get("title"),
+        })
+        .collect();
+
+    // What deleting those items removes on Live.
+    // Every path form `item_of_path` reads as a deleted item.
+    let sources: Vec<String> = deleted.iter().flat_map(|id| item_paths(*id)).collect();
+    let rows = sqlx::query(AssertSqlSafe(format!(
+        "SELECT id, alias, source, tenant_id FROM url_alias WHERE stage_id = $1 AND source = ANY($2) \
+         ORDER BY id{}",
+        for_update(lock)
+    )))
+    .bind(target)
+    .bind(&sources)
+    .fetch_all(&mut **tx)
+    .await
+    .context("failed to load the Live aliases of deleted items")?;
+    snapshot.live.aliases = rows
+        .iter()
+        .map(|r| LiveAlias {
+            id: r.get("id"),
+            alias: r.get("alias"),
+            source: r.get("source"),
+            tenant: Some(r.get("tenant_id")),
+        })
+        .collect();
+
+    let mut paths = sources.clone();
+    paths.extend(snapshot.live.aliases.iter().map(|a| a.alias.clone()));
+    paths.extend(
+        snapshot
+            .aliases
+            .iter()
+            .filter(|a| item_of_path(&a.source).is_some_and(|id| deleted.contains(&id)))
+            .map(|a| a.alias.clone()),
+    );
+    let rows = sqlx::query(AssertSqlSafe(format!(
+        "SELECT id, path, tenant_id FROM menu_link WHERE stage_id = $1 AND path = ANY($2) ORDER BY id{}",
+        for_update(lock)
+    )))
+    .bind(target)
+    .bind(&paths)
+    .fetch_all(&mut **tx)
+    .await
+    .context("failed to load the Live menu links of deleted items")?;
+    snapshot.live.menu_links = rows
+        .iter()
+        .map(|r| LiveMenuLink {
+            id: r.get("id"),
+            path: r.get("path"),
+            tenant: Some(r.get("tenant_id")),
+        })
+        .collect();
+
+    let types: Vec<String> = snapshot
+        .config
+        .iter()
+        .map(|c| c.entity_type.clone())
+        .collect();
+    let ids: Vec<String> = snapshot
+        .config
+        .iter()
+        .map(|c| c.entity_id.clone())
+        .collect();
+    let rows = sqlx::query(AssertSqlSafe(revision_scoped(
+        "SELECT cr.entity_type, cr.entity_id, MAX(cr.created) AS changed \
+         FROM config_revision cr \
+         JOIN config_stage_association live ON live.target_revision_id = cr.id \
+              AND live.stage_id = $1/*REVISION*/ \
+         JOIN unnest($2::text[], $3::text[]) AS staged(entity_type, entity_id) \
+              ON staged.entity_type = cr.entity_type AND staged.entity_id = cr.entity_id \
+         GROUP BY cr.entity_type, cr.entity_id ORDER BY cr.entity_type, cr.entity_id",
+        Revision::Joined("cr.tenant_id"),
+    )))
+    .bind(target)
+    .bind(&types)
+    .bind(&ids)
+    .fetch_all(&mut **tx)
+    .await
+    .context("failed to load the Live config revisions")?;
+    snapshot.live.config = rows
+        .iter()
+        .map(|r| LiveConfig {
+            entity_type: r.get("entity_type"),
+            entity_id: r.get("entity_id"),
+            changed: r.get("changed"),
+        })
+        .collect();
+    Ok(())
+}
+
+/// What the other stages (neither the source, the target nor Live) hold of
+/// the entities the stage touches.
+async fn load_other_stages(
+    tx: &mut Transaction<'_, Postgres>,
+    snapshot: &mut PublishSnapshot,
+    target: Uuid,
+) -> Result<()> {
+    let excluded = vec![snapshot.stage_id, target, LIVE_STAGE_ID];
+    let mut groups: Vec<Uuid> = snapshot.items.iter().map(|i| i.group).collect();
+    groups.extend(snapshot.live.items.iter().map(|i| i.group));
+    groups.extend(snapshot.revisions.iter().map(|r| r.group));
+
+    let rows = sqlx::query(
+        "SELECT DISTINCT p.stage_id, i.item_group_id FROM stage_item_revision p \
+         JOIN item i ON i.id = p.item_id \
+         WHERE i.item_group_id = ANY($1) AND p.stage_id <> ALL($2) \
+         UNION \
+         SELECT DISTINCT sd.stage_id, i.item_group_id FROM stage_deletion sd \
+         JOIN item i ON i.id::text = sd.entity_id \
+         WHERE sd.entity_type = 'item' AND i.item_group_id = ANY($1) AND sd.stage_id <> ALL($2) \
+         ORDER BY 1, 2",
+    )
+    .bind(&groups)
+    .bind(&excluded)
+    .fetch_all(&mut **tx)
+    .await
+    .context("failed to load other stages' items")?;
+    let mut touches: Vec<OtherStageTouch> = rows
+        .iter()
+        .map(|r| OtherStageTouch {
+            stage_id: r.get("stage_id"),
+            touch: OtherTouch::ItemGroup {
+                group: r.get("item_group_id"),
+            },
+        })
+        .collect();
+
+    let aliases: Vec<String> = snapshot.aliases.iter().map(|a| a.alias.clone()).collect();
+    let rows = sqlx::query(
+        "SELECT DISTINCT stage_id, alias, language FROM url_alias \
+         WHERE alias = ANY($1) AND stage_id <> ALL($2) ORDER BY 1, 2, 3",
+    )
+    .bind(&aliases)
+    .bind(&excluded)
+    .fetch_all(&mut **tx)
+    .await
+    .context("failed to load other stages' aliases")?;
+    touches.extend(rows.iter().map(|r| OtherStageTouch {
+        stage_id: r.get("stage_id"),
+        touch: OtherTouch::Alias {
+            alias: r.get("alias"),
+            language: r.get("language"),
+        },
+    }));
+
+    let rows = sqlx::query(AssertSqlSafe(revision_scoped(
+        "SELECT DISTINCT b.stage_id, b.entity_type, b.entity_id \
+         FROM config_stage_association a \
+         JOIN config_stage_association b \
+              ON a.entity_type = b.entity_type AND a.entity_id = b.entity_id \
+         WHERE a.stage_id = $1 AND b.stage_id <> ALL($2)/*REVISION*/ ORDER BY 1, 2, 3",
+        Revision::ById("b.target_revision_id"),
+    )))
+    .bind(snapshot.stage_id)
+    .bind(&excluded)
+    .fetch_all(&mut **tx)
+    .await
+    .context("failed to load other stages' config")?;
+    touches.extend(rows.iter().map(|r| OtherStageTouch {
+        stage_id: r.get("stage_id"),
+        touch: OtherTouch::Config {
+            entity_type: r.get("entity_type"),
+            entity_id: r.get("entity_id"),
+        },
+    }));
+
+    snapshot.other_stages = touches;
+    Ok(())
+}
+
+/// What a publish wrote, for its result.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct PublishCounts {
+    /// Items moved.
+    pub items_published: i64,
+    /// Items deleted.
+    pub items_deleted: i64,
+    /// Aliases and menu links moved.
+    pub dependents_published: i64,
+}
+
+/// The items the search index queue must hear about: those moved and those
+/// whose alias moves or is deleted (upserts), and those deleted (deletes);
+/// and the deleted aliases the snapshot does not hold, whose sources must be
+/// read before they go. One pass over the aliases and one over the steps.
+fn search_index_items(
+    snapshot: &PublishSnapshot,
+    steps: &[PublishStep],
+) -> (Vec<Uuid>, Vec<Uuid>, Vec<Uuid>) {
+    let sources: HashMap<Uuid, &str> = snapshot
+        .aliases
+        .iter()
+        .map(|a| (a.id, a.source.as_str()))
+        .chain(
+            snapshot
+                .live
+                .aliases
+                .iter()
+                .map(|a| (a.id, a.source.as_str())),
+        )
+        .collect();
+    let mut upserts = BTreeSet::new();
+    let mut deletes = BTreeSet::new();
+    let mut unknown = Vec::new();
+    for step in steps {
+        match step {
+            PublishStep::MoveItem { id } | PublishStep::PublishRevision { item: id, .. } => {
+                upserts.insert(*id);
+            }
+            PublishStep::DeleteItem { id } => {
+                deletes.insert(*id);
+            }
+            PublishStep::MoveAlias { id } | PublishStep::DeleteAlias { id } => {
+                match sources.get(id) {
+                    Some(source) => upserts.extend(item_of_path(source)),
+                    None => unknown.push(*id),
+                }
+            }
+            _ => {}
+        }
+    }
+    (
+        upserts.into_iter().collect(),
+        deletes.into_iter().collect(),
+        unknown,
+    )
+}
+
+/// Carry out `steps` in order, moving onto `target`. Consecutive steps of one
+/// kind run as one statement. The first failure names its phase; the caller
+/// rolls back.
+pub(crate) async fn execute_steps(
+    tx: &mut Transaction<'_, Postgres>,
+    snapshot: &PublishSnapshot,
+    source: Uuid,
+    target: Uuid,
+    steps: &[PublishStep],
+) -> std::result::Result<PublishCounts, (PublishPhase, anyhow::Error)> {
+    // A record deletion of an alias the stage does not hold is not in the
+    // snapshot; read its source now, before it goes, for the search index.
+    let (mut upserts, deletes, unknown) = search_index_items(snapshot, steps);
+    if !unknown.is_empty() {
+        let sources: Vec<String> =
+            sqlx::query_scalar("SELECT source FROM url_alias WHERE id = ANY($1)")
+                .bind(&unknown)
+                .fetch_all(&mut **tx)
+                .await
+                .context("failed to read deleted aliases' sources")
+                .map_err(|e| (PublishPhase::Items, e))?;
+        upserts.extend(sources.iter().filter_map(|s| item_of_path(s)));
+    }
+    crate::search::index_queue::enqueue_stage_publish(&mut *tx, &upserts, &deletes)
+        .await
+        .map_err(|e| (PublishPhase::Items, e))?;
+
+    let now = chrono::Utc::now().timestamp();
+    let mut counts = PublishCounts::default();
+    let mut rest = steps;
+    while let Some(first) = rest.first() {
+        let run = rest
+            .iter()
+            .take_while(|s| std::mem::discriminant(*s) == std::mem::discriminant(first))
+            .count();
+        let (batch, tail) = rest.split_at(run);
+        rest = tail;
+        execute_batch(tx, source, target, now, batch, &mut counts)
+            .await
+            .map_err(|e| (first.phase(), e))?;
+    }
+    Ok(counts)
+}
+
+/// The ids of a batch of steps that each name one UUID.
+fn ids(batch: &[PublishStep]) -> Vec<Uuid> {
+    batch
+        .iter()
+        .filter_map(|s| match s {
+            PublishStep::MoveItem { id }
+            | PublishStep::PublishRevision { item: id, .. }
+            | PublishStep::DeleteItem { id }
+            | PublishStep::DeleteAlias { id }
+            | PublishStep::DeleteMenuLink { id }
+            | PublishStep::MoveAlias { id }
+            | PublishStep::MoveMenuLink { id } => Some(*id),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Remove the stage's deletion records of `entity_type` for `ids`, whichever
+/// form of each UUID the record was written in (the loader parsed it with
+/// `Uuid::parse_str`): its last 32 hex digits are the UUID.
+async fn clear_records(
+    tx: &mut Transaction<'_, Postgres>,
+    source: Uuid,
+    entity_type: &str,
+    ids: &[Uuid],
+) -> Result<()> {
+    let ids: Vec<String> = ids.iter().map(|id| id.simple().to_string()).collect();
+    sqlx::query(
+        "DELETE FROM stage_deletion WHERE stage_id = $1 AND entity_type = $2 \
+         AND right(regexp_replace(lower(entity_id), '[^0-9a-f]', '', 'g'), 32) = ANY($3)",
+    )
+    .bind(source)
+    .bind(entity_type)
+    .bind(&ids)
+    .execute(&mut **tx)
+    .await
+    .with_context(|| format!("failed to clear {entity_type} deletion records"))?;
+    Ok(())
+}
+
+/// Run one batch of steps of the same kind.
+async fn execute_batch(
+    tx: &mut Transaction<'_, Postgres>,
+    source: Uuid,
+    target: Uuid,
+    now: i64,
+    batch: &[PublishStep],
+    counts: &mut PublishCounts,
+) -> Result<()> {
+    let Some(first) = batch.first() else {
+        return Ok(());
+    };
+    let ids = ids(batch);
+    match first {
+        PublishStep::PublishConfig { .. } | PublishStep::PublishCategory { .. } => {
+            bail!("config and categories are not stageable; the plan named {first:?}")
+        }
+        PublishStep::MoveItem { .. } => {
+            let moved = sqlx::query(
+                "UPDATE item SET stage_id = $1, changed = $2 WHERE id = ANY($3) AND stage_id = $4",
+            )
+            .bind(target)
+            .bind(now)
+            .bind(&ids)
+            .bind(source)
+            .execute(&mut **tx)
+            .await
+            .context("failed to move staged items to the target stage")?;
+            debug!(rows = %moved.rows_affected(), "moved items");
+            counts.items_published += ids.len() as i64;
+        }
+        PublishStep::PublishRevision { .. } => {
+            publish_revisions(tx, source, target, now, batch).await?;
+            counts.items_published += ids.len() as i64;
+        }
+        PublishStep::DeleteItem { .. } => {
+            let deleted = sqlx::query("DELETE FROM item WHERE id = ANY($1)")
+                .bind(&ids)
+                .execute(&mut **tx)
+                .await
+                .context("failed to delete staged items")?;
+            debug!(rows = %deleted.rows_affected(), "deleted items");
+            clear_records(tx, source, "item", &ids).await?;
+            counts.items_deleted += ids.len() as i64;
+        }
+        PublishStep::DeleteAlias { .. } => {
+            let deleted = sqlx::query("DELETE FROM url_alias WHERE id = ANY($1)")
+                .bind(&ids)
+                .execute(&mut **tx)
+                .await
+                .context("failed to delete url aliases")?;
+            debug!(rows = %deleted.rows_affected(), "deleted url_alias");
+            clear_records(tx, source, "url_alias", &ids).await?;
+        }
+        PublishStep::DeleteMenuLink { .. } => {
+            for id in &ids {
+                crate::models::MenuLink::delete_any_blog_in(tx, *id).await?;
+            }
+            clear_records(tx, source, "menu_link", &ids).await?;
+        }
+        PublishStep::MoveAlias { .. } => {
+            let moved = sqlx::query(
+                "UPDATE url_alias SET stage_id = $1 WHERE id = ANY($2) AND stage_id = $3",
+            )
+            .bind(target)
+            .bind(&ids)
+            .bind(source)
+            .execute(&mut **tx)
+            .await
+            .context("failed to move url aliases to the target stage")?;
+            debug!(rows = %moved.rows_affected(), "moved url_alias");
+            counts.dependents_published += moved.rows_affected() as i64;
+        }
+        PublishStep::MoveMenuLink { .. } => {
+            let moved = sqlx::query(
+                "UPDATE menu_link SET stage_id = $1 WHERE id = ANY($2) AND stage_id = $3",
+            )
+            .bind(target)
+            .bind(&ids)
+            .bind(source)
+            .execute(&mut **tx)
+            .await
+            .context("failed to move menu links to the target stage")?;
+            debug!(rows = %moved.rows_affected(), "moved menu_link");
+            counts.dependents_published += moved.rows_affected() as i64;
+        }
+        PublishStep::DiscardDeletion { .. } => {
+            let (types, ids): (Vec<&str>, Vec<&str>) = batch
+                .iter()
+                .filter_map(|step| match step {
+                    PublishStep::DiscardDeletion {
+                        entity_type,
+                        entity_id,
+                    } => Some((entity_type.as_str(), entity_id.as_str())),
+                    _ => None,
+                })
+                .unzip();
+            sqlx::query(
+                "DELETE FROM stage_deletion d USING unnest($2::text[], $3::text[]) \
+                 AS r(entity_type, entity_id) \
+                 WHERE d.stage_id = $1 AND d.entity_type = r.entity_type \
+                 AND d.entity_id = r.entity_id",
+            )
+            .bind(source)
+            .bind(&types)
+            .bind(&ids)
+            .execute(&mut **tx)
+            .await
+            .context("failed to discard deletion records")?;
+        }
+    }
+    Ok(())
+}
+
+/// Make each pending revision in `batch` its item's current revision: the
+/// item row's denormalized columns (title, status, fields) are set from the
+/// revision, as an edit on Live sets them, and its file references are
+/// rebuilt from those fields in the same transaction. Then the stage's
+/// pointers go. The revisions themselves are not touched (they are
+/// immutable); the one made current keeps its `stage_id`, the record of
+/// where it was made. There is no other path that makes an existing revision
+/// current (a moderation draft is published by a new revision), so this is
+/// the one.
+async fn publish_revisions(
+    tx: &mut Transaction<'_, Postgres>,
+    source: Uuid,
+    target: Uuid,
+    now: i64,
+    batch: &[PublishStep],
+) -> Result<()> {
+    let (items, revisions): (Vec<Uuid>, Vec<Uuid>) = batch
+        .iter()
+        .filter_map(|s| match s {
+            PublishStep::PublishRevision { item, revision } => Some((*item, *revision)),
+            _ => None,
+        })
+        .unzip();
+    let rows = sqlx::query(
+        "UPDATE item i SET current_revision_id = r.id, title = r.title, status = r.status, \
+         fields = r.fields, changed = $1 \
+         FROM unnest($2::uuid[], $3::uuid[]) AS s(item_id, revision_id) \
+         JOIN item_revision r ON r.id = s.revision_id AND r.item_id = s.item_id \
+         WHERE i.id = s.item_id AND i.stage_id = $4 \
+         RETURNING i.id, i.type, i.fields",
+    )
+    .bind(now)
+    .bind(&items)
+    .bind(&revisions)
+    .bind(target)
+    .fetch_all(&mut **tx)
+    .await
+    .context("failed to make pending revisions current")?;
+    if rows.len() != items.len() {
+        bail!(
+            "{} of {} pending revisions found their Live item",
+            rows.len(),
+            items.len()
+        );
+    }
+    // Each item's file references follow its published fields, as on any
+    // save; a type's field definitions are read once for the batch.
+    let mut definitions = HashMap::new();
+    for row in &rows {
+        let id: Uuid = row.get("id");
+        let item_type: String = row.get("type");
+        let fields: serde_json::Value = row.get("fields");
+        if !definitions.contains_key(&item_type) {
+            let loaded = crate::content::file_refs::load_field_definitions(tx, &item_type).await?;
+            definitions.insert(item_type.clone(), loaded);
+        }
+        let refs =
+            crate::content::file_refs::extract_file_references(&fields, &definitions[&item_type]);
+        crate::content::file_refs::sync_item_file_references(tx, id, &refs).await?;
+    }
+    // From now on these revisions are Live history, published now.
+    sqlx::query(
+        "INSERT INTO stage_published_revision (revision_id, item_id, published_at, publish_order) \
+         SELECT revision_id, item_id, $2, $4 FROM unnest($1::uuid[], $3::uuid[]) AS s(item_id, revision_id) \
+         ON CONFLICT (revision_id) DO NOTHING",
+    )
+    .bind(&items)
+    .bind(now)
+    .bind(&revisions)
+    .bind(Uuid::now_v7())
+    .execute(&mut **tx)
+    .await
+    .context("failed to record the published revisions")?;
+    sqlx::query("DELETE FROM stage_item_revision WHERE stage_id = $1 AND item_id = ANY($2)")
+        .bind(source)
+        .bind(&items)
+        .execute(&mut **tx)
+        .await
+        .context("failed to drop the published pending revisions")?;
+    debug!(rows = %rows.len(), "published pending revisions");
+    Ok(())
+}

@@ -91,10 +91,9 @@ async fn follow_observing_query(app: &TestApp, uri: &str) -> (StatusCode, Option
 /// This file's app, built once and shared by every `#[test]` below.
 ///
 /// Each test used to build its own `TestApp::new()` (a fresh pool, fully
-/// migrated), needed because `shared_app()`'s `AppState` snapshots which
-/// plugins are enabled at the moment it is first built, so enabling
-/// `trovato_redirects` afterward does not retroactively give it a
-/// `redirect_cache`. But seven fresh pools in one binary could exhaust
+/// migrated), needed because `shared_app()`'s `AppState` made its redirect
+/// cache only when `trovato_redirects` was enabled as it was first built
+/// (so until B371, enabling the plugin afterward did nothing). But seven fresh pools in one binary could exhaust
 /// Postgres's connection cap under the slower, unsharded coverage job
 /// (`pool timed out while waiting for an open connection`), so this file
 /// now builds exactly one, the same way `shared_app()` and other

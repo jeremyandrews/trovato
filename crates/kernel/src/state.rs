@@ -8,14 +8,14 @@ use anyhow::{Context, Result};
 use redis::Client as RedisClient;
 use sqlx::PgPool;
 
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 
 use crate::middleware::language::LanguageSet;
 
 use crate::assistant::AssistantRegistry;
 use crate::batch::BatchService;
 use crate::cache::CacheLayer;
-use crate::config::{CacheConfig, Config};
+use crate::config::Config;
 use crate::config_storage::{ConfigStorage, DirectConfigStorage};
 use crate::content::{ContentTypeRegistry, ItemService, RecordTypeRegistry};
 use crate::cron::CronService;
@@ -35,7 +35,7 @@ use crate::search::SearchService;
 use crate::search::sentiment::SentimentQueue;
 use crate::services;
 use crate::stage::StageService;
-use crate::tap::{RequestServices, TapDispatcher, TapRegistry};
+use crate::tap::{DispatchOutcome, RequestServices, TapDispatcher, TapRegistry};
 use crate::theme::ThemeEngine;
 
 /// Shared application state.
@@ -134,12 +134,18 @@ struct AppStateInner {
     /// Content type registry.
     content_types: Arc<ContentTypeRegistry>,
 
+    /// The field kinds the loaded plugins declare (B314), read once at boot.
+    field_kinds: crate::content::field_kinds::FieldKinds,
+
     /// Lightweight-record type registry (P11g / D-53, D-54). Empty when no
     /// plugin declares `[[record_types]]`.
     record_types: Arc<RecordTypeRegistry>,
 
     /// Item service.
     items: Arc<ItemService>,
+
+    /// Groups (B298a): types, groups, content and members.
+    groups: Arc<crate::group::GroupService>,
 
     /// Category service.
     categories: Arc<CategoryService>,
@@ -150,13 +156,14 @@ struct AppStateInner {
     /// RSS feed autodiscovery links, from the gather queries that declare a
     /// feed.
     ///
-    /// Resolved once at startup rather than per render, for two reasons. The
-    /// feed *routes* are registered once from the same query set, so a list
-    /// rebuilt per request could advertise a feed that no route serves until the
-    /// next restart. And the query cache hands out cloned definitions, so
-    /// rebuilding this per request would deep-clone every gather query to read
-    /// two strings out of a few of them.
-    feed_links: Vec<crate::routes::feed::FeedLink>,
+    /// Settled from the same query sets the live feed routes are built from
+    /// (`routes::live`), one per audience (a single site, the shared gathers,
+    /// each blog that owns gathers), and swapped in with them on every
+    /// rebuild, so a page never advertises a feed its host does not serve.
+    /// Not rebuilt per request: the query cache hands out cloned definitions,
+    /// so that would deep-clone every gather query to read two strings out of
+    /// a few of them.
+    feeds: parking_lot::RwLock<Arc<crate::routes::live::FeedAudiences>>,
 
     /// Search service for full-text search.
     search: Arc<SearchService>,
@@ -265,6 +272,14 @@ struct AppStateInner {
     /// the site settings page to show.
     smtp_summary: crate::config::SmtpSummary,
 
+    /// The operator's provider choice for every slot, as read at startup. Nothing
+    /// at runtime changes it.
+    slots: crate::slots::SlotChoices,
+
+    /// The geocoding service behind the `geo` host interface and the
+    /// `geo.geocode` slot.
+    geo: Arc<services::geo::GeoService>,
+
     // --- Optional services (available when their plugins are enabled) ---
     /// Audit logging service.
     audit: Option<Arc<services::audit::AuditService>>,
@@ -281,8 +296,12 @@ struct AppStateInner {
     /// Locale service.
     locale: Option<Arc<services::locale::LocaleService>>,
 
-    /// Redirect lookup cache (available when redirects plugin is enabled).
-    redirect_cache: Option<Arc<services::redirect::RedirectCache>>,
+    /// Redirect lookup cache. Always made, and handed out only while the
+    /// redirects plugin is enabled (`redirect_cache()`), so enabling the
+    /// plugin on a running server turns redirects on without a restart. It
+    /// was made only when the plugin was enabled at startup, which left a
+    /// plugin enabled later with every redirect ignored (B371).
+    redirect_cache: Arc<services::redirect::RedirectCache>,
 
     /// The configured front page path, cached, and the application `/` is
     /// dispatched through (`routes::front`).
@@ -294,7 +313,17 @@ struct AppStateInner {
     /// late-initialized when the plugin is enabled after `AppState`
     /// construction (e.g. in test helpers via `init_comments_service()`).
     comments: OnceLock<Arc<services::comment::CommentService>>,
+
+    /// The hostname-to-tenant map `TenantResolution::Host` reads
+    /// (`middleware::tenant::TenantDirectory`). Loaded at startup and
+    /// rebuilt on a `CacheKind::TenantDomains` bump; empty and unused in
+    /// every other resolution mode.
+    tenant_domains: Arc<crate::middleware::TenantDirectory>,
 }
+
+/// How often host mode reloads its hostname map even without a bump
+/// (`middleware::tenant::TenantDirectory::spawn_refresh`).
+const TENANT_DOMAIN_REFRESH: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// Read every stored `rate_limit.*` override (the bucket defaults,
 /// `rate_limit.<bucket>`, and the per-role counts, `rate_limit.<bucket>.<role>`)
@@ -332,8 +361,15 @@ impl AppState {
     /// Create new application state with database connections.
     ///
     pub async fn new(config: &Config) -> Result<Self> {
-        // Load cache configuration from environment
-        let cache_config = CacheConfig::from_env();
+        // Build the tool registry now: a tool that breaks its rules refuses
+        // startup instead of the first request.
+        let _ = crate::tools::registry();
+
+        // The `full_html` sanitizer keeps a form action on this origin.
+        crate::content::set_site_origin(&config.site_url);
+
+        // The `CACHE_TTL*` settings, resolved with the rest of the configuration.
+        let cache_config = config.cache.clone();
 
         // Create PostgreSQL pool
         let db = db::create_pool(config)
@@ -391,7 +427,11 @@ impl AppState {
                 rate_limit_config,
                 config.trusted_proxies.clone(),
             )
-            .with_static_prefixes(&["/static", config.files_url.as_str()]),
+            .with_static_prefixes(&[
+                "/static",
+                crate::routes::theme_sheet::PREFIX,
+                config.files_url.as_str(),
+            ]),
         );
 
         // Test Redis connection
@@ -405,6 +445,11 @@ impl AppState {
             .await
             .context("Redis PING failed")?;
 
+        // Cache generations (`cache::generation`): read them now, before this
+        // server fills any cache, so its watcher starts from what was current
+        // before anything was cached and sees every write after it.
+        let generations_baseline = crate::cache::generation::take_baseline(&redis).await;
+
         // Create config storage
         // File service with local storage. Created here because config storage
         // stores the bytes of `file` config entities through it.
@@ -413,10 +458,14 @@ impl AppState {
             &config.uploads_dir,
             &config.files_url,
         )?;
-        let files = Arc::new(FileService::new(db.clone(), file_storage));
+        let files = Arc::new(
+            FileService::new(db.clone(), file_storage)
+                .with_upload_ceiling(config.runtime.upload_max_file_size),
+        );
 
-        let config_storage: Arc<dyn ConfigStorage> =
+        let direct_storage =
             Arc::new(DirectConfigStorage::new(db.clone()).with_files(files.clone()));
+        let config_storage: Arc<dyn ConfigStorage> = direct_storage.clone();
 
         // Create metrics first: every service that owns a cache counts its
         // hits and misses into this one registry, the one `/metrics` encodes.
@@ -430,8 +479,37 @@ impl AppState {
         let lockout =
             LockoutService::new(redis.clone()).with_ip_storage(config.runtime.client_ip_storage);
 
-        // Discover plugins on disk (parse info.toml without compiling WASM)
+        // Discover plugins on disk (parse info.toml without compiling WASM).
+        // Done before the operator allowlist below so its startup log can
+        // tell a known plugin's entry from one naming a plugin nobody
+        // installed, rather than announcing every configured entry as active
+        // before that is known.
         let discovered = PluginRuntime::discover_plugins(&config.plugins_dirs).await;
+
+        // The operator allowlist (`PLUGIN_HTTP_PRIVATE_ALLOW`): one client per
+        // entry, built once here and shared (behind an `Arc`) by every
+        // dispatch path that issues plugin-influenced HTTP: the request
+        // path's `tap_services` below, `tap_install`, and `CronService`'s
+        // `tap_cron`/`tap_queue_worker` dispatch.
+        let plugin_http_allow = Arc::new(crate::host::http::build_plugin_http_allow_runtime(
+            &config.plugin_http_private_allow,
+            |name| discovered.contains_key(name),
+        ));
+
+        // An allowlist entry naming a plugin that was never discovered on
+        // disk is inert rather than an error: the plugin may simply not be
+        // installed on this deployment yet. One warning per start, naming
+        // every such entry, so an operator sees a typo rather than silently
+        // wondering why the plugin never reaches its destination.
+        let allow_unknown_plugins = config
+            .plugin_http_private_allow
+            .unknown_plugins(|name| discovered.contains_key(name));
+        if !allow_unknown_plugins.is_empty() {
+            warn!(
+                plugins = ?allow_unknown_plugins,
+                "PLUGIN_HTTP_PRIVATE_ALLOW names a plugin that is not installed; the entry is inert"
+            );
+        }
 
         // Auto-install any new plugins into plugin_status table.
         // Compute per-plugin should_enable from default_enabled and DISABLED_PLUGINS.
@@ -550,6 +628,44 @@ impl AppState {
             .filter(|dir| dir.is_dir())
             .collect();
 
+        // Provider slots (B315): every plugin the operator chose for a slot
+        // must be enabled, offer the slot and implement its tap, or the server
+        // refuses to start, as a bad `COOKIE_SECURE` does. A plugin that offers
+        // a slot but was not chosen loads as usual and its slot tap is never
+        // called; say so once, so an operator sees an unchosen provider.
+        crate::slots::check_providers(&config.slots, |name| {
+            discovered
+                .get(name)
+                .map(|(info, _)| crate::slots::ProviderFacts {
+                    enabled: enabled_set.contains(name),
+                    provides: info.slots.provides.clone(),
+                    implements: info.taps.implements.clone(),
+                    host_interfaces: info
+                        .capabilities
+                        .as_ref()
+                        .map(|c| c.host_interfaces.clone())
+                        .unwrap_or_default(),
+                })
+        })
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+        for (name, (info, _)) in &discovered {
+            if !enabled_set.contains(name) {
+                continue;
+            }
+            for slot_id in &info.slots.provides {
+                let chosen = config.slots.plugin_choices().iter().any(|(def, p)| {
+                    p == name && (def.id == slot_id || def.default_from == Some(slot_id.as_str()))
+                });
+                if !chosen {
+                    info!(
+                        plugin = %name,
+                        slot = %slot_id,
+                        "plugin offers a slot but the operator has not chosen it; its slot tap is never called"
+                    );
+                }
+            }
+        }
+
         // Run pending plugin migrations for enabled plugins
         let enabled_discovered: std::collections::HashMap<
             String,
@@ -569,43 +685,116 @@ impl AppState {
         // Create tap registry
         let tap_registry = Arc::new(TapRegistry::from_plugins(&plugin_runtime));
 
+        // A chosen provider whose module failed to compile was skipped by the
+        // loader; the manifest check above cannot see that, so check the
+        // loaded set too.
+        for (def, plugin) in config.slots.plugin_choices() {
+            if plugin_runtime.get_plugin(&plugin).is_none() {
+                anyhow::bail!(
+                    "{}: plugin {plugin} is chosen for slot {} but its module did not load (see the plugin errors above)",
+                    def.setting(),
+                    def.id
+                );
+            }
+        }
+
         // Create tap dispatcher
         let tap_dispatcher = Arc::new(TapDispatcher::new(
             plugin_runtime.clone(),
             tap_registry.clone(),
         ));
 
-        // Initialize email service (conditionally, when SMTP_HOST is set).
+        // The field kinds plugins declare, asked for once: enabling or
+        // disabling a plugin takes effect when the server restarts, so this
+        // is the set for the life of the server.
+        let field_kinds = crate::content::field_kinds::load(&tap_dispatcher).await;
+
+        // Initialize the email service.
         //
         // Built here, before the first tap dispatch (`tap_install` below) and the
         // tap services template, because the `mail` host interface is served
         // from both: a plugin sending mail uses this same service, and therefore
-        // the same SMTP transport, `from` address and circuit breaker the
-        // kernel's own mail uses, on every dispatch path.
-        let email = config.smtp_host.as_ref().and_then(|host| {
-            match services::mail_transport::SmtpTransport::new(
-                host,
-                config.smtp_port,
-                config.smtp_username.as_deref(),
-                config.smtp_password.as_deref(),
-                &config.smtp_encryption,
-            ) {
-                Ok(transport) => {
-                    info!(host = %host, port = config.smtp_port, "SMTP email service configured");
-                    Some(Arc::new(services::email::EmailService::new(
-                        db.clone(),
-                        Arc::new(transport),
-                        config.smtp_from_email.clone(),
-                        config.site_url.clone(),
-                        config.mail.clone(),
-                    )))
+        // the same transport, `from` address and circuit breakers the kernel's
+        // own mail uses, on every dispatch path.
+        //
+        // The transport is the operator's choice of providers for the
+        // `mail.transport` slots (`SLOT_MAIL_TRANSPORT`, `docs/design/slots.md`).
+        // With no setting it is the SMTP transport alone, built only when
+        // `SMTP_HOST` is set, as before. A plugin provider needs the tap
+        // dispatcher, which exists by this point, so nothing about the order of
+        // startup moved.
+        let smtp: Option<Arc<dyn services::mail_transport::MailTransport>> =
+            config.smtp_host.as_ref().and_then(|host| {
+                match services::mail_transport::SmtpTransport::new(
+                    host,
+                    config.smtp_port,
+                    config.smtp_username.as_deref(),
+                    config.smtp_password.as_deref(),
+                    &config.smtp_encryption,
+                ) {
+                    Ok(transport) => {
+                        info!(host = %host, port = config.smtp_port, "SMTP email service configured");
+                        Some(Arc::new(transport) as Arc<dyn services::mail_transport::MailTransport>)
+                    }
+                    Err(e) => {
+                        tracing::error!(error = %e, "failed to initialize email service");
+                        None
+                    }
                 }
-                Err(e) => {
-                    tracing::error!(error = %e, "failed to initialize email service");
-                    None
-                }
-            }
+            });
+        let slot_services = RequestServices::for_background(
+            db.clone(),
+            None,
+            None,
+            crate::host::http::build_outbound_client(),
+        )
+        .with_plugin_runtime(plugin_runtime.clone())
+        .with_http_allow(plugin_http_allow.clone());
+        let email = services::mail_slot::build_transport(
+            &config.slots,
+            smtp,
+            &tap_dispatcher,
+            &slot_services,
+        )
+        .map(|transport| {
+            Arc::new(services::email::EmailService::new(
+                db.clone(),
+                transport,
+                config.smtp_from_email.clone(),
+                config.site_url.clone(),
+                config.mail.clone(),
+            ))
         });
+
+        // The geocoding service (`geo.geocode` slot, `SLOT_GEO_GEOCODE`). The
+        // providers are the operator's choice, each with the minimum interval
+        // its manifest declared; the cache and the pace live in the service.
+        let geo_providers: Vec<services::geo::GeoProvider> = config
+            .slots
+            .providers(crate::slots::GEO_GEOCODE)
+            .iter()
+            .map(|p| services::geo::GeoProvider {
+                provider: p.clone(),
+                min_interval: match p {
+                    crate::slots::Provider::Plugin(name) => enabled_discovered
+                        .get(name)
+                        .and_then(|(info, _)| {
+                            info.slots.min_interval_ms.get(crate::slots::GEO_GEOCODE)
+                        })
+                        .map_or(std::time::Duration::ZERO, |ms| {
+                            std::time::Duration::from_millis(*ms)
+                        }),
+                    crate::slots::Provider::Builtin => std::time::Duration::ZERO,
+                },
+            })
+            .collect();
+        let geo = Arc::new(services::geo::GeoService::new(
+            db.clone(),
+            geo_providers,
+            tap_dispatcher.clone(),
+            slot_services.clone(),
+            config.geocode_cache_days,
+        ));
 
         use crate::tap::{RequestServices, RequestState, UserContext};
 
@@ -634,6 +823,7 @@ impl AppState {
             let tap_install_dispatcher = tap_dispatcher.clone();
             let tap_install_limiter = rate_limiter.clone();
             let tap_install_email = email.clone();
+            let tap_install_http_allow = plugin_http_allow.clone();
             tokio::spawn(async move {
                 let http = crate::host::http::build_outbound_client();
                 // The sender drops only when `AppState::new` failed before
@@ -673,7 +863,8 @@ impl AppState {
                         http.clone(),
                     )
                     .with_plugin_runtime(tap_install_dispatcher.runtime().clone())
-                    .with_rate_limiter(tap_install_limiter.clone());
+                    .with_rate_limiter(tap_install_limiter.clone())
+                    .with_http_allow(tap_install_http_allow.clone());
                     if let Some(ref email) = tap_install_email {
                         install_services = install_services.with_email(email.clone());
                     }
@@ -681,22 +872,26 @@ impl AppState {
                     install_services.set_gather_service(&gather);
                     let install_state =
                         RequestState::new(UserContext::anonymous(), install_services);
-                    // dispatch_to_plugin returns None when the plugin does not
-                    // export tap_install (harmless) OR when the WASM call fails
-                    // (the dispatcher already logs an error in that case). The
-                    // claim stands either way — to retry, set
+                    // The claim stands whatever happens; to retry, set
                     // tap_install_called = FALSE in plugin_status and restart.
-                    let result = tap_install_dispatcher
-                        .dispatch_to_plugin("tap_install", "{}", plugin_name, install_state)
-                        .await;
-                    if result.is_some() {
-                        info!(plugin = %plugin_name, "tap_install dispatched");
-                    } else {
-                        warn!(
-                            plugin = %plugin_name,
-                            "tap_install not implemented or failed — check error log; \
-                             reset tap_install_called = FALSE in plugin_status to retry"
-                        );
+                    match tap_install_dispatcher
+                        .dispatch_to_plugin_outcome("tap_install", "{}", plugin_name, install_state)
+                        .await
+                    {
+                        DispatchOutcome::Ok(_) => {
+                            info!(plugin = %plugin_name, "tap_install dispatched");
+                        }
+                        DispatchOutcome::NoHandler => {
+                            debug!(plugin = %plugin_name, "plugin does not export tap_install");
+                        }
+                        failed => {
+                            warn!(
+                                plugin = %plugin_name,
+                                outcome = ?failed,
+                                "tap_install failed; reset tap_install_called = FALSE in \
+                                 plugin_status to retry"
+                            );
+                        }
                     }
                 }
             });
@@ -724,6 +919,7 @@ impl AppState {
             method: "GET".to_string(),
             handler_type: "page".to_string(),
             local_task: false,
+            request_headers: Vec::new(),
         });
 
         let menu_registry = Arc::new(menu_registry);
@@ -817,6 +1013,8 @@ impl AppState {
             cache_config.ttl_content_types,
             metrics.clone(),
         ));
+        content_types.set_field_kinds(field_kinds.clone());
+        direct_storage.set_field_kinds(field_kinds.clone());
         content_types
             .sync_from_plugins(&tap_dispatcher)
             .await
@@ -854,6 +1052,14 @@ impl AppState {
             for err in &errors {
                 warn!(error = %err, "skipping invalid lightweight-record declaration");
             }
+            // The kernel's own built-in record type (B185): terms of one
+            // category, listed through the same lightweight-record gather path
+            // a plugin's record type uses. Not plugin-declared, so it is added
+            // directly rather than through `build`'s allowlist check.
+            let registry = registry.with_builtin(
+                crate::content::category_term_record_type(),
+                &content_type_names,
+            );
             if !registry.is_empty() {
                 info!(
                     count = registry.len(),
@@ -900,7 +1106,9 @@ impl AppState {
 
         // Create AI provider service (also backs gather semantic search and
         // item-index embedding generation, so it is built before both).
-        let ai_providers = Arc::new(services::ai_provider::AiProviderService::new(db.clone()));
+        let ai_providers = Arc::new(services::ai_provider::AiProviderService::from_env(
+            db.clone(),
+        )?);
 
         // Create the pgvector store. Always constructable; it self-reports
         // availability (false when the extension is absent) and degrades
@@ -933,9 +1141,16 @@ impl AppState {
             .await
             .context("failed to register default gather queries")?;
 
-        // Feed autodiscovery links, from the same query set `main` builds the
-        // feed router from.
-        let feed_links = crate::routes::feed::feed_links(&gather.list_queries());
+        // Feed autodiscovery, per audience, from the same query sets the live
+        // feed routes are built from (replaced on every rebuild).
+        let feeds =
+            parking_lot::RwLock::new(Arc::new(crate::routes::live::FeedAudiences::from_gather(
+                &gather,
+                matches!(
+                    config.runtime.tenant_resolution,
+                    crate::middleware::TenantResolution::Host
+                ),
+            )));
 
         // Load languages early so locale service can pre-load translations
         // and the trans filter is available when theme engine is created.
@@ -981,7 +1196,8 @@ impl AppState {
             .cloned()
             .collect();
         info!(template_dirs = ?template_dirs, "loading templates from search path");
-        let themes = crate::theme::registry::discover(&config.themes_dirs);
+        let (themes, refused_themes) =
+            crate::theme::registry::discover_with_refusals(&config.themes_dirs);
         info!(themes = themes.len(), themes_dirs = ?config.themes_dirs, "discovered themes");
         // A kernel, plugin or app template that does not parse stops startup
         // with an error naming each broken file and Tera's message (B138). It
@@ -999,7 +1215,8 @@ impl AppState {
             .context("failed to load templates from the search path")?
             .with_components(page_builder_components.clone())
             .context("failed to load page builder components")?
-            .with_themes(themes, &template_dirs, locale.clone());
+            .with_themes(themes, &template_dirs, locale.clone())
+            .with_refused(refused_themes);
         let theme = Arc::new(theme);
 
         // Create form service
@@ -1062,7 +1279,13 @@ impl AppState {
         .with_field_access_cache(field_access_cache)
         // Arms the per-plugin `mail` bucket on every request-path dispatch; the
         // cron and queue-worker paths get it from `CronService` below.
-        .with_rate_limiter(rate_limiter.clone());
+        .with_rate_limiter(rate_limiter.clone())
+        .with_http_allow(plugin_http_allow.clone())
+        // One registry for the whole process, so its parsed-key cache (B273)
+        // is shared across every request-path plugin call.
+        .with_crypto_keys(Arc::new(services::crypto_keys::CryptoKeyRegistry::new(
+            db.clone(),
+        )));
         if let Some(ref email) = email {
             tap_services = tap_services.with_email(email.clone());
         }
@@ -1080,8 +1303,19 @@ impl AppState {
             Some(vector_store.clone()),
             metrics.clone(),
         ));
+        let groups = Arc::new(crate::group::GroupService::new(
+            db.clone(),
+            items.clone(),
+            content_types.clone(),
+        ));
+        if let Some(ref email) = email {
+            groups.set_email(email.clone());
+        }
         items.set_page_builder_components(page_builder_components.clone());
         items.set_audit_trail(audit_trail.clone());
+        items.set_field_kinds(field_kinds.clone());
+        // The viewers' group grants are cached in the shared tier (B298b).
+        items.group_rules().set_cache(cache.clone());
 
         // Late-bind the item-access seam into the tap services template, so
         // the `item-api` host functions can decide a request-scoped call as the
@@ -1097,6 +1331,8 @@ impl AppState {
         // And the gather service, for the `query` host interface, by the same
         // shared, weak cell.
         tap_services.set_gather_service(&gather);
+        tap_services.set_group_service(&groups);
+        tap_services.set_geo_service(&geo);
 
         // Late-bind the item-access seam into the gather service (Story 3.4):
         // gather is constructed before ItemService, so it holds a OnceLock the
@@ -1124,6 +1360,10 @@ impl AppState {
         // And the gather service, so `query` from `tap_cron` and
         // `tap_queue_worker` runs on the same one request dispatch binds above.
         cron.set_gather_service(gather.clone());
+        // Same allowlist runtime `tap_services` carries, so `tap_cron` and
+        // `tap_queue_worker` dispatch honor the same per-plugin grants a
+        // request-path call does.
+        cron.set_http_allow(plugin_http_allow.clone());
 
         // Create batch service
         let batch = Arc::new(BatchService::new(redis.clone()));
@@ -1141,12 +1381,16 @@ impl AppState {
             cache_config.ttl_users,
             metrics.clone(),
             audit_trail.clone(),
+            files.clone(),
         ));
 
         // Late-bind the user service into gather (B166): gather is constructed
         // before UserService, so it holds a OnceLock this fills, same as the
         // item-access seam above.
         gather.set_user_service(users.clone());
+        // And the file service (B337), so a row's File fields carry the URLs
+        // their files are served at.
+        gather.set_file_service(files.clone());
 
         // Only now is the install task handed both. This is the last of
         // gather's late bindings (item access, record types, users), and the
@@ -1178,15 +1422,11 @@ impl AppState {
             db.clone(),
             audit_trail.clone(),
         ));
-        let redirect_cache = if enabled_set.contains("trovato_redirects") {
-            Some(Arc::new(services::redirect::RedirectCache::new()))
-        } else {
-            None
-        };
+        let redirect_cache = Arc::new(services::redirect::RedirectCache::new());
         let redirects = Arc::new(services::redirect::RedirectService::new(
             db.clone(),
             audit_trail.clone(),
-            redirect_cache.clone(),
+            Some(redirect_cache.clone()),
         ));
         let menu_links = Arc::new(services::menu_link::MenuLinkService::new(
             db.clone(),
@@ -1283,7 +1523,6 @@ impl AppState {
         let image_styles = if enabled_set.contains("trovato_image_styles") {
             Some(Arc::new(services::image_style::ImageStyleService::new(
                 db.clone(),
-                std::path::Path::new(&config.uploads_dir),
             )))
         } else {
             None
@@ -1313,13 +1552,17 @@ impl AppState {
                     None
                 }
                 None => {
-                    tracing::error!("JWT_SECRET is not configured; OAuth2 disabled");
+                    tracing::info!(
+                        "OAuth2 is off: set JWT_SECRET (32 bytes or more) to turn it on"
+                    );
                     None
                 }
             }
         } else {
             None
         };
+
+        let tenant_domains = Arc::new(crate::middleware::TenantDirectory::default());
 
         let comments = OnceLock::new();
         if enabled_set.contains("trovato_comments") {
@@ -1337,6 +1580,16 @@ impl AppState {
             audit.clone(),
         );
         cron.set_email_service(email.clone());
+        cron.set_archive_worker(services::data_export::ArchiveWorker {
+            pool: db.clone(),
+            storage: files.storage().clone(),
+            sessions: session_registry.clone(),
+            mail: email.clone(),
+            site_url: config.site_url.clone(),
+            domains: tenant_domains.clone(),
+            part_max: config.runtime.data_export_part_max_bytes,
+            retention_hours: config.runtime.data_export_retention_hours,
+        });
         // The per-plugin `mail` bucket has to apply from `tap_cron` and
         // `tap_queue_worker`, not only from a request.
         cron.set_rate_limiter(rate_limiter.clone());
@@ -1362,11 +1615,12 @@ impl AppState {
 
         // Spawn background cache reload tasks for collection caches.
         // These periodically reload all entries from the database so that
-        // external changes (CLI config import, second server) become visible
-        // within the TTL window.
+        // external changes (CLI config import, second server whose generation
+        // bump this one missed) become visible within one reload interval. The
+        // caches themselves never expire their entries (B332, B349).
         {
             let ct = content_types.clone();
-            let interval = cache_config.ttl_content_types;
+            let interval = ct.reload_interval();
             tokio::spawn(async move {
                 let mut tick = tokio::time::interval(interval);
                 tick.tick().await; // skip immediate first tick
@@ -1379,8 +1633,28 @@ impl AppState {
             });
         }
         {
+            // Group types (B298a): loaded now, so no request asks for them,
+            // then reloaded with the content types, for a bump this server
+            // missed.
+            let rules = items.group_rules().clone();
+            if let Err(e) = rules.reload().await {
+                warn!(error = %e, "failed to load group types");
+            }
+            let interval = content_types.reload_interval();
+            tokio::spawn(async move {
+                let mut tick = tokio::time::interval(interval);
+                tick.tick().await; // skip immediate first tick
+                loop {
+                    tick.tick().await;
+                    if let Err(e) = rules.reload().await {
+                        warn!(error = %e, "failed to reload group types from database");
+                    }
+                }
+            });
+        }
+        {
             let gq = gather.clone();
-            let interval = cache_config.ttl_gather_queries;
+            let interval = gq.reload_interval();
             tokio::spawn(async move {
                 let mut tick = tokio::time::interval(interval);
                 tick.tick().await; // skip immediate first tick
@@ -1421,11 +1695,13 @@ impl AppState {
                 plugin_admin_nav,
                 assistant_scopes,
                 content_types,
+                field_kinds,
                 record_types,
                 items,
+                groups,
                 categories,
                 gather,
-                feed_links,
+                feeds,
                 search,
                 sentiment,
                 ai_providers,
@@ -1455,6 +1731,8 @@ impl AppState {
                 recovery_providers,
                 email,
                 smtp_summary: config.smtp_summary(),
+                slots: config.slots.clone(),
+                geo,
                 audit,
                 content_lock,
                 image_styles,
@@ -1463,8 +1741,55 @@ impl AppState {
                 redirect_cache,
                 front_page: crate::routes::front::FrontPageConfig::default(),
                 comments,
+                tenant_domains: tenant_domains.clone(),
             }),
         };
+
+        // A `category_term` gather lists an owned vocabulary to exactly the
+        // viewers the category API shows it to, which may take the owner
+        // plugin's answer. Weak, so the gather service does not keep the
+        // state it belongs to alive.
+        {
+            let weak = Arc::downgrade(&state.inner);
+            state
+                .gather()
+                .set_vocabulary_view(Arc::new(move |user, category| {
+                    let weak = weak.clone();
+                    Box::pin(async move {
+                        match weak.upgrade() {
+                            Some(inner) => {
+                                crate::content::owned_vocabulary::may_view(
+                                    &AppState { inner },
+                                    &user,
+                                    &category,
+                                )
+                                .await
+                            }
+                            None => false,
+                        }
+                    })
+                }));
+        }
+
+        // The host-mode directory (`middleware::tenant::TenantDirectory`):
+        // loaded only when host resolution is configured, so a `Default` or
+        // `Header` install pays no startup query for a feature it does not use.
+        if matches!(
+            state.runtime().tenant_resolution,
+            crate::middleware::TenantResolution::Host
+        ) {
+            if let Err(e) = tenant_domains.reload_from_db(state.db()).await {
+                warn!(
+                    error = %e,
+                    "failed to load tenant domains; host-mode resolution will 404 every host \
+                     until the next reload"
+                );
+            }
+            // A bump reloads at once; this bounds how long a missed one lasts.
+            tenant_domains
+                .clone()
+                .spawn_refresh(state.db().clone(), TENANT_DOMAIN_REFRESH);
+        }
 
         // The themes in use (`theme::registry`), read once here.
         crate::theme::registry::load_active(state.db(), state.theme()).await;
@@ -1474,15 +1799,31 @@ impl AppState {
             warn!(error = %e, "failed to load text formats; using the built-in definitions");
         }
 
+        // The stored lens configurations (`display::store`), which every item
+        // page reads synchronously. A failure leaves every type on its
+        // generated default.
+        if let Err(e) = crate::display::store::reload(state.db()).await {
+            warn!(error = %e, "failed to load lens configurations; every type draws its default");
+        }
+
         // Cache generations (`cache::generation`): writes from here bump, and
         // a bump from any server clears that cache here. A single server runs
         // this too; it then only ever sees its own bumps.
         crate::cache::generation::init(state.redis());
-        let watched = state.clone();
-        crate::cache::generation::spawn_watcher(state.redis().clone(), move |kind| {
-            let state = watched.clone();
+        let writer = state.clone();
+        crate::cache::generation::set_local_clear(move |kind| {
+            let state = writer.clone();
             async move { state.clear_local_cache(kind).await }
         });
+        let watched = state.clone();
+        crate::cache::generation::spawn_watcher_from(
+            state.redis().clone(),
+            generations_baseline,
+            move |kind| {
+                let state = watched.clone();
+                async move { state.clear_local_cache(kind).await }
+            },
+        );
 
         Ok(state)
     }
@@ -1496,8 +1837,10 @@ impl AppState {
     }
 
     /// Clear this server's cache of `kind`, without bumping: what a bump from
-    /// any server, this one included, does here.
-    async fn clear_local_cache(&self, kind: crate::cache::generation::CacheKind) {
+    /// any server, this one included, does here. `false` when a reload from
+    /// Postgres failed and the old entries are still in use: the watcher then
+    /// tries again on its next poll.
+    async fn clear_local_cache(&self, kind: crate::cache::generation::CacheKind) -> bool {
         use crate::cache::generation::CacheKind;
         match kind {
             CacheKind::Permissions => self.permissions().clear_local(),
@@ -1505,30 +1848,31 @@ impl AppState {
             CacheKind::Items => self.items().clear_local(),
             CacheKind::FieldAccess => self.items().flush_field_access_cache(),
             CacheKind::ContentTypes => {
-                if let Err(e) = self.content_types().reload_from_db().await {
+                let reloaded = self.content_types().reload_from_db().await;
+                if let Err(e) = &reloaded {
                     warn!(error = %e, "failed to reload content types after a bump");
                 }
                 // A field marked or unmarked elsewhere (another server, a config
                 // import): bring its index in line (B207).
                 self.reconcile_field_indexes();
+                return reloaded.is_ok();
             }
             CacheKind::Categories => self.categories().clear_local(),
             CacheKind::Gather => {
-                if let Err(e) = self.gather().refresh_local().await {
+                let reloaded = self.gather().refresh_local().await;
+                if let Err(e) = &reloaded {
                     warn!(error = %e, "failed to reload gather queries after a bump");
                 }
                 self.reconcile_field_indexes();
+                return reloaded.is_ok();
             }
-            CacheKind::Redirects => {
-                if let Some(redirects) = self.redirect_cache() {
-                    redirects.clear();
-                }
-            }
+            CacheKind::Redirects => self.inner.redirect_cache.clear(),
             CacheKind::Locale => {
                 if let Some(locale) = self.locale()
                     && let Err(e) = locale.reload().await
                 {
                     warn!(error = %e, "failed to reload locale strings after a bump");
+                    return false;
                 }
             }
             CacheKind::Menus => {
@@ -1538,22 +1882,56 @@ impl AppState {
             CacheKind::Languages => {
                 if let Err(e) = self.reload_languages().await {
                     warn!(error = %e, "failed to reload languages after a bump");
+                    return false;
                 }
             }
             CacheKind::SiteConfig => {
+                services::ai_switch::invalidate();
                 self.front_page().clear();
                 self.gather().clear_site_settings();
                 self.items().view_counter().clear();
             }
             CacheKind::Themes => {
-                crate::theme::registry::load_active(self.db(), self.theme()).await;
+                // A failed read keeps the map in use; retried next poll.
+                if !crate::theme::registry::load_active(self.db(), self.theme()).await {
+                    return false;
+                }
             }
             CacheKind::TextFormats => {
                 if let Err(e) = crate::content::text_format::reload(self.db()).await {
                     warn!(error = %e, "failed to reload text formats after a bump");
+                    return false;
+                }
+            }
+            CacheKind::Lenses => {
+                if let Err(e) = crate::display::store::reload(self.db()).await {
+                    warn!(error = %e, "failed to reload lens configurations after a bump");
+                    return false;
+                }
+            }
+            CacheKind::TenantDomains => {
+                // As at startup: only host resolution reads the directory, so
+                // no other mode pays a query for a bump.
+                if matches!(
+                    self.runtime().tenant_resolution,
+                    crate::middleware::TenantResolution::Host
+                ) && let Err(e) = self.inner.tenant_domains.reload_from_db(self.db()).await
+                {
+                    warn!(error = %e, "failed to reload tenant domains after a bump");
+                    return false;
+                }
+            }
+            CacheKind::GroupTypes => {
+                let rules = self.inner.items.group_rules();
+                if let Err(e) = rules.reload().await {
+                    warn!(error = %e, "failed to reload group types after a bump");
+                    // Emptied rather than kept: nothing stale is served, so
+                    // this clear took effect.
+                    rules.clear();
                 }
             }
         }
+        true
     }
 
     /// The configuration request handling reads.
@@ -1707,6 +2085,11 @@ impl AppState {
         &self.inner.content_types
     }
 
+    /// The field kinds the loaded plugins declare.
+    pub fn field_kinds(&self) -> &crate::content::field_kinds::FieldKinds {
+        &self.inner.field_kinds
+    }
+
     /// Bring the item field indexes in line with what is marked, in the
     /// background (B207): queue and build an index for each newly marked
     /// field, drop the index of each unmarked or deleted one.
@@ -1728,16 +2111,33 @@ impl AppState {
         &self.inner.items
     }
 
+    /// Get the group service (B298a).
+    pub fn groups(&self) -> &Arc<crate::group::GroupService> {
+        &self.inner.groups
+    }
+
     /// Get the category service.
     pub fn categories(&self) -> &Arc<CategoryService> {
         &self.inner.categories
     }
 
-    /// RSS feed autodiscovery links for the site's head.
-    ///
-    /// Frozen at startup, so it always matches the registered feed routes.
-    pub fn feed_links(&self) -> &[crate::routes::feed::FeedLink] {
-        &self.inner.feed_links
+    /// The feeds the current request's host serves: the autodiscovery links
+    /// for the site's head and the plan a page with an argument advertises
+    /// from. Always the set the live feed routes were built from, so a page
+    /// never advertises another blog's feed or misses a new one. A read lock
+    /// and a reference count.
+    pub fn feeds(&self) -> Arc<crate::routes::live::FeedAdverts> {
+        self.inner
+            .feeds
+            .read()
+            .for_tenant(crate::tenant_scope::tenant())
+    }
+
+    /// Replace the feeds advertised per audience, when the live routes are
+    /// rebuilt (`routes::live`).
+    pub fn set_feeds(&self, feeds: crate::routes::live::FeedAudiences) {
+        let old = std::mem::replace(&mut *self.inner.feeds.write(), Arc::new(feeds));
+        drop(old);
     }
 
     /// Get the gather service.
@@ -1899,6 +2299,16 @@ impl AppState {
         self.inner.email.as_ref()
     }
 
+    /// The operator's provider choice for every slot.
+    pub fn slots(&self) -> &crate::slots::SlotChoices {
+        &self.inner.slots
+    }
+
+    /// The geocoding service (`geo.geocode` slot).
+    pub fn geo(&self) -> &Arc<services::geo::GeoService> {
+        &self.inner.geo
+    }
+
     /// The SMTP configuration the email service was built from, without the
     /// username or password values.
     pub fn smtp_summary(&self) -> &crate::config::SmtpSummary {
@@ -1968,14 +2378,36 @@ impl AppState {
         self.inner.locale.as_ref()
     }
 
-    /// Get the redirect cache (if redirects plugin is enabled).
+    /// The redirect cache, while the redirects plugin is enabled.
     pub fn redirect_cache(&self) -> Option<&Arc<services::redirect::RedirectCache>> {
-        self.inner.redirect_cache.as_ref()
+        self.is_plugin_enabled("trovato_redirects")
+            .then_some(&self.inner.redirect_cache)
     }
 
     /// The configured front page path, cached (`routes::front`).
     pub fn front_page(&self) -> &crate::routes::front::FrontPageConfig {
         &self.inner.front_page
+    }
+
+    /// The base URL, with no trailing slash, of every absolute URL the
+    /// current request's blog serves: its feeds, sitemap, canonical links and
+    /// item links in mail (hosted tenancy part 5). The blog's primary domain
+    /// (or its first domain) from the in memory directory, under `SITE_URL`'s
+    /// scheme; `SITE_URL` itself on a single site, on the network host and
+    /// outside a request. No query, and never the request's `Host`.
+    ///
+    /// Network wide addresses (account mail, the WebAuthn relying party)
+    /// keep `SITE_URL`.
+    pub fn base_url(&self) -> std::borrow::Cow<'_, str> {
+        let address = crate::tenant_scope::tenant()
+            .filter(|tenant| *tenant != crate::models::tenant::DEFAULT_TENANT_ID)
+            .and_then(|tenant| self.inner.tenant_domains.address_of(tenant));
+        crate::tenant_scope::base_url_for(&self.inner.runtime.site_url, address.as_deref())
+    }
+
+    /// The hostname-to-tenant directory `TenantResolution::Host` reads.
+    pub fn tenant_domains(&self) -> &Arc<crate::middleware::TenantDirectory> {
+        &self.inner.tenant_domains
     }
 
     /// Get the comment service (if comments plugin is enabled).
@@ -2090,7 +2522,11 @@ impl AppState {
             ("locale".to_string(), opt_health(&self.inner.locale)),
             (
                 "redirects".to_string(),
-                opt_health(&self.inner.redirect_cache),
+                if self.redirect_cache().is_some() {
+                    ServiceHealth::Healthy
+                } else {
+                    ServiceHealth::Unavailable("not configured".to_string())
+                },
             ),
         ];
 

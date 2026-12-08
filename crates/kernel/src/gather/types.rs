@@ -101,6 +101,19 @@ pub struct QueryDefinition {
     /// its parent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub access: Option<GatherAccess>,
+
+    /// A gather over a per blog table that deliberately lists every blog's
+    /// rows, the network front page say (hosted tenancy part 2). In `host`
+    /// resolution mode every other gather is filtered to the request's blog,
+    /// and one flagged here is served on the configured network host only,
+    /// never on a blog's own host, where it does not exist. Absent, the
+    /// default, is filtered: a definition nobody thought about fails closed.
+    /// No effect in the `default` mode. Read from the top-level definition: a
+    /// registered gather flagged here is hidden on a blog host, and any
+    /// definition run with it (one a plugin builds in code, say) is refused
+    /// there.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub network_wide: bool,
 }
 
 /// Access rule declared on a gather definition (`definition.access`).
@@ -252,6 +265,30 @@ impl FilterGroup {
     }
 }
 
+impl FilterOperator {
+    /// Whether the operator compares one column with a value, so it can read
+    /// any table (not the tag, search and plugin operators, which read the
+    /// base table).
+    pub fn is_column_comparison(&self) -> bool {
+        matches!(
+            self,
+            FilterOperator::Equals
+                | FilterOperator::NotEquals
+                | FilterOperator::Contains
+                | FilterOperator::StartsWith
+                | FilterOperator::EndsWith
+                | FilterOperator::GreaterThan
+                | FilterOperator::LessThan
+                | FilterOperator::GreaterOrEqual
+                | FilterOperator::LessOrEqual
+                | FilterOperator::In
+                | FilterOperator::NotIn
+                | FilterOperator::IsNull
+                | FilterOperator::IsNotNull
+        )
+    }
+}
+
 impl QueryDefinition {
     /// The filters inside [`Self::filter_groups`], at every depth.
     pub fn group_filters(&self) -> Vec<&QueryFilter> {
@@ -279,18 +316,23 @@ impl QueryDefinition {
         out
     }
 
-    /// Whether any filter, top level or grouped, names the item the page
-    /// shows ([`ContextualValue::CurrentItem`] or
+    /// Whether any filter (top level or grouped) or relationship condition
+    /// names the item the page shows ([`ContextualValue::CurrentItem`] or
     /// [`ContextualValue::CurrentItemField`], B186).
     pub fn names_current_item(&self) -> bool {
-        self.all_filters().iter().any(|filter| {
+        let names_item = |filter: &QueryFilter| {
             matches!(
                 filter.value,
                 FilterValue::Contextual(
                     ContextualValue::CurrentItem | ContextualValue::CurrentItemField(_)
                 )
             )
-        })
+        };
+        self.all_filters().into_iter().any(names_item)
+            || self
+                .relationships
+                .iter()
+                .any(|r| r.conditions.iter().any(names_item))
     }
 
     /// Every filter, top level and grouped, to rewrite in place.
@@ -298,6 +340,20 @@ impl QueryDefinition {
         let mut out: Vec<&mut QueryFilter> = self.filters.iter_mut().collect();
         for group in &mut self.filter_groups {
             group.collect_mut(&mut out);
+        }
+        out
+    }
+
+    /// [`Self::all_filters_mut`] plus every relationship's `conditions`: the
+    /// filters whose contextual values (`current_user`, `url_arg`, ...) a
+    /// read resolves.
+    pub fn filters_and_conditions_mut(&mut self) -> Vec<&mut QueryFilter> {
+        let mut out: Vec<&mut QueryFilter> = self.filters.iter_mut().collect();
+        for group in &mut self.filter_groups {
+            group.collect_mut(&mut out);
+        }
+        for rel in &mut self.relationships {
+            out.extend(rel.conditions.iter_mut());
         }
         out
     }
@@ -332,6 +388,7 @@ impl Default for QueryDefinition {
             stage_aware: true,
             relevance_order: None,
             access: None,
+            network_wide: false,
         }
     }
 }
@@ -423,8 +480,15 @@ pub struct QueryFilter {
     /// Comparison operator.
     pub operator: FilterOperator,
 
-    /// Value to compare against.
+    /// Value to compare against. Absent for `exists` and `not_exists`.
+    #[serde(default = "null_filter_value")]
     pub value: FilterValue,
+
+    /// The joined relationship (`join` mode) this filter reads, when not the
+    /// base table. Same name and meaning as `QueryField.table_alias`. Inside a
+    /// relationship's `conditions` it defaults to that relationship.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub table_alias: Option<String>,
 
     /// Whether user can modify this filter.
     #[serde(default)]
@@ -439,6 +503,10 @@ pub struct QueryFilter {
     /// definitions deserialize without modification.
     #[serde(default, skip_serializing_if = "ExposedWidget::is_text")]
     pub widget: ExposedWidget,
+}
+
+fn null_filter_value() -> FilterValue {
+    FilterValue::Null(())
 }
 
 /// Comparison operators for filtering.
@@ -493,6 +561,11 @@ pub enum FilterOperator {
     /// cosine distance. Requires pgvector extension.
     #[serde(rename = "semantic_similarity")]
     SemanticSimilarity,
+    /// A relationship in `exists` mode has a matching row. The filter's
+    /// `field` names the relationship; it needs no value.
+    Exists,
+    /// A relationship in `exists` mode has no matching row.
+    NotExists,
     /// Custom filter provided by a plugin extension.
     #[serde(rename = "custom")]
     Custom(String),
@@ -761,6 +834,11 @@ pub struct QuerySort {
 
     /// NULL handling.
     pub nulls: Option<NullsOrder>,
+
+    /// The joined relationship (`join` mode) to sort by; the base table when
+    /// absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub table_alias: Option<String>,
 }
 
 /// Sort direction.
@@ -798,6 +876,39 @@ pub struct QueryRelationship {
 
     /// Foreign field for join condition.
     pub foreign_field: String,
+
+    /// `join` (the default) or `exists`.
+    #[serde(default, skip_serializing_if = "RelationshipMode::is_join")]
+    pub mode: RelationshipMode,
+
+    /// Extra conditions on the target table, resolved against this
+    /// relationship's own alias. In the `ON` clause for `join`, in the
+    /// subquery's `WHERE` for `exists`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub conditions: Vec<QueryFilter>,
+
+    /// The alias `local_field` belongs to; the base table when absent. An
+    /// `exists` alias here nests this relationship inside that subquery.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_table: Option<String>,
+}
+
+/// How a relationship reaches its table.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum RelationshipMode {
+    /// A SQL join.
+    #[default]
+    Join,
+    /// A semi join: `EXISTS (SELECT 1 ...)`. Never multiplies rows.
+    Exists,
+}
+
+impl RelationshipMode {
+    /// Whether this is the default mode (for `skip_serializing_if`).
+    pub fn is_join(&self) -> bool {
+        matches!(self, RelationshipMode::Join)
+    }
 }
 
 /// SQL join types.
@@ -866,6 +977,18 @@ pub struct QueryDisplay {
 /// One declaration serves both: RSS at [`path`](Self::path), Atom at its
 /// `.atom` sibling (the last segment's extension replaced, or `.atom`
 /// appended when it has none), so `/rss/blog.xml` is also `/rss/blog.atom`.
+///
+/// Two RSS paths can derive one Atom path (`/blog/feed` and `/blog/feed.xml`
+/// both give `/blog/feed.atom`). RSS and Atom paths are claimed separately,
+/// gathers in query id order ([`crate::routes::feed::plan_feeds`]), so the
+/// outcome is the same on every start: every declared RSS path is served
+/// unless another declaration holds that same RSS path; paths of one gather
+/// that derive one Atom path share it; and when two gathers derive one Atom
+/// path, the first by query id serves it and the other is served as RSS only,
+/// advertising no Atom URL. Every skip is logged with both gathers named.
+/// Saving or importing a gather whose feed path or derived Atom path is
+/// another gather's is refused
+/// ([`crate::gather::GatherService::validate_feed_paths`]).
 ///
 /// The feed carries whatever the fetching viewer's own execution of the query
 /// returns, so an anonymous aggregator sees exactly what an anonymous visitor
@@ -1067,13 +1190,76 @@ pub struct GatherQuery {
 /// both kinds of listing, not just one.
 pub const RECORD_GATHER_BASELINE_PERMISSION: &str = "access content";
 
+/// A kernel or plugin table a gather may read as its base besides `item` and a
+/// registered record type (B331): the tables behind the shipped admin
+/// listings (`core.url_aliases`, `comment_admin_list`, and so on).
+///
+/// Each is read only by a viewer holding `permission`, the one its own admin
+/// screen takes, whatever the definition declares. A declared permission is
+/// required as well, never instead. These rows have no item access of their
+/// own (a pending comment is not an unpublished item), so this permission is
+/// the whole grant, as a plugin's allowlist is for its own tables.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GatherEntityTable {
+    /// The table a definition names in `base_table`.
+    pub table: &'static str,
+    /// The permission a viewer needs to read it.
+    pub permission: &'static str,
+    /// Whether the table has a `stage_id` column. A table without one is read
+    /// whole, whatever the definition's `stage_aware` says, as a plugin's own
+    /// table is.
+    pub staged: bool,
+}
+
+/// Every [`GatherEntityTable`]. `GATHER_DENIED_TABLES` still wins over this list.
+pub const GATHER_ENTITY_TABLES: &[GatherEntityTable] = &[
+    GatherEntityTable {
+        table: "comment",
+        permission: "administer comments",
+        staged: false,
+    },
+    GatherEntityTable {
+        table: "url_alias",
+        // What `/admin/structure/aliases` takes.
+        permission: "administer site",
+        staged: true,
+    },
+    GatherEntityTable {
+        table: "category",
+        permission: "administer categories",
+        staged: false,
+    },
+    GatherEntityTable {
+        table: "redirect",
+        permission: "administer redirects",
+        staged: false,
+    },
+    GatherEntityTable {
+        table: "audit_log",
+        permission: "view audit log",
+        staged: false,
+    },
+];
+
+/// The [`GatherEntityTable`] a definition reads, if its base is one.
+pub fn gather_entity_table(definition: &QueryDefinition) -> Option<&'static GatherEntityTable> {
+    if definition.record_type.is_some() {
+        return None;
+    }
+    GATHER_ENTITY_TABLES
+        .iter()
+        .find(|entity| entity.table == definition.base_table)
+}
+
 impl GatherQuery {
     /// The permission a viewer must hold to run this gather, if any.
     ///
     /// The declared `definition.access.permission` when there is one; otherwise
-    /// [`RECORD_GATHER_BASELINE_PERMISSION`] for a gather that does not read
-    /// the `item` table; otherwise none. A blank declared permission counts as
-    /// none declared.
+    /// the table's own permission for a [`GatherEntityTable`];
+    /// otherwise [`RECORD_GATHER_BASELINE_PERMISSION`] for a gather that does
+    /// not read the `item` table; otherwise none. A blank declared permission
+    /// counts as none declared. An entity table's permission is also enforced
+    /// when the gather runs, so a declared one adds to it and never replaces it.
     pub fn required_permission(&self) -> Option<&str> {
         let declared = self
             .definition
@@ -1082,7 +1268,8 @@ impl GatherQuery {
             .and_then(|access| access.permission.as_deref())
             .map(str::trim)
             .filter(|permission| !permission.is_empty());
-        declared.or_else(|| {
+        let entity = gather_entity_table(&self.definition).map(|entity| entity.permission);
+        declared.or(entity).or_else(|| {
             let reads_items =
                 self.definition.record_type.is_none() && self.definition.base_table == "item";
             (!reads_items).then_some(RECORD_GATHER_BASELINE_PERMISSION)
@@ -1237,6 +1424,28 @@ mod tests {
             q.required_permission(),
             Some(RECORD_GATHER_BASELINE_PERMISSION)
         );
+    }
+
+    #[test]
+    fn an_entity_table_gather_requires_its_admin_permission() {
+        for (table, permission) in [
+            ("comment", "administer comments"),
+            ("url_alias", "administer site"),
+            ("category", "administer categories"),
+            ("redirect", "administer redirects"),
+            ("audit_log", "view audit log"),
+        ] {
+            let q = gather(serde_json::json!({"base_table": table}));
+            assert_eq!(q.required_permission(), Some(permission), "{table}");
+        }
+        assert_eq!(GATHER_ENTITY_TABLES.len(), 5);
+        // A declared one is what the page asks for; the table's own is
+        // enforced again when the gather runs.
+        let q = gather(serde_json::json!({
+            "base_table": "comment",
+            "access": {"permission": "view moderation"}
+        }));
+        assert_eq!(q.required_permission(), Some("view moderation"));
     }
 
     #[test]
@@ -1519,6 +1728,7 @@ mod tests {
             base_table: "item".to_string(),
             record_type: None,
             access: None,
+            network_wide: false,
             item_type: Some("blog".to_string()),
             fields: vec![QueryField {
                 field_name: "title".to_string(),
@@ -1526,6 +1736,7 @@ mod tests {
                 label: Some("Title".to_string()),
             }],
             filters: vec![QueryFilter {
+                table_alias: None,
                 field: "status".to_string(),
                 operator: FilterOperator::Equals,
                 value: FilterValue::Integer(1),
@@ -1534,6 +1745,7 @@ mod tests {
                 widget: Default::default(),
             }],
             sorts: vec![QuerySort {
+                table_alias: None,
                 field: "created".to_string(),
                 direction: SortDirection::Desc,
                 nulls: None,
@@ -1963,6 +2175,7 @@ mod tests {
         // The Text widget should be omitted from JSON output (skip_serializing_if)
         // to keep existing query definitions compact.
         let filter = QueryFilter {
+            table_alias: None,
             field: "status".to_string(),
             operator: FilterOperator::Equals,
             value: FilterValue::Integer(1),
@@ -1980,6 +2193,7 @@ mod tests {
     #[test]
     fn query_filter_non_text_widget_is_serialized() {
         let filter = QueryFilter {
+            table_alias: None,
             field: "field_online".to_string(),
             operator: FilterOperator::Equals,
             value: FilterValue::Null(()),

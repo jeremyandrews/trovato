@@ -1,0 +1,10 @@
+# The `date_custom` look (docs/design/display.md, section 2).
+label = "Custom pattern"
+accepts = ["date"]
+
+[[settings]]
+name = "pattern"
+label = "Pattern"
+type = "text"
+max_length = 64
+default = "YYYY-MM-DD"

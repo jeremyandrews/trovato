@@ -37,6 +37,11 @@ const RECORD_TYPE: &str = "event_record";
 /// The governed logical field and the permission it requires (Ritrovo role
 /// pattern). A viewer holding the permission sees it; everyone else is denied.
 const GOVERNED_FIELD: &str = "secret_notes";
+/// The `leak_record` type, whose `guarded` field (a key of its `fields`
+/// document) is governed by the same permission: a JSONB path the kernel must
+/// remove from a row wherever the row carries it.
+const LEAK_RECORD_TYPE: &str = "leak_record";
+const LEAK_GOVERNED_FIELD: &str = "guarded";
 const REQUIRED_PERMISSION: &str = "view secret_notes";
 
 /// Reference `tap_field_access` for the `event_record` lightweight-record type.
@@ -49,10 +54,12 @@ const REQUIRED_PERMISSION: &str = "view secret_notes";
 pub fn tap_field_access(input: FieldAccessBatchInput) -> FieldAccessBatchResult {
     let mut decisions: HashMap<String, FieldAccessResult> = HashMap::new();
 
-    // Only govern our own record type; NoOpinion on everything else.
-    if input.item_type != RECORD_TYPE {
-        return FieldAccessBatchResult { decisions };
-    }
+    // Only govern our own record types; NoOpinion on everything else.
+    let governed = match input.item_type.as_str() {
+        RECORD_TYPE => GOVERNED_FIELD,
+        LEAK_RECORD_TYPE => LEAK_GOVERNED_FIELD,
+        _ => return FieldAccessBatchResult { decisions },
+    };
 
     let has_permission = input
         .user
@@ -61,7 +68,7 @@ pub fn tap_field_access(input: FieldAccessBatchInput) -> FieldAccessBatchResult 
         .any(|p| p == REQUIRED_PERMISSION);
 
     for field in &input.fields {
-        if field == GOVERNED_FIELD {
+        if field == governed {
             let verdict = if has_permission {
                 FieldAccessResult::Allow
             } else {
@@ -85,6 +92,12 @@ pub fn tap_perm() -> Vec<PermissionDefinition> {
     )]
 }
 
+/// Request the registered account cleanup in the kernel's deletion transaction.
+#[plugin_tap]
+pub fn tap_user_delete(_account: serde_json::Value) -> serde_json::Value {
+    serde_json::json!({"erase_column": "record_event.author_id"})
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
@@ -101,6 +114,7 @@ mod tests {
             item_type: item_type.to_string(),
             operation: "view".to_string(),
             fields: fields.iter().map(|s| s.to_string()).collect(),
+            item: None,
         }
     }
 
@@ -123,6 +137,16 @@ mod tests {
             !r.decisions.contains_key("capacity"),
             "ungoverned ⇒ NoOpinion"
         );
+    }
+
+    #[test]
+    fn governs_guarded_of_leak_record_only() {
+        let r = __inner_tap_field_access(input("leak_record", &[], &["note", "guarded"]));
+        assert_eq!(r.decisions.get("guarded"), Some(&FieldAccessResult::Deny));
+        assert!(!r.decisions.contains_key("note"));
+        // `secret_notes` is governed on `event_record`, not here.
+        let r = __inner_tap_field_access(input("leak_record", &[], &["secret_notes"]));
+        assert!(r.decisions.is_empty());
     }
 
     #[test]

@@ -1,0 +1,4 @@
+# The `text_formatted` look (docs/design/display.md, section 2).
+label = "Formatted"
+accepts = ["text", "text_long"]
+draw = "kernel"

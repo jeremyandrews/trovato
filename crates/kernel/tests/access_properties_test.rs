@@ -1,0 +1,448 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+//! Properties of the pure item access rule (B401), over generated facts.
+//!
+//! The facts are drawn from small pools (two item types, three user ids,
+//! the permissions the rule reads, public and private group types with
+//! every kind of standing) so that the interesting combinations come up
+//! often. Run with `PROPTEST_CASES=10000` for the full check.
+//!
+//! 1. The anonymous visitor never sees an item on an Internal stage.
+//! 2. An unpublished item is visible only to the administrator (or the
+//!    background principal), to a holder of a permission for any author's
+//!    items (`view any content`, `view any {type}`, `view {type} content`),
+//!    to its signed in author with an own permission, or through the two
+//!    other documented routes: a plugin's explicit unpublished grant or a
+//!    group that grants it. With neither of those in the facts, only the
+//!    first three remain, and a plain plugin Grant never opens it (B411).
+//! 3. A plugin Deny wins over every role grant; only the administrator
+//!    bypass, a group's grant and the published fast path decide before
+//!    plugins are read.
+//! 4. An item in a private group (or a private group itself, or a group
+//!    listed in a private group) is never visible to an outsider or a
+//!    pending or invited member who does not hold `bypass group access`.
+//! 5. A step that decides does not read the facts of the steps after it:
+//!    changing the plugins' answers never changes a decision taken before
+//!    step 5.
+//!
+//! Written before any fix to the SQL predicates, and not edited by the steps
+//! that make them agree.
+
+use proptest::prelude::*;
+use trovato_kernel::access::{
+    AccessFacts, AccessStep, GroupAccessFacts, GroupRoleFacts, GroupStanding, GroupTypeFacts,
+    ItemFacts, Membership, PluginVerdict, StageFacts, StageVisibilityFact, Standing, ViewerFacts,
+    decide_item_access,
+};
+use trovato_kernel::group::RoleScope;
+use uuid::Uuid;
+
+const ME: Uuid = Uuid::from_u128(7);
+const OTHER: Uuid = Uuid::from_u128(9);
+
+const TYPES: [&str; 2] = ["page", "article"];
+
+/// The site permissions the rule reads, for both item types.
+const SITE_PERMISSIONS: [&str; 14] = [
+    "access content",
+    "view any content",
+    "view own content",
+    "view own unpublished content",
+    "view any page",
+    "view own page",
+    "view article content",
+    "update any content",
+    "update own content",
+    "update own article",
+    "delete any page",
+    "bypass group access",
+    "use stages",
+    "administer site",
+];
+
+const GROUP_PERMISSIONS: [&str; 7] = [
+    "view content",
+    "view unpublished content",
+    "view own unpublished content",
+    "view group",
+    "view unpublished group",
+    "update any content",
+    "update group",
+];
+
+fn subset(pool: &'static [&'static str]) -> impl Strategy<Value = Vec<String>> {
+    proptest::sample::subsequence(pool.to_vec(), 0..=pool.len())
+        .prop_map(|v| v.into_iter().map(str::to_string).collect())
+}
+
+fn viewer() -> impl Strategy<Value = ViewerFacts> {
+    (
+        prop_oneof![Just(ME), Just(OTHER), Just(Uuid::nil())],
+        any::<bool>(),
+        prop::bool::weighted(0.05),
+        prop::bool::weighted(0.03),
+        subset(&SITE_PERMISSIONS),
+        subset(&["editor", "authenticated user", "anonymous user"]),
+    )
+        .prop_map(
+            |(id, authenticated, admin, background, permissions, site_roles)| ViewerFacts {
+                id,
+                authenticated,
+                admin,
+                background,
+                permissions,
+                site_roles,
+            },
+        )
+}
+
+fn item() -> impl Strategy<Value = ItemFacts> {
+    (
+        prop::sample::select(TYPES.to_vec()),
+        prop_oneof![Just(ME), Just(OTHER), Just(Uuid::nil())],
+        any::<bool>(),
+    )
+        .prop_map(|(t, author_id, published)| ItemFacts {
+            id: Uuid::from_u128(1),
+            item_type: t.to_string(),
+            author_id,
+            published,
+        })
+}
+
+fn stage() -> impl Strategy<Value = StageFacts> {
+    prop_oneof![
+        1 => Just(StageFacts::Missing),
+        4 => prop_oneof![
+            Just(StageVisibilityFact::Public),
+            Just(StageVisibilityFact::Accessible),
+            Just(StageVisibilityFact::Internal),
+        ]
+        .prop_map(|visibility| StageFacts::Found {
+            machine_name: "s".to_string(),
+            visibility,
+        }),
+    ]
+}
+
+fn role() -> impl Strategy<Value = GroupRoleFacts> {
+    (
+        prop_oneof![
+            Just("a".to_string()),
+            Just("b".to_string()),
+            Just("c".to_string())
+        ],
+        prop_oneof![
+            Just(RoleScope::Outsider),
+            Just(RoleScope::Insider),
+            Just(RoleScope::Individual)
+        ],
+        subset(&["editor", "authenticated user", "anonymous user"]),
+        prop::bool::weighted(0.1),
+        subset(&GROUP_PERMISSIONS),
+    )
+        .prop_map(
+            |(name, scope, site_roles, admin, permissions)| GroupRoleFacts {
+                name,
+                scope,
+                site_roles,
+                admin,
+                permissions,
+            },
+        )
+}
+
+fn group_type() -> impl Strategy<Value = GroupTypeFacts> {
+    (
+        any::<bool>(),
+        subset(&["view", "update", "delete"]),
+        prop::collection::vec(role(), 0..4),
+    )
+        .prop_map(|(private, governs, roles)| GroupTypeFacts {
+            machine_name: if private { "team" } else { "club" }.to_string(),
+            private,
+            governs,
+            roles,
+        })
+}
+
+fn standing() -> impl Strategy<Value = Standing> {
+    (
+        prop_oneof![
+            Just(Membership::NotMember),
+            Just(Membership::Pending),
+            Just(Membership::Invited),
+            Just(Membership::Active)
+        ],
+        subset(&["a", "b", "c"]),
+    )
+        .prop_map(|(membership, roles)| Standing { membership, roles })
+}
+
+fn groups() -> impl Strategy<Value = GroupAccessFacts> {
+    prop_oneof![
+        1 => Just(GroupAccessFacts::Unreadable),
+        2 => Just(GroupAccessFacts::none()),
+        3 => (
+            prop::option::weighted(0.3, group_type()),
+            standing(),
+            any::<bool>(),
+            prop::collection::vec((group_type(), standing()), 0..3),
+        )
+            .prop_map(|(own_type, own_standing, listed_as_content, gs)| {
+                GroupAccessFacts::Read {
+                    own_type,
+                    own_standing,
+                    listed_as_content,
+                    groups: gs
+                        .into_iter()
+                        .map(|(group_type, standing)| GroupStanding {
+                            group_type,
+                            standing,
+                        })
+                        .collect(),
+                }
+            }),
+    ]
+}
+
+fn plugins() -> impl Strategy<Value = Vec<PluginVerdict>> {
+    prop::collection::vec(
+        prop_oneof![
+            Just(PluginVerdict::Grant),
+            Just(PluginVerdict::GrantUnpublished),
+            Just(PluginVerdict::Deny),
+            Just(PluginVerdict::Neutral)
+        ],
+        0..3,
+    )
+}
+
+fn operation() -> impl Strategy<Value = String> {
+    prop_oneof![
+        6 => Just("view".to_string()),
+        1 => Just("update".to_string()),
+        1 => Just("edit".to_string()),
+        1 => Just("delete".to_string()),
+        1 => Just("create".to_string()),
+    ]
+}
+
+fn facts() -> impl Strategy<Value = AccessFacts> {
+    (operation(), viewer(), item(), stage(), groups(), plugins()).prop_map(
+        |(operation, viewer, item, stage, groups, plugins)| AccessFacts {
+            operation,
+            viewer,
+            item,
+            stage,
+            groups,
+            plugins,
+        },
+    )
+}
+
+fn has(f: &AccessFacts, permission: &str) -> bool {
+    f.viewer.permissions.iter().any(|p| p == permission)
+}
+
+fn bypasses_everything(f: &AccessFacts) -> bool {
+    f.viewer.admin || f.viewer.background
+}
+
+fn is_internal(f: &AccessFacts) -> bool {
+    matches!(
+        f.stage,
+        StageFacts::Found {
+            visibility: StageVisibilityFact::Internal,
+            ..
+        }
+    )
+}
+
+/// Whether the viewer holds a permission for any author's items of this
+/// type, for viewing.
+fn holds_view_any(f: &AccessFacts) -> bool {
+    let t = &f.item.item_type;
+    has(f, "view any content")
+        || has(f, &format!("view any {t}"))
+        || has(f, &format!("view {t} content"))
+}
+
+/// Whether the viewer is the item's author and holds an own permission for
+/// viewing it.
+fn author_with_own(f: &AccessFacts) -> bool {
+    let t = &f.item.item_type;
+    f.viewer.id == f.item.author_id
+        && (has(f, "view own content")
+            || has(f, &format!("view own {t}"))
+            || (f.viewer.authenticated && has(f, "view own unpublished content")))
+}
+
+/// Whether some group the item is in (or the item, as a group) is of a
+/// private type governing view.
+fn in_private_governing_group(f: &AccessFacts) -> bool {
+    match &f.groups {
+        GroupAccessFacts::Unreadable => false,
+        GroupAccessFacts::Read {
+            own_type, groups, ..
+        } => {
+            own_type
+                .as_ref()
+                .is_some_and(|t| t.private && t.governs.iter().any(|g| g == "view"))
+                || groups.iter().any(|g| {
+                    g.group_type.private && g.group_type.governs.iter().any(|o| o == "view")
+                })
+        }
+    }
+}
+
+proptest! {
+    /// 1. The anonymous visitor never sees an Internal stage item.
+    #[test]
+    fn anonymous_never_sees_an_internal_stage_item(mut f in facts()) {
+        f.operation = "view".to_string();
+        f.viewer.authenticated = false;
+        f.viewer.admin = false;
+        f.viewer.background = false;
+        f.stage = StageFacts::Found {
+            machine_name: "draft".to_string(),
+            visibility: StageVisibilityFact::Internal,
+        };
+        let d = decide_item_access(&f);
+        prop_assert!(!d.allowed, "{f:?} -> {d:?}");
+        prop_assert_eq!(d.step, AccessStep::InternalStageAnonymous);
+    }
+
+    /// 2. Who sees an unpublished item.
+    #[test]
+    fn an_unpublished_item_is_seen_only_by_the_documented_viewers(mut f in facts()) {
+        f.operation = "view".to_string();
+        f.item.published = false;
+        let d = decide_item_access(&f);
+        if d.allowed {
+            let by_role = bypasses_everything(&f) || holds_view_any(&f) || author_with_own(&f);
+            let by_other_route = matches!(d.step, AccessStep::PluginGrant | AccessStep::GroupAllow);
+            prop_assert!(by_role || by_other_route, "{f:?} -> {d:?}");
+        }
+        // A plain Grant does not reach an unpublished item (B411): turning
+        // every one into Neutral changes nothing.
+        let mut neutral = f.clone();
+        for p in &mut neutral.plugins {
+            if *p == PluginVerdict::Grant {
+                *p = PluginVerdict::Neutral;
+            }
+        }
+        prop_assert_eq!(d, decide_item_access(&neutral), "{:?}", f);
+        // With no plugin granting and no group facts, only the roles remain.
+        f.plugins
+            .retain(|p| !matches!(p, PluginVerdict::Grant | PluginVerdict::GrantUnpublished));
+        f.groups = GroupAccessFacts::none();
+        let d = decide_item_access(&f);
+        if d.allowed {
+            prop_assert!(
+                bypasses_everything(&f) || holds_view_any(&f) || author_with_own(&f),
+                "{f:?} -> {d:?}"
+            );
+        }
+        // The published fast path never opens an unpublished item.
+        prop_assert_ne!(d.step, AccessStep::PublishedFastPath);
+    }
+
+    /// 3. A plugin Deny wins over role grants, except where a step before
+    ///    the plugins decides: the bypass, groups, the published fast path.
+    #[test]
+    fn a_plugin_deny_wins_except_on_the_documented_fast_path(mut f in facts()) {
+        f.plugins.push(PluginVerdict::Deny);
+        let d = decide_item_access(&f);
+        if d.allowed {
+            prop_assert!(
+                matches!(d.step, AccessStep::Bypass | AccessStep::GroupAllow | AccessStep::PublishedFastPath),
+                "{f:?} -> {d:?}"
+            );
+        }
+        if d.step == AccessStep::PublishedFastPath {
+            prop_assert!(
+                f.operation == "view" && f.item.published && !is_internal(&f) && has(&f, "access content")
+            );
+        }
+    }
+
+    /// 4. A private group shuts out outsiders and pending or invited members.
+    #[test]
+    fn a_private_group_shuts_out_outsiders(
+        mut f in facts(),
+        group in group_type(),
+        membership in prop_oneof![
+            Just(Membership::NotMember),
+            Just(Membership::Pending),
+            Just(Membership::Invited)
+        ],
+        roles in subset(&["a", "b", "c"]),
+        as_group in any::<bool>(),
+        nested in any::<bool>(),
+        own in group_type(),
+    ) {
+        f.operation = "view".to_string();
+        f.viewer.admin = false;
+        f.viewer.background = false;
+        f.viewer.permissions.retain(|p| p != "bypass group access");
+        let mut group = group;
+        group.private = true;
+        if !group.governs.iter().any(|g| g == "view") {
+            group.governs.push("view".to_string());
+        }
+        let standing = Standing { membership, roles };
+        f.groups = if as_group && nested {
+            // A group item listed in the private group, the viewer no
+            // active member of either (B480).
+            GroupAccessFacts::Read {
+                own_type: Some(own),
+                own_standing: Standing { membership, roles: Vec::new() },
+                listed_as_content: true,
+                groups: vec![GroupStanding {
+                    group_type: group,
+                    standing,
+                }],
+            }
+        } else if as_group {
+            GroupAccessFacts::Read {
+                own_type: Some(group),
+                own_standing: standing,
+                listed_as_content: false,
+                groups: Vec::new(),
+            }
+        } else {
+            GroupAccessFacts::Read {
+                own_type: None,
+                own_standing: Standing::default(),
+                listed_as_content: true,
+                groups: vec![GroupStanding {
+                    group_type: group,
+                    standing,
+                }],
+            }
+        };
+        prop_assert!(in_private_governing_group(&f));
+        let d = decide_item_access(&f);
+        prop_assert!(!d.allowed, "{f:?} -> {d:?}");
+    }
+
+    /// 5. Plugins are read only when no step before them decides.
+    #[test]
+    fn steps_before_the_plugins_never_read_them(f in facts(), other in plugins()) {
+        let d = decide_item_access(&f);
+        let mut g = f.clone();
+        g.plugins = other;
+        let e = decide_item_access(&g);
+        if !matches!(d.step, AccessStep::PluginDeny | AccessStep::PluginGrant | AccessStep::RoleAny
+            | AccessStep::RoleOwn | AccessStep::RoleOwnUnpublished | AccessStep::NoGrant)
+        {
+            prop_assert_eq!(d, e);
+        }
+    }
+
+    /// The rule is total and deterministic: the same facts, the same answer.
+    #[test]
+    fn the_rule_is_deterministic(f in facts()) {
+        prop_assert_eq!(decide_item_access(&f), decide_item_access(&f.clone()));
+    }
+}

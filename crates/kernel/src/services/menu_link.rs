@@ -56,6 +56,23 @@ impl MenuLinkService {
         Ok(link)
     }
 
+    /// Move a link and the links under it, `ids`, into `menu_name` together.
+    pub async fn move_to_menu(&self, ids: &[Uuid], menu_name: &str) -> Result<u64> {
+        let moved = MenuLink::move_to_menu(&self.pool, ids, menu_name).await?;
+        for id in ids {
+            self.audit
+                .record(
+                    "update",
+                    "menu_link",
+                    *id,
+                    None,
+                    serde_json::json!({ "menu": menu_name }),
+                )
+                .await;
+        }
+        Ok(moved)
+    }
+
     /// Delete a link, its children moving up to its own parent rather than
     /// to the top of the menu, all in one transaction. `false` when there is
     /// no such link.

@@ -1,0 +1,22 @@
+name = "trovato_mail_postmark"
+description = "Sends the site's mail through the Postmark HTTP API (the mail.transport slot)"
+version = "0.107.0"
+api_version = "0.107"
+default_enabled = false
+dependencies = []
+
+[taps]
+implements = [
+    "tap_slot_mail_transport",
+]
+weight = 0
+
+# Offers the mail transport slot. Offering does nothing by itself: the operator
+# chooses it with SLOT_MAIL_TRANSPORT=plugin:trovato_mail_postmark.
+[slots]
+provides = ["mail.transport"]
+
+# Deny unless declared. No `mail` interface: a transport must not send through
+# the mail service it serves.
+[capabilities]
+host_interfaces = ["http", "logging", "variables"]

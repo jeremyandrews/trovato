@@ -171,9 +171,14 @@ pub const TABLE_PROTECTED: &str = "table-protected";
 /// `UPGRADING.md`.
 const PROTECTED_TABLES: &[&str] = &[
     "_sqlx_migrations",
+    "account_audit_key",
+    "pending_file_erasure",
     "api_tokens",
     "email_verification_tokens",
     "form_state_cache",
+    // Queued imports (B458): a row here is an import the server runs as the
+    // operator, with the migration power of choosing ids and dates.
+    "import_job",
     "oauth_client",
     "password_reset_tokens",
     "plugin_migration",
@@ -188,9 +193,13 @@ const PROTECTED_TABLES: &[&str] = &[
     "scheduled_timer",
     "security_audit_log",
     "site_config",
+    "tenant_domain",
     "user_roles",
     "user_mail_preference",
     "user_tenant",
+    // Who holds which role on which blog (hosted tenancy part 8): a write
+    // here is a grant.
+    "user_tenant_role",
     "users",
     "webauthn_credentials",
     "webhook",
@@ -438,8 +447,10 @@ mod tests {
                 public_functions: vec![],
             }),
             record_types: vec![],
+            slots: Default::default(),
             config: Default::default(),
             vocabulary_owners: Vec::new(),
+            access: Default::default(),
         };
 
         let policy = DbPolicy::derive(&info, &dir);
@@ -574,8 +585,10 @@ mod tests {
                 public_functions: vec![],
             }),
             record_types: vec![],
+            slots: Default::default(),
             config: Default::default(),
             vocabulary_owners: Vec::new(),
+            access: Default::default(),
         };
 
         let policy = DbPolicy::derive(&info, &dir);
@@ -607,8 +620,10 @@ mod tests {
             migrations: MigrationConfig::default(),
             capabilities: None,
             record_types: vec![],
+            slots: Default::default(),
             config: Default::default(),
             vocabulary_owners: Vec::new(),
+            access: Default::default(),
         };
         let policy = DbPolicy::derive(&info, Path::new("/nonexistent"));
         assert!(policy.check_table("anything").is_err());

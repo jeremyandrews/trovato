@@ -23,7 +23,7 @@
 //! Optional environment:
 //! - `TROVATO_CLUSTER_DATABASE_URL`: the cluster's Postgres as the host sees
 //!   it, used to look up ids and to make the fresh database of scenario 12
-//!   (default `postgres://trovato:trovato@localhost:56432/trovato`).
+//!   (default `postgres://trovato:trovato@localhost:25432/trovato`).
 //! - `TROVATO_CLUSTER_COMPOSE_FILE`: the compose file (default: the one at the
 //!   repository root).
 
@@ -348,7 +348,7 @@ struct Cluster {
 async fn cluster() -> Option<Cluster> {
     let url = std::env::var("TROVATO_CLUSTER_URL").ok()?;
     let db_url = std::env::var("TROVATO_CLUSTER_DATABASE_URL")
-        .unwrap_or_else(|_| "postgres://trovato:trovato@localhost:56432/trovato".to_string());
+        .unwrap_or_else(|_| "postgres://trovato:trovato@localhost:25432/trovato".to_string());
     wait_healthy(&url, On::A).await;
     wait_healthy(&url, On::B).await;
     wait_in_rotation(&url).await;
@@ -1448,6 +1448,10 @@ async fn s12_fresh_boot_runs_tap_install_once() {
                 &name,
                 "-e",
                 &format!("DATABASE_URL={url}"),
+                // A plugin without tap_install is logged at DEBUG, and the
+                // test counts one line per plugin.
+                "-e",
+                "RUST_LOG=info,tower_http=warn,sqlx=warn,trovato_kernel::state=debug",
                 "node-a",
             ])
         })
@@ -1458,7 +1462,7 @@ async fn s12_fresh_boot_runs_tap_install_once() {
     }
 
     let fresh_url = std::env::var("TROVATO_CLUSTER_DATABASE_URL")
-        .unwrap_or_else(|_| "postgres://trovato:trovato@localhost:56432/trovato".to_string());
+        .unwrap_or_else(|_| "postgres://trovato:trovato@localhost:25432/trovato".to_string());
     let fresh_url = format!("{}/{database}", fresh_url.rsplit_once('/').unwrap().0);
     let fresh = PgPool::connect(&fresh_url).await.unwrap();
     let done = eventually(Duration::from_secs(120), || async {
@@ -1481,9 +1485,10 @@ async fn s12_fresh_boot_runs_tap_install_once() {
         .await
         .unwrap_or(0);
 
-    let dispatch =
-        Regex::new(r"tap_install (?:dispatched|not implemented or failed)[^\n]*plugin\S*?=(\w+)")
-            .unwrap();
+    let dispatch = Regex::new(
+        r"(?:tap_install (?:dispatched|failed)|plugin does not export tap_install)[^\n]*plugin\S*?=(\w+)",
+    )
+    .unwrap();
     let ansi = Regex::new(r"\x1b\[[0-9;]*m").unwrap();
     let read_logs = || {
         let mut logs = String::new();
@@ -1587,4 +1592,70 @@ async fn s13_plugin_disable_waits_for_restart() {
     ]);
     restart_node(&c.url, "node-a", On::A).await;
     restart_node(&c.url, "node-b", On::B).await;
+}
+
+/// A database CLI switch on node A stops real chat requests served by node B.
+#[tokio::test]
+async fn emergency_ai_off_reaches_the_other_node() {
+    let _serial = SERIAL.lock().await;
+    let Some(c) = cluster().await else { return };
+    let _warm = c.admin.get(On::B, "/health").await;
+    let actor = format!("b409a_{}", unique());
+    let cli_user = format!("USER={actor}");
+    let previous: Option<Value> = sqlx::query_scalar(
+        "SELECT value FROM site_config WHERE key = 'ai_switch' AND tenant_id = $1",
+    )
+    .bind(trovato_kernel::models::tenant::DEFAULT_TENANT_ID)
+    .fetch_optional(&c.db)
+    .await
+    .unwrap();
+    let start = std::time::Instant::now();
+    compose(&[
+        "exec",
+        "-T",
+        "-e",
+        &cli_user,
+        "node-a",
+        "./trovato",
+        "ai",
+        "off",
+        "--reason",
+        "cluster propagation test",
+    ]);
+    let refused = eventually(Duration::from_secs(5), || async {
+        let csrf = c.admin.csrf(On::B).await;
+        let reply = c
+            .admin
+            .send_json(
+                On::B,
+                Method::POST,
+                "/api/v1/chat",
+                &json!({"message":"hello"}),
+                &csrf,
+            )
+            .await;
+        reply.status == StatusCode::SERVICE_UNAVAILABLE
+            && reply.body.contains("AI is turned off on this site.")
+    })
+    .await;
+    let elapsed = start.elapsed();
+    sqlx::query("DELETE FROM system_log WHERE log_type='ai_switch' AND context->>'changed_by'=$1")
+        .bind(format!("CLI {actor}"))
+        .execute(&c.db)
+        .await
+        .unwrap();
+    if let Some(value) = previous {
+        trovato_kernel::models::SiteConfig::set(&c.db, "ai_switch", value)
+            .await
+            .unwrap();
+    } else {
+        trovato_kernel::models::SiteConfig::delete(&c.db, "ai_switch")
+            .await
+            .unwrap();
+    }
+    assert!(
+        refused && elapsed <= Duration::from_secs(5),
+        "node B refusal after {elapsed:?}"
+    );
+    println!("node B refused after {elapsed:?}");
 }

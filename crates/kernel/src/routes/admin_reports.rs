@@ -5,7 +5,9 @@
 //! running cron by hand; it takes `administer site`.
 //! `/admin/reports/cron` shows the last cron run (when, on which server, how
 //! long, what it did) and runs cron now, in this process, from a button; it
-//! takes `run cron` or `administer site`.
+//! takes `run cron` or `administer site`. Its two settings, the built-in
+//! scheduler's interval and the resident queue runner (B341), are saved from
+//! forms on the same page and take `administer site` alone.
 //! `/admin/reports/log` pages through `system_log`, filtered by message text,
 //! level and type, and sorted by time, level or type. It takes
 //! `administer site`, as `/cron/status` does, and also opens to
@@ -23,7 +25,10 @@ use serde::Serialize;
 use tower_sessions::Session;
 
 use crate::content::submission::PostedForm;
-use crate::cron::{CRON_INTERVAL_CONFIG_KEY, CronIntervalSource, CronResult};
+use crate::cron::{
+    CRON_INTERVAL_CONFIG_KEY, CronIntervalSource, CronResult, QueueRunnerConfig,
+    save_queue_runner_config,
+};
 use crate::form::{FormElement, FormState, ProcessError, ValidationError};
 use crate::models::SiteConfig;
 use crate::state::AppState;
@@ -54,8 +59,13 @@ pub fn router() -> Router<AppState> {
             "/admin/reports/cron/scheduler",
             axum::routing::post(save_scheduler_settings),
         )
+        .route(
+            "/admin/reports/cron/queue-runner",
+            axum::routing::post(save_queue_runner_settings),
+        )
         .route("/admin/reports/status", get(status_report))
         .route("/admin/reports/log", get(log_report))
+        .route("/admin/reports/tools", get(tools_report))
         .route("/admin/reports/accessibility", get(accessibility_report))
 }
 
@@ -106,6 +116,45 @@ fn scheduler_settings_form(interval_secs: u64) -> crate::form::Form {
         .element(
             "op",
             FormElement::submit("Save scheduler setting").weight(10),
+        )
+}
+
+/// The queue runner settings form's id and address.
+const QUEUE_RUNNER_FORM_ID: &str = "cron_queue_runner_settings_form";
+const QUEUE_RUNNER_PATH: &str = "/admin/reports/cron/queue-runner";
+
+/// The resident queue runner's two settings, through the forms pipeline.
+fn queue_runner_settings_form(config: &QueueRunnerConfig) -> crate::form::Form {
+    crate::form::Form::new(QUEUE_RUNNER_FORM_ID)
+        .action(QUEUE_RUNNER_PATH)
+        .element(
+            "enabled",
+            FormElement::checkbox()
+                .title("Run the resident queue runner")
+                .description(
+                    "Drains queued jobs on its own short cycle instead of at each cron run. \
+                     Turning it on takes effect when each server next starts, and cron keeps \
+                     draining until then; turning it off, or changing the cycle, takes effect \
+                     at the runner's next pass.",
+                )
+                .default_value(config.enabled)
+                .weight(0),
+        )
+        .element(
+            "poll_interval_secs",
+            FormElement::textfield()
+                .title("Queue runner cycle (seconds)")
+                .description(
+                    "How long the runner waits between passes. From 1 to 3600; the default is 5.",
+                )
+                .default_value(config.poll_interval_secs.to_string())
+                .attribute("inputmode", "numeric")
+                .required()
+                .weight(1),
+        )
+        .element(
+            "op",
+            FormElement::submit("Save queue runner setting").weight(10),
         )
 }
 
@@ -187,7 +236,41 @@ async fn cron_report(State(state): State<AppState>, session: Session) -> Respons
         None
     };
 
+    // The queue runner's form, on the same terms as the scheduler's: shown
+    // to whoever may save it, the setting alone to a viewer with `run cron`.
+    let queue_runner = state.cron().queue_runner_config().await;
+    let queue_runner_form_html = if viewer.can(PERMISSION) {
+        let mut queue_runner_form_state = FormState::new(QUEUE_RUNNER_FORM_ID, "");
+        queue_runner_form_state.user_id = Some(user.id);
+        match state
+            .forms()
+            .build(
+                queue_runner_settings_form(&queue_runner),
+                &session,
+                &super::item_form::tap_state(&state, &viewer),
+                queue_runner_form_state,
+            )
+            .await
+            .and_then(|form| text.scope(|| state.theme().render_form(&form)))
+        {
+            Ok(html) => Some(html),
+            Err(e) => {
+                tracing::error!(error = %e, "failed to build the queue runner settings form");
+                return render_server_error("The cron report could not be displayed.");
+            }
+        }
+    } else {
+        None
+    };
+
     let mut context = tera::Context::new();
+    context.insert("queue_runner_enabled", &queue_runner.enabled);
+    context.insert(
+        "queue_runner_interval_secs",
+        &queue_runner.poll_interval_secs,
+    );
+    context.insert("queue_runner_running", &state.cron().queue_runner_running());
+    context.insert("queue_runner_form", &queue_runner_form_html);
     context.insert("last_run", &last_run);
     context.insert("run_now_form", &form_html);
     context.insert("scheduler_enabled", &scheduler_config.enabled());
@@ -330,6 +413,89 @@ async fn save_scheduler_settings(
     Redirect::to("/admin/reports/cron").into_response()
 }
 
+/// POST /admin/reports/cron/queue-runner: save the resident queue runner's
+/// setting (B341), then back to the report.
+async fn save_queue_runner_settings(
+    State(state): State<AppState>,
+    session: Session,
+    Form(pairs): Form<Vec<(String, String)>>,
+) -> Response {
+    let posted = PostedForm(pairs);
+    let user = match require_permission(&state, &session, PERMISSION).await {
+        Ok(user) => user,
+        Err(refusal) => return refusal,
+    };
+    let viewer = super::helpers::user_context_for(&state, &user).await;
+    let (form_state, config) = match state
+        .forms()
+        .process(
+            posted.get("_form_build_id").unwrap_or_default(),
+            &posted,
+            &session,
+            &super::item_form::tap_state(&state, &viewer),
+            |form_state| {
+                if form_state.form_id != QUEUE_RUNNER_FORM_ID {
+                    return Err(vec![ValidationError::form(crate::form::FORM_EXPIRED)]);
+                }
+                let refused = || {
+                    vec![ValidationError::field(
+                        "poll_interval_secs",
+                        crate::cron::QUEUE_RUNNER_POLL_ERROR,
+                    )]
+                };
+                let poll_interval_secs = posted
+                    .get("poll_interval_secs")
+                    .unwrap_or_default()
+                    .trim()
+                    .parse::<u64>()
+                    .map_err(|_| refused())?;
+                let config = QueueRunnerConfig {
+                    // An unticked checkbox is not submitted at all.
+                    enabled: posted.get("enabled").is_some(),
+                    poll_interval_secs,
+                };
+                config.validate().map_err(|_| refused())?;
+                Ok(config)
+            },
+        )
+        .await
+    {
+        Ok(checked) => checked,
+        Err(ProcessError::Csrf) => {
+            return render_error("Invalid or expired form token. Please try again.");
+        }
+        Err(ProcessError::Invalid(errors)) => match errors.iter().find(|e| e.field.is_some()) {
+            Some(error) => {
+                flash::set(&session, flash::Level::Error, error.message.clone()).await;
+                return Redirect::to("/admin/reports/cron").into_response();
+            }
+            None => return super::admin_form::refused(&errors),
+        },
+    };
+
+    if let Err(e) = save_queue_runner_config(state.db(), &config).await {
+        tracing::error!(error = %e, "failed to save the queue runner setting");
+        return render_server_error("The queue runner setting could not be saved.");
+    }
+
+    tracing::info!(
+        log_type = "config",
+        user_id = %user.id,
+        enabled = config.enabled,
+        poll_interval_secs = config.poll_interval_secs,
+        "queue runner setting saved"
+    );
+    super::admin_form::submitted(&state, &user, &form_state, &posted).await;
+    let message = if config.enabled && !state.cron().queue_runner_running() {
+        "Queue runner setting saved. Restart each server to start its runner; cron keeps \
+         draining queued jobs until then."
+    } else {
+        "Queue runner setting saved."
+    };
+    flash::set(&session, flash::Level::Status, message).await;
+    Redirect::to("/admin/reports/cron").into_response()
+}
+
 // =============================================================================
 // Log
 // =============================================================================
@@ -439,6 +605,17 @@ async fn log_report(
     context.insert("list", &list);
     forms.insert_into(&mut context);
     context.insert("entries", &entries);
+    // Each entry's level, as every listing shows a state (`ListState`).
+    let states: std::collections::HashMap<String, super::admin_list::StateView> = entries
+        .iter()
+        .map(|e| {
+            (
+                e.id.to_string(),
+                super::admin_list::ListState::of_log_level(&e.level).view(),
+            )
+        })
+        .collect();
+    context.insert("states", &states);
     context.insert("path", "/admin/reports/log");
     render_admin_template(&state, &viewer, "admin/reports/log.html", context).await
 }
@@ -477,21 +654,22 @@ async fn accessibility_report(State(state): State<AppState>, session: Session) -
     };
     let viewer = super::helpers::user_context_for(&state, &user).await;
 
-    let missing_total: i64 = sqlx::query_scalar(
+    let blog = crate::tenant_scope::sql_filter("tenant_id");
+    let missing_total: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT COUNT(*) FROM file_managed WHERE filemime LIKE 'image/%' \
-         AND (alt_text IS NULL OR btrim(alt_text) = '')",
-    )
+         AND (alt_text IS NULL OR btrim(alt_text) = ''){blog}"
+    )))
     .fetch_one(state.db())
     .await
     .unwrap_or_else(|e| {
         tracing::warn!(error = %e, "accessibility report: count images");
         0
     });
-    let missing: Vec<MissingAlt> = sqlx::query_as(
+    let missing: Vec<MissingAlt> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT id, filename, created FROM file_managed WHERE filemime LIKE 'image/%' \
-         AND (alt_text IS NULL OR btrim(alt_text) = '') \
-         ORDER BY created DESC, id DESC LIMIT $1",
-    )
+         AND (alt_text IS NULL OR btrim(alt_text) = ''){blog} \
+         ORDER BY created DESC, id DESC LIMIT $1"
+    )))
     .bind(MISSING_ALT_ROWS)
     .fetch_all(state.db())
     .await
@@ -537,12 +715,13 @@ async fn content_missing_alt(
                 0
             });
 
-    let rows: Vec<(uuid::Uuid, i32)> = sqlx::query_as(
+    let rows: Vec<(uuid::Uuid, i32)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT item_accessibility.item_id, item_accessibility.images_missing_alt \
          FROM item_accessibility JOIN item ON item.id = item_accessibility.item_id \
-         WHERE item_accessibility.images_missing_alt > 0 \
+         WHERE item_accessibility.images_missing_alt > 0{} \
          ORDER BY item.changed DESC, item.id DESC LIMIT $1",
-    )
+        crate::tenant_scope::sql_filter("item.tenant_id")
+    )))
     .bind(MISSING_ALT_ITEM_ROWS)
     .fetch_all(state.db())
     .await
@@ -604,6 +783,9 @@ struct Requirement {
     severity: &'static str,
     /// What to do about it, in the source language, when there is anything.
     description: Option<&'static str>,
+    /// When `value` is a time: the time (Unix seconds), which the template
+    /// writes as "Last run …" in the viewer's timezone (`admin_time_text`).
+    time: Option<i64>,
 }
 
 impl Requirement {
@@ -613,6 +795,15 @@ impl Requirement {
             value: value.into(),
             severity,
             description: None,
+            time: None,
+        }
+    }
+
+    /// A row whose value is the time of the last run.
+    fn last_run(title: &'static str, ts: i64, severity: &'static str) -> Self {
+        Self {
+            time: Some(ts),
+            ..Self::new(title, "", severity)
         }
     }
 
@@ -642,12 +833,28 @@ async fn status_report(State(state): State<AppState>, session: Session) -> Respo
         crate::update_status::running_version(),
         "ok",
     )];
+    for (plugin, tap) in crate::access::unreadable_access_answers() {
+        rows.push(Requirement::new(
+            "Unreadable plugin access decision",
+            format!("{plugin} ({tap})"),
+            "warning",
+        ));
+    }
     rows.push(update_requirement(&state).await);
     rows.extend(database_requirements(&state).await);
     rows.push(redis_requirement(&state).await);
     let (cron_row, last_cron) = cron_requirement(&state).await;
     rows.push(cron_row);
     rows.push(files_requirement(&state).await);
+    rows.push(if state.runtime().serve_unmanaged_files {
+        Requirement::new("Unmanaged files", "Served (default)", "ok")
+    } else {
+        Requirement::new(
+            "Unmanaged files",
+            "Refused (SERVE_UNMANAGED_FILES=false)",
+            "ok",
+        )
+    });
     rows.push(field_index_requirement(&state).await);
     rows.push(match state.runtime().cookie_secure {
         crate::session::CookieSecure::Never => Requirement::new(
@@ -823,18 +1030,14 @@ async fn cron_requirement(state: &AppState) -> (Requirement, Option<i64>) {
         );
     };
     let age = chrono::Utc::now().timestamp() - run.timestamp;
-    let value = format!(
-        "Last run {} UTC",
-        chrono::DateTime::from_timestamp(run.timestamp, 0)
-            .map(|t| t.format("%Y-%m-%d %H:%M").to_string())
-            .unwrap_or_default()
-    );
     let row = if run.status == "failed" {
-        Requirement::new(TITLE, value, "error").because("The last run failed. See the cron report.")
+        Requirement::last_run(TITLE, run.timestamp, "error")
+            .because("The last run failed. See the cron report.")
     } else if age > CRON_STALE_SECS {
-        Requirement::new(TITLE, value, "warning").because("Cron has not run in the last day.")
+        Requirement::last_run(TITLE, run.timestamp, "warning")
+            .because("Cron has not run in the last day.")
     } else {
-        Requirement::new(TITLE, value, "ok")
+        Requirement::last_run(TITLE, run.timestamp, "ok")
     };
     (row, Some(run.timestamp))
 }
@@ -870,4 +1073,137 @@ async fn files_requirement(state: &AppState) -> Requirement {
                 .because("Uploads will fail. Set UPLOADS_DIR to a directory this server can write.")
         }
     }
+}
+
+// =============================================================================
+// Tool invocations (B419a)
+// =============================================================================
+
+/// The outcomes the tools report filters on: `ok`, and every way an
+/// invocation can fail ([`crate::tools::ToolError::kind`]).
+const TOOL_OUTCOMES: &[&str] = &[
+    "ok",
+    "preview",
+    "invalid_input",
+    "unauthenticated",
+    "forbidden",
+    "out_of_scope",
+    "conflict",
+    "rate_limited",
+    "proposal_required",
+    "not_found",
+    "internal",
+];
+
+/// The effects and channels the tools report filters on.
+const TOOL_EFFECTS: &[&str] = &["read", "write", "destructive", "unknown"];
+const TOOL_CHANNELS: &[&str] = &["api", "mcp", "assistant", "site_ai", "form"];
+
+/// GET /admin/reports/tools: what was asked of the site through the tool
+/// registry, by whom, through which surface, and how it ended. Takes
+/// `administer site`, as the status report does.
+async fn tools_report(
+    State(state): State<AppState>,
+    session: Session,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
+    let user = match require_permission(&state, &session, PERMISSION).await {
+        Ok(user) => user,
+        Err(refusal) => return refusal,
+    };
+    let viewer = super::helpers::user_context_for(&state, &user).await;
+
+    let query = ListQuery::from_params(&params);
+    let pick = |key: &str, allowed: &[&str]| -> Option<String> {
+        let wanted = params.get(key).map(|v| v.trim()).unwrap_or("");
+        allowed
+            .iter()
+            .find(|a| **a == wanted)
+            .map(|a| (*a).to_string())
+    };
+    let tool_names: Vec<String> = crate::tools::registry()
+        .names()
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+    let filter = crate::tools::audit::Filter {
+        tool: params
+            .get("tool")
+            .map(|t| t.trim().to_string())
+            .filter(|t| tool_names.contains(t)),
+        effect: pick("effect", TOOL_EFFECTS),
+        channel: pick("channel", TOOL_CHANNELS),
+        outcome: pick("outcome", TOOL_OUTCOMES),
+        user: Some(query.q.trim().to_string()).filter(|q| !q.is_empty()),
+    };
+
+    let (entries, total) =
+        match crate::tools::audit::list(state.db(), &filter, PER_PAGE, query.offset()).await {
+            Ok(found) => found,
+            Err(e) => {
+                tracing::error!(error = %e, "failed to read the tool invocations");
+                return render_server_error("The tool invocations could not be read.");
+            }
+        };
+
+    let options = |values: &[&str]| -> Vec<(String, String)> {
+        values
+            .iter()
+            .map(|v| ((*v).to_string(), (*v).to_string()))
+            .collect()
+    };
+    let list = query.view(total, entries.len(), None);
+    let forms = match super::admin_list::render_forms(
+        &state,
+        &session,
+        &user,
+        &list,
+        "/admin/reports/tools",
+        "Filter the tool invocations",
+        "User contains",
+        vec![
+            (
+                "tool",
+                crate::form::FormElement::select(
+                    tool_names.iter().map(|n| (n.clone(), n.clone())).collect(),
+                )
+                .title("Tool")
+                .placeholder("- Any -")
+                .default_value(filter.tool.clone().unwrap_or_default()),
+            ),
+            (
+                "effect",
+                crate::form::FormElement::select(options(TOOL_EFFECTS))
+                    .title("Effect")
+                    .placeholder("- Any -")
+                    .default_value(filter.effect.clone().unwrap_or_default()),
+            ),
+            (
+                "channel",
+                crate::form::FormElement::select(options(TOOL_CHANNELS))
+                    .title("Channel")
+                    .placeholder("- Any -")
+                    .default_value(filter.channel.clone().unwrap_or_default()),
+            ),
+            (
+                "outcome",
+                crate::form::FormElement::select(options(TOOL_OUTCOMES))
+                    .title("Outcome")
+                    .placeholder("- Any -")
+                    .default_value(filter.outcome.clone().unwrap_or_default()),
+            ),
+        ],
+    )
+    .await
+    {
+        Ok(forms) => forms,
+        Err(response) => return response,
+    };
+
+    let mut context = tera::Context::new();
+    context.insert("list", &list);
+    forms.insert_into(&mut context);
+    context.insert("entries", &entries);
+    context.insert("path", "/admin/reports/tools");
+    render_admin_template(&state, &viewer, "admin/reports/tools.html", context).await
 }

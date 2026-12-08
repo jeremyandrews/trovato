@@ -313,12 +313,14 @@ pub async fn save_settings_recorded(
         &mut *tx,
         TIMER_SETTINGS_KEY,
         serde_json::to_value(settings)?,
+        crate::models::tenant::DEFAULT_TENANT_ID,
     )
     .await?;
     audit.record_in(&mut tx, event).await?;
     tx.commit().await?;
     // Every server drops its in-memory site config, as `SiteConfig::set` does.
     crate::cache::generation::bump(crate::cache::generation::CacheKind::SiteConfig);
+    crate::models::site_config::purge_for_key(TIMER_SETTINGS_KEY);
     Ok(())
 }
 
@@ -1211,7 +1213,7 @@ impl TimerService {
             Some(DispatchOutcome::WallClockExceeded) => {
                 Err("tap_timer ran past its wall clock ceiling and was cut off".to_string())
             }
-            Some(DispatchOutcome::Failed) => {
+            Some(DispatchOutcome::Failed(_)) => {
                 Err("tap_timer failed (trap or error result)".to_string())
             }
         }

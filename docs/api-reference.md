@@ -330,6 +330,9 @@ GET /api/v1/search?q=hello&page=1&per_page=10
 The one JSON search: `/api/search` is its deprecated alias. An empty `q`
 answers an empty page.
 
+Needs `search content` and `access content`; what it returns and counts is in
+[admin-permissions.md](admin-permissions.md#search).
+
 **Response (200):**
 ```json
 {
@@ -442,7 +445,10 @@ gathers, plugin-seeded and config-imported gathers, and includes are held to the
 same rules, and a definition that breaks them is refused before any SQL runs.
 
 - `base_table` is `item`. A lightweight-record gather names its `record_type`
-  instead, and reads that record's table.
+  instead, and reads that record's table. Its rows hold only the fields the
+  record type declares, whatever the table holds besides, and its `fields` may
+  name only those ([Lightweight record
+  types](plugin-development.md#lightweight-record-types)).
 - A relationship may join only `item`, `item_translation`, `category`,
   `category_tag`, `category_tag_hierarchy`, `url_alias` or `file_managed`.
 - No definition may read account, credential, token, permission or secret
@@ -451,6 +457,41 @@ same rules, and a definition that breaks them is refused before any SQL runs.
   whatever it names them as.
 - A field, filter or sort may not name a column called `pass`, `password`,
   `secret` or `token`, or one ending in `_hash`, `_secret` or `_token`.
+
+### Filters that use the page
+
+A filter's `value` is usually a fixed number, string, boolean, UUID or list,
+compared against as written. It can instead name something read off the page
+at query time (`ContextualValue`, `crates/kernel/src/gather/types.rs`):
+
+| Reads                                  | JSON spelling                             |
+|-----------------------------------------|--------------------------------------------|
+| The signed-in viewer's id (or anonymous) | `"current_user"`                           |
+| The current Unix timestamp              | `"current_time"`                           |
+| Today's date, `YYYY-MM-DD`              | `"current_date"`                           |
+| A URL query-string argument              | `{"url_arg": "cat"}`                       |
+| The id of the item the page shows       | `"current_item"`                           |
+| A field of the item the page shows       | `{"current_item_field": "tags"}` (also written `"current_item.fields.tags"`) |
+
+`current_item`/`current_item_field` resolve against the item a page is
+showing (an item view, most often), which a tile placed in its sidebar can
+read without a copy per item:
+
+- **Other articles.** `{"field": "id", "operator": "not_equals", "value": "current_item"}`
+  lists every other article, never the one shown.
+- **Related by tag.** `{"field": "fields.tags", "operator": "has_any_tag", "value": {"current_item_field": "tags"}}`
+  lists items sharing one of the shown item's tags. Combine it with the
+  `not_equals` filter above to drop the item itself from its own "related"
+  list.
+
+A gather naming `current_item`/`current_item_field` on a page with no item in
+view (a gather's own listing, the front page) is never left unconstrained: it
+renders nothing rather than every row. The admin gather builder's value
+source select writes and reads every one of these spellings; a fixed value
+typed exactly as one of the bare keywords above (`current_item`,
+`current_user`, `current_time`, `current_date`) is refused, since that exact
+spelling always reads back as the matching value source, never as literal
+text.
 
 ---
 
@@ -515,6 +556,91 @@ Tag object:
 Every `GET` above that answers more than one category or tag answers a page
 (`data`, `total`, `page`, `per_page`; default 100, max 500), the breadcrumb and
 the ancestors in their order.
+
+---
+
+## Stages
+
+Review what publishing a stage will change, then publish exactly that
+(`docs/design/stage-workflow.md`, section 10). `{id}` is a stage's UUID or
+machine name. Listing needs `use stages`; the rest need `publish stages`, and
+answer 403 without it. POSTs need `X-CSRF-Token` with a session cookie, or a
+Bearer token.
+
+### List Stages
+
+```
+GET /api/v1/stages
+```
+
+**Response (200):** `[{"id", "machine_name", "label", "is_live", "has_changes"}]`.
+`has_changes` is true when the stage holds an item, config, a URL alias, a
+menu link or a deletion.
+
+### Review a Stage
+
+```
+GET /api/v1/stages/{id}/review?overwrite=item:<id>&overwrite=url_alias:/about&cancel_on_conflict=false
+```
+
+Writes nothing. Every conflict is planned as Skip unless named by an
+`overwrite` parameter (repeatable, `type:id`); `cancel_on_conflict=true`
+plans to publish nothing if there is any conflict.
+
+**Response (200):** a `StageReview`: `items`, `aliases`, `menu_links` and
+`deletions` (each entry with a `key` and an `outcome` of `publishes`,
+`removed` or `held_back`; each deletion with `takes_with_aliases` and
+`takes_with_menu_links`), `conflicts` (`code` of `cross_stage`,
+`live_modified` or `missing_target`, `entity_key`, `label`, `other_stage`,
+`live_changed_at`, `live_changed_by`, `choice`, `skip_keeps`,
+`overwrite_loses`), `held_back` (`key`, `reason`, `detail`), `counts` and
+`fingerprint`.
+
+### Publish a Stage
+
+```
+POST /api/v1/stages/{id}/publish
+Content-Type: application/json
+
+{"fingerprint": "<hex from the review>", "overwrite": ["item:<id>"], "cancel_on_conflict": false}
+```
+
+Ask for the plan the review was asked for: the fingerprint covers the plan,
+so an `overwrite` list or `cancel_on_conflict` that changes the plan does not
+match the review, while an `overwrite` key that names no conflict changes
+nothing.
+
+**Response (200):** a `PublishOutcome`: `publish_id` (the publish record,
+`null` when cancelled or failed), `fingerprint`, `result` (`success`,
+`items_published`, `items_deleted`, `dependents_published`, `conflicts`,
+`failed_phase`, `error_message`) and `items` (each item changed or deleted
+with `live_revision_before` and `live_revision_after`). A failed phase is
+rolled back; `error_message` names the phase, and the cause is in the server
+log.
+
+**Response (409):** the stage or Live changed since the review; nothing was
+written. `{"error": "stale_review", "message", "review": <StageReview>}`, the
+review holding the fingerprint to publish it as it is now.
+
+### Discard from a Stage
+
+```
+POST /api/v1/stages/{id}/discard
+Content-Type: application/json
+
+{"entity": "item:<id>", "preview": false}
+```
+
+Removes one entry from the stage, never touching Live: `item:<id>` (with the
+stage's aliases and menu links to it), `url_alias:<id or path>`,
+`menu_link:<id>` or `deletion:<type>:<id>`. With `"preview": true` it only
+answers what would go. **Response (200):** `{"stage_id", "entity_key",
+"removed": {"items", "aliases", "menu_links", "deletions"}}`; 404 when the
+stage holds no such entry; 400 for a staged menu link that a menu link not on
+the stage hangs under, since removing it would change that link.
+
+Review, publish and discard answer 400 on a blog's own host: stages are
+worked on from the network host.
 
 ---
 
@@ -724,7 +850,10 @@ GET /api/v1/media/browse?page=1&per_page=24&type=image&q=logo&sort=newest
 ```
 
 A page of the media library: `id`, `filename`, `mime_type`, `size`, `url`,
-`thumbnail_url`, `created`. Requires a signed-in caller.
+`thumbnail_url`, `created`. Requires a signed-in caller. A holder of `access
+files` or `administer files` gets every file; anyone else gets the files they
+uploaded and the files an item they may view references, on the stages the
+request reads.
 
 ---
 

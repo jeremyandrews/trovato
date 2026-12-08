@@ -3,14 +3,23 @@
 //! Provides Tera-based template rendering with template suggestion resolution
 //! and RenderElement to HTML conversion.
 
+pub mod choice;
+pub mod compile;
 mod engine;
 pub mod registry;
 mod render;
+pub mod settings;
+pub mod sheet;
+pub mod tokens;
 mod viewer;
 
 pub use engine::{
-    ActiveThemes, BrokenTemplate, TemplateParseError, ThemeEngine, render_markdown, scope_request,
+    ActiveThemes, BrokenTemplate, RenderScope, TemplateParseError, ThemeEngine, current_blog_scope,
+    current_render_scope, in_render_scope, render_markdown, scope_request, scope_request_for,
 };
-pub(crate) use engine::{is_allowed_markdown_class, is_allowed_markdown_id};
+pub(crate) use engine::{
+    format_date_localized, format_date_time_localized, is_allowed_markdown_class,
+    is_allowed_markdown_id, localized_month_name, tera_error_text,
+};
 pub use render::RenderTreeConsumer;
 pub use viewer::Viewer;

@@ -664,7 +664,7 @@ fn b83c_a_tile_is_deleted_through_its_confirmation_form() {
         .await;
         assert!(
             list.contains(&format!(
-                r#"<a class="link-button link-button--danger" href="{delete}">"#
+                r#"class="link-button link-button--danger" href="{delete}">"#
             )),
             "the listing links to the confirmation: {list}"
         );

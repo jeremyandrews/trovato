@@ -1,0 +1,10 @@
+# The `boolean_if_true` look (docs/design/display.md, section 2).
+label = "Only when true"
+accepts = ["boolean"]
+
+[[settings]]
+name = "true_label"
+label = "Text"
+type = "text"
+max_length = 64
+default = "Yes"

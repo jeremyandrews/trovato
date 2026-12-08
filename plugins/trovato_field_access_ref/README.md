@@ -7,22 +7,24 @@ field-level access control.
 
 ## What it demonstrates
 
-`tap_field_access` is **type-level, batched, deny-wins, fail-open** (design
+`tap_field_access` is **batched, deny-wins, fail-open** (design
 `fr-8-field-access-and-retrieval-layer.md` §2). One dispatch carries a
 `FieldAccessBatchInput { user{user_id,authenticated,permissions}, item_type,
-operation, fields[] }` and returns a `FieldAccessBatchResult { decisions:
+operation, fields[], item? }` and returns a `FieldAccessBatchResult { decisions:
 map<field, "Allow"|"Deny"|"NoOpinion"> }`. The kernel aggregates `Deny`-wins
 across all implementing plugins; an absent/`NoOpinion` field is visible
 (fail-open).
 
-This plugin implements the two downstream patterns, both **type-level** (a
-decision is a pure function of `(permissions, item_type, field, operation)` — no
-per-item data):
+This plugin implements three patterns. A decision is a pure function of the
+viewer, the type, the field, the operation and the optional `item` block (the
+groups holding the item and the viewer's roles in each): no item id and no
+field value is ever sent.
 
 | Pattern | Rule kind | Example (default rules) |
 |---|---|---|
 | **Ritrovo role** | field on a type requires a permission | `person.ssn` needs `"view pii"`, `person.salary` needs `"view salary"` |
 | **Cairn encryption-tier** | field on a type has a sensitivity tier; viewer needs clearance ≥ tier | `record.secret_notes` = tier 3, `record.top_secret` = tier 5; clearance is `max N` over `"clearance N"` permissions |
+| **Group role** | field on a type requires a role of a group holding the item | `trip_day.private_note` needs `trip/crew`; `trip_day.family_note` needs `trip/family` or `trip/crew` |
 
 A governed field the viewer may see returns `Allow`; one they may not returns
 `Deny`; an ungoverned field is omitted (`NoOpinion`). If a field is governed by
@@ -41,7 +43,8 @@ no ≤5-minute staleness window.
 ```json
 {
   "role_rules": { "<item_type>": { "<field>": "<required permission>" } },
-  "tier_rules": { "<item_type>": { "<field>": <minimum clearance tier> } }
+  "tier_rules": { "<item_type>": { "<field>": <minimum clearance tier> } },
+  "group_role_rules": { "<item_type>": { "<field>": ["<group_type>/<role>", ...] } }
 }
 ```
 
@@ -66,3 +69,32 @@ schema end-to-end before PF-5.
 exactly (WASM-1 deny-unless-declared), derived from the compiled `.wasm` imports.
 `default_enabled = false` — enable it explicitly to opt a site into the example
 rules.
+
+## Group role rules
+
+`group_role_rules` keys a field on the roles the viewer holds in the groups
+that hold the item. A rule lists `group_type/role` names. The field is allowed
+when, in any group of the item's `item.groups`, the viewer holds one of the
+listed roles of that group's type, and denied otherwise. It is denied when the
+decision is about no item (the `item` block is absent), and when the item is in
+no group. Deny wins over the other patterns.
+
+```json
+{
+  "group_role_rules": {
+    "trip_day": {
+      "family_note": ["trip/family", "trip/crew"],
+      "private_note": ["trip/crew"]
+    }
+  }
+}
+```
+
+One viewer who is `crew` on trip A and `family` on trip B sees `private_note`
+on a day of trip A and not on a day of trip B, because each decision is made on
+the item's own groups. The roles listed for a viewer follow the item access
+rule: the type's anonymous floor roles, the outsider roles mapped from their
+site roles, and as an active member the insider roles and the individual roles
+assigned to them. A signed in person who belongs to no trip holds the same
+roles an anonymous visitor does plus the outsider roles mapped from their site
+roles.

@@ -24,16 +24,15 @@ with p95 under 50 ms for every query of the matrix on an indexed field.
 
 | System | How a filterable field is stored and indexed |
 |---|---|
-| Drupal 10/11 | One table per field (`node__field_x`: one row per value, delta and language), with an index on the entity id and on each column the field type declares. Views joins one table per filtered or sorted field. The JSON storage work (a `json` type in the Schema and Database API, which landed in 2026, issue #3343634, and the JSON field storage plan, #3369988) is about storing structured values in one column, not indexing them; querying into JSON still depends on each database's support. |
 | WordPress | Custom fields are rows in `wp_postmeta` (`post_id`, `meta_key`, `meta_value` LONGTEXT), indexed on `meta_key` and on a 191 character prefix of `meta_value`. Each `meta_query` clause joins the table again, and a numeric comparison casts `meta_value`, which no index serves. |
 | Directus | Every field is a column of the collection's table. A field can be marked indexed or unique, which creates an ordinary B-tree. |
 | Strapi | Every field is a column. Indexes other than unique ones are not declared in the schema; a site adds them by hand or in a migration. |
 | Payload | On PostgreSQL (Drizzle), each field is a column; `index: true` on a field, or a collection's `indexes` list, creates B-trees. Arrays and blocks become child tables, or optionally JSON, which is not indexed. |
 | Wagtail | Page fields are model columns. StreamField is JSON (`jsonb` on PostgreSQL) and is neither queried nor indexed: filtering on a value means making it a model field, and `search_fields`' `FilterField` marks what the search backend may filter on. |
 
-Every system that filters large tables quickly does it on a column (Drupal's
-per-field tables, Directus, Strapi, Payload, Wagtail); none indexes into a
-document. That is what the measurements below found too.
+Every system that filters large tables quickly does it on a column (per-field
+tables, Directus, Strapi, Payload, Wagtail); none indexes into a document.
+That is what the measurements below found too.
 
 ## The designs compared
 
@@ -217,11 +216,10 @@ shape was not run for it. What it costs to set up, at 1M items of the type:
 - Ties in a sort keep PostgreSQL's order, which can differ between the
   indexed and the unindexed plan (as it could before between any two plans):
   a listing that needs a stable order sorts by a second key.
-- The content type and gather registries are caches whose entries expire.
-  Gather loads a type's definition before it reads the type's field kinds,
-  and the reconcile reads both registries from the database. Before that,
-  a gather run after the type's entry expired read every field from
-  `fields` as text, and a reconcile then would have dropped every index.
+- Gather loads a type's definition before reading its field kinds because a
+  type written on another server may still be missing from the local registry.
+  Reconciliation reads both types and gathers from the database so it sees all
+  the definitions needed to decide which indexes to keep.
 - A server learns that another server built or dropped an index on its next
   reconcile (a field or gather save, a cron run); until then it keeps reading
   as it did. A field unmarked on another server is read from the copy until

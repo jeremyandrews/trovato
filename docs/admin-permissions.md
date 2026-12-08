@@ -123,6 +123,15 @@ database even if the service check above it did not.
 `view revisions` and `delete revisions` are granted by no migration; an
 administrator holds both implicitly, as every permission here.
 
+An item in a group is decided by group permissions, not by the site
+permissions above, for every operation its group type governs: a role holding
+`edit any content` cannot edit a private group's content it is not a member
+of. `bypass group access` exempts its holder from a group's Deny, leaving the
+site rules to decide, while what a group role grants them still counts; a
+migration grants it to every role holding `administer site`, and an
+administrator holds it implicitly. See
+[Groups](groups.md).
+
 ## Comments, files and media
 
 | Route | Method | Permission |
@@ -263,6 +272,9 @@ neither.
 | `/admin/reports/log`, the site log | GET | `administer site` |
 | `/admin/reports/timers`, the timers report | GET | `view timers` or `administer timers` |
 | `/admin/reports/timers/settings`, `/admin/reports/timers/{id}/edit` and the row actions (pause, resume, run now, cancel) | GET, POST | `administer timers` |
+| `/admin/reports/mail`, the network mail log, a message, its Retry and Cancel | GET, POST | `administer site` |
+| `/admin/reports/mail/suppressions`, the suppressed addresses, Remove and add | GET, POST | `administer site` |
+| `/admin/mail`, a blog's own mail log | GET | `view own blog mail` and an active `user_tenant` membership of the blog |
 
 While maintenance mode is on, a signed-in user without `bypass maintenance mode`
 gets the maintenance page like an anonymous visitor. Administrators hold it
@@ -320,6 +332,36 @@ cannot be changed.
 | `/admin/content/{id}/translate` | GET | `translate content` |
 | `/admin/content/{id}/translate/{lang}` | GET, POST | `translate content` |
 | `/admin/content/{id}/translate/{lang}/delete` | POST | `translate content` |
+
+## Search
+
+`/search` and `/api/v1/search` need `search content` and `access content`.
+
+Server search covers Live and, for a `use stages` holder, the stage they
+switched to. It skips a stage whose Visibility is Internal, the default for a
+new stage. On the stages it covers, a visitor finds:
+
+- every published item (a plugin cannot refuse one to a visitor with
+  `access content`);
+- their own unpublished items, if they are signed in and hold
+  `view own unpublished content`, `view own content` or `view any content`.
+
+If a plugin denies an author their own unpublished item, the page hides it but
+the total counts it.
+
+An administrator holds both search permissions implicitly and skips every
+visibility rule: they find every item, published or not, on Live and on the stage
+they switched to, even an Internal one.
+
+No one else finds or counts another author's unpublished item, even with
+`view any content`, nor an unpublished item, their own included, that only a
+type-specific permission or a plugin opens.
+
+When the `trovato_search` plugin is enabled and its Pagefind index has been
+built, the browser loads that index and `/search` lists its results instead,
+for every visitor allowed to search: the published Live items `anonymous user`
+could view when each was last indexed. Taking `access content` from that role
+empties the index only after `trovato search rebuild` and the next cron run.
 
 ## Superuser only
 

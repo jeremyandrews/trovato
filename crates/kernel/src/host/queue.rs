@@ -13,12 +13,22 @@ use wasmtime::Linker;
 
 use super::trace::TracedLinker;
 
+use super::plugin_api::MAX_INVOCATION_DEPTH;
 use super::read_string_from_memory;
-use crate::plugin::{PluginState, WasmtimeExt};
+use crate::plugin::limits::INVOKE_EPOCH_DEADLINE_SECS;
+use crate::plugin::{PluginRuntime, PluginState, WasmtimeExt};
+use crate::tap::{RequestState, instantiate_and_call_export};
 use trovato_sdk::host_errors;
 
 /// Insert a job into `plugin_queue` with an explicit priority and first-attempt
 /// time. Shared by `push` (priority 0, no delay) and `enqueue`.
+///
+/// The job is stored with the blog it is enqueued from
+/// ([`crate::tenant_scope::job_tenant`], `NULL` for a network wide job), and
+/// the drain runs it on that blog.
+///
+/// The `sender` is the plugin that pushed into another plugin's shared queue,
+/// `None` for a plugin's own job.
 ///
 /// Returns `Ok(())` on success or `Err(())` if the insert failed (the caller
 /// maps that to its own error code); the plugin name is injected by the caller
@@ -30,13 +40,14 @@ async fn insert_job<'e>(
     payload: &serde_json::Value,
     priority: i32,
     next_attempt_at: i64,
+    sender: Option<&str>,
 ) -> std::result::Result<(), sqlx::Error> {
     let created_at = chrono::Utc::now().timestamp();
     sqlx::query(
         r#"
         INSERT INTO plugin_queue
-            (plugin_name, queue_name, payload, created_at, priority, next_attempt_at)
-        VALUES ($1, $2, $3, $4, $5, $6)
+            (plugin_name, queue_name, payload, created_at, priority, next_attempt_at, tenant_id, sender)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
         "#,
     )
     .bind(plugin_name)
@@ -45,6 +56,8 @@ async fn insert_job<'e>(
     .bind(created_at)
     .bind(priority)
     .bind(next_attempt_at)
+    .bind(crate::tenant_scope::job_tenant())
+    .bind(sender)
     .execute(db)
     .await
     .map(|_| ())
@@ -77,6 +90,7 @@ pub(crate) async fn enqueue_kernel_job<'e>(
         payload,
         priority,
         next_attempt_at,
+        None,
     )
     .await
 }
@@ -126,7 +140,7 @@ pub fn register_queue_functions(linker: &mut Linker<PluginState>) -> Result<()> 
                 let plugin_name = caller.data().plugin_name.clone();
                 let db = caller.data().request.db().clone();
 
-                match insert_job(&db, &plugin_name, &queue_name, &payload, 0, 0).await {
+                match insert_job(&db, &plugin_name, &queue_name, &payload, 0, 0, None).await {
                     Ok(()) => 0i32,
                     Err(e) => {
                         warn!(
@@ -222,6 +236,7 @@ pub fn register_queue_functions(linker: &mut Linker<PluginState>) -> Result<()> 
                         &payload,
                         opts.priority,
                         next_attempt_at,
+                        None,
                     )
                     .await
                     {
@@ -241,7 +256,144 @@ pub fn register_queue_functions(linker: &mut Linker<PluginState>) -> Result<()> 
         )
         .into_anyhow()?;
 
+    // push-to(owner_ptr, owner_len, queue_ptr, queue_len, payload_ptr, payload_len) -> i32
+    //
+    // Additive (B81a): push into a queue another plugin has shared with the
+    // caller. The owner's own `tap_queue_info` is read now, at push time, and
+    // the push is refused unless the owner is loaded, declares the queue and
+    // lists the caller in its `shared_with`. The row is stored under the
+    // owner's name, so the owner's claim and width apply unchanged, and the
+    // `sender` comes from the caller's PluginState, never from the guest.
+    linker
+        .func_wrap_async_traced(
+            "trovato:kernel/queue",
+            "push-to",
+            |mut caller: wasmtime::Caller<'_, PluginState>,
+             (owner_ptr, owner_len, queue_ptr, queue_len, payload_ptr, payload_len): (
+                i32,
+                i32,
+                i32,
+                i32,
+                i32,
+                i32,
+            )| {
+                Box::new(async move {
+                    let Some(wasmtime::Extern::Memory(memory)) = caller.get_export("memory") else {
+                        return host_errors::ERR_MEMORY_MISSING;
+                    };
+                    let Ok(owner) = read_string_from_memory(&memory, &caller, owner_ptr, owner_len)
+                    else {
+                        return host_errors::ERR_PARAM1_READ;
+                    };
+                    let Ok(queue_name) =
+                        read_string_from_memory(&memory, &caller, queue_ptr, queue_len)
+                    else {
+                        return host_errors::ERR_PARAM2_OR_OUTPUT;
+                    };
+                    let Ok(payload_json) =
+                        read_string_from_memory(&memory, &caller, payload_ptr, payload_len)
+                    else {
+                        return host_errors::ERR_PARAM3_READ;
+                    };
+                    let Ok(payload) = serde_json::from_str::<serde_json::Value>(&payload_json)
+                    else {
+                        return host_errors::ERR_QUEUE_INVALID_PAYLOAD;
+                    };
+
+                    let sender = caller.data().plugin_name.clone();
+                    let state = caller.data().request.clone();
+                    let db = state.db().clone();
+                    let runtime = state.services().and_then(|s| s.plugin_runtime().cloned());
+                    let shared = match runtime {
+                        Some(rt) => {
+                            owner_shares_queue(rt.as_ref(), state, &owner, &queue_name, &sender)
+                                .await
+                        }
+                        None => false,
+                    };
+                    if !shared {
+                        return host_errors::ERR_QUEUE_PUSH_REFUSED;
+                    }
+
+                    // The kernel wraps the payload as it stores it, so a drainer of
+                    // any version delivers the sender the kernel recorded; the guest
+                    // cannot forge it.
+                    let envelope = serde_json::json!({
+                        "sender": sender,
+                        "queue": queue_name,
+                        "payload": payload,
+                    });
+                    match insert_job(&db, &owner, &queue_name, &envelope, 0, 0, Some(&sender)).await
+                    {
+                        Ok(()) => 0i32,
+                        Err(e) => {
+                            warn!(
+                                error = %e,
+                                plugin = %sender,
+                                owner = %owner,
+                                queue = %queue_name,
+                                "push-to: DB insert failed"
+                            );
+                            host_errors::ERR_QUEUE_INSERT_FAILED
+                        }
+                    }
+                })
+            },
+        )
+        .into_anyhow()?;
+
     Ok(())
+}
+
+/// Whether `owner` is loaded and declares `queue` shared with `sender`.
+///
+/// Runs the owner's `tap_queue_info` now, so a redeployed declaration governs
+/// the very next push. The call counts as one more level of plugin to plugin
+/// invocation, so an owner whose `tap_queue_info` pushes again cannot recurse
+/// past the same bound `invoke` has.
+async fn owner_shares_queue(
+    runtime: &PluginRuntime,
+    state: RequestState,
+    owner: &str,
+    queue: &str,
+    sender: &str,
+) -> bool {
+    let Some(plugin) = runtime.get_plugin(owner) else {
+        return false;
+    };
+    // Only a tap the manifest registers may run, as in every other dispatch.
+    if !plugin
+        .info
+        .taps
+        .implements
+        .iter()
+        .any(|t| t == "tap_queue_info")
+    {
+        return false;
+    }
+    let depth = state.invocation_depth + 1;
+    if depth >= MAX_INVOCATION_DEPTH {
+        return false;
+    }
+    let mut child = state;
+    child.invocation_depth = depth;
+    // The declaration call is its own invocation; it must not overwrite the
+    // caller's id that timeout diagnostics read.
+    child.invocation_sink = None;
+    match instantiate_and_call_export(
+        runtime,
+        plugin.as_ref(),
+        "tap_queue_info",
+        "{}",
+        child,
+        INVOKE_EPOCH_DEADLINE_SECS,
+        std::time::Duration::from_secs(runtime.limits().request_wallclock_ceiling_secs),
+    )
+    .await
+    {
+        Ok(output) => crate::cron::queue_shared_with(&output, queue, sender),
+        Err(_) => false,
+    }
 }
 
 /// Options accepted by the `enqueue` host function (P11d / D-48).

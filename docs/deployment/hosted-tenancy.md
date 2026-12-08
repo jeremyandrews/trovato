@@ -1,0 +1,333 @@
+# Running many blogs behind one proxy (host-based tenancy)
+
+This is the operator half of [`docs/design/hosted-tenancy.md`](../design/hosted-tenancy.md).
+Part 1 of that design is built: resolution, the `tenant_domain` table, and
+per-blog settings storage. A blog's own value for a setting (its site name,
+say) is stored and read through `SiteConfig::get_resolved_for_tenant`, but
+pages still render the network's values until a later part reads the
+request's blog when building them.
+
+Part 2 isolates content: in `host` mode a request on one blog's host never
+sees, lists, gathers, comments on, tags or edits another blog's items,
+revisions, comments, categories or tags, and everything written there is
+stored for that blog. Every gather is filtered to the request's blog unless
+its definition says `"network_wide": true`, and such a gather answers only on
+`NETWORK_HOST`, never on a blog's host. The audit log, publishing a stage
+and changing the workflow stages are on `NETWORK_HOST` only. Plugins that
+read or write content through their own SQL (the in-tree series navigation
+and book listings, say) name no blog, so on a blog's host their queries over
+content tables are refused and those features show nothing there until
+plugin storage is scoped per blog.
+
+Part 3 isolates the address and asset tables: two blogs may each own the
+same URL alias (`/about`), the same redirect source and the same menu link
+path, and a request on one blog never resolves, redirects through, lists,
+serves or attaches the other's. Aliases, redirects, uploaded files (and the
+references from items to them), menu links and tiles are stored with the
+writing blog's id. A file of another blog answers `404` by URL, by id and as
+an image derivative, exactly as a missing file does, and an item that
+names it saves as if it named a file that does not exist: it holds no
+reference to it. The redirect lookup cache and the navigation menu cache are
+keyed by blog (the redirect cache keeps its one shared 10,000 entry cap).
+Existing rows stay on the default blog. The menus plugins declare at startup
+(the registry of built in and plugin menu routes) are the network's own and
+are not per blog until the startup routers are built.
+
+Part 4 isolates caches, plugin storage and jobs. Every in-process cache
+that holds one blog's data answers a blog only its own entries: the
+permission cache (keyed by blog and user, so what a user was found to hold
+on one blog is never answered on another), the field access, category and
+tag, gather alias and distinct value caches, and, from part 3, the redirect
+and navigation caches. The item cache keeps one entry per item, which is
+globally unique, and answers it only on the item's own blog. A write still
+clears a cache kind for every blog at once, as before. A plugin's cache
+entries and tags are stored under `plugin:{tenant_id}:{plugin}:...` on a
+blog (the network keeps `plugin:{plugin}:...`), and its variables are stored
+on the blog that set them, read back from the blog's own value or else the
+network's. A queued job remembers the blog it was enqueued from
+(`plugin_queue.tenant_id`, and `tenant_id` in an embed job's payload) and
+runs on that blog; a job enqueued on `NETWORK_HOST`, from cron or from the
+CLI is network wide, as every job was before. During a rolling deploy
+(or after rolling back) a server still running the previous release claims
+queued jobs without reading their blog and runs them network wide, so let
+the queue drain before the last old server stops, or keep `host` mode off
+until every server runs this release. Settings revisions
+(`config_revision`) carry the blog they belong to and are listed only on
+it.
+
+Part 5 gives each blog its own address and its own live routes. Every
+absolute URL a blog serves (its RSS and Atom feeds, its sitemap and the
+`Sitemap:` line of its `robots.txt`, the canonical and Open Graph links of
+its pages, and the item link in a comment notice) names the blog's own
+address, and its sitemap lists only its own items under its own aliases.
+See "Blog addresses" below. A gather saved on a blog's host (at
+`/admin/gather`, or through the API) is that blog's own: its routes, its
+feed and its `/gather/{id}` page serve on that blog only, and another blog
+can neither see, overwrite nor delete it. A gather saved on `NETWORK_HOST`,
+from the CLI or by a plugin is shared, as every gather was before: it serves
+on every blog, each listing its own content. Gather routes, feeds, plugin
+API routes and owned vocabulary routes are rebuilt when a gather is saved
+or deleted on any server, so a new route or feed serves without a restart:
+at once on the server that saved it, within one cache poll (250 ms) on the
+others, and within one gather reload (`CACHE_TTL_GATHER_QUERIES`) for a row
+written straight to the table. A server still running the previous release
+does not know which blog owns a gather and serves every gather on every blog
+(each listing its own content): during a rolling deploy, or after rolling
+back, do not save gathers on a blog's host until every server runs this
+release, or keep `host` mode off until then.
+
+Part 6 makes search per blog. A search on a blog (the `/search` page, the
+JSON search at `/api/v1/search`, the search the AI chat and the search tool
+run, and a gather's similarity filter) finds and counts only that blog's
+items, by keyword, prefix or similarity, so its totals and pages count only
+what that blog shows. Item embeddings (`item_embeddings.tenant_id`, from the
+item) are ranked per blog; the embedding status counts and backfill at
+`/admin/embed` cover the blog's own items. Search statistics
+(`search_query_daily`, `search_daily`) are counted on the blog the search
+was made on and reported at `/admin/reports/search` on that blog only; the
+network host reports its own searches. An AI assistant conversation belongs
+to the blog it was started on and is read and continued there only, and so
+are the proposals it or a tool call made (`/admin/proposals` lists a blog's
+own); the chat's history in a session is kept per blog. The
+static search index (the Pagefind bundle the browser search loads) is **off
+in `host` mode**: it is one bundle for the whole install and would show every
+blog's items on every other, so cron does not build it, nothing under
+`/static/pagefind/` is served on any host, and the search page shows the
+server's results without starting the browser search, which also means the
+browser's AI overview and its facet filters (counts by type and date) are
+not offered on the search page in `host` mode. The
+server logs a warning saying so at startup, and cron empties the index's
+change queue instead of draining it (requesting a full rebuild, for an
+install that later leaves `host` mode). The search settings stay the
+network's. The migration that makes the statistics per blog is
+`_incompatible_` (see `UPGRADING.md`): stop every server of the previous
+release before it runs.
+
+Part 7 makes groups per blog. A blog sees the network's group types (every
+type saved on `NETWORK_HOST`, from the CLI or before this part) and its own
+(saved on its own host), never another blog's: another blog's type is not
+listed, not readable and cannot be used to create a group, and two blogs may
+each own a type of the same machine name with different settings. A blog
+cannot save or delete a network type, nor take a network type's name, and
+the network cannot take a name a blog owns. A group, the items in it and its
+memberships all belong to the group's blog: an item of another blog cannot
+be put in a group (refused exactly as a missing item is), another blog's
+group cannot be changed or read (refused exactly as a missing group is),
+and a membership, whoever the member is, is stored on the group's blog
+(`group_relationship.tenant_id`). A group's counts, a member's list of
+groups and the cached group grants behind every listing (keyed by blog in
+Redis) are per blog. In every listing the blog filter comes first and the
+group rules only narrow what it admits. Deleting a blog deletes its own
+group types and, with its items, its groups. Group roles map from the
+viewer's roles on the blog (part 8, below). The migration is `_incompatible_`
+(see `UPGRADING.md`): stop every server of the previous release before it
+runs.
+
+What each cache, Redis key family, plugin storage call and job is:
+
+| Thing | Scope |
+|---|---|
+| Permission cache (`permissions.rs`) | per blog, keyed `(blog, user)` |
+| Item cache (`content/item_service.rs`) | per blog, keyed by item id, served only on the item's blog |
+| Field access cache | per blog, keyed `(blog, decision key)` |
+| Category and tag list caches | per blog, keyed `(blog, category)` |
+| Gather alias and distinct value caches | per blog, keyed `(blog, key)` |
+| Gather definitions cache | network wide, holding each blog's own gathers beside the shared ones; a blog's own is served only on it (part 5) |
+| Gather routes, feeds, plugin API and owned vocabulary routes (`routes::live`) | one router for the shared gathers, and one per blog that owns gathers; rebuilt on a gather change (part 5) |
+| Redirect cache, navigation menu cache | per blog (part 3) |
+| User cache, content type registry, locale strings | network wide (accounts, types and translations are the network's) |
+| Theme stylesheet cache | per blog (themes part 3) |
+| Redis plugin cache (`plugin:...`) | per blog on a blog, today's key on the network |
+| Redis cache generations (`cache:gen`) | network wide: a write clears a kind for every blog |
+| Redis sessions, rate limits, login lockout, OAuth codes, batches, mail webhook tokens, cron lock | network wide (accounts and abuse limits are the network's) |
+| Search settings | network wide (the network's settings apply to every blog) |
+| AI query expansion cache | per blog, keyed `(query, site name, slogan, blog)` on a blog (part 6) |
+| Search results, totals and pagers (`search::SearchService`) | per blog (part 6) |
+| Item embeddings and similarity search (`item_embeddings`) | per blog (part 6) |
+| Search statistics (`search_query_daily`, `search_daily`) | per blog; the network host's are its own (part 6) |
+| AI assistant conversations (`ai_conversation`) | per blog (part 6) |
+| Static search index (Pagefind bundle) | off in `host` mode: not built, not served (part 6) |
+| Plugin `variables` | per blog, falling back to the network's value |
+| Plugin `cache-api` | per blog |
+| Plugin `db` tables | refused on a blog's host over content tables (part 2), over `plugin_queue` and `config_revision`, over the search tables (part 6) and over the group tables (part 7) |
+| Plugin `queue` jobs and kernel embed jobs (`plugin_queue`) | per blog: the enqueuing blog, `NULL` for network wide |
+| Dead-letter queue endpoints (`/api/v1/queue/dlq`) | per blog on a blog's host; every job on `NETWORK_HOST` |
+| Plugin `timer` timers (`scheduled_timer`) | network wide: unique per plugin and name, not yet per blog |
+| `tap_cron` and the kernel's own cron tasks | network wide |
+| Mail outbox (`mail_outbox`) | per blog (its own `tenant_id`) |
+| Search index queue (`search_index_queue`) | network wide; emptied by cron in `host` mode, where the static index is off |
+| Group types (`group_type`) | network types (`tenant_id` NULL) seen by every blog, and each blog's own (part 7) |
+| Group memberships and grouped items (`group_relationship`), counts (`group_stats`), individual roles | per blog, the group's blog (part 7) |
+| Group grants cache (Redis `group:grants:...`) | per blog on a blog (`group:grants:blog:{blog}:...`), today's keys on the network; the user epoch stays per user and is replaced by a change on any blog (part 7) |
+
+Still shared between blogs until later parts land: plugin timers, the cron
+cycle itself, imports and the CLI (which write to the default blog); and
+the admin screen
+for blog creation (the CLI is the only way to create a blog today). Do not point real traffic from several
+owners at one install in `host` mode until those parts land, even though
+resolution itself refuses an unrecognised host cleanly.
+
+A single-site install needs none of this: leave `TENANT_RESOLUTION_METHOD`
+unset and everything below is inert.
+
+## Settings
+
+| Setting | What it does |
+|---|---|
+| `TENANT_RESOLUTION_METHOD` | `host` turns on host-based resolution. `header` trusts an `X-Tenant-ID` request header and is only for a proxy that sets it itself and strips it from clients (see below). Unset, or any other value, is the single-tenant default. |
+| `BASE_DOMAIN` | The domain blogs are created under, e.g. `trovato.blog`. A new blog's primary domain is `{machine_name}.{BASE_DOMAIN}`. |
+| `NETWORK_HOST` | The one hostname that always serves the default tenant: network administration, signup, incoming webhooks. Exempt from the `tenant_domain` lookup entirely. |
+| `DOMAIN_CHECK_SECRET` | Bearer token for `GET /_tenant/domain-allowed` (below) from anywhere. With or without it, a loopback caller that sends no forwarding header is answered too, the same rule `/metrics` uses. |
+| `TRUSTED_PROXIES` | Must name the reverse proxy's address. Unset, every `X-Forwarded-For` is ignored and every request appears to come from the proxy's one IP, which collapses every per-IP rate limit onto one bucket, for every blog at once. |
+
+## TLS: two cases
+
+Trovato's kernel never terminates TLS or speaks to a certificate authority,
+that stays in a reverse proxy in front of it, the same shape as
+[running more than one server](multi-server.md).
+
+### Subdomains of `BASE_DOMAIN`
+
+One wildcard certificate for `*.{BASE_DOMAIN}`, obtained via DNS-01 (for
+example `certbot` with your DNS provider's plugin, renewed by cron) and
+loaded into the proxy. Every subdomain a blog is created under is covered at
+once; no on-demand issuance is needed or triggered for these.
+
+### Custom domains
+
+A custom domain (added only by a network administrator, see
+`trovato blog create --domain`) needs its own certificate, since it is not
+covered by the wildcard. Configure the proxy for on-demand issuance (for
+example Caddy's `on_demand_tls`) pointed at:
+
+```
+GET /_tenant/domain-allowed?domain={hostname}
+```
+
+served by the kernel itself, answered purely from its in-memory tenant
+directory, no database query per check. It answers `200` only for a
+hostname that has an administrator-added `tenant_domain` row *and* is not
+itself a subdomain of `BASE_DOMAIN` (already covered by the wildcard, so
+never worth an on-demand certificate); every other hostname, including one a
+visitor merely points DNS at without a row, gets `404`. This is what stops a
+flood of signups from burning your certificate authority's rate limits: a
+stranger cannot make the kernel say yes to a hostname nobody administratively
+added.
+
+The endpoint answers two callers: a loopback peer that sends no
+`X-Forwarded-For`, `Forwarded` or `X-Real-IP` (the proxy asking on its own
+behalf, when it shares a host or a pod with the kernel), and anyone sending
+`Authorization: Bearer {DOMAIN_CHECK_SECRET}`. The loopback rule holds
+whether or not the secret is set, so a proxy on the same host must add
+`X-Forwarded-For` to every request it forwards from a visitor; otherwise a
+visitor's request for this path arrives looking like the proxy's own, and
+setting the secret does not change that. Most proxies add the header by
+default; with it, a forwarded visitor needs the secret like any remote
+caller. (The worst a stranger learns is which custom domains are routed,
+which DNS already tells them; it cannot cause a certificate to be issued.)
+
+Use `TENANT_RESOLUTION_METHOD=host` for a hosted network, never `header`:
+`header` trusts an `X-Tenant-ID` header from whoever sends it, and exists
+only for a proxy that sets it itself and strips it from clients.
+
+## Blog addresses
+
+A blog's address is the host of its primary domain (`tenant_domain` with
+`is_primary`), which `trovato blog create` sets to
+`{machine_name}.{BASE_DOMAIN}`. A blog with no primary domain uses its first
+domain: the oldest, then the first by name. The scheme, and a port when
+`SITE_URL` names one, come from `SITE_URL`: with
+`SITE_URL=https://network.example` a blog whose primary domain is
+`jibnotes.trovato.blog` links to `https://jibnotes.trovato.blog/...`, and
+with `SITE_URL=http://localhost:3000` (a development network) to
+`http://jibnotes.localhost:3000/...`.
+
+The address comes from the in-memory domain map, the same one resolution
+reads, so it costs no query, and it never comes from the request's `Host`
+header: a blog reached on a custom domain still links to its primary
+domain. Make the custom domain primary to link to it instead.
+
+These stay on `SITE_URL`, the network's address, on every blog: password
+reset, account verification and unsubscribe links in mail (accounts are the
+network's), the links in group invitation mail, and the WebAuthn relying
+party. Passkeys therefore work on `SITE_URL`'s own host only: the relying
+party's ID is that host and its origin is exactly `SITE_URL`
+(`services/webauthn.rs` `build_webauthn`, which allows no subdomains), so a
+passkey ceremony started on a blog's host, a subdomain of `BASE_DOMAIN` or
+a custom domain, fails the origin check. A user with a passkey signs in on
+the network's host (`SITE_URL`, normally `NETWORK_HOST`). A single site,
+and `NETWORK_HOST`, use `SITE_URL` exactly as before.
+
+## Creating a blog
+
+```sh
+trovato blog create jibnotes --owner alice
+trovato blog create acme --owner bob --domain blog.acme.example
+```
+
+The first creates `jibnotes.{BASE_DOMAIN}`, owned by the user `alice`. The
+second adds `blog.acme.example` as `acme`'s custom domain, after confirming
+it is not `BASE_DOMAIN`, a subdomain of it, `NETWORK_HOST`, or a reserved
+name (`www`, `localhost`, anything under `.local`). Both serve at once, with
+no restart: the command bumps the same cache generation a running server
+polls every 250&nbsp;ms.
+
+There is no admin screen for this yet (a follow-up part); `trovato blog
+create` is the only way today.
+
+## Roles and membership
+
+An account is the network's and signs in on every blog, but what it may do
+on a blog depends on the roles it holds there. Blog roles are ordinary
+Trovato roles (the same roles, permissions and checks a single site uses)
+that belong to one blog. Every blog starts with three:
+
+- `owner`: everything on the blog's content (create, edit and delete any
+  item, publish, revisions, moderation transitions), its categories,
+  comments, redirects and groups, `bypass group access` on the blog, and adding and removing its members. `trovato blog create --owner`
+  makes the owner a member holding it. Blogs created before this release
+  get the three roles when the release migrates, and their owners hold
+  `owner`.
+- `author`: create content, edit and delete their own, publish it, and
+  comment.
+- `moderator`: moderate comments.
+
+A blog may add its own roles, and add permissions to any of its roles:
+
+```sh
+trovato blog role add jibnotes editor --permission "edit any content"
+trovato blog member add jibnotes carol --role editor
+trovato blog member add jibnotes dave@example.com --role author --role moderator
+trovato blog member list jibnotes
+```
+
+A role held on one blog grants nothing on another, and a blog's own role is
+invisible to every other blog. No blog role ever holds a network only
+permission: the network's item types (and group types, whose saving
+creates an item type, until item types are per blog), gathers and text
+formats, plugins,
+access rules, stages, themes and templates, the network's account list, or
+an unfiltered text format. Such a permission is refused when given to a blog
+role and ignored if a row grants it anyway. The network's administrators
+(`users.is_admin`, and roles assigned network wide with `trovato user
+role-add`) keep everything on every blog.
+
+`member add` answers the same whether or not an account of that name or
+address exists, and a blog's member list shows its own members only. Group
+types inside a blog map to its roles by name ([groups](../groups.md)).
+
+## Disabling a blog
+
+```sh
+trovato blog disable jibnotes
+trovato blog enable jibnotes
+```
+
+A disabled blog still resolves (it is not a `404`), but answers `503` "not
+available" on every path to everyone except its own members, who sign in on
+the blog's own host (the sign in routes, by password, passkey or an
+external provider, and sign out stay reachable, exactly those routes) and read its
+content as before; a member whose account is blocked is refused like
+anyone else. Its feeds, sitemap, search and API answer `503` too. The
+change reaches every server within a poll, with no restart. Enabling the
+blog restores everything.

@@ -11,6 +11,8 @@ ignore = [
     # cap on libsqlite3-sys, clearing RUSTSEC-2026-0459 by moving
     # libsqlite3-sys to 0.40; that advisory was never suppressed.
 
+    # Upgrading Wasmtime 49.0.6 to 51.0.1 fixes the 14 advisories in the
+    # December batch (RUSTSEC-2026-0633 through -0643, -0646 through -0648).
     # NOTE: every wasmtime and cranelift advisory is FIXED, not suppressed.
     # RUSTSEC-2026-0085 through -0096, -0114 (the 2026-04 batch against
     # wasmtime <=43) and -0222 (type-index confusion across engines) all cleared

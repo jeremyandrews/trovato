@@ -9,7 +9,7 @@
 # prepare` reduces the workspace to its manifests and lockfile (workspace
 # member versions masked, so a version bump is not a dependency change), and
 # `cargo chef cook` builds exactly the dependencies `cargo build --release
-# --bin trovato` needs. The layer is only rebuilt when Cargo.toml or
+# --bin trovato --bin trovato-mcp` needs. The layer is only rebuilt when Cargo.toml or
 # Cargo.lock change, or the base image moves.
 #
 # Measured on the CI Cluster job, which builds this file on every pull request:
@@ -17,7 +17,15 @@
 # 45316035626). That job caches the `cook` stage below on each push to main
 # and reads it on pull requests, so a branch that does not change dependencies
 # starts from the cooked layer.
-FROM rust:1-bookworm AS chef
+# Base images are pinned by digest (BG16, decision 9) and moved only by a pull
+# request; CI refuses an unpinned FROM (scripts/ci-check-pinned-images.sh).
+# BASE_REGISTRY changes where they come from, never what they are: Docker
+# Hub by default, or the same digests through the account's ECR pull-through
+# cache of ECR Public when Docker Hub is down (deploy/aws/README.md,
+# Building when an upstream is down).
+ARG BASE_REGISTRY=docker.io/library
+
+FROM ${BASE_REGISTRY}/rust:1-bookworm@sha256:75d26c23c24cc6ea1cdabf0714a6bff8fd7bf3248716043fd7ae86dac7f41b94 AS chef
 
 WORKDIR /usr/src/trovato
 
@@ -45,12 +53,15 @@ RUN cargo chef prepare --recipe-path recipe.json
 # builds and caches this stage by name.
 FROM chef AS cook
 COPY --from=planner /usr/src/trovato/recipe.json recipe.json
-RUN cargo chef cook --release --bin trovato --recipe-path recipe.json
+RUN cargo chef cook --release --bin trovato --bin trovato-mcp --recipe-path recipe.json
 
 FROM cook AS builder
 COPY . .
 
-RUN cargo build --release --bin trovato
+# The kernel, and the MCP server (crates/mcp-server), a STDIO server an
+# operator runs inside the pod with `kubectl exec -i` (docs/deployment/multi-server.md,
+# What the image carries).
+RUN cargo build --release --bin trovato --bin trovato-mcp
 
 RUN cargo build --target wasm32-wasip1 --release \
     -p trovato_blog -p trovato_media -p trovato_redirects \
@@ -64,10 +75,11 @@ RUN cargo build --target wasm32-wasip1 --release \
     -p trovato_page_builder -p trovato_captcha \
     -p trovato_series -p trovato_spam \
     -p trovato_book -p trovato_contact \
-    -p goose
+    -p goose \
+    -p trovato_field_access_ref
 
 # ---- Runtime stage ----
-FROM debian:bookworm-slim
+FROM ${BASE_REGISTRY}/debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates libssl3 curl \
@@ -76,13 +88,18 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 WORKDIR /app
 
 COPY --from=builder /usr/src/trovato/target/release/trovato .
+COPY --from=builder /usr/src/trovato/target/release/trovato-mcp .
 
 # Assemble plugin directories: WASM binary + metadata + migrations + the
 # plugin's assets (page builder components, templates, static files).
 # Directory names match crate names (trovato_ prefix convention). Only a plugin
 # built above gets a directory: a manifest with no module behind it is a plugin
 # the loader discovers and then cannot load (BL-122), so the in-tree test and
-# reference plugins, which are not built here, are not shipped.
+# reference plugins, which are not built here, are not shipped. The one
+# exception is trovato_field_access_ref, built above on purpose: the reference
+# tap_field_access plugin, disabled by default, whose rules a site sets in
+# config, so a site can turn on field access rules without building a plugin
+# (BL-122). scripts/ci-check-image-contents.sh fails CI if it goes missing.
 COPY --from=builder /usr/src/trovato/target/wasm32-wasip1/release/*.wasm /tmp/wasm/
 COPY --from=builder /usr/src/trovato/plugins/ /tmp/plugin-src/
 RUN for wasm in /tmp/wasm/*.wasm; do \

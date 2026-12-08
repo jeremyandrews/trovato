@@ -325,8 +325,8 @@ pub async fn create(pool: &PgPool, input: CreateOwned) -> Result<Category> {
     let hierarchy = input.hierarchy.map(|h| h.clamp(0, 2));
     let mut tx = pool.begin().await.context("failed to begin")?;
     sqlx::query(
-        "INSERT INTO category (id, label, description, hierarchy, weight, owner_type, owner_id) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7)",
+        "INSERT INTO category (id, label, description, hierarchy, weight, owner_type, owner_id, tenant_id) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
     )
     .bind(&input.id)
     .bind(input.label.trim())
@@ -335,6 +335,7 @@ pub async fn create(pool: &PgPool, input: CreateOwned) -> Result<Category> {
     .bind(input.weight.unwrap_or(0))
     .bind(&input.owner_type)
     .bind(&input.owner_id)
+    .bind(crate::tenant_scope::write_tenant())
     .execute(&mut *tx)
     .await
     .context("failed to create owned category")?;
@@ -844,14 +845,16 @@ pub async fn check_item_terms(
         .iter()
         .flat_map(|(_, _, _, terms)| terms.iter().filter_map(|t| Uuid::parse_str(t).ok()))
         .collect();
-    let rows: Vec<(Uuid, Option<String>, Option<String>)> = sqlx::query_as(
-        "SELECT t.id, c.owner_type, c.owner_id FROM category_tag t \
-         JOIN category c ON c.id = t.category_id WHERE t.id = ANY($1)",
-    )
-    .bind(&ids)
-    .fetch_all(pool)
-    .await
-    .context("failed to load term owners")?;
+    let rows: Vec<(Uuid, Option<String>, Option<String>)> =
+        sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT t.id, c.owner_type, c.owner_id FROM category_tag t \
+         JOIN category c ON c.id = t.category_id WHERE t.id = ANY($1){}",
+            crate::tenant_scope::sql_filter_tag("t.")
+        )))
+        .bind(&ids)
+        .fetch_all(pool)
+        .await
+        .context("failed to load term owners")?;
     let owners: HashMap<Uuid, (Option<String>, Option<String>)> = rows
         .into_iter()
         .map(|(id, owner_type, owner_id)| (id, (owner_type, owner_id)))

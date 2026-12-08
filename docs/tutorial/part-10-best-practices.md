@@ -160,7 +160,8 @@ rows.
 
 **Give each thing its own template, by suggestion.** The kernel picks the most
 specific template that exists: `elements/item--{type}--{id}`, then
-`elements/item--{type}`, then `elements/item` for an item
+`elements/item--{type}`, then `elements/item` for an item, each before the
+kernel's own `lens/full*` template at its level
 (`ThemeEngine::item_suggestions` and `resolve_template` in
 `crates/kernel/src/theme/engine.rs`), and `gather/query--{query_id}`, then
 `gather/query--{format}`, then `gather/query` for a gather
@@ -187,16 +188,18 @@ bumps the `Items` generation in Redis; every server polls the counters every
 
 **A plugin's database write counts as writing through the kernel.** A plugin's
 structured write, or its raw SQL, to `item`, `item_revision` or
-`item_translation` bumps the `Items` generation, and every server clears its
-cached items within the same 250 ms poll (`bump_tables` in
+`item_translation` clears the writing server's cached items before the call returns and bumps the `Items` generation, so every other server clears its
+cached items within the 250 ms poll (`clear_and_bump_tables` in
 `crates/kernel/src/host/db.rs`, `CacheKind::for_table` in
 `crates/kernel/src/cache/generation.rs`). Other tables map to their own kinds
 the same way. So leave `CACHE_TTL_ITEMS` at its default. Ritrovo's
 `docker-compose.demo.yml` sets it to 10 seconds for a gap this kernel has
 closed ([Part 8](part-08-production-ready.md)).
 
-**After writing behind the kernel's back, run `trovato cache clear`.** A row
-changed with `psql` bumps nothing, and the cached copy lives until its TTL.
+**Make every change through Trovato; if something else changed the database,
+run `trovato cache clear`.** A row changed outside the kernel (a backup
+restore, another program) bumps nothing, and the cached copy lives until its
+TTL.
 Items, users and categories default to 300 seconds
 (`CACHE_TTL_ITEMS`, `CACHE_TTL_USERS`, `CACHE_TTL_CATEGORIES`), and the other
 caches to `CACHE_TTL`, 60 (`CacheConfig::from_env` in

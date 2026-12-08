@@ -27,6 +27,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::process::{Child, Command};
 use trovato_test_utils::ScratchDb;
+use trovato_test_utils::ports::ReservedPort;
 
 /// The binary this branch builds.
 fn this_bin() -> PathBuf {
@@ -51,6 +52,15 @@ fn kernel_migration_count() -> i64 {
         .count() as i64
 }
 
+/// A port for a `trovato serve` child the test must reach: bound, read,
+/// released.
+///
+/// Released because the child binds it itself, and a socket the test kept
+/// bound would make the child's `listen` fail on Linux, `SO_REUSEADDR` or not.
+/// Between the release and the child's bind another process can take the
+/// port; closing that window needs `serve` to accept a listening socket or to
+/// report the port it bound to `PORT=0`. A child the test never connects to
+/// gets `PORT=0`, and a port that must stay down is a [`ReservedPort`].
 fn free_port() -> u16 {
     StdListener::bind("127.0.0.1:0")
         .unwrap()
@@ -884,9 +894,14 @@ async fn status_and_dry_run_take_no_lock() {
 async fn migrate_needs_no_redis() {
     let db = ScratchDb::create("bg10_no_redis").await;
     let work = TempDir::new("no-redis");
+    // Held until the test ends, so nothing can start listening there.
+    let no_redis = ReservedPort::new();
     let out = command(&this_bin(), &db.url(), &work)
         .arg("migrate")
-        .env("REDIS_URL", format!("redis://127.0.0.1:{}", free_port()))
+        .env(
+            "REDIS_URL",
+            format!("redis://127.0.0.1:{}", no_redis.port()),
+        )
         .output()
         .await
         .unwrap();
@@ -1342,9 +1357,11 @@ async fn sigterm_while_waiting_for_the_schema_exits_cleanly() {
 /// `MIGRATE_ON_START=false` server exit: it waits, alive and not ready.
 #[tokio::test(flavor = "multi_thread")]
 async fn serve_waits_while_postgres_is_unreachable() {
+    // Held until the test ends, so nothing can start listening there.
+    let no_postgres = ReservedPort::new();
     let nowhere = format!(
         "postgres://trovato:trovato@127.0.0.1:{}/nowhere",
-        free_port()
+        no_postgres.port()
     );
     let mut server = Server::start(&this_bin(), &nowhere, &[("MIGRATE_ON_START", "false")]).await;
     server
@@ -1410,7 +1427,7 @@ async fn binary_refuses_a_newer_incompatible_migration() {
         Duration::from_secs(60),
         command(&this_bin(), &url, &work)
             .arg("serve")
-            .env("PORT", free_port().to_string())
+            .env("PORT", "0")
             .env("MIGRATE_ON_START", "true")
             .output(),
     )
@@ -1924,6 +1941,185 @@ async fn a_half_sent_request_does_not_hold_up_the_hand_over() {
     server.stop().await;
 }
 
+/// Send `request` on `stream` and read until the server closes it; `None`
+/// when the server closed or reset it without answering, or took 10 s.
+async fn exchange(stream: &mut TcpStream, request: &str) -> Option<String> {
+    stream.write_all(request.as_bytes()).await.ok()?;
+    let mut response = Vec::new();
+    let read = tokio::time::timeout(Duration::from_secs(10), stream.read_to_end(&mut response))
+        .await
+        .ok()?;
+    if read.is_err() && response.is_empty() {
+        return None;
+    }
+    (!response.is_empty()).then(|| String::from_utf8_lossy(&response).into_owned())
+}
+
+/// A probe on a connection the waiting server has already accepted, but has
+/// read nothing from yet, is answered after the hand-over starts instead of
+/// being closed unanswered, and the next connection goes to the full server.
+///
+/// In process, no database: the order is forced, not timed. The backlog is
+/// accepted in order, so once a second connection has its answer the first
+/// one has been accepted too.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_probe_accepted_before_the_hand_over_is_answered() {
+    let std_listener = StdListener::bind("127.0.0.1:0").unwrap();
+    std_listener.set_nonblocking(true).unwrap();
+    let addr = std_listener.local_addr().unwrap();
+    let waiting = trovato_kernel::routes::health::WaitingServer::start(std_listener).unwrap();
+
+    let mut silent = TcpStream::connect(addr).await.unwrap();
+    let mut answered = TcpStream::connect(addr).await.unwrap();
+    let probe = format!("GET /health/live HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
+    let first = exchange(&mut answered, &probe).await;
+    assert!(
+        first
+            .as_deref()
+            .is_some_and(|r| r.starts_with("HTTP/1.1 200")),
+        "{first:?}"
+    );
+
+    // The silent connection is accepted and has sent nothing: hand over now,
+    // and only then send its request.
+    waiting.stop_accepting();
+    let handed_over = tokio::spawn(waiting.hand_over());
+    let response = exchange(&mut silent, &probe).await;
+    assert!(
+        response
+            .as_deref()
+            .is_some_and(|r| r.starts_with("HTTP/1.1 200")),
+        "an accepted probe went unanswered across the hand-over: {response:?}"
+    );
+
+    // The full server gets the socket, and what arrives next.
+    let listener = within(handed_over).await.unwrap().unwrap();
+    let app = axum::Router::new().route("/health/live", axum::routing::get(|| async { "full" }));
+    let full = tokio::spawn(async move { axum::serve(listener, app).await });
+    let mut next = TcpStream::connect(addr).await.unwrap();
+    let response = exchange(&mut next, &probe).await;
+    assert!(
+        response.as_deref().is_some_and(|r| r.ends_with("full")),
+        "{response:?}"
+    );
+    full.abort();
+}
+
+/// `future`, or a failure after 10 s: a stalled hand-over fails the test
+/// rather than hanging it.
+async fn within<T>(future: impl std::future::Future<Output = T>) -> T {
+    tokio::time::timeout(Duration::from_secs(10), future)
+        .await
+        .expect("stalled for 10 s")
+}
+
+/// Read from `stream` until `needle` has arrived.
+async fn read_until(stream: &mut TcpStream, needle: &str) {
+    let mut seen = Vec::new();
+    let mut chunk = [0u8; 1024];
+    while !String::from_utf8_lossy(&seen).contains(needle) {
+        let n = within(stream.read(&mut chunk)).await.unwrap();
+        assert!(n > 0, "closed before {needle:?}: {seen:?}");
+        seen.extend_from_slice(&chunk[..n]);
+    }
+}
+
+/// A probe server on a port of its own, and its address.
+fn waiting_server() -> (trovato_kernel::routes::health::WaitingServer, String) {
+    let std_listener = StdListener::bind("127.0.0.1:0").unwrap();
+    std_listener.set_nonblocking(true).unwrap();
+    let addr = std_listener.local_addr().unwrap().to_string();
+    let waiting = trovato_kernel::routes::health::WaitingServer::start(std_listener).unwrap();
+    (waiting, addr)
+}
+
+/// A connection that has had one probe answered and is kept alive.
+async fn kept_alive(addr: &str) -> TcpStream {
+    let mut stream = within(TcpStream::connect(addr)).await.unwrap();
+    let probe = format!("GET /health/live HTTP/1.1\r\nHost: {addr}\r\n\r\n");
+    stream.write_all(probe.as_bytes()).await.unwrap();
+    read_until(&mut stream, "alive").await;
+    stream
+}
+
+/// Whether the server has closed `stream` (within 10 s).
+async fn closed(stream: &mut TcpStream) -> bool {
+    let mut rest = Vec::new();
+    matches!(
+        tokio::time::timeout(Duration::from_secs(10), stream.read_to_end(&mut rest)).await,
+        Ok(Ok(0) | Err(_))
+    )
+}
+
+/// The hand-over does not wait on the probe server's own connections: one
+/// idle between requests on a kept-alive connection is closed at once, one
+/// that never sends a request is closed at the bound, and meanwhile the full
+/// server already answers what arrives.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_hand_over_closes_idle_and_silent_probe_connections() {
+    let (waiting, addr) = waiting_server();
+    let mut idle = kept_alive(&addr).await;
+    // Accepted: the connection behind it in the backlog has been answered.
+    let mut silent = within(TcpStream::connect(&addr)).await.unwrap();
+    drop(kept_alive(&addr).await);
+
+    let started = Instant::now();
+    let listener = within(waiting.hand_over()).await.unwrap();
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "the waiting server's connections held the hand-over for {:?}",
+        started.elapsed()
+    );
+    assert!(closed(&mut idle).await, "the idle connection stayed open");
+
+    // The full server answers while the silent connection is still open.
+    let app = axum::Router::new().route("/health/live", axum::routing::get(|| async { "full" }));
+    let full = tokio::spawn(async move { axum::serve(listener, app).await });
+    let mut next = within(TcpStream::connect(&addr)).await.unwrap();
+    let probe = format!("GET /health/live HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
+    let response = exchange(&mut next, &probe).await;
+    assert!(
+        response.as_deref().is_some_and(|r| r.ends_with("full")),
+        "{response:?}"
+    );
+    let mut nothing = [0u8; 1];
+    assert!(
+        matches!(silent.try_read(&mut nothing), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock),
+        "the silent connection was closed before the full server answered: {:?}",
+        silent.try_read(&mut nothing)
+    );
+
+    assert!(
+        closed(&mut silent).await,
+        "the silent connection stayed open"
+    );
+    assert!(
+        started.elapsed() >= Duration::from_secs(2),
+        "the silent connection was closed before the bound: {:?}",
+        started.elapsed()
+    );
+    full.abort();
+}
+
+/// A waiting server dropped without a hand-over (the build after the schema
+/// wait failed) closes its connections and releases the port.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dropped_waiting_server_releases_its_port() {
+    let (waiting, addr) = waiting_server();
+    let mut accepted = kept_alive(&addr).await;
+    drop(waiting);
+    assert!(
+        closed(&mut accepted).await,
+        "an accepted connection stayed open"
+    );
+    within(async {
+        while TcpStream::connect(&addr).await.is_ok() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+}
+
 /// SIGTERM while a `MIGRATE_ON_START=false` server builds its application
 /// (after the schema is ready, before it serves) is not lost: the signal is
 /// listened for once, from the start, and the server drains and exits.
@@ -2007,6 +2203,48 @@ async fn previous_release_serves_on_this_schema() {
     // The previous binary on that schema.
     let templates = previous_root.join("templates");
     let statics = previous_root.join("static");
+
+    // A branch that adds a kernel migration named `_incompatible_` which the
+    // previous release does not have cannot keep that release serving: that
+    // is what the name declares (`docs/design/upgrades-and-probes.md`,
+    // "Incompatible migrations"). The rollback proof for such a branch is
+    // that the previous binary refuses to start, and says why, rather than
+    // serving on a schema it cannot write.
+    let incompatible = new_incompatible_migrations(&previous_root);
+    if !incompatible.is_empty() {
+        println!(
+            "this branch adds incompatible kernel migration(s) the previous release lacks: {}",
+            incompatible.join(", ")
+        );
+        let work = TempDir::new("rollback-incompat");
+        let out = tokio::time::timeout(
+            Duration::from_secs(120),
+            command(&previous, &url, &work)
+                .arg("serve")
+                .env("PORT", "0")
+                .env("MIGRATE_ON_START", "true")
+                .env("TEMPLATES_DIR", &templates)
+                .env("STATIC_DIR", &statics)
+                .output(),
+        )
+        .await
+        .expect("the previous binary must exit on a newer incompatible migration")
+        .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            !out.status.success(),
+            "previous binary exit: {}",
+            out.status
+        );
+        assert!(
+            stderr.contains("marked incompatible") || stdout.contains("marked incompatible"),
+            "the previous binary must say the schema is marked incompatible:\n{stderr}\n{stdout}"
+        );
+        println!("previous binary: refused the newer incompatible schema");
+        return;
+    }
+
     let mut old = Server::start(
         &previous,
         &url,
@@ -2038,6 +2276,29 @@ async fn previous_release_serves_on_this_schema() {
     assert_eq!(login.status().as_u16(), 200, "login on the previous binary");
     println!("previous binary: POST /user/login/json -> 200");
     old.stop().await;
+}
+
+/// The kernel migrations in this tree named `_incompatible_` that the
+/// previous checkout at `previous_root` does not have, by file name.
+fn new_incompatible_migrations(previous_root: &Path) -> Vec<String> {
+    let names = |root: &Path| -> Vec<String> {
+        std::fs::read_dir(root.join("crates/kernel/migrations"))
+            .map(|entries| {
+                entries
+                    .filter_map(Result::ok)
+                    .map(|e| e.file_name().to_string_lossy().into_owned())
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let previous = names(previous_root);
+    let mut added: Vec<String> = names(&repo_root())
+        .into_iter()
+        .filter(|name| trovato_kernel::migration_rule::is_incompatible_name(name))
+        .filter(|name| !previous.contains(name))
+        .collect();
+    added.sort();
+    added
 }
 
 /// Run the web installer: an administrator, then the site name, each form

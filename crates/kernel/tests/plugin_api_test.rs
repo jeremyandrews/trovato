@@ -1448,7 +1448,7 @@ fn saving_an_item_through_the_plugin_promotes_the_uploaded_file() {
     });
 }
 
-/// **The kernel's existing refusal, unchanged.** A file over `MAX_FILE_SIZE` is
+/// **The kernel's existing refusal, unchanged.** A file over the upload limit is
 /// a 413 naming the limit; a disallowed type is a 415 — `FileService`'s own
 /// checks, reached through the plugin route exactly as `/file/upload` reaches
 /// them. No second storage path means no second set of rules either.
@@ -1673,6 +1673,98 @@ fn a_themed_plugin_page_shows_its_own_message() {
             "an error message interrupts: {html}"
         );
 
+        disable_plugin(app).await;
+    });
+}
+
+/// **B381a: the plugin route enforces the limit that applies to the uploader.**
+/// A role limit of 3000 bytes: 3000 stores, 3001 is a 413 naming the limit.
+/// Only a user with the role is held to it, so the sibling tests' uploads are
+/// untouched.
+#[test]
+fn a_plugin_upload_route_enforces_the_uploaders_limit() {
+    common::run_test(async {
+        use trovato_kernel::models::{Role, SiteConfig, User};
+        let app = app();
+        let name = "b381a_plugin_up";
+        app.create_test_admin(
+            name,
+            "correct-horse-battery-staple",
+            "b381a_plugin_up@test.local",
+        )
+        .await;
+        let user = User::find_by_name(&app.db, name).await.unwrap().unwrap();
+        let role = Role::create(&app.db, "b381a_plugin_role").await.unwrap();
+        common::track_test_role(&app.db, role.id);
+        Role::assign_to_user(&app.db, user.id, role.id)
+            .await
+            .unwrap();
+        let previous = SiteConfig::get(&app.db, "upload_limits").await.unwrap();
+        let db = app.db.clone();
+        let uid = user.id;
+        let state = app.state.clone();
+        common::defer_cleanup(move || async move {
+            let uris: Vec<String> =
+                sqlx::query_scalar("SELECT uri FROM file_managed WHERE owner_id = $1")
+                    .bind(uid)
+                    .fetch_all(&db)
+                    .await
+                    .unwrap_or_default();
+            for uri in uris {
+                let _ = state.files().storage().delete(&uri).await;
+            }
+            match previous {
+                Some(v) => SiteConfig::set(&db, "upload_limits", v).await.unwrap(),
+                None => {
+                    SiteConfig::delete(&db, "upload_limits").await.unwrap();
+                }
+            }
+            let _ = sqlx::query("DELETE FROM file_managed WHERE owner_id = $1")
+                .bind(uid)
+                .execute(&db)
+                .await;
+            let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+                .bind(uid)
+                .execute(&db)
+                .await;
+        });
+        SiteConfig::set(
+            &app.db,
+            "upload_limits",
+            serde_json::json!({ "roles": { "b381a_plugin_role": 3000 } }),
+        )
+        .await
+        .unwrap();
+        let cookies = app.login(name, "correct-horse-battery-staple").await;
+
+        let token = csrf_token(app, &cookies).await;
+        let (status, body) = post_upload(
+            app,
+            &cookies,
+            "/tpa/upload/echo",
+            &token,
+            "x.txt",
+            "text/plain",
+            &vec![b'a'; 3001],
+            &[],
+        )
+        .await;
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{body}");
+        assert!(body.to_string().contains("max 3000 bytes"), "{body}");
+
+        let token = csrf_token(app, &cookies).await;
+        let (status, body) = post_upload(
+            app,
+            &cookies,
+            "/tpa/upload/echo",
+            &token,
+            "x.txt",
+            "text/plain",
+            &vec![b'a'; 3000],
+            &[],
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "a file at the limit: {body}");
         disable_plugin(app).await;
     });
 }

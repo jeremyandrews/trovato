@@ -1,0 +1,14 @@
+name = "Cove"
+description = "BG27b fixture: a child of Harbour, offered only through a blog's extra themes. No templates of its own."
+base = "harbour"
+extra_only = true
+
+[options]
+post_list = ["cards", "full"]
+
+[defaults]
+palette = "secca"
+
+[[palettes]]
+id = "secca"
+name = "Secca"

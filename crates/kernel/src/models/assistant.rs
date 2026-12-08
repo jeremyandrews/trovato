@@ -1,19 +1,21 @@
-//! Conversations and proposals: the AI Assistant's two tables.
+//! Conversations: the AI Assistant's table.
 //!
 //! A [`Conversation`] is one person configuring one thing. Its `transcript` is a
 //! JSONB array of [`TranscriptEntry`], written whole on every change, because it
 //! is only ever read whole: the page renders all of it and the turn loop feeds
 //! all of it to the model.
 //!
-//! A [`Proposal`] is a write the model asked for and the person has not applied
-//! yet. It is a row rather than another transcript entry because it has a
-//! lifecycle the transcript does not — proposed, then applied or discarded or
-//! failed, once, by the owner, in a separate request.
+//! A proposal, a write the model asked for and the person has not applied, is a
+//! `tool_proposal` row ([`crate::tools::proposals`]), the one store for every
+//! surface. It is a row rather than another transcript entry because it has a
+//! lifecycle the transcript does not.
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use sqlx::PgPool;
+use sqlx::{AssertSqlSafe, PgPool};
 use uuid::Uuid;
+
+use crate::tenant_scope;
 
 // =============================================================================
 // Transcript
@@ -72,7 +74,7 @@ pub enum TranscriptEntry {
     /// means reconstructing the model's own tool call from this entry: without
     /// them the assistant turn that produced the proposal could not be replayed.
     Proposal {
-        /// The `ai_proposal` row's id.
+        /// The `tool_proposal` row's id.
         proposal_id: String,
         /// The model's call id for the tool call this stands in for.
         call_id: String,
@@ -194,14 +196,15 @@ impl Conversation {
         self.status == STATUS_OPEN
     }
 
-    /// Insert a new conversation.
+    /// Insert a new conversation, on the current request's blog
+    /// ([`tenant_scope::write_tenant`]: the default tenant on a single site).
     pub async fn create(pool: &PgPool, conversation: &Conversation) -> Result<()> {
         sqlx::query(
             r#"
             INSERT INTO ai_conversation
                 (id, user_id, plugin, scope, scope_id, title, status, snapshot, links,
-                 transcript, message_count, tokens_used, created, changed)
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+                 transcript, message_count, tokens_used, created, changed, tenant_id)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
             "#,
         )
         .bind(conversation.id)
@@ -218,26 +221,28 @@ impl Conversation {
         .bind(conversation.tokens_used)
         .bind(conversation.created)
         .bind(conversation.changed)
+        .bind(tenant_scope::write_tenant())
         .execute(pool)
         .await
         .context("failed to create conversation")?;
         Ok(())
     }
 
-    /// The caller's open conversation for this scope and id, if there is one.
+    /// The caller's open conversation for this scope and id on the current
+    /// request's blog, if there is one.
     pub async fn find_open(
         pool: &PgPool,
         user_id: Uuid,
         scope: &str,
         scope_id: Option<&str>,
     ) -> Result<Option<Self>> {
-        sqlx::query_as::<_, Self>(
+        sqlx::query_as::<_, Self>(AssertSqlSafe(tenant_scope::scoped_sql(
             r#"
             SELECT * FROM ai_conversation
             WHERE user_id = $1 AND scope = $2 AND COALESCE(scope_id, '') = COALESCE($3, '')
-              AND status = 'open'
+              AND status = 'open'/*TENANT*/
             "#,
-        )
+        )))
         .bind(user_id)
         .bind(scope)
         .bind(scope_id)
@@ -246,13 +251,16 @@ impl Conversation {
         .context("failed to look up an open conversation")
     }
 
-    /// One conversation by id, whoever owns it.
+    /// One conversation by id, whoever owns it, if it is on the current
+    /// request's blog (any blog outside a `host` scope).
     pub async fn find_by_id(pool: &PgPool, id: Uuid) -> Result<Option<Self>> {
-        sqlx::query_as::<_, Self>("SELECT * FROM ai_conversation WHERE id = $1")
-            .bind(id)
-            .fetch_optional(pool)
-            .await
-            .context("failed to load conversation")
+        sqlx::query_as::<_, Self>(AssertSqlSafe(tenant_scope::scoped_sql(
+            "SELECT * FROM ai_conversation WHERE id = $1/*TENANT*/",
+        )))
+        .bind(id)
+        .fetch_optional(pool)
+        .await
+        .context("failed to load conversation")
     }
 
     /// Write the transcript and the counters back.
@@ -267,13 +275,13 @@ impl Conversation {
         tokens_used: i64,
     ) -> Result<()> {
         let transcript = serde_json::to_value(entries).context("failed to encode transcript")?;
-        sqlx::query(
+        sqlx::query(AssertSqlSafe(tenant_scope::scoped_sql(
             r#"
             UPDATE ai_conversation
             SET transcript = $2, message_count = $3, tokens_used = $4, changed = $5
-            WHERE id = $1
+            WHERE id = $1/*TENANT*/
             "#,
-        )
+        )))
         .bind(id)
         .bind(transcript)
         .bind(message_count)
@@ -287,168 +295,15 @@ impl Conversation {
 
     /// Close a conversation. Start over is the only thing that does this.
     pub async fn close(pool: &PgPool, id: Uuid) -> Result<()> {
-        sqlx::query("UPDATE ai_conversation SET status = 'closed', changed = $2 WHERE id = $1")
-            .bind(id)
-            .bind(now())
-            .execute(pool)
-            .await
-            .context("failed to close conversation")?;
-        Ok(())
-    }
-}
-
-// =============================================================================
-// Proposal
-// =============================================================================
-
-/// A write the model asked for, waiting on the person.
-pub const PROPOSAL_PROPOSED: &str = "proposed";
-/// A proposal the person applied, and the plugin carried out.
-pub const PROPOSAL_APPLIED: &str = "applied";
-/// A proposal the person threw away.
-pub const PROPOSAL_DISCARDED: &str = "discarded";
-/// A proposal the person applied and the plugin refused or could not do.
-pub const PROPOSAL_FAILED: &str = "failed";
-
-/// One proposed write.
-#[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
-pub struct Proposal {
-    /// Proposal id.
-    pub id: Uuid,
-    /// The conversation it belongs to.
-    pub conversation_id: Uuid,
-    /// The person who may apply it.
-    pub user_id: Uuid,
-    /// The scope, denormalized so the apply path needs one read.
-    pub scope: String,
-    /// The scope id, when the scope takes one.
-    pub scope_id: Option<String>,
-    /// The write tool that would be called.
-    pub tool: String,
-    /// The arguments it would be called with.
-    pub arguments: serde_json::Value,
-    /// The plugin's one-sentence description of the change.
-    pub description: String,
-    /// `low`, `normal` or `high`.
-    pub risk: String,
-    /// [`PROPOSAL_PROPOSED`], [`PROPOSAL_APPLIED`], [`PROPOSAL_DISCARDED`] or
-    /// [`PROPOSAL_FAILED`].
-    pub status: String,
-    /// What happened when it was applied.
-    pub result: Option<String>,
-    /// The model that proposed it.
-    pub model: String,
-    /// Epoch seconds.
-    pub created: i64,
-    /// Epoch seconds it was applied or discarded.
-    pub resolved: Option<i64>,
-    /// Who resolved it.
-    pub resolved_by: Option<Uuid>,
-}
-
-impl Proposal {
-    /// Insert a proposal.
-    pub async fn create(pool: &PgPool, proposal: &Proposal) -> Result<()> {
-        sqlx::query(
-            r#"
-            INSERT INTO ai_proposal
-                (id, conversation_id, user_id, scope, scope_id, tool, arguments,
-                 description, risk, status, result, model, created, resolved, resolved_by)
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
-            "#,
-        )
-        .bind(proposal.id)
-        .bind(proposal.conversation_id)
-        .bind(proposal.user_id)
-        .bind(&proposal.scope)
-        .bind(&proposal.scope_id)
-        .bind(&proposal.tool)
-        .bind(&proposal.arguments)
-        .bind(&proposal.description)
-        .bind(&proposal.risk)
-        .bind(&proposal.status)
-        .bind(&proposal.result)
-        .bind(&proposal.model)
-        .bind(proposal.created)
-        .bind(proposal.resolved)
-        .bind(proposal.resolved_by)
-        .execute(pool)
-        .await
-        .context("failed to create proposal")?;
-        Ok(())
-    }
-
-    /// One proposal by id.
-    pub async fn find_by_id(pool: &PgPool, id: Uuid) -> Result<Option<Self>> {
-        sqlx::query_as::<_, Self>("SELECT * FROM ai_proposal WHERE id = $1")
-            .bind(id)
-            .fetch_optional(pool)
-            .await
-            .context("failed to load proposal")
-    }
-
-    /// Every proposal in a conversation, oldest first.
-    pub async fn for_conversation(pool: &PgPool, conversation_id: Uuid) -> Result<Vec<Self>> {
-        sqlx::query_as::<_, Self>(
-            "SELECT * FROM ai_proposal WHERE conversation_id = $1 ORDER BY created",
-        )
-        .bind(conversation_id)
-        .fetch_all(pool)
-        .await
-        .context("failed to load proposals")
-    }
-
-    /// Move a proposal out of `proposed`, and say whether this call is what did
-    /// it.
-    ///
-    /// The `status = 'proposed'` predicate is the concurrency control: two
-    /// simultaneous applies both find the row, one updates it, and the other
-    /// gets `false` and reports a conflict instead of executing the write twice.
-    pub async fn resolve(
-        pool: &PgPool,
-        id: Uuid,
-        status: &str,
-        result: Option<&str>,
-        resolved_by: Uuid,
-    ) -> Result<bool> {
-        let affected = sqlx::query(
-            r#"
-            UPDATE ai_proposal
-            SET status = $2, result = $3, resolved = $4, resolved_by = $5
-            WHERE id = $1 AND status = 'proposed'
-            "#,
-        )
+        sqlx::query(AssertSqlSafe(tenant_scope::scoped_sql(
+            "UPDATE ai_conversation SET status = 'closed', changed = $2 WHERE id = $1/*TENANT*/",
+        )))
         .bind(id)
-        .bind(status)
-        .bind(result)
         .bind(now())
-        .bind(resolved_by)
         .execute(pool)
         .await
-        .context("failed to resolve proposal")?
-        .rows_affected();
-        Ok(affected == 1)
-    }
-
-    /// Discard every still-proposed proposal in a conversation, and say how
-    /// many. Start over does this: a proposal whose conversation is gone can
-    /// never be applied, so leaving it `proposed` would be a lie.
-    pub async fn discard_open(pool: &PgPool, conversation_id: Uuid, by: Uuid) -> Result<u64> {
-        let affected = sqlx::query(
-            r#"
-            UPDATE ai_proposal
-            SET status = 'discarded', resolved = $2, resolved_by = $3
-            WHERE conversation_id = $1 AND status = 'proposed'
-            "#,
-        )
-        .bind(conversation_id)
-        .bind(now())
-        .bind(by)
-        .execute(pool)
-        .await
-        .context("failed to discard open proposals")?
-        .rows_affected();
-        Ok(affected)
+        .context("failed to close conversation")?;
+        Ok(())
     }
 }
 

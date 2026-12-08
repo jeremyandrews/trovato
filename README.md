@@ -7,7 +7,7 @@
 
 <p align="center">A content management system written in Rust.</p>
 
-I have worked with Drupal since 2002. Drupal 6 got the mental model right: everything is a node, you add fields to any content type, you query it through Views without writing SQL, and you extend it by implementing a few named functions. It ran on PHP and MySQL, and loading a node with twenty fields meant twenty joins, because CCK gave every field its own table. Trovato keeps the model and replaces the implementation.
+Trovato stores every item as one row. The fields an item type adds go in a JSONB column on that row, so loading an item with twenty fields is one indexed query, and adding a field needs no schema change. Everything is an item, you add fields to any item type, you list content with Gather without writing SQL, and you extend it by implementing a few named taps.
 
 Plugins are WebAssembly modules. Each one runs in its own sandbox for a single request, and it reaches nothing it has not declared: the manifest lists the host interfaces the plugin may import, and the kernel builds a linker that exposes those and no others. A plugin that declares nothing gets nothing. There is no filesystem at all: the runtime hand-writes five WASI stubs and opens no directories, so a plugin that asks to write a file gets `ENOSYS`. There is no path from one plugin's memory into another's.
 
@@ -20,7 +20,7 @@ Trovato is Italian for "found." The mark is a lowercase t with a terracotta dot 
 ## Status
 
 <!-- version:begin -->
-Trovato is at 0.106.0, working toward 1.0. The plugin contract is frozen; the version number is pre-1.0 because the CMS around it is not finished yet.
+Trovato is at 0.107.0, working toward 1.0. The plugin contract is frozen; the version number is pre-1.0 because the CMS around it is not finished yet.
 <!-- version:end -->
 
 The remaining work before 1.0 is reviewing the security findings from private development, triaging dependency advisories, and finishing the admin interface. Some things are deliberately not done: there is no plugin registry and no package format, so a plugin is built and installed from a directory on disk; role, permission, stage and system-configuration screens are driven by config import rather than by forms; semantic search compares vectors exactly, with no approximate index; and migrations only move forward.
@@ -42,9 +42,19 @@ Open http://localhost:3001 and follow the installer. The `full` profile is what 
 
 To build from source, see [INSTALL.md](INSTALL.md).
 
+## Download your account data
+
+Sign in and open **My account**, then **Request my data archive**. You can request one archive per hour. Return to this page to see its status. If your account has an email address and the site sends mail, you will also receive a notice linking to the page.
+
+Download all numbered parts to the same folder and open the first volume in 7-Zip. A single upload can span several parts. The ZIP contains your account JSON, your uploaded files and a manifest with each file’s starting part, path, size and SHA 256 digest. The manifest identifies uploads whose bytes were missing. The default part limit is 256 MiB and the default download window is 168 hours from completion. Operators can adjust these with `DATA_EXPORT_PART_MAX_BYTES` and `DATA_EXPORT_RETENTION_HOURS`.
+
+For accounts with fewer than 1,000 items and no uploaded files, the direct JSON download is available at `/user/data-export.json`. Larger accounts use the archive page at `/user/data-export`.
+
 ## Documentation
 
-Start with [Building Your First Site](docs/building-your-first-site.md), then the [Plugin Development Guide](docs/plugin-development.md). The [docs/design](docs/design/) directory covers how each part works, and [Terminology](docs/design/Terminology.md) maps the Drupal words onto the Trovato ones.
+Start with [Building Your First Site](docs/building-your-first-site.md), then the [Plugin Development Guide](docs/plugin-development.md). The [docs/design](docs/design/) directory covers how each part works, and [Terminology](docs/design/Terminology.md) defines the words Trovato uses.
+
+See [Page builder](docs/page-builder.md) for composing Landing pages and granting layout access.
 
 ## License
 

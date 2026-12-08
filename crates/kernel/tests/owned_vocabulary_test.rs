@@ -1144,3 +1144,206 @@ fn owned_vocabularies_are_hidden_from_public_category_reads() {
         disable_plugin(app).await;
     });
 }
+
+/// A gather listing an owned vocabulary's terms (`record_type:
+/// "category_term"`) answers each viewer as the category API does: the
+/// manager the owner plugin grants and a holder of the owner's declared
+/// permission see the terms; a plain user and an anonymous one get no rows
+/// and a zero total.
+#[test]
+fn a_term_gather_lists_an_owned_vocabulary_to_whom_the_category_api_shows_it() {
+    common::run_test(async {
+        let app = app();
+        let creator = creator(app).await;
+        let (_, club_id, vocabulary) = club(app, &creator).await;
+        {
+            let db = app.db.clone();
+            let (club_id, vocabulary) = (club_id.clone(), vocabulary.clone());
+            common::defer_cleanup(move || async move {
+                for (sql, key) in [
+                    (
+                        "DELETE FROM category_tag WHERE category_id = $1",
+                        &vocabulary,
+                    ),
+                    ("DELETE FROM category WHERE id = $1", &vocabulary),
+                    ("DELETE FROM tov_manager WHERE club_id = $1", &club_id),
+                    ("DELETE FROM tov_club WHERE id = $1", &club_id),
+                ] {
+                    let _ = sqlx::query(sql).bind(key).execute(&db).await;
+                }
+            });
+        }
+        two_terms(app, &vocabulary, "Gigs").await;
+
+        let (_, manager) = user(app, "ov_b185_mgr").await;
+        manage(app, &club_id, manager).await;
+        let (_, holder) = user(app, "ov_b185_all").await;
+        grant(app, holder, PERM_ALL_CLUBS).await;
+        let (_, plain) = user(app, "ov_b185_plain").await;
+
+        let definition = trovato_kernel::gather::QueryDefinition {
+            record_type: Some("category_term".to_string()),
+            filters: vec![trovato_kernel::gather::QueryFilter {
+                field: "category".to_string(),
+                operator: trovato_kernel::gather::FilterOperator::Equals,
+                value: trovato_kernel::gather::FilterValue::String(vocabulary.clone()),
+                exposed: false,
+                exposed_label: None,
+                widget: Default::default(),
+                table_alias: None,
+            }],
+            ..Default::default()
+        };
+
+        let viewers = [
+            (
+                "the manager the plugin grants",
+                Some(manager),
+                UserContext::authenticated(manager, vec![]),
+                true,
+            ),
+            (
+                "a holder of the declared permission",
+                Some(holder),
+                UserContext::authenticated(holder, vec![PERM_ALL_CLUBS.to_string()]),
+                true,
+            ),
+            (
+                "a plain user",
+                Some(plain),
+                UserContext::authenticated(plain, vec![]),
+                false,
+            ),
+            ("an anonymous viewer", None, UserContext::anonymous(), false),
+        ];
+        for (who, id, viewer, sees) in viewers {
+            let context = trovato_kernel::gather::QueryContext {
+                current_user_id: id,
+                viewer: Some(viewer),
+                url_args: std::collections::HashMap::new(),
+                language: None,
+                current_item_id: None,
+                current_item_fields: None,
+            };
+            let result = app
+                .state
+                .gather()
+                .execute_definition_with_stages(
+                    &definition,
+                    &trovato_kernel::gather::QueryDisplay::default(),
+                    1,
+                    std::collections::HashMap::new(),
+                    &[trovato_kernel::models::stage::LIVE_STAGE_ID],
+                    &context,
+                )
+                .await
+                .expect("gather execution");
+            let expected = if sees { 2 } else { 0 };
+            assert_eq!(result.total, expected, "{who}: {result:?}");
+            assert_eq!(result.items.len(), expected as usize, "{who}: {result:?}");
+        }
+    });
+}
+
+/// The terms a list draws for its category looks and its `sections` heads
+/// answer each viewer as the category API does, across several owned
+/// vocabularies at once: a plain user sees the site wide term only, a
+/// club's manager also their own club's, and an administrator every one.
+#[test]
+fn a_listing_draws_only_the_terms_its_viewer_may_read() {
+    common::run_test(async {
+        let app = app();
+        app.ensure_plugin_enabled("trovato_categories").await;
+        let creator = creator(app).await;
+        let (_, club_a, vocab_a) = club(app, &creator).await;
+        let (_, _club_b, vocab_b) = club(app, &creator).await;
+        let (root_a, child_a) = two_terms(app, &vocab_a, "Sculls").await;
+        let (root_b, _) = two_terms(app, &vocab_b, "Sweeps").await;
+        let site = unique("b478d_site");
+        sqlx::query("INSERT INTO category (id, label) VALUES ($1, 'Site wide')")
+            .bind(&site)
+            .execute(&app.db)
+            .await
+            .unwrap();
+        let site_db = app.db.clone();
+        let site_id = site.clone();
+        common::defer_cleanup(move || async move {
+            sqlx::query("DELETE FROM category WHERE id = $1")
+                .bind(&site_id)
+                .execute(&site_db)
+                .await
+                .ok();
+        });
+        let site_term = app
+            .state
+            .categories()
+            .create_tag(CreateTag {
+                category_id: site.clone(),
+                label: "Oars".to_string(),
+                description: None,
+                slug: None,
+                weight: Some(0),
+                parent_ids: None,
+            })
+            .await
+            .unwrap()
+            .id;
+
+        let (_, plain_id) = user(app, "ov_b478d_plain").await;
+        let (_, manager_id) = user(app, "ov_b478d_mgr").await;
+        manage(app, &club_a, manager_id).await;
+        let context = |id: Uuid| async move {
+            let user = trovato_kernel::models::User::find_by_id(&app.db, id)
+                .await
+                .unwrap()
+                .unwrap();
+            trovato_kernel::routes::helpers::user_context_for(&app.state, &user).await
+        };
+        let ids = [root_a, child_a, root_b, site_term];
+        let readable =
+            |terms: &std::collections::HashMap<Uuid, trovato_kernel::display::plan::Term>| {
+                let mut found: Vec<Uuid> = ids
+                    .iter()
+                    .copied()
+                    .filter(|id| terms.contains_key(id))
+                    .collect();
+                found.sort();
+                found
+            };
+        let sorted = |mut v: Vec<Uuid>| {
+            v.sort();
+            v
+        };
+
+        let plain = context(plain_id).await;
+        let terms =
+            trovato_kernel::display::listing::load_terms(&app.state, &plain, &ids, true).await;
+        assert_eq!(readable(&terms), vec![site_term], "a plain user");
+
+        let manager = context(manager_id).await;
+        let terms =
+            trovato_kernel::display::listing::load_terms(&app.state, &manager, &ids, true).await;
+        assert_eq!(
+            readable(&terms),
+            sorted(vec![root_a, child_a, site_term]),
+            "club A's manager"
+        );
+        let trail: Vec<&str> = terms[&child_a]
+            .trail
+            .iter()
+            .map(|s| s.label.as_str())
+            .collect();
+        assert_eq!(trail, ["Sculls root", "Sculls child"]);
+
+        let admin = UserContext::administrator(Uuid::nil(), vec!["administer site".to_string()]);
+        let terms =
+            trovato_kernel::display::listing::load_terms(&app.state, &admin, &ids, false).await;
+        assert_eq!(
+            readable(&terms),
+            sorted(ids.to_vec()),
+            "the site administrator"
+        );
+
+        disable_plugin(app).await;
+    });
+}

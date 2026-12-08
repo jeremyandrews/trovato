@@ -14,33 +14,35 @@ use uuid::Uuid;
 
 use crate::content::FileAccess;
 use crate::file::{
-    MAX_FILE_SIZE, MAX_UPLOAD_BODY_SIZE, UploadRejected, UploadResult, mime_for_filename,
-    resolve_mime_type,
+    FileStream, UploadRejected, UploadResult, format_size, is_range_not_satisfiable,
+    mime_for_filename, parse_range_header, resolve_mime_type,
 };
 use crate::state::AppState;
 
 /// Allowed image MIME types for block editor uploads.
 const BLOCK_EDITOR_IMAGE_TYPES: &[&str] = &["image/jpeg", "image/png", "image/gif", "image/webp"];
 
-/// Create the file router.
-pub fn router() -> Router<AppState> {
+/// Create the file router. `upload_body_limit` is the request body limit of the
+/// upload route ([`crate::file::FileService::upload_body_limit`]).
+pub fn router(upload_body_limit: usize) -> Router<AppState> {
     Router::new()
         .route(
             "/file/upload",
-            post(upload_file).layer(DefaultBodyLimit::max(MAX_UPLOAD_BODY_SIZE)),
+            post(upload_file).layer(DefaultBodyLimit::max(upload_body_limit)),
         )
+        .route("/file/upload-limit", get(upload_limit_info))
         .route("/file/{id}", get(get_file_info))
         .route("/files/{*path}", get(serve_uploaded_file))
 }
 
 /// Create the block editor API router (gated by `block_editor` plugin).
-pub fn block_editor_api() -> super::api::ApiRoutes {
+pub fn block_editor_api(upload_body_limit: usize) -> super::api::ApiRoutes {
     use super::api::doc;
     super::api::ApiRoutes::new("block-editor")
         .route(
             axum::http::Method::POST,
             "/block-editor/upload",
-            post(block_editor_upload).layer(DefaultBodyLimit::max(MAX_UPLOAD_BODY_SIZE)),
+            post(block_editor_upload).layer(DefaultBodyLimit::max(upload_body_limit)),
             doc("Upload an image from the block editor (multipart; `X-CSRF-Token`)").alias(),
         )
         .post(
@@ -84,12 +86,13 @@ async fn upload_file(
     }
 
     // Read the first `file` part.
-    let (filename, content_type, data) = match read_upload_part(&mut multipart, &["file"]).await {
-        Ok(part) => part,
-        Err((status, message)) => {
-            return crate::error::AppError::with_status(status, message).into_response();
-        }
-    };
+    let (filename, content_type, data) =
+        match read_upload_part(&mut multipart, &["file"], state.files().upload_ceiling()).await {
+            Ok(part) => part,
+            Err((status, message)) => {
+                return crate::error::AppError::with_status(status, message).into_response();
+            }
+        };
 
     // Validate we got a file
     let Some(filename) = filename else {
@@ -127,6 +130,37 @@ async fn upload_file(
                 warn!(error = %e, "file upload failed");
             }
             crate::error::AppError::with_status(status, e.to_string()).into_response()
+        }
+    }
+}
+
+/// The largest upload the signed in user may make, for a form script to show
+/// and check (`file-upload.js`, the block editor): the same number
+/// [`crate::file::FileService::upload_limit`] enforces.
+///
+/// GET /file/upload-limit
+///
+/// `{ "max_size": bytes, "max_size_text": "25 MiB", "by_mime": { mime: bytes } }`,
+/// where `by_mime` lists the types a type limit caps below `max_size`.
+async fn upload_limit_info(State(state): State<AppState>, session: Session) -> Response {
+    let user_id = match crate::routes::helpers::require_login_json(&state, &session).await {
+        Ok(user) => user.id,
+        Err(refusal) => return refusal.into_response(),
+    };
+    match state.files().upload_limit_summary(user_id).await {
+        Ok(summary) => Json(serde_json::json!({
+            "max_size": summary.max,
+            "max_size_text": summary.max_text(),
+            "by_mime": summary.by_mime,
+        }))
+        .into_response(),
+        Err(e) => {
+            warn!(error = %e, "failed to read the upload limits");
+            crate::error::AppError::with_status(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Failed to read the upload limits",
+            )
+            .into_response()
         }
     }
 }
@@ -190,15 +224,15 @@ pub(crate) async fn served_file_cache_control(
 /// Trovato's own working names are refused too: the startup write check's
 /// `.trovato-write-check-*` and a local write's `.trovato-tmp-*`, which
 /// a crash can leave behind and which have no `file_managed` row, so the
-/// access check would otherwise treat them as unmanaged files anyone may fetch.
+/// access check would otherwise treat them as unmanaged files anyone may fetch;
+/// and an import job's upload, `.trovato-import-*` (`import::job`), a site's
+/// whole content export, private until the job removes it.
 pub(crate) fn is_original_upload_path(path: &str) -> bool {
-    !path
+    !path.split('/').next().is_some_and(|first| {
+        first.eq_ignore_ascii_case("styles") || first.eq_ignore_ascii_case("data-export")
+    }) && path
         .split('/')
-        .next()
-        .is_some_and(|first| first.eq_ignore_ascii_case("styles"))
-        && path
-            .split('/')
-            .all(|c| !c.is_empty() && c != "." && !is_working_name(c))
+        .all(|c| !c.is_empty() && c != "." && !is_working_name(c))
 }
 
 /// Whether a path with no `file_managed` row may be served as an unmanaged
@@ -208,11 +242,82 @@ pub(crate) async fn unmanaged_is_servable(state: &AppState, uri: &str) -> anyhow
     Ok(!state.files().is_other_spelling_of_managed(uri).await?)
 }
 
+/// The `Range: bytes=...` header of a request, parsed to the one range it
+/// asks for (`None` for no header, several ranges, or a value this server does
+/// not understand: each served as the whole file, `200`).
+pub(crate) fn requested_range(headers: &HeaderMap) -> Option<crate::file::ByteRange> {
+    headers
+        .get(axum::http::header::RANGE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(parse_range_header)
+}
+
+/// Build the response for a [`FileStream`] already resolved against a
+/// request's range: `200` with the whole body when no `Range` header was
+/// understood, `206` with `Content-Range` when one was. Shared by the plain
+/// file route and image style derivatives, so both answer a `Range` request
+/// the same way.
+pub(crate) fn stream_response(
+    stream: FileStream,
+    had_range_request: bool,
+    mut headers: Vec<(axum::http::HeaderName, String)>,
+) -> Response {
+    let status = if had_range_request {
+        StatusCode::PARTIAL_CONTENT
+    } else {
+        StatusCode::OK
+    };
+    headers.push((
+        axum::http::header::CONTENT_LENGTH,
+        (stream.end - stream.start).to_string(),
+    ));
+    headers.push((axum::http::header::ACCEPT_RANGES, "bytes".to_string()));
+    if had_range_request {
+        headers.push((
+            axum::http::header::CONTENT_RANGE,
+            format!(
+                "bytes {}-{}/{}",
+                stream.start,
+                stream.end.saturating_sub(1),
+                stream.total
+            ),
+        ));
+    }
+    let mut builder = axum::http::Response::builder().status(status);
+    for (name, value) in headers {
+        builder = builder.header(name, value);
+    }
+    // Infallible: a valid status and ASCII header values cannot fail to build.
+    #[allow(clippy::unwrap_used)]
+    builder
+        .body(axum::body::Body::from_stream(stream.stream))
+        .unwrap()
+        .into_response()
+}
+
+/// `416 Range Not Satisfiable`, for a `Range` request naming bytes past the
+/// end of a file of `total` bytes.
+pub(crate) fn range_not_satisfiable_response(total: u64) -> Response {
+    // Infallible: a valid status and ASCII header value cannot fail to build.
+    #[allow(clippy::unwrap_used)]
+    axum::http::Response::builder()
+        .status(StatusCode::RANGE_NOT_SATISFIABLE)
+        .header(
+            axum::http::header::CONTENT_RANGE,
+            format!("bytes */{total}"),
+        )
+        .body(axum::body::Body::empty())
+        .unwrap()
+        .into_response()
+}
+
 /// One of Trovato's own working file names (see [`is_original_upload_path`]).
 fn is_working_name(c: &str) -> bool {
     // Case-blind, for a case-insensitive local filesystem.
     let c = c.to_ascii_lowercase();
-    c.starts_with(".trovato-write-check-") || c.starts_with(".trovato-tmp-")
+    c.starts_with(".trovato-write-check-")
+        || c.starts_with(".trovato-tmp-")
+        || crate::import::job::is_upload_name(&c)
 }
 
 /// Get file info.
@@ -265,6 +370,7 @@ async fn get_file_info(
 async fn serve_uploaded_file(
     State(state): State<AppState>,
     session: Session,
+    headers: HeaderMap,
     Path(path): Path<String>,
 ) -> Response {
     let path = path.trim_start_matches('/');
@@ -292,16 +398,25 @@ async fn serve_uploaded_file(
     let viewer = crate::routes::item::get_user_context(&session, &state).await;
     let content_type = match state.items().file_access(&uri, &viewer).await {
         Ok(FileAccess::Allowed { filemime }) => filemime,
-        Ok(FileAccess::Unmanaged) => match unmanaged_is_servable(&state, &uri).await {
-            Ok(true) => mime_for_filename(path)
-                .unwrap_or("application/octet-stream")
-                .to_string(),
-            Ok(false) => return StatusCode::NOT_FOUND.into_response(),
-            Err(e) => {
-                warn!(error = %format!("{e:#}"), path = %path, "failed to authorize file access");
-                return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        Ok(FileAccess::Unmanaged) => {
+            // BG16 follow-up: a ported or hosted site that cannot promise
+            // every stored object has a `file_managed` row sets
+            // `SERVE_UNMANAGED_FILES=false`, so an unregistered private file
+            // is refused before storage is ever read.
+            if !state.runtime().serve_unmanaged_files {
+                return StatusCode::NOT_FOUND.into_response();
             }
-        },
+            match unmanaged_is_servable(&state, &uri).await {
+                Ok(true) => mime_for_filename(path)
+                    .unwrap_or("application/octet-stream")
+                    .to_string(),
+                Ok(false) => return StatusCode::NOT_FOUND.into_response(),
+                Err(e) => {
+                    warn!(error = %format!("{e:#}"), path = %path, "failed to authorize file access");
+                    return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+                }
+            }
+        }
         Ok(FileAccess::Denied) => return StatusCode::NOT_FOUND.into_response(),
         Err(e) => {
             warn!(error = %e, path = %path, "failed to authorize file access");
@@ -309,8 +424,9 @@ async fn serve_uploaded_file(
         }
     };
 
-    match state.files().load_file_data(&uri).await {
-        Ok(Some(data)) => {
+    let range = requested_range(&headers);
+    match state.files().storage().read_stream(&uri, range).await {
+        Ok(stream) => {
             let cache_control = served_file_cache_control(&state, &uri, &viewer, 604_800).await;
 
             // Use inline disposition for images/PDFs, attachment for everything else
@@ -322,20 +438,30 @@ async fn serve_uploaded_file(
                     "attachment"
                 };
 
-            // Infallible: Response::builder() with a valid status and ASCII header values cannot fail
-            #[allow(clippy::unwrap_used)]
-            axum::http::Response::builder()
-                .status(StatusCode::OK)
-                .header(axum::http::header::CONTENT_TYPE, &content_type)
-                .header(axum::http::header::CACHE_CONTROL, cache_control)
-                .header(axum::http::header::CONTENT_DISPOSITION, disposition)
-                .header("X-Content-Type-Options", "nosniff")
-                .body(axum::body::Body::from(data))
-                .unwrap()
-                .into_response()
+            stream_response(
+                stream,
+                range.is_some(),
+                vec![
+                    (axum::http::header::CONTENT_TYPE, content_type),
+                    (axum::http::header::CACHE_CONTROL, cache_control),
+                    (
+                        axum::http::header::CONTENT_DISPOSITION,
+                        disposition.to_string(),
+                    ),
+                    (
+                        axum::http::header::X_CONTENT_TYPE_OPTIONS,
+                        "nosniff".to_string(),
+                    ),
+                ],
+            )
         }
-        Ok(None) => StatusCode::NOT_FOUND.into_response(),
         Err(e) => {
+            if let Some(total) = is_range_not_satisfiable(&e) {
+                return range_not_satisfiable_response(total);
+            }
+            if crate::file::is_not_found(&e) {
+                return StatusCode::NOT_FOUND.into_response();
+            }
             warn!(error = %e, path = %path, "failed to serve uploaded file");
             StatusCode::INTERNAL_SERVER_ERROR.into_response()
         }
@@ -366,13 +492,22 @@ async fn block_editor_upload(
         return refusal.into_response();
     }
 
-    let (filename, content_type, data) =
-        match read_upload_part(&mut multipart, &["image", "file"]).await {
-            Ok(part) => part,
-            Err((status, _)) => {
-                return (status, Json(serde_json::json!({ "success": 0 }))).into_response();
-            }
-        };
+    let (filename, content_type, data) = match read_upload_part(
+        &mut multipart,
+        &["image", "file"],
+        state.files().upload_ceiling(),
+    )
+    .await
+    {
+        Ok(part) => part,
+        Err((status, message)) => {
+            return (
+                status,
+                Json(serde_json::json!({ "success": 0, "message": message })),
+            )
+                .into_response();
+        }
+    };
 
     let Some(filename) = filename else {
         return (
@@ -422,10 +557,17 @@ async fn block_editor_upload(
         }
         Err(e) => {
             let status = upload_error_status(&e);
-            if status == StatusCode::INTERNAL_SERVER_ERROR {
+            let message = if status == StatusCode::INTERNAL_SERVER_ERROR {
                 warn!(error = %e, "block editor image upload failed");
-            }
-            (status, Json(serde_json::json!({ "success": 0 }))).into_response()
+                "Upload failed".to_string()
+            } else {
+                e.to_string()
+            };
+            (
+                status,
+                Json(serde_json::json!({ "success": 0, "message": message })),
+            )
+                .into_response()
         }
     }
 }
@@ -465,18 +607,19 @@ async fn block_editor_preview(
 /// The first multipart part named one of `names`: its filename, declared
 /// content type and bytes, each `None` when absent.
 ///
-/// A body past the route's `MAX_UPLOAD_BODY_SIZE` limit can fail on reading the
+/// A body past the route's body limit (the ceiling plus the multipart overhead) can fail on reading the
 /// part or on reaching it; either way the answer is 413 saying the file is too
 /// large, not "no file" or "failed to read".
 async fn read_upload_part(
     multipart: &mut Multipart,
     names: &[&str],
+    ceiling: u64,
 ) -> Result<(Option<String>, Option<String>, Option<Vec<u8>>), (StatusCode, String)> {
     let refused = |e: axum::extract::multipart::MultipartError| {
         if e.status() == StatusCode::PAYLOAD_TOO_LARGE {
             (
                 StatusCode::PAYLOAD_TOO_LARGE,
-                format!("File too large (max {MAX_FILE_SIZE} bytes)"),
+                format!("File too large (max {})", format_size(ceiling)),
             )
         } else {
             warn!(error = %e, "failed to read upload data");
@@ -521,12 +664,14 @@ mod tests {
         assert!(is_original_upload_path("photo.jpg"));
         assert!(is_original_upload_path("file..name.txt"));
         assert!(is_original_upload_path("stylesheet/notes.txt"));
+        assert!(is_original_upload_path("2026/09/data-export/notes.txt"));
     }
 
     #[test]
     fn original_upload_path_rejects_trovato_working_names() {
         assert!(!is_original_upload_path(".trovato-write-check-0197"));
         assert!(!is_original_upload_path(".Trovato-Write-Check-0197"));
+        assert!(!is_original_upload_path("DATA-EXPORT/private/part-1.zip"));
         assert!(!is_original_upload_path("Styles/w400/photo.jpg"));
         assert!(!is_original_upload_path("STYLES/w400/photo.jpg"));
         assert!(!is_original_upload_path("2026/11/.trovato-tmp-0197abc"));

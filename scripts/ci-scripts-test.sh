@@ -1,10 +1,23 @@
 #!/usr/bin/env bash
 #
 # Tests for the CI scripts: scripts/ci-test-timings.awk (what each test
-# and target took), scripts/ci-slow-tests.sh (the 30 s budget) and the target
-# checks in scripts/ci-test-shard.sh, and the plugin build parity guard
-# (scripts/ci-check-plugin-build-parity.sh). Fed made-up cargo output, reports
-# and workflows, so it needs no database and builds nothing; it runs in a second.
+# and target took), scripts/ci-slow-tests.sh (the 30 s budget), the target
+# checks in scripts/ci-test-shard.sh, scripts/ci-time-budgets.sh (the target,
+# shard, drift and suite budgets), and the plugin build parity guard
+# (scripts/ci-check-plugin-build-parity.sh), and BG16's two supply chain
+# checks (scripts/ci-check-no-static-aws-keys.sh and
+# scripts/ci-check-pinned-images.sh), and the compose host port check
+# (scripts/ci-check-host-ports.sh), the Markdown inputs check
+# (scripts/ci-check-md-inputs.sh), the gha cache-to check
+# (scripts/ci-check-no-gha-cache-to.sh), the image contents check
+# (scripts/ci-check-image-contents.sh), the Coverage shard script
+# (scripts/ci-coverage-shard.sh), the Test job's step conditions, the
+# test pyramid census (scripts/test-pyramid-report.sh) and the agent guide's
+# docs path script (.agents/skills/writing-trovato-plugins/scripts/docs-path.sh)
+# and the import memory script's database handling (scripts/import-memory.sh). Fed
+# made-up cargo output, reports,
+# workflows and Dockerfiles, so it needs no database and builds nothing; it
+# runs in a second.
 #
 #   ./scripts/ci-scripts-test.sh
 set -euo pipefail
@@ -28,6 +41,10 @@ expect() {
 has() {
   if grep -qxF -- "$3" "$2"; then pass "$1"; else fail "$1"; echo "     wanted: $3"; sed 's/^/     got:    /' "$2"; fi
 }
+
+expect "Lean rejects zero generated cases" 1 env REQUESTED_CASES=0 python3 "$ROOT/scripts/lean-case-count.py"
+expect "Lean accepts the CI case count" 0 env REQUESTED_CASES=20000 python3 "$ROOT/scripts/lean-case-count.py"
+has "Lean passes the requested count to proptest" "$WORK/out" "PROPTEST_CASES=20000"
 
 timings() { # timings <MINE> <input>, writing $WORK/targets and $WORK/tests
   rm -f "$WORK/targets" "$WORK/tests"
@@ -152,6 +169,355 @@ else
   fail "shard: it is refused by name, before anything runs"; sed 's/^/     /' "$WORK/out"
 fi
 
+expect "budget: an @target line is the target budget's, not a malformed test entry" 0 env ALLOW="$ROOT/.config/slow-tests.txt" "$ROOT/scripts/ci-slow-tests.sh" "$WORK/many.tests"
+echo "trovato-kernel::field_index_test some_test 35.0" > "$WORK/target-line.tests"
+expect "budget: an @target line exempts no test from the 30 s budget" 1 env ALLOW="$ROOT/.config/slow-tests.txt" "$ROOT/scripts/ci-slow-tests.sh" "$WORK/target-line.tests"
+
+rm -f "$WORK/pass.time"
+expect "shard: a pass that stops early still fails" 1 env PASS_TIME_FILE="$WORK/pass.time" PATH="$WORK/bin:$PATH" FAKE_METADATA="$WORK/dupes.json" SHARD=1 TOTAL_SHARDS=3 "$ROOT/scripts/ci-test-shard.sh"
+if grep -qE '^[0-9]+$' "$WORK/pass.time" 2> /dev/null; then pass "shard: PASS_TIME_FILE holds the pass's seconds however it ends"; else fail "shard: PASS_TIME_FILE holds the pass's seconds however it ends"; fi
+
+# The bundle: a cargo and a bundle binary that only pretend, for what the
+# script selects, generates and runs. The cargo answers `metadata` with
+# FAKE_METADATA, `test --no-run` with the bundle as the one artifact, and
+# `test` (the targets outside the bundle) with one passing test each; every
+# call is logged. The bundle lists FAKE_LIST (or fails if FAKE_LIST_FAIL is
+# set) and runs the names it is given, failing those in FAKE_FAIL.
+mkdir -p "$WORK/bb" "$WORK/bk/tests"
+cat > "$WORK/bb/cargo" <<'EOF'
+#!/bin/sh
+echo "cargo $*" >> "$WORK_LOG"
+case "$1 $2" in
+  "metadata "*) cat "$FAKE_METADATA" ;;
+  "test --no-run")
+    for a in "$@"; do case "$a" in ci_shard_bundle_*) n=$a ;; esac; done
+    [ -z "${n:-}" ] || echo "{\"reason\":\"compiler-artifact\",\"target\":{\"name\":\"$n\"},\"executable\":\"$FAKE_BUNDLE\"}" ;;
+  "test --no-fail-fast")
+    prev=""
+    for a in "$@"; do
+      if [ "$prev" = --test ]; then
+        printf '     Running tests/%s.rs (target/debug/deps/%s-0123abcd)\n\nrunning 1 test\ntest only ... ok <0.010s>\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n\n' "$a" "$(echo "$a" | tr - _)"
+      fi
+      prev=$a
+    done ;;
+  *) echo "fake cargo: $*" >&2; exit 99 ;;
+esac
+EOF
+cat > "$WORK/bb/rustc" <<'EOF'
+#!/bin/sh
+echo "host: x86_64-unknown-linux-gnu"
+EOF
+cat > "$WORK/bb/bundle" <<'EOF'
+#!/bin/sh
+if [ "$1" = --list ]; then
+  [ -z "${FAKE_LIST_FAIL:-}" ] || exit 101
+  cat "$FAKE_LIST"; exit 0
+fi
+echo "bundle $*" >> "$WORK_LOG"
+shift # --exact
+n=0; for a in "$@"; do case "$a" in -Z) break ;; esac; n=$((n + 1)); done
+printf '\nrunning %d tests\n' "$n"
+bad=0
+for a in "$@"; do
+  case "$a" in -Z) break ;; esac
+  if [ "$a" = "${FAKE_FAIL:-}" ]; then echo "test $a ... FAILED <0.010s>"; bad=1; else echo "test $a ... ok <0.010s>"; fi
+done
+if [ "$bad" = 1 ]; then r=FAILED; else r=ok; fi
+printf '\ntest result: %s. %d passed; %d failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s\n\n' "$r" "$((n - bad))" "$bad"
+exit "$bad"
+EOF
+chmod +x "$WORK/bb/cargo" "$WORK/bb/rustc" "$WORK/bb/bundle"
+K="$WORK/bk"
+cat > "$WORK/bundle.json" <<EOF
+{"packages": [
+  {"name": "trovato-kernel", "targets": [
+    {"name": "a_test", "kind": ["test"], "src_path": "$K/tests/a_test.rs"},
+    {"name": "b_test", "kind": ["test"], "src_path": "$K/tests/b_test.rs"},
+    {"name": "dir_test", "kind": ["test"], "src_path": "$K/tests/dir_test/main.rs"},
+    {"name": "dashed-test", "kind": ["test"], "src_path": "$K/tests/dashed-test.rs"},
+    {"name": "ci_shard_bundle_2", "kind": ["test"], "src_path": "$K/tests/ci_shard_bundle_2.rs"},
+    {"name": "trovato_kernel", "kind": ["lib"], "src_path": "$K/src/lib.rs"}]},
+  {"name": "trovato-mcp", "targets": [{"name": "mcp_test", "kind": ["test"], "src_path": "/elsewhere/tests/mcp_test.rs"}]}
+]}
+EOF
+printf 'a_test::one: test\na_test::two: test\ndir_test::inner: test\n' > "$WORK/bundle.list"
+bshard() {
+  rm -f "$WORK/bundle.log"
+  env PATH="$WORK/bb:$PATH" WORK_LOG="$WORK/bundle.log" FAKE_METADATA="${META:-$WORK/bundle.json}" FAKE_LIST="${LIST:-$WORK/bundle.list}" \
+    FAKE_BUNDLE="$WORK/bb/bundle" KERNEL_DIR="$K" CARGO_TARGET_DIR="$WORK/btarget" WEIGHTS="$WORK/bweights.txt" \
+    SHARD=1 TOTAL_SHARDS=1 "$@" "$ROOT/scripts/ci-test-shard.sh"
+}
+echo "@default 10" > "$WORK/bweights.txt"
+logs() { # logs <name> <text>: the fake cargo and bundle were called with the text
+  if grep -qF -- "$2" "$WORK/bundle.log" 2> /dev/null; then pass "$1"; else fail "$1"; echo "     wanted: $2"; sed 's/^/     log:    /' "$WORK/bundle.log" 2> /dev/null; fi
+}
+expect "bundle: a shard of bundled and unbundled targets passes" 0 bshard
+B="$WORK/btarget/ci-bundle/1/ci_shard_bundle_1.rs"
+if grep -qF "#[path = \"$K/tests/dir_test/main.rs\"]" "$B" && grep -qx 'mod dir_test;' "$B"; then pass "bundle: a target is included by the source path cargo gives"; else fail "bundle: a target is included by the source path cargo gives"; cat "$B"; fi
+if grep -q 'dashed' "$B"; then fail "bundle: a target name that is no identifier is left out of it"; else pass "bundle: a target name that is no identifier is left out of it"; fi
+logs "bundle: and runs from its own binary" "--test dashed-test"
+logs "bundle: another package's target runs from its own" "--test mcp_test"
+logs "bundle: the build names this shard's bundle" "--test ci_shard_bundle_1"
+logs "bundle: a target runs exactly its own tests" "bundle --exact a_test::one a_test::two -Z"
+if grep -q 'b_test' "$WORK/bundle.log"; then fail "bundle: a target with no tests starts no process"; else pass "bundle: a target with no tests starts no process"; fi
+if grep -q 'ci_shard_bundle_2' "$WORK/out"; then fail "bundle: another shard's bundle file is not a target"; else pass "bundle: another shard's bundle file is not a target"; fi
+if [ -e "$K/tests/ci_shard_bundle_1.rs" ]; then fail "bundle: the generated file is removed on exit"; else pass "bundle: the generated file is removed on exit"; fi
+expect "bundle: a failing test fails the shard" 1 bshard FAKE_FAIL=a_test::one
+logs "bundle: and the targets after it still run" "bundle --exact dir_test::inner -Z"
+expect "bundle: a listing that fails fails the shard" 1 bshard FAKE_LIST_FAIL=1
+: > "$WORK/empty.list"
+LIST="$WORK/empty.list" expect "bundle: a listing of no tests fails the shard" 1 bshard
+sed 's/"name": "mcp_test"/"name": "ci_shard_bundle"/' "$WORK/bundle.json" > "$WORK/reserved.json"
+META="$WORK/reserved.json" expect "bundle: another package's target named ci_shard_bundle is refused" 1 bshard
+if grep -qF "trovato-mcp ci_shard_bundle" "$WORK/out" && ! grep -q "cargo test" "$WORK/bundle.log"; then pass "bundle: by name, before anything builds"; else fail "bundle: by name, before anything builds"; sed 's/^/     /' "$WORK/out"; fi
+
+# ── ci-time-budgets.sh ───────────────────────────────────────────────────────
+
+cat > "$WORK/budgets.txt" <<'EOF'
+# made up
+target 60
+shard 1200
+suite_tolerance 5
+drift 2
+index_min 5
+shard4 1400
+suite 5000 | an older baseline
+suite 4000 | the baseline: the last line wins
+EOF
+cat > "$WORK/tallow.txt" <<'EOF'
+trovato-kernel::slow_test one_slow_test | 40 | a test entry, which the target budget ignores
+@target trovato-kernel::big_test | 100 | made up
+EOF
+cat > "$WORK/tweights.txt" <<'EOF'
+@default 10
+@per_target 3
+@shard1 100
+trovato-kernel::a_test 40
+trovato-kernel::b_test 20
+trovato-kernel::small_test 2
+EOF
+tb() { BUDGETS="$WORK/budgets.txt" ALLOW="$WORK/tallow.txt" WEIGHTS="$WORK/tweights.txt" "$ROOT/scripts/ci-time-budgets.sh" "$@"; }
+tb_has() { # tb_has <name> <text>: the last run's output contains the text
+  if grep -qF -- "$2" "$WORK/out"; then pass "$1"; else fail "$1"; echo "     wanted: $2"; sed 's/^/     got:    /' "$WORK/out"; fi
+}
+
+# Per target: its tests' own times, both passes added together.
+printf 'trovato-kernel::a_test one 15.0\ntrovato-kernel::a_test two 10.0\ntrovato-kernel::big_test one 90.0\n' > "$WORK/p1.tests"
+cp "$WORK/p1.tests" "$WORK/p2.tests"
+expect "target: 50 s of tests over both passes, and an allowlisted 180 s, pass" 0 tb target "$WORK/p1.tests" "$WORK/p2.tests"
+printf 'trovato-kernel::a_test one 15.0\ntrovato-kernel::a_test two 10.0\ntrovato-kernel::a_test three 6.0\n' > "$WORK/p1-over.tests"
+expect "target: 31 s in one pass, 56 s with the other, passes" 0 tb target "$WORK/p1-over.tests" "$WORK/p2.tests"
+# Three tests, none slow, that each run beside the others: the gate counts
+# all three, not the wall time they share.
+printf 'trovato-kernel::a_test one 15.0\ntrovato-kernel::a_test two 10.0\ntrovato-kernel::a_test new_1 4.0\ntrovato-kernel::a_test new_2 4.0\ntrovato-kernel::a_test new_3 3.0\n' > "$WORK/p1-over.tests"
+expect "target: 36 and 25 s, 61 s of tests over both passes, fails" 1 tb target "$WORK/p1-over.tests" "$WORK/p2.tests"
+tb_has "target: the failure names the target and the line to add" "@target trovato-kernel::a_test | 61.0 | <why it cannot be faster>"
+tb_has "target: the failure names the file" ".config/slow-tests.txt"
+printf 'trovato-kernel::big_test one 120.0\n' > "$WORK/p1-big.tests"
+expect "target: an allowlisted target fails at twice its time" 1 tb target "$WORK/p1-big.tests" "$WORK/p2.tests"
+tb_has "target: and says what to write" "@target trovato-kernel::big_test | 210.0 | <reason>"
+printf 'trovato-kernel::slow_test one_slow_test 70.0\n' > "$WORK/p1-test.tests"
+expect "target: a test's allowlist entry does not cover its target" 1 tb target "$WORK/p1-test.tests" "$WORK/p2.tests"
+printf 'trovato-kernel::a_test with spaces in its name 70.0\n' > "$WORK/p1-spaces.tests"
+expect "target: a test name with spaces is read by its last field" 1 tb target "$WORK/p1-spaces.tests" "$WORK/p2.tests"
+tb_has "target: and counted whole" "@target trovato-kernel::a_test | 95.0 |"
+printf 'trovato-kernel::a_test one 30.02\n' > "$WORK/p1-edge.tests"
+printf 'trovato-kernel::a_test one 30.00\n' > "$WORK/p2-edge.tests"
+expect "target: 60.02 s against 60 fails, though it prints as 60.0" 1 tb target "$WORK/p1-edge.tests" "$WORK/p2-edge.tests"
+printf '\n\n' > "$WORK/blank.tests"
+expect "target: reports of blank lines fail" 1 tb target "$WORK/blank.tests" "$WORK/blank.tests"
+printf 'trovato-kernel::a_test one unavailable\n' > "$WORK/junk.tests"
+expect "target: a line whose time is not a number fails" 1 tb target "$WORK/p1.tests" "$WORK/junk.tests"
+printf 'trovato-kernel::a_test\n' > "$WORK/short.tests"
+expect "target: a line with no time fails" 1 tb target "$WORK/p1.tests" "$WORK/short.tests"
+printf '@target trovato-kernel::a_test | 200 |   \n' > "$WORK/noreason-allow.txt"
+printf 'trovato-kernel::a_test one 50.0\n' > "$WORK/a50.tests"
+expect "target: an @target line without a reason fails" 1 env ALLOW="$WORK/noreason-allow.txt" BUDGETS="$WORK/budgets.txt" "$ROOT/scripts/ci-time-budgets.sh" target "$WORK/a50.tests" "$WORK/a50.tests"
+tb_has "target: and says it is malformed" "malformed @target line"
+expect "target: a missing report fails" 1 tb target "$WORK/p1.tests" "$WORK/no-such-pass-2.tests"
+: > "$WORK/empty.tests"
+expect "target: an empty report fails" 1 tb target "$WORK/p1.tests" "$WORK/empty.tests"
+
+# A shard: pass-N.txt, pass-N.time and cache-hit.txt, as the artifact holds them.
+mkshard() { # mkshard <dir> <pass 1 s> <pass 2 s> <cache-hit> <a_test s> <b_test s> <small_test s>
+  mkdir -p "$1"
+  echo "$2" > "$1/pass-1.time"; echo "$3" > "$1/pass-2.time"; echo "$4" > "$1/cache-hit.txt"
+  printf 'trovato-kernel::a_test %s\ntrovato-kernel::b_test %s\ntrovato-kernel::small_test %s\n' "$5" "$6" "$7" > "$1/pass-1.txt"
+  cp "$1/pass-1.txt" "$1/pass-2.txt"
+}
+mkshard "$WORK/s/under" 700 300 true 20 10 1
+expect "shard: 1000 s of passes inside 1200 passes" 0 tb shard "$WORK/s/under" 1
+tb_has "shard: it lists the shard's targets" "40.0 s  trovato-kernel::a_test"
+tb_has "shard: and the building" "of which 31 s running targets and 669 s building, linking and setting up"
+mkshard "$WORK/s/over" 900 400 true 20 10 1
+expect "shard: 1300 s fails" 1 tb shard "$WORK/s/over" 1
+tb_has "shard: the failure names the file and the line" "writing \`shard1 <seconds>\` in .config/ci-budgets.txt"
+tb_has "shard: the failure lists the most expensive targets" "40.0 s  trovato-kernel::a_test"
+expect "shard: shard 4 is held to its own shard4 line" 0 tb shard "$WORK/s/over" 4
+tb_has "shard: and says so" "against shard 4's 1400 s budget"
+expect "shard: a shard number is required" 1 tb shard "$WORK/s/over"
+mkshard "$WORK/s/cold" 900 400 false 20 10 1
+expect "shard: 1300 s with no exact cache is reported, not failed" 0 tb shard "$WORK/s/cold" 1
+tb_has "shard: and says why" "restored no exact cache"
+mkdir -p "$WORK/s/nested/ci-timings"
+mkshard "$WORK/s/nested/ci-timings" 900 400 true 20 10 1
+expect "shard: an artifact that kept target/'s layout is read too" 1 tb shard "$WORK/s/nested" 1
+mkshard "$WORK/s/notime" 700 300 true 20 10 1; rm "$WORK/s/notime/pass-2.time"
+expect "shard: a missing pass time fails" 1 tb shard "$WORK/s/notime" 1
+mkshard "$WORK/s/emptytime" 700 300 true 20 10 1; : > "$WORK/s/emptytime/pass-1.time"
+expect "shard: an empty pass time fails" 1 tb shard "$WORK/s/emptytime" 1
+mkshard "$WORK/s/junk" 700 300 true 20 10 1; echo soon > "$WORK/s/junk/pass-1.time"
+expect "shard: a pass time that is not a number fails" 1 tb shard "$WORK/s/junk" 1
+mkshard "$WORK/s/nocache" 900 400 true 20 10 1; rm "$WORK/s/nocache/cache-hit.txt"
+expect "shard: over budget with no cache report fails" 1 tb shard "$WORK/s/nocache" 1
+mkshard "$WORK/s/unknown" 900 400 unknown 20 10 1
+expect "shard: over budget with a cache result that is neither true nor false fails" 1 tb shard "$WORK/s/unknown" 1
+mkshard "$WORK/s/nopass" 700 300 true 20 10 1; rm "$WORK/s/nopass/pass-2.txt"
+expect "shard: a missing pass report fails" 1 tb shard "$WORK/s/nopass" 1
+
+# Weights drift, over every shard.
+mkshard "$WORK/d/1" 700 300 true 20 10 1
+mkshard "$WORK/d/2" 700 300 true 20 10 1
+expect "drift: targets near their weights pass" 0 tb drift "$WORK/d/1"
+mkshard "$WORK/d/far" 700 300 true 45 10 1
+expect "drift: 90 s against a weight of 40 fails" 1 tb drift "$WORK/d/far"
+tb_has "drift: the failure gives the line to write" "Change its line to: trovato-kernel::a_test 90.0"
+tb_has "drift: and the file" ".config/ci-test-weights.txt"
+mkshard "$WORK/d/fast" 700 300 true 8 10 1
+expect "drift: 16 s against a weight of 40 fails too" 1 tb drift "$WORK/d/fast"
+mkshard "$WORK/d/small" 700 300 true 20 10 6
+expect "drift: 12 s against a weight of 2 is within @default of it and passes" 0 tb drift "$WORK/d/small"
+mkshard "$WORK/d/new" 700 300 true 20 10 1
+echo "trovato-kernel::new_test 11.0" >> "$WORK/d/new/pass-1.txt"; echo "trovato-kernel::new_test 11.0" >> "$WORK/d/new/pass-2.txt"
+expect "drift: an unlisted target over twice @default fails" 1 tb drift "$WORK/d/1" "$WORK/d/new"
+tb_has "drift: the failure gives the line to add" "Add the line: trovato-kernel::new_test 22.0"
+mkshard "$WORK/d/new2" 700 300 true 20 10 1
+echo "trovato-kernel::new_test 9.0" >> "$WORK/d/new2/pass-1.txt"; echo "trovato-kernel::new_test 9.0" >> "$WORK/d/new2/pass-2.txt"
+expect "drift: an unlisted target under twice @default passes" 0 tb drift "$WORK/d/new2"
+# Drift is judged at the runner index: six targets weighed at 40 s, on a
+# runner 1.5 times slower (60 s each), and one at 108 s, 2.7 times its
+# weight, which is 72 s and 1.8 times at the index.
+{ echo "@default 10"; for i in 1 2 3 4 5 6; do echo "trovato-kernel::w${i}_test 40"; done; } > "$WORK/dweights.txt"
+mkdrift() { # mkdrift <dir> <seconds a pass for w1> <for w2 to w6>
+  mkdir -p "$1"; echo 600 > "$1/pass-1.time"; echo 300 > "$1/pass-2.time"; echo true > "$1/cache-hit.txt"
+  { echo "trovato-kernel::w1_test $2"; for i in 2 3 4 5 6; do echo "trovato-kernel::w${i}_test $3"; done; } > "$1/pass-1.txt"
+  cp "$1/pass-1.txt" "$1/pass-2.txt"
+}
+db() { BUDGETS="$WORK/budgets.txt" WEIGHTS="$WORK/dweights.txt" "$ROOT/scripts/ci-time-budgets.sh" "$@"; }
+mkdrift "$WORK/d/slowrunner" 54 30
+expect "drift: 2.7 times its weight on a runner 1.5 times slower is 1.8 times at the index, and passes" 0 db drift "$WORK/d/slowrunner"
+mkdrift "$WORK/d/outlier" 50 20
+expect "drift: 2.5 times its weight with the others on theirs fails" 1 db drift "$WORK/d/outlier"
+tb_has "drift: and gives the line at the index" "Change its line to: trovato-kernel::w1_test 100.0"
+expect "drift: on main it warns instead" 0 env REPORT_ONLY=1 BUDGETS="$WORK/budgets.txt" WEIGHTS="$WORK/tweights.txt" "$ROOT/scripts/ci-time-budgets.sh" drift "$WORK/d/far"
+tb_has "drift: and still says so" "::warning::trovato-kernel::a_test measured 90.0 s"
+expect "drift: a missing shard fails" 1 tb drift "$WORK/d/1" "$WORK/d/no-such-shard"
+mkshard "$WORK/d/with space" 700 300 true 45 10 1
+expect "drift: a directory with a space in its name is one directory" 1 tb drift "$WORK/d/with space"
+tb_has "drift: and is read" "Change its line to: trovato-kernel::a_test 90.0"
+mkshard "$WORK/d/junk" 700 300 true 20 10 1; echo "trovato-kernel::a_test soon" >> "$WORK/d/junk/pass-2.txt"
+expect "drift: a line whose time is not a number fails" 1 tb drift "$WORK/d/junk"
+
+# The suite: every shard's test time over both passes, divided by its runner
+# index (the median of measured over weighted time across its targets weighed
+# at index_min or more), against the last baseline line. Six targets weighed
+# at 10 s each, 5 s a pass on the reference runner: 60 s a shard, 240 s in all.
+cat > "$WORK/sbudgets.txt" <<'EOF'
+target 60
+shard 1200
+shard4 1400
+drift 2
+suite_tolerance 5
+index_min 5
+suite 300 | an older baseline
+suite 240 | the baseline: the last line wins
+EOF
+{ echo "@default 10"; for i in 1 2 3 4 5 6; do echo "trovato-kernel::t${i}_test 10"; done; echo "trovato-kernel::tiny_test 1"; } > "$WORK/sweights.txt"
+sb() { BUDGETS="$WORK/sbudgets.txt" WEIGHTS="$WORK/sweights.txt" "$ROOT/scripts/ci-time-budgets.sh" "$@"; }
+mksuite() { # mksuite <dir> <seconds a pass for t1> <for t2 to t6> [<extra target> <seconds a pass>]
+  mkdir -p "$1"
+  echo 600 > "$1/pass-1.time"; echo 300 > "$1/pass-2.time"; echo true > "$1/cache-hit.txt"
+  { echo "trovato-kernel::t1_test $2"; for i in 2 3 4 5 6; do echo "trovato-kernel::t${i}_test $3"; done
+    if [ -n "${4:-}" ]; then echo "trovato-kernel::$4 $5"; fi; } > "$1/pass-1.txt"
+  cp "$1/pass-1.txt" "$1/pass-2.txt"
+}
+mksuite "$WORK/u/1" 5 5
+expect "suite: 240 s of tests at index 1 against a 240 s baseline passes" 0 sb suite "$WORK"/u/1 "$WORK"/u/1 "$WORK"/u/1 "$WORK"/u/1
+tb_has "suite: it prints each shard's index" "shard 1: 60 s of tests, runner index 1.000 (from 6 targets), 60 s normalized"
+mksuite "$WORK/u/slow" 6.5 6.5
+expect "suite: a runner 30% slower on every target passes" 0 sb suite "$WORK"/u/1 "$WORK"/u/slow "$WORK"/u/slow "$WORK"/u/1
+tb_has "suite: its index says so" "runner index 1.300"
+tb_has "suite: and it is normalized away" "the suite: 240 s of normalized test time"
+mksuite "$WORK/u/new" 5 5 new_test 7.5
+expect "suite: a new target adding 15 s, 6.3%, fails" 1 sb suite "$WORK"/u/1 "$WORK"/u/1 "$WORK"/u/1 "$WORK"/u/new
+tb_has "suite: the failure gives the line to write" "suite 255 | <date and run>: <why the added time is worth it>"
+tb_has "suite: and the file" ".config/ci-budgets.txt"
+mksuite "$WORK/u/newslow" 6.5 6.5 new_test 9.75
+expect "suite: the same new target on a slow runner fails too" 1 sb suite "$WORK"/u/1 "$WORK"/u/1 "$WORK"/u/1 "$WORK"/u/newslow
+mksuite "$WORK/u/small" 5 5 new_test 5
+expect "suite: a new target adding 10 s, 4.2%, passes" 0 sb suite "$WORK"/u/1 "$WORK"/u/1 "$WORK"/u/1 "$WORK"/u/small
+mksuite "$WORK/u/one" 12.5 5
+expect "suite: one target 15 s slower does not move the index, and fails" 1 sb suite "$WORK"/u/1 "$WORK"/u/1 "$WORK"/u/1 "$WORK"/u/one
+tb_has "suite: its shard's index stays 1" "shard 4: 75 s of tests, runner index 1.000"
+expect "suite: on main it warns instead" 0 env REPORT_ONLY=1 BUDGETS="$WORK/sbudgets.txt" WEIGHTS="$WORK/sweights.txt" "$ROOT/scripts/ci-time-budgets.sh" suite "$WORK"/u/1 "$WORK"/u/1 "$WORK"/u/1 "$WORK"/u/one
+tb_has "suite: as a warning" "::warning::the suite's tests took 255 s"
+mkdir -p "$WORK/u/few"; echo 600 > "$WORK/u/few/pass-1.time"; echo 300 > "$WORK/u/few/pass-2.time"; echo true > "$WORK/u/few/cache-hit.txt"
+printf 'trovato-kernel::t1_test 10\ntrovato-kernel::t2_test 10\ntrovato-kernel::tiny_test 30\n' > "$WORK/u/few/pass-1.txt"; cp "$WORK/u/few/pass-1.txt" "$WORK/u/few/pass-2.txt"
+expect "suite: a shard with fewer than five indexed targets runs at index 1" 0 sb suite "$WORK"/u/few
+tb_has "suite: and says from how many" "runner index 1.000 (from 2 targets)"
+mksuite "$WORK/u/fast" 4 4
+expect "suite: a fast runner passes" 0 sb suite "$WORK"/u/1 "$WORK"/u/1 "$WORK"/u/1 "$WORK"/u/fast
+tb_has "suite: normalized, a fast runner is not under the baseline" "the suite: 240 s of normalized test time"
+mksuite "$WORK/u/less" 5 5; printf 'trovato-kernel::t1_test 5\ntrovato-kernel::t2_test 5\ntrovato-kernel::t3_test 5\ntrovato-kernel::t4_test 5\ntrovato-kernel::t5_test 5\n' > "$WORK/u/less/pass-1.txt"; cp "$WORK/u/less/pass-1.txt" "$WORK/u/less/pass-2.txt"
+expect "suite: fewer tests pass" 0 sb suite "$WORK"/u/1 "$WORK"/u/1 "$WORK"/u/1 "$WORK"/u/less
+tb_has "suite: and says the baseline may be lowered" "may lower it with a new line, suite 230 |"
+expect "suite: a missing shard fails" 1 sb suite "$WORK"/u/1 "$WORK/u/no-such-shard"
+mksuite "$WORK/u/9" 5 5; : > "$WORK/u/9/pass-2.time"
+expect "suite: an empty pass time fails" 1 sb suite "$WORK"/u/1 "$WORK/u/9"
+mksuite "$WORK/u/10" 5 5; : > "$WORK/u/10/pass-2.txt"
+expect "suite: an empty timings report fails" 1 sb suite "$WORK"/u/1 "$WORK/u/10"
+grep -v '^index_min' "$WORK/sbudgets.txt" > "$WORK/noindex.txt"
+expect "suite: no index_min line fails" 1 env BUDGETS="$WORK/noindex.txt" WEIGHTS="$WORK/sweights.txt" "$ROOT/scripts/ci-time-budgets.sh" suite "$WORK"/u/1
+printf 'target 60\nshard 1200\nsuite_tolerance 5\nindex_min 5\ndrift 2\nsuite 4000\n' > "$WORK/noreason.txt"
+expect "suite: a baseline line without a reason fails" 1 env BUDGETS="$WORK/noreason.txt" "$ROOT/scripts/ci-time-budgets.sh" suite "$WORK"/u/1
+printf 'target 60\nshard 1200\nsuite_tolerance 5.9.9\nindex_min 5\ndrift 2\nsuite 4000 | made up\n' > "$WORK/badnum.txt"
+expect "budgets: a tolerance that is not a number fails" 1 env BUDGETS="$WORK/badnum.txt" "$ROOT/scripts/ci-time-budgets.sh" suite "$WORK"/u/1
+printf 'target 60\nshard 1200\nsuite_tolerance 5\nindex_min 5\ndrift 2\n' > "$WORK/nobase.txt"
+expect "suite: no baseline fails" 1 env BUDGETS="$WORK/nobase.txt" "$ROOT/scripts/ci-time-budgets.sh" suite "$WORK"/u/1
+printf 'shard 1200\n' > "$WORK/notarget.txt"
+expect "target: no target budget fails" 1 env BUDGETS="$WORK/notarget.txt" "$ROOT/scripts/ci-time-budgets.sh" target "$WORK/p1.tests"
+
+mkshard "$WORK/u/7" 910 300 false 20 10 1
+expect "summary: a table of the shards and the suite" 0 sb summary "$WORK"/u/1 "$WORK"/u/slow "$WORK"/u/1 "$WORK"/u/7
+tb_has "summary: a shard's row" "| 3 | 900 s | 1200 s | 75% | yes | 60 s | 1.000 | 60 s |"
+tb_has "summary: a slow runner's row" "| 2 | 900 s | 1200 s | 75% | yes | 78 s | 1.300 | 60 s |"
+tb_has "summary: an unindexed shard's row, against shard 4's own line" "| 4 | 1210 s | 1400 s | 86% | no | 62 s | 1.000 | 62 s |"
+tb_has "summary: the suite's row" "| All | 3910 s | | | | | | 242 s: +0.8% against the 240 s baseline, fails over 252 s |"
+expect "summary: a missing shard fails" 1 sb summary "$WORK"/u/1 "$WORK/u/no-such-shard"
+
+# The repository's budgets file: every gate reads its own number from it.
+real() { BUDGETS="$ROOT/.config/ci-budgets.txt" WEIGHTS="$WORK/tweights.txt" "$ROOT/scripts/ci-time-budgets.sh" "$@"; }
+expect "budgets: the repository's file has a target budget" 0 real target "$WORK/p1-edge.tests" "$WORK/p2-edge.tests"
+expect "budgets: the repository's file has a shard budget" 0 real shard "$WORK/s/under" 1
+expect "budgets: the repository's file has shard 4's budget" 0 real shard "$WORK/s/under" 4
+if grep -q "against shard 4's 1300 s budget" "$WORK/out"; then pass "budgets: shard 4's is its own line"; else fail "budgets: shard 4's is its own line"; sed 's/^/     /' "$WORK/out"; fi
+expect "budgets: the repository's file has a drift factor" 0 real drift "$WORK/d/1"
+expect "budgets: the repository's file has a suite baseline, tolerance and index_min" 0 real suite "$WORK"/u/1 "$WORK"/u/1 "$WORK"/u/1 "$WORK"/u/1
+expect "budgets: the repository's file makes a summary" 0 real summary "$WORK"/u/1 "$WORK"/u/1 "$WORK"/u/1 "$WORK"/u/1
+for key in target shard shard4 drift suite_tolerance index_min; do
+  grep -v "^$key " "$ROOT/.config/ci-budgets.txt" > "$WORK/missing-$key.txt"
+done
+expect "budgets: without its target line the target gate fails" 1 env BUDGETS="$WORK/missing-target.txt" "$ROOT/scripts/ci-time-budgets.sh" target "$WORK/p1.tests"
+expect "budgets: without its drift line the drift gate fails" 1 env BUDGETS="$WORK/missing-drift.txt" WEIGHTS="$WORK/tweights.txt" "$ROOT/scripts/ci-time-budgets.sh" drift "$WORK/d/1"
+expect "budgets: without its suite_tolerance line the suite gate fails" 1 env BUDGETS="$WORK/missing-suite_tolerance.txt" "$ROOT/scripts/ci-time-budgets.sh" suite "$WORK"/u/1
+expect "budgets: without its index_min line the suite gate fails" 1 env BUDGETS="$WORK/missing-index_min.txt" "$ROOT/scripts/ci-time-budgets.sh" suite "$WORK"/u/1
+
+# The Test time budgets job runs after failed shards too, for its summary;
+# its gates wait for every shard to pass.
+awk '/^  test-budgets:/ { on = 1; next } on && /^  [a-z]/ { exit } on' "$ROOT/.github/workflows/ci.yml" > "$WORK/budgets-job"
+if grep -qE "^    if: .*needs\.test\.result" "$WORK/budgets-job"; then fail "budgets job: runs whatever the shards' result"; else pass "budgets job: runs whatever the shards' result"; fi
+if [ "$(grep -cE "^        if: .*needs\.test\.result == 'success'" "$WORK/budgets-job")" -eq 2 ]; then pass "budgets job: drift and suite wait for green shards"; else fail "budgets job: drift and suite wait for green shards"; fi
+
 
 # ── ci-check-plugin-build-parity.sh ──────────────────────────────────────────
 
@@ -225,6 +591,1046 @@ cat >> "$WORK/from-file.yml" <<'YML'
 YML
 expect "parity: a build whose list is read from a file passes" 0 parity "$WORK/from-file.yml"
 
+# ── ci-check-no-static-aws-keys.sh (BG16) ────────────────────────────────────
+
+keys() { # keys <workflow text>: the check run on a directory holding it
+  rm -rf "$WORK/wf" && mkdir "$WORK/wf" && printf '%s\n' "$1" > "$WORK/wf/w.yml"
+  "$ROOT/scripts/ci-check-no-static-aws-keys.sh" "$WORK/wf"
+}
+expect "keys: the repository's workflows pass" 0 "$ROOT/scripts/ci-check-no-static-aws-keys.sh"
+expect "keys: an OIDC role passes" 0 keys '      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::111122223333:role/trovato-ci
+          aws-region: eu-south-1'
+expect "keys: an access key ID fails" 1 keys '        run: echo AKIAIOSFODNN7EXAMPLE'
+expect "keys: a session key ID fails" 1 keys '        run: echo ASIAIOSFODNN7EXAMPLE'
+expect "keys: aws-access-key-id given to an action fails" 1 keys '        with:
+          aws-access-key-id: ${{ secrets.AWS_KEY }}'
+expect "keys: aws-secret-access-key given to an action fails" 1 keys '        with:
+          aws-secret-access-key: ${{ secrets.AWS_SECRET }}'
+expect "keys: AWS_SECRET_ACCESS_KEY from a repository secret fails" 1 keys '    env:
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET }}'
+expect "keys: AWS_ACCESS_KEY_ID set in a run step fails" 1 keys '        run: AWS_ACCESS_KEY_ID=minio ./x.sh'
+expect "keys: a commented-out key setting passes" 0 keys '      # AWS_SECRET_ACCESS_KEY: is never set here'
+expect "keys: a quoted AWS_ACCESS_KEY_ID fails" 1 keys '    env:
+      "AWS_ACCESS_KEY_ID": ${{ secrets.K }}'
+expect "keys: a quoted aws-access-key-id input fails" 1 keys '        with:
+          '"'"'aws-access-key-id'"'"': ${{ secrets.K }}'
+expect "keys: AWS_SESSION_TOKEN set fails" 1 keys '    env:
+      AWS_SESSION_TOKEN: ${{ secrets.T }}'
+expect "keys: aws configure set of a key fails" 1 keys '        run: aws configure set aws_secret_access_key "$S"'
+expect "keys: a local action is checked too" 1 bash -c 'd=$(mktemp -d) && printf "runs:\n  env:\n    AWS_ACCESS_KEY_ID: x\n" > "$d/action.yml" && "$0" "$d"' "$ROOT/scripts/ci-check-no-static-aws-keys.sh"
+
+# ── ci-check-pinned-images.sh (BG16) ─────────────────────────────────────────
+
+pinned() { printf '%s\n' "$1" > "$WORK/Dockerfile"; "$ROOT/scripts/ci-check-pinned-images.sh" "$WORK/Dockerfile"; }
+expect "keys: aws configure set with a profile fails" 1 keys '        run: aws configure set profile.ci.aws_access_key_id ${{ secrets.K }}'
+expect "keys: a credentials file written by a step fails" 1 keys '        run: printf "aws_secret_access_key=%s\n" "${{ secrets.K }}" >> ~/.aws/credentials'
+expect "keys: a missing directory fails" 1 "$ROOT/scripts/ci-check-no-static-aws-keys.sh" "$WORK/no-such-directory"
+expect "keys: a # earlier on the line hides nothing" 1 keys '        run: curl https://example.com/#a && aws configure set aws_access_key_id $K'
+expect "keys: a comment line is not a hit" 0 keys '      # never set aws_access_key_id here: OIDC only'
+expect "keys: a setting in upper case fails" 1 keys '        run: aws configure set AWS_SECRET_ACCESS_KEY "$S"'
+mkdir -p "$WORK/tree/scripts" "$WORK/tree/.github/workflows" "$WORK/tree/.github/actions/a"
+cp "$ROOT/scripts/ci-check-no-static-aws-keys.sh" "$WORK/tree/scripts/"
+printf 'on: push\n' > "$WORK/tree/.github/workflows/ok.yml"
+printf 'runs:\n  steps:\n    - run: echo AKIAIOSFODNN7EXAMPLE\n' > "$WORK/tree/.github/actions/a/action.yml"
+expect "keys: with no argument, .github/actions is checked too" 1 "$WORK/tree/scripts/ci-check-no-static-aws-keys.sh"
+expect "pinned: a missing Dockerfile fails" 1 "$ROOT/scripts/ci-check-pinned-images.sh" "$WORK/no-such-Dockerfile"
+expect "pinned: COPY --from an earlier stage passes" 0 pinned 'FROM debian@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS base
+COPY --from=base /a /b'
+expect "pinned: COPY --from an unpinned image fails" 1 pinned 'FROM debian@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
+COPY --from=busybox:latest /bin/sh /sh'
+expect "pinned: RUN --mount from an unpinned image fails" 1 pinned 'FROM debian@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
+RUN --mount=type=bind,from=alpine,target=/x true'
+expect "pinned: the repository's Dockerfile passes" 0 "$ROOT/scripts/ci-check-pinned-images.sh"
+expect "pinned: digests and stage names pass" 0 pinned 'ARG BASE_REGISTRY=docker.io/library
+FROM ${BASE_REGISTRY}/rust:1-bookworm@sha256:75d26c23c24cc6ea1cdabf0714a6bff8fd7bf3248716043fd7ae86dac7f41b94 AS chef
+FROM chef AS cook
+FROM --platform=linux/arm64 debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e'
+expect "pinned: a tag alone fails" 1 pinned 'FROM debian:bookworm-slim'
+expect "pinned: an empty digest fails" 1 pinned 'FROM debian:bookworm-slim@sha256:'
+expect "pinned: a short digest fails" 1 pinned 'FROM debian@sha256:e67eeead'
+expect "pinned: a tag after --platform fails" 1 pinned 'FROM --platform=linux/amd64 rust:1-bookworm AS chef'
+expect "pinned: a stage used before it is defined fails" 1 pinned 'FROM later
+FROM debian@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS later'
+
+# ── deploy/aws/scripts/rotate-smtp-key.sh (BG16b) ───────────────────────────
+# Run against stand-ins for aws and kubectl that keep the SMTP user's keys
+# (oldest first) and the mail secret in files, and log what was deleted.
+
+mkdir -p "$WORK/rot/bin"
+cat > "$WORK/rot/bin/aws" <<'STUB'
+#!/usr/bin/env bash
+set -euo pipefail
+s="$ROT_STATE"
+arg() { local want=$1; shift; while [ $# -gt 0 ]; do [ "$1" = "$want" ] && { echo "$2"; return; }; shift; done; }
+case "$1 $2" in
+  "iam list-access-keys")
+    # The file holds the keys oldest first; without the sort the script asks
+    # for, they come newest first.
+    case "$*" in
+      *"sort_by(AccessKeyMetadata, &CreateDate)"*) cat "$s/keys" ;;
+      *) read -r -a k < "$s/keys" || true; for ((i = ${#k[@]} - 1; i >= 0; i--)); do printf '%s ' "${k[$i]}"; done ;;
+    esac ;;
+  "iam create-access-key")
+    printf ' NEWKEY' >> "$s/keys"
+    echo '{"AccessKey":{"AccessKeyId":"NEWKEY","SecretAccessKey":"made-up-secret"}}' ;;
+  "iam delete-access-key")
+    id=$(arg --access-key-id "$@"); echo "deleted $id" >> "$s/log"
+    read -r -a k < "$s/keys" || true; out=""; for x in "${k[@]}"; do [ "$x" = "$id" ] || out="$out $x"; done
+    printf '%s' "$out" > "$s/keys" ;;
+  "secretsmanager get-secret-value") cat "$s/secret" ;;
+  "secretsmanager put-secret-value")
+    if [ -e "$s/put-fails" ]; then exit 1; fi
+    f=$(arg --secret-string "$@"); cat "${f#file://}" > "$s/secret" ;;
+  *) echo "unexpected aws $*" >&2; exit 1 ;;
+esac
+STUB
+cat > "$WORK/rot/bin/kubectl" <<'STUB'
+#!/usr/bin/env bash
+# kubectl --context <c> -n <ns> <verb> ...
+case "$5 $6" in
+  "get deployment")
+    if [ -e "$ROT_STATE/unreachable" ]; then echo "Unable to connect to the server: dial tcp: i/o timeout" >&2; exit 1; fi
+    if [ -e "$ROT_STATE/no-servers" ] && [ "$4" = second ]; then echo "Error from server (NotFound): deployments.apps \"trovato\" not found" >&2; exit 1; fi ;;
+  get*) if [ -e "$ROT_STATE/stale" ]; then printf OLDKEY; else jq -r .smtp_username "$ROT_STATE/secret" | tr -d '\n'; fi | openssl base64 -A ;;
+  annotate*) ;;
+  rollout*) echo "$6 $4" >> "$ROT_STATE/log" ;;
+  *) echo "unexpected kubectl $*" >&2; exit 1 ;;
+esac
+STUB
+printf '#!/bin/sh\n' > "$WORK/rot/bin/sleep"
+chmod +x "$WORK/rot/bin/aws" "$WORK/rot/bin/kubectl" "$WORK/rot/bin/sleep"
+
+# smtp <key> <region>: lib.sh's smtp_password.
+smtp() { ( TMPDIR="$WORK" && source "$ROOT/deploy/aws/scripts/lib.sh" && smtp_password "$1" "$2" ); }
+# before <file> <first> <second>: both lines are there, the first earlier.
+before() {
+  awk -v a="$2" -v b="$3" '$0 == a && !x { x = NR } $0 == b && !y { y = NR } END { exit !(x && y && x < y) }' "$1"
+}
+
+# rotate <keys oldest first> <key in the secret>: one run; the state is left
+# in $WORK/rot/state (keys, secret, log).
+rotate() {
+  rm -rf "$WORK/rot/state" && mkdir "$WORK/rot/state"
+  printf '%s' "$1" > "$WORK/rot/state/keys"
+  printf '{"smtp_username":"%s","smtp_password":"p"}' "$2" > "$WORK/rot/state/secret"
+  : > "$WORK/rot/state/log"
+  [ -z "${3:-}" ] || touch "$WORK/rot/state/$3"
+  PATH="$WORK/rot/bin:$PATH" ROT_STATE="$WORK/rot/state" TMPDIR="$WORK" \
+    INSTALL_JSON="$(jq '.sites.second = .sites["trovato-rs"]' "$ROOT/deploy/aws/scripts/testdata/install-output.json")" \
+    "$ROOT/deploy/aws/scripts/rotate-smtp-key.sh"
+}
+rot_state() { # rot_state <name>: keys, the key in the secret, what was deleted
+  { printf 'keys:%s\n' "$(cat "$WORK/rot/state/keys")"
+    printf 'secret: %s\n' "$(jq -r .smtp_username "$WORK/rot/state/secret")"
+    sed 's/^/log: /' "$WORK/rot/state/log"; } > "$WORK/rot/$1"
+}
+
+expect "rotate: one key is replaced by a new one" 0 rotate "OLDKEY" "OLDKEY"
+rot_state one
+has "rotate: the secret holds the new key" "$WORK/rot/one" "secret: NEWKEY"
+has "rotate: only the new key is left" "$WORK/rot/one" "keys: NEWKEY"
+has "rotate: the old key is deleted" "$WORK/rot/one" "log: deleted OLDKEY"
+expect "rotate: every site restarts on the new key before the old is deleted" 0 before "$WORK/rot/one" "log: status trovato-rs" "log: deleted OLDKEY"
+expect "rotate: the restart comes before its wait" 0 before "$WORK/rot/one" "log: restart trovato-rs" "log: status trovato-rs"
+expect "rotate: the second site restarts before the old key is deleted too" 0 before "$WORK/rot/one" "log: status second" "log: deleted OLDKEY"
+smtp made-up-secret eu-south-1 > "$WORK/rot/password"; echo >> "$WORK/rot/password"
+jq -r .smtp_password "$WORK/rot/state/secret" > "$WORK/rot/stored"
+expect "rotate: the secret holds the password derived from the new key" 0 cmp -s "$WORK/rot/password" "$WORK/rot/stored"
+
+expect "rotate: a run that could not store the new key fails" 1 rotate "OLDKEY" "OLDKEY" put-fails
+rot_state failed
+has "rotate: after a failed store the secret keeps the old key" "$WORK/rot/failed" "secret: OLDKEY"
+expect "rotate: a failed store deletes no key" 1 grep -q deleted "$WORK/rot/failed"
+
+# The rerun after that failure: two keys, the secret on the older.
+expect "rotate: a rerun after a failed store finishes" 0 rotate "OLDKEY STRAYKEY" "OLDKEY"
+rot_state stray
+has "rotate: the rerun stores a fresh key" "$WORK/rot/stray" "secret: NEWKEY"
+has "rotate: the rerun leaves only the fresh key" "$WORK/rot/stray" "keys: NEWKEY"
+has "rotate: the rerun deletes the key that was never stored" "$WORK/rot/stray" "log: deleted STRAYKEY"
+has "rotate: the rerun deletes the old key" "$WORK/rot/stray" "log: deleted OLDKEY"
+expect "rotate: the rerun restarts the sites before deleting the old key" 0 before "$WORK/rot/stray" "log: status trovato-rs" "log: deleted OLDKEY"
+
+# The rerun after a stop between storing and deleting: the secret on the newer.
+expect "rotate: a rerun after storing finishes" 0 rotate "OLDKEY STOREDKEY" "STOREDKEY"
+rot_state stored
+has "rotate: the stored key stays in the secret" "$WORK/rot/stored" "secret: STOREDKEY"
+has "rotate: only the stored key is left" "$WORK/rot/stored" "keys: STOREDKEY"
+expect "rotate: the stored key is never deleted" 1 grep -q "deleted STOREDKEY" "$WORK/rot/stored"
+
+expect "rotate: two keys, neither in the secret, fails" 1 rotate "AKEY BKEY" "CKEY"
+rot_state neither
+expect "rotate: and deletes nothing" 1 grep -q deleted "$WORK/rot/neither"
+expect "rotate: one key that is not in the secret fails" 1 rotate "AKEY" "CKEY"
+expect "rotate: a site not added yet is skipped" 0 rotate "OLDKEY" "OLDKEY" no-servers
+rot_state skipped
+has "rotate: the key is still rotated" "$WORK/rot/skipped" "log: deleted OLDKEY"
+expect "rotate: the site with servers is restarted" 0 grep -q "restart trovato-rs" "$WORK/rot/skipped"
+expect "rotate: the site without servers is not restarted" 1 grep -q "restart second" "$WORK/rot/skipped"
+expect "rotate: a cluster it cannot reach fails" 1 rotate "OLDKEY" "OLDKEY" unreachable
+rot_state unreachable
+expect "rotate: and deletes no key" 1 grep -q deleted "$WORK/rot/unreachable"
+expect "rotate: a site whose secret never takes the new key fails" 1 rotate "OLDKEY" "OLDKEY" stale
+rot_state stale
+has "rotate: then the old key is kept" "$WORK/rot/stale" "keys:OLDKEY NEWKEY"
+expect "rotate: then no site is restarted" 1 grep -q restart "$WORK/rot/stale"
+
+# ── deploy/aws/scripts/deploy.sh and rollback.sh (BG16b) ────────────────────
+# A stand-in kubectl keeps one site's Deployment in files: its image, its
+# revisions (one image a line, as `rollout undo` would see them) and the
+# previous-image annotation; and each migrate Job by name, which completes
+# unless $DEP_STATE/fail is there. Every apply, delete and restart is logged
+# in order.
+
+mkdir -p "$WORK/dep/bin"
+cat > "$WORK/dep/bin/kubectl" <<'STUB'
+#!/usr/bin/env bash
+s="$DEP_STATE"
+shift 2 # --context <c>
+[ "$1" != -n ] || shift 2
+log() { echo "$*" >> "$s/log"; }
+revision() { cat "$s/image" >> "$s/revisions"; }
+case "$1 $2" in
+  "get job")
+    [ -e "$s/job-$3" ] || exit 1
+    state=$(cat "$s/job-$3")
+    case "$*" in
+      *'?(@.type=="Failed")'*) [ "$state" = Failed ] && echo True ;;
+      *jsonpath*) echo "$state " ;;
+    esac ;;
+  "delete job") rm -f "$s/job-$3"; log "deleted job $3" ;;
+  "logs job/"*) echo "migration error" ;;
+  "apply -f")
+    if [ "$3" = - ]; then
+      name=$(sed -nE 's/^  name: //p' | head -n 1)
+      if [ -e "$s/fail" ]; then echo Failed; else echo Complete; fi > "$s/job-$name"
+      log "applied job $name"
+    else
+      sed -nE 's/^ +image: //p' "$3" > "$s/image"; revision; log "applied deployment"
+    fi ;;
+  "get deployment")
+    case "$*" in *"-o name"*) [ ! -e "$s/unreachable" ] || { echo "Unable to connect to the server" >&2; exit 1; } ;; esac
+    [ -e "$s/image" ] || { echo 'Error from server (NotFound): deployments.apps "trovato" not found' >&2; exit 1; }
+    case "$*" in
+      *previous-image*) cat "$s/previous" 2>/dev/null || true ;;
+      *rolling-back-from*) cat "$s/from" 2>/dev/null || true ;;
+      *jsonpath*) cat "$s/image" ;;
+    esac ;;
+  "set image") echo "${4#trovato=}" > "$s/image"; revision; log "set image ${4#trovato=}" ;;
+  "annotate deployment/trovato")
+    for a in "${@:3}"; do
+      case "$a" in
+        trovato.io/previous-image=*) echo "${a#*=}" > "$s/previous" ;;
+        trovato.io/rolling-back-from=*) echo "${a#*=}" > "$s/from"; log "rolling back from ${a#*=}" ;;
+        trovato.io/rolling-back-from-) rm -f "$s/from" ;;
+      esac
+    done ;;
+  "rollout restart") revision; log "restarted" ;;
+  "rollout undo") tail -n 2 "$s/revisions" | head -n 1 > "$s/image"; revision; log "undo" ;;
+  "rollout status") [ ! -e "$s/stuck" ] ;;
+  *) echo "unexpected kubectl $*" >&2; exit 1 ;;
+esac
+STUB
+chmod +x "$WORK/dep/bin/kubectl"
+# No real waits: a Job that never finishes fails in a moment, not 15 minutes.
+printf '#!/usr/bin/env bash\nexit 0\n' > "$WORK/dep/bin/sleep"; chmod +x "$WORK/dep/bin/sleep"
+mkdir -p "$WORK/dep/sites/blog" "$WORK/dep/state"
+printf 'kind: Job\nmetadata:\n  name: migrate-${RELEASE}\nspec:\n  image: ${IMAGE}\n' > "$WORK/dep/sites/blog/migrate-job.yaml.template"
+printf 'kind: Deployment\n        image: old\n' > "$WORK/dep/sites/blog/50-deployment.yaml"
+V1="registry.example/trovato@sha256:1111111111111111111111111111111111111111111111111111111111111111"
+V2="registry.example/trovato@sha256:2222222222222222222222222222222222222222222222222222222222222222"
+V3="registry.example/trovato@sha256:3333333333333333333333333333333333333333333333333333333333333333"
+dep() { PATH="$WORK/dep/bin:$PATH" DEP_STATE="$WORK/dep/state" SITES_DIR="$WORK/dep/sites" TMPDIR="$WORK" "$ROOT/deploy/aws/scripts/$1" "${@:2}"; }
+restart() { PATH="$WORK/dep/bin:$PATH" DEP_STATE="$WORK/dep/state" kubectl --context trovato -n blog rollout restart deployment/trovato; }
+dep_state() { # dep_state <name>: the image, the recorded previous image, the log
+  { printf 'image: %s\n' "$(cat "$WORK/dep/state/image" 2>/dev/null || true)"
+    printf 'previous: %s\n' "$(cat "$WORK/dep/state/previous" 2>/dev/null || true)"
+    sed 's/^/log: /' "$WORK/dep/state/log" 2>/dev/null || true; } > "$WORK/dep/$1"
+  : > "$WORK/dep/state/log"
+}
+
+expect "deploy: a rollback before any deploy fails" 1 dep rollback.sh blog
+expect "deploy: the first release of a site" 0 dep deploy.sh blog "$V1"
+dep_state first
+expect "deploy: the first release migrates, then applies the Deployment" 0 before "$WORK/dep/first" "log: applied job migrate-111111111111" "log: applied deployment"
+has "deploy: the first release runs its image" "$WORK/dep/first" "image: $V1"
+has "deploy: the manifest names the image" "$WORK/dep/sites/blog/50-deployment.yaml" "        image: $V1"
+expect "deploy: with no earlier release, rollback fails" 1 dep rollback.sh blog
+expect "deploy: a second release" 0 dep deploy.sh blog "$V2"
+dep_state second
+expect "deploy: the second release migrates, then sets the image" 0 before "$WORK/dep/second" "log: applied job migrate-222222222222" "log: set image $V2"
+has "deploy: the second release runs its image" "$WORK/dep/second" "image: $V2"
+has "deploy: the release it replaced is recorded" "$WORK/dep/second" "previous: $V1"
+
+touch "$WORK/dep/state/fail"
+expect "deploy: a release whose migration fails fails" 1 dep deploy.sh blog "$V3"
+dep_state failed
+has "deploy: a failed migration leaves the running image" "$WORK/dep/failed" "image: $V2"
+expect "deploy: a failed migration sets no image" 1 grep -q "set image" "$WORK/dep/failed"
+has "deploy: a failed migration leaves the manifest" "$WORK/dep/sites/blog/50-deployment.yaml" "        image: $V2"
+rm "$WORK/dep/state/fail"
+expect "deploy: the same release again, once the migration is fixed" 0 dep deploy.sh blog "$V3"
+dep_state retried
+expect "deploy: the retry deletes the failed Job and runs it again" 0 before "$WORK/dep/retried" "log: deleted job migrate-333333333333" "log: applied job migrate-333333333333"
+has "deploy: the retry runs its image" "$WORK/dep/retried" "image: $V3"
+expect "deploy: the running release again" 0 dep deploy.sh blog "$V3"
+dep_state same
+has "deploy: keeps the release before as the way back" "$WORK/dep/same" "previous: $V2"
+touch "$WORK/dep/state/unreachable"
+expect "deploy: a cluster it cannot ask fails" 1 dep deploy.sh blog "$V2"
+dep_state unreachable
+has "deploy: and leaves the running image" "$WORK/dep/unreachable" "image: $V3"
+has "deploy: and the way back" "$WORK/dep/unreachable" "previous: $V2"
+expect "deploy: and applies nothing" 1 grep -q "applied deployment" "$WORK/dep/unreachable"
+rm "$WORK/dep/state/unreachable"
+touch "$WORK/dep/state/stuck"
+expect "deploy: a rollout that does not finish fails" 1 dep deploy.sh blog "$V3"
+rm "$WORK/dep/state/stuck"
+
+# add-site.sh run again on a site with servers: another image is refused
+# before anything is touched (tofu and aws stand-ins log any call).
+mkdir -p "$WORK/add/bin"
+for c in tofu aws; do printf '#!/usr/bin/env bash\necho "%s $*" >> "$DEP_STATE/log"\nexit 1\n' "$c" > "$WORK/add/bin/$c"; chmod +x "$WORK/add/bin/$c"; done
+add_site() { PATH="$WORK/add/bin:$WORK/dep/bin:$PATH" DEP_STATE="$WORK/dep/state" SITES_DIR="$WORK/dep/sites" TMPDIR="$WORK" "$ROOT/deploy/aws/scripts/add-site.sh" "$@"; }
+: > "$WORK/dep/state/log"
+expect "add-site: again with another image fails" 1 add_site blog "$V1"
+dep_state add
+has "add-site: and the site keeps its release" "$WORK/dep/add" "image: $V3"
+expect "add-site: and nothing else is called" 1 grep -qE "log: (tofu|aws|applied|set image)" "$WORK/dep/add"
+
+# A restart (a new SMTP key) makes a revision with the same image, so the
+# revision before is the same release: rollback must go to the release
+# before, which `rollout undo` would not.
+expect "deploy: a restart" 0 restart
+expect "deploy: rollback after a restart" 0 dep rollback.sh blog
+dep_state back
+has "deploy: rollback runs the release before" "$WORK/dep/back" "image: $V2"
+has "deploy: rollback records the release it left" "$WORK/dep/back" "previous: $V3"
+has "deploy: rollback updates the manifest" "$WORK/dep/sites/blog/50-deployment.yaml" "        image: $V2"
+expect "deploy: rollback to a named release" 0 dep rollback.sh blog "$V1"
+dep_state named
+has "deploy: the named release runs" "$WORK/dep/named" "image: $V1"
+expect "deploy: a rollback to the running release is refused" 1 dep rollback.sh blog "$V1"
+# A rollback whose rollout times out, then run again: it finishes that
+# rollback (the release it left becomes the way back, the manifest follows)
+# and never goes forward to the release it was leaving.
+expect "deploy: a release to roll back from" 0 dep deploy.sh blog "$V3"
+touch "$WORK/dep/state/stuck"
+expect "deploy: a rollback that times out fails" 1 dep rollback.sh blog
+dep_state stuck
+has "deploy: until it is up, the release it left is not the way back" "$WORK/dep/stuck" "previous: $V1"
+has "deploy: and the manifest still names the release it left" "$WORK/dep/sites/blog/50-deployment.yaml" "        image: $V3"
+rm "$WORK/dep/state/stuck"
+expect "deploy: running it again finishes the rollback" 0 dep rollback.sh blog
+dep_state finished
+has "deploy: still on the release before, not a roll forward" "$WORK/dep/finished" "image: $V1"
+expect "deploy: and sets no image" 1 grep -q "set image" "$WORK/dep/finished"
+has "deploy: the release it left is now the way back" "$WORK/dep/finished" "previous: $V3"
+has "deploy: and the manifest follows" "$WORK/dep/sites/blog/50-deployment.yaml" "        image: $V1"
+expect "deploy: a third run is refused" 1 dep rollback.sh blog "$V1"
+touch "$WORK/dep/state/stuck"
+dep rollback.sh blog >/dev/null 2>&1 || true
+rm "$WORK/dep/state/stuck"
+has "deploy: a stopped rollback is marked" "$WORK/dep/state/from" "$V1"
+expect "deploy: a deploy after it" 0 dep deploy.sh blog "$V2"
+expect "deploy: ends that rollback" 1 test -e "$WORK/dep/state/from"
+expect "deploy: a tag instead of a digest is refused" 1 dep deploy.sh blog registry.example/trovato:latest
+expect "deploy: a rollback to a tag is refused" 1 dep rollback.sh blog registry.example/trovato:latest
+
+# ── deploy/aws/scripts/lib.sh check_site (BG16b) ────────────────────────────
+site_name() { ( TMPDIR="$WORK" && source "$ROOT/deploy/aws/scripts/lib.sh" && check_site "$1" ); }
+scratch_site() { ( export TROVATO_ENV=scratch TMPDIR="$WORK" && source "$ROOT/deploy/aws/scripts/lib.sh" && check_site "$1" ); }
+expect "site: scratch takes the site scratch" 0 scratch_site scratch
+expect "site: scratch refuses a production name" 1 scratch_site trovato-rs
+expect "site: production refuses the name scratch" 1 site_name scratch
+expect "site: three characters pass" 0 site_name abc
+expect "site: twenty characters pass" 0 site_name abcdefghij0123456789
+expect "site: a hyphen inside passes" 0 site_name trovato-rs
+expect "site: two characters fail" 1 site_name ab
+expect "site: twenty-one characters fail" 1 site_name abcdefghij0123456789x
+expect "site: a trailing hyphen fails" 1 site_name trovato-
+expect "site: a leading digit fails" 1 site_name 1blog
+expect "site: upper case fails" 1 site_name Blog
+expect "site: the dba namespace is refused" 1 site_name trovato-dba
+expect "site: the shared secrets' name is refused" 1 site_name shared
+expect "site: a kube- namespace is refused" 1 site_name kube-system
+expect "site: external-secrets is refused" 1 site_name external-secrets
+expect "site: default is refused" 1 site_name default
+expect "site: dba is refused" 1 site_name dba
+expect "site: an aws- name is refused" 1 site_name aws-blog
+expect "site: an eks- name is refused" 1 site_name eks-blog
+expect "site: an amazon- name is refused" 1 site_name amazon-blog
+expect "site: postgres is refused" 1 site_name postgres
+expect "site: template1 is refused" 1 site_name template1
+expect "site: rdsadmin is refused" 1 site_name rdsadmin
+
+# ── deploy/aws/scripts/lib.sh smtp_password (BG16b) ─────────────────────────
+# AWS's derivation (https://docs.aws.amazon.com/ses/latest/dg/smtp-credentials.html)
+# of a made-up key; the expected value was computed separately (and is
+# computed again below with openssl). A wrong password here would have
+# rotation delete the key that works.
+smtp "made-up-secret-for-the-derivation-test" eu-south-1 > "$WORK/smtp"; echo >> "$WORK/smtp"
+has "smtp: the derived password matches an independent implementation" "$WORK/smtp" "BGXtxB+NOqkE25G/MblHfqhOxzrtR3qtiPY2rZXIHKX6"
+smtp_openssl() { # the same chain with openssl, key on the command line
+  local sig h; sig=$(printf 11111111 | openssl dgst -sha256 -mac HMAC -macopt "key:AWS4$1" -binary | xxd -p -c 256)
+  for h in "$2" ses aws4_request SendRawEmail; do sig=$(printf '%s' "$h" | openssl dgst -sha256 -mac HMAC -macopt "hexkey:$sig" -binary | xxd -p -c 256); done
+  { printf '\004'; printf '%s' "$sig" | xxd -r -p; } | openssl base64 -A
+}
+expect "smtp: openssl computes the same password" 0 test "$(smtp_openssl made-up-secret-for-the-derivation-test eu-south-1)" = "BGXtxB+NOqkE25G/MblHfqhOxzrtR3qtiPY2rZXIHKX6"
+# Every program it runs is logged with its arguments: the key is in none.
+mkdir -p "$WORK/argv"
+for c in perl openssl xxd; do
+  real=$(command -v "$c" || true); [ -n "$real" ] || continue
+  printf '#!/bin/sh\nprintf "%%s\\n" "$*" >> "%s/log"\nexec "%s" "$@"\n' "$WORK/argv" "$real" > "$WORK/argv/$c"; chmod +x "$WORK/argv/$c"
+done
+: > "$WORK/argv/log"
+PATH="$WORK/argv:$PATH" smtp "made-up-secret-for-the-derivation-test" eu-south-1 > /dev/null
+expect "smtp: something ran" 0 test -s "$WORK/argv/log"
+expect "smtp: the key is on no command line" 1 grep -q made-up-secret "$WORK/argv/log"
+mkdir -p "$WORK/noperl" && printf '#!/bin/sh\nexit 1\n' > "$WORK/noperl/perl" && chmod +x "$WORK/noperl/perl"
+expect "smtp: a failing perl is an error, not a wrong password" 1 env PATH="$WORK/noperl:$PATH" bash -c 'cd "$1" && export TMPDIR="$2" && source deploy/aws/scripts/lib.sh && P="$(smtp_password k eu-south-1)" && echo "$P"' _ "$ROOT" "$WORK"
+
+# ── deploy/aws/scripts/lib.sh has_value (BG16b) ─────────────────────────────
+# An AWS error must end the script, not read as "no value": the callers
+# write a new value over an empty secret.
+mkdir -p "$WORK/hv"
+cat > "$WORK/hv/aws" <<'STUB'
+#!/usr/bin/env bash
+# The query decides "empty": anything but the one has_value sends is refused.
+printf '%s\n' "$@" | grep -qxF -- 'length(VersionIdsToStages || `{}`)' || { echo "unexpected query" >&2; exit 2; }
+case "$HV" in
+  empty) echo 0 ;;
+  set) echo 1 ;;
+  error) echo "An error occurred (ExpiredTokenException)" >&2; exit 254 ;;
+esac
+STUB
+chmod +x "$WORK/hv/aws"
+has_value_of() { ( export HV="$1" PATH="$WORK/hv:$PATH" TMPDIR="$WORK" && source "$ROOT/deploy/aws/scripts/lib.sh" && if has_value s; then echo has; else echo empty; fi ); }
+has_value_of set > "$WORK/hv/set" 2>&1 || true; has "secret: a secret with a version has a value" "$WORK/hv/set" "has"
+has_value_of empty > "$WORK/hv/empty" 2>&1 || true; has "secret: a secret with no version is empty" "$WORK/hv/empty" "empty"
+expect "secret: an AWS error ends the script" 1 has_value_of error
+has_value_of error > "$WORK/hv/error" 2>&1 || true
+expect "secret: and is never taken for empty" 1 grep -qx empty "$WORK/hv/error"
+
+# ── deploy/aws/scripts/init-secrets.sh (BG16b) ──────────────────────────────
+# A stand-in aws keeps the two shared secrets (a file each, absent while
+# empty), the cache's token state (none, optional after ROTATE, required
+# after SET; SET is refused once it is required, as AWS does) and the SMTP
+# user's keys, and logs every change in order.
+mkdir -p "$WORK/init/bin"
+cat > "$WORK/init/bin/aws" <<'STUB'
+#!/usr/bin/env bash
+set -euo pipefail
+s="$INIT_STATE"
+arg() { local want=$1; shift; while [ $# -gt 0 ]; do [ "$1" = "$want" ] && { echo "$2"; return; }; shift; done; }
+file() { echo "$s/secret-$(arg --secret-id "$@" | tr / _)"; }
+case "$1 $2" in
+  "secretsmanager describe-secret")
+    [ "$(arg --query "$@")" = 'length(VersionIdsToStages || `{}`)' ] || { echo "unexpected query" >&2; exit 2; }
+    if [ -e "$(file "$@")" ]; then echo 1; else echo 0; fi ;;
+  "secretsmanager get-secret-value") cat "$(file "$@")" ;;
+  "secretsmanager put-secret-value")
+    f=$(arg --secret-string "$@"); cat "${f#file://}" > "$(file "$@")"; echo "put $(arg --secret-id "$@")" >> "$s/log" ;;
+  "elasticache describe-replication-groups")
+    if [ "$(cat "$s/auth")" = none ]; then echo False; else echo True; fi ;;
+  "elasticache modify-replication-group")
+    f=$(arg --cli-input-yaml "$@"); strategy=$(sed -nE 's/^AuthTokenUpdateStrategy: //p' "${f#file://}")
+    echo "modify $strategy" >> "$s/log"
+    echo "sent $strategy $(sed -nE 's/^AuthToken: "?([^"]*)"?$/\1/p' "${f#file://}")" >> "$s/log"
+    case "$strategy $(cat "$s/auth")" in
+      "ROTATE "*) echo optional > "$s/auth" ;;
+      "SET optional") echo required > "$s/auth" ;;
+      *) echo "InvalidParameterCombination" >&2; exit 254 ;;
+    esac ;;
+  "elasticache wait") ;;
+  "iam list-access-keys") cat "$s/keys" ;;
+  "iam create-access-key")
+    printf ' NEWKEY' >> "$s/keys"; echo "create key" >> "$s/log"
+    echo '{"AccessKey":{"AccessKeyId":"NEWKEY","SecretAccessKey":"made-up-secret"}}' ;;
+  "iam delete-access-key")
+    id=$(arg --access-key-id "$@"); echo "deleted $id" >> "$s/log"
+    read -r -a k < "$s/keys" || true; out=""; for x in "${k[@]}"; do [ "$x" = "$id" ] || out="$out $x"; done
+    printf '%s' "$out" > "$s/keys" ;;
+  *) echo "unexpected aws $*" >&2; exit 1 ;;
+esac
+STUB
+chmod +x "$WORK/init/bin/aws"
+# init <auth: none|optional|required> <redis secret JSON or ""> <keys> [mail]:
+# one run from that state; "mail" means the mail secret has a value.
+init() {
+  local st="$WORK/init/state"
+  rm -rf "$st" && mkdir "$st" && : > "$st/log"
+  echo "$1" > "$st/auth"
+  [ -z "$2" ] || printf '%s' "$2" > "$st/secret-trovato_shared_redis"
+  printf '%s' "$3" > "$st/keys"
+  [ -z "${4:-}" ] || printf '{"smtp_username":"OLDKEY","smtp_password":"p"}' > "$st/secret-trovato_shared_mail"
+  PATH="$WORK/init/bin:$PATH" INIT_STATE="$st" TMPDIR="$WORK" \
+    INSTALL_JSON="$(cat "$ROOT/deploy/aws/scripts/testdata/install-output.json")" \
+    "$ROOT/deploy/aws/scripts/init-secrets.sh"
+}
+# sent_is_stored <file> <n>: n tokens went to the cluster, each the stored one.
+sent_is_stored() {
+  local stored sent
+  stored=$(sed -n 's/^token: //p' "$1")
+  sent=$(sed -n 's/^log: sent [A-Z]* //p' "$1")
+  [ -n "$stored" ] && [ "$(printf '%s\n' "$sent" | grep -c .)" -eq "$2" ] && [ -z "$(printf '%s\n' "$sent" | grep -vxF "$stored")" ]
+}
+init_state() { # init_state <name>: the log and the redis secret's fields
+  { sed 's/^/log: /' "$WORK/init/state/log"
+    jq -r '"required: \(.required)", "token: \(.token)"' "$WORK/init/state/secret-trovato_shared_redis" 2>/dev/null || true; } > "$WORK/init/$1"
+}
+
+expect "init: a new install" 0 init none "" ""
+init_state new
+expect "init: the token is made optional, then required" 0 before "$WORK/init/new" "log: modify ROTATE" "log: modify SET"
+expect "init: the token is stored before the cluster is touched" 0 before "$WORK/init/new" "log: put trovato/shared/redis" "log: modify ROTATE"
+has "init: the secret records that the token is required" "$WORK/init/new" "required: true"
+has "init: an SMTP key is made" "$WORK/init/new" "log: create key"
+expect "init: the cluster gets the stored token, at ROTATE and at SET" 0 sent_is_stored "$WORK/init/new" 2
+expect "init: a run again changes nothing" 0 init required "{\"token\":\"T1\",\"required\":true}" "OLDKEY" mail
+init_state again
+expect "init: and sends no SET to a token already required" 1 grep -q modify "$WORK/init/again"
+expect "init: and makes no key" 1 grep -q "create key" "$WORK/init/again"
+has "init: and keeps the token" "$WORK/init/again" "token: T1"
+expect "init: a run that stopped after ROTATE finishes" 0 init optional "{\"token\":\"T1\",\"required\":false}" ""
+init_state rotated
+has "init: with SET only" "$WORK/init/rotated" "log: modify SET"
+expect "init: and no second ROTATE" 1 grep -q "modify ROTATE" "$WORK/init/rotated"
+has "init: with the same token" "$WORK/init/rotated" "token: T1"
+has "init: then records it required" "$WORK/init/rotated" "required: true"
+has "init: and SET sends the stored token" "$WORK/init/rotated" "log: sent SET T1"
+expect "init: a run that stopped before ROTATE, token stored" 0 init none "{\"token\":\"T1\",\"required\":false}" ""
+init_state stored
+has "init: rotates in the stored token, not a new one" "$WORK/init/stored" "token: T1"
+has "init: ROTATE sends the stored token" "$WORK/init/stored" "log: sent ROTATE T1"
+has "init: and SET too" "$WORK/init/stored" "log: sent SET T1"
+expect "init: a key made by a run that never stored it" 0 init required "{\"token\":\"T1\",\"required\":true}" "STRAYKEY"
+init_state stray
+expect "init: is deleted before the new one is made" 0 before "$WORK/init/stray" "log: deleted STRAYKEY" "log: create key"
+
+# ── ci-check-host-ports.sh (B371) ───────────────────────────────────────────
+# A published host port in Linux's ephemeral range can be held by an outgoing
+# connection when Docker binds it; Postgres on 56432 failed the Cluster job so.
+
+ports() { printf 'services:\n  s:\n    ports:\n%s\n' "$1" > "$WORK/compose.yml"; "$ROOT/scripts/ci-check-host-ports.sh" "$WORK/compose.yml"; }
+expect "ports: the repository's compose files pass" 0 "$ROOT/scripts/ci-check-host-ports.sh"
+expect "ports: a default in the ephemeral range fails" 1 ports '      - "${CLUSTER_PG_PORT:-56432}:5432"'
+expect "ports: a plain host port in the ephemeral range fails" 1 ports '      - "40000:80"'
+expect "ports: one bound to an address fails too" 1 ports '      - "127.0.0.1:33000:9000"'
+expect "ports: 32767 passes" 0 ports '      - "${P:-32767}:5432"'
+expect "ports: a plain low port passes" 0 ports '      - 8095:80'
+expect "ports: a single-quoted mapping in the range fails" 1 ports "      - '56432:5432'"
+expect "ports: an unquoted one with a protocol fails" 1 ports '      - 127.0.0.1:40000:80/tcp'
+expect "ports: 60999, the top of the range, fails" 1 ports '      - "60999:80"'
+expect "ports: 61000, above the range, passes" 0 ports '      - "61000:80"'
+long() { printf 'services:\n  s:\n    ports:\n      - target: 5432\n        published: %s\n' "$1" > "$WORK/compose.yml"; "$ROOT/scripts/ci-check-host-ports.sh" "$WORK/compose.yml"; }
+expect "ports: a long-form published port in the range fails" 1 long '56432'
+expect "ports: a quoted long-form one fails" 1 long '"56432"'
+expect "ports: a long-form default in the range fails" 1 long '${P:-56432}'
+expect "ports: a long-form low port passes" 0 long '25432'
+expect "ports: a missing file fails" 1 "$ROOT/scripts/ci-check-host-ports.sh" "$WORK/no-such-compose.yml"
+
+# ── ci-check-md-inputs.sh (B371) ────────────────────────────────────────────
+# A Markdown file a test reads must trigger CI, in both filters.
+
+expect "md inputs: this repository's workflow lists what its tests read" 0 "$ROOT/scripts/ci-check-md-inputs.sh"
+mkdir -p "$WORK/md/crates/k/tests"
+printf 'fn t() { std::fs::read_to_string(project_root().join("NOTES.md")); }\n' > "$WORK/md/crates/k/tests/t.rs"
+trig() { # trig <push list> <pull_request list>
+  printf 'on:\n  push:\n    paths:\n      - '"'"'**'"'"'\n      - '"'"'!**/*.md'"'"'\n%s  pull_request:\n    paths:\n      - '"'"'**'"'"'\n%s\nenv:\n  A: 1\n' "$1" "$2" > "$WORK/md/ci.yml"
+  "$ROOT/scripts/ci-check-md-inputs.sh" "$WORK/md" "$WORK/md/ci.yml"
+}
+expect "md inputs: a read file in neither filter fails" 1 trig '' ''
+expect "md inputs: a read file in one filter only fails" 1 trig "      - 'NOTES.md'
+" ''
+expect "md inputs: a read file in both filters passes" 0 trig "      - 'NOTES.md'
+" "      - 'NOTES.md'"
+printf 'fn t() { tokio::fs::write(dir.join("README.md"), "x"); }\n' > "$WORK/md/crates/k/tests/t.rs"
+expect "md inputs: a file written to a temp dir is not an input" 0 trig '' ''
+
+# ── ci-check-no-gha-cache-to.sh (B421) ──────────────────────────────────────
+# A BuildKit cache exported to the Actions cache crowds CI's Rust caches out of
+# the shared 10 GB; Docker Publish's layer cache lives in GHCR.
+
+gha() { # gha <workflow text> [file name]: the check run on a directory holding it
+  rm -rf "$WORK/gha" && mkdir "$WORK/gha" && printf '%s\n' "$1" > "$WORK/gha/${2:-w.yml}"
+  "$ROOT/scripts/ci-check-no-gha-cache-to.sh" "$WORK/gha"
+}
+expect "gha cache: the repository's workflows pass" 0 "$ROOT/scripts/ci-check-no-gha-cache-to.sh"
+expect "gha cache: Docker Publish's old cache lines fail" 1 gha '        uses: docker/build-push-action@v6
+        with:
+          cache-from: type=gha,scope=${{ matrix.platform }}
+          cache-to: type=gha,scope=${{ matrix.platform }},mode=max'
+expect "gha cache: Docker Publish's registry cache passes" 0 gha '        uses: docker/build-push-action@v6
+        with:
+          cache-from: type=registry,ref=${{ env.CACHE_IMAGE }}:buildcache-${{ matrix.arch }}
+          cache-to: type=registry,ref=${{ env.CACHE_IMAGE }}:buildcache-${{ matrix.arch }},mode=max,image-manifest=true,oci-mediatypes=true'
+expect "gha cache: type=gha in cache-from alone passes" 0 gha '          cache-from: type=gha,scope=x'
+expect "gha cache: a quoted cache-to fails" 1 gha '          cache-to: "type=gha,mode=max"'
+expect "gha cache: a quoted key fails" 1 gha '          "cache-to": type=gha'
+expect "gha cache: a block cache-to fails" 1 gha '          cache-to: |
+            type=registry,ref=r:c
+            type=gha,scope=x,mode=max
+          push: true'
+expect "gha cache: a folded cache-to fails" 1 gha '          cache-to: >-
+            type=gha,mode=max'
+expect "gha cache: a line after the block is not part of it" 0 gha '          cache-to: |
+            type=registry,ref=r:c
+          cache-from: type=gha,scope=x'
+expect "gha cache: a commented-out cache-to passes" 0 gha '          # cache-to: type=gha,mode=max'
+expect "gha cache: the cluster-cook scope in ci.yml passes" 0 gha '          cache-to: type=gha,scope=cluster-cook,mode=max' ci.yml
+gha '          cache-to: type=gha,scope=cluster-cook,mode=max' ci.yml > "$WORK/gha.out" 2>&1 || true
+expect "gha cache: a passed exception is named in the output" 0 grep -q '^allowed: .*ci.yml:1:.*scope=cluster-cook' "$WORK/gha.out"
+expect "gha cache: the cluster-cook scope in any other workflow fails" 1 gha '          cache-to: type=gha,scope=cluster-cook,mode=max' docker-publish.yml
+expect "gha cache: a scope that only starts like an allowed one fails" 1 gha '          cache-to: type=gha,scope=cluster-cook-2,mode=max' ci.yml
+expect "gha cache: a flow mapping fails" 1 gha "        with: {context: ., cache-to: 'type=gha,mode=max'}"
+expect "gha cache: a flow mapping with gha in cache-from alone passes" 0 gha '        with: {cache-to: type=registry, cache-from: type=gha}'
+expect "gha cache: a local exporter whose path holds type=gha passes" 0 gha '          cache-to: type=local,dest=/tmp/type=gha'
+expect "gha cache: a registry tag ending in type=gha passes" 0 gha '          cache-to: type=registry,ref=ghcr.io/example/cache:type=gha'
+expect "gha cache: type=gha after another attribute fails" 1 gha '          cache-to: mode=max,type=gha'
+expect "gha cache: a .yaml file is checked too" 1 gha '      cache-to: type=gha' w.yaml
+expect "gha cache: a missing directory fails" 1 "$ROOT/scripts/ci-check-no-gha-cache-to.sh" "$WORK/no-such-directory"
+rm -rf "$WORK/gha-empty" && mkdir "$WORK/gha-empty"
+expect "gha cache: a directory with no workflow fails" 1 "$ROOT/scripts/ci-check-no-gha-cache-to.sh" "$WORK/gha-empty"
+
+# ── ci-check-image-contents.sh (B412) ───────────────────────────────────────
+# A stub docker: `image inspect` answers a size (or fails for a missing
+# image), and `run` runs the in-image check under sh with /app rewritten to
+# a made-up tree, so each requirement can be taken away in turn. The tree's
+# path has a space in it, so the rewrite must quote it.
+
+mkdir -p "$WORK/img/bin"
+cat > "$WORK/img/bin/docker" <<'STUB'
+#!/usr/bin/env bash
+case "$1 $2" in
+  "image inspect") [ "${IMG_MISSING:-0}" = 1 ] && exit 1; echo 104857600; exit 0 ;;
+esac
+# run --rm --entrypoint sh <image> -c <script>
+script=${!#}
+exec sh -c "${script//\/app\//\"\$IMG_ROOT\"/}"
+STUB
+chmod +x "$WORK/img/bin/docker"
+img_tree() {
+  rm -rf "$WORK/img/with space/app"
+  mkdir -p "$WORK/img/with space/app/plugins/trovato_field_access_ref"
+  touch "$WORK/img/with space/app/plugins/trovato_field_access_ref/trovato_field_access_ref.wasm" \
+        "$WORK/img/with space/app/plugins/trovato_field_access_ref/trovato_field_access_ref.info.toml"
+  # shellcheck disable=SC2016 # the stub's own $1, on purpose
+  printf '#!/bin/sh\n[ "$1" = --help ]\n' > "$WORK/img/with space/app/trovato-mcp"
+  chmod +x "$WORK/img/with space/app/trovato-mcp"
+}
+img() { DOCKER="$WORK/img/bin/docker" IMG_ROOT="$WORK/img/with space/app" "$ROOT/scripts/ci-check-image-contents.sh" "$@"; }
+img_tree
+expect "image: a complete image passes" 0 img x:local
+has "image: and its size is printed" "$WORK/out" "image x:local: 104857600 bytes (100 MiB)"
+expect "image: no image argument fails" 1 img
+IMG_MISSING=1 expect "image: a missing image fails" 1 img x:local
+rm "$WORK/img/with space/app/plugins/trovato_field_access_ref/trovato_field_access_ref.wasm"
+expect "image: no field access module fails" 1 img x:local
+has "image: and names it" "$WORK/out" "missing: $WORK/img/with space/app/plugins/trovato_field_access_ref/trovato_field_access_ref.wasm"
+img_tree; rm "$WORK/img/with space/app/plugins/trovato_field_access_ref/trovato_field_access_ref.info.toml"
+expect "image: no field access manifest fails" 1 img x:local
+img_tree; rm "$WORK/img/with space/app/trovato-mcp"
+expect "image: no trovato-mcp fails" 1 img x:local
+img_tree; chmod -x "$WORK/img/with space/app/trovato-mcp"
+expect "image: a trovato-mcp that is not executable fails" 1 img x:local
+img_tree; printf '#!/bin/sh\nexit 3\n' > "$WORK/img/with space/app/trovato-mcp"
+expect "image: a trovato-mcp whose --help fails, fails" 1 img x:local
+
+# ── ci-coverage-shard.sh (B371) ─────────────────────────────────────────────
+# A failing unit part must not keep the shard's integration targets from
+# running, and either part failing fails the shard.
+
+mkdir -p "$WORK/cov/bin"
+cat > "$WORK/cov/bin/cargo" <<'STUB'
+#!/usr/bin/env bash
+echo "cargo $*" >> "$COV_LOG"
+case "$*" in
+  *nextest*) exit "${UNIT_EXIT:-0}" ;;
+esac
+exit 0
+STUB
+cat > "$WORK/cov/shard" <<'STUB'
+#!/usr/bin/env bash
+echo "integration with $CARGO_TEST" >> "$COV_LOG"
+exit "${INTEGRATION_EXIT:-0}"
+STUB
+chmod +x "$WORK/cov/bin/cargo" "$WORK/cov/shard"
+cov() { # cov <shard> <unit exit> <integration exit>
+  rm -f "$WORK/cov/log"
+  (cd "$WORK/cov" && COV_LOG="$WORK/cov/log" PATH="$WORK/cov/bin:$PATH" SHARD=$1 \
+    UNIT_EXIT=$2 INTEGRATION_EXIT=$3 CI_TEST_SHARD="$WORK/cov/shard" \
+    "$ROOT/scripts/ci-coverage-shard.sh")
+}
+expect "coverage: a failing unit part fails the shard" 1 cov 1 1 0
+has "coverage: and the integration targets still run" "$WORK/cov/log" "integration with cargo llvm-cov --no-report"
+if grep -q "llvm-cov report" "$WORK/cov/log"; then fail "coverage: no report after a failure"; else pass "coverage: no report after a failure"; fi
+expect "coverage: a failing integration part fails the shard" 1 cov 2 0 1
+expect "coverage: both passing writes the report" 0 cov 3 0 0
+has "coverage: the report is written" "$WORK/cov/log" "cargo llvm-cov report --lcov --output-path lcov.info"
+if grep -q nextest "$WORK/cov/log"; then fail "coverage: shard 3 runs no unit part"; else pass "coverage: shard 3 runs no unit part"; fi
+
+# ── the Test job's step conditions (B371) ───────────────────────────────────
+# From the plugin build on, no step of the Test job may take the default
+# `success()` condition, or a failing unit or doc step would skip the
+# integration passes. Each must say `!cancelled()` (or `always()`).
+
+default_condition_steps() {
+  awk '
+    /^  test:/ { job = 1; next }
+    job && /^  [a-z]/ { job = 0 }
+    !job { next }
+    /^      - (name|uses):/ {
+      if (open && !guarded) print step
+      step = $0; sub(/^      - (name|uses):[[:space:]]*/, "", step)
+      open = started; guarded = 0
+      if (step == "Build WASM plugins") started = 1
+      next
+    }
+    open && /^        if:/ && /(!cancelled\(\)|always\(\))/ { guarded = 1 }
+    END { if (open && !guarded) print step }
+  ' "$1"
+}
+default_condition_steps "$ROOT/.github/workflows/ci.yml" > "$WORK/unguarded"
+if [ -s "$WORK/unguarded" ]; then
+  fail "test job: every step after the plugin build has its own condition"
+  sed 's/^/     unguarded: /' "$WORK/unguarded"
+else
+  pass "test job: every step after the plugin build has its own condition"
+fi
+git -C "$ROOT" show origin/main:.github/workflows/ci.yml > "$WORK/main-ci.yml" 2> /dev/null || true
+if [ -s "$WORK/main-ci.yml" ] && grep -q "Run integration tests" "$WORK/main-ci.yml" \
+  && ! grep -q "id: pass1" "$WORK/main-ci.yml"; then
+  default_condition_steps "$WORK/main-ci.yml" > "$WORK/unguarded-main"
+  if [ -s "$WORK/unguarded-main" ]; then pass "test job: the check finds the unguarded steps of the old workflow"; else fail "test job: the check finds the unguarded steps of the old workflow"; fi
+fi
+
+# ── test-pyramid-report.sh (B439) ───────────────────────────────────────────
+# A made up workspace, its member a glob: one library unit test (in a module
+# file, with a helper that reads a production function's env var, which
+# must not count), a doc test and a text block that is not one, a binary
+# that declares the same module (counted again, as cargo runs it again), an
+# integration target that reads a file, a `[[test]]` at a path of its own,
+# and a TestApp target with an end to end test, a test that reaches the app
+# through a helper, one that reaches it through a chain of helpers in a
+# sibling module, and a unit test beside them.
+PYR="$WORK/pyr"
+mkdir -p "$PYR/crates/a/src" "$PYR/crates/a/tests/common" "$PYR/crates/a/tests/helpers" \
+  "$PYR/crates/a/checks" "$PYR/.config"
+cat > "$PYR/Cargo.toml" <<'EOF'
+[workspace]
+members = [
+    "crates/*", # every crate
+]
+EOF
+cat > "$PYR/crates/a/Cargo.toml" <<'EOF'
+[package]
+name = "made-up"
+
+[[bin]]
+name = "made"
+path = "src/main.rs"
+
+[[test]]
+name = "custom"
+path = "checks/custom.rs"
+EOF
+cat > "$PYR/crates/a/src/lib.rs" <<'EOF'
+//! A crate.
+//!
+//! ```
+//! assert_eq!(made_up::two(), 2);
+//! ```
+//!
+//! ```text
+//! not a test
+//! ```
+pub mod sum;
+pub fn two() -> u32 { 2 }
+EOF
+cat > "$PYR/crates/a/src/sum.rs" <<'EOF'
+pub fn from_env() -> String {
+    std::env::var("DATABASE_URL").unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    // "a string with { a brace" and app.request( in a comment
+    #[test]
+    fn adds() {
+        let s = "}";
+        assert_eq!(super::from_env().len() + s.len(), 1);
+    }
+}
+EOF
+cat > "$PYR/crates/a/src/main.rs" <<'EOF'
+mod sum;
+fn main() {}
+EOF
+cat > "$PYR/crates/a/checks/custom.rs" <<'EOF'
+#[test]
+fn counts() {
+    assert_eq!(made_up::two(), 2);
+}
+EOF
+cat > "$PYR/crates/a/tests/plain_test.rs" <<'EOF'
+#[test]
+fn reads_a_file() {
+    let _ = std::fs::read_to_string("Cargo.toml");
+}
+EOF
+cat > "$PYR/crates/a/tests/common/mod.rs" <<'EOF'
+pub use made_up::*;
+EOF
+cat > "$PYR/crates/a/tests/helpers/mod.rs" <<'EOF'
+use crate::common::*;
+
+pub async fn booted() {
+    inner().await;
+}
+
+async fn inner() {
+    let _ = shared_app().await;
+}
+EOF
+cat > "$PYR/crates/a/tests/app_test.rs" <<'EOF'
+mod common;
+mod helpers;
+use common::*;
+
+async fn app() -> &'static TestApp {
+    shared_app().await
+}
+
+#[test]
+fn the_page_answers() {
+    run_test(async {
+        let response = app()
+            .await
+            .request(get("/"))
+            .await;
+        assert_eq!(response.status(), 200);
+    });
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_row_is_saved() {
+    let _ = app().await;
+}
+
+#[tokio::test]
+async fn a_helper_in_a_sibling_module_boots_the_app() {
+    helpers::booted().await;
+}
+
+#[test]
+fn a_pure_helper() {
+    assert_eq!(made_up::two(), 2);
+}
+EOF
+cat > "$PYR/.config/ci-test-weights.txt" <<'EOF'
+# made up
+@default 10
+made-up::app_test 12.5
+EOF
+pyramid() { ROOT="$PYR" WEIGHTS="$PYR/.config/ci-test-weights.txt" "$ROOT/scripts/test-pyramid-report.sh" "$WORK/pyr.csv"; }
+expect "pyramid: the report runs on a made up tree" 0 pyramid
+cp "$WORK/out" "$WORK/pyr.out"
+has "pyramid: a library unit test" "$WORK/pyr.csv" "made-up,made_up,lib,sum::tests::adds,none,unit,,,,crates/a/src/sum.rs:9"
+has "pyramid: the binary runs the same module again" "$WORK/pyr.csv" "made-up,made,bin,sum::tests::adds,none,unit,,,,crates/a/src/sum.rs:9"
+has "pyramid: a doc test" "$WORK/pyr.csv" "made-up,made_up,doc,crates/a/src/lib.rs:3,none,unit,,,,crates/a/src/lib.rs:3"
+has "pyramid: a test that reads a file is integration" "$WORK/pyr.csv" "made-up,plain_test,integration,reads_a_file,none,integration,fs,no,,crates/a/tests/plain_test.rs:2"
+has "pyramid: a [[test]] at a path of its own" "$WORK/pyr.csv" "made-up,custom,integration,counts,none,unit,,no,,crates/a/checks/custom.rs:2"
+has "pyramid: an end to end test, with its target's weight" "$WORK/pyr.csv" "made-up,app_test,integration,the_page_answers,http,e2e,,yes,12.5,crates/a/tests/app_test.rs:10"
+has "pyramid: a TestApp reached through a helper" "$WORK/pyr.csv" "made-up,app_test,integration,a_row_is_saved,services,integration,,yes,12.5,crates/a/tests/app_test.rs:21"
+has "pyramid: a TestApp reached through helpers in a sibling module" "$WORK/pyr.csv" "made-up,app_test,integration,a_helper_in_a_sibling_module_boots_the_app,services,integration,,yes,12.5,crates/a/tests/app_test.rs:26"
+has "pyramid: a unit test in a TestApp target" "$WORK/pyr.csv" "made-up,app_test,integration,a_pure_helper,none,unit,,yes,12.5,crates/a/tests/app_test.rs:31"
+if [ "$(wc -l < "$WORK/pyr.csv")" -eq 10 ]; then pass "pyramid: nine tests and a header, the text block left out"; else fail "pyramid: nine tests and a header, the text block left out"; sed 's/^/     /' "$WORK/pyr.csv"; fi
+has "pyramid: the summary counts each scope" "$WORK/pyr.out" "$(printf '%-34s %7d %6s' 'unit' 5 ' 55.6')"
+has "pyramid: the summary counts the end to end test" "$WORK/pyr.out" "$(printf '%-34s %7d %6s' 'end to end' 1 ' 11.1')"
+expect "pyramid: no CSV path is an error" 1 env ROOT="$PYR" "$ROOT/scripts/test-pyramid-report.sh"
+
+# A package with targets and no tests: zero counts and a header only CSV.
+mkdir -p "$WORK/pyr0/src"
+printf '[package]\nname = "empty"\n' > "$WORK/pyr0/Cargo.toml"
+: > "$WORK/pyr0/src/lib.rs"
+pyramid0() { ROOT="$WORK/pyr0" WEIGHTS=/dev/null "$ROOT/scripts/test-pyramid-report.sh" "$WORK/pyr0.csv"; }
+expect "pyramid: a tree with no tests runs" 0 pyramid0
+has "pyramid: no tests are counted" "$WORK/out" "Test pyramid census: 0 tests"
+if [ "$(wc -l < "$WORK/pyr0.csv")" -eq 1 ]; then pass "pyramid: the CSV of no tests is its header"; else fail "pyramid: the CSV of no tests is its header"; fi
+
+
+# ── .agents/skills/writing-trovato-plugins/scripts/docs-path.sh (B438) ───────
+
+# Run against a cargo whose `pkgid` and `metadata` print files, as cargo
+# prints them: one line. A workspace of three members: two pin trovato-sdk at
+# different checkouts, the third does not depend on it. Each member's own
+# dependency entry names trovato-sdk too, before the package itself.
+DOCS_PATH="$ROOT/.agents/skills/writing-trovato-plugins/scripts/docs-path.sh"
+QUOTED="$WORK/dp/we\"ird"
+for d in one two nodocs; do mkdir -p "$WORK/dp/$d/crates/plugin-sdk"; done
+mkdir -p "$WORK/dp/one/docs" "$WORK/dp/two/docs" "$QUOTED/crates/plugin-sdk" "$QUOTED/docs"
+cat > "$WORK/dp/cargo" <<'EOF'
+#!/bin/sh
+case "$1" in
+  pkgid) [ -n "$FAKE_DP_PKGID" ] || exit 101; printf '%s\n' "$FAKE_DP_PKGID" ;;
+  metadata) [ -n "$FAKE_DP_METADATA" ] || exit 101; cat "$FAKE_DP_METADATA" ;;
+  *) exit 99 ;;
+esac
+EOF
+chmod +x "$WORK/dp/cargo"
+# dp_member <name> <sdk id or empty> <sdk checkout, JSON escaped>: a package
+dp_member() {
+  if [ -n "$2" ]; then
+    printf '{"name":"%s","version":"0.1.0","id":"path+file:///w/%s#0.1.0","dependencies":[{"name":"trovato-sdk","source":"git+https://example.invalid/trovato","req":"*"}],"targets":[{"kind":["cdylib"],"name":"%s","src_path":"/w/%s/src/lib.rs"}],"manifest_path":"/w/%s/Cargo.toml"}' "$1" "$1" "$1" "$1" "$1"
+  else
+    printf '{"name":"%s","version":"0.1.0","id":"path+file:///w/%s#0.1.0","dependencies":[],"targets":[],"manifest_path":"/w/%s/Cargo.toml"}' "$1" "$1" "$1"
+  fi
+}
+dp_sdk() { # dp_sdk <sdk id> <checkout, JSON escaped>
+  printf '{"name":"trovato-sdk","version":"0.106.0","id":"%s","dependencies":[{"name":"serde","source":"registry+https://github.com/rust-lang/crates.io-index","req":"^1"}],"targets":[{"kind":["lib"],"name":"trovato_sdk","src_path":"%s/crates/plugin-sdk/src/lib.rs"}],"manifest_path":"%s/crates/plugin-sdk/Cargo.toml"}' "$1" "$2" "$2"
+}
+dp_node() { # dp_node <member> <dependency ids, JSON>
+  printf '{"id":"path+file:///w/%s#0.1.0","dependencies":[%s],"deps":[]}' "$1" "$2"
+}
+SDK1='git+https://example.invalid/trovato?rev=1111#trovato-sdk@0.106.0'
+SDK2='git+https://example.invalid/trovato?rev=2222#trovato-sdk@0.106.0'
+SDK3='path+file:///elsewhere/trovato-sdk#0.106.0'
+SDK4='git+https://example.invalid/trovato?rev=4444#trovato-sdk@0.106.0'
+QUOTED_JSON="$WORK/dp/we\\\"ird"
+{
+  printf '{"packages":['
+  dp_member a x; printf ','; dp_member b x; printf ','; dp_member c ''; printf ','
+  dp_member d x; printf ','; dp_member e x; printf ','
+  dp_sdk "$SDK1" "$WORK/dp/one"; printf ','; dp_sdk "$SDK2" "$WORK/dp/two"; printf ','
+  dp_sdk "$SDK3" "$WORK/dp/nodocs"; printf ','; dp_sdk "$SDK4" "$QUOTED_JSON"
+  printf '],"workspace_members":[],"resolve":{"nodes":['
+  dp_node a "\"$SDK1\""; printf ','
+  dp_node b "\"registry+https://github.com/rust-lang/crates.io-index#serde@1.0.0\",\"$SDK2\""; printf ','
+  dp_node c '"registry+https://github.com/rust-lang/crates.io-index#serde@1.0.0"'; printf ','
+  dp_node d "\"$SDK3\""; printf ','
+  dp_node e "\"$SDK4\""
+  printf ']}}'
+} > "$WORK/dp/workspace.json"
+docs_path() { # docs_path <member> [metadata file]
+  FAKE_DP_PKGID="${1:+path+file:///w/$1#0.1.0}" FAKE_DP_METADATA="${2-$WORK/dp/workspace.json}" \
+    CARGO="$WORK/dp/cargo" sh "$DOCS_PATH"
+}
+
+expect "docs path: a member gets the docs of the SDK it depends on" 0 docs_path a
+has "docs path: the docs two levels above that SDK crate" "$WORK/out" "$WORK/dp/one/docs"
+expect "docs path: a member pinning another revision" 0 docs_path b
+has "docs path: gets that revision's docs" "$WORK/out" "$WORK/dp/two/docs"
+expect "docs path: a member without trovato-sdk fails, in the same workspace" 1 docs_path c
+has "docs path: and says why" "$WORK/out" "docs-path: trovato-sdk is not a dependency of path+file:///w/c#0.1.0, so there are no matching docs to find"
+expect "docs path: a checkout without docs/ fails" 1 docs_path d
+expect "docs path: a checkout path holding a quote" 0 docs_path e
+has "docs path: is decoded from the JSON" "$WORK/out" "$QUOTED/docs"
+expect "docs path: outside a crate it fails" 1 docs_path ""
+expect "docs path: a failing cargo metadata fails" 1 docs_path a ""
+
+# ── import-memory.sh (B451) ────────────────────────────────────────────────
+# Stub PostgreSQL tools, cargo, time and trovato, each logging what it was
+# given, so the script's database handling is checked with no database.
+IM="$WORK/im"
+mkdir -p "$IM/bin" "$IM/target/release"
+cat > "$IM/bin/createdb" <<'STUB'
+#!/usr/bin/env bash
+echo "create ${*: -1} pw=${PGPASSWORD-} args=$*" >> "$IM_LOG"
+STUB
+cat > "$IM/bin/dropdb" <<'STUB'
+#!/usr/bin/env bash
+echo "drop ${*: -1} pw=${PGPASSWORD-} args=$*" >> "$IM_LOG"
+STUB
+cat > "$IM/bin/cargo" <<'STUB'
+#!/usr/bin/env bash
+exit 0
+STUB
+cat > "$IM/time" <<'STUB'
+#!/usr/bin/env bash
+shift
+"$@"; rc=$?
+echo "  1048576  maximum resident set size" >&2
+exit $rc
+STUB
+cat > "$IM/target/release/trovato" <<'STUB'
+#!/usr/bin/env bash
+echo "import url=$DATABASE_URL" >> "$IM_LOG"
+[ -n "${IM_KILL-}" ] && kill -TERM "$PPID" && kill -TERM "$(ps -o ppid= -p "$PPID" | tr -d ' ')"
+exit "${IM_EXIT:-0}"
+STUB
+chmod +x "$IM/bin/"* "$IM/time" "$IM/target/release/trovato"
+im() { # im [env...]: one run at 5 records, logging to $IM_LOG
+  : > "$WORK/im.log"
+  env PATH="$IM/bin:$PATH" CARGO_TARGET_DIR="$IM/target" IMPORT_MEMORY_TIME="$IM/time" \
+    IM_LOG="$WORK/im.log" \
+    DATABASE_URL="postgres://site:s3cret@db.example:5433/tpl?sslmode=require" \
+    "$@" "$ROOT/scripts/import-memory.sh" 5
+}
+im_dropped_only_created() { # every dropped name was created by the run, earlier
+  awk '$1 == "create" { made[$2] = 1 } $1 == "drop" && !made[$2] { bad = 1 } END { exit bad }' "$WORK/im.log"
+}
+
+expect "import memory: a run succeeds" 0 im
+expect "import memory: drops only what it created" 0 im_dropped_only_created
+expect "import memory: drops both copies" 0 test "$(grep -c '^drop ' "$WORK/im.log")" = 2
+expect "import memory: no password in the tools' arguments" 1 grep -q 'args=.*s3cret' "$WORK/im.log"
+expect "import memory: the password reaches them in PGPASSWORD" 0 grep -q '^create .* pw=s3cret args=' "$WORK/im.log"
+expect "import memory: the import keeps host, port and query" 0 \
+  grep -qE '^import url=postgres://site:s3cret@db\.example:5433/import_memory_[0-9]+_5_dry_run\?sslmode=require$' "$WORK/im.log"
+expect "import memory: a failed import fails the run" 1 im IM_EXIT=1
+expect "import memory: and still drops its copy" 0 grep -q '^drop import_memory_[0-9]*_5_dry_run ' "$WORK/im.log"
+expect "import memory: an interrupted run fails" 1 im IM_KILL=1
+expect "import memory: and an interrupted run drops its copy" 0 grep -q '^drop import_memory_[0-9]*_5_dry_run ' "$WORK/im.log"
+expect "import memory: and drops nothing it did not create" 0 im_dropped_only_created
+# A name already taken: createdb refuses it, and the run never drops it.
+cat > "$IM/bin/createdb" <<'STUB'
+#!/usr/bin/env bash
+echo "refuse ${*: -1}" >> "$IM_LOG"
+exit 1
+STUB
+expect "import memory: a taken name fails the run" 1 im
+expect "import memory: and is never dropped" 1 grep -q '^drop ' "$WORK/im.log"
+
+# ── docs-no-drupal-check.sh (B355d) ──────────────────────────────────────────
+
+NDC="$ROOT/scripts/docs-no-drupal-check.sh"
+expect "no drupal: the real tree is clean" 0 "$NDC"
+: > "$WORK/nd-empty.txt"
+printf 'x | ## About Drupal | reason\n' > "$WORK/nd-allow.txt"
+nd_tree() { rm -rf "$WORK/nd"; mkdir -p "$WORK/nd/docs" "$WORK/nd/templates" "$WORK/nd/assets/brand" "$WORK/nd/crates/k/src" "$WORK/nd/plugins/p/migrations"; printf 'Plain text.\n' > "$WORK/nd/docs/a.md"; }
+nd_tree
+expect "no drupal: a clean fixture tree passes" 0 "$NDC" "$WORK/nd" "$WORK/nd-empty.txt"
+printf 'Views came from Drupal.\n' >> "$WORK/nd/docs/a.md"
+expect "no drupal: the same tree with one Drupal line fails" 1 "$NDC" "$WORK/nd" "$WORK/nd-empty.txt"
+has "no drupal: and names the line" "$WORK/out" "docs/a.md:2:Views came from Drupal."
+nd_tree
+printf '## About Drupal\n' > "$WORK/nd/docs/a.md"
+printf 'docs/a.md | ## About Drupal | an import source\n' > "$WORK/nd-allow.txt"
+expect "no drupal: an allowed line passes" 0 "$NDC" "$WORK/nd" "$WORK/nd-allow.txt"
+printf '## About Drupal, and how Views came from it\n' > "$WORK/nd/docs/a.md"
+expect "no drupal: an allowed line with text appended fails" 1 "$NDC" "$WORK/nd" "$WORK/nd-allow.txt"
+has "no drupal: as an unapproved line" "$WORK/out" "docs/a.md:1:## About Drupal, and how Views came from it"
+has "no drupal: and as a stale entry" "$WORK/out" "docs-no-drupal: allow list entry matches no line any more: docs/a.md | ## About Drupal"
+nd_tree
+printf '// Drupal did it this way\nfn f() { let _ = drupal_q_path(); }\n' > "$WORK/nd/crates/k/src/lib.rs"
+printf 'Drupal in a migration comment\n' > "$WORK/nd/plugins/p/migrations/001.sql"
+printf 'Drupal in a brand sibling\n' > "$WORK/nd/assets/brand/other.md"
+expect "no drupal: a Rust comment, an identifier, a migration and a brand sibling pass" 0 "$NDC" "$WORK/nd" "$WORK/nd-empty.txt"
+printf 'fn m() -> &'"'"'static str { "Imported from Drupal" }\n' >> "$WORK/nd/crates/k/src/lib.rs"
+expect "no drupal: a Rust message naming Drupal fails" 1 "$NDC" "$WORK/nd" "$WORK/nd-empty.txt"
+has "no drupal: and names it" "$WORK/out" "crates/k/src/lib.rs:3:fn m() -> &'static str { \"Imported from Drupal\" }"
+nd_tree
+printf 'Drupal\n' > "$WORK/nd/assets/brand/BRAND.md"
+expect "no drupal: assets/brand/BRAND.md is checked" 1 "$NDC" "$WORK/nd" "$WORK/nd-empty.txt"
+if [ "$(id -u)" -ne 0 ]; then
+  nd_tree
+  printf 'Plain.\n' > "$WORK/nd/templates/t.html"; chmod 000 "$WORK/nd/templates/t.html"
+  expect "no drupal: an unreadable in scope file fails" 1 "$NDC" "$WORK/nd" "$WORK/nd-empty.txt"
+  chmod 644 "$WORK/nd/templates/t.html"
+fi
 echo
 if [ "$FAILS" -ne 0 ]; then
   echo "$FAILS check(s) failed"

@@ -18,6 +18,8 @@ pub mod block_types;
 pub mod body_field;
 pub mod comment_settings;
 pub mod compound;
+pub(crate) mod field_kind_taps;
+pub mod field_kinds;
 pub mod field_value;
 pub mod field_values;
 pub(crate) mod file_refs;
@@ -41,16 +43,22 @@ pub mod view_counter;
 pub use block_render::render_blocks;
 pub use block_types::{BlockTypeDefinition, BlockTypeRegistry};
 pub use field_values::{FieldValueError, InvalidFieldValues};
-pub use filter::{FilterPipeline, Policy, TextFilter, TrustedHtmlFilter, strip_html};
+pub use filter::{
+    FilterPipeline, Policy, TextFilter, TrustedHtmlFilter, set_site_origin, strip_html,
+};
 pub use form::{
     FieldMode, FormBuilder, LOG_WEIGHT, STATUS_WEIGHT, SUBMIT_WEIGHT, extract_reference_id,
 };
 pub use item_service::{
-    ADMINISTER_CONTENT, DELETE_REVISIONS, FileAccess, ItemRevisions, ItemService, ItemTranslation,
-    PUBLISH_CONTENT, PageBuilderInvalid, RevisionAccess, RevisionDeleted, RevisionSelection,
-    TRANSLATE_CONTENT, TranslationRefused, USE_STAGES, VIEW_REVISIONS, WriteDenied,
+    ACCESS_CONTENT, ADMINISTER_CONTENT, DELETE_REVISIONS, FileAccess, ItemRevisions, ItemService,
+    ItemTranslation, PUBLISH_CONTENT, PUBLISH_STAGES, PageBuilderInvalid, RevisionAccess,
+    RevisionDeleted, RevisionSelection, RowFile, SET_ITEM_COMMENT_STATUS, TRANSLATE_CONTENT,
+    TranslationRefused, USE_STAGES, VIEW_OWN_UNPUBLISHED, VIEW_REVISIONS, WriteDenied,
     decode_view_output,
 };
 pub use page_meta::PageMeta;
-pub use record_type::{RecordTypeDef, RecordTypeLoadError, RecordTypeRegistry};
-pub use type_registry::{AddFieldError, ContentTypeRegistry, CreateContentTypeError};
+pub use record_type::{
+    CATEGORY_TERM_RECORD_TYPE, RecordTypeDef, RecordTypeLoadError, RecordTypeRegistry,
+    category_term_record_type,
+};
+pub use type_registry::{AddFieldError, ContentTypeRegistry, CreateContentTypeError, FieldEdit};

@@ -1,0 +1,17 @@
+[package]
+name = "test_geo_provider"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Fixture: a scripted geo.geocode provider for the slot contract tests"
+
+[lints]
+workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+trovato-sdk = { path = "../../crates/plugin-sdk" }
+serde = { workspace = true }
+serde_json = { workspace = true }

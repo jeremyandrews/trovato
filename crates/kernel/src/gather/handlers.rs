@@ -174,6 +174,7 @@ SELECT DISTINCT id FROM descendants"#,
                 FilterValue::List(rows.into_iter().map(FilterValue::Uuid).collect());
 
             Ok(QueryFilter {
+                table_alias: None,
                 value: expanded_value,
                 ..filter
             })
@@ -263,6 +264,7 @@ mod tests {
 
     fn make_filter(field: &str, value: FilterValue) -> QueryFilter {
         QueryFilter {
+            table_alias: None,
             field: field.to_string(),
             operator: FilterOperator::Custom("test".to_string()),
             value,

@@ -19,6 +19,7 @@ use super::admin_list::{ListQuery, PER_PAGE};
 use super::helpers::{
     admin_user_context, build_local_tasks, render_admin_template, render_error, render_forbidden,
     render_not_found, render_server_error, require_permission, validate_password,
+    validate_username,
 };
 use super::user_delete::blocks_last_admin;
 
@@ -43,6 +44,7 @@ const PERMISSIONS_FORM_ID: &str = "permissions_form";
 struct UserValues {
     name: String,
     mail: String,
+    display_name: String,
     is_admin: bool,
     status: bool,
     notify: bool,
@@ -62,6 +64,11 @@ impl UserValues {
             // Trimmed here, so the duplicate check and the save see the
             // same address.
             mail: posted.get("mail").unwrap_or_default().trim().to_string(),
+            display_name: posted
+                .get("display_name")
+                .unwrap_or_default()
+                .trim()
+                .to_string(),
             is_admin: posted.contains("is_admin"),
             status: posted.contains("status"),
             notify: posted.contains("notify"),
@@ -216,8 +223,8 @@ const ACCESS_RULE_WARNING_KEY: &str = "admin_user_access_rule_warning";
 
 /// The people listing's sortable columns: key and SQL.
 const USER_SORTS: &[(&str, &str)] = &[
-    ("name", "lower(name)"),
-    ("email", "lower(mail)"),
+    ("name", super::admin_list::natural!("lower(name)")),
+    ("email", super::admin_list::natural!("lower(mail)")),
     ("status", "status"),
 ];
 
@@ -237,10 +244,34 @@ async fn list_users(
     let query = ListQuery::from_params(&params);
     let sort = query.sort(USER_SORTS, ("name", false));
     let like = query.like();
+    // The role and status filters, as Drupal's people list has them. The
+    // anonymous and authenticated roles are everyone's, so they filter
+    // nothing and are not offered.
+    let roles: Vec<crate::models::Role> = crate::models::Role::list(state.db())
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|r| r.id != ANONYMOUS_ROLE_ID && r.id != AUTHENTICATED_ROLE_ID)
+        .collect();
+    let role_filter = params
+        .get("role")
+        .and_then(|r| uuid::Uuid::parse_str(r).ok())
+        .filter(|r| roles.iter().any(|role| role.id == *r));
+    let status_filter = params
+        .get("status")
+        .and_then(|s| s.parse::<i16>().ok())
+        .filter(|s| *s == 0 || *s == 1);
 
     let (users, total) = match state
         .users()
-        .admin_page(like.as_deref(), &sort.order_by(), PER_PAGE, query.offset())
+        .admin_page(
+            like.as_deref(),
+            role_filter,
+            status_filter,
+            &sort.order_by(),
+            PER_PAGE,
+            query.offset(),
+        )
         .await
     {
         Ok(page) => page,
@@ -249,8 +280,30 @@ async fn list_users(
             return render_server_error("Failed to load users.");
         }
     };
+    // Each listed account's roles, in one query, for the Roles column.
+    let ids: Vec<uuid::Uuid> = users.iter().map(|u| u.id).collect();
+    let mut user_roles: std::collections::HashMap<String, Vec<String>> =
+        std::collections::HashMap::new();
+    if !ids.is_empty() {
+        for (id, name) in crate::models::Role::names_for_users(state.db(), &ids)
+            .await
+            .unwrap_or_default()
+        {
+            if name != "authenticated user" && name != "anonymous user" {
+                user_roles.entry(id.to_string()).or_default().push(name);
+            }
+        }
+    }
 
     let list = query.view(total, users.len(), Some(&sort));
+    let role_options: Vec<(String, String)> = roles
+        .iter()
+        .map(|r| (r.id.to_string(), r.name.clone()))
+        .collect();
+    let status_options = vec![
+        ("1".to_string(), "Active".to_string()),
+        ("0".to_string(), "Blocked".to_string()),
+    ];
     let forms = match super::admin_list::render_forms(
         &state,
         &session,
@@ -259,7 +312,23 @@ async fn list_users(
         "/admin/people",
         "Filter users",
         "Name or email contains",
-        Vec::new(),
+        vec![
+            (
+                "role",
+                FormElement::select(role_options)
+                    .data_options()
+                    .title("Role")
+                    .placeholder("- Any -")
+                    .default_value(role_filter.map(|r| r.to_string()).unwrap_or_default()),
+            ),
+            (
+                "status",
+                FormElement::select(status_options)
+                    .title("Status")
+                    .placeholder("- Any -")
+                    .default_value(status_filter.map(|s| s.to_string()).unwrap_or_default()),
+            ),
+        ],
     )
     .await
     {
@@ -271,6 +340,18 @@ async fn list_users(
     let mut context = tera::Context::new();
     context.insert("warning", &warning);
     context.insert("users", &users);
+    // Each row's state, as every listing shows one (`ListState`).
+    let states: std::collections::HashMap<String, super::admin_list::StateView> = users
+        .iter()
+        .map(|u| {
+            (
+                u.id.to_string(),
+                super::admin_list::ListState::of_account(u.status).view(),
+            )
+        })
+        .collect();
+    context.insert("states", &states);
+    context.insert("user_roles", &user_roles);
     context.insert("list", &list);
     forms.insert_into(&mut context);
     context.insert("path", "/admin/people");
@@ -306,6 +387,7 @@ fn user_form(
     values: &UserValues,
     roles: &[crate::models::Role],
     links: UserFormLinks,
+    min_length: &str,
 ) -> crate::form::Form {
     let action = match editing {
         Some(id) => format!("/admin/people/{id}/edit"),
@@ -314,19 +396,19 @@ fn user_form(
     let mut password = FormElement::password()
         .title("Password")
         .description(if editing.is_some() {
-            "Leave blank to keep the current password. Minimum 12 characters."
+            format!("Leave blank to keep the current password. Minimum {min_length} characters.")
         } else {
-            "Minimum 12 characters."
+            format!("Minimum {min_length} characters.")
         })
         .attribute("autocomplete", "new-password")
-        .attribute("minlength", "12")
-        .weight(2);
+        .attribute("minlength", min_length)
+        .weight(3);
     if editing.is_none() {
         password = password.required();
     }
     let mut status = FormElement::fieldset()
         .title("Status and permissions")
-        .weight(3)
+        .weight(4)
         .child(
             "status",
             FormElement::checkbox()
@@ -374,6 +456,18 @@ fn user_form(
                 .weight(0),
         )
         .element(
+            "display_name",
+            FormElement::textfield()
+                .title("Display name")
+                .description(
+                    "Shown to readers in place of the username (item bylines, comments, \
+                     feeds). Leave blank to show the username.",
+                )
+                .default_value(values.display_name.clone())
+                .attribute("maxlength", "255")
+                .weight(1),
+        )
+        .element(
             "mail",
             FormElement::input("email")
                 .title("Email")
@@ -381,7 +475,7 @@ fn user_form(
                 .default_value(values.mail.clone())
                 .attribute("autocomplete", "email")
                 .attribute("spellcheck", "false")
-                .weight(1),
+                .weight(2),
         )
         .element("password", password)
         .element("status_and_permissions", status);
@@ -392,7 +486,7 @@ fn user_form(
         let mut fieldset = FormElement::fieldset()
             .title("Roles")
             .description("A role grants its permissions to every user who holds it.")
-            .weight(4)
+            .weight(5)
             .child(
                 "see_permissions",
                 FormElement::markup(links.see_permissions).weight(0),
@@ -466,7 +560,8 @@ async fn render_user_form(
             None => String::new(),
         },
     };
-    let form = user_form(editing, values, &roles, links);
+    let min_length = super::helpers::password_minlength(state).await;
+    let form = user_form(editing, values, &roles, links, &min_length);
     let form_html = match admin_form::render(state, session, actor, form, errors).await {
         Ok(html) => html,
         Err(response) => return response,
@@ -537,15 +632,18 @@ async fn words(
 /// and with `trovato user create`. A name is required; an email address is
 /// not (an account with none logs in by name, and anything that would mail it
 /// simply does not), but when one is given it may not belong to another
-/// account (compared case-insensitively). A `password` of `None` is an
-/// account created with no password at all (`--no-password`); `Some` is
-/// checked by [`validate_password`]. Messages that name a value are in
-/// `admin`'s admin language.
-pub(crate) async fn new_account_problems(
+/// account (compared case-insensitively). `display_name` is checked by
+/// [`super::helpers::validate_display_name`] but never compared against other
+/// accounts: it names nobody. A `password` of `None` is an account created
+/// with no password at all (`--no-password`); `Some` is checked by
+/// [`validate_password`]. Messages that name a value are in `admin`'s admin
+/// language.
+pub async fn new_account_problems(
     state: &AppState,
     admin: Option<&crate::models::User>,
     name: &str,
     mail: &str,
+    display_name: &str,
     password: Option<&str>,
 ) -> Vec<ValidationError> {
     // The address is saved trimmed, so it is checked trimmed.
@@ -554,10 +652,16 @@ pub(crate) async fn new_account_problems(
 
     if name.trim().is_empty() {
         errors.push(ValidationError::field("name", "Username is required."));
+    } else if let Err(msg) = validate_username(name.trim()) {
+        errors.push(ValidationError::field("name", msg));
+    }
+
+    if let Err(msg) = super::helpers::validate_display_name(display_name.trim()) {
+        errors.push(ValidationError::field("display_name", msg));
     }
 
     if let Some(password) = password
-        && let Err(msg) = validate_password(password)
+        && let Err(msg) = validate_password(state, password).await
     {
         errors.push(ValidationError::field("password", msg));
     }
@@ -603,11 +707,7 @@ pub(crate) async fn new_account_problems(
 ///
 /// Access rules warn here rather than refuse: an administrator may knowingly
 /// create an account the public registration form would turn away.
-pub(crate) async fn access_rule_warning(
-    state: &AppState,
-    name: &str,
-    mail: &str,
-) -> Option<String> {
+pub async fn access_rule_warning(state: &AppState, name: &str, mail: &str) -> Option<String> {
     let blocked = crate::services::access_rule::blocked_types(
         state.db(),
         Some(name.trim()),
@@ -655,6 +755,7 @@ async fn add_user_submit(
         Some(&current_user),
         &values.name,
         &values.mail,
+        &values.display_name,
         Some(password.as_str()),
     )
     .await;
@@ -691,6 +792,7 @@ async fn add_user_submit(
         // superuser. Checked on the field rather than the route so that
         // managing ordinary users stays delegable.
         is_admin: values.is_admin && current_user.is_admin,
+        display_name: values.display_name.clone(),
     };
 
     let user_ctx = admin_user_context(&state, &current_user).await;
@@ -727,7 +829,12 @@ async fn add_user_submit(
             if values.notify {
                 // After the answer, as every kernel mail is: the request does
                 // not wait on the mail server.
-                tokio::spawn(send_welcome_mail(state.clone(), user.clone()));
+                // In the blog's front end theme, as before: a spawned task
+                // does not inherit the request's render scope.
+                tokio::spawn(crate::theme::in_render_scope(
+                    crate::theme::current_blog_scope(),
+                    send_welcome_mail(state.clone(), user.clone()),
+                ));
             }
             if let Some(message) = access_rule_warning(&state, &values.name, &values.mail).await {
                 let _ = session.insert(ACCESS_RULE_WARNING_KEY, message).await;
@@ -842,6 +949,7 @@ async fn edit_user_form(
     let values = UserValues {
         name: target_user.name.clone(),
         mail: target_user.mail.clone(),
+        display_name: target_user.display_name.clone(),
         is_admin: target_user.is_admin,
         status: target_user.status == 1,
         notify: false,
@@ -875,6 +983,8 @@ async fn edit_user_submit(
     if let Some(existing_user) = &existing_user {
         if values.name.trim().is_empty() {
             errors.push(ValidationError::field("name", "Username is required."));
+        } else if let Err(msg) = validate_username(values.name.trim()) {
+            errors.push(ValidationError::field("name", msg));
         }
 
         // Check if new username is taken by someone else
@@ -911,9 +1021,13 @@ async fn edit_user_submit(
 
         // Validate password if provided
         if !password.is_empty()
-            && let Err(msg) = validate_password(&password)
+            && let Err(msg) = validate_password(&state, &password).await
         {
             errors.push(ValidationError::field("password", msg));
+        }
+
+        if let Err(msg) = super::helpers::validate_display_name(&values.display_name) {
+            errors.push(ValidationError::field("display_name", msg));
         }
     }
 
@@ -998,6 +1112,7 @@ async fn edit_user_submit(
         timezone: None,
         language: None,
         data: None,
+        display_name: Some(values.display_name.clone()),
     };
 
     let user_ctx = admin_user_context(&state, &current_user).await;
@@ -1015,6 +1130,13 @@ async fn edit_user_submit(
         let hashed = new_password
             .map(crate::models::user::hash_password)
             .transpose()?;
+        // Setting the password the account already has keeps its age.
+        let same_password = match new_password {
+            Some(password) => {
+                crate::models::User::has_password(state.db(), user_id, password).await?
+            }
+            None => false,
+        };
         let plan =
             plan_role_membership(&state, &current_user, user_id, false, &submitted_roles).await?;
         let mut tx = state.db().begin().await?;
@@ -1030,7 +1152,14 @@ async fn edit_user_submit(
             Some(hashed) => {
                 state
                     .users()
-                    .update_password_in(&mut tx, user_id, &hashed, &user_ctx, "admin")
+                    .update_password_in(
+                        &mut tx,
+                        user_id,
+                        &hashed,
+                        same_password,
+                        &user_ctx,
+                        "admin",
+                    )
                     .await?
             }
             None => false,
@@ -1210,6 +1339,10 @@ async fn delete_user_form(
     };
     let viewer = super::helpers::user_context_for(&state, &current_user).await;
     let mut context = tera::Context::new();
+    let Ok(counts) = crate::services::user_erasure::preview(state.db(), user_id).await else {
+        return render_server_error("Could not count the content affected by deletion.");
+    };
+    context.insert("impact", &counts);
     context.insert("account", &serde_json::json!({ "name": target_user.name }));
     context.insert("form", &form_html);
     context.insert("path", "/admin/people");
@@ -1572,19 +1705,14 @@ pub async fn cancel_account(
             }
         }
         CancelMethod::Reassign | CancelMethod::Delete => {
-            if method == CancelMethod::Delete {
-                for comment in crate::models::Comment::list_by_author(state.db(), target.id).await?
-                {
-                    state.comments().delete(comment.id, acting).await?;
-                }
-                for item in crate::models::Item::list_by_author(state.db(), target.id).await? {
-                    state.items().delete(item.id, acting).await?;
-                }
-            }
-            // `delete` ends the account's sessions itself.
             state
                 .users()
-                .delete(target.id, acting, state.session_registry())
+                .delete_account(
+                    target.id,
+                    acting,
+                    state.session_registry(),
+                    method == CancelMethod::Reassign,
+                )
                 .await?;
         }
     }
@@ -2430,9 +2558,17 @@ async fn save_permissions(
     Redirect::to("/admin/people/permissions").into_response()
 }
 
+/// The routes this module serves under `/user` (`super::account`).
+pub(crate) const ACCOUNT_ROUTES: &[super::account::AccountRoute] =
+    &[super::account::AccountRoute {
+        path: "/user/{id}/cancel",
+        param: super::account::Param::Uuid,
+        methods: || get(cancel_form).post(cancel_submit),
+    }];
+
 /// Build the router for admin user, role, and permission routes.
 pub fn router() -> Router<AppState> {
-    Router::new()
+    super::account::serve(Router::new(), ACCOUNT_ROUTES)
         .route("/admin/people", get(list_users))
         .route(
             "/admin/people/add",
@@ -2446,7 +2582,6 @@ pub fn router() -> Router<AppState> {
             "/admin/people/{id}/delete",
             get(delete_user_form).post(delete_user),
         )
-        .route("/user/{id}/cancel", get(cancel_form).post(cancel_submit))
         .route(
             "/admin/people/{id}/cancel",
             get(cancel_form).post(cancel_submit),
@@ -2473,6 +2608,39 @@ pub fn router() -> Router<AppState> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The people list's default sort is served by its index: the collation
+    /// the migration creates is the one `natural!` names, and the index's
+    /// expression is `USER_SORTS`' name SQL.
+    #[test]
+    fn the_name_sort_is_the_natural_index_expression() {
+        let collation =
+            include_str!("../../migrations/20261218000001_trovato_natural_collation.sql");
+        let index = include_str!("../../migrations/20261218000002_users_name_natural_index.sql");
+        let name_sql = USER_SORTS
+            .iter()
+            .find(|(k, _)| *k == "name")
+            .map(|(_, sql)| *sql)
+            .unwrap_or_default();
+        let named = super::super::admin_list::natural!("x")
+            .strip_prefix("x COLLATE ")
+            .unwrap_or_default();
+        assert_eq!(named, "trovato_natural");
+        assert!(
+            collation.contains(&format!(
+                "CREATE COLLATION IF NOT EXISTS {named} (provider = icu, locale = 'und-u-kn-true')"
+            )),
+            "{collation}"
+        );
+        assert_eq!(name_sql, "lower(name) COLLATE trovato_natural");
+        assert!(index.starts_with("-- no-transaction\n"), "{index}");
+        assert!(
+            index.contains(&format!(
+                "CREATE INDEX CONCURRENTLY idx_users_name_natural ON users (({name_sql}));"
+            )),
+            "{index}"
+        );
+    }
 
     fn held(names: &[&str]) -> Authority {
         Authority::Holds(names.iter().map(|n| (*n).to_string()).collect())

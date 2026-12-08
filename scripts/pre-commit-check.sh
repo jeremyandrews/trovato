@@ -73,8 +73,25 @@ run_check "Migration compatibility rule" cargo test --all --lib migration_rule
 # The CI timing scripts and the test budget (mirrors CI: the Test job's
 # "Test the timing scripts" step). No database, no build.
 run_check "CI timing scripts" ./scripts/ci-scripts-test.sh
+# No SQL that writes, and no psql, in user facing Markdown (B341): every
+# setting the docs ask for has an admin page, a trovato command or a config
+# YAML file. The lines that stay are in scripts/docs-no-sql-allowlist.txt.
+run_check "No SQL in user docs" ./scripts/docs-no-sql-check.sh
+# No mention of Drupal in Trovato docs and user visible strings (B355d). Lines
+# that name it as a migrator source are in scripts/docs-no-drupal-allowlist.txt.
+run_check "No Drupal in docs" ./scripts/docs-no-drupal-check.sh
 # The version and changelog gates (mirrors CI: the Version Step job).
 run_check "Release gate scripts" ./scripts/release-scripts-test.sh
+# A provenance comment names a release that has shipped or is next, "Added by
+# B<n> in X.Y.Z" (mirrors CI: the Version Step job; B486).
+run_check "Provenance comments" ./scripts/provenance-check.sh
+# deploy/aws (mirrors CI: the Infrastructure job). Needs tofu, kubeconform,
+# shellcheck and Docker; said and skipped without them.
+if command -v tofu >/dev/null && command -v kubeconform >/dev/null && command -v shellcheck >/dev/null && docker info >/dev/null 2>&1; then
+    run_check "Infrastructure (deploy/aws)" ./scripts/ci-infra-check.sh
+else
+    echo "Skipping the infrastructure checks: tofu, kubeconform, shellcheck and Docker are needed (CI runs them)."
+fi
 
 # SQL custom-expr guard (PF-5 durable convention, mirrors CI: SQL Custom-Expr
 # Guard job). Ratchets bare `Expr::cust(` sites; a new one must be confirmed

@@ -107,6 +107,15 @@ impl CommentService {
 
     /// What follows a committed insert: `tap_comment_insert`, search, audit.
     async fn created(&self, comment: &Comment, user: &UserContext) -> Result<()> {
+        // A comment changes the page it was posted on. Also purge `items`:
+        // once a page is large enough to drop its individual item tags (see
+        // `middleware::edge_cache::tags_header_value`'s overflow fallback),
+        // `items` is the only tag left that still covers it.
+        crate::edge_cache::purge([
+            crate::edge_cache::tags::item_tag(comment.item_id),
+            crate::edge_cache::tags::ITEMS.to_string(),
+        ]);
+
         let json = serde_json::to_string(comment).context("serialize comment")?;
         let state = self.tap_state(user);
         let _ = self
@@ -165,6 +174,11 @@ impl CommentService {
     /// search index queue row was written with the update, by the database.
     async fn updated(&self, comment: Option<&Comment>, user: &UserContext) -> Result<()> {
         if let Some(c) = comment {
+            crate::edge_cache::purge([
+                crate::edge_cache::tags::item_tag(c.item_id),
+                crate::edge_cache::tags::ITEMS.to_string(),
+            ]);
+
             let json = serde_json::to_string(c).context("serialize comment")?;
             let state = self.tap_state(user);
             let _ = self
@@ -195,6 +209,12 @@ impl CommentService {
 
         let deleted = Comment::delete(&self.inner.pool, id).await?;
         if deleted {
+            if let Some(item_id) = existing.as_ref().map(|c| c.item_id) {
+                crate::edge_cache::purge([
+                    crate::edge_cache::tags::item_tag(item_id),
+                    crate::edge_cache::tags::ITEMS.to_string(),
+                ]);
+            }
             info!(comment_id = %id, "comment deleted");
             self.audit("delete", id, existing.as_ref().map(|c| c.item_id), user)
                 .await;
@@ -285,23 +305,46 @@ impl CommentService {
             .dispatch("tap_comment_access", &input_json, state)
             .await;
 
-        // Aggregate: Deny wins, then Grant, else Neutral
-        let mut has_grant = false;
-        for result in results {
-            if let Ok(access) = serde_json::from_str::<AccessResult>(&result.output) {
-                match access {
-                    AccessResult::Deny => return Ok(false),
-                    AccessResult::Grant => has_grant = true,
-                    AccessResult::Neutral => {}
-                }
+        match comment_tap_verdict(
+            results
+                .iter()
+                .map(|r| (r.plugin_name.as_str(), r.output.as_str())),
+        ) {
+            Some(allowed) => Ok(allowed),
+            None => Ok(permission_allows(comment, operation, user)),
+        }
+    }
+}
+
+/// The `tap_comment_access` answers aggregated: a Deny wins (`Some(false)`),
+/// then a Grant (`Some(true)`); `None` leaves it to the permissions. An
+/// unreadable answer denies.
+///
+/// [`AccessResult::GrantUnpublished`] is Neutral here. It is the item tap's
+/// grant past an unpublished status; a comment has no such status, and a
+/// plugin that returns it from the comment tap has mistaken the tap, so it
+/// grants nothing. A verdict this kernel does not map denies.
+fn comment_tap_verdict<'a>(outputs: impl IntoIterator<Item = (&'a str, &'a str)>) -> Option<bool> {
+    let mut has_grant = false;
+    let mut denied = false;
+    for (plugin, output) in outputs {
+        match serde_json::from_str::<AccessResult>(output) {
+            Ok(AccessResult::Deny) => denied = true,
+            Ok(AccessResult::Grant) => has_grant = true,
+            Ok(AccessResult::GrantUnpublished | AccessResult::Neutral) => {}
+            // A verdict this kernel does not map, one a newer SDK added,
+            // fails closed: it denies, as Deny does. Access never opens by
+            // accident.
+            Ok(_) | Err(_) => {
+                crate::access::warn_unreadable(plugin, "tap_comment_access");
+                denied = true;
             }
         }
-
-        if has_grant {
-            return Ok(true);
-        }
-
-        Ok(permission_allows(comment, operation, user))
+    }
+    if denied {
+        Some(false)
+    } else {
+        has_grant.then_some(true)
     }
 }
 
@@ -350,8 +393,78 @@ pub fn permission_allows(comment: &Comment, operation: &str, user: &UserContext)
 mod tests {
     use super::*;
 
+    #[test]
+    fn the_unpublished_grant_is_neutral_for_a_comment() {
+        fn aggregate<const N: usize>(outputs: [&str; N]) -> Option<bool> {
+            comment_tap_verdict(
+                outputs
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, output)| (if i == 0 { "first" } else { "second" }, output)),
+            )
+        }
+        assert_eq!(aggregate(["\"GrantUnpublished\""]), None);
+        assert_eq!(aggregate(["\"GrantUnpublished\"", "\"Neutral\""]), None);
+        assert_eq!(aggregate(["\"GrantUnpublished\"", "\"Grant\""]), Some(true));
+        assert_eq!(aggregate(["\"Grant\"", "\"Deny\""]), Some(false));
+        assert_eq!(aggregate(["not json"]), Some(false));
+        for output in [r#""FutureVote""#, "not json"] {
+            assert_eq!(aggregate([r#""Grant""#, output]), Some(false));
+        }
+    }
+
+    #[test]
+    fn repeated_unreadable_comment_answers_warn_once() {
+        use std::sync::{Arc, Mutex};
+        #[derive(Clone, Default)]
+        struct Captured(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Captured {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Captured {
+            type Writer = Captured;
+            fn make_writer(&'a self) -> Self::Writer {
+                self.clone()
+            }
+        }
+
+        let captured = Captured::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(captured.clone())
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            for _ in 0..3 {
+                assert_eq!(
+                    comment_tap_verdict([("warning_capture_plugin", "bad")]),
+                    Some(false)
+                );
+            }
+        });
+        let log = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+        assert_eq!(
+            log.lines()
+                .filter(|line| line.contains("WARN")
+                    && line.contains("warning_capture_plugin")
+                    && line.contains("tap_comment_access"))
+                .count(),
+            1,
+            "{log}"
+        );
+    }
+
     fn make_comment(author_id: Uuid) -> Comment {
         Comment {
+            tombstone: false,
             id: Uuid::now_v7(),
             item_id: Uuid::now_v7(),
             parent_id: None,
@@ -477,6 +590,7 @@ mod permission_tests {
 
     fn comment_by(author_id: Uuid) -> Comment {
         Comment {
+            tombstone: false,
             id: Uuid::now_v7(),
             item_id: Uuid::now_v7(),
             parent_id: None,

@@ -91,6 +91,51 @@ impl CacheLayer {
         )
     }
 
+    /// Get several values in one round trip, in the order of `keys`. A key
+    /// with no value, or a Redis that cannot be reached, answers `None`.
+    pub async fn get_many(&self, keys: &[String]) -> Vec<Option<String>> {
+        if keys.is_empty() {
+            return Vec::new();
+        }
+        let span = cache_span("cache.get_many", keys.first().map_or("", String::as_str));
+        let found = self.get_many_inner(keys).instrument(span).await;
+        found.unwrap_or_else(|| vec![None; keys.len()])
+    }
+
+    async fn get_many_inner(&self, keys: &[String]) -> Option<Vec<Option<String>>> {
+        let metrics = &self.inner.metrics;
+        let mut conn = match self.inner.redis.bounded_connection().await {
+            Ok(c) => c,
+            Err(e) => {
+                warn!(error = %e, "failed to get Redis connection for cache");
+                for _ in keys {
+                    metrics.count_cache(CacheName::LayerL2, false);
+                }
+                return None;
+            }
+        };
+        let values: Vec<Option<String>> =
+            match redis::cmd("MGET").arg(keys).query_async(&mut conn).await {
+                Ok(v) => v,
+                Err(e) => {
+                    warn!(error = %e, "failed to read cache values from Redis");
+                    Vec::new()
+                }
+            };
+        if values.len() != keys.len() {
+            for _ in keys {
+                metrics.count_cache(CacheName::LayerL2, false);
+            }
+            return None;
+        }
+        Some(
+            values
+                .into_iter()
+                .map(|v| metrics.cache_lookup(CacheName::LayerL2, v))
+                .collect(),
+        )
+    }
+
     /// Set a value in cache with TTL and tags.
     pub async fn set(&self, key: &str, value: &str, ttl_secs: u64, tags: &[&str]) {
         self.set_inner(key, value, ttl_secs, tags)

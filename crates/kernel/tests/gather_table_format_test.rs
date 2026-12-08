@@ -96,6 +96,7 @@ async fn ensure_queries(app: &TestApp, declared_id: &str, star_id: &str) -> Stri
         .expect("create the probe conference");
 
     let only_this_item = || QueryFilter {
+        table_alias: None,
         field: "title".to_string(),
         operator: FilterOperator::Equals,
         value: FilterValue::String(title.clone()),

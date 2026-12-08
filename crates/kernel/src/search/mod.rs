@@ -86,16 +86,22 @@ impl SearchSwitches {
     }
 }
 
-/// Whether a field type carries text that search indexes: `Text` (string) and
-/// `TextLong` (long text, with or without a summary). Files, references,
-/// numbers, dates, booleans and structured fields do not.
+/// Whether a field type carries text that search indexes: `Text` (string),
+/// `TextLong` (long text, with or without a summary), `Link` (its `title`,
+/// never its `uri`) and `List` (the label of its stored key, not the key
+/// itself). Files, references, numbers, dates, booleans, Telephone and
+/// structured fields do not.
 ///
-/// Both backends index every field of these types: the Pagefind export and
-/// the `item_search_vector` SQL function, which reads the same two types out
-/// of `item_type.settings`.
+/// Both backends index the same fields: the Pagefind export
+/// (`cron::pagefind::SearchFieldKind`) and the `item_search_vector` SQL
+/// function, which reads the same field list and kinds out of
+/// `item_type.settings`.
 pub fn is_text_field(field_type: &trovato_sdk::types::FieldType) -> bool {
     use trovato_sdk::types::FieldType;
-    matches!(field_type, FieldType::Text { .. } | FieldType::TextLong)
+    matches!(
+        field_type,
+        FieldType::Text { .. } | FieldType::TextLong | FieldType::Link | FieldType::List
+    )
 }
 
 /// Search result with ranking information.
@@ -111,6 +117,400 @@ pub struct SearchResult {
     pub rank: f32,
     /// Snippet with highlighted matches.
     pub snippet: Option<String>,
+    /// When the item was created, for the `search_result` lens's date.
+    #[serde(default)]
+    pub created: i64,
+}
+
+/// What a search may return to a viewer: the single statement the count query
+/// and the page query are both built from, so they agree by construction and
+/// a total can never count a row the page does not show (B248).
+///
+/// Resolved once per request by
+/// [`crate::content::ItemService::search_visibility`] — never per row, and
+/// never again for a later page of the same query. See that method's docs for
+/// the rule itself; this struct is only its answer.
+#[derive(Debug, Clone)]
+pub struct SearchVisibility {
+    /// An administrator or the background principal: every status, on every
+    /// requested stage, as [`crate::content::ItemService::check_access`]'s own
+    /// first rule grants them.
+    pub admin_bypass: bool,
+    /// The stages a row may be found on: the requested ones that exist,
+    /// less any Internal one for the anonymous visitor; see
+    /// [`crate::content::ItemService::search_visibility`].
+    pub stage_ids: Vec<Uuid>,
+    /// The viewer's id, bound as `$3` in both statements: read by the status
+    /// rule's own unpublished shape, and by a site rule that grants the
+    /// viewer their own items. `None` when neither reads it, including for
+    /// an anonymous visitor.
+    pub own_unpublished_author: Option<Uuid>,
+    /// Group rules (B298b): the predicate the item check's group step
+    /// answers with, for this viewer, inside both statements. `None` when
+    /// the site has no group types or the viewer bypasses them: the
+    /// statements are then exactly what they were before groups.
+    pub group: Option<crate::group::GroupPredicate>,
+    /// The site rule (B401): [`crate::access::sql::site_rule_sql`] for this
+    /// viewer over the requested stages, what the item check answers for an
+    /// ungoverned row no plugin has an opinion on. When set it replaces the
+    /// status rule above, so search admits what the check allows: an
+    /// Internal stage's items to the signed in viewers the check shows them
+    /// to, unpublished items to a holder of a grant for them, and nothing
+    /// published to a viewer without `access content`. `None` keeps the
+    /// status rule, for a caller that decided its own narrower rule
+    /// ([`Self::public`]).
+    pub site_rule: Option<crate::access::sql::SiteRule>,
+    /// The plugins' part of the rule, when a plugin answers
+    /// `tap_item_access`: the rows a plugin may decide, and who asks the
+    /// plugins about them. `None` when no plugin answers.
+    pub plugins: Option<PluginCheck>,
+}
+
+/// The rows of a search a plugin's `tap_item_access` may decide, and how to
+/// ask (B401). A plugin's answer cannot be written in SQL, so search finds
+/// the matching rows in its region (ungoverned, on a stage the viewer
+/// may read, not opened by the published fast path), asks the plugins about
+/// each through its judge, and adds the ones a plugin opens to both
+/// statements and takes out the ones a plugin shuts. Its results and its
+/// total are then the item check's answer on plugin decided rows too.
+#[derive(Clone)]
+pub struct PluginCheck {
+    /// A SQL expression over the `item` row, the query builder's escaped
+    /// output: the rows a plugin may decide.
+    pub(crate) region: String,
+    /// The declared item fields plugins read (B411), as an expression over
+    /// the `item` row ([`crate::access::sql::declared_fields_sql`]): the
+    /// region query selects it as the rows' `fields`. `None` when no plugin
+    /// declared any, and the query reads no field.
+    pub(crate) fields_sql: Option<String>,
+    /// Who asks the plugins.
+    pub(crate) judge: Arc<dyn PluginJudge>,
+}
+
+impl std::fmt::Debug for PluginCheck {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PluginCheck")
+            .field("region", &self.region)
+            .finish_non_exhaustive()
+    }
+}
+
+/// A row a plugin may decide: what a plugin's `tap_item_access` is told
+/// about it.
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct RegionRow {
+    /// The item.
+    pub id: Uuid,
+    /// Its type.
+    #[sqlx(rename = "type")]
+    pub item_type: String,
+    /// Its author.
+    pub author_id: Uuid,
+    /// Its status, 1 when published.
+    pub status: i16,
+    /// Its stage.
+    pub stage_id: Uuid,
+    /// The fields plugins declared they read for its type, with their
+    /// stored values (B411); JSON null when none are declared for it.
+    #[sqlx(default)]
+    pub fields: serde_json::Value,
+}
+
+/// Where the plugins change the answer for rows of the region: the rows the
+/// item check allows only because a plugin granted them, and the rows it
+/// refuses only because a plugin denied them.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PluginCorrection {
+    /// Allowed by a plugin's Grant, refused by the site rule.
+    pub granted: Vec<Uuid>,
+    /// Refused by a plugin's Deny, allowed by the site rule.
+    pub denied: Vec<Uuid>,
+}
+
+impl PluginCorrection {
+    /// Whether no plugin changed any answer.
+    pub fn is_empty(&self) -> bool {
+        self.granted.is_empty() && self.denied.is_empty()
+    }
+}
+
+/// Asks the plugins about the rows of a search's plugin region.
+#[async_trait::async_trait]
+pub trait PluginJudge: Send + Sync {
+    /// Where the plugins change the item check's answer for `rows`.
+    async fn judge(&self, rows: Vec<RegionRow>) -> PluginCorrection;
+}
+
+/// How many rows of a search's plugin region are asked about, at most. A
+/// search matching more leaves its plugin decided rows to the per page
+/// check, which logs it.
+pub const PLUGIN_REGION_LIMIT: i64 = 1_000;
+
+impl SearchVisibility {
+    /// The `WHERE` clause both search statements share. `$1` is the query
+    /// text, `$2` the stage list and `$3` the viewer's id for their own
+    /// items (bound in every shape, read only by the ones that need it).
+    /// Fixed strings where it can, so Postgres plans each shape on its own
+    /// instead of one plan with an `OR` that never prunes.
+    fn predicate(&self) -> String {
+        // A site rule that says "published" and nothing else is the status
+        // rule below, which keeps its fixed statement and its plan.
+        if !self.admin_bypass
+            && let Some(rule) = self.site_rule.as_ref().filter(|r| !r.is_published_only())
+        {
+            // A governed row is decided by the group rule alone and an
+            // ungoverned one by the site rule alone, as the item check
+            // decides them.
+            let rule = match &self.group {
+                Some(group) => group.deciding_governed_rows(rule.as_sql()),
+                None => format!("({})", rule.as_sql()),
+            };
+            return format!(
+                "search_vector @@ to_tsquery('english', $1) \
+                 AND {rule} AND stage_id = ANY($2)"
+            );
+        }
+        let site = self.site_predicate();
+        let Some(group) = &self.group else {
+            return site.to_string();
+        };
+        // A governed row is decided by the group rule alone, as the item
+        // check decides it, so a group that grants this viewer an
+        // unpublished item is not hidden by the status rule; an ungoverned
+        // row by the status rule alone.
+        let status = if self.own_unpublished_author.is_some() {
+            "status = 1 OR author_id = $3"
+        } else {
+            "status = 1"
+        };
+        format!(
+            "search_vector @@ to_tsquery('english', $1) \
+             AND {} AND stage_id = ANY($2)",
+            group.with_site_rule(status)
+        )
+    }
+
+    /// The item check's answer for this viewer as one SQL expression over
+    /// the `item` row, without the search text, the stage list or the
+    /// plugins: `TRUE` for the bypass, else the site rule for an ungoverned
+    /// row and the group predicate for a governed one, as
+    /// [`Self::predicate`] decides them. For a listing of something items
+    /// vouch for (the media library, B437) rather than of the items
+    /// themselves. The site rule's author placeholder is whatever the
+    /// caller asked [`crate::content::ItemService`] to build it with.
+    pub(crate) fn item_rule_sql(&self) -> String {
+        if self.admin_bypass {
+            return "TRUE".to_string();
+        }
+        let site = self
+            .site_rule
+            .as_ref()
+            .map_or(crate::access::sql::PUBLISHED_ONLY, |r| r.as_sql());
+        match &self.group {
+            Some(group) => group.deciding_governed_rows(site),
+            None => format!("({site})"),
+        }
+    }
+
+    /// [`Self::item_rule_sql`] with the plugins' answers taken in, for a
+    /// listing of things items vouch for (the media library, B437). The
+    /// plugins are asked about the rows of their region that `candidates`
+    /// (a SQL condition over the `item` row) selects on [`Self::stage_ids`],
+    /// once, as [`Self::plugin_correction`] asks for a search: a row a plugin
+    /// denies is taken out and one a plugin grants is added, so the rule is
+    /// the item check's answer on plugin decided rows too. When more rows
+    /// than [`PLUGIN_REGION_LIMIT`] match, or they cannot be read, the whole
+    /// region is left out: the listing fails closed.
+    pub(crate) async fn item_rule_with_plugins(&self, pool: &PgPool, candidates: &str) -> String {
+        let rule = self.item_rule_sql();
+        let Some(plugins) = self.plugins.as_ref().filter(|_| !self.admin_bypass) else {
+            return rule;
+        };
+        // A governed row is decided by group rules before any plugin.
+        let ungoverned = self
+            .group
+            .as_ref()
+            .map(|g| format!(" AND NOT ({})", g.governed_sql()))
+            .unwrap_or_default();
+        let rows: std::result::Result<Vec<RegionRow>, sqlx::Error> = sqlx::query_as(
+            // Built from the region, the group predicate and the caller's
+            // condition, whose names and ids the query builder escaped, and
+            // compile-time constants: no raw input.
+            AssertSqlSafe(format!(
+                "SELECT id, type, author_id, status, stage_id{fields} FROM item \
+                 WHERE stage_id = ANY($1){tenant} AND ({region}){ungoverned} AND ({candidates}) \
+                 LIMIT $2",
+                // The declared keys of the declared types alone, as search
+                // reads them (B411).
+                fields = plugins
+                    .fields_sql
+                    .as_deref()
+                    .map(|f| format!(", COALESCE({f}, 'null'::jsonb) AS fields"))
+                    .unwrap_or_default(),
+                region = plugins.region,
+                tenant = crate::tenant_scope::sql_filter("tenant_id"),
+            )),
+        )
+        .bind(&self.stage_ids)
+        .bind(PLUGIN_REGION_LIMIT + 1)
+        .fetch_all(pool)
+        .await;
+        let shut_region = || format!("(({rule}) AND NOT (({}){ungoverned}))", plugins.region);
+        let rows = match rows {
+            Ok(rows) if rows.len() as i64 <= PLUGIN_REGION_LIMIT => rows,
+            Ok(_) => {
+                tracing::warn!(
+                    limit = PLUGIN_REGION_LIMIT,
+                    "a listing matched more rows a plugin may decide than are asked about; \
+                     it leaves them out"
+                );
+                return shut_region();
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "the rows plugins decide could not be read; \
+                     the listing leaves them out");
+                return shut_region();
+            }
+        };
+        if rows.is_empty() {
+            return rule;
+        }
+        let correction = plugins.judge.judge(rows).await;
+        let mut rule = format!("({rule})");
+        if !correction.denied.is_empty() {
+            rule = format!(
+                "({rule} AND item.id NOT IN {})",
+                crate::access::sql::id_list(&correction.denied)
+            );
+        }
+        if !correction.granted.is_empty() {
+            rule = format!(
+                "({rule} OR item.id IN {})",
+                crate::access::sql::id_list(&correction.granted)
+            );
+        }
+        rule
+    }
+
+    /// [`Self::predicate`] with the plugins' answers on the rows they
+    /// decide: the rows a plugin denied, bound at `$denied`, taken out, and
+    /// the rows a plugin granted, bound at `$granted`, added. Unchanged when
+    /// no plugin changed an answer.
+    ///
+    /// In a `host` mode scope the whole of it is limited to the request's
+    /// blog (hosted tenancy part 6), granted rows included, so neither the
+    /// count nor the page reaches another blog's item. Outside a scope (a
+    /// single site) the statement is unchanged.
+    fn predicate_with(
+        &self,
+        correction: &PluginCorrection,
+        denied: usize,
+        granted: usize,
+    ) -> String {
+        let predicate = self.predicate();
+        let predicate = if correction.is_empty() {
+            predicate
+        } else {
+            format!(
+                "(({predicate}) AND item.id <> ALL(${denied}::uuid[])) \
+                 OR item.id = ANY(${granted}::uuid[])"
+            )
+        };
+        // The blog first, then the rest: group rules only narrow what the
+        // tenant filter admits (hosted tenancy part 7).
+        match crate::tenant_scope::sql_condition("item.tenant_id") {
+            Some(tenant) => format!("{tenant} AND ({predicate})"),
+            None => predicate,
+        }
+    }
+
+    /// The plugins' answers on the rows of this search they may decide
+    /// (`$1` the query text, `$2` the stage list): nothing when no plugin
+    /// answers `tap_item_access`, or when more rows than
+    /// [`PLUGIN_REGION_LIMIT`] match.
+    async fn plugin_correction(&self, pool: &PgPool, ts_query: &str) -> Result<PluginCorrection> {
+        let Some(plugins) = self.plugins.as_ref().filter(|_| !self.admin_bypass) else {
+            return Ok(PluginCorrection::default());
+        };
+        // A governed row is decided by group rules before any plugin.
+        let ungoverned = self
+            .group
+            .as_ref()
+            .map(|g| format!(" AND NOT ({})", g.governed_sql()))
+            .unwrap_or_default();
+        let rows: Vec<RegionRow> = sqlx::query_as(
+            // Built from compile-time constants, the region and the group
+            // predicate, whose names and ids the query builder escaped: no
+            // raw input.
+            AssertSqlSafe(format!(
+                "SELECT id, type, author_id, status, stage_id{fields} FROM item \
+                 WHERE search_vector @@ to_tsquery('english', $1) \
+                 AND stage_id = ANY($2){tenant} AND ({region}){ungoverned} \
+                 LIMIT $3",
+                // The statement without fields is the one search ran
+                // before B411, so a site no plugin declares fields on runs
+                // it unchanged. With them it reads the declared keys of the
+                // declared types alone, never a whole field document.
+                fields = plugins
+                    .fields_sql
+                    .as_deref()
+                    .map(|f| format!(", COALESCE({f}, 'null'::jsonb) AS fields"))
+                    .unwrap_or_default(),
+                region = plugins.region,
+                tenant = crate::tenant_scope::sql_filter("tenant_id"),
+            )),
+        )
+        .bind(ts_query)
+        .bind(&self.stage_ids)
+        .bind(PLUGIN_REGION_LIMIT + 1)
+        .fetch_all(pool)
+        .await
+        .context("failed to find the rows plugins decide")?;
+        if rows.len() as i64 > PLUGIN_REGION_LIMIT {
+            tracing::warn!(
+                limit = PLUGIN_REGION_LIMIT,
+                "search matched more rows a plugin may decide than are asked about; \
+                 the per page check decides them"
+            );
+            return Ok(PluginCorrection::default());
+        }
+        if rows.is_empty() {
+            return Ok(PluginCorrection::default());
+        }
+        Ok(plugins.judge.judge(rows).await)
+    }
+
+    /// The statement's `WHERE` without group rules: one of three fixed
+    /// strings, unchanged since B248.
+    fn site_predicate(&self) -> &'static str {
+        if self.admin_bypass {
+            "search_vector @@ to_tsquery('english', $1) \
+             AND stage_id = ANY($2)"
+        } else if self.own_unpublished_author.is_some() {
+            "search_vector @@ to_tsquery('english', $1) \
+             AND (status = 1 OR author_id = $3) AND stage_id = ANY($2)"
+        } else {
+            "search_vector @@ to_tsquery('english', $1) \
+             AND status = 1 AND stage_id = ANY($2)"
+        }
+    }
+
+    /// Published content on exactly `stage_ids`, with no admin bypass and no
+    /// own-unpublished inclusion: the shape
+    /// [`crate::content::ItemService::search_visibility`] resolves for an
+    /// anonymous visitor. For a caller that has already decided the stage
+    /// list itself — a test, or a retrieval path with its own narrower rule —
+    /// rather than a visitor's request.
+    pub fn public(stage_ids: impl Into<Vec<Uuid>>) -> Self {
+        Self {
+            admin_bypass: false,
+            stage_ids: stage_ids.into(),
+            own_unpublished_author: None,
+            group: None,
+            site_rule: None,
+            plugins: None,
+        }
+    }
 }
 
 /// Collection of search results with pagination.
@@ -131,6 +531,211 @@ pub struct SearchResults {
     /// the results page says why rather than only "no results".
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub no_terms: bool,
+}
+
+/// One lexeme, or a phrase of them: what a search word or a `"quoted
+/// phrase"` builds into before it is rendered as `to_tsquery` syntax.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Term {
+    /// A bare word: matches as a prefix.
+    Word(String),
+    /// Words from inside a `"quoted phrase"`, in order: matches only as that
+    /// exact phrase, never as a prefix.
+    Phrase(Vec<String>),
+}
+
+/// A word or phrase, with whether a leading `-` excluded it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Unit {
+    negate: bool,
+    term: Term,
+}
+
+/// One piece of the query as `websearch_to_tsquery` would read it: a word or
+/// phrase (possibly negated), or the `or` keyword joining the group before it
+/// to the one after.
+enum Token {
+    Unit(Unit),
+    Or,
+}
+
+/// Split cleaned query text into the units `websearch_to_tsquery` understands:
+/// bare words, `"quoted phrases"`, the `or` keyword, and one or more leading
+/// `-` that exclude the word or phrase they are attached to (with or without
+/// a space: `-word` and `- word` both exclude `word`). Each leading `-`
+/// toggles the negation rather than adding another one, as
+/// `websearch_to_tsquery` reads them: `--word` cancels back out to a plain
+/// match, `---word` excludes it again. A unit built of punctuation alone
+/// (`&`, a lone `-`, `""`) holds no letter or digit and is dropped here,
+/// before it ever reaches SQL.
+fn tokenize_query(text: &str) -> Vec<Token> {
+    let chars: Vec<char> = text.chars().collect();
+    let len = chars.len();
+    let mut tokens = Vec::new();
+    let mut i = 0;
+
+    while i < len {
+        while i < len && chars[i].is_whitespace() {
+            i += 1;
+        }
+        if i >= len {
+            break;
+        }
+
+        // Each leading `-` toggles the negation, as `websearch_to_tsquery`
+        // reads it: `--word` (or `- -word`) cancels back out to a plain
+        // match, it does not double-exclude. Only the dashes consumed here,
+        // before the word starts, count; a dash inside the word (`e-mail`)
+        // is part of the word, not another negation.
+        let mut negate = false;
+        let mut saw_dash = false;
+        while i < len && chars[i] == '-' {
+            negate = !negate;
+            saw_dash = true;
+            i += 1;
+            while i < len && chars[i].is_whitespace() {
+                i += 1;
+            }
+        }
+        if saw_dash && i >= len {
+            break;
+        }
+
+        if chars[i] == '"' {
+            i += 1;
+            let start = i;
+            while i < len && chars[i] != '"' {
+                i += 1;
+            }
+            let inner: String = chars[start..i].iter().collect();
+            if i < len {
+                i += 1; // the closing quote; an unterminated phrase runs to the end
+            }
+            let words: Vec<String> = inner
+                .split_whitespace()
+                .filter(|w| w.chars().any(char::is_alphanumeric))
+                .map(str::to_string)
+                .collect();
+            if !words.is_empty() {
+                tokens.push(Token::Unit(Unit {
+                    negate,
+                    term: Term::Phrase(words),
+                }));
+            }
+            continue;
+        }
+
+        let start = i;
+        while i < len && !chars[i].is_whitespace() && chars[i] != '"' {
+            i += 1;
+        }
+        let word: String = chars[start..i].iter().collect();
+        if !negate && word.eq_ignore_ascii_case("or") {
+            tokens.push(Token::Or);
+        } else if word.chars().any(char::is_alphanumeric) {
+            tokens.push(Token::Unit(Unit {
+                negate,
+                term: Term::Word(word),
+            }));
+        }
+    }
+
+    tokens
+}
+
+/// Quote a lexeme as a `to_tsquery` string literal: wrapped in single quotes,
+/// with every single quote and backslash in it doubled, so the text inside
+/// is never read as tsquery syntax, whatever punctuation, markup or quoting
+/// the visitor typed. `to_tsquery` still runs the quoted text through the
+/// `english` configuration's own tokenizer and dictionary (the same
+/// stemming and stop word handling `websearch_to_tsquery` uses), so
+/// `'foo''s'` normalizes to `foo` exactly as it would unquoted.
+fn quote_lexeme(word: &str) -> String {
+    let escaped = word.replace('\\', "\\\\").replace('\'', "''");
+    format!("'{escaped}'")
+}
+
+/// Render one unit as `to_tsquery` syntax: a bare word quoted with `:*`
+/// appended for a prefix match, or a phrase's words quoted and joined with
+/// `<->` for an exact match with no prefix, each negated with `!` if a
+/// leading `-` excluded it (a negated multi-word phrase is parenthesized:
+/// `!` binds tighter than `<->`, so `!'a' <-> 'b'` would only negate `a`).
+fn render_unit(unit: &Unit) -> String {
+    match &unit.term {
+        Term::Word(word) => {
+            let lexeme = format!("{}:*", quote_lexeme(word));
+            if unit.negate {
+                format!("!{lexeme}")
+            } else {
+                lexeme
+            }
+        }
+        Term::Phrase(words) => {
+            let phrase = words
+                .iter()
+                .map(|w| quote_lexeme(w))
+                .collect::<Vec<_>>()
+                .join(" <-> ");
+            if unit.negate {
+                if words.len() > 1 {
+                    format!("!({phrase})")
+                } else {
+                    format!("!{phrase}")
+                }
+            } else {
+                phrase
+            }
+        }
+    }
+}
+
+/// Turn cleaned query text (HTML already stripped, entities already decoded)
+/// into a `to_tsquery` argument that matches a typed word as a prefix.
+///
+/// `websearch_to_tsquery` (B160) reads a visitor's query as Drupal's search
+/// syntax without ever failing to parse, but it has no prefix operator, so
+/// `kernel` stopped finding `kerneltrap`. This builds the same syntax by
+/// hand instead: [`tokenize_query`] splits the text into words, phrases,
+/// `or` and `-exclusions`; [`render_unit`] renders each as `to_tsquery`
+/// syntax with every lexeme [`quote_lexeme`]-quoted, so no character the
+/// visitor typed is ever read as tsquery syntax, only as the text inside a
+/// quoted literal. A bare word gets `:*` appended for the prefix match; a
+/// quoted phrase does not, so it still matches only as that phrase.
+///
+/// Units are ANDed together within a group, groups split on `or` are ORed:
+/// `a b or c` builds `a & b | c`, which `&` binding tighter than `|` reads as
+/// `(a & b) | c`, the grouping `websearch_to_tsquery` gives it. An empty
+/// group (consecutive `or`, one at the start or end) is dropped; an input
+/// with no unit at all (only punctuation, or empty) builds the empty string,
+/// which `to_tsquery('english', '')` accepts as the query with no terms,
+/// same as today.
+fn build_prefix_tsquery(text: &str) -> String {
+    let tokens = tokenize_query(text);
+
+    let mut groups: Vec<Vec<Unit>> = vec![Vec::new()];
+    for token in tokens {
+        match token {
+            Token::Or => groups.push(Vec::new()),
+            Token::Unit(unit) => {
+                if let Some(group) = groups.last_mut() {
+                    group.push(unit);
+                }
+            }
+        }
+    }
+
+    groups
+        .into_iter()
+        .filter(|units| !units.is_empty())
+        .map(|units| {
+            units
+                .iter()
+                .map(render_unit)
+                .collect::<Vec<_>>()
+                .join(" & ")
+        })
+        .collect::<Vec<_>>()
+        .join(" | ")
 }
 
 /// Search service for full-text content search.
@@ -174,14 +779,13 @@ impl SearchService {
     pub async fn search(
         &self,
         query: &str,
-        stage_ids: &[Uuid],
-        user_id: Option<Uuid>,
+        visibility: &SearchVisibility,
         limit: i64,
         offset: i64,
     ) -> Result<SearchResults> {
         let settings = self.settings().await;
         let results = self
-            .search_with(&settings, query, stage_ids, user_id, limit, offset)
+            .search_with(&settings, query, visibility, limit, offset)
             .await?;
         if offset == 0 {
             self.analytics
@@ -195,13 +799,12 @@ impl SearchService {
     pub async fn search_unrecorded(
         &self,
         query: &str,
-        stage_ids: &[Uuid],
-        user_id: Option<Uuid>,
+        visibility: &SearchVisibility,
         limit: i64,
         offset: i64,
     ) -> Result<SearchResults> {
         let settings = self.settings().await;
-        self.search_with(&settings, query, stage_ids, user_id, limit, offset)
+        self.search_with(&settings, query, visibility, limit, offset)
             .await
     }
 
@@ -212,15 +815,16 @@ impl SearchService {
     /// (1.0 for a type not listed). The boosts are bound as two parallel arrays
     /// and joined in the same query, never one query per type.
     ///
-    /// Results are filtered to only include items whose `stage_id` is in
-    /// `stage_ids`. If `user_id` is provided, also includes the user's
-    /// draft items (still stage-filtered).
+    /// `visibility` is the one statement of what the viewer may be shown
+    /// (B248, [`crate::content::ItemService::search_visibility`]): the count
+    /// query and the ranked page query below are built from the same
+    /// predicate, so they agree by construction and `total` can never count a
+    /// row the page does not show.
     async fn search_with(
         &self,
         settings: &SearchSettings,
         query: &str,
-        stage_ids: &[Uuid],
-        user_id: Option<Uuid>,
+        visibility: &SearchVisibility,
         limit: i64,
         offset: i64,
     ) -> Result<SearchResults> {
@@ -236,147 +840,119 @@ impl SearchService {
             });
         }
 
-        // The visitor's words go to Postgres as they were typed, parsed by
-        // `websearch_to_tsquery`: every word must match, "a quoted phrase"
-        // matches as a phrase, `or` between words matches either and a leading
-        // `-` excludes a word, which is the syntax Drupal's search taught
-        // visitors. It never fails to parse: `&`, `<b>`, quotes and
-        // apostrophes are read as punctuation, where the hand-built
-        // `to_tsquery` text this replaced (each word with `:*` appended) was
-        // tsquery syntax, so `noank & mystic` answered 500 (B160).
+        // The visitor's words are parsed the way `websearch_to_tsquery` reads
+        // them: every word must match, "a quoted phrase" matches as a phrase,
+        // `or` between words matches either and a leading `-` excludes a
+        // word, which is the syntax Drupal's search taught visitors. Parsing
+        // never fails: `&`, `<b>`, quotes and apostrophes read as punctuation,
+        // where the hand-built `to_tsquery` text this replaced before B160
+        // (each word with `:*` appended, pasted straight into tsquery syntax)
+        // answered 500 on `noank & mystic`.
         //
         // Markup in the query is read as the indexed text is: the document
-        // parser skips a tag, but `websearch_to_tsquery` would read `<b>` as
-        // the word `b` and require it next to the one after, so the query's
-        // text is taken first, with the extractor the snippet uses.
+        // parser skips a tag, but reading the query as `websearch_to_tsquery`
+        // syntax would read `<b>` as the word `b` and require it next to the
+        // one after, so the query's text is taken first, with the extractor
+        // the snippet uses.
+        //
+        // [`build_prefix_tsquery`] then turns that text into `to_tsquery`
+        // syntax itself, every lexeme quoted as a tsquery literal rather than
+        // parsed as syntax, with `:*` appended to a bare word: the one piece
+        // `websearch_to_tsquery` cannot do, a typed word matching as a prefix
+        // (`kernel` finds `kerneltrap`), which is what Drupal's search did
+        // before this file used `websearch_to_tsquery` at all (B307).
         let query_text = crate::content::page_meta::text_of(query_clean);
-        let ts_query = query_text.as_str();
+        let built_query = build_prefix_tsquery(&query_text);
+        let ts_query = built_query.as_str();
 
         debug!(query = %query_clean, ts_query = %ts_query, "executing search");
 
         let (boost_types, boost_values) = settings.type_boost_arrays();
+        let stage_ids = visibility.stage_ids.as_slice();
+        // One predicate for both statements below, chosen once from the
+        // viewer's `SearchVisibility`: the count and the page cannot disagree
+        // about which rows match, because they are the same `WHERE`.
+        // The plugins' answers on the rows they may decide go into both
+        // statements alike, so the total still counts exactly the rows the
+        // pages show.
+        let correction = visibility.plugin_correction(&self.pool, ts_query).await?;
+        let corrected = !correction.is_empty();
+        let predicate = visibility.predicate_with(&correction, 4, 5);
+        let predicate = predicate.as_str();
 
-        // Get total count
-        let (total, terms): (i64, i32) = if let Some(uid) = user_id {
-            sqlx::query_as(
+        let mut count = sqlx::query_as(
+            // Built from compile-time constants and the group predicate,
+            // whose names and ids the query builder escaped: no raw input.
+            AssertSqlSafe(format!(
                 r#"
-                SELECT COUNT(*), numnode(websearch_to_tsquery('english', $1))
+                SELECT COUNT(*), numnode(to_tsquery('english', $1))
                 FROM item
-                WHERE search_vector @@ websearch_to_tsquery('english', $1)
-                  AND (status = 1 OR author_id = $2)
-                  AND stage_id = ANY($3)
-                "#,
-            )
-            .bind(ts_query)
-            .bind(uid)
-            .bind(stage_ids)
+                WHERE {predicate}
+                "#
+            )),
+        )
+        .bind(ts_query)
+        .bind(stage_ids)
+        .bind(visibility.own_unpublished_author);
+        if corrected {
+            count = count.bind(&correction.denied).bind(&correction.granted);
+        }
+        let (total, terms): (i64, i32) = count
             .fetch_one(&self.pool)
             .await
-            .context("failed to count search results")?
-        } else {
-            sqlx::query_as(
-                r#"
-                SELECT COUNT(*), numnode(websearch_to_tsquery('english', $1))
-                FROM item
-                WHERE search_vector @@ websearch_to_tsquery('english', $1)
-                  AND status = 1
-                  AND stage_id = ANY($2)
-                "#,
-            )
-            .bind(ts_query)
-            .bind(stage_ids)
-            .fetch_one(&self.pool)
-            .await
-            .context("failed to count search results")?
-        };
+            .context("failed to count search results")?;
+        let predicate = visibility.predicate_with(&correction, 8, 9);
+        let predicate = predicate.as_str();
 
-        // Get ranked results. The snippet is `ts_headline` over the title and
-        // body with tags stripped, highlighted with fixed markers that
-        // [`snippet::render`] escapes and turns into `<mark>` (B123).
-        let results = if let Some(uid) = user_id {
-            sqlx::query_as::<_, SearchResultRow>(
-                // Built from compile-time constants only: no input in the text.
-                AssertSqlSafe(format!(
-                    r#"
+        // The ranked page, over the same predicate. The snippet is
+        // `ts_headline` over the title and body with tags stripped,
+        // highlighted with fixed markers that [`snippet::render`] escapes and
+        // turns into `<mark>` (B123).
+        let mut page = sqlx::query_as::<_, SearchResultRow>(
+            // Built from compile-time constants and the group predicate,
+            // whose names and ids the query builder escaped: no raw input.
+            AssertSqlSafe(format!(
+                r#"
                 SELECT
                     id,
                     type,
                     title,
-                    ts_rank(search_vector, websearch_to_tsquery('english', $1))
+                    ts_rank(search_vector, to_tsquery('english', $1))
                         * COALESCE(boost.factor, 1.0::real) AS rank,
                     ts_headline(
                         'english',
                         -- B123: tags stripped from the source before
                         -- highlighting; see crate::search::snippet.
                         {source},
-                        websearch_to_tsquery('english', $1),
+                        to_tsquery('english', $1),
                         '{options}'
-                    ) as snippet
+                    ) as snippet,
+                    created
                 FROM item
                 LEFT JOIN unnest($6::text[], $7::real[]) AS boost(item_type, factor)
                     ON boost.item_type = item.type
-                WHERE search_vector @@ websearch_to_tsquery('english', $1)
-                  AND (status = 1 OR author_id = $2)
-                  AND stage_id = ANY($3)
+                WHERE {predicate}
                 ORDER BY rank DESC, created DESC
                 LIMIT $4 OFFSET $5
                 "#,
-                    source = snippet::SOURCE_SQL,
-                    options = snippet::HEADLINE_OPTIONS,
-                )),
-            )
-            .bind(ts_query)
-            .bind(uid)
-            .bind(stage_ids)
-            .bind(limit)
-            .bind(offset)
-            .bind(&boost_types)
-            .bind(&boost_values)
+                source = snippet::SOURCE_SQL,
+                options = snippet::HEADLINE_OPTIONS,
+            )),
+        )
+        .bind(ts_query)
+        .bind(stage_ids)
+        .bind(visibility.own_unpublished_author)
+        .bind(limit)
+        .bind(offset)
+        .bind(&boost_types)
+        .bind(&boost_values);
+        if corrected {
+            page = page.bind(&correction.denied).bind(&correction.granted);
+        }
+        let results = page
             .fetch_all(&self.pool)
             .await
-            .context("failed to execute search query")?
-        } else {
-            sqlx::query_as::<_, SearchResultRow>(
-                // Built from compile-time constants only: no input in the text.
-                AssertSqlSafe(format!(
-                    r#"
-                SELECT
-                    id,
-                    type,
-                    title,
-                    ts_rank(search_vector, websearch_to_tsquery('english', $1))
-                        * COALESCE(boost.factor, 1.0::real) AS rank,
-                    ts_headline(
-                        'english',
-                        -- B123: tags stripped from the source before
-                        -- highlighting; see crate::search::snippet.
-                        {source},
-                        websearch_to_tsquery('english', $1),
-                        '{options}'
-                    ) as snippet
-                FROM item
-                LEFT JOIN unnest($5::text[], $6::real[]) AS boost(item_type, factor)
-                    ON boost.item_type = item.type
-                WHERE search_vector @@ websearch_to_tsquery('english', $1)
-                  AND status = 1
-                  AND stage_id = ANY($2)
-                ORDER BY rank DESC, created DESC
-                LIMIT $3 OFFSET $4
-                "#,
-                    source = snippet::SOURCE_SQL,
-                    options = snippet::HEADLINE_OPTIONS,
-                )),
-            )
-            .bind(ts_query)
-            .bind(stage_ids)
-            .bind(limit)
-            .bind(offset)
-            .bind(&boost_types)
-            .bind(&boost_values)
-            .fetch_all(&self.pool)
-            .await
-            .context("failed to execute search query")?
-        };
+            .context("failed to execute search query")?;
 
         debug!(
             query = %query_clean,
@@ -522,6 +1098,7 @@ struct SearchResultRow {
     title: String,
     rank: f32,
     snippet: Option<String>,
+    created: i64,
 }
 
 impl From<SearchResultRow> for SearchResult {
@@ -533,6 +1110,7 @@ impl From<SearchResultRow> for SearchResult {
             rank: row.rank,
             // The one place a snippet is built: see [`snippet`].
             snippet: row.snippet.as_deref().map(snippet::render),
+            created: row.created,
         }
     }
 }
@@ -571,6 +1149,79 @@ impl std::fmt::Debug for SearchService {
 mod tests {
     use super::*;
 
+    /// Without group rules the three statements are exactly the B248 ones
+    /// (B298b): a site with no group types, or a viewer who bypasses them,
+    /// runs the SQL it ran before groups.
+    #[test]
+    fn without_group_rules_the_search_predicate_is_unchanged() {
+        let mut v = SearchVisibility::public(vec![Uuid::nil()]);
+        assert_eq!(
+            v.predicate(),
+            "search_vector @@ to_tsquery('english', $1) \
+             AND status = 1 AND stage_id = ANY($2)"
+        );
+        v.own_unpublished_author = Some(Uuid::nil());
+        assert_eq!(
+            v.predicate(),
+            "search_vector @@ to_tsquery('english', $1) \
+             AND (status = 1 OR author_id = $3) AND stage_id = ANY($2)"
+        );
+        v.admin_bypass = true;
+        assert_eq!(
+            v.predicate(),
+            "search_vector @@ to_tsquery('english', $1) \
+             AND stage_id = ANY($2)"
+        );
+    }
+
+    /// In a blog's scope (hosted tenancy part 6) the whole predicate, the
+    /// rows a plugin granted included, is limited to the blog; outside one it
+    /// is exactly the predicate.
+    #[tokio::test]
+    async fn in_a_blog_scope_the_whole_predicate_is_limited_to_the_blog() {
+        let v = SearchVisibility::public(vec![Uuid::nil()]);
+        let correction = PluginCorrection {
+            granted: vec![Uuid::nil()],
+            denied: vec![],
+        };
+        assert_eq!(
+            v.predicate_with(&PluginCorrection::default(), 4, 5),
+            v.predicate()
+        );
+        let tenant = Uuid::now_v7();
+        let scope = crate::tenant_scope::Scope {
+            tenant,
+            network_host: false,
+        };
+        let (plain, corrected) = crate::tenant_scope::scope(scope, async {
+            (
+                v.predicate_with(&PluginCorrection::default(), 4, 5),
+                v.predicate_with(&correction, 4, 5),
+            )
+        })
+        .await;
+        let filter = format!("item.tenant_id = '{tenant}'::uuid AND ");
+        assert_eq!(plain, format!("{filter}({})", v.predicate()));
+        assert!(
+            corrected.starts_with(&format!("{filter}(((")) && corrected.ends_with("::uuid[]))"),
+            "{corrected}"
+        );
+    }
+
+    /// With group rules the group predicate is inside the statement, and a
+    /// predicate that cannot admit an unpublished row is simply added to
+    /// the status rule.
+    #[test]
+    fn group_rules_are_inside_the_search_predicate() {
+        let mut v = SearchVisibility::public(vec![Uuid::nil()]);
+        v.group = Some(crate::group::GroupPredicate::nothing());
+        assert_eq!(
+            v.predicate(),
+            "search_vector @@ to_tsquery('english', $1) \
+             AND ((status = 1) AND FALSE) AND stage_id = ANY($2)"
+        );
+    }
+
     #[test]
     fn test_search_results_serde() {
         let results = SearchResults {
@@ -581,6 +1232,7 @@ mod tests {
                 title: "Test Page".to_string(),
                 rank: 0.5,
                 snippet: Some("<mark>Test</mark> content".to_string()),
+                created: 0,
             }],
             total: 1,
             offset: 0,
@@ -604,5 +1256,168 @@ mod tests {
         let json = serde_json::to_string(&config).unwrap();
         assert!(json.contains("body"));
         assert!(json.contains("B"));
+    }
+
+    // build_prefix_tsquery: one unit test per kind of unit it builds.
+
+    #[test]
+    fn a_bare_word_gets_a_prefix_operator() {
+        assert_eq!(build_prefix_tsquery("kernel"), "'kernel':*");
+    }
+
+    #[test]
+    fn two_bare_words_are_anded() {
+        assert_eq!(
+            build_prefix_tsquery("kernel panic"),
+            "'kernel':* & 'panic':*"
+        );
+    }
+
+    #[test]
+    fn a_quoted_phrase_has_no_prefix_operator_and_is_joined_by_followed_by() {
+        assert_eq!(
+            build_prefix_tsquery("\"mystic harbour\""),
+            "'mystic' <-> 'harbour'"
+        );
+    }
+
+    #[test]
+    fn a_single_word_phrase_is_just_the_quoted_word() {
+        assert_eq!(build_prefix_tsquery("\"kernel\""), "'kernel'");
+    }
+
+    #[test]
+    fn an_unterminated_phrase_runs_to_the_end() {
+        assert_eq!(
+            build_prefix_tsquery("\"mystic harbour"),
+            "'mystic' <-> 'harbour'"
+        );
+    }
+
+    #[test]
+    fn empty_quotes_hold_no_phrase() {
+        assert_eq!(build_prefix_tsquery("\"\""), "");
+    }
+
+    #[test]
+    fn a_leading_dash_negates_a_word() {
+        assert_eq!(build_prefix_tsquery("-spam"), "!'spam':*");
+    }
+
+    #[test]
+    fn a_dash_with_a_space_still_negates_the_next_word() {
+        assert_eq!(build_prefix_tsquery("- spam"), "!'spam':*");
+    }
+
+    #[test]
+    fn a_dash_negates_a_quoted_phrase_with_parens() {
+        assert_eq!(
+            build_prefix_tsquery("-\"mystic harbour\""),
+            "!('mystic' <-> 'harbour')"
+        );
+    }
+
+    #[test]
+    fn a_dash_negates_a_one_word_phrase_without_parens() {
+        assert_eq!(build_prefix_tsquery("-\"kernel\""), "!'kernel'");
+    }
+
+    #[test]
+    fn a_lone_dash_excludes_nothing() {
+        assert_eq!(build_prefix_tsquery("-"), "");
+    }
+
+    #[test]
+    fn two_leading_dashes_cancel_back_to_a_plain_match() {
+        // `websearch_to_tsquery('english', 'topic --spam')` reads each `-` as
+        // its own negation: `!!'spam'`, a double negative that cancels back
+        // to matching `spam`, not excluding it. `topic --spam` must still
+        // require `spam`, as it did before B307.
+        assert_eq!(build_prefix_tsquery("topic --spam"), "'topic':* & 'spam':*");
+        assert_eq!(build_prefix_tsquery("- -spam"), "'spam':*");
+    }
+
+    #[test]
+    fn three_leading_dashes_still_exclude() {
+        assert_eq!(build_prefix_tsquery("---spam"), "!'spam':*");
+    }
+
+    #[test]
+    fn or_between_words_builds_ored_groups_that_and_bind_their_own_words() {
+        assert_eq!(
+            build_prefix_tsquery("kernel trap or panic oops"),
+            "'kernel':* & 'trap':* | 'panic':* & 'oops':*"
+        );
+    }
+
+    #[test]
+    fn or_is_case_insensitive() {
+        assert_eq!(build_prefix_tsquery("a OR b"), "'a':* | 'b':*");
+    }
+
+    #[test]
+    fn a_leading_or_trailing_or_has_no_empty_side() {
+        assert_eq!(build_prefix_tsquery("or kernel"), "'kernel':*");
+        assert_eq!(build_prefix_tsquery("kernel or"), "'kernel':*");
+    }
+
+    #[test]
+    fn a_word_that_is_only_punctuation_is_dropped() {
+        assert_eq!(build_prefix_tsquery("&"), "");
+        assert_eq!(
+            build_prefix_tsquery("noank & mystic"),
+            "'noank':* & 'mystic':*"
+        );
+    }
+
+    #[test]
+    fn every_punctuation_character_from_b160_builds_the_text_as_a_quoted_literal() {
+        // Every one of these is read as the text inside a quoted literal, never
+        // as tsquery syntax, so none of it can make `to_tsquery` fail to parse.
+        for (query, built) in [
+            ("noank & mystic", "'noank':* & 'mystic':*"),
+            ("<b>x</b>", "'<b>x</b>':*"),
+            ("\"", ""),
+            ("'", ""),
+            ("kernel:*", "'kernel:*':*"),
+            ("kernel!", "'kernel!':*"),
+            ("(kernel)", "'(kernel)':*"),
+            ("kernel's", "'kernel''s':*"),
+            ("!@#$%^&*()", ""),
+        ] {
+            assert_eq!(build_prefix_tsquery(query), built, "{query:?}");
+        }
+    }
+
+    #[test]
+    fn or_inside_a_quoted_phrase_is_literal_text_not_the_keyword() {
+        assert_eq!(
+            build_prefix_tsquery("\"kernel or panic\""),
+            "'kernel' <-> 'or' <-> 'panic'"
+        );
+    }
+
+    #[test]
+    fn a_unicode_word_is_kept_whole() {
+        assert_eq!(build_prefix_tsquery("café"), "'café':*");
+        assert_eq!(build_prefix_tsquery("北京"), "'北京':*");
+    }
+
+    #[test]
+    fn a_single_quote_in_a_word_is_escaped_not_syntax() {
+        assert_eq!(build_prefix_tsquery("o'brien"), "'o''brien':*");
+    }
+
+    #[test]
+    fn an_empty_query_builds_an_empty_string() {
+        assert_eq!(build_prefix_tsquery(""), "");
+        assert_eq!(build_prefix_tsquery("   "), "");
+    }
+
+    #[test]
+    fn a_very_long_query_does_not_panic() {
+        let long = "kernel ".repeat(super::MAX_QUERY_LENGTH);
+        let built = build_prefix_tsquery(&long);
+        assert!(built.starts_with("'kernel':*"));
     }
 }

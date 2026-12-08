@@ -30,15 +30,16 @@
             </thead>
             <tbody>
                 {% for query in queries %}
+                {% if query.query_id is matching("^[a-z0-9_-]+$") %}{% set key = query.query_id %}{% else %}{% set key = "pos." ~ loop.index %}{% endif %}
                 <tr>
-                    <th scope="row"><a href="/admin/gather/{{ query.query_id }}/edit">{{ query.label }}</a></th>
+                    <th scope="row"><a id="row-{{ key }}" href="/admin/gather/{{ query.query_id }}/edit">{{ query.label }}</a></th>
                     <td><code>{{ query.query_id }}</code></td>
                     <td>{{ query.definition.base_table }}</td>
                     <td>{{ query.plugin }}</td>
                     <td class="operations">
-                        <a href="/admin/gather/{{ query.query_id }}/edit">{{ t(s="Edit {name}", name=query.label) }}</a>
-                        <button type="submit" form="{{ clone_form_id }}" formaction="/admin/gather/{{ query.query_id }}/clone" class="link-button">{{ t(s="Clone {name}", name=query.label) }}</button>
-                        <a class="link-button link-button--danger" href="/admin/gather/{{ query.query_id }}/delete">{{ t(s="Delete {name}", name=query.label) }}</a>
+                        {{ list::row_action(href="/admin/gather/" ~ query.query_id ~ "/edit", text=t(s="Edit", ctx="row action"), id="act-edit-" ~ key, row_id="row-" ~ key) }}
+                        {{ list::row_button(form=clone_form_id, formaction="/admin/gather/" ~ query.query_id ~ "/clone", text=t(s="Clone", ctx="row action"), id="act-clone-" ~ key, row_id="row-" ~ key) }}
+                        {{ list::delete_link(href="/admin/gather/" ~ query.query_id ~ "/delete", text=t(s="Delete", ctx="row action"), id="act-delete-" ~ key, row_id="row-" ~ key) }}
                     </td>
                 </tr>
                 {% endfor %}

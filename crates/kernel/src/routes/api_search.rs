@@ -1,52 +1,84 @@
 //! Scolta AI search endpoints.
 //!
 //! `POST /api/v1/search/expand` — AI query expansion (returns alternative terms).
-//! `POST /api/v1/search/summarize` — AI summary of search results (SSE stream).
-//! `POST /api/v1/search/followup` — Follow-up conversation (SSE stream).
+//! `POST /api/v1/search/summarize`: AI summary of search results (plain JSON).
+//! `POST /api/v1/search/followup`: follow-up conversation (plain JSON).
 //!
-//! All endpoints ask for the `use ai` permission, and require the `trovato_ai`
-//! plugin to be enabled and an AI provider configured for Chat operations.
+//! All endpoints ask for the `use ai` permission. Provider calls use the
+//! configured Chat provider.
 //!
 //! Each one first reads its stage switch from the search settings
 //! ([`SearchSettings`]) and answers 404 when the stage is off, before any cache
 //! or provider work, so switching a stage off stops the spending and not just
 //! the stock page's use of it. The follow-up endpoint also enforces the turn cap
 //! there.
+//!
+//! **The server builds its own prompt from the content.** The browser supplies the
+//! visitor's query and, on follow-up, the conversation so far (earlier assistant
+//! turns cannot be verified, so they are only size bounded). The content of the
+//! search results never comes from it: `summarize` and `followup` take `results: [{ "url": ... }]`,
+//! resolve each URL to an item on the Live stage and check item and field access for the
+//! calling viewer, so a caller gets context built only from what they may see,
+//! not from an item that is unpublished, on a stage they cannot reach, or
+//! carrying a field their role cannot view. Every request is bounded: a 64 KiB
+//! body limit on all three routes, [`crate::search::MAX_QUERY_LENGTH`] on the
+//! query, [`SearchSettings::ai_summary_top_n`] results, each item's text cut to
+//! [`SearchSettings::ai_summary_max_chars`], and the turn cap on follow-up.
+
+use std::collections::{HashMap, hash_map::Entry};
 
 use axum::Json;
 use axum::extract::State;
+use axum::extract::rejection::JsonRejection;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
 use tower_sessions::Session;
+use uuid::Uuid;
 
+use crate::content::ItemService;
+use crate::content::page_meta::{text_of, truncate_on_word};
 use crate::error::AppError;
-use crate::models::SiteConfig;
+use crate::models::{Item, SiteConfig, UrlAlias};
 use crate::search::analytics::Counter;
-use crate::search::{SearchSettings, normalize_query, prompts};
+use crate::search::{MAX_QUERY_LENGTH, SearchSettings, normalize_query, prompts};
 use crate::services::ai_provider::{
     AiCallError, AiCaller, AiOperationType, AiProviderService, ChatRequest, ResolvedProvider,
 };
 use crate::state::AppState;
+use crate::tap::UserContext;
 
 /// Build the Scolta search API router.
 pub fn api() -> super::api::ApiRoutes {
     use super::api::doc;
+    use axum::extract::DefaultBodyLimit;
+    use axum::http::Method;
+    use axum::routing::post;
+
+    /// The three endpoints take a query and a short list of result URLs; this
+    /// is a generous ceiling for that, not a target. Nothing a legitimate
+    /// client sends is anywhere close to it; it exists so a request body is
+    /// never the unbounded thing a prompt is built from.
+    const MAX_BODY_BYTES: usize = 64 * 1024;
+
     super::api::ApiRoutes::new("search")
-        .post(
+        .route(
+            Method::POST,
             "/search/expand",
-            expand_query,
+            post(expand_query).layer(DefaultBodyLimit::max(MAX_BODY_BYTES)),
             doc("AI query expansion — returns alternative search terms"),
         )
-        .post(
+        .route(
+            Method::POST,
             "/search/summarize",
-            summarize,
-            doc("AI summary of search results (SSE stream)").stream(),
+            post(summarize).layer(DefaultBodyLimit::max(MAX_BODY_BYTES)),
+            doc("AI summary of search results, built from the results' own content"),
         )
-        .post(
+        .route(
+            Method::POST,
             "/search/followup",
-            followup,
-            doc("Follow-up conversation about search results (SSE stream)").stream(),
+            post(followup).layer(DefaultBodyLimit::max(MAX_BODY_BYTES)),
+            doc("Follow-up conversation about search results"),
         )
 }
 
@@ -68,42 +100,43 @@ struct ExpandResponse {
 
 /// Request for AI summary.
 ///
-/// Accepts `excerpts` (structured) or `context` (plain text from scolta.js).
+/// No prompt text travels in this body: `results` names the search results the
+/// summary is about, by URL, and the server resolves and reads them itself
+/// ([`build_results_context`]). `deny_unknown_fields` so an old client sending
+/// `context` or `excerpts` (free text the server once trusted) gets a 400
+/// instead of being silently ignored.
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct SummarizeRequest {
     query: String,
     #[serde(default)]
-    excerpts: Vec<Excerpt>,
-    /// Plain text context from scolta.js (alternative to excerpts).
-    #[serde(default)]
-    context: Option<String>,
+    results: Vec<ResultRef>,
 }
 
 /// Request for follow-up conversation.
 ///
-/// scolta.js sends `{ messages: [...] }` with conversation history.
+/// `messages` is the conversation so far, oldest first; `results` is this
+/// turn's search results, by URL, the same as [`SummarizeRequest::results`].
+/// This is the one shape `scolta.js` sends; there is no second accepted shape.
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct FollowupRequest {
-    #[serde(default)]
-    query: Option<String>,
-    #[serde(default)]
-    history: Vec<Message>,
-    #[serde(default)]
-    excerpts: Vec<Excerpt>,
-    /// Conversation messages from scolta.js (alternative to query+history).
-    #[serde(default)]
     messages: Vec<Message>,
+    #[serde(default)]
+    results: Vec<ResultRef>,
 }
 
-/// A search result excerpt for AI context.
+/// One search result, named only by the URL the server resolves it from.
+///
+/// Public so an integration test can build a [`build_results_context`] call
+/// directly, the way it builds the request body for the real endpoint.
 #[derive(Debug, Deserialize)]
-struct Excerpt {
-    title: String,
-    url: String,
-    text: String,
+pub struct ResultRef {
+    pub url: String,
 }
 
-/// A conversation message.
+/// A conversation message. `role` must be `user` or `assistant`
+/// (case-insensitively); anything else is refused rather than forwarded.
 #[derive(Debug, Deserialize)]
 struct Message {
     role: String,
@@ -131,13 +164,16 @@ async fn expand_query(
     if !settings.expand {
         return stage_off("Query expansion");
     }
-    let caller = match ai_caller(&state, &session).await {
-        Ok(caller) => caller,
-        Err(refusal) => return refusal,
+    let (_viewer, caller) = match ai_caller(&state, &session).await {
+        Ok(v) => v,
+        Err(e) => return e.into_response(),
     };
 
     if body.query.trim().is_empty() {
         return AppError::bad_request("Query cannot be empty").into_response();
+    }
+    if let Some(refusal) = query_too_long(&body.query) {
+        return refusal;
     }
 
     // Everything the prompt is built from, so a site rename or a provider change
@@ -151,6 +187,13 @@ async fn expand_query(
 
     let ttl = state.runtime().search_expand_cache_ttl;
     let cache_key = expansion_cache_key(&body.query, &site_name, &site_slogan);
+    // One blog's searches never warm another's cache (hosted tenancy part 6):
+    // a hit would tell a visitor what another blog's visitors searched for.
+    // Unchanged outside a `host` scope.
+    let cache_key = match crate::tenant_scope::tenant() {
+        Some(tenant) => format!("{cache_key}:{tenant}"),
+        None => cache_key,
+    };
 
     if ttl > 0
         && let Some(cached) = state.cache().get(&cache_key).await
@@ -259,34 +302,48 @@ pub fn expansion_cache_key(query: &str, site_name: &str, site_slogan: &str) -> S
     format!("{EXPANSION_CACHE_TAG}:{:x}", hasher.finalize())
 }
 
-/// Summarize search results via AI with SSE streaming.
+/// Summarize search results via AI.
 ///
-/// No CSRF required — read-only search enhancement.
+/// No CSRF required: read-only search enhancement. Takes result URLs, not
+/// text: see the module documentation.
 async fn summarize(
     State(state): State<AppState>,
     session: Session,
-    Json(body): Json<SummarizeRequest>,
+    body: Result<Json<SummarizeRequest>, JsonRejection>,
 ) -> Response {
     let settings = SearchSettings::load(state.db(), state.cache()).await;
     if !settings.summarize {
         return stage_off("The search summary");
     }
-    let caller = match ai_caller(&state, &session).await {
-        Ok(caller) => caller,
+    let (viewer, caller) = match ai_caller(&state, &session).await {
+        Ok(v) => v,
         Err(refusal) => return refusal,
     };
-
-    // Accept either structured excerpts or plain text context from scolta.js
-    let context_text = if let Some(ref ctx) = body.context {
-        ctx.clone()
-    } else if !body.excerpts.is_empty() {
-        build_excerpt_context(&body.excerpts)
-    } else {
-        return AppError::bad_request("Query and excerpts/context required").into_response();
+    let body = match body {
+        Ok(Json(value)) => value,
+        Err(e) => return json_refusal(e),
     };
 
     if body.query.trim().is_empty() {
         return AppError::bad_request("Query cannot be empty").into_response();
+    }
+    if let Some(refusal) = query_too_long(&body.query) {
+        return refusal;
+    }
+
+    let context_text =
+        match build_results_context(state.db(), state.items(), &viewer, &settings, &body.results)
+            .await
+        {
+            Ok(text) => text,
+            Err(e) => return e.into_response(),
+        };
+
+    if context_text.is_empty() {
+        // Nothing the caller named resolved to anything they may see: answer
+        // with an empty summary rather than ask the provider to summarize
+        // nothing.
+        return Json(serde_json::json!({ "summary": "" })).into_response();
     }
 
     let user_prompt = format!(
@@ -297,24 +354,50 @@ async fn summarize(
     json_ai_response(&state, &caller, prompts::SUMMARIZE, &user_prompt).await
 }
 
-/// Handle follow-up conversation via AI with SSE streaming.
+/// Handle follow-up conversation via AI.
 ///
-/// No CSRF required — read-only search enhancement.
+/// No CSRF required: read-only search enhancement. Takes result URLs, not
+/// text, exactly as `summarize` does: see the module documentation.
 async fn followup(
     State(state): State<AppState>,
     session: Session,
-    Json(body): Json<FollowupRequest>,
+    body: Result<Json<FollowupRequest>, JsonRejection>,
 ) -> Response {
     let settings = SearchSettings::load(state.db(), state.cache()).await;
     if !settings.followup {
         return stage_off("Follow-up");
     }
-    let caller = match ai_caller(&state, &session).await {
-        Ok(caller) => caller,
+    let (viewer, caller) = match ai_caller(&state, &session).await {
+        Ok(v) => v,
         Err(refusal) => return refusal,
     };
+    let body = match body {
+        Ok(Json(value)) => value,
+        Err(e) => return json_refusal(e),
+    };
+
+    // A role outside the two the prompt is built from is refused outright,
+    // rather than let through uncounted: that is how an unbounded number of
+    // turns under a role like "human" used to slip past the cap below.
+    if let Some(bad) = body
+        .messages
+        .iter()
+        .find(|m| !is_user_role(&m.role) && !is_assistant_role(&m.role))
+    {
+        return AppError::bad_request(format!(
+            "Message role must be \"user\" or \"assistant\", got \"{}\"",
+            bad.role
+        ))
+        .into_response();
+    }
+
     // The opening question plus `max_followups` follow-ups.
-    if user_turns(&body) > settings.max_followups as usize + 1 {
+    let user_turns = body
+        .messages
+        .iter()
+        .filter(|m| is_user_role(&m.role))
+        .count();
+    if user_turns > settings.max_followups as usize + 1 {
         return AppError::bad_request(format!(
             "A conversation may hold at most {} follow-up questions",
             settings.max_followups
@@ -322,29 +405,32 @@ async fn followup(
         .into_response();
     }
 
-    // Build conversation context from either messages (scolta.js) or query+history
-    let user_prompt = if !body.messages.is_empty() {
-        body.messages
-            .iter()
-            .map(|m| format!("{}: {}", m.role, m.content))
-            .collect::<Vec<_>>()
-            .join("\n\n")
-    } else if let Some(ref query) = body.query {
-        let mut prompt = String::new();
-        for msg in &body.history {
-            prompt.push_str(&format!("{}: {}\n\n", msg.role, msg.content));
-        }
-        prompt.push_str(&format!("User: {query}\n"));
-        if !body.excerpts.is_empty() {
-            let context = build_excerpt_context(&body.excerpts);
-            prompt.push_str(&format!(
-                "\nAdditional search results for this follow-up:\n{context}",
-            ));
-        }
-        prompt
-    } else {
-        return AppError::bad_request("Query or messages required").into_response();
+    // The newest turn must be the visitor's follow-up question: a request
+    // with no question, or one ending on an assistant turn, would spend a
+    // provider call on nothing the length bound could check. The same length
+    // bound `/api/v1/search`, `expand` and `summarize` hold a query to applies
+    // to it.
+    let Some(last) = body.messages.last().filter(|m| is_user_role(&m.role)) else {
+        return AppError::bad_request("A follow-up must end with a question").into_response();
     };
+    if let Some(refusal) = query_too_long(&last.content) {
+        return refusal;
+    }
+
+    let mut user_prompt = conversation_text(&body.messages, &settings);
+
+    let results_context =
+        match build_results_context(state.db(), state.items(), &viewer, &settings, &body.results)
+            .await
+        {
+            Ok(text) => text,
+            Err(e) => return e.into_response(),
+        };
+    if !results_context.is_empty() {
+        user_prompt.push_str(&format!(
+            "\n\nAdditional search results for this follow-up:\n{results_context}",
+        ));
+    }
 
     let response = json_ai_response_with_key(
         &state,
@@ -381,48 +467,232 @@ fn stage_off(stage: &str) -> Response {
     .into_response()
 }
 
-/// User turns in a follow-up request, counted on whichever shape it came in:
-/// `messages` as sent, or `history` plus the new `query`.
-fn user_turns(body: &FollowupRequest) -> usize {
-    let is_user = |m: &&Message| m.role.eq_ignore_ascii_case("user");
-    if body.messages.is_empty() {
-        body.history.iter().filter(is_user).count() + usize::from(body.query.is_some())
-    } else {
-        body.messages.iter().filter(is_user).count()
+/// A malformed request shape gets 400. Preserve the extractor's status for
+/// unsupported media types and bodies over the route limit.
+fn json_refusal(error: JsonRejection) -> Response {
+    match error {
+        JsonRejection::JsonDataError(_) | JsonRejection::JsonSyntaxError(_) => {
+            AppError::bad_request(error.body_text()).into_response()
+        }
+        other => other.into_response(),
     }
 }
 
-/// The visitor's newest message and the assistant answer before it, from
-/// whichever shape the request came in. The search context `scolta.js` appends
-/// to a follow-up is cut off: it is search results, not the visitor's words.
-fn last_exchange(body: &FollowupRequest) -> Option<(&str, &str)> {
-    let (question, earlier): (&str, &[Message]) = if body.messages.is_empty() {
-        (body.query.as_deref()?, &body.history)
-    } else {
-        let (last, earlier) = body.messages.split_last()?;
-        if !last.role.eq_ignore_ascii_case("user") {
-            return None;
-        }
-        (&last.content, earlier)
-    };
-    let previous = earlier
-        .iter()
-        .rev()
-        .find(|m| m.role.eq_ignore_ascii_case("assistant"))?;
-    let question = question
-        .split_once("\n\nAdditional search results for this follow-up:")
-        .map_or(question, |(own, _)| own);
-    Some((question, previous.content.as_str()))
+/// Cut `s` to at most `max_chars` characters (not bytes, so a non-ASCII
+/// visitor gets the whole allowance the setting names), on a word boundary.
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    match s.char_indices().nth(max_chars) {
+        None => s.to_string(),
+        Some((byte_limit, _)) => truncate_on_word(s, byte_limit),
+    }
 }
 
-/// Build excerpt context string from a list of excerpts.
-fn build_excerpt_context(excerpts: &[Excerpt]) -> String {
-    excerpts
+/// The conversation as prompt text. Each message is cut to
+/// `ai_summary_max_chars`, and the messages after the opening one to
+/// `max_followups` messages' worth between them: the opening message is always
+/// kept, and when the rest exceeds what is left, the oldest of them go first.
+/// Assistant turns are client supplied and cannot be verified; this bound is
+/// what stops them growing the prompt.
+fn conversation_text(messages: &[Message], settings: &SearchSettings) -> String {
+    let max_chars = settings.ai_summary_max_chars as usize;
+    let line = |m: &Message, limit: usize| {
+        let role = if is_user_role(&m.role) {
+            "user"
+        } else {
+            "assistant"
+        };
+        format!("{role}: {}", truncate_chars(&m.content, limit))
+    };
+
+    let Some((first, rest)) = messages.split_first() else {
+        return String::new();
+    };
+    let mut remaining = settings.max_followups as usize * max_chars;
+    let mut kept = Vec::new();
+    for m in rest.iter().rev() {
+        if remaining == 0 {
+            break;
+        }
+        let text = line(m, max_chars.min(remaining));
+        remaining = remaining.saturating_sub(text.chars().count());
+        kept.push(text);
+    }
+    kept.push(line(first, max_chars));
+    kept.reverse();
+    kept.join("\n\n")
+}
+
+/// Whether a message role names the visitor's turn, case-insensitively.
+fn is_user_role(role: &str) -> bool {
+    role.eq_ignore_ascii_case("user")
+}
+
+/// Whether a message role names the assistant's turn, case-insensitively.
+fn is_assistant_role(role: &str) -> bool {
+    role.eq_ignore_ascii_case("assistant")
+}
+
+/// The visitor's newest message and the assistant answer before it.
+///
+/// The search context a follow-up carries travels in `results`, never inside
+/// a message's `content`, so every message here is the visitor's or the
+/// assistant's own words.
+fn last_exchange(body: &FollowupRequest) -> Option<(&str, &str)> {
+    let (last, earlier) = body.messages.split_last()?;
+    if !is_user_role(&last.role) {
+        return None;
+    }
+    let previous = earlier.iter().rev().find(|m| is_assistant_role(&m.role))?;
+    Some((last.content.as_str(), previous.content.as_str()))
+}
+
+/// Extract the item id from a canonical result path.
+fn item_path_id(path: &str) -> Option<Uuid> {
+    Uuid::parse_str(path.strip_prefix("/item/")?).ok()
+}
+
+/// Collect a bounded prefix before parsing markup. The extra room lets fields
+/// with markup and character references fill the visible character allowance.
+fn item_context_text(title: &str, fields: &serde_json::Value, max_chars: usize) -> String {
+    fn append(raw: &mut String, text: &str, limit: usize) {
+        if raw.len() == limit {
+            return;
+        }
+        if !raw.is_empty() {
+            raw.push(' ');
+        }
+        let end = text.floor_char_boundary((limit - raw.len()).min(text.len()));
+        raw.push_str(&text[..end]);
+        if end < text.len() {
+            // Finish this prefix even when its last character did not fit.
+            while raw.len() < limit {
+                raw.push(' ');
+            }
+        }
+    }
+
+    fn collect(raw: &mut String, field: &serde_json::Value, limit: usize) {
+        use serde_json::Value;
+        match field {
+            Value::String(text) => append(raw, text, limit),
+            Value::Object(object) => {
+                for key in ["value", "summary"] {
+                    if let Some(text) = object.get(key).and_then(Value::as_str) {
+                        append(raw, text, limit);
+                    }
+                }
+            }
+            Value::Array(values) => {
+                for value in values {
+                    if raw.len() == limit {
+                        break;
+                    }
+                    collect(raw, value, limit);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let limit = max_chars.saturating_mul(16);
+    let mut raw = String::new();
+    append(&mut raw, title, limit);
+    if let Some(fields) = fields.as_object() {
+        for field in fields.values() {
+            if raw.len() == limit {
+                break;
+            }
+            collect(&mut raw, field, limit);
+        }
+    }
+    truncate_chars(&text_of(&raw), max_chars)
+}
+
+/// Resolve a request's result URLs to items the viewer may see, and build the
+/// AI context from them: title and visible-field text, one item per surviving
+/// URL, in the order the request named them.
+///
+/// At most `ai_summary_top_n` URLs are looked at; each item's text is cut to
+/// `ai_summary_max_chars`. A URL that does not resolve, or resolves to an item
+/// the viewer may not view at all, is dropped silently; the caller gets
+/// context built from whatever is left, including none of it.
+///
+/// Takes `pool` and `items` rather than the whole [`AppState`], the way
+/// [`crate::services::ai_chat::ChatService::search_for_context`] takes its
+/// `ItemService`: a test can hand this a service whose dispatcher loads
+/// `trovato_field_access_ref`, to assert a denied field never reaches a
+/// prompt, without a real field-access plugin wired into the whole app. `pub`
+/// for exactly that: `search_ai_lockdown_test` calls it directly.
+pub async fn build_results_context(
+    pool: &sqlx::PgPool,
+    items: &ItemService,
+    viewer: &UserContext,
+    settings: &SearchSettings,
+    results: &[ResultRef],
+) -> Result<String, AppError> {
+    let top_n = settings.ai_summary_top_n as usize;
+    let max_chars = settings.ai_summary_max_chars as usize;
+
+    let results = &results[..results.len().min(top_n)];
+    let paths: Vec<_> = results
+        .iter()
+        .map(|r| r.url.as_str())
+        .filter(|path| item_path_id(path).is_none())
+        .collect();
+    let aliases: HashMap<_, _> = UrlAlias::live_sources(pool, &paths)
+        .await
+        .map_err(AppError::internal)?
+        .into_iter()
+        .collect();
+    let mut urls = HashMap::new();
+    let mut ids = Vec::new();
+    for result in results {
+        let id = item_path_id(&result.url).or_else(|| item_path_id(aliases.get(&result.url)?));
+        if let Some(id) = id
+            && let Entry::Vacant(entry) = urls.entry(id)
+        {
+            entry.insert(result.url.as_str());
+            ids.push(id);
+        }
+    }
+    let mut rows: HashMap<_, _> = Item::find_by_ids(pool, &ids)
+        .await
+        .map_err(AppError::internal)?
+        .into_iter()
+        .map(|item| (item.id, item))
+        .collect();
+    let candidates = ids.iter().filter_map(|id| rows.remove(id)).collect();
+    let visible = items
+        .visible_context_items(candidates, viewer)
+        .await
+        .map_err(AppError::internal)?;
+
+    Ok(visible
         .iter()
         .enumerate()
-        .map(|(i, e)| format!("Result {} - {} ({})\n{}\n", i + 1, e.title, e.url, e.text))
+        .map(|(i, item)| {
+            let url = urls.get(&item.id).copied().unwrap_or_default();
+            format!(
+                "[{}] URL: {url}\n{}",
+                i + 1,
+                item_context_text(&item.title, &item.fields, max_chars)
+            )
+        })
         .collect::<Vec<_>>()
-        .join("\n")
+        .join("\n\n"))
+}
+
+/// The refusal for a query longer than the kernel accepts anywhere, or `None`
+/// when it is within bounds. The same bound `/api/v1/search` enforces
+/// (`routes/search.rs`), applied here so a search prompt cannot be grown past
+/// it by the one field the browser still supplies free text in.
+fn query_too_long(query: &str) -> Option<Response> {
+    (query.len() > MAX_QUERY_LENGTH).then(|| {
+        AppError::bad_request(format!(
+            "query exceeds maximum length of {MAX_QUERY_LENGTH} characters"
+        ))
+        .into_response()
+    })
 }
 
 /// Return an AI response as JSON with `{ summary: "..." }`.
@@ -474,7 +744,9 @@ async fn json_ai_response_with_key(
 const SEARCH_MAX_TOKENS: u32 = 500;
 
 /// What the usage log records the search endpoints' calls as.
-pub(crate) const SEARCH_USAGE_SOURCE: &str = "kernel_search";
+pub(crate) const SEARCH_USAGE_SOURCE: &str = crate::services::ai_provider::KernelAiSource::Search
+    .entry()
+    .0;
 
 /// Who an AI search call is made for, or the refusal for a visitor who may
 /// not make one.
@@ -485,7 +757,10 @@ pub(crate) const SEARCH_USAGE_SOURCE: &str = "kernel_search";
 /// gets expansion, summaries and follow-ups. A signed-in person's calls count
 /// against their token budget; an anonymous visitor's against the site-level
 /// anonymous cap.
-async fn ai_caller(state: &AppState, session: &Session) -> Result<AiCaller, Response> {
+async fn ai_caller(
+    state: &AppState,
+    session: &Session,
+) -> Result<(UserContext, AiCaller), Response> {
     let viewer = crate::routes::item::get_user_context(session, state).await;
     if !viewer.can(USE_AI_PERMISSION) {
         return Err(super::helpers::refusal_for(
@@ -494,11 +769,12 @@ async fn ai_caller(state: &AppState, session: &Session) -> Result<AiCaller, Resp
         )
         .into_response());
     }
-    Ok(if viewer.authenticated {
+    let caller = if viewer.authenticated {
         AiCaller::user(viewer.id, SEARCH_USAGE_SOURCE)
     } else {
         AiCaller::anonymous(SEARCH_USAGE_SOURCE)
-    })
+    };
+    Ok((viewer, caller))
 }
 
 /// The permission the AI search endpoints ask for.
@@ -543,6 +819,7 @@ pub(crate) async fn send_prompt(
     let request = ChatRequest::system_and_user(system_prompt, user_prompt, SEARCH_MAX_TOKENS);
     match ai_providers.chat_once(resolved, caller, &request).await {
         Ok(completion) => Ok(completion.text.unwrap_or_default()),
+        Err(e @ AiCallError::Disabled(_)) => Err(e),
         Err(e) => {
             tracing::warn!(error = %e, source = %caller.source, "AI search request failed");
             Err(e)
@@ -556,6 +833,19 @@ pub(crate) async fn send_prompt(
 mod tests {
     use super::*;
     use crate::services::ai_provider::ProviderProtocol;
+
+    #[test]
+    fn context_parses_only_a_bounded_prefix_of_stored_markup() {
+        let fields =
+            serde_json::json!({"body": {"value": format!("<!--{}-->late", "é".repeat(10_000))}});
+        assert_eq!(item_context_text("Title", &fields, 100).trim(), "Title");
+        let fields =
+            serde_json::json!({"body": [{"value": "<b>café</b>", "summary": "&amp; notes"}]});
+        assert_eq!(
+            item_context_text("Title", &fields, 100),
+            "Title café & notes"
+        );
+    }
 
     fn resolved(protocol: ProviderProtocol) -> crate::services::ai_provider::ResolvedProvider {
         crate::services::ai_provider::ResolvedProvider {

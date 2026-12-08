@@ -56,7 +56,8 @@ PORT=3000
 DATABASE_URL=postgres://trovato:trovato@localhost:5432/trovato
 REDIS_URL=redis://127.0.0.1:6379
 DATABASE_MAX_CONNECTIONS=10
-RUST_LOG=info,tower_http=debug,sqlx=warn
+# To log every request at DEBUG again: RUST_LOG=info,tower_http=debug,sqlx=warn
+RUST_LOG=info,sqlx=warn
 ```
 
 ### Optional Settings
@@ -66,16 +67,18 @@ RUST_LOG=info,tower_http=debug,sqlx=warn
 | `PORT` | `3000` | HTTP server port |
 | `SITE_URL` | `http://localhost:<PORT>` | The site's public base URL. Every absolute address the kernel emits is built from it: `sitemap.xml`, the `Sitemap:` line in `robots.txt`, the RSS feeds, `<link rel="canonical">`, the Open Graph tags and the links in outgoing mail. Set it to the scheme and host visitors actually use, or a crawler is handed addresses that resolve to a developer's laptop. A trailing slash is ignored. |
 | `DATABASE_MAX_CONNECTIONS` | `10` | PostgreSQL connection pool size |
-| `RUST_LOG` | `info` | Log filter, in `RUST_LOG` format |
+| `RUST_LOG` | `info,sqlx=warn` | Log filter, in `RUST_LOG` format; `info,tower_http=debug,sqlx=warn` also logs every request at DEBUG |
 | `PLUGINS_DIR` | `./plugins` | Plugin search path. Several directories may be given, separated by `:`; later ones win a name collision. |
 | `UPLOADS_DIR` | `./uploads` | Path for file uploads. The server checks at startup that it can write, read and delete a file there, and refuses to start if it cannot. |
 | `FILES_URL` | `/files` | Base URL that uploaded files are served under |
+| `UPLOAD_MAX_FILE_SIZE` | `10MiB` | The largest upload this process accepts, in bytes or with a `KiB`, `MiB` or `GiB` suffix (`25MiB`). Administrators can set lower limits, site wide, per file type group and per role, on `/admin/config/media`, never higher ones. A value above `1GiB`, or one that is not a size, refuses to start. **An upload is held in memory** (the request body, then the file, which can be copied once more to strip image metadata), so the number of uploads that can run at once times this value must fit in the memory you give the process; raise it only as far as that allows. |
 | `FILE_STORAGE` | `local` | Where uploads are kept: `local` (the `UPLOADS_DIR` directory) or `s3` (an S3 compatible bucket, below). Any other value refuses to start. |
 | `S3_BUCKET` | none | The bucket, required with `FILE_STORAGE=s3`. The server checks at startup that it can write, read and delete an object there: it refuses to start on a definite answer (no such bucket, access denied, wrong region), and logs the error and starts when the store does not answer, so a pod restarted during an outage does not crash loop. |
 | `S3_REGION` | `AWS_REGION` or `AWS_DEFAULT_REGION`, else `us-east-1` | The bucket's region. |
 | `S3_ENDPOINT` | AWS | A non-AWS S3 compatible store, for example `http://127.0.0.1:9000` for MinIO. The standard `AWS_ENDPOINT_URL_S3`, if set, overrides it; `AWS_ENDPOINT` is used when neither is set. |
 | `S3_PREFIX` | none | A key prefix, for a bucket shared with other sites. Everything under it (or in the whole bucket, without one) is served as this site's files, and an object with no record is served to anyone, so store nothing else there: give each site sharing a bucket its own prefix, never one inside another's (`a` and `a/b`). |
 | `S3_ALLOW_HTTP` | `false` | Allow a plain `http://` endpoint (a local MinIO only). |
+| `SERVE_UNMANAGED_FILES` | `true` | Whether `/files/` and an image style derivative may serve a stored path with no `file_managed` row. Set to `false` on a ported or hosted site once every migrated file has a `file` record (`trovato import`): see "Serving uploaded files" below. |
 | `TEMPLATES_DIR` | `./templates` | Tera template search path. Several directories may be given, separated by `:`; later ones override templates of the same name. |
 | `THEMES_DIR` | `./themes` | Where themes are found, one directory per theme holding `theme.toml` (`name`, `description`, optional `screenshot`), `templates/` laid over the stock templates, and `static/` served at `/static/themes/<name>/`. Several directories may be given, separated by `:`; a later one's theme replaces an earlier one of the same name. Chosen at `/admin/appearance`. |
 | `STATIC_DIR` | `./static` | Static asset search path, served under `/static`. Several directories may be given, separated by `:`; later ones override assets of the same path. The generated Pagefind index is written to the first directory unless `PAGEFIND_OUTPUT_DIR` says otherwise. |
@@ -83,7 +86,12 @@ RUST_LOG=info,tower_http=debug,sqlx=warn
 | `CORS_ALLOWED_ORIGINS` | `*` | Comma-separated allowed origins |
 | `COOKIE_SAME_SITE` | `strict` | Cookie SameSite policy (`strict`, `lax`, `none`) |
 | `COOKIE_SECURE` | `always` | Whether the session cookie is `Secure`: `always` or `never`. Leave it at `always` for any site reached over HTTPS. `never` is for a plain HTTP LAN or development site only. See "Serving over plain HTTP" below. |
+| `SLOT_MAIL_TRANSPORT` | `builtin` | Which provider sends mail: `builtin` (SMTP), `plugin:<machine name>`, or a comma separated chain such as `plugin:trovato_mail_postmark,builtin`. A named plugin must be installed, enabled and offer the `mail.transport` slot, or the server refuses to start. With a plugin chosen, `SMTP_HOST` is no longer required. See [docs/deployment/mail-slot.md](docs/deployment/mail-slot.md). |
+| `SLOT_MAIL_TRANSPORT_BULK` | what `SLOT_MAIL_TRANSPORT` resolves to | The chain for bulk mail (a message with an unsubscribe address). |
+| `SLOT_GEO_GEOCODE` | `builtin` | Which provider turns an address into coordinates: `builtin` (answers "not available"), `plugin:<machine name>`, or a comma separated chain. A named plugin must be installed, enabled and offer the `geo.geocode` slot, or the server refuses to start. The address is sent to the vendor of the provider chosen. See [docs/deployment/geocoding.md](docs/deployment/geocoding.md). |
+| `GEOCODE_CACHE_DAYS` | `30` | Days a found address stays cached (1 to 3650); an address no provider knows is cached for one day. |
 | `TRUSTED_PROXIES` | *(empty: trust none)* | Reverse proxies whose `X-Forwarded-For` and `X-Forwarded-Proto` are believed, as comma-separated addresses and CIDR ranges. See "Behind a reverse proxy" below. |
+| `PLUGIN_HTTP_PRIVATE_ALLOW` | *(empty: no plugin reaches one)* | Lets one named plugin reach one named private or loopback destination and port over HTTP, for example a self-hosted Varnish cache: `<plugin>@<destination>:<port>` entries, comma-separated. See [docs/plugin-development.md](docs/plugin-development.md#reaching-private-addresses-from-plugins). |
 | `CLIENT_IP_STORAGE` | `full` | How much of a client address is stored: `full`, `truncated` or `none`. See "Client addresses and privacy" below. |
 | `CRON_KEY` | *(none)* | Shared secret in the cron URL, `POST /cron/<CRON_KEY>`. Change it before exposing the server. |
 | `CRON_INTERVAL_SECS` | *(none)* | Seconds between the built-in scheduler's cron runs, overriding the `cron_interval_secs` site setting (default 300). `0` turns the scheduler off. Unset leaves the site setting in charge; see [Cron](#cron). |
@@ -124,6 +132,17 @@ and into an empty bucket or prefix, then switch `FILE_STORAGE` and start the ser
 run it again after the switch: a file deleted since would be copied back with no
 record, and be served to anyone as an unmanaged file.
 
+A site ported from another CMS (not `trovato files migrate-to-s3`, which only
+moves an existing Trovato site's own files between stores) copies its files
+into the store before `trovato import` ever runs, and every one of them is an
+unmanaged file until its `file` record is imported. Set
+`SERVE_UNMANAGED_FILES=false` until that import finishes, so a file the
+migration has not yet registered (a private file from the old site, for instance)
+is `404` rather than served to anyone; set it back to `true` only once every
+migrated file has a row. This is unrelated to `trovato files migrate-to-s3`'s
+own "never run it again" rule above, which is about a Trovato site's own
+uploads, not an import's `file` records.
+
 The kernel answers `/files/` with the type stored when the upload was validated
 and `X-Content-Type-Options: nosniff`; a proxy must pass `Content-Type` through
 unchanged. Uploads are limited to 10 MB, and the upload routes accept request
@@ -131,6 +150,18 @@ bodies of up to 10 MB plus 64 KiB of multipart framing. A proxy with a smaller
 body limit (nginx defaults to 1 MB) must allow at least that on `/file/upload`
 and `/api/v1/block-editor/upload`, for example `client_max_body_size 11m;`, or
 editors get the proxy's error instead of the kernel's.
+
+### Image metadata
+
+Every JPEG, PNG, GIF and WebP stored through the file service has its EXIF,
+GPS, XMP, IPTC, comment and text metadata removed as it is stored, without
+changing a pixel, unless the site says otherwise. The choice is on
+`/admin/config/media` ("Files and uploads", permission `administer site`):
+always remove it (the default), always keep it, or (not yet in effect) let the
+uploader choose. When it keeps metadata, "Keep the location too" decides
+whether the GPS position, the IPTC location fields and the XMP packet go anyway;
+left off, they do. See "Uploaded images lose their metadata by default" in
+[UPGRADING.md](UPGRADING.md).
 
 ### Behind a reverse proxy
 
@@ -241,6 +272,36 @@ its proxy passing the real address in `X-Forwarded-For`; there is no need to
 rewrite the header to a constant at the proxy, which would also put every
 visitor in one rate-limit budget. An unknown value stops the server at startup.
 
+### Password policy
+
+An administrator holding `administer site` sets the site's password policy at
+`/admin/config/people/security`: a minimum length (default 12 characters,
+never below 8; counted in characters, not bytes), which character classes a
+password must contain (lowercase, uppercase, digit, symbol, each off by
+default), and a maximum age in days (0, the default, means no limit). The
+policy is enforced everywhere a password is set: registration, a self-service
+password change, password reset, account recovery, the admin "Add user" and
+"Edit user" forms, the installer, `trovato install` and
+`trovato user reset-password`, and every form that sets a password tells the
+browser the site's minimum. `trovato generate` keeps its own fixed rule, since
+it runs before a site exists to hold a policy. The policy is stored as one
+setting, `password_policy`; if it cannot be read, passwords and password sign
+ins are refused rather than checked against a weaker rule.
+
+A maximum age runs from when the account's password was last set or changed
+(`users.pass_changed`). Only an account with no recorded time, which is every
+account whose password was last set before the upgrade that added the
+column, is measured from the moment the rule was switched on instead. An
+account that has set or changed its password since that upgrade is measured
+from that change, so switching the rule on can expire it at once if the
+change is older than the maximum age. A password login that finds the
+account's password past the maximum age lands on the profile page's password
+change form with a notice, whatever page it asked for, and no other page is
+reachable until the password is changed (a browser is redirected there; an
+API or JSON caller gets a 403). The new password must differ from the
+expired one, and setting the same password again by any other path (a reset,
+recovery, an administrator, the command line) does not renew its age.
+
 ### Rate Limits
 
 Every request is counted against one bucket, chosen by its path and method. A
@@ -264,6 +325,7 @@ compiled default stands.
 | `api` | 100 / minute | `/api/` endpoints, and any other request no bucket claims |
 | `forms` | 30 / minute | Any other POST |
 | `search` | 20 / minute | `/search` and `/api/v1/search` |
+| `search_log` | 60 / minute | `POST /api/v1/search/log`, the browser search beacon |
 | `search_expand` | 30 / minute | `POST /api/v1/search/expand` |
 | `search_summarize` | 10 / minute | `POST /api/v1/search/summarize` |
 | `search_followup` | 5 / minute | `POST /api/v1/search/followup` |
@@ -410,8 +472,7 @@ is a fingerprinting detail with no upside for them.
   simply does not want it.
 
 On by default, which is a deliberate choice rather than an oversight: a site with no
-way to learn that a security fix exists is a site that does not get it. Drupal core
-has shipped update status on by default for two decades. The data flow is small
+way to learn that a security fix exists is a site that does not get it. The data flow is small
 enough to write down in full, which is what the paragraph above is.
 
 | Plugin | Description |
@@ -474,6 +535,33 @@ contact email.
 
 **Step 4 &mdash; Complete:** Installation is finished. Follow the links to
 visit your site or the admin dashboard.
+
+## 6b. Unattended Install (no browser)
+
+A container stack has nobody to open a browser at the web installer, so
+`serve` would sit behind a redirect to `/install` forever and cron would never
+run. `trovato install` does the same two steps the web installer does, from
+the command line, and is safe to run on every start: it exits 0 and changes
+nothing once the site is installed.
+
+```bash
+printf '%s\n' "$ADMIN_PASSWORD" | trovato install \
+  --admin-user admin --admin-mail admin@example.com --admin-password-stdin \
+  --site-name "My Site"
+```
+
+A container start command runs it before `serve`:
+
+```bash
+trovato install \
+  --admin-user admin --admin-mail admin@example.com --admin-password-stdin \
+  --site-name "My Site" < /run/secrets/admin-password \
+  && trovato serve
+```
+
+See [docs/cli-reference.md](docs/cli-reference.md#trovato-install) for every
+flag and the matching environment variables, and for passing the password
+through a file instead of stdin.
 
 ## 7. Verify
 
@@ -540,6 +628,14 @@ file store (a read-write volume for `UPLOADS_DIR`, or an S3 bucket with
 [docs/deployment/multi-server.md](docs/deployment/multi-server.md). On
 Kubernetes, migrations run as their own step; see
 [docs/deployment/upgrades.md](docs/deployment/upgrades.md).
+
+## Behind a CDN
+
+`EDGE_CACHE_MAX_AGE` and `EDGE_CACHE_S_MAXAGE` (both unset by default, so
+nothing changes on upgrade) let anonymous pages be marked
+`Cache-Control: public` for a CDN, with a tag header a purge plugin
+(`trovato_cdn_purge_http`, `trovato_cdn_purge_cloudflare`) uses to tell the
+CDN what changed. See [docs/deployment/cdn.md](docs/deployment/cdn.md).
 
 ## Configuration Export/Import
 

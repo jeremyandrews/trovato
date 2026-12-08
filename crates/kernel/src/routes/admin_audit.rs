@@ -29,7 +29,7 @@ const PERMISSION: &str = "view audit log";
 /// The audit log's sortable columns: key and SQL.
 const AUDIT_SORTS: &[(&str, &str)] = &[
     ("time", "a.created"),
-    ("user", "lower(u.name)"),
+    ("user", super::admin_list::natural!("lower(u.name)")),
     ("action", "a.action"),
     ("type", "a.entity_type"),
 ];
@@ -61,6 +61,11 @@ async fn audit_report(
     session: Session,
     Query(params): Query<HashMap<String, String>>,
 ) -> Response {
+    // The audit log is the network's (it carries no `tenant_id` yet): a blog
+    // host in `host` mode does not have one to show.
+    if crate::tenant_scope::on_blog_host() {
+        return super::helpers::render_not_found();
+    }
     let user = match require_permission(&state, &session, PERMISSION).await {
         Ok(user) => user,
         Err(refusal) => return refusal,

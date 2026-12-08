@@ -1,0 +1,20 @@
+{% extends "page.html" %}
+{% block title %}{{ t(s="My data archive") }}{% endblock %}
+{% block content %}
+<div class="account-page">
+<h1 class="account-page__title">{{ t(s="My data archive") }}</h1>
+<p>{{ t(s="Your account has {items} authored items and {files} uploaded files. The archive includes these along with your profile, roles, comments and session details.", items=items, files=files) }}</p>
+<p>{{ t(s="You can request one archive per hour. Check this page for its status. If your account receives email, we will send a notice when processing finishes.") }}</p>
+{% if job %}
+<h2 class="account-page__section">{{ t(s="Latest request") }}</h2>
+<p role="status">{{ t(s="Status: {status}", status=job.status) }}</p>
+{% if job.status == "ready" %}
+<p>{{ t(s="Available until {expires}. Missing files: {missing}.", expires=job.expires, missing=job.missing) }}</p>
+<ol>{% for n in range(start=1,end=job.count+1) %}<li><a href="/user/data-export/{{ job.id }}/part/{{ n }}">{{ t(s="Download part {n}", n=n) }}</a></li>{% endfor %}</ol>
+{% endif %}
+{% endif %}
+<h2 class="account-page__section">{{ t(s="Downloading your archive") }}</h2>
+<p>{{ t(s="Each part holds up to {max_bytes} bytes. A file can span parts. Download every part into the same folder and open the first volume with 7-Zip to extract your files. The manifest lists each file’s starting part. Archives expire after {hours} hours.", max_bytes=max_bytes, hours=hours) }}</p>
+{{ request_form | safe }} {# SAFE: the kernel form renderer escapes form values #}
+</div>
+{% endblock %}

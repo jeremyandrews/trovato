@@ -47,8 +47,8 @@ review, not as a statement of fact.
 `plugin/db_policy.rs` (table allowlist), `crates/kernel/src/host/*.rs` (the 13
 host interfaces), `crates/wit/` (the WIT world).
 
-**Runtime.** wasmtime is declared once as `wasmtime = "49"`
-(`Cargo.toml:109`) and resolves to **49.0.2** (`Cargo.lock`). Only the kernel
+**Runtime.** wasmtime is declared once as `wasmtime = "51"`
+(`Cargo.toml`) and resolves to **51.0.1** (`Cargo.lock`). Only the kernel
 and the phase0 benchmark consume it, both through the workspace pin, both with
 default features. `wasmtime-wasi` is **not** in the dependency graph at all:
 WASI is five hand written stubs that return `ENOSYS`
@@ -56,7 +56,7 @@ WASI is five hand written stubs that return `ENOSYS`
 threads off (the comment names RUSTSEC-2025-0118 as the reason), epoch
 interruption on, fuel conditional, Cranelift `Speed`, and the pooling
 allocator. SIMD, bulk memory, reference types and the wasm stack size keep
-wasmtime 49 defaults; nothing configures them. Wide arithmetic is on as well,
+wasmtime 51 defaults; nothing configures them. Wide arithmetic is on as well,
 which 49.0.0 made a default for every embedder.
 
 **Resource limits** (`plugin/limits.rs:39-76`), all overridable by environment
@@ -682,7 +682,7 @@ served.
 
 **Where.** `crates/kernel/src/content/page_builder.rs`,
 `content/page_builder_components.rs`, `templates/pb/`,
-`plugins/trovato_page_builder` (off by default).
+`plugins/trovato_page_builder` (enabled on fresh installations).
 
 An editor supplies values that land inside a `style=` attribute on four
 components: `backgroundImage` and `backgroundColor` on hero, `backgroundColor`
@@ -712,8 +712,7 @@ intact and survives ammonia.
 page builder produces no `<style>` block; the inline `style=` attributes across
 the whole kernel template set are what require the directive, and the page
 builder is one producer among several. It is, however, the concrete path by
-which non kernel input reaches an inline style. `KNOWN-ISSUES.md` records the
-gap (BL-67, class 1.0) and notes the plugin is off by default.
+which non kernel input reaches an inline style.
 
 Its `iframe` allowance (added for YouTube embeds) is neutralised by the shipped
 CSP, since there is no `frame-src` or `child-src` and `default-src 'self'`
@@ -994,7 +993,6 @@ From `KNOWN-ISSUES.md`, scoped to 0.104.0:
 - Security findings from private development are not independently verified.
   Open (BL-66), classed post: an independent review is welcome and does not
   block 1.0. This is the reason for this review.
-- Page builder components accept arbitrary inline CSS. Open (BL-67).
 - CSP `style-src` keeps `'unsafe-inline'` for 305 inline `style=` attributes
   across 44 templates, plus 22 `<style>` blocks. Open, 1.0.
 - `script-src` has no `'unsafe-inline'`, nonce or hash, and four stock templates
@@ -1131,13 +1129,13 @@ would otherwise cost a reviewer their first day.
 
 ```bash
 # Do not pick a Rust version. rustup reads rust-toolchain.toml and installs
-# 1.96.0 plus rustfmt, clippy and the wasm32-wasip1 target automatically.
+# 1.97.0 plus rustfmt, clippy and the wasm32-wasip1 target automatically.
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
-cd trovato && rustc --version    # must print 1.96.0
+cd trovato && rustc --version    # must print 1.97.0
 ```
 
 `INSTALL.md` says "1.85+ recommended". That is stale; `rust-toolchain.toml`
-pins 1.96.0 and rustup honours the file, so the pin wins in practice.
+pins 1.97.0 and rustup honours the file, so the pin wins in practice.
 
 Also needed: PostgreSQL 15 or later (compose uses `pgvector/pgvector:pg17`,
 which is what enables semantic search), Redis 7 or later, and, only if you

@@ -40,6 +40,11 @@ struct SessionView {
     ip: String,
     created_at: String,
     last_seen: String,
+    /// The same two times as timestamps, for the admin page, which writes
+    /// them in the viewer's timezone (`admin_time`). The account's own page
+    /// keeps the UTC text above.
+    created_ts: i64,
+    last_seen_ts: i64,
     /// Whether this is the session making the request. The UI marks it so a
     /// user does not log themselves out by mistake.
     is_current: bool,
@@ -60,6 +65,8 @@ fn to_view(entry: &SessionEntry, current_device: Option<Uuid>) -> SessionView {
         ip: entry.ip.clone(),
         created_at: format_ts(entry.created_at),
         last_seen: format_ts(entry.last_seen),
+        created_ts: entry.created_at,
+        last_seen_ts: entry.last_seen,
         is_current: current_device == Some(entry.device_id),
     }
 }
@@ -424,13 +431,33 @@ async fn admin_revoke_session(
     }
 }
 
+/// The routes this module serves under `/user` (`super::account`).
+pub(crate) const ACCOUNT_ROUTES: &[super::account::AccountRoute] = &[
+    super::account::AccountRoute {
+        path: "/user/sessions",
+        param: super::account::Param::Any,
+        methods: || get(sessions_page),
+    },
+    super::account::AccountRoute {
+        path: "/user/sessions/{device_id}/rename",
+        param: super::account::Param::Any,
+        methods: || post(rename_session),
+    },
+    super::account::AccountRoute {
+        path: "/user/sessions/{device_id}/revoke",
+        param: super::account::Param::Any,
+        methods: || post(revoke_session),
+    },
+    super::account::AccountRoute {
+        path: "/user/sessions/revoke-others",
+        param: super::account::Param::Any,
+        methods: || post(revoke_other_sessions),
+    },
+];
+
 /// The session-management router.
 pub fn router() -> Router<AppState> {
-    Router::new()
-        .route("/user/sessions", get(sessions_page))
-        .route("/user/sessions/{device_id}/rename", post(rename_session))
-        .route("/user/sessions/{device_id}/revoke", post(revoke_session))
-        .route("/user/sessions/revoke-others", post(revoke_other_sessions))
+    super::account::serve(Router::new(), ACCOUNT_ROUTES)
         .route("/admin/users/{user_id}/sessions", get(admin_sessions_page))
         .route(
             "/admin/users/{user_id}/sessions/{device_id}/revoke",

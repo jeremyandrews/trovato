@@ -1,0 +1,3 @@
+# The `date_iso` look (docs/design/display.md, section 2).
+label = "ISO 8601"
+accepts = ["date"]

@@ -15,12 +15,13 @@ use uuid::Uuid;
 
 use crate::content::submission::PostedForm;
 use crate::content::{
-    FieldMode, FilterPipeline, ItemRevisions, RevisionAccess, RevisionDeleted, RevisionSelection,
+    FieldMode, ItemRevisions, RevisionAccess, RevisionDeleted, RevisionSelection,
 };
 use crate::error::AppError;
 use crate::form::FormElement;
 use crate::middleware::language::ResolvedLanguage;
-use crate::models::{CreateItem, UpdateItem, UrlAlias};
+use crate::models::stage::LIVE_STAGE_ID;
+use crate::models::{CreateItem, Item, UpdateItem, UrlAlias};
 use crate::pagination::{Page, PageParams};
 use crate::state::AppState;
 use crate::tap::UserContext;
@@ -89,7 +90,7 @@ async fn resolve_author(state: &AppState, author_id: Uuid) -> Option<AuthorRespo
         .remove(&author_id)
         .map(|user| AuthorResponse {
             id: user.id,
-            name: user.name,
+            name: user.shown_name().to_string(),
         })
 }
 
@@ -193,6 +194,11 @@ pub struct ItemSubmission {
     /// The content moderation state asked for, on a moderated type:
     /// `moderation_state` on a form and in JSON.
     pub moderation_state: Option<String>,
+    /// The item's own comment override asked for (B239): `inherit`, `open`,
+    /// `closed` or `hidden`, `comment_override` on a form and `comment_mode`
+    /// in JSON. `None` leaves it; `ItemService::set_comment_mode` normalizes
+    /// the rest.
+    pub comment_mode: Option<String>,
 }
 
 impl ItemSubmission {
@@ -231,6 +237,7 @@ impl ItemSubmission {
             url_alias: get("url_alias"),
             stage: get("_stage"),
             moderation_state: get("moderation_state").filter(|s| !s.is_empty()),
+            comment_mode: super::item_form::requested_comment_mode(&form),
             posted: Some(form),
         }
     }
@@ -255,6 +262,10 @@ impl ItemSubmission {
                 .map(String::from),
             moderation_state: body
                 .get("moderation_state")
+                .and_then(|v| v.as_str())
+                .map(String::from),
+            comment_mode: body
+                .get("comment_mode")
                 .and_then(|v| v.as_str())
                 .map(String::from),
             posted: None,
@@ -312,7 +323,13 @@ fn write_error(e: anyhow::Error, context: &'static str) -> AppError {
             invalid
                 .0
                 .iter()
-                .map(|v| AppError::field_error(v.field.clone(), "invalid_value", v.message.clone()))
+                .map(|v| {
+                    AppError::field_error(
+                        v.path.clone().unwrap_or_else(|| v.field.clone()),
+                        "invalid_value",
+                        v.message.clone(),
+                    )
+                })
                 .collect(),
         );
     }
@@ -371,8 +388,8 @@ pub fn router() -> Router<AppState> {
         // Edit item form and submission
         .route("/item/{id}/edit", get(edit_item_form))
         .route("/item/{id}/edit", post(update_item))
-        // Delete item
-        .route("/item/{id}/delete", post(delete_item))
+        // Delete item: a confirmation page, then the POST it sends
+        .route("/item/{id}/delete", get(delete_item_page).post(delete_item))
         // Revision history
         .route("/item/{id}/revisions", get(list_revisions))
         .route("/item/{id}/revisions/compare", get(compare_revisions))
@@ -446,21 +463,54 @@ pub(crate) async fn field_modes_for(
     user: &UserContext,
     item_type: &str,
     content_type: &trovato_sdk::types::ContentTypeDefinition,
-    creating: bool,
+    item: Option<&Item>,
 ) -> std::collections::HashMap<String, FieldMode> {
+    let creating = item.is_none();
     let names: Vec<String> = content_type
         .fields
         .iter()
         .map(|f| f.field_name.clone())
         .collect();
-    let may_view = state
-        .items()
-        .field_access_decisions(user, item_type, &names, "view")
-        .await;
-    let may_edit = state
-        .items()
-        .field_access_decisions(user, item_type, &names, "edit")
-        .await;
+    // The item's own group context decides both, so the form shows what the
+    // viewer's roles in the item's groups allow; a new item has none yet.
+    let (may_view, may_edit) = match item {
+        Some(item) => {
+            // One read of the group facts serves both operations, so they
+            // agree on one membership snapshot.
+            let block = state.items().field_access_block(item.id, user).await;
+            let items = state.items();
+            (
+                items
+                    .field_access_decisions_for(
+                        user,
+                        &item.item_type,
+                        &names,
+                        "view",
+                        block.as_ref(),
+                    )
+                    .await,
+                items
+                    .field_access_decisions_for(
+                        user,
+                        &item.item_type,
+                        &names,
+                        "edit",
+                        block.as_ref(),
+                    )
+                    .await,
+            )
+        }
+        None => (
+            state
+                .items()
+                .field_access_decisions(user, item_type, &names, "view")
+                .await,
+            state
+                .items()
+                .field_access_decisions(user, item_type, &names, "edit")
+                .await,
+        ),
+    };
     names
         .into_iter()
         .map(|name| {
@@ -484,9 +534,12 @@ async fn view_item(
     Query(query): Query<ViewItemQuery>,
 ) -> Result<Html<String>, AppError> {
     let user = get_user_context(&session, &state).await;
+    // The session's stage, for a holder of `use stages`: its pending
+    // revision of the item is what the page shows (B441).
+    let stage = super::helpers::viewer_stage(&state, &user, &session).await;
 
     // Load item with view tap invocation
-    let (mut item, render_outputs) = match state.items().load_for_view(id, &user).await {
+    let (mut item, render_outputs) = match state.items().load_for_view_in(id, &user, stage).await {
         Ok(Some(data)) => data,
         Ok(None) => {
             return Err(AppError::with_status(
@@ -519,7 +572,7 @@ async fn view_item(
         if !names.is_empty() {
             let allowed: std::collections::HashSet<String> = state
                 .items()
-                .accessible_fields(&user, &item.item_type, &names, "view")
+                .accessible_fields_of(&user, &item, &names, "view")
                 .await
                 .into_iter()
                 .collect();
@@ -536,80 +589,54 @@ async fn view_item(
         .map(|ct| ct.fields.clone())
         .unwrap_or_default();
 
+    // Resolve the File and RecordReference fields once: the referenced items
+    // this viewer may view, and every file of the page and of those items the
+    // viewer may fetch, under the rule `/files/{path}` applies, in a fixed
+    // number of statements. The rendered fields, `referenced_files` and
+    // `referenced_items` all read it.
+    let page = resolve_page(&state, &user, &item.fields, &content_type_fields).await;
+
     // Render fields through filter pipeline
-    let (mut children_html, page_stylesheets, page_root) =
-        render_item_fields(&state, &user, &item.fields, &content_type_fields).await;
+    // The item's fields through the display plan and the `full` lens.
+    let crate::display::load::Rendered {
+        tree: display,
+        stylesheets: page_stylesheets,
+        page_root,
+    } = crate::display::load::render(
+        &state,
+        &user,
+        crate::display::load::Request {
+            id: Some(item.id),
+            item_type: &item.item_type,
+            title: &item.title,
+            fields: &item.fields,
+            definitions: &content_type_fields,
+            lens: crate::display::lens::FULL,
+            language: &active_language,
+            stage: Some(item.stage_id),
+            created: Some(item.created),
+            changed: Some(item.changed),
+        },
+        &page,
+    )
+    .await;
+    let mut children_html = display.lens.html();
 
     // Every plugin's `tap_item_view` output, collected once. It reaches the
     // template on its own as `plugin_output`, for a theme that lays out its own
     // fields, and is still appended to `children` exactly as before.
-    // A render tree (`#type`) is drawn by the theme, not shown as JSON.
+    // A render tree (`#type`) is drawn by the theme, not shown as JSON; a
+    // string of HTML is cleaned (`display::plugin_output`) before any
+    // template sees it.
     let plugin_output: String = render_outputs
         .iter()
-        .map(|output| state.theme().render_plugin_output(output))
+        .map(|output| state.theme().render_view_output(output))
         .collect();
     children_html.push_str(&plugin_output);
 
-    // Resolve forward RecordReference fields to linked item titles/URLs
-    let mut referenced_items: std::collections::HashMap<String, Vec<serde_json::Value>> =
-        std::collections::HashMap::new();
-    if let Some(ct) = state.content_types().get(&item.item_type) {
-        for field_def in &ct.fields {
-            if matches!(
-                field_def.field_type,
-                trovato_sdk::types::FieldType::RecordReference(_)
-            ) && let Some(val) = item.fields.get(&field_def.field_name)
-            {
-                let ids: Vec<&str> = if let Some(s) = val.as_str() {
-                    vec![s]
-                } else if let Some(arr) = val.as_array() {
-                    arr.iter().filter_map(|v| v.as_str()).collect()
-                } else {
-                    vec![]
-                };
-                let mut refs = Vec::new();
-                for id_str in ids {
-                    // The viewer passed `check_access` for *this* item, which
-                    // says nothing about the items it points at: a reference to
-                    // a draft used to render that draft's title to anyone who
-                    // could see the referring page.
-                    if let Ok(ref_id) = id_str.parse::<Uuid>()
-                        && let Ok(Some(ref_item)) = state.items().load(ref_id).await
-                        && state
-                            .items()
-                            .check_access(&ref_item, "view", &user)
-                            .await
-                            .unwrap_or(false)
-                    {
-                        refs.push(serde_json::json!({
-                            "id": ref_item.id,
-                            "title": ref_item.title,
-                            "type": ref_item.item_type,
-                        }));
-                    }
-                }
-                if !refs.is_empty() {
-                    referenced_items.insert(field_def.field_name.clone(), refs);
-                }
-            }
-        }
-    }
-
-    // Resolve File fields to the files this viewer may fetch: one query for
-    // every file the item names, filtered by the rule `/files/{path}` applies.
-    let referenced_files = state
-        .items()
-        .referenced_files(
-            &item,
-            &content_type_fields,
-            |uri| state.files().storage().public_url(uri),
-            &user,
-        )
-        .await
-        .unwrap_or_else(|e| {
-            tracing::warn!(error = %e, item_id = %item.id, "failed to resolve file fields");
-            std::collections::HashMap::new()
-        });
+    // The File field values as the template reads them, keyed by field name,
+    // from the files resolved above.
+    let referenced_files = files_by_field(&item.fields, &content_type_fields, &page.files);
 
     // Resolve CategoryReference fields to their tags: one query for the tags,
     // one recursive query for their ancestors, and the URL of the gather route
@@ -691,16 +718,14 @@ async fn view_item(
     }
 
     // Resolve item template via theme engine
-    let suggestions = [
-        format!("elements/item--{}--{}", item.item_type, item.id),
-        format!("elements/item--{}", item.item_type),
-        "elements/item".to_string(),
-    ];
+    // `lens/full--<type>--<id>`, `lens/full--<type>`, `lens/full`, a theme's
+    // `elements/item*` override first at each level.
+    let suggestions = crate::display::item_template_suggestions(&item.item_type, item.id);
     let suggestion_refs: Vec<&str> = suggestions.iter().map(|s| s.as_str()).collect();
     let template = state
         .theme()
         .resolve_template(&suggestion_refs)
-        .unwrap_or_else(|| "elements/item.html".to_string());
+        .unwrap_or_else(|| "lens/full.html".to_string());
 
     // Build safe_urls map: only http/https URLs from item fields, keyed by field name.
     // Prevents javascript: URI injection in template href attributes where Tera
@@ -719,6 +744,12 @@ async fn view_item(
     let mut context = tera::Context::new();
     context.insert("item", &item);
     context.insert("children", &children_html);
+    // The planned display tree the `lens/full*` templates walk.
+    context.insert("display", &display);
+    context.insert(
+        "display_behaviours",
+        &crate::display::behaviour::scripts(&display.behaviours),
+    );
     context.insert("page_stylesheets", &page_stylesheets);
     // The page's root values (declared defaults when it has no page builder
     // content), for the item and page templates and every tile on the page.
@@ -744,7 +775,7 @@ async fn view_item(
     {
         context.insert("author", &author);
     }
-    context.insert("referenced_items", &referenced_items);
+    context.insert("referenced_items", &page.references);
     context.insert("referenced_files", &referenced_files);
     context.insert("referenced_tags", &referenced_tags);
     context.insert("reverse_references", &reverse_references);
@@ -819,18 +850,39 @@ async fn view_item(
     super::helpers::inject_site_context_for(&state, &session, &user, &mut context, &item_path)
         .await;
 
-    // Build breadcrumbs: Home > Content Type Label > Item Title
-    let type_label = state
-        .content_types()
-        .get(&item.item_type)
-        .map(|ct| ct.label.clone())
-        .unwrap_or_else(|| item.item_type.clone());
-    let breadcrumbs = vec![
-        serde_json::json!({"path": "/", "title": "Home"}),
-        serde_json::json!({"path": null, "title": type_label}),
-        serde_json::json!({"path": null, "title": item.title}),
-    ];
-    context.insert("breadcrumbs", &breadcrumbs);
+    // The breadcrumb trail, walked from the address the item was asked at, or
+    // from its canonical address when that was `/item/{uuid}` (so the item
+    // still gets the trail its alias gives it); none on the front page.
+    //
+    // Parents are looked up on the stages the request itself is served from
+    // (`middleware::path_alias`): the session's stage for a holder of `use
+    // stages`, then Live. A stage that does not exist has no aliases, so it
+    // needs no query to rule out.
+    let trail_path = requested
+        .as_ref()
+        .map(|Extension(crate::middleware::RequestedPath(path))| {
+            super::helpers::page_path(&state, path)
+        })
+        .filter(|path| !path.starts_with("/item/"))
+        .unwrap_or_else(|| canonical_path.clone());
+    let stage_ids = match super::helpers::session_stage(&session).await {
+        Some(stage) if stage != LIVE_STAGE_ID && user.can(crate::content::USE_STAGES) => {
+            vec![stage, LIVE_STAGE_ID]
+        }
+        _ => vec![LIVE_STAGE_ID],
+    };
+    let breadcrumbs = super::helpers::breadcrumb_trail(
+        &state,
+        &user,
+        &trail_path,
+        &item.title,
+        &stage_ids,
+        &active_language,
+    )
+    .await;
+    if !breadcrumbs.is_empty() {
+        context.insert("breadcrumbs", &breadcrumbs);
+    }
 
     // Head metadata: meta description, canonical link, Open Graph tags. Built
     // here rather than in a plugin because `<head>` is not reachable from one —
@@ -845,7 +897,7 @@ async fn view_item(
     let page_meta = crate::content::PageMeta::for_item(
         &item,
         &canonical_path,
-        &state.runtime().site_url,
+        &state.base_url(),
         &site_name,
         &content_type_fields,
     );
@@ -881,242 +933,257 @@ async fn view_item(
     Ok(Html(page_html))
 }
 
-/// Render an item's fields as its page shows them: Blocks, page builder,
-/// compound sections, formatted text and plain values, each through the
-/// filter pipeline.
+/// Render an item's fields as its page shows them, through the display plan
+/// and the `full` lens ([`crate::display::load::render`]): the fields in the
+/// lens's order (the type's field order unless a lens configuration says
+/// otherwise), each through its look, after resolving what its File and
+/// RecordReference fields point at for `viewer` ([`resolve_page`]).
 ///
-/// One body for the item page and the revision preview, so a past revision is
-/// shown exactly as it would have been. The caller hands in fields already cut
-/// to what the viewer may see. Returns the HTML, the stylesheets the page
-/// builder components in it declared, for the page head, and the first page
-/// builder field's root values (`page_root`, see
-/// `content::page_builder::page_root_values`), `None` when the item has no
-/// page builder content.
+/// The revision pages and the form preview draw through this, so a past
+/// revision or an unsaved edit is shown exactly as the item page would show
+/// it. The caller hands in fields already cut to what the viewer may see.
 pub(crate) async fn render_item_fields(
+    state: &AppState,
+    viewer: &UserContext,
+    request: crate::display::load::Request<'_>,
+) -> crate::display::load::Rendered {
+    let page = resolve_page(state, viewer, request.fields, request.definitions).await;
+    crate::display::load::render(state, viewer, request, &page).await
+}
+
+/// Every file a page's File fields name that its viewer may be served, keyed
+/// by file id, each `{id, url, filename, mime, size, alt}`
+/// ([`crate::content::ItemService::servable_files_by_id`]).
+pub(crate) type PageFiles = std::collections::HashMap<Uuid, serde_json::Value>;
+
+/// The items a page's `RecordReference` fields point at, as the template
+/// reads them (`referenced_items`): keyed by field name, one entry per stored
+/// value the viewer may view, in the field's order, each
+/// `{id, title, type, url, files, image}`. `files` are the referenced item's
+/// own File field values the viewer may be served, each a [`PageFiles`] entry
+/// whose `alt` is the referenced item's `field_alt_text`, else the file's alt
+/// text, else the referenced item's title; `image` is the first of them that
+/// is an `image/*` file, or null. A field with no viewable target is left out.
+pub(crate) type ReferencedItems = std::collections::HashMap<String, Vec<serde_json::Value>>;
+
+/// What a page shows of the files and items its fields point at, resolved
+/// once ([`resolve_page`]): the rendered fields and the template both read it.
+#[derive(Debug, Default)]
+pub(crate) struct PageResolution {
+    /// Every file the page may show the viewer: its own File fields' files
+    /// and its referenced items' files.
+    pub files: PageFiles,
+    /// The `referenced_items` the template reads.
+    pub references: ReferencedItems,
+}
+
+/// Resolve what `fields` point at for `viewer` ([`PageResolution`]), in a
+/// fixed number of statements however many references or files there are:
+///
+/// - every item a `RecordReference` field names loads in one batch
+///   ([`crate::content::ItemService::load_many`], none when cached), and
+///   only the ones the viewer may view are kept, under the item access rule
+///   and with the fields the viewer may not view dropped, decided for the
+///   whole batch ([`crate::content::ItemService::filter_viewable`]);
+/// - the files of the page's File fields and of those items' File fields
+///   resolve together in one lookup through the rule `/files/{path}` applies
+///   ([`crate::content::ItemService::servable_files_by_id`]): a file the
+///   viewer may not be served is left out, for a referenced item exactly as
+///   for the page's own fields.
+///
+/// No query is made when no such field has a value. A failed lookup is
+/// logged and resolves nothing, so the page renders without it rather than
+/// failing.
+pub(crate) async fn resolve_page(
     state: &AppState,
     viewer: &UserContext,
     fields: &serde_json::Value,
     content_type_fields: &[trovato_sdk::types::FieldDefinition],
-) -> (String, Vec<String>, Option<serde_json::Value>) {
-    let mut children_html = String::new();
-    let mut stylesheets: Vec<String> = Vec::new();
-    let mut page_root: Option<serde_json::Value> = None;
-    if let Some(fields) = fields.as_object() {
-        for (name, value) in fields {
-            // A text field's format, stored beside it as `<name>_format`, is
-            // part of that field and not a field of its own (B63).
-            if is_text_format_key(content_type_fields, name) {
-                continue;
-            }
+) -> PageResolution {
+    // The stored ids of each RecordReference field, in field order.
+    let reference_fields: Vec<(String, Vec<Uuid>)> = content_type_fields
+        .iter()
+        .filter(|d| {
+            matches!(
+                d.field_type,
+                trovato_sdk::types::FieldType::RecordReference(_)
+            )
+        })
+        .filter_map(|d| {
+            let ids = crate::content::file_refs::uuid_values(fields.get(&d.field_name));
+            (!ids.is_empty()).then(|| (d.field_name.clone(), ids))
+        })
+        .collect();
+    let all_ids: Vec<Uuid> = reference_fields
+        .iter()
+        .flat_map(|(_, ids)| ids.iter().copied())
+        .collect();
 
-            // Blocks field: flat JSON array of {type, weight, data}
-            let is_blocks_field = content_type_fields.iter().any(|f| {
-                f.field_name == *name
-                    && matches!(f.field_type, trovato_sdk::types::FieldType::Blocks)
-            });
-            if is_blocks_field {
-                if let Some(blocks) = value.as_array() {
-                    let rendered = crate::content::render_blocks(blocks);
-                    children_html.push_str(&format!(
-                        "<div class=\"field field--blocks field-{}\">{}</div>",
-                        html_escape(name),
-                        rendered
-                    ));
-                }
-                continue;
-            }
-
-            // PageBuilder field: Puck JSON component tree.
-            // Detect via field type definition OR structural check (root+content keys).
-            let is_page_builder_field = content_type_fields.iter().any(|f| {
-                f.field_name == *name
-                    && matches!(f.field_type, trovato_sdk::types::FieldType::PageBuilder)
-            }) || (value.get("root").is_some()
-                && value.get("content").is_some());
-            if is_page_builder_field {
-                match super::helpers::render_page_builder_field(state, viewer, value).await {
-                    Ok(rendered) => {
-                        children_html.push_str(&format!(
-                            "<div class=\"field field--page-builder field-{}\">{}</div>",
-                            html_escape(name),
-                            rendered.html
-                        ));
-                        for sheet in rendered.stylesheets {
-                            if !stylesheets.contains(&sheet) {
-                                stylesheets.push(sheet);
-                            }
-                        }
-                        if page_root.is_none() {
-                            page_root = Some(serde_json::Value::Object(rendered.root));
-                        }
-                    }
-                    Err(e) => {
-                        tracing::warn!(field = %name, error = %e, "failed to render page builder field");
-                    }
-                }
-                continue;
-            }
-
-            // Compound field: has "sections" array
-            if let Some(sections_raw) = value.get("sections").and_then(|s| s.as_array()) {
-                // Sort sections by weight for correct display order
-                let mut sorted_sections = sections_raw.clone();
-                sorted_sections
-                    .sort_by_key(|s| s.get("weight").and_then(|w| w.as_i64()).unwrap_or(0));
-
-                for section in &sorted_sections {
-                    let section_type = section
-                        .get("type")
-                        .and_then(|t| t.as_str())
-                        .unwrap_or("unknown");
-
-                    // Sanitize section_type for template suggestion: only allow
-                    // alphanumeric, hyphens, and underscores to prevent path traversal
-                    let safe_type: String = section_type
-                        .chars()
-                        .filter(|c| c.is_alphanumeric() || *c == '-' || *c == '_')
-                        .collect();
-
-                    // Process section data fields through FilterPipeline
-                    let mut section_fields_html = String::new();
-                    if let Some(data) = section.get("data").and_then(|d| d.as_object()) {
-                        for (_key, val) in data {
-                            if let (Some(text), Some(fmt)) = (
-                                val.get("value").and_then(|v| v.as_str()),
-                                val.get("format").and_then(|v| v.as_str()),
-                            ) {
-                                let filtered = FilterPipeline::for_format(fmt).process(text);
-                                section_fields_html.push_str(&filtered);
-                            } else if let Some(text) = val.as_str() {
-                                let filtered =
-                                    FilterPipeline::for_format("plain_text").process(text);
-                                section_fields_html.push_str(&filtered);
-                            } else {
-                                // Render non-string values (Integer, Float, Boolean) as
-                                // escaped text so they're not silently dropped
-                                if !val.is_object() && !val.is_array() && !val.is_null() {
-                                    let text = val.to_string();
-                                    let filtered =
-                                        FilterPipeline::for_format("plain_text").process(&text);
-                                    section_fields_html.push_str(&filtered);
-                                }
-                            }
-                        }
-                    }
-
-                    // Try to resolve section template using sanitized type
-                    let suggestions = [
-                        format!("elements/compound-section--{safe_type}"),
-                        "elements/compound-section".to_string(),
-                    ];
-                    let suggestion_refs: Vec<&str> =
-                        suggestions.iter().map(|s| s.as_str()).collect();
-                    let template = state
-                        .theme()
-                        .resolve_template(&suggestion_refs)
-                        .unwrap_or_else(|| "elements/compound-section.html".to_string());
-
-                    // Build sanitized section data: HTML-escape all string values
-                    // so custom templates can safely use {{ section_data.field }}
-                    let sanitized_data = if let Some(data) =
-                        section.get("data").and_then(|d| d.as_object())
-                    {
-                        let mut clean = serde_json::Map::new();
-                        for (k, v) in data {
-                            if let Some(s) = v.as_str() {
-                                clean.insert(k.clone(), serde_json::json!(html_escape(s)));
-                            } else if let Some(obj) = v.as_object() {
-                                // Escape string values inside nested objects like {value, format}
-                                let mut inner = serde_json::Map::new();
-                                for (ik, iv) in obj {
-                                    if let Some(s) = iv.as_str() {
-                                        inner.insert(ik.clone(), serde_json::json!(html_escape(s)));
-                                    } else {
-                                        inner.insert(ik.clone(), iv.clone());
-                                    }
-                                }
-                                clean.insert(k.clone(), serde_json::Value::Object(inner));
-                            } else {
-                                clean.insert(k.clone(), v.clone());
-                            }
-                        }
-                        serde_json::Value::Object(clean)
-                    } else {
-                        serde_json::json!({})
-                    };
-
-                    let mut section_ctx = tera::Context::new();
-                    section_ctx.insert("section_data", &sanitized_data);
-                    section_ctx.insert("section_type", &safe_type);
-                    section_ctx.insert("section_body", &section_fields_html);
-
-                    let section_html = state
-                        .theme()
-                        .tera()
-                        .render(&template, &section_ctx)
-                        .unwrap_or_else(|_| {
-                            format!(
-                                "<div class=\"compound-section compound-section--{}\">{}</div>",
-                                html_escape(&safe_type),
-                                section_fields_html
-                            )
-                        });
-                    children_html.push_str(&section_html);
-                }
-            } else if let Some(text_val) = value.get("value").and_then(|v| v.as_str()) {
-                let raw_fmt = value
-                    .get("format")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("plain_text");
-                let filtered = FilterPipeline::for_format(raw_fmt).process(text_val);
-                children_html.push_str(&format!(
-                    "<div class=\"field field-{}\">{}</div>",
-                    html_escape(name),
-                    filtered
-                ));
-            } else if !value.is_object() && !value.is_array() && !value.is_null() {
-                // Plain string, numeric or boolean field (e.g. "field_city":
-                // "Portland"). The label is the one the item type declares,
-                // else derived from the machine name. The separator sits inside
-                // the label element, so a theme that hides the label hides it
-                // too instead of leaving a bare ": true".
-                let label =
-                    crate::content::revision_compare::field_label(content_type_fields, name);
-                let text = match value.as_str() {
-                    Some(s) => s.to_string(),
-                    None => value.to_string(),
-                };
-                let filtered = FilterPipeline::for_format("plain_text").process(&text);
-                // The label and the value are the site's data, marked as such
-                // in marker mode as a template's print would be.
-                children_html.push_str(&format!(
-                    "<div class=\"field field-{}\"><strong class=\"field__label\">{}:</strong> {}</div>",
-                    html_escape(name),
-                    crate::i18n::data_html(&label),
-                    crate::i18n::data_markup(filtered)
-                ));
+    // The referenced items the viewer may view. The viewer passed the access
+    // check for the page's own item, which says nothing about the items it
+    // points at: a reference to a draft must not show that draft.
+    let referenced: std::collections::HashMap<Uuid, crate::models::Item> = if all_ids.is_empty() {
+        std::collections::HashMap::new()
+    } else {
+        match state.items().load_many(&all_ids).await {
+            Ok(items) => state
+                .items()
+                .filter_viewable(items, viewer, "view")
+                .await
+                .into_iter()
+                .map(|item| (item.id, item))
+                .collect(),
+            Err(e) => {
+                tracing::warn!(error = %e, "failed to resolve reference fields");
+                std::collections::HashMap::new()
             }
         }
+    };
+
+    // The File field definitions of each referenced type, looked up once.
+    let mut definitions: std::collections::HashMap<
+        String,
+        Vec<trovato_sdk::types::FieldDefinition>,
+    > = std::collections::HashMap::new();
+    for item in referenced.values() {
+        if !definitions.contains_key(&item.item_type) {
+            let fields = state
+                .content_types()
+                .get(&item.item_type)
+                .map(|ct| ct.fields.clone())
+                .unwrap_or_default();
+            definitions.insert(item.item_type.clone(), fields);
+        }
     }
-    (children_html, stylesheets, page_root)
+
+    // One lookup for every file the page and its referenced items name.
+    let mut file_ids = crate::content::file_refs::file_field_ids_in(fields, content_type_fields);
+    for item in referenced.values() {
+        file_ids.extend(crate::content::file_refs::file_field_ids_in(
+            &item.fields,
+            &definitions[&item.item_type],
+        ));
+    }
+    file_ids.sort();
+    file_ids.dedup();
+    let files = if file_ids.is_empty() {
+        PageFiles::new()
+    } else {
+        let storage = state.files().storage();
+        state
+            .items()
+            .servable_files_by_id(&file_ids, |uri| storage.public_url(uri), viewer)
+            .await
+            .unwrap_or_else(|e| {
+                tracing::warn!(error = %e, "failed to resolve file fields");
+                PageFiles::new()
+            })
+    };
+
+    // Each viewable target's entry, built once however often it is named.
+    let entries: std::collections::HashMap<Uuid, serde_json::Value> = referenced
+        .values()
+        .map(|item| {
+            (
+                item.id,
+                referenced_item_entry(item, &definitions[&item.item_type], &files),
+            )
+        })
+        .collect();
+    let references = reference_fields
+        .into_iter()
+        .filter_map(|(field_name, ids)| {
+            let entries: Vec<serde_json::Value> = ids
+                .iter()
+                .filter_map(|id| entries.get(id).cloned())
+                .collect();
+            (!entries.is_empty()).then_some((field_name, entries))
+        })
+        .collect();
+
+    PageResolution { files, references }
 }
 
-/// Whether `key` is `<name>_format` for a field `<name>` the item type declares
-/// as text, which makes it that field's text format rather than a field.
-fn is_text_format_key(
-    content_type_fields: &[trovato_sdk::types::FieldDefinition],
-    key: &str,
-) -> bool {
-    key.strip_suffix("_format").is_some_and(|name| {
-        content_type_fields.iter().any(|f| {
-            f.field_name == name
-                && matches!(
-                    f.field_type,
-                    trovato_sdk::types::FieldType::Text { .. }
-                        | trovato_sdk::types::FieldType::TextLong
-                )
+/// One referenced item as the template reads it (see [`ReferencedItems`]):
+/// `{id, title, type, url, files, image}`, its files those of `files` its own
+/// File fields name, in field order.
+fn referenced_item_entry(
+    item: &crate::models::Item,
+    definitions: &[trovato_sdk::types::FieldDefinition],
+    files: &PageFiles,
+) -> serde_json::Value {
+    // The media item's own alt text, which its editors keep, before the file
+    // record's, before the title.
+    let item_alt = item
+        .fields
+        .get("field_alt_text")
+        .and_then(|v| {
+            v.as_str()
+                .or_else(|| v.get("value").and_then(|v| v.as_str()))
         })
+        .map(str::trim)
+        .filter(|a| !a.is_empty());
+    let entries: Vec<serde_json::Value> = definitions
+        .iter()
+        .filter(|d| matches!(d.field_type, trovato_sdk::types::FieldType::File))
+        .flat_map(|d| crate::content::file_refs::file_field_ids(item.fields.get(&d.field_name)))
+        .filter_map(|id| files.get(&id).cloned())
+        .map(|mut file| {
+            let file_alt = file
+                .get("alt")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|a| !a.is_empty())
+                .map(str::to_string);
+            let alt = item_alt
+                .map(str::to_string)
+                .or(file_alt)
+                .unwrap_or_else(|| item.title.clone());
+            if let Some(obj) = file.as_object_mut() {
+                obj.insert("alt".to_string(), serde_json::Value::String(alt));
+            }
+            file
+        })
+        .collect();
+    let image = entries
+        .iter()
+        .find(|f| {
+            f.get("mime")
+                .and_then(|m| m.as_str())
+                .is_some_and(|m| m.starts_with("image/"))
+        })
+        .cloned()
+        .unwrap_or(serde_json::Value::Null);
+    serde_json::json!({
+        "id": item.id,
+        "title": item.title,
+        "type": item.item_type,
+        "url": format!("/item/{}", item.id),
+        "files": entries,
+        "image": image,
     })
+}
+
+/// The File field values of `fields` as a template reads them
+/// (`referenced_files`): keyed by field name, each the field's servable files
+/// from `files`, in the field's order. A field with none is left out.
+fn files_by_field(
+    fields: &serde_json::Value,
+    content_type_fields: &[trovato_sdk::types::FieldDefinition],
+    files: &PageFiles,
+) -> std::collections::HashMap<String, Vec<serde_json::Value>> {
+    content_type_fields
+        .iter()
+        .filter(|d| matches!(d.field_type, trovato_sdk::types::FieldType::File))
+        .filter_map(|d| {
+            let entries: Vec<serde_json::Value> =
+                crate::content::file_refs::file_field_ids(fields.get(&d.field_name))
+                    .iter()
+                    .filter_map(|id| files.get(id).cloned())
+                    .collect();
+            (!entries.is_empty()).then(|| (d.field_name.clone(), entries))
+        })
+        .collect()
 }
 
 /// Render the assistant launcher for every scope that applies to this item type.
@@ -1217,22 +1284,17 @@ async fn item_form_page(
 ) -> Result<Response, AppError> {
     let (action, heading, extra) = match item {
         Some(item) => {
-            // The URL alias, inside the form so it is submitted.
-            let source = format!("/item/{}", item.id);
-            let current_alias = UrlAlias::get_canonical_alias(state.db(), &source)
-                .await
-                .unwrap_or(None)
-                .unwrap_or_default();
-            let mut extra = vec![(
-                "url_alias".to_string(),
-                crate::form::FormElement::textfield()
-                    .title("URL Alias")
-                    .placeholder("/about-us")
-                    .description("Human-readable URL path. Leave empty for default (/item/id)")
-                    .default_value(current_alias)
-                    .weight(crate::content::LOG_WEIGHT - 10),
-            )];
-            extra.extend(super::item_form::stage_element(state, user, item).await);
+            let mut extra = super::item_form::stage_element(state, user, item).await;
+            extra.extend(
+                super::item_form::delete_link_element(
+                    state,
+                    user,
+                    item,
+                    &format!("/item/{}/delete", item.id),
+                    &crate::i18n::text("Delete", &[]),
+                )
+                .await,
+            );
             (
                 format!("/item/{}/edit", item.id),
                 format!("Edit: {}", item.title),
@@ -1306,6 +1368,39 @@ enum Submitted {
     Refused(Response),
 }
 
+/// Give a plugin that owns an undeclared `fields` key (scheduled publishing's
+/// `field_publish_on`, for one) the same refusal on the JSON item API that
+/// `tap_form_validate` gives the HTML form, so the form is not the only guard.
+/// `item_id` is the item being updated, `None` on create.
+async fn validate_json_fields(
+    state: &AppState,
+    user: &UserContext,
+    content_type: &trovato_sdk::types::ContentTypeDefinition,
+    request: &ItemSubmission,
+    item_id: Option<Uuid>,
+) -> Result<(), AppError> {
+    let Some(fields) = request
+        .fields
+        .as_ref()
+        .and_then(serde_json::Value::as_object)
+    else {
+        return Ok(());
+    };
+    let errors = state
+        .forms()
+        .validate_fields(
+            &content_type.machine_name,
+            fields,
+            item_id,
+            &super::item_form::tap_state(state, user),
+        )
+        .await;
+    match errors.first() {
+        Some(first) => Err(AppError::bad_request(first.message.clone())),
+        None => Ok(()),
+    }
+}
+
 async fn submitted_fields(
     state: &AppState,
     session: &Session,
@@ -1320,6 +1415,7 @@ async fn submitted_fields(
             .await
             .map_err(|_| AppError::forbidden("Invalid or missing CSRF token"))?;
         check_json_fields(content_type, request.fields.as_ref(), item, user)?;
+        validate_json_fields(state, user, content_type, request, item.map(|i| i.id)).await?;
         return Ok(Submitted::Fields(request.fields.clone(), None));
     };
     match super::item_form::process(state, session, user, content_type, item, posted).await {
@@ -1400,6 +1496,23 @@ fn check_json_fields(
     }
 }
 
+/// Where a browser lands after saving an item through a form: the item's own
+/// page, at its alias when it has one, with `message` (`{type}` and `{title}`
+/// filled in) shown there. Drupal lands on the saved post the same way.
+pub(crate) async fn saved_landing(
+    state: &AppState,
+    session: &Session,
+    content_type: &trovato_sdk::types::ContentTypeDefinition,
+    item: &crate::models::Item,
+    message: &'static str,
+) -> Response {
+    let msg = crate::i18n::UiMessage::new(message)
+        .arg("type", content_type.label.clone())
+        .arg("title", item.title.clone());
+    super::flash::set(session, super::flash::Level::Status, msg).await;
+    axum::response::Redirect::to(&super::helpers::item_path(state, item.id).await).into_response()
+}
+
 /// Create a new item.
 async fn create_item(
     State(state): State<AppState>,
@@ -1477,6 +1590,20 @@ async fn create_item(
         .await
         .map_err(|e| write_error(e, "create item"))?;
 
+    if let Some(mode) = request.comment_mode.as_deref() {
+        state
+            .items()
+            .set_comment_mode(item.id, mode, &user)
+            .await
+            .map_err(|e| write_error(e, "set item comment status"))?;
+    }
+
+    if let Some(posted) = request.posted.as_ref() {
+        super::item_form::apply_menu(&state, &session, &user, &item, posted).await;
+    }
+    super::item_form::apply_url_alias(&state, &item, request.url_alias.as_deref(), true, false)
+        .await;
+
     if let (Some(form_state), Some(posted)) = (form_state, request.posted.as_ref()) {
         state
             .forms()
@@ -1487,6 +1614,19 @@ async fn create_item(
                 &super::item_form::tap_state(&state, &user),
             )
             .await;
+    }
+
+    // A browser's form lands on the new item with the message; an API
+    // client gets the item as JSON, as it always has.
+    if request.posted.is_some() {
+        return Ok(saved_landing(
+            &state,
+            &session,
+            &content_type,
+            &item,
+            "{type} {title} has been created.",
+        )
+        .await);
     }
 
     Ok(Json(ItemResponse {
@@ -1664,10 +1804,12 @@ async fn edit_item_form(
     Path(id): Path<Uuid>,
 ) -> Result<Response, AppError> {
     let user = get_user_context(&session, &state).await;
+    // In a stage the form edits the stage's version of the item (B441).
+    let stage = super::helpers::viewer_stage(&state, &user, &session).await;
 
     let item = state
         .items()
-        .load(id)
+        .load_in_stage(id, stage)
         .await
         .map_err(|e| AppError::internal_ctx(e, "load item"))?
         .ok_or_else(|| AppError::not_found("Item"))?;
@@ -1720,16 +1862,28 @@ async fn update_item(
     request: ItemSubmission,
 ) -> Result<Response, AppError> {
     let user = get_user_context(&session, &state).await;
+    // A save in a stage is a revision of the item pending in that stage
+    // (B441), built over the stage's version of it.
+    let stage = super::helpers::write_stage(&state, &user, &session)
+        .await
+        .map_err(
+            |e| match e.downcast_ref::<super::helpers::StageWriteRefused>() {
+                Some(refused) => AppError::conflict(refused.0),
+                None => AppError::internal_ctx(e, "read the stage of the save"),
+            },
+        )?;
+    // The stage's version of the item; the overlay keeps the row's own stage.
+    let stored = state
+        .items()
+        .load_in_stage(id, stage)
+        .await
+        .map_err(|e| AppError::internal_ctx(e, "load item"))?
+        .ok_or_else(|| AppError::not_found_id("item", id))?;
+    let row_stage = stored.stage_id;
 
     // A form body is built over the stored fields, so it needs the item and its
     // type; a JSON body is sent as is.
     let (fields, form_state) = if request.posted.is_some() {
-        let stored = state
-            .items()
-            .load(id)
-            .await
-            .map_err(|e| AppError::internal_ctx(e, "load item"))?
-            .ok_or_else(|| AppError::not_found_id("item", id))?;
         let content_type = state
             .content_types()
             .get(&stored.item_type)
@@ -1756,7 +1910,7 @@ async fn update_item(
         // item or type, or a user who may not edit it, is the service's 404 or
         // 403 to give, before anything about the body is said.
         if request.fields.is_some()
-            && let Ok(Some(stored)) = state.items().load(id).await
+            && let Ok(Some(stored)) = state.items().load_in_stage(id, stage).await
             && let Some(content_type) = state.content_types().get(&stored.item_type)
             && state
                 .items()
@@ -1765,6 +1919,9 @@ async fn update_item(
                 .unwrap_or(false)
         {
             check_json_fields(&content_type, request.fields.as_ref(), Some(&stored), &user)?;
+            // Same refusal a plugin's `tap_form_validate` gives the HTML form,
+            // for the field(s) it owns.
+            validate_json_fields(&state, &user, &content_type, &request, Some(id)).await?;
         }
         (request.fields.clone(), None)
     };
@@ -1792,26 +1949,43 @@ async fn update_item(
         return Err(refusal);
     }
 
+    // Naming the stage the item is already on is no move (the service clears
+    // it), so it does not make a stage save a Live one here either.
+    let moves = input.stage_id.is_some_and(|to| to != row_stage);
     match state
         .items()
-        .update_moderated(id, input, request.moderation_state.as_deref(), &user)
+        .update_moderated_in(id, input, request.moderation_state.as_deref(), stage, &user)
         .await
     {
         Ok(Some(item)) => {
             release_edit_lock(&state, &user, id).await;
-            // An alias the form names replaces the one `update` derived from
-            // the pathauto pattern, if any, on the item's stage and in its
-            // language.
-            if let Some(ref alias_path) = request.url_alias {
-                let alias_path = alias_path.trim();
-                if alias_path.is_empty() {
-                    // A cleared field removes the item's aliases.
-                    if let Err(e) = state.aliases().clear_for_item(&item).await {
-                        tracing::warn!(error = %e, "failed to delete url alias");
-                    }
-                } else if let Err(e) = state.aliases().set_for_item(&item, alias_path).await {
-                    tracing::warn!(error = %e, "failed to update url alias");
-                }
+            // A stage revision's item carries the stage, so the alias and a
+            // new menu link are written on the stage, never on Live.
+            let staged_revision = stage.is_some()
+                && !moves
+                && Some(row_stage) != stage
+                && Some(item.stage_id) == stage;
+            super::item_form::apply_url_alias(
+                &state,
+                &item,
+                request.url_alias.as_deref(),
+                false,
+                staged_revision,
+            )
+            .await;
+
+            // The comment setting is on the item row, not revisioned: a stage
+            // edit of a Live item leaves it as it is.
+            if let Some(mode) = request.comment_mode.as_deref().filter(|_| !staged_revision) {
+                state
+                    .items()
+                    .set_comment_mode(item.id, mode, &user)
+                    .await
+                    .map_err(|e| write_error(e, "set item comment status"))?;
+            }
+
+            if let Some(posted) = request.posted.as_ref() {
+                super::item_form::apply_menu(&state, &session, &user, &item, posted).await;
             }
 
             if let (Some(form_state), Some(posted)) = (form_state, request.posted.as_ref()) {
@@ -1824,6 +1998,19 @@ async fn update_item(
                         &super::item_form::tap_state(&state, &user),
                     )
                     .await;
+            }
+
+            if request.posted.is_some()
+                && let Some(content_type) = state.content_types().get(&item.item_type)
+            {
+                return Ok(saved_landing(
+                    &state,
+                    &session,
+                    &content_type,
+                    &item,
+                    "{type} {title} has been updated.",
+                )
+                .await);
             }
 
             Ok(Json(ItemResponse {
@@ -1839,13 +2026,154 @@ async fn update_item(
     }
 }
 
+/// The form the delete confirmation page posts.
+const ITEM_DELETE_FORM_ID: &str = "item_delete";
+
+/// The signed-in viewer and the item they may delete, or the page refusing
+/// them: the login page for an anonymous visitor, a 404 for an item they may
+/// not see, a 403 for one they see but may not delete. The confirmation page
+/// and its POST both start here.
+async fn item_for_delete(
+    state: &AppState,
+    session: &Session,
+    id: Uuid,
+) -> Result<(UserContext, crate::models::Item), Response> {
+    let user = super::helpers::require_login(state, session).await?;
+    let viewer = super::helpers::user_context_for(state, &user).await;
+    let Some(item) = state.items().load(id).await.ok().flatten() else {
+        return Err(super::helpers::render_not_found());
+    };
+    let items = state.items();
+    if items
+        .check_access(&item, "delete", &viewer)
+        .await
+        .unwrap_or(false)
+    {
+        return Ok((viewer, item));
+    }
+    if items
+        .check_access(&item, "view", &viewer)
+        .await
+        .unwrap_or(false)
+    {
+        Err(super::helpers::render_forbidden(
+            "You are not authorized to delete this content.",
+        ))
+    } else {
+        Err(super::helpers::render_not_found())
+    }
+}
+
+/// The delete confirmation form for `item`: Delete, and Cancel back to the
+/// item.
+fn item_delete_form(item: &crate::models::Item, item_path: &str) -> crate::form::Form {
+    crate::form::Form::new(ITEM_DELETE_FORM_ID)
+        .action(format!("/item/{}/delete", item.id))
+        .attribute("class", "item-delete-form")
+        .element(
+            "op",
+            FormElement::submit("Delete")
+                .attribute("class", "button--danger")
+                .suffix(format!(
+                    r#"<a href="{}" class="button">{}</a>"#,
+                    html_escape(item_path),
+                    html_escape(&crate::i18n::text("Cancel", &[]))
+                ))
+                .weight(100),
+        )
+}
+
+/// Render the delete confirmation page for `item`, its form showing `errors`.
+async fn render_item_delete_page(
+    state: &AppState,
+    session: &Session,
+    viewer: &UserContext,
+    item: &crate::models::Item,
+    errors: &[crate::form::ValidationError],
+) -> Response {
+    let item_path = super::helpers::item_path(state, item.id).await;
+    let form = item_delete_form(item, &item_path);
+    let form_html = match super::admin_form::render_as(state, session, viewer, form, errors).await {
+        Ok(html) => html,
+        Err(refusal) => return refusal,
+    };
+    let path = format!("/item/{}/delete", item.id);
+    let mut context = tera::Context::new();
+    context.insert(
+        "title",
+        &crate::i18n::text(
+            "Are you sure you want to delete {title}?",
+            &[("title", item.title.as_str())],
+        ),
+    );
+    context.insert("item_title", &item.title);
+    context.insert("item_path", &item_path);
+    context.insert("form_html", &form_html);
+    super::helpers::inject_site_context(state, session, &mut context, &path).await;
+    let template = state
+        .theme()
+        .resolve_template(&["item-delete"])
+        .unwrap_or_else(|| "item-delete.html".to_string());
+    let status = if errors.is_empty() {
+        StatusCode::OK
+    } else {
+        StatusCode::UNPROCESSABLE_ENTITY
+    };
+    match state.theme().tera().render(&template, &context) {
+        Ok(html) => (status, Html(html)).into_response(),
+        Err(e) => {
+            tracing::error!(error = %e, "failed to render the item delete page");
+            super::helpers::render_server_error("Failed to render the page")
+        }
+    }
+}
+
+/// Ask before deleting an item: Drupal's `node/N/delete`, for the author who
+/// may delete their own post as well as for an administrator. Deleting is
+/// never one click; the page's form posts to the same address.
+///
+/// GET /item/{id}/delete
+async fn delete_item_page(
+    State(state): State<AppState>,
+    session: Session,
+    Path(id): Path<Uuid>,
+) -> Response {
+    match item_for_delete(&state, &session, id).await {
+        Ok((viewer, item)) => render_item_delete_page(&state, &session, &viewer, &item, &[]).await,
+        Err(refusal) => refusal,
+    }
+}
+
 /// Delete an item.
+///
+/// POST /item/{id}/delete. The confirmation page's form (its own token)
+/// deletes and lands on the front page with the message; a request with the
+/// `X-CSRF-Token` header and no form body is the JSON API, answered as
+/// before.
 async fn delete_item(
     State(state): State<AppState>,
     session: Session,
     headers: HeaderMap,
     Path(id): Path<Uuid>,
-) -> Result<Json<serde_json::Value>, AppError> {
+    request: axum::extract::Request,
+) -> Result<Response, AppError> {
+    let is_form = headers
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| {
+            v.to_ascii_lowercase()
+                .starts_with("application/x-www-form-urlencoded")
+        });
+    if is_form {
+        let Form(pairs) =
+            <Form<Vec<(String, String)>> as axum::extract::FromRequest<_>>::from_request(
+                request, &state,
+            )
+            .await
+            .map_err(|e| AppError::bad_request(format!("invalid form body: {e}")))?;
+        return Ok(delete_item_confirmed(&state, &session, id, PostedForm(pairs)).await);
+    }
+
     let user = get_user_context(&session, &state).await;
 
     // Verify CSRF token from header
@@ -1854,7 +2182,7 @@ async fn delete_item(
         .map_err(|_| AppError::forbidden("Invalid or missing CSRF token"))?;
 
     match state.items().delete(id, &user).await {
-        Ok(true) => Ok(Json(serde_json::json!({"deleted": true}))),
+        Ok(true) => Ok(Json(serde_json::json!({"deleted": true})).into_response()),
         Ok(false) => Err(AppError::not_found_id("item", id)),
         Err(e) => {
             let msg = e.to_string();
@@ -1863,6 +2191,64 @@ async fn delete_item(
             } else {
                 Err(AppError::internal_ctx(e, "delete item"))
             }
+        }
+    }
+}
+
+/// The confirmation page's POST: check its form and token, delete, and land
+/// on the front page with "{type} {title} has been deleted.", as Drupal does.
+async fn delete_item_confirmed(
+    state: &AppState,
+    session: &Session,
+    id: Uuid,
+    posted: PostedForm,
+) -> Response {
+    let (viewer, item) = match item_for_delete(state, session, id).await {
+        Ok(found) => found,
+        Err(refusal) => return refusal,
+    };
+    let form_state = match super::admin_form::check_as(
+        state,
+        session,
+        &viewer,
+        &posted,
+        ITEM_DELETE_FORM_ID,
+        Vec::new(),
+    )
+    .await
+    {
+        Ok(form_state) => form_state,
+        Err(Err(refusal)) => return refusal,
+        Err(Ok(errors)) => {
+            return render_item_delete_page(state, session, &viewer, &item, &errors).await;
+        }
+    };
+    match state.items().delete(id, &viewer).await {
+        Ok(true) => {
+            state
+                .forms()
+                .submitted(
+                    &form_state,
+                    &posted,
+                    None,
+                    &super::item_form::tap_state(state, &viewer),
+                )
+                .await;
+            let label = state
+                .content_types()
+                .get(&item.item_type)
+                .map(|t| t.label.clone())
+                .unwrap_or_else(|| item.item_type.clone());
+            let msg = crate::i18n::UiMessage::new("{type} {title} has been deleted.")
+                .arg("type", label)
+                .arg("title", item.title.clone());
+            super::flash::set(session, super::flash::Level::Status, msg).await;
+            Redirect::to("/").into_response()
+        }
+        Ok(false) => super::helpers::render_not_found(),
+        Err(e) => {
+            tracing::error!(error = %e, item_id = %id, "failed to delete an item");
+            super::helpers::render_server_error("Failed to delete the item.")
         }
     }
 }
@@ -1920,18 +2306,39 @@ async fn revision_authors(
     names
 }
 
+/// Each revision's place among those saved in the same second, oldest first,
+/// and how many there are: `(1, 1)` for a revision alone in its second. The
+/// revision list names each revision's actions by its date to the second;
+/// two saved in one second would otherwise share every name, so the list
+/// adds "1 of 2" and "2 of 2". The list is newest first, so the last of a
+/// second is its oldest.
+fn same_second_places(revisions: &[crate::models::ItemRevision]) -> Vec<(usize, usize)> {
+    let mut totals: std::collections::HashMap<i64, usize> = std::collections::HashMap::new();
+    for revision in revisions {
+        *totals.entry(revision.created).or_default() += 1;
+    }
+    let mut seen: std::collections::HashMap<i64, usize> = std::collections::HashMap::new();
+    let mut places = vec![(1, 1); revisions.len()];
+    for (i, revision) in revisions.iter().enumerate().rev() {
+        let n = seen.entry(revision.created).or_default();
+        *n += 1;
+        places[i] = (*n, totals[&revision.created]);
+    }
+    places
+}
+
 /// A revision as the revision templates show it.
 fn revision_summary(
     revision: &crate::models::ItemRevision,
     authors: &std::collections::HashMap<Uuid, String>,
     current: Option<Uuid>,
 ) -> serde_json::Value {
-    let date = chrono::DateTime::from_timestamp(revision.created, 0)
-        .map(|dt| dt.format("%Y-%m-%d %H:%M").to_string())
-        .unwrap_or_else(|| "Unknown".to_string());
     serde_json::json!({
         "id": revision.id,
-        "date": date,
+        // Unix seconds: the templates write it with `admin_time` (or
+        // `admin_time_text` inside a sentence), in the viewer's timezone,
+        // with seconds, since the revision actions are named by it.
+        "created": revision.created,
         "title": revision.title,
         "log": revision.log,
         "author": authors.get(&revision.author_id),
@@ -1961,10 +2368,15 @@ async fn list_revisions(
         };
 
     let authors = revision_authors(&state, &revisions).await;
-    let rev_data: Vec<serde_json::Value> = revisions
+    let mut rev_data: Vec<serde_json::Value> = revisions
         .iter()
         .map(|rev| revision_summary(rev, &authors, item.current_revision_id))
         .collect();
+    for (row, (n, of)) in rev_data.iter_mut().zip(same_second_places(&revisions)) {
+        if of > 1 {
+            row["same_second"] = serde_json::json!({ "n": n.to_string(), "of": of.to_string() });
+        }
+    }
 
     // What each row offers. A revert is an edit of the item; a delete needs
     // `delete revisions` and delete access. The submit decides both again.
@@ -2059,8 +2471,28 @@ async fn preview_revision(
         .map(|ct| ct.fields.clone())
         .unwrap_or_default();
     let viewer = crate::routes::helpers::get_user_context(&session, &state).await;
-    let (fields_html, page_stylesheets, page_root) =
-        render_item_fields(&state, &viewer, &revision.fields, &content_type_fields).await;
+    let crate::display::load::Rendered {
+        tree,
+        stylesheets: page_stylesheets,
+        page_root,
+    } = render_item_fields(
+        &state,
+        &viewer,
+        crate::display::load::Request {
+            id: Some(item.id),
+            item_type: &item.item_type,
+            title: &revision.title,
+            fields: &revision.fields,
+            definitions: &content_type_fields,
+            lens: crate::display::lens::FULL,
+            language: &item.language,
+            stage: None,
+            created: Some(item.created),
+            changed: Some(revision.created),
+        },
+    )
+    .await;
+    let fields_html = tree.lens.html();
     let authors = revision_authors(&state, &revisions).await;
 
     let mut context = tera::Context::new();
@@ -2136,14 +2568,34 @@ async fn latest_version(
     if let Some(fields) = revision.fields.as_object_mut() {
         let names: Vec<String> = fields.keys().cloned().collect();
         let visible: std::collections::HashSet<String> = items
-            .accessible_fields(&viewer, &item.item_type, &names, "view")
+            .accessible_fields_of(&viewer, &item, &names, "view")
             .await
             .into_iter()
             .collect();
         fields.retain(|name, _| visible.contains(name));
     }
-    let (fields_html, page_stylesheets, page_root) =
-        render_item_fields(&state, &viewer, &revision.fields, &content_type_fields).await;
+    let crate::display::load::Rendered {
+        tree,
+        stylesheets: page_stylesheets,
+        page_root,
+    } = render_item_fields(
+        &state,
+        &viewer,
+        crate::display::load::Request {
+            id: Some(item.id),
+            item_type: &item.item_type,
+            title: &revision.title,
+            fields: &revision.fields,
+            definitions: &content_type_fields,
+            lens: crate::display::lens::FULL,
+            language: &item.language,
+            stage: None,
+            created: Some(item.created),
+            changed: Some(revision.created),
+        },
+    )
+    .await;
+    let fields_html = tree.lens.html();
     let authors = revision_authors(&state, std::slice::from_ref(&revision)).await;
     let latest_state = crate::content::moderation::label(crate::content::moderation::state_of(
         revision.moderation_state.as_deref(),
@@ -2472,13 +2924,18 @@ async fn list_items_by_type(
 ) -> Result<Json<Page<ItemResponse>>, AppError> {
     let user = get_user_context(&session, &state).await;
     require_access_content(&user)?;
+    // Published only, unless the caller is a site administrator, as
+    // `list_items_api` and the MCP tools decide it; grouped items the caller
+    // may not see are left out by the query itself (B298b).
+    let group = state
+        .items()
+        .listing_group_predicate(&user, Some(std::slice::from_ref(&item_type)))
+        .await;
     let items = state
         .items()
-        .list_by_type(&item_type)
+        .list_of_type(&item_type, group.as_ref())
         .await
         .map_err(|e| AppError::internal_ctx(e, "list items by type"))?;
-    // Published only, unless the caller is a site administrator, as
-    // `list_items_api` and the MCP tools decide it.
     let items: Vec<_> = items
         .into_iter()
         .filter(|i| user.is_admin() || i.status >= 1)
@@ -2519,9 +2976,10 @@ async fn get_item_api(
     // item-level access (absent ⇒ 404) and drops fields this viewer may not see.
     let user = get_user_context(&session, &state).await;
     require_access_content(&user)?;
+    let stage = super::helpers::viewer_stage(&state, &user, &session).await;
     let item = state
         .items()
-        .load_for_view_filtered(id, &user, "view")
+        .load_for_view_filtered_in(id, &user, "view", stage)
         .await
         .map_err(|e| AppError::internal_ctx(e, "load item"))?
         .ok_or_else(|| AppError::not_found_id("item", id))?;
@@ -2584,13 +3042,21 @@ async fn list_items_api(
         .map(|s| s.split(',').any(|part| part.trim() == "author"))
         .unwrap_or(false);
 
-    // Build query with filters
+    // Build query with filters. Group rules (B298b) are part of the query,
+    // so the page and `total` leave out the grouped items this caller may
+    // not see.
+    let queried_types = query.item_type.clone().map(|t| vec![t]);
+    let group = state
+        .items()
+        .listing_group_predicate(&user, queried_types.as_deref())
+        .await;
     let (items, total) = state
         .items()
         .list_filtered(
             query.item_type.as_deref(),
             status,
             query.author_id,
+            group.as_ref(),
             window.per_page,
             window.offset,
         )
@@ -2599,8 +3065,10 @@ async fn list_items_api(
 
     // Route the page through the shared access-aware seam (FR-8 Story 3.3):
     // drop items this viewer cannot see and fields they may not see. `total`
-    // remains the pre-filter count (accurate access-aware totals are the gather
-    // over-fetch layer's concern, Story 3.4).
+    // is the query's count: true for group rules, which the query applies,
+    // and a superset only where a plugin's `tap_item_access` denies a row
+    // (accurate access-aware totals for those are the gather over-fetch
+    // layer's concern, Story 3.4).
     let page_len = items.len();
     let items = state
         .items()
@@ -2620,7 +3088,7 @@ async fn list_items_api(
                     author_id,
                     AuthorResponse {
                         id: user.id,
-                        name: user.name,
+                        name: user.shown_name().to_string(),
                     },
                 );
             }
@@ -2707,5 +3175,79 @@ mod api_gate_tests {
                 .status(),
             StatusCode::BAD_REQUEST
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{PageFiles, referenced_item_entry};
+    use serde_json::json;
+    use uuid::Uuid;
+
+    fn media(title: &str, fields: serde_json::Value) -> crate::models::Item {
+        crate::models::Item {
+            id: Uuid::nil(),
+            current_revision_id: None,
+            item_type: "media".to_string(),
+            title: title.to_string(),
+            author_id: Uuid::nil(),
+            status: 1,
+            created: 0,
+            changed: 0,
+            promote: 0,
+            sticky: 0,
+            fields,
+            stage_id: Uuid::nil(),
+            language: "en".to_string(),
+            item_group_id: Uuid::nil(),
+            retention_days: None,
+            comment_mode: None,
+        }
+    }
+
+    fn media_fields() -> Vec<trovato_sdk::types::FieldDefinition> {
+        vec![trovato_sdk::types::FieldDefinition::new(
+            "field_file",
+            trovato_sdk::types::FieldType::File,
+        )]
+    }
+
+    fn file(id: Uuid, mime: &str, alt: Option<&str>) -> serde_json::Value {
+        json!({"id": id, "url": "/files/a.png", "path": "a.png", "mime": mime, "alt": alt})
+    }
+
+    #[test]
+    fn a_referenced_image_takes_the_media_alt_then_the_file_alt_then_the_title() {
+        let id = Uuid::now_v7();
+        let files: PageFiles = [(id, file(id, "image/png", Some("File alt")))].into();
+        let value = json!({"field_file": id.to_string(), "field_alt_text": "Media alt"});
+        let entry = referenced_item_entry(&media("Title", value), &media_fields(), &files);
+        assert_eq!(entry["image"]["alt"], "Media alt");
+        assert_eq!(entry["files"][0]["alt"], "Media alt");
+        assert_eq!(entry["url"], format!("/item/{}", Uuid::nil()));
+
+        let value = json!({"field_file": id.to_string(), "field_alt_text": " "});
+        let entry = referenced_item_entry(&media("Title", value), &media_fields(), &files);
+        assert_eq!(entry["image"]["alt"], "File alt");
+
+        let files: PageFiles = [(id, file(id, "image/png", None))].into();
+        let value = json!({"field_file": id.to_string()});
+        let entry = referenced_item_entry(&media("Title", value), &media_fields(), &files);
+        assert_eq!(entry["image"]["alt"], "Title");
+    }
+
+    #[test]
+    fn a_file_the_viewer_may_not_be_served_is_not_in_the_entry() {
+        // `files` holds only what the viewer may be served: a file missing
+        // from it is in neither `files` nor `image`.
+        let served = Uuid::now_v7();
+        let refused = Uuid::now_v7();
+        let files: PageFiles = [(served, file(served, "application/pdf", None))].into();
+        let value = json!({"field_file": [refused.to_string(), served.to_string()]});
+        let entry = referenced_item_entry(&media("Title", value), &media_fields(), &files);
+        assert_eq!(entry["files"].as_array().map(Vec::len), Some(1));
+        assert_eq!(entry["files"][0]["id"], json!(served));
+        assert!(entry["image"].is_null(), "a PDF is no image");
+        assert!(!entry.to_string().contains(&refused.to_string()));
     }
 }

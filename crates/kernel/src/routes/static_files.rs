@@ -1,4 +1,5 @@
-//! Static file serving.
+//! Static file serving, and the per blog stylesheet route
+//! (`routes::theme_sheet`), mounted with it.
 
 use axum::{
     Router,
@@ -15,7 +16,9 @@ use crate::state::AppState;
 
 /// Create the static files router.
 pub fn router() -> Router<AppState> {
-    Router::new().route("/static/{*path}", get(serve_static))
+    Router::new()
+        .route("/static/{*path}", get(serve_static))
+        .merge(super::theme_sheet::router())
 }
 
 /// Serve a static file.
@@ -31,6 +34,12 @@ async fn serve_static(State(state): State<AppState>, Path(path): Path<String>) -
     let runtime = state.runtime();
     let mut cache_control = "public, max-age=86400"; // 1 day cache
     let found = if let Some(rest) = pagefind_path(path) {
+        // In `host` tenancy mode there is no static index (hosted tenancy
+        // part 6): one built before the switch would hold every blog's
+        // items, so nothing of it is served on any host.
+        if crate::cron::static_index_off(runtime.tenant_resolution) {
+            return not_found();
+        }
         // The index's content addressed files never change under their names.
         // The fixed-name ones (`pagefind.js`, the UI files, the WASM and
         // `pagefind-entry.json`) are revalidated on every use, so a browser
@@ -42,9 +51,15 @@ async fn serve_static(State(state): State<AppState>, Path(path): Path<String>) -
         // from there, so a server never mixes its files with a stale copy.
         resolve_static_file(std::slice::from_ref(&runtime.pagefind_output_dir), rest).await
     } else if let Some((theme, rest)) = theme_path(path) {
-        // A theme's own files, from its `static/` directory (B108).
-        match state.theme().theme(theme).and_then(|t| t.static_dir()) {
-            Some(dir) => resolve_static_file(std::slice::from_ref(&dir), rest).await,
+        // A theme's own files, from its `static/` directory (B108), falling
+        // back along its `base` chain to the stock static files (themes
+        // part (b)).
+        match state.theme().theme_static_dirs(theme) {
+            Some(chain) => {
+                let dirs: Vec<std::path::PathBuf> =
+                    runtime.static_dirs.iter().cloned().chain(chain).collect();
+                resolve_static_file(&dirs, rest).await
+            }
             None => None,
         }
     } else if let Some((plugin, rest)) = plugin_path(path) {
@@ -60,6 +75,15 @@ async fn serve_static(State(state): State<AppState>, Path(path): Path<String>) -
     let Some((file_path, content)) = found else {
         return not_found();
     };
+    // The same index reached by another spelling (`/static/./pagefind/...`,
+    // or a theme's fallback onto the stock directory that holds it) is
+    // refused too: in `host` mode nothing under the index directory is
+    // served, whatever path found it.
+    if crate::cron::static_index_off(runtime.tenant_resolution)
+        && in_an_index_dir(&file_path, &index_dirs(runtime)).await
+    {
+        return not_found();
+    }
 
     // Determine content type
     let content_type = mime_from_path(&file_path);
@@ -93,6 +117,37 @@ fn plugin_path(path: &str) -> Option<(&str, &str)> {
     let rest = path.strip_prefix("plugins/")?;
     let (plugin, file) = rest.split_once('/')?;
     (!plugin.is_empty() && !file.is_empty()).then_some((plugin, file))
+}
+
+/// Every directory a static index may be in: `PAGEFIND_OUTPUT_DIR`, and the
+/// default spot (`pagefind/`) under each static root, where a bundle built
+/// before `PAGEFIND_OUTPUT_DIR` moved may still be.
+fn index_dirs(runtime: &crate::config::RuntimeConfig) -> Vec<PathBuf> {
+    std::iter::once(runtime.pagefind_output_dir.clone())
+        .chain(runtime.static_dirs.iter().map(|dir| dir.join("pagefind")))
+        .collect()
+}
+
+/// Whether `file` is inside any of `dirs` (see [`is_inside`]).
+async fn in_an_index_dir(file: &std::path::Path, dirs: &[PathBuf]) -> bool {
+    for dir in dirs {
+        if is_inside(file, dir).await {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether `file` is inside `dir`, comparing their canonical paths (so `.`
+/// segments and symbolic links cannot hide it). A `file` that cannot be
+/// resolved counts as inside, so the caller refuses it; a `dir` that does
+/// not exist holds nothing.
+async fn is_inside(file: &std::path::Path, dir: &std::path::Path) -> bool {
+    match (fs::canonicalize(file).await, fs::canonicalize(dir).await) {
+        (Ok(file), Ok(dir)) => file.starts_with(dir),
+        (Ok(_), Err(_)) => false,
+        (Err(_), _) => true,
+    }
 }
 
 /// Find the highest-precedence readable file for `path` across the search path.
@@ -135,53 +190,73 @@ fn not_found() -> Response<Body> {
         .unwrap()
 }
 
-/// Build an asset manifest mapping original paths to content-hashed paths.
-///
-/// Scans the given static search path, computes SHA-256 of each file, and creates
-/// a mapping like `css/theme.css` → `css/theme.a1b2c3d4.css`. The short hash
-/// (first 8 hex chars) is inserted before the extension.
+/// The SHA-256 (64 hex characters) of every file on a static search path,
+/// by its path relative to its directory.
 ///
 /// Every directory is scanned in order and a later directory replaces an
 /// earlier entry of the same relative path, which is the precedence
-/// `resolve_static_file` serves with. Both ends have to agree: if the manifest
-/// hashed a shadowed file, `asset_url` would emit a hash of bytes nobody is
-/// ever served, and the cache-busting URL would be wrong for the file behind
-/// it.
-///
-/// Takes the search path rather than reading `STATIC_DIR`: there used to be a
-/// no-argument wrapper that did, and it was the only other environment reader in
-/// this module.
-pub fn build_asset_manifest(dirs: &[PathBuf]) -> std::collections::HashMap<String, String> {
-    use std::collections::HashMap;
-
-    let mut manifest = HashMap::new();
-
+/// `resolve_static_file` serves with. Both ends have to agree: a hash of a
+/// shadowed file would version a URL by bytes nobody is ever served.
+/// `theme_asset()` versions a theme's files with this (`?v=<hash>`, themes
+/// part (c)); [`build_asset_manifest`] names hashed copies with it.
+pub fn content_hashes(dirs: &[PathBuf]) -> std::collections::HashMap<String, String> {
+    let mut hashes = std::collections::HashMap::new();
     for dir in dirs {
         // A missing directory yields nothing rather than an error, so an
         // optional app overlay directory is not a startup failure.
         let Ok(entries) = std::fs::read_dir(dir) else {
             continue;
         };
-
         for entry in entries.flatten() {
-            scan_dir_recursive(dir, &entry.path(), &mut manifest);
+            scan_dir_recursive(dir, &entry.path(), &mut hashes);
         }
     }
+    hashes
+}
 
-    manifest
+/// Build an asset manifest mapping original paths to content-hashed paths.
+///
+/// Hashes the given static search path with [`content_hashes`] and creates
+/// a mapping like `css/theme.css` → `css/theme.a1b2c3d4.css`. The short hash
+/// (first 8 hex chars) is inserted before the extension.
+///
+/// Takes the search path rather than reading `STATIC_DIR`: there used to be a
+/// no-argument wrapper that did, and it was the only other environment reader in
+/// this module.
+pub fn build_asset_manifest(dirs: &[PathBuf]) -> std::collections::HashMap<String, String> {
+    content_hashes(dirs)
+        .into_iter()
+        .map(|(relative, hash)| {
+            let short_hash = &hash[..8];
+            // "css/theme.css" → "css/theme.a1b2c3d4.css"
+            let hashed = match std::path::Path::new(&relative)
+                .extension()
+                .and_then(|e| e.to_str())
+            {
+                Some(ext) => {
+                    let stem = relative
+                        .strip_suffix(&format!(".{ext}"))
+                        .unwrap_or(&relative);
+                    format!("{stem}.{short_hash}.{ext}")
+                }
+                None => format!("{relative}.{short_hash}"),
+            };
+            (relative, hashed)
+        })
+        .collect()
 }
 
 fn scan_dir_recursive(
     base: &std::path::Path,
     path: &std::path::Path,
-    manifest: &mut std::collections::HashMap<String, String>,
+    hashes: &mut std::collections::HashMap<String, String>,
 ) {
     use sha2::{Digest, Sha256};
 
     if path.is_dir() {
         if let Ok(entries) = std::fs::read_dir(path) {
             for entry in entries.flatten() {
-                scan_dir_recursive(base, &entry.path(), manifest);
+                scan_dir_recursive(base, &entry.path(), hashes);
             }
         }
         return;
@@ -190,29 +265,15 @@ fn scan_dir_recursive(
     let Ok(content) = std::fs::read(path) else {
         return;
     };
-
-    let mut hasher = Sha256::new();
-    hasher.update(&content);
-    let hash = hex::encode(hasher.finalize());
-    let short_hash = &hash[..8];
-
-    // Get relative path from static dir
     let Ok(relative) = path.strip_prefix(base) else {
         return;
     };
-    let relative_str = relative.to_string_lossy().to_string();
-
-    // Build hashed path: "css/theme.css" → "css/theme.a1b2c3d4.css"
-    let hashed = if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
-        let stem = relative_str
-            .strip_suffix(&format!(".{ext}"))
-            .unwrap_or(&relative_str);
-        format!("{stem}.{short_hash}.{ext}")
-    } else {
-        format!("{relative_str}.{short_hash}")
-    };
-
-    manifest.insert(relative_str, hashed);
+    let relative = relative
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy())
+        .collect::<Vec<_>>()
+        .join("/");
+    hashes.insert(relative, hex::encode(Sha256::digest(&content)));
 }
 
 /// Register the `asset_url` Tera function using the manifest.
@@ -292,6 +353,37 @@ mod tests {
             std::fs::create_dir_all(parent).expect("create asset subdir");
         }
         std::fs::write(path, body).expect("write asset");
+    }
+
+    /// The index directory guard (hosted tenancy part 6): a file of the
+    /// static root that is the index, found by the generic branch under any
+    /// spelling, is inside it; a file beside it is not.
+    #[tokio::test]
+    async fn a_file_of_the_index_is_inside_it_under_any_spelling() {
+        let root = scratch_root("pagefind_guard");
+        write_asset(&root, "pagefind/pagefind-entry.json", "{}");
+        write_asset(&root, "css/site.css", "body{}");
+        let index = root.join("pagefind");
+        let (found, _) = resolve_static_file(
+            std::slice::from_ref(&root),
+            "./pagefind/pagefind-entry.json",
+        )
+        .await
+        .expect("the generic branch reads it");
+        assert!(is_inside(&found, &index).await);
+        assert!(is_inside(&root.join("pagefind/pagefind-entry.json"), &index).await);
+        assert!(!is_inside(&root.join("css/site.css"), &index).await);
+        // A bundle left in a static root's `pagefind/` after the index moved
+        // elsewhere is still an index directory.
+        let moved = root.join("elsewhere");
+        assert!(
+            in_an_index_dir(&found, &[moved.clone(), root.join("pagefind")]).await,
+            "the stale bundle beside a moved index"
+        );
+        assert!(!in_an_index_dir(&root.join("css/site.css"), &[moved, index.clone()]).await);
+        // An index directory that does not exist holds nothing.
+        assert!(!is_inside(&root.join("css/site.css"), &root.join("absent")).await);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     fn short_hash(body: &str) -> String {

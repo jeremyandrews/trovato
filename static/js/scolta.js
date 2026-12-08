@@ -15,7 +15,11 @@
  *   pagefindPath: '/pagefind/pagefind.js'  — Path to Pagefind JS
  *   siteName: 'My Site'                    — Display name for the site
  *   container: '#scolta-search'            — CSS selector for the search container
- *   allowedLinkDomains: []                 — Domains allowed in summary links (empty = all)
+ *   allowedLinkDomains: []                 : domains allowed for http(s) links in a summary
+ *                                            (empty = allow any domain). A same-site path
+ *                                            always renders; a javascript:/data:/other-origin
+ *                                            protocol-relative URL never does, regardless of
+ *                                            this setting.
  *   disclaimer: ''                         — Disclaimer text below AI summary (empty = none)
  *
  * Entry point: Scolta.init(containerSelector)
@@ -74,7 +78,6 @@
       AI_EXPAND_QUERY: s.AI_EXPAND_QUERY ?? true,
       AI_SUMMARIZE: s.AI_SUMMARIZE ?? true,
       AI_SUMMARY_TOP_N: s.AI_SUMMARY_TOP_N ?? 5,
-      AI_SUMMARY_MAX_CHARS: s.AI_SUMMARY_MAX_CHARS ?? 2000,
       EXPAND_PRIMARY_WEIGHT: s.EXPAND_PRIMARY_WEIGHT ?? 0.7,
       AI_MAX_FOLLOWUPS: s.AI_MAX_FOLLOWUPS ?? 3,
 
@@ -312,6 +315,15 @@
     }
   }
 
+  function summaryRequest(query, results, expandedTerms) {
+    const expanded = expandedTerms.length
+      ? `${query} (also searched: ${expandedTerms.join(', ')})`
+      : query;
+    // Keep a valid visitor query within the server's 1000 byte limit.
+    const fits = new TextEncoder().encode(expanded).length <= 1000;
+    return { query: fits ? expanded : query, results: toResultRefs(results) };
+  }
+
   async function summarizeResults(query, results, expandedTerms = []) {
     const CONFIG = getConfig();
     const endpoints = getEndpoints();
@@ -332,17 +344,13 @@
       </div>`;
 
     const topN = results.slice(0, CONFIG.AI_SUMMARY_TOP_N);
-    const context = buildLLMContext(topN);
+    const request = summaryRequest(query, topN, expandedTerms);
 
     try {
-      const fullQuery = expandedTerms.length > 0
-        ? `${query} (also searched: ${expandedTerms.join(', ')})`
-        : query;
-
       const resp = await fetch(endpoints.summarize, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ query: fullQuery, context }),
+        body: JSON.stringify(request),
         signal: abortController?.signal,
       });
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
@@ -351,9 +359,11 @@
         summaryEl.className = "scolta-ai-summary";
         const formatted = formatSummary(data.summary);
 
-        const userContext = `Search query: ${fullQuery}\n\nSearch result excerpts:\n${context}`;
+        // The server builds its own context from `results` on every call; the
+        // conversation this script keeps is the query and the answer only, no
+        // client-built excerpt text (see `toResultRefs`).
         conversationMessages = [
-          { role: 'user', content: userContext },
+          { role: 'user', content: request.query },
           { role: 'assistant', content: data.summary },
         ];
 
@@ -434,29 +444,20 @@
       });
   }
 
-  function stripHtml(text) {
-    return htmlToText(text);
-  }
-
   // Convert machine_name type to display label: "conference" → "Conference"
   function formatTypeName(t) {
     return t.replace(/_/g, " ").replace(/\b\w/g, function (c) { return c.toUpperCase(); });
   }
 
-  // Build LLM context string from an array of scored results.
-  // Top 2 results get full page content for depth; remaining get excerpts.
-  function buildLLMContext(results) {
-    const CONFIG = getConfig();
-    return results.map((r, i) => {
-      const title = r.data.meta?.title || "Untitled";
-      const url = r.data.meta?.url || "";
-      const useFullContent = i < 2;
-      const text = useFullContent
-        ? stripHtml(r.data.content || r.data.excerpt || "")
-        : stripHtml(r.data.excerpt || "");
-      const trimmed = text.substring(0, CONFIG.AI_SUMMARY_MAX_CHARS);
-      return `[${i + 1}] ${title}\n${url}\n${trimmed}`;
-    }).join("\n\n");
+  // What the server actually needs to build its own context: the result
+  // URLs, nothing else. The server resolves each one to the item it names,
+  // checks the viewer may see it, and reads the item's own text; none of the
+  // content or excerpt this script has locally travels to the endpoint.
+  function toResultRefs(results) {
+    return results
+      .map(r => r.data.meta?.url || r.data.url || "")
+      .filter(url => url)
+      .map(url => ({ url }));
   }
 
   // Convert lightweight markdown from Claude's summary into safe HTML.
@@ -484,33 +485,88 @@
     return html;
   }
 
+  // A fixed placeholder origin used only to ask the WHATWG URL parser how it
+  // would resolve a same-site-looking path, without needing a real
+  // window.location (this file also runs under plain Node for its tests).
+  const SAME_SITE_PROBE_ORIGIN = 'https://scolta-same-site.invalid';
+
   // Apply inline formatting: **bold** and [text](url) links.
-  // Links are only rendered if the URL matches allowedLinkDomains
-  // (empty list = allow all links).
+  //
+  // A link renders only when its URL is `http:`/`https:` (parsed with `new
+  // URL`, so `javascript:`, `data:` and the like never reach an `href`) or a
+  // same-site path. "Same-site path" is decided by resolving the URL against
+  // a fixed placeholder origin with `new URL` and checking the result is
+  // still on that origin: a plain string check such as "starts with one `/`,
+  // not two" is not enough, because browsers treat a backslash the same as a
+  // forward slash for http(s) URLs, so `/\evil.example` or a stray control
+  // character before a second slash (`/\t/evil.example`) resolves to another
+  // origin exactly like `//evil.example` does, even though neither literally
+  // starts with `//`. Anything that is not http(s) or same-site renders as
+  // plain text: AI output can be steered by what it reads, and a planted
+  // `[click here](javascript:...)` or `[click here](/\evil.example)` must not
+  // become a clickable link off this site.
+  // An `http:`/`https:` link is further checked against allowedLinkDomains
+  // (empty list = allow all); a same-site path has no domain to check.
   function formatInline(text) {
     const allowedDomains = getAllowedLinkDomains();
     return text
       .replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>')
       .replace(/\[([^\]]+)\]\(([^)]+)\)/g, (match, linkText, url) => {
+        let absolute;
+        try {
+          absolute = new URL(url);
+        } catch {
+          absolute = null;
+        }
+        if (!absolute) {
+          // Require a single leading `/` on the literal text first (so
+          // "evil.example" or "//evil.example" never reach the parser as a
+          // path at all), then confirm with the parser that resolving it
+          // against the placeholder origin really stays on that origin: a
+          // literal check alone would still accept a backslash or control
+          // character right after the slash that a browser's URL parser
+          // treats as a second slash.
+          if (!url.startsWith('/') || url.startsWith('//')) {
+            return linkText;
+          }
+          let sameSite;
+          try {
+            sameSite = new URL(url, SAME_SITE_PROBE_ORIGIN);
+          } catch {
+            return linkText;
+          }
+          if (sameSite.origin !== SAME_SITE_PROBE_ORIGIN) {
+            return linkText;
+          }
+          const path = sameSite.pathname + sameSite.search + sameSite.hash;
+          // Dot segments can normalize `/a/..//evil.example` to a path
+          // that starts with `//`, which a browser reads as a host.
+          if (path.startsWith('//')) {
+            return linkText;
+          }
+          return `<a href="${path}" target="_blank" rel="noopener">${linkText}</a>`;
+        }
+        if (absolute.protocol !== 'http:' && absolute.protocol !== 'https:') {
+          return linkText;
+        }
         if (allowedDomains.length === 0) {
           return `<a href="${url}" target="_blank" rel="noopener">${linkText}</a>`;
         }
-        try {
-          const parsed = new URL(url);
-          const host = parsed.hostname.replace(/^www\./, '');
-          if (allowedDomains.some(d => host === d || host.endsWith('.' + d))) {
-            return `<a href="${url}" target="_blank" rel="noopener">${linkText}</a>`;
-          }
-        } catch {}
-        // Non-allowed or invalid URL — show text only, no link
+        const host = absolute.hostname.replace(/^www\./, '');
+        if (allowedDomains.some(d => host === d || host.endsWith('.' + d))) {
+          return `<a href="${url}" target="_blank" rel="noopener">${linkText}</a>`;
+        }
+        // Non-allowed URL: show text only, no link.
         return linkText;
       });
   }
 
   // --- Follow-up conversation ---
 
+  // Result URLs for a follow-up question, not text: the server resolves and
+  // reads each one itself (see toResultRefs).
   async function searchForFollowUpContext(question) {
-    if (!pagefind) return '';
+    if (!pagefind) return [];
     const terms = extractSearchTerms(question);
     const searchQuery = terms.length > 0 ? terms.join(' ') : question;
     try {
@@ -522,16 +578,16 @@
         );
         return { toLoad, loaded };
       });
-      if (toLoad === 0) return '';
+      if (toLoad === 0) return [];
       const scored = scoreResults(loaded, searchQuery, 1.0);
       scored.sort((a, b) => b.score - a.score);
       const best = scored.slice(0, 5);
-      const context = buildLLMContext(best);
-      console.log(`[scolta:followup] Found ${best.length} additional results for: ${searchQuery} (from ${toLoad} candidates)`);
-      return context;
+      const refs = toResultRefs(best);
+      console.log(`[scolta:followup] Found ${refs.length} additional results for: ${searchQuery} (from ${toLoad} candidates)`);
+      return refs;
     } catch (e) {
       console.warn("[scolta:followup] context search failed:", e);
-      return '';
+      return [];
     }
   }
 
@@ -576,7 +632,7 @@
     threadEl.appendChild(turnEl);
     turnEl.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
 
-    const extraContext = await searchForFollowUpContext(question);
+    const extraResults = await searchForFollowUpContext(question);
 
     // Discard if a new search started while we were fetching context
     if (followUpVersion !== searchVersion) {
@@ -584,17 +640,13 @@
       return;
     }
 
-    const userMessage = extraContext
-      ? `${question}\n\nAdditional search results for this follow-up:\n${extraContext}`
-      : question;
-
-    conversationMessages.push({ role: 'user', content: userMessage });
+    conversationMessages.push({ role: 'user', content: question });
 
     try {
       const resp = await fetch(endpoints.followup, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ messages: conversationMessages }),
+        body: JSON.stringify({ messages: conversationMessages, results: extraResults }),
         signal: abortController?.signal,
       });
 
@@ -1298,9 +1350,22 @@
 
       const displayTitle = title.length > 90 ? title.substring(0, 87) + "\u2026" : title;
 
-      // Build metadata chips (type badge, location, dates)
+      // Build metadata chips. An index written by Trovato's
+      // `search_result` lens names its own metadata, in its order, under
+      // `lens` (keys) and `lens_<key>` (each one's text): those chips
+      // replace the type badge and the date. Otherwise the type badge and
+      // the date, as before.
       let metaHtml = "";
-      if (itemType) {
+      const lensKeys = meta("lens").split(",").map(function (k) { return k.trim(); })
+        .filter(function (k) { return /^[a-z][a-z0-9_]*$/.test(k); });
+      if (lensKeys.length > 0) {
+        for (const key of lensKeys) {
+          const text = meta("lens_" + key);
+          if (text) {
+            metaHtml += `<span class="scolta-result-lens scolta-result-lens--${key}">${escapeHtml(text)}</span>`;
+          }
+        }
+      } else if (itemType) {
         metaHtml += `<span class="scolta-type-badge">${escapeHtml(formatTypeName(itemType))}</span>`;
       } else if (site) {
         metaHtml += `<span class="scolta-site-badge">${escapeHtml(site)}</span>`;
@@ -1310,7 +1375,7 @@
       }
       if (eventDates) {
         metaHtml += `<span class="scolta-result-event-dates">${escapeHtml(eventDates)}</span>`;
-      } else if (date) {
+      } else if (date && lensKeys.length === 0) {
         metaHtml += `<span class="scolta-result-date">${escapeHtml(date)}</span>`;
       }
 
@@ -1496,7 +1561,7 @@
     doSearch,
     showMore,
     // The text and HTML rules, exposed for static/js/test/scolta.test.js.
-    _text: { escapeHtml, htmlToText, highlightText, truncateExcerpt, bestExcerpt },
+    _text: { summaryRequest, escapeHtml, htmlToText, highlightText, truncateExcerpt, bestExcerpt, formatInline },
     // The index reload, exposed for static/js/test/scolta.test.js.
     _index: {
       withIndexReload,

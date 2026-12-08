@@ -11,7 +11,7 @@ use rmcp::model::*;
 use trovato_kernel::state::AppState;
 use trovato_kernel::tap::UserContext;
 
-use crate::tools::validate_machine_name;
+use crate::support::validate_machine_name;
 
 /// List all available static resources.
 pub fn list_resources() -> Result<ListResourcesResult, McpError> {
@@ -56,12 +56,12 @@ pub async fn read_resource(
     let uri = request.uri.as_str();
 
     // Check access content permission for all resources
-    crate::tools::require_mcp_permission(user_ctx, "access content")?;
+    crate::support::require_mcp_permission(user_ctx, "access content")?;
 
     match uri {
         "trovato://content-types" => content_types::read_all(state).await,
         "trovato://site-config" => site::read_site_config(state).await,
-        "trovato://recent-items" => site::read_recent_items(state).await,
+        "trovato://recent-items" => site::read_recent_items(state, user_ctx).await,
         _ if uri.starts_with("trovato://content-type/") => {
             let name = &uri["trovato://content-type/".len()..];
             validate_machine_name(name, "content type name")?;

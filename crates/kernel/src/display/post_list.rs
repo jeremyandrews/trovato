@@ -1,0 +1,310 @@
+//! The theme option `post_list` read at last ([themes.md](../../../../docs/design/themes.md),
+//! part (b)): the lens a list of posts draws each post through, whether the
+//! teaser carries the list image, and how the posts are grouped.
+//!
+//! `full` draws the body; `cards` and `grid` draw cards; `dense` and
+//! `titles` one line each; `log` and `sections` the summary teaser. The
+//! list image shows only in `log`, `cards`, `sections` and `grid`, and only
+//! when the theme lists `featured_images` with it set to `on`. `titles` is
+//! grouped by year, newest first, with a heading per year; `sections` by
+//! the categories with the most recent posts, at most four, in the order of
+//! their newest post, the posts of any other category after them under no
+//! heading, so no post the page holds is left out. Never a template per
+//! value: the list wrapper carries `post-list--<value>`.
+
+use std::collections::HashMap;
+
+use uuid::Uuid;
+
+use super::lens;
+use super::listing::Row;
+use crate::theme::settings::{FeaturedImages, PostList};
+
+/// The most category sections a `sections` list draws.
+pub const SECTION_LIMIT: usize = 4;
+
+/// How a list of posts is drawn under the active theme's settings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Shape {
+    /// The theme's value, `None` for a theme that offers none.
+    pub post_list: Option<PostList>,
+    /// Whether the teaser carries the list image.
+    pub image: bool,
+}
+
+impl Shape {
+    /// The shape the theme's settings ask for.
+    pub fn of(post_list: Option<PostList>, featured: Option<FeaturedImages>) -> Self {
+        let carries = matches!(
+            post_list,
+            Some(PostList::Log | PostList::Cards | PostList::Sections | PostList::Grid)
+        );
+        Self {
+            post_list,
+            image: carries && featured == Some(FeaturedImages::On),
+        }
+    }
+
+    /// The lens each post is drawn through.
+    pub fn lens(self) -> &'static str {
+        match self.post_list {
+            Some(PostList::Full) => lens::FULL,
+            Some(PostList::Cards | PostList::Grid) => lens::CARD,
+            Some(PostList::Dense | PostList::Titles) => lens::COMPACT,
+            _ => lens::SUMMARY,
+        }
+    }
+
+    /// The list wrapper's class.
+    pub fn class(self) -> String {
+        match self.post_list {
+            Some(p) => format!("post-list post-list--{}", p.as_str()),
+            None => "post-list".to_string(),
+        }
+    }
+}
+
+/// One group of a list: its heading (none for an ungrouped list or the
+/// posts after the sections) and the indices of its rows, in order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Group {
+    /// The heading.
+    pub label: Option<String>,
+    /// The rows, by index into the list.
+    pub rows: Vec<usize>,
+}
+
+/// The groups of `rows` under `shape`. `category_of` names each row's first
+/// category term's label, read for `sections` only.
+pub fn groups(shape: Shape, rows: &[Row], category_of: &HashMap<Uuid, String>) -> Vec<Group> {
+    match shape.post_list {
+        Some(PostList::Titles) => {
+            let mut out: Vec<Group> = Vec::new();
+            for (i, row) in rows.iter().enumerate() {
+                let year = row
+                    .meta
+                    .created
+                    .and_then(|t| chrono::DateTime::from_timestamp(t, 0))
+                    .map(|d| chrono::Datelike::year(&d).to_string());
+                match out.last_mut() {
+                    Some(group) if group.label == year => group.rows.push(i),
+                    _ => out.push(Group {
+                        label: year,
+                        rows: vec![i],
+                    }),
+                }
+            }
+            out
+        }
+        Some(PostList::Sections) => {
+            // Rows come newest first, so a category's first row is its
+            // newest post.
+            let mut sections: Vec<Group> = Vec::new();
+            let mut rest = Group {
+                label: None,
+                rows: Vec::new(),
+            };
+            for (i, row) in rows.iter().enumerate() {
+                let label = row.id.and_then(|id| category_of.get(&id)).cloned();
+                match label {
+                    Some(label) => {
+                        if let Some(group) = sections
+                            .iter_mut()
+                            .find(|g| g.label.as_deref() == Some(label.as_str()))
+                        {
+                            group.rows.push(i);
+                        } else if sections.len() < SECTION_LIMIT {
+                            sections.push(Group {
+                                label: Some(label),
+                                rows: vec![i],
+                            });
+                        } else {
+                            rest.rows.push(i);
+                        }
+                    }
+                    None => rest.rows.push(i),
+                }
+            }
+            if !rest.rows.is_empty() {
+                sections.push(rest);
+            }
+            sections
+        }
+        _ => vec![Group {
+            label: None,
+            rows: (0..rows.len()).collect(),
+        }],
+    }
+}
+
+/// Every term id candidate each row names, for `sections`, in order: a
+/// tags field by convention first, then every uuid any field holds. Which
+/// of them are terms the viewer may read is decided when they are loaded.
+pub fn term_candidates(rows: &[Row]) -> Vec<(Uuid, Vec<Uuid>)> {
+    rows.iter()
+        .filter_map(|row| {
+            let id = row.id?;
+            let fields = row.fields.as_object()?;
+            let candidates: Vec<Uuid> = ["field_tags", "field_category", "field_section"]
+                .iter()
+                .filter_map(|name| fields.get(*name))
+                .chain(fields.values())
+                .flat_map(|v| crate::content::file_refs::uuid_values(Some(v)))
+                .collect();
+            Some((id, candidates))
+        })
+        .collect()
+}
+
+/// A list of posts drawn: its markup and the behaviour modules its page
+/// attaches.
+#[derive(Debug, Clone, Default)]
+pub struct Drawn {
+    /// The list, `<div class="post-list …">` and its groups and rows.
+    pub html: String,
+    /// The behaviour modules the rows need.
+    pub scripts: Vec<String>,
+}
+
+/// Draw `rows` (newest first, each already cut by its field access filter)
+/// as the active theme's `post_list` asks: through its lens, with or
+/// without the list image, grouped. One more query, for the category
+/// labels, only for `sections`.
+pub async fn render(
+    state: &crate::state::AppState,
+    viewer: &crate::tap::UserContext,
+    rows: Vec<Row>,
+    language: &str,
+    stage_ids: &[Uuid],
+) -> Drawn {
+    if rows.is_empty() {
+        return Drawn::default();
+    }
+    let settings = state.theme().current_settings();
+    let shape = Shape::of(settings.post_list, settings.featured_images);
+    let category_of: HashMap<Uuid, String> = if shape.post_list == Some(PostList::Sections) {
+        // Each row's first term the viewer may read, through the same
+        // loader (tenant scoped, owned vocabularies checked) the category
+        // looks use.
+        let candidates = term_candidates(&rows);
+        let ids: Vec<Uuid> = candidates
+            .iter()
+            .flat_map(|(_, c)| c.iter().copied())
+            .collect();
+        let terms = super::listing::load_terms(state, viewer, &ids, false).await;
+        candidates
+            .into_iter()
+            .filter_map(|(row, c)| {
+                Some((row, c.iter().find_map(|id| terms.get(id))?.label.clone()))
+            })
+            .collect()
+    } else {
+        HashMap::new()
+    };
+    let groups = groups(shape, &rows, &category_of);
+    let grouped = groups.iter().any(|g| g.label.is_some());
+    let mut options = super::listing::Options::new(shape.lens(), language, stage_ids);
+    // Under a group heading each post's title is one level further down.
+    options.heading_level = if grouped { 2 } else { 1 };
+    options.image = Some(shape.image);
+    let listing = super::listing::render(state, viewer, rows, options).await;
+    let mut html = format!("<div class=\"{}\">", shape.class());
+    for group in groups {
+        if let Some(label) = &group.label {
+            html.push_str(&format!(
+                "<h2 class=\"post-list__group-label\">{}</h2>",
+                crate::i18n::data_html(label)
+            ));
+        }
+        for index in group.rows {
+            if let Some(row) = listing.rows.get(index) {
+                html.push_str(&row.html);
+            }
+        }
+    }
+    html.push_str("</div>");
+    Drawn {
+        html,
+        scripts: listing.scripts(),
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+    use crate::display::plan::ItemMeta;
+
+    fn row(created: i64) -> Row {
+        Row {
+            id: Some(Uuid::now_v7()),
+            item_type: "blog".into(),
+            title: "t".into(),
+            fields: serde_json::json!({}),
+            meta: ItemMeta {
+                created: Some(created),
+                ..ItemMeta::default()
+            },
+            files: HashMap::new(),
+        }
+    }
+
+    #[test]
+    fn each_shape_has_its_lens_and_image_rule() {
+        let on = Some(FeaturedImages::On);
+        assert_eq!(Shape::of(None, on).lens(), "summary");
+        assert_eq!(Shape::of(Some(PostList::Log), on).lens(), "summary");
+        assert_eq!(Shape::of(Some(PostList::Cards), on).lens(), "card");
+        assert_eq!(Shape::of(Some(PostList::Grid), on).lens(), "card");
+        assert_eq!(Shape::of(Some(PostList::Full), on).lens(), "full");
+        assert_eq!(Shape::of(Some(PostList::Dense), on).lens(), "compact");
+        assert_eq!(Shape::of(Some(PostList::Titles), on).lens(), "compact");
+        assert_eq!(Shape::of(Some(PostList::Sections), on).lens(), "summary");
+        assert!(Shape::of(Some(PostList::Log), on).image);
+        assert!(!Shape::of(Some(PostList::Log), Some(FeaturedImages::Off)).image);
+        assert!(!Shape::of(Some(PostList::Dense), on).image);
+        assert!(!Shape::of(Some(PostList::Titles), on).image);
+        assert_eq!(
+            Shape::of(Some(PostList::Grid), on).class(),
+            "post-list post-list--grid"
+        );
+    }
+
+    #[test]
+    fn titles_group_by_year_newest_first() {
+        // 2030-01-15, 2030-01-01, 2029-06-01
+        let rows = vec![row(1_894_708_800), row(1_893_456_000), row(1_874_966_400)];
+        let groups = groups(
+            Shape::of(Some(PostList::Titles), None),
+            &rows,
+            &HashMap::new(),
+        );
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].label.as_deref(), Some("2030"));
+        assert_eq!(groups[0].rows, [0, 1]);
+        assert_eq!(groups[1].label.as_deref(), Some("2029"));
+    }
+
+    #[test]
+    fn sections_keep_four_categories_and_lose_no_post() {
+        let rows: Vec<Row> = (0..7).map(|i| row(2_000_000_000 - i)).collect();
+        let labels = ["a", "b", "a", "c", "d", "e", "b"];
+        let category_of: HashMap<Uuid, String> = rows
+            .iter()
+            .zip(labels)
+            .map(|(r, l)| (r.id.unwrap(), l.to_string()))
+            .collect();
+        let groups = groups(
+            Shape::of(Some(PostList::Sections), None),
+            &rows,
+            &category_of,
+        );
+        let names: Vec<Option<&str>> = groups.iter().map(|g| g.label.as_deref()).collect();
+        assert_eq!(names, [Some("a"), Some("b"), Some("c"), Some("d"), None]);
+        assert_eq!(groups[0].rows, [0, 2]);
+        assert_eq!(groups[1].rows, [1, 6]);
+        assert_eq!(groups[4].rows, [5]);
+        let total: usize = groups.iter().map(|g| g.rows.len()).sum();
+        assert_eq!(total, rows.len());
+    }
+}

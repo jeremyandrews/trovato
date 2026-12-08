@@ -9,7 +9,9 @@ use sqlx::PgPool;
 
 use crate::gather::{GatherDenied, GatherQuery};
 use crate::menu::MenuTreeLink;
-use crate::models::tile::{CreateTile, Tile, UpdateTile, gather_tile_items};
+use crate::models::tile::{
+    CreateTile, Tile, UpdateTile, gather_tile_items, gather_tile_route_args,
+};
 use crate::routes::gather::{ExecuteParams, execute_query_only, query_language};
 use crate::routes::helpers::{TranslationLink, html_escape};
 use crate::services::audit::AuditTrail;
@@ -57,6 +59,11 @@ pub struct TileRenderContext<'a> {
     /// placed in a region can filter out, or filter by a field of, the item
     /// it is rendered beside.
     pub current_item: Option<&'a crate::models::Item>,
+    /// The arguments of the gather route this page was reached by (B415a):
+    /// the route's path segments by name, and the gather arguments they map
+    /// to. `None` on a page that is no gather route. A `gather_query` tile
+    /// whose config sets `"route_args": true` runs its gather with them.
+    pub route_args: Option<&'a HashMap<String, String>>,
 }
 
 /// Service for loading and rendering tiles.
@@ -92,6 +99,7 @@ impl TileService {
     /// taps.
     pub async fn create(&self, input: CreateTile) -> Result<Tile> {
         let tile = Tile::create(&self.db, input).await?;
+        crate::edge_cache::purge([crate::edge_cache::tags::SITE]);
         self.audit("create", &tile).await;
         Ok(tile)
     }
@@ -100,6 +108,7 @@ impl TileService {
     pub async fn update(&self, id: uuid::Uuid, input: UpdateTile) -> Result<Option<Tile>> {
         let tile = Tile::update(&self.db, id, input).await?;
         if let Some(tile) = &tile {
+            crate::edge_cache::purge([crate::edge_cache::tags::SITE]);
             self.audit("update", tile).await;
         }
         Ok(tile)
@@ -109,6 +118,7 @@ impl TileService {
     pub async fn delete(&self, id: uuid::Uuid) -> Result<bool> {
         let deleted = Tile::delete(&self.db, id).await?;
         if deleted {
+            crate::edge_cache::purge([crate::edge_cache::tags::SITE]);
             self.audit
                 .record("delete", "tile", id, None, serde_json::json!({}))
                 .await;
@@ -178,6 +188,7 @@ async fn render_tile_html(tile: &Tile, render: &TileRenderContext<'_>) -> Option
         "gather_query" => render_gather_tile(tile, render).await?,
         "language_switcher" => render_language_switcher_tile(tile, render)?,
         "user_login" => render_login_tile(tile, render).await?,
+        "search_form" => render_search_form_tile(tile, render).await?,
         "chat" => chat_widget(&tile.machine_name),
         _ => "<p>Unknown tile type</p>".to_string(),
     };
@@ -212,6 +223,12 @@ fn wrap_tile(tile: &Tile, body: &str) -> String {
 /// tile is left off the page (and `GatherService` itself returns no rows
 /// rather than an unfiltered list).
 ///
+/// With `"route_args": true` in its config (B415a), the gather runs with the
+/// arguments of the gather route page the tile is shown on
+/// (`render.route_args`), so a tile on `/trips/{year}/{month}` can list that
+/// month. On any other page there are none, and the tile runs as one without
+/// the setting. Off by default.
+///
 /// `None`, and so no tile, when the viewer may not run the gather; when the
 /// gather does not exist, the config is invalid or the run fails, also with a
 /// warning naming the tile.
@@ -240,11 +257,17 @@ async fn render_gather_tile(tile: &Tile, render: &TileRenderContext<'_>) -> Opti
         }
     };
 
+    let arguments = if gather_tile_route_args(&tile.config) {
+        render.route_args.cloned().unwrap_or_default()
+    } else {
+        HashMap::new()
+    };
+
     let result = match execute_query_only(
         state,
         query_id,
-        ExecuteParams::new(1, String::new(), HashMap::new()),
-        query_language(render.language, &state.default_language()),
+        ExecuteParams::new(1, String::new(), arguments),
+        query_language(state, render.language),
         render.viewer.clone(),
         Some(items),
         render.current_item,
@@ -482,6 +505,76 @@ async fn render_login_tile(tile: &Tile, render: &TileRenderContext<'_>) -> Optio
     let mut context = tera::Context::new();
     context.insert("tile", tile);
     context.insert("login_form", &html);
+    Some(render_tile_template(tile, render, &context))
+}
+
+/// A `search_form` tile (B343): a site search box without writing any HTML,
+/// built through the same forms pipeline the search page's own box is
+/// (`routes::search::search_form`, posted through `admin_form::render_as`),
+/// a GET form that needs no `_token` and saves nothing, so it can be dropped
+/// anywhere a page is rendered. `label` and `placeholder` in its config
+/// become the field's title (its visible `<label>`) and placeholder text,
+/// "Search" and "Search…" when either is blank or only spaces.
+/// `search_form` itself gives the action the viewer's language prefix, so a
+/// page read at `/it/...` posts to `/it/search`, not `/search`.
+///
+/// The form, its field and its button take their ids from the tile's id
+/// (`search-form-{id}`, `search-form-{id}-q` and `search-form-{id}-op`), not
+/// the search page's own `search_form`, `q` and `op`, so two of these tiles
+/// on one page, or one on the page-not-found page beside that page's own
+/// search form, never share an id, and each label focuses its own box. The
+/// field's name stays `q`.
+///
+/// `None` on the search page itself (`render_login_tile`'s rule for
+/// `/user/login`, here for `/search`): that page already shows the same form,
+/// and a second copy of it would help nobody. An exact match, not a prefix:
+/// the search route takes no path segments of its own, so an ordinary page
+/// whose address merely starts with "search" (an alias such as
+/// `/search-engine-optimization-tips`) is not mistaken for it.
+async fn render_search_form_tile(tile: &Tile, render: &TileRenderContext<'_>) -> Option<String> {
+    if render.current_path == "/search" {
+        return None;
+    }
+    let label = tile
+        .config
+        .get("label")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Search");
+    let placeholder = tile
+        .config
+        .get("placeholder")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Search…");
+    let html_id = format!("search-form-{}", tile.id.simple());
+    let mut form = crate::routes::search::search_form(
+        crate::form::FormElement::input("search")
+            .title(label)
+            .placeholder(placeholder)
+            .attribute("id", format!("{html_id}-q")),
+    )
+    .attribute("id", html_id.clone());
+    if let Some(button) = form.elements.remove("op") {
+        form.elements.insert(
+            "op".to_string(),
+            button.attribute("id", format!("{html_id}-op")),
+        );
+    }
+    let html = crate::routes::admin_form::render_as(
+        render.state,
+        render.session,
+        render.viewer,
+        form,
+        &[],
+    )
+    .await
+    .ok()?;
+    let mut context = tera::Context::new();
+    context.insert("tile", tile);
+    context.insert("search_form", &html);
     Some(render_tile_template(tile, render, &context))
 }
 

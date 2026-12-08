@@ -61,6 +61,10 @@ pub struct RateLimitConfig {
     pub page: (u32, Duration),
     /// Search queries
     pub search: (u32, Duration),
+    /// The browser search beacon (`/api/v1/search/log`): one post per search a
+    /// visitor runs in the page, so it must not draw from the page-load
+    /// `search` budget.
+    pub search_log: (u32, Duration),
     /// File uploads
     pub uploads: (u32, Duration),
     /// User registration
@@ -86,12 +90,7 @@ pub struct RateLimitConfig {
     /// does.
     pub comment: (u32, Duration),
 
-    /// Personal-data export downloads.
-    ///
-    /// The one authenticated read whose cost scales with what the caller wrote: the
-    /// document holds every item and comment on the account. Once an hour is
-    /// generous for the purpose (GDPR article 15 is not a thing anyone needs twice a
-    /// minute) and bounds the cost.
+    /// One archive request or small JSON download per account per hour.
     pub data_export: (u32, Duration),
 
     /// AI search query expansion.
@@ -178,6 +177,11 @@ pub struct RateLimitConfig {
     /// person's inbox while staying inside its total.
     pub mail_recipient: (u32, Duration),
 
+    /// Bounce and complaint reports from the mail provider, per client IP
+    /// (`POST /mail/webhook/...`). A provider posts one request per event, so a
+    /// burst of bounces would pass the `forms` bucket in seconds.
+    pub mail_webhook: (u32, Duration),
+
     /// Per-role counts: bucket name, then [`role_key`], then the count.
     ///
     /// A bucket's count above is its default; an entry here replaces it for the
@@ -237,12 +241,13 @@ pub fn role_config_key(bucket: &str, role: &str) -> String {
 /// The one list: [`RateLimitConfig::bucket`] and its private `bucket_mut` twin
 /// resolve each of these to a field, and `every_bucket_resolves_to_a_field` fails
 /// if a name here has no field behind it.
-pub const BUCKETS: [&str; 22] = [
+pub const BUCKETS: [&str; 24] = [
     "login",
     "forms",
     "api",
     "page",
     "search",
+    "search_log",
     "uploads",
     "register",
     "verify_email",
@@ -260,6 +265,7 @@ pub const BUCKETS: [&str; 22] = [
     "reset_mail",
     "mail_users",
     "mail_recipient",
+    "mail_webhook",
 ];
 
 /// Path prefixes served as static assets.
@@ -288,6 +294,7 @@ impl Default for RateLimitConfig {
             api: (100, Duration::from_secs(60)),         // 100 per minute
             page: (600, Duration::from_secs(60)),        // 600 per minute
             search: (20, Duration::from_secs(60)),       // 20 per minute
+            search_log: (60, Duration::from_secs(60)),   // 60 per minute
             uploads: (10, Duration::from_secs(60)),      // 10 per minute
             register: (3, Duration::from_secs(3600)),    // 3 per hour
             verify_email: (10, Duration::from_secs(60)), // 10 per minute
@@ -306,6 +313,7 @@ impl Default for RateLimitConfig {
             reset_mail: (3, Duration::from_secs(3600)),   // 3 per hour, per address
             mail_users: (1000, Duration::from_secs(3600)), // 1000 per hour, per plugin
             mail_recipient: (10, Duration::from_secs(3600)), // 10 per hour, per plugin and member
+            mail_webhook: (600, Duration::from_secs(60)), // 600 per minute
             by_role: BTreeMap::new(),
         }
     }
@@ -320,6 +328,7 @@ impl RateLimitConfig {
             "api" => self.api,
             "page" => self.page,
             "search" => self.search,
+            "search_log" => self.search_log,
             "uploads" => self.uploads,
             "register" => self.register,
             "verify_email" => self.verify_email,
@@ -337,6 +346,7 @@ impl RateLimitConfig {
             "reset_mail" => self.reset_mail,
             "mail_users" => self.mail_users,
             "mail_recipient" => self.mail_recipient,
+            "mail_webhook" => self.mail_webhook,
             _ => return None,
         })
     }
@@ -349,6 +359,7 @@ impl RateLimitConfig {
             "api" => &mut self.api,
             "page" => &mut self.page,
             "search" => &mut self.search,
+            "search_log" => &mut self.search_log,
             "uploads" => &mut self.uploads,
             "register" => &mut self.register,
             "verify_email" => &mut self.verify_email,
@@ -366,6 +377,7 @@ impl RateLimitConfig {
             "reset_mail" => &mut self.reset_mail,
             "mail_users" => &mut self.mail_users,
             "mail_recipient" => &mut self.mail_recipient,
+            "mail_webhook" => &mut self.mail_webhook,
             _ => return None,
         })
     }
@@ -779,6 +791,10 @@ pub fn categorize_path_with<S: AsRef<str>>(
         // The one kernel route that sends mail on demand. The mail goes to the
         // site's own address, the mailbox the `mail` bucket protects.
         "mail"
+    } else if method == "POST" && path.starts_with(MAIL_WEBHOOK_PREFIX) {
+        // The provider's bounce and complaint reports: unauthenticated by
+        // session, signed instead, and bursty.
+        "mail_webhook"
     } else if let Some(category) = ai_search_category(path) {
         // Each of the three spends provider tokens, at three different costs.
         category
@@ -787,12 +803,11 @@ pub fn categorize_path_with<S: AsRef<str>>(
         "ai_assist"
     } else if is_comment_write(path, method) {
         "comment"
-    } else if path.starts_with("/search")
-        || matches!(
-            path.trim_end_matches('/'),
-            "/api/v1/search" | "/api/v1/search/log"
-        )
-    {
+    } else if method == "POST" && path.trim_end_matches('/') == "/api/v1/search/log" {
+        // The beacon fires per in-browser search; page loads must not share
+        // its budget, nor it theirs.
+        "search_log"
+    } else if path.starts_with("/search") || path.trim_end_matches('/') == "/api/v1/search" {
         "search"
     } else if path.starts_with("/api/") {
         "api"
@@ -808,6 +823,8 @@ pub fn categorize_path_with<S: AsRef<str>>(
 
 /// The writing assistant's endpoint.
 const AI_ASSIST_PATH: &str = "/api/v1/ai/assist";
+/// Where mail providers post bounce and complaint reports.
+pub const MAIL_WEBHOOK_PREFIX: &str = "/mail/webhook/";
 
 /// The admin page's "send a test email" action.
 const TEST_EMAIL_PATH: &str = "/admin/config/site/test-email";
@@ -1224,9 +1241,16 @@ mod tests {
             ),
             // Builds a document of everything the account wrote.
             (
+                "POST",
+                "/user/data-export",
+                "/user/data-export",
+                "data_export",
+                InHandler("user_data_export.rs"),
+            ),
+            (
                 "GET",
-                "/user/data-export",
-                "/user/data-export",
+                "/user/data-export.json",
+                "/user/data-export.json",
                 "data_export",
                 InHandler("user_data_export.rs"),
             ),
@@ -1289,8 +1313,8 @@ mod tests {
         assert_eq!(categorize_path("/search", "GET"), "search");
         assert_eq!(categorize_path("/api/search", "GET"), "search");
         assert_eq!(categorize_path("/api/v1/search", "GET"), "search");
-        assert_eq!(categorize_path("/api/v1/search/log", "POST"), "search");
-        assert_eq!(categorize_path("/api/search/log", "POST"), "search");
+        assert_eq!(categorize_path("/api/v1/search/log", "POST"), "search_log");
+        assert_eq!(categorize_path("/api/search/log", "POST"), "search_log");
     }
 
     /// A deprecated alias is counted in its `/api/v1` route's bucket.
@@ -1425,6 +1449,7 @@ mod tests {
         let limiter_config = RateLimitConfig::default();
         let expected = [
             ("comment", limiter_config.comment),
+            ("search_log", limiter_config.search_log),
             ("search_expand", limiter_config.search_expand),
             ("search_summarize", limiter_config.search_summarize),
             ("search_followup", limiter_config.search_followup),
@@ -1441,6 +1466,18 @@ mod tests {
     fn categorize_form_submission() {
         assert_eq!(categorize_path("/item/123", "POST"), "forms");
         assert_eq!(categorize_path("/admin/content/add/blog", "POST"), "forms");
+    }
+
+    /// A provider's bounce reports have their own bucket, so a burst of them
+    /// is not refused as if one visitor were posting forms.
+    #[test]
+    fn categorize_mail_webhook() {
+        assert_eq!(
+            categorize_path("/mail/webhook/mailgun", "POST"),
+            "mail_webhook"
+        );
+        assert_eq!(categorize_path("/mail/webhook/mailgun", "GET"), "page");
+        assert_eq!(categorize_path("/mail/webhooks", "POST"), "forms");
     }
 
     #[test]

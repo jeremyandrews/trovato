@@ -320,8 +320,10 @@ mod tests {
             },
             capabilities: None,
             record_types: vec![],
+            slots: Default::default(),
             config: Default::default(),
             vocabulary_owners: Vec::new(),
+            access: Default::default(),
         }
     }
 

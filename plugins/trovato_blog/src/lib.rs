@@ -34,41 +34,27 @@ pub fn tap_item_info() -> Vec<ContentTypeDefinition> {
 /// Uses standard CRUD permissions matching the kernel fallback format.
 /// "edit blog content" / "delete blog content" serve as "edit any" / "delete any"
 /// permissions. Author access ("own" semantics) is handled by `tap_item_access`
-/// below, which grants access when user == author.
+/// below, which grants access to the signed in author.
 #[plugin_tap]
 pub fn tap_perm() -> Vec<PermissionDefinition> {
     PermissionDefinition::crud_for_type("blog")
 }
 
-/// Access control for blog posts — implements "own" semantics.
-///
-/// The kernel flow for non-admin access checks:
-/// 1. Published + "view" → kernel shortcut grants if user has "access content"
-/// 2. `tap_item_access` → this function (below)
-/// 3. Permission fallback → checks `"{operation} blog content"`
-///
-/// This tap grants access when user == author, providing "own" semantics:
-/// - Authors can view their own unpublished drafts
-/// - Authors can edit and delete their own posts
-///
-/// Non-authors fall through to the kernel permission fallback, which checks
-/// "edit blog content" / "delete blog content" — the "any" equivalent.
-///
-/// Note: The WASM boundary prevents checking user permissions inside taps
-/// (ItemAccessInput has no permission data). Author access is therefore
-/// unconditional — any authenticated author can edit/delete their own posts.
+/// A signed in author can view, edit and delete their own blog posts,
+/// drafts included: the explicit unpublished grant, since a plain `Grant`
+/// does not open an unpublished item (B411). An anonymous visitor and a post
+/// without an author both carry the nil UUID. Everyone else falls through to
+/// the kernel permission checks.
 #[plugin_tap]
 pub fn tap_item_access(input: ItemAccessInput) -> AccessResult {
     if input.item_type != "blog" {
         return AccessResult::Neutral;
     }
 
-    // Author can always access their own posts (view drafts, edit, delete)
-    if input.user_id == input.author_id {
-        return AccessResult::Grant;
+    if input.user_authenticated && input.user_id == input.author_id {
+        return AccessResult::GrantUnpublished;
     }
 
-    // Non-authors: defer to kernel permission fallback ("edit blog content", etc.)
     AccessResult::Neutral
 }
 
@@ -128,6 +114,8 @@ mod tests {
             user_permissions: vec![],
             stage_id: None,
             stage_machine_name: None,
+            status: Some(0),
+            fields: Default::default(),
         }
     }
 
@@ -141,7 +129,23 @@ mod tests {
     fn access_grant_for_author() {
         let author = Uuid::nil();
         let input = access_input("blog", "edit", author, author);
-        assert_eq!(__inner_tap_item_access(input), AccessResult::Grant);
+        assert_eq!(
+            __inner_tap_item_access(input),
+            AccessResult::GrantUnpublished
+        );
+    }
+
+    #[test]
+    fn access_neutral_for_anonymous_on_blog_without_an_author() {
+        for operation in ["view", "edit", "delete"] {
+            let mut input = access_input("blog", operation, Uuid::nil(), Uuid::nil());
+            input.user_authenticated = false;
+            assert_eq!(
+                __inner_tap_item_access(input),
+                AccessResult::Neutral,
+                "{operation}"
+            );
+        }
     }
 
     #[test]
@@ -154,14 +158,20 @@ mod tests {
     fn access_grant_for_author_view() {
         let author = Uuid::nil();
         let input = access_input("blog", "view", author, author);
-        assert_eq!(__inner_tap_item_access(input), AccessResult::Grant);
+        assert_eq!(
+            __inner_tap_item_access(input),
+            AccessResult::GrantUnpublished
+        );
     }
 
     #[test]
     fn access_grant_for_author_delete() {
         let author = Uuid::nil();
         let input = access_input("blog", "delete", author, author);
-        assert_eq!(__inner_tap_item_access(input), AccessResult::Grant);
+        assert_eq!(
+            __inner_tap_item_access(input),
+            AccessResult::GrantUnpublished
+        );
     }
 
     #[test]

@@ -18,13 +18,17 @@ use uuid::Uuid;
 /// Maximum entries in each category cache.
 const MAX_CAPACITY: u64 = 1_000;
 
+/// A category cache key: the request's blog ([`crate::tenant_scope::tenant`],
+/// `None` outside a `host` mode request) and the category id.
+type CacheKey = (Option<Uuid>, String);
+
 /// Service for managing categories and tags with caching.
 pub struct CategoryService {
     pool: PgPool,
-    /// Cache: category id -> tags in that category
-    tag_cache: Cache<String, Vec<Tag>>,
-    /// Cache: category id -> category
-    category_cache: Cache<String, Category>,
+    /// Cache: (blog, category id) -> tags in that category
+    tag_cache: Cache<CacheKey, Vec<Tag>>,
+    /// Cache: (blog, category id) -> category
+    category_cache: Cache<CacheKey, Category>,
     /// Counts hits and misses in both caches.
     metrics: Arc<Metrics>,
     /// Set once by `AppState`; a service built without it records nothing.
@@ -74,10 +78,10 @@ impl CategoryService {
     /// Get a category by ID, with caching.
     pub async fn get_category(&self, id: &str) -> Result<Option<Category>> {
         // Check cache first
-        if let Some(category) = self
-            .metrics
-            .cache_lookup(CacheName::Category, self.category_cache.get(id))
-        {
+        if let Some(category) = self.metrics.cache_lookup(
+            CacheName::Category,
+            self.category_cache.get(&Self::tag_cache_key(id)),
+        ) {
             return Ok(Some(category));
         }
 
@@ -86,7 +90,8 @@ impl CategoryService {
 
         // Cache if found
         if let Some(ref c) = category {
-            self.category_cache.insert(id.to_string(), c.clone());
+            self.category_cache
+                .insert(Self::tag_cache_key(id), c.clone());
         }
 
         Ok(category)
@@ -101,8 +106,9 @@ impl CategoryService {
     pub async fn create_category(&self, input: CreateCategory) -> Result<Category> {
         let category = Category::create(&self.pool, input).await?;
         self.category_cache
-            .insert(category.id.clone(), category.clone());
+            .insert(Self::tag_cache_key(&category.id), category.clone());
         bump(CacheKind::Categories);
+        crate::edge_cache::purge([crate::edge_cache::tags::SITE]);
         self.audit(
             "create",
             "category",
@@ -121,8 +127,14 @@ impl CategoryService {
     ) -> Result<Option<Category>> {
         let category = Category::update(&self.pool, id, input).await?;
         if let Some(ref c) = category {
-            self.category_cache.insert(id.to_string(), c.clone());
+            if crate::tenant_scope::tenant().is_some() {
+                // Every blog holds its own copy of a shared vocabulary.
+                self.category_cache.invalidate_all();
+            }
+            self.category_cache
+                .insert(Self::tag_cache_key(id), c.clone());
             bump(CacheKind::Categories);
+            crate::edge_cache::purge([crate::edge_cache::tags::SITE]);
             self.audit(
                 "update",
                 "category",
@@ -138,9 +150,15 @@ impl CategoryService {
     pub async fn delete_category(&self, id: &str) -> Result<bool> {
         let deleted = Category::delete(&self.pool, id).await?;
         if deleted {
-            self.category_cache.invalidate(id);
-            self.tag_cache.invalidate(id);
+            if crate::tenant_scope::tenant().is_some() {
+                self.category_cache.invalidate_all();
+                self.tag_cache.invalidate_all();
+            } else {
+                self.category_cache.invalidate(&Self::tag_cache_key(id));
+                self.tag_cache.invalidate(&Self::tag_cache_key(id));
+            }
             bump(CacheKind::Categories);
+            crate::edge_cache::purge([crate::edge_cache::tags::SITE]);
             self.audit("delete", "category", id, serde_json::json!({}))
                 .await;
         }
@@ -159,10 +177,10 @@ impl CategoryService {
     /// List tags in a category, with caching.
     pub async fn list_tags(&self, category_id: &str) -> Result<Vec<Tag>> {
         // Check cache first
-        if let Some(tags) = self
-            .metrics
-            .cache_lookup(CacheName::CategoryTags, self.tag_cache.get(category_id))
-        {
+        if let Some(tags) = self.metrics.cache_lookup(
+            CacheName::CategoryTags,
+            self.tag_cache.get(&Self::tag_cache_key(category_id)),
+        ) {
             return Ok(tags);
         }
 
@@ -170,7 +188,8 @@ impl CategoryService {
         let tags = Tag::list_by_category(&self.pool, category_id).await?;
 
         // Cache
-        self.tag_cache.insert(category_id.to_string(), tags.clone());
+        self.tag_cache
+            .insert(Self::tag_cache_key(category_id), tags.clone());
 
         Ok(tags)
     }
@@ -316,22 +335,41 @@ impl CategoryService {
         Tag::get_tag_and_descendant_ids(&self.pool, id).await
     }
 
-    /// Set the parents of a tag.
-    pub async fn set_parents(&self, id: Uuid, parent_ids: &[Uuid]) -> Result<()> {
+    /// Set the parents of a tag. `false`, and nothing written, for a tag of
+    /// another blog than a `host` mode request's (hosted tenancy part 2);
+    /// outside one it is always `true`, as before.
+    pub async fn set_parents(&self, id: Uuid, parent_ids: &[Uuid]) -> Result<bool> {
         // Get tag to know which category cache to invalidate
         let tag = Tag::find_by_id(&self.pool, id).await?;
+        if !Self::reparentable_here(tag.as_ref()) {
+            return Ok(false);
+        }
         Tag::set_parents(&self.pool, id, parent_ids).await?;
 
         if let Some(t) = tag {
             self.invalidate_cache(&t.category_id);
         }
 
-        Ok(())
+        Ok(true)
+    }
+
+    /// Whether a tag found by id may be re-parented by this request: in a
+    /// `host` mode request it must be one the request's blog sees, and on a
+    /// blog's host not a workflow stage, which every blog sees but only the
+    /// network host changes. Outside a request the model's own checks rule.
+    fn reparentable_here(tag: Option<&Tag>) -> bool {
+        if crate::tenant_scope::tenant().is_none() {
+            return true;
+        }
+        tag.is_some_and(|t| !(t.category_id == "stages" && crate::tenant_scope::on_blog_host()))
     }
 
     /// Add a parent to a tag.
     pub async fn add_parent(&self, id: Uuid, parent_id: Uuid) -> Result<()> {
         let tag = Tag::find_by_id(&self.pool, id).await?;
+        if !Self::reparentable_here(tag.as_ref()) {
+            anyhow::bail!("tag not found");
+        }
         Tag::add_parent(&self.pool, id, parent_id).await?;
 
         if let Some(t) = tag {
@@ -344,6 +382,9 @@ impl CategoryService {
     /// Remove a parent from a tag.
     pub async fn remove_parent(&self, id: Uuid, parent_id: Uuid) -> Result<()> {
         let tag = Tag::find_by_id(&self.pool, id).await?;
+        if !Self::reparentable_here(tag.as_ref()) {
+            anyhow::bail!("tag not found");
+        }
         Tag::remove_parent(&self.pool, id, parent_id).await?;
 
         if let Some(t) = tag {
@@ -360,8 +401,23 @@ impl CategoryService {
     /// Invalidate a category's tag list, here and on every other server (which
     /// clear all their category caches). Call it after the write commits.
     pub fn invalidate_cache(&self, category_id: &str) {
-        self.tag_cache.invalidate(category_id);
+        if crate::tenant_scope::tenant().is_some() {
+            // Each blog holds its own copy of a shared vocabulary's list.
+            self.tag_cache.invalidate_all();
+        } else {
+            self.tag_cache.invalidate(&Self::tag_cache_key(category_id));
+        }
         bump(CacheKind::Categories);
+        crate::edge_cache::purge([crate::edge_cache::tags::SITE]);
+    }
+
+    /// The category and tag list cache key of `category_id`: the vocabulary
+    /// alone outside a `host` request, as before, and the request's blog with
+    /// it inside one, since each blog sees only its own and the network's
+    /// vocabularies, and only its own tags of a shared one (hosted tenancy
+    /// part 2).
+    fn tag_cache_key(category_id: &str) -> CacheKey {
+        (crate::tenant_scope::tenant(), category_id.to_string())
     }
 
     /// Clear all caches, here and on every other server.
@@ -400,7 +456,7 @@ mod tests {
     #[test]
     fn category_service_cache_types() {
         // Just verify the Moka cache types compile correctly
-        let _cache: Cache<String, Vec<Tag>> = Cache::builder().max_capacity(10).build();
-        let _category_cache: Cache<String, Category> = Cache::builder().max_capacity(10).build();
+        let _cache: Cache<CacheKey, Vec<Tag>> = Cache::builder().max_capacity(10).build();
+        let _category_cache: Cache<CacheKey, Category> = Cache::builder().max_capacity(10).build();
     }
 }

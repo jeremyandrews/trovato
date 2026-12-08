@@ -59,6 +59,9 @@ const FIELD_TYPE_OPTIONS: &[(&str, &str)] = &[
     ("email", "Email"),
     ("record_reference", "Reference"),
     ("category_reference", "Category reference (tags)"),
+    ("link", "Link"),
+    ("list", "List (fixed choices)"),
+    ("telephone", "Telephone"),
 ];
 
 /// The preview choices of a content type: value and English label,
@@ -789,7 +792,21 @@ fn field_add_form(
     type_name: &str,
     values: &FieldFormData,
     category_options: Vec<(String, String)>,
+    plugin_kinds: &crate::content::field_kinds::FieldKinds,
+    page_builder_enabled: bool,
 ) -> crate::form::Form {
+    // The built in kinds, then each kind an enabled plugin declares, as
+    // `plugin:<kind>`, labelled with the kind's label and its plugin.
+    let mut type_options = options(FIELD_TYPE_OPTIONS);
+    if page_builder_enabled {
+        type_options.push(("page_builder".into(), "Page layout (page builder)".into()));
+    }
+    type_options.extend(plugin_kinds.iter().map(|k| {
+        (
+            format!("plugin:{}", k.kind.name),
+            format!("{} ({})", k.kind.label, k.plugin),
+        )
+    }));
     crate::form::Form::new(field_add_form_id(type_name))
         .action(format!("/admin/structure/types/{type_name}/fields/add"))
         .element(
@@ -816,7 +833,7 @@ fn field_add_form(
         )
         .element(
             "field_type",
-            FormElement::select(options(FIELD_TYPE_OPTIONS))
+            FormElement::select(type_options)
                 .title("Type")
                 .default_value(values.field_type.clone())
                 .required()
@@ -861,7 +878,13 @@ async fn render_field_list(
         state,
         session,
         user,
-        field_add_form(type_name, values, category_options(state).await),
+        field_add_form(
+            type_name,
+            values,
+            category_options(state).await,
+            state.field_kinds(),
+            state.is_plugin_enabled("trovato_page_builder"),
+        ),
         errors,
     )
     .await
@@ -1232,6 +1255,54 @@ struct FieldEditValues {
     cardinality: i32,
     category: Option<String>,
     filterable: bool,
+    /// A List field's allowed values, one `key|label` per line.
+    allowed_values: Option<String>,
+}
+
+/// Parse a List field's "Allowed values" textarea: one `key|label` per line,
+/// blank lines skipped, a line with no `|` using its text as both. Keys must
+/// be non empty, at most 255 characters, hold no `|` and be unique; labels
+/// must be non empty. Returns every refused line's message, or the parsed
+/// pairs.
+fn parse_allowed_values(text: &str) -> Result<Vec<(String, String)>, String> {
+    let mut seen = std::collections::HashSet::new();
+    let mut values = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let (key, label) = match line.split_once('|') {
+            Some((k, l)) => (k.trim(), l.trim()),
+            None => (line, line),
+        };
+        if key.is_empty() {
+            return Err(format!("\"{line}\": the key must not be empty."));
+        }
+        if key.chars().count() > 255 {
+            return Err(format!(
+                "\"{key}\": the key must be at most 255 characters."
+            ));
+        }
+        if label.is_empty() {
+            return Err(format!("\"{key}\": the label must not be empty."));
+        }
+        if !seen.insert(key.to_string()) {
+            return Err(format!("\"{key}\": every key must be unique."));
+        }
+        values.push((key.to_string(), label.to_string()));
+    }
+    Ok(values)
+}
+
+/// A List field's allowed values as the edit form's textarea shows them, one
+/// `key|label` per line.
+fn allowed_values_text(field: &trovato_sdk::types::FieldDefinition) -> String {
+    crate::content::field_value::list_options(&field.settings)
+        .into_iter()
+        .map(|(key, label)| format!("{key}|{label}"))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// The field edit form of `field` of `type_name`, showing `values`.
@@ -1277,6 +1348,21 @@ fn field_edit_form(
                 .weight(2),
         );
     }
+    if let Some(allowed_values) = &values.allowed_values {
+        form = form.element(
+            "allowed_values",
+            FormElement::textarea(6)
+                .title("Allowed values")
+                .description(
+                    "One value per line, as key|label (a line with no | uses the text as \
+                     both). Values already saved that name a key you remove here are not \
+                     changed.",
+                )
+                .default_value(allowed_values.clone())
+                .required()
+                .weight(2),
+        );
+    }
     form = form
         .element(
             "required",
@@ -1293,7 +1379,11 @@ fn field_edit_form(
             FormElement::input("number")
                 .title("Number of values")
                 .description(
-                    "Maximum number of values. Use 1 for a single value, -1 for unlimited.",
+                    if matches!(field.field_type, trovato_sdk::types::FieldType::Link) {
+                        "A Link field holds a single value: this must be 1."
+                    } else {
+                        "Maximum number of values. Use 1 for a single value, -1 for unlimited."
+                    },
                 )
                 .default_value(values.cardinality.to_string())
                 .attribute("min", "-1")
@@ -1346,12 +1436,14 @@ async fn render_field_edit(
     };
 
     let filterable = Filterable::of(state, type_name, field).await;
+    let is_list_field = matches!(field.field_type, trovato_sdk::types::FieldType::List);
     let values = values.unwrap_or_else(|| FieldEditValues {
         label: field.label.clone(),
         required: field.required,
         cardinality: field.cardinality,
         category: field_category(field).map(str::to_string),
         filterable: filterable.marked,
+        allowed_values: is_list_field.then(|| allowed_values_text(field)),
     });
     let path = format!("/admin/structure/types/{type_name}/fields/{field_name}/edit");
     let viewer = super::helpers::user_context_for(state, user).await;
@@ -1454,6 +1546,33 @@ async fn edit_field_submit(
             other.unwrap_or(1)
         }
     };
+    if matches!(field.field_type, trovato_sdk::types::FieldType::Link) && cardinality != 1 {
+        errors.push(ValidationError::field(
+            "cardinality",
+            "A Link field holds a single value: Number of values must be 1.",
+        ));
+    }
+
+    let is_list_field = matches!(field.field_type, trovato_sdk::types::FieldType::List);
+    let allowed_values_input = posted.get("allowed_values").unwrap_or_default().to_string();
+    let allowed_values = if is_list_field {
+        match parse_allowed_values(&allowed_values_input) {
+            Ok(values) if values.is_empty() => {
+                errors.push(ValidationError::field(
+                    "allowed_values",
+                    "At least one allowed value is required.",
+                ));
+                None
+            }
+            Ok(values) => Some(values),
+            Err(message) => {
+                errors.push(ValidationError::field("allowed_values", message));
+                None
+            }
+        }
+    } else {
+        None
+    };
 
     // A category reference keeps a category: the one chosen, which must exist.
     let category = match field_category(field) {
@@ -1489,6 +1608,7 @@ async fn edit_field_submit(
                     cardinality,
                     category,
                     filterable,
+                    allowed_values: is_list_field.then_some(allowed_values_input),
                 };
                 return render_field_edit(
                     &state,
@@ -1504,37 +1624,34 @@ async fn edit_field_submit(
             Err(Err(response)) => return response,
         };
 
-    if let Some(category) = category.as_deref()
-        && let Err(e) = state
-            .content_types()
-            .set_field_category(&type_name, &field_name, category)
-            .await
-    {
-        tracing::error!(error = %e, "failed to change the field's category");
-        return render_server_error("Failed to update field.");
-    }
-
-    if filterable_offered
-        && let Err(e) = state
-            .content_types()
-            .set_field_setting(
-                &type_name,
-                &field_name,
-                crate::gather::field_index::SETTING,
-                serde_json::Value::Bool(filterable),
-            )
-            .await
-    {
-        tracing::error!(error = %e, "failed to change the field's filterable setting");
-        return render_server_error("Failed to update field.");
-    }
-
+    // The whole edit is one write: a refused part changes nothing.
+    let filterable_setting = [(
+        crate::gather::field_index::SETTING,
+        serde_json::Value::Bool(filterable),
+    )];
+    let edit = crate::content::FieldEdit {
+        label: &label,
+        required,
+        cardinality,
+        category: category.as_deref(),
+        allowed_values: allowed_values.as_deref(),
+        settings: if filterable_offered {
+            &filterable_setting
+        } else {
+            &[]
+        },
+    };
     match state
         .content_types()
-        .update_field(&type_name, &field_name, &label, required, cardinality)
+        .edit_field(&type_name, &field_name, edit)
         .await
     {
-        Ok(_) => {
+        Ok(labels_changed) => {
+            // A List label renamed or removed: the stored search text of the
+            // type's items still holds the old label until it is recomputed.
+            if labels_changed && let Err(e) = state.search().reindex_bundle(&type_name).await {
+                tracing::error!(error = %e, content_type = %type_name, "failed to reindex after a list label change");
+            }
             admin_form::submitted(&state, &user, &form_state, &posted).await;
             // Build or drop the field's index in the background (B207).
             state.reconcile_field_indexes();
@@ -2383,35 +2500,46 @@ pub(crate) async fn handle_ajax_add_field(
     if let Some(locale) = state.locale() {
         locale.ensure_loaded(lang).await;
     }
-    let tr = |source: &str, args: &[(String, String)]| {
+    let tr = |source: &str, context: &str| {
         crate::i18n::strip_markers(&crate::i18n::translate(
             state.locale().map(|l| l.as_ref()),
             lang,
-            &crate::i18n::Message::new(source),
-            args,
+            &crate::i18n::Message {
+                context,
+                ..crate::i18n::Message::new(source)
+            },
+            &[],
         ))
+    };
+    // The row's key in its ids, as the template's: the machine name, which
+    // field names always are (`[a-z0-9_]`); never the label.
+    let key = if !name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-')
+    {
+        name.to_string()
+    } else {
+        "new".to_string()
     };
     let row_html = format!(
         r#"<tr data-field="{name_esc}">
-            <th scope="row">{label_esc}</th>
+            <th scope="row"><span id="row-{key}">{label_esc}</span></th>
             <td><code>{name_esc}</code></td>
             <td>{type_esc}</td>
             <td>{no}</td>
             <td class="field-index" data-field-index="none">{not_indexed}</td>
             <td class="operations">
-                <a href="/admin/structure/types/{ct_esc}/fields/{name_esc}/edit">{edit}</a>
+                <a id="act-edit-{key}" aria-labelledby="act-edit-{key} row-{key}" href="/admin/structure/types/{ct_esc}/fields/{name_esc}/edit">{edit}</a>
             </td>
         </tr>"#,
         name_esc = html_escape(name),
         label_esc = html_escape(label),
         type_esc = html_escape(field_type),
         ct_esc = html_escape(type_name),
-        no = html_escape(&tr("No", &[])),
-        not_indexed = html_escape(&tr("Not indexed", &[])),
-        edit = html_escape(&tr(
-            "Edit {name}",
-            &[("name".to_string(), label.to_string())]
-        )),
+        no = html_escape(&tr("No", "")),
+        not_indexed = html_escape(&tr("Not indexed", "")),
+        edit = html_escape(&tr("Edit", "row action")),
     );
 
     // Return AJAX response to append row and reset form
@@ -2468,4 +2596,34 @@ pub fn router() -> Router<AppState> {
             "/admin/structure/types/{type}/search/reindex",
             post(reindex_content_type),
         )
+}
+
+#[cfg(test)]
+mod page_layout_choice_tests {
+    use super::*;
+
+    #[test]
+    fn page_layout_choice_follows_the_plugin() {
+        for enabled in [false, true] {
+            let form = field_add_form(
+                "page",
+                &FieldFormData::default(),
+                vec![],
+                &Default::default(),
+                enabled,
+            );
+            let crate::form::ElementType::Select { options, .. } =
+                &form.elements["field_type"].element_type
+            else {
+                panic!("field type selector");
+            };
+            assert_eq!(
+                options
+                    .iter()
+                    .any(|(key, label)| key == "page_builder"
+                        && label == "Page layout (page builder)"),
+                enabled
+            );
+        }
+    }
 }

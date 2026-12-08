@@ -94,6 +94,13 @@ pub struct FormBuilder {
     /// missing checkbox reads as "unpublished" on submit, so the honest default
     /// is to omit it and let the submission say nothing about status.
     publish_allowed: bool,
+    layout_allowed: bool,
+    /// The field kinds the loaded plugins declare: what a plugin kind's
+    /// parts are. Empty unless the route says (`with_field_kinds`).
+    field_kinds: crate::content::field_kinds::FieldKinds,
+    /// What the person the form is for may upload, shown on a file field
+    /// (`with_upload_limit`). `None` shows no size.
+    upload_limit: Option<crate::file::UploadLimitSummary>,
 }
 
 /// Weight of the title element: first.
@@ -118,7 +125,25 @@ impl FormBuilder {
             owner_hint: "Choose the owner first".to_string(),
             field_modes: std::collections::HashMap::new(),
             publish_allowed: false,
+            layout_allowed: false,
+            field_kinds: Default::default(),
+            upload_limit: None,
         }
+    }
+
+    /// Tell a file field what the person the form is for may upload, so it
+    /// shows the limit the server enforces for them and a script can check a
+    /// chosen file against it.
+    pub fn with_upload_limit(mut self, limit: crate::file::UploadLimitSummary) -> Self {
+        self.upload_limit = Some(limit);
+        self
+    }
+
+    /// Give the builder the field kinds the loaded plugins declare, so a
+    /// plugin kind field is built from its parts.
+    pub fn with_field_kinds(mut self, kinds: crate::content::field_kinds::FieldKinds) -> Self {
+        self.field_kinds = kinds;
+        self
     }
 
     /// Set the per-field render modes, from the route's field-access decisions.
@@ -134,6 +159,12 @@ impl FormBuilder {
     /// status rather than saying "unpublished".
     pub fn with_publish_allowed(mut self, allowed: bool) -> Self {
         self.publish_allowed = allowed;
+        self
+    }
+
+    /// Configure access to the page builder from the loaded viewer.
+    pub fn with_layout_access(mut self, user: &crate::tap::UserContext) -> Self {
+        self.layout_allowed = super::page_builder::may_edit_layout(user);
         self
     }
 
@@ -316,6 +347,9 @@ impl FormBuilder {
         mode: FieldMode,
         weight: i32,
     ) -> Vec<(String, FormElement)> {
+        if matches!(field.field_type, FieldType::Plugin { .. }) {
+            return self.plugin_elements(field, value, mode, weight);
+        }
         let name = &field.field_name;
         if !crate::content::field_values::stores_a_list(field) {
             // A long text in a format this user may not use is shown, not
@@ -339,10 +373,46 @@ impl FormBuilder {
             if matches!(field.field_type, FieldType::TextLong) {
                 elements.push((format!("{name}_format"), self.format_select(value, mode)));
             }
+            if matches!(field.field_type, FieldType::Link) {
+                let mut title = FormElement::textfield()
+                    .title("Link text")
+                    .max_length(255)
+                    .default_value(field_value::form_link_title(value));
+                let mut new_tab = FormElement::checkbox()
+                    .title("Open in a new tab")
+                    .default_value(field_value::form_link_new_tab(value));
+                if mode == FieldMode::ReadOnly {
+                    title = title.disabled();
+                    new_tab = new_tab.disabled();
+                }
+                elements.push((format!("{name}_title"), title));
+                elements.push((format!("{name}_new_tab"), new_tab));
+            }
             return elements
                 .into_iter()
                 .map(|(n, e)| (n, e.weight(weight)))
                 .collect();
+        }
+
+        // A multi value List is one checkboxes group, not the repeating
+        // container: the allowed values are fixed, so there is nothing to
+        // "add another" of.
+        if matches!(field.field_type, FieldType::List) {
+            let options = field_value::list_options(&field.settings);
+            let selected: Vec<&str> = field_value::form_values(value)
+                .into_iter()
+                .filter_map(|v| v.as_str())
+                .collect();
+            let mut widget = FormElement::checkboxes(options)
+                .title(field.label.clone())
+                .default_value(serde_json::json!(selected));
+            if field.required {
+                widget = widget.required();
+            }
+            if mode == FieldMode::ReadOnly {
+                widget = widget.disabled();
+            }
+            return vec![(name.clone(), widget.weight(weight))];
         }
 
         let stored = field_value::form_values(value);
@@ -380,6 +450,160 @@ impl FormBuilder {
         vec![(name.clone(), container)]
     }
 
+    /// A plugin kind field: every part is an element built from the kind's
+    /// declaration, no plugin call (B314).
+    ///
+    /// A single value field is one container holding the parts as
+    /// `<field>_<part>` and a hidden marker named for the field, which is how
+    /// the submission builder knows the form rendered it. A multi value
+    /// field is the repeating container with `<field>[<delta>]_<part>`
+    /// children. A kind that is not available (its plugin is not enabled) is
+    /// shown as its stored JSON in a disabled input: it is not submitted, so
+    /// a save keeps the value.
+    fn plugin_elements(
+        &self,
+        field: &FieldDefinition,
+        value: Option<&serde_json::Value>,
+        mode: FieldMode,
+        weight: i32,
+    ) -> Vec<(String, FormElement)> {
+        let name = &field.field_name;
+        let FieldType::Plugin { kind } = &field.field_type else {
+            return Vec::new();
+        };
+        let Some(registered) = self.field_kinds.get(kind) else {
+            let shown = value
+                .filter(|v| !v.is_null())
+                .and_then(|v| serde_json::to_string(v).ok())
+                .unwrap_or_default();
+            let element = FormElement::textfield()
+                .title(field.label.clone())
+                .default_value(shown)
+                .description(crate::content::field_kinds::unavailable_message(kind))
+                .disabled()
+                .weight(weight);
+            return vec![(name.clone(), element)];
+        };
+
+        let mut container = FormElement::container()
+            .title(field.label.clone())
+            .weight(weight);
+        if mode == FieldMode::ReadOnly {
+            container = container.disabled();
+        }
+        if !crate::content::field_values::stores_a_list(field) {
+            let mut marker = FormElement::hidden().default_value("1");
+            if mode == FieldMode::ReadOnly {
+                marker = marker.disabled();
+            }
+            container = container.child(name.clone(), marker.weight(-1));
+            for (n, e) in self.plugin_parts(field, &registered.kind, 0, value, mode) {
+                container = container.child(n, e);
+            }
+            return vec![(name.clone(), container)];
+        }
+
+        let stored = field_value::form_values(value);
+        let room = field.cardinality < 0 || stored.len() < field.cardinality as usize;
+        let mut slots: Vec<Option<&serde_json::Value>> = stored.into_iter().map(Some).collect();
+        if room && mode == FieldMode::Editable {
+            slots.push(None);
+        }
+        container = container.attribute("data-cardinality", field.cardinality);
+        if field.cardinality > 0 {
+            container = container.attribute("data-max-items", field.cardinality);
+        }
+        if mode != FieldMode::ReadOnly {
+            container = container.attribute(crate::form::ADD_ANOTHER, format!("add_{name}"));
+            if !room {
+                container = container.attribute("data-full", "true");
+            }
+        }
+        // A value holds several controls, so the server counts values here.
+        container = container.attribute(crate::form::SLOT_COUNT, slots.len());
+        for (delta, slot) in slots.into_iter().enumerate() {
+            for (n, e) in self.plugin_parts(field, &registered.kind, delta, slot, mode) {
+                container = container.child(n, e);
+            }
+        }
+        vec![(name.clone(), container)]
+    }
+
+    /// The elements of one value of a plugin kind field, one per part, named
+    /// `<field>_<part>` (single value) or `<field>[<delta>]_<part>`, weighted
+    /// in declaration order within the value.
+    pub fn plugin_parts(
+        &self,
+        field: &FieldDefinition,
+        kind: &trovato_sdk::types::FieldKind,
+        delta: usize,
+        value: Option<&serde_json::Value>,
+        mode: FieldMode,
+    ) -> Vec<(String, FormElement)> {
+        use crate::content::field_kinds::part_text;
+        use trovato_sdk::types::PartInput;
+
+        let many = crate::content::field_values::stores_a_list(field);
+        let base = i32::try_from(delta * (crate::content::field_kinds::MAX_PARTS + 1)).unwrap_or(0);
+        kind.parts
+            .iter()
+            .enumerate()
+            .map(|(i, part)| {
+                let stored = value
+                    .and_then(|v| v.get(&part.name))
+                    .filter(|v| !v.is_null());
+                let text = part_text(part, stored);
+                let mut element = match &part.input {
+                    PartInput::Text { max_length } => FormElement::textfield()
+                        .max_length(
+                            max_length.unwrap_or(crate::content::field_kinds::DEFAULT_MAX_LENGTH),
+                        )
+                        .default_value(text),
+                    PartInput::Textarea { .. } => FormElement::textarea(4).default_value(text),
+                    PartInput::Number { min, max, step } => {
+                        let mut e = FormElement::input("number")
+                            .attribute("step", step.map_or("any".to_string(), |s| s.to_string()))
+                            .default_value(text);
+                        if let Some(min) = min {
+                            e = e.attribute("min", min.to_string());
+                        }
+                        if let Some(max) = max {
+                            e = e.attribute("max", max.to_string());
+                        }
+                        e
+                    }
+                    PartInput::Date => FormElement::input("date").default_value(text),
+                    PartInput::Checkbox => FormElement::checkbox()
+                        .default_value(matches!(stored, Some(serde_json::Value::Bool(true)))),
+                    PartInput::Email => FormElement::input("email").default_value(text),
+                    PartInput::Tel => FormElement::input("tel").default_value(text),
+                    PartInput::Select { options } => {
+                        let mut choices = vec![(String::new(), "- None -".to_string())];
+                        choices.extend(options.iter().map(|o| (o.key.clone(), o.label.clone())));
+                        FormElement::select(choices).default_value(text)
+                    }
+                }
+                .title(part.label.clone());
+                // A browser requires a part only when the field itself is required and
+                // single valued: an optional field may be left empty whole, and the
+                // empty slot of a multi value field must not block the save. The
+                // structural check enforces a required part of a value that is there.
+                if part.required && field.required && !many {
+                    element = element.required();
+                }
+                if mode == FieldMode::ReadOnly {
+                    element = element.disabled();
+                }
+                let n = if many {
+                    format!("{}[{delta}]_{}", field.field_name, part.name)
+                } else {
+                    format!("{}_{}", field.field_name, part.name)
+                };
+                (n, element.weight(base + i32::try_from(i).unwrap_or(0)))
+            })
+            .collect()
+    }
+
     /// The single value widget for `field`.
     ///
     /// `mode` is never [`FieldMode::Hidden`] here — the callers skip those
@@ -412,6 +636,14 @@ impl FormBuilder {
             }
             FieldType::Date => FormElement::input("date").default_value(text),
             FieldType::Email => FormElement::input("email").default_value(text),
+            // Not `type="url"`: that input type refuses a local path like
+            // `/item/<uuid>`, which a Link must accept.
+            FieldType::Link => FormElement::textfield().default_value(text),
+            FieldType::List => {
+                let options = field_value::list_options(&field.settings);
+                FormElement::select(options).default_value(text)
+            }
+            FieldType::Telephone => FormElement::input("tel").default_value(text),
             FieldType::RecordReference(target_type) => {
                 let id = text;
                 // Display title for the current value: an inline `title` key if
@@ -479,8 +711,23 @@ impl FormBuilder {
                     .attribute("data-placeholder", self.default_placeholder.clone())
                     .default_value(text)
             }
-            FieldType::File => FormElement::widget("file").default_value(text),
+            FieldType::File => {
+                let mut element = FormElement::widget("file").default_value(text);
+                if let Some(limit) = &self.upload_limit {
+                    element = element
+                        .attribute("data-max-size", limit.max)
+                        .attribute("data-max-size-text", limit.max_text())
+                        .attribute("data-max-size-by-mime", limit.by_mime_json());
+                }
+                element
+            }
             FieldType::Blocks => FormElement::widget("blocks").default_value(text),
+            FieldType::PageBuilder if !self.layout_allowed || mode == FieldMode::ReadOnly => {
+                FormElement::textarea(4)
+                    .default_value(text)
+                    .disabled()
+                    .description("You do not have permission to edit this layout.")
+            }
             FieldType::PageBuilder => FormElement::widget("page_builder").default_value(text),
             FieldType::Compound {
                 allowed_types,
@@ -638,6 +885,7 @@ mod tests {
             language: "en".to_string(),
             item_group_id: uuid::Uuid::now_v7(),
             retention_days: None,
+            comment_mode: None,
         }
     }
 

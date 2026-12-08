@@ -23,6 +23,8 @@ use sqlx::PgConnection;
 use trovato_sdk::types::{FieldDefinition, FieldType};
 use uuid::Uuid;
 
+use crate::content::field_kinds::FieldKinds;
+
 /// One refused field value.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FieldValueError {
@@ -30,6 +32,54 @@ pub struct FieldValueError {
     pub field: String,
     /// What is wrong, in words for the person who wrote it.
     pub message: String,
+    /// The form element the message belongs beside, when it is not the
+    /// field's own: a part of a plugin kind (`loc_lat`, `stops[1]_lat`).
+    pub element: Option<String>,
+    /// The part's path in an API error (`loc.lat`, `stops[1].lat`), when the
+    /// message is about one.
+    pub path: Option<String>,
+}
+
+impl FieldValueError {
+    /// A refusal of `field` as a whole.
+    pub fn on_field(field: &str, message: impl Into<String>) -> Self {
+        Self {
+            field: field.to_string(),
+            message: message.into(),
+            element: None,
+            path: None,
+        }
+    }
+
+    /// A refusal of one value of a plugin kind field, beside `part` when
+    /// it names one: `delta` is the value's position, which a single value
+    /// field does not show.
+    pub fn on_part(
+        field: &FieldDefinition,
+        delta: usize,
+        part: Option<&str>,
+        message: &str,
+    ) -> Self {
+        let many = stores_a_list(field);
+        let name = &field.field_name;
+        let (element, path) = match part {
+            Some(part) if many => (
+                Some(format!("{name}[{delta}]_{part}")),
+                Some(format!("{name}[{delta}].{part}")),
+            ),
+            Some(part) => (
+                Some(format!("{name}_{part}")),
+                Some(format!("{name}.{part}")),
+            ),
+            None => (None, None),
+        };
+        Self {
+            field: name.clone(),
+            message: format!("{}: {message}", field.label),
+            element,
+            path,
+        }
+    }
 }
 
 /// A write refused by [`check_field_values`]: every refused value at once.
@@ -48,6 +98,21 @@ impl std::fmt::Display for InvalidFieldValues {
 }
 
 impl std::error::Error for InvalidFieldValues {}
+
+/// Why the kernel cannot hold `field` as declared, or `None` when it can.
+///
+/// A `Link` is single valued: its form widget is one address with its own
+/// title and "new tab" inputs, and the submission reads those by the field's
+/// own name, so a multi value Link would render indexed inputs the
+/// submission never reads, and saving any edit would drop the field. The one
+/// rule every way a definition arrives is checked by: the admin field form,
+/// a plugin's `tap_item_info` declaration and a config import.
+pub fn field_definition_problem(field: &FieldDefinition) -> Option<&'static str> {
+    if matches!(field.field_type, FieldType::Link) && field.cardinality != 1 {
+        return Some("a Link field holds a single value: its number of values must be 1.");
+    }
+    None
+}
 
 /// Whether `field` stores a list of values rather than one.
 ///
@@ -126,25 +191,72 @@ pub fn check_field_values(
     definitions: &[FieldDefinition],
     previous: Option<&Value>,
     tag_categories: &HashMap<Uuid, String>,
+    kinds: &FieldKinds,
 ) -> Vec<FieldValueError> {
     let mut errors = Vec::new();
     for field in definitions {
         let name = &field.field_name;
         let Some(value) = fields.get(name) else {
+            // A write that drops a stored value of a kind whose plugin is not
+            // enabled changes it as surely as one that edits it.
+            if let FieldType::Plugin { kind } = &field.field_type
+                && kinds.get(kind).is_none()
+                && previous
+                    .and_then(|p| p.get(name))
+                    .is_some_and(|v| !v.is_null())
+            {
+                errors.push(FieldValueError::on_field(
+                    name,
+                    crate::content::field_kinds::unavailable_message(kind),
+                ));
+            }
             continue;
         };
         if !is_written(name, fields, previous) {
             continue;
         }
-        let refuse = |message: String| FieldValueError {
-            field: name.clone(),
-            message,
-        };
+        let refuse = |message: String| FieldValueError::on_field(name, message);
 
         if !has_structured_value(field)
             && let Some(message) = too_many_values(field, value_count(value))
         {
             errors.push(refuse(message));
+        }
+
+        // A kind a plugin declares: its parts are checked structurally, and a
+        // kind whose plugin is not enabled cannot be checked at all, so a
+        // write that changes the field is refused.
+        if let FieldType::Plugin { kind } = &field.field_type {
+            match kinds.get(kind) {
+                None => errors.push(refuse(crate::content::field_kinds::unavailable_message(
+                    kind,
+                ))),
+                Some(registered) => {
+                    for (delta, v) in crate::content::field_value::form_values(Some(value))
+                        .into_iter()
+                        .enumerate()
+                    {
+                        for problem in crate::content::field_kinds::check_value(&registered.kind, v)
+                        {
+                            errors.push(FieldValueError::on_part(
+                                field,
+                                delta,
+                                problem.part.as_deref(),
+                                &problem.message,
+                            ));
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+
+        // Every value, whatever the kind: `check_value_shape` alone decides
+        // which kinds have a shape to keep.
+        for v in crate::content::field_value::form_values(Some(value)) {
+            if let Some(message) = crate::content::field_value::check_value_shape(field, v) {
+                errors.push(refuse(format!("{}: {message}", field.label)));
+            }
         }
 
         let FieldType::CategoryReference(category) = &field.field_type else {
@@ -183,12 +295,15 @@ pub async fn tag_categories(
     if ids.is_empty() {
         return Ok(HashMap::new());
     }
-    let rows: Vec<(Uuid, String)> =
-        sqlx::query_as("SELECT id, category_id FROM category_tag WHERE id = ANY($1)")
-            .bind(ids)
-            .fetch_all(&mut *conn)
-            .await
-            .context("failed to read the categories of the tags a write names")?;
+    // Another blog's tag is no tag here (hosted tenancy part 2).
+    let rows: Vec<(Uuid, String)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT id, category_id FROM category_tag WHERE id = ANY($1){}",
+        crate::tenant_scope::sql_filter_tag("")
+    )))
+    .bind(ids)
+    .fetch_all(&mut *conn)
+    .await
+    .context("failed to read the categories of the tags a write names")?;
     Ok(rows.into_iter().collect())
 }
 
@@ -199,10 +314,11 @@ pub(crate) async fn validate_field_values(
     definitions: &[FieldDefinition],
     fields: &Value,
     previous: Option<&Value>,
+    kinds: &FieldKinds,
 ) -> Result<()> {
     let ids = category_tag_ids(fields, definitions, previous);
     let categories = tag_categories(conn, &ids).await?;
-    let errors = check_field_values(fields, definitions, previous, &categories);
+    let errors = check_field_values(fields, definitions, previous, &categories, kinds);
     if errors.is_empty() {
         Ok(())
     } else {
@@ -232,10 +348,13 @@ mod tests {
         ];
         let ok = json!({ "one": "a", "three": [1, 2, 3], "any": [1, 2, 3, 4, 5, 6, 7],
                          "blocks": [{}, {}, {}] });
-        assert!(check_field_values(&ok, &defs, None, &HashMap::new()).is_empty());
+        assert!(
+            check_field_values(&ok, &defs, None, &HashMap::new(), &FieldKinds::default())
+                .is_empty()
+        );
 
         let bad = json!({ "one": ["a", "b"], "three": [1, 2, 3, 4] });
-        let errors = check_field_values(&bad, &defs, None, &HashMap::new());
+        let errors = check_field_values(&bad, &defs, None, &HashMap::new(), &FieldKinds::default());
         let messages: Vec<&str> = errors.iter().map(|e| e.message.as_str()).collect();
         assert_eq!(
             messages,
@@ -266,7 +385,7 @@ mod tests {
             3,
             "every uuid is looked up, once"
         );
-        let errors = check_field_values(&fields, &defs, None, &categories);
+        let errors = check_field_values(&fields, &defs, None, &categories, &FieldKinds::default());
         assert_eq!(errors.len(), 3, "{errors:?}");
         assert!(errors[0].message.contains(&venue.to_string()));
         assert!(errors[1].message.contains(&unknown.to_string()));
@@ -274,8 +393,31 @@ mod tests {
 
         let bare = json!({ "topics": topic.to_string() });
         assert_eq!(
-            check_field_values(&bare, &defs, None, &categories)[0].message,
+            check_field_values(&bare, &defs, None, &categories, &FieldKinds::default())[0].message,
             "Topics holds a list of tag ids, not a single value."
+        );
+    }
+
+    #[test]
+    fn dropping_a_stored_value_of_an_unavailable_kind_is_refused() {
+        let defs = vec![field(
+            "loc",
+            "Location",
+            FieldType::Plugin {
+                kind: "gone:point".to_string(),
+            },
+            1,
+        )];
+        let stored = json!({ "loc": { "lat": 1 } });
+        let none = FieldKinds::default();
+        let dropped = json!({});
+        let errors = check_field_values(&dropped, &defs, Some(&stored), &HashMap::new(), &none);
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].message.contains("gone:point"), "{errors:?}");
+        assert!(
+            check_field_values(&dropped, &defs, Some(&json!({})), &HashMap::new(), &none)
+                .is_empty(),
+            "nothing stored, nothing dropped"
         );
     }
 
@@ -284,12 +426,26 @@ mod tests {
         let defs = vec![field("one", "One", FieldType::Integer, 1)];
         let stored = json!({ "one": [1, 2] });
         assert!(
-            check_field_values(&stored, &defs, Some(&stored), &HashMap::new()).is_empty(),
+            check_field_values(
+                &stored,
+                &defs,
+                Some(&stored),
+                &HashMap::new(),
+                &FieldKinds::default()
+            )
+            .is_empty(),
             "a value saved before the limit stays saveable while untouched"
         );
         let written = json!({ "one": [1, 2, 3] });
         assert_eq!(
-            check_field_values(&written, &defs, Some(&stored), &HashMap::new()).len(),
+            check_field_values(
+                &written,
+                &defs,
+                Some(&stored),
+                &HashMap::new(),
+                &FieldKinds::default()
+            )
+            .len(),
             1
         );
     }
@@ -300,5 +456,102 @@ mod tests {
         assert!(stores_a_list(&tags));
         assert!(!stores_a_list(&field("x", "X", FieldType::Integer, 1)));
         assert!(stores_a_list(&field("x", "X", FieldType::Integer, 2)));
+    }
+
+    #[test]
+    fn the_write_check_refuses_a_bad_link_value() {
+        let link = field("l", "Link", FieldType::Link, 1);
+        let ok = json!({ "l": {"uri": "https://example.org/", "title": "Site"} });
+        assert!(
+            check_field_values(
+                &ok,
+                std::slice::from_ref(&link),
+                None,
+                &HashMap::new(),
+                &FieldKinds::default()
+            )
+            .is_empty()
+        );
+
+        let bad = json!({ "l": {"uri": "javascript:alert(1)"} });
+        let errors =
+            check_field_values(&bad, &[link], None, &HashMap::new(), &FieldKinds::default());
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].message.contains("Link"), "{:?}", errors[0]);
+    }
+
+    #[test]
+    fn the_write_check_refuses_a_list_key_outside_the_allowed_values() {
+        let choice = field("choice", "Choice", FieldType::List, 1)
+            .allowed_values(&[("gold", "Gold"), ("silver", "Silver")]);
+        let ok = json!({ "choice": "gold" });
+        assert!(
+            check_field_values(
+                &ok,
+                std::slice::from_ref(&choice),
+                None,
+                &HashMap::new(),
+                &FieldKinds::default()
+            )
+            .is_empty()
+        );
+
+        let bad = json!({ "choice": "platinum" });
+        let errors = check_field_values(
+            &bad,
+            &[choice],
+            None,
+            &HashMap::new(),
+            &FieldKinds::default(),
+        );
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].message.contains("platinum"), "{:?}", errors[0]);
+    }
+
+    #[test]
+    fn the_write_check_refuses_a_telephone_with_a_mismatched_e164() {
+        let tel = field("t", "Tel", FieldType::Telephone, 1);
+        let ok = json!({ "t": {"value": "+39 0583 123456", "e164": "+390583123456"} });
+        assert!(
+            check_field_values(
+                &ok,
+                std::slice::from_ref(&tel),
+                None,
+                &HashMap::new(),
+                &FieldKinds::default()
+            )
+            .is_empty()
+        );
+
+        let bad = json!({ "t": {"value": "+39 0583 123456", "e164": "+10000000000"} });
+        let errors =
+            check_field_values(&bad, &[tel], None, &HashMap::new(), &FieldKinds::default());
+        assert_eq!(errors.len(), 1, "{errors:?}");
+    }
+
+    #[test]
+    fn the_write_check_covers_every_value_of_a_multi_value_list() {
+        let choice =
+            field("choice", "Choice", FieldType::List, -1).allowed_values(&[("gold", "Gold")]);
+        let bad = json!({ "choice": ["gold", "platinum"] });
+        let errors = check_field_values(
+            &bad,
+            &[choice],
+            None,
+            &HashMap::new(),
+            &FieldKinds::default(),
+        );
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].message.contains("platinum"));
+    }
+
+    #[test]
+    fn a_multi_value_link_definition_is_refused() {
+        let single = field("l", "Link", FieldType::Link, 1);
+        assert!(field_definition_problem(&single).is_none());
+        let multi = field("l", "Link", FieldType::Link, -1);
+        assert!(field_definition_problem(&multi).is_some());
+        let list = field("c", "Choice", FieldType::List, -1);
+        assert!(field_definition_problem(&list).is_none());
     }
 }

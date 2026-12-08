@@ -102,7 +102,7 @@ fn delete_form_for(id: uuid::Uuid, cancel: &str) -> crate::form::Form {
 /// GET /admin/content
 /// The content listing's sortable columns: key and SQL.
 const CONTENT_SORTS: &[(&str, &str)] = &[
-    ("title", "lower(title)"),
+    ("title", super::admin_list::natural!("lower(title)")),
     ("type", "type"),
     ("status", "status"),
     ("changed", "changed"),
@@ -129,6 +129,16 @@ async fn list_content(
         .map(|s| s.as_str())
         .filter(|s| !s.is_empty());
     let status_filter = params.get("status").and_then(|s| s.parse::<i16>().ok());
+    // A site in more than one language lists each item's language, filters
+    // by it and, with content translation on, shows a row per translation
+    // (Drupal's content overview). A one-language site pays nothing for it.
+    let known_languages = state.known_languages();
+    let multilingual = known_languages.len() > 1;
+    let translations = multilingual && state.is_plugin_enabled("trovato_content_translation");
+    let language_filter = params
+        .get("language")
+        .map(String::as_str)
+        .filter(|l| multilingual && known_languages.iter().any(|k| k == l));
     let query = ListQuery::from_params(&params);
     let sort = query.sort(CONTENT_SORTS, ("changed", true));
     let like = query.like();
@@ -139,6 +149,8 @@ async fn list_content(
             type_filter,
             status_filter,
             like.as_deref(),
+            language_filter,
+            translations,
             &sort.order_by(),
             PER_PAGE,
             query.offset(),
@@ -159,6 +171,16 @@ async fn list_content(
     // let them. The answers are `check_access`'s, so the list never shows or
     // offers more than the items themselves allow.
     let viewer = admin_user_context(&state, &user).await;
+    // In a stage the list shows the stage's version of each item it changed
+    // (B441): one query for the page, none on Live. It is put over the rows
+    // before access is decided, as the item page decides it, so a row is
+    // shown, and offered for edit or delete, on the version it shows.
+    let mut items = items;
+    if let Some(stage) = super::helpers::viewer_stage(&state, &viewer, &session).await
+        && let Err(e) = state.items().overlay_pending_page(&mut items, stage).await
+    {
+        tracing::warn!(error = %e, "failed to read the stage's versions for the content list");
+    }
     let editor = viewer.can(EDIT_ANY_CONTENT);
     let deleter = viewer.can("delete any content");
     let mut shown = Vec::with_capacity(items.len());
@@ -185,15 +207,50 @@ async fn list_content(
     }
     let items = shown;
 
-    // Get authors for display
-    let mut authors: std::collections::HashMap<String, String> = std::collections::HashMap::new();
-    for item in &items {
-        if !authors.contains_key(&item.author_id.to_string())
-            && let Ok(Some(user)) = state.users().find_by_id(item.author_id).await
-        {
-            authors.insert(item.author_id.to_string(), user.name);
+    // Each shown item's translations, in one query, as rows under it: only
+    // those in the filtered language when the list is filtered by one.
+    let mut translation_rows: std::collections::HashMap<String, Vec<serde_json::Value>> =
+        std::collections::HashMap::new();
+    if translations && !items.is_empty() {
+        let ids: Vec<uuid::Uuid> = items.iter().map(|i| i.id).collect();
+        match state.items().translations_of(&ids).await {
+            Ok(rows) => {
+                for (item_id, language, title) in rows {
+                    if language_filter.is_some_and(|l| l != language) {
+                        continue;
+                    }
+                    translation_rows
+                        .entry(item_id.to_string())
+                        .or_default()
+                        .push(serde_json::json!({ "language": language, "title": title }));
+                }
+            }
+            Err(e) => tracing::warn!(error = %e, "translations for the content list failed"),
         }
     }
+    // The site's language names, for the column and the filter.
+    let language_names: std::collections::BTreeMap<String, String> = if multilingual {
+        crate::models::Language::list_all(state.db())
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .map(|l| (l.id, l.label))
+            .collect()
+    } else {
+        std::collections::BTreeMap::new()
+    };
+
+    // The authors' names, through the user cache: one statement at most for
+    // the page's uncached accounts together, never one per author.
+    let author_ids: Vec<uuid::Uuid> = items.iter().map(|i| i.author_id).collect();
+    let authors: std::collections::HashMap<String, String> = state
+        .users()
+        .find_many(&author_ids)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(id, user)| (id.to_string(), user.name))
+        .collect();
 
     let content_types = state.content_types().list_all().await;
 
@@ -210,6 +267,17 @@ async fn list_content(
     let mut context = tera::Context::new();
     context.insert("items", &items);
     context.insert("operations", &operations);
+    // Each row's state, as every listing shows one (`ListState`).
+    let states: std::collections::HashMap<String, super::admin_list::StateView> = items
+        .iter()
+        .map(|i| {
+            (
+                i.id.to_string(),
+                super::admin_list::ListState::of_item(i.status).view(),
+            )
+        })
+        .collect();
+    context.insert("states", &states);
     context.insert("authors", &authors);
     context.insert("content_types", &content_types);
     // The bulk select's options. Stage labels are data; the others are
@@ -262,6 +330,43 @@ async fn list_content(
         ("1".to_string(), "Published".to_string()),
         ("0".to_string(), "Unpublished".to_string()),
     ];
+    let mut filters = vec![
+        (
+            "type",
+            FormElement::select(type_options)
+                .data_options()
+                .title("Type")
+                .placeholder("- Any -")
+                .default_value(type_filter.unwrap_or("")),
+        ),
+        (
+            "status",
+            FormElement::select(status_options)
+                .title("Status")
+                .placeholder("- Any -")
+                .default_value(status_filter.map(|s| s.to_string()).unwrap_or_default()),
+        ),
+    ];
+    if multilingual {
+        let language_options: Vec<(String, String)> = known_languages
+            .iter()
+            .map(|code| {
+                let label = language_names
+                    .get(code)
+                    .cloned()
+                    .unwrap_or_else(|| code.clone());
+                (code.clone(), label)
+            })
+            .collect();
+        filters.push((
+            "language",
+            FormElement::select(language_options)
+                .data_options()
+                .title("Language")
+                .placeholder("- Any -")
+                .default_value(language_filter.unwrap_or("")),
+        ));
+    }
     let forms = match super::admin_list::render_forms(
         &state,
         &session,
@@ -270,29 +375,17 @@ async fn list_content(
         "/admin/content",
         "Filter content",
         "Title contains",
-        vec![
-            (
-                "type",
-                FormElement::select(type_options)
-                    .data_options()
-                    .title("Type")
-                    .placeholder("- Any -")
-                    .default_value(type_filter.unwrap_or("")),
-            ),
-            (
-                "status",
-                FormElement::select(status_options)
-                    .title("Status")
-                    .placeholder("- Any -")
-                    .default_value(status_filter.map(|s| s.to_string()).unwrap_or_default()),
-            ),
-        ],
+        filters,
     )
     .await
     {
         Ok(forms) => forms,
         Err(response) => return response,
     };
+    context.insert("multilingual", &multilingual);
+    context.insert("language_filter", &language_filter);
+    context.insert("language_names", &language_names);
+    context.insert("translations", &translation_rows);
     forms.insert_into(&mut context);
     context.insert("list", &list);
     context.insert("path", "/admin/content");
@@ -377,9 +470,7 @@ async fn list_moderated(
                 }),
                 "state": moderation::label(&r.state),
                 "ahead": r.ahead,
-                "changed": chrono::DateTime::from_timestamp(r.changed, 0)
-                    .map(|t| t.format("%Y-%m-%d %H:%M").to_string())
-                    .unwrap_or_default(),
+                "changed": r.changed,
             })
         })
         .collect();
@@ -593,6 +684,16 @@ async fn render_content_form_page(
     )];
     if let Some(item) = item {
         extra.extend(super::item_form::stage_element(state, user_ctx, item).await);
+        extra.extend(
+            super::item_form::delete_link_element(
+                state,
+                user_ctx,
+                item,
+                &format!("/admin/content/{}/delete", item.id),
+                &text.scope(|| crate::i18n::text("Delete", &[])),
+            )
+            .await,
+        );
     }
     let mut form = match super::item_form::build(
         state,
@@ -770,6 +871,21 @@ async fn add_content_submit(
         .await
     {
         Ok(item) => {
+            // The item's own comment override (B239): not part of
+            // `CreateItem`, since it is not revisioned, so applied as its own
+            // write once the create above has already succeeded.
+            if let Some(mode) = super::item_form::requested_comment_mode(&posted)
+                && let Err(e) = state
+                    .items()
+                    .set_comment_mode(item.id, &mode, &user_ctx)
+                    .await
+            {
+                tracing::error!(error = %e, item_id = %item.id, "failed to set the new item's comment status");
+            }
+            super::item_form::apply_menu(&state, &session, &user_ctx, &item, &posted).await;
+            super::item_form::apply_url_alias(&state, &item, posted.get("url_alias"), true, false)
+                .await;
+
             state
                 .forms()
                 .submitted(
@@ -789,7 +905,8 @@ async fn add_content_submit(
                 .link(format!("/admin/content/{}/edit", item.id), "Edit {title}");
             flash::set(&session, flash::Level::Status, msg).await;
 
-            Redirect::to("/admin/content").into_response()
+            // On the new item, as Drupal lands an editor on the post they made.
+            Redirect::to(&super::helpers::item_path(&state, item.id).await).into_response()
         }
         Err(e) => {
             // A write the field or publish gate or the field value check
@@ -863,7 +980,12 @@ fn write_refusal(e: &anyhow::Error) -> Option<Vec<crate::form::ValidationError>>
             invalid
                 .0
                 .iter()
-                .map(|v| crate::form::ValidationError::field(&v.field, v.message.clone()))
+                .map(|v| {
+                    crate::form::ValidationError::field(
+                        v.element.as_deref().unwrap_or(&v.field),
+                        v.message.clone(),
+                    )
+                })
                 .collect()
         })
 }
@@ -881,7 +1003,16 @@ async fn edit_content_form(
         Err(redirect) => return redirect,
     };
 
-    let Some(item) = state.items().load(item_id).await.ok().flatten() else {
+    // In a stage the form shows the stage's version of the item (B441).
+    let viewer = admin_user_context(&state, &user).await;
+    let stage = super::helpers::viewer_stage(&state, &viewer, &session).await;
+    let Some(item) = state
+        .items()
+        .load_in_stage(item_id, stage)
+        .await
+        .ok()
+        .flatten()
+    else {
         return render_not_found();
     };
 
@@ -957,15 +1088,36 @@ async fn edit_content_submit(
         Ok(user) => user,
         Err(redirect) => return redirect,
     };
+    let user_ctx = admin_user_context(&state, &user).await;
 
-    let Some(item) = state.items().load(item_id).await.ok().flatten() else {
-        return render_not_found();
+    // A save in a stage is a revision of the item pending in that stage
+    // (B441), built over the stage's version of it, as on the item's own
+    // edit form. A stage that cannot be read fails the save rather than
+    // sending it to Live.
+    let stage = match super::helpers::write_stage(&state, &user_ctx, &session).await {
+        Ok(stage) => stage,
+        Err(e) => {
+            if let Some(refused) = e.downcast_ref::<super::helpers::StageWriteRefused>() {
+                return super::helpers::error_page(axum::http::StatusCode::CONFLICT, refused.0);
+            }
+            tracing::error!(error = %e, item_id = %item_id, "the stage of a save could not be read");
+            return render_server_error("The stage you are working in could not be read.");
+        }
     };
+    // The stage's version of the item; the overlay keeps the row's own stage.
+    let item = match state.items().load_in_stage(item_id, stage).await {
+        Ok(Some(item)) => item,
+        Ok(None) => return render_not_found(),
+        Err(e) => {
+            tracing::error!(error = %e, item_id = %item_id, "failed to load the item to save");
+            return render_server_error("The item could not be read; nothing was saved.");
+        }
+    };
+    let row_stage = item.stage_id;
 
     let Some(content_type) = state.content_types().get(&item.item_type) else {
         return render_server_error("Content type not found.");
     };
-    let user_ctx = admin_user_context(&state, &user).await;
 
     // Built over the stored fields from the list the form rendered, so a key
     // it did not show is kept rather than erased.
@@ -1064,18 +1216,51 @@ async fn edit_content_submit(
         return response;
     }
 
+    let moves = input.stage_id.is_some_and(|to| to != row_stage);
     match state
         .items()
-        .update_moderated(
+        .update_moderated_in(
             item_id,
             input,
             requested_moderation_state(&posted),
+            stage,
             &user_ctx,
         )
         .await
     {
         Ok(updated) => {
             super::item::release_edit_lock(&state, &user_ctx, item_id).await;
+            let staged_revision = stage.is_some()
+                && !moves
+                && Some(row_stage) != stage
+                && updated.as_ref().is_some_and(|u| Some(u.stage_id) == stage);
+
+            // The item's own comment override (B239): not part of
+            // `UpdateItem`, since it is not revisioned, so applied as its own
+            // write once the update above has already succeeded. A stage
+            // edit of a Live item leaves it as it is.
+            if let Some(mode) =
+                super::item_form::requested_comment_mode(&posted).filter(|_| !staged_revision)
+                && let Err(e) = state
+                    .items()
+                    .set_comment_mode(item_id, &mode, &user_ctx)
+                    .await
+            {
+                tracing::error!(error = %e, item_id = %item_id, "failed to set the item's comment status");
+            }
+            if let Some(ref updated_item) = updated {
+                super::item_form::apply_menu(&state, &session, &user_ctx, updated_item, &posted)
+                    .await;
+                super::item_form::apply_url_alias(
+                    &state,
+                    updated_item,
+                    posted.get("url_alias"),
+                    false,
+                    staged_revision,
+                )
+                .await;
+            }
+
             state
                 .forms()
                 .submitted(
@@ -1096,7 +1281,8 @@ async fn edit_content_submit(
                 flash::set(&session, flash::Level::Status, msg).await;
             }
 
-            Redirect::to("/admin/content").into_response()
+            // On the item, as Drupal lands an editor on the post they saved.
+            Redirect::to(&super::helpers::item_path(&state, item_id).await).into_response()
         }
         Err(e) => {
             // As on the add path: a refusal belongs on the form, not in a 500.
@@ -1665,6 +1851,26 @@ mod tests {
 
     fn uuid(s: &str) -> uuid::Uuid {
         uuid::Uuid::parse_str(s).unwrap()
+    }
+
+    /// The title sort is the expression idx_item_title_natural indexes, so the
+    /// first page of a large site reads from the index in either direction.
+    #[test]
+    fn the_title_sort_is_the_natural_index_expression() {
+        let index = include_str!("../../migrations/20261218000003_item_title_natural_index.sql");
+        let title_sql = CONTENT_SORTS
+            .iter()
+            .find(|(k, _)| *k == "title")
+            .map(|(_, sql)| *sql)
+            .unwrap_or_default();
+        assert_eq!(title_sql, "lower(title) COLLATE trovato_natural");
+        assert!(index.starts_with("-- no-transaction\n"), "{index}");
+        assert!(
+            index.contains(&format!(
+                "CREATE INDEX CONCURRENTLY idx_item_title_natural ON item (({title_sql}));"
+            )),
+            "{index}"
+        );
     }
 
     #[test]

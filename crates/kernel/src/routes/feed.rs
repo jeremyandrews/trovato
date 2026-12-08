@@ -7,6 +7,12 @@
 //! [`crate::routes::gather_routes::build_gather_route_router`] uses for gather
 //! route aliases.
 //!
+//! Which feed serves which path is settled by [`plan_feeds`], gathers in
+//! query id order so the outcome is the same on every start. RSS and Atom
+//! paths are claimed separately: two RSS paths that derive one Atom path
+//! (`/blog/feed`, `/blog/feed.xml`) are both served, sharing the Atom document
+//! within one gather; across two gathers the later one is served as RSS only.
+//!
 //! # Why this is kernel rather than a plugin
 //!
 //! Feeds are a feature, and the kernel-minimality rule sends features to
@@ -46,11 +52,15 @@
 //! - an id that never changes: `urn:uuid:<item id>`, so a new URL alias does
 //!   not make every reader show old posts as new;
 //! - the absolute link, from `SITE_URL` and the row's URL alias;
-//! - the author's account name (`dc:creator`, Atom `<author>`), never an email;
+//! - the author's display name when set, else their account name
+//!   (`dc:creator`, Atom `<author>`); a login name that looks like an email is
+//!   never published, a display name the account chose always is;
 //! - every taxonomy term on the item (`<category>`);
-//! - a plain-text summary: the item's summary field when it has one, otherwise
-//!   its body with the markup stripped, cut at a word boundary;
-//! - with `full_content`, the body as HTML too.
+//! - a plain-text summary and, with `full_content`, the body as HTML too,
+//!   both drawn through the `feed` lens (`docs/design/display.md`, section
+//!   3): its first field is the summary (by default the item's summary field
+//!   when it has one, otherwise its body with the markup stripped, cut at a
+//!   word boundary near 300 characters), the rest the content.
 //!
 //! Authors and terms are loaded in one batched query each, whatever the number
 //! of entries; the alias is already on the row (the gather service resolves it).
@@ -60,8 +70,8 @@
 //! One rule, the one B123 settled for search snippets: text is extracted from
 //! stored markup with `content::page_meta::plain_text` and escaped
 //! exactly once ([`xml_escape`]). The only HTML a feed carries is the
-//! `full_content` body, rendered through its text format
-//! ([`FilterPipeline::for_format`]) and then either wrapped in CDATA (RSS)
+//! `full_content` body, drawn by the `feed` lens's looks (the body through
+//! its text format) and then either wrapped in CDATA (RSS)
 //! or escaped once as the text of a `type="html"` element (Atom).
 //!
 //! # Polling
@@ -108,10 +118,8 @@ use sha2::{Digest, Sha256};
 use tower_sessions::Session;
 use uuid::Uuid;
 
-use crate::content::FilterPipeline;
-use crate::content::body_field::{BODY_FIELD_NAMES, field_text};
-use crate::content::page_meta::{plain_text, truncate_on_word};
-use crate::gather::types::{GatherFeed, GatherQuery, GatherRouteParam};
+use crate::content::page_meta::plain_text;
+use crate::gather::types::{GatherFeed, GatherQuery, GatherRouteParam, QueryDisplay};
 use crate::models::stage::LIVE_STAGE_ID;
 use crate::routes::gather::ExecuteParams;
 use crate::routes::gather_routes::{RouteParamError, resolve_route_params};
@@ -125,21 +133,8 @@ use crate::state::AppState;
 /// is.
 const MAX_FEED_ITEMS: u32 = 200;
 
-/// Longest summary cut from a body, in bytes, before the ellipsis.
-const SUMMARY_MAX_LEN: usize = 300;
-
 /// `max-age` for a feed fetched without a signed-in session.
 const ANONYMOUS_MAX_AGE_SECS: u32 = 300;
-
-/// The fields read as an item's summary, in order, before falling back to its
-/// body. `summary` is what row templates show; the rest are the names content
-/// types declare for a hand-written teaser.
-const SUMMARY_FIELDS: [&str; 4] = [
-    "summary",
-    "field_summary",
-    "field_teaser",
-    "field_description",
-];
 
 /// The two documents one feed declaration serves.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -171,8 +166,9 @@ struct FeedConfig {
     query_id: String,
     /// RSS path, as declared (a pattern when the feed takes an argument).
     path: String,
-    /// Atom path, derived from `path`.
-    atom_path: String,
+    /// Atom path, derived from `path`; `None` when another gather serves
+    /// the derived path, so this feed is served as RSS only.
+    atom_path: Option<String>,
     /// Channel / feed title.
     title: String,
     /// Channel description / Atom subtitle.
@@ -217,7 +213,9 @@ enum HomePath {
 pub struct FeedLink {
     /// Path the RSS document is served at.
     pub path: String,
-    /// Path the Atom document is served at.
+    /// Path the Atom document is served at; empty when this link carries no
+    /// Atom URL (the feed is served as RSS only, or another path of the same
+    /// feed already advertises its Atom document).
     pub atom_path: String,
     /// Human-readable feed title.
     pub title: String,
@@ -228,31 +226,358 @@ fn declared_paths(feed: &GatherFeed) -> impl Iterator<Item = &String> {
     std::iter::once(&feed.path).chain(feed.paths.iter())
 }
 
+/// What the feed router serves for one declared RSS path, once every
+/// collision has been settled ([`plan_feeds`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlannedFeed {
+    /// The gather the path belongs to.
+    pub query_id: String,
+    /// The RSS path, as declared (a pattern when the feed takes an argument).
+    pub path: String,
+    /// Whether the RSS path is served. `false` only when another declaration
+    /// already holds the same path.
+    pub served: bool,
+    /// The Atom path this feed serves and advertises: its derived sibling,
+    /// unless another gather derives the same one first, in which case this
+    /// feed is served as RSS only and advertises no Atom URL.
+    pub atom: Option<String>,
+    /// Whether this declaration registers the Atom route. Paths of one gather
+    /// that derive the same Atom path share one route: the first registers it.
+    pub serves_atom: bool,
+}
+
+/// Every feed the router serves, settled once from the gathers at startup.
+#[derive(Debug, Clone, Default)]
+pub struct FeedPlan {
+    feeds: Vec<PlannedFeed>,
+    /// `(query_id, path)` → index into `feeds`, so a page's lookup is one
+    /// hash probe per argument path.
+    index: HashMap<(String, String), usize>,
+    /// Every gather the plan was settled from, feed or none.
+    known: HashSet<String>,
+}
+
+impl FeedPlan {
+    /// Every declared path that could be registered, in registration order:
+    /// gathers by query id, each gather's paths as declared.
+    pub fn feeds(&self) -> &[PlannedFeed] {
+        &self.feeds
+    }
+
+    /// The settled entry for `path` of gather `query_id`, if it was planned.
+    pub fn get(&self, query_id: &str, path: &str) -> Option<&PlannedFeed> {
+        self.index
+            .get(&(query_id.to_string(), path.to_string()))
+            .map(|&n| &self.feeds[n])
+    }
+
+    /// Whether gather `query_id` was among the gathers the plan was settled
+    /// from.
+    pub fn knows(&self, query_id: &str) -> bool {
+        self.known.contains(query_id)
+    }
+
+    fn new(feeds: Vec<PlannedFeed>, known: HashSet<String>) -> Self {
+        let mut index = HashMap::new();
+        for (n, feed) in feeds.iter().enumerate() {
+            index
+                .entry((feed.query_id.clone(), feed.path.clone()))
+                .or_insert(n);
+        }
+        Self {
+            feeds,
+            index,
+            known,
+        }
+    }
+}
+
+/// One usable declared feed path, with what it registers.
+struct DeclaredFeed<'a> {
+    query: &'a GatherQuery,
+    path: &'a String,
+    atom: String,
+    binding: Option<GatherRouteParam>,
+    /// The RSS and Atom routes as axum sees them: two patterns that differ
+    /// only in their argument's name are one route.
+    path_key: String,
+    atom_key: String,
+}
+
+/// Every usable path `query` declares, in declaration order. An unusable one
+/// is skipped with a warning when `warn` is set: a path that is not absolute or
+/// takes more than one argument, an argument the gather's `display.routes`
+/// does not bind, or a path with no `.atom` sibling of its own.
+fn usable_paths(query: &GatherQuery, warn: bool) -> Vec<DeclaredFeed<'_>> {
+    let Some(feed) = query.display.feed.as_ref() else {
+        return Vec::new();
+    };
+    let mut usable = Vec::new();
+    for path in declared_paths(feed) {
+        let argument = match path_argument(path) {
+            Ok(argument) => argument,
+            Err(reason) => {
+                if warn {
+                    tracing::warn!(
+                        query_id = %query.query_id,
+                        path = %path,
+                        reason,
+                        "skipping feed with an unusable path"
+                    );
+                }
+                continue;
+            }
+        };
+        let binding = match argument.as_deref() {
+            None => None,
+            Some(segment) => match binding_for(query, segment) {
+                Some(binding) => Some(binding),
+                None => {
+                    if warn {
+                        tracing::warn!(
+                            query_id = %query.query_id,
+                            path = %path,
+                            segment,
+                            "skipping feed whose argument no display.routes parameter binds"
+                        );
+                    }
+                    continue;
+                }
+            },
+        };
+        let Some(atom) = atom_path(path) else {
+            if warn {
+                tracing::warn!(
+                    query_id = %query.query_id,
+                    path = %path,
+                    "skipping feed whose path has no distinct .atom sibling"
+                );
+            }
+            continue;
+        };
+        let route_key = |p: &str| match argument.as_deref() {
+            Some(segment) => p.replace(&format!("{{{segment}}}"), "{}"),
+            None => p.to_string(),
+        };
+        let (path_key, atom_key) = (route_key(path), route_key(&atom));
+        usable.push(DeclaredFeed {
+            query,
+            path,
+            atom,
+            binding,
+            path_key,
+            atom_key,
+        });
+    }
+    usable
+}
+
+/// The gathers in registration order: by query id, so which of two colliding
+/// declarations wins never depends on the order the registry lists them in,
+/// which changes between starts.
+fn by_query_id(queries: &[GatherQuery]) -> Vec<&GatherQuery> {
+    let mut sorted: Vec<&GatherQuery> = queries.iter().collect();
+    sorted.sort_by(|a, b| a.query_id.cmp(&b.query_id));
+    sorted
+}
+
+/// Settle which feed serves which path. Logs nothing: the router, built from
+/// the same gathers, logs every path it skips ([`build_feed_router`]).
+///
+/// RSS and Atom paths are claimed separately, gathers in query id order:
+///
+/// - a declared RSS path is skipped only when that RSS path itself is
+///   already held, by an earlier gather or an earlier path of the same one;
+/// - an Atom path already derived by another gather is not registered again:
+///   the later feed is served as RSS only and advertises no Atom URL;
+/// - paths of one gather that derive the same Atom path (`/blog/feed` and
+///   `/blog/feed.xml`) share one Atom route.
+pub fn plan_feeds(queries: &[GatherQuery]) -> FeedPlan {
+    settle(queries, false).0
+}
+
+/// [`plan_feeds`], with each served declaration beside its settled entry, and
+/// logging only when `warn` is set.
+fn settle(queries: &[GatherQuery], warn: bool) -> (FeedPlan, Vec<(DeclaredFeed<'_>, PlannedFeed)>) {
+    // Route key → the gather holding it, and whether as its Atom path.
+    let mut taken: HashMap<String, (&str, FeedFormat)> = HashMap::new();
+    let mut feeds = Vec::new();
+    let mut declared = Vec::new();
+
+    for query in by_query_id(queries) {
+        for feed in usable_paths(query, warn) {
+            let query_id = query.query_id.as_str();
+            if let Some((holder, _)) = taken.get(&feed.path_key) {
+                if warn {
+                    tracing::warn!(
+                        query_id,
+                        path = %feed.path,
+                        served_by = %holder,
+                        "skipping feed path already served by gather {holder}; \
+                         rename one of the two"
+                    );
+                }
+                feeds.push(PlannedFeed {
+                    query_id: query_id.to_string(),
+                    path: feed.path.clone(),
+                    served: false,
+                    atom: None,
+                    serves_atom: false,
+                });
+                continue;
+            }
+            taken.insert(feed.path_key.clone(), (query_id, FeedFormat::Rss));
+
+            let (atom, serves_atom) = match taken.get(&feed.atom_key) {
+                None => {
+                    taken.insert(feed.atom_key.clone(), (query_id, FeedFormat::Atom));
+                    (Some(feed.atom.clone()), true)
+                }
+                Some((holder, FeedFormat::Atom)) if *holder == query_id => {
+                    (Some(feed.atom.clone()), false)
+                }
+                Some((holder, _)) => {
+                    if warn {
+                        tracing::warn!(
+                            query_id,
+                            path = %feed.path,
+                            atom_path = %feed.atom,
+                            served_by = %holder,
+                            "serving feed as RSS only: its Atom path is already served by \
+                             gather {holder}; rename one of the two paths"
+                        );
+                    }
+                    (None, false)
+                }
+            };
+            let planned = PlannedFeed {
+                query_id: query_id.to_string(),
+                path: feed.path.clone(),
+                served: true,
+                atom,
+                serves_atom,
+            };
+            feeds.push(planned.clone());
+            declared.push((feed, planned));
+        }
+    }
+
+    let known = queries.iter().map(|q| q.query_id.clone()).collect();
+    (FeedPlan::new(feeds, known), declared)
+}
+
+/// Why `display`'s feed cannot be saved as gather `query_id` beside `others`:
+/// one message per declared path whose RSS path, or derived Atom path, another
+/// gather's feed already declares or derives, naming that gather and the path.
+///
+/// Paths of the same gather that derive one Atom path are not a collision:
+/// they share it. `others` may include `query_id` itself (the stored copy of
+/// the gather being saved); it is ignored.
+pub fn feed_path_conflicts(
+    query_id: &str,
+    display: &QueryDisplay,
+    others: &[GatherQuery],
+) -> Vec<String> {
+    let candidate = GatherQuery {
+        query_id: query_id.to_string(),
+        label: String::new(),
+        description: None,
+        definition: Default::default(),
+        display: display.clone(),
+        plugin: String::new(),
+        created: 0,
+        changed: 0,
+    };
+    let own = usable_paths(&candidate, false);
+    if own.is_empty() {
+        return Vec::new();
+    }
+
+    let mut messages = Vec::new();
+    for other in by_query_id(others) {
+        if other.query_id == query_id {
+            continue;
+        }
+        for theirs in usable_paths(other, false) {
+            for mine in &own {
+                let message = if overlap(&mine.path_key, &theirs.path_key) {
+                    format!(
+                        "Feed path {} is already the feed path of gather '{}'. Rename one of \
+                         the two.",
+                        mine.path, other.query_id
+                    )
+                } else if overlap(&mine.atom_key, &theirs.atom_key) {
+                    format!(
+                        "Feed path {} gives the Atom path {}, which gather '{}' already gives \
+                         from its feed path {}. Rename one of the two paths.",
+                        mine.path, mine.atom, other.query_id, theirs.path
+                    )
+                } else if overlap(&mine.path_key, &theirs.atom_key)
+                    || overlap(&mine.atom_key, &theirs.path_key)
+                {
+                    format!(
+                        "Feed path {} collides with gather '{}''s feed path {}. Rename one of \
+                         the two.",
+                        mine.path, other.query_id, theirs.path
+                    )
+                } else {
+                    continue;
+                };
+                if !messages.contains(&message) {
+                    messages.push(message);
+                }
+            }
+        }
+    }
+    messages
+}
+
+/// Whether two route keys can answer one URL: the same number of segments,
+/// each equal or an argument (`{}`) on either side. `/author/{}/feed.atom` and
+/// `/author/alice/feed.atom` overlap: axum sends Alice's address to the literal
+/// route, so the argument feed would advertise another gather's document there.
+fn overlap(a: &str, b: &str) -> bool {
+    let (a, b): (Vec<&str>, Vec<&str>) = (a.split('/').collect(), b.split('/').collect());
+    a.len() == b.len()
+        && a.iter()
+            .zip(&b)
+            .all(|(x, y)| x == y || *x == "{}" || *y == "{}")
+}
+
 /// Every feed declared by a gather query that takes no argument, for the
 /// `<link rel="alternate">` tags on every page. A feed with an argument is
 /// advertised only on the page showing the same argument
 /// ([`argument_feed_links`]).
 ///
-/// Sorted by path so the head is stable between restarts rather than following
-/// registry iteration order.
+/// Only what the router serves ([`plan_feeds`]): a skipped path is not
+/// advertised, and an Atom URL appears once, on the path that registers it,
+/// never on a feed served as RSS only. Sorted by path so the head is stable
+/// between restarts rather than following registry iteration order.
 pub fn feed_links(queries: &[GatherQuery]) -> Vec<FeedLink> {
-    let mut links: Vec<FeedLink> = queries
+    feed_links_in(&settle(queries, false).0, queries)
+}
+
+/// [`feed_links`] from an already settled plan.
+pub fn feed_links_in(plan: &FeedPlan, queries: &[GatherQuery]) -> Vec<FeedLink> {
+    let titles: HashMap<&str, String> = queries
         .iter()
-        .flat_map(|query| {
-            let title = feed_title(query);
-            query
-                .display
-                .feed
-                .iter()
-                .flat_map(declared_paths)
-                .filter(|path| matches!(path_argument(path), Ok(None)))
-                .filter_map(move |path| {
-                    Some(FeedLink {
-                        path: path.clone(),
-                        atom_path: atom_path(path)?,
-                        title: title.clone(),
-                    })
-                })
+        .map(|query| (query.query_id.as_str(), feed_title(query)))
+        .collect();
+    let mut links: Vec<FeedLink> = plan
+        .feeds()
+        .iter()
+        .filter(|feed| feed.served && matches!(path_argument(&feed.path), Ok(None)))
+        .map(|feed| FeedLink {
+            path: feed.path.clone(),
+            atom_path: if feed.serves_atom {
+                feed.atom.clone().unwrap_or_default()
+            } else {
+                String::new()
+            },
+            title: titles
+                .get(feed.query_id.as_str())
+                .cloned()
+                .unwrap_or_default(),
         })
         .collect();
     links.sort_by(|a, b| a.path.cmp(&b.path));
@@ -265,13 +590,40 @@ pub fn feed_links(queries: &[GatherQuery]) -> Vec<FeedLink> {
 /// `/blog/author/jeremy` advertises is `/blog/author/jeremy/feed.xml`.
 ///
 /// `segments` are the page route's raw path segments, before resolution, which
-/// is what the feed's own path takes.
+/// is what the feed's own path takes. Settled as if `query` were the only
+/// gather; a page uses [`argument_feed_links_in`] with the plan the router was
+/// built from.
 pub fn argument_feed_links(
+    query: &GatherQuery,
+    segments: &HashMap<String, String>,
+) -> Vec<FeedLink> {
+    argument_feed_links_in(
+        &settle(std::slice::from_ref(query), false).0,
+        query,
+        segments,
+    )
+}
+
+/// [`argument_feed_links`] against `plan`, the plan the router was built
+/// from: only what the router serves is advertised. A path the router skipped
+/// is not, a feed served as RSS only advertises no Atom URL, and a path a
+/// gather the plan knows has declared since startup (not served until the
+/// next restart) is not advertised either. A gather registered since startup,
+/// which the plan never saw, is settled on its own.
+pub fn argument_feed_links_in(
+    plan: &FeedPlan,
     query: &GatherQuery,
     segments: &HashMap<String, String>,
 ) -> Vec<FeedLink> {
     let Some(feed) = query.display.feed.as_ref() else {
         return Vec::new();
+    };
+    let alone;
+    let plan = if plan.knows(&query.query_id) {
+        plan
+    } else {
+        alone = settle(std::slice::from_ref(query), false).0;
+        &alone
     };
     let title = feed_title(query);
     declared_paths(feed)
@@ -279,10 +631,22 @@ pub fn argument_feed_links(
             let segment = path_argument(path).ok()??;
             let value = segments.get(&segment)?;
             binding_for(query, &segment)?;
-            let atom = atom_path(path)?;
+            let planned = plan.get(&query.query_id, path)?;
+            if !planned.served {
+                return None;
+            }
+            let atom = if planned.serves_atom {
+                planned
+                    .atom
+                    .as_deref()
+                    .map(|atom| fill(atom, &segment, value))
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
             Some(FeedLink {
                 path: fill(path, &segment, value),
-                atom_path: fill(&atom, &segment, value),
+                atom_path: atom,
                 title: argument_title(&title, value),
             })
         })
@@ -383,152 +747,94 @@ fn argument_title(title: &str, value: &str) -> String {
 
 /// Build a router serving every gather query that declares a feed.
 ///
-/// Called once at startup after gather queries are loaded. Entries are skipped
-/// with a warning when they are unusable rather than absent: a path that is not
-/// absolute or takes more than one argument, an argument the gather's
-/// `display.routes` does not bind, or a path that collides with a feed already
-/// registered — axum panics on a route conflict, and a config entity must not
-/// be able to take the process down by declaring a duplicate.
+/// Called once at startup after gather queries are loaded. Which feed serves
+/// which path is settled by [`plan_feeds`], gathers in query id order, so the
+/// outcome is the same on every start whatever order `queries` comes in. A
+/// declaration that cannot be served is skipped with a warning naming its
+/// gather and path rather than registered: axum panics on a route conflict,
+/// and a config entity must not be able to take the process down by declaring
+/// a duplicate.
 pub fn build_feed_router(queries: &[GatherQuery]) -> Router<AppState> {
     let mut router = Router::new();
-    let mut registered: HashSet<String> = HashSet::new();
 
-    for query in queries {
-        let Some(feed) = query.display.feed.as_ref() else {
+    for (feed, planned) in settle(queries, true).1 {
+        let query = feed.query;
+        let canonical = query
+            .display
+            .canonical_url
+            .clone()
+            .filter(|p| p.starts_with('/'));
+        let home_path = feed
+            .binding
+            .as_ref()
+            .and_then(|binding| argument_home_path(query, &binding.segment))
+            .or(canonical)
+            .map(HomePath::Fixed)
+            .unwrap_or(HomePath::GatherDefault);
+        let Some(declared) = query.display.feed.as_ref() else {
             continue;
         };
 
-        for path in declared_paths(feed) {
-            let argument = match path_argument(path) {
-                Ok(argument) => argument,
-                Err(reason) => {
-                    tracing::warn!(
-                        query_id = %query.query_id,
-                        path = %path,
-                        reason,
-                        "skipping feed with an unusable path"
-                    );
-                    continue;
-                }
-            };
-            let binding = match argument.as_deref() {
-                None => None,
-                Some(segment) => match binding_for(query, segment) {
-                    Some(binding) => Some(binding),
-                    None => {
-                        tracing::warn!(
-                            query_id = %query.query_id,
-                            path = %path,
-                            segment,
-                            "skipping feed whose argument no display.routes parameter binds"
-                        );
-                        continue;
-                    }
-                },
-            };
-            let Some(atom) = atom_path(path) else {
-                tracing::warn!(
-                    query_id = %query.query_id,
-                    path = %path,
-                    "skipping feed whose path has no distinct .atom sibling"
-                );
-                continue;
-            };
-
-            // Two patterns that differ only in their argument's name are one
-            // route to axum.
-            let route_key = |p: &str| match argument.as_deref() {
-                Some(segment) => p.replace(&format!("{{{segment}}}"), "{}"),
-                None => p.to_string(),
-            };
-            let (path_key, atom_key) = (route_key(path), route_key(&atom));
-            if registered.contains(&path_key) || registered.contains(&atom_key) {
-                tracing::warn!(
-                    query_id = %query.query_id,
-                    path = %path,
-                    "skipping duplicate feed path"
-                );
-                continue;
-            }
-            registered.insert(path_key);
-            registered.insert(atom_key);
-
-            let canonical = query
-                .display
-                .canonical_url
+        let config = Arc::new(FeedConfig {
+            query_id: query.query_id.clone(),
+            path: feed.path.clone(),
+            atom_path: planned.atom.clone(),
+            title: feed_title(query),
+            description: declared
+                .description
                 .clone()
-                .filter(|p| p.starts_with('/'));
-            let home_path = argument
-                .as_deref()
-                .and_then(|segment| argument_home_path(query, segment))
-                .or(canonical)
-                .map(HomePath::Fixed)
-                .unwrap_or(HomePath::GatherDefault);
+                .or_else(|| query.description.clone())
+                .unwrap_or_default(),
+            items: declared.items.clamp(1, MAX_FEED_ITEMS),
+            full_content: declared.full_content,
+            home_path,
+            query_changed: query.changed,
+            argument: feed.binding.clone(),
+        });
 
-            let config = Arc::new(FeedConfig {
-                query_id: query.query_id.clone(),
-                path: path.clone(),
-                atom_path: atom.clone(),
-                title: feed_title(query),
-                description: feed
-                    .description
-                    .clone()
-                    .or_else(|| query.description.clone())
-                    .unwrap_or_default(),
-                items: feed.items.clamp(1, MAX_FEED_ITEMS),
-                full_content: feed.full_content,
-                home_path,
-                query_changed: query.changed,
-                argument: binding,
-            });
+        tracing::info!(
+            query_id = %query.query_id,
+            path = %feed.path,
+            atom_path = planned.atom.as_deref().unwrap_or("(none)"),
+            "registering feed"
+        );
 
-            tracing::info!(
-                query_id = %query.query_id,
-                path = %path,
-                atom_path = %atom,
-                "registering feed"
-            );
-
-            for (route_path, format) in [(path, FeedFormat::Rss), (&atom, FeedFormat::Atom)] {
-                let config = Arc::clone(&config);
-                router = if config.argument.is_some() {
-                    router.route(
-                        route_path,
-                        get(
-                            move |state: State<AppState>,
-                                  session: Session,
-                                  headers: HeaderMap,
-                                  Path(segments): Path<HashMap<String, String>>| {
-                                let config = Arc::clone(&config);
-                                async move {
-                                    serve_feed(state, session, headers, &config, format, segments)
-                                        .await
-                                }
-                            },
-                        ),
-                    )
-                } else {
-                    router.route(
-                        route_path,
-                        get(
-                            move |state: State<AppState>, session: Session, headers: HeaderMap| {
-                                let config = Arc::clone(&config);
-                                async move {
-                                    serve_feed(
-                                        state,
-                                        session,
-                                        headers,
-                                        &config,
-                                        format,
-                                        HashMap::new(),
-                                    )
+        let mut routes = vec![(feed.path.as_str(), FeedFormat::Rss)];
+        if planned.serves_atom {
+            routes.push((feed.atom.as_str(), FeedFormat::Atom));
+        }
+        for (route_path, format) in routes {
+            let config = Arc::clone(&config);
+            router = if config.argument.is_some() {
+                router.route(
+                    route_path,
+                    get(
+                        move |state: State<AppState>,
+                              session: Session,
+                              headers: HeaderMap,
+                              Path(segments): Path<HashMap<String, String>>| {
+                            let config = Arc::clone(&config);
+                            async move {
+                                serve_feed(state, session, headers, &config, format, segments)
                                     .await
-                                }
-                            },
-                        ),
-                    )
-                };
-            }
+                            }
+                        },
+                    ),
+                )
+            } else {
+                router.route(
+                    route_path,
+                    get(
+                        move |state: State<AppState>, session: Session, headers: HeaderMap| {
+                            let config = Arc::clone(&config);
+                            async move {
+                                serve_feed(state, session, headers, &config, format, HashMap::new())
+                                    .await
+                            }
+                        },
+                    ),
+                )
+            };
         }
     }
 
@@ -640,7 +946,7 @@ async fn serve_feed(
         &config.query_id,
         params,
         None,
-        viewer,
+        viewer.clone(),
         // The feed's own size, not the page's: `items: 20` on a gather that
         // shows ten a page used to carry ten.
         Some(config.items),
@@ -676,7 +982,9 @@ async fn serve_feed(
         return (StatusCode::NOT_FOUND, "Feed not found").into_response();
     }
 
-    let site_url = crate::routes::sitemap::canonical_base(&state.runtime().site_url).to_string();
+    // The blog's own address (hosted tenancy part 5), `SITE_URL` on a single
+    // site; never the request's `Host`.
+    let site_url = state.base_url().into_owned();
     let rows: Vec<&serde_json::Value> = result.items.iter().take(config.items as usize).collect();
     let item_ids: Vec<Uuid> = rows.iter().filter_map(|row| row_uuid(row)).collect();
     let meta = load_entry_meta(&state, &item_ids).await;
@@ -697,6 +1005,12 @@ async fn serve_feed(
     // the document, so an alias write that changes it must change the ETag
     // and, through `home_path_changed`, `Last-Modified`.
     let (home_path, home_path_changed) = resolve_home_path(&state, config, &filled).await;
+    // The gather's own item type, for rows that do not carry theirs: what
+    // the `feed` lens is resolved for, and what its version is read for.
+    let item_type = state
+        .gather()
+        .get_query(&config.query_id)
+        .and_then(|query| query.definition.item_type);
     let validators = Validators::compute(
         config,
         format,
@@ -707,15 +1021,33 @@ async fn serve_feed(
         &rows,
         &meta,
         &terms,
-    );
+    )
+    .with_lens_versions(&feed_lens_versions(item_type.as_deref(), &rows));
     let cache_headers = validators.headers(&cache_control);
     if validators.matches(&headers) {
         return (StatusCode::NOT_MODIFIED, cache_headers).into_response();
     }
 
+    // Each entry's text, drawn through the `feed` lens (the first field its
+    // summary, the rest its content), with one batched load for the whole
+    // document. The rows went through the field access filter in the gather
+    // service, so a field this viewer may not see is in neither.
+    let texts = entry_texts(
+        &state,
+        &viewer,
+        &rows,
+        item_type.as_deref(),
+        config.full_content,
+    )
+    .await;
     let entries: Vec<Entry> = rows
         .iter()
-        .map(|row| Entry::from_row(row, &site_url, &meta, &terms, config.full_content))
+        .map(|row| {
+            let text = row_uuid(row)
+                .and_then(|id| texts.get(&id).cloned())
+                .unwrap_or_default();
+            Entry::from_row(row, &site_url, &meta, &terms, text)
+        })
         .collect();
 
     let title = match &raw_value {
@@ -727,7 +1059,11 @@ async fn serve_feed(
         description: &config.description,
         home_url: format!("{site_url}{home_path}"),
         rss_url: format!("{site_url}{rss_path}"),
-        atom_url: format!("{site_url}{}", filled(&config.atom_path)),
+        atom_url: config
+            .atom_path
+            .as_deref()
+            .map(|atom| format!("{site_url}{}", filled(atom)))
+            .unwrap_or_default(),
         updated: validators.last_modified.unwrap_or(config.query_changed),
     };
 
@@ -781,6 +1117,17 @@ struct EntryMeta {
     author: Option<String>,
 }
 
+/// One row of [`load_entry_meta`]'s query: an item's id, `changed`, and its
+/// author's display name and login name, loaded separately so only the
+/// login name is ever checked for looking like an email address.
+#[derive(sqlx::FromRow)]
+struct EntryMetaRow {
+    id: Uuid,
+    changed: i64,
+    display_name: Option<String>,
+    name: Option<String>,
+}
+
 /// Load `changed` and the author's name for every entry, in one query.
 ///
 /// Only ids the viewer's own execution of the query returned are asked about,
@@ -789,9 +1136,9 @@ async fn load_entry_meta(state: &AppState, ids: &[Uuid]) -> HashMap<Uuid, EntryM
     if ids.is_empty() {
         return HashMap::new();
     }
-    let rows: Result<Vec<(Uuid, i64, Option<String>)>, _> = sqlx::query_as(
-        "SELECT i.id, i.changed, u.name FROM item i \
-         LEFT JOIN users u ON u.id = i.author_id \
+    let rows: Result<Vec<EntryMetaRow>, _> = sqlx::query_as(
+        "SELECT i.id, i.changed, NULLIF(btrim(u.display_name), '') AS display_name, u.name \
+         FROM item i LEFT JOIN users u ON u.id = i.author_id \
          WHERE i.id = ANY($1)",
     )
     .bind(ids)
@@ -800,12 +1147,12 @@ async fn load_entry_meta(state: &AppState, ids: &[Uuid]) -> HashMap<Uuid, EntryM
     match rows {
         Ok(rows) => rows
             .into_iter()
-            .map(|(id, changed, name)| {
+            .map(|row| {
                 (
-                    id,
+                    row.id,
                     EntryMeta {
-                        changed,
-                        author: name.and_then(|n| author_name(&n)),
+                        changed: row.changed,
+                        author: author_name(row.display_name.as_deref(), row.name.as_deref()),
                     },
                 )
             })
@@ -818,10 +1165,15 @@ async fn load_entry_meta(state: &AppState, ids: &[Uuid]) -> HashMap<Uuid, EntryM
     }
 }
 
-/// The name to publish for an author: the account name, unless it is empty or
-/// an email address, which a feed must never carry.
-fn author_name(name: &str) -> Option<String> {
-    let name = name.trim();
+/// The name to publish for an author: the display name when the account set
+/// one, as is, since the account chose it deliberately; otherwise the login
+/// name, unless it is empty or an email address, which a feed must never
+/// carry as a name nobody chose for that purpose.
+fn author_name(display_name: Option<&str>, name: Option<&str>) -> Option<String> {
+    if let Some(display_name) = display_name {
+        return Some(display_name.to_string());
+    }
+    let name = name.unwrap_or("").trim();
     if name.is_empty() || name.contains('@') {
         None
     } else {
@@ -859,22 +1211,6 @@ fn row_id(row: &serde_json::Value) -> Option<String> {
 
 fn row_uuid(row: &serde_json::Value) -> Option<Uuid> {
     row_id(row).and_then(|id| Uuid::parse_str(&id).ok())
-}
-
-/// A field as the row carries it: nested under `fields` for a query that
-/// selects the whole item, at the top level for one with a field list.
-fn row_field<'a>(row: &'a serde_json::Value, name: &str) -> Option<&'a serde_json::Value> {
-    row.get("fields")
-        .and_then(|fields| fields.get(name))
-        .or_else(|| row.get(name))
-}
-
-/// A text field's value under either shape (`{"value": …}` or a bare string).
-fn row_text(row: &serde_json::Value, name: &str) -> Option<String> {
-    let fields = row.get("fields");
-    fields
-        .and_then(|f| field_text(f, name))
-        .or_else(|| field_text(row, name))
 }
 
 /// Every uuid a row's field values hold, as candidates for taxonomy terms.
@@ -939,7 +1275,7 @@ impl Entry {
         site_url: &str,
         meta: &HashMap<Uuid, EntryMeta>,
         terms: &HashMap<Uuid, String>,
-        full_content: bool,
+        text: EntryText,
     ) -> Self {
         let title = row
             .get("title")
@@ -979,19 +1315,12 @@ impl Entry {
             .filter_map(|id| terms.get(id).cloned())
             .collect();
 
-        let content_html = full_content
-            .then(|| row_body(row))
-            .flatten()
-            .map(|(text, format)| {
-                FilterPipeline::for_format(format.as_deref().unwrap_or("plain_text")).process(&text)
-            });
-
         Entry {
             id,
             title,
             link,
-            summary: row_summary(row).unwrap_or_default(),
-            content_html,
+            summary: text.summary,
+            content_html: text.content_html,
             published: created,
             updated,
             author: item_meta.and_then(|m| m.author.clone()),
@@ -1000,35 +1329,92 @@ impl Entry {
     }
 }
 
-/// The entry's summary, as plain text: the first summary field the item has,
-/// whole, else its body cut at a word boundary.
-fn row_summary(row: &serde_json::Value) -> Option<String> {
-    if let Some(summary) = SUMMARY_FIELDS
-        .iter()
-        .filter_map(|name| row_text(row, name))
-        .map(|raw| plain_text(&raw))
-        .find(|text| !text.is_empty())
-    {
-        return Some(summary);
-    }
-    let (body, _) = row_body(row)?;
-    let text = plain_text(&body);
-    if text.is_empty() {
-        return None;
-    }
-    Some(truncate_on_word(&text, SUMMARY_MAX_LEN))
+/// An entry's text, as the `feed` lens draws it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct EntryText {
+    /// Plain text: the lens's first field.
+    summary: String,
+    /// HTML: the lens's other fields, with `full_content`.
+    content_html: Option<String>,
 }
 
-/// The long text body and its text format, under either of its names (BL-21).
-fn row_body(row: &serde_json::Value) -> Option<(String, Option<String>)> {
-    BODY_FIELD_NAMES.iter().find_map(|name| {
-        let text = row_text(row, name)?;
-        let format = row_field(row, name)
-            .and_then(|v| v.get("format"))
-            .and_then(|f| f.as_str())
-            .map(str::to_string);
-        Some((text, format))
-    })
+impl EntryText {
+    /// The text of one entry from its drawn `feed` lens: the first field
+    /// as plain text, the rest, drawn, as the content when the feed carries
+    /// it and they show anything.
+    fn from_lens(lens: &crate::display::tree::LensNode, full_content: bool) -> Self {
+        let mut fields = lens.fields();
+        let summary = fields
+            .next()
+            .map(|field| plain_text(&field.html).trim().to_string())
+            .unwrap_or_default();
+        let content: String = fields.map(|field| field.html.as_str()).collect();
+        Self {
+            summary,
+            content_html: (full_content && !plain_text(&content).trim().is_empty())
+                .then_some(content),
+        }
+    }
+}
+
+/// Every item row's [`EntryText`], by id, drawn through the `feed` lens in
+/// one batch. A row that is not an item has none. `item_type` is the
+/// gather's own, for rows that do not carry their type.
+async fn entry_texts(
+    state: &AppState,
+    viewer: &crate::tap::UserContext,
+    rows: &[&serde_json::Value],
+    item_type: Option<&str>,
+    full_content: bool,
+) -> HashMap<Uuid, EntryText> {
+    let rows: Vec<crate::display::listing::Row> = rows
+        .iter()
+        .filter_map(|row| crate::display::listing::Row::from_gather(row, item_type))
+        .collect();
+    if rows.is_empty() {
+        return HashMap::new();
+    }
+    let language = state.default_language();
+    let stages = [LIVE_STAGE_ID];
+    let mut options =
+        crate::display::listing::Options::new(crate::display::lens::FEED, &language, &stages);
+    options.templates = false;
+    // Without full content an entry is its summary alone: the fields after
+    // the first are never planned or formatted.
+    if !full_content {
+        options.first_entries = Some(1);
+    }
+    crate::display::listing::render(state, viewer, rows, options)
+        .await
+        .rows
+        .into_iter()
+        .filter_map(|drawn| {
+            Some((
+                drawn.id?,
+                EntryText::from_lens(&drawn.tree.lens, full_content),
+            ))
+        })
+        .collect()
+}
+
+/// The version of the `feed` lens each entry's type is drawn with, by type,
+/// in type order: the gather's own type, else each row's.
+fn feed_lens_versions(item_type: Option<&str>, rows: &[&serde_json::Value]) -> Vec<(String, i64)> {
+    let types: std::collections::BTreeSet<String> = match item_type {
+        Some(t) => std::iter::once(t.to_string()).collect(),
+        None => rows
+            .iter()
+            .filter_map(|row| row.get("type").and_then(|t| t.as_str()))
+            .map(str::to_string)
+            .collect(),
+    };
+    types
+        .into_iter()
+        .map(|t| {
+            let version = crate::display::store::stored_version(&t, crate::display::lens::FEED);
+            (t, version)
+        })
+        .collect()
 }
 
 /// The validators for one feed response.
@@ -1131,6 +1517,27 @@ impl Validators {
         Validators {
             etag: format!("\"{hex}\""),
             last_modified: Some(newest),
+        }
+    }
+
+    /// These validators moved by the `feed` lens each entry type is drawn
+    /// with, `(item type, version)`: a stored lens's version is its change
+    /// time, so editing only the lens changes the `ETag` and, when it is the
+    /// newest change, `Last-Modified`. A generated lens is version 0 and
+    /// moves nothing but the hash.
+    fn with_lens_versions(self, versions: &[(String, i64)]) -> Self {
+        let mut hasher = Sha256::new();
+        hasher.update(self.etag.as_bytes());
+        let mut newest = self.last_modified;
+        for (item_type, version) in versions {
+            hasher.update(format!("\nlens:{item_type}={version}").as_bytes());
+            newest = newest.max(Some(*version));
+        }
+        let digest = hasher.finalize();
+        let hex: String = digest[..16].iter().map(|b| format!("{b:02x}")).collect();
+        Validators {
+            etag: format!("\"{hex}\""),
+            last_modified: newest,
         }
     }
 
@@ -1433,7 +1840,7 @@ mod tests {
         FeedConfig {
             query_id: "q".to_string(),
             path: "/rss/q.xml".to_string(),
-            atom_path: "/rss/q.atom".to_string(),
+            atom_path: Some("/rss/q.atom".to_string()),
             title: "Q".to_string(),
             description: "D".to_string(),
             items: 20,
@@ -1470,7 +1877,7 @@ mod tests {
             "https://example.com",
             &meta(Some("jeremy"), 1_700_000_500),
             &terms(),
-            false,
+            EntryText::default(),
         )
     }
 
@@ -1569,6 +1976,93 @@ mod tests {
         let _router = build_feed_router(&queries);
     }
 
+    /// Gathers are settled in query id order, so the plan is the same in every
+    /// input order, and RSS and Atom paths are claimed separately.
+    #[test]
+    fn the_plan_follows_query_ids_not_input_order() {
+        let mut own = feed("/own/feed");
+        own.paths.push("/own/feed.xml".to_string());
+        let queries = vec![
+            query("b", "B", Some(feed("/blog/feed.xml"))),
+            query("a", "A", Some(feed("/blog/feed"))),
+            query("c", "C", Some(feed("/blog/feed"))),
+            query("d", "D", Some(own)),
+        ];
+        let mut reversed = queries.clone();
+        reversed.reverse();
+        assert_eq!(plan_feeds(&queries).feeds(), plan_feeds(&reversed).feeds());
+
+        let plan = plan_feeds(&queries);
+        let a = plan.get("a", "/blog/feed").unwrap();
+        assert!(a.served && a.serves_atom);
+        assert_eq!(a.atom.as_deref(), Some("/blog/feed.atom"));
+        let b = plan.get("b", "/blog/feed.xml").unwrap();
+        assert!(b.served && !b.serves_atom && b.atom.is_none(), "{b:?}");
+        assert!(!plan.get("c", "/blog/feed").unwrap().served);
+        let own = plan.get("d", "/own/feed.xml").unwrap();
+        assert!(own.served && !own.serves_atom);
+        assert_eq!(
+            own.atom.as_deref(),
+            Some("/own/feed.atom"),
+            "shared, not lost"
+        );
+    }
+
+    #[test]
+    fn a_feed_path_another_gather_serves_is_a_conflict() {
+        let others = vec![
+            query("blog", "Blog", Some(feed("/blog/feed"))),
+            query("mine", "Mine", Some(feed("/elsewhere.xml"))),
+        ];
+        let display = |f: GatherFeed| QueryDisplay {
+            feed: Some(f),
+            ..QueryDisplay::default()
+        };
+
+        let same = feed_path_conflicts("mine", &display(feed("/blog/feed")), &others);
+        assert_eq!(same.len(), 1, "{same:?}");
+        assert!(same[0].contains("'blog'") && same[0].contains("/blog/feed"));
+
+        let atom = feed_path_conflicts("mine", &display(feed("/blog/feed.xml")), &others);
+        assert_eq!(atom.len(), 1, "{atom:?}");
+        assert!(atom[0].contains("'blog'") && atom[0].contains("/blog/feed.atom"));
+
+        let mut own = feed("/own/feed");
+        own.paths.push("/own/feed.xml".to_string());
+        assert!(feed_path_conflicts("mine", &display(own), &others).is_empty());
+        assert!(
+            feed_path_conflicts("blog", &display(feed("/blog/feed")), &others).is_empty(),
+            "a gather never collides with its own stored copy"
+        );
+    }
+
+    /// A literal path inside another gather's argument pattern is the same
+    /// address for one value of the argument: refused either way round.
+    #[test]
+    fn a_literal_path_inside_an_argument_pattern_is_a_conflict() {
+        let mut authors = query("authors", "Authors", Some(feed("/author/{user}/feed.xml")));
+        authors.display.routes = serde_json::from_value(serde_json::json!([
+            {"path": "/author/{user}", "params": [{"segment": "user", "param": "author", "user": true}]},
+        ]))
+        .unwrap();
+        let alice = query("alice", "Alice", Some(feed("/author/alice/feed")));
+
+        let refused = feed_path_conflicts("alice", &alice.display, std::slice::from_ref(&authors));
+        assert_eq!(refused.len(), 1, "{refused:?}");
+        assert!(refused[0].contains("'authors'") && refused[0].contains("/author/alice/feed.atom"));
+
+        let refused =
+            feed_path_conflicts("authors", &authors.display, std::slice::from_ref(&alice));
+        assert_eq!(refused.len(), 1, "{refused:?}");
+        assert!(refused[0].contains("'alice'"));
+
+        let elsewhere = query("bob", "Bob", Some(feed("/author/alice/more/feed")));
+        assert!(
+            feed_path_conflicts("bob", &elsewhere.display, std::slice::from_ref(&authors))
+                .is_empty()
+        );
+    }
+
     #[test]
     fn autodiscovery_links_are_ordered_by_path() {
         let queries = vec![
@@ -1609,7 +2103,7 @@ mod tests {
             "http://10.20.250.7",
             &meta(Some("jeremy"), 1_700_000_500),
             &terms(),
-            false,
+            EntryText::default(),
         );
         assert_eq!(entry.link, "http://10.20.250.7/blog/a-post");
     }
@@ -1659,10 +2153,21 @@ mod tests {
     }
 
     #[test]
-    fn an_email_is_never_an_author_name() {
-        assert_eq!(author_name("someone@example.com"), None);
-        assert_eq!(author_name("  "), None);
-        assert_eq!(author_name("jeremy").as_deref(), Some("jeremy"));
+    fn a_login_name_that_looks_like_an_email_is_never_an_author_name() {
+        assert_eq!(author_name(None, Some("someone@example.com")), None);
+        assert_eq!(author_name(None, Some("  ")), None);
+        assert_eq!(author_name(None, None), None);
+        assert_eq!(author_name(None, Some("jeremy")).as_deref(), Some("jeremy"));
+    }
+
+    #[test]
+    fn a_display_name_is_published_as_is_even_with_an_at_sign() {
+        // An account chose this name deliberately; unlike a login name that
+        // happens to look like an email address, a feed must still carry it.
+        assert_eq!(
+            author_name(Some("Writer @ Home"), Some("jeremy")).as_deref(),
+            Some("Writer @ Home")
+        );
     }
 
     #[test]
@@ -1672,48 +2177,78 @@ mod tests {
         assert_eq!(entry(&row).categories, vec!["Rust", "Feeds & Readers"]);
     }
 
-    #[test]
-    fn the_summary_field_is_the_summary_when_set() {
-        let mut row = blog_row();
-        row["fields"]["field_summary"] =
-            serde_json::json!({"value": "<em>Short</em> &amp; sweet."});
-        assert_eq!(entry(&row).summary, "Short & sweet.");
-
-        let top_level = serde_json::json!({"id": ID, "title": "T", "summary": "Given."});
-        assert_eq!(entry(&top_level).summary, "Given.");
+    fn field(html: &str) -> crate::display::tree::FieldNode {
+        crate::display::tree::FieldNode {
+            field: "field_body".into(),
+            look: "text_formatted".into(),
+            settings: serde_json::Map::new(),
+            label: String::new(),
+            label_position: crate::display::lens::LabelPosition::Hidden,
+            values: crate::display::tree::Prepared::Values { values: Vec::new() },
+            join: crate::display::lens::Join::Separator,
+            separator: None,
+            hide_empty: true,
+            class: None,
+            html: html.to_string(),
+        }
     }
 
-    /// The defect: with no summary field the whole body went out, markup and all.
+    fn lens(fields: Vec<crate::display::tree::FieldNode>) -> crate::display::tree::LensNode {
+        crate::display::tree::LensNode {
+            lens: "feed".into(),
+            item_id: None,
+            item_type: "blog".into(),
+            title: "A Post".into(),
+            url: String::new(),
+            layout: crate::display::lens::Layout::Stack,
+            regions: vec![crate::display::tree::RegionNode {
+                name: "body".into(),
+                items: fields
+                    .into_iter()
+                    .map(|field| crate::display::tree::Part::Field { field })
+                    .collect(),
+            }],
+        }
+    }
+
+    /// The `feed` lens's first field is the summary, as plain text; the
+    /// rest is the content, only with `full_content` and only when it shows
+    /// anything.
     #[test]
-    fn without_a_summary_the_body_is_stripped_and_trimmed_on_a_word() {
-        let long = format!("<p>{}</p>", "word ".repeat(200));
-        let mut row = blog_row();
-        row["fields"]["field_body"] = serde_json::json!({"value": long});
+    fn the_feed_lens_gives_the_summary_and_the_content() {
+        let drawn = lens(vec![
+            field("<div class=\"field\"><em>Short</em> &amp; sweet.</div>"),
+            field("<div class=\"field\"><p>Body <strong>text</strong>.</p></div>"),
+        ]);
+        let text = EntryText::from_lens(&drawn, false);
+        assert_eq!(text.summary, "Short & sweet.");
+        assert_eq!(text.content_html, None);
+        let text = EntryText::from_lens(&drawn, true);
+        assert_eq!(
+            text.content_html.as_deref(),
+            Some("<div class=\"field\"><p>Body <strong>text</strong>.</p></div>")
+        );
 
-        let summary = entry(&row).summary;
-        assert!(summary.len() <= SUMMARY_MAX_LEN, "{}", summary.len());
-        assert!(summary.ends_with("word..."), "{summary}");
-        assert!(!summary.contains('<'), "{summary}");
-
-        let mut page = blog_row();
-        page["fields"] = serde_json::json!({"body": {"value": "<p>Under the other name.</p>"}});
-        assert_eq!(entry(&page).summary, "Under the other name.");
+        let empty = lens(vec![field("<p>Only a summary.</p>"), field("<div> </div>")]);
+        assert_eq!(EntryText::from_lens(&empty, true).content_html, None);
+        assert_eq!(
+            EntryText::from_lens(&lens(Vec::new()), true),
+            EntryText::default()
+        );
     }
 
     #[test]
-    fn full_content_carries_the_body_through_its_text_format() {
-        let mut row = blog_row();
-        row["fields"]["field_body"] = serde_json::json!({
-            "value": "<p>Hi <script>alert(1)</script>]]> there</p>",
-            "format": "filtered_html",
-        });
+    fn full_content_is_carried_split_and_escaped() {
+        let row = blog_row();
         let without = entry(&row);
         assert_eq!(without.content_html, None);
 
-        let with = Entry::from_row(&row, "https://example.com", &HashMap::new(), &terms(), true);
-        let html = with.content_html.clone().unwrap();
-        assert!(html.contains("<p>"), "{html}");
-        assert!(!html.contains("<script>"), "{html}");
+        let text = EntryText {
+            summary: "Hi there".into(),
+            content_html: Some("<p>Hi ]]> there</p>".into()),
+        };
+        let with = Entry::from_row(&row, "https://example.com", &HashMap::new(), &terms(), text);
+        assert_eq!(with.summary, "Hi there");
 
         let rss = render_rss_item(&with);
         assert!(rss.contains("<content:encoded><![CDATA["), "{rss}");
@@ -1984,6 +2519,37 @@ mod tests {
         assert_ne!(
             before.etag, no_name.etag,
             "an author gaining or losing a publishable name changes the document"
+        );
+    }
+
+    /// The `feed` lens decides each entry's text, so editing only the lens
+    /// is a new document: a new `ETag`, and a `Last-Modified` no older than
+    /// the edit, while nothing else the hash covers moved.
+    #[test]
+    fn a_feed_lens_edit_changes_the_validators() {
+        let row = blog_row();
+        let rows = vec![&row];
+        let base = compute(
+            &config(),
+            FeedFormat::Rss,
+            "https://e",
+            "/rss/q.xml",
+            "/blog",
+            None,
+            &rows,
+            &meta(Some("jeremy"), 10),
+        );
+        let generated = base.clone().with_lens_versions(&[("blog".into(), 0)]);
+        let edited = base
+            .clone()
+            .with_lens_versions(&[("blog".into(), 4_102_444_800)]);
+        let edited_again = base.with_lens_versions(&[("blog".into(), 4_102_444_801)]);
+        assert_ne!(generated.etag, edited.etag);
+        assert_ne!(edited.etag, edited_again.etag);
+        assert_eq!(edited.last_modified, Some(4_102_444_800));
+        assert_eq!(
+            generated.last_modified,
+            generated.clone().with_lens_versions(&[]).last_modified
         );
     }
 

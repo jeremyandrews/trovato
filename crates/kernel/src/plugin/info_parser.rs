@@ -11,6 +11,22 @@ use std::path::Path;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
+/// The longest minimum interval a provider may declare: one hour.
+pub const MAX_SLOT_MIN_INTERVAL_MS: u64 = 3_600_000;
+
+/// The `[slots]` table of a plugin manifest.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct SlotsDecl {
+    /// Slot ids the plugin offers to fill, e.g. `["mail.transport"]`.
+    #[serde(default)]
+    pub provides: Vec<String>,
+    /// The least time, in milliseconds, between two calls to this provider on
+    /// one server, by slot id (`[slots.min_interval_ms]`). The kernel enforces
+    /// it; a provider whose vendor limits its callers declares it here.
+    #[serde(default)]
+    pub min_interval_ms: HashMap<String, u64>,
+}
+
 /// Plugin metadata parsed from `.info.toml`.
 #[derive(Debug, Clone, Deserialize)]
 pub struct PluginInfo {
@@ -73,15 +89,52 @@ pub struct PluginInfo {
     #[serde(default)]
     pub record_types: Vec<RecordTypeDecl>,
 
+    /// Provider slots this plugin offers to fill (`[slots] provides`, B315).
+    /// Offering does nothing by itself: only the operator's setting puts a
+    /// plugin in a slot (`docs/design/slots.md`).
+    #[serde(default)]
+    pub slots: SlotsDecl,
+
     /// What `config export` and `config import` carry for this plugin
-    /// (added by B92, after 0.105.0). See [`PluginConfigDecl`].
+    /// (added by B92 in 0.105.0). See [`PluginConfigDecl`].
     #[serde(default)]
     pub config: PluginConfigDecl,
 
     /// The kinds of owner this plugin's vocabularies may belong to (added by
-    /// B108, after 0.104.0). See [`VocabularyOwnerDecl`].
+    /// B108 in 0.105.0). See [`VocabularyOwnerDecl`].
     #[serde(default)]
     pub vocabulary_owners: Vec<VocabularyOwnerDecl>,
+
+    /// What this plugin's `tap_item_access` reads of an item besides its
+    /// metadata (added by B411). See [`AccessDecl`].
+    #[serde(default)]
+    pub access: AccessDecl,
+}
+
+/// The `[access]` table of a plugin manifest: the item fields the plugin's
+/// `tap_item_access` reads, per item type (B411).
+///
+/// ```toml
+/// [access]
+/// fields = { trip = ["field_audience"], event = ["field_audience", "field_venue"] }
+/// ```
+///
+/// The kernel puts these fields, with their stored values, in the `fields`
+/// map of the access input it sends this plugin about an item of that type,
+/// and no other field. A type not named gets an empty map. Additive: a
+/// manifest without the table declares nothing, as before.
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
+pub struct AccessDecl {
+    /// Item type machine name to the field names read for it.
+    #[serde(default)]
+    pub fields: std::collections::BTreeMap<String, Vec<String>>,
+}
+
+impl AccessDecl {
+    /// The fields declared for `item_type`, empty when none.
+    pub fn fields_for(&self, item_type: &str) -> &[String] {
+        self.fields.get(item_type).map_or(&[], Vec::as_slice)
+    }
 }
 
 /// One `[[vocabulary_owners]]` entry of a manifest: a kind of owner (a
@@ -474,10 +527,18 @@ pub const KNOWN_TAPS: &[&str] = &[
     "tap_preprocess_item",
     // Search
     "tap_item_update_index",
+    // Field kinds a plugin declares (B314), and the two optional taps that
+    // validate and render their values.
+    "tap_field_kinds",
+    "tap_field_validate",
+    "tap_field_render",
     // Cron & queues
     "tap_cron",
     "tap_queue_info",
     "tap_queue_worker",
+    // Edge cache purge (B303): the kernel dispatches this to whichever
+    // enabled plugin implements it when its pending purge set drains.
+    "tap_cache_purge",
     // A precise timer the plugin registered is due (added by B278).
     "tap_timer",
     // User
@@ -489,6 +550,10 @@ pub const KNOWN_TAPS: &[&str] = &[
     "tap_user_export",
     // Account recovery (FR-7c freeze gate — Story 4.5)
     "tap_account_recovery",
+    // Provider slot taps (B315): `tap_slot_` plus the slot id with dots as
+    // underscores. Called only on a plugin the operator chose for the slot.
+    "tap_slot_mail_transport",
+    "tap_slot_geo_geocode",
     // AI governance
     "tap_ai_request",
     // Superseded by the three assistant taps below, which are dispatched.
@@ -510,9 +575,12 @@ pub const KNOWN_TAPS: &[&str] = &[
     "tap_comment_access",
     // Gather extensions
     "tap_gather_extend",
-    // Owned vocabularies (added by B108, after 0.104.0): resolve an owner
+    // Owned vocabularies (added by B108 in 0.105.0): resolve an owner
     // route's `{owner}` and decide who administers its terms.
     "tap_vocabulary_owner_access",
+    // Groups (B298a): an item or a user joined, left, or changed state or
+    // individual roles in a group. A notification.
+    "tap_group_relationship",
 ];
 
 /// Host interface names a plugin may declare under `[capabilities].host_interfaces`.
@@ -536,15 +604,19 @@ pub const KNOWN_HOST_INTERFACES: &[&str] = &[
     "http",
     "queue",
     "mail",
-    // Filter user text through a text format (added by B71, after 0.104.0).
+    // Filter user text through a text format (added by B71 in 0.105.0).
     "text-format",
-    // Run a Gather definition for the request's viewer (added by B80, after
-    // 0.105.0; docs/design/plugin-query-surface.md).
+    // Run a Gather definition for the request's viewer (added by B80 in 0.105.0;
+    // docs/design/plugin-query-surface.md).
     "query",
-    // Create and list owned vocabularies (added by B108, after 0.104.0).
+    // Create and list owned vocabularies (added by B108 in 0.105.0).
     "vocabulary",
     // Set, cancel and read the plugin's own precise timers (added by B278).
     "timer",
+    // Turn an address into coordinates through the geo.geocode slot (B320).
+    "geo",
+    // Membership as the acting user (added by B298c).
+    "group-api",
 ];
 
 fn default_true() -> bool {
@@ -693,6 +765,67 @@ impl PluginInfo {
             }
         }
 
+        // Provider slots (B315): an offered slot must exist, the plugin must
+        // implement the slot's tap, and must not declare a host interface the
+        // slot forbids (a mail transport that also held `mail` could send
+        // through itself).
+        for id in &self.slots.provides {
+            let Some(def) = crate::slots::slot(id) else {
+                anyhow::bail!(
+                    "plugin '{}' offers unknown slot '{}'. Known slots: {}",
+                    self.name,
+                    id,
+                    crate::slots::SLOTS
+                        .iter()
+                        .map(|s| s.id)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                );
+            };
+            if !self.taps.implements.iter().any(|t| t == def.tap) {
+                anyhow::bail!(
+                    "plugin '{}' offers slot '{}' but does not implement {}",
+                    self.name,
+                    id,
+                    def.tap
+                );
+            }
+            if let Some(caps) = &self.capabilities
+                && let Some(bad) = caps
+                    .host_interfaces
+                    .iter()
+                    .find(|i| def.forbidden_interfaces.contains(&i.as_str()))
+            {
+                anyhow::bail!(
+                    "plugin '{}' offers slot '{}' and also declares the '{}' host interface, which a provider of that slot must not",
+                    self.name,
+                    id,
+                    bad
+                );
+            }
+        }
+
+        // A declared call interval must belong to a slot the plugin offers and
+        // stay within an hour: it is a pause the kernel enforces per call.
+        for (id, ms) in &self.slots.min_interval_ms {
+            if !self.slots.provides.contains(id) {
+                anyhow::bail!(
+                    "plugin '{}' declares a minimum interval for slot '{}' but does not offer it",
+                    self.name,
+                    id
+                );
+            }
+            if *ms > MAX_SLOT_MIN_INTERVAL_MS {
+                anyhow::bail!(
+                    "plugin '{}' declares a {} ms minimum interval for slot '{}'; the most is {} ms",
+                    self.name,
+                    ms,
+                    id,
+                    MAX_SLOT_MIN_INTERVAL_MS
+                );
+            }
+        }
+
         // Validate migration file paths: must be relative, no traversal, .sql only
         for file in &self.migrations.files {
             let p = Path::new(file);
@@ -718,6 +851,34 @@ impl PluginInfo {
                     self.name,
                     file
                 );
+            }
+        }
+
+        // Access fields (B411): machine names, each once per type.
+        for (item_type, fields) in &self.access.fields {
+            if !crate::routes::helpers::is_valid_machine_name(item_type) {
+                anyhow::bail!(
+                    "plugin info at {} declares access fields for '{item_type}', \
+                     which is not a valid item type machine name",
+                    path.display()
+                );
+            }
+            let mut seen = std::collections::HashSet::new();
+            for field in fields {
+                if !crate::routes::helpers::is_valid_machine_name(field) {
+                    anyhow::bail!(
+                        "plugin info at {} declares access field '{field}' for \
+                         '{item_type}', which is not a valid field machine name",
+                        path.display()
+                    );
+                }
+                if !seen.insert(field.as_str()) {
+                    anyhow::bail!(
+                        "plugin info at {} declares access field '{field}' for \
+                         '{item_type}' twice",
+                        path.display()
+                    );
+                }
             }
         }
 
@@ -1493,8 +1654,53 @@ api_version = "1.2.3"
             migrations: super::MigrationConfig::default(),
             capabilities: None,
             record_types: vec![],
+            slots: Default::default(),
             config: Default::default(),
             vocabulary_owners: Vec::new(),
+            access: Default::default(),
+        }
+    }
+
+    #[test]
+    fn parse_access_fields() {
+        let toml = r#"
+name = "audience"
+description = "test"
+version = "1.0.0"
+
+[access]
+fields = { trip = ["field_audience"], event = ["field_audience", "field_venue"] }
+"#;
+        let info = PluginInfo::parse_str(toml, Path::new("audience.info.toml")).unwrap();
+        assert_eq!(info.access.fields_for("trip"), ["field_audience"]);
+        assert_eq!(
+            info.access.fields_for("event"),
+            ["field_audience", "field_venue"]
+        );
+        assert!(info.access.fields_for("page").is_empty());
+    }
+
+    #[test]
+    fn parse_without_access_declares_nothing() {
+        let toml = "name = \"plain\"\ndescription = \"t\"\nversion = \"1.0.0\"\n";
+        let info = PluginInfo::parse_str(toml, Path::new("plain.info.toml")).unwrap();
+        assert_eq!(info.access, AccessDecl::default());
+    }
+
+    #[test]
+    fn parse_rejects_bad_access_fields() {
+        for table in [
+            r#"fields = { "Trip Type" = ["field_audience"] }"#,
+            r#"fields = { trip = ["field audience"] }"#,
+            r#"fields = { trip = ["field_audience", "field_audience"] }"#,
+        ] {
+            let toml = format!(
+                "name = \"bad\"\ndescription = \"t\"\nversion = \"1.0.0\"\n[access]\n{table}\n"
+            );
+            assert!(
+                PluginInfo::parse_str(&toml, Path::new("bad.info.toml")).is_err(),
+                "{table}"
+            );
         }
     }
 
@@ -1664,6 +1870,104 @@ host_interfaces = ["db", "not-a-real-interface"]
                 .to_string()
                 .contains("unknown host interface")
         );
+    }
+
+    fn slot_manifest(extra: &str, ifaces: &str) -> String {
+        format!(
+            r#"
+name = "pm"
+description = "d"
+version = "0.1.0"
+api_version = "0.106"
+{extra}
+[taps]
+implements = ["tap_slot_mail_transport"]
+[capabilities]
+host_interfaces = [{ifaces}]
+"#
+        )
+    }
+
+    #[test]
+    fn a_plugin_may_offer_a_slot_it_implements() {
+        let src = slot_manifest("[slots]\nprovides = [\"mail.transport\"]\n", "\"http\"");
+        // `[slots]` must come after top level keys, so put it last.
+        let src = src.replace("[slots]\nprovides = [\"mail.transport\"]\n", "")
+            + "[slots]\nprovides = [\"mail.transport\"]\n";
+        let info = PluginInfo::parse_str(&src, Path::new("pm.info.toml")).unwrap();
+        assert_eq!(info.slots.provides, vec!["mail.transport"]);
+    }
+
+    #[test]
+    fn a_plugin_offering_a_slot_and_the_mail_interface_is_refused() {
+        let src =
+            slot_manifest("", "\"http\", \"mail\"") + "[slots]\nprovides = [\"mail.transport\"]\n";
+        let e = PluginInfo::parse_str(&src, Path::new("pm.info.toml")).unwrap_err();
+        assert!(format!("{e:#}").contains("'mail' host interface"), "{e:#}");
+    }
+
+    #[test]
+    fn an_unknown_slot_or_a_missing_tap_is_refused() {
+        let src = slot_manifest("", "\"http\"") + "[slots]\nprovides = [\"mail.nothing\"]\n";
+        assert!(PluginInfo::parse_str(&src, Path::new("pm.info.toml")).is_err());
+        let src = "name=\"pm\"\ndescription=\"d\"\nversion=\"0.1.0\"\napi_version=\"0.106\"\n[slots]\nprovides=[\"mail.transport\"]\n";
+        let e = PluginInfo::parse_str(src, Path::new("pm.info.toml")).unwrap_err();
+        assert!(format!("{e:#}").contains("does not implement"), "{e:#}");
+    }
+
+    fn geo_manifest(ifaces: &str, slots: &str) -> String {
+        format!(
+            r#"
+name = "geo"
+description = "d"
+version = "0.1.0"
+api_version = "0.107"
+[taps]
+implements = ["tap_slot_geo_geocode"]
+[capabilities]
+host_interfaces = [{ifaces}]
+{slots}
+"#
+        )
+    }
+
+    #[test]
+    fn a_geocoder_declares_its_minimum_interval() {
+        let src = geo_manifest(
+            "\"http\", \"variables\"",
+            "[slots]\nprovides = [\"geo.geocode\"]\n[slots.min_interval_ms]\n\"geo.geocode\" = 1000\n",
+        );
+        let info = PluginInfo::parse_str(&src, Path::new("geo.info.toml")).unwrap();
+        assert_eq!(info.slots.min_interval_ms["geo.geocode"], 1000);
+    }
+
+    #[test]
+    fn a_geocoder_may_not_declare_db_or_mail() {
+        for bad in ["db", "mail"] {
+            let src = geo_manifest(
+                &format!("\"http\", \"{bad}\""),
+                "[slots]\nprovides = [\"geo.geocode\"]\n",
+            );
+            let e = PluginInfo::parse_str(&src, Path::new("geo.info.toml")).unwrap_err();
+            assert!(
+                format!("{e:#}").contains(&format!("'{bad}' host interface")),
+                "{e:#}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_minimum_interval_needs_the_slot_and_a_sane_value() {
+        let unoffered = geo_manifest(
+            "\"http\"",
+            "[slots]\nprovides = []\n[slots.min_interval_ms]\n\"geo.geocode\" = 1000\n",
+        );
+        assert!(PluginInfo::parse_str(&unoffered, Path::new("g.info.toml")).is_err());
+        let huge = geo_manifest(
+            "\"http\"",
+            "[slots]\nprovides = [\"geo.geocode\"]\n[slots.min_interval_ms]\n\"geo.geocode\" = 99999999\n",
+        );
+        assert!(PluginInfo::parse_str(&huge, Path::new("g.info.toml")).is_err());
     }
 
     #[test]

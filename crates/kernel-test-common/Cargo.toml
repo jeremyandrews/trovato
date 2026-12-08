@@ -1,0 +1,47 @@
+[package]
+name = "trovato-kernel-test-common"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "The kernel's integration test fixture: the shared TestApp and its helpers"
+
+# The fixture every kernel integration test uses (`TestApp`, `shared_app`,
+# `run_test` and the rest), compiled once as a library. It was a `mod common;`
+# in crates/kernel/tests/, and a module there is compiled again into every
+# test binary that declares it: about 250 of them, at 3.6 of a binary's 4.4
+# seconds to build (measured 2026-12-01, B396). crates/kernel/tests/common/mod.rs
+# now re-exports this crate, so the test files still say `mod common;`.
+#
+# No unit tests and no doc tests of its own: what it holds is exercised by the
+# kernel's integration tests, and its doc comments were never examples.
+[lib]
+test = false
+doctest = false
+
+[lints]
+workspace = true
+
+[dependencies]
+trovato-kernel = { path = "../kernel" }
+trovato-sdk = { path = "../plugin-sdk" }
+trovato-search-index = { path = "../search-index" }
+trovato-test-utils = { path = "../test-utils" }
+anyhow = { workspace = true }
+async-trait = { workspace = true }
+argon2 = { workspace = true }
+axum = { workspace = true }
+chrono = { workspace = true }
+redis = { workspace = true }
+reqwest = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sqlx = { workspace = true }
+tokio = { workspace = true }
+toml = { workspace = true }
+tower = { workspace = true }
+tower-sessions = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+urlencoding = { workspace = true }
+uuid = { workspace = true }

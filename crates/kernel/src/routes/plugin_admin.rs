@@ -45,6 +45,8 @@ struct PluginRow {
     /// The stored status differs from what this server is running: the
     /// change waits for a restart.
     pending_restart: bool,
+    /// The plugin's state, as every listing shows one (`ListState`).
+    state: super::admin_list::StateView,
 }
 
 /// What a toggle submission asks: the plugin and `enable` or `disable`.
@@ -112,6 +114,8 @@ async fn list_plugins(State(state): State<AppState>, session: Session) -> Respon
             } else {
                 info.dependencies.join(", ")
             },
+            state: super::admin_list::ListState::of_plugin(is_installed, status_str == "Enabled")
+                .view(),
             status: status_str,
             is_installed,
             default_enabled: info.default_enabled,
@@ -135,6 +139,8 @@ async fn list_plugins(State(state): State<AppState>, session: Session) -> Respon
                 description: "Not found on disk".to_string(),
                 version: ps.version.clone(),
                 dependencies: "?".to_string(),
+                state: super::admin_list::ListState::of_plugin(true, status_str == "Enabled")
+                    .view(),
                 status: status_str.to_string(),
                 is_installed: true,
                 default_enabled: true,
@@ -229,6 +235,19 @@ async fn toggle_plugin(
         "disable" => (STATUS_DISABLED, "disabled"),
         _ => return render_plugin_error(&state, &session, "Invalid action.").await,
     };
+
+    // A plugin the operator put in a slot cannot be disabled out from under it.
+    if new_status == STATUS_DISABLED
+        && let Some(refusal) = state.slots().disable_refusal(&plugin_name)
+    {
+        flash::set(
+            &session,
+            flash::Level::Error,
+            crate::i18n::UiMessage::new("{reason}").arg("reason", refusal),
+        )
+        .await;
+        return Redirect::to("/admin/plugins").into_response();
+    }
 
     // Check dependencies before enabling: every declared dependency must be
     // enabled in the stored statuses (mirrors the CLI's install-time check).

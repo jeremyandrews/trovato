@@ -282,22 +282,15 @@ impl ChatService {
             return String::new();
         }
 
-        // The coarse SQL's `status = 1 OR author_id = $user` arm, so a viewer's
-        // own drafts are candidates; the seam below decides what of that they
-        // may actually be told.
-        let user_id = viewer.authenticated.then_some(viewer.id);
-
-        let stage_ids = vec![LIVE_STAGE_ID];
+        // The same visibility rule `/search` uses (B248), so the candidate set
+        // is already close to what `viewer` may see; the seam below is still
+        // the authority (it also drops a plugin-tap denial this coarse
+        // predicate cannot know about).
+        let visibility = items.search_visibility(viewer, &[LIVE_STAGE_ID]).await;
         // Unrecorded: retrieval for the chat is not a visitor's search.
         let results = match self
             .search
-            .search_unrecorded(
-                query,
-                &stage_ids,
-                user_id,
-                i64::from(config.rag_max_results),
-                0,
-            )
+            .search_unrecorded(query, &visibility, i64::from(config.rag_max_results), 0)
             .await
         {
             Ok(r) => r,
@@ -774,20 +767,10 @@ fn truncate_str(s: &str, max_len: usize) -> &str {
 
 /// Load items by a list of IDs in a single query.
 async fn load_items_by_ids(pool: &PgPool, ids: &[Uuid]) -> Result<Vec<Item>> {
-    if ids.is_empty() {
-        return Ok(Vec::new());
-    }
-    let items = sqlx::query_as::<_, Item>(
-        "SELECT id, current_revision_id, type, title, author_id, status, created, changed, \
-         promote, sticky, fields, stage_id, language, item_group_id, retention_days \
-         FROM item WHERE id = ANY($1)",
-    )
-    .bind(ids)
-    .fetch_all(pool)
-    .await
-    .context("failed to load items for RAG context")?;
-
-    Ok(items)
+    // The model's batch read, with its blog filter in `host` mode.
+    Item::find_by_ids(pool, ids)
+        .await
+        .context("failed to load items for RAG context")
 }
 
 /// Format an item's JSONB fields as human-readable text for AI context.

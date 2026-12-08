@@ -14,8 +14,8 @@
 //! size) instead.
 //!
 //! The SSRF fence has three layers, all kernel-internal (p11i / G1):
-//! 1. A pre-send string/literal check ([`validate_url`]): scheme, internal
-//!    hostnames, and private/reserved IP literals.
+//! 1. A pre-send string/literal check ([`resolve_outbound_client`]): scheme,
+//!    internal hostnames, and private/reserved IP literals.
 //! 2. A validating DNS resolver ([`ValidatingResolver`]) that resolves the
 //!    hostname, rejects the request if any resolved address is private, and
 //!    pins the connection to the checked addresses — closing the DNS-rebinding
@@ -38,6 +38,21 @@
 //! [`crate::net_policy`], and they classify the host `url` already parsed
 //! rather than re-parsing its string form — which is what let bracketed IPv6
 //! literals past every one of them at once.
+//!
+//! # The operator allowlist (`PLUGIN_HTTP_PRIVATE_ALLOW`)
+//!
+//! An operator can name one plugin, one private/loopback destination and one
+//! port that plugin may reach ([`crate::plugin_http_allow`]), for example a
+//! self-hosted Varnish cache. [`resolve_outbound_client`] is where this is
+//! consulted: it is layer 1's job now, deciding, for a URL layer 1 would
+//! otherwise refuse, whether an entry names exactly this plugin, port and
+//! destination and, if so, handing back that entry's own client, built once
+//! at startup by [`build_plugin_http_allow_runtime`], with a resolver that
+//! relaxes only for a hostname entry's own name, and the same per-hop redirect
+//! revalidation (layer 3) every client carries, so a redirect away from the
+//! granted destination is refused exactly as it would be with no entry at
+//! all. Every other plugin, port and destination meets the same refusal as
+//! before: the default fence ([`ValidatingResolver`], `revalidating_redirect_policy`) is unchanged.
 
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
@@ -54,6 +69,7 @@ use super::trace::{HostCallGuard, TracedLinker};
 
 use crate::net_policy::is_disallowed_ip;
 use crate::plugin::{PluginState, WasmtimeExt};
+use crate::plugin_http_allow::{self, PluginHttpAllow};
 use trovato_sdk::host_errors;
 
 use super::{read_string_from_memory, write_bytes_to_memory, write_string_to_memory};
@@ -107,6 +123,12 @@ pub(crate) fn clamp_transfer_ceiling(declared: Option<u64>) -> u64 {
 /// bounded by the 150 s epoch. The epoch cuts CPU; this budget cuts the wire.
 const TRANSFER_BUDGET: Duration = Duration::from_millis(60_000);
 
+/// A URL for a log line: without its query or fragment, which may carry a
+/// visitor's data (an address sent to a geocoder).
+fn loggable_url(url: &str) -> &str {
+    url.split(['?', '#']).next().unwrap_or("")
+}
+
 /// Register HTTP host functions with the WASM linker.
 ///
 /// Provides `request` (one-shot, unchanged) plus the additive streaming trio
@@ -135,6 +157,7 @@ pub fn register_http_functions(linker: &mut Linker<PluginState>) -> Result<()> {
                         return host_errors::ERR_NO_SERVICES;
                     };
                     let http = services.http.clone();
+                    let http_allow = services.http_allow.clone();
                     let plugin_name = caller.data().plugin_name.clone();
 
                     // Deserialize request
@@ -151,13 +174,23 @@ pub fn register_http_functions(linker: &mut Linker<PluginState>) -> Result<()> {
                             }
                         };
 
-                    // Validate URL: scheme, host, and SSRF protections
-                    if let Err(code) = validate_url(&request.url, &plugin_name) {
-                        return code;
-                    }
-
-                    // Execute request
-                    let response = match execute_http_request(&http, &request, &plugin_name).await {
+                    let response = match ProviderFence::run(services, &request.url, async {
+                        let client = resolve_outbound_client(
+                            &request.url,
+                            &plugin_name,
+                            &http,
+                            &http_allow,
+                        )?;
+                        execute_http_request(
+                            client,
+                            &request,
+                            &plugin_name,
+                            http_allow.has_entries_for(&plugin_name),
+                        )
+                        .await
+                    })
+                    .await
+                    {
                         Ok(r) => r,
                         Err(code) => return code,
                     };
@@ -219,6 +252,7 @@ pub fn register_http_functions(linker: &mut Linker<PluginState>) -> Result<()> {
                         return host_errors::ERR_NO_SERVICES;
                     };
                     let http = services.http.clone();
+                    let http_allow = services.http_allow.clone();
                     let plugin_name = caller.data().plugin_name.clone();
                     let max_transfer = caller.data().http_max_transfer;
 
@@ -235,11 +269,16 @@ pub fn register_http_functions(linker: &mut Linker<PluginState>) -> Result<()> {
                             }
                         };
 
-                    let stream =
-                        match open_stream(&http, &request, &plugin_name, max_transfer).await {
-                            Ok(s) => s,
-                            Err(code) => return code,
-                        };
+                    let stream = match ProviderFence::run(
+                        services,
+                        &request.url,
+                        open_stream(&http, &http_allow, &request, &plugin_name, max_transfer),
+                    )
+                    .await
+                    {
+                        Ok(s) => s,
+                        Err(code) => return code,
+                    };
 
                     // Capture the metadata before the stream is moved into the
                     // Store; the handle is only known after insert, so the
@@ -364,7 +403,7 @@ enum UrlPolicyReject {
 /// must be `http`/`https`, the host must be present and not a known-internal
 /// name, and any IP *literal* must not be private/reserved.
 ///
-/// This is the check shared by the pre-send [`validate_url`] and the
+/// This is the check shared by the pre-send [`resolve_outbound_client`] and the
 /// per-redirect-hop revalidation in [`revalidating_redirect_policy`]. It does
 /// **not** resolve DNS — a hostname that resolves to a private address is caught
 /// separately, at connect time, by [`ValidatingResolver`] (layer 2). Splitting
@@ -409,35 +448,212 @@ fn check_url_policy(parsed: &Url) -> std::result::Result<(), UrlPolicyReject> {
     Ok(())
 }
 
-/// Validate a URL for safe outbound use before sending (scheme + string/literal
-/// SSRF protection).
+/// URLs a test explicitly allowed through the loopback fence (B303), set by
+/// [`allow_loopback_http_for_tests`]. Empty in every production process: the
+/// setter is `#[doc(hidden)]` and nothing in production or configuration
+/// calls it.
+static TEST_LOOPBACK_URLS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashSet<String>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+
+/// Let plugin HTTP reach exactly one loopback URL, for a test that runs a
+/// mock server on `127.0.0.1`. Mirrors
+/// [`crate::services::ai_provider::allow_loopback_provider_for_tests`]
+/// exactly: only an `http://127.0.0.1:<port>` URL may be allowed, and the
+/// fence still refuses every other loopback or private address.
 ///
-/// Blocks non-HTTP(S) schemes, private/loopback IP literals, and hostnames
-/// commonly used for internal services. This is the pre-send gate at both entry
-/// points (`request` and `open_stream`). DNS-based rebinding and redirect-based
-/// bypasses are closed by the client-level layers ([`ValidatingResolver`] and
-/// [`revalidating_redirect_policy`]) that every outbound client is built with.
+/// # Panics
+///
+/// Panics if `url` is not `http://127.0.0.1:<port>`.
+#[doc(hidden)]
+pub fn allow_loopback_http_for_tests(url: &str) {
+    let parsed = Url::parse(url).ok();
+    let is_loopback_literal = parsed.as_ref().is_some_and(|u| {
+        u.scheme() == "http"
+            && u.host() == Some(url::Host::Ipv4(std::net::Ipv4Addr::LOCALHOST))
+            && u.port().is_some()
+    });
+    assert!(
+        is_loopback_literal,
+        "only an http://127.0.0.1:<port> URL may be allowed, got {url}"
+    );
+    TEST_LOOPBACK_URLS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(url.trim_end_matches('/').to_string());
+}
+
+pub(crate) fn loopback_allowed_for_tests(url: &str) -> bool {
+    // The query string and fragment are not part of the destination: a mock
+    // whose endpoint takes its parameters in the query (a geocoder) is allowed
+    // by its path alone.
+    let destination = url.split(['?', '#']).next().unwrap_or(url);
+    TEST_LOOPBACK_URLS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(destination.trim_end_matches('/'))
+}
+
+/// Validate a URL for safe outbound use before sending (scheme + string/literal
+/// SSRF protection), with no allowlist consulted: equivalent to
+/// [`resolve_outbound_client`] with an empty [`PluginHttpAllowRuntime`].
+///
+/// Kept for the tests and call sites that only need "is this URL acceptable
+/// at all", not the client it would use.
+#[cfg(test)]
 fn validate_url(raw_url: &str, plugin_name: &str) -> std::result::Result<(), i32> {
+    resolve_outbound_client(
+        raw_url,
+        plugin_name,
+        &reqwest::Client::new(),
+        &PluginHttpAllowRuntime::empty(),
+    )
+    .map(|_| ())
+}
+
+/// The pre-send gate at both entry points (`request` and `open_stream`):
+/// decide which client an outbound request uses, and refuse it outright when
+/// neither the default fence nor the operator allowlist accepts it.
+///
+/// The allowlist is consulted first, before the default fence's verdict: an
+/// entry in `allow` naming exactly this plugin, this port and this
+/// destination hands back that entry's own client (relaxed only for its own
+/// destination), regardless of whether the host happens to be a reserved
+/// internal-looking name. A hostname entry's destination is not a reserved
+/// suffix like `*.internal` — it is whatever hostname the operator wrote, so
+/// checking the allowlist only after [`check_url_policy`] already rejected
+/// the host would silently leave an entry for an ordinary-looking hostname
+/// inert, since that check only rejects `*.internal`/`*.local`/`localhost`
+/// names and private IP literals, never an arbitrary domain. No entry can
+/// match a bad scheme or a missing host ([`plugin_http_allow::Entry::matches`]
+/// requires both), so falling through to [`check_url_policy`] for anything
+/// the allowlist did not grant still blocks exactly what it blocks today.
+/// DNS-based rebinding and redirect-based bypasses are closed by the
+/// client-level layers ([`ValidatingResolver`] and
+/// [`revalidating_redirect_policy`]) every client, default or per-entry, is
+/// built with.
+fn resolve_outbound_client<'a>(
+    raw_url: &str,
+    plugin_name: &str,
+    default: &'a reqwest::Client,
+    allow: &'a PluginHttpAllowRuntime,
+) -> std::result::Result<&'a reqwest::Client, i32> {
+    if loopback_allowed_for_tests(raw_url) {
+        return Ok(default);
+    }
+
     let parsed = Url::parse(raw_url).map_err(|_| {
         warn!(plugin = %plugin_name, url = %raw_url, "malformed URL");
         host_errors::ERR_HTTP_INVALID_URL
     })?;
 
-    check_url_policy(&parsed).map_err(|reason| {
-        let detail = match reason {
-            UrlPolicyReject::Scheme => "blocked HTTP request with non-HTTP scheme",
-            UrlPolicyReject::NoHost => "URL has no host",
-            UrlPolicyReject::InternalHost => "blocked HTTP request to private hostname",
-            UrlPolicyReject::PrivateIpLiteral => "blocked HTTP request to private/loopback IP",
-        };
-        warn!(plugin = %plugin_name, url = %raw_url, "{detail}");
-        host_errors::ERR_HTTP_INVALID_URL
-    })
+    if let Some(client) = allow.client_for(plugin_name, &parsed) {
+        return Ok(client);
+    }
+
+    match check_url_policy(&parsed) {
+        Ok(()) => Ok(default),
+        Err(reason) => {
+            let detail = match reason {
+                UrlPolicyReject::Scheme => "blocked HTTP request with non-HTTP scheme",
+                UrlPolicyReject::NoHost => "URL has no host",
+                UrlPolicyReject::InternalHost => "blocked HTTP request to private hostname",
+                UrlPolicyReject::PrivateIpLiteral => "blocked HTTP request to private/loopback IP",
+            };
+            warn!(
+                plugin = %plugin_name,
+                url = %raw_url,
+                has_allowlist_entries = allow.has_entries_for(plugin_name),
+                "{detail}"
+            );
+            Err(host_errors::ERR_HTTP_INVALID_URL)
+        }
+    }
 }
 
 // -----------------------------------------------------------------------------
 // SSRF hardening: rebinding-safe resolver + per-hop redirect revalidation (p11i)
 // -----------------------------------------------------------------------------
+
+/// Destination snapshot carried through the HTTP client's redirect callbacks.
+struct ProviderFence {
+    disabled: Option<crate::services::ai_switch::AiDisabled>,
+    hosts: std::sync::Arc<std::collections::HashSet<String>>,
+}
+
+impl ProviderFence {
+    /// Snapshot the global restriction and, only while one applies, the
+    /// provider hosts it covers. Both reads come from process-wide caches, so
+    /// ordinary plugin HTTP costs no query and builds no client. A database
+    /// outage leaves the switch unreadable, which counts as off, but only the
+    /// last known provider hosts are fenced: other destinations stay reachable.
+    async fn load(services: &crate::tap::RequestServices, destination: &str) -> Result<Self, i32> {
+        let disabled = match services.ai_providers.as_deref() {
+            Some(ai) => ai.global_refusal().await,
+            None => match crate::services::ai_switch::AiSwitch::from_env(services.db.clone()) {
+                Ok(switch) => switch.peek(None).await,
+                // Startup refuses an invalid TROVATO_AI, so this only guards a
+                // context that skipped startup: treat it as off for providers.
+                Err(_) => Some(crate::services::ai_switch::AiDisabled::unavailable(None)),
+            },
+        };
+        let hosts = match disabled {
+            Some(_) => crate::services::ai_switch::provider_hosts(&services.db).await,
+            None => Default::default(),
+        };
+        let fence = Self { disabled, hosts };
+        if let Ok(url) = Url::parse(destination)
+            && let Some(refusal) = fence.refusal(&url)
+        {
+            refusal.warn("plugin_http");
+            return Err(host_errors::ERR_AI_DISABLED);
+        }
+        Ok(fence)
+    }
+
+    fn refusal(&self, url: &Url) -> Option<crate::services::ai_switch::AiDisabled> {
+        let host = crate::services::ai_switch::normalize_host(url.host_str()?);
+        self.hosts
+            .contains(&host)
+            .then(|| self.disabled.clone())
+            .flatten()
+    }
+
+    /// Re-read site policy before polling an in-flight request after an invalidation.
+    /// The periodic refresh also works while a cluster has lost Redis.
+    async fn run<T>(
+        services: &crate::tap::RequestServices,
+        url: &str,
+        send: impl Future<Output = Result<T, i32>>,
+    ) -> Result<T, i32> {
+        let mut changes = crate::services::ai_switch::changes();
+        let initial = Self::load(services, url).await?;
+        ACTIVE_PROVIDER_FENCE
+            .scope(std::cell::RefCell::new(initial), async {
+                tokio::pin!(send);
+                loop {
+                    tokio::select! {
+                        biased;
+                        _=changes.changed()=>(),
+                        _=tokio::time::sleep(Duration::from_secs(1))=>(),
+                        result=&mut send=>return result,
+                    }
+                    let updated = Self::load(services, url).await?;
+                    ACTIVE_PROVIDER_FENCE.with(|policy| policy.replace(updated));
+                }
+            })
+            .await
+    }
+}
+
+tokio::task_local! { static ACTIVE_PROVIDER_FENCE: std::cell::RefCell<ProviderFence>; }
+
+fn redirect_refusal(url: &Url) -> Option<crate::services::ai_switch::AiDisabled> {
+    ACTIVE_PROVIDER_FENCE
+        .try_with(|f| f.borrow().refusal(url))
+        .ok()
+        .flatten()
+}
 
 /// Marker error meaning "this outbound request was denied by the SSRF fence"
 /// (a DNS-rebinding resolution or a redirect hop to a private/reserved target).
@@ -478,9 +694,13 @@ impl std::error::Error for TooManyRedirects {}
 /// original as a source; recovering the marker lets the two client-level SSRF
 /// layers report the same denial code as the pre-send string check.
 fn is_ssrf_block(err: &(dyn std::error::Error + 'static)) -> bool {
+    error_contains::<SsrfBlocked>(err)
+}
+
+fn error_contains<T: std::error::Error + 'static>(err: &(dyn std::error::Error + 'static)) -> bool {
     let mut current = Some(err);
     while let Some(e) = current {
-        if e.downcast_ref::<SsrfBlocked>().is_some() {
+        if e.downcast_ref::<T>().is_some() {
             return true;
         }
         current = e.source();
@@ -560,10 +780,57 @@ fn revalidating_redirect_policy() -> reqwest::redirect::Policy {
     reqwest::redirect::Policy::custom(|attempt| {
         // `previous()` includes the initial URL, so `> 10` matches reqwest's
         // default `Policy::limited(10)` (allow 10 redirects, deny the 11th).
+        if let Some(reason) = redirect_refusal(attempt.url()) {
+            reason.warn("plugin_http");
+            return attempt.error(reason);
+        }
         if attempt.previous().len() > 10 {
             return attempt.error(TooManyRedirects);
         }
         match check_url_policy(attempt.url()) {
+            Ok(()) => attempt.follow(),
+            Err(_) => attempt.error(SsrfBlocked),
+        }
+    })
+}
+
+/// [`revalidating_redirect_policy`], plus one extra rule only a hostname
+/// entry's client needs: a hop back to the entry's own granted hostname is
+/// always refused, on any port, including the entry's own granted port.
+///
+/// The grant covers the original request only, not a redirect hop. A literal
+/// or CIDR entry already gets this for free: `check_url_policy` unconditionally
+/// rejects a private IP literal on every redirect hop, even the exact address
+/// the entry grants, because that check knows nothing of the allowlist. A
+/// hostname entry has no such address to reject by string alone — an ordinary
+/// domain name always passes `check_url_policy`, whatever port the URL names,
+/// because it never resolves DNS — so without this explicit rule a redirect
+/// back to the granted hostname would fall through to
+/// [`EntryAllowResolver`]'s relaxation and re-resolve it, on the granted port
+/// or any other, exactly the asymmetry a literal entry's client does not have.
+/// Closing it here keeps every entry's client to the same rule: the first
+/// request may land on the granted private destination; every redirect hop
+/// after it must resolve a public address. A redirect to any other hostname is
+/// unaffected: it falls straight through to the same `check_url_policy` check
+/// every other redirect gets, and (unless it also resolves to a public
+/// address) is caught at connect time by [`EntryAllowResolver`]'s strict
+/// branch for a non-matching name.
+fn entry_redirect_policy(allow_host: String) -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(move |attempt| {
+        if let Some(reason) = redirect_refusal(attempt.url()) {
+            reason.warn("plugin_http");
+            return attempt.error(reason);
+        }
+        if attempt.previous().len() > 10 {
+            return attempt.error(TooManyRedirects);
+        }
+        let url = attempt.url();
+        if let Some(url::Host::Domain(host)) = url.host()
+            && host.eq_ignore_ascii_case(&allow_host)
+        {
+            return attempt.error(SsrfBlocked);
+        }
+        match check_url_policy(url) {
             Ok(()) => attempt.follow(),
             Err(_) => attempt.error(SsrfBlocked),
         }
@@ -603,6 +870,204 @@ pub(crate) fn build_outbound_client() -> reqwest::Client {
     hardened_outbound_builder()
         .build()
         .expect("SSRF-hardened outbound HTTP client must build")
+}
+
+// -----------------------------------------------------------------------------
+// The operator allowlist (`PLUGIN_HTTP_PRIVATE_ALLOW`, p312)
+// -----------------------------------------------------------------------------
+
+/// A `reqwest` DNS resolver for one hostname [`plugin_http_allow::Entry`]'s own
+/// client: it resolves exactly as [`ValidatingResolver`] does for any name
+/// other than the entry's own, but for the entry's own hostname it denies only
+/// an address [`plugin_http_allow::is_never_allowable`] names (link-local,
+/// including the cloud-metadata address, multicast, broadcast or
+/// unspecified), and otherwise accepts it, private or loopback included. That
+/// relaxation is scoped to this one name because this client is only ever
+/// reached, via [`resolve_outbound_client`], by a request whose URL already
+/// matched this entry (same plugin, port and hostname); a redirect to a
+/// different hostname resolves under the same strict rule
+/// [`ValidatingResolver`] applies everywhere else.
+#[derive(Debug)]
+struct EntryAllowResolver {
+    backend: Arc<dyn HostResolver>,
+    /// The entry's hostname, already lowercased by
+    /// [`plugin_http_allow::Destination::Host`].
+    allow_host: String,
+}
+
+impl reqwest::dns::Resolve for EntryAllowResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let backend = Arc::clone(&self.backend);
+        let allow_host = self.allow_host.clone();
+        Box::pin(async move {
+            let host = name.as_str().to_string();
+            let relaxed = host.eq_ignore_ascii_case(&allow_host);
+            let ips = backend
+                .lookup(host)
+                .await
+                .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { Box::new(e) })?;
+            for ip in &ips {
+                let refuse = if relaxed {
+                    plugin_http_allow::is_never_allowable(*ip)
+                } else {
+                    is_disallowed_ip(*ip)
+                };
+                if refuse {
+                    return Err(Box::new(SsrfBlocked) as Box<dyn std::error::Error + Send + Sync>);
+                }
+            }
+            let addrs: reqwest::dns::Addrs =
+                Box::new(ips.into_iter().map(|ip| SocketAddr::new(ip, 0)));
+            Ok(addrs)
+        })
+    }
+}
+
+/// One configured entry plus the client built for it.
+///
+/// A literal or CIDR destination never triggers DNS resolution: `reqwest`
+/// connects to an IP-literal host directly, so that entry's client only ever
+/// differs from the default in which URL is let through layer 1; its resolver
+/// and redirect policy are the unmodified strict ones. Only a hostname entry
+/// needs [`EntryAllowResolver`]'s relaxation.
+struct AllowedEntry {
+    entry: plugin_http_allow::Entry,
+    client: reqwest::Client,
+}
+
+impl std::fmt::Debug for AllowedEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AllowedEntry")
+            .field("entry", &self.entry)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The built form of `PLUGIN_HTTP_PRIVATE_ALLOW`: every entry, each with its
+/// own client, built once at startup by [`build_plugin_http_allow_runtime`].
+#[derive(Debug, Default)]
+pub(crate) struct PluginHttpAllowRuntime {
+    entries: Vec<AllowedEntry>,
+}
+
+impl PluginHttpAllowRuntime {
+    /// The empty runtime: no plugin reaches a private or loopback address,
+    /// today's behaviour. Used by every context, tests and a `Config` that
+    /// never set `PLUGIN_HTTP_PRIVATE_ALLOW` alike, that attaches no allowlist.
+    pub(crate) fn empty() -> Self {
+        Self::default()
+    }
+
+    /// The client a request from `plugin_name` to `url` should use, if any
+    /// entry grants it. `None` means layer 1 found no bypassable refusal, or
+    /// found one but no entry matched: the caller falls back to refusing.
+    fn client_for(&self, plugin_name: &str, url: &Url) -> Option<&reqwest::Client> {
+        self.entries
+            .iter()
+            .find(|allowed| allowed.entry.matches(plugin_name, url))
+            .map(|allowed| &allowed.client)
+    }
+
+    /// Whether `plugin_name` has any configured entry at all, regardless of
+    /// whether it matches this request, carried into the refusal log line so
+    /// an operator can tell "no entry for this plugin" from "an entry exists
+    /// but this destination/port isn't it".
+    fn has_entries_for(&self, plugin_name: &str) -> bool {
+        self.entries
+            .iter()
+            .any(|allowed| allowed.entry.plugin == plugin_name)
+    }
+}
+
+/// Build the per-entry clients for `allow` and log each entry naming a known
+/// plugin once, at info, naming the plugin, destination and port it grants,
+/// not per request, since the entries are static for the process's lifetime.
+///
+/// `is_known_plugin` is the same discovered-plugins check the caller also
+/// uses to warn about an inert entry (naming a plugin never installed): an
+/// entry for an unknown plugin gets no active-entry log here, only that
+/// warning, so an operator never sees the two contradict each other (an
+/// "active" line immediately followed by a warning that it is inert).
+///
+/// Called once at startup; the result is shared (behind an `Arc`) by every
+/// dispatch path that issues plugin-influenced HTTP, the same way
+/// [`build_outbound_client`]'s result is.
+pub(crate) fn build_plugin_http_allow_runtime(
+    allow: &PluginHttpAllow,
+    is_known_plugin: impl Fn(&str) -> bool,
+) -> PluginHttpAllowRuntime {
+    let entries = allow
+        .entries()
+        .iter()
+        .map(|entry| {
+            if is_known_plugin(&entry.plugin) {
+                tracing::info!(
+                    plugin = %entry.plugin,
+                    destination = %entry.destination,
+                    port = entry.port,
+                    "plugin HTTP private-address allowlist entry active"
+                );
+            }
+            AllowedEntry {
+                entry: entry.clone(),
+                client: build_entry_client(entry, Arc::new(SystemResolver)),
+            }
+        })
+        .collect();
+    PluginHttpAllowRuntime { entries }
+}
+
+/// Build one entry's client: [`EntryAllowResolver`] for a hostname
+/// destination, the ordinary hardened resolver for a literal or CIDR one (see
+/// [`AllowedEntry`]). `backend` is a seam for tests; production always passes
+/// [`SystemResolver`].
+fn build_entry_client(
+    entry: &plugin_http_allow::Entry,
+    backend: Arc<dyn HostResolver>,
+) -> reqwest::Client {
+    let builder = entry_builder(entry, backend);
+    #[allow(clippy::expect_used)]
+    builder
+        .build()
+        .expect("plugin-allowlist outbound HTTP client must build")
+}
+
+fn entry_builder(
+    entry: &plugin_http_allow::Entry,
+    backend: Arc<dyn HostResolver>,
+) -> reqwest::ClientBuilder {
+    match &entry.destination {
+        plugin_http_allow::Destination::Host(name) => reqwest::Client::builder()
+            .dns_resolver(Arc::new(EntryAllowResolver {
+                backend,
+                allow_host: name.clone(),
+            }))
+            .redirect(entry_redirect_policy(name.clone())),
+        plugin_http_allow::Destination::Ip(_) | plugin_http_allow::Destination::Cidr(_) => {
+            builder_with_resolver(backend)
+        }
+    }
+}
+
+impl PluginHttpAllowRuntime {
+    /// Select the resolver for a provider endpoint before credentials are attached.
+    pub(crate) fn external_login_builder(
+        &self,
+        url: &Url,
+    ) -> anyhow::Result<reqwest::ClientBuilder> {
+        if let Some(allowed) = self
+            .entries
+            .iter()
+            .find(|a| a.entry.matches("trovato_oidc_login", url))
+        {
+            return Ok(entry_builder(&allowed.entry, Arc::new(SystemResolver)));
+        }
+        anyhow::ensure!(
+            loopback_allowed_for_tests(url.as_str()) || check_url_policy(url).is_ok(),
+            "provider endpoint refused"
+        );
+        Ok(hardened_outbound_builder())
+    }
 }
 
 /// The single status/header representation shared by the one-shot `request` and
@@ -651,10 +1116,19 @@ fn build_open_metadata(
 }
 
 /// Execute an HTTP request with timeout and size restrictions.
+///
+/// `has_allowlist_entries` carries the same operator-visibility detail the
+/// pre-send [`resolve_outbound_client`] refusal already logs: whether
+/// `plugin_name` has any `PLUGIN_HTTP_PRIVATE_ALLOW` entry at all, regardless
+/// of whether it matches this request. Without it, a refusal from the
+/// client-level SSRF layers (DNS-rebinding resolution, a redirect hop) would
+/// log less than the string-check refusal does, for the same underlying
+/// denial.
 async fn execute_http_request(
     http: &reqwest::Client,
     request: &trovato_sdk::types::HttpRequest,
     plugin_name: &str,
+    has_allowlist_entries: bool,
 ) -> std::result::Result<trovato_sdk::types::HttpResponse, i32> {
     let method: reqwest::Method = request.method.parse().map_err(|_| {
         warn!(
@@ -685,27 +1159,30 @@ async fn execute_http_request(
     }
 
     let response = crate::telemetry::send(req).await.map_err(|e| {
-        if is_ssrf_block(&e) {
+        if error_contains::<crate::services::ai_switch::AiDisabled>(&e) {
+            host_errors::ERR_AI_DISABLED
+        } else if is_ssrf_block(&e) {
             // A rebinding resolution or a redirect hop to a private target was
             // denied by the client-level SSRF layers; report it as the same
             // denial the pre-send string check uses.
             warn!(
                 plugin = %plugin_name,
-                url = %request.url,
+                url = %loggable_url(&request.url),
+                has_allowlist_entries,
                 "blocked HTTP request (rebinding or redirect to private target)"
             );
             host_errors::ERR_HTTP_INVALID_URL
         } else if e.is_timeout() {
             warn!(
                 plugin = %plugin_name,
-                url = %request.url,
+                url = %loggable_url(&request.url),
                 "HTTP request timed out"
             );
             host_errors::ERR_HTTP_TIMEOUT
         } else {
             warn!(
                 plugin = %plugin_name,
-                url = %request.url,
+                url = %loggable_url(&request.url),
                 error = %e,
                 "HTTP request failed"
             );
@@ -720,7 +1197,7 @@ async fn execute_http_request(
     {
         warn!(
             plugin = %plugin_name,
-            url = %request.url,
+            url = %loggable_url(&request.url),
             content_length = content_length,
             max = MAX_RESPONSE_BODY,
             "HTTP response Content-Length exceeds limit"
@@ -735,7 +1212,7 @@ async fn execute_http_request(
     let body = response.bytes().await.map_err(|e| {
         warn!(
             plugin = %plugin_name,
-            url = %request.url,
+            url = %loggable_url(&request.url),
             error = %e,
             "failed to read HTTP response body"
         );
@@ -745,7 +1222,7 @@ async fn execute_http_request(
     if body.len() > MAX_RESPONSE_BODY {
         warn!(
             plugin = %plugin_name,
-            url = %request.url,
+            url = %loggable_url(&request.url),
             body_len = body.len(),
             max = MAX_RESPONSE_BODY,
             "HTTP response body too large"
@@ -876,23 +1353,33 @@ impl HttpStream {
 /// request, preflight `Content-Length` against `max_transfer`, and return a
 /// [`HttpStream`] ready for chunked reads.
 ///
-/// The SSRF fence is [`validate_url`] — the SAME checks `request` applies (D-49
-/// regression fence). `max_transfer` is the calling plugin's kernel-clamped
-/// total-transfer ceiling (D-50). The per-read timeout comes from
-/// `request.timeout_ms` (default 30 s, capped 60 s); the whole-fetch wall-clock
-/// budget is [`TRANSFER_BUDGET`], also enforced natively by reqwest's per-request
-/// timeout.
+/// The SSRF fence and the allowlist client choice are
+/// [`resolve_outbound_client`]: the SAME decision `request` applies (D-49
+/// regression fence; p312 for the allowlist). `max_transfer` is the calling
+/// plugin's kernel-clamped total-transfer ceiling (D-50). The per-read timeout
+/// comes from `request.timeout_ms` (default 30 s, capped 60 s); the
+/// whole-fetch wall-clock budget is [`TRANSFER_BUDGET`], also enforced
+/// natively by reqwest's per-request timeout.
 async fn open_stream(
     http: &reqwest::Client,
+    http_allow: &PluginHttpAllowRuntime,
     request: &trovato_sdk::types::HttpRequest,
     plugin_name: &str,
     max_transfer: u64,
 ) -> std::result::Result<HttpStream, i32> {
-    // Same SSRF fence as `request` — scheme, host, private/loopback blocks. This
-    // gate is the whole point of routing streaming through the kernel; the network
-    // fetch below is only ever reached for a URL that has cleared it.
-    validate_url(&request.url, plugin_name)?;
-    fetch_stream(http, request, plugin_name, max_transfer).await
+    // Same decision as `request`: scheme, host, private/loopback blocks, and
+    // the allowlist's client choice. This gate is the whole point of routing
+    // streaming through the kernel; the network fetch below is only ever
+    // reached for a URL that has cleared it.
+    let client = resolve_outbound_client(&request.url, plugin_name, http, http_allow)?;
+    fetch_stream(
+        client,
+        request,
+        plugin_name,
+        max_transfer,
+        http_allow.has_entries_for(plugin_name),
+    )
+    .await
 }
 
 /// The post-SSRF network half of [`open_stream`]: send the request and build the
@@ -900,11 +1387,15 @@ async fn open_stream(
 /// a loopback fixture server (which the SSRF fence would otherwise block) while
 /// [`open_stream`]'s `validate_url` call is tested independently against blocked
 /// hosts. Production code always reaches this through [`open_stream`].
+///
+/// `has_allowlist_entries` is the same operator-visibility detail
+/// [`execute_http_request`] carries into its own client-level SSRF refusal.
 async fn fetch_stream(
     http: &reqwest::Client,
     request: &trovato_sdk::types::HttpRequest,
     plugin_name: &str,
     max_transfer: u64,
+    has_allowlist_entries: bool,
 ) -> std::result::Result<HttpStream, i32> {
     let method: reqwest::Method = request.method.parse().map_err(|_| {
         warn!(
@@ -936,21 +1427,30 @@ async fn fetch_stream(
     // Bound the initial-response (connect + headers) phase by the per-read timeout.
     let response = match tokio::time::timeout(per_read_timeout, crate::telemetry::send(req)).await {
         Err(_) => {
-            warn!(plugin = %plugin_name, url = %request.url, "streaming HTTP open timed out");
+            warn!(plugin = %plugin_name, url = %loggable_url(&request.url), "streaming HTTP open timed out");
             return Err(host_errors::ERR_HTTP_TIMEOUT);
         }
         Ok(Ok(r)) => r,
         Ok(Err(e)) => {
-            return Err(if is_ssrf_block(&e) {
-                warn!(plugin = %plugin_name, url = %request.url, "blocked streaming HTTP open (rebinding or redirect to private target)");
-                host_errors::ERR_HTTP_INVALID_URL
-            } else if e.is_timeout() {
-                warn!(plugin = %plugin_name, url = %request.url, "streaming HTTP open timed out");
-                host_errors::ERR_HTTP_TIMEOUT
-            } else {
-                warn!(plugin = %plugin_name, url = %request.url, error = %e, "streaming HTTP open failed");
-                host_errors::ERR_HTTP_REQUEST_FAILED
-            });
+            return Err(
+                if error_contains::<crate::services::ai_switch::AiDisabled>(&e) {
+                    host_errors::ERR_AI_DISABLED
+                } else if is_ssrf_block(&e) {
+                    warn!(
+                        plugin = %plugin_name,
+                        url = %loggable_url(&request.url),
+                        has_allowlist_entries,
+                        "blocked streaming HTTP open (rebinding or redirect to private target)"
+                    );
+                    host_errors::ERR_HTTP_INVALID_URL
+                } else if e.is_timeout() {
+                    warn!(plugin = %plugin_name, url = %loggable_url(&request.url), "streaming HTTP open timed out");
+                    host_errors::ERR_HTTP_TIMEOUT
+                } else {
+                    warn!(plugin = %plugin_name, url = %loggable_url(&request.url), error = %e, "streaming HTTP open failed");
+                    host_errors::ERR_HTTP_REQUEST_FAILED
+                },
+            );
         }
     };
 
@@ -960,7 +1460,7 @@ async fn fetch_stream(
     {
         warn!(
             plugin = %plugin_name,
-            url = %request.url,
+            url = %loggable_url(&request.url),
             content_length = content_length,
             max = max_transfer,
             "streaming HTTP Content-Length exceeds total-transfer ceiling"
@@ -990,6 +1490,15 @@ async fn fetch_stream(
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_logged_url_has_no_query_or_fragment() {
+        assert_eq!(
+            loggable_url("https://n.test/search?q=10%20Downing%20St#x"),
+            "https://n.test/search"
+        );
+        assert_eq!(loggable_url("https://n.test/a"), "https://n.test/a");
+    }
     use crate::plugin::PluginState;
     use crate::tap::RequestState;
 
@@ -1137,7 +1646,7 @@ mod tests {
         let base = body_server(body.clone(), Framing::ContentLength).await;
         let client = reqwest::Client::new();
         // 8 MB ceiling comfortably clears the 5 MB body.
-        let mut stream = fetch_stream(&client, &get(&base), "test", 8 * 1024 * 1024)
+        let mut stream = fetch_stream(&client, &get(&base), "test", 8 * 1024 * 1024, false)
             .await
             .expect("open should succeed under the ceiling");
 
@@ -1166,7 +1675,7 @@ mod tests {
         let body = make_body(5 * 1024 * 1024);
         let base = body_server(body, Framing::ContentLength).await;
         let client = reqwest::Client::new();
-        let err = execute_http_request(&client, &get(&base), "test")
+        let err = execute_http_request(&client, &get(&base), "test", false)
             .await
             .expect_err("one-shot request must reject a 5 MB body");
         assert_eq!(err, host_errors::ERR_HTTP_RESPONSE_TOO_LARGE);
@@ -1180,7 +1689,7 @@ mod tests {
         let base = body_server(body, Framing::ContentLength).await;
         let client = reqwest::Client::new();
         // 1 MB ceiling, 2 MB declared body.
-        let err = fetch_stream(&client, &get(&base), "test", 1024 * 1024)
+        let err = fetch_stream(&client, &get(&base), "test", 1024 * 1024, false)
             .await
             .expect_err("Content-Length over the ceiling must fail preflight");
         assert_eq!(err, host_errors::ERR_HTTP_TRANSFER_BUDGET);
@@ -1195,7 +1704,7 @@ mod tests {
         let base = body_server(body, Framing::NoContentLength).await;
         let client = reqwest::Client::new();
         // 1 MB ceiling with an undeclared 3 MB body: preflight can't see it.
-        let mut stream = fetch_stream(&client, &get(&base), "test", 1024 * 1024)
+        let mut stream = fetch_stream(&client, &get(&base), "test", 1024 * 1024, false)
             .await
             .expect("open succeeds — no Content-Length to preflight");
 
@@ -1246,9 +1755,15 @@ mod tests {
             "http://[::ffff:127.0.0.1]/",       // IPv4-mapped loopback
             "http://[::ffff:169.254.169.254]/", // IPv4-mapped cloud metadata
         ] {
-            let err = open_stream(&client, &get(blocked), "test", DEFAULT_TRANSFER_CEILING)
-                .await
-                .expect_err("SSRF fence must block");
+            let err = open_stream(
+                &client,
+                &PluginHttpAllowRuntime::empty(),
+                &get(blocked),
+                "test",
+                DEFAULT_TRANSFER_CEILING,
+            )
+            .await
+            .expect_err("SSRF fence must block");
             assert_eq!(
                 err,
                 host_errors::ERR_HTTP_INVALID_URL,
@@ -1271,9 +1786,15 @@ mod tests {
     async fn handles_are_store_scoped_and_die_on_close() {
         let base = body_server(b"hello".to_vec(), Framing::ContentLength).await;
         let client = reqwest::Client::new();
-        let stream = fetch_stream(&client, &get(&base), "test", DEFAULT_TRANSFER_CEILING)
-            .await
-            .expect("open");
+        let stream = fetch_stream(
+            &client,
+            &get(&base),
+            "test",
+            DEFAULT_TRANSFER_CEILING,
+            false,
+        )
+        .await
+        .expect("open");
 
         let mut call_a = PluginState::new(RequestState::default(), "p".to_string());
         let handle = call_a.http_stream_insert(stream).expect("first handle");
@@ -1314,17 +1835,29 @@ mod tests {
         let client = reqwest::Client::new();
         let mut state = PluginState::new(RequestState::default(), "p".to_string());
         for i in 0..MAX_OPEN_HTTP_STREAMS {
-            let stream = fetch_stream(&client, &get(&base), "test", DEFAULT_TRANSFER_CEILING)
-                .await
-                .expect("open under cap");
+            let stream = fetch_stream(
+                &client,
+                &get(&base),
+                "test",
+                DEFAULT_TRANSFER_CEILING,
+                false,
+            )
+            .await
+            .expect("open under cap");
             assert!(
                 state.http_stream_insert(stream).is_some(),
                 "insert {i} should be under the cap"
             );
         }
-        let overflow = fetch_stream(&client, &get(&base), "test", DEFAULT_TRANSFER_CEILING)
-            .await
-            .expect("open");
+        let overflow = fetch_stream(
+            &client,
+            &get(&base),
+            "test",
+            DEFAULT_TRANSFER_CEILING,
+            false,
+        )
+        .await
+        .expect("open");
         assert!(
             state.http_stream_insert(overflow).is_none(),
             "the {}th open must be refused",
@@ -1352,7 +1885,7 @@ mod tests {
         }))
         .build()
         .expect("hardened client builds");
-        let err = execute_http_request(&client, &get("http://rebind.invalid/"), "test")
+        let err = execute_http_request(&client, &get("http://rebind.invalid/"), "test", false)
             .await
             .expect_err("a name resolving to loopback must be denied");
         assert_eq!(
@@ -1376,6 +1909,7 @@ mod tests {
             &get("http://metadata.invalid/"),
             "test",
             DEFAULT_TRANSFER_CEILING,
+            false,
         )
         .await
         .expect_err("a name resolving to link-local must be denied");
@@ -1395,7 +1929,7 @@ mod tests {
         }))
         .build()
         .expect("hardened client builds");
-        let err = execute_http_request(&client, &get("http://mixed.invalid/"), "test")
+        let err = execute_http_request(&client, &get("http://mixed.invalid/"), "test", false)
             .await
             .expect_err("any private resolved address must deny the whole request");
         assert_eq!(err, host_errors::ERR_HTTP_INVALID_URL);
@@ -1409,7 +1943,7 @@ mod tests {
     async fn one_shot_denies_redirect_to_private_target() {
         let base = redirect_server("http://169.254.169.254/latest/meta-data/".to_string()).await;
         let client = build_outbound_client();
-        let err = execute_http_request(&client, &get(&base), "test")
+        let err = execute_http_request(&client, &get(&base), "test", false)
             .await
             .expect_err("a redirect to a private target must be denied");
         assert_eq!(err, host_errors::ERR_HTTP_INVALID_URL);
@@ -1425,7 +1959,7 @@ mod tests {
         // a regression shows up as the SSRF code being absent, never as a hang.
         let base = redirect_server("http://[::1]:9/".to_string()).await;
         let client = build_outbound_client();
-        let err = execute_http_request(&client, &get(&base), "test")
+        let err = execute_http_request(&client, &get(&base), "test", false)
             .await
             .expect_err("a redirect to an IPv6 loopback literal must be denied");
         assert_eq!(err, host_errors::ERR_HTTP_INVALID_URL);
@@ -1441,7 +1975,7 @@ mod tests {
         }))
         .build()
         .expect("hardened client builds");
-        let err = execute_http_request(&client, &get("http://mapped.invalid/"), "test")
+        let err = execute_http_request(&client, &get("http://mapped.invalid/"), "test", false)
             .await
             .expect_err("an IPv4-mapped loopback answer must be denied");
         assert_eq!(err, host_errors::ERR_HTTP_INVALID_URL);
@@ -1452,9 +1986,15 @@ mod tests {
     async fn streaming_denies_redirect_to_private_target() {
         let base = redirect_server("http://127.0.0.1:9/".to_string()).await;
         let client = build_outbound_client();
-        let err = fetch_stream(&client, &get(&base), "test", DEFAULT_TRANSFER_CEILING)
-            .await
-            .expect_err("a redirect to loopback must be denied");
+        let err = fetch_stream(
+            &client,
+            &get(&base),
+            "test",
+            DEFAULT_TRANSFER_CEILING,
+            false,
+        )
+        .await
+        .expect_err("a redirect to loopback must be denied");
         assert_eq!(err, host_errors::ERR_HTTP_INVALID_URL);
     }
 
@@ -1469,7 +2009,7 @@ mod tests {
             .resolve("loop.test", addr_of(&base))
             .build()
             .expect("hardened client builds");
-        let err = execute_http_request(&client, &get("http://loop.test/"), "test")
+        let err = execute_http_request(&client, &get("http://loop.test/"), "test", false)
             .await
             .expect_err("an endless redirect loop must stop at the cap");
         assert_eq!(
@@ -1492,7 +2032,7 @@ mod tests {
             .resolve("dest.test", addr_of(&final_base))
             .build()
             .expect("hardened client builds");
-        let resp = execute_http_request(&client, &get("http://start.test/"), "test")
+        let resp = execute_http_request(&client, &get("http://start.test/"), "test", false)
             .await
             .expect("a policy-clean redirect chain must succeed");
         assert_eq!(resp.status, 200);
@@ -1581,9 +2121,15 @@ mod tests {
         let base = raw_server(raw).await;
         let client = reqwest::Client::new();
 
-        let stream = fetch_stream(&client, &get(&base), "test", DEFAULT_TRANSFER_CEILING)
-            .await
-            .expect("streaming open should succeed");
+        let stream = fetch_stream(
+            &client,
+            &get(&base),
+            "test",
+            DEFAULT_TRANSFER_CEILING,
+            false,
+        )
+        .await
+        .expect("streaming open should succeed");
         assert_eq!(stream.status, 200, "streaming open must capture the status");
         assert_eq!(
             stream.headers.get("etag").map(String::as_str),
@@ -1600,7 +2146,7 @@ mod tests {
         );
 
         // Parity: the one-shot path reports the identical status and headers.
-        let one_shot = execute_http_request(&client, &get(&base), "test")
+        let one_shot = execute_http_request(&client, &get(&base), "test", false)
             .await
             .expect("one-shot request should succeed");
         assert_eq!(
@@ -1625,9 +2171,15 @@ mod tests {
         let base = raw_server(raw).await;
         let client = reqwest::Client::new();
 
-        let mut stream = fetch_stream(&client, &get(&base), "test", DEFAULT_TRANSFER_CEILING)
-            .await
-            .expect("streaming open should succeed even for 304");
+        let mut stream = fetch_stream(
+            &client,
+            &get(&base),
+            "test",
+            DEFAULT_TRANSFER_CEILING,
+            false,
+        )
+        .await
+        .expect("streaming open should succeed even for 304");
         assert_eq!(
             stream.status, 304,
             "the 304 must be visible in the metadata"
@@ -1668,5 +2220,380 @@ mod tests {
         let err = build_open_metadata(1, 200, big, 256)
             .expect_err("oversized metadata must error, not truncate");
         assert_eq!(err, host_errors::ERR_HTTP_RESPONSE_TOO_LARGE);
+    }
+
+    // -------------------------------------------------------------------------
+    // The operator allowlist (`PLUGIN_HTTP_PRIVATE_ALLOW`, p312): a plugin
+    // named in an entry reaches exactly the destination and port it names,
+    // every other plugin/port/destination meets the same refusal as before,
+    // and a redirect off the granted destination is refused like any other.
+    // -------------------------------------------------------------------------
+
+    /// One literal-destination entry's runtime, built the production way
+    /// (`SystemResolver`, fine here since no DNS resolution happens for an
+    /// IP-literal host).
+    fn allow_for_literal(plugin: &str, ip_port: &str) -> PluginHttpAllowRuntime {
+        build_plugin_http_allow_runtime(
+            &PluginHttpAllow::parse(&format!("{plugin}@{ip_port}")).expect("entry parses"),
+            |_| true,
+        )
+    }
+
+    /// (a) a request from the named plugin to the named destination and port
+    /// reaches the mock server.
+    #[tokio::test]
+    async fn allowlisted_plugin_reaches_its_named_destination() {
+        let base = body_server(b"purged".to_vec(), Framing::ContentLength).await;
+        let port = addr_of(&base).port();
+        let allow = allow_for_literal("p1", &format!("127.0.0.1:{port}"));
+        let default = reqwest::Client::new();
+
+        let client = resolve_outbound_client(&base, "p1", &default, &allow)
+            .expect("the named plugin must be granted its named destination");
+        let resp = execute_http_request(client, &get(&base), "p1", allow.has_entries_for("p1"))
+            .await
+            .expect("the request must reach the mock");
+        assert_eq!(resp.body, "purged");
+    }
+
+    /// (b) the identical request from a different plugin is refused: an entry
+    /// grants one plugin, not every plugin.
+    #[tokio::test]
+    async fn allowlist_entry_does_not_grant_a_different_plugin() {
+        let base = body_server(b"purged".to_vec(), Framing::ContentLength).await;
+        let port = addr_of(&base).port();
+        let allow = allow_for_literal("p1", &format!("127.0.0.1:{port}"));
+        let default = reqwest::Client::new();
+
+        let err = resolve_outbound_client(&base, "p2", &default, &allow)
+            .expect_err("a different plugin must not be granted another plugin's entry");
+        assert_eq!(err, host_errors::ERR_HTTP_INVALID_URL);
+    }
+
+    /// (c) the named plugin, to the same address but a different port, is
+    /// refused: the port is part of the match, not just the address.
+    #[tokio::test]
+    async fn allowlist_entry_does_not_grant_a_different_port() {
+        let allow = allow_for_literal("p1", "127.0.0.1:6081");
+        let default = reqwest::Client::new();
+
+        let err = resolve_outbound_client("http://127.0.0.1:6082/", "p1", &default, &allow)
+            .expect_err("a different port on the same address must be refused");
+        assert_eq!(err, host_errors::ERR_HTTP_INVALID_URL);
+    }
+
+    /// (d) the named plugin, to a private address no entry names, is refused
+    /// at validation: an entry grants one destination, not every private one.
+    /// The probe keeps the entry's own port, so this isolates the destination
+    /// check from the port check (c) isolates separately.
+    #[tokio::test]
+    async fn allowlist_entry_does_not_grant_an_unlisted_destination() {
+        let allow = allow_for_literal("p1", "127.0.0.1:6081");
+        let default = reqwest::Client::new();
+
+        let err = resolve_outbound_client("http://10.0.0.9:6081/", "p1", &default, &allow)
+            .expect_err("an unlisted private destination must be refused");
+        assert_eq!(err, host_errors::ERR_HTTP_INVALID_URL);
+    }
+
+    /// (e) a hostname entry grants the plugin named, only through the
+    /// hostname it names: a different plugin is refused for the identical
+    /// hostname, and the literal address the hostname resolves to does not
+    /// itself match the entry.
+    #[tokio::test]
+    async fn hostname_entry_grants_only_its_plugin_and_only_through_its_name() {
+        let base = body_server(b"varnish-ok".to_vec(), Framing::ContentLength).await;
+        let port = addr_of(&base).port();
+        let entry = PluginHttpAllow::parse(&format!("p1@varnish.internal:{port}"))
+            .expect("entry parses")
+            .entries()[0]
+            .clone();
+        let client = build_entry_client(
+            &entry,
+            Arc::new(StubResolver {
+                ips: vec![IpAddr::from([127, 0, 0, 1])],
+            }),
+        );
+        let allow = PluginHttpAllowRuntime {
+            entries: vec![AllowedEntry { entry, client }],
+        };
+        let default = reqwest::Client::new();
+        let url = format!("http://varnish.internal:{port}/");
+
+        // The named plugin reaches it, resolved through the stubbed private
+        // address: "its resolved address is accepted only for that request".
+        let client = resolve_outbound_client(&url, "p1", &default, &allow)
+            .expect("p1 must be granted through the hostname");
+        let resp = execute_http_request(client, &get(&url), "p1", allow.has_entries_for("p1"))
+            .await
+            .expect("the request must reach the mock");
+        assert_eq!(resp.body, "varnish-ok");
+
+        // A different plugin is refused for the identical hostname.
+        let err = resolve_outbound_client(&url, "p2", &default, &allow)
+            .expect_err("a different plugin must not be granted this hostname entry");
+        assert_eq!(err, host_errors::ERR_HTTP_INVALID_URL);
+
+        // The literal address the hostname resolves to does not itself match
+        // a hostname entry: the match is on the name, not on whatever it
+        // happens to resolve to.
+        let literal_url = format!("http://127.0.0.1:{port}/");
+        let err = resolve_outbound_client(&literal_url, "p1", &default, &allow)
+            .expect_err("the literal address must not match a hostname entry");
+        assert_eq!(err, host_errors::ERR_HTTP_INVALID_URL);
+    }
+
+    /// A hostname entry's relaxation never reaches link-local, multicast,
+    /// broadcast or unspecified space, even for its own matched request: "the
+    /// address the name resolved to, still never link local".
+    #[tokio::test]
+    async fn hostname_entry_still_refuses_a_never_allowable_resolved_address() {
+        let entry = PluginHttpAllow::parse("p1@varnish.internal:80")
+            .expect("entry parses")
+            .entries()[0]
+            .clone();
+        let client = build_entry_client(
+            &entry,
+            Arc::new(StubResolver {
+                ips: vec![IpAddr::from([169, 254, 169, 254])],
+            }),
+        );
+        let allow = PluginHttpAllowRuntime {
+            entries: vec![AllowedEntry { entry, client }],
+        };
+        let default = reqwest::Client::new();
+        let url = "http://varnish.internal:80/";
+
+        // Layer 1 grants it (the name and port match), but the resolver still
+        // refuses the link-local address it resolved to.
+        let client = resolve_outbound_client(url, "p1", &default, &allow)
+            .expect("layer 1 grants the matched hostname and port");
+        let err = execute_http_request(client, &get(url), "p1", allow.has_entries_for("p1"))
+            .await
+            .expect_err("a link-local resolved address must still be refused");
+        assert_eq!(err, host_errors::ERR_HTTP_INVALID_URL);
+    }
+
+    /// A hostname entry's destination need not be a reserved internal-looking
+    /// name: `check_url_policy` only rejects `*.internal`/`*.local`/
+    /// `localhost` names and private IP literals outright, so an ordinary
+    /// domain the operator still wants to grant (e.g. a real hostname that
+    /// simply happens to resolve to a private address) would never reach
+    /// `allow.client_for` if the allowlist were only consulted after that
+    /// check rejected the URL. The allowlist must be asked first, for every
+    /// hostname, not only ones `check_url_policy` would have refused anyway.
+    #[tokio::test]
+    async fn hostname_entry_grants_an_ordinary_hostname_not_just_a_reserved_suffix() {
+        let base = body_server(b"cache-ok".to_vec(), Framing::ContentLength).await;
+        let port = addr_of(&base).port();
+        let entry = PluginHttpAllow::parse(&format!("p1@cache.example.com:{port}"))
+            .expect("entry parses")
+            .entries()[0]
+            .clone();
+        let client = build_entry_client(
+            &entry,
+            Arc::new(StubResolver {
+                ips: vec![IpAddr::from([127, 0, 0, 1])],
+            }),
+        );
+        let allow = PluginHttpAllowRuntime {
+            entries: vec![AllowedEntry { entry, client }],
+        };
+        let default = reqwest::Client::new();
+        let url = format!("http://cache.example.com:{port}/");
+
+        let client = resolve_outbound_client(&url, "p1", &default, &allow)
+            .expect("an ordinary hostname entry must still be granted");
+        let resp = execute_http_request(client, &get(&url), "p1", allow.has_entries_for("p1"))
+            .await
+            .expect("the entry's relaxed resolver must accept the loopback address it resolved to");
+        assert_eq!(resp.body, "cache-ok");
+    }
+
+    /// (f) a redirect from the granted destination to a different private
+    /// address (including the same address on a different port) is
+    /// refused, exactly as a redirect to any private target always is.
+    #[tokio::test]
+    async fn redirect_off_the_granted_destination_is_refused() {
+        let other = body_server(b"nope".to_vec(), Framing::ContentLength).await;
+        let other_port = addr_of(&other).port();
+        let base = redirect_server(format!("http://127.0.0.1:{other_port}/")).await;
+        let granted_port = addr_of(&base).port();
+        assert_ne!(
+            granted_port, other_port,
+            "the fixture ports must differ for this to test anything"
+        );
+
+        let allow = allow_for_literal("p1", &format!("127.0.0.1:{granted_port}"));
+        let default = reqwest::Client::new();
+
+        let client = resolve_outbound_client(&base, "p1", &default, &allow)
+            .expect("p1 is granted the first hop");
+        let err = execute_http_request(client, &get(&base), "p1", allow.has_entries_for("p1"))
+            .await
+            .expect_err("a redirect off the granted destination must be refused");
+        assert_eq!(err, host_errors::ERR_HTTP_INVALID_URL);
+    }
+
+    /// (f) for a hostname entry specifically: a redirect to the identical
+    /// granted hostname, but a different port, is refused. `check_url_policy`
+    /// alone cannot see this — it never resolves DNS, so an ordinary hostname
+    /// always passes it regardless of port — so without
+    /// `entry_redirect_policy`'s extra check, [`EntryAllowResolver`]'s
+    /// hostname-only relaxation would let this hop through to whatever
+    /// address the name resolves to, on the wrong port.
+    #[tokio::test]
+    async fn redirect_to_the_granted_hostname_on_a_different_port_is_refused() {
+        let other = body_server(b"nope".to_vec(), Framing::ContentLength).await;
+        let other_port = addr_of(&other).port();
+        let base = redirect_server(format!("http://cache.example.com:{other_port}/")).await;
+        let granted_port = addr_of(&base).port();
+        assert_ne!(
+            granted_port, other_port,
+            "the fixture ports must differ for this to test anything"
+        );
+
+        let entry = PluginHttpAllow::parse(&format!("p1@cache.example.com:{granted_port}"))
+            .expect("entry parses")
+            .entries()[0]
+            .clone();
+        let client = build_entry_client(
+            &entry,
+            Arc::new(StubResolver {
+                ips: vec![IpAddr::from([127, 0, 0, 1])],
+            }),
+        );
+        let allow = PluginHttpAllowRuntime {
+            entries: vec![AllowedEntry { entry, client }],
+        };
+        let default = reqwest::Client::new();
+        let url = format!("http://cache.example.com:{granted_port}/");
+
+        let client = resolve_outbound_client(&url, "p1", &default, &allow)
+            .expect("p1 is granted the first hop, on the granted port");
+        let err = execute_http_request(client, &get(&url), "p1", allow.has_entries_for("p1"))
+            .await
+            .expect_err(
+                "a redirect to the same granted hostname on a different port must be refused",
+            );
+        assert_eq!(err, host_errors::ERR_HTTP_INVALID_URL);
+    }
+
+    /// (f) for a hostname entry: a redirect back to the identical granted
+    /// hostname, on its own granted port, is refused too. The grant covers
+    /// the first request, not a redirect hop back to the same destination:
+    /// a literal or CIDR entry already refuses this (`check_url_policy`
+    /// rejects a private IP literal on every hop, granted or not), and a
+    /// hostname entry's client must refuse it the same way, not fall through
+    /// to `EntryAllowResolver`'s relaxation a second time.
+    #[tokio::test]
+    async fn redirect_to_the_granted_hostname_on_its_own_port_is_also_refused() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // A server that redirects to itself: bind first so the granted port
+        // is known before the self-referential `Location` is built.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let granted_port = listener.local_addr().unwrap().port();
+        let location = format!("http://cache.example.com:{granted_port}/");
+        let resp = format!(
+            "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let resp = resp.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let _ = sock.read(&mut buf).await;
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.flush().await;
+                });
+            }
+        });
+
+        let entry = PluginHttpAllow::parse(&format!("p1@cache.example.com:{granted_port}"))
+            .expect("entry parses")
+            .entries()[0]
+            .clone();
+        let client = build_entry_client(
+            &entry,
+            Arc::new(StubResolver {
+                ips: vec![IpAddr::from([127, 0, 0, 1])],
+            }),
+        );
+        let allow = PluginHttpAllowRuntime {
+            entries: vec![AllowedEntry { entry, client }],
+        };
+        let default = reqwest::Client::new();
+        let url = format!("http://cache.example.com:{granted_port}/");
+
+        let client = resolve_outbound_client(&url, "p1", &default, &allow)
+            .expect("p1 is granted the first hop, on the granted hostname and port");
+        let err = execute_http_request(client, &get(&url), "p1", allow.has_entries_for("p1"))
+            .await
+            .expect_err(
+                "a redirect back to the granted hostname, even on its own port, must be refused",
+            );
+        assert_eq!(err, host_errors::ERR_HTTP_INVALID_URL);
+    }
+
+    /// (h) with no entries configured, every outcome is exactly what
+    /// `resolve_outbound_client` with no allowlist gives today: the existing
+    /// SSRF tests above (run unmodified, with an empty runtime threaded
+    /// through) are the fuller version of this; this test names the point
+    /// directly.
+    #[tokio::test]
+    async fn empty_allowlist_keeps_default_behaviour_unchanged() {
+        let default = reqwest::Client::new();
+        let allow = PluginHttpAllowRuntime::empty();
+        for blocked in [
+            "http://127.0.0.1:9/",
+            "http://10.0.0.5/",
+            "http://service.internal/",
+        ] {
+            let err = resolve_outbound_client(blocked, "any_plugin", &default, &allow)
+                .expect_err("with no allowlist, every private destination is refused");
+            assert_eq!(err, host_errors::ERR_HTTP_INVALID_URL);
+        }
+        assert!(
+            resolve_outbound_client("https://93.184.216.34/", "any_plugin", &default, &allow)
+                .is_ok()
+        );
+    }
+
+    /// The refusal log line's `has_allowlist_entries` field: a plugin with no
+    /// configured entry at all is distinguishable from one whose entry simply
+    /// did not match this request.
+    #[test]
+    fn has_entries_for_reports_whether_the_plugin_has_any_entry_at_all() {
+        let allow = allow_for_literal("p1", "127.0.0.1:80");
+        assert!(allow.has_entries_for("p1"));
+        assert!(!allow.has_entries_for("p2"));
+    }
+
+    /// An entry whose plugin `is_known_plugin` reports as not installed still
+    /// gets a working client built: the gate on `build_plugin_http_allow_runtime`
+    /// only decides whether the active-entry info line is logged at startup
+    /// (never for a plugin nobody installed, so it cannot contradict the
+    /// separate inert-entry warning), not whether the entry itself functions
+    /// once that plugin exists.
+    #[tokio::test]
+    async fn entry_for_an_unknown_plugin_still_builds_a_working_client() {
+        let base = body_server(b"purged".to_vec(), Framing::ContentLength).await;
+        let port = addr_of(&base).port();
+        let allow = build_plugin_http_allow_runtime(
+            &PluginHttpAllow::parse(&format!("p1@127.0.0.1:{port}")).expect("entry parses"),
+            |_| false,
+        );
+        let default = reqwest::Client::new();
+
+        let client = resolve_outbound_client(&base, "p1", &default, &allow)
+            .expect("the entry still grants its destination, logging aside");
+        let resp = execute_http_request(client, &get(&base), "p1", allow.has_entries_for("p1"))
+            .await
+            .expect("the request must reach the mock");
+        assert_eq!(resp.body, "purged");
     }
 }

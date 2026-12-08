@@ -118,6 +118,22 @@ fn an_item_alias_follows_the_items_stage_and_language() {
 
         assert_eq!(aliases.clear_for_item(&item).await.unwrap(), 1);
 
+        // The item form's alias field is held to the same reserved-path
+        // rule as the admin alias form (BG4 part a): nothing is written.
+        for reserved in ["/search", "it/user/login", "/admin/x"] {
+            let error = aliases
+                .set_for_item(&item, reserved)
+                .await
+                .expect_err("a kernel path cannot be an item's alias");
+            assert!(error.to_string().contains("kernel path"), "{error}");
+        }
+        let left: i64 = sqlx::query_scalar("SELECT count(*) FROM url_alias WHERE source = $1")
+            .bind(format!("/item/{}", item.id))
+            .fetch_one(&app.db)
+            .await
+            .unwrap();
+        assert_eq!(left, 0);
+
         let made = aliases
             .create(CreateUrlAlias {
                 source: format!("item/{}", item.id),

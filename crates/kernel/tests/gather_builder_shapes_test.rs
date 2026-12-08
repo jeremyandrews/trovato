@@ -379,7 +379,7 @@ fn b83c_a_gather_is_cloned_and_deleted_through_pipeline_forms() {
         let delete = format!("/admin/gather/{id}/delete");
         assert!(
             list.contains(&format!(
-                r#"<a class="link-button link-button--danger" href="{delete}">"#
+                r#"class="link-button link-button--danger" href="{delete}">"#
             )),
             "the row links to the delete confirmation: {list}"
         );

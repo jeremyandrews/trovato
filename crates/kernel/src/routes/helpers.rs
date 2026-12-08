@@ -313,7 +313,7 @@ pub async fn inject_site_context_for(
 
     // RSS autodiscovery. Resolved at startup, so this is a slice read rather
     // than a scan of the gather registry per render.
-    context.insert("feeds", state.feed_links());
+    context.insert("feeds", &state.feeds().links);
 
     // Language context variables.
     //
@@ -372,7 +372,7 @@ pub async fn inject_site_context_for(
     if crate::routes::front::is_front_page_request() && !context.contains_key("page_meta") {
         context.insert(
             "page_meta",
-            &crate::content::PageMeta::for_path(&state.runtime().site_url, "/"),
+            &crate::content::PageMeta::for_path(&state.base_url(), "/"),
         );
     }
 
@@ -523,6 +523,14 @@ pub async fn inject_site_context_for(
         .get("item")
         .and_then(|value| serde_json::from_value(value.clone()).ok());
 
+    // The arguments of the gather route this page was reached by, when it was
+    // reached by one: the gather route puts them in the context as
+    // `route_args`, read back the same way, for a `gather_query` tile set to
+    // run its gather with them. `None` on every other page.
+    let route_args: Option<std::collections::HashMap<String, String>> = context
+        .get("route_args")
+        .and_then(|value| serde_json::from_value(value.clone()).ok());
+
     // Load tiles for all regions filtered by request path and user roles, each
     // rendered for this viewer, in this language, from the menus built above,
     // with the page's root values.
@@ -537,6 +545,7 @@ pub async fn inject_site_context_for(
         current_path: &requested_path,
         translations: translations.as_deref(),
         current_item: current_item.as_ref(),
+        route_args: route_args.as_ref(),
     };
     for region in &["header", "navigation", "sidebar", "footer"] {
         let region_html = state
@@ -867,7 +876,7 @@ pub fn is_valid_machine_name(name: &str) -> bool {
 /// layer is absent (a unit test of a handler); with the layer in place a
 /// browser gets the site's themed `error.html` and any other caller the
 /// `AppError` body (see [`crate::middleware::error_page`]).
-fn error_page(status: StatusCode, message: &str) -> Response {
+pub(crate) fn error_page(status: StatusCode, message: &str) -> Response {
     let marker = crate::middleware::ErrorPage {
         status,
         message: message.to_string(),
@@ -952,21 +961,36 @@ pub fn build_local_tasks(
     serde_json::Value::Array(tabs)
 }
 
-/// Validate a password meets length requirements.
+/// Validate a password against the site's [`crate::models::PasswordPolicy`]
+/// (B351): length and, when the site asks for them, character classes.
 ///
-/// Checks: non-empty, minimum 12 characters, maximum 128 characters.
-/// Returns `Ok(())` on success, or `Err` with a human-readable error message.
-pub fn validate_password(password: &str) -> Result<(), &'static str> {
-    if password.is_empty() {
-        return Err("Password is required.");
+/// Loads the policy fresh from `state`, so every caller enforces whatever an
+/// administrator has configured at `/admin/config/people/security` with no
+/// cache to go stale. A policy that cannot be read refuses the password: a
+/// failed read never lets one through under a weaker rule. [`crate::generate`]
+/// keeps its own fixed rule rather than calling this: it runs before a site
+/// (and so a policy) exists.
+pub async fn validate_password(state: &AppState, password: &str) -> Result<(), String> {
+    match crate::models::PasswordPolicy::load(state.db()).await {
+        Ok(policy) => policy.validate(password),
+        Err(e) => {
+            tracing::error!(error = %e, "failed to load the password policy");
+            Err(POLICY_UNAVAILABLE.to_string())
+        }
     }
-    if password.len() < 12 {
-        return Err("Password must be at least 12 characters.");
-    }
-    if password.len() > 128 {
-        return Err("Password must be 128 characters or fewer.");
-    }
-    Ok(())
+}
+
+/// What a password check says when the site's password policy cannot be read.
+pub const POLICY_UNAVAILABLE: &str =
+    "The password could not be checked against the site's password policy. Try again later.";
+
+/// The `minlength` a password field carries: the site's minimum
+/// ([`crate::models::PasswordPolicy::form_min_length`]), as an attribute
+/// value.
+pub async fn password_minlength(state: &AppState) -> String {
+    crate::models::PasswordPolicy::form_min_length(state.db())
+        .await
+        .to_string()
 }
 
 /// Validate a username meets format requirements.
@@ -990,6 +1014,22 @@ pub fn validate_username(name: &str) -> Result<(), &'static str> {
         return Err(
             "Username may only contain letters, numbers, underscores, hyphens, and periods.",
         );
+    }
+    Ok(())
+}
+
+/// Validate an account's display name: `name` trimmed, as it is stored.
+///
+/// Empty is always valid (it means "not set"); otherwise at most 255
+/// characters and no control characters, the same shape a username's own
+/// check gives a theme to rely on. The limit counts characters, not bytes,
+/// matching `VARCHAR(255)`, which Postgres also counts in characters.
+pub fn validate_display_name(name: &str) -> Result<(), &'static str> {
+    if name.chars().count() > 255 {
+        return Err("Display name must be 255 characters or fewer.");
+    }
+    if name.chars().any(|c| c.is_control()) {
+        return Err("Display name may not contain control characters.");
     }
     Ok(())
 }
@@ -1107,6 +1147,118 @@ pub async fn session_stage(session: &Session) -> Option<Uuid> {
         .filter(|id| *id != LIVE_STAGE_ID)
 }
 
+/// The stage `viewer`'s session reads beside Live, as [`read_stages`]
+/// decides it: `None` on Live. No query when the session asked for no stage,
+/// so a Live read pays nothing for stages.
+pub async fn viewer_stage(
+    state: &AppState,
+    viewer: &UserContext,
+    session: &Session,
+) -> Option<Uuid> {
+    let requested = session_stage(session).await?;
+    read_stages(state, viewer, Some(requested))
+        .await
+        .into_iter()
+        .find(|s| *s != LIVE_STAGE_ID)
+}
+
+/// A save the session placed in a stage that it cannot go to: the stage is
+/// gone, or the account may no longer work in stages. The save is refused
+/// rather than written on Live; the message says what to do.
+#[derive(Debug)]
+pub struct StageWriteRefused(pub &'static str);
+
+impl std::fmt::Display for StageWriteRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for StageWriteRefused {}
+
+/// The stage a save by `viewer` is placed in (B441): `None` only when the
+/// session works on Live. A read may fall back to Live; a save never does.
+/// A session stage that cannot be read, is not a stage id, no longer exists,
+/// or that the account may no longer use fails the save
+/// ([`StageWriteRefused`] for the last two) instead of writing Live.
+pub async fn write_stage(
+    state: &AppState,
+    viewer: &UserContext,
+    session: &Session,
+) -> anyhow::Result<Option<Uuid>> {
+    use anyhow::Context as _;
+    let stored: Option<String> = session
+        .get::<Option<String>>(crate::routes::auth::SESSION_ACTIVE_STAGE)
+        .await
+        .context("the session's stage could not be read")?
+        .flatten();
+    let Some(stored) = stored else {
+        return Ok(None);
+    };
+    let requested: Uuid = stored
+        .parse()
+        .context("the session's stage is not a stage id")?;
+    if requested == LIVE_STAGE_ID {
+        return Ok(None);
+    }
+    let exists = state
+        .items()
+        .stage_view()
+        .await
+        .map(|view| view.stage(requested).is_some());
+    write_stage_of(requested, viewer.can(crate::content::USE_STAGES), exists)
+}
+
+/// [`write_stage`]'s decision for a session stage other than Live, given
+/// whether the viewer may use stages and whether it exists (or why that
+/// could not be told).
+fn write_stage_of(
+    requested: Uuid,
+    permitted: bool,
+    exists: anyhow::Result<bool>,
+) -> anyhow::Result<Option<Uuid>> {
+    if !permitted {
+        return Err(StageWriteRefused(
+            "This account may no longer work in stages: switch to Live, then save again.",
+        )
+        .into());
+    }
+    match exists {
+        Ok(true) => Ok(Some(requested)),
+        Ok(false) => Err(StageWriteRefused(
+            "The stage you are working in no longer exists: switch stages, then save again.",
+        )
+        .into()),
+        Err(e) => Err(e.context("the stage this save belongs to could not be read")),
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod write_stage_tests {
+    use super::{StageWriteRefused, write_stage_of};
+    use uuid::Uuid;
+
+    #[test]
+    fn a_failed_stage_lookup_fails_the_save_instead_of_writing_live() {
+        let stage = Uuid::now_v7();
+        assert!(write_stage_of(stage, true, Err(anyhow::anyhow!("pool timed out"))).is_err());
+        assert_eq!(write_stage_of(stage, true, Ok(true)).unwrap(), Some(stage));
+    }
+
+    #[test]
+    fn a_stage_gone_or_no_longer_permitted_refuses_the_save_instead_of_writing_live() {
+        let stage = Uuid::now_v7();
+        for refused in [
+            write_stage_of(stage, true, Ok(false)),
+            write_stage_of(stage, false, Ok(true)),
+        ] {
+            let e = refused.unwrap_err();
+            assert!(e.downcast_ref::<StageWriteRefused>().is_some(), "{e:#}");
+        }
+    }
+}
+
 /// The stages a read draws on for `viewer`: the one stage resolver.
 ///
 /// Live, for everyone. A holder of `use stages` (an administrator holds it
@@ -1137,6 +1289,153 @@ pub async fn read_stages(
             vec![LIVE_STAGE_ID]
         }
     }
+}
+
+/// The breadcrumb trail of the page at `path` titled `title`, for the
+/// `breadcrumbs` context variable: `Home`, then a crumb for each parent
+/// segment of `path` that is a page `viewer` may open, then the page itself.
+///
+/// `path` is the page's own address without its language prefix (`/learn/part-1`,
+/// not `/it/learn/part-1`). Each parent (`/learn`) is resolved to a page: an
+/// item alias (a Live item, or any item for an administrator), a gather page
+/// (`/gather/{id}` through an alias, as a gather's `canonical_url` is served,
+/// or one of its routes with no parameters), or a plugin's page route with a
+/// title. A parent that is none of these, or that
+/// the viewer may not open (an unpublished item for an anonymous visitor, a
+/// gather or route behind a permission they lack), is left out rather than
+/// shown. Every crumb is `{path, title}`, its path carrying the request's
+/// language prefix, and the last also has `current: true`.
+///
+/// A source path (`/item/{id}`, `/gather/{id}`) has no parents worth naming,
+/// and the front page has no trail at all (an empty vector). Otherwise every
+/// parent is resolved in one query, whatever the depth.
+pub async fn breadcrumb_trail(
+    state: &AppState,
+    viewer: &UserContext,
+    path: &str,
+    title: &str,
+    stage_ids: &[Uuid],
+    language: &str,
+) -> Vec<serde_json::Value> {
+    if super::front::is_front_page_request() {
+        return Vec::new();
+    }
+
+    let path = path.split(['?', '#']).next().unwrap_or(path);
+    let parents = if path.starts_with("/item/") || path.starts_with("/gather/") {
+        Vec::new()
+    } else {
+        parent_paths(path)
+    };
+
+    let mut titles: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    if !parents.is_empty() {
+        // A translated title lives in the content translation plugin's table,
+        // which exists only where that plugin is on.
+        let translate_to = (language != state.default_language()
+            && state.is_plugin_enabled("trovato_content_translation"))
+        .then_some(language);
+        let pages = crate::models::UrlAlias::pages_at_aliases(
+            state.db(),
+            &parents,
+            stage_ids,
+            language,
+            translate_to,
+        )
+        .await
+        .unwrap_or_else(|e| {
+            tracing::warn!(error = %e, "failed to resolve breadcrumb parents");
+            Vec::new()
+        });
+        let mut aliased: std::collections::HashMap<String, crate::models::AliasedPage> = pages
+            .into_iter()
+            .map(|page| (page.alias.clone(), page))
+            .collect();
+        for parent in &parents {
+            let found = match aliased.remove(parent) {
+                Some(page) => match page.item {
+                    // A Live item is decided as its own page would be, and so
+                    // is any item for an administrator: neither decision
+                    // reads the database. For anyone else a staged item's
+                    // visibility costs a stage lookup per parent, more than
+                    // the one query a trail may spend, so it is left out (it
+                    // fails closed).
+                    Some(item) if item.stage_id == LIVE_STAGE_ID || viewer.is_admin() => state
+                        .items()
+                        .check_access(&item, "view", viewer)
+                        .await
+                        .unwrap_or(false)
+                        .then_some(item.title),
+                    Some(_) => None,
+                    None => route_page_title(state, viewer, &page.source),
+                },
+                None => route_page_title(state, viewer, parent),
+            };
+            if let Some(found) = found {
+                titles.insert(parent.clone(), found);
+            }
+        }
+    }
+
+    let prefix = crate::i18n::request_language_prefix();
+    let home = if prefix.is_empty() {
+        "/".to_string()
+    } else {
+        prefix.clone()
+    };
+    let mut trail = vec![serde_json::json!({"path": home, "title": "Home"})];
+    for parent in &parents {
+        if let Some(found) = titles.get(parent) {
+            trail.push(serde_json::json!({"path": format!("{prefix}{parent}"), "title": found}));
+        }
+    }
+    trail.push(serde_json::json!({
+        "path": format!("{prefix}{path}"),
+        "title": title,
+        "current": true,
+    }));
+    trail
+}
+
+/// The address a request asked for, as an alias is stored: without its
+/// query string and language prefix, and percent-decoded. What
+/// [`breadcrumb_trail`] walks.
+pub fn page_path(state: &AppState, requested: &str) -> String {
+    let path = requested.split(['?', '#']).next().unwrap_or(requested);
+    let (path, _) =
+        crate::middleware::path_alias::strip_language_prefix(path, &state.known_languages());
+    match urlencoding::decode(&path) {
+        Ok(decoded) => decoded.into_owned(),
+        Err(_) => path.clone(),
+    }
+}
+
+/// Every proper prefix of `path` that ends at a segment: `/a/b/c` gives
+/// `/a` and `/a/b`.
+fn parent_paths(path: &str) -> Vec<String> {
+    let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    (1..segments.len())
+        .map(|n| format!("/{}", segments[..n].join("/")))
+        .collect()
+}
+
+/// The title of the page the kernel or a plugin serves at `path` itself, when
+/// `viewer` may open it: a gather page, or a plugin's page route with no
+/// parameters. A gather route that takes parameters is a family of pages, not
+/// one, so it is no crumb.
+fn route_page_title(state: &AppState, viewer: &UserContext, path: &str) -> Option<String> {
+    if let Some(query) = state.gather().page_query_at(path) {
+        return crate::gather::authorize_gather(viewer, &query)
+            .is_ok()
+            .then(|| query.label.clone());
+    }
+    let menu = state.menu_registry().get(path)?;
+    let is_page = menu.handler_type == "page"
+        && menu.method.eq_ignore_ascii_case("GET")
+        && !menu.path.contains('{')
+        && !menu.path.contains(':');
+    let may_open = menu.permission.is_empty() || viewer.can(&menu.permission);
+    (is_page && may_open && !menu.title.is_empty()).then(|| menu.title.clone())
 }
 
 /// The context of a visitor with no session user: the anonymous user row with
@@ -1436,13 +1735,20 @@ pub async fn render_page_builder_field(
                 {
                     continue;
                 }
-                let source = format!("/item/{id}");
-                let url = crate::models::UrlAlias::find_by_source(state.db(), &source)
-                    .await
-                    .ok()
-                    .and_then(|aliases| aliases.into_iter().next())
-                    .map(|a| a.alias)
-                    .unwrap_or(source);
+                let language =
+                    crate::i18n::request_language().unwrap_or_else(|| state.default_language());
+                let id_string = id.to_string();
+                let urls = crate::models::UrlAlias::canonical_urls_for_ids(
+                    state.db(),
+                    std::slice::from_ref(&id_string),
+                    &[LIVE_STAGE_ID],
+                    &language,
+                )
+                .await;
+                let url = urls
+                    .get(&id_string)
+                    .cloned()
+                    .unwrap_or_else(|| format!("/item/{id}"));
                 resolved.insert(
                     key,
                     serde_json::json!({
@@ -1489,7 +1795,10 @@ pub async fn render_page_builder_field(
                             && let Some(obj) = row.as_object_mut()
                         {
                             obj.entry("url").or_insert_with(|| {
-                                serde_json::Value::String(format!("/item/{id}"))
+                                serde_json::Value::String(format!(
+                                    "{}/item/{id}",
+                                    crate::i18n::request_language_prefix()
+                                ))
                             });
                         }
                         row
@@ -1511,11 +1820,61 @@ pub async fn render_page_builder_field(
     state.theme().render_page_builder_content(value, &resolved)
 }
 
+/// An item's own address on the live site: its canonical alias when it has
+/// one, prefixed for the request's language, or `/item/{id}`. Where a form
+/// lands after saving the item, and where the comment pages link back to it.
+pub async fn item_path(state: &AppState, item_id: Uuid) -> String {
+    let language = crate::i18n::request_language().unwrap_or_else(|| state.default_language());
+    let id = item_id.to_string();
+    let urls = crate::models::UrlAlias::canonical_urls_for_ids(
+        state.db(),
+        std::slice::from_ref(&id),
+        &[LIVE_STAGE_ID],
+        &language,
+    )
+    .await;
+    urls.get(&id)
+        .filter(|url| is_local_path(url))
+        .cloned()
+        .unwrap_or_else(|| format!("/item/{item_id}"))
+}
+
+/// Whether `url` is a path on this site, safe as a redirect target: one
+/// leading `/` and no second `/` or `\` after it, which a browser would read
+/// as another host. An alias stored before `normalize_path` refused them
+/// (or written straight to the table) is not followed off the site.
+fn is_local_path(url: &str) -> bool {
+    url.starts_with('/') && !url[1..].starts_with(['/', '\\'])
+}
+
 #[cfg(test)]
 // Tests are allowed to use unwrap/expect freely.
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_path_on_this_site_is_a_landing() {
+        assert!(is_local_path("/about"));
+        assert!(is_local_path("/es/about"));
+        assert!(is_local_path("/"));
+        assert!(!is_local_path("//evil.example/x"));
+        assert!(!is_local_path("/\\evil.example"));
+        assert!(!is_local_path("https://evil.example"));
+        assert!(!is_local_path(""));
+    }
+
+    #[test]
+    fn a_path_has_a_parent_for_every_segment_but_its_last() {
+        assert_eq!(
+            parent_paths("/blog/2026/post"),
+            vec!["/blog".to_string(), "/blog/2026".to_string()]
+        );
+        assert_eq!(parent_paths("/learn/part-1"), vec!["/learn".to_string()]);
+        assert!(parent_paths("/news").is_empty());
+        assert!(parent_paths("/").is_empty());
+        assert_eq!(parent_paths("/a//b/"), vec!["/a".to_string()]);
+    }
 
     #[test]
     fn a_blank_temperature_is_unset_and_a_number_is_clamped() {
@@ -1535,6 +1894,17 @@ mod tests {
             html_escape("<script>alert('xss')</script>"),
             "&lt;script&gt;alert(&#x27;xss&#x27;)&lt;/script&gt;"
         );
+    }
+
+    #[test]
+    fn display_name_length_counts_characters_not_bytes() {
+        // 128 copies of 'e' with an acute accent: 256 UTF-8 bytes but 128
+        // characters, well under the 255 character limit `VARCHAR(255)`
+        // itself counts in.
+        let name: String = std::iter::repeat_n('\u{e9}', 128).collect();
+        assert_eq!(validate_display_name(&name), Ok(()));
+        let too_long: String = std::iter::repeat_n('\u{e9}', 256).collect();
+        assert!(validate_display_name(&too_long).is_err());
     }
 
     fn headers_with_content_type(value: &str) -> axum::http::HeaderMap {
@@ -1661,19 +2031,6 @@ mod tests {
         assert!(!is_valid_timezone("America/New York"));
         assert!(!is_valid_timezone("<script>"));
         assert!(!is_valid_timezone("a".repeat(65).as_str()));
-    }
-
-    #[test]
-    fn test_validate_password_valid() {
-        assert!(validate_password("abcdefghijkl").is_ok());
-        assert!(validate_password("a".repeat(128).as_str()).is_ok());
-    }
-
-    #[test]
-    fn test_validate_password_invalid() {
-        assert!(validate_password("").is_err());
-        assert!(validate_password("short").is_err());
-        assert!(validate_password("a".repeat(129).as_str()).is_err());
     }
 
     #[test]

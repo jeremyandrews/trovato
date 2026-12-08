@@ -67,11 +67,12 @@ const EDIT_FORM_ID: &str = "timer_edit_form";
 /// The throttles form.
 const SETTINGS_FORM_ID: &str = "timer_settings_form";
 
-/// The listing's sortable columns: key and SQL.
-const SORTS: &[(&str, &str)] = &[
+/// The listing's sortable columns: key and SQL. Owner and name in natural
+/// order, as every listing sorts names (`admin_list::natural!`).
+const TIMER_SORTS: &[(&str, &str)] = &[
     ("next", "run_at"),
-    ("owner", "owner"),
-    ("name", "name"),
+    ("owner", super::admin_list::natural!("lower(owner)")),
+    ("name", super::admin_list::natural!("lower(name)")),
     ("status", "status"),
     ("fired", "last_fired_at"),
 ];
@@ -223,14 +224,17 @@ struct Row {
     id: i64,
     owner: String,
     name: String,
-    next_local: String,
-    next_utc: String,
+    /// The next run, Unix seconds, for `admin_time`.
+    next_at: i64,
     next_relative: Relative,
     repeat_secs: Option<i32>,
     /// The repeat in the largest unit that divides it exactly.
     repeat: Option<Every>,
     status: String,
-    last_fired_local: Option<String>,
+    /// The status as every listing shows one (`ListState`).
+    state: super::admin_list::StateView,
+    /// The last firing, Unix seconds, for `admin_time`.
+    last_fired_at: Option<i64>,
     last_lateness_ms: Option<i64>,
     attempts: i32,
     last_error: Option<String>,
@@ -249,7 +253,7 @@ async fn list_timers(
     };
     let viewer = super::helpers::user_context_for(&state, &user).await;
     let query = ListQuery::from_params(&params);
-    let sort = query.sort(SORTS, ("next", false));
+    let sort = query.sort(TIMER_SORTS, ("next", false));
     let owner = params
         .get("owner")
         .map(|o| o.trim().to_string())
@@ -276,27 +280,27 @@ async fn list_timers(
         }
     };
     let owners = crate::timer::owners(state.db()).await.unwrap_or_default();
-    let zone = viewer_zone(&state, &user).await;
-    let mut times = Vec::with_capacity(timers.len() * 2);
-    for t in &timers {
-        times.push(Some(t.run_at));
-        times.push(t.last_fired_at);
-    }
-    let local = local_times(&state, &zone, &times).await;
+    // The zone the admin shell writes every date in (`admin_time`), named
+    // in the caption.
+    let zone = crate::i18n::timezone_named(user.timezone.as_deref())
+        .name()
+        .to_string();
     let now = Utc::now();
     let rows: Vec<Row> = timers
         .into_iter()
-        .enumerate()
-        .map(|(i, t)| Row {
+        .map(|t| Row {
             id: t.id,
-            next_local: local.get(i * 2).cloned().flatten().unwrap_or_default(),
-            next_utc: t.run_at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            next_at: t.run_at.timestamp(),
             next_relative: relative(t.run_at, now),
-            last_fired_local: local.get(i * 2 + 1).cloned().flatten(),
+            last_fired_at: t.last_fired_at.map(|at| at.timestamp()),
             owner: t.owner,
             name: t.name,
             repeat: t.repeat_secs.map(every),
             repeat_secs: t.repeat_secs,
+            state: super::admin_list::ListState::of_timer(
+                TimerStatus::parse(&t.status).unwrap_or(TimerStatus::Failed),
+            )
+            .view(),
             status: t.status,
             last_lateness_ms: t.last_lateness_ms,
             attempts: t.attempts,

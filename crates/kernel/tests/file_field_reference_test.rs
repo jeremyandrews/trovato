@@ -172,14 +172,69 @@ async fn file_status(app: &TestApp, id: Uuid) -> Option<FileStatus> {
     app.state.files().get(id).await.unwrap().map(|f| f.status)
 }
 
-/// Make the file look as old as the cron cleanup's cutoff, so
-/// `cleanup_temp_files(0)` would take it if it were still temporary.
+/// How far [`backdate`] moves a file into the past: two hours.
+const BACKDATE_SECS: i64 = 7200;
+
+/// Make the file look old enough for [`sweep_backdated`] to take it if it
+/// were still temporary.
 async fn backdate(app: &TestApp, id: Uuid) {
-    sqlx::query("UPDATE file_managed SET created = created - 7200 WHERE id = $1")
+    sqlx::query("UPDATE file_managed SET created = created - $2 WHERE id = $1")
+        .bind(id)
+        .bind(BACKDATE_SECS)
+        .execute(&app.db)
+        .await
+        .unwrap();
+}
+
+/// Run the temporary file cleanup over backdated files only.
+///
+/// The cleanup is global: it deletes every temporary `file_managed` row older
+/// than its cutoff, and the bytes. With a cutoff of now it took every upload
+/// another test had made a second or more earlier and not yet referenced, so
+/// a concurrent test's item then pointed at a file with no bytes, and its
+/// published file was a 404. An hour's cutoff takes this file's two hour old
+/// backdated files and leaves an upload made while a test runs; each caller
+/// proves that with [`recent_upload`] beside its own files.
+async fn sweep_backdated(app: &TestApp) {
+    app.state
+        .files()
+        .cleanup_temp_files(BACKDATE_SECS / 2)
+        .await
+        .unwrap();
+}
+
+/// A temporary upload a minute old, standing for one a concurrent test made
+/// and has not referenced yet: the sweep must leave it. Removed when the
+/// test ends.
+async fn recent_upload(app: &'static TestApp, owner: Uuid) -> (Uuid, String) {
+    let (id, path) = upload_png(app, owner).await;
+    common::defer_cleanup(move || async move {
+        let _ = app.state.files().delete(id).await;
+    });
+    sqlx::query("UPDATE file_managed SET created = created - 60 WHERE id = $1")
         .bind(id)
         .execute(&app.db)
         .await
         .unwrap();
+    (id, path)
+}
+
+/// The [`recent_upload`] is still temporary and its bytes are still stored.
+async fn assert_spared(app: &TestApp, id: Uuid, path: &str) {
+    assert_eq!(
+        file_status(app, id).await,
+        Some(FileStatus::Temporary),
+        "a recent upload is not the sweep's to take"
+    );
+    assert!(
+        app.state
+            .files()
+            .storage()
+            .exists(&format!("local://{path}"))
+            .await
+            .unwrap(),
+        "a recent upload keeps its bytes through the sweep"
+    );
 }
 
 /// A content type with one File field allowing any number of values.
@@ -302,7 +357,8 @@ fn multi_value_file_field_is_served_with_its_published_item() {
 
 /// `ItemService::create` promotes the file it references, and the promoted file
 /// survives the temporary file cleanup. A backdated unreferenced upload is the
-/// control: the cleanup really ran.
+/// control: the cleanup really ran. A recent upload survives it: the cleanup
+/// takes nothing a concurrent test may still be about to reference.
 #[test]
 fn create_promotes_a_referenced_file_and_cleanup_keeps_it() {
     run_test(async {
@@ -331,7 +387,9 @@ fn create_promotes_a_referenced_file_and_cleanup_keeps_it() {
 
         backdate(app, kept).await;
         backdate(app, control).await;
-        app.state.files().cleanup_temp_files(0).await.unwrap();
+        let (recent, recent_path) = recent_upload(app, owner).await;
+        sweep_backdated(app).await;
+        assert_spared(app, recent, &recent_path).await;
         assert_eq!(
             file_status(app, control).await,
             None,
@@ -345,7 +403,8 @@ fn create_promotes_a_referenced_file_and_cleanup_keeps_it() {
     });
 }
 
-/// `ItemService::update` promotes a file the update starts referencing.
+/// `ItemService::update` promotes a file the update starts referencing, and
+/// the cleanup that follows leaves a recent upload alone.
 #[test]
 fn update_promotes_a_newly_referenced_file_and_cleanup_keeps_it() {
     run_test(async {
@@ -377,7 +436,9 @@ fn update_promotes_a_newly_referenced_file_and_cleanup_keeps_it() {
             "a file an item references is permanent after ItemService::update"
         );
         backdate(app, file_id).await;
-        app.state.files().cleanup_temp_files(0).await.unwrap();
+        let (recent, recent_path) = recent_upload(app, owner).await;
+        sweep_backdated(app).await;
+        assert_spared(app, recent, &recent_path).await;
         assert_eq!(file_status(app, file_id).await, Some(FileStatus::Permanent));
         assert_eq!(anon_get(app, &path).await.status(), StatusCode::OK);
     });
@@ -582,13 +643,16 @@ fn no_served_response_carries_the_svg_content_type() {
         let png = small_png();
 
         // A managed file stored under an .svg name before upload checked the
-        // extension: its stored type is the validated one.
+        // extension: its stored type is the validated one. Stamped now, as an
+        // upload is: a temporary file dated 1970 is any concurrent cleanup's
+        // to delete before the item below references it.
         let id = Uuid::now_v7();
         let uri = format!("local://b72/{}_x.svg", id.simple());
         app.state.files().storage().write(&uri, &png).await.unwrap();
         sqlx::query(
             "INSERT INTO file_managed (id, owner_id, filename, uri, filemime, filesize, status, created, changed) \
-             VALUES ($1, $2, 'x.svg', $3, 'image/png', $4, 0, 0, 0)",
+             VALUES ($1, $2, 'x.svg', $3, 'image/png', $4, 0, \
+                     EXTRACT(EPOCH FROM now())::bigint, EXTRACT(EPOCH FROM now())::bigint)",
         )
         .bind(id)
         .bind(owner)

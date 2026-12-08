@@ -2,76 +2,30 @@
 //!
 //! HTTP server, plugin runtime, and core services.
 
-// Many models, services, and types expose APIs that are used by plugins, tests,
-// or routes not yet wired into the binary. Suppress dead_code and unused re-exports
-// for the binary target; the lib target (lib.rs) maintains stricter checking.
-#![allow(dead_code, unused_imports)]
-
-mod assistant;
-mod audit;
-mod batch;
-mod cache;
-mod circuit_breaker;
-mod client_addr;
-mod config;
-mod config_storage;
-mod content;
-mod cron;
-mod db;
-mod error;
-mod file;
-mod form;
-mod gather;
-mod generate;
-mod host;
-mod i18n;
-mod import;
-mod lockout;
-mod menu;
-mod metrics;
-mod middleware;
-mod migrate;
-mod migration_rule;
-mod models;
-mod net_policy;
-mod pagination;
 mod password_prompt;
-mod permissions;
-mod plugin;
-mod recovery;
-mod redis_conn;
-mod routes;
-mod search;
-mod services;
-mod session;
-mod stage;
-mod state;
-mod system_log;
-mod tap;
-mod telemetry;
-mod theme;
-mod timer;
-mod update_status;
+
+use trovato_kernel::{
+    cache, config_storage, content, db, form, generate, i18n, import, metrics, migrate, models,
+    plugin, routes, services, session, system_log, tap, telemetry, tenant_scope,
+};
 
 use std::net::SocketAddr;
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use axum::Router;
-use axum::extract::State;
-use axum::http::{HeaderValue, Method, StatusCode, Uri};
-use axum::response::{IntoResponse, Response};
+use axum::http::{HeaderValue, Method};
 use clap::{Parser, Subcommand};
 use tower_http::cors::CorsLayer;
-use tower_sessions::Session;
 use tower_sessions::cookie::SameSite;
 use tracing::{info, warn};
-use tracing_subscriber::{EnvFilter, Layer as _, layer::SubscriberExt, util::SubscriberInitExt};
+use tracing_subscriber::util::SubscriberInitExt;
 use uuid::Uuid;
 
-use crate::cache::generation::CacheKind;
-use crate::config::Config;
-use crate::state::AppState;
+use trovato_kernel::cache::generation::CacheKind;
+use trovato_kernel::config::Config;
+use trovato_kernel::routes::health::WaitingServer;
+use trovato_kernel::state::AppState;
 
 #[derive(Parser)]
 // `version` reads CARGO_PKG_VERSION, which is the one project version from the
@@ -83,9 +37,87 @@ struct Cli {
 }
 
 #[derive(Subcommand)]
+enum AiAction {
+    /// Show the effective state and reason for every feature.
+    Status,
+    /// Disable all AI or one feature.
+    Off {
+        #[arg(long)]
+        reason: String,
+        #[arg(long)]
+        feature: Option<services::ai_switch::AiFeature>,
+    },
+    /// Clear the emergency restriction or enable one feature.
+    On {
+        #[arg(long)]
+        feature: Option<services::ai_switch::AiFeature>,
+    },
+}
+
+async fn run_ai_command(action: AiAction) -> Result<()> {
+    let config = Config::from_env()?;
+    let pool = sqlx::postgres::PgPoolOptions::new().connect_lazy(&config.database_url)?;
+    let ai = services::ai_provider::AiProviderService::from_env(pool)?;
+    let actor = format!(
+        "CLI {}",
+        std::env::var("USER").unwrap_or_else(|_| "operator".into())
+    );
+    let changing = !matches!(action, AiAction::Status);
+    match action {
+        AiAction::Status => (),
+        AiAction::Off { reason, feature } => ai.set_ai_off(true, feature, &actor, &reason).await?,
+        AiAction::On { feature } => {
+            ai.set_ai_off(false, feature, &actor, "enabled by CLI")
+                .await?;
+        }
+    }
+    if changing {
+        tracing::info!("{}", bump_from_cli(&config, &[CacheKind::SiteConfig]).await);
+    }
+    println!("{}", serde_json::to_string_pretty(&ai.ai_status().await)?);
+    Ok(())
+}
+
+#[derive(Subcommand)]
 enum Commands {
     /// Start the HTTP server (default).
     Serve,
+    /// Install the site unattended: create the first administrator, record
+    /// the site name and mail, and mark the site installed, with no browser
+    /// involved. Meant to run once before `serve` in a container start
+    /// command; safe to put there on every start, since an installed site
+    /// exits 0 and changes nothing.
+    ///
+    /// The password is read from stdin (`--admin-password-stdin`) or a file
+    /// named by TROVATO_INSTALL_ADMIN_PASSWORD_FILE, never from an argument
+    /// or from the password itself in an environment variable. Every other
+    /// value may come from its flag or from TROVATO_INSTALL_ADMIN_USER,
+    /// TROVATO_INSTALL_ADMIN_MAIL, TROVATO_INSTALL_SITE_NAME or
+    /// TROVATO_INSTALL_SITE_MAIL; a flag wins over its environment variable.
+    Install {
+        /// The first administrator's username.
+        #[arg(long, value_name = "NAME")]
+        admin_user: Option<String>,
+        /// The first administrator's email address. Optional: without one
+        /// the administrator gets no mail and cannot reset its password by
+        /// email.
+        #[arg(long, value_name = "MAIL")]
+        admin_mail: Option<String>,
+        /// Read the administrator's password from stdin (min 12 characters).
+        #[arg(long)]
+        admin_password_stdin: bool,
+        /// The site's name.
+        #[arg(long, value_name = "NAME")]
+        site_name: Option<String>,
+        /// The site's email address.
+        #[arg(long, value_name = "MAIL")]
+        site_mail: Option<String>,
+    },
+    /// Inspect or change the site's AI restrictions.
+    Ai {
+        #[command(subcommand)]
+        action: AiAction,
+    },
     /// Plugin management commands.
     Plugin {
         #[command(subcommand)]
@@ -111,6 +143,19 @@ enum Commands {
         #[command(subcommand)]
         action: LocaleAction,
     },
+    /// Network mail settings: one blog's own sending limits, and the list
+    /// of addresses no blog may mail.
+    Mail {
+        #[command(subcommand)]
+        action: MailAction,
+    },
+    /// The resident queue runner: drain queued jobs on a short cycle of
+    /// their own instead of at each cron run. The same setting as the cron
+    /// report's (`/admin/reports/cron`), for scripted setups.
+    QueueRunner {
+        #[command(subcommand)]
+        action: QueueRunnerAction,
+    },
     /// Static search index commands.
     Search {
         #[command(subcommand)]
@@ -121,6 +166,17 @@ enum Commands {
         #[command(subcommand)]
         action: ItemAction,
     },
+    /// Read a Drupal 10 or 11 site and write what Trovato can load.
+    Drupal {
+        #[command(subcommand)]
+        action: DrupalAction,
+    },
+    /// Review, publish and discard stage content (B429): see what publishing a
+    /// stage will change, then publish exactly that.
+    Stage {
+        #[command(subcommand)]
+        action: StageAction,
+    },
     /// Import content from another site, keeping each record's id and dates.
     ///
     /// Reads newline delimited JSON, one record per line
@@ -129,12 +185,31 @@ enum Commands {
     /// identical to what is stored changes nothing, so a rerun reports 0
     /// changes. Any record that fails is reported with its line number, and
     /// nothing is written. Exits nonzero on any failure.
+    ///
+    /// When a server is serving the site, the file is handed to it as an
+    /// import job and runs inside that server, which already holds the
+    /// plugins and templates; this command waits and prints the same result.
+    /// With no server running it imports in this process, and says so.
     Import {
         /// The file to import (`-` reads stdin).
         file: std::path::PathBuf,
         /// Check every record and report what would change; write nothing.
         #[arg(long)]
         dry_run: bool,
+        /// Import in this process even when a server is running (an offline
+        /// load, a fresh install).
+        #[arg(long)]
+        in_process: bool,
+        /// Import into this blog (its machine name) rather than the
+        /// network's own site.
+        #[arg(long)]
+        blog: Option<String>,
+        /// Register a `file` record even when its file is over the upload
+        /// limit that applies to its owner and type, with a warning in the
+        /// summary. Without it such a record is refused on its own and the
+        /// rest of the file is imported. Runs in this process.
+        #[arg(long)]
+        skip_upload_limits: bool,
     },
     /// Apply pending kernel and plugin migrations, under one lock.
     ///
@@ -189,6 +264,110 @@ enum Commands {
         #[command(subcommand)]
         action: FilesAction,
     },
+    /// Hosted-blog commands (BG4 part a).
+    Blog {
+        #[command(subcommand)]
+        action: BlogAction,
+    },
+    /// Document commands: no database, Redis or config needed.
+    Doc {
+        #[command(subcommand)]
+        action: DocAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum DocAction {
+    /// Convert a DOCX, ODT, HTML or text file to Markdown on stdout.
+    Convert {
+        /// The document to convert.
+        file: std::path::PathBuf,
+        /// Write the extracted images into this directory.
+        #[arg(long)]
+        images_dir: Option<std::path::PathBuf>,
+        /// Print the quality report as JSON on stderr.
+        #[arg(long)]
+        report: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum BlogAction {
+    /// Create a blog: a tenant, its primary domain under `BASE_DOMAIN` (when
+    /// configured), and an owner membership, live without a restart.
+    Create {
+        /// URL-safe machine name (lowercase letters, digits, `-`, `_`); also
+        /// the label under `BASE_DOMAIN` (`{machine_name}.{BASE_DOMAIN}`).
+        machine_name: String,
+        /// Human-readable name shown in network administration.
+        #[arg(long)]
+        name: Option<String>,
+        /// Username of the account that owns this blog.
+        #[arg(long)]
+        owner: String,
+        /// An additional custom domain for this blog (added by a network
+        /// administrator only, see `docs/design/hosted-tenancy.md`).
+        #[arg(long)]
+        domain: Option<String>,
+    },
+    /// A blog's members: add one, or list them.
+    Member {
+        #[command(subcommand)]
+        action: BlogMemberAction,
+    },
+    /// A blog's own roles.
+    Role {
+        #[command(subcommand)]
+        action: BlogRoleAction,
+    },
+    /// Disable a blog: it answers 503 "not available" to everyone but its
+    /// own members, live without a restart.
+    Disable {
+        /// The blog's machine name.
+        machine_name: String,
+    },
+    /// Enable a disabled blog again, live without a restart.
+    Enable {
+        /// The blog's machine name.
+        machine_name: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum BlogMemberAction {
+    /// Add an account to a blog as a member holding one or more of the
+    /// blog's roles. The answer is the same whether or not such an account
+    /// exists.
+    Add {
+        /// The blog's machine name.
+        machine_name: String,
+        /// The account's exact username or email address.
+        username_or_email: String,
+        /// A role of the blog's (`owner`, `author`, `moderator` or one it
+        /// added); repeat for more than one.
+        #[arg(long = "role", required = true)]
+        roles: Vec<String>,
+    },
+    /// List a blog's members and their roles there.
+    List {
+        /// The blog's machine name.
+        machine_name: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum BlogRoleAction {
+    /// Add a role of the blog's own, or add permissions to one it has. A
+    /// network only permission is refused.
+    Add {
+        /// The blog's machine name.
+        machine_name: String,
+        /// The role's name on the blog.
+        role: String,
+        /// A permission the role holds on the blog; repeat for more.
+        #[arg(long = "permission")]
+        permissions: Vec<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -215,21 +394,25 @@ async fn run_files_command(action: FilesAction) -> Result<()> {
     let config = Config::from_env().context("failed to load configuration")?;
     match action {
         FilesAction::MigrateToS3 { from, parallel } => {
-            if !matches!(config.file_storage, crate::file::StorageConfig::S3(_)) {
+            if !matches!(
+                config.file_storage,
+                trovato_kernel::file::StorageConfig::S3(_)
+            ) {
                 anyhow::bail!(
                     "the destination is the S3 bucket: set FILE_STORAGE=s3 and S3_BUCKET \
                      (and S3_REGION, or S3_ENDPOINT for a non-AWS store) first"
                 );
             }
             let from = from.unwrap_or_else(|| config.uploads_dir.clone());
-            let dest = crate::file::build_storage(
+            let dest = trovato_kernel::file::build_storage(
                 &config.file_storage,
                 &config.uploads_dir,
                 &config.files_url,
             )?;
             dest.check_usable().await?;
             let report =
-                crate::file::migrate::copy_dir_to_storage(&from, dest.clone(), parallel).await?;
+                trovato_kernel::file::migrate::copy_dir_to_storage(&from, dest.clone(), parallel)
+                    .await?;
             for (key, reason) in &report.failed {
                 eprintln!("failed: {key}: {reason}");
             }
@@ -273,6 +456,65 @@ enum ConfigAction {
         #[arg(long)]
         dry_run: bool,
     },
+}
+
+#[derive(Subcommand)]
+enum MailAction {
+    /// Show one blog's sending limits, or set its own in place of the
+    /// network's `MAIL_BLOG_*_LIMIT` defaults. A limit not given keeps what
+    /// the blog has; 0 means no limit. With no blog named, list the blogs'
+    /// machine names.
+    Limits {
+        /// The blog's machine name.
+        blog: Option<String>,
+        /// Bulk mail per hour.
+        #[arg(long)]
+        hourly: Option<u32>,
+        /// Bulk mail per 24 hours.
+        #[arg(long)]
+        daily: Option<u32>,
+        /// Transactional mail per hour.
+        #[arg(long)]
+        transactional_hourly: Option<u32>,
+        /// Drop the blog's own limits, so the network defaults apply again.
+        #[arg(long, conflicts_with_all = ["hourly", "daily", "transactional_hourly"])]
+        clear: bool,
+    },
+    /// Stop all mail to an address from every blog, as a hard bounce does.
+    Suppress {
+        /// The address.
+        address: String,
+        /// A note kept with it: who asked, a ticket number.
+        #[arg(long)]
+        detail: Option<String>,
+    },
+    /// Say whether an address is on the suppression list, and why.
+    Suppressed {
+        /// The address.
+        address: String,
+    },
+    /// Take an address off the suppression list, whatever put it there.
+    Unsuppress {
+        /// The address.
+        address: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum QueueRunnerAction {
+    /// Turn the runner on. Each server starts it when it next starts, unless
+    /// its runner is already running (switched off since it started).
+    Enable {
+        /// Seconds between passes, from 1 to 3600 (default: keep the saved
+        /// value, 5 when none is saved).
+        #[arg(long)]
+        poll_interval_secs: Option<u64>,
+    },
+    /// Turn the runner off. Running servers stop draining within one cycle,
+    /// and cron drains the queue again.
+    Disable,
+    /// Print the saved setting.
+    Show,
 }
 
 #[derive(Subcommand)]
@@ -330,6 +572,10 @@ enum UserAction {
         /// simply does not.
         #[arg(long, value_name = "ADDRESS")]
         mail: Option<String>,
+        /// Shown to readers in place of the username (item bylines,
+        /// comments, feeds). Leave unset to show the username.
+        #[arg(long = "display-name", value_name = "NAME")]
+        display_name: Option<String>,
         /// Give the account this role (repeatable).
         #[arg(long = "role", value_name = "ROLE")]
         roles: Vec<String>,
@@ -345,7 +591,8 @@ enum UserAction {
     ResetPassword {
         /// Username.
         username: String,
-        /// New password (min 12 characters). If omitted, reads from stdin.
+        /// New password (checked against the site's password policy). If
+        /// omitted, reads from stdin.
         password: Option<String>,
     },
     /// Give a user a role.
@@ -370,6 +617,93 @@ enum UserAction {
 }
 
 #[derive(Subcommand)]
+enum DrupalAction {
+    /// Extract the structure of a Drupal site (content types, fields,
+    /// vocabularies, roles and text formats) into config files that
+    /// `trovato config import <out>/config` accepts, and write `report.json`
+    /// and `report.md` listing everything that was not mapped.
+    ///
+    /// The Drupal database is only read: every session is read only and no
+    /// write statement is issued. DATABASE_URL is never touched. The same
+    /// source and site key always write the same files, so a rerun changes
+    /// nothing.
+    Extract {
+        /// PostgreSQL URL of the Drupal database. It may carry a password, so
+        /// prefer a read only database role.
+        #[arg(long, value_name = "URL")]
+        source: String,
+        /// Directory to write into (`config/`, `report.json`, `report.md`).
+        #[arg(long, value_name = "DIR")]
+        out: std::path::PathBuf,
+        /// Names the id space: the same key gives the same ids on every run.
+        /// Defaults to the source database name.
+        #[arg(long, value_name = "KEY")]
+        site_key: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum StageAction {
+    /// List the stages, with whether each has changes to publish.
+    List,
+    /// What publishing a stage would change, its conflicts with what Skip
+    /// keeps and what Overwrite loses, what is held back, and the
+    /// fingerprint `publish` needs. Writes nothing.
+    Review {
+        /// The stage, by machine name or UUID.
+        stage: String,
+        /// Print the review as JSON.
+        #[arg(long)]
+        json: bool,
+        /// Plan with Overwrite for this conflict (`type:id`, as the review
+        /// names it); every other conflict is skipped. Repeatable.
+        #[arg(long, value_name = "ENTITY")]
+        overwrite: Vec<String>,
+        /// Plan to publish nothing if there is any conflict.
+        #[arg(long)]
+        cancel_on_conflict: bool,
+    },
+    /// Publish a stage exactly as reviewed. Refused (exit nonzero, the new
+    /// review printed) when the stage or Live changed since the review the
+    /// fingerprint came from. Give the same --overwrite and
+    /// --cancel-on-conflict as the review.
+    Publish {
+        /// The stage, by machine name or UUID.
+        stage: String,
+        /// The fingerprint `trovato stage review` printed.
+        #[arg(long)]
+        fingerprint: String,
+        /// Overwrite this conflict; every other conflict is skipped.
+        /// Repeatable.
+        #[arg(long, value_name = "ENTITY")]
+        overwrite: Vec<String>,
+        /// Publish nothing if there is any conflict.
+        #[arg(long)]
+        cancel_on_conflict: bool,
+        /// Print the outcome as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Remove one entry from a stage, never touching Live: `item:<id>` (with
+    /// the stage's aliases and menu links to it), `url_alias:<id or path>`,
+    /// `menu_link:<id>` or `deletion:<type>:<id>`.
+    Discard {
+        /// The stage, by machine name or UUID.
+        stage: String,
+        /// The entry's key, as the review names it.
+        entity: String,
+    },
+    /// The publish records of a stage, newest first, or one record by id.
+    Publishes {
+        /// The stage, by machine name or UUID.
+        stage: String,
+        /// One record, in full, as JSON.
+        #[arg(long)]
+        id: Option<Uuid>,
+    },
+}
+
+#[derive(Subcommand)]
 enum ItemAction {
     /// Delete a past revision of an item: what an operator reaches for a
     /// revision nothing in the UI should offer deleting through a browser (a
@@ -383,6 +717,18 @@ enum ItemAction {
         item: Uuid,
         /// The revision's id.
         revision: Uuid,
+    },
+    /// Delete one or more items with everything that goes with each: its
+    /// revisions, comments, URL aliases, menu links, file references and
+    /// search index entry, firing `tap_item_delete`. The same delete the
+    /// admin delete button makes (`ItemService::delete`), run as an
+    /// administrator like `revision-delete`. Prints one line per id and exits
+    /// nonzero if any id was not found or failed; the others are still
+    /// deleted. No confirmation prompt.
+    Delete {
+        /// The ids of the items to delete.
+        #[arg(required = true, value_name = "ID")]
+        ids: Vec<Uuid>,
     },
 }
 
@@ -424,20 +770,67 @@ async fn main() -> Result<()> {
 
     // Initialize tracing. The site log's rows wait in a channel until the
     // server has a database pool to write them to.
-    let log_receiver = init_tracing()?;
-
     let cli = Cli::parse();
+    // `trovato doc` reads one file and needs no database, Redis, config or
+    // logging, so it runs before any of them is set up.
+    if let Some(Commands::Doc { action }) = &cli.command {
+        std::process::exit(run_doc_command(action));
+    }
+    // `trovato stage` prints reviews and outcomes (`--json` among them) on
+    // stdout for a script to read, so its log lines go to stderr. Every
+    // other command logs where it always has.
+    let log_to_stderr = matches!(
+        cli.command,
+        Some(Commands::Stage { .. } | Commands::Ai { .. })
+    );
+    let log_receiver = init_tracing(log_to_stderr)?;
 
     let result = match cli.command {
         None | Some(Commands::Serve) => run_server(log_receiver).await,
+        Some(Commands::Install {
+            admin_user,
+            admin_mail,
+            admin_password_stdin,
+            site_name,
+            site_mail,
+        }) => {
+            run_install_command(InstallArgs {
+                admin_user,
+                admin_mail,
+                admin_password_stdin,
+                site_name,
+                site_mail,
+            })
+            .await
+        }
+        Some(Commands::Ai { action }) => run_ai_command(action).await,
         Some(Commands::Plugin { action }) => run_plugin_command(action).await,
         Some(Commands::Config { action }) => run_config_command(action).await,
         Some(Commands::User { action }) => run_user_command(action).await,
         Some(Commands::Cache { action }) => run_cache_command(action).await,
         Some(Commands::Locale { action }) => run_locale_command(action).await,
+        Some(Commands::Mail { action }) => run_mail_command(action).await,
+        Some(Commands::QueueRunner { action }) => run_queue_runner_command(action).await,
         Some(Commands::Search { action }) => run_search_command(action).await,
         Some(Commands::Item { action }) => run_item_command(action).await,
-        Some(Commands::Import { file, dry_run }) => run_import_command(&file, dry_run).await,
+        Some(Commands::Stage { action }) => run_stage_command(action).await,
+        Some(Commands::Drupal { action }) => run_drupal_command(action).await,
+        Some(Commands::Import {
+            file,
+            dry_run,
+            in_process,
+            blog,
+            skip_upload_limits,
+        }) => {
+            run_import_command(
+                &file,
+                dry_run,
+                in_process,
+                blog.as_deref(),
+                import::ImportOptions { skip_upload_limits },
+            )
+            .await
+        }
         Some(Commands::Migrate {
             status,
             dry_run,
@@ -464,7 +857,11 @@ async fn main() -> Result<()> {
             };
             run_generate_command(options, &admin_password).await
         }
+        // Handled before this match, with no logging or services; kept so the
+        // match stays exhaustive.
+        Some(Commands::Doc { action }) => std::process::exit(run_doc_command(&action)),
         Some(Commands::Files { action }) => run_files_command(action).await,
+        Some(Commands::Blog { action }) => run_blog_command(action).await,
     };
     // The spans still waiting in the export batch are sent before the
     // process ends, for at most a few seconds: a collector that is down must
@@ -521,7 +918,7 @@ async fn run_generate_command(
     );
     // Bulk rows written straight to the database: the static search index is
     // rebuilt in full by the next cron run rather than item by item.
-    crate::cron::request_search_index_rebuild(state.db()).await;
+    trovato_kernel::cron::request_search_index_rebuild(state.db()).await;
     println!("{}", bump_from_cli(&config, &CacheKind::ALL).await);
     Ok(())
 }
@@ -613,14 +1010,18 @@ async fn run_server(log_receiver: system_log::SystemLogReceiver) -> Result<()> {
     // Load configuration from environment
     let config = Config::from_env().context("failed to load configuration")?;
     info!(port = config.port, "Configuration loaded");
+    trovato_kernel::config::warn_unwritable_dirs(&config);
 
     // Refuse to start on a file store this server cannot use (see
     // `file::startup_check`: a directory must pass in full; a remote store
     // that cannot be reached is logged and the server starts, so a pod
     // restarted during its outage does not crash loop).
-    let file_store =
-        crate::file::build_storage(&config.file_storage, &config.uploads_dir, &config.files_url)?;
-    crate::file::startup_check(file_store.as_ref()).await?;
+    let file_store = trovato_kernel::file::build_storage(
+        &config.file_storage,
+        &config.uploads_dir,
+        &config.files_url,
+    )?;
+    trovato_kernel::file::startup_check(file_store.as_ref()).await?;
 
     // With migrations as their own step, wait (alive, not ready) until the
     // schema this binary needs is there, rather than exit and crash loop.
@@ -697,7 +1098,8 @@ async fn run_server(log_receiver: system_log::SystemLogReceiver) -> Result<()> {
         let search = state.search().clone();
         let token = shutdown_token.clone();
         tokio::spawn(async move {
-            let mut interval = tokio::time::interval(crate::search::analytics::FLUSH_INTERVAL);
+            let mut interval =
+                tokio::time::interval(trovato_kernel::search::analytics::FLUSH_INTERVAL);
             loop {
                 tokio::select! {
                     _ = interval.tick() => {
@@ -790,6 +1192,21 @@ async fn run_server(log_receiver: system_log::SystemLogReceiver) -> Result<()> {
         info!(workers = mail_workers.len(), "Mail workers started");
     }
 
+    // The import worker (B458): runs `trovato import` jobs inside this
+    // process, one at a time, with the plugins and templates it already
+    // holds. Always spawned: idle, it waits on a Postgres NOTIFY and looks
+    // at the queue twice a minute. On `workers_token`: it claims nothing from
+    // the signal on, and a job already running is waited for below.
+    let import_worker = {
+        let state = state.clone();
+        let token = workers_token.clone();
+        tokio::spawn(async move { trovato_kernel::import::job::run_worker(state, token).await })
+    };
+
+    // The edge cache purge drain (B303): turns pending tags into one
+    // `tap_cache_purge` dispatch a second, for as long as the process runs.
+    trovato_kernel::edge_cache::spawn_drain(state.clone());
+
     // Create session layer
     let same_site = match config.cookie_same_site.as_str() {
         "lax" => SameSite::Lax,
@@ -847,6 +1264,7 @@ async fn run_server(log_receiver: system_log::SystemLogReceiver) -> Result<()> {
         .merge(routes::user_delete::router())
         .merge(routes::admin::router())
         .merge(routes::password_reset::router())
+        .merge(routes::mail_webhook::router())
         .merge(routes::webauthn::router())
         .merge(routes::sessions::router())
         .merge(routes::recovery::router())
@@ -857,7 +1275,7 @@ async fn run_server(log_receiver: system_log::SystemLogReceiver) -> Result<()> {
         .merge(routes::plugin_admin::router())
         .merge(routes::search::router())
         .merge(routes::cron::router())
-        .merge(routes::file::router())
+        .merge(routes::file::router(state.files().upload_body_limit()))
         .merge(routes::metrics::router())
         .merge(routes::api_token::router())
         // The AI Assistant's themed page (its API routes are in api_v1).
@@ -867,99 +1285,99 @@ async fn run_server(log_receiver: system_log::SystemLogReceiver) -> Result<()> {
         .merge(routes::tile_admin::router())
         .merge(routes::static_files::router())
         .merge(routes::sitemap::router())
+        // The reverse-proxy certificate-authorization endpoint (BG4 part a).
+        .merge(routes::tenant_domain::router())
         // Plugin-gated routes — runtime middleware returns 404 when disabled.
-        .merge(routes::gated_plugin_routes(&state))
-        // Dynamic gather route aliases from query display configs.
-        .merge(routes::gather_routes::build_gather_route_router(
-            &state.gather().list_queries(),
-        ))
-        // RSS and Atom feeds declared by gather query display configs.
-        .merge(routes::feed::build_feed_router(&state.gather().list_queries()))
-        // Plugin-served API routes from `tap_menu` entries whose handler_type
-        // is `api` (G-NO-PLUGIN-HTTP). Entries that name a callback without
-        // asking for `api` are logged: that combination registers nothing.
-        .merge(routes::plugin_api::build_plugin_api_router(
-            &state.menu_registry().all().cloned().collect::<Vec<_>>(),
-        ))
-        // Owner routes for the vocabulary owners plugins declare (B108).
-        .merge(routes::owned_vocabulary::router(&state));
+        .merge(routes::gated_plugin_routes(&state));
 
-    // Wrap the inner router with state so we can clone it for the fallback.
-    let inner_with_state: Router = inner_router.clone().with_state(state.clone());
-    let shared_router = Arc::new(inner_with_state);
+    // The routes built from data that changes while the server runs (hosted
+    // tenancy part 5, `routes::live`): gather route aliases and feeds from
+    // the gather display configs, plugin API routes from `tap_menu` entries
+    // whose handler_type is `api` (G-NO-PLUGIN-HTTP; an entry that names a
+    // callback without asking for `api` is logged and registers nothing), and
+    // the owner routes of the vocabulary owners plugins declare (B108).
+    // Rebuilt when the gathers change, so a new gather route or feed serves
+    // without a restart, and looked up per blog in `host` mode.
+    let live_routes = routes::live::LiveRoutes::install(
+        &state,
+        inner_router.clone().with_state(state.clone()),
+        true,
+    )?;
 
-    // Build the outer app with a fallback that handles path alias resolution.
-    // In Axum 0.8, Router::layer() middleware runs AFTER route matching, so
-    // URI rewriting in middleware cannot affect which route is matched.
-    // The fallback receives all unmatched requests and forwards them to the
-    // inner router after resolving any URL alias.
+    // Build the outer app with a fallback that serves the live routes, then
+    // path aliases. In Axum 0.8, Router::layer() middleware runs AFTER route
+    // matching, so URI rewriting in middleware cannot affect which route is
+    // matched. The fallback receives all unmatched requests, tries the live
+    // routes, then forwards to the kernel and live routes after resolving
+    // any URL alias.
     let app = inner_router
-        .fallback({
-            let router = shared_router.clone();
-            let app_state = state.clone();
-            move |session: Session, request: axum::extract::Request| {
-                let router = router.clone();
-                let app_state = app_state.clone();
-                async move {
-                    crate::middleware::path_alias_fallback(app_state, session, router, request).await
-                }
-            }
+        .fallback(move |request: axum::extract::Request| {
+            routes::live::dispatch(live_routes.clone(), request)
         })
         // Middleware layers (last added = first executed in request flow):
-        // TraceLayer → track_request_timing → security_headers → CORS → session → rate_limit(per-IP) →
-        // bearer_auth → api_token → rate_limit(per-user) → install_check →
-        // negotiate_language → redirect → routes
+        // TraceLayer → track_request_timing → security_headers → CORS → cache headers →
+        // resolve_tenant → session → rate_limit(per-IP) → bearer_auth → api_token →
+        // rate_limit(per-user) → install_check → negotiate_language → redirect → routes
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
-            crate::middleware::check_redirect,
+            trovato_kernel::middleware::check_redirect,
         ))
         // Who is acting and from where, for the audit rows the write services
         // record. Inside the session and API token layers, which it reads.
         .layer(axum::middleware::from_fn(
-            crate::middleware::scope_audit_actor,
+            trovato_kernel::middleware::scope_audit_actor,
         ))
         // FR-7b: maintain the per-user session index. Inside the session layer
         // so it can read the session the handler just wrote (a login, or a
         // cycle_id), which is exactly what it needs to observe.
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
-            crate::middleware::track_session,
+            trovato_kernel::middleware::track_session,
+        ))
+        // The required-action gate (B351): inside language negotiation, so it
+        // judges the path with any language prefix stripped (`/it/user/password`
+        // is the change form too), and inside both authentication layers, so
+        // it reads the session the handler runs on (the ephemeral one an API
+        // token request without a signed-in cookie gets, which carries no
+        // flag; otherwise the cookie session, flags and all).
+        .layer(axum::middleware::from_fn(
+            trovato_kernel::middleware::enforce_required_actions,
         ))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
-            crate::middleware::negotiate_language,
+            trovato_kernel::middleware::negotiate_language,
         ))
         // Maintenance mode: a 503 for everyone but a holder of the bypass
         // permission. After the installation check, inside the session layer.
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
-            crate::middleware::check_maintenance,
+            trovato_kernel::middleware::check_maintenance,
         ))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
-            crate::middleware::check_installation,
+            trovato_kernel::middleware::check_installation,
         ))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
-            crate::middleware::check_authenticated_rate_limit,
+            trovato_kernel::middleware::check_authenticated_rate_limit,
         ))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
-            crate::middleware::authenticate_api_token,
+            trovato_kernel::middleware::authenticate_api_token,
         ))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
-            crate::middleware::authenticate_bearer_token,
+            trovato_kernel::middleware::authenticate_bearer_token,
         ))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
-            crate::middleware::check_rate_limit,
+            trovato_kernel::middleware::check_rate_limit,
         ))
         // Resolve the trusted-proxy-gated client IP once (RATE-1), outer to the
         // rate-limit checks and all handlers so they share one vetted value.
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
-            crate::middleware::resolve_client_ip,
+            trovato_kernel::middleware::resolve_client_ip,
         ))
         // One error page (B84): every marked error, and every bare plain-text
         // one, rendered as the themed error page for a browser and as the
@@ -968,25 +1386,42 @@ async fn run_server(log_receiver: system_log::SystemLogReceiver) -> Result<()> {
         // authentication refusal is rendered the same way.
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
-            crate::middleware::render_error_pages,
+            trovato_kernel::middleware::render_error_pages,
         ))
         // The theme each render uses: the admin theme for `/admin`, the
         // default otherwise (B108). Outside the error-page layer, so an error
         // page is drawn in the request's theme too.
-        .layer(axum::middleware::from_fn(crate::middleware::scope_theme))
+        .layer(axum::middleware::from_fn(trovato_kernel::middleware::scope_theme))
         .layer(session_layer)
+        // Which blog this request is for: a no-op in `Default` mode (the only
+        // mode an install that never sets `TENANT_RESOLUTION_METHOD` ever
+        // sees). In `Host` mode an unrecognised hostname gets its bare 404
+        // here, outside the session, authentication, rate-limit and
+        // error-page layers, so it never loads a session, never answers a
+        // credential, and never draws the network's themed pages.
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            trovato_kernel::middleware::resolve_tenant,
+        ))
+        // Edge caching headers (B303): outside the session layer, so it sees
+        // the session layer's `Set-Cookie`, and inside the security headers
+        // layer below.
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            trovato_kernel::middleware::set_cache_headers,
+        ))
         .layer(cors)
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
-            crate::middleware::inject_security_headers,
+            trovato_kernel::middleware::inject_security_headers,
         ))
         // Request timing, outside every other layer so `Server-Timing` measures
         // the whole request rather than a part of it.
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
-            crate::middleware::track_request_timing,
+            trovato_kernel::middleware::track_request_timing,
         ))
-        .layer(crate::telemetry::trace_layer())
+        .layer(trovato_kernel::telemetry::trace_layer())
         .with_state(state.clone());
 
     // The front page: `/` served as the configured path, rewritten before
@@ -999,7 +1434,10 @@ async fn run_server(log_receiver: system_log::SystemLogReceiver) -> Result<()> {
     // Start the server: on the socket the waiting server holds, if there is
     // one, handed over only now so the probes answer while the app is built.
     let listener = match early_listener {
-        Some(waiting) => waiting.hand_over().await?,
+        Some(waiting) => waiting
+            .hand_over()
+            .await
+            .context("failed to take over the listening socket")?,
         None => tokio::net::TcpListener::bind(addr)
             .await
             .context("failed to bind to address")?,
@@ -1096,6 +1534,16 @@ async fn run_server(log_receiver: system_log::SystemLogReceiver) -> Result<()> {
     {
         warn!("A timer did not finish before the shutdown deadline; its lease returns it");
     }
+    // Always waited for, within the deadline: an import job cut off here
+    // rolls back with this process, and is failed as abandoned when next seen.
+    if tokio::time::timeout_at(deadline, import_worker)
+        .await
+        .is_err()
+    {
+        warn!(
+            "An import job did not finish before the shutdown deadline; it is failed and nothing it read is written"
+        );
+    }
     // Always waited for, within the deadline: a mail worker stops after at most
     // the one send in flight, and putting its other claims back now saves them
     // the lease (MAIL_CLAIM_LEASE_SECS) before another process may send them.
@@ -1135,34 +1583,6 @@ async fn run_server(log_receiver: system_log::SystemLogReceiver) -> Result<()> {
     Ok(())
 }
 
-/// The socket `serve` binds while it waits for its schema
-/// (`MIGRATE_ON_START=false`), and the probe-only server answering on it.
-struct WaitingServer {
-    listener: std::net::TcpListener,
-    stop: tokio::sync::oneshot::Sender<()>,
-    task: tokio::task::JoinHandle<std::io::Result<()>>,
-}
-
-impl WaitingServer {
-    /// Stop answering probes and give the socket to the full server.
-    /// Connections that arrive in between wait in the socket's backlog.
-    ///
-    /// Bounded: a client holding a half-sent request would otherwise keep the
-    /// probe server's graceful shutdown, and so the hand-over, waiting forever.
-    async fn hand_over(self) -> Result<tokio::net::TcpListener> {
-        let _ = self.stop.send(());
-        let mut task = self.task;
-        if tokio::time::timeout(std::time::Duration::from_secs(2), &mut task)
-            .await
-            .is_err()
-        {
-            task.abort();
-        }
-        tokio::net::TcpListener::from_std(self.listener)
-            .context("failed to take over the listening socket")
-    }
-}
-
 /// `serve` with `MIGRATE_ON_START=false`: bind the port and answer the probes
 /// (alive, not ready) until the schema has everything this binary needs,
 /// checking every two seconds, so a pod started before its migration Job has
@@ -1180,24 +1600,7 @@ async fn wait_for_schema(
     listener
         .set_nonblocking(true)
         .context("failed to configure the listening socket")?;
-    let probe_listener = tokio::net::TcpListener::from_std(
-        listener
-            .try_clone()
-            .context("failed to share the listening socket")?,
-    )?;
-    let (stop, stop_rx) = tokio::sync::oneshot::channel::<()>();
-    let task = tokio::spawn(async move {
-        axum::serve(probe_listener, routes::health::waiting_router())
-            .with_graceful_shutdown(async {
-                let _ = stop_rx.await;
-            })
-            .await
-    });
-    let waiting = WaitingServer {
-        listener,
-        stop,
-        task,
-    };
+    let waiting = WaitingServer::start(listener).context("failed to share the listening socket")?;
     info!(%addr, "MIGRATE_ON_START=false: checking the schema; answering probes only until it is ready");
 
     let signal = signalled(stop_signal);
@@ -1306,6 +1709,142 @@ async fn shutdown_signal() -> Signal {
     }
 }
 
+/// What `trovato install` was given on the command line, each value still
+/// possibly missing (its environment variable is tried next).
+struct InstallArgs {
+    admin_user: Option<String>,
+    admin_mail: Option<String>,
+    admin_password_stdin: bool,
+    site_name: Option<String>,
+    site_mail: Option<String>,
+}
+
+/// A flag's value, falling back to an environment variable: the flag wins
+/// when both are given.
+fn flag_or_env(flag: Option<String>, env_name: &str) -> Option<String> {
+    flag.or_else(|| std::env::var(env_name).ok())
+}
+
+/// The administrator's password for `trovato install`, read from stdin when
+/// `--admin-password-stdin` was given, or from the file named by
+/// TROVATO_INSTALL_ADMIN_PASSWORD_FILE otherwise. Never a command-line
+/// argument and never the password itself in an environment variable, so it
+/// cannot appear in `ps`, shell history or a container's recorded env.
+///
+/// `Ok(None)` when neither was given: fine when no administrator needs
+/// creating, an error otherwise.
+fn resolve_install_password(admin_password_stdin: bool) -> Result<Option<String>> {
+    if admin_password_stdin {
+        return Ok(Some(password_prompt::read_password_from_stdin(
+            "Admin password: ",
+        )?));
+    }
+    match std::env::var("TROVATO_INSTALL_ADMIN_PASSWORD_FILE") {
+        Ok(path) => {
+            let contents = std::fs::read_to_string(&path).with_context(|| {
+                format!("failed to read TROVATO_INSTALL_ADMIN_PASSWORD_FILE ({path})")
+            })?;
+            Ok(Some(contents.trim().to_string()))
+        }
+        Err(_) => Ok(None),
+    }
+}
+
+/// `trovato install`: an unattended, idempotent path to a working site, so a
+/// container start command can run it before `serve` with nobody opening the
+/// web installer (B272). Creates the first administrator and completes the
+/// site step the web installer's two POST handlers do
+/// (`services::install::create_admin`, `services::install::finish_site_setup`),
+/// through the same full server state `trovato generate` and `trovato user
+/// create` build so a plugin's `tap_user_register` and the audit trail see
+/// this account exactly as they see one the web installer created.
+///
+/// Exits 0 and changes nothing on a site that is already installed. A site
+/// with an administrator but no site step done (a previous run that reached
+/// the first step and stopped) completes only the missing step.
+async fn run_install_command(args: InstallArgs) -> Result<()> {
+    let config = Config::from_env().context("failed to load configuration")?;
+
+    let pool = db::create_pool(&config)
+        .await
+        .context("failed to create database pool")?;
+
+    prepare_schema_for_cli(&pool, &config).await?;
+
+    if models::SiteConfig::is_installed(&pool).await? {
+        println!("The site is already installed; nothing to do.");
+        return Ok(());
+    }
+
+    let admin_user = flag_or_env(args.admin_user, "TROVATO_INSTALL_ADMIN_USER")
+        .context("--admin-user (or TROVATO_INSTALL_ADMIN_USER) is required")?;
+    let admin_mail = flag_or_env(args.admin_mail, "TROVATO_INSTALL_ADMIN_MAIL").unwrap_or_default();
+    let site_name = flag_or_env(args.site_name, "TROVATO_INSTALL_SITE_NAME")
+        .context("--site-name (or TROVATO_INSTALL_SITE_NAME) is required")?;
+    let site_mail = flag_or_env(args.site_mail, "TROVATO_INSTALL_SITE_MAIL");
+
+    let state = AppState::new(&config)
+        .await
+        .context("failed to initialize application state")?;
+
+    let admin_count = services::install::admin_count(&pool)
+        .await
+        .context("failed to count administrators")?;
+
+    if admin_count == 0 {
+        let password = resolve_install_password(args.admin_password_stdin)?.context(
+            "an administrator password is required: pass --admin-password-stdin or set \
+             TROVATO_INSTALL_ADMIN_PASSWORD_FILE",
+        )?;
+        match services::install::create_admin(&state, &admin_user, &admin_mail, password, "cli")
+            .await
+        {
+            Ok(user) => {
+                println!("Created administrator '{}' ({}).", user.name, user.id);
+                if user.mail.is_empty() {
+                    println!(
+                        "The administrator has no email address, and so no password reset by email."
+                    );
+                }
+            }
+            Err(services::install::CreateAdminError::Username(msg)) => anyhow::bail!("{msg}"),
+            Err(services::install::CreateAdminError::Email(msg)) => anyhow::bail!("{msg}"),
+            Err(services::install::CreateAdminError::Password(msg)) => anyhow::bail!("{msg}"),
+            Err(services::install::CreateAdminError::UsernameTaken) => {
+                anyhow::bail!("Username '{admin_user}' already exists.")
+            }
+            Err(services::install::CreateAdminError::EmailTaken) => {
+                anyhow::bail!("Email '{admin_mail}' is already in use.")
+            }
+            Err(services::install::CreateAdminError::AdminExists) => {
+                println!("An administrator already exists; not creating one.");
+            }
+            Err(services::install::CreateAdminError::Failed(e)) => {
+                return Err(e.context("failed to create administrator"));
+            }
+        }
+    } else {
+        println!("An administrator already exists; not creating one.");
+    }
+
+    match services::install::finish_site_setup(&pool, &site_name, None, site_mail.as_deref()).await
+    {
+        Ok(()) => println!("Site configuration saved; the site is now installed."),
+        Err(services::install::FinishSiteSetupError::SiteNameRequired) => {
+            anyhow::bail!("Site name is required.")
+        }
+        Err(services::install::FinishSiteSetupError::SiteNameSaveFailed(e)) => {
+            return Err(e.context("failed to save site configuration"));
+        }
+        Err(services::install::FinishSiteSetupError::MarkInstalledFailed(e)) => {
+            return Err(e.context("failed to mark the site installed"));
+        }
+    }
+
+    println!("{}", bump_from_cli(&config, &CacheKind::ALL).await);
+    Ok(())
+}
+
 /// Run a plugin CLI command with a minimal context (pool only).
 async fn run_plugin_command(action: PluginAction) -> Result<()> {
     // `New` needs no DB connection — handle it before pool setup.
@@ -1339,7 +1878,7 @@ async fn run_plugin_command(action: PluginAction) -> Result<()> {
             plugin::cli::cmd_plugin_enable(&pool, &config.plugins_dirs, &name).await?;
         }
         PluginAction::Disable { name } => {
-            plugin::cli::cmd_plugin_disable(&pool, &name).await?;
+            plugin::cli::cmd_plugin_disable(&pool, &config.slots, &name).await?;
         }
     }
 
@@ -1361,15 +1900,35 @@ async fn run_config_command(action: ConfigAction) -> Result<()> {
     prepare_schema_for_cli(&pool, &config).await?;
 
     // `file` config entities carry bytes, which go to the site's file storage.
-    let files = std::sync::Arc::new(crate::file::FileService::new(
-        pool.clone(),
-        crate::file::build_storage(&config.file_storage, &config.uploads_dir, &config.files_url)?,
-    ));
+    let files = std::sync::Arc::new(
+        trovato_kernel::file::FileService::new(
+            pool.clone(),
+            trovato_kernel::file::build_storage(
+                &config.file_storage,
+                &config.uploads_dir,
+                &config.files_url,
+            )?,
+        )
+        .with_upload_ceiling(config.runtime.upload_max_file_size),
+    );
     // Plugin config tables are named in the manifests on disk.
     let plugins = config_storage::PluginConfigSet::discover(&config.plugins_dirs).await;
     let storage = config_storage::DirectConfigStorage::new(pool.clone())
         .with_files(files)
         .with_plugins(plugins);
+    // The field kinds the enabled plugins declare, so an import can check the
+    // values of a plugin kind (nothing is loaded when no enabled plugin
+    // declares one). An export reads no values through them, so it loads none.
+    if matches!(action, ConfigAction::Import { .. }) {
+        let enabled: std::collections::HashSet<String> = plugin::status::get_enabled_names(&pool)
+            .await
+            .context("failed to read the enabled plugins")?
+            .into_iter()
+            .collect();
+        storage.set_field_kinds(
+            content::field_kinds::load_for_cli(&config.plugins_dirs, &enabled).await,
+        );
+    }
 
     match action {
         ConfigAction::Export { dir, clean } => {
@@ -1388,7 +1947,7 @@ async fn run_config_command(action: ConfigAction) -> Result<()> {
                 println!("{}", bump_from_cli(&config, &CacheKind::ALL).await);
                 // Imported content, aliases and search settings bypass the item
                 // service, so the static search index is rebuilt in full.
-                crate::cron::request_search_index_rebuild(&pool).await;
+                trovato_kernel::cron::request_search_index_rebuild(&pool).await;
                 if result.counts.contains_key("plugin_status") {
                     println!("{CLI_PLUGIN_RESTART_NOTE}");
                 }
@@ -1442,6 +2001,7 @@ async fn run_user_command(action: UserAction) -> Result<()> {
         UserAction::Create {
             username,
             mail,
+            display_name,
             roles,
             blocked,
             no_password,
@@ -1451,6 +2011,7 @@ async fn run_user_command(action: UserAction) -> Result<()> {
                 // Trimmed: a whitespace-only address is "no address", as the
                 // admin form's storage path treats it.
                 mail: mail.unwrap_or_default().trim().to_string(),
+                display_name: display_name.unwrap_or_default().trim().to_string(),
                 roles,
                 blocked,
             };
@@ -1467,8 +2028,11 @@ async fn run_user_command(action: UserAction) -> Result<()> {
                 None => password_prompt::read_password_from_stdin("New password: ")?,
             };
 
-            if password.len() < 12 {
-                anyhow::bail!("Password must be at least 12 characters.");
+            if let Err(msg) = models::PasswordPolicy::load(&pool)
+                .await?
+                .validate(&password)
+            {
+                anyhow::bail!("{msg}");
             }
 
             let user = models::User::find_by_name(&pool, &username)
@@ -1559,10 +2123,137 @@ async fn run_user_command(action: UserAction) -> Result<()> {
     Ok(())
 }
 
+/// `trovato blog disable` and `enable`: one call into
+/// `services::blog_roles::set_enabled`, then the bump that tells every server.
+async fn set_blog_enabled(
+    pool: &sqlx::PgPool,
+    config: &Config,
+    machine_name: &str,
+    enable: bool,
+) -> Result<()> {
+    let changed = services::blog_roles::set_enabled(pool, machine_name, enable).await?;
+    println!(
+        "{machine_name} is {}{}.",
+        if enable { "enabled" } else { "disabled" },
+        if changed { "" } else { " (it already was)" }
+    );
+    println!(
+        "{}",
+        bump_from_cli(config, &[CacheKind::TenantDomains]).await
+    );
+    Ok(())
+}
+
+/// `trovato blog`: `create` calls into `services::tenant_service`, the rest
+/// into `services::blog_roles`, the same paths the admin screens a later
+/// part adds call through.
+async fn run_blog_command(action: BlogAction) -> Result<()> {
+    let config = Config::from_env().context("failed to load configuration")?;
+    let pool = db::create_pool(&config)
+        .await
+        .context("failed to create database pool")?;
+    prepare_schema_for_cli(&pool, &config).await?;
+
+    match action {
+        BlogAction::Create {
+            machine_name,
+            name,
+            owner,
+            domain,
+        } => {
+            let owner_user = models::User::find_by_name(&pool, &owner)
+                .await?
+                .with_context(|| format!("no such user: {owner}"))?;
+            let blog = services::tenant_service::create_blog(
+                &pool,
+                name.as_deref().unwrap_or(&machine_name),
+                &machine_name,
+                owner_user.id,
+                config.runtime.base_domain.as_deref(),
+                config.runtime.network_host.as_deref(),
+                domain.as_deref(),
+            )
+            .await?;
+            println!(
+                "Created blog '{}' ({}), owned by '{}'.",
+                blog.tenant.name, blog.tenant.id, owner_user.name
+            );
+            if let Some(primary) = &blog.primary_domain {
+                println!("Primary domain: {primary}");
+            }
+            if let Some(domain) = &domain {
+                println!("Custom domain: {domain}");
+            }
+            println!(
+                "{}",
+                bump_from_cli(&config, &[CacheKind::TenantDomains]).await
+            );
+        }
+        BlogAction::Member {
+            action:
+                BlogMemberAction::Add {
+                    machine_name,
+                    username_or_email,
+                    roles,
+                },
+        } => {
+            let roles: Vec<&str> = roles.iter().map(String::as_str).collect();
+            services::blog_roles::add_member(&pool, &machine_name, &username_or_email, &roles)
+                .await?;
+            println!(
+                "If an account {username_or_email:?} exists, it is now a member of {machine_name} \
+                 holding {}.",
+                roles.join(", ")
+            );
+            println!(
+                "{}",
+                bump_from_cli(&config, &[CacheKind::Permissions, CacheKind::TenantDomains]).await
+            );
+        }
+        BlogAction::Member {
+            action: BlogMemberAction::List { machine_name },
+        } => {
+            let blog = services::blog_roles::find_blog(&pool, &machine_name).await?;
+            for member in services::blog_roles::list_members(&pool, blog.id).await? {
+                println!(
+                    "{}\t{}\t{}",
+                    member.name,
+                    member.mail,
+                    member.roles.join(",")
+                );
+            }
+        }
+        BlogAction::Role {
+            action:
+                BlogRoleAction::Add {
+                    machine_name,
+                    role,
+                    permissions,
+                },
+        } => {
+            let permissions: Vec<&str> = permissions.iter().map(String::as_str).collect();
+            services::blog_roles::add_role(&pool, &machine_name, &role, &permissions).await?;
+            println!("Role {role:?} on {machine_name} holds what it held and {permissions:?}.");
+            println!(
+                "{}",
+                bump_from_cli(&config, &[CacheKind::Permissions]).await
+            );
+        }
+        BlogAction::Disable { machine_name } => {
+            set_blog_enabled(&pool, &config, &machine_name, false).await?;
+        }
+        BlogAction::Enable { machine_name } => {
+            set_blog_enabled(&pool, &config, &machine_name, true).await?;
+        }
+    }
+    Ok(())
+}
+
 /// What `trovato user create` was asked for, short of the password.
 struct NewAccount {
     username: String,
     mail: String,
+    display_name: String,
     roles: Vec<String>,
     blocked: bool,
 }
@@ -1589,6 +2280,7 @@ async fn create_user_from_cli(
         None,
         &account.username,
         &account.mail,
+        &account.display_name,
         password.as_deref(),
     )
     .await;
@@ -1613,6 +2305,7 @@ async fn create_user_from_cli(
         // Never a superuser: the form allows it only to a superuser, and
         // nobody is signed in here.
         is_admin: false,
+        display_name: account.display_name.clone(),
     };
     let nobody = tap::UserContext::anonymous();
     let user = if account.blocked {
@@ -1683,21 +2376,243 @@ async fn create_user_from_cli(
 /// `trovato import`: content from another site, through `import::import`
 /// (`docs/design/import.md`). Runs as the operator, the bypass every command
 /// here runs with; the records are still checked as the forms check them.
-async fn run_import_command(file: &std::path::Path, dry_run: bool) -> Result<()> {
+///
+/// When a server is serving the site, and `--in-process` is not given, the
+/// file goes to that server as an import job (`import::job`) and this process
+/// only waits for it, so the server's plugins and templates, already loaded,
+/// are not loaded a second time here. With no server, the import runs here,
+/// as it always has.
+async fn run_import_command(
+    file: &std::path::Path,
+    dry_run: bool,
+    in_process: bool,
+    blog: Option<&str>,
+    options: import::ImportOptions,
+) -> Result<()> {
     let config = Config::from_env().context("failed to load configuration")?;
+    let name = file.display().to_string();
+    // The flag is not carried to a server's import job, so it runs here.
+    let in_process = in_process || options.skip_upload_limits;
+
+    // Read once, for both paths, only when it is stdin: a file is opened
+    // again by whichever path runs.
+    let mut stdin_data = None;
+    if !in_process {
+        let pool = db::create_pool(&config).await?;
+        let tenant = blog_tenant(&pool, blog).await?;
+        match import_through_server(
+            &config,
+            &pool,
+            file,
+            &name,
+            tenant,
+            dry_run,
+            &mut stdin_data,
+        )
+        .await?
+        {
+            Some(report) => {
+                print_import_report(&name, &report);
+                return refusals_are_a_failure(&report);
+            }
+            None => println!("No server is running for this site; importing in this process."),
+        }
+    }
+
     let state = AppState::new(&config)
         .await
         .context("failed to initialize application state")?;
-
-    let name = file.display().to_string();
-    let report = if name == "-" {
-        import::import(&state, std::io::stdin().lock(), dry_run).await?
-    } else {
-        let opened = std::fs::File::open(file).with_context(|| format!("cannot open {name}"))?;
-        import::import(&state, std::io::BufReader::new(opened), dry_run).await?
+    let tenant = blog_tenant(state.db(), blog).await?;
+    let run = async {
+        if let Some(data) = &stdin_data {
+            import::import_with(&state, data.as_slice(), dry_run, options).await
+        } else if name == "-" {
+            import::import_with(&state, std::io::stdin().lock(), dry_run, options).await
+        } else {
+            let opened =
+                std::fs::File::open(file).with_context(|| format!("cannot open {name}"))?;
+            import::import_with(&state, std::io::BufReader::new(opened), dry_run, options).await
+        }
     };
+    // In the same scope a server's job for the same site runs in, so the
+    // database ends the same whichever path ran: a blog's, or the network's
+    // own site (every model write and delete scoped to it).
+    let scope = match tenant {
+        Some(tenant) => tenant_scope::Scope {
+            tenant,
+            network_host: tenant == models::tenant::DEFAULT_TENANT_ID,
+        },
+        None => tenant_scope::Scope {
+            tenant: models::tenant::DEFAULT_TENANT_ID,
+            network_host: true,
+        },
+    };
+    let report = tenant_scope::scope(scope, run).await?;
+    print_import_report(&name, &report);
+    refusals_are_a_failure(&report)
+}
 
-    let verb = if dry_run { "Would import" } else { "Imported" };
+/// The tenant `--blog` names, `None` for the network's own site.
+async fn blog_tenant(pool: &sqlx::PgPool, blog: Option<&str>) -> Result<Option<Uuid>> {
+    let Some(blog) = blog else {
+        return Ok(None);
+    };
+    let tenant = models::tenant::Tenant::find_by_machine_name(pool, blog)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("no blog with machine name '{blog}'"))?;
+    Ok(Some(tenant.id))
+}
+
+/// Hand the import to the running server and wait for its result: `None`
+/// when no server is serving the site (or none took the job, which is then
+/// withdrawn), so the caller imports in process instead.
+async fn import_through_server(
+    config: &Config,
+    pool: &sqlx::PgPool,
+    file: &std::path::Path,
+    name: &str,
+    tenant: Option<Uuid>,
+    dry_run: bool,
+    stdin_data: &mut Option<Vec<u8>>,
+) -> Result<Option<import::ImportReport>> {
+    use import::job;
+
+    match job::server_present(pool).await {
+        Ok(true) => {}
+        Ok(false) => return Ok(None),
+        Err(e) => {
+            println!("Could not ask the database whether a server is running ({e:#}).");
+            return Ok(None);
+        }
+    }
+
+    // Stdin is read once and kept for the fallback; a file is read here and
+    // dropped once stored, and opened again if the fallback runs.
+    let read;
+    let data: &[u8] = if name == "-" {
+        let mut data = Vec::new();
+        std::io::Read::read_to_end(&mut std::io::stdin().lock(), &mut data)
+            .context("cannot read stdin")?;
+        stdin_data.insert(data).as_slice()
+    } else {
+        read = std::fs::read(file).with_context(|| format!("cannot open {name}"))?;
+        read.as_slice()
+    };
+    let storage = trovato_kernel::file::build_storage(
+        &config.file_storage,
+        &config.uploads_dir,
+        &config.files_url,
+    )?;
+    let tenant = tenant.unwrap_or(models::tenant::DEFAULT_TENANT_ID);
+    let id = job::enqueue(pool, storage.as_ref(), tenant, name, data, dry_run).await?;
+    println!("Handed to the running server as import job {id}; waiting for it.");
+    let outcome = wait_for_import_job(pool, storage.as_ref(), id).await;
+    // The server removes the upload from its storage; this removes it from
+    // the command's, in case the two are not the same (a misconfiguration
+    // the job fails on, which must not leave a site's content behind). Only
+    // once the job is over: a job still queued or running reads it yet.
+    match job::remove_upload_if_over(pool, storage.as_ref(), id).await {
+        Ok(true) => {}
+        Ok(false) => println!(
+            "Import job {id} is still in the server's hands; its file is removed when it ends."
+        ),
+        Err(e) => warn!(error = %format!("{e:#}"), "could not remove the import file's upload"),
+    }
+    outcome
+}
+
+/// Wait for import job `id` to end, printing its progress. `None` when the
+/// job was withdrawn unclaimed. Ctrl-C withdraws a job no server has claimed
+/// yet; a claimed one carries on in the server, and the command says so.
+async fn wait_for_import_job(
+    pool: &sqlx::PgPool,
+    storage: &dyn trovato_kernel::file::FileStorage,
+    id: Uuid,
+) -> Result<Option<import::ImportReport>> {
+    use import::job::{self, JobState};
+    let interrupted = tokio::signal::ctrl_c();
+    tokio::pin!(interrupted);
+
+    let queued_since = std::time::Instant::now();
+    // Abandoned jobs are swept by every server too; a waiting command only
+    // needs to notice its own server stopping, so it sweeps now and then.
+    let mut last_sweep: Option<std::time::Instant> = None;
+    let mut shown_progress = 0;
+    let mut last_shown = std::time::Instant::now();
+    loop {
+        tokio::select! {
+            () = tokio::time::sleep(std::time::Duration::from_millis(500)) => {}
+            _ = &mut interrupted => {
+                if job::withdraw(pool, storage, id).await? {
+                    anyhow::bail!("Interrupted: import job {id} was withdrawn; nothing was imported.");
+                }
+                anyhow::bail!(
+                    "Interrupted: import job {id} is already running in the server and carries \
+                     on there; it commits all of the file or none of it."
+                );
+            }
+        }
+        // A job whose server stopped is failed here as anywhere else.
+        if last_sweep.is_none_or(|at| at.elapsed() >= std::time::Duration::from_secs(15)) {
+            last_sweep = Some(std::time::Instant::now());
+            if let Err(e) = job::fail_orphans(pool, storage).await {
+                warn!(error = %format!("{e:#}"), "could not check for abandoned import jobs");
+            }
+        }
+        let Some(current) = job::load(pool, id).await? else {
+            anyhow::bail!("import job {id} disappeared");
+        };
+        match current.state {
+            JobState::Queued => {
+                // No server took it, and none is there to: take it back.
+                if queued_since.elapsed() > std::time::Duration::from_secs(30)
+                    && !job::server_present(pool).await.unwrap_or(false)
+                    && job::withdraw(pool, storage, id).await?
+                {
+                    println!("No server took import job {id}; withdrawn.");
+                    return Ok(None);
+                }
+            }
+            JobState::Running => {
+                if current.progress != shown_progress
+                    && last_shown.elapsed() >= std::time::Duration::from_secs(5)
+                {
+                    println!("  ... line {}", current.progress);
+                    shown_progress = current.progress;
+                    last_shown = std::time::Instant::now();
+                }
+            }
+            JobState::Succeeded if current.finished => {
+                return current
+                    .report
+                    .map(Some)
+                    .ok_or_else(|| anyhow::anyhow!("import job {id} succeeded with no report"));
+            }
+            JobState::Succeeded => {}
+            JobState::Failed => {
+                let message = current
+                    .error
+                    .unwrap_or_else(|| "the import failed".to_string());
+                return Err(match current.error_line {
+                    Some(line) => import::ImportFailed {
+                        line: usize::try_from(line).unwrap_or_default(),
+                        message,
+                    }
+                    .into(),
+                    None => anyhow::anyhow!("{message} (nothing was imported)"),
+                });
+            }
+        }
+    }
+}
+
+/// What `trovato import` prints for a finished import, from either path.
+fn print_import_report(name: &str, report: &import::ImportReport) {
+    let verb = if report.dry_run {
+        "Would import"
+    } else {
+        "Imported"
+    };
     println!("{verb} {} records from {name}:", report.records);
     for line in report.lines() {
         println!("{line}");
@@ -1705,12 +2620,32 @@ async fn run_import_command(file: &std::path::Path, dry_run: bool) -> Result<()>
     println!(
         "{} change(s){}.",
         report.changes(),
-        if dry_run { ", none written" } else { "" }
+        if report.dry_run { ", none written" } else { "" }
     );
     if let Some(note) = &report.cache_note {
         println!("{note}");
     }
-    Ok(())
+    for warning in &report.file_cleanup_warnings {
+        println!("Warning: {warning}");
+    }
+    for warning in &report.warnings {
+        println!("Warning: {warning}");
+    }
+    for refused in &report.refused {
+        println!("Refused line {}: {}", refused.line, refused.message);
+    }
+}
+
+/// The exit status of an import that refused records: the rest of the file was
+/// imported, but a script must not read a partial import as a clean one.
+fn refusals_are_a_failure(report: &import::ImportReport) -> Result<()> {
+    if report.refused.is_empty() {
+        return Ok(());
+    }
+    anyhow::bail!(
+        "{} record(s) were refused for their size and not imported (see above)",
+        report.refused.len()
+    )
 }
 
 /// `trovato item`: an operator acting directly on an item, the same database
@@ -1757,8 +2692,228 @@ async fn run_item_command(action: ItemAction) -> Result<()> {
                 }
             }
         }
+        ItemAction::Delete { ids } => {
+            // The same operator bypass as `revision-delete` above.
+            let operator = tap::UserContext::administrator(Uuid::nil(), Vec::new());
+            let mut failed = 0usize;
+            let mut deleted = 0usize;
+            for id in &ids {
+                match delete_item_in_its_blog(&state, *id, &operator).await {
+                    Ok(true) => {
+                        deleted += 1;
+                        let id_text = id.to_string();
+                        system_log::record_info(
+                            state.db(),
+                            "content",
+                            "item deleted from the CLI",
+                            &[("item_id", &id_text), ("source", "cli")],
+                        )
+                        .await;
+                        println!("Item '{id}' deleted.");
+                    }
+                    Ok(false) => {
+                        eprintln!("Item '{id}' not found.");
+                        failed += 1;
+                    }
+                    Err(e) => {
+                        eprintln!("Item '{id}' not deleted: {e:#}");
+                        failed += 1;
+                    }
+                }
+            }
+            if deleted > 0 {
+                // The deletes left their cache invalidations to this process:
+                // the generation bumps are sent in the background and the
+                // edge cache purge waits for a drain, and both would be lost
+                // when the command exits. Send them now and wait for both.
+                println!(
+                    "{}",
+                    bump_from_cli(&config, &[CacheKind::Items, CacheKind::Menus]).await
+                );
+                if trovato_kernel::edge_cache::drain_now(&state).await
+                    == trovato_kernel::edge_cache::DrainOutcome::Failed
+                {
+                    eprintln!(
+                        "A purge plugin could not take the edge cache purge; a CDN may serve \
+                         the deleted items until their pages expire."
+                    );
+                }
+            }
+            if failed > 0 {
+                anyhow::bail!("{failed} of {} item(s) not deleted.", ids.len());
+            }
+        }
     }
 
+    Ok(())
+}
+
+/// Delete item `id` through `ItemService::delete` inside the scope of the
+/// blog the item belongs to, as a request on that blog's own host would: the
+/// menu links and aliases the delete takes with it are then that blog's
+/// only, never another blog's link at the same path. `Ok(false)` when there
+/// is no such item.
+async fn delete_item_in_its_blog(
+    state: &AppState,
+    id: Uuid,
+    operator: &tap::UserContext,
+) -> Result<bool> {
+    let Some((_, tenant)) = models::Item::find_by_id_with_tenant(state.db(), id).await? else {
+        return Ok(false);
+    };
+    let scope = tenant_scope::Scope {
+        tenant,
+        network_host: tenant == models::tenant::DEFAULT_TENANT_ID,
+    };
+    tenant_scope::scope(scope, state.items().delete(id, operator)).await
+}
+
+/// Run a `trovato stage` command through `StageService`, as the operator
+/// (the administrator bypass every CLI command runs with).
+async fn run_stage_command(action: StageAction) -> Result<()> {
+    use trovato_kernel::stage::review::{StaleReview, render_text, resolution_from};
+    let config = Config::from_env().context("failed to load configuration")?;
+    let state = AppState::new(&config)
+        .await
+        .context("failed to initialize application state")?;
+    let operator = tap::UserContext::administrator(Uuid::nil(), Vec::new());
+    let stages = state.stage();
+
+    match action {
+        StageAction::List => {
+            let list = stages.list_stages().await?;
+            let ids: Vec<Uuid> = list.iter().map(|s| s.id).collect();
+            let with_changes = stages.stages_with_changes(&ids).await?;
+            for stage in list {
+                let pending = if stage.id == models::stage::LIVE_STAGE_ID {
+                    "live"
+                } else if with_changes.contains(&stage.id) {
+                    "has changes"
+                } else {
+                    "no changes"
+                };
+                println!(
+                    "{}  {}  ({}, {})",
+                    stage.machine_name, stage.id, stage.label, pending
+                );
+            }
+        }
+        StageAction::Review {
+            stage,
+            json,
+            overwrite,
+            cancel_on_conflict,
+        } => {
+            let stage = stages.require_stage(&stage).await?;
+            let resolution = resolution_from(&overwrite, cancel_on_conflict);
+            let review = stages.review(stage.id, &operator, &resolution).await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&review)?);
+            } else {
+                print!("{}", render_text(&review));
+            }
+        }
+        StageAction::Publish {
+            stage,
+            fingerprint,
+            overwrite,
+            cancel_on_conflict,
+            json,
+        } => {
+            let stage = stages.require_stage(&stage).await?;
+            let resolution = resolution_from(&overwrite, cancel_on_conflict);
+            match stages
+                .publish_reviewed(stage.id, &operator, &resolution, &fingerprint)
+                .await
+            {
+                Ok(outcome) => {
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&outcome)?);
+                    } else if outcome.result.success {
+                        println!(
+                            "Published '{}': {} items published, {} deleted, {} aliases and menu links. Record {}.",
+                            stage.machine_name,
+                            outcome.result.items_published,
+                            outcome.result.items_deleted,
+                            outcome.result.dependents_published,
+                            outcome
+                                .publish_id
+                                .map(|id| id.to_string())
+                                .unwrap_or_default()
+                        );
+                    }
+                    if !outcome.result.success {
+                        anyhow::bail!(
+                            "nothing was published: {}",
+                            outcome.result.error_message.unwrap_or_default()
+                        );
+                    }
+                }
+                Err(e) => {
+                    if let Some(stale) = e.downcast_ref::<StaleReview>() {
+                        if json {
+                            println!("{}", serde_json::to_string_pretty(&stale.review)?);
+                        } else {
+                            print!("{}", render_text(&stale.review));
+                        }
+                        anyhow::bail!(
+                            "the stage or Live changed since that review; nothing was published. \
+                             Read the review above and publish with --fingerprint {}",
+                            stale.review.fingerprint
+                        );
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        StageAction::Discard { stage, entity } => {
+            let stage = stages.require_stage(&stage).await?;
+            let outcome = stages.discard(stage.id, &operator, &entity).await?;
+            let r = &outcome.removed;
+            println!(
+                "Discarded '{}' from '{}': {} items, {} aliases, {} menu links, {} deletions. Live is unchanged.",
+                entity,
+                stage.machine_name,
+                r.items.len(),
+                r.aliases.len(),
+                r.menu_links.len(),
+                r.deletions.len()
+            );
+        }
+        StageAction::Publishes { stage, id } => {
+            // A record outlives its stage: a deleted stage is still named by
+            // its UUID.
+            let stage_id = match stages.find_stage(&stage).await? {
+                Some(found) => found.id,
+                None => Uuid::parse_str(&stage).map_err(|_| {
+                    trovato_kernel::stage::review::StageRequestError::NotFound(format!(
+                        "no stage '{stage}' (a deleted stage's records are read by its UUID)"
+                    ))
+                })?,
+            };
+            if let Some(id) = id {
+                let record = stages
+                    .publish_record(id)
+                    .await?
+                    .filter(|r| r.stage_id == stage_id)
+                    .with_context(|| format!("no publish record {id} of this stage"))?;
+                println!("{}", serde_json::to_string_pretty(&record)?);
+            } else {
+                for r in stages.publishes(stage_id).await? {
+                    println!(
+                        "{}  started {}  {} published, {} deleted, {} dependents, {} conflicts ({} skipped)",
+                        r.id,
+                        r.started,
+                        r.counts.items_published,
+                        r.counts.items_deleted,
+                        r.counts.dependents_published,
+                        r.counts.conflicts,
+                        r.counts.skipped
+                    );
+                }
+            }
+        }
+    }
     Ok(())
 }
 
@@ -1785,7 +2940,201 @@ async fn find_user_and_role(
 /// status waits for a restart; everything else an import writes does not.
 const CLI_PLUGIN_RESTART_NOTE: &str = "Plugin enable and disable take effect when the servers restart (all of them, if more than one).";
 
-/// `trovato cache clear`.
+/// Run a `trovato queue-runner` command: the cron report's save path
+/// ([`trovato_kernel::cron::save_queue_runner_config`]), and the same site log entry.
+async fn run_queue_runner_command(action: QueueRunnerAction) -> Result<()> {
+    let config = Config::from_env().context("failed to load configuration")?;
+    let pool = db::create_pool(&config)
+        .await
+        .context("failed to create database pool")?;
+    let mut setting = trovato_kernel::cron::load_queue_runner_config(&pool).await;
+    let describe = |s: &trovato_kernel::cron::QueueRunnerConfig| {
+        if s.enabled {
+            format!("on, every {} seconds", s.poll_interval_secs)
+        } else {
+            format!(
+                "off (cron drains the queue; the saved cycle is {} seconds)",
+                s.poll_interval_secs
+            )
+        }
+    };
+    match action {
+        QueueRunnerAction::Show => {
+            println!("Resident queue runner: {}.", describe(&setting));
+            return Ok(());
+        }
+        QueueRunnerAction::Enable { poll_interval_secs } => {
+            setting.enabled = true;
+            if let Some(secs) = poll_interval_secs {
+                setting.poll_interval_secs = secs;
+            }
+        }
+        QueueRunnerAction::Disable => setting.enabled = false,
+    }
+    trovato_kernel::cron::save_queue_runner_config(&pool, &setting).await?;
+    let enabled = setting.enabled.to_string();
+    let secs = setting.poll_interval_secs.to_string();
+    system_log::record_info(
+        &pool,
+        "config",
+        "queue runner setting saved",
+        &[
+            ("enabled", &enabled),
+            ("poll_interval_secs", &secs),
+            ("source", "cli"),
+        ],
+    )
+    .await;
+    println!("Resident queue runner: {}.", describe(&setting));
+    if setting.enabled {
+        println!(
+            "A server whose runner is not already running starts it when it next starts: \
+             restart those servers. Their cron keeps draining the queue until then."
+        );
+    } else {
+        println!("Running servers stop draining within one cycle; cron drains the queue again.");
+    }
+    Ok(())
+}
+
+/// Run a `trovato mail` command, through the kernel's own write functions
+/// (`services::mail_worker`), each change written to the site log.
+async fn run_mail_command(action: MailAction) -> Result<()> {
+    use trovato_kernel::services::mail_worker::{self, BlogMailLimits};
+    let config = Config::from_env().context("failed to load configuration")?;
+    let pool = db::create_pool(&config)
+        .await
+        .context("failed to create database pool")?;
+    match action {
+        MailAction::Limits {
+            blog,
+            hourly,
+            daily,
+            transactional_hourly,
+            clear,
+        } => {
+            let changing =
+                clear || hourly.is_some() || daily.is_some() || transactional_hourly.is_some();
+            let Some(blog) = blog else {
+                if changing {
+                    anyhow::bail!("name the blog whose limits to change");
+                }
+                let blogs: Vec<(String, String)> =
+                    sqlx::query_as("SELECT machine_name, name FROM tenant ORDER BY machine_name")
+                        .fetch_all(&pool)
+                        .await
+                        .context("failed to list the blogs")?;
+                println!("Blogs, by machine name:");
+                for (machine_name, name) in blogs {
+                    println!("  {machine_name}  ({name})");
+                }
+                return Ok(());
+            };
+            let tenant = models::tenant::Tenant::find_by_machine_name(&pool, &blog)
+                .await?
+                .ok_or_else(|| anyhow::anyhow!("no blog with machine name '{blog}'"))?;
+            let mut limits = mail_worker::blog_mail_limits(&pool, tenant.id).await?;
+            if clear {
+                limits = BlogMailLimits::default();
+            }
+            limits.hourly = hourly.or(limits.hourly);
+            limits.daily = daily.or(limits.daily);
+            limits.transactional_hourly = transactional_hourly.or(limits.transactional_hourly);
+            if changing {
+                mail_worker::set_blog_mail_limits(&pool, tenant.id, &limits).await?;
+                let stored = serde_json::to_string(&limits)?;
+                system_log::record_info(
+                    &pool,
+                    "config",
+                    "blog mail limits saved",
+                    &[("blog", &blog), ("mail_limits", &stored), ("source", "cli")],
+                )
+                .await;
+            }
+            let shown = |own: Option<u32>, default: i64| match own {
+                Some(0) => "no limit (this blog's own)".to_string(),
+                Some(n) => format!("{n} (this blog's own)"),
+                None if default == 0 => "no limit (network default)".to_string(),
+                None => format!("{default} (network default)"),
+            };
+            println!(
+                "Mail limits for '{blog}' (network defaults as this shell's MAIL_BLOG_* settings give them):"
+            );
+            println!(
+                "  bulk per hour:          {}",
+                shown(limits.hourly, config.mail.blog_hourly_limit)
+            );
+            println!(
+                "  bulk per day:           {}",
+                shown(limits.daily, config.mail.blog_daily_limit)
+            );
+            println!(
+                "  transactional per hour: {}",
+                shown(
+                    limits.transactional_hourly,
+                    config.mail.blog_transactional_hourly_limit
+                )
+            );
+        }
+        MailAction::Suppress { address, detail } => {
+            let done = mail_worker::suppress_address(&pool, &address, detail.as_deref()).await?;
+            let address = mail_worker::suppression_address(&address)?;
+            if done == mail_worker::Suppressed::Already {
+                println!(
+                    "{address} already gets no mail (a hard bounce or an earlier suppress); \
+                     left as it was, without the note."
+                );
+            } else {
+                system_log::record_info(
+                    &pool,
+                    "config",
+                    "mail address suppressed",
+                    &[
+                        ("address", &mail_worker::masked_address(&address)),
+                        ("source", "cli"),
+                    ],
+                )
+                .await;
+                if done == mail_worker::Suppressed::Widened {
+                    println!(
+                        "{address} was suppressed for a complaint (bulk mail only); no blog \
+                         will send it any mail now."
+                    );
+                } else {
+                    println!("No blog will mail {address} any more.");
+                }
+            }
+        }
+        MailAction::Suppressed { address } => {
+            match mail_worker::suppression_reason(&pool, &address).await? {
+                Some(reason) => println!("{address} is suppressed: {reason}."),
+                None => println!("{address} is not suppressed."),
+            }
+        }
+        MailAction::Unsuppress { address } => {
+            let address = mail_worker::suppression_address(&address)?;
+            match mail_worker::unsuppress_address(&pool, &address).await? {
+                Some(reason) => {
+                    system_log::record_info(
+                        &pool,
+                        "config",
+                        "mail address unsuppressed",
+                        &[
+                            ("address", &mail_worker::masked_address(&address)),
+                            ("reason", &reason),
+                            ("source", "cli"),
+                        ],
+                    )
+                    .await;
+                    println!("{address} may be mailed again (it was suppressed for: {reason}).");
+                }
+                None => println!("{address} was not suppressed."),
+            }
+        }
+    }
+    Ok(())
+}
+
 async fn run_search_command(action: SearchAction) -> Result<()> {
     let config = Config::from_env().context("failed to load configuration")?;
     let pool = db::create_pool(&config)
@@ -1793,7 +3142,7 @@ async fn run_search_command(action: SearchAction) -> Result<()> {
         .context("failed to create database pool")?;
     match action {
         SearchAction::Rebuild => {
-            crate::cron::request_search_index_rebuild(&pool).await;
+            trovato_kernel::cron::request_search_index_rebuild(&pool).await;
             println!(
                 "A full search index rebuild will run at the next cron run \
                  (if the trovato_search plugin is installed)."
@@ -1829,6 +3178,7 @@ async fn run_locale_command(action: LocaleAction) -> Result<()> {
     Ok(())
 }
 
+/// `trovato cache clear`.
 async fn run_cache_command(action: CacheAction) -> Result<()> {
     let config = Config::from_env().context("failed to load configuration")?;
     match action {
@@ -1948,9 +3298,8 @@ fn build_cors_layer(config: &Config) -> CorsLayer {
 /// How long shutdown waits for the last exported spans to be sent.
 const EXPORT_FLUSH_LIMIT: std::time::Duration = std::time::Duration::from_secs(3);
 
-fn init_tracing() -> Result<system_log::SystemLogReceiver> {
-    let filter = EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| EnvFilter::new(telemetry::DEFAULT_LOG_FILTER));
+fn init_tracing(to_stderr: bool) -> Result<system_log::SystemLogReceiver> {
+    let filter = telemetry::log_filter(std::env::var("RUST_LOG").ok().as_deref());
     let (log_layer, log_receiver) = system_log::SystemLogLayer::new();
 
     // Trace export, off by default: then no layer wants a Gander span and
@@ -1962,7 +3311,12 @@ fn init_tracing() -> Result<system_log::SystemLogReceiver> {
     } else {
         None
     };
-    telemetry::subscriber(std::io::stdout, filter, log_layer, provider).init();
+    let writer = if to_stderr {
+        tracing_subscriber::fmt::writer::BoxMakeWriter::new(std::io::stderr)
+    } else {
+        tracing_subscriber::fmt::writer::BoxMakeWriter::new(std::io::stdout)
+    };
+    telemetry::subscriber(writer, filter, log_layer, provider).init();
     if export.otlp {
         info!(
             service = %export.service_name,
@@ -1978,7 +3332,7 @@ fn init_tracing() -> Result<system_log::SystemLogReceiver> {
 /// missing ones; until each is built, filtering or sorting on that field
 /// reads every item of its type.
 async fn warn_missing_field_indexes(state: &AppState) {
-    match crate::gather::field_index::missing(state.db()).await {
+    match trovato_kernel::gather::field_index::missing(state.db()).await {
         Ok(missing) => {
             for (item_type, field, index_state) in missing {
                 warn!(
@@ -1988,5 +3342,159 @@ async fn warn_missing_field_indexes(state: &AppState) {
             }
         }
         Err(e) => warn!(error = %e, "could not check item field indexes"),
+    }
+}
+
+/// `trovato drupal ...`: read a Drupal database, write Trovato files. Never
+/// opens DATABASE_URL.
+async fn run_drupal_command(action: DrupalAction) -> Result<()> {
+    match action {
+        DrupalAction::Extract {
+            source,
+            out,
+            site_key,
+        } => {
+            let source = trovato_kernel::drupal::PgSource::connect(&source).await?;
+            let site_key = site_key
+                .filter(|k| !k.is_empty())
+                .unwrap_or_else(|| trovato_kernel::drupal::Source::database_name(&source));
+            let report = trovato_kernel::drupal::extract(&source, &out, &site_key).await?;
+            println!("Wrote {}", out.join("config").display());
+            for (kind, count) in &report.mapped {
+                println!("  {kind}: {count}");
+            }
+            let unmapped: usize = report.unmapped.iter().map(|e| e.count).sum();
+            println!(
+                "{unmapped} thing(s) not mapped, {} note(s); see {}",
+                report.notes.len(),
+                out.join("report.md").display()
+            );
+            Ok(())
+        }
+    }
+}
+
+/// Run `trovato doc`, returning the process exit code. A failure prints one
+/// line to stderr.
+fn run_doc_command(action: &DocAction) -> i32 {
+    match action {
+        DocAction::Convert {
+            file,
+            images_dir,
+            report,
+        } => match convert_document(file, images_dir.as_deref(), *report) {
+            Ok(()) => 0,
+            Err(reason) => {
+                eprintln!("error: {reason}");
+                1
+            }
+        },
+    }
+}
+
+/// Convert one file, write the Markdown to stdout, and the images and the
+/// report where asked.
+fn convert_document(
+    file: &std::path::Path,
+    images_dir: Option<&std::path::Path>,
+    report: bool,
+) -> std::result::Result<(), String> {
+    use std::io::Write;
+    use trovato_doc_convert::{Limits, convert, detect};
+
+    let limits = Limits::default();
+    // Read one byte past the cap, so an oversized file, a device or a file
+    // that grows is refused without reading all of it.
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    std::fs::File::open(file)
+        .and_then(|f| {
+            f.take(limits.max_input_bytes.saturating_add(1))
+                .read_to_end(&mut bytes)
+        })
+        .map_err(|e| format!("{}: {e}", file.display()))?;
+    if bytes.len() as u64 > limits.max_input_bytes {
+        return Err(trovato_doc_convert::ConvertError::TooLarge.to_string());
+    }
+    let name = file
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let kind =
+        detect(&bytes, &name).ok_or_else(|| format!("{name}: unrecognised document type"))?;
+    let out = convert(&bytes, kind, &limits).map_err(|e| e.to_string())?;
+    if let Some(dir) = images_dir {
+        write_images(dir, &out.images)?;
+    }
+    let mut stdout = std::io::stdout().lock();
+    stdout
+        .write_all(out.markdown.as_bytes())
+        .map_err(|e| format!("stdout: {e}"))?;
+    if report {
+        let json = serde_json::to_string(&out.report).map_err(|e| e.to_string())?;
+        eprintln!("{json}");
+    }
+    Ok(())
+}
+
+/// Write extracted images into `dir`, never replacing or following anything
+/// already there: a name that exists (the input file, a symlink, an earlier
+/// file) is an error, so the archive cannot choose what gets overwritten.
+fn write_images(
+    dir: &std::path::Path,
+    images: &[trovato_doc_convert::ExtractedImage],
+) -> std::result::Result<(), String> {
+    use std::io::Write;
+    std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    for img in images {
+        let path = dir.join(&img.name);
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        f.write_all(&img.bytes)
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used)] // tests assert by panicking
+mod doc_cli_tests {
+    use super::write_images;
+    use trovato_doc_convert::ExtractedImage;
+
+    fn img(name: &str) -> ExtractedImage {
+        ExtractedImage {
+            name: name.to_string(),
+            mime: "image/png".to_string(),
+            bytes: b"new".to_vec(),
+        }
+    }
+
+    #[test]
+    fn existing_files_and_symlinks_keep_their_bytes() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let input = tmp.path().join("input.docx");
+        std::fs::write(&input, b"original").expect("write input");
+        let err = write_images(tmp.path(), &[img("input.docx")]).expect_err("refuses");
+        assert!(err.contains("input.docx"), "{err}");
+        assert_eq!(std::fs::read(&input).expect("read"), b"original");
+
+        #[cfg(unix)]
+        {
+            let target = tmp.path().join("target.txt");
+            std::fs::write(&target, b"keep").expect("write target");
+            std::os::unix::fs::symlink(&target, tmp.path().join("link.png")).expect("symlink");
+            assert!(write_images(tmp.path(), &[img("link.png")]).is_err());
+            assert_eq!(std::fs::read(&target).expect("read"), b"keep");
+        }
+
+        write_images(tmp.path(), &[img("fresh.png")]).expect("new name");
+        assert_eq!(
+            std::fs::read(tmp.path().join("fresh.png")).expect("read"),
+            b"new"
+        );
     }
 }

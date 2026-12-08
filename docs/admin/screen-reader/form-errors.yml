@@ -50,6 +50,9 @@
         - listitem:
           - link "Access rules":
             - /url: /admin/people/rules
+        - listitem:
+          - link "Password policy":
+            - /url: /admin/config/people/security
     - listitem:
       - heading "Extend" [level=2]:
         - button "Extend"

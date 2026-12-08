@@ -10,10 +10,10 @@ Columns: the path as registered; its methods; its group; the handler and where i
 - Content: 23 routes
 - Structure: 44 routes
 - Appearance: 3 routes
-- People: 17 routes
+- People: 18 routes
 - Extend: 13 routes
-- Configuration: 27 routes
-- Reports: 7 routes
+- Configuration: 29 routes
+- Reports: 8 routes
 
 <!-- kernel routes -->
 
@@ -98,6 +98,7 @@ Columns: the path as registered; its methods; its group; the handler and where i
 | `/admin/appearance` | GET,POST | Appearance | `GET: appearance \| POST: appearance_submit` (GET: crates/kernel/src/routes/admin_appearance.rs:150 \| POST: crates/kernel/src/routes/admin_appearance.rs:160) | GET: admin/appearance.html \| POST: redirect (re-renders admin/appearance.html on error) | require_permission("administer themes") |
 | `/admin/appearance/{theme}/screenshot` | GET | Appearance | `screenshot` (crates/kernel/src/routes/admin_appearance.rs:221) | image file (theme screenshot bytes) | require_permission("administer themes") |
 | `/admin/appearance/overview` | GET | Appearance | `landing` (crates/kernel/src/routes/admin_shell.rs) | admin/landing.html | require_permission("access administration pages"); lists only pages whose own gate admits the viewer; 404 when none |
+| `/admin/config/people/security` | GET,POST | People | `GET: security_form \| POST: security_submit` (crates/kernel/src/routes/admin_security.rs) | admin/config/security.html | require_permission("administer site") |
 | `/admin/people` | GET | People | `list_users` (crates/kernel/src/routes/admin_user.rs:203) | admin/users.html | require_permission("administer users") |
 | `/admin/people/{id}/cancel` | GET,POST | People | `GET: cancel_form \| POST: cancel_submit` (GET: crates/kernel/src/routes/admin_user.rs:1307 \| POST: crates/kernel/src/routes/admin_user.rs:1377) | GET: admin/user-cancel.html \| POST: redirect (re-renders admin/user-cancel.html on error) | require_permission("administer users"); also served at `/user/{id}/cancel` |
 | `/admin/people/{id}/delete` | GET,POST | People | `GET: delete_user_form \| POST: delete_user` (GET: crates/kernel/src/routes/admin_user.rs:1124 \| POST: crates/kernel/src/routes/admin_user.rs:1161) | GET: admin/user-delete.html \| POST: redirect | require_permission("administer users") |
@@ -144,12 +145,14 @@ Columns: the path as registered; its methods; its group; the handler and where i
 | `/admin/config/redirects/{id}/edit` | GET,POST | Configuration | `GET: edit_redirect_form \| POST: edit_redirect_submit` (crates/kernel/src/routes/admin_redirect.rs:194, crates/kernel/src/routes/admin_redirect.rs:247) | GET: admin/redirect-form.html \| POST: redirect (re-renders admin/redirect-form.html on error) | require_permission("administer redirects"); CSRF on POST; plugin trovato_redirects enabled |
 | `/admin/config/redirects/add` | GET,POST | Configuration | `GET: add_redirect_form \| POST: add_redirect_submit` (crates/kernel/src/routes/admin_redirect.rs:127, crates/kernel/src/routes/admin_redirect.rs:153) | GET: admin/redirect-form.html \| POST: redirect (re-renders admin/redirect-form.html on error) | require_permission("administer redirects"); CSRF on POST; plugin trovato_redirects enabled |
 | `/admin/config/performance` | GET,POST | Configuration | `GET: performance_page \| POST: clear_caches` (crates/kernel/src/routes/admin_performance.rs) | GET: admin/config/performance.html \| POST: redirect | require_any_permission("clear caches", "administer site"); CSRF on POST |
-| `/admin/config/search` | GET,POST | Configuration | `GET: show_form \| POST: save_form` (GET: crates/kernel/src/routes/admin_search.rs:309 \| POST: crates/kernel/src/routes/admin_search.rs:318) | GET: admin/config/search.html \| POST: redirect (re-renders admin/config/search.html on error) | require_permission("administer site") |
+| `/admin/config/search` | GET,POST | Configuration | `GET: show_form \| POST: save_form` (GET: crates/kernel/src/routes/admin_search.rs:638 \| POST: crates/kernel/src/routes/admin_search.rs:655) | GET: admin/config/search.html \| POST: redirect (re-renders admin/config/search.html on error) | require_permission("administer site") |
+| `/admin/config/search/embedding` | POST | Configuration | `save_embedding` (crates/kernel/src/routes/admin_embed.rs:123) | redirect | require_permission("administer site") |
+| `/admin/config/media` | GET,POST | Configuration | `GET: media_config_form \| POST: media_config_submit` (crates/kernel/src/routes/admin_config.rs) | GET: admin/config/media.html \| POST: redirect (re-renders admin/config/media.html on error) | require_permission("administer site") |
 | `/admin/config/site` | GET,POST | Configuration | `GET: site_config_form \| POST: site_config_submit` (GET: crates/kernel/src/routes/admin_config.rs:81 \| POST: crates/kernel/src/routes/admin_config.rs:168) | GET: admin/config/site.html \| POST: redirect (re-renders admin/config/site.html on error) | require_permission("administer site") |
 | `/admin/config/site/maintenance` | POST | Configuration | `maintenance_submit` (crates/kernel/src/routes/admin_config.rs:523) | redirect | require_permission("administer site") |
 | `/admin/config/site/test-email` | POST | Configuration | `test_email` (crates/kernel/src/routes/admin_config.rs:374) | redirect | require_permission("administer site") |
-| `/admin/embed/backfill` | POST | Configuration | `backfill` (crates/kernel/src/routes/admin_embed.rs:66) | JSON | require_admin_json (is_admin only); CSRF header |
-| `/admin/embed/status` | GET | Configuration | `embed_status` (crates/kernel/src/routes/admin_embed.rs:40) | JSON | require_admin_json (is_admin only) |
+| `/admin/embed/backfill` | POST | Configuration | `backfill` (crates/kernel/src/routes/admin_embed.rs:203) | JSON | require_admin_json (is_admin only); CSRF header |
+| `/admin/embed/status` | GET | Configuration | `embed_status` (crates/kernel/src/routes/admin_embed.rs:177) | JSON | require_admin_json (is_admin only) |
 | `/admin/recovery` | GET,POST | Configuration | `GET: admin_recovery_page \| POST: admin_recovery_save` (GET: crates/kernel/src/routes/recovery.rs:847 \| POST: crates/kernel/src/routes/recovery.rs:894) | GET: admin/recovery.html \| POST: a form post redirects back (B199), JSON answers JSON | GET: require_permission("administer users") \| POST: require_permission_json("administer users") |
 | `/admin/stage/current` | GET | Configuration | `get_current_stage` (crates/kernel/src/routes/admin.rs:113) | JSON | require_use_stages: authenticated + can("use stages") |
 | `/admin/stage/switch` | POST | Configuration | `switch_stage` (crates/kernel/src/routes/admin.rs:66) | JSON | require_use_stages: authenticated + can("use stages") (403 AppError); CSRF header |
@@ -157,16 +160,29 @@ Columns: the path as registered; its methods; its group; the handler and where i
 | `/admin/structure/stages/{id}/delete` | POST | Configuration | `delete_stage` (crates/kernel/src/routes/admin_stage.rs:498) | redirect | require_permission("administer site") |
 | `/admin/structure/stages/{id}/edit` | GET,POST | Configuration | `GET: edit_stage_form \| POST: edit_stage_submit` (GET: crates/kernel/src/routes/admin_stage.rs:368 \| POST: crates/kernel/src/routes/admin_stage.rs:401) | GET: admin/stage-form.html \| POST: redirect (re-renders admin/stage-form.html on error) | require_permission("administer site") |
 | `/admin/structure/stages/add` | GET,POST | Configuration | `GET: add_stage_form \| POST: add_stage_submit` (GET: crates/kernel/src/routes/admin_stage.rs:224 \| POST: crates/kernel/src/routes/admin_stage.rs:253) | GET: admin/stage-form.html \| POST: redirect (re-renders admin/stage-form.html on error) | require_permission("administer site") |
+| `/admin/proposals` | GET | Reports | `list_proposals` (crates/kernel/src/routes/admin_proposals.rs) | admin/proposals.html | require_login; a viewer sees their own proposals, and everyone's (not an Assistant conversation's) with "apply proposals" |
+| `/admin/proposals/{id}` | GET | Reports | `show_proposal` (crates/kernel/src/routes/admin_proposals.rs) | admin/proposal.html | require_login; 404 unless the requester or a holder of "apply proposals" (an Assistant proposal: its conversation's owner only) |
+| `/admin/proposals/{id}/apply` | POST | Reports | `apply_proposal` (crates/kernel/src/routes/admin_proposals.rs) | redirect | as the page; CSRF (pipeline form); runs the tool through the invoker as the viewer, so the tool's permission and object access are checked now; a destructive proposal needs `confirm` |
+| `/admin/proposals/{id}/reject` | POST | Reports | `reject_proposal` (crates/kernel/src/routes/admin_proposals.rs) | redirect | as the page; CSRF (pipeline form) |
 | `/admin/reports/audit` | GET | Reports | `audit_report` (crates/kernel/src/routes/admin_audit.rs:50) | admin/reports/audit.html | require_permission("view audit log"); plugin trovato_audit_log enabled |
 | `/admin/reports/accessibility` | GET | Reports | `accessibility_report` (crates/kernel/src/routes/admin_reports.rs) | admin/reports/accessibility.html | require_permission("administer site"); file links only with "access files" |
-| `/admin/reports/cron` | GET,POST | Reports | `GET: cron_report \| POST: run_cron_now` (GET: crates/kernel/src/routes/admin_reports.rs:114 \| POST: crates/kernel/src/routes/admin_reports.rs:204) | GET: admin/reports/cron.html \| POST: redirect | require_any_permission("run cron", "administer site"); CSRF on POST |
-| `/admin/reports/cron/scheduler` | POST | Reports | `save_scheduler_settings` (crates/kernel/src/routes/admin_reports.rs:264) | redirect | require_permission("administer site") |
-| `/admin/reports/log` | GET | Reports | `log_report` (crates/kernel/src/routes/admin_reports.rs:355) | admin/reports/log.html | require_permission("administer site") |
+| `/admin/reports/cron` | GET,POST | Reports | `GET: cron_report \| POST: run_cron_now` (GET: crates/kernel/src/routes/admin_reports.rs:161 \| POST: crates/kernel/src/routes/admin_reports.rs:289) | GET: admin/reports/cron.html \| POST: redirect | require_any_permission("run cron", "administer site"); CSRF on POST |
+| `/admin/reports/cron/scheduler` | POST | Reports | `save_scheduler_settings` (crates/kernel/src/routes/admin_reports.rs:336) | redirect | require_permission("administer site") |
+| `/admin/reports/cron/queue-runner` | POST | Reports | `save_queue_runner_settings` (crates/kernel/src/routes/admin_reports.rs:417) | redirect | require_permission("administer site") |
+| `/admin/reports/log` | GET | Reports | `log_report` (crates/kernel/src/routes/admin_reports.rs:517) | admin/reports/log.html | require_permission("administer site") |
+| `/admin/mail` | GET | Reports | `owner_list` (crates/kernel/src/routes/admin_mail.rs) | admin/reports/mail.html | require_permission("view own blog mail"); an active `user_tenant` membership of the request's blog (administrators see every blog's) |
+| `/admin/reports/mail` | GET | Reports | `network_list` (crates/kernel/src/routes/admin_mail.rs) | admin/reports/mail.html | require_permission("administer site") |
+| `/admin/reports/mail/suppressions` | GET,POST | Reports | `GET: suppression_list \| POST: suppress_address` (crates/kernel/src/routes/admin_mail.rs) | GET: admin/reports/mail-suppressions.html \| POST: redirect | require_permission("administer site"); CSRF on POST |
+| `/admin/reports/mail/suppressions/remove` | POST | Reports | `remove_suppression` (crates/kernel/src/routes/admin_mail.rs) | redirect | require_permission("administer site"); CSRF |
+| `/admin/reports/mail/{id}` | GET | Reports | `message_detail` (crates/kernel/src/routes/admin_mail.rs) | admin/reports/mail-detail.html | require_permission("administer site") |
+| `/admin/reports/mail/{id}/cancel` | POST | Reports | `cancel_message` (crates/kernel/src/routes/admin_mail.rs) | redirect | require_permission("administer site"); CSRF |
+| `/admin/reports/mail/{id}/retry` | POST | Reports | `retry_message` (crates/kernel/src/routes/admin_mail.rs) | redirect | require_permission("administer site"); CSRF |
 | `/admin/reports/overview` | GET | Reports | `landing` (crates/kernel/src/routes/admin_shell.rs) | admin/landing.html | require_permission("access administration pages"); lists only pages whose own gate admits the viewer; 404 when none |
 | `/admin/reports/search` | GET | Reports | `report` (crates/kernel/src/routes/admin_search_report.rs:64) | admin/reports/search.html | require_permission("administer site") |
 | `/admin/reports/status` | GET | Reports | `status_report` (crates/kernel/src/routes/admin_reports.rs) | admin/reports/status.html | require_permission("administer site") |
 | `/admin/reports/timers` | GET | Reports | `list_timers` (crates/kernel/src/routes/admin_timers.rs) | admin/reports/timers.html | require_any_permission("view timers", "administer timers"); row actions only with "administer timers" |
 | `/admin/reports/timers/settings` | GET,POST | Reports | `GET: settings_form \| POST: save_settings` (crates/kernel/src/routes/admin_timers.rs) | GET: admin/reports/timer-settings.html \| POST: redirect (re-renders on error) | require_permission("administer timers"); CSRF on POST; security log `timer.settings_changed` |
+| `/admin/reports/tools` | GET | Reports | `tools_report` (crates/kernel/src/routes/admin_reports.rs) | admin/reports/tools.html | require_permission("administer site") |
 | `/admin/reports/timers/{id}/edit` | GET,POST | Reports | `GET: edit_form \| POST: edit_submit` (crates/kernel/src/routes/admin_timers.rs) | GET: admin/reports/timer-edit.html \| POST: redirect (re-renders on error) | require_permission("administer timers"); CSRF on POST; security log `timer.changed` |
 | `/admin/reports/timers/{id}/{action}` | GET,POST | Reports | `GET: cancel_form \| POST: row_action` (crates/kernel/src/routes/admin_timers.rs): GET asks before a cancel (other actions 404); POST pause, resume, run (the listing's one form), cancel (the asking page's form) | GET: admin/reports/timer-cancel.html \| POST: redirect | require_permission("administer timers"); CSRF; security log `timer.changed` |
 
@@ -183,6 +199,10 @@ Plugins name admin pages two ways. A `tap_api` route (the plugin serves the page
 | `/admin/structure/books/create` | POST | Structure | book_create (plugin tap_api) (plugins/trovato_book/src/lib.rs:104) | plugin-rendered HTML (api route) | menu permission "administer books" | trovato_book |
 | `/admin/structure/books/{book}/place` | POST | Structure | book_place (plugin tap_api) (plugins/trovato_book/src/lib.rs:107) | plugin-rendered HTML (api route) | menu permission "administer books" | trovato_book |
 | `/admin/structure/books/{book}/remove` | POST | Structure | book_remove (plugin tap_api) (plugins/trovato_book/src/lib.rs:110) | plugin-rendered HTML (api route) | menu permission "administer books" | trovato_book |
+| `/admin/structure/group-types` | GET | Structure | types (plugin tap_api) (plugins/trovato_groups/src/lib.rs:105) | plugin-rendered HTML (api route) | menu permission "administer group types" | trovato_groups |
+| `/admin/structure/group-types/add` | POST | Structure | type_add (plugin tap_api) (plugins/trovato_groups/src/lib.rs:113) | plugin-rendered HTML (api route) | menu permission "administer group types" | trovato_groups |
+| `/admin/structure/group-types/{type}` | GET, POST | Structure | type_edit, type_save (plugin tap_api) (plugins/trovato_groups/src/lib.rs:119) | plugin-rendered HTML (api route) | menu permission "administer group types" | trovato_groups |
+| `/admin/structure/group-types/{type}/roles` | GET, POST | Structure | roles, roles_save (plugin tap_api) (plugins/trovato_groups/src/lib.rs:131) | plugin-rendered HTML (api route) | menu permission "administer group types" | trovato_groups |
 | `/admin/tpa/dashboard` | GET | Extend | show_admin_dashboard (plugin tap_api) (plugins/test_plugin_api/src/lib.rs:83) | plugin themed response (api route) | menu permission "write test notes" | test_plugin_api (test fixture) |
 | `/admin/config/ai` | nav only | Configuration | - (plugins/trovato_ai/src/lib.rs:115) | NOT ROUTED (404) | (none declared) | trovato_ai |
 | `/admin/reports/audit` | nav only | Reports | - (plugins/trovato_audit_log/src/lib.rs:18) | served by kernel admin_audit::audit_report | view audit log | trovato_audit_log |

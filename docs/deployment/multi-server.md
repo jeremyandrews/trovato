@@ -12,12 +12,19 @@ sticky sessions. A single server needs none of this and none of its settings.
 | One Postgres | All content, configuration, users, plugin status and the cron lock | `DATABASE_URL`, the same on every server |
 | One Redis | Sessions, rate limit counters, the shared cache, queues, cron locks and the cache generations | `REDIS_URL`, the same on every server |
 | One file store | Uploads and their image derivatives | `UPLOADS_DIR` on the shared directory, or an S3 bucket: `FILE_STORAGE=s3` and the `S3_*` settings, the same on every server |
-| One shared directory | The Pagefind index, and uploads when they are not in a bucket | `PAGEFIND_OUTPUT_DIR` (and `UPLOADS_DIR`) pointing into it |
+| One shared directory | The Pagefind index, and uploads when they are not in a bucket | `DATA_DIR` on the shared directory, or `PAGEFIND_OUTPUT_DIR` (and `UPLOADS_DIR`) pointing into it |
 
 The shared directory is a filesystem every server mounts read-write: a
 Kubernetes `PersistentVolumeClaim` with access mode `ReadWriteMany`, an NFS
 export, or Amazon EFS. Mount the volume one level above the directories
-Trovato writes, for example at `/shared`, and set:
+Trovato writes, for example at `/shared`, and set one directory:
+
+```sh
+DATA_DIR=/shared
+```
+
+That puts uploads in `/shared/uploads` and the index in `/shared/pagefind`. To
+place them separately, set:
 
 ```sh
 UPLOADS_DIR=/shared/uploads
@@ -53,6 +60,14 @@ directory is copied in with `trovato files migrate-to-s3`
 ([command line reference](../cli-reference.md#trovato-files-migrate-to-s3)).
 The design is [docs/design/production-hosting.md](../design/production-hosting.md).
 
+A site ported from another CMS, rather than moved between Trovato's own
+stores, copies its files into the bucket before `trovato import` runs, and
+every one of them is served to anyone until it has a `file` record. Set
+`SERVE_UNMANAGED_FILES=false` until the import finishes: `/files/` and a
+derivative then refuse a path with no `file_managed` row instead of falling
+back to serving it. See [INSTALL.md](../../INSTALL.md) and
+[docs/design/production-hosting.md](../design/production-hosting.md).
+
 Each server's built-in cron scheduler (`cron_interval_secs` in site settings,
 default 300 seconds) calls cron on its own cadence, and an external caller to
 `/cron/{key}` may still poke any server at any time — every one of them, the
@@ -78,6 +93,52 @@ different filesystem, each file is copied to a temporary name there first.
 
 Everything else every server needs is in the image: plugins, templates and
 static files. Give every server the same image and the same environment.
+
+## What the image carries
+
+The published image, `ghcr.io/jeremyandrews/trovato`, holds under `/app`:
+
+- `trovato`, the kernel, which the image runs.
+- `plugins/`, one directory per stock plugin, each with its module, its
+  `.info.toml` and any migrations and assets. Among them is
+  `trovato_field_access_ref`, the reference `tap_field_access` plugin. It ships
+  disabled. `kubectl exec deploy/trovato -- /app/trovato plugin enable
+  trovato_field_access_ref` (or the admin plugins page) records it as enabled,
+  and every server loads it on its next restart, so restart them one at a time
+  as [the enabled plugin set](#what-stays-per-server-on-purpose) describes. Its
+  rules come from its `field_rules` variable
+  ([its README](../../plugins/trovato_field_access_ref/README.md)), so a site
+  can have field level access rules without building a plugin of its own.
+- `trovato-mcp`, the MCP server: it gives an AI client the site's content as
+  the account behind an API token. It talks to its client over standard input
+  and output and has no network listener, so it runs inside a serving pod,
+  where the pod's environment already names the database, Redis and the
+  plugin and template directories.
+- `templates/` and `static/`.
+
+To run `trovato-mcp`, make an API token at `/user/tokens` as the account the
+client should act as (never an administrator), put it in a Kubernetes Secret
+mounted into the pod as a file (`/etc/trovato-mcp/token` below), and have the
+MCP client start this command:
+
+```sh
+kubectl exec -i deploy/trovato -- /app/trovato-mcp --token-file /etc/trovato-mcp/token
+```
+
+`-i` keeps standard input open, which is the MCP transport; leave out `-t`,
+since a terminal would corrupt it. The server logs to standard error. Read the
+token from a file rather than passing `--token`, which shows in the process
+list, or setting `TROVATO_API_TOKEN` in the Deployment, which every process in
+the pod would see.
+
+Whoever holds the Kubernetes credentials the MCP client launches `kubectl`
+with can run any command in the serving pod, not only `/app/trovato-mcp`:
+`pods/exec` does not restrict the command. That reaches the token file and
+the database and Redis settings in the pod's environment. The API token
+limits what the MCP server does, not what those credentials can do, so give
+them only to an operator who is already trusted with a shell in the pod, and
+scope their role to `pods/exec` on the Trovato Deployment's pods in its
+namespace.
 
 ## How a change on one server reaches the others
 
@@ -106,10 +167,17 @@ has had time to clear (one second) ([command line reference](../cli-reference.md
 clear.
 
 If Redis cannot be read, each server logs one warning and its caches fall back
-to their own time limits until Redis answers again. When Redis restarts the
-hash starts again from nothing, which every server reads as a change and
-clears everything once. Sessions live in Redis too, so a Redis that loses its
-data logs everyone out.
+to their own time limits until Redis answers again. A write whose bump could
+not reach Redis is remembered by its server and sent as soon as Redis answers.
+When Redis restarts, fails over to a replica, or loses the hash, every server
+clears everything once on its next poll: the hash carries a random epoch and
+each poll also reads Redis's `run_id` and `master_replid`, so a counter that
+went backwards and came back to a value a server had seen is not mistaken for
+no change. Allow `INFO` for the site's Redis user: without it a failover that
+lost bumps goes unnoticed until the caches' time limits. The
+bound, and the model and tests that check it, are in
+[cache invalidation](../design/cache-invalidation.md). Sessions live in Redis
+too, so a Redis that loses its data logs everyone out.
 
 Rate limits are counted in Redis: logins, the API, chat, the assistant, and
 each AI provider's requests per minute. A limit applies to the site, not to
@@ -142,6 +210,13 @@ A plugin's `tap_install` runs once per site, not once per server: the first
 server to start after the plugin is enabled claims it in `plugin_status`
 before running it, and the others skip it.
 
+## Behind a CDN
+
+The edge cache purge drain (B303) runs on every server; each one dispatches
+its own pending tags once a second to whichever purge plugin is enabled, so
+no coordination between servers is needed. See
+[docs/deployment/cdn.md](cdn.md).
+
 ## Testing it locally
 
 The repository has a two server harness: two kernels from one image behind
@@ -155,9 +230,14 @@ TROVATO_CLUSTER_URL=http://localhost:8095 \
 docker compose -f docker-compose.cluster.yml down -v
 ```
 
-The proxy listens on port 8095 and Postgres on 56432 (`CLUSTER_PROXY_PORT` and
+The proxy listens on port 8095 and Postgres on 25432 (`CLUSTER_PROXY_PORT` and
 `CLUSTER_PG_PORT` change them). A request with the header `X-Trovato-Node: a`
 or `b` goes to that server, and every response names the server that answered
 in `X-Trovato-Served-By`. Without `TROVATO_CLUSTER_URL` the cluster tests skip
 themselves, so `cargo test --all` does not need the harness. CI runs it in the
 `cluster` job.
+
+
+## Turning AI off
+
+Set `TROVATO_AI` identically on every kernel and MCP process, since each reads it once at startup. The site settings that `trovato ai off` and `trovato ai on` write reach every node through the same cache invalidation as other site configuration, and each node also rereads them every second, so a change takes effect cluster wide within about a second even if a notification is lost. The levels, their precedence, what users see and how to backfill embeddings are described in [Turning AI off](../design/ai-integration.md#turning-ai-off).

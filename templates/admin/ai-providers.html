@@ -23,7 +23,7 @@
         <tbody>
             {% for provider in providers %}
             <tr>
-                <th scope="row">{{ provider.label }}</th>
+                <th scope="row"><span id="row-{{ provider.id }}">{{ provider.label }}</span></th>
                 <td>{{ t(s=provider.protocol) }}</td>
                 <td><code>{{ provider.base_url }}</code></td>
                 <td>
@@ -45,16 +45,14 @@
                     {% endif %}
                 </td>
                 <td>
-                    {% if provider.enabled %}
-                    <span class="badge badge--success">{{ t(s="Enabled") }}</span>
-                    {% else %}
-                    <span class="badge badge--warning">{{ t(s="Disabled") }}</span>
-                    {% endif %}
+                    {{ list::status(label=t(s=provider.state.label), kind=provider.state.kind) }}
                 </td>
                 <td class="operations">
-                    <a href="/admin/system/ai-providers/{{ provider.id }}/edit">{{ t(s="Edit {name}", name=provider.label) }}</a>
-                    <button type="submit" form="{{ test_form_id }}" formaction="/admin/system/ai-providers/{{ provider.id }}/test" class="link-button js-test-connection" data-provider-id="{{ provider.id }}">{{ t(s="Test {name}", name=provider.label) }}</button>
-                    <a class="link-button link-button--danger" href="/admin/system/ai-providers/{{ provider.id }}/delete">{{ t(s="Delete {name}", name=provider.label) }}</a>
+                    {{ list::row_action(href="/admin/system/ai-providers/" ~ provider.id ~ "/edit", text=t(s="Edit", ctx="row action"), id="act-edit-" ~ provider.id, row_id="row-" ~ provider.id) }}
+                    {#- static/js/ai-admin.js finds this button by `js-test-connection`;
+                        its address answers JSON. -#}
+                    <button type="submit" form="{{ test_form_id }}" formaction="/admin/system/ai-providers/{{ provider.id }}/test" id="act-test-{{ provider.id }}" aria-labelledby="act-test-{{ provider.id }} row-{{ provider.id }}" class="link-button js-test-connection" data-provider-id="{{ provider.id }}">{{ t(s="Test", ctx="row action") }}</button>
+                    {{ list::delete_link(href="/admin/system/ai-providers/" ~ provider.id ~ "/delete", text=t(s="Delete", ctx="row action"), id="act-delete-" ~ provider.id, row_id="row-" ~ provider.id) }}
                 </td>
             </tr>
             {% endfor %}
@@ -77,7 +75,7 @@
 
 {# Words static/js/ai-admin.js puts into #test-message and #test-latency (B253). #}
 <script id="ai-i18n" type="application/json">
-{"testing_connection": "{{ t(s='Testing connection...') }}", "latency_template": "{{ t(s='Latency: {ms}ms') }}", "request_failed_template": "{{ t(s='Request failed: {error}') }}"}
+{"invalid_request": "{{ t(s='Invalid request.') }}", "testing_connection": "{{ t(s='Testing connection...') }}", "latency_template": "{{ t(s='Latency: {ms}ms') }}", "request_failed_template": "{{ t(s='Request failed: {error}') }}"}
 </script>
 
 {% if providers | length > 0 %}

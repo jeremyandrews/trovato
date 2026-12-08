@@ -1,10 +1,10 @@
 //! Image style service for on-demand derivative generation.
 //!
 //! Loads style configuration from DB, applies effect chains
-//! (scale, crop, resize, desaturate), writes derivatives to disk cache.
+//! (scale, crop, resize, desaturate). The route stores each derivative through
+//! the file store, at `derivative_uri`.
 
 use std::io::Cursor;
-use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
@@ -59,21 +59,52 @@ pub fn derivative_uri(style_name: &str, original_path: &str) -> String {
     format!("local://styles/{style_name}/{original_path}")
 }
 
+/// The address `/files/styles/<style>/<path>` serves `original_path` at in
+/// `style_name`, or `None` when `style_name` cannot be a style's machine name
+/// or `original_path` is empty. The route checks access against the original
+/// on every request, so the address shows nothing its original would not.
+pub fn derivative_url(style_name: &str, original_path: &str) -> Option<String> {
+    (crate::routes::image_style::is_style_name(style_name) && !original_path.is_empty())
+        .then(|| format!("/files/styles/{style_name}/{original_path}"))
+}
+
+/// The URL a template shows the file `file` at in the image style `style`
+/// (`image_style_url(file=..., style=...)`): `file` is a resolved file entry
+/// (`{url, path, mime, ...}`, as `referenced_files` and the files of
+/// `referenced_items` carry). The style's derivative address for an image
+/// with a place in the file store, and the file's own `url` otherwise: no
+/// style named, a style name that cannot be one, or a file that is not an
+/// image. Empty when the entry has no `url`.
+pub fn style_url_for_entry(file: &serde_json::Value, style: Option<&str>) -> String {
+    let url = file.get("url").and_then(|v| v.as_str()).unwrap_or("");
+    let is_image = file
+        .get("mime")
+        .and_then(|v| v.as_str())
+        .is_some_and(|m| m.starts_with("image/"));
+    match (
+        style.map(str::trim).filter(|s| !s.is_empty()),
+        file.get("path").and_then(|v| v.as_str()),
+    ) {
+        (Some(style), Some(path)) if is_image => {
+            derivative_url(style, path).unwrap_or_else(|| url.to_string())
+        }
+        _ => url.to_string(),
+    }
+}
+
 /// Image style service.
 #[derive(Clone)]
 pub struct ImageStyleService {
     pool: PgPool,
-    cache_dir: PathBuf,
     /// Semaphore limiting concurrent image processing to prevent CPU exhaustion.
     processing_semaphore: Arc<Semaphore>,
 }
 
 impl ImageStyleService {
     /// Create a new image style service.
-    pub fn new(pool: PgPool, cache_dir: &Path) -> Self {
+    pub fn new(pool: PgPool) -> Self {
         Self {
             pool,
-            cache_dir: cache_dir.to_path_buf(),
             processing_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_PROCESSING)),
         }
     }
@@ -110,39 +141,6 @@ impl ImageStyleService {
         }
     }
 
-    /// Get the cache path for a derivative.
-    ///
-    /// Both `style_name` and `original_path` are validated to prevent
-    /// directory traversal even when called from non-route code.
-    pub fn cache_path(&self, style_name: &str, original_path: &str) -> PathBuf {
-        self.cache_dir
-            .join("styles")
-            .join(style_name)
-            .join(original_path)
-    }
-
-    /// Validate that a constructed cache path is under the cache directory.
-    ///
-    /// Uses lexical normalization (resolving `..` without filesystem access)
-    /// to detect path traversal attacks.
-    fn validate_cache_path(&self, path: &Path) -> Result<()> {
-        let cache_base = self.cache_dir.join("styles");
-        let normalized = normalize_path(path);
-        let base_normalized = normalize_path(&cache_base);
-        if !normalized.starts_with(&base_normalized) {
-            anyhow::bail!(
-                "derivative path escapes cache directory: {}",
-                path.display()
-            );
-        }
-        Ok(())
-    }
-
-    /// Check if a cached derivative exists.
-    pub fn has_cached(&self, style_name: &str, original_path: &str) -> bool {
-        self.cache_path(style_name, original_path).exists()
-    }
-
     /// Generate a derivative image by applying the style's effect chain.
     pub fn process_image(&self, original_bytes: &[u8], style: &ImageStyle) -> Result<Vec<u8>> {
         // Guard against very large input files that could exhaust memory
@@ -157,7 +155,7 @@ impl ImageStyleService {
         let effects: Vec<ImageEffect> = serde_json::from_value(style.effects.clone())
             .context("failed to parse image effects")?;
 
-        let mut img = image::load_from_memory(original_bytes).context("failed to load image")?;
+        let mut img = load_upright(original_bytes)?;
 
         for effect in &effects {
             img = apply_effect(img, effect);
@@ -173,127 +171,35 @@ impl ImageStyleService {
 
         Ok(buf.into_inner())
     }
-
-    /// Save a derivative to the disk cache.
-    ///
-    /// Validates that the resolved path stays within the cache directory
-    /// to prevent directory traversal even from internal callers.
-    pub fn save_derivative(
-        &self,
-        style_name: &str,
-        original_path: &str,
-        data: &[u8],
-    ) -> Result<PathBuf> {
-        let path = self.cache_path(style_name, original_path);
-        self.validate_cache_path(&path)?;
-
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)
-                .context("failed to create derivative cache directory")?;
-        }
-
-        std::fs::write(&path, data).context("failed to write derivative to cache")?;
-
-        debug!(
-            style = %style_name,
-            path = %path.display(),
-            "saved image derivative to cache"
-        );
-
-        Ok(path)
-    }
-
-    /// Generate multiple width derivatives for responsive `<picture>` srcset.
-    ///
-    /// Returns a vec of `(width, encoded_bytes)` pairs. Widths larger than the
-    /// original image are skipped to avoid upscaling.
-    pub fn process_responsive(
-        &self,
-        original_bytes: &[u8],
-        style: &ImageStyle,
-        widths: &[u32],
-    ) -> Result<Vec<(u32, Vec<u8>)>> {
-        if original_bytes.len() > MAX_INPUT_SIZE {
-            anyhow::bail!(
-                "image too large: {} bytes exceeds {} byte limit",
-                original_bytes.len(),
-                MAX_INPUT_SIZE
-            );
-        }
-
-        let effects: Vec<ImageEffect> = serde_json::from_value(style.effects.clone())
-            .context("failed to parse image effects")?;
-
-        let base_img = image::load_from_memory(original_bytes).context("failed to load image")?;
-
-        let image_format = resolve_output_format(&effects);
-
-        let mut results = Vec::with_capacity(widths.len());
-
-        for &target_width in widths {
-            let width = target_width.min(MAX_DIMENSION);
-            // Skip widths larger than the original to avoid upscaling
-            if width >= base_img.width() {
-                continue;
-            }
-
-            let mut img = base_img.clone();
-
-            // Apply non-dimensional effects (desaturate, etc.)
-            for effect in &effects {
-                if effect.effect_type == "desaturate" {
-                    img = apply_effect(img, effect);
-                }
-            }
-
-            // Scale to target width, preserving aspect ratio
-            img = img.resize(width, MAX_DIMENSION, image::imageops::FilterType::Lanczos3);
-
-            let mut buf = Cursor::new(Vec::new());
-            img.write_to(&mut buf, image_format)
-                .context("failed to encode responsive derivative")?;
-            results.push((width, buf.into_inner()));
-        }
-
-        Ok(results)
-    }
-
-    /// List all image styles.
-    pub async fn list_styles(&self) -> Result<Vec<ImageStyle>> {
-        let styles = sqlx::query_as::<_, ImageStyle>(
-            "SELECT id, name, label, effects, created, changed FROM image_style ORDER BY name",
-        )
-        .fetch_all(&self.pool)
-        .await;
-
-        match styles {
-            Ok(s) => Ok(s),
-            Err(e) => {
-                debug!(error = %e, "image_style table may not exist yet");
-                Ok(Vec::new())
-            }
-        }
-    }
 }
 
-/// Normalize a path by resolving `..` components without filesystem access.
-fn normalize_path(path: &Path) -> PathBuf {
-    let mut components = Vec::new();
-    for component in path.components() {
-        match component {
-            std::path::Component::ParentDir => {
-                // Pop the last normal component, but don't pop root
-                if let Some(last) = components.last()
-                    && !matches!(last, std::path::Component::RootDir)
-                {
-                    components.pop();
-                }
-            }
-            std::path::Component::CurDir => {} // Skip `.`
-            c => components.push(c),
-        }
-    }
-    components.iter().collect()
+/// Decode `bytes` and turn the picture upright by its EXIF orientation, so a
+/// portrait phone photo is not served sideways. The effects see the upright
+/// picture; the encoder writes no metadata, so the derivative carries no
+/// orientation tag to apply twice, and none of the original's EXIF, XMP or
+/// IPTC either.
+fn load_upright(bytes: &[u8]) -> Result<DynamicImage> {
+    use image::ImageDecoder;
+    let mut decoder = image::ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .context("failed to read image")?
+        .into_decoder()
+        .context("failed to load image")?;
+    // `load_from_memory` applies the default limits, and reserves the decoded
+    // buffer against them before decoding; `into_decoder` does neither.
+    let mut limits = image::Limits::default();
+    decoder
+        .set_limits(limits.clone())
+        .context("image too large")?;
+    limits
+        .reserve(decoder.total_bytes())
+        .context("image too large")?;
+    let orientation = decoder
+        .orientation()
+        .unwrap_or(image::metadata::Orientation::NoTransforms);
+    let mut img = DynamicImage::from_decoder(decoder).context("failed to load image")?;
+    img.apply_orientation(orientation);
+    Ok(img)
 }
 
 /// Clamp a dimension to MAX_DIMENSION.
@@ -352,9 +258,7 @@ fn resolve_output_format(effects: &[ImageEffect]) -> image::ImageFormat {
 
 impl std::fmt::Debug for ImageStyleService {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ImageStyleService")
-            .field("cache_dir", &self.cache_dir)
-            .finish()
+        f.debug_struct("ImageStyleService").finish_non_exhaustive()
     }
 }
 
@@ -363,6 +267,55 @@ impl std::fmt::Debug for ImageStyleService {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn style_url_names_the_derivative_of_an_image() {
+        let image = serde_json::json!({
+            "url": "/files/2026/12/photo.jpg",
+            "path": "2026/12/photo.jpg",
+            "mime": "image/jpeg",
+        });
+        assert_eq!(
+            style_url_for_entry(&image, Some("thumbnail")),
+            "/files/styles/thumbnail/2026/12/photo.jpg"
+        );
+        // No style, or an empty one, is the original.
+        assert_eq!(
+            style_url_for_entry(&image, None),
+            "/files/2026/12/photo.jpg"
+        );
+        assert_eq!(
+            style_url_for_entry(&image, Some(" ")),
+            "/files/2026/12/photo.jpg"
+        );
+        // A name that cannot be a style is never put in a path.
+        assert_eq!(
+            style_url_for_entry(&image, Some("w400/../x")),
+            "/files/2026/12/photo.jpg"
+        );
+    }
+
+    #[test]
+    fn style_url_keeps_the_original_of_anything_else() {
+        let pdf = serde_json::json!({
+            "url": "/files/2026/12/a.pdf",
+            "path": "2026/12/a.pdf",
+            "mime": "application/pdf",
+        });
+        assert_eq!(
+            style_url_for_entry(&pdf, Some("thumbnail")),
+            "/files/2026/12/a.pdf"
+        );
+        let no_path = serde_json::json!({"url": "https://cdn.example/a.jpg", "mime": "image/jpeg"});
+        assert_eq!(
+            style_url_for_entry(&no_path, Some("thumbnail")),
+            "https://cdn.example/a.jpg"
+        );
+        assert_eq!(
+            style_url_for_entry(&serde_json::json!({}), Some("thumbnail")),
+            ""
+        );
+    }
 
     #[test]
     fn parse_effects() {
@@ -375,50 +328,6 @@ mod tests {
         assert_eq!(effects[0].effect_type, "scale");
         assert_eq!(effects[0].width, Some(500));
         assert_eq!(effects[1].effect_type, "crop");
-    }
-
-    #[test]
-    fn cache_path_construction() {
-        // Test the path construction logic directly without needing a PgPool
-        let cache_dir = PathBuf::from("/uploads");
-        let path = cache_dir
-            .join("styles")
-            .join("thumbnail")
-            .join("images/photo.jpg");
-        assert_eq!(
-            path,
-            PathBuf::from("/uploads/styles/thumbnail/images/photo.jpg")
-        );
-    }
-
-    #[test]
-    fn cache_path_traversal_detected() {
-        // Normal path stays under cache
-        let good = PathBuf::from("/uploads/styles/thumbnail/photo.jpg");
-        let base = PathBuf::from("/uploads/styles");
-        assert!(normalize_path(&good).starts_with(normalize_path(&base)));
-
-        // Traversal path escapes cache after normalization
-        let bad = PathBuf::from("/uploads/styles/../../etc/cron.d/pwned");
-        let bad_normalized = normalize_path(&bad);
-        assert_eq!(bad_normalized, PathBuf::from("/etc/cron.d/pwned"));
-        assert!(!bad_normalized.starts_with(normalize_path(&base)));
-    }
-
-    #[test]
-    fn normalize_path_resolves_parent_components() {
-        assert_eq!(
-            normalize_path(Path::new("/a/b/../c")),
-            PathBuf::from("/a/c")
-        );
-        assert_eq!(
-            normalize_path(Path::new("/a/b/../../c")),
-            PathBuf::from("/c")
-        );
-        assert_eq!(
-            normalize_path(Path::new("/a/./b/c")),
-            PathBuf::from("/a/b/c")
-        );
     }
 
     #[test]
@@ -514,29 +423,6 @@ mod tests {
         buf.into_inner()
     }
 
-    /// Generate a 100x80 PNG image for responsive tests.
-    fn test_png_100x80() -> Vec<u8> {
-        let img = image::RgbImage::from_fn(100, 80, |x, y| {
-            image::Rgb([(x % 256) as u8, (y % 256) as u8, 128])
-        });
-        let mut buf = Cursor::new(Vec::new());
-        DynamicImage::ImageRgb8(img)
-            .write_to(&mut buf, image::ImageFormat::Png)
-            .unwrap();
-        buf.into_inner()
-    }
-
-    fn make_style(effects_json: serde_json::Value) -> ImageStyle {
-        ImageStyle {
-            id: uuid::Uuid::nil(),
-            name: "test".to_string(),
-            label: "Test".to_string(),
-            effects: effects_json,
-            created: 0,
-            changed: 0,
-        }
-    }
-
     /// Apply an effect chain and encode to the resolved format (no DB/service needed).
     fn encode_test_image(original: &[u8], effects_json: serde_json::Value) -> Vec<u8> {
         let effects: Vec<ImageEffect> = serde_json::from_value(effects_json).unwrap();
@@ -591,48 +477,5 @@ mod tests {
         );
         // PNG magic bytes: 89 50 4E 47
         assert_eq!(&result[0..4], &[0x89, 0x50, 0x4E, 0x47]);
-    }
-
-    #[test]
-    fn process_responsive_generates_widths() {
-        let src = test_png_100x80();
-        let effects_json = serde_json::json!([{"type": "scale", "width": 100}]);
-        let effects: Vec<ImageEffect> = serde_json::from_value(effects_json).unwrap();
-        let base_img = image::load_from_memory(&src).unwrap();
-        let image_format = resolve_output_format(&effects);
-
-        let widths = [20u32, 50, 80];
-        let mut results = Vec::new();
-        for &w in &widths {
-            if w >= base_img.width() {
-                continue;
-            }
-            let img = base_img.resize(w, MAX_DIMENSION, image::imageops::FilterType::Lanczos3);
-            let mut buf = Cursor::new(Vec::new());
-            img.write_to(&mut buf, image_format).unwrap();
-            results.push((w, buf.into_inner()));
-        }
-        assert_eq!(results.len(), 3);
-        for (_, bytes) in &results {
-            assert!(!bytes.is_empty());
-            // Default JPEG output
-            assert_eq!(bytes[0], 0xFF);
-            assert_eq!(bytes[1], 0xD8);
-        }
-    }
-
-    #[test]
-    fn process_responsive_skips_widths_larger_than_original() {
-        let src = test_png_100x80();
-        let base_img = image::load_from_memory(&src).unwrap();
-        // Original is 100px wide; widths >= 100 should be skipped
-        let widths = [50u32, 100, 200];
-        let kept: Vec<u32> = widths
-            .iter()
-            .copied()
-            .filter(|&w| w < base_img.width())
-            .collect();
-        assert_eq!(kept.len(), 1);
-        assert_eq!(kept[0], 50);
     }
 }

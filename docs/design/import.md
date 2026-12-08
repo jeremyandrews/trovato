@@ -20,7 +20,10 @@ power. No form, route, JSON API or plugin host function offers it, and this
 design adds it to none of them:
 
 - The importer is a module of the kernel crate (`crates/kernel/src/import/`),
-  reached only from `trovato import` in `main.rs`. Its write statements are
+  reached only from `trovato import` in `main.rs`: in the command's own
+  process, or in the running server through an import job the command queues
+  ("Imports run inside the server", below), which no route, API or plugin can
+  queue (`import_job` is a protected table). Its write statements are
   private to that module. No `CreateItem`, `UpdateItem`, `CreateComment` or
   other input struct gains an `id` or a date field, so no existing caller can
   set one by accident or by being asked to.
@@ -41,7 +44,7 @@ output. Every record has:
 
 | Key | Meaning |
 |---|---|
-| `type` | `user`, `file`, `item`, `revision`, `comment`, `alias`, `redirect` or `tile`. |
+| `type` | `user`, `file`, `item`, `revision`, `comment`, `alias`, `redirect`, `tile` or `delete`. |
 | `id` | The record's id, a UUID the caller chooses. It is the record's identity: importing the same id again updates that record, never a second one. |
 
 and the keys of its type below. A key the type does not have is an error
@@ -61,7 +64,7 @@ The item as it is now: its current revision.
 
 | Key | Required | Meaning |
 |---|---|---|
-| `item_type` | yes | Content type machine name; must exist. |
+| `item_type` | yes | Content type machine name; must exist. A different type from the stored item's changes its type (below). |
 | `title` | yes | Non-empty, at most 1000 bytes (the forms' limit). |
 | `author_id` | yes | A user id, stored or on an earlier line. |
 | `created` | yes | Authored on. |
@@ -73,11 +76,33 @@ The item as it is now: its current revision.
 | `revision_id` | no | The current revision's id. Default: a new one. |
 | `revision_author_id` | no | Who saved the current revision. Default `author_id`. |
 | `log` | no | The current revision's log message. |
+| `comment_mode` | no | `inherit`, `open`, `closed` or `hidden` (B239); default `inherit`. |
 
 The comparison that decides *unchanged* covers the item: `title`, `author_id`,
-`status`, `promote`, `sticky`, `language`, `fields`, `created` and `changed`.
-`revision_id`, `revision_author_id` and `log` describe the revision a create
-or a change writes, and do not make a change on their own.
+`status`, `promote`, `sticky`, `language`, `fields`, `created`, `changed` and
+`comment_mode`. `revision_id`, `revision_author_id` and `log` describe the
+revision a create or a change writes, and do not make a change on their own.
+
+**Changing an item's type.** An `item_type` that differs from the stored
+item's changes the item to the new type, as a new revision, so a post a
+migration filed wrongly (a story that was really a blog post) is corrected by
+importing again. The record carries the new type's fields, and they are
+checked against the new type alone: the stored fields belong to the old type
+and are never consulted, so a value the new type refuses fails the import
+naming the field, and a type that does not exist fails it too. A type change
+counts as a change even when every other value matches. The revision `log`
+defaults to `Type changed from A to B`. The old revisions stay as they were,
+under the item. The item keeps its id, comments, translations,
+URL aliases and redirects (author and dates are the record's, as for any change): an alias is never rewritten by a type change, so
+old URLs keep working. File references are synced to the new fields as for
+any change. A change that involves a group type, or moves content of a group, is refused. The change is written by `ItemService::change_type_in`, inside the
+import's transaction. Revisions do not record the type they were written under, so a `revision` record is checked against the item's current type.
+
+`comment_mode` is the item's own override of its content type's comment
+setting (`crates/kernel/src/content/comment_settings.rs`): `inherit` defers to
+the type, and the other three win over it for this item alone. A site
+migrated from Drupal 6 maps `node.comment`: `0` (disabled) to `hidden`, `1`
+(read only) to `closed`, `2` (read and write) to `open`.
 
 ### `revision`
 
@@ -100,16 +125,20 @@ A past revision of an item, for the history the revisions page lists.
 | `item_id` | yes | The item commented on. |
 | `parent_id` | no | The comment replied to, on the same item. |
 | `author_id` | yes | A user id. |
-| `body` | yes | Non-empty. |
+| `body` | no | Optional when `subject` is given: a comment needs a subject or a body, and a record with neither (or only whitespace) is refused with `a comment needs a subject or a body`. Left out or empty, it is stored as the empty string. |
 | `body_format` | no | A text format that exists; default `filtered_html`. |
-| `subject` | no | At most 255 characters (the comment form's limit). |
+| `subject` | no | At most 255 characters (the comment form's limit). Trimmed; blank is no subject. |
 | `status` | no | 0 unpublished, 1 published, 2 pending, 3 spam; default 1. |
 | `created`, `changed` | yes | `changed` not before `created`. |
 
 Whether the item's content type takes new comments is not asked: that setting
 decides what visitors may post, and a closed thread keeps the comments it
-already has. A stored comment is not moved to another item or parent (its
-depth was set when it was written); its other values are updated in place.
+already has. Older sites (Drupal 4 and 5) stored comments with a subject and
+no body; such a record imports, and the thread shows its subject with no empty
+body under it. The rule is the one the comment forms and the JSON API apply
+(`require_subject_or_body` in `models/comment.rs`). A stored comment is not
+moved to another item or parent (its depth was set when it was written); its
+other values are updated in place.
 
 ### `alias`
 
@@ -151,8 +180,9 @@ Needs the `trovato_redirects` plugin's table.
 
 | Key | Required | Meaning |
 |---|---|---|
-| `name` | yes | As the "Add user" form checks it; unique ignoring case. |
+| `name` | yes | As the "Add user" form checks it; unique ignoring case. The login name; never changes meaning. |
 | `mail` | no | Unique ignoring case when given; empty or left out is an account with no address, which logs in by name only. |
+| `display_name` | no | Shown to readers in place of `name` (item bylines, comments, feeds). At most 255 characters, trimmed, no control characters. Empty or left out shows `name`. Never unique: it names nobody. |
 | `status` | no | 0 blocked, 1 active; default 1. |
 | `created` | yes | |
 | `password_hash` | no | An Argon2 PHC string (`$argon2id$…`), the only format the kernel verifies. Anything else is refused. Without one the account has no password and cannot sign in until `trovato user reset-password` (or a password reset) sets one. |
@@ -173,15 +203,20 @@ refused, naming that tile.
 
 ### `file`
 
-A file already copied into the files directory (`UPLOADS_DIR`), from the old
-site's export. The importer never uploads, moves or rewrites a byte of it: it
-only reads the file at `path` to check and measure it, then registers a
-`file_managed` row pointing at that same path.
+A file a migration already copied into the site's own file store (a local
+directory, `UPLOADS_DIR`, or an S3 compatible bucket with `FILE_STORAGE=s3`),
+from the old site's export. The importer never uploads, moves or rewrites a
+byte of it: it only reads the file at `path` through the site's own file
+store ([`FileStorage::read`]) to check and measure it, then registers a
+`file_managed` row pointing at that same path. On a local directory, a
+symlink on the path is resolved and checked to still lead inside the
+directory before the file is trusted at all; an S3 compatible bucket has no
+directory for a symlink to escape, so that check does not apply there.
 
 | Key | Required | Meaning |
 |---|---|---|
 | `owner_id` | yes | A user id, stored or on an earlier line. |
-| `path` | yes | Where the bytes already sit, relative to the files directory. No absolute path, no `..`, no symlink leading outside it. |
+| `path` | yes | Where the bytes already sit, relative to the file store. No absolute path, no `..`, and on a local directory, no symlink leading outside it. |
 | `filename` | yes | The name shown to users. Its extension must agree with `mime_type` ([`EXTENSION_MIME_TYPES`]). |
 | `mime_type` | yes | Checked against the bytes' magic numbers and the allowlist, exactly as an upload's declared type is ([`FileService::validate_file`]). |
 | `created` | yes | When the file was first stored on the old site. |
@@ -196,10 +231,14 @@ lets those items resolve it exactly as they would resolve an uploaded file:
 `file_refs::sync_item_file_references` finds a managed file by id or URI alone
 and does not care how it got there. A `file` record is written `Permanent`
 (not the temporary status a fresh upload gets), since it is already attached
-to the content that references it. Size is measured from the bytes on disk,
-never trusted from the record. The file's storage path (and so its URI) is
-fixed at creation: a later record for the same id may update its owner, name,
-type and date, but not move it to another path.
+to the content that references it. Size is measured from the bytes the file
+store holds, never trusted from the record. The file's storage path (and so
+its URI) is fixed at creation: a later record for the same id may update its
+owner, name, type and date, but not move it to another path.
+
+A ported site should also set `SERVE_UNMANAGED_FILES=false` once every file
+has a `file` record: until then, a copied file with no record yet is served to
+anyone as an unmanaged file (see `docs/design/production-hosting.md`).
 
 ## Upsert by id
 
@@ -221,7 +260,87 @@ record, which adds a revision.
 
 So a rerun of the same file writes nothing and reports 0 changes; editing one
 record and rerunning reports exactly 1. Records absent from the file are left
-alone: the importer never deletes.
+alone unless a `delete` record names them (below).
+
+## Delete
+
+```json
+{"type":"delete","kind":"item","id":"0193a5a0-0000-7000-8000-00000000f001"}
+```
+
+A migration reruns, and its source can drop a record between runs as easily as
+it can change one. `kind` is `item`, `comment`, `alias`, `tile`, `file` or
+`user` (not `revision`, immutable and never deleted on its own, and not
+`redirect`, out of scope here); `id` is the id the matching create used.
+
+Each delete calls the same path the admin delete button calls, `Item::delete_in`
+for an item and the equivalent for the others, inside the import's own
+transaction, never a bare `DELETE` that skips the kernel's own cleanup:
+
+- **`item`**: removed with its revisions (`ON DELETE CASCADE`), its comments
+  (the same cascade), its URL aliases and menu links, and its queued embed
+  jobs, exactly as `ItemService::delete` removes one. The database trigger
+  that queues a removal from the static search index fires on the same
+  `DELETE FROM item` either path runs.
+- **`comment`**: removed with its replies (`ON DELETE CASCADE` on `parent_id`),
+  exactly as the admin delete link removes one.
+- **`alias`**: removed by id, exactly as the admin delete link removes one.
+- **`tile`**: removed by id, exactly as the admin delete link removes one.
+- **`file`**: unregisters the `file_managed` row inside the transaction, as
+  every other kind does, then removes the bytes behind it once the
+  transaction has committed, never before: deleting storage is not
+  transactional, so doing it earlier could remove bytes a later line's
+  failure then has no way to put back, and it would also make `--dry-run`
+  remove real bytes, which it must never do. The bytes matter because a row
+  kept with no bytes behind it still denies access as a managed file would,
+  but a path with bytes and no row is unmanaged and served to anyone
+  (`ItemService::file_access`'s `Unmanaged` case; `FileService::delete`
+  removes storage before the row for the same reason, though in the other
+  order, since it has no surrounding transaction or dry run to keep safe
+  first). So a rolled back import removes no bytes, and a committed one is
+  left exposed for one short window: between the commit and the storage
+  removal the command runs right after it, during which the path is
+  unmanaged. A crash inside that window leaves the bytes on disk with
+  nothing retrying their removal; no storage write in this command is
+  crash-safe beyond that either. If a later `file` record in the same file
+  registers new bytes at the exact path a `delete` just freed, the
+  post-commit cleanup checks for that new claim first and leaves the bytes
+  alone; a check it cannot answer is treated as a claim, not as permission to
+  delete. Either way, the import has already committed by the time this
+  runs, so neither case is turned into a failure of the command; both are
+  added to the report's `file_cleanup_warnings` instead (and printed after
+  the summary), so an operator who must act on it is told, not left reading
+  only the server's own log.
+- **`user`**: refused while anything stored still authors or owns it (an
+  item, a revision, a comment or a file), while either of the two
+  administrative provenance columns `User::delete_in` otherwise clears
+  silently still names it (`config_revision.author_id`,
+  `stage_deletion.deleted_by`), or while it is the site's one remaining
+  active superuser. Every other way of deleting an account
+  (`UserService::delete`, the admin delete button) hands a referencing row to
+  the anonymous author, or clears a provenance column, instead of refusing;
+  import does not, because a migration should not silently reattribute a
+  site's content, or erase who did an administrative act, as a side effect of
+  a line in a file, and should not be able to leave a site without an
+  administrator. The import fails naming the record, and nothing from the
+  file is written. Once a delete is allowed, the account's sessions are ended
+  and its `account.deleted` security event is written, the same two
+  consequences `UserService::delete` has, queued for after the import
+  commits for the same reason the `file` bytes above are: ending a session
+  is not transactional, and an event naming an account as deleted must not
+  be written for an import a later line then rolls back.
+
+An id a `delete` names that is not stored counts as *unchanged*: deleting
+something already gone is not an error, so a rerun of the same file (the
+normal case: a migration's source dropped a record once, and the file that
+said so is applied again later) changes nothing the second time. A `delete`
+and a create or change of the same id in the same file are refused, in either
+order: the file is contradicting itself about whether the record should exist.
+
+`Counts` gains a `deleted` field alongside `created`, `updated` and
+`unchanged`, counted against the kind the delete named (an `item` delete
+counts in the `item` line of the summary, not a separate one), and included
+in the total the command reports changed.
 
 ## Validation
 
@@ -238,7 +357,12 @@ the kernel already makes on its own writes:
   references, field cardinality and category references
   (`field_values::validate_field_values`), and the file references the fields
   hold (`file_refs`), which are recorded with the item as a form save records
-  them. The title length is the forms' limit.
+  them. The title length is the forms' limit. A Link field's `uri` must be an
+  absolute `http`/`https` URL or a local path; a List field's value must be one
+  of its `settings.allowed_values` keys; a Telephone field is filled in with
+  its E.164 form (when one can be derived from it) before the check runs, as
+  on every other write path. An item's `comment_mode` must be `inherit`,
+  `open`, `closed` or `hidden`.
 - **References**: every id a record names (author, item, parent comment) must
   be stored or on an earlier line.
 - **The other types**: the checks their forms make, listed per type above.
@@ -267,14 +391,264 @@ At commit, if anything changed, every cache kind is bumped once
 running server drops its copies and serves the imported content on its next
 request, with no restart. One audit row (`import`) records the counts.
 
+A large file takes minutes, longer than the content type registry's reload
+interval (`CACHE_TTL_CONTENT_TYPES`, 60 seconds by default). An item's type is
+read from the database when the registry has no copy of it, never taken as
+absent: before B451 a 50,000 record file failed at the line it reached at 60
+seconds with "content type 'page' does not exist", because the registry's
+copies then expired on that clock. Since B332 they no longer expire (a reload
+removes a type only once its row is gone), and the fallback stays for a type
+another server wrote that this server's reload has not reached yet.
+
+## Memory
+
+An import reads the file one line at a time and keeps nothing of a record
+once its line is written. What it keeps for the whole run is:
+
+| What | Per record | Why |
+|---|---|---|
+| `touched` and `deleted`: the kind and id of every line | 40 to 75 bytes (a 32 byte key in a hash set whose buckets double as it grows) | A delete and a create of the same id in one file are refused, in either order. |
+| The report's counts | nothing: one counter per record type | The summary the command prints. |
+| `security_events`, `role_grants` | per `user` record that creates or changes an account, one security event of a few hundred bytes (a small JSON object of details), and 32 bytes per role it grants | Written in the run's transaction just before it commits. A file of 10,000 new accounts holds a few MiB of them; the measurements below have 25 accounts. |
+| `file_bytes_to_remove`, `users_to_revoke_sessions` | one uri or id per deleted file or account | Acted on after the commit, never before. |
+
+The ids for a 50,000 record file come to about 2 MiB. Everything else the
+process holds is what any `trovato` command loads before it reads a line: the
+plugins, compiled, and the templates, parsed. That is the import's floor, and
+it does not move with the file.
+
+Measured on 2026-12-04 (B451) on macOS, release build, against a fresh
+database each run, with `scripts/import-memory.sh`. The files are written by
+`crates/kernel/examples/import_fixture.rs` in the mix of a real migrated site:
+users, then items each with a past revision, five threaded comments, an alias
+and, for every other item, a redirect. Peak resident memory of the import
+process alone:
+
+| File | `--dry-run` | Import |
+|---|---|---|
+| Empty | 162.5 MiB | |
+| 5,006 records (586 items, 2,930 comments; 5 MB) | 166.6 MiB | 160.7 MiB |
+| 50,005 records (5,880 items, 29,400 comments; 52 MB) | 167.0 MiB | 163.4 MiB |
+
+The empty and 5,006 record runs are of the binary before B451 read content
+types past the registry's expiry; both finish in under a minute, before any
+entry expires, so the change does not reach them. The same binary could not
+finish the 50,005 record file: both modes failed at line 12,887, 60 seconds
+in, having peaked at 161.7 MiB (dry run) and 160.6 MiB (import). The 50,005
+record row is the binary with the fallback, the one change between the two.
+
+Ten times the file peaks within three MiB of the smaller one, and every run
+within five of an empty file: inside the noise between two runs of the same
+file, which is about six. The id set is the one term that grows with the
+file, and it stays under the startup peak until a file of a few million
+records. A heap snapshot of the 50,000 record dry run
+(`heap` with `MallocStackLogging`) held about 86,200 live allocations and 19
+to 22 MB throughout, from the first minute to the tenth; the largest sites
+were the parsed templates and the registries filled at startup, and the only
+site that grew was the hash set above.
+
+So within what was measured, and as far as the id set lets the arithmetic
+go past it, an import needs no more memory than starting any `trovato`
+command: a file of half a million records adds about 25 MiB of ids, and a
+few million records approach the startup floor itself. Accounts add their
+security events on top (above). These are the import process's own numbers:
+a container that runs an import beside a server needs room for both floors
+and for the server's own working set, which was not measured here. Since
+B458 the import runs inside the server instead (below), and pays no second
+floor.
+
+The import's speed is another matter: a comment insert does more work as the
+transaction grows, and the 50,000 record file took eleven minutes against
+fifteen seconds for the 5,000 record one.
+
+## Imports run inside the server
+
+B451 showed the import needs no memory beyond any `trovato` process's startup
+floor. The trouble was that a site importing while it served paid that floor
+twice: once for the server, and once more for a `trovato import` process
+beside it in the same container. Since B458 the import runs inside the server
+that is already serving the site, and adds only its per record memory to it.
+
+### The floor, broken down
+
+Measured on 2026-12-04 (B458) on macOS, release build, with the site's nine
+default plugins enabled, using `footprint`, `vmmap --summary` and `heap` on
+the live process. An idle server after two page requests, and a
+`trovato import - --dry-run` process waiting on its first line:
+
+| | Server, idle | Import, before its first line |
+|---|---|---|
+| Resident set (`ps`) | 116.6 to 118.9 MiB | 111.2 MiB |
+| Heap pages, dirty (`Malloc Small`) | 72 MB | 70 MB |
+| of which live allocations (`heap`) | 19.5 MB in 109,265 blocks | 17.5 MB in 84,472 blocks |
+| of which freed but kept by the allocator | about 50 MB | about 53 MB (77% of the heap zone) |
+| Binary text, clean and file backed (`__TEXT`) | 29 MB | 23 MB |
+| Thread stacks | 5.5 MB (69 threads on a 32 core machine) | 4.9 MB |
+| Compiled WebAssembly code and other anonymous mappings (`Untagged`) | 1.4 MB | 1.4 MB |
+| Everything else (`__DATA*`, allocator metadata, page tables) | about 7 MB | about 7 MB |
+| `phys_footprint` (dirty memory) | 86 MB | 83 MB |
+
+A process holds one `wasmtime` engine (`plugin::runtime::create_engine`; the
+other `Engine::new` calls under `host/` are in tests) and one compiled module
+per enabled plugin, nine here. Their code is about 1.4 MB. The pooling
+allocator's reservation is address space, not memory (`Guard`, 385 GB
+virtual, nothing resident). So the floor is, in order: heap the startup freed
+and the allocator kept (plugin compilation and template parsing are the big
+transient users), the live heap of the registries and parsed templates, the
+binary's text, and thread stacks. None of it is the import's, and an import
+job inside the server reuses all of it: `import()` takes the server's
+`AppState`, so no plugin is compiled and no template parsed a second time.
+
+On this machine on this day an empty `--dry-run` in process peaked at 108.8
+MiB and the 5,006 record dry run at 109.1 MiB (`time -l`), lower than the
+162.5 and 166.6 MiB B451 recorded above; the difference was not chased.
+
+### The job
+
+`trovato import <file>` asks the database whether a server is serving the
+site: every server's import worker holds a shared advisory lock
+(`import::job::PRESENCE_LOCK`) on its listening connection for as long as it
+runs, so the answer comes from the site's own database, goes away with a
+crashed server's connection, and a command pointed at another database never
+sees this site's servers. With a server there, the command:
+
+1. stores the file through the site's file storage (`FILE_STORAGE`, a
+   directory or S3) under a working name, `.trovato-import-<job>.ndjson`, that
+   the file routes refuse, so no route serves it;
+2. queues a row in `import_job` (tenant, file, dry run flag, state, progress,
+   report, error and its line, timestamps, the server that claimed it) and
+   sends a Postgres `NOTIFY`;
+3. waits, printing the line the job has reached every few seconds, then the
+   same result lines as an import in process, and exits nonzero when the job
+   failed, with the failing line as before.
+
+The server's worker wakes on the `NOTIFY` (or every 30 seconds without one),
+claims the oldest queued job, streams the upload from storage line by line
+into the same `import()` (`Input::Stored`), inside the job's tenant scope, and
+removes the upload when the job ends, whether it succeeded or failed. A
+removal that fails is recorded on the job (`upload_removed`) and tried again
+before the server next claims a job, so no import file stays in the site's
+storage. The command removes its own copy only once the job is over, so a
+command interrupted while a server runs its job leaves that server's file in
+place. The
+guarantees are the ones above, unchanged: one transaction, nothing written
+when any line fails, `--dry-run` writes nothing, the delete after create
+checks refuse, the file format is the same.
+
+**One per process, one per tenant.** A server's worker runs one job at a
+time, so a server process never holds two imports. A tenant has at most one
+running import across every server: the claim skips a tenant whose job is
+running, or has committed and not yet finished (its upload still being
+removed and its result recorded), and a unique index on a running job's tenant
+(`import_job_one_running_per_tenant`) refuses the second when two servers
+claim at the same moment. A further job waits, queued. These are fixed rules,
+not settings.
+
+**The job commits with the import.** The job is marked succeeded inside the
+import's own transaction, just before it commits, and only while it is still
+running and still claimed by this server. A running job's server renews a
+heartbeat every five seconds. A job whose heartbeat is a minute old belongs to
+a server that stopped: its transaction ended with its connection, so nothing
+was written, and whichever server or waiting command looks next marks it
+failed and removes its upload; a waiting command looks every 15 seconds,
+a server before every claim. It is never queued again; the operator runs the
+command again. A server that only stalled for a minute and then reaches its
+commit finds the job no longer its own, and rolls back.
+
+**The fallback.** With no server running, the command imports in its own
+process exactly as before and prints `No server is running for this site;
+importing in this process.` first. `--in-process` forces that path (an offline
+load, a fresh install). A job no server claims within 30 seconds while no
+server is present is withdrawn and imported in process. Whichever path ran,
+the database ends the same (`import_job_test.rs` compares the rows): the
+command runs its own import in the same tenant scope the server's job would
+run in, the network's own site's when no blog is named.
+
+**Tenants.** A job carries its tenant (`--blog <machine_name>`, the network's
+own site otherwise) and runs in that tenant's scope. Since B458 the importer
+reads and writes only the run's site: an `item`, `revision`, `comment`,
+`tile` or `file` record, or a `delete` of any kind, naming an id another blog
+holds fails with "belongs to another site", new rows are stored with the run's
+tenant, and `user` records
+are refused in a run for one blog, since accounts are the network's
+(`tenant_isolation_test.rs`). `import_job` is a protected table no plugin may
+name and no gather may read: a row in it is an import the server runs as the
+operator, with the power to choose ids and dates.
+
+### Before and after
+
+The same release binary, the 50,005 record file (5,880 items, 29,400
+comments; 52 MB) imported for real through a running server, sampled every
+second with `ps`:
+
+| | Resident set |
+|---|---|
+| Server, idle | 116.6 MiB |
+| Server, peak during the job | 124.8 MiB (+8.2 MiB) |
+| Server's dirty peak (`phys_footprint_peak`) | 84 MB, its startup peak, unchanged |
+| The waiting `trovato import` process, peak | 71.0 MiB, while it reads and uploads the 52 MB file; for the 5,006 record file, 26.0 MiB |
+
+Next to B451's numbers above: an import in its own process peaked at 160 to
+167 MiB, all of it a second floor, on top of the server. As a job, the same
+50,005 records cost the server 8.2 MiB, the id set and the allocator's
+working room, and the server stays at 124.8 MiB afterward (the allocator keeps
+what it used). The job took 14 minutes, with a full build running on the same
+machine; the import's speed did not change and is not this section's subject.
+
+### Why this is the multi tenant answer
+
+A hosted network serves many blogs from a few server processes. If each blog's
+import were a process of its own, every import would pay the whole floor, and
+a container sized for its server would fail the first large import; sizing
+every container for two floors wastes the second one all the time it is not
+importing. Inside the server, the floor is paid once per server process, no
+matter how many blogs import, and the per tenant rule keeps two imports of one
+blog from contending while imports of different blogs run on different
+servers. A site the size of KernelTrap (about 3,600 items and 15,000 comments,
+roughly half the measured file) adds a few MiB to a server of about 117 MiB,
+well inside a 320 MiB container.
+
+### Floor reductions found, not made here
+
+Each is a follow up; none is part of B458.
+
+- **Give freed heap back after startup.** About 50 MB of the floor is heap the
+  startup freed and the allocator kept. Calling `malloc_zone_pressure_relief`
+  (macOS) or `malloc_trim(0)` (glibc) once the plugins are compiled and the
+  templates parsed should return most of it: expected saving 30 to 50 MB per
+  process. Using `jemalloc` or `mimalloc` with decay would do the same and is a
+  new dependency.
+- **Compile plugins one at a time, or cache their compiled code.** Plugins are
+  compiled in parallel (`spawn_blocking` per plugin), so the startup's heap
+  peak holds several Cranelift compilations at once. Compiling sequentially
+  lowers that peak (and so what the allocator keeps); caching each module's
+  compiled code on disk (`Module::serialize`, then `deserialize_file`, which
+  maps the code) removes the compilation from every start after the first.
+  Expected saving: most of the 50 MB above, and seconds of startup.
+- **Size the runtime to the container.** The Studio runs 69 threads (one
+  worker per core plus blocking threads); in a container limited to one or
+  two cores Tokio starts fewer, so the 5.5 MB of stacks is mostly a large
+  machine's cost. Setting the worker count from the container's CPU limit is
+  worth a few MB at most.
+- **Stream the upload.** The waiting command reads the whole file before it
+  stores it (`FileStorage::write` takes the bytes), 71 MiB for a 52 MB file,
+  briefly. A streaming write would hold one buffer.
+
 ## What the import does not do, on purpose
 
 - **No plugin taps** (`tap_item_presave`, `tap_item_insert`, `tap_item_update`,
-  `tap_comment_insert`, `tap_user_register`, …). A presave tap may rewrite the
-  fields, which would store something other than the file and make every rerun
-  a change; the notification taps send mail to subscribers and new users, which
-  a migration of ten years of content must not. Search plugins are reached
-  through the search index queue the triggers fill.
+  `tap_item_delete`, `tap_comment_insert`, `tap_user_register`, …). A presave
+  tap may rewrite the fields, which would store something other than the file
+  and make every rerun a change; the notification taps send mail to
+  subscribers and new users, which a migration of ten years of content must
+  not. A plugin that keeps its own state in step with an item (scheduled
+  publishing's timers, for one) never heard `tap_item_insert` or
+  `tap_item_update` for an item import wrote in the first place, so a `delete`
+  record has nothing of that plugin's to clean up either; where it does (an
+  item created on the live site, later removed by an import's `delete`), the
+  plugin's own handling of a since-vanished item is the same whether the item
+  went by an admin delete or by this. Search plugins are reached through the
+  search index queue the triggers fill, not a tap.
 - **No automatic aliases.** Pathauto runs on item creates through the forms;
   an import writes the aliases its file lists and no others, so a site keeps
   the addresses it had.
@@ -284,7 +658,8 @@ request, with no restart. One audit row (`import`) records the counts.
   saved before the type was moderated.
 - **No AI embeddings** are queued; the kernel's embed job runs on the next
   save of each item.
-- **No deletes.** Records absent from the file are left as they are.
+- **No implicit deletes.** Records absent from the file are left as they are;
+  only a `delete` record ("Delete", above) removes one, and only by id.
 - **No file uploads or copies.** A `file` record registers a file a port has
   already placed in the files directory; the importer never fetches, uploads
   or writes bytes of its own. Image style derivatives are not generated at
@@ -296,9 +671,9 @@ request, with no restart. One audit row (`import`) records the counts.
 ```
 $ trovato import site.ndjson
 Imported site.ndjson (412 lines):
-  user: 2 created, 0 updated, 0 unchanged
-  item: 50 created, 0 updated, 0 unchanged
-  revision: 100 created, 0 updated, 0 unchanged
+  user: 2 created, 0 updated, 0 unchanged, 0 deleted
+  item: 50 created, 0 updated, 0 unchanged, 1 deleted
+  revision: 100 created, 0 updated, 0 unchanged, 0 deleted
   ...
 Running servers have dropped their cached copies; the next request reads the database.
 ```
@@ -312,7 +687,7 @@ Running servers have dropped their cached copies; the next request reads the dat
 | item | `ItemService::create_moderated` (`content/item_service.rs`) | `Item::create_with_file_refs` (`models/item.rs`), own tx | write gates (publish, promotion, authoring, field access), page builder, owned category references, `field_values::validate_field_values`, file references; routes add `check_json_fields` / the form builder and the title length | `tap_item_presave`, pathauto alias, `tap_item_insert`, `tap_item_update_index`, embed job, audit `create` | `Uuid::now_v7()` for item and revision, `created` (unless authored on is set by `administer content`) and `changed` now |
 | item update | `ItemService::update_moderated` | `Item::update_with_file_refs`, own tx | the same, against the stored item | presave, pathauto, `tap_item_update`, index, item cache, audit `update` | new revision `now_v7()`, `changed` and revision `created` now |
 | revision | only as a side effect of the two above | | immutable by trigger once written | | |
-| comment | `CommentService::create_with_mail` (`services/comment.rs`) | `Comment::create` (`models/comment.rs`, any executor) | routes: item access, comments open, parent on the same item, body non-empty, subject ≤ 255 | `tap_comment_insert`, mail, audit | `now_v7()`, `created`/`changed` now |
+| comment | `CommentService::create_with_mail` (`services/comment.rs`) | `Comment::create` (`models/comment.rs`, any executor) | routes: item access, comments open, parent on the same item, a subject or a body, subject ≤ 255 | `tap_comment_insert`, mail, audit | `now_v7()`, `created`/`changed` now |
 | alias | `UrlAliasService::create` (`services/url_alias.rs`) | `UrlAlias::create` (`models/url_alias.rs`, pool) | `normalize_path`; unique `(alias, language, stage_id)` | menu cache bump, audit | `now_v7()`, `created`/`changed` now |
 | redirect | `routes/admin_redirect.rs` | `Redirect::create` (`services/redirect.rs`, pool) | `canonicalize_source`, `validate_redirect_destination`, status code | local redirect cache clear | `now_v7()`, `created` now |
 | tile | `TileService::create` (`services/tile.rs`) | `Tile::create` (`models/tile.rs`, pool) | routes: machine name, config, visibility; unique `(machine_name, stage_id)` | audit | `now_v7()`, `created`/`changed` now |

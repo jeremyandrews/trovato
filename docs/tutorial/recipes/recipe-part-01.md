@@ -66,7 +66,7 @@ curl http://localhost:3000/health
 
 `[UI]` The installer does not sign you in. Go to <http://localhost:3000/user/login> and sign in as `admin` / `ritrovo-tutorial-pw`.
 
-**Verify:** The Welcome screen shows PostgreSQL, Redis and the migrations checked. After sign-in, the dashboard under `/admin` shows recent items, anything waiting for review and whether scheduled tasks are running. Its **Recent errors** panel lists `JWT_SECRET is not configured; OAuth2 disabled`; leave it (Part 8 sets the secret).
+**Verify:** The Welcome screen shows PostgreSQL, Redis and the migrations checked. After sign-in, the dashboard under `/admin` shows recent items, anything waiting for review and whether scheduled tasks are running. Its **Recent errors** panel is empty; the bundled OAuth2 plugin stays off until Part 8 sets `JWT_SECRET`.
 
 ---
 

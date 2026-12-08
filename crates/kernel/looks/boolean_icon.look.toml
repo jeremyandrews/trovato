@@ -1,0 +1,17 @@
+# The `boolean_icon` look (docs/design/display.md, section 2).
+label = "Icon"
+accepts = ["boolean"]
+
+[[settings]]
+name = "true_label"
+label = "Text alternative when true"
+type = "text"
+max_length = 64
+default = "Yes"
+
+[[settings]]
+name = "false_label"
+label = "Text alternative when false"
+type = "text"
+max_length = 64
+default = "No"

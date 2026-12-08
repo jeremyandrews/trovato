@@ -65,6 +65,15 @@ pub struct Item {
     /// Data retention period in days (NULL = keep indefinitely).
     #[serde(default)]
     pub retention_days: Option<i32>,
+
+    /// This item's own override of its type's comment setting (B239):
+    /// `None` is `inherit` (use the type's own `comment_mode`, what every
+    /// item holds before this), `Some("open" | "closed" | "hidden")` wins
+    /// over the type's setting for this item alone. Not revisioned, as
+    /// `promote` and `sticky` are not. See
+    /// `content::comment_settings::effective_mode`.
+    #[serde(default)]
+    pub comment_mode: Option<String>,
 }
 
 /// Item revision record.
@@ -178,6 +187,66 @@ pub struct UpdateItem {
     pub created: Option<i64>,
 }
 
+/// The `AND ...` conditions of the filtered item lists and counts, their
+/// placeholders numbered in the order the values are bound, with the number
+/// of the next placeholder. `group` (a group predicate with its values
+/// written in) comes last and binds nothing; without it the conditions are
+/// what they were before groups.
+fn filter_conditions(
+    item_type: bool,
+    status: bool,
+    author_id: bool,
+    stage_ids: bool,
+    group: Option<&str>,
+) -> (String, usize) {
+    let mut param_idx = 1;
+    let mut conditions = String::new();
+    if item_type {
+        conditions.push_str(&format!(" AND type = ${param_idx}"));
+        param_idx += 1;
+    }
+    if status {
+        conditions.push_str(&format!(" AND status = ${param_idx}"));
+        param_idx += 1;
+    }
+    if author_id {
+        conditions.push_str(&format!(" AND author_id = ${param_idx}"));
+        param_idx += 1;
+    }
+    if stage_ids {
+        conditions.push_str(&format!(" AND stage_id = ANY(${param_idx})"));
+        param_idx += 1;
+    }
+    // The blog first: group rules only narrow what it admits (hosted
+    // tenancy part 7).
+    conditions.push_str(&crate::tenant_scope::sql_filter("tenant_id"));
+    if let Some(g) = group {
+        conditions.push_str(&format!(" AND {g}"));
+    }
+    (conditions, param_idx)
+}
+
+/// The revisions of an item's Live history, as a predicate over
+/// `item_revision`: made on Live, or a stage revision a publish made current
+/// (B441). The rest are a stage's own. A correlated `EXISTS`, probing the
+/// record's primary key per revision read: an `IN` list here plans as a hash
+/// of every revision ever published, on each read.
+const LIVE_HISTORY: &str = "(item_revision.stage_id IS NULL OR EXISTS (SELECT 1 FROM \
+     stage_published_revision sp WHERE sp.revision_id = item_revision.id))";
+
+/// The candidates for an item's latest Live revision, as rows `(rid, at,
+/// ord)`: its newest revision made on Live, by when it was made, and its
+/// newest published stage revision, by when it was published. `{item}` is
+/// the item id's expression. Each is one bounded index read
+/// (`item_revision_live_latest`, `stage_published_revision_item`), so the
+/// cost does not grow with the item's history (B441).
+const NEWEST_LIVE_HISTORY: &str = "(SELECT lr.id AS rid, lr.created AS at, lr.id AS ord \
+     FROM item_revision lr WHERE lr.item_id = {item} AND lr.stage_id IS NULL \
+     ORDER BY lr.created DESC, lr.id DESC LIMIT 1) \
+     UNION ALL (SELECT sp.revision_id, sp.published_at, sp.publish_order \
+     FROM stage_published_revision sp WHERE sp.item_id = {item} \
+     ORDER BY sp.published_at DESC, sp.publish_order DESC LIMIT 1)";
+
 impl Item {
     /// Check if this item is published.
     pub fn is_published(&self) -> bool {
@@ -196,15 +265,53 @@ impl Item {
 
     /// Find an item by ID.
     pub async fn find_by_id(pool: &PgPool, id: Uuid) -> Result<Option<Self>> {
-        let item = sqlx::query_as::<_, Item>(
-            "SELECT id, current_revision_id, type, title, author_id, status, created, changed, promote, sticky, fields, stage_id, language, item_group_id, retention_days FROM item WHERE id = $1"
+        // Another blog's item does not exist in this request's blog.
+        Ok(Self::find_by_id_with_tenant(pool, id)
+            .await?
+            .and_then(|(item, tenant)| crate::tenant_scope::admits(tenant).then_some(item)))
+    }
+
+    /// The item `id` with the blog it belongs to, whatever blog the current
+    /// request is on: for a cache shared by every blog, which checks the
+    /// blog itself on every read (hosted tenancy part 2).
+    pub async fn find_by_id_with_tenant(pool: &PgPool, id: Uuid) -> Result<Option<(Self, Uuid)>> {
+        use sqlx::{FromRow, Row};
+        let row = sqlx::query(
+            "SELECT id, current_revision_id, type, title, author_id, status, created, changed, promote, sticky, fields, stage_id, language, item_group_id, retention_days, comment_mode, tenant_id FROM item WHERE id = $1"
         )
         .bind(id)
         .fetch_optional(pool)
         .await
         .context("failed to fetch item by id")?;
+        row.map(|row| -> Result<(Self, Uuid)> {
+            let tenant: Uuid = row.try_get("tenant_id").context("item tenant")?;
+            Ok((Self::from_row(&row).context("item row")?, tenant))
+        })
+        .transpose()
+    }
 
-        Ok(item)
+    /// Every item whose id is in `ids`, each with the blog it belongs to,
+    /// whatever blog the current request is on, in one query: the batch form
+    /// of [`Self::find_by_id_with_tenant`], for the item cache. Missing ids
+    /// are simply absent from the result.
+    pub async fn find_by_ids_with_tenant(pool: &PgPool, ids: &[Uuid]) -> Result<Vec<(Self, Uuid)>> {
+        use sqlx::{FromRow, Row};
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let rows = sqlx::query(
+            "SELECT id, current_revision_id, type, title, author_id, status, created, changed, promote, sticky, fields, stage_id, language, item_group_id, retention_days, comment_mode, tenant_id FROM item WHERE id = ANY($1)"
+        )
+        .bind(ids)
+        .fetch_all(pool)
+        .await
+        .context("failed to fetch items by id")?;
+        rows.iter()
+            .map(|row| -> Result<(Self, Uuid)> {
+                let tenant: Uuid = row.try_get("tenant_id").context("item tenant")?;
+                Ok((Self::from_row(row).context("item row")?, tenant))
+            })
+            .collect()
     }
 
     /// Find every item whose id is in `ids`, in one query. Missing ids are
@@ -213,9 +320,10 @@ impl Item {
         if ids.is_empty() {
             return Ok(Vec::new());
         }
-        sqlx::query_as::<_, Item>(
-            "SELECT id, current_revision_id, type, title, author_id, status, created, changed, promote, sticky, fields, stage_id, language, item_group_id, retention_days FROM item WHERE id = ANY($1)"
-        )
+        sqlx::query_as::<_, Item>(AssertSqlSafe(format!(
+            "SELECT id, current_revision_id, type, title, author_id, status, created, changed, promote, sticky, fields, stage_id, language, item_group_id, retention_days, comment_mode FROM item WHERE id = ANY($1){}",
+            crate::tenant_scope::sql_filter("tenant_id")
+        )))
         .bind(ids)
         .fetch_all(pool)
         .await
@@ -224,9 +332,10 @@ impl Item {
 
     /// List items by content type.
     pub async fn list_by_type(pool: &PgPool, item_type: &str) -> Result<Vec<Self>> {
-        let items = sqlx::query_as::<_, Item>(
-            "SELECT id, current_revision_id, type, title, author_id, status, created, changed, promote, sticky, fields, stage_id, language, item_group_id, retention_days FROM item WHERE type = $1 ORDER BY created DESC"
-        )
+        let items = sqlx::query_as::<_, Item>(AssertSqlSafe(format!(
+            "SELECT id, current_revision_id, type, title, author_id, status, created, changed, promote, sticky, fields, stage_id, language, item_group_id, retention_days, comment_mode FROM item WHERE type = $1{tenant} ORDER BY created DESC",
+            tenant = crate::tenant_scope::sql_filter("tenant_id")
+        )))
         .bind(item_type)
         .fetch_all(pool)
         .await
@@ -237,9 +346,10 @@ impl Item {
 
     /// List items by author.
     pub async fn list_by_author(pool: &PgPool, author_id: Uuid) -> Result<Vec<Self>> {
-        let items = sqlx::query_as::<_, Item>(
-            "SELECT id, current_revision_id, type, title, author_id, status, created, changed, promote, sticky, fields, stage_id, language, item_group_id, retention_days FROM item WHERE author_id = $1 ORDER BY created DESC"
-        )
+        let items = sqlx::query_as::<_, Item>(AssertSqlSafe(format!(
+            "SELECT id, current_revision_id, type, title, author_id, status, created, changed, promote, sticky, fields, stage_id, language, item_group_id, retention_days, comment_mode FROM item WHERE author_id = $1{tenant} ORDER BY created DESC",
+            tenant = crate::tenant_scope::sql_filter("tenant_id")
+        )))
         .bind(author_id)
         .fetch_all(pool)
         .await
@@ -250,28 +360,51 @@ impl Item {
 
     /// How many items an author has, at any status and on any stage.
     pub async fn count_by_author(pool: &PgPool, author_id: Uuid) -> Result<i64> {
-        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM item WHERE author_id = $1")
-            .bind(author_id)
-            .fetch_one(pool)
-            .await
-            .context("failed to count items by author")?;
+        let count: i64 = sqlx::query_scalar(AssertSqlSafe(format!(
+            "SELECT COUNT(*) FROM item WHERE author_id = $1{tenant}",
+            tenant = crate::tenant_scope::sql_filter("tenant_id")
+        )))
+        .bind(author_id)
+        .fetch_one(pool)
+        .await
+        .context("failed to count items by author")?;
 
         Ok(count)
     }
 
     /// List published items (live stage only).
     pub async fn list_published(pool: &PgPool, limit: i64, offset: i64) -> Result<Vec<Self>> {
-        let items = sqlx::query_as::<_, Item>(
-            "SELECT id, current_revision_id, type, title, author_id, status, created, changed, promote, sticky, fields, stage_id, language, item_group_id, retention_days FROM item WHERE status = 1 AND stage_id = $1 ORDER BY sticky DESC, created DESC LIMIT $2 OFFSET $3"
-        )
+        Self::list_published_in_groups(pool, None, limit, offset).await
+    }
+
+    /// Published Live items, newest first, restricted by `group`, a
+    /// viewer's group predicate, when there is one (B401): the candidates
+    /// of the MCP recent items listing.
+    pub async fn list_published_in_groups(
+        pool: &PgPool,
+        group: Option<&crate::group::GroupPredicate>,
+        limit: i64,
+        offset: i64,
+    ) -> Result<Vec<Self>> {
+        let group = group
+            .map(|g| format!(" AND {}", g.to_sql()))
+            .unwrap_or_default();
+        // A fixed statement and the group predicate, whose names and ids the
+        // query builder escaped: no request input reaches the text.
+        sqlx::query_as::<_, Item>(AssertSqlSafe(format!(
+            "SELECT id, current_revision_id, type, title, author_id, status, created, changed, \
+                    promote, sticky, fields, stage_id, language, item_group_id, retention_days, \
+                    comment_mode \
+             FROM item WHERE status = 1 AND stage_id = $1{tenant}{group} \
+             ORDER BY sticky DESC, created DESC LIMIT $2 OFFSET $3",
+            tenant = crate::tenant_scope::sql_filter("tenant_id")
+        )))
         .bind(LIVE_STAGE_ID)
         .bind(limit)
         .bind(offset)
         .fetch_all(pool)
         .await
-        .context("failed to list published items")?;
-
-        Ok(items)
+        .context("failed to list published items")
     }
 
     /// List published items promoted to the front page (live stage only).
@@ -281,9 +414,10 @@ impl Item {
     /// promoted item that sits behind that many newer published items is
     /// simply never seen, however many promoted items the site has.
     pub async fn list_promoted(pool: &PgPool, limit: i64, offset: i64) -> Result<Vec<Self>> {
-        let items = sqlx::query_as::<_, Item>(
-            "SELECT id, current_revision_id, type, title, author_id, status, created, changed, promote, sticky, fields, stage_id, language, item_group_id, retention_days FROM item WHERE status = 1 AND promote = 1 AND stage_id = $1 ORDER BY sticky DESC, created DESC LIMIT $2 OFFSET $3"
-        )
+        let items = sqlx::query_as::<_, Item>(AssertSqlSafe(format!(
+            "SELECT id, current_revision_id, type, title, author_id, status, created, changed, promote, sticky, fields, stage_id, language, item_group_id, retention_days, comment_mode FROM item WHERE status = 1 AND promote = 1 AND stage_id = $1{tenant} ORDER BY sticky DESC, created DESC LIMIT $2 OFFSET $3",
+            tenant = crate::tenant_scope::sql_filter("tenant_id")
+        )))
         .bind(LIVE_STAGE_ID)
         .bind(limit)
         .bind(offset)
@@ -296,19 +430,21 @@ impl Item {
 
     /// Create a new item with initial revision.
     pub async fn create(pool: &PgPool, input: CreateItem) -> Result<Self> {
-        Self::create_with_file_refs(pool, input, None, None, None).await
+        Self::create_with_file_refs(pool, input, None, None, None, None).await
     }
 
     /// [`Self::create`], also writing the item's file references (and promoting
     /// the files they name) in the same transaction when `refs` is given. See
     /// [`crate::content::file_refs`]. `created` sets the authored on time;
-    /// `None` is now.
+    /// `None` is now. `group` writes a new group's counts and creator
+    /// membership in the same transaction.
     pub(crate) async fn create_with_file_refs(
         pool: &PgPool,
         input: CreateItem,
         refs: Option<&crate::content::file_refs::FileReferences>,
         created: Option<i64>,
         moderation_state: Option<&str>,
+        group: Option<&crate::group::GroupSeed>,
     ) -> Result<Self> {
         let now = chrono::Utc::now().timestamp();
         let item_id = Uuid::now_v7();
@@ -320,10 +456,10 @@ impl Item {
         // Insert item (without current_revision_id first)
         sqlx::query(
             r#"
-            INSERT INTO item (id, current_revision_id, type, title, author_id, status, created, changed, promote, sticky, fields, stage_id, language, item_group_id)
+            INSERT INTO item (id, current_revision_id, type, title, author_id, status, created, changed, promote, sticky, fields, stage_id, language, item_group_id, tenant_id)
             VALUES ($1, NULL, $2, $3, $4, $5, $6, $7, $8, $9, $10,
                     COALESCE($11, (SELECT tag_id FROM stage_config WHERE is_default), $14),
-                    $12, $13)
+                    $12, $13, $15)
             "#,
         )
         .bind(item_id)
@@ -345,6 +481,8 @@ impl Item {
         // New items are their own group (item_group_id = item_id)
         .bind(item_id)
         .bind(LIVE_STAGE_ID)
+        // The request's blog, or the default tenant outside a `host` request.
+        .bind(crate::tenant_scope::write_tenant())
         .execute(&mut *tx)
         .await
         .context("failed to insert item")?;
@@ -352,8 +490,8 @@ impl Item {
         // Insert initial revision
         sqlx::query(
             r#"
-            INSERT INTO item_revision (id, item_id, author_id, title, status, fields, created, log, moderation_state)
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+            INSERT INTO item_revision (id, item_id, author_id, title, status, fields, created, log, moderation_state, tenant_id)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, (SELECT tenant_id FROM item WHERE id = $2))
             "#,
         )
         .bind(revision_id)
@@ -379,6 +517,9 @@ impl Item {
 
         if let Some(refs) = refs {
             crate::content::file_refs::sync_item_file_references(&mut tx, item_id, refs).await?;
+        }
+        if let Some(group) = group {
+            group.write(&mut tx, item_id).await?;
         }
 
         tx.commit().await.context("failed to commit transaction")?;
@@ -438,8 +579,8 @@ impl Item {
         // Create new revision FIRST (before updating item to point to it)
         sqlx::query(
             r#"
-            INSERT INTO item_revision (id, item_id, author_id, title, status, fields, created, log, moderation_state)
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+            INSERT INTO item_revision (id, item_id, author_id, title, status, fields, created, log, moderation_state, tenant_id)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, (SELECT tenant_id FROM item WHERE id = $2))
             "#,
         )
         .bind(revision_id)
@@ -456,7 +597,7 @@ impl Item {
         .context("failed to insert revision")?;
 
         // Update item with reference to new revision
-        sqlx::query(
+        sqlx::query(AssertSqlSafe(format!(
             r#"
             UPDATE item SET
                 title = $1,
@@ -469,9 +610,10 @@ impl Item {
                 stage_id = $9,
                 author_id = $10,
                 created = $11
-            WHERE id = $8
+            WHERE id = $8{tenant}
             "#,
-        )
+            tenant = crate::tenant_scope::sql_filter("tenant_id")
+        )))
         .bind(&title)
         .bind(status)
         .bind(now)
@@ -507,6 +649,22 @@ impl Item {
         Self::find_by_id(pool, id).await
     }
 
+    /// Set `comment_mode` directly: no revision, as `promote` and `sticky`
+    /// are not revisioned either (B239). `None` stores `NULL`, clearing the
+    /// override back to `inherit`. `false` when no row matched.
+    pub async fn set_comment_mode(pool: &PgPool, id: Uuid, mode: Option<&str>) -> Result<bool> {
+        let result = sqlx::query(AssertSqlSafe(format!(
+            "UPDATE item SET comment_mode = $1 WHERE id = $2{}",
+            crate::tenant_scope::sql_filter("tenant_id")
+        )))
+        .bind(mode)
+        .bind(id)
+        .execute(pool)
+        .await
+        .context("failed to set the item's comment mode")?;
+        Ok(result.rows_affected() > 0)
+    }
+
     /// Delete an item and all its revisions.
     pub async fn delete(pool: &PgPool, id: Uuid) -> Result<bool> {
         let mut tx = pool.begin().await.context("failed to start item delete")?;
@@ -534,22 +692,29 @@ impl Item {
         id: Uuid,
     ) -> Result<bool> {
         let source = format!("/item/{id}");
-        let mut paths: Vec<String> =
-            sqlx::query_scalar("SELECT alias FROM url_alias WHERE source = $1")
-                .bind(&source)
-                .fetch_all(&mut **tx)
-                .await
-                .context("failed to load item aliases")?;
+        // This blog's aliases only: another blog's alias naming this item's
+        // path must not take this blog's menu links at its own path with it.
+        let mut paths: Vec<String> = sqlx::query_scalar(AssertSqlSafe(format!(
+            "SELECT alias FROM url_alias WHERE source = $1{}",
+            crate::tenant_scope::sql_filter("tenant_id")
+        )))
+        .bind(&source)
+        .fetch_all(&mut **tx)
+        .await
+        .context("failed to load item aliases")?;
         paths.push(source.clone());
 
         crate::models::MenuLink::delete_by_paths_in(tx, &paths).await?;
         crate::models::UrlAlias::delete_by_source_in(tx, &source).await?;
 
-        let result = sqlx::query("DELETE FROM item WHERE id = $1")
-            .bind(id)
-            .execute(&mut **tx)
-            .await
-            .context("failed to delete item")?;
+        let result = sqlx::query(AssertSqlSafe(format!(
+            "DELETE FROM item WHERE id = $1{}",
+            crate::tenant_scope::sql_filter("tenant_id")
+        )))
+        .bind(id)
+        .execute(&mut **tx)
+        .await
+        .context("failed to delete item")?;
 
         // The item's queued kernel embed jobs: `plugin_queue` has no FK to the
         // item (the id lives in the JSON payload), so nothing cascades. Only the
@@ -569,18 +734,22 @@ impl Item {
         Ok(result.rows_affected() > 0)
     }
 
-    /// Get all revisions for an item.
+    /// The item's Live history, newest first: every revision made on Live
+    /// and every stage revision a publish made current. A stage's revisions
+    /// are its own until then (B441).
     pub async fn get_revisions(pool: &PgPool, item_id: Uuid) -> Result<Vec<ItemRevision>> {
         // Every column the struct declares. `change_summary` and `ai_generated`
         // were added to `ItemRevision` and to the table (migrations
         // 20260330000004/5) and these two lists were not: `FromRow` wants a
         // column per field, so both of them failed at runtime for every caller,
         // which is why the revision list page answered 500 to everybody.
-        let revisions = sqlx::query_as::<_, ItemRevision>(
+        let revisions = sqlx::query_as::<_, ItemRevision>(AssertSqlSafe(format!(
             "SELECT id, item_id, author_id, title, status, fields, created, log, \
              change_summary, ai_generated, moderation_state FROM item_revision WHERE item_id = $1 \
-             ORDER BY created DESC, id DESC",
-        )
+             AND {live}{tenant} ORDER BY created DESC, id DESC",
+            live = LIVE_HISTORY,
+            tenant = crate::tenant_scope::sql_filter("tenant_id")
+        )))
         .bind(item_id)
         .fetch_all(pool)
         .await
@@ -590,13 +759,16 @@ impl Item {
     }
 
     /// Delete revision `revision_id` of item `item_id`, unless it is the item's
-    /// current revision. `false` when no row matched: another item's revision,
-    /// a revision already gone, or the current one.
+    /// current revision or a stage's pending one (B441: a stage discards its
+    /// own). `false` when no row matched: another item's revision, a revision
+    /// already gone, the current one or a pending one.
     pub async fn delete_revision(pool: &PgPool, item_id: Uuid, revision_id: Uuid) -> Result<bool> {
-        let result = sqlx::query(
+        let result = sqlx::query(AssertSqlSafe(format!(
             "DELETE FROM item_revision WHERE id = $1 AND item_id = $2 \
-             AND id IS DISTINCT FROM (SELECT current_revision_id FROM item WHERE id = $2)",
-        )
+             AND id IS DISTINCT FROM (SELECT current_revision_id FROM item WHERE id = $2) \
+             AND NOT EXISTS (SELECT 1 FROM stage_item_revision WHERE revision_id = $1){}",
+            crate::tenant_scope::sql_filter("tenant_id")
+        )))
         .bind(revision_id)
         .bind(item_id)
         .execute(pool)
@@ -605,19 +777,37 @@ impl Item {
         Ok(result.rows_affected() == 1)
     }
 
-    /// The item's latest revision: the newest by time, then by id. On a
-    /// moderated item it can be newer than the current revision (a draft
-    /// ahead of the published one).
+    /// The item's latest revision in its Live history ([`Self::get_revisions`]):
+    /// the newest by when it reached Live (a published stage revision by when
+    /// it was published, any other by when it was made), within a second by
+    /// the time ordered publish id or revision id. On a
+    /// moderated item it can be newer than the current revision (a draft ahead
+    /// of the published one); a Live revision older than a stage revision
+    /// published after it never is.
+    ///
+    /// Two bounded reads, whatever the length of the item's history: its
+    /// newest revision made on Live (`item_revision_live_latest`, which holds
+    /// no stage revision, published or not) and its newest published stage
+    /// revision; the newer of the two is the latest.
     pub async fn latest_revision(pool: &PgPool, item_id: Uuid) -> Result<Option<ItemRevision>> {
-        sqlx::query_as::<_, ItemRevision>(
-            "SELECT id, item_id, author_id, title, status, fields, created, log, \
-             change_summary, ai_generated, moderation_state FROM item_revision \
-             WHERE item_id = $1 ORDER BY created DESC, id DESC LIMIT 1",
+        sqlx::query_as::<_, ItemRevision>(AssertSqlSafe(Self::latest_revision_sql()))
+            .bind(item_id)
+            .fetch_optional(pool)
+            .await
+            .context("failed to fetch the latest revision")
+    }
+
+    /// The statement [`Self::latest_revision`] runs, with the item id as `$1`:
+    /// public so its plan can be examined as it is run.
+    pub fn latest_revision_sql() -> String {
+        format!(
+            "SELECT r.id, r.item_id, r.author_id, r.title, r.status, r.fields, r.created, r.log, \
+             r.change_summary, r.ai_generated, r.moderation_state FROM ({newest}) w \
+             JOIN item_revision r ON r.id = w.rid WHERE r.item_id = $1{tenant} \
+             ORDER BY w.at DESC, w.ord DESC LIMIT 1",
+            newest = NEWEST_LIVE_HISTORY.replace("{item}", "$1"),
+            tenant = crate::tenant_scope::sql_filter("r.tenant_id")
         )
-        .bind(item_id)
-        .fetch_optional(pool)
-        .await
-        .context("failed to fetch the latest revision")
     }
 
     /// Record a revision of item `id` that the item row does not take: a
@@ -634,10 +824,13 @@ impl Item {
         moderation_state: &str,
     ) -> Result<Uuid> {
         let revision_id = Uuid::now_v7();
-        sqlx::query(
-            "INSERT INTO item_revision (id, item_id, author_id, title, status, fields, created, log, moderation_state) \
-             VALUES ($1, $2, $3, $4, 0, $5, $6, $7, $8)",
-        )
+        // The revision takes its item's blog, and only an item the request's
+        // blog can see takes one: on another blog's item nothing is written.
+        let inserted = sqlx::query(AssertSqlSafe(format!(
+            "INSERT INTO item_revision (id, item_id, author_id, title, status, fields, created, log, moderation_state, tenant_id) \
+             SELECT $1, $2, $3, $4, 0, $5, $6, $7, $8, tenant_id FROM item WHERE id = $2{}",
+            crate::tenant_scope::sql_filter("tenant_id")
+        )))
         .bind(revision_id)
         .bind(id)
         .bind(author_id)
@@ -649,7 +842,122 @@ impl Item {
         .execute(pool)
         .await
         .context("failed to insert a forward revision")?;
+        if inserted.rows_affected() == 0 {
+            anyhow::bail!("item not found: {id}");
+        }
         Ok(revision_id)
+    }
+
+    /// Record a revision of item `id` made in `stage` and point the stage's
+    /// pending revision of the item at it (B441), in one transaction. The
+    /// pointer's base is the item's current revision when the stage first
+    /// edits it, and stays as it was on every later edit. The item row is not
+    /// touched. Returns the revision's id.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn insert_stage_revision(
+        pool: &PgPool,
+        id: Uuid,
+        stage: Uuid,
+        author_id: Uuid,
+        title: &str,
+        status: i16,
+        fields: &serde_json::Value,
+        log: Option<&str>,
+        moderation_state: Option<&str>,
+        base: Option<Uuid>,
+    ) -> Result<Uuid> {
+        let revision_id = Uuid::now_v7();
+        let now = chrono::Utc::now().timestamp();
+        let mut tx = pool.begin().await.context("failed to start a stage save")?;
+        // The revision takes its item's blog; another blog's item takes none.
+        let inserted = sqlx::query(AssertSqlSafe(format!(
+            "INSERT INTO item_revision (id, item_id, author_id, title, status, fields, created, \
+             log, moderation_state, tenant_id, stage_id) \
+             SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, tenant_id, $10 FROM item WHERE id = $2{}",
+            crate::tenant_scope::sql_filter("tenant_id")
+        )))
+        .bind(revision_id)
+        .bind(id)
+        .bind(author_id)
+        .bind(title)
+        .bind(status)
+        .bind(fields)
+        .bind(now)
+        .bind(log)
+        .bind(moderation_state)
+        .bind(stage)
+        .execute(&mut *tx)
+        .await
+        .context("failed to insert the stage's revision")?;
+        if inserted.rows_affected() == 0 {
+            anyhow::bail!("item not found: {id}");
+        }
+        Self::point_stage_at(&mut tx, stage, id, revision_id, base, author_id, now).await?;
+        tx.commit().await.context("failed to commit a stage save")?;
+        Ok(revision_id)
+    }
+
+    /// Point `stage` at `revision` of item `id`. The stage's first edit of the
+    /// item records `base`, the current revision the edit was built from (as
+    /// the caller read it, so a Live save landing after that read is still a
+    /// `live_modified` conflict), with who and when; a later edit moves only
+    /// the revision. Every stage write of an item (a save, an import) uses it.
+    ///
+    /// The pointer is written only for a revision of that item made in that
+    /// stage: readers put the revision over the item it points from, so a
+    /// mismatched pair is refused here rather than shown as another item's
+    /// content.
+    pub async fn point_stage_at(
+        conn: &mut sqlx::PgConnection,
+        stage: Uuid,
+        id: Uuid,
+        revision: Uuid,
+        base: Option<Uuid>,
+        staged_by: Uuid,
+        staged_at: i64,
+    ) -> Result<()> {
+        let written = sqlx::query(
+            "INSERT INTO stage_item_revision (stage_id, item_id, revision_id, base_revision_id, \
+             staged_by, staged_at) \
+             SELECT $1, $2, r.id, $4, $5, $6 FROM item_revision r \
+             WHERE r.id = $3 AND r.item_id = $2 AND r.stage_id = $1 \
+             ON CONFLICT (stage_id, item_id) DO UPDATE SET revision_id = EXCLUDED.revision_id",
+        )
+        .bind(stage)
+        .bind(id)
+        .bind(revision)
+        .bind(base)
+        .bind(staged_by)
+        .bind(staged_at)
+        .execute(conn)
+        .await
+        .context("failed to point the stage at its revision")?;
+        if written.rows_affected() == 0 {
+            anyhow::bail!(
+                "revision {revision} is not a revision of item {id} made in stage {stage}; \
+                 the stage was not pointed at it"
+            );
+        }
+        Ok(())
+    }
+
+    /// The revision of item `id` pending in `stage`, if the stage has one.
+    pub async fn pending_revision(
+        pool: &PgPool,
+        stage: Uuid,
+        id: Uuid,
+    ) -> Result<Option<ItemRevision>> {
+        sqlx::query_as::<_, ItemRevision>(
+            "SELECT r.id, r.item_id, r.author_id, r.title, r.status, r.fields, r.created, r.log, \
+             r.change_summary, r.ai_generated, r.moderation_state FROM stage_item_revision p \
+             JOIN item_revision r ON r.id = p.revision_id \
+             WHERE p.stage_id = $1 AND p.item_id = $2",
+        )
+        .bind(stage)
+        .bind(id)
+        .fetch_optional(pool)
+        .await
+        .context("failed to read the stage's pending revision")
     }
 
     /// The items of moderated types whose latest revision is not published,
@@ -661,23 +969,25 @@ impl Item {
         state: Option<&str>,
         limit: i64,
     ) -> Result<Vec<ModeratedItem>> {
-        sqlx::query_as::<_, ModeratedItem>(
+        sqlx::query_as::<_, ModeratedItem>(AssertSqlSafe(format!(
             "SELECT id, item_type, title, author_id, changed, state, ahead FROM ( \
                  SELECT i.id, i.type AS item_type, r.title, r.author_id, r.created AS changed, \
                         COALESCE(r.moderation_state, \
                                  CASE WHEN r.status = 1 THEN 'published' ELSE 'draft' END) AS state, \
                         (r.id IS DISTINCT FROM i.current_revision_id) AS ahead \
                  FROM item i \
-                 JOIN item_type t ON t.type = i.type AND t.settings -> 'moderation' = 'true'::jsonb \
+                 JOIN item_type t ON t.type = i.type AND t.settings -> 'moderation' = 'true'::jsonb{tenant} \
                  JOIN LATERAL ( \
-                     SELECT id, title, author_id, created, status, moderation_state \
-                     FROM item_revision WHERE item_id = i.id \
-                     ORDER BY created DESC, id DESC LIMIT 1 \
+                     SELECT ir.id, ir.title, ir.author_id, ir.created, ir.status, ir.moderation_state \
+                     FROM ({newest}) w JOIN item_revision ir ON ir.id = w.rid \
+                     ORDER BY w.at DESC, w.ord DESC LIMIT 1 \
                  ) r ON true \
              ) latest \
              WHERE state <> 'published' AND ($1::text IS NULL OR state = $1) \
              ORDER BY changed DESC, id DESC LIMIT $2",
-        )
+            newest = NEWEST_LIVE_HISTORY.replace("{item}", "i.id"),
+            tenant = crate::tenant_scope::sql_filter("i.tenant_id")
+        )))
         .bind(state)
         .bind(limit)
         .fetch_all(pool)
@@ -685,12 +995,17 @@ impl Item {
         .context("failed to list moderated items")
     }
 
-    /// Get a specific revision.
+    /// A revision in its item's Live history; a stage's own revision is
+    /// `None` here, as it is absent from the list.
     pub async fn get_revision(pool: &PgPool, revision_id: Uuid) -> Result<Option<ItemRevision>> {
-        let revision = sqlx::query_as::<_, ItemRevision>(
+        // Another blog's revision does not exist in this request's blog.
+        let revision = sqlx::query_as::<_, ItemRevision>(AssertSqlSafe(format!(
             "SELECT id, item_id, author_id, title, status, fields, created, log, \
-             change_summary, ai_generated, moderation_state FROM item_revision WHERE id = $1",
-        )
+             change_summary, ai_generated, moderation_state FROM item_revision WHERE id = $1 \
+             AND {}{}",
+            LIVE_HISTORY,
+            crate::tenant_scope::sql_filter("tenant_id")
+        )))
         .bind(revision_id)
         .fetch_optional(pool)
         .await
@@ -709,11 +1024,13 @@ impl Item {
         item_id: Uuid,
         revision_ids: &[Uuid],
     ) -> Result<Vec<ItemRevision>> {
-        let revisions = sqlx::query_as::<_, ItemRevision>(
+        let revisions = sqlx::query_as::<_, ItemRevision>(AssertSqlSafe(format!(
             "SELECT id, item_id, author_id, title, status, fields, created, log, \
              change_summary, ai_generated, moderation_state FROM item_revision \
-             WHERE item_id = $1 AND id = ANY($2) ORDER BY created DESC, id DESC",
-        )
+             WHERE item_id = $1 AND id = ANY($2) AND {live}{tenant} ORDER BY created DESC, id DESC",
+            live = LIVE_HISTORY,
+            tenant = crate::tenant_scope::sql_filter("tenant_id")
+        )))
         .bind(item_id)
         .bind(revision_ids)
         .fetch_all(pool)
@@ -761,20 +1078,24 @@ impl Item {
 
     /// Count items by type.
     pub async fn count_by_type(pool: &PgPool, item_type: &str) -> Result<i64> {
-        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM item WHERE type = $1")
-            .bind(item_type)
-            .fetch_one(pool)
-            .await
-            .context("failed to count items")?;
+        let count: i64 = sqlx::query_scalar(AssertSqlSafe(format!(
+            "SELECT COUNT(*) FROM item WHERE type = $1{tenant}",
+            tenant = crate::tenant_scope::sql_filter("tenant_id")
+        )))
+        .bind(item_type)
+        .fetch_one(pool)
+        .await
+        .context("failed to count items")?;
 
         Ok(count)
     }
 
     /// List all items with pagination.
     pub async fn list_all(pool: &PgPool, limit: i64, offset: i64) -> Result<Vec<Self>> {
-        let items = sqlx::query_as::<_, Item>(
-            "SELECT id, current_revision_id, type, title, author_id, status, created, changed, promote, sticky, fields, stage_id, language, item_group_id, retention_days FROM item ORDER BY changed DESC LIMIT $1 OFFSET $2"
-        )
+        let items = sqlx::query_as::<_, Item>(AssertSqlSafe(format!(
+            "SELECT id, current_revision_id, type, title, author_id, status, created, changed, promote, sticky, fields, stage_id, language, item_group_id, retention_days, comment_mode FROM item WHERE 1=1{tenant} ORDER BY changed DESC LIMIT $1 OFFSET $2",
+            tenant = crate::tenant_scope::sql_filter("tenant_id")
+        )))
         .bind(limit)
         .bind(offset)
         .fetch_all(pool)
@@ -787,15 +1108,23 @@ impl Item {
     /// List items with optional filters, on every stage.
     ///
     /// Newest change first, ties broken by id so a page is stable.
+    ///
+    /// `group` is a group predicate over the `item` row (B298b) the list is
+    /// also restricted by; `None` leaves the statement as it was.
+    #[allow(clippy::too_many_arguments)]
     pub async fn list_filtered(
         pool: &PgPool,
         item_type: Option<&str>,
         status: Option<i16>,
         author_id: Option<Uuid>,
+        group: Option<&crate::group::GroupPredicate>,
         limit: i64,
         offset: i64,
     ) -> Result<Vec<Self>> {
-        Self::list_where(pool, item_type, status, author_id, None, limit, offset).await
+        Self::list_where(
+            pool, item_type, status, author_id, None, group, limit, offset,
+        )
+        .await
     }
 
     /// List items with optional filters, on `stage_ids` only: what a read made
@@ -814,54 +1143,54 @@ impl Item {
             status,
             None,
             Some(stage_ids),
+            None,
             limit,
             offset,
         )
         .await
     }
 
+    /// The statement [`Self::list_where`] runs, for which filters are set.
+    fn list_where_sql(
+        item_type: bool,
+        status: bool,
+        author_id: bool,
+        stage_ids: bool,
+        group: Option<&str>,
+    ) -> String {
+        let mut query = String::from(
+            "SELECT id, current_revision_id, type, title, author_id, status, created, changed, promote, sticky, fields, stage_id, language, item_group_id, retention_days, comment_mode FROM item WHERE 1=1",
+        );
+        let (conditions, param_idx) =
+            filter_conditions(item_type, status, author_id, stage_ids, group);
+        query.push_str(&conditions);
+        query.push_str(&format!(
+            " ORDER BY changed DESC, id DESC LIMIT ${} OFFSET ${}",
+            param_idx,
+            param_idx + 1
+        ));
+        query
+    }
+
+    #[allow(clippy::too_many_arguments)]
     async fn list_where(
         pool: &PgPool,
         item_type: Option<&str>,
         status: Option<i16>,
         author_id: Option<Uuid>,
         stage_ids: Option<&[Uuid]>,
+        group: Option<&crate::group::GroupPredicate>,
         limit: i64,
         offset: i64,
     ) -> Result<Vec<Self>> {
-        // Build dynamic query
-        let mut query = String::from(
-            "SELECT id, current_revision_id, type, title, author_id, status, created, changed, promote, sticky, fields, stage_id, language, item_group_id, retention_days FROM item WHERE 1=1",
+        let group = group.map(crate::group::GroupPredicate::to_sql);
+        let query = Self::list_where_sql(
+            item_type.is_some(),
+            status.is_some(),
+            author_id.is_some(),
+            stage_ids.is_some(),
+            group.as_deref(),
         );
-        let mut param_idx = 1;
-        let mut conditions = Vec::new();
-
-        if item_type.is_some() {
-            conditions.push(format!(" AND type = ${param_idx}"));
-            param_idx += 1;
-        }
-        if status.is_some() {
-            conditions.push(format!(" AND status = ${param_idx}"));
-            param_idx += 1;
-        }
-        if author_id.is_some() {
-            conditions.push(format!(" AND author_id = ${param_idx}"));
-            param_idx += 1;
-        }
-        if stage_ids.is_some() {
-            conditions.push(format!(" AND stage_id = ANY(${param_idx})"));
-            param_idx += 1;
-        }
-
-        for cond in conditions {
-            query.push_str(&cond);
-        }
-
-        query.push_str(&format!(
-            " ORDER BY changed DESC, id DESC LIMIT ${} OFFSET ${}",
-            param_idx,
-            param_idx + 1
-        ));
 
         let mut query_builder = sqlx::query_as::<_, Item>(AssertSqlSafe(query));
 
@@ -889,31 +1218,21 @@ impl Item {
     }
 
     /// Count items with optional filters.
+    /// `group` restricts the count as it restricts [`Self::list_filtered`].
     pub async fn count_filtered(
         pool: &PgPool,
         item_type: Option<&str>,
         status: Option<i16>,
         author_id: Option<Uuid>,
+        group: Option<&crate::group::GroupPredicate>,
     ) -> Result<i64> {
-        let mut query = String::from("SELECT COUNT(*) FROM item WHERE 1=1");
-        let mut param_idx = 1;
-        let mut conditions = Vec::new();
-
-        if item_type.is_some() {
-            conditions.push(format!(" AND type = ${param_idx}"));
-            param_idx += 1;
-        }
-        if status.is_some() {
-            conditions.push(format!(" AND status = ${param_idx}"));
-            param_idx += 1;
-        }
-        if author_id.is_some() {
-            conditions.push(format!(" AND author_id = ${param_idx}"));
-        }
-
-        for cond in conditions {
-            query.push_str(&cond);
-        }
+        let group = group.map(crate::group::GroupPredicate::to_sql);
+        let query = Self::count_filtered_sql(
+            item_type.is_some(),
+            status.is_some(),
+            author_id.is_some(),
+            group.as_deref(),
+        );
 
         let mut query_builder = sqlx::query_scalar::<_, i64>(AssertSqlSafe(query));
 
@@ -935,17 +1254,61 @@ impl Item {
         Ok(count)
     }
 
+    /// The statement [`Self::count_filtered`] runs, for which filters are set.
+    fn count_filtered_sql(
+        item_type: bool,
+        status: bool,
+        author_id: bool,
+        group: Option<&str>,
+    ) -> String {
+        let mut query = String::from("SELECT COUNT(*) FROM item WHERE 1=1");
+        query.push_str(&filter_conditions(item_type, status, author_id, false, group).0);
+        query
+    }
+
+    /// The items of `item_type`, newest first, restricted by `group` when
+    /// there is one: the REST list of one type, whose caller narrows the
+    /// statuses. Without a group predicate it runs the statement of
+    /// [`Self::list_by_type`].
+    pub async fn list_of_type(
+        pool: &PgPool,
+        item_type: &str,
+        group: Option<&crate::group::GroupPredicate>,
+    ) -> Result<Vec<Self>> {
+        let group = group.map(crate::group::GroupPredicate::to_sql);
+        sqlx::query_as::<_, Item>(AssertSqlSafe(Self::list_of_type_sql(group.as_deref())))
+            .bind(item_type)
+            .fetch_all(pool)
+            .await
+            .context("failed to list items by type")
+    }
+
+    /// The statement [`Self::list_of_type`] runs.
+    fn list_of_type_sql(group: Option<&str>) -> String {
+        // The blog first, then the group predicate.
+        let group = crate::tenant_scope::sql_filter("tenant_id")
+            + &group.map(|g| format!(" AND {g}")).unwrap_or_default();
+        format!(
+            "SELECT id, current_revision_id, type, title, author_id, status, created, changed, promote, sticky, fields, stage_id, language, item_group_id, retention_days, comment_mode FROM item WHERE type = $1{group} ORDER BY created DESC"
+        )
+    }
+
     /// One page of the admin content listing, and how many items match.
     ///
-    /// The filters are optional: the type, the status, and `title_like`, an
-    /// `ILIKE` pattern (see `routes::admin_list::ListQuery::like`).
+    /// The filters are optional: the type, the status, `title_like`, an
+    /// `ILIKE` pattern (see `routes::admin_list::ListQuery::like`), and a
+    /// language. With `translations` (`trovato_content_translation` keeps its
+    /// table) the title and the language match an item's translations too.
     /// `order_by` must come from the listing's own allowed columns, never from
     /// the request; ties fall back to the newest change, then the id.
+    #[allow(clippy::too_many_arguments)]
     pub async fn admin_page(
         pool: &PgPool,
         item_type: Option<&str>,
         status: Option<i16>,
         title_like: Option<&str>,
+        language: Option<&str>,
+        translations: bool,
         order_by: &str,
         limit: i64,
         offset: i64,
@@ -962,7 +1325,25 @@ impl Item {
         }
         if title_like.is_some() {
             n += 1;
-            conditions.push_str(&format!(" AND title ILIKE ${n}"));
+            if translations {
+                conditions.push_str(&format!(
+                    " AND (title ILIKE ${n} OR EXISTS (SELECT 1 FROM item_translation t \
+                     WHERE t.item_id = item.id AND t.title ILIKE ${n}))"
+                ));
+            } else {
+                conditions.push_str(&format!(" AND title ILIKE ${n}"));
+            }
+        }
+        if language.is_some() {
+            n += 1;
+            if translations {
+                conditions.push_str(&format!(
+                    " AND (language = ${n} OR EXISTS (SELECT 1 FROM item_translation t \
+                     WHERE t.item_id = item.id AND t.language = ${n}))"
+                ));
+            } else {
+                conditions.push_str(&format!(" AND language = ${n}"));
+            }
         }
         // Ties fall back to the newest first, then the id, so a page is
         // stable; a sort by `changed` needs only the id after it.
@@ -971,9 +1352,10 @@ impl Item {
         } else {
             "changed DESC, id DESC"
         };
+        conditions.push_str(&crate::tenant_scope::sql_filter("tenant_id"));
         let list_sql = format!(
             "SELECT id, current_revision_id, type, title, author_id, status, created, changed, \
-             promote, sticky, fields, stage_id, language, item_group_id, retention_days \
+             promote, sticky, fields, stage_id, language, item_group_id, retention_days, comment_mode \
              FROM item WHERE 1=1{conditions} ORDER BY {order_by}, {ties} \
              LIMIT ${} OFFSET ${}",
             n + 1,
@@ -995,6 +1377,10 @@ impl Item {
             list = list.bind(l);
             count = count.bind(l);
         }
+        if let Some(code) = language {
+            list = list.bind(code);
+            count = count.bind(code);
+        }
         let items = list
             .bind(limit)
             .bind(offset)
@@ -1010,10 +1396,13 @@ impl Item {
 
     /// Count all items.
     pub async fn count_all(pool: &PgPool) -> Result<i64> {
-        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM item")
-            .fetch_one(pool)
-            .await
-            .context("failed to count all items")?;
+        let count: i64 = sqlx::query_scalar(AssertSqlSafe(format!(
+            "SELECT COUNT(*) FROM item WHERE 1=1{tenant}",
+            tenant = crate::tenant_scope::sql_filter("tenant_id")
+        )))
+        .fetch_one(pool)
+        .await
+        .context("failed to count all items")?;
 
         Ok(count)
     }
@@ -1046,12 +1435,13 @@ impl Item {
 
         let mut sql = String::from(
             "SELECT id, current_revision_id, type, title, author_id, status, created, changed, \
-             promote, sticky, fields, stage_id, language, item_group_id, retention_days \
+             promote, sticky, fields, stage_id, language, item_group_id, retention_days, comment_mode \
              FROM item WHERE (fields @> $1::jsonb OR fields @> $2::jsonb)",
         );
         if item_type.is_some() {
             sql.push_str(" AND type = $3");
         }
+        sql.push_str(&crate::tenant_scope::sql_filter("tenant_id"));
         sql.push_str(" ORDER BY changed DESC");
 
         let mut query = sqlx::query_as::<_, Item>(AssertSqlSafe(sql))
@@ -1069,12 +1459,14 @@ impl Item {
 
     /// Count published items (live stage only).
     pub async fn count_published(pool: &PgPool) -> Result<i64> {
-        let count: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM item WHERE status = 1 AND stage_id = $1")
-                .bind(LIVE_STAGE_ID)
-                .fetch_one(pool)
-                .await
-                .context("failed to count published items")?;
+        let count: i64 = sqlx::query_scalar(AssertSqlSafe(format!(
+            "SELECT COUNT(*) FROM item WHERE status = 1 AND stage_id = $1{tenant}",
+            tenant = crate::tenant_scope::sql_filter("tenant_id")
+        )))
+        .bind(LIVE_STAGE_ID)
+        .fetch_one(pool)
+        .await
+        .context("failed to count published items")?;
 
         Ok(count)
     }
@@ -1085,6 +1477,41 @@ impl Item {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    /// Without a group predicate the filtered list and count are the
+    /// statements they were before groups (B298b).
+    #[test]
+    fn without_group_rules_the_filtered_list_sql_is_unchanged() {
+        assert_eq!(
+            Item::list_where_sql(true, true, false, false, None),
+            "SELECT id, current_revision_id, type, title, author_id, status, created, changed, promote, sticky, fields, stage_id, language, item_group_id, retention_days, comment_mode FROM item WHERE 1=1 AND type = $1 AND status = $2 ORDER BY changed DESC, id DESC LIMIT $3 OFFSET $4"
+        );
+        assert_eq!(
+            Item::list_where_sql(true, true, true, true, None),
+            "SELECT id, current_revision_id, type, title, author_id, status, created, changed, promote, sticky, fields, stage_id, language, item_group_id, retention_days, comment_mode FROM item WHERE 1=1 AND type = $1 AND status = $2 AND author_id = $3 AND stage_id = ANY($4) ORDER BY changed DESC, id DESC LIMIT $5 OFFSET $6"
+        );
+        assert_eq!(
+            Item::count_filtered_sql(true, true, true, None),
+            "SELECT COUNT(*) FROM item WHERE 1=1 AND type = $1 AND status = $2 AND author_id = $3"
+        );
+        assert_eq!(
+            Item::count_filtered_sql(false, false, false, None),
+            "SELECT COUNT(*) FROM item WHERE 1=1"
+        );
+        // A group predicate is one more condition, binding nothing.
+        assert_eq!(
+            Item::list_of_type_sql(None),
+            "SELECT id, current_revision_id, type, title, author_id, status, created, changed, promote, sticky, fields, stage_id, language, item_group_id, retention_days, comment_mode FROM item WHERE type = $1 ORDER BY created DESC"
+        );
+        assert_eq!(
+            Item::count_filtered_sql(true, false, false, Some("(G)")),
+            "SELECT COUNT(*) FROM item WHERE 1=1 AND type = $1 AND (G)"
+        );
+        assert_eq!(
+            Item::list_where_sql(false, true, false, false, Some("(G)")),
+            "SELECT id, current_revision_id, type, title, author_id, status, created, changed, promote, sticky, fields, stage_id, language, item_group_id, retention_days, comment_mode FROM item WHERE 1=1 AND status = $1 AND (G) ORDER BY changed DESC, id DESC LIMIT $2 OFFSET $3"
+        );
+    }
 
     #[test]
     fn item_status_checks() {
@@ -1104,6 +1531,7 @@ mod tests {
             language: "en".to_string(),
             item_group_id: Uuid::now_v7(),
             retention_days: None,
+            comment_mode: None,
         };
 
         assert!(item.is_published());

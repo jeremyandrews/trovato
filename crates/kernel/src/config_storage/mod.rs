@@ -17,6 +17,7 @@
 //! - `tile` - Tile definitions (UI region components)
 //! - `text_format` - Text formats and the tags they allow
 //! - `menu_link` - Menu link definitions
+//! - `lens` - Lens configurations, `lens.<item_type>.<lens>`
 //! - `file` - Managed files, with their bytes
 //! - `plugin_status` - Which plugins are enabled
 //! - every table a plugin manifest names under `[config] tables`, one entity
@@ -68,11 +69,20 @@ pub const RUNTIME_STATE_KEYS: &[&str] = &[
 ///
 /// - `plugin.trovato_captcha.turnstile_secret_key`: the Turnstile secret
 ///   `trovato_captcha` reads through `host::variables_get`.
+/// - `plugin.trovato_mail_postmark.server_token`: the Postmark server token
+///   `trovato_mail_postmark` sends with each message (B315).
+/// - `plugin.trovato_cdn_purge_http.secret`: the bearer token
+///   `trovato_cdn_purge_http` sends with a purge (B303).
+/// - `plugin.trovato_cdn_purge_cloudflare.api_token`: the Cloudflare API
+///   token `trovato_cdn_purge_cloudflare` sends with a purge (B303).
 /// - `smtp_password`: no longer written or read (B26 moved SMTP to the
 ///   environment and deleted the key), but a database restored from an older
 ///   export may hold it again, and export must never write it.
 pub const SECRET_VARIABLE_KEYS: &[&str] = &[
     "plugin.trovato_captcha.turnstile_secret_key",
+    "plugin.trovato_mail_postmark.server_token",
+    "plugin.trovato_cdn_purge_http.secret",
+    "plugin.trovato_cdn_purge_cloudflare.api_token",
     "smtp_password",
 ];
 
@@ -87,8 +97,8 @@ use crate::models::{Category, ItemType, Language, MenuLink, Role, Stage, Tag, Ur
 ///
 /// Lighter than the full `Item` model — includes only the fields
 /// that a site builder would define in a YAML file. Database-managed
-/// fields (item_group_id, search_vector) are populated with defaults on
-/// import.
+/// fields are filled on import: `item_group_id` is the item's own id, and
+/// `search_vector` is computed.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ConfigItem {
     /// Item UUID. If provided, used as-is; if absent, generated on import.
@@ -215,6 +225,50 @@ fn default_status() -> i16 {
     1
 }
 
+/// A lens configuration as a config set holds it: the config entity
+/// `lens.<item_type>.<lens>`, its id the type and the lens joined by a dot.
+/// Imported after item types, and checked against the type's fields when it
+/// is saved (`display::lens::validate`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConfigLens {
+    /// The item type.
+    pub item_type: String,
+    /// The lens.
+    pub lens: String,
+    /// The layout.
+    #[serde(default)]
+    pub layout: crate::display::lens::Layout,
+    /// The fields drawn, in order.
+    #[serde(default)]
+    pub fields: Vec<crate::display::lens::LensField>,
+    /// The groups fields may be drawn in.
+    #[serde(default)]
+    pub groups: Vec<crate::display::lens::LensGroup>,
+}
+
+impl ConfigLens {
+    /// The configuration it holds.
+    pub fn config(&self) -> crate::display::lens::LensConfig {
+        crate::display::lens::LensConfig {
+            layout: self.layout,
+            fields: self.fields.clone(),
+            groups: self.groups.clone(),
+        }
+    }
+
+    /// A stored configuration as a config set holds it.
+    pub fn from_stored(stored: crate::display::store::StoredLens) -> Self {
+        Self {
+            item_type: stored.item_type,
+            lens: stored.lens,
+            layout: stored.config.layout,
+            fields: stored.config.fields,
+            groups: stored.config.groups,
+        }
+    }
+}
+
 /// A configuration entity that can be stored and retrieved.
 ///
 /// One variant per config entity type, each wrapping its model type.
@@ -288,6 +342,10 @@ pub enum ConfigEntity {
     #[serde(rename = "file")]
     File(ConfigFile),
 
+    /// A lens configuration, `lens.<item_type>.<lens>` (`display::store`).
+    #[serde(rename = "lens")]
+    Lens(ConfigLens),
+
     /// Whether a plugin is enabled.
     #[serde(rename = "plugin_status")]
     PluginStatus(ConfigPluginStatus),
@@ -317,6 +375,7 @@ impl ConfigEntity {
             Self::MenuLink(_) => "menu_link",
             Self::TextFormat(_) => "text_format",
             Self::File(_) => "file",
+            Self::Lens(_) => "lens",
             Self::PluginStatus(_) => "plugin_status",
             Self::PluginRow(r) => &r.table,
         }
@@ -343,6 +402,7 @@ impl ConfigEntity {
             Self::MenuLink(m) => m.id.to_string(),
             Self::TextFormat(f) => f.format.clone(),
             Self::File(f) => f.id.to_string(),
+            Self::Lens(l) => format!("{}.{}", l.item_type, l.lens),
             Self::PluginStatus(p) => p.name.clone(),
             Self::PluginRow(r) => r.id.clone(),
         }
@@ -575,6 +635,20 @@ pub trait ConfigStorage: Send + Sync {
     fn plugins(&self) -> Option<&PluginConfigSet> {
         None
     }
+
+    /// The largest file a `file` entity may carry: the process's upload
+    /// ceiling (`UPLOAD_MAX_FILE_SIZE`). A config set has no uploader, so the
+    /// limits an administrator sets per role and type do not apply to it.
+    fn upload_ceiling(&self) -> u64 {
+        crate::file::DEFAULT_UPLOAD_MAX_FILE_SIZE
+    }
+
+    /// The field kinds the loaded plugins declare, when this storage runs
+    /// (or the command line import that loaded them). `None` cannot check the
+    /// values of a plugin kind, so an import refuses them.
+    fn field_kinds(&self) -> Option<&crate::content::field_kinds::FieldKinds> {
+        None
+    }
 }
 
 /// Entity type constants for use with ConfigStorage.
@@ -617,6 +691,9 @@ pub mod entity_types {
 
     /// Text formats (B108).
     pub const TEXT_FORMAT: &str = "text_format";
+
+    /// Lens configurations, `lens.<item_type>.<lens>` (B478c).
+    pub const LENS: &str = "lens";
 
     /// Menu link definitions.
     pub const MENU_LINK: &str = "menu_link";

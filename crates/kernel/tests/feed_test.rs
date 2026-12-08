@@ -86,6 +86,7 @@ fn feed_query(query_id: &str, path: &str) -> GatherQuery {
             base_table: "item".to_string(),
             item_type: Some(ITEM_TYPE.to_string()),
             sorts: vec![QuerySort {
+                table_alias: None,
                 field: "created".to_string(),
                 direction: SortDirection::Desc,
                 nulls: None,
@@ -2092,5 +2093,242 @@ fn an_alias_written_after_startup_reaches_the_feed_and_changes_the_etag() {
             .await
             .ok();
         unregister(app, &query).await;
+    });
+}
+
+/// Every `<link rel="alternate">` in `html`: (type, title, href), with Tera's
+/// attribute escaping undone.
+fn alternate_links(html: &str) -> Vec<(String, String, String)> {
+    let attr = |tag: &str, name: &str| -> String {
+        let marker = format!("{name}=\"");
+        tag.find(&marker)
+            .map(|at| {
+                let rest = &tag[at + marker.len()..];
+                rest[..rest.find('"').unwrap_or(rest.len())].to_string()
+            })
+            .unwrap_or_default()
+            .replace("&#x2F;", "/")
+            .replace("&amp;", "&")
+            .replace("&quot;", "\"")
+            .replace("&#x27;", "'")
+    };
+    html.match_indices("<link rel=\"alternate\"")
+        .map(|(at, _)| {
+            let tag = &html[at..at + html[at..].find('>').unwrap_or(html.len() - at)];
+            (attr(tag, "type"), attr(tag, "title"), attr(tag, "href"))
+        })
+        .collect()
+}
+
+/// A gather with a feed at `paths[0]` (and `paths[1..]`), titled `title`.
+fn titled_feed_query(query_id: &str, title: &str, paths: &[String]) -> GatherQuery {
+    let mut query = feed_query(query_id, &paths[0]);
+    let feed = query.display.feed.as_mut().unwrap();
+    feed.title = Some(title.to_string());
+    feed.paths = paths[1..].to_vec();
+    query
+}
+
+/// What a rendered page advertises is served, by the feed the tag names: a
+/// pair of gathers sharing an Atom path, and an argument feed on its own page,
+/// read from the head of a page built by an app started with those gathers in
+/// place. A feed path declared after startup, which no route serves until the
+/// next restart, is not advertised.
+#[test]
+fn a_rendered_page_advertises_only_feeds_it_serves() {
+    run_test(async {
+        let shared = shared_app().await;
+        ensure_item_type(shared).await;
+        let stamp = Uuid::now_v7().simple().to_string();
+        let s = &stamp[stamp.len() - 12..];
+        let base = format!("/b427p{s}");
+        let name = format!("dora{s}");
+        let user = create_user(shared, &name).await;
+
+        let a = titled_feed_query(
+            &format!("b427p.a_{s}"),
+            &format!("Page A {s}"),
+            &[format!("{base}/blog/feed")],
+        );
+        let b = titled_feed_query(
+            &format!("b427p.b_{s}"),
+            &format!("Page B {s}"),
+            &[format!("{base}/blog/feed.xml")],
+        );
+        let mut arg = titled_feed_query(
+            &format!("b427p.arg_{s}"),
+            &format!("Page Arg {s}"),
+            &[
+                format!("{base}/arg/feed.xml"),
+                format!("{base}/author/{{user}}/feed.xml"),
+            ],
+        );
+        arg.display.routes = serde_json::from_value(serde_json::json!([
+            {"path": format!("{base}/author/{{user}}"), "params": [{"segment": "user", "param": "author", "user": true}]},
+        ]))
+        .unwrap();
+        let ids: Vec<String> = [&a, &b, &arg].iter().map(|q| q.query_id.clone()).collect();
+        common::defer_cleanup(move || async move {
+            for id in &ids {
+                shared.state.gather().delete_query(id).await.ok();
+            }
+            sqlx::query("DELETE FROM users WHERE id = $1")
+                .bind(user)
+                .execute(&shared.db)
+                .await
+                .ok();
+        });
+        for query in [&a, &b, &arg] {
+            register(shared, query).await;
+        }
+
+        // Started with the gathers in place, as `main` starts.
+        let app = TestApp::for_site(|_| {}).await;
+        let page = format!("{base}/author/{name}");
+        let fetch = |path: String| {
+            let app = &app;
+            async move {
+                let response = app
+                    .request(Request::get(&path).body(Body::empty()).unwrap())
+                    .await;
+                let status = response.status();
+                let body = to_bytes(response.into_body(), 4 * 1024 * 1024)
+                    .await
+                    .unwrap();
+                (status, String::from_utf8_lossy(&body).into_owned())
+            }
+        };
+
+        let (status, html) = fetch(page.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{html}");
+        let links: Vec<_> = alternate_links(&html)
+            .into_iter()
+            .filter(|(_, _, href)| href.starts_with(&base))
+            .collect();
+        for path in [
+            format!("{base}/blog/feed"),
+            format!("{base}/blog/feed.xml"),
+            format!("{base}/author/{name}/feed.xml"),
+        ] {
+            assert!(
+                links.iter().any(|(_, _, href)| *href == path),
+                "{path} is advertised: {links:?}"
+            );
+        }
+        let atoms: Vec<_> = links
+            .iter()
+            .filter(|(kind, _, href)| kind.contains("atom") && href.ends_with("/blog/feed.atom"))
+            .collect();
+        assert_eq!(
+            atoms.len(),
+            1,
+            "the shared Atom path is advertised once: {links:?}"
+        );
+        assert!(
+            links
+                .iter()
+                .any(|(_, _, href)| *href == format!("{base}/author/{name}/feed.atom")),
+            "the argument feed's Atom document is advertised: {links:?}"
+        );
+        for (kind, title, href) in &links {
+            assert!(!href.is_empty(), "no empty href: {links:?}");
+            let (status, body) = fetch(href.clone()).await;
+            assert_eq!(status, StatusCode::OK, "{kind} {href}: {body}");
+            let served = feed_rs::parser::parse(body.as_bytes())
+                .unwrap_or_else(|e| panic!("{href} parses ({e}): {body}"))
+                .title
+                .map(|t| t.content)
+                .unwrap_or_default();
+            assert_eq!(&served, title, "{href} is the feed its tag names");
+        }
+
+        // A path declared after startup is served at once, and advertised
+        // with it; the path it replaced is neither (feed routes are rebuilt
+        // when a gather changes, hosted tenancy part 5).
+        let mut moved = arg.clone();
+        moved.display.feed.as_mut().unwrap().paths =
+            vec![format!("{base}/author/{{user}}/rss.xml")];
+        app.state
+            .gather()
+            .register_query(moved)
+            .await
+            .expect("re-register");
+        let (status, html) = fetch(page).await;
+        assert_eq!(status, StatusCode::OK, "{html}");
+        let after: Vec<_> = alternate_links(&html)
+            .into_iter()
+            .filter(|(_, _, href)| href.starts_with(&base))
+            .collect();
+        assert!(
+            after
+                .iter()
+                .any(|(_, _, href)| *href == format!("{base}/author/{name}/rss.xml")),
+            "the new path is advertised: {after:?}"
+        );
+        assert!(
+            !after
+                .iter()
+                .any(|(_, _, href)| href.contains(&format!("/author/{name}/feed."))),
+            "the replaced path is not advertised: {after:?}"
+        );
+        for (kind, _, href) in &after {
+            let (status, body) = fetch(href.clone()).await;
+            assert_eq!(
+                status,
+                StatusCode::OK,
+                "advertised {kind} {href} serves: {body}"
+            );
+        }
+        let (status, _) = fetch(format!("{base}/author/{name}/feed.xml")).await;
+        assert_eq!(
+            status,
+            StatusCode::NOT_FOUND,
+            "the replaced path is not served"
+        );
+    });
+}
+
+/// A feed without full content plans and draws only its entries' summary:
+/// the body after it is never formatted. With full content, both.
+#[test]
+fn a_summary_only_feed_draws_only_the_summary() {
+    common::run_test(async {
+        let app = common::shared_app().await;
+        let row = || trovato_kernel::display::listing::Row {
+            id: Some(uuid::Uuid::now_v7()),
+            item_type: "b478d_feed_probe".to_string(),
+            title: "Probe".to_string(),
+            fields: serde_json::json!({
+                "field_summary": "The short summary.",
+                "field_body": { "value": format!("<p>{}</p>", "long body ".repeat(5_000)), "format": "plain_text" },
+            }),
+            meta: trovato_kernel::display::plan::ItemMeta::default(),
+            files: std::collections::HashMap::new(),
+        };
+        let viewer = trovato_kernel::tap::UserContext::anonymous();
+        let stages = [trovato_kernel::models::stage::LIVE_STAGE_ID];
+        let drawn = |first: Option<usize>| {
+            let mut options = trovato_kernel::display::listing::Options::new(
+                trovato_kernel::display::lens::FEED,
+                "en",
+                &stages,
+            );
+            options.templates = false;
+            options.first_entries = first;
+            trovato_kernel::display::listing::render(&app.state, &viewer, vec![row()], options)
+        };
+        let summary_only = drawn(Some(1)).await;
+        let fields: Vec<String> = summary_only.rows[0]
+            .tree
+            .lens
+            .fields()
+            .map(|f| f.field.clone())
+            .collect();
+        assert_eq!(fields.len(), 1, "{fields:?}");
+        assert!(!summary_only.rows[0].tree.lens.html().contains("long body"));
+
+        let full = drawn(None).await;
+        assert_eq!(full.rows[0].tree.lens.fields().count(), 2);
+        assert!(full.rows[0].tree.lens.html().contains("long body"));
     });
 }

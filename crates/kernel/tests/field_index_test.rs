@@ -135,15 +135,55 @@ fn fields_setting(note_filterable: Option<bool>) -> Value {
 }
 
 async fn site(label: &str) -> Site {
-    site_with_ttl(label, Duration::from_secs(60)).await
+    install_capture();
+    let db = ScratchDb::create_from_template(label, template().await).await;
+    let pool = db.pool().clone();
+
+    let types = Arc::new(ContentTypeRegistry::new(
+        pool.clone(),
+        Duration::from_secs(60),
+        Default::default(),
+    ));
+    types.reload_from_db().await.unwrap();
+    let gather = gather_service(&pool, &types);
+    Site {
+        _db: db,
+        pool,
+        types,
+        gather,
+    }
 }
 
-/// A site whose content type cache keeps an entry for `type_ttl`.
-async fn site_with_ttl(label: &str, type_ttl: Duration) -> Site {
-    install_capture();
-    let db = ScratchDb::create(label).await;
-    let pool = db.pool().clone();
-    trovato_kernel::db::run_migrations(&pool).await.unwrap();
+/// The label of the seeded database the tests copy.
+const TEMPLATE: &str = "field_index_template";
+
+/// The name of the seeded database every [`site`] copies, built on
+/// first use.
+///
+/// Seeded once per test binary rather than once per test (B396): migrating
+/// and seeding 12,000 items took three to five seconds of each test's nine
+/// (measured locally, 2026-12-01), twelve times over. Postgres copies a template by
+/// its files, so each copy starts with the same rows and the same planner
+/// statistics as a database seeded for it alone.
+///
+/// Held in a `static`, so never dropped: the next run's
+/// [`ScratchDb::drop_stale`] clears it, once it is five minutes old and
+/// nobody is connected to it.
+async fn template() -> &'static str {
+    static NAME: tokio::sync::OnceCell<String> = tokio::sync::OnceCell::const_new();
+    NAME.get_or_init(|| async {
+        ScratchDb::drop_stale(TEMPLATE).await;
+        let db = ScratchDb::create(TEMPLATE).await;
+        seed(db.pool()).await;
+        db.keep_as_template().await
+    })
+    .await
+}
+
+/// Migrate `pool`'s database and seed the fixture: the `fx_rec` type, its
+/// tags, [`ITEMS`] items, some of them translated, and fresh statistics.
+async fn seed(pool: &PgPool) {
+    trovato_kernel::db::run_migrations(pool).await.unwrap();
 
     sqlx::query(
         "INSERT INTO item_type (type, label, description, has_title, title_label, plugin, settings) \
@@ -151,11 +191,11 @@ async fn site_with_ttl(label: &str, type_ttl: Duration) -> Site {
     )
     .bind(TYPE)
     .bind(fields_setting(Some(false)))
-    .execute(&pool)
+    .execute(pool)
     .await
     .unwrap();
     sqlx::query("INSERT INTO category (id, label, hierarchy) VALUES ('fx_topics', 'Fx topics', 0)")
-        .execute(&pool)
+        .execute(pool)
         .await
         .unwrap();
     sqlx::query(
@@ -163,14 +203,14 @@ async fn site_with_ttl(label: &str, type_ttl: Duration) -> Site {
          SELECT md5('tag' || n)::uuid, 'fx_topics', 'T' || n, 0, 0, 0, 'fx-t-' || n \
          FROM generate_series(1, 50) n",
     )
-    .execute(&pool)
+    .execute(pool)
     .await
     .unwrap();
     sqlx::query(
         "INSERT INTO category_tag_hierarchy (tag_id, parent_id) \
          SELECT md5('tag' || n)::uuid, NULL FROM generate_series(1, 50) n",
     )
-    .execute(&pool)
+    .execute(pool)
     .await
     .unwrap();
     // City wrapped as {"value": …} on every fifth item; price missing on
@@ -197,7 +237,7 @@ async fn site_with_ttl(label: &str, type_ttl: Duration) -> Site {
                 )), 'en' \
          FROM generate_series(1, {ITEMS}) n"
     )))
-    .execute(&pool)
+    .execute(pool)
     .await
     .unwrap();
     // A translation of some items, for the language overlay.
@@ -207,7 +247,7 @@ async fn site_with_ttl(label: &str, type_ttl: Duration) -> Site {
         ))
         .unwrap();
     sqlx::raw_sql(AssertSqlSafe(translation))
-        .execute(&pool)
+        .execute(pool)
         .await
         .unwrap();
     sqlx::query(
@@ -215,24 +255,10 @@ async fn site_with_ttl(label: &str, type_ttl: Duration) -> Site {
          SELECT id, 'de', 'Artikel', jsonb_build_object('city', 'stadt') FROM item \
          WHERE type = 'fx_rec' AND created % 3 = 0",
     )
-    .execute(&pool)
+    .execute(pool)
     .await
     .unwrap();
-    sqlx::query("ANALYZE").execute(&pool).await.unwrap();
-
-    let types = Arc::new(ContentTypeRegistry::new(
-        pool.clone(),
-        type_ttl,
-        Default::default(),
-    ));
-    types.reload_from_db().await.unwrap();
-    let gather = gather_service(&pool, &types);
-    Site {
-        _db: db,
-        pool,
-        types,
-        gather,
-    }
+    sqlx::query("ANALYZE").execute(pool).await.unwrap();
 }
 
 /// A Gather service on `pool`, as one server runs it.
@@ -606,6 +632,22 @@ fn the_plan_check_finds_reads_of_the_document() {
     assert!(found.is_empty(), "{found:?}");
 }
 
+/// A template kept by a running process outlives another run's cleanup of
+/// stale scratch databases, however old it is, and can still be copied.
+#[tokio::test]
+async fn a_kept_template_survives_cleanup_while_its_run_lasts() {
+    const LABEL: &str = "field_index_kept";
+    ScratchDb::drop_stale(LABEL).await;
+    let name = ScratchDb::create(LABEL).await.keep_as_template().await;
+    ScratchDb::drop_stale_older_than(LABEL, Duration::ZERO).await;
+    let copy = ScratchDb::create_from_template("field_index_kept_copy", &name).await;
+    let one: i32 = sqlx::query_scalar("SELECT 1")
+        .fetch_one(copy.pool())
+        .await
+        .unwrap();
+    assert_eq!(one, 1);
+}
+
 /// Every filter, sort, exposed and contextual filter and facet shape on a
 /// marked field is planned through that field's index: no statement reads
 /// `item` with a sequential scan, each uses a field index (`item_fx_`, or the
@@ -939,23 +981,25 @@ async fn drains_at_once_build_every_index() {
     assert!(field_index::missing(&site.pool).await.unwrap().is_empty());
 }
 
-/// After the content type cache lets a type's entry expire, Gather still
-/// reads each field by its kind, from the copy: a number range compares
-/// numbers and uses the field's index.
+/// When the content type cache has no entry for a type, Gather still reads
+/// each field by its kind, from the copy: a number range compares numbers and
+/// uses the field's index.
 ///
 /// Before, Gather read the field kinds from the cache without loading, so
 /// for a gather run after the entry expired every field read from `fields`
 /// as text. The benchmark at a million items caught it as plans reading
 /// `fields` in the middle of a run (Q06 at 12 s), and a number range
-/// compared text: `'250' >= '100'`, `'1000' < '110'`.
+/// compared text: `'250' >= '100'`, `'1000' < '110'`. Entries no longer expire
+/// (B332), but a type another server wrote is still missing here until the
+/// reload; this drops the entry to stand for that.
 #[tokio::test]
-async fn an_expired_content_type_entry_still_reads_by_kind() {
-    let site = site_with_ttl("field_index_expired", Duration::from_secs(1)).await;
+async fn an_uncached_content_type_entry_still_reads_by_kind() {
+    let site = site("field_index_expired").await;
     site.build_indexes().await;
-    tokio::time::sleep(Duration::from_millis(1500)).await;
+    site.types.invalidate(TYPE);
     assert!(
         site.types.get(TYPE).is_none(),
-        "the entry has expired, as the test needs"
+        "the entry is gone, as the test needs"
     );
 
     let def = definition(json!({"filters": [

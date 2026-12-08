@@ -18,7 +18,7 @@ use crate::services::ai_provider::{
 use crate::services::ai_tools::{ChatCompletion, ChatMessage};
 use crate::tap::UserContext;
 use trovato_sdk::host_errors;
-use trovato_sdk::types::{AiRequest, AiResponse, AiUsage};
+use trovato_sdk::types::{AiRequest, AiRequestDecision, AiResponse, AiUsage};
 
 use super::{read_string_from_memory, write_string_to_memory};
 
@@ -73,7 +73,11 @@ fn permission_for_operation(op: &trovato_sdk::types::AiOperationType) -> &'stati
         AiOperationType::Chat => "use ai chat",
         AiOperationType::Embedding => "use ai embeddings",
         AiOperationType::ImageGeneration => "use ai image generation",
-        // Future operations: base permission only
+        // SpeechToText, TextToSpeech, Moderation, and any operation a newer
+        // SDK adds: base permission only here. The host refuses every
+        // operation it serves no route for with ERR_AI_OPERATION_UNSUPPORTED
+        // (`operation_is_served`), so the base permission never lets an
+        // unknown operation through.
         _ => "use ai",
     }
 }
@@ -126,6 +130,36 @@ fn authorize_ai_request(
     Ok(())
 }
 
+/// Whether the kernel serves `op` at all. Every other operation, including one
+/// a newer SDK adds, is refused with `ERR_AI_OPERATION_UNSUPPORTED` before a
+/// provider is looked for, so the plugin hears that the operation is the
+/// problem rather than that no provider is configured.
+fn operation_is_served(op: &trovato_sdk::types::AiOperationType) -> bool {
+    use trovato_sdk::types::AiOperationType;
+    matches!(op, AiOperationType::Chat | AiOperationType::Embedding)
+}
+
+/// The host error for request JSON that does not parse as an [`AiRequest`].
+///
+/// An `operation` string this kernel does not know, from a plugin built
+/// against a newer SDK, is `ERR_AI_OPERATION_UNSUPPORTED`: the request is well
+/// formed, the kernel just does not serve that operation. Anything else is
+/// `ERR_AI_INVALID_REQUEST`.
+fn unreadable_request_code(request_json: &str) -> i32 {
+    let unknown_operation = serde_json::from_str::<serde_json::Value>(request_json)
+        .ok()
+        .and_then(|v| v.get("operation").cloned())
+        .filter(serde_json::Value::is_string)
+        .is_some_and(|op| {
+            serde_json::from_value::<trovato_sdk::types::AiOperationType>(op).is_err()
+        });
+    if unknown_operation {
+        host_errors::ERR_AI_OPERATION_UNSUPPORTED
+    } else {
+        host_errors::ERR_AI_INVALID_REQUEST
+    }
+}
+
 // =============================================================================
 // The send, through the kernel's one send path
 // =============================================================================
@@ -159,6 +193,7 @@ fn chat_request_for(request: &AiRequest) -> ChatRequest {
 /// log; the plugin, like a person, gets no provider text.
 fn host_error_code(error: &AiCallError) -> i32 {
     match error {
+        AiCallError::Disabled(_) => host_errors::ERR_AI_DISABLED,
         AiCallError::Unauthorized => host_errors::ERR_AI_AUTH_FAILED,
         AiCallError::RateLimited => host_errors::ERR_AI_RATE_LIMITED,
         AiCallError::Provider { .. } | AiCallError::Malformed(_) => {
@@ -180,11 +215,7 @@ fn chat_response(completion: ChatCompletion) -> AiResponse {
     let mut response = AiResponse::new(
         completion.text.unwrap_or_default(),
         completion.model,
-        AiUsage {
-            prompt_tokens,
-            completion_tokens,
-            total_tokens,
-        },
+        AiUsage::new(prompt_tokens, completion_tokens).with_total_tokens(total_tokens),
         completion.latency_ms,
         completion.finish_reason,
     );
@@ -210,11 +241,7 @@ fn embedding_response(result: EmbeddingResult) -> AiResponse {
     let mut response = AiResponse::new(
         content,
         result.served_model,
-        AiUsage {
-            prompt_tokens: result.prompt_tokens,
-            completion_tokens: 0,
-            total_tokens: result.total_tokens,
-        },
+        AiUsage::new(result.prompt_tokens, 0).with_total_tokens(result.total_tokens),
         result.latency_ms,
         None,
     );
@@ -252,12 +279,15 @@ async fn send_plugin_request(
                 .await
                 .map(embedding_response)
         }
-        // The kernel serves no route for any other operation; refusing it is
-        // better than posting it to `/chat/completions` and handing back a
-        // plausible-looking answer.
+        // The kernel serves no route for any other operation, including one a
+        // newer SDK adds; refusing it is better than posting it to
+        // `/chat/completions` and handing back a plausible-looking answer.
         _ => return Err(host_errors::ERR_AI_OPERATION_UNSUPPORTED),
     };
     sent.map_err(|e| {
+        if matches!(e, AiCallError::Disabled(_)) {
+            return host_errors::ERR_AI_DISABLED;
+        }
         warn!(
             plugin = %caller.source,
             provider = %resolved.config.label,
@@ -266,6 +296,91 @@ async fn send_plugin_request(
         );
         host_error_code(&e)
     })
+}
+
+// =============================================================================
+// `tap_ai_request` decisions
+// =============================================================================
+
+/// What the kernel does with an AI request once every `tap_ai_request`
+/// handler has answered.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum AiRequestVerdict {
+    /// Send the request.
+    Allow,
+    /// Refuse the request; `plugin` denied it for `reason`.
+    Deny {
+        /// The plugin whose handler denied the request.
+        plugin: String,
+        /// The reason that handler gave.
+        reason: String,
+    },
+}
+
+/// Combine the `tap_ai_request` answers, one `(plugin, output JSON)` per
+/// handler, into one verdict.
+///
+/// Deny wins: the first [`AiRequestDecision::Deny`] refuses the request
+/// whatever the others said. [`AiRequestDecision::AllowModified`] is reserved
+/// and counts exactly as [`AiRequestDecision::Allow`] until dispatch carries a
+/// modified request. A decision this kernel does not know, from a plugin built
+/// against a newer SDK, counts as allow with a warning: never as deny, and
+/// never a panic. The one exception is output that names `Deny` with a payload
+/// this kernel cannot read, which still denies, because the handler plainly
+/// meant to refuse.
+///
+/// Dispatch of `tap_ai_request` is pending (see
+/// `docs/design/Appendix-Deferred-Issues.md`); this is the aggregation it will
+/// call.
+pub(crate) fn aggregate_ai_request_decisions<'a>(
+    outputs: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> AiRequestVerdict {
+    for (plugin, output) in outputs {
+        match serde_json::from_str::<AiRequestDecision>(output) {
+            Ok(AiRequestDecision::Deny(reason)) => {
+                return AiRequestVerdict::Deny {
+                    plugin: plugin.to_string(),
+                    reason,
+                };
+            }
+            Ok(AiRequestDecision::Allow | AiRequestDecision::AllowModified) => {}
+            // A variant the SDK this kernel was built against added later
+            // than this match; the same rule as an unknown one below.
+            Ok(other) => {
+                warn!(
+                    plugin = %plugin,
+                    decision = ?other,
+                    "tap_ai_request returned a decision this kernel does not handle; counting it as allow"
+                );
+            }
+            Err(error) => {
+                let names_deny = serde_json::from_str::<serde_json::Value>(output)
+                    .ok()
+                    .and_then(|v| {
+                        v.as_object()
+                            .map(|o| o.len() == 1 && o.contains_key("Deny"))
+                    })
+                    .unwrap_or(false);
+                if names_deny {
+                    warn!(
+                        plugin = %plugin,
+                        error = %error,
+                        "tap_ai_request returned a Deny this kernel cannot read; denying"
+                    );
+                    return AiRequestVerdict::Deny {
+                        plugin: plugin.to_string(),
+                        reason: String::new(),
+                    };
+                }
+                warn!(
+                    plugin = %plugin,
+                    error = %error,
+                    "tap_ai_request returned a decision this kernel does not know; counting it as allow"
+                );
+            }
+        }
+    }
+    AiRequestVerdict::Allow
 }
 
 // =============================================================================
@@ -313,7 +428,7 @@ pub fn register_ai_functions(linker: &mut Linker<PluginState>) -> Result<()> {
                                 error = %e,
                                 "invalid AiRequest JSON from plugin"
                             );
-                            return host_errors::ERR_AI_INVALID_REQUEST;
+                            return unreadable_request_code(&request_json);
                         }
                     };
 
@@ -365,6 +480,30 @@ pub fn register_ai_functions(linker: &mut Linker<PluginState>) -> Result<()> {
                             }
                             return code;
                         }
+                    }
+
+                    let feature = match request.operation {
+                        trovato_sdk::types::AiOperationType::Embedding => crate::services::ai_switch::AiFeature::Search,
+                        _ => crate::services::ai_switch::AiFeature::Generation,
+                    };
+                    if let Err(disabled) = ai_svc.ai_allowed(feature).await {
+                        // Provider configuration is unavailable when its database is unreachable.
+                        return if disabled.unavailable {
+                            host_errors::ERR_AI_NO_PROVIDER
+                        } else {
+                            host_errors::ERR_AI_DISABLED
+                        };
+                    }
+
+                    // Refuse an operation the kernel serves no route for before
+                    // looking for a provider for it.
+                    if !operation_is_served(&request.operation) {
+                        warn!(
+                            plugin = %plugin_name,
+                            operation = ?request.operation,
+                            "AI request refused: the kernel does not serve this operation"
+                        );
+                        return host_errors::ERR_AI_OPERATION_UNSUPPORTED;
                     }
 
                     // Convert SDK operation type to kernel operation type via serde
@@ -428,7 +567,7 @@ pub fn register_ai_functions(linker: &mut Linker<PluginState>) -> Result<()> {
                     let ai_caller = if is_background {
                         AiCaller::plugin_background(plugin_name.clone())
                     } else {
-                        AiCaller::user(user_id, plugin_name.clone())
+                        AiCaller::plugin_user(user_id, plugin_name.clone())
                     };
                     let ai_response =
                         match send_plugin_request(&ai_svc, &resolved, &request, &ai_caller).await {
@@ -537,7 +676,7 @@ mod tests {
             .acquire_timeout(std::time::Duration::from_millis(50))
             .connect_lazy("postgres://trovato:unused@127.0.0.1:1/unused")
             .expect("a lazy pool never connects here");
-        AiProviderService::new(pool)
+        AiProviderService::enabled_fixture(pool)
     }
 
     fn caller() -> AiCaller {
@@ -562,17 +701,7 @@ mod tests {
     }
 
     fn chat_request() -> AiRequest {
-        AiRequest {
-            operation: AiOperationType::Chat,
-            provider_id: None,
-            model: None,
-            messages: vec![AiMessage {
-                role: "user".to_string(),
-                content: "hi".to_string(),
-            }],
-            input: None,
-            options: AiRequestOptions::default(),
-        }
+        AiRequest::chat(vec![AiMessage::new("user", "hi")])
     }
 
     // -------------------------------------------------------------------------
@@ -581,14 +710,7 @@ mod tests {
     // -------------------------------------------------------------------------
 
     fn embedding_request(input: &str) -> AiRequest {
-        AiRequest {
-            operation: AiOperationType::Embedding,
-            provider_id: None,
-            model: None,
-            messages: Vec::new(),
-            input: Some(input.to_string()),
-            options: AiRequestOptions::default(),
-        }
+        AiRequest::embedding(input)
     }
 
     /// A one-shot server that records the request line and body it received,
@@ -983,21 +1105,15 @@ mod tests {
             model: "gpt-4o".to_string(),
         };
 
-        let request = AiRequest {
-            operation: trovato_sdk::types::AiOperationType::Chat,
-            provider_id: None,
-            model: None,
-            messages: vec![
-                AiMessage::system("You are helpful."),
-                AiMessage::user("Hello"),
-            ],
-            input: None,
-            options: AiRequestOptions {
-                max_tokens: Some(100),
-                temperature: Some(0.7),
-                ..Default::default()
-            },
-        };
+        let request = AiRequest::chat(vec![
+            AiMessage::system("You are helpful."),
+            AiMessage::user("Hello"),
+        ])
+        .with_options(
+            AiRequestOptions::new()
+                .with_max_tokens(100)
+                .with_temperature(0.7),
+        );
 
         let (url, parsed, headers) = crate::services::ai_tools::build_chat_request(
             &resolved,
@@ -1036,20 +1152,11 @@ mod tests {
             model: "claude-sonnet-4-20250514".to_string(),
         };
 
-        let request = AiRequest {
-            operation: trovato_sdk::types::AiOperationType::Chat,
-            provider_id: None,
-            model: None,
-            messages: vec![
-                AiMessage::system("You are a poet."),
-                AiMessage::user("Write a haiku"),
-            ],
-            input: None,
-            options: AiRequestOptions {
-                max_tokens: Some(200),
-                ..Default::default()
-            },
-        };
+        let request = AiRequest::chat(vec![
+            AiMessage::system("You are a poet."),
+            AiMessage::user("Write a haiku"),
+        ])
+        .with_options(AiRequestOptions::new().with_max_tokens(200));
 
         let (url, parsed, headers) = crate::services::ai_tools::build_chat_request(
             &resolved,
@@ -1094,18 +1201,11 @@ mod tests {
             model: "claude-3".to_string(),
         };
 
-        let request = AiRequest {
-            operation: trovato_sdk::types::AiOperationType::Chat,
-            provider_id: None,
-            model: None,
-            messages: vec![
-                AiMessage::system("You are a poet."),
-                AiMessage::system("Use haiku form only."),
-                AiMessage::user("Write about rain"),
-            ],
-            input: None,
-            options: AiRequestOptions::default(),
-        };
+        let request = AiRequest::chat(vec![
+            AiMessage::system("You are a poet."),
+            AiMessage::system("Use haiku form only."),
+            AiMessage::user("Write about rain"),
+        ]);
 
         let (_url, parsed, _headers) = crate::services::ai_tools::build_chat_request(
             &resolved,
@@ -1130,6 +1230,152 @@ mod tests {
 
         let resp = parse(ProviderProtocol::Anthropic, json, 50);
         assert_eq!(resp.content, "Hello world!");
+    }
+
+    // -------------------------------------------------------------------------
+    // `tap_ai_request` aggregation: deny wins, AllowModified is allow, and an
+    // unknown decision is allow with a warning.
+    // -------------------------------------------------------------------------
+
+    #[test]
+    fn no_handlers_allow() {
+        assert_eq!(
+            aggregate_ai_request_decisions(std::iter::empty()),
+            AiRequestVerdict::Allow
+        );
+    }
+
+    #[test]
+    fn allow_modified_counts_as_allow() {
+        assert_eq!(
+            aggregate_ai_request_decisions([("a", "\"Allow\""), ("b", "\"AllowModified\"")]),
+            AiRequestVerdict::Allow
+        );
+    }
+
+    #[test]
+    fn deny_wins_over_every_allow() {
+        let deny = serde_json::to_string(&AiRequestDecision::Deny("over budget".into())).unwrap();
+        assert_eq!(
+            aggregate_ai_request_decisions([
+                ("a", "\"Allow\""),
+                ("b", "\"AllowModified\""),
+                ("c", deny.as_str()),
+                ("d", "\"Allow\""),
+            ]),
+            AiRequestVerdict::Deny {
+                plugin: "c".into(),
+                reason: "over budget".into()
+            }
+        );
+    }
+
+    #[test]
+    fn an_unknown_decision_from_a_newer_plugin_counts_as_allow() {
+        #[derive(Clone, Default)]
+        struct Captured(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Captured {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Captured {
+            type Writer = Captured;
+            fn make_writer(&'a self) -> Self::Writer {
+                self.clone()
+            }
+        }
+
+        // A unit variant and a variant with a payload, as a later SDK might add.
+        for output in [
+            "\"AllowWithNote\"",
+            r#"{"AllowModifiedRequest":{"messages":[]}}"#,
+        ] {
+            let captured = Captured::default();
+            let subscriber = tracing_subscriber::fmt()
+                .with_writer(captured.clone())
+                .with_ansi(false)
+                .with_max_level(tracing::Level::TRACE)
+                .finish();
+            let verdict = tracing::subscriber::with_default(subscriber, || {
+                aggregate_ai_request_decisions([("newer", output)])
+            });
+            assert_eq!(verdict, AiRequestVerdict::Allow, "{output}");
+            let log = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+            assert!(
+                log.contains("WARN")
+                    && log.contains("newer")
+                    && log.contains("counting it as allow"),
+                "an unknown decision is logged at warn, naming the plugin; log was:\n{log}"
+            );
+        }
+        // And it never hides a deny from another handler.
+        assert_eq!(
+            aggregate_ai_request_decisions([
+                ("newer", "\"AllowWithNote\""),
+                ("older", r#"{"Deny":"no"}"#),
+            ]),
+            AiRequestVerdict::Deny {
+                plugin: "older".into(),
+                reason: "no".into()
+            }
+        );
+    }
+
+    #[test]
+    fn a_deny_with_an_unreadable_payload_still_denies() {
+        assert_eq!(
+            aggregate_ai_request_decisions([("odd", r#"{"Deny":{"code":7}}"#)]),
+            AiRequestVerdict::Deny {
+                plugin: "odd".into(),
+                reason: String::new()
+            }
+        );
+    }
+
+    #[test]
+    fn only_chat_and_embedding_are_served() {
+        assert!(operation_is_served(&AiOperationType::Chat));
+        assert!(operation_is_served(&AiOperationType::Embedding));
+        for op in [
+            AiOperationType::ImageGeneration,
+            AiOperationType::SpeechToText,
+            AiOperationType::TextToSpeech,
+            AiOperationType::Moderation,
+        ] {
+            assert!(!operation_is_served(&op), "{op:?}");
+        }
+    }
+
+    #[test]
+    fn a_request_naming_an_unknown_operation_is_unsupported_not_invalid() {
+        // Well formed, from a plugin built against a newer SDK.
+        assert_eq!(
+            unreadable_request_code(
+                r#"{"operation":"video_generation","messages":[],"options":{}}"#
+            ),
+            host_errors::ERR_AI_OPERATION_UNSUPPORTED
+        );
+        // Malformed in other ways stays invalid.
+        for json in [
+            "not json",
+            r#"{"messages":[]}"#,
+            r#"{"operation":7}"#,
+            r#"{"operation":"chat","messages":"nope"}"#,
+        ] {
+            assert_eq!(
+                unreadable_request_code(json),
+                host_errors::ERR_AI_INVALID_REQUEST,
+                "{json}"
+            );
+        }
     }
 
     #[test]

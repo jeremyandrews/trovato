@@ -7,6 +7,48 @@ here needs nothing beyond the ordinary upgrade.
 Each entry says what changed, who it affects, and how to find out whether that
 is you **before** you upgrade.
 
+## Page builder access
+
+**Who this affects:** every site. Fresh installations enable the
+`trovato_page_builder` plugin and get a Landing page content type. An existing
+site keeps the plugin state it recorded; a site that never recorded one gets
+the new default and so the plugin enabled.
+
+**What changed:** changing a layout now takes the `use page builder`
+permission on the item form, on the component list the editor loads
+(`GET /api/v1/page-builder/components`) and on every item write, whether or
+not the plugin is enabled. Without it, an editor sees the layout read only and
+can still change the title and other fields: the stored layout is kept. A
+tool write that changes the layout is refused with an error on the field.
+
+**The grant:** the upgrade grants `use page builder` once to every role that
+holds `create content`, `edit own content`, `edit any content`, a
+`create <type> content` permission, or an `edit own <type>` or
+`edit any <type>` permission, so no such role loses a layout it could edit.
+Administrators hold every permission already. A role whose edit access comes
+only from a plugin rule (a blog author's right to edit their own post, for
+example) is not granted it: select **use page builder** for that role on the
+People permissions screen and save.
+
+**To find out before upgrading** which roles the grant leaves out, list them;
+any role here whose members edit layouts through a plugin rule needs the
+permission granted by hand:
+
+```sql
+SELECT name FROM roles r WHERE NOT EXISTS (
+  SELECT 1 FROM role_permissions p WHERE p.role_id = r.id AND (
+    p.permission IN ('create content', 'edit own content', 'edit any content')
+    OR p.permission LIKE 'create % content'
+    OR p.permission LIKE 'edit % content'
+    OR p.permission LIKE 'edit own %'
+    OR p.permission LIKE 'edit any %'));
+```
+
+**To keep the old behaviour:** run `trovato plugin disable trovato_page_builder`
+to keep the plugin off (no Landing page type, no "Page layout" field choice),
+and grant `use page builder` to `authenticated user` to give every signed in
+editor the layout editor as before.
+
 ## Upgrading with no downtime, and rolling back
 
 These hold for every release from the one that added `trovato migrate` on.
@@ -29,7 +71,8 @@ Fine at any time (expand):
   (Postgres runs a file of several statements as one transaction block, where
   `CONCURRENTLY` fails), and without `IF NOT EXISTS`. A failed or cancelled
   build leaves an INVALID index under its name; the retry then fails on it
-  loudly, and the fix is `DROP INDEX CONCURRENTLY <name>;` by hand, then
+  loudly, and the fix is `DROP INDEX CONCURRENTLY <name>;` by hand (the name is in
+  the error), then
   `trovato migrate` again. (Plugin migrations always run in one transaction,
   so a plugin index on an existing table needs a contract marker. A `UNIQUE`
   index on an existing table is a new constraint and needs one too.)
@@ -97,6 +140,845 @@ applied, so `trovato migrate` finds nothing to do.
 
 ## Unreleased
 
+### The largest upload is configurable
+
+**Who is affected:** every site; nothing changes unless you act. **Check before
+you upgrade:** nothing to look up. A site that sets nothing accepts 10 MiB per
+file, exactly as before.
+
+**What changed.** The 10 MiB limit was a constant. It is now the ceiling,
+`UPLOAD_MAX_FILE_SIZE` (bytes, or a `KiB`, `MiB` or `GiB` suffix; default
+`10MiB`), and the server refuses to start when it is above `1GiB` or is not a
+size. Under it, an administrator can set lower limits on `/admin/config/media`:
+site wide, per file type group and per role. No limit there can be above the
+ceiling, and the forms say so. Config import holds a file to the ceiling only.
+
+**Memory.** An upload is held in memory while it is read and checked. Raise
+`UPLOAD_MAX_FILE_SIZE` only as far as concurrent uploads times the ceiling fit
+in the memory of the process; `INSTALL.md` has the variable.
+
+**`trovato import`.** A `file` record over the limit of its owner and type is
+now refused on its own, the rest of the file is imported, and the command exits
+nonzero. Before, no size was checked. `--skip-upload-limits` registers such a
+file with a warning. A migration that brings in files over 10 MiB needs the
+ceiling raised or that flag.
+
+**No migration, no new table.** The limits are one `site_config` row,
+`upload_limits`. Rolling back the binary leaves the row unread.
+
+### Groups are per blog: planned downtime
+
+**Who is affected:** anyone who upgrades by rolling image replacement rather
+than planned downtime, anyone running `TENANT_RESOLUTION_METHOD=host`, and
+anyone with their own SQL that writes `group_type` with `ON CONFLICT
+(machine_name)` or reads the group tables from a plugin on a blog's host.
+Apart from such SQL, nobody running a single server with brief downtime at
+each release needs to act; that SQL must be changed (below) whatever the
+downtime.
+
+**What changed.** Hosted tenancy part 7
+([docs/design/hosted-tenancy.md](docs/design/hosted-tenancy.md)) makes
+groups per blog. `20261231000100_incompatible_groups_per_tenant.sql` adds
+`tenant_id` to `group_type` (NULL, a network type every blog sees, for every
+existing row) and replaces its `machine_name` primary key with two partial
+unique indexes, `(machine_name) WHERE tenant_id IS NULL` and `(tenant_id,
+machine_name) WHERE tenant_id IS NOT NULL`. The previous release's group
+type save names the old key as its `ON CONFLICT` arbiter, so it would fail
+against the new schema; the migration is therefore named `_incompatible_`,
+and older binaries refuse to start against it. It also adds `tenant_id` to
+`group_relationship` (each existing row takes its group item's blog, so on a
+single site every row stays on the default tenant), removes any stored link
+of a group to an item on another blog (the item stays, outside the group),
+adds a trigger refusing a relationship not on its group's blog or a grouped
+item not on it, and adds an index on `(tenant_id, target_id, group_id)` for
+memberships. On a single site groups
+behave exactly as before. In `host` mode a plugin's own SQL over
+`group_type`, `group_relationship`, `group_stats` or `group_membership_role`
+is refused on a blog's host, so the `trovato_groups` directory, a group's
+content tab and its counts show nothing there for now.
+
+**What to do.** Take the site offline (or drain to maintenance mode) before
+running `trovato migrate`, replace every server with this release's binary,
+then bring it back. Rolling back after the migration means restoring from
+backup, as with any `_incompatible_` migration. Change your own SQL that
+writes `group_type` with `ON CONFLICT (machine_name)` to name
+`(machine_name) WHERE tenant_id IS NULL`.
+
+### Signed in users and members see at least what anonymous visitors see in a group (behavior change)
+
+**Behavior change.** **Who is affected:** a site with a group type that is not
+private and has an outsider role mapped from `anonymous user`.
+
+**What changed.** Before, an outsider role mapped from `anonymous user`
+reached only the anonymous visitor: a signed in user holds `authenticated user`
+instead, and an active member holds only insider and individual roles. So a
+public group the anonymous visitor could see answered 404 to a signed in person
+who was not in it, and to a member whose site roles mapped no insider role. Now
+what such a role grants is a floor every viewer holds in that type, signed in
+or not, member, pending, invited or not a member, on the item page and in every
+listing, search and Gather included. Private types are unchanged: outsiders get
+nothing there.
+
+**What to do.** Nothing, unless the site relied on the old behaviour to hide a
+group from signed in users while showing it to anonymous visitors. Such a type
+must be made private (`visibility` set to `private` at
+`/admin/structure/group-types`); its members then see it through their insider
+and individual roles.
+
+**How to find out.** For each group type that is not private, look for an
+outsider role whose site roles include `anonymous user`. Every permission it
+grants is now granted to every viewer of that type's groups.
+
+### `tap_field_access` input gains an optional `item` block; field decisions carry group roles
+
+**Who is affected:** a plugin that implements `tap_field_access`, and a site
+that enables one. Nobody else.
+
+**What changed.** The `tap_field_access` input has a new optional field,
+`item`, present when the decision is about a real item: `{ groups: [{ group_id,
+group_type, relation, member, roles }] }`, the groups holding the item and the
+viewer's roles in each. It is skipped when absent and has a serde default, so a
+plugin built before it parses the input unchanged, and no existing field moved.
+The stock `trovato_field_access_ref` plugin adds `group_role_rules` to its
+`field_rules` (`{ "<item_type>": { "<field>": ["<group_type>/<role>"] } }`);
+existing rules are unchanged.
+
+The field access decision cache key now holds a hash of that block, so two
+items whose groups or viewer roles differ never share an entry. Every key
+changes: the cache is in memory, so nothing is migrated, and the first reads
+after the upgrade each ask the plugins once.
+
+**What to do.** Nothing. A plugin that wants per group tiers reads `item`.
+Rebuild a plugin against the new SDK to get the typed `FieldAccessItem`.
+
+**How to find out.** `git grep tap_field_access` in your plugins.
+
+### Geocoding through a plugin: the `geo.geocode` slot, `geocode_cache`, `GEOCODE_CACHE_DAYS`
+
+**What changed.** A plugin can now turn an address into coordinates through the
+`geo.geocode` provider slot and the new `geo` host interface. One migration adds
+the `geocode_cache` table (expand only: nothing reads it but the new service, so
+the previous release ignores it and a rollback leaves it in place). Two settings
+are new and both optional: `SLOT_GEO_GEOCODE` (`builtin` by default) and
+`GEOCODE_CACHE_DAYS` (30).
+
+**Who it affects.** Nobody, unless you choose a provider: with the default the
+slot answers "not available", nothing is cached and no address leaves the site.
+A site that sets `SLOT_GEO_GEOCODE=plugin:trovato_geo_nominatim` (or another
+provider) sends the addresses its plugins ask about to that vendor, which is a
+privacy decision to take first (see [docs/deployment/geocoding.md](docs/deployment/geocoding.md)),
+and must set the plugin's `contact_email` variable for the public Nominatim.
+
+**What to check first.** Nothing is required. A plugin you wrote that already
+declares a host interface named `geo` is not affected either (the name was
+refused before this release). To use it: enable the provider plugin, set
+`SLOT_GEO_GEOCODE`, restart. A chosen plugin that is missing, disabled or does
+not offer the slot stops the server at startup, naming it.
+
+
+## v0.106.0 — 2026-12-06
+
+### Uploaded images lose their metadata by default (behavior change)
+
+**Behavior change.** **Who is affected:** every site that accepts image uploads
+(editors, plugin upload routes, config import). **Check before you upgrade:**
+nothing to look up; the default changes what is stored.
+
+**What changed.** Every JPEG, PNG, GIF and WebP stored through the file service
+now has its EXIF, GPS, XMP, IPTC, comment and text metadata removed, without
+re-encoding a pixel. The color profile, the rotation of a photo (as a minimal
+EXIF holding only Orientation) and the looping of an animated GIF are kept. So
+the bytes of an uploaded image, and its `file_managed.filesize`, differ from the
+upload's. A malformed image is refused with a 415 rather than stored unstripped.
+Image style derivatives never carry metadata, and are now rotated upright by the
+photo's EXIF orientation before the effects run, so a portrait phone photo is no
+longer served sideways.
+
+**What to do.** Nothing, to get the new default. To keep metadata, open
+`/admin/config/media` ("Files and uploads") and choose "Always keep it". Leave
+"Keep the location too" off to remove only the GPS position, the IPTC location
+fields and the XMP packet; turn it on to store files exactly as uploaded. The
+settings are the `site_config` keys `file_metadata_policy` (`strip`, the default
+when absent; `uploader_choice`, which for now behaves as `strip`; `keep`) and
+`file_metadata_keep_location` (a boolean, default false). Files already stored
+are not changed.
+
+**Cached derivatives.** The derivative cache key is unchanged, so a derivative
+of a rotated photo that was generated before this release stays as it is until
+it is regenerated. To regenerate them all, delete the cache tree, which holds
+nothing but derivatives, and the image style route rebuilds each on its next
+request: `rm -r "${UPLOADS_DIR:?}/styles"` with `UPLOADS_DIR` set to the directory the server uses (the command refuses to run when it is empty), or remove the `styles/`
+prefix of the bucket on S3.
+
+### A plugin's plain `Grant` no longer opens an unpublished item (behavior change)
+
+**Behavior change.** **Who is affected:** a site running a plugin whose
+`tap_item_access` returns `Grant` for an item that is not published (a draft,
+an archived item) and relies on that grant to show, edit or delete it.
+
+**What changed.** A plain `AccessResult::Grant` now counts only on a published
+item (`status = 1`). On any other item the kernel treats it as `Neutral`, so a
+rule written about a type or an audience never opens drafts by accident. A new
+variant, `AccessResult::GrantUnpublished`, grants whatever the item's status.
+`Deny` still wins over both. The stock `trovato_blog` and `trovato_media`
+plugins now return `GrantUnpublished` for the signed in author's own items, so
+an author still sees and edits their own drafts.
+
+**What to do.** A plugin that means to open unpublished items must return
+`AccessResult::GrantUnpublished` there, built against this release's
+`trovato-sdk`. Nothing else in the contract changed: the access input gains
+two fields with defaults, `status` and `fields` (the item fields a plugin
+declares in a new optional `[access]` table of its manifest, for example
+`[access] fields = { trip = ["field_audience"] }`), so a plugin built against
+the previous SDK still loads and still reads its input. A plugin that
+declares fields for a type is the judge of that type: a failed call to it
+about such an item (an input over the 8 MiB limit, a trap) counts as its
+`Deny`. A `GrantUnpublished` returned from `tap_comment_access` counts as
+`Neutral`; a comment plugin grants with `Grant` as before.
+
+**How to find out.** Search your plugins for `AccessResult::Grant` in
+`tap_item_access` and ask, for each, whether the item can be unpublished at
+that point. After the upgrade, a page that showed a draft through a plugin and
+now answers 404 is one.
+
+### No write grants to a visitor with no session (behavior change)
+
+**Behavior change.** **Who is affected:** a site whose plugin answers
+`tap_item_access` with `Grant` for `edit`, `delete` or another operation that
+is not `view` to a visitor who is not signed in, or whose anonymous role holds
+an "own" permission such as `edit own content` or `delete own {type}`.
+
+**What changed.** The anonymous visitor's id is the nil UUID, and every item
+written by config import carries the nil UUID as its author. A plugin rule of
+the natural form "an author may edit their own item" therefore matched every
+anonymous visitor on every imported item, and the kernel honoured it: an
+anonymous `POST /item/{id}/edit` saved. Now a plugin's `Grant` of any operation
+but `view` to a user who is not signed in counts as `Neutral`, and the kernel
+logs a warning naming the plugin, once per plugin and operation. The "own"
+permissions (`{op} own content`, `{op} own {type}`) apply to a signed in user
+only: the anonymous visitor is nobody's author. A plugin's `Grant` of `view`,
+its `Deny`, and every grant to a signed in user are unchanged. Of the stock
+plugins, `trovato_blog` grants its author rule for every operation, so an
+anonymous visitor no longer edits or deletes a nil authored blog post through
+it.
+
+**If you do want anonymous editing,** grant the `anonymous user` role a
+permission for any author's items, such as `edit {type} content` (the
+per-type permission a plugin declares with `crud_for_type`, `edit blog
+content` for the blog) or `edit any content`; those still work, and they are
+visible on the permissions page where a plugin's grant was not. The same
+goes for `delete {type} content` and `delete any content` through the item
+API (`POST /item/{id}/delete` with the `X-CSRF-Token` header); the delete
+confirmation page asks a visitor to sign in first, as it did before.
+
+**How to find out.** Look for `tap_item_access granted an operation other than
+view to a visitor who is not signed in` in the log after the upgrade, and for
+"own" permissions on the `anonymous user` role at `/admin/people/permissions`.
+
+### Provider slots, and the mail transport as the first
+
+Nothing changes unless `SLOT_MAIL_TRANSPORT` (or `SLOT_MAIL_TRANSPORT_BULK`) is
+set: with neither, mail goes through SMTP exactly as before, and the SMTP path is
+untouched.
+
+What is new, all additive: one new tap, `tap_slot_mail_transport`, which the
+kernel calls only on a plugin the operator chose; an optional `[slots]` section
+in a plugin manifest (`provides = ["mail.transport"]`); a nullable
+`mail_outbox.sent_via` column recording which provider accepted a message (the
+previous release neither reads nor writes it, so a rollback is safe); and the
+`trovato_mail_postmark` plugin, disabled by default.
+
+Who is affected: only a site that chooses a plugin for the slot. Once it does,
+the server refuses to start if that plugin is not installed, not enabled, does not
+offer the slot or does not implement its tap, and the plugin cannot be disabled
+until the setting is changed. See [docs/deployment/mail-slot.md](docs/deployment/mail-slot.md)
+and [docs/design/slots.md](docs/design/slots.md).
+
+### MCP and API token writes now return a proposal a person applies
+
+**Affects** anyone whose agent or script writes through MCP (`item_create`,
+`item_update`, `item_delete`, `stage_publish`, `stage_discard`) or through
+`POST /api/v1/tools/{name}` with an API token. **Check first**: the
+`tool_invocation` report (`/admin/reports/tools`, channel `mcp` or `api`,
+effect `write` or `destructive`) lists what your agents write today.
+
+Before, those calls changed the site at once. Now the invoker applies one write
+policy to every surface. A `read` runs. A `write` or `destructive` call runs at
+once only for a person in a browser session (cookie plus CSRF token), or an API
+token holding the `apply` grant, which arrives with token scopes and which no
+token holds yet. Every other call, always including MCP and the AI Assistant,
+stores a proposal and changes nothing. The JSON API answers `202 Accepted` and
+MCP answers `structuredContent`, both
+`{ "proposal_id", "summary", "effect", "review_url" }`. A client that checked
+for the tool's own output shape sees this one instead. On MCP, `tools/list` now
+advertises that receipt as the `outputSchema` of every write and destructive
+tool, and marks none of them idempotent, since each call stores a new
+proposal, so a client that validates `structuredContent` keeps working; one that
+read the old output schema to parse a created item must ask `proposal_get`, and
+then `item_get`, once a person has applied it.
+
+A person applies the change at `/admin/proposals` (they need `apply proposals`,
+or it is a proposal they made themselves). Applying runs the tool again as that
+person, so they need the tool's own permission and the item must still be
+there. A proposal left alone expires after seven days
+(`tools.proposal_expiry_days` in site config). An agent can ask whether its
+proposal was applied with the read tool `proposal_get`.
+
+`apply proposals` is a new permission, granted to no role by any migration; an
+administrator holds it implicitly. A new nav link, Proposals, appears under
+Reports for holders.
+
+**The Assistant's proposals moved.** `ai_proposal` rows were copied into the new
+`tool_proposal` table by migration `20261225000100`: `discarded` and `failed`
+both become `rejected`, and a failed one keeps its message as the outcome. Open
+proposals get seven days from their creation. `ai_proposal` stays in place for
+this release and nothing writes to it; a later release drops it, which a
+rollback to the previous release can therefore still read. A decision on a
+copied proposal is written to its `ai_proposal` row too, so after a rollback the
+previous release does not offer to apply it again, and a proposal the previous
+release decided during a rolling upgrade is closed here as well.
+
+The Assistant's JSON changed shape in two places: the conversation
+(`GET /api/v1/assistant/{id}`) and the Apply and Discard responses
+(`POST /api/v1/assistant/{id}/proposals/{proposal}/apply` and `.../discard`,
+whose `proposal`). Both now give each proposal in the `tool_proposal` shape
+(`state`, `summary`, `outcome`, `input`, with `rejected` where `discarded`
+was) instead of `status`, `description`, `result`, `arguments`. A client of
+either endpoint reads the new names. An Apply that a plugin refuses leaves
+the proposal open, with the reason as its outcome, instead of ending it as
+`failed`. A high risk Assistant proposal now needs a confirmation to apply,
+as on `/admin/proposals`: the card's checkbox (posted as
+`confirm=<proposal id>`) or `?confirm=1`; without it the Apply answers 400 and
+the proposal stays open. Applying, from the card or the review page, also
+checks again that the person may still use the Assistant scope.
+
+What a requester reads as a proposal's outcome (`proposal_get`, the review
+page) is the ids the write produced or touched, such as `{"id": "..."}`, not
+the tool's output: that output was read with the access of the person who
+applied it. Read the item yourself with `item_get`.
+
+### Search statistics are counted per blog: planned downtime
+
+**Who is affected:** anyone who upgrades by rolling image replacement rather
+than planned downtime, anyone running `TENANT_RESOLUTION_METHOD=host`, and
+anyone with their own SQL that writes `search_query_daily` or `search_daily`
+with `ON CONFLICT`. Nobody running a single server with brief downtime at each
+release needs to act.
+
+**What changed.** Hosted tenancy part 6
+([docs/design/hosted-tenancy.md](docs/design/hosted-tenancy.md)) makes search
+per blog.
+`20261228000100_incompatible_search_analytics_per_tenant.sql` adds `tenant_id`
+to `search_query_daily` and `search_daily` (existing rows on the default
+tenant) and widens their primary keys to `(tenant_id, day, query)` and
+`(tenant_id, day)`. The previous release's analytics flush names the old keys
+as its `ON CONFLICT` arbiters, so it would fail against the new schema; the
+migration is therefore named `_incompatible_`, and older binaries refuse to
+start against it. `20261228000101_ai_conversation_tenant.sql`,
+`20261228000102_item_embeddings_tenant.sql` (only where pgvector is installed;
+existing embeddings take their item's blog) and
+`20261228000103_tool_proposal_tenant.sql` add `tenant_id` to
+`ai_conversation`, `item_embeddings` and `tool_proposal`, all compatible with
+the previous release. `20261228000104_tool_proposal_tenant_index.sql` builds
+an index on `tool_proposal (tenant_id, created)` concurrently, and
+`20261228000105_search_daily_day_index.sql` one on `search_daily (day)`. On a
+single site every row stays on the default tenant and search behaves as
+before.
+
+In `host` mode the static search index (the Pagefind bundle) is off: it is one
+bundle for the whole install, so cron no longer builds it, `/static/pagefind/`
+answers `404` on every host, and the search page shows the server's results,
+filtered to the blog, without the browser search (and so without its facet
+filters). No file under `PAGEFIND_OUTPUT_DIR`, nor under `pagefind/` in any
+static directory, is served in `host` mode by any path. Cron empties the
+index's change queue instead of draining it, and requests a full rebuild for
+the day the install leaves `host` mode. A warning at startup says so. A
+bundle built before the switch is left on disk, unserved; remove it by hand
+if you want the space back.
+
+**What to do.** Take the site offline (or drain to maintenance mode) before
+running `trovato migrate`, replace every server with this release's binary,
+then bring it back. Rolling back after the migration means restoring from
+backup, as with any `_incompatible_` migration. Change your own SQL that writes
+the two statistics tables with `ON CONFLICT (day, query)` or `ON CONFLICT
+(day)` to name `(tenant_id, day, query)` and `(tenant_id, day)`.
+
+### URL aliases, redirects and menu links are unique per blog: planned downtime
+
+**Who is affected:** anyone who upgrades by rolling image replacement rather
+than planned downtime, and anyone with their own SQL that writes `url_alias`
+or `redirect` with `ON CONFLICT`. Nobody running a single server with brief
+downtime at each release needs to act.
+
+**What changed.** Hosted tenancy part 3
+([docs/design/hosted-tenancy.md](docs/design/hosted-tenancy.md)) lets two
+blogs each own the same alias, redirect source and menu link path.
+`20261225000101_incompatible_url_alias_unique_per_tenant.sql` replaces the
+unique index on `url_alias (alias, language, stage_id)` with one on
+`(tenant_id, alias, language, stage_id)`. The previous release's config import
+names the old key as its `ON CONFLICT` arbiter, so it would fail on aliases
+against the new schema; the migration is therefore named `_incompatible_`, and
+older binaries refuse to start against it. `20261225000103_menu_link_unique_per_tenant.sql`
+widens `menu_link`'s unique index the same way (nothing in the previous release
+names that one). The `trovato_redirects` plugin's `004_tenant_id.sql` adds
+`redirect.tenant_id` and a unique constraint on `(tenant_id, source,
+language)`: where several redirects shared one source and language, only the
+newest was ever served, and the older ones are deleted (of two created in the
+same second, the one with the highest id is kept, which may not be the one
+that was served). A redirect saved with
+a source and language the blog already has is now refused instead of being
+stored behind the newer one. `20261225000102_file_reference_tenant_id.sql`
+adds `file_reference.tenant_id`, filled from each reference's item.
+
+**What to do.** Take the site offline (or drain to maintenance mode) before
+running `trovato migrate`, replace every server with this release's binary,
+then bring it back. Rolling back after the migration means restoring from
+backup, as with any `_incompatible_` migration. Change your own SQL that writes
+`url_alias` with `ON CONFLICT (alias, language, stage_id)` to name
+`(tenant_id, alias, language, stage_id)`. Before upgrading, this finds the
+redirects the plugin migration will delete:
+
+```sql
+SELECT source, language, count(*) FROM redirect
+ GROUP BY source, language HAVING count(*) > 1;
+```
+
+### MCP tools come from the kernel's tool registry: new names, strict input, structured results
+
+The ten content MCP tools are now registered kernel tools, run by the kernel's invoker,
+and `GET /api/v1/tools` serves the same registry. This affects every MCP client
+and any script that reads the MCP tool list. Run `tools/list` against your
+current server to see what you call today.
+
+- **Names changed.** `list_items` is `item_list`, `get_item` is `item_get`,
+  `create_item` is `item_create`, `update_item` is `item_update`, `delete_item`
+  is `item_delete`, `search` is `search_query`, `list_content_types` is
+  `content_type_list`, `list_categories` is `category_list`, `list_tags` is
+  `category_list_tags`, and `run_gather` is `gather_run`. Update any client
+  configuration or allow list that names a tool. The stage tools new in this
+  release are `stage_list`, `stage_review`, `stage_publish` and
+  `stage_discard`.
+- **Input is validated against the full schema.** An unknown property, a wrong
+  type or a malformed UUID is refused, naming the offending value by JSON
+  Pointer (`/id`), before the tool runs. Optional parameters are published as a
+  type union with `null` (`["integer", "null"]`) rather than `nullable: true`.
+- **Results are structured.** A call answers with `structuredContent` (the
+  JSON the tool returns, described by the tool's `outputSchema`); the text block
+  carries the same JSON, compact rather than pretty printed. `item_delete`
+  answers `{"id": ..., "deleted": true}` instead of a sentence. Item content
+  fields are unchanged.
+- **Permissions are read on every call.** A role change takes effect on the next
+  call rather than at the next session, and a tool the caller may not call is
+  not listed. `item_get`, `item_update` and `item_delete` now take
+  `access content`, as the item JSON API does; `item_create` takes
+  `create content`.
+- **A new table, `tool_invocation`, records every call.** The migration adds the
+  table and nothing reads it in the previous release, so a rollback is safe.
+  Retention is the site config key `tools.audit_retention_days` (default 90);
+  cron prunes older rows. Reads by an interactive browser session are not
+  recorded; everything else is. `/admin/reports/tools` (`administer site`) lists
+  and filters the record.
+- **Calls are rate limited per user and surface**: 600 reads and 120 writes per
+  minute.
+
+### Feeds that share an Atom path are all served; saving a second one is refused
+
+Two feed paths whose Atom sibling is the same (`/blog/feed` and
+`/blog/feed.xml` both give `/blog/feed.atom`) are now both served as RSS. Before,
+the second was dropped entirely, and which one survived changed from start to
+start. Within one gather the two paths share one Atom document. Across two
+gathers, the gather whose query id sorts first serves the Atom document and
+the other is served as RSS only.
+
+Who it affects: a site with such a pair across two gathers. Its next save of
+either gather, in the admin form or through `trovato config import`, is refused
+with an error naming the other gather and the path. To find out before you
+upgrade, look in the current release's startup log for `skipping duplicate
+feed path`: each such line names a gather whose feed path collided, on its RSS
+path or its Atom path. After the upgrade the same pair logs `serving feed as RSS
+only` or `skipping feed path already served`, naming both gathers. The fix: rename one of the two paths, so that their
+Atom siblings differ (for example `/blog/feed.xml` to `/blog/rss.xml`), or move
+both paths into one gather's `feed.paths`.
+
+### Stored redirects under `/user/` are served again, except over kernel account routes
+
+Who: a site with redirects whose source is under `/user/`, such as the
+`/user/1`, `/user/1/track` and `/user/1/track/feed` profile paths a Drupal
+import brings. What changed: the previous release skipped every stored
+redirect under `/user` and refused writing a new one there, so those rows sat
+in the `redirect` table and the request answered 404. Now a redirect under
+`/user/` is served and can be written through the admin form, the API and
+`trovato import`, unless its source is a route the kernel itself serves there
+(`/user/login`, `/user/logout`, `/user/register`, `/user/password-reset`,
+`/user/verify/<token>`, `/user/profile` and every other account page, and a
+real account's `/user/<uuid>`). Those are never redirected away, whatever the
+row's status code, and a write of one is refused as a kernel path, now by the
+importer too. A URL alias under `/user` stays refused, `/user/1` included:
+alias resolution never serves that prefix. A site that imported Drupal
+`/user/N` redirects needs no action: they work as soon as the new release
+serves.
+
+### The default log no longer writes each request at DEBUG
+
+Who: a site that runs the kernel with no `RUST_LOG`. What changed: the
+default filter is `info,sqlx=warn`, where it was
+`info,tower_http=debug,sqlx=warn`, so the kernel no longer writes two DEBUG
+lines (request started, request finished) for every request. INFO and above,
+the startup lines among them, are logged as before. A site that sets
+`RUST_LOG` itself sees no change. To log every request again, set
+`RUST_LOG=info,tower_http=debug,sqlx=warn`.
+
+### trovato_ai field rules now live under `plugin.trovato_ai.field_rules`
+
+Who: sites that enable `trovato_ai` and use its AI field rules. What changed:
+the plugin read its rules with raw SQL on `site_config`, which a plugin may not
+read, so no rule was ever applied. It now reads the plugin variable
+`field_rules`, stored under the site config key `plugin.trovato_ai.field_rules`
+(a config set file `variable.plugin.trovato_ai.field_rules.yml`). Migration
+`20261221000101_copy_trovato_ai_field_rules_to_plugin_variable` copies a row
+keyed `trovato_ai.field_rules`, if one exists, to the new key when the new key is
+unset, and leaves the old row in place. To check whether it affects you:
+`SELECT key FROM site_config WHERE key = 'trovato_ai.field_rules'`. A rule that
+was stored but never ran will start running on the next item save, so read the
+value before you upgrade. Rolling back leaves the copied row unused.
+
+### Groups: four new tables, two triggers, and `bypass group access`
+
+Who: every site. What changed: migration `20261219000101_create_groups`
+adds the group tables (`group_type`, `group_relationship`,
+`group_membership_role`, `group_stats`) and two triggers that take a deleted
+item or user out of every group. It is additive: the previous release keeps
+working beside it, and a rollback leaves the tables unused.
+
+The migration grants the new site permission `bypass group access` to every
+role that holds `administer site`. A superuser holds it implicitly.
+
+Nothing else changes until a site defines a group type: with none, item
+access, Gather's SQL and its query counts are what they were. Once a group
+type exists, an item placed in one of its groups is decided by group
+permissions for every operation the type governs, whatever site permissions
+a user holds. One gap remains until B298b: `/sitemap.xml` still lists
+published items in private groups. See [docs/groups.md](docs/groups.md).
+
+### A site's own comment template: `csrf_token` and `_csrf` are deprecated
+
+**Who is affected:** a site whose theme or `TEMPLATES_DIR` overrides
+`elements/comments.html` and draws its own comment form.
+
+**What changed.** When the comment form moved onto the form pipeline (B83) in
+this release, the thread context stopped carrying `csrf_token` and gained
+`comment_form`, the stock form already rendered; and the comment submit route
+stopped accepting a form encoded post whose token is in `_csrf`, wanting the
+pipeline's `_token` with its `_form_build_id`. A site template printing
+`{{ csrf_token }}` then failed to render for every signed in viewer allowed to
+post, and the thread disappeared for them while anonymous readers still saw
+it. Both names are back, as deprecated aliases, for one release:
+
+- `csrf_token` in the `elements/comments.html` context holds the comment
+  form's own `_token`. It is not a second token: posting either one spends
+  it.
+- The comment submit route (`POST /api/v1/item/{id}/comments`, and only that
+  route) accepts the token in a `_csrf` field when the post has no `_token`,
+  checked exactly as `_token` is: single use, tied to the session, an hour
+  long, and a missing or wrong value refused.
+
+A `_csrf` post without a `_form_build_id` (as a hand written form has) has
+no saved form state: a
+plugin's `tap_form_validate` and `tap_form_submit` see it as the stock
+`comment_form` with the stock fields, and a field a plugin added through
+`tap_form_alter` (which the hand written form does not draw anyway) is not
+passed on. A `_csrf` post that does carry a `_form_build_id` is checked by
+the pipeline exactly as a `_token` post is, saved state included. Another
+reason to move to `comment_form`.
+
+Both are removed in **0.107.0**. Instead, print the stock form with
+`{{ comment_form | safe }}`, which carries `_token` and `_form_build_id` and
+reaches plugins' `tap_form_alter`; or, for a form of your own, post the
+pipeline's `_token` and `_form_build_id` from it.
+
+A comment template that fails to render is no longer silent either: the site
+log gets an `error` line naming the template and Tera's message (once per
+template per process), and a viewer holding `administer site` sees "This
+site's comment template failed to render" in the thread's place. Everyone
+else sees the page without the thread, as before.
+
+The variables `elements/comments.html` is given are listed in
+`docs/tutorial/part-03-look-and-feel.md`, under "The comment thread", and a
+test fails if one is removed.
+
+**How to find out.** `grep -rn "csrf_token\|_csrf" <your templates>/elements/comments.html`
+finds a template using either name. Replace the hand written form with
+`{{ comment_form | safe }}` before upgrading to 0.107.0.
+
+### Field kinds a plugin declares
+
+**Who is affected:** plugin authors; operators who enable a plugin that declares
+field kinds. **Check before you upgrade:** nothing changes for a site that
+enables no plugin declaring kinds.
+
+**What changed.** One additive `FieldType` variant, `FieldType::Plugin { kind }`,
+and three additive taps: `tap_field_kinds` (a plugin declares kinds of field as
+data: named parts, each one of the kernel's inputs), and the optional
+`tap_field_validate` and `tap_field_render`. The kernel builds the form, stores,
+checks and shows such a field itself. `FieldType` is `#[non_exhaustive]`, so a
+plugin that matches on it already needs a `_` arm. See "Field kinds a plugin
+declares" in `docs/plugin-development.md`.
+
+**What to know if you use one.** Disabling or removing a plugin whose kinds a
+content type uses never breaks an item: the page still renders (the stored parts
+as escaped text), and a save that leaves the field untouched succeeds. A write
+that changes the field, and a config or `trovato import` of a type or item using
+the kind, is refused with a message naming the kind and its plugin until the
+plugin is enabled again. Enabling or disabling takes effect when the server
+restarts.
+
+### `Link`, `List` and `Telephone` field kinds
+
+**Who is affected:** a plugin that matches on `FieldType`.
+
+**What changed.** **API change:** `trovato_sdk::types::FieldType` has three new
+variants: `Link` (a hyperlink, stored as `{"uri", "title"?, "new_tab"?}`, its
+`uri` an absolute `http`/`https` URL or a local path, `title` omitted when
+empty and `new_tab` omitted when false), `List` (one choice from a fixed set,
+stored as the chosen key, with the allowed keys and labels in
+`FieldDefinition::settings.allowed_values`, built with the new
+`FieldDefinition::allowed_values(&[(key, label), ...])`), and `Telephone` (a
+phone number, stored as `{"value": "<as entered>", "e164": "+<digits>"?}`, its
+`e164` filled in on write when the number has a recognisable country prefix).
+As with `CategoryReference` in 0.105, this is additive: `FieldType` was already
+`#[non_exhaustive]`, so a plugin with an exhaustive `match` on it was already
+impossible to compile against this SDK, and stays that way; a plugin that only
+constructs field types, or already has a `_` arm, is unaffected.
+
+Every write path checks the three kinds the same way: the admin form, the item
+API, `save-item`, `config import` and `trovato import` all refuse a `Link`
+whose `uri` is not an absolute `http`/`https` URL or a local path (a
+`javascript:`, `data:`, `mailto:` or protocol-relative `//host` value among
+them), a `List` value that is not one of the field's allowed keys, and a
+`Telephone` value with any character other than digits, spaces and
+`+ ( ) - . /`. The item page renders a `Link` as an anchor (its scheme
+re-checked at render, never trusted from storage), a `List` as its label, and
+a `Telephone` as a `tel:` link; both search backends index a `Link`'s title and
+a `List` value's label, never a `Link`'s `uri` or a `Telephone` number. Gather
+can filter on a `List` field: a single value field compares by key with
+`equals`, a multi value field matches with the existing JSONB array
+containment condition, and an exposed filter on a `List` field, left at its
+default widget, renders as a select of the field's allowed values rather than
+a free text box.
+
+`item_search_vector` is replaced by a migration that adds these two kinds to
+what it indexes; no reindex is needed, since no field could hold either kind
+before this release.
+
+**How to find out.** Nothing to look for: `FieldType` is `#[non_exhaustive]`,
+so every match on it outside the SDK already has a `_` arm and compiles
+unchanged. A plugin that wants to handle the three new kinds itself, rather
+than let them fall into that arm, finds its matches with
+`grep -rn "FieldType::" src` in its own source.
+
+### An operator can let one plugin reach one private destination over HTTP
+
+**Who is affected:** nobody, unless you set the new `PLUGIN_HTTP_PRIVATE_ALLOW`
+server setting yourself.
+
+**What changed.** A plugin's outbound HTTP has always refused a private or
+loopback destination (the SSRF fence), with no override. A new setting,
+`PLUGIN_HTTP_PRIVATE_ALLOW`, lets an operator name one plugin, one
+private/loopback destination and one port it may reach, for example a
+self-hosted Varnish cache a purge plugin needs to reach. It is empty by
+default, which is exactly today's behaviour: no plugin reaches a private or
+loopback address, and nothing changes unless you set it. See
+[docs/plugin-development.md](docs/plugin-development.md#reaching-private-addresses-from-plugins)
+for the syntax and what still can never be reached this way.
+
+**How to find out.** You are unaffected unless `PLUGIN_HTTP_PRIVATE_ALLOW` is
+set in your environment.
+
+### An item's own comment override; `set item comment status` is a new permission
+
+**Who is affected:** an operator who wants a non administrator to close or
+hide comments on individual items; a plugin that reads or writes items through
+`get-item` or `save-item`.
+
+**What changed.** `item.comment_mode` is a new, nullable column: `NULL` is
+`inherit` (use the content type's own `comment_mode` setting, B159), the only
+value any existing item holds, so nothing about an existing item's comments
+changes. A non null value, `open`, `closed` or `hidden`, wins over the type's
+setting for that item alone, resolved by one function
+(`content::comment_settings::effective_mode`) that every comment surface now
+reads through: the item page's thread, every write route (the form and the
+JSON API, replies included), the comment listing API and the search index.
+
+The item form shows a "Comments" control to a holder of the new permission
+`set item comment status`, granted to no role by migration; an administrator
+holds it implicitly, as every permission does. A site that wants an editor to
+set it on their own items grants the permission to that editor's role.
+
+`get-item` and `save-item` carry `comment_mode` the same way they carry every
+other item field, so a plugin can read and set it. `trovato import`'s `item`
+record takes a `comment_mode` key too, so a site migrated from Drupal 6
+carries `node.comment` across: `0` (disabled) maps to `hidden`, `1` (read
+only) to `closed`, `2` (read and write) to `open`.
+
+**How to find out.** Nothing to check before upgrading: the column is
+nullable with no default read by any released code, so every existing item
+answers `inherit` and behaves exactly as it did. After upgrading, grant
+`set item comment status` to any role other than an administrator that should
+be able to use the new control.
+
+### Search needs `access content` and counts only what it shows
+
+**Who is affected:** visitors holding `search content` without
+`access content`, now refused search; and a non-superuser who searched
+internal stages, or their own unpublished items opened by a type-specific
+permission or a plugin such as the blog plugin. See
+[docs/admin-permissions.md](docs/admin-permissions.md#search).
+
+**How to find out.** Look for roles holding `search content` but not
+`access content`. The stock `anonymous user` and `authenticated user` roles
+hold both. Blog authors who should keep finding their own drafts in search
+need `view own unpublished content` on their role.
+
+### Edge caching headers (B303): private by default, public opt-in
+
+**Who is affected:** every deployment, for the private half; only one that
+sets `EDGE_CACHE_S_MAXAGE`, for the public half.
+
+**What changed.** A response to a signed-in visitor, a caller holding an
+`Authorization` header, a form POST, or anything that sets a cookie, now
+answers `Cache-Control: private, no-store` wherever the route itself set no
+`Cache-Control`. This is new: before B303 those responses carried no
+`Cache-Control` at all. Nothing else about them changed: no cookie, no
+header, no body is different, and a correct cache was never supposed to
+store a personal response anyway, so this should be invisible to every
+visitor and tightens, not loosens, what a misconfigured intermediate cache
+could have done with one of these pages.
+
+An anonymous page is unaffected until `EDGE_CACHE_S_MAXAGE` (seconds for a
+shared cache) is set above 0: that is the switch that turns on `Cache-Control:
+public` and a cache tag header (`EDGE_CACHE_TAG_HEADER`, default
+`Surrogate-Key`) for an anonymous, cookie-free `GET`/`HEAD` that answers 200
+with HTML in a language the URL alone decided. Unset, as every existing
+deployment is, nothing changes. See `docs/deployment/cdn.md` before setting
+it: it covers which pages qualify, the tag vocabulary, and how to configure
+Cloudflare (or another CDN) to respect these headers and accept a purge.
+
+**How to find out.** Nothing to grep for; this is a runtime behavior change,
+not an API change. Set `EDGE_CACHE_S_MAXAGE=0` (the default) to keep every
+anonymous page exactly as it rendered before.
+
+### `site_config`'s primary key widens to `(tenant_id, key)`: planned downtime
+
+**Who is affected:** anyone running more than one server (see
+[docs/deployment/multi-server.md](docs/deployment/multi-server.md)) or who
+upgrades by rolling image replacement rather than planned downtime. Nobody
+running a single server with brief downtime at each release needs to act.
+
+**What changed.** `20261217000002_incompatible_site_config_tenant_pk.sql`
+drops `site_config`'s `key`-only primary key and replaces it with
+`(tenant_id, key)`, so a second tenant (host-based tenancy,
+[docs/design/hosted-tenancy.md](docs/design/hosted-tenancy.md)) can hold its
+own row for a key the default tenant already set. The previous release's
+`SiteConfig::set`/`config_storage::direct::save_variable` both write
+`ON CONFLICT (key)`, which needs a unique constraint on `key` alone; this
+migration removes it, so a previous-release server still running against the
+new schema would fail every settings write with a constraint-violation error
+until it is replaced. This could not be staged as an expand-then-contract
+pair across releases within one change, so the migration is named
+`_incompatible_`: older binaries refuse to start against the new schema
+(`MIGRATE_ON_START=false`, to become ready) rather than corrupt writes.
+
+**What to do.** Take the site offline (or drain to maintenance mode) before
+running `trovato migrate`, replace every server with this release's binary,
+then bring it back. Do not roll this migration out as a rolling,
+zero-downtime deploy. Rolling back after this migration has run means
+redeploying the previous binary on the *new* schema, which it cannot write
+to; restore from backup instead, as with any `_incompatible_` migration.
+
+Your own SQL that writes `site_config` with `ON CONFLICT (key)` (a deploy
+script, a seed file) fails the same way after this migration; change it to
+`ON CONFLICT (tenant_id, key)`. A bare `WHERE key = ...` read still works on
+a single-site install, which has only the network's rows.
+
+### A `custom_html` tile is sanitized by its text format; `full_html` keeps a plain search form
+
+**Who is affected:** a site with a `custom_html` tile whose body is a form,
+in particular a sidebar search box migrated from another site.
+
+**What changed.** Since the sanitizer was folded onto one pipeline
+(`FilterPipeline`, B85b), every `custom_html` tile body is cleaned by its text
+format exactly like any other stored HTML, and every format's allowlist,
+`full_html` included, stripped `<form>`, `<input>`, `<button>`, `<label>` and
+`<select>`. A tile body that held a plain HTML search form, such as a Drupal
+site's "search" block carried over by an import, rendered with no form at
+all, and the only way around it was a per-tile template override
+(`elements/tile--custom_html--{machine_name}`), which a migrated site has no
+reason to know exists.
+
+`full_html`'s allowlist now keeps a simple GET search form: `form`, `input`,
+`button`, `label`, `select`, `option`, `fieldset` and `legend`, each with a
+narrow attribute list (see the doc comment on `TRUSTED_HTML_BUILDER` in
+`crates/kernel/src/content/filter.rs`). A form's `action` is kept when it
+is a path on the site (`/search`) or an absolute URL on the site's own
+origin as `SITE_URL` gives it (`https://www.example.org/search`, written out
+as `/search`); any other `action`, including a relative one with no leading
+`/` such as `./search`, is dropped. A form whose method is anything but GET
+(a pasted login or sign-up form) keeps its markup but is made inert with
+`method="dialog"`, so it submits nothing rather than sending its fields in a
+URL. An event handler, or an `input` of a type other than `text`, `search`,
+`submit`, `checkbox` or `radio`, loses that attribute. Every other format is
+unchanged: a form pasted into `filtered_html` or `plain_text` still
+disappears entirely.
+Which roles may use `full_html` is unchanged.
+
+A site whose search box is a hand-written form in a `custom_html` tile should
+replace it with the new built-in "Search form" tile instead (`tile_type:
+search_form`), which needs no text format and no HTML at all: a label and a
+placeholder are its only settings.
+
+**How to find out.** `SELECT machine_name, config->>'body' FROM tile WHERE
+tile_type = 'custom_html' AND COALESCE(config->>'format', '') <> 'full_html'
+AND config->>'body' ILIKE '%<form%'` finds a tile whose form is still being
+stripped in a less permissive format, including a tile saved with no
+`format` at all (an imported one, for example), which renders as
+`filtered_html`.
+
+### Accounts gain a `display_name` column
+
+**Who is affected:** nobody who does not use it. No action needed.
+
+**What changed.** `users` gains `display_name VARCHAR(255) NOT NULL DEFAULT ''`,
+an expand migration: every existing account's `display_name` is empty, which
+means "not set", so every page renders exactly as before until an account or
+an administrator sets one. A set display name is shown to readers in place of
+the login name (item bylines, comments, feeds, "Logged in as"); the login name
+itself never changes and stays what signs an account in.
+
+### The password minimum now counts characters, and a maximum age can be set
+
+**Who is affected:** sites whose members set passwords in a script that uses
+more than one byte per character (most non Latin scripts, and accented
+letters). No action is needed on upgrade: existing passwords keep signing in,
+since the rule is checked only when a password is set.
+
+**What changed.** The fixed rule was 12 to 128 *bytes*. The site's password
+policy (`/admin/config/people/security`, `administer site`) now sets the
+minimum, 12 by default, and both limits count *characters*. A password of six
+two byte characters is 12 bytes, so it passed before and is refused now; a
+password of more than 128 bytes but at most 128 characters was refused before
+and is accepted now. The policy also offers required character classes and a
+maximum age in days, all off by default. It is stored as one site setting,
+`password_policy`.
+
+`users` gains `pass_changed TIMESTAMPTZ`, an expand migration, nullable with
+no backfill: nobody knows when an existing password was actually set, so every
+existing account's `pass_changed` is `NULL` until it next sets or changes a
+password. A maximum age counts from `pass_changed`. Only an account whose
+`pass_changed` is `NULL` counts from the moment the maximum age was switched
+on instead; an account that has changed its password since the upgrade counts
+from that change, and is expired at its next password sign in if that change
+is already older than the maximum age.
+
 ### `full_html` renders more markup than before
 
 **Who is affected:** a site with stored `full_html` content, in particular
@@ -117,6 +999,67 @@ comment is still dropped regardless of its property. A site that relied on
 `full_html` silently stripping this markup, or that added its own `| safe`
 to work around the stripping, should review stored content for anything
 that now renders differently.
+
+### `SERVE_UNMANAGED_FILES`, for a ported or hosted site
+
+**Who is affected:** nobody by default. A site migrated from another CMS, or
+any site whose files directory or bucket can hold an object with no
+`file_managed` row, should read this and set `SERVE_UNMANAGED_FILES=false`.
+
+**What changed.** A new setting, `SERVE_UNMANAGED_FILES` (`true` or `false`,
+default `true`). `/files/` and an image style derivative have always served a
+stored path with no `file_managed` row as a plain file (an "unmanaged" path),
+which is fine on a site where every file arrived through an upload or
+`trovato import`'s `file` record. It is not fine on a site ported from
+another CMS: a migration copies files into the store before the importer
+ever runs, and until every one of them has a `file` record, an unregistered
+file (a Drupal `private://` file, for instance) is world readable through the
+plain file route. Setting `SERVE_UNMANAGED_FILES=false` makes a path with no
+row `404`, before storage is ever read, instead. Set it back to `true` only
+once every migrated file has been imported. The default keeps every existing
+site serving exactly as it does today.
+
+`trovato import`'s `file` record (B184) now reads, measures and validates the
+file it registers through the site's own file store (`FileStorage::read`)
+rather than the local filesystem directly, so it also works on a site with
+`FILE_STORAGE=s3`. The record's input contract (a relative path, no `..`, no
+absolute path) and the row it writes are unchanged; on a local directory the
+same symlink containment check runs as before.
+
+**How to find out.** If your site was migrated from another CMS, or you are
+not certain every file in the store has a `file` record, set
+`SERVE_UNMANAGED_FILES=false` after the import finishes. The status report's
+file system section shows the setting's current value.
+
+### An anonymous visitor's AI search spend now has a default cap
+
+**Who is affected:** a site with the `trovato_ai` plugin enabled, AI search
+switched on, and no entry for the anonymous role under `/admin/system/ai-budgets`
+for the provider AI search uses. If the anonymous role already has an entry
+there for that provider, including an explicit `0` (unlimited), nothing here
+applies to you.
+
+**What changed.** `POST /api/v1/search/expand`, `/summarize` and `/followup`
+ask for the `use ai` permission, which a default install grants to every role
+that may search, the anonymous role included. An anonymous visitor's calls
+were metered against the `anonymous user` role's configured limit for the
+provider, and a site that had never configured one got unlimited: `0` and
+"no entry at all" meant the same thing. They no longer do. An unconfigured
+anonymous role now gets a default cap, `DEFAULT_ANONYMOUS_TOKEN_LIMIT` (100,000
+tokens per budget period), on the provider AI search resolves. An explicit
+configured value, `0` included, keeps its old meaning exactly.
+
+**What you will notice.** A site whose anonymous traffic to the AI search
+endpoints was already under 100,000 tokens a period notices nothing. One
+above it starts seeing search summaries and follow-ups refused with 429 once
+anonymous visitors collectively cross the cap for the period, until the next
+period starts. If the budget settings' **Action When Limit Exceeded** is
+**Allow with warning**, the cap only logs and the calls continue. A blank anonymous cell on the budget form uses the default cap.
+
+**What to do.** If you want anonymous AI search spend to stay unlimited,
+set it explicitly: open `/admin/system/ai-budgets` and give the `anonymous
+user` role a limit of `0` for the provider AI search uses. If you want a
+different cap, set that instead.
 
 ### `AdminNavDefinition` is `#[non_exhaustive]`, with a new `keywords` field
 
@@ -146,6 +1089,148 @@ in the log, and the page keeps its link and card.
 
 **How to find out.** `grep -rn "AdminNavDefinition {" plugins/*/src` in an
 out of tree plugin finds both kinds.
+
+### The Redis v1 queue is gone, and `/cron/status` changed shape
+
+**Who is affected:** anyone who reads `/cron/status`, or who looks after the
+site's Redis.
+
+**What changed.** The kernel no longer has a Redis backed job queue. Every
+cron run used to pop from two Redis lists, `queue:email:send` and
+`queue:search:reindex`; nothing in the kernel or its plugins has written to
+either since mail moved to the outbox. Cron no longer reads them, and the
+`process_queues` entry is gone from the cron report's task list. Background
+jobs are in the `plugin_queue` table and mail in `mail_outbox`, as before.
+
+The two keys can be deleted. On each site's Redis database:
+
+```sh
+redis-cli -u "$REDIS_URL" DEL queue:email:send queue:search:reindex
+```
+
+Nothing else in Redis changes: sessions, rate limits, the cache and cron
+locks stay where they are.
+
+**API change: `/cron/status`.** The response lost `queue_lengths` (the
+lengths of those two lists, which nothing has filled since the mail outbox
+landed) and gained
+the counts of the two real queues, each by status:
+
+```json
+{
+  "last_run": { "timestamp": 1764600000, "hostname": "web-1", "result": "...", "time_ago": "3 minutes ago" },
+  "plugin_queue": { "ready": 0, "claimed": 0, "dead": 0 },
+  "mail_outbox": { "queued": 0, "sending": 0, "sent": 12, "failed": 0, "suppressed": 0, "cancelled": 0 }
+}
+```
+
+`plugin_queue` or `mail_outbox` is `null` when its count could not be read,
+so a database error never reads as an empty queue. The route still needs
+`administer site`. A monitor that watched `queue_lengths` for a backlog
+should watch `plugin_queue.ready` and `mail_outbox.queued` instead; to alert
+on work that will not be retried, watch `plugin_queue.dead` and
+`mail_outbox.failed`.
+
+### Deleting an account deletes its content; the data export is an archive (behavior change)
+
+**Behavior change.** **Who is affected:** every site that deletes accounts,
+and anything that links to or fetches `/user/data-export`.
+
+**What changed.** Deleting an account now removes the account's items, their
+revisions and every comment on them, its comments on items that survive, and
+the files it uploaded, even a file another person used in an item. A comment
+that has replies is left as an empty "Comment deleted" placeholder so the
+thread keeps its shape. The account's revisions of other people's items stay
+in their history under the anonymous author. Plugin audit records about the
+account are pseudonymized by default; **Site settings** has the choice. The
+confirmation, on the profile and on the people page, shows the counts first.
+[docs/privacy/account-deletion.md](docs/privacy/account-deletion.md) says it
+in full. `/user/data-export` now queues a private archive of the account's data
+and uploaded files, and the small JSON download moves to
+`/user/data-export.json`.
+
+Migrations `20261229000100_create_data_export_job` and
+`20261229000101_account_erasure` add the export job table, the queue of file
+removals storage has not confirmed yet, a `tombstone` column on `comment`, and
+the table that holds the site key for pseudonymized records. All are additive,
+so the previous release keeps working on the migrated database.
+
+**What to do.** Before deleting an account whose content should stay, move
+that content to another author first. Update any link or script that fetched
+the JSON from `/user/data-export` to use `/user/data-export.json`.
+
+### Staged copies become stage revisions when you migrate
+
+**Who is affected:** a site that uses stages and holds a change to a Live item
+in a stage.
+
+**What changed.** A change to a Live item made in a stage used to be held as a
+copy of the item on that stage. It is now a revision of the item that only the
+stage sees. Migrations `20261224000100` to `20261224000103` convert what is
+already stored. Each staged copy becomes a pending revision of its Live
+original in the same stage. The stage's aliases and menu links to the copy move
+to the original's path, and the copy's comments and file references move to
+the original. The copy's translations cannot become part of a revision, so
+they are kept in the `stage_retired_copy_translation` table rather than
+dropped. Two kinds of copy are set aside first. A copy its own stage deletes is
+removed, as that stage's publish would have removed it. A copy of another
+blog's item, which only imported data can hold, stays an item of its own.
+
+**What to do.** Run this release's migrations with the conversion's report
+let through to the log. It is a PostgreSQL notice, which the default log
+filter (`info,sqlx=warn`) drops:
+
+```sh
+RUST_LOG=info,sqlx=warn,sqlx::postgres::notice=info trovato migrate
+```
+
+Set the same `RUST_LOG` on the server instead if it migrates on start. The
+report says what was converted and what was set aside. Review a stage before
+publishing it after the upgrade, with `trovato stage review <stage>`.
+
+### The admin sort order needs PostgreSQL with ICU
+
+**Who is affected:** a site on a PostgreSQL server built without ICU support.
+
+**What changed.** Migration `20261218000001_trovato_natural_collation` creates
+the ICU collation `trovato_natural`, so the admin content and people lists
+sort "Post 2" before "Post 10". Migrations `20261218000002` and
+`20261218000003` build the indexes that serve those sorts, concurrently. The
+official PostgreSQL images and the usual packaged and hosted servers include
+ICU. A server built without it fails the first migration.
+
+**What to do.** Nothing on a packaged or hosted PostgreSQL. On a server built
+from source, confirm it was built with ICU before you upgrade.
+
+### New permissions, granted where the old behaviour came from
+
+**Who is affected:** a site that manages roles by hand.
+
+**What changed.** Three migrations add permissions and grant them so that
+nothing a role could do before is lost. `view timers` and `administer timers`
+(the timers report) and `publish stages` (review, publish and discard a stage)
+go to every role that holds `administer site`. With `trovato_contact` enabled,
+`access site-wide contact form` goes to the anonymous and authenticated roles,
+because the contact form was open to everybody before the permission existed.
+Each grant runs once, so a permission you later revoke stays revoked.
+
+**What to do.** Nothing, unless a role should not have one of them. Revoke it
+on the permissions page.
+
+### `access files` and `administer files` now serve every file
+
+**Who is affected:** a site that grants `access files` or `administer files`
+to a role other than the administrators.
+
+**What changed.** A holder of either permission is now served every file at
+`/files/`, whatever item holds it, as the admin file screens and the media
+browser already listed every file to them. Before, only an administrator was
+served a file that the item check would refuse, such as one on an unpublished
+item or in a private group's item.
+
+**What to do.** Before upgrading, check which roles hold these two permissions
+on the permissions page. Revoke them from any role that should not read the
+files on content it cannot otherwise see.
 
 ## v0.105.0 — 2026-11-25
 
@@ -759,9 +1844,9 @@ the item API, a plugin or `config import`; a reverse proxy in front of uploads.
 records a `file_reference` row for every file id an existing item's File field
 holds (read from the item type's field definitions), then promotes every
 `Temporary` file that has a reference to `Permanent`. It is additive and safe to
-rerun. Reversing it means deleting the backfilled rows
-(`DELETE FROM file_reference` for the pairs it added); no data is lost either
-way, and promoted files simply stay.
+rerun, and nothing about it needs undoing by hand, even to roll back: the rows
+it adds only record references the items already held, and promoted files
+simply stay.
 
 Behaviour changes that follow: a file in a File field is now served to every
 viewer of a published item that references it (before, only to its uploader
@@ -1432,3 +2517,20 @@ check saw the marker and nothing else: an administrator could open a plugin's
 screen through the kernel's gate and have every action on it refuse them. A
 plugin that wrote its own administrator special case can drop it; one that did
 not now works for administrators without changes.
+
+### External identity providers
+
+Enable `trovato_oidc_login` to offer external login alongside local sign in.
+The plugin creates its identity link table when enabled. Each provider starts
+disabled and email linking requires an explicit trust setting. Client secrets
+are resolved from the server environment. Set `COOKIE_SAME_SITE=lax` for the
+return from the provider. See [External login](docs/external-login.md).
+
+## `DATA_DIR`
+
+**Who this affects:** only a site that sets the new `DATA_DIR`. Nothing moves
+without it: with `DATA_DIR` unset, uploads and the search index stay where
+they are today. A site that sets it must move its existing `uploads` and
+`static/pagefind` directories under `$DATA_DIR` first (as `uploads` and
+`pagefind`), or set `UPLOADS_DIR` and `PAGEFIND_OUTPUT_DIR` to the old places.
+See [read only root](docs/deployment/read-only-root.md).

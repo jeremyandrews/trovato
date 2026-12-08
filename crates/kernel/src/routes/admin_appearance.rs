@@ -20,6 +20,7 @@ use crate::content::submission::PostedForm;
 use crate::form::{FormElement, ValidationError};
 use crate::state::AppState;
 use crate::theme::ActiveThemes;
+use crate::theme::choice;
 use crate::theme::registry::{self, STOCK};
 
 use super::admin_form;
@@ -191,6 +192,35 @@ async fn appearance_submit(
                 field,
                 format!("There is no theme named {name}."),
             ));
+        } else if field == "default_theme" {
+            // Themes part (b): the default tenant is a blog like any other,
+            // so its theme must be offered to it (`themes_offered`, or its
+            // own `themes_extra`). With neither stored, every theme but an
+            // `extra_only` one is, as before.
+            match choice::check_stored_choice(
+                state.db(),
+                &state.theme().themes(),
+                crate::models::tenant::DEFAULT_TENANT_ID,
+                name,
+            )
+            .await
+            {
+                Ok(()) => {}
+                Err(choice::WriteError::Storage(e)) => {
+                    // Never saved unchecked: a store that cannot be read is
+                    // not a list that offers every theme.
+                    tracing::error!(error = %e, "failed to read the themes offered");
+                    errors.push(ValidationError::field(
+                        field,
+                        "The themes offered could not be read, so the theme was not saved. \
+                         Try again.",
+                    ));
+                }
+                Err(e) => {
+                    let message = e.to_string();
+                    errors.push(ValidationError::field(field, message));
+                }
+            }
         }
     }
     let form_state =

@@ -1,313 +1,176 @@
 # Trovato Design: Gather Query Engine
 
-*Section 9 of the v2.1 Design Document*
+Gather is Trovato's query engine. A gather is a stored definition (a base
+table, filters, sorts, relationships and a display) that the kernel turns into
+one SQL statement, runs for the current viewer, and renders through a Tera
+template. It is shaped this way so that listings, feeds, JSON endpoints, tiles
+and plugin queries all share one definition format and one set of access rules,
+and so that SQL is always built as a syntax tree with bound values and never
+by joining strings from a definition.
 
 ---
 
-## 9. The Query Builder (Gather Engine)
+## What a gather is
 
-### What Gather Actually Does
+A stored gather is a `GatherQuery` (`crates/kernel/src/gather/types.rs`),
+kept in the `gather_query` table:
 
-In Drupal 6, Gather is a plugin that lets you build database queries through a UI. Under the hood, it's a SQL query builder that starts with a base table, adds SELECT columns, WHERE clauses, ORDER BY, JOINs, contextual filters from the URL, LIMIT/OFFSET, then passes results through a style plugin for rendering.
+| Part | Holds |
+|---|---|
+| `query_id`, `label`, `description` | Its machine name and the words an administrator sees. |
+| `definition` | A `QueryDefinition` as JSONB: what to read. |
+| `display` | A `QueryDisplay` as JSONB: how to show it. |
+| `plugin` | The owner, `core` or the plugin that installed it. |
+| `created`, `changed` | Unix timestamps. |
 
-We use SeaQuery because it builds SQL as an AST rather than string concatenation — safe and dialect-agnostic.
+A gather arrives from a plugin migration, from a `gather_query.<id>.yml` file
+through `config import`, or from the admin gather builder.
 
-### The Query Definition
+### The definition
 
-```rust
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct QueryDefinition {
-    pub name: String,
-    pub base_table: String,
-    pub displays: Vec<QueryDisplay>,
-}
+A `QueryDefinition` has these parts. Every one but `base_table` is optional.
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct QueryDisplay {
-    pub id: String,
-    pub display_type: DisplayType,
-    pub fields: Vec<QueryField>,
-    pub filters: Vec<QueryFilter>,
-    pub sorts: Vec<QuerySort>,
-    pub relationships: Vec<QueryRelationship>,
-    pub arguments: Vec<QueryArgument>,
-    pub pager: PagerSettings,
-    pub path: Option<String>,
-    pub style: StylePlugin,
-}
+| Key | Meaning |
+|---|---|
+| `base_table` | The table to read: `item` (the default), a registered lightweight record type, or an admin entity table. See [What a gather may read](#what-a-gather-may-read). |
+| `record_type` | Names a lightweight record type, which the service resolves to the record's table and field map. |
+| `item_type` | Restricts an item gather to one content type. |
+| `fields` | The columns to project. A `fields.` prefix reads a key of the item's JSONB `fields`, and a `table_alias` reads a joined table. |
+| `filters`, `filter_groups` | The conditions. See [Filter groups and aggregates](#filter-groups-and-aggregates). |
+| `group_by`, `aggregates`, `having`, `distinct` | Summaries of the base rows. |
+| `sorts` | Order, with optional `nulls` placement. |
+| `relationships` | Joins and `exists` subqueries. See [Filtering on related tables](#filtering-on-related-tables). |
+| `includes` | Named sub-queries nested into each result row. |
+| `stage_aware` | Whether the base table has a `stage_id` column. True by default; false for tables such as `users` or `role`. |
+| `access` | A permission needed to run the gather at all. |
+| `network_wide` | On a hosted network, marks a gather that deliberately lists every blog's rows. |
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct QueryField {
-    pub id: String,
-    pub table: String,
-    pub column: String,
-    pub label: Option<String>,
-    pub exclude: bool,
-}
+A filter has a `field`, an `operator`, a `value`, and optionally `exposed`
+with an `exposed_label` and `widget`, which turn it into a control the visitor
+fills in. The operators are `equals`, `not_equals`, `contains`, `starts_with`,
+`ends_with`, `greater_than`, `less_than`, `greater_or_equal`, `less_or_equal`,
+`in`, `not_in`, `is_null`, `is_not_null`, the tag operators `has_tag`,
+`has_any_tag`, `has_all_tags` and `has_tag_or_descendants`,
+`full_text_search`, `semantic_similarity`, `exists`, `not_exists`, and
+`custom`, which a registered gather extension handles. `contains`,
+`starts_with` and `ends_with` match case insensitively.
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct QueryFilter {
-    pub table: String,
-    pub column: String,
-    pub operator: FilterOperator,
-    pub value: serde_json::Value,
-    pub exposed: bool,
-    pub group: Option<String>,
-}
+A value is a literal or a contextual value resolved at query time:
+`current_user`, `current_time`, `current_date`, `url_arg` (a query string
+parameter), `current_item` (the id of the item the page shows) and
+`current_item_field`. When there is no current item, or the field is empty,
+a filter naming one matches nothing. It never drops out, so a tile asking for
+"the other articles" cannot list every article.
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub enum FilterOperator {
-    Equals, NotEquals, Contains, StartsWith,
-    GreaterThan, LessThan,
-    GreaterThanOrEqual, LessThanOrEqual,
-    In, NotIn, IsNull, IsNotNull, Between,
-}
+The `display` holds the `format` (`table`, `list`, `grid` or a custom
+template name), `items_per_page` (the site's setting when absent), the pager
+(`enabled`, `style`, `show_count`, `zero_based`), `empty_text`, `header`,
+`footer`, a `canonical_url`, route aliases such as `/topics/{slug}`, and an
+optional RSS and Atom `feed`. The display layer replaces `format` with a
+spread and a row lens or row fields ([display.md](display.md#4-spreads)).
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct QueryRelationship {
-    pub id: String,
-    pub base_table: String,
-    pub base_column: String,
-    pub target_table: String,
-    pub target_column: String,
-    pub join_type: JoinType,
-    pub required: bool,
-}
+## Building the query
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct QueryArgument {
-    pub table: String,
-    pub column: String,
-    pub position: usize,
-    pub default_action: ArgumentDefault,
-}
+`GatherQueryBuilder` (`crates/kernel/src/gather/query_builder.rs`) turns a
+definition into SQL with SeaQuery, which builds a syntax tree and binds
+values. It is made for one request: the definition, the stages to read, and
+optionally the viewer, the language and the blog (tenant). Its steps run in a
+fixed order:
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub enum ArgumentDefault {
-    Ignore, NotFound, Fixed(String),
-}
+1. **Select.** Project the requested fields, and always the five columns item
+   access needs (`id`, `type`, `status`, `author_id`, `stage_id`).
+2. **From and overlays.** Read the base table. When a language other than the
+   default is read and the content translation plugin is enabled, left join
+   `item_translation` and prefer the translated title and fields. When a stage
+   other than Live is read, left join that stage's pending revisions.
+3. **Joins and relationships.**
+4. **Filters.** Each filter and filter group becomes a condition. A value that
+   cannot constrain, such as an empty list or an absent URL argument, is
+   handled by rule, and a custom operator with no registered handler yields
+   `FALSE` rather than widening the result.
+5. **Access predicate.** The part of item access that SQL can express is added
+   as a mandatory condition for the viewer (see below).
+6. **Stage, blog and type.** Restrict `stage_id` to the stages being read,
+   `tenant_id` to the request's blog, and `type` to `item_type`.
+7. **Grouping.** Apply `group_by`, `having` and `distinct`.
+8. **Sorts and window.** Order, then `LIMIT` and `OFFSET`. Where related
+   tables are in play a sort ends with the base `id`, so that paging is stable.
+   With no explicit sort, a semantic search orders by similarity.
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct QuerySort {
-    pub table: String,
-    pub column: String,
-    pub direction: SortDirection,
-}
+`build_count` builds the matching `COUNT(*)`, and `build_window` builds any
+offset and limit, which the access pass below uses.
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub enum SortDirection {
-    Asc, Desc,
-}
-```
+Table, column and alias names come from a definition, so each passes
+`is_safe_identifier` before it reaches SQL, and a failure restricts the result
+instead of widening it.
 
-### Building the Query
+### Reading a field
 
-```rust
-use sea_query::{Alias, Cond, Expr, Order, PostgresQueryBuilder, Query};
+A `fields.` path reads a key of `item.fields`. The stored value may be a bare
+value or a `{"value": ...}` wrapper, so the reader coalesces both. A field the
+type declares as a number is read as `numeric`, so a range comparison is
+numeric. A field declared as a list, such as a category reference, is read as
+JSON and tested by containment. A field the type does not declare is read as
+text, or as a number when it is compared with one.
 
-pub struct GatherQueryBuilder;
+### Tag filters
 
-impl GatherQueryBuilder {
-    pub fn build(
-        display: &QueryDisplay,
-        base_table: &str,
-        url_arguments: &[String],
-    ) -> Result<(String, Vec<sea_query::Value>), QueryError> {
-        let mut query = Query::select();
-        let base = Alias::new(base_table);
-        query.from(base.clone());
+The four tag operators read a `CategoryReference` field, stored as an array
+of tag ids. `has_tag`, `has_any_tag` and `has_all_tags` test array containment.
+`has_tag_or_descendants` runs a recursive CTE over `category_tag_hierarchy`
+from the chosen tag down and tests whether the field holds any tag it finds.
 
-        for field in &display.fields {
-            if !is_base_column(&field.column) {
-                query.expr_as(
-                    Expr::cust(format!(
-                        "\"{}\".\"fields\"->'{}'->>'value'",
-                        base_table, field.column
-                    )),
-                    Alias::new(&field.id),
-                );
-            } else {
-                query.column((
-                    Alias::new(&field.table),
-                    Alias::new(&field.column),
-                ));
-            }
-        }
+### Access in the query
 
-        for rel in &display.relationships {
-            let jt = if rel.required {
-                sea_query::JoinType::InnerJoin
-            } else {
-                sea_query::JoinType::LeftJoin
-            };
-            query.join(
-                jt, Alias::new(&rel.target_table),
-                Expr::col((
-                    Alias::new(&rel.base_table),
-                    Alias::new(&rel.base_column),
-                )).equals((
-                    Alias::new(&rel.target_table),
-                    Alias::new(&rel.target_column),
-                )),
-            );
-        }
+Item access is decided one item at a time by `ItemService::check_access`
+(see [the content model](Design-Content-Model.md#item-access-one-rule)). A
+gather cannot ask it of every row in SQL, so it works in two tiers.
 
-        let mut conditions = Cond::all();
-        for filter in &display.filters {
-            let is_jsonb = !is_base_column(&filter.column);
+The query carries a predicate that is an over approximation of what the viewer
+may see: group rules, and `status = 1` for an anonymous viewer whose roles give
+nothing beyond the published fast path. The rows that come back are then
+decided by `check_access`. Because the check can drop rows, the service reads
+the candidates' access columns in rank order, in one query up to a scan cap
+(`GATHER_ACCESS_MAX_SCAN`, 1000 by default), decides each, and counts the
+visible ones. The `total` and the pager are that count, and page N starts at
+the raw position of the visible row that opens it, so pages neither repeat
+nor skip a row. Past the cap the count is of what was scanned: it can
+under-report, and it never counts a row the viewer cannot see. Field
+visibility is applied to the projected fields afterwards.
 
-            // For JSONB fields, the ->> operator always returns text.
-            // For numeric comparisons (GT, LT, GTE, LTE, Between), we
-            // must cast to the appropriate type. The filter value's JSON
-            // type determines the cast: number → ::numeric, else text.
-            let needs_numeric_cast = is_jsonb && matches!(
-                &filter.operator,
-                FilterOperator::GreaterThan
-                | FilterOperator::LessThan
-                | FilterOperator::GreaterThanOrEqual
-                | FilterOperator::LessThanOrEqual
-                | FilterOperator::Between
-            ) && filter.value.is_number();
+A gather over a record type or one of the admin entity tables has no item
+access. A record type with a published column is restricted to published rows
+in SQL, and an entity table is gated by a permission, described next.
 
-            let col_expr = if is_jsonb {
-                if needs_numeric_cast {
-                    Expr::cust(format!(
-                        "(\"{}\".\"fields\"->'{}'->>'value')::numeric",
-                        filter.table, filter.column
-                    ))
-                } else {
-                    Expr::cust(format!(
-                        "\"{}\".\"fields\"->'{}'->>'value'",
-                        filter.table, filter.column
-                    ))
-                }
-            } else {
-                Expr::col((
-                    Alias::new(&filter.table),
-                    Alias::new(&filter.column),
-                ))
-            };
+## Running and rendering
 
-            let expr = match &filter.operator {
-                FilterOperator::Equals =>
-                    col_expr.eq(json_to_sea_value(&filter.value)),
-                FilterOperator::NotEquals =>
-                    col_expr.ne(json_to_sea_value(&filter.value)),
-                FilterOperator::Contains => {
-                    let s = filter.value.as_str().unwrap_or("");
-                    col_expr.like(format!("%{s}%"))
-                }
-                FilterOperator::StartsWith => {
-                    let s = filter.value.as_str().unwrap_or("");
-                    col_expr.like(format!("{s}%"))
-                }
-                FilterOperator::GreaterThan =>
-                    col_expr.gt(json_to_sea_value(&filter.value)),
-                FilterOperator::LessThan =>
-                    col_expr.lt(json_to_sea_value(&filter.value)),
-                FilterOperator::GreaterThanOrEqual =>
-                    col_expr.gte(json_to_sea_value(&filter.value)),
-                FilterOperator::LessThanOrEqual =>
-                    col_expr.lte(json_to_sea_value(&filter.value)),
-                FilterOperator::Between => {
-                    let arr = filter.value.as_array();
-                    match arr {
-                        Some(a) if a.len() == 2 =>
-                            col_expr.between(
-                                json_to_sea_value(&a[0]),
-                                json_to_sea_value(&a[1]),
-                            ),
-                        _ => return Err(QueryError::InvalidFilterValue(
-                            format!("{}: Between requires [min, max] array",
-                                    filter.column)
-                        )),
-                    }
-                }
-                FilterOperator::IsNull => col_expr.is_null(),
-                FilterOperator::IsNotNull => col_expr.is_not_null(),
-                FilterOperator::In => {
-                    let values: Vec<sea_query::Value> =
-                        filter.value.as_array()
-                            .unwrap_or(&vec![])
-                            .iter()
-                            .map(json_to_sea_value)
-                            .collect();
-                    col_expr.is_in(values)
-                }
-                FilterOperator::NotIn => {
-                    let values: Vec<sea_query::Value> =
-                        filter.value.as_array()
-                            .unwrap_or(&vec![])
-                            .iter()
-                            .map(json_to_sea_value)
-                            .collect();
-                    col_expr.is_not_in(values)
-                }
-            };
-            conditions = conditions.add(expr);
-        }
-        query.cond_where(conditions);
+`GatherService` (`crates/kernel/src/gather/gather_service.rs`) runs a
+definition: it resolves record types, semantic similarity and `url` filters,
+builds the SQL, runs it inside a transaction with a statement timeout, applies
+the access pass, loads `includes`, and returns a `GatherResult` with the rows,
+`total`, `page`, `per_page` and `total_pages`.
 
-        for arg in &display.arguments {
-            match (url_arguments.get(arg.position), &arg.default_action) {
-                (Some(val), _) => {
-                    query.and_where(
-                        Expr::col((
-                            Alias::new(&arg.table),
-                            Alias::new(&arg.column),
-                        )).eq(val.as_str())
-                    );
-                }
-                (None, ArgumentDefault::Ignore) => {}
-                (None, ArgumentDefault::NotFound) => {
-                    return Err(QueryError::MissingArgument(arg.position));
-                }
-                (None, ArgumentDefault::Fixed(default)) => {
-                    query.and_where(
-                        Expr::col((
-                            Alias::new(&arg.table),
-                            Alias::new(&arg.column),
-                        )).eq(default.as_str())
-                    );
-                }
-            }
-        }
+A viewer reaches a stored gather in these places:
 
-        for sort in &display.sorts {
-            let order = match sort.direction {
-                SortDirection::Asc => Order::Asc,
-                SortDirection::Desc => Order::Desc,
-            };
-            if !is_base_column(&sort.column) {
-                // JSONB fields: sort by extracted text value.
-                // For numeric sorting, an expression index with a cast
-                // (see "Expression Indexes" below) is required. Without
-                // it, sorting is lexicographic on the text representation.
-                query.order_by(
-                    Expr::cust(format!(
-                        "\"{}\".\"fields\"->'{}'->>'value'",
-                        sort.table, sort.column
-                    )),
-                    order,
-                );
-            } else {
-                query.order_by(
-                    (Alias::new(&sort.table), Alias::new(&sort.column)),
-                    order,
-                );
-            }
-        }
+- `/gather/{query_id}`, and a gather's own `canonical_url` and route aliases,
+  render HTML. The renderer picks the first template that exists of
+  `gather/query--{query_id}.html`, `gather/query--{format}.html` and
+  `gather/query.html`, and falls back to plain HTML when the theme has none.
+  How rows are to be laid out and drawn, and the bugs in this path today, are
+  in [display.md](display.md).
+- `/api/v1/query/{query_id}/execute` returns JSON, `/api/v1/queries` lists the
+  gathers the caller may run, and `POST /api/v1/gather/query` runs an unsaved
+  definition for an administrator.
+- A declared `feed` serves RSS and Atom.
+- A tile, a route alias, the MCP tools and a plugin through the `query` host
+  interface run the same pipeline.
 
-        query.limit(display.pager.items_per_page);
-        if display.pager.offset > 0 {
-            query.offset(display.pager.offset);
-        }
+Gather definitions and distinct value lists are cached in memory per server
+and cleared across servers by the `Gather` cache generation. Result rows are
+not cached, because they depend on the viewer.
 
-        Ok(query.build(PostgresQueryBuilder))
-    }
-}
 
-### Gather Access
+## Gather Access
 
 A gather definition may carry `access.permission`. When it does, every path that
 serves the registered gather (its page and aliases, route aliases, feed, JSON API,
@@ -318,7 +181,64 @@ gather. A lightweight-record gather that declares no permission requires
 the rows of a gather the viewer may run. The plugin author's view is in
 [Gathers that require a permission](../plugin-development.md#gathers-that-require-a-permission).
 
-### Plugin Queries
+## What a Gather May Read
+
+A site gather's `base_table` is `item`, a registered lightweight record type
+(named by `record_type`), or one of the admin entity tables in
+`GATHER_ENTITY_TABLES` (`gather/types.rs`). Anything else is refused before a
+query runs, and a table on `GATHER_DENIED_TABLES` (accounts, credentials,
+tokens, permissions, secrets and the logs that record them) is refused
+whichever list names it.
+
+The kernel registers one record type of its own, `category_term`, over
+`category_tag`, so a gather can list the terms of one category. Its rows carry
+`id`, `title` (the term's name), `weight`, `slug`, `description` and `url`.
+The `url` is the page of the gather route that maps the term's category
+through `tag_category`, else `/api/v1/tag/{id}`; an alias whose source is that
+address replaces it. Such a gather must carry a top level `category` equals
+filter on the base table, bound to one value, on save and on every run,
+because every category's terms share the one table. On a blog host it lists
+that blog's terms only. A category owned by a plugin lists only for the
+viewers the category API shows it to.
+
+An admin entity table is read only by a viewer holding the permission its own
+admin screen takes. That permission is checked when the gather runs, so it
+applies to a gather's page, its includes and its tiles alike, and
+`authorize_gather` asks for it before then, so a page or API request without
+it is refused rather than failed. A declared `access.permission` is required
+as well, never instead of it:
+
+| `base_table` | Permission | Has stages |
+|---|---|---|
+| `comment` | `administer comments` | no |
+| `url_alias` | `administer site` | yes |
+| `category` | `administer categories` | no |
+| `redirect` | `administer redirects` | no |
+| `audit_log` | `view audit log` | no |
+
+An entity row has no item access of its own (a pending comment is not an
+unpublished item), so the permission is the whole grant: the rows are read
+like a plugin's own table, counted in SQL, with no item access pass and no
+row `url` or `author`. For the same reason an entity table may not join
+`item` or `item_translation`, whose rows that pass would have filtered. A
+table with no stages is read whole whatever `stage_aware` says; `url_alias`
+has stages and honours it (the shipped `core.url_aliases` sets it to `false`
+to list every stage's aliases). These listings are for the people who
+administer the table; a public "recent comments" list is not one of them.
+The comment moderation queue, for example:
+
+```json
+{
+  "base_table": "comment",
+  "filters": [
+    {"field": "status", "operator": "equals", "value": null,
+     "exposed": true, "exposed_label": "Status"}
+  ],
+  "sorts": [{"field": "created", "direction": "desc"}]
+}
+```
+
+## Plugin Queries
 
 A plugin runs a definition through the `query` host interface
 (`GatherService::execute_for_plugin`): the same pipeline, for the request's
@@ -331,7 +251,7 @@ under a 5 second statement timeout. A filter on the pseudo-field `url`
 read's stages and language, for any gather. The design and its reasons are
 [plugin-query-surface.md](plugin-query-surface.md).
 
-### Filter Groups and Aggregates
+## Filter Groups and Aggregates
 
 `filters` are ANDed. `filter_groups` add parenthesised groups, each ANDed with
 the rest, which join their own `filters` and nested `groups` with `and` (the
@@ -378,82 +298,297 @@ The admin gather builder has no control for either shape. It refuses to save
 a gather that carries one, rather than drop it; such a gather is changed where
 it is defined.
 
-### Stage-Aware Gather Queries
+## Filtering on related tables
 
-When executing a Gather query in a stage context, the query must:
-1. Include items from both the Live stage and the active stage
-2. Exclude items marked as deleted in the active stage
-3. Use stage revision overrides for modified items
+A gather can ask "items whose author I follow", "items I bookmarked", "items in
+a group I belong to" and "sort by a related count" as config. Each compiles to
+one SQL statement over indexed columns, with the current user as a value.
 
-The Gather engine achieves this by wrapping the base item query with stage filters. Rather than modifying every query, the `GatherQueryBuilder` accepts an optional `stage_id` and applies the stage CTE as a prefix:
+A relationship has a `mode`:
 
-```rust
-impl GatherQueryBuilder {
-    /// Wraps a Gather query with stage-awareness.
-    /// When stage_id is Some, the query uses stage revision
-    /// overrides and excludes stage deletions.
-    pub fn with_stage(
-        query_sql: &str,
-        stage_id: Option<&str>,
-    ) -> String {
-        match stage_id {
-            None => query_sql.to_string(),
-            Some(st) => format!(
-                "WITH stage_items AS (
-                    SELECT i.id, i.type, i.author_id, i.status, i.promote, i.sticky,
-                           COALESCE(r.title, i.title) as title,
-                           COALESCE(r.fields, i.fields) as fields,
-                           COALESCE(r.created, i.created) as created,
-                           i.changed, i.search_vector
-                    FROM item i
-                    LEFT JOIN stage_association sa
-                        ON sa.stage_id = '{st}' AND sa.item_id = i.id
-                    LEFT JOIN item_revision r ON r.id = sa.target_revision_id
-                    WHERE (i.stage_id = 'live' OR i.stage_id = '{st}')
-                      AND NOT EXISTS (
-                          SELECT 1 FROM stage_deletion sd
-                          WHERE sd.stage_id = '{st}'
-                            AND sd.entity_type = 'item'
-                            AND sd.entity_id = i.id
-                      )
-                )
-                {query_sql}",
-                query_sql = query_sql.replace("FROM item", "FROM stage_items AS item")
-            ),
-        }
-    }
+- `join` (the default) is a SQL join on `base.local_field =
+  alias.foreign_field`. A to-many join multiplies rows, so use it for to-one
+  tables.
+- `exists` never joins. It compiles to `EXISTS (SELECT 1 FROM <table> AS
+  <alias> WHERE <on> AND <conditions>)`, so counts and paging stay exact.
+
+Other relationship keys, all optional:
+
+| Key | Meaning |
+| --- | --- |
+| `conditions` | Filters on the relationship's own table, with the usual operators and values, including `current_user`, `url_arg`, `current_item` and `current_time`. In the `ON` clause for `join`, in the subquery `WHERE` for `exists`. |
+| `local_table` | The alias `local_field` belongs to (default the base table). An `exists` alias here nests this relationship inside that subquery. |
+
+An `exists` relationship is used from `filters` or a `filter_groups` entry as
+`{"field": "<alias>", "operator": "exists"}` or `"not_exists"` (no `value`).
+One that no filter names is ANDed at the top level. Limits: 3 `join`
+relationships, 8 `exists` relationships, nesting depth 3.
+
+A filter or a sort can read a `join` alias with `table_alias`, the same name
+and meaning as on a select field. An `exists` alias is only a predicate and is
+refused there. A sort on related tables ends with a tie breaker on the base
+table's `id`, in the direction of the last sort, so paging is stable.
+
+The anonymous viewer is the nil uuid: `current_user` resolves to it and keeps
+constraining, so a feed scoped to the viewer is empty for them, never all rows.
+
+The SQL below is what the builder prints (`gather_relationship_sql_test.rs`
+asserts it, and the rows). The `test_` tables in the examples are that test's
+fixtures, standing in for a site's own tables.
+
+**Follow feed**, items whose author the current user follows, newest first:
+
+```json
+{
+  "base_table": "item",
+  "stage_aware": false,
+  "filters": [{"field": "status", "operator": "equals", "value": 1}],
+  "relationships": [{
+    "name": "f", "target_table": "test_follow", "mode": "exists",
+    "local_field": "author_id", "foreign_field": "followed_id",
+    "conditions": [{"field": "follower_id", "operator": "equals", "value": "current_user"}]
+  }],
+  "sorts": [{"field": "created", "direction": "desc"}]
 }
 ```
 
-This approach keeps the core query builder stage-agnostic. The stage CTE is applied as a transparent layer that replaces the `item` table with a stage-aware view. All filters, sorts, and field references work identically.
-
-**Performance note:** The CTE adds overhead per query. For the Live stage (the common case), no CTE is needed — the query runs directly against the `item` table with `WHERE stage_id = 'live'`. The CTE only activates when a user is previewing a non-live stage.
-
-fn is_base_column(name: &str) -> bool {
-    matches!(
-        name,
-        "id" | "current_revision_id" | "type" | "title" | "author_id"
-        | "status" | "created" | "changed"
-        | "promote" | "sticky"
-    )
-}
-```
-
-### JSONB Query Performance and Expression Indexes
-
-GIN indexes on JSONB work well for containment queries (`@>` operator) but not for arbitrary path queries with comparison operators. For `field_price > 100`, the GIN index won't help.
-
-For high-traffic Gather with complex field filters, admins can define "Expression Indexes" in the item type configuration. The Kernel manages the creation of these physical Postgres indexes:
+The `EXISTS` form below is the general statement, which the builder emits for a
+deep page or a definition the keyed read (next example) does not cover. A
+shallow page of this very definition is the keyed read.
 
 ```sql
-CREATE INDEX idx_node_price ON item (
-    (fields->'field_price'->>'value')::integer
-);
+SELECT "item".* FROM "item" WHERE "item"."status" = '1'
+  AND EXISTS(SELECT 1 FROM "test_follow" AS "f"
+             WHERE "f"."followed_id" = "item"."author_id"
+               AND "f"."follower_id" = '<viewer uuid>')
+ORDER BY "item"."created" DESC, "item"."id" DESC LIMIT 21 OFFSET 0
 ```
 
-This is a real limitation of the JSONB approach. EAV tables were slow for JOINs but fast for indexed lookups. JSONB is the opposite tradeoff. For most sites (low tens of thousands of items), JSONB is fine. For millions of items with complex field filters, you'll need expression indexes.
+**Followed author or bookmarked item, excluding one author.** Three `exists`
+relationships (`f` follows, `bm` bookmarks, `nb` matches the author to
+exclude), an OR group for the first two and a `not_exists` for the third:
 
-**Materialized cache:** For expensive Gather, cache results in Redis and invalidate on item save using cache tags (see Section 14).
+```json
+{
+  "base_table": "item",
+  "stage_aware": false,
+  "relationships": [
+    {"name": "f", "target_table": "test_follow", "mode": "exists",
+     "local_field": "author_id", "foreign_field": "followed_id",
+     "conditions": [{"field": "follower_id", "operator": "equals", "value": "current_user"}]},
+    {"name": "bm", "target_table": "test_bookmark", "mode": "exists",
+     "local_field": "id", "foreign_field": "item_id"},
+    {"name": "nb", "target_table": "test_follow", "mode": "exists",
+     "local_field": "author_id", "foreign_field": "followed_id",
+     "conditions": [{"field": "followed_id", "operator": "equals", "value": "<excluded author uuid>"}]}
+  ],
+  "filter_groups": [{"conjunction": "or", "filters": [
+    {"field": "f", "operator": "exists"},
+    {"field": "bm", "operator": "exists"}
+  ]}],
+  "filters": [{"field": "nb", "operator": "not_exists"}],
+  "sorts": [{"field": "created", "direction": "desc"}]
+}
+```
 
----
+```sql
+SELECT "item".* FROM "item"
+WHERE (NOT EXISTS(SELECT 1 FROM "test_follow" AS "nb"
+                  WHERE "nb"."followed_id" = "item"."author_id"
+                    AND "nb"."followed_id" = '<excluded author uuid>'))
+  AND (EXISTS(SELECT 1 FROM "test_follow" AS "f"
+              WHERE "f"."followed_id" = "item"."author_id"
+                AND "f"."follower_id" = '<viewer uuid>')
+       OR EXISTS(SELECT 1 FROM "test_bookmark" AS "bm"
+                 WHERE "bm"."item_id" = "item"."id"
+                   AND "bm"."user_id" = '<viewer uuid>'))
+ORDER BY "item"."created" DESC, "item"."id" DESC LIMIT 21 OFFSET 0
+```
 
+**Items in a group the current user belongs to**, chained with `local_table`:
+
+```json
+{
+  "base_table": "item",
+  "stage_aware": false,
+  "relationships": [
+    {"name": "gc", "target_table": "test_group_content", "mode": "exists",
+     "local_field": "id", "foreign_field": "item_id"},
+    {"name": "gm", "target_table": "test_group_member", "mode": "exists",
+     "local_table": "gc", "local_field": "group_id", "foreign_field": "group_id",
+     "conditions": [{"field": "user_id", "operator": "equals", "value": "current_user"}]}
+  ],
+  "sorts": [{"field": "created", "direction": "desc"}]
+}
+```
+
+```sql
+SELECT "item".* FROM "item" WHERE EXISTS(SELECT 1 FROM "test_group_content" AS "gc"
+                 WHERE "gc"."item_id" = "item"."id"
+                   AND EXISTS(SELECT 1 FROM "test_group_member" AS "gm"
+                              WHERE "gm"."group_id" = "gc"."group_id"
+                                AND "gm"."user_id" = '<viewer uuid>'))
+ORDER BY "item"."created" DESC, "item"."id" DESC LIMIT 21 OFFSET 0
+```
+
+**Sort by a related count**, through a `join` and `table_alias`:
+
+```json
+{
+  "relationships": [{"name": "cnt", "target_table": "test_count",
+                     "local_field": "id", "foreign_field": "item_id"}],
+  "sorts": [{"field": "n", "table_alias": "cnt", "direction": "desc"}]
+}
+```
+
+```sql
+SELECT "item".* FROM "item"
+INNER JOIN "test_count" AS "cnt" ON "item"."id" = "cnt"."item_id"
+ORDER BY "cnt"."n" DESC, "item"."id" DESC LIMIT 21 OFFSET 0
+```
+
+The count query is `SELECT COUNT(*) FROM "item" INNER JOIN ...` with the same
+join, which is one row per item because `test_count` is unique on `item_id`.
+
+**A page of the follow feed is read through its keys.** With `EXISTS` and
+`ORDER BY created DESC LIMIT 20`, PostgreSQL walks the created index backwards
+testing each row: fast when the followed authors post often, a scan of most of
+the table when they rarely do, and its statistics cannot tell which. So when
+the relationship's keys are one owner's (the registered table has a unique key
+whose other columns the conditions pin to a value, here `(follower_id,
+followed_id)` with `follower_id` pinned), every other relationship is an
+`exists`, the sorts are plain base columns, and the window is at most 1,000 rows
+deep, the builder reads the page from one index probe per key instead:
+
+```sql
+SELECT "item".* FROM "item" WHERE "item"."status" = '1'
+  AND "item"."id" IN (
+    SELECT "x"."id"
+    FROM (SELECT "f"."followed_id" AS "key" FROM "test_follow" AS "f"
+          WHERE "f"."follower_id" = '<viewer uuid>') AS "gather_keys"
+    INNER JOIN LATERAL (
+      SELECT "item"."created", "item"."id" FROM "item"
+      WHERE "item"."status" = '1' AND "item"."author_id" = "gather_keys"."key"
+      ORDER BY "item"."created" DESC, "item"."id" DESC LIMIT 21) AS "x" ON TRUE
+    ORDER BY "x"."created" DESC, "x"."id" DESC LIMIT 21 OFFSET 0)
+ORDER BY "item"."created" DESC, "item"."id" DESC LIMIT 21
+```
+
+The probe's `LIMIT` is `offset + limit`. The rows are the same rows in the same
+order; the work is bounded by the number of keys, whichever authors post. The
+shape knows nothing about follows: any `exists` whose keys the registry says are
+one owner's gets it. A deeper page, a count, an `exists` named by a filter
+(`or` groups, `not_exists`) stay `EXISTS`. Measured at 1,000,000 items, 100,000
+users and 500 follows each: [Relationship gathers at
+scale](../benchmarks/gather-relationships.md). A relationship gather that sorts
+and filters on `item.author_id` is served by the migration's
+`idx_item_author_published_created`; a plugin's own base table needs the matching index.
+
+**Page two and the count** of the follow feed: page two is the same keyed page
+(`LIMIT 40` per key, `LIMIT 20 OFFSET 20`), and the count is:
+
+```sql
+SELECT COUNT(*) FROM "item" WHERE "item"."status" = '1'
+  AND EXISTS(SELECT 1 FROM "test_follow" AS "f"
+             WHERE "f"."followed_id" = "item"."author_id"
+               AND "f"."follower_id" = '<viewer uuid>')
+```
+
+**Private rows.** A relationship to a table with `OwnerIsViewer` always gets
+the viewer's own rows, even when a condition names someone else. This `exists`
+on `test_bookmark` with `{"field": "user_id", "operator": "equals", "value":
+"<other user uuid>"}` compiles to both predicates, so it matches nothing:
+
+```sql
+SELECT "item".* FROM "item"
+WHERE EXISTS(SELECT 1 FROM "test_bookmark" AS "bm"
+             WHERE "bm"."item_id" = "item"."id"
+               AND "bm"."user_id" = '<viewer uuid>'
+               AND "bm"."user_id" = '<other user uuid>')
+LIMIT 21 OFFSET 0
+```
+
+For the anonymous viewer, `<viewer uuid>` is the nil uuid
+`00000000-0000-0000-0000-000000000000`, which owns no rows: a left join to
+`test_bookmark` gets `ON "item"."id" = "bm"."item_id" AND "bm"."user_id" =
+'00000000-0000-0000-0000-000000000000'`, and the follow feed returns no rows.
+A condition with no usable value (a list, an absent URL argument) compiles to
+`FALSE` rather than disappearing. A right join to a scoped table is refused,
+since a right join keeps rows the scope removes from `ON`.
+
+### Registering a joinable table
+
+A gather may only reach tables in the joinable registry
+(`trovato_kernel::gather::joinable`). The seven tables joinable before it
+existed (`item`, `item_translation`, `category`, `category_tag`,
+`category_tag_hierarchy`, `url_alias`, `file_managed`) are registered open. Kernel code registers another from Rust, as below. The kernel itself
+registers no table beyond those seven, and a Wasm plugin cannot register one:
+a plugin reaches its own tables through the plugin table allowlist.
+
+```rust
+register_joinable_table(JoinableTable {
+    table: "test_bookmark".into(),
+    // Columns a gather may read; None is every column.
+    columns: Some(vec!["user_id".into(), "item_id".into()]),
+    // Column sets that are unique. A `join` must bind one fully (the
+    // foreign_field plus equality conditions) or the definition is refused.
+    unique_keys: vec![],
+    // Compiled into every ON clause or subquery that reads the table.
+    row_scope: Some(RowScope::OwnerIsViewer { column: "user_id".into() }),
+})?;
+```
+
+`RowScope` is `OwnerIsViewer { column }` (the column equals the viewer id; the
+anonymous viewer matches nothing), `ColumnIsTrue { column }`, and
+`Any(Vec<RowScope>)` (an OR). A scope is ANDed with the relationship's own
+`conditions`, so a condition that names another user's rows finds none.
+`GATHER_DENIED_TABLES` always wins: a denied table such as `users` cannot be
+registered, and one registered by mistake is never found. A plugin's own
+tables keep working through the plugin table allowlist, outside the registry.
+
+Validation (`validate_definition_with`) checks every new key and names the
+offending relationship: identifiers, known aliases, mode rules, the column
+allowlist, unique keys, and the limits above.
+
+
+## Stage-aware reads
+
+An item gather reads the stages it is given: Live alone for a visitor, and
+Live plus the chosen stage for a holder of `use stages`. The builder adds
+`stage_id IN (...)` over those stages, which keeps one query shape for both
+cases. When a stage other than Live is read, it also left joins that stage's
+pending revisions (`stage_item_revision` joined to `item_revision`) and shows
+the pending title and fields in place of Live's. Filters and sorts keep
+reading the Live columns, so a gather in a stage finds the same rows as on
+Live and shows the stage's version of each. A read of Live adds no join and
+no condition. A table with no `stage_id` column is read whole, whatever
+`stage_aware` says. The account of stage reads is in
+[the content model](Design-Content-Model.md#reading-a-stage) and
+[stage-workflow.md](stage-workflow.md#8-reading-a-stage-b69-part-3).
+
+## Indexes for field queries
+
+Items keep their fields in one JSONB column. A GIN index on the whole column
+serves containment, but not a comparison, a sort or a text match on one key.
+So a gather that filters or sorts on a field of a large content type needs an
+index for that field, and the kernel builds it:
+
+- A field is marked by its "Filterable and sortable" setting, or
+  automatically while a registered gather filters or sorts on it.
+- The kernel keeps the marked fields' values in `item.filter_values`, a small
+  JSONB copy refreshed by a trigger on every write of `type` or `fields`, and
+  builds a B-tree on each field's reader, ordered with `created`, for items of
+  that type. A list field such as a category reference is indexed by its
+  elements with a GIN index.
+- Marking a field queues an `item_field_index` job that fills the copy for
+  existing items in short statements, builds the index with `CREATE INDEX
+  CONCURRENTLY`, and shows its progress on the content type's fields page.
+- Gather reads each field through one function, `field_sql::read`: from the
+  copy once the field's index is ready, from `fields` before that and for any
+  field not marked. Both give the same answer.
+
+The cost of the approach is that a field with no index still works but reads
+every item of the type. For most sites that is fine. For a site with
+hundreds of thousands of items of one type, mark the fields that listings
+filter or sort on. The reasoning and the measurements are in
+[field-indexes.md](field-indexes.md).

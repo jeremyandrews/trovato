@@ -22,6 +22,18 @@ pub async fn resolve_token(state: &AppState, raw_token: &str) -> Result<User> {
         .ok_or_else(|| anyhow::anyhow!("invalid or expired API token"))
 }
 
+/// Resolve a raw API token to the account and the token's row id.
+///
+/// The id goes to the audit record; it is never the token.
+pub async fn resolve_holder(
+    state: &AppState,
+    raw_token: &str,
+) -> Result<trovato_kernel::services::api_token::TokenHolder> {
+    trovato_kernel::services::api_token::resolve(state, raw_token)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("invalid or expired API token"))
+}
+
 /// Build a [`UserContext`] from a [`User`] by loading their permissions.
 ///
 /// The returned context includes all role-based permissions from the database,

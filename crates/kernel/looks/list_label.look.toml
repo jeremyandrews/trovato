@@ -1,0 +1,4 @@
+# The `list_label` look (docs/design/display.md, section 2).
+label = "Label"
+accepts = ["list"]
+draw = "kernel"

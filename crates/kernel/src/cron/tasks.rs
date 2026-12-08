@@ -4,9 +4,8 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use sqlx::PgPool;
-use tracing::{debug, info};
+use tracing::debug;
 
-use super::queue::RedisQueue;
 use crate::file::FileService;
 use crate::services;
 
@@ -18,8 +17,8 @@ const ACCESSIBILITY_BACKFILL_BATCH: i64 = 500;
 
 /// Collection of cron tasks.
 pub struct CronTasks {
+    pub(crate) archive_worker: Option<services::data_export::ArchiveWorker>,
     pool: PgPool,
-    queue: Arc<RedisQueue>,
     files: Option<Arc<FileService>>,
     content_lock: Option<Arc<services::content_lock::ContentLockService>>,
     audit: Option<Arc<services::audit::AuditService>>,
@@ -67,10 +66,9 @@ impl std::fmt::Debug for UpdateCheckConfig {
 
 impl CronTasks {
     /// Create a new cron tasks instance.
-    pub fn new(pool: PgPool, queue: Arc<RedisQueue>) -> Self {
+    pub fn new(pool: PgPool) -> Self {
         Self {
             pool,
-            queue,
             files: None,
             content_lock: None,
             audit: None,
@@ -81,18 +79,14 @@ impl CronTasks {
                 crate::system_log::DEFAULT_MAX_ROWS,
             ),
             update_check: None,
+            archive_worker: None,
         }
     }
 
     /// Create a new cron tasks instance with file service.
-    pub fn with_file_service(
-        pool: PgPool,
-        queue: Arc<RedisQueue>,
-        files: Arc<FileService>,
-    ) -> Self {
+    pub fn with_file_service(pool: PgPool, files: Arc<FileService>) -> Self {
         Self {
             pool,
-            queue,
             files: Some(files),
             content_lock: None,
             audit: None,
@@ -103,12 +97,8 @@ impl CronTasks {
                 crate::system_log::DEFAULT_MAX_ROWS,
             ),
             update_check: None,
+            archive_worker: None,
         }
-    }
-
-    /// Replace the Redis queue `process_queues` pops from.
-    pub fn set_queue(&mut self, queue: Arc<RedisQueue>) {
-        self.queue = queue;
     }
 
     /// Set optional plugin services for cron.
@@ -211,6 +201,18 @@ impl CronTasks {
             .context("failed to prune the system log")
     }
 
+    /// Prune the tool invocation record to its retention (site config,
+    /// default 90 days).
+    pub async fn cleanup_tool_invocations(&self) -> Result<u64> {
+        crate::tools::audit::prune(&self.pool).await
+    }
+
+    /// Expire the open tool proposals past their time (site config
+    /// `tools.proposal_expiry_days`, default 7 days).
+    pub async fn expire_tool_proposals(&self) -> Result<u64> {
+        crate::tools::proposals::expire(&self.pool).await
+    }
+
     /// Cleanup temporary files older than 6 hours.
     ///
     /// Temporary files (status=0) are uploaded but not yet attached
@@ -219,6 +221,7 @@ impl CronTasks {
     pub async fn cleanup_temp_files(&self) -> Result<u64> {
         // Use FileService if available (deletes both storage and DB)
         if let Some(files) = &self.files {
+            files.erase_pending_files().await?;
             return files.cleanup_temp_files(TEMP_FILE_MAX_AGE_SECS).await;
         }
 
@@ -301,59 +304,6 @@ impl CronTasks {
         Ok(result.rows_affected())
     }
 
-    /// Process items from background queues.
-    ///
-    /// Currently processes:
-    /// - email:send - Send queued emails
-    /// - search:reindex - Reindex items for search
-    ///
-    /// `LPOP` takes an item off its list for good, so an item popped and then
-    /// handled inline was lost whenever this future was dropped between the
-    /// two, which is exactly what the cron run's task timeout does to a task
-    /// stuck on a slow database. Each popped item is therefore handled on a
-    /// task of its own: dropping this future stops further pops, and the item
-    /// already taken finishes on its own task. What remains is the pop's own
-    /// round trip: dropped while an `LPOP` reply is in flight, that one item is
-    /// gone, as it always was. Closing that would take a processing list
-    /// (`LMOVE`), which these two legacy queues do not justify.
-    pub async fn process_queues(&self) -> Result<u64> {
-        use super::Queue;
-
-        let mut total_processed = 0u64;
-
-        // Process email queue (up to 50 items per run)
-        for _ in 0..50 {
-            match self.queue.pop("email:send", 0).await? {
-                Some(item) => {
-                    let email = self.email.clone();
-                    let handled = tokio::spawn(Self::process_email_item(email, item)).await;
-                    if let Err(e) = handled.map_err(anyhow::Error::from).and_then(|r| r) {
-                        info!(error = %e, "failed to process email queue item");
-                    }
-                    total_processed += 1;
-                }
-                None => break,
-            }
-        }
-
-        // Process search reindex queue (up to 100 items per run)
-        for _ in 0..100 {
-            match self.queue.pop("search:reindex", 0).await? {
-                Some(item) => {
-                    let pool = self.pool.clone();
-                    let handled = tokio::spawn(Self::process_reindex_item(pool, item)).await;
-                    if let Err(e) = handled.map_err(anyhow::Error::from).and_then(|r| r) {
-                        info!(error = %e, "failed to process reindex queue item");
-                    }
-                    total_processed += 1;
-                }
-                None => break,
-            }
-        }
-
-        Ok(total_processed)
-    }
-
     /// Cleanup expired content locks.
     pub async fn cleanup_expired_locks(&self) -> Result<u64> {
         if let Some(ref service) = self.content_lock {
@@ -396,43 +346,6 @@ impl CronTasks {
         crate::audit::SecurityAudit::new(self.pool.clone())
             .prune(self.security_audit_retention_days)
             .await
-    }
-
-    /// Process a single email queue item.
-    ///
-    /// Expects JSON with `to`, `subject`, and `body` fields.
-    /// Drops the email with a debug log if no email service is configured.
-    async fn process_email_item(
-        email: Option<Arc<services::email::EmailService>>,
-        item: String,
-    ) -> Result<()> {
-        let email_data: serde_json::Value =
-            serde_json::from_str(&item).context("failed to parse email item")?;
-
-        let to = email_data
-            .get("to")
-            .and_then(|v| v.as_str())
-            .context("email item missing 'to' field")?;
-        let subject = email_data
-            .get("subject")
-            .and_then(|v| v.as_str())
-            .context("email item missing 'subject' field")?;
-        let body = email_data
-            .get("body")
-            .and_then(|v| v.as_str())
-            .context("email item missing 'body' field")?;
-
-        let Some(ref email_service) = email else {
-            debug!(to = %to, subject = %subject, "email service not configured, dropping queued email");
-            return Ok(());
-        };
-
-        // Moved into the durable outbox (BG18), which sends it with retries.
-        let message =
-            crate::services::email::NewMail::notification("legacy_queue", to, subject, body);
-        email_service.queue_now(message).await?;
-        info!(subject = %subject, "moved a legacy queued email into the outbox");
-        Ok(())
     }
 
     /// Mail retention (BG18): clear the bodies of old finished messages and
@@ -479,30 +392,6 @@ impl CronTasks {
             .context("accessibility backfill: store a scan")?;
         }
         Ok(scanned)
-    }
-
-    /// Process a single reindex queue item.
-    async fn process_reindex_item(pool: PgPool, item: String) -> Result<()> {
-        // Item is just the UUID of the item to reindex
-        let item_id: uuid::Uuid = item.parse().context("invalid item ID")?;
-
-        // Touch the item to trigger search_vector update
-        sqlx::query(
-            r#"
-            UPDATE item
-            SET changed = $2
-            WHERE id = $1
-            "#,
-        )
-        .bind(item_id)
-        .bind(chrono::Utc::now().timestamp())
-        .execute(&pool)
-        .await
-        .context("failed to reindex item")?;
-        crate::cache::generation::bump(crate::cache::generation::CacheKind::Items);
-
-        debug!(item_id = %item_id, "reindexed item");
-        Ok(())
     }
 }
 

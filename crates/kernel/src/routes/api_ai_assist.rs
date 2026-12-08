@@ -28,7 +28,9 @@ const WRITING_ASSISTANT_PROMPT: &str = "You are a writing assistant. Respond wit
 const ASSIST_MAX_TOKENS: u32 = 1000;
 
 /// What the usage log records the writing assistant's calls as.
-const ASSIST_USAGE_SOURCE: &str = "trovato_ai";
+const ASSIST_USAGE_SOURCE: &str = crate::services::ai_provider::KernelAiSource::WritingAssist
+    .entry()
+    .0;
 
 /// Request body for AI assist.
 #[derive(Debug, Deserialize)]
@@ -124,6 +126,12 @@ async fn ai_assist_handler(
 
     // Resolve AI provider
     let ai_providers = state.ai_providers();
+    if let Err(e) = ai_providers
+        .ai_allowed(crate::services::ai_switch::AiFeature::Generation)
+        .await
+    {
+        return e.into_response();
+    }
 
     let resolved = match ai_providers
         .resolve_provider(AiOperationType::Chat, None)
@@ -148,6 +156,9 @@ async fn ai_assist_handler(
     let completion = match ai_providers.chat_once(&resolved, &caller, &request).await {
         Ok(completion) => completion,
         // The send path holds the call to the person's token budget.
+        Err(AiCallError::Disabled(e)) => {
+            return e.into_response();
+        }
         Err(AiCallError::BudgetExceeded) => {
             return (AppError::RateLimited {
                 retry_after_secs: 3600,

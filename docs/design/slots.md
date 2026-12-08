@@ -1,0 +1,258 @@
+# Provider slots
+
+A slot is a named place where the kernel lets plugins stand in for one of its
+backends. The kernel names the slot, fixes its contract and its mode; the
+built in backend is a provider behind that same contract; a plugin offers to
+fill the slot in its manifest; and only the operator chooses which providers
+take part, and in what order. This page is the runway for every slot after the
+first. The first is `mail.transport`.
+
+## Three ways a plugin takes part
+
+| Way | Who receives it | Example | Who decides the outcome |
+|---|---|---|---|
+| Notification tap | every enabled plugin that implements it | `tap_item_insert`, `tap_cache_purge` | nobody; the answers are ignored |
+| Vote tap | every enabled plugin may answer; the kernel folds the answers | `tap_item_access`, `tap_field_access`, `tap_account_recovery` | the kernel's fold; built in providers ride the same contract |
+| Slot | only the providers the operator names | `tap_slot_mail_transport` | the slot's mode and its own rule |
+
+A notification tap tells plugins something happened. A vote tap asks every
+plugin a question about a decision the kernel owns. A slot replaces a backend:
+exactly the providers the operator listed are called, and a plugin that merely
+offers a slot is loaded as usual but its slot tap is never called. The kernel
+logs such an unchosen provider once at startup.
+
+## The pieces
+
+- **The registry**, `crates/kernel/src/slots/mod.rs`: a fixed, compiled in list
+  of `SlotDef`: the id (dotted lowercase, `mail.transport`), the tap that fills
+  it, the built in provider's name, the mode, the failure rule, and the host
+  interfaces a provider must not declare. There is no dynamic registration. A new
+  slot is a kernel change, by design.
+- **The setting**, one environment variable per slot, `SLOT_` plus the id in
+  capitals with dots as underscores (`SLOT_MAIL_TRANSPORT`). A value is
+  `builtin`, `plugin:<machine name>`, or for a `chain` or `all` slot a comma
+  separated list of those, each provider at most once. It is environment, not
+  admin configuration: no plugin, admin form or config import can change it.
+- **The pace**, in the plugin manifest: `[slots.min_interval_ms]` maps a slot id to the
+  least milliseconds between two calls to this provider. Only a slot whose vendor
+  limits callers needs it; the slot's own service enforces it (`geo.geocode` does).
+- **The offer**, in the plugin manifest: `[slots] provides = ["mail.transport"]`.
+  The plugin must implement the slot's tap, and must not declare a host
+  interface the slot forbids. Both are checked when the manifest loads.
+- **The check at startup**, after plugins load: every non built in provider named
+  must be installed, enabled, offer the slot and implement its tap, or the server
+  refuses to start, naming the slot, the plugin and the reason.
+- **The guard**: disabling a plugin that fills a chosen slot is refused in the
+  admin and in `trovato plugin disable`, naming the slot and the setting to
+  change first.
+- **The tap name rule**: a slot's tap is `tap_slot_` plus the slot id with dots
+  as underscores (`tap-slot-` plus the id with dots as dashes in the WIT):
+  `mail.transport` is `tap_slot_mail_transport`. A slot that routes to another
+  chain, like `mail.transport.bulk`, shares the tap and the contract.
+
+## The three modes
+
+Each mode is a few lines in `slots/mod.rs`. What differs between slots is the
+failure rule, which the slot's own code writes.
+
+**`one`**: exactly one provider; a list is refused. Fits a thing with one answer
+and no sensible second opinion: a human check on a form, a translation engine.
+
+**`chain`**: providers are tried in order. `slots::run_chain` runs an attempt
+closure per provider and the closure says, for each result, whether the work is
+`Done`, whether the provider `FallOver`s to the next, or whether the chain must
+`Stop`. Fits a service where a second provider is a fallback: mail, geocoding,
+messaging.
+
+The rule that makes a chain safe is mail's. Mail falls over to the next
+provider only when the current one is **certain it did not accept the message**:
+a plugin's `temporary` answer (the contract defines `temporary` as "not
+accepted"), an open circuit breaker, or for SMTP a failure before the message was
+taken (connect, TLS, authentication, a 4xx reply). Anything ambiguous (a trap, a
+timeout, unreadable output, an I/O error once the data started) ends the attempt
+as a temporary failure *without* falling over, and the queue's backoff retries it
+later from the top of the chain. So one attempt never reaches two providers. Delivery
+is at least once, not exactly once: if a provider took the message and its answer
+was lost, the retry can deliver it again (a provider may use the `Message-ID` to
+deduplicate). A permanent failure
+stops the chain. A slot whose work is not idempotent must write its rule this
+carefully; a slot whose work is idempotent (a geocode lookup) can fall over on
+any failure.
+
+**`all`**: every listed provider is asked and the slot's own fold combines the
+answers; `slots::ask_all` collects them. Fits a decision where any one provider's
+objection counts: a malware scan where any "infected" refuses, a comment verdict
+that combines scores. The registry defines the mode and unit tests it with a stand
+in slot; the first real slot to use it is `comment.verdict`.
+
+## Routing is separate slots sharing one contract
+
+Mail wants bulk mail on its own provider. The kernel does not grow a routing
+language: `mail.transport.bulk` is a second slot, `chain` like the first, with the
+same tap and the same contract. `SLOT_MAIL_TRANSPORT_BULK` defaults to whatever
+`SLOT_MAIL_TRANSPORT` resolves to. A message with an unsubscribe address goes
+through the bulk chain and every other message through the main chain. A plugin
+that offers `mail.transport` fills the bulk slot too.
+
+## When something becomes a slot
+
+All of these should hold:
+
+1. It reaches an outside vendor, so there is a real reason to swap the backend.
+2. It runs per operation (a mail, a form, an upload), not per field or per row.
+   Every call is a WebAssembly call with time and memory budgets and a cap on tap
+   input and output (8 MiB, `trovato_sdk::abi::PLUGIN_IO_MAX_BYTES`).
+3. It is off the security decision path.
+4. Its contract can stay stable: a JSON request with a `v` field, a small answer.
+5. Its failure can be contained: a failed provider is a retried or refused
+   operation, never lost data and never a crashed worker.
+
+## The never list
+
+These stay native backends chosen by configuration, never slots: sessions;
+permissions and access decisions; passwords; CSRF; the cache; routing; rendering;
+the database; file storage and vector storage. A plugin that could wrap any of
+them would put untrusted code on the security path or on every request.
+
+## Adding a slot
+
+1. Add a `SlotDef` to `SLOTS` in `slots/mod.rs`: `id`, `tap`, `builtin`, `mode`,
+   `forbidden_interfaces`, `failure_rule` (a path to the code that decides) and `default_from` (the slot whose choice this one
+   follows when its own setting is unset). The setting is read for every slot in
+   `SLOTS` by `SlotChoices::from_settings`, the startup check (`check_providers`,
+   called from `AppState::new`) and the guard against disabling a provider
+   (`SlotChoices::disable_refusal`, used by the admin and the CLI) are generic
+   over `SLOTS`, and the parser refuses a list for a `one` slot. Add parse tests
+   for the new mode in `slots/mod.rs`, using a stand in `SlotDef` as they do.
+2. Add the tap to the WIT (`crates/wit/kernel.wit`, additive), to `KNOWN_TAPS` in
+   `plugin/info_parser.rs`, and the request and response types to
+   `crates/plugin-sdk/src/types.rs`, with a `v` field on the request. Then run
+   `UPDATE_AGENT_GUIDE=1 cargo test -p trovato-kernel --test agent_guide_test` to
+   refresh the generated list in `AGENTS.md`.
+3. Put the built in provider behind the same contract, so the kernel code that
+   uses the slot sees one interface for the built in and plugin providers. For a
+   plugin provider, dispatch the tap to exactly the plugin named, with
+   `TapDispatcher::dispatch_to_plugin_outcome`, never `dispatch` (which calls every
+   implementer). `services/mail_slot.rs` is the model, and `build_transport` is
+   where `state.rs` turns the operator's choice into the providers.
+   A slot whose work is idempotent and worth caching is a service of its own with the
+   chain inside it: `services/geo.rs` is the model for that kind.
+4. Write the shared contract test suite once and run it against the built in
+   provider and against the example plugin (`crates/kernel/tests/mail_slot_test.rs`,
+   `contract_suite`, is the model). `slots_test.rs` is the model for the startup
+   refusal and the disable guard.
+5. Write the failure rule: which failures fall over, which stop, which retry, with
+   `slots::run_chain` (or `ask_all` for an `all` slot) as the helper. State it in
+   the WIT comment and the SDK docs, and test each branch. A vendor that limits callers
+   gets a `[slots.min_interval_ms]` entry in the provider manifest, which the slot's own
+   service enforces (`services/geo.rs`).
+6. Name the host interfaces a provider must not declare.
+7. Document the setting in `.env.example`, `INSTALL.md` and the deployment page.
+8. Ship one example plugin and a page for it, and add it to
+   `scripts/ci-build-plugins.sh`.
+
+## The mail slot, as the worked example
+
+`mail.transport` and `mail.transport.bulk`, both `chain`. The built in provider is
+SMTP; `PluginMailTransport` adapts one plugin's tap to the same `MailTransport`
+trait, with its own circuit breaker; `ChainMailTransport` holds the ordered
+providers; `RoutedMailTransport` picks the main or bulk chain. The mail worker is
+unchanged: it hands an `OutgoingMail` to a `MailTransport` and records, on the
+`mail_outbox` row, which provider accepted it (`sent_via`). A plugin provider must
+not declare the `mail` host interface, since a transport that could also send mail
+through the kernel would send through itself. The plugin that ships with it is
+`trovato_mail_postmark`.
+
+## The geocode slot
+
+`geo.geocode`, `chain`, setting `SLOT_GEO_GEOCODE` (default `builtin`), tap
+`tap_slot_geo_geocode`. A provider must not declare the `db` or `mail` host
+interface: it is handed an address and answers a point. Every lookup goes through
+one `GeoService` (`services/geo.rs`), whether it comes from kernel code or from a
+plugin through the `geo` host interface (`geocode(request-json) -> string`, deny
+unless declared). The built in provider answers "not available": with only it
+chosen, a valid lookup is `unavailable`, nothing is cached and nothing leaves the site.
+
+**The contract.** The request is `{"v": 1, "address", "country"?, "language"?}`:
+the address as one string of at most 512 characters, an optional two letter
+country code to bias the answer, and the site language for the label. The answer
+is discriminated by `result`:
+
+- `found`: `latitude`, `longitude`, a normalised `label` and the provider's
+  `accuracy` word (`house`, `street`, `city`, whatever the vendor says);
+- `not_found`: the vendor knows no such place. An answer, not an error;
+- `temporary`: the provider could not answer now, with a `message`;
+- `permanent`: the request is refused and trying again cannot help, with a `message`.
+
+The host interface returns the same JSON, plus `unavailable` when no provider
+could answer (only the built in one is chosen). A failure to geocode is never an
+error code, and **a geocoding failure never fails a save**: a plugin that fills a
+point in `tap-field-validate` leaves it empty. The kernel refuses a request over
+the limits (`permanent`, before any provider) and a `found` whose coordinates are
+out of range counts as a failed attempt.
+
+**The failure rule.** Geocoding is idempotent, so the chain falls over on any
+failure that is not certain to repeat: `temporary`, a trap, a timeout, unreadable
+output, coordinates out of range, a provider whose turn did not come in time.
+`found` and `not_found` end the chain, and so does `permanent`. If every provider
+failed the lookup is `temporary`; the built in provider counts as a provider that
+failed with "not available".
+
+**The cache.** The `geocode_cache` table holds one row per distinct lookup, keyed
+by the SHA-256 of the normalised address (whitespace collapsed, case ignored), the
+country bias and the language, separated so text cannot slide from one field into
+the next. A row holds the answer and the provider that gave it, and expires after
+`GEOCODE_CACHE_DAYS` (30) for `found`, one day for `not_found`. Failures are never
+cached. The address itself is not stored, only its hash and the provider's label.
+A repeated lookup is served from the row with no provider call. A database error
+only means a lookup goes to the provider.
+
+**The rate limit.** A provider may declare the least time between two calls to it
+in its manifest, `[slots.min_interval_ms]` with the slot id as the key (at most one
+hour). The service enforces it per server, per provider: calls start at least that
+far apart, and a call that would wait more than two seconds for its turn is a
+failed attempt for that provider, which is never called, so a burst degrades to
+fewer points rather than to a stuck save. With several servers the limit holds on
+each, so a vendor limit shared across a fleet is the operator's to divide.
+
+**Privacy.** The address leaves the site for the vendor of the provider the
+operator chose, which is why the choice is the operator's alone and the default
+sends nothing. The address is not logged. Operators: [deployment/geocoding.md](../deployment/geocoding.md).
+The plugin that ships with it is `trovato_geo_nominatim`, tested against a mock on
+`127.0.0.1`; `crates/kernel/tests/geo_slot_test.rs` is the contract suite, run
+against the built in provider and the plugin.
+
+## Planned slots
+
+Next:
+
+- `comment.verdict` (`all`): every listed provider scores a comment and the slot
+  folds the verdicts.
+- `form.human_check` (`one`): the check a form shows and verifies.
+
+Candidates, none built yet:
+
+- `message.send` (`chain`): SMS and chat notifications.
+- `text.translate` (`one`): machine translation for editors.
+- `file.scan` (`all`): malware scanning on upload; any "infected" refuses.
+- `privacy.consent` (`one`): the consent banner and the scripts it gates,
+  described as data like the human check. Waiting: the research in
+  [privacy-and-consent.md](privacy-and-consent.md) found no requirement for an
+  outside consent manager, and a slot is chosen for the whole install while a
+  banner provider would be per blog, so the built in banner comes first and
+  this slot is designed when a site needs a certified consent manager.
+- `media.embed` (`chain`): resolving remote media beyond the built in providers.
+
+## Decided against
+
+- **Plugins overriding or wrapping any kernel service.** It puts untrusted code on
+  the security path; every use would be a WebAssembly call on a hot path;
+  transactions cannot cross the boundary; and every internal signature would
+  become public API.
+- **The AI provider as a slot.** The provider registry already speaks the vendor
+  protocols natively, and chat streams, which a tap cannot carry.
+- **Sign in with outside accounts.** That is a list the visitor picks from, to be
+  built separately.
+- **Payments.** They need a ledger first.
+- **SMS as a second factor.** It can be intercepted; authenticator codes and
+  passkeys exist.

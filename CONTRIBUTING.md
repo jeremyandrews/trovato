@@ -1,7 +1,7 @@
 # Contributing to Trovato
 
 <!-- version:begin -->
-Trovato is at 0.106.0 and the work between here and 1.0 is happening in public.
+Trovato is at 0.107.0 and the work between here and 1.0 is happening in public.
 <!-- version:end -->
 [ROADMAP.md](ROADMAP.md) says what that work is, and the admin screens listed
 there are the most approachable place to start.
@@ -55,16 +55,23 @@ Or the steps by hand:
 2. `cargo clippy --workspace --all-targets -- -D warnings`
 3. `cargo test --all --lib` (unit tests; no database or Redis needed)
 
+`AGENTS.md` and the skills in `.agents/skills/` guide coding agents. Their
+facts block is generated from the source and CI fails when it drifts; refresh it
+with `UPDATE_AGENT_GUIDE=1 cargo test -p trovato-kernel --test agent_guide_test`.
+
+Before writing a test, decide its scope and pick the lightest tool that
+covers it: [docs/testing-pyramid.md](docs/testing-pyramid.md).
+
 ### The local gate is stronger than CI
 
-CI splits the integration tests across three shards with three separate
+CI splits the integration tests across four shards with four separate
 databases, to keep any one runner from exhausting its disk. A local
 `cargo test --all` runs every target against **one** database, so interference
 between test files through shared fixtures is visible locally and can be
 invisible in CI when two files land in different shards.
 
 **CI passing does not imply `cargo test --all` passes.** If you touch anything in
-`crates/kernel/tests/common/mod.rs`, the shared `TestApp`, or any other shared
+`crates/kernel-test-common` (the shared `TestApp`, which `mod common;` re-exports), or any other shared
 fixture, run the full suite locally against a single database before opening the
 pull request.
 
@@ -140,9 +147,8 @@ rules that come up most:
 - `.unwrap()` is not allowed in production code. Use `.expect("reason")` with a
   `# Panics` section on the enclosing function, or propagate the error.
 - A new `#[allow(clippy::...)]` needs a comment explaining why.
-- Use Trovato's vocabulary, not Drupal's: category (not taxonomy or vocabulary),
-  item (not node), tap (not hook), plugin (not module), gather (not views), tile
-  (not block). [docs/design/Terminology.md](docs/design/Terminology.md) has the
+- Use Trovato's vocabulary: category, item, tap, plugin, gather and tile
+  (never taxonomy, vocabulary, node, hook, module, views or block). [docs/design/Terminology.md](docs/design/Terminology.md) has the
   full map.
 - Never build SQL with `format!()`. Use SeaQuery's parameterized queries.
 - All state-changing endpoints use `require_csrf`.
@@ -171,6 +177,14 @@ Note that the tooling cannot enforce this on its own right now. Under SemVer's
 Gate` job will not fail one until the project reaches 1.0.0. Until then it is
 held by review. If your change touches the SDK's public surface, say so in the
 pull request.
+
+When a comment or doc records which release added part of the contract, it
+names the release the addition ships in: "Added by B273 in 0.106.0". For a
+change you are making now that is the version `Cargo.toml` names, because
+`Cargo.toml` names the next release; never write "after" it.
+`scripts/provenance-check.sh` fails a line that names a release past
+`Cargo.toml`'s or one that was never tagged, in CI and in `scripts/pre-commit-check.sh`. See
+[docs/design/Versioning.md](docs/design/Versioning.md#saying-which-release-added-something).
 
 ## Versioning
 

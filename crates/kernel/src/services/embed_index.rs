@@ -45,7 +45,9 @@ use crate::models::SiteConfig;
 /// ([`crate::routes::helpers::is_valid_machine_name`]), so `__kernel_embed` can
 /// never be a registered plugin. The drain routes rows with this name to the
 /// native embed handler instead of dispatching `tap_queue_worker`.
-pub const KERNEL_EMBED_PLUGIN: &str = "__kernel_embed";
+pub const KERNEL_EMBED_PLUGIN: &str = crate::services::ai_provider::KernelAiSource::ItemEmbedding
+    .entry()
+    .0;
 
 /// Logical queue name for kernel embed jobs (there is only one).
 pub const EMBED_QUEUE_NAME: &str = "embed";
@@ -87,6 +89,23 @@ impl EmbedPolicy {
         }
     }
 
+    /// Save the policy: the one write path for the embedding form on
+    /// `/admin/config/search` (B341). The list is stored sorted and without
+    /// repeats; an empty list (every type async) is stored as such. The item
+    /// save path reads the key on every save, so the change applies from the
+    /// next save on, on every server.
+    pub async fn save(&self, pool: &PgPool) -> anyhow::Result<()> {
+        let mut sync_types = self.sync_types.clone();
+        sync_types.sort();
+        sync_types.dedup();
+        SiteConfig::set(
+            pool,
+            EMBED_POLICY_CONFIG_KEY,
+            serde_json::to_value(EmbedPolicy { sync_types })?,
+        )
+        .await
+    }
+
     /// Whether `item_type` embeds asynchronously (the default) rather than
     /// synchronously on the save path.
     pub fn is_async(&self, item_type: &str) -> bool {
@@ -103,6 +122,11 @@ pub struct EmbedJobPayload {
     pub item_id: Uuid,
     /// Hash of the embeddable text at enqueue time (see [`embed_content_hash`]).
     pub content_hash: String,
+    /// The blog the job was enqueued from, `None` for a network wide job
+    /// (hosted tenancy part 4). Left out of the payload when `None`, so a
+    /// single site's payload is what it always was.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tenant_id: Option<Uuid>,
 }
 
 /// Stable hash of an item's embeddable text, used for coalescing.
@@ -152,6 +176,7 @@ pub async fn enqueue_embed_job(pool: &PgPool, item_id: Uuid, content_hash: &str)
     let payload = serde_json::to_value(EmbedJobPayload {
         item_id,
         content_hash: content_hash.to_string(),
+        tenant_id: crate::tenant_scope::job_tenant(),
     })
     .context("serialize embed job payload")?;
 
@@ -278,14 +303,21 @@ pub struct EmbedStatusCounts {
     pub failed: i64,
 }
 
-/// Aggregate `item_embed_status` by state.
+/// Aggregate `item_embed_status` by state: the request's blog's items only in
+/// a `host` scope (hosted tenancy part 6), every item on a single site.
 pub async fn status_counts(pool: &PgPool) -> Result<EmbedStatusCounts> {
-    let rows = sqlx::query_as::<_, (String, i64)>(
-        "SELECT state, COUNT(*) FROM item_embed_status GROUP BY state",
-    )
-    .fetch_all(pool)
-    .await
-    .context("aggregate embed status")?;
+    let sql = match crate::tenant_scope::tenant() {
+        None => "SELECT state, COUNT(*) FROM item_embed_status GROUP BY state".to_string(),
+        Some(_) => format!(
+            "SELECT s.state, COUNT(*) FROM item_embed_status s \
+             JOIN item i ON i.id = s.item_id{} GROUP BY s.state",
+            crate::tenant_scope::sql_filter("i.tenant_id")
+        ),
+    };
+    let rows = sqlx::query_as::<_, (String, i64)>(sqlx::AssertSqlSafe(sql))
+        .fetch_all(pool)
+        .await
+        .context("aggregate embed status")?;
 
     let mut counts = EmbedStatusCounts::default();
     for (state, n) in rows {
@@ -305,29 +337,32 @@ pub async fn status_counts(pool: &PgPool) -> Result<EmbedStatusCounts> {
 /// An item is a gap if it has no `item_embed_status` row, or its row is not
 /// `indexed`, or it is `indexed` under a *different* model (the model-change
 /// case). Keyed on `item_embed_status` rather than `item_embeddings` so the
-/// query works even where pgvector is absent.
+/// query works even where pgvector is absent. In a `host` scope only the
+/// request's blog's items are gaps (hosted tenancy part 6).
 pub async fn find_backfill_gaps(
     pool: &PgPool,
     active_model: &str,
     limit: i64,
 ) -> Result<Vec<Uuid>> {
-    let ids = sqlx::query_scalar::<_, Uuid>(
+    let sql = format!(
         r#"
         SELECT i.id
         FROM item i
         LEFT JOIN item_embed_status s ON s.item_id = i.id
-        WHERE s.item_id IS NULL
+        WHERE (s.item_id IS NULL
            OR s.state <> 'indexed'
-           OR s.model IS DISTINCT FROM $1
+           OR s.model IS DISTINCT FROM $1){}
         ORDER BY i.changed DESC
         LIMIT $2
         "#,
-    )
-    .bind(active_model)
-    .bind(limit)
-    .fetch_all(pool)
-    .await
-    .context("query embed backfill gaps")?;
+        crate::tenant_scope::sql_filter("i.tenant_id")
+    );
+    let ids = sqlx::query_scalar::<_, Uuid>(sqlx::AssertSqlSafe(sql))
+        .bind(active_model)
+        .bind(limit)
+        .fetch_all(pool)
+        .await
+        .context("query embed backfill gaps")?;
     Ok(ids)
 }
 

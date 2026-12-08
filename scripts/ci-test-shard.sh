@@ -8,12 +8,34 @@
 # time and fails the second, and until the second run existed nothing in CI
 # could see it.
 #
-#   SHARD=1 TOTAL_SHARDS=3 ./scripts/ci-test-shard.sh
+#   SHARD=1 TOTAL_SHARDS=4 ./scripts/ci-test-shard.sh
+#
+# CARGO_TEST is the command that builds and runs them, `cargo test` unless
+# set: the Coverage job runs the same partition under `cargo llvm-cov
+# --no-report`, so each of its shards links only its own share of the
+# instrumented test binaries.
 #
 # Deliberately free of bash-4isms (no mapfile, no associative arrays) so it runs
 # on a developer machine, including macOS's bash 3.2. A CI script nobody can
 # execute locally is a script that only gets debugged by pushing.
 set -euo pipefail
+
+# PASS_TIME_FILE, when set, gets this pass's seconds, from here to the end
+# however it ends: in the first pass that is building and linking the shard's
+# test binaries plus running them, in the second running them again. The
+# shard and suite budgets (scripts/ci-time-budgets.sh) read it. Written on a
+# failure too, so the artifact still holds it.
+PASS_TIME_FILE="${PASS_TIME_FILE:-}"
+# shellcheck disable=SC2034 # read by the trap below
+PASS_START=$(date +%s)
+# BUNDLE_SRC, once set below, is the generated bundle source, removed on
+# exit so it is never left behind as a target of a local `cargo test`.
+BUNDLE_SRC=""
+finish() {
+  if [ -n "$PASS_TIME_FILE" ]; then echo $(( $(date +%s) - PASS_START )) > "$PASS_TIME_FILE"; fi
+  if [ -n "$BUNDLE_SRC" ]; then rm -f "$BUNDLE_SRC"; fi
+}
+trap finish EXIT
 
 SHARD="${SHARD:?SHARD must be set}"
 TOTAL_SHARDS="${TOTAL_SHARDS:?TOTAL_SHARDS must be set}"
@@ -30,7 +52,12 @@ TOTAL_SHARDS="${TOTAL_SHARDS:?TOTAL_SHARDS must be set}"
 # checked: an empty workspace list, or an empty shard, fails the job.
 #
 # One target is left out by name: `cluster_test`, which needs the two node
-# harness and runs in the `cluster` job; here it would only skip itself.
+# harness and runs in the `cluster` job; here it would only skip itself. So
+# is the kernel's `ci_shard_bundle_<shard>`, the file this script writes for
+# itself (below), when another shard's run in the same checkout has one in
+# place or a run that was killed left it behind. The name is the kernel's
+# alone: a target of that name in another package would be selected by the
+# same `--test` flag, so it is refused.
 #
 # Every target passes alone on a fresh database (checked 2026-11-24 by running
 # each one by itself against a new `createdb`), so which shard a target lands
@@ -38,14 +65,21 @@ TOTAL_SHARDS="${TOTAL_SHARDS:?TOTAL_SHARDS must be set}"
 # correctness one. That was not always so: `language_navigation_test` used to
 # pass only when an earlier target in the same database had migrated the
 # translation plugin, which is why this list once could not be reordered.
+METADATA=$(cargo metadata --no-deps --format-version 1)
 ALL=$(
-  cargo metadata --no-deps --format-version 1 \
+  printf '%s\n' "$METADATA" \
     | jq -r '.packages[] | .name as $p
              | .targets[] | select(.kind[] == "test")
              | "\($p) \(.name)"' \
-    | grep -v ' cluster_test$' \
+    | grep -v -e ' cluster_test$' \
+    | grep -v -E '^trovato-kernel ci_shard_bundle(_[0-9]+)?$' \
     | sort
 )
+RESERVED=$(printf '%s\n' "$ALL" | grep -E ' ci_shard_bundle(_[0-9]+)?$' || true)
+if [ -n "$RESERVED" ]; then
+  echo "::error::$(printf '%s' "$RESERVED" | tr '\n' ' ')- the target name ci_shard_bundle is taken by the kernel's generated bundle (scripts/ci-test-shard.sh); rename the target"
+  exit 1
+fi
 
 TOTAL=$(printf '%s\n' "$ALL" | grep -c . || true)
 if [ "$TOTAL" -eq 0 ]; then
@@ -55,7 +89,7 @@ fi
 echo "Discovered $TOTAL integration test targets across the workspace."
 
 # One cargo invocation runs the shard (below), and `--test <name>` selects that
-# name in every package passed with `-p`. Two packages with a target of the
+# name in every package of the workspace. Two packages with a target of the
 # same name would therefore both run on a shard that was assigned only one of
 # them, and the timings could not tell the two apart. Refused, rather than
 # handled, until a second package with a clashing name exists.
@@ -66,18 +100,21 @@ if [ -n "$DUPES" ]; then
 fi
 
 # The partition. Longest first onto the least loaded shard, by the measured
-# cost of each target in .config/ci-test-weights.txt, starting from the work
-# each shard already carries outside this script (its `@shard` lines: the unit
-# and doc tests). Index modulo three, which this replaced, put the three
-# slowest targets and the unit tests on one runner and left it ten minutes
-# behind the other two.
+# cost of each target in .config/ci-test-weights.txt, starting from what each
+# shard's passes do besides its targets (its `@shard` line: shard 4's first
+# pass also builds the kernel library). It balances the passes alone, which
+# is what the shard budgets count; the unit and doc steps before them are not
+# counted (B488: when they were, the shard with the shortest step got the
+# most pass time and went over its budget). Index modulo three, which this
+# replaced, put the three slowest targets and the unit tests on one runner
+# and left it ten minutes behind the other two.
 #
 # Deterministic: ties go to the lower shard, and equal weights to the target
 # that sorts first, so every runner computes the same partition. A target the
 # weights file does not list gets the `@default` weight, so a new test file is
 # still scheduled, just not cleverly until its time is recorded. Every target
-# also costs `@per_target` seconds on top, for building and linking its test
-# binary, which the first pass pays whatever the target's run time.
+# also costs `@per_target` seconds on top, for building it, which the first
+# pass pays whatever the target's run time.
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 WEIGHTS="${WEIGHTS:-$ROOT/.config/ci-test-weights.txt}"
 if [ ! -r "$WEIGHTS" ]; then
@@ -132,14 +169,24 @@ printf '%s\n' "$MINE" | sed 's/^/  /'
 # Optional: unset, nothing is written.
 #   TIMINGS_FILE       one `<package>::<target> <seconds>` line per target
 #   TEST_TIMINGS_FILE  one `<package>::<target> <test> <seconds>` line per test
+#   PASS_TIME_FILE     this pass's seconds (see the top of this script)
 TIMINGS_FILE="${TIMINGS_FILE:-}"
 TEST_TIMINGS_FILE="${TEST_TIMINGS_FILE:-}"
 
-# ONE cargo invocation for the whole shard, every package and every selected
-# target. One per package, which this was, built the kernel a second time for
-# `trovato-mcp`'s single target, because each `-p` selection resolves the
-# kernel's features on its own: two minutes of the shard for one test file
-# (run 45397439767). cargo still runs the targets one after another, so no two
+# ONE cargo invocation for the whole shard, every selected target. One per
+# package, which this was, built the kernel a second time for `trovato-mcp`'s
+# single target, because each `-p` selection resolves the kernel's features on
+# its own: two minutes of the shard for one test file (run 45397439767).
+#
+# `--workspace`, not `-p` for each package with a target here, for the same
+# reason: features are resolved over the packages selected, and trovato-mcp
+# turns on clap's `env`, which the kernel's own selection does not. The unit
+# and doc steps before this build the whole workspace, so a shard without
+# trovato-mcp's target compiled trovato-kernel, trovato-sdk and
+# trovato-test-utils a second time with other hashes: 95 and 108 s of shards 1
+# and 2 in run 46748047179 (B396). With `--workspace` and `--test` filters,
+# cargo still builds only the named test binaries and what they need, with the
+# features the unit and doc steps used. cargo still runs the targets one after another, so no two
 # of them touch the database at the same time; the tests INSIDE a target run
 # in parallel (four threads, below), as they do in a local `cargo test`, which
 # is what the targets' own locks are written for.
@@ -165,17 +212,203 @@ export RUST_TEST_THREADS="${RUST_TEST_THREADS:-4}"
 # It is set through a runner, so the test process gets it and the compiler does
 # not: build scripts read RUSTC_BOOTSTRAP to switch on nightly-only code, and
 # setting it for the build would change what is built and rebuild everything.
-RUNNER="target.'cfg(all())'.runner = ['env', 'RUSTC_BOOTSTRAP=1']"
+# The runner is given as the host target's CARGO_TARGET_<TRIPLE>_RUNNER rather
+# than `--config`, which `cargo llvm-cov` refuses.
+HOST=$(rustc -vV | sed -n 's/^host: //p')
+if [ -z "$HOST" ]; then
+  echo "::error::could not read the host target from rustc -vV"
+  exit 1
+fi
+RUNNER_VAR="CARGO_TARGET_$(printf '%s' "$HOST" | tr '[:lower:]-' '[:upper:]_')_RUNNER"
+export "$RUNNER_VAR=env RUSTC_BOOTSTRAP=1"
 
-PKGS=$(printf '%s\n' "$MINE" | awk '{print $1}' | sort -u | awk '{printf " -p %s", $1}')
-FLAGS=$(printf '%s\n' "$MINE" | awk '{printf " --test %s", $2}')
-echo "::group::cargo test$PKGS$FLAGS"
-# Unquoted on purpose: PKGS and FLAGS are built-up argument lists.
-# shellcheck disable=SC2086
+CARGO_TEST="${CARGO_TEST:-cargo test}"
+
+# THE BUNDLE. Every trovato-kernel target of this shard is compiled into ONE
+# test binary, `ci_shard_bundle`, and each is then run on its own from it:
+# one process per target, one target after another, its own tests and no
+# others, as `cargo test` ran them from their own binaries. What a target
+# proves and what it shares a process or the database with is unchanged;
+# only the compiling and linking is paid once instead of once per target.
+# That was most of a shard's first pass: 356 targets at about 3.2 s each
+# (`@per_target` in .config/ci-test-weights.txt), every one a separate crate
+# instantiating the same generic code of the fixture, axum, sqlx and tokio,
+# and a separate link of a ~170 MB binary. Measured locally (B488), 39 small
+# targets took 146 CPU-seconds and 17 s to build at `-j4`; the same files as
+# one bundle, 13 CPU-seconds and 8 s.
+#
+# The bundle is a generated file, crates/kernel/tests/ci_shard_bundle_<shard>.rs,
+# with one `#[path = "<the target's source>"] mod <target>;` per target, the
+# source path cargo metadata gives, so the test files themselves are
+# untouched and each is still its own target for a local `cargo test`. A
+# module loaded through `#[path]` resolves its own `mod common;` against the
+# directory of its file, as the standalone target does. A kernel target whose
+# name is not a Rust identifier, or whose source is not a `.rs` file, is not
+# bundled and runs from its own binary. The file is removed when this script
+# exits; a copy is kept in the target directory and restored with its
+# original modification time when the second pass writes the same content,
+# so cargo does not rebuild the bundle for it. Each shard has its own file
+# and its own directory under the target directory, so two shards run at
+# once from one checkout (locally, say) do not touch each other's; the same
+# shard twice at once is not supported. While the file exists, a local
+# `cargo test` of the whole kernel would also build and run it.
+#
+# A target is selected in the bundle by its exact test names (`--list`, then
+# `--exact`), not by a `<target>::` filter, which as a substring would also
+# match a target whose name ends in another's. Its output is relabelled as
+# the target's own (`Running tests/<target>.rs`, test names without the
+# module prefix), so the timings, the slow test budget and its allowlist see
+# the same names as before.
+#
+# Only for `cargo test`: the Coverage job's `cargo llvm-cov` must start every
+# test process itself to collect its profile, so it keeps one binary per
+# target. BUNDLE=0 turns the bundle off here too.
+if [ -z "${BUNDLE:-}" ]; then
+  if [ "$CARGO_TEST" = "cargo test" ]; then BUNDLE=1; else BUNDLE=0; fi
+fi
+BUNDLE_NAME="ci_shard_bundle_$SHARD"
+# Where the kernel package is; its tests' own checks (scripts/ci-scripts-test.sh)
+# point it elsewhere.
+KERNEL_DIR="${KERNEL_DIR:-$ROOT/crates/kernel}"
+# `<target> <source>` for every kernel target that can be a module of the
+# bundle: an identifier for a name and a `.rs` file for a source.
+BUNDLEABLE=$(printf '%s\n' "$METADATA" \
+  | jq -r '.packages[] | select(.name == "trovato-kernel") | .targets[]
+           | select(.kind[] == "test") | "\(.name) \(.src_path)"' \
+  | awk '$1 ~ /^[A-Za-z_][A-Za-z0-9_]*$/ && $2 ~ /\.rs$/ && NF == 2')
+if [ "$BUNDLE" = 1 ]; then
+  SPLIT=$(printf '%s\n' "$MINE" | BUNDLEABLE="$BUNDLEABLE" awk '
+    BEGIN { n = split(ENVIRON["BUNDLEABLE"], r, "\n"); for (i = 1; i <= n; i++) { split(r[i], f, " "); src[f[1]] = f[2] } }
+    NF { if ($1 == "trovato-kernel" && ($2 in src)) print "B", $2, src[$2]; else print "R", $1, $2 }')
+  BUNDLED=$(printf '%s\n' "$SPLIT" | awk '$1 == "B" {print $2}')
+  REST=$(printf '%s\n' "$SPLIT" | awk '$1 == "R" {print $2, $3}')
+else
+  BUNDLED=""
+  REST="$MINE"
+fi
+
+STASH_DIR="${CARGO_TARGET_DIR:-$ROOT/target}/ci-bundle/$SHARD"
+mkdir -p "$STASH_DIR"
+if [ -n "$BUNDLED" ]; then
+  {
+    echo "//! Generated by scripts/ci-test-shard.sh for one CI shard, and removed"
+    echo "//! when it exits: this shard's kernel targets compiled as one binary."
+    echo "//! Never committed (.gitignore); see the script for why."
+    printf '%s\n' "$SPLIT" | awk '$1 == "B" { printf "\n#[path = \"%s\"]\nmod %s;\n", $3, $2 }'
+  } > "$STASH_DIR/next.rs"
+  if ! cmp -s "$STASH_DIR/next.rs" "$STASH_DIR/$BUNDLE_NAME.rs"; then
+    mv "$STASH_DIR/next.rs" "$STASH_DIR/$BUNDLE_NAME.rs"
+  fi
+  BUNDLE_SRC="$KERNEL_DIR/tests/$BUNDLE_NAME.rs"
+  cp -p "$STASH_DIR/$BUNDLE_NAME.rs" "$BUNDLE_SRC"
+fi
+
+if [ "$BUNDLE" != 1 ]; then
+  FLAGS=$(printf '%s\n' "$MINE" | awk '{printf " --test %s", $2}')
+  echo "::group::$CARGO_TEST --workspace$FLAGS"
+  # Unquoted on purpose: CARGO_TEST and FLAGS are built-up argument lists.
+  # shellcheck disable=SC2086
+  # MINE goes in through the environment: BSD awk refuses a newline in `-v`.
+  # --no-fail-fast: one failing target must not hide the targets after it.
+  $CARGO_TEST --no-fail-fast --workspace $FLAGS -- -Z unstable-options --report-time 2>&1 \
+    | MINE="$MINE" awk -v targets="$TIMINGS_FILE" -v tests="$TEST_TIMINGS_FILE" -f "$ROOT/scripts/ci-test-timings.awk"
+  echo "::endgroup::"
+  df -h /
+  exit 0
+fi
+
+REST_FLAGS=$(printf '%s\n' "$REST" | awk 'NF {printf " --test %s", $2}')
+BUILD_FLAGS="$REST_FLAGS"
+if [ -n "$BUNDLED" ]; then BUILD_FLAGS="$BUILD_FLAGS --test $BUNDLE_NAME"; fi
+
+# Built first, every binary of the shard in one cargo invocation (above for
+# why one), so the time each target reports is its tests' alone. cargo's
+# own messages go to the log as they always did; the JSON on stdout names
+# the bundle's executable.
+echo "::group::cargo test --no-run --workspace$BUILD_FLAGS"
+# shellcheck disable=SC2086 # BUILD_FLAGS is a built-up argument list
+if ! cargo test --no-run --workspace $BUILD_FLAGS --message-format json-render-diagnostics > "$STASH_DIR/artifacts.json"; then
+  echo "::error::building shard $SHARD's test binaries failed (above)"
+  exit 1
+fi
+echo "::endgroup::"
+
+# run_bundled <target>: one target's tests from the bundle, in a process of
+# their own, labelled as the target's (see THE BUNDLE above). The process
+# gets what cargo gives a test process that these tests read: the package
+# directory as its working directory, CARGO_MANIFEST_DIR and CARGO.
+run_bundled() {
+  local t=$1 names
+  echo "     Running tests/$t.rs (ci_shard_bundle::$t)"
+  # Every bundled target has a names file (below), empty when it has no
+  # tests; a missing or unreadable one is a failure, not a target of none.
+  if [ ! -r "$STASH_DIR/names/$t" ] || ! names=$(cat "$STASH_DIR/names/$t"); then
+    echo "::error::no test list for $t in the bundle"
+    return 1
+  fi
+  if [ -z "$names" ]; then
+    # Nothing to select: `--exact` with no names would run every test.
+    printf '\nrunning 0 tests\n\ntest result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n\n'
+    return 0
+  fi
+  # shellcheck disable=SC2086 # one argument per test name
+  (cd "$KERNEL_DIR" && env RUSTC_BOOTSTRAP=1 CARGO_MANIFEST_DIR="$KERNEL_DIR" CARGO="$(command -v cargo)" \
+    "$BUNDLE_BIN" --exact $names -Z unstable-options --report-time 2>&1) \
+    | sed "s/^test $t::/test /"
+}
+
+if [ -n "$BUNDLED" ]; then
+  BUNDLE_BIN=$(jq -r --arg n "$BUNDLE_NAME" 'select(.reason? == "compiler-artifact" and .target.name == $n and .executable != null) | .executable' "$STASH_DIR/artifacts.json" 2>/dev/null | tail -1)
+  if [ -z "$BUNDLE_BIN" ] || [ ! -x "$BUNDLE_BIN" ]; then
+    echo "::error::cargo built no $BUNDLE_NAME binary"
+    exit 1
+  fi
+  # The bundle's tests, listed once and split by target into names/<target>,
+  # one file for every bundled target (empty for a target with no tests).
+  # A listing that fails or names no test at all fails the shard: an empty
+  # list would otherwise read as targets with nothing to run.
+  if ! "$BUNDLE_BIN" --list --format terse > "$STASH_DIR/list.txt"; then
+    echo "::error::listing the tests of $BUNDLE_NAME failed"
+    exit 1
+  fi
+  rm -rf "$STASH_DIR/names"
+  mkdir "$STASH_DIR/names"
+  for t in $BUNDLED; do : > "$STASH_DIR/names/$t"; done
+  awk -v d="$STASH_DIR/names" '
+    / test$/ && index($0, "::") {
+      sub(/: test$/, ""); m = substr($0, 1, index($0, "::") - 1)
+      # One file open at a time: BSD awk limits how many a program holds.
+      if (m != last) { if (last != "") close(d "/" last); last = m }
+      print >> (d "/" m); n++
+    }
+    END { exit n == 0 }' "$STASH_DIR/list.txt" || {
+    echo "::error::$BUNDLE_NAME lists no tests"
+    exit 1
+  }
+fi
+
+echo "::group::run this shard's targets"
 # MINE goes in through the environment: BSD awk refuses a newline in `-v`.
-# --no-fail-fast: one failing target must not hide the targets after it.
-cargo test --no-fail-fast --config "$RUNNER" $PKGS $FLAGS -- -Z unstable-options --report-time 2>&1 \
-  | MINE="$MINE" awk -v targets="$TIMINGS_FILE" -v tests="$TEST_TIMINGS_FILE" -f "$ROOT/scripts/ci-test-timings.awk"
+# --no-fail-fast, and every bundled target runs whatever the one before it
+# did: one failing target must not hide the targets after it. The group exits
+# non-zero if any did, and pipefail carries that, or the timings' own
+# failure, out of the pipeline.
+RESULT=0
+{
+  failed=0
+  if [ -n "$REST_FLAGS" ]; then
+    # shellcheck disable=SC2086
+    cargo test --no-fail-fast --workspace $REST_FLAGS -- -Z unstable-options --report-time 2>&1 || failed=1
+  fi
+  for t in $BUNDLED; do
+    run_bundled "$t" || failed=1
+  done
+  exit "$failed"
+} | MINE="$MINE" awk -v targets="$TIMINGS_FILE" -v tests="$TEST_TIMINGS_FILE" -f "$ROOT/scripts/ci-test-timings.awk" || RESULT=1
 echo "::endgroup::"
 
 df -h /
+if [ "$RESULT" != 0 ]; then
+  echo "::error::a target of shard $SHARD failed (above)"
+  exit 1
+fi

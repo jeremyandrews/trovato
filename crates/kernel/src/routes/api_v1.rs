@@ -27,6 +27,15 @@ use crate::state::AppState;
 /// ([`crate::routes::route_metadata::RouteRegistry`]) are built from, so the
 /// document lists exactly what is served.
 pub fn kernel_api() -> ApiRoutes {
+    kernel_api_for(crate::file::body_limit_for(
+        crate::file::DEFAULT_UPLOAD_MAX_FILE_SIZE,
+    ))
+}
+
+/// [`kernel_api`] with the request body limit the upload routes are served
+/// with ([`crate::file::FileService::upload_body_limit`]). The limit changes
+/// no route or document entry.
+pub fn kernel_api_for(upload_body_limit: usize) -> ApiRoutes {
     ApiRoutes::new("api")
         .get(
             "/openapi.json",
@@ -91,9 +100,11 @@ pub fn kernel_api() -> ApiRoutes {
         .merge(super::admin_queue::api())
         .merge(super::search::api())
         .merge(super::api_search::api())
+        .merge(super::api_stage::api())
         .merge(super::gather::api())
         .merge(super::batch::api())
         .merge(super::api_token::api())
+        .merge(super::api_tools::api())
         .merge(super::api_ai_assist::api())
         .merge(super::api_chat::api())
         .merge(super::assistant::api())
@@ -101,13 +112,13 @@ pub fn kernel_api() -> ApiRoutes {
         .merge(super::comment::api())
         .merge(super::lock::api())
         .merge(super::admin_redirect::api())
-        .merge(super::file::block_editor_api())
+        .merge(super::file::block_editor_api(upload_body_limit))
 }
 
 /// Create the v1 API router: [`kernel_api`] under `/api/v1`, with the
 /// deprecated unversioned aliases.
 pub fn router(state: &AppState) -> Router<AppState> {
-    kernel_api().into_router(state)
+    kernel_api_for(state.files().upload_body_limit()).into_router(state)
 }
 
 // -------------------------------------------------------------------------
@@ -183,9 +194,14 @@ async fn autocomplete_items(
     let candidate_limit = (limit * 3).min(150);
     let user = crate::routes::item::get_user_context(&session, &state).await;
 
+    // Grouped items the caller may not see are not candidates (B298b).
+    let group = state
+        .items()
+        .listing_group_predicate(&user, Some(&[item_type.to_string()]))
+        .await;
     match state
         .items()
-        .title_prefix_candidates(item_type, query, candidate_limit)
+        .title_prefix_candidates(item_type, query, group.as_ref(), candidate_limit)
         .await
     {
         Ok(candidates) => {
@@ -291,13 +307,18 @@ async fn autocomplete_terms(
     if let Some(rule) = &limit_rule {
         names.push(rule.owner_field.clone());
     }
+    // Decided on the item's own group context when the form edits one.
+    let block = match &existing {
+        Some(item) => state.items().field_access_block(item.id, user).await,
+        None => None,
+    };
     let may_view = state
         .items()
-        .field_access_decisions(user, item_type, &names, "view")
+        .field_access_decisions_for(user, item_type, &names, "view", block.as_ref())
         .await;
     let may_edit = state
         .items()
-        .field_access_decisions(user, item_type, &names, "edit")
+        .field_access_decisions_for(user, item_type, &names, "edit", block.as_ref())
         .await;
     let editable = |name: &str| {
         may_view.get(name).copied().unwrap_or(true) && may_edit.get(name).copied().unwrap_or(true)
@@ -459,19 +480,27 @@ async fn browse_media(
     Query(params): Query<HashMap<String, String>>,
     Query(paging): Query<PageParams>,
 ) -> impl IntoResponse {
-    // Require authentication
-    let user_id = match crate::routes::helpers::require_login_json(&state, &session).await {
-        Ok(user) => user.id,
+    // Require authentication. The rule below is decided for the user the
+    // gate let in, not for a second lookup of the session.
+    let user = match crate::routes::helpers::require_login_json(&state, &session).await {
+        Ok(user) => user,
         Err(refusal) => return refusal.into_response(),
     };
 
     // File administrators browse every file, as on the admin file screens;
-    // everyone else sees their own uploads and files on published live items.
-    let viewer = crate::routes::item::get_user_context(&session, &state).await;
-    let scope = if viewer.can("access files") || viewer.can("administer files") {
+    // everyone else sees their own uploads and the files an item they may
+    // view references, on the stages the request reads (B437).
+    let viewer = crate::routes::helpers::user_context_for(&state, &user).await;
+    let scope = if crate::file::administers_files(&viewer) {
         MediaScope::All
     } else {
-        MediaScope::VisibleTo(user_id)
+        let stages = crate::routes::helpers::read_stages(
+            &state,
+            &viewer,
+            crate::routes::helpers::session_stage(&session).await,
+        )
+        .await;
+        MediaScope::VisibleTo(state.items().media_viewer(&viewer, &stages).await)
     };
 
     let window = paging.window(24, 100);
@@ -487,7 +516,7 @@ async fn browse_media(
 
     let total = match state
         .files()
-        .count_filtered_media(Some(FileStatus::Permanent), mime_prefix, search, scope)
+        .count_filtered_media(Some(FileStatus::Permanent), mime_prefix, search, &scope)
         .await
     {
         Ok(t) => t,
@@ -507,7 +536,7 @@ async fn browse_media(
             Some(FileStatus::Permanent),
             mime_prefix,
             search,
-            scope,
+            &scope,
             sort,
             window.per_page,
             window.offset,
@@ -568,12 +597,36 @@ async fn browse_media(
 /// plugins declare (`components/<name>.root.toml`), in the same field format
 /// plus each one's `source`: the editor's page settings form, after the
 /// built in title.
-async fn list_page_builder_components(State(state): State<AppState>) -> impl IntoResponse {
-    let registry = state.page_builder_components();
-    Json(serde_json::json!({
-        "data": registry.all(),
-        "root_fields": registry.root_fields(),
-    }))
+///
+/// Requires `use page builder`: the list is the editor's, and only a viewer
+/// who may compose a layout gets the editor.
+async fn list_page_builder_components(
+    State(state): State<AppState>,
+    session: Session,
+) -> axum::response::Response {
+    let viewer = crate::routes::item::get_user_context(&session, &state).await;
+    if let Some(refusal) = layout_refusal(&viewer) {
+        return refusal.into_response();
+    }
+    Json(state.page_builder_components().api_response()).into_response()
+}
+
+/// The refusal for a viewer who may not compose layouts, decided from the
+/// permissions already loaded for the request: `401` for nobody signed in,
+/// `403` for someone who may not. An anonymous role granted
+/// `use page builder` is admitted, as the item form admits it.
+fn layout_refusal(viewer: &crate::tap::UserContext) -> Option<crate::error::AppError> {
+    if crate::content::page_builder::may_edit_layout(viewer) {
+        None
+    } else {
+        Some(crate::routes::helpers::refusal_for(
+            viewer,
+            format!(
+                "Permission required: {}",
+                crate::content::page_builder::USE_PAGE_BUILDER
+            ),
+        ))
+    }
 }
 
 /// Body of `POST /api/v1/page-builder/preview`.
@@ -602,12 +655,10 @@ async fn preview_page_builder_component(
     session: Session,
     Json(request): Json<PreviewRequest>,
 ) -> axum::response::Response {
-    if let Err(refusal) =
-        crate::routes::helpers::require_permission_json(&state, &session, "use page builder").await
-    {
+    let viewer = crate::routes::item::get_user_context(&session, &state).await;
+    if let Some(refusal) = layout_refusal(&viewer) {
         return refusal.into_response();
     }
-    let viewer = crate::routes::item::get_user_context(&session, &state).await;
     let page = serde_json::json!({ "root": {}, "content": [request.component] });
     let errors = state.page_builder_components().validate_page(&page);
     match crate::routes::helpers::render_page_builder_field(&state, &viewer, &page).await {
@@ -654,8 +705,8 @@ mod tests {
             for (decl, call) in [
                 ("pub fn api() -> super::api::ApiRoutes", "api()"),
                 (
-                    "pub fn block_editor_api() -> super::api::ApiRoutes",
-                    "block_editor_api()",
+                    "pub fn block_editor_api(upload_body_limit: usize) -> super::api::ApiRoutes",
+                    "block_editor_api(upload_body_limit)",
                 ),
             ] {
                 if text.contains(decl) && !kernel_api.contains(&format!("super::{name}::{call}")) {

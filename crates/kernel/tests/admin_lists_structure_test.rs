@@ -505,9 +505,9 @@ fn the_alias_listing_filters_sorts_and_pages() {
             (&alpha, &omega),
         )
         .await;
-        // Newest first by default, and for an unknown key.
+        // By alias by default (B157b), and for an unknown key.
         let html = page(app, &cookies, &format!("{base}?q={pair}&sort=1%20OR%201")).await;
-        assert_sorted(&html, "created", "descending", base);
+        assert_sorted(&html, "alias", "ascending", base);
 
         // 53 rows: two pages, and the pager keeps the filter and the sort.
         let html = page(app, &cookies, &format!("{base}?q={t}&sort=alias")).await;

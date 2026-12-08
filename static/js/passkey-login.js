@@ -13,7 +13,7 @@
   var button = document.getElementById("passkey-login-button");
   var messageEl = document.getElementById("passkey-login-message");
   var usernameInput = document.getElementById("username");
-  wrapper.style.display = "block";
+  wrapper.hidden = false;
 
   function show(text, level) {
     Trovato.showMessage(text, level || "status", messageEl);
@@ -79,7 +79,7 @@
           }
         });
       })
-      .then(function () { window.location.href = "/"; })
+      .then(function (result) { window.location.href = result.destination || "/"; })
       .catch(function (err) {
         show(err.message || "Sign-in failed.", "error");
         button.disabled = false;

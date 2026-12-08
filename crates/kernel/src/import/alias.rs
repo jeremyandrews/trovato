@@ -3,14 +3,19 @@
 //! Both are checked as their admin forms check them: an alias's paths
 //! normalised as `UrlAliasService` stores them, a redirect's source
 //! canonicalised and its destination and status code refused as
-//! `Redirect::create` refuses them. Aliases are on the live stage, where
+//! `Redirect::create` refuses them. A redirect source may be any path but a
+//! kernel account route (`/user/login`, not `/user/1`; B426), which a stored
+//! redirect would never be served from. Aliases are on the live stage, where
 //! every alias the forms make on it is.
 
 use anyhow::{Context, Result};
 use uuid::Uuid;
 
 use super::record::{AliasRecord, RedirectRecord};
-use super::{Outcome, Run, require_id, require_language, require_order};
+use super::{
+    Outcome, Run, SiteTable, refuse_other_site, require_id, require_language, require_order,
+};
+use crate::models::UrlAlias;
 use crate::models::stage::LIVE_STAGE_ID;
 use crate::services::redirect::{canonicalize_source, validate_redirect_destination};
 use crate::services::url_alias::normalize_path;
@@ -49,9 +54,10 @@ pub(crate) async fn import_alias(run: &mut Run<'_>, r: AliasRecord) -> Result<Ou
     };
     let stored: Option<StoredAlias> = sqlx::query_as(
         "SELECT source, alias, language, created, changed FROM url_alias \
-         WHERE id = $1 FOR UPDATE",
+         WHERE id = $1 AND tenant_id = $2 FOR UPDATE",
     )
     .bind(r.id)
+    .bind(crate::tenant_scope::write_tenant())
     .fetch_optional(&mut *run.tx)
     .await
     .context("failed to look up the alias")?;
@@ -63,12 +69,13 @@ pub(crate) async fn import_alias(run: &mut Run<'_>, r: AliasRecord) -> Result<Ou
     // the write, and saying which alias holds it is more use.
     let holder: Option<Uuid> = sqlx::query_scalar(
         "SELECT id FROM url_alias WHERE alias = $1 AND language = $2 AND stage_id = $3 \
-         AND id <> $4",
+         AND id <> $4 AND tenant_id = $5",
     )
     .bind(&wanted.alias)
     .bind(&wanted.language)
     .bind(LIVE_STAGE_ID)
     .bind(r.id)
+    .bind(crate::tenant_scope::write_tenant())
     .fetch_optional(&mut *run.tx)
     .await
     .context("failed to look up the address")?;
@@ -97,8 +104,8 @@ pub(crate) async fn import_alias(run: &mut Run<'_>, r: AliasRecord) -> Result<Ou
         return Ok(Outcome::Updated);
     }
     sqlx::query(
-        "INSERT INTO url_alias (id, source, alias, language, stage_id, created, changed) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7)",
+        "INSERT INTO url_alias (id, source, alias, language, stage_id, created, changed, tenant_id) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
     )
     .bind(r.id)
     .bind(&wanted.source)
@@ -107,10 +114,32 @@ pub(crate) async fn import_alias(run: &mut Run<'_>, r: AliasRecord) -> Result<Ou
     .bind(LIVE_STAGE_ID)
     .bind(wanted.created)
     .bind(wanted.changed)
+    .bind(crate::tenant_scope::write_tenant())
     .execute(&mut *run.tx)
     .await
     .context("failed to insert the alias")?;
     Ok(Outcome::Created)
+}
+
+/// Import one `delete` record naming an alias: remove it, through
+/// [`UrlAlias::delete_in`], the same path `UrlAliasService::delete` (the
+/// admin delete link) takes. An id that is not a stored alias is unchanged,
+/// so a rerun is idempotent.
+pub(crate) async fn delete_alias(run: &mut Run<'_>, id: Uuid) -> Result<Outcome> {
+    require_id(id, "id")?;
+    let stored: Option<i32> =
+        sqlx::query_scalar("SELECT 1 FROM url_alias WHERE id = $1 AND tenant_id = $2 FOR UPDATE")
+            .bind(id)
+            .bind(run.tenant)
+            .fetch_optional(&mut *run.tx)
+            .await
+            .context("failed to look up the alias")?;
+    if stored.is_none() {
+        refuse_other_site(run, SiteTable::Alias, id).await?;
+        return Ok(Outcome::Unchanged);
+    }
+    UrlAlias::delete_in(&mut run.tx, id).await?;
+    Ok(Outcome::Deleted)
 }
 
 /// A stored redirect, as a record would describe it.
@@ -135,6 +164,12 @@ pub(crate) async fn import_redirect(run: &mut Run<'_>, r: RedirectRecord) -> Res
         anyhow::bail!("redirects need the trovato_redirects plugin, which is not installed");
     }
     let source = canonicalize_source(&r.source)?;
+    // Any source an operator likes, but never a page the kernel serves under
+    // `/user` (B426): a stored row there is never served anyway.
+    let source_path = source.split_once('?').map_or(source.as_str(), |(p, _)| p);
+    if crate::services::reserved_path::is_account_route(&mut *run.tx, source_path).await? {
+        anyhow::bail!("{source_path} is a kernel path and cannot be redirected away from");
+    }
     if !validate_redirect_destination(&r.destination) {
         anyhow::bail!("invalid redirect destination: must be a relative path or http(s) URL");
     }
@@ -159,9 +194,10 @@ pub(crate) async fn import_redirect(run: &mut Run<'_>, r: RedirectRecord) -> Res
     };
     let stored: Option<StoredRedirect> = sqlx::query_as(
         "SELECT source, destination, status_code, language, created FROM redirect \
-         WHERE id = $1 FOR UPDATE",
+         WHERE id = $1 AND tenant_id = $2 FOR UPDATE",
     )
     .bind(r.id)
+    .bind(crate::tenant_scope::write_tenant())
     .fetch_optional(&mut *run.tx)
     .await
     .context("failed to look up the redirect")?;
@@ -185,8 +221,8 @@ pub(crate) async fn import_redirect(run: &mut Run<'_>, r: RedirectRecord) -> Res
         return Ok(Outcome::Updated);
     }
     sqlx::query(
-        "INSERT INTO redirect (id, source, destination, status_code, language, created) \
-         VALUES ($1, $2, $3, $4, $5, $6)",
+        "INSERT INTO redirect (id, source, destination, status_code, language, created, tenant_id) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7)",
     )
     .bind(r.id)
     .bind(&wanted.source)
@@ -194,6 +230,7 @@ pub(crate) async fn import_redirect(run: &mut Run<'_>, r: RedirectRecord) -> Res
     .bind(wanted.status_code)
     .bind(&wanted.language)
     .bind(wanted.created)
+    .bind(crate::tenant_scope::write_tenant())
     .execute(&mut *run.tx)
     .await
     .context("failed to insert the redirect")?;

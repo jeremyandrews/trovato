@@ -16,6 +16,46 @@
 use sqlx::{AssertSqlSafe, Connection, Executor, PgConnection, PgPool};
 use uuid::Uuid;
 
+/// The first key of the advisory lock that marks a kept template in use; the
+/// second is `hashtext(<database name>)`.
+const TEMPLATE_LOCK_CLASS: i32 = 0x7E57_DB01;
+
+/// `name` as a quoted SQL identifier, any `"` in it doubled.
+fn quote_ident(name: &str) -> String {
+    format!("\"{}\"", name.replace('"', "\"\""))
+}
+
+/// Hold the in-use lock for the template `name` until the process exits, on a
+/// thread of its own: the lock lives as long as the connection, and the
+/// connection as long as the thread, which waits forever. Returns once the
+/// lock is held.
+fn hold_while_running(server_url: &str, name: &str) {
+    let url = format!("{server_url}/postgres");
+    let name = name.to_string();
+    let (held, wait) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("a runtime for the template lock");
+        rt.block_on(async move {
+            let mut conn = PgConnection::connect(&url)
+                .await
+                .expect("connect to hold the template lock");
+            sqlx::query("SELECT pg_advisory_lock($1, hashtext($2))")
+                .bind(TEMPLATE_LOCK_CLASS)
+                .bind(&name)
+                .execute(&mut conn)
+                .await
+                .expect("take the template lock");
+            let _ = held.send(());
+            std::future::pending::<()>().await;
+            drop(conn);
+        });
+    });
+    wait.recv().expect("the template lock was not taken");
+}
+
 /// A database created for one test, dropped when this value is.
 pub struct ScratchDb {
     /// Connection URL of the server, without the database name.
@@ -34,6 +74,27 @@ impl ScratchDb {
     ///
     /// If `DATABASE_URL` is unset, or the server refuses the creation.
     pub async fn create(label: &str) -> Self {
+        Self::create_with(label, "").await
+    }
+
+    /// Create a database named for `label` as a copy of `template`, and
+    /// connect to it.
+    ///
+    /// For a fixture that takes seconds to build and that every test of a
+    /// file needs afresh: build it once in a scratch database, keep that with
+    /// [`ScratchDb::keep_as_template`], and copy it for each test. Postgres
+    /// copies the files, so the copy has the template's rows, indexes and
+    /// planner statistics exactly.
+    ///
+    /// # Panics
+    ///
+    /// If `DATABASE_URL` is unset, or the server refuses the creation (as it
+    /// does while anybody is connected to `template`).
+    pub async fn create_from_template(label: &str, template: &str) -> Self {
+        Self::create_with(label, &format!(" TEMPLATE {}", quote_ident(template))).await
+    }
+
+    async fn create_with(label: &str, clause: &str) -> Self {
         let database_url = crate::env::database_url();
 
         // Split `postgres://user:pass@host:port/dbname` into server and name,
@@ -52,7 +113,10 @@ impl ScratchDb {
             .await
             .expect("failed to connect to the postgres maintenance database");
         admin
-            .execute(AssertSqlSafe(format!(r#"CREATE DATABASE "{name}""#)))
+            .execute(AssertSqlSafe(format!(
+                "CREATE DATABASE {}{clause}",
+                quote_ident(&name)
+            )))
             .await
             .unwrap_or_else(|e| panic!("failed to create scratch database {name}: {e}"));
         drop(admin);
@@ -79,6 +143,19 @@ impl ScratchDb {
     ///
     /// If `DATABASE_URL` is unset or the server cannot be reached.
     pub async fn drop_stale(label: &str) {
+        Self::drop_stale_older_than(label, std::time::Duration::from_secs(5 * 60)).await;
+    }
+
+    /// [`ScratchDb::drop_stale`], for databases made more than `age` ago.
+    ///
+    /// A database kept with [`ScratchDb::keep_as_template`] by a process still
+    /// running is left alone whatever its age: it has no connection of its
+    /// own, but its process holds a lock that says it is in use.
+    ///
+    /// # Panics
+    ///
+    /// If `DATABASE_URL` is unset or the server cannot be reached.
+    pub async fn drop_stale_older_than(label: &str, age: std::time::Duration) {
         let database_url = crate::env::database_url();
         let without_query = database_url
             .split_once('?')
@@ -94,9 +171,14 @@ impl ScratchDb {
         let pattern = format!("{}%", prefix.replace('_', "\\_"));
         let listed: Vec<String> = sqlx::query_scalar(
             "SELECT datname FROM pg_database d WHERE datname LIKE $1 \
-             AND NOT EXISTS (SELECT 1 FROM pg_stat_activity a WHERE a.datname = d.datname)",
+             AND NOT EXISTS (SELECT 1 FROM pg_stat_activity a WHERE a.datname = d.datname) \
+             AND NOT EXISTS (SELECT 1 FROM pg_locks l WHERE l.locktype = 'advisory' \
+                             AND l.granted AND l.objsubid = 2 \
+                             AND l.classid = $2::int4::oid \
+                             AND l.objid = hashtext(d.datname)::oid)",
         )
         .bind(&pattern)
+        .bind(TEMPLATE_LOCK_CLASS)
         .fetch_all(&mut admin)
         .await
         .expect("list stale scratch databases");
@@ -113,7 +195,7 @@ impl ScratchDb {
                 .is_some_and(|ts| {
                     let (secs, nanos) = ts.to_unix();
                     let made_ms = u128::from(secs) * 1000 + u128::from(nanos / 1_000_000);
-                    now_ms.saturating_sub(made_ms) > 5 * 60 * 1000
+                    now_ms.saturating_sub(made_ms) > age.as_millis()
                 })
         });
         // No `FORCE`: a run that connects between the list and the drop keeps
@@ -121,10 +203,33 @@ impl ScratchDb {
         for name in stale {
             let _ = admin
                 .execute(AssertSqlSafe(format!(
-                    r#"DROP DATABASE IF EXISTS "{name}""#
+                    "DROP DATABASE IF EXISTS {}",
+                    quote_ident(&name)
                 )))
                 .await;
         }
+    }
+
+    /// Close this database's connections and keep it, for
+    /// [`ScratchDb::create_from_template`]; returns its name.
+    ///
+    /// Nothing drops it afterwards, as nothing drops a scratch database held
+    /// in a `static`: call [`ScratchDb::drop_stale`] with the same label before
+    /// creating it, and the next run clears what this one left.
+    ///
+    /// Until this process exits, a connection to the maintenance database
+    /// holds an advisory lock named for the template, and `drop_stale` leaves
+    /// a locked template alone: a run that takes longer than the stale age
+    /// does not lose its template to an overlapping run's cleanup.
+    pub async fn keep_as_template(mut self) -> String {
+        hold_while_running(&self.server_url, &self.name);
+        if let Some(pool) = self.pool.take() {
+            // Waits for every connection to close: Postgres refuses to copy a
+            // database anybody is connected to.
+            pool.close().await;
+        }
+        // `Drop` does nothing for a database whose name has been taken.
+        std::mem::take(&mut self.name)
     }
 
     /// The pool connected to this database.
@@ -151,6 +256,10 @@ impl Drop for ScratchDb {
 
         let server_url = std::mem::take(&mut self.server_url);
         let name = std::mem::take(&mut self.name);
+        if name.is_empty() {
+            // Kept with `keep_as_template`.
+            return;
+        }
 
         // A dedicated thread with its own runtime. `Drop` here runs inside the
         // test's runtime, where `Runtime::block_on` panics, and dropping a
@@ -169,12 +278,24 @@ impl Drop for ScratchDb {
                 {
                     let _ = admin
                         .execute(AssertSqlSafe(format!(
-                            r#"DROP DATABASE IF EXISTS "{name}" WITH (FORCE)"#
+                            "DROP DATABASE IF EXISTS {} WITH (FORCE)",
+                            quote_ident(&name)
                         )))
                         .await;
                 }
             });
         })
         .join();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::quote_ident;
+
+    #[test]
+    fn an_identifier_is_quoted_and_its_quotes_doubled() {
+        assert_eq!(quote_ident("trovato_x_1"), r#""trovato_x_1""#);
+        assert_eq!(quote_ident(r#"a" OR "b"#), r#""a"" OR ""b""#);
     }
 }

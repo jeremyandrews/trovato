@@ -78,11 +78,9 @@ tutorial chapter says so.
 ## 4. What moves with the item
 
 An item's URL aliases and menu links on the source stage move to the target in
-the same transaction as the item row. `stage/mod.rs` already moves a whole
-stage's aliases and menu links (`publish_dependents_to_target`); that SQL is
-narrowed by an optional item, and both the whole-stage publish and the
-one-item move call it, so there is one statement per table rather than a
-second copy beside it. An item's dependents are the aliases whose `source` is
+the same transaction as the item row, through `stage::move_dependents`,
+whose SQL is narrowed by an optional item. (A whole-stage publish no longer
+calls it: since B400e it moves the rows its plan names, section 9.) An item's dependents are the aliases whose `source` is
 `/item/{id}` and the menu links whose `path` is `/item/{id}`, on the source
 stage. A conflict (the target already has an alias with that path) fails the
 move and rolls back the item, rather than overwriting the target's row.
@@ -199,9 +197,395 @@ page N starts at the raw position of the visible row that opens it. The
 backfill loop and its `access_capped` signal are unchanged. Past the cap the
 count is of what was scanned, so it can under-report but never counts a row the
 caller cannot see. A record gather's published filter is an exact SQL predicate,
-so it keeps its SQL count. Search keeps its SQL count: it is bounded by the
-stages the resolver allows, and its per-row filter is a separate change.
+so it keeps its SQL count. Search keeps its SQL count because its predicate
+is exact: `ItemService::search_visibility` leaves out the rows `check_access`
+would deny (B248), a plugin denying an author their own draft aside, so the
+count and the page share one `WHERE`.
 
 **Pagefind is Live only.** The static index is built from published Live items
 (`cron/pagefind.rs`) and served to everyone, so it never contains a stage's
 content; an editor reading a stage uses the server-side search.
+
+## 9. Publishing a stage (B400e)
+
+Until B400e a stage publish detected some conflicts (config in two stages,
+config changed on Live, an alias path in two stages), returned early on
+Cancel, built the list of entities to skip and then never used it: every
+write ran regardless, so Skip behaved as Overwrite. Items had no conflict
+detection at all, and nothing checked what a publish left pointing at
+nothing.
+
+**Decision.** A publish is decided by one pure function and carried out by
+code that only follows it.
+
+- `stage/plan.rs`: `plan_publish(snapshot, resolution) -> PublishPlan`.
+  `PublishSnapshot` is plain values: the stage's items (id, item group, when
+  it was created), aliases, menu links and staged config, its deletion
+  records, the Live rows the publish depends on or removes, and what the
+  other stages hold of the same entities. `PublishPlan` is `Cancelled {
+  conflicts }` or `Writes { conflicts, steps }`, each step a plain enum:
+  `PublishConfig`, `PublishCategory` (both never planned: config and
+  categories are not stageable yet), `MoveItem`, `DeleteItem`,
+  `DeleteAlias`, `DeleteMenuLink`, `MoveAlias`, `MoveMenuLink` and
+  `DiscardDeletion` (a deletion record of a kind the publish does not
+  apply, dropped as it always was). The function is synchronous, total and
+  free of I/O, every type is serializable, and it is a chain of small named
+  functions, so a formal model can mirror it one function at a time.
+- `stage/execute.rs`: loads the snapshot inside the publish transaction,
+  locking what the steps write (`FOR UPDATE`) and every Live item a staged
+  alias or menu link points at (`FOR KEY SHARE`, so it cannot be deleted
+  under the publish), then runs the steps in order, consecutive steps of one
+  kind as one statement. The search index queue is told what the steps move
+  and delete, and the caches are invalidated after the commit, as before.
+  `detect_conflicts` loads the snapshot the same way, without locks, and
+  returns the plan's conflicts, so what an editor is shown is decided by the
+  same rules as the publish. The publish loads its own snapshot afterwards:
+  anything that changed in between (a Live edit, another stage's work) is in
+  the conflicts the publish itself reports, and Cancel then writes nothing.
+
+**Conflicts.** Reported for:
+
+- a staged config entity another stage also stages, or whose Live revision
+  is newer than the staged one (as before);
+- a staged alias whose path and language another stage also has (as
+  before), its entity id being the alias path;
+- a staged item whose logical item (`item_group_id`) another stage also
+  touches (`CrossStage`); and an item the stage deletes that another stage
+  also touches (`CrossStage`) or that changed on Live after the deletion was
+  recorded (`LiveModified`). Times are whole seconds, so a Live change in
+  the same second as the deletion counts as after it: a needless report
+  costs one Overwrite, a missed one loses the Live edit. Its entity id is
+  the item's id. A stage's change to a Live item is a pending revision of it,
+  with its own conflicts (section 11).
+- a staged alias or menu link whose item will not be on Live after the
+  publish (`MissingTarget`): an item on another stage, an item that does not
+  exist, or a staged item that is skipped. It is never moved, whatever the
+  resolution, and stays on its stage. So does a staged menu link whose
+  staged parent stays on the stage: a child never reaches Live under a
+  parent that is not there. A path is read as an item reference in each form
+  the item route accepts and the kernel could have written: `/item/` and the
+  UUID hyphenated or simple, all lower case or all upper case.
+
+**Skip, Overwrite and Cancel now mean what they say.**
+
+- **Skip** leaves the entity where it is: no step names it, and no step
+  names what depends on it. A skipped item keeps its staged aliases and menu
+  links on the stage; a skipped deletion keeps the item, what points at it,
+  and the deletion record; a skipped alias path keeps every staged alias with
+  that path, and the staged menu links to it, on the stage, even when the
+  same publish deletes the item it points at. Skip applies to every conflict
+  reported, the held references included.
+- **Overwrite** publishes the entity: the last publish wins. Since B429 a
+  `PerEntity` resolution that does not name a conflicted entity skips it
+  (section 10); before, it overwrote it.
+- **Cancel** with any conflict writes nothing; with none it publishes.
+
+**No dangling references.** Deleting an item in a publish removes what
+points at it, exactly as deleting a Live item directly does
+(`Item::delete_in`): its aliases on Live and on the stage, and the menu links
+on Live and on the stage to its `/item/{id}` path or to one of those aliases.
+The alternative, refusing the publish, was rejected because the direct delete
+path already chose removal and a publish should not decide the same question
+differently. A removed menu link hands its children, on any stage, to its
+own parent, as `MenuLink::delete_in` does for every menu link delete; that
+is part of what the `DeleteMenuLink` step means. A deletion record of an
+item, alias or menu link whose id is not a UUID fails the publish and stays
+recorded, rather than being dropped unapplied. References from other stages are left to those
+stages: when one is published, its reference to the deleted item is held
+back as a missing target.
+
+**Order.** Steps run config, categories, items, dependents. Within items:
+moves, then deletes. Within dependents: deletes, then alias moves, then menu
+link moves (parents before children), then discarded records, so a moved
+alias never collides with a Live alias the same publish deletes. Each step's reference is satisfied by
+Live plus the steps before it.
+
+**Guarantees, held by property tests** (`stage/plan_tests.rs`, `proptest`
+over random snapshots and resolutions; run at 10,000 cases each):
+
+1. steps run in phase order and each step's reference is on Live or put
+   there by an earlier step;
+2. Cancel with any conflict yields no steps, and only Cancel cancels;
+3. a skipped entity and its dependents appear in no step;
+4. every entity touched by another stage or changed on Live after staging
+   is reported (checked against an independent oracle);
+5. every step names an entity of the stage: a staged row, a deletion it
+   recorded, or a reference to an item the same plan deletes;
+6. the published state has no dangling reference the publish made;
+7. a snapshot survives a JSON round trip and plans the same.
+
+**What did not change.** The counts (`items_published` is the items moved,
+`items_deleted` the items deleted, `dependents_published` the aliases and
+menu links moved; with nothing skipped, the same numbers as before), the
+cache invalidation after commit, a staged alias that collides with a Live
+alias of the same path still failing the publish on the unique constraint
+rather than overwriting it, and config staging (still reported, never
+written).
+
+## 10. Review, then publish what was reviewed (B429)
+
+Until B429 nothing reached `StageService::publish` but tests, nothing listed
+what a stage would change, and nothing tied a publish to what anyone had
+looked at: between reading the conflicts and publishing, the stage or Live
+could change and the publish would carry the change through unseen.
+
+**Review.** `StageService::review(stage, viewer, &resolution) -> StageReview`
+loads the snapshot without locks, the way `detect_conflicts` does, in one
+read only repeatable read transaction, so every row it shows is from the same
+moment, asks `plan_publish` for the plan under the given
+resolution, and describes it (`stage/review.rs`, all of it serde):
+
+- changes grouped by kind: items (`new`, `changed` or `deleted`, with title,
+  who staged it, when, and the Live revision a changed or deleted item
+  replaces), URL aliases, menu links, and deletion records, each item
+  deletion listing the Live aliases and menu links it takes with it (from the
+  plan's dependent delete steps);
+- conflicts, each with a stable `code` (`cross_stage`, `live_modified`,
+  `missing_target`), the `entity_key` an Overwrite names (`type:id`, as
+  `ConflictResolution` reads it), a label, the other stage by name only when
+  the viewer holds `use stages` (otherwise "another stage"), when Live
+  changed and who changed it when its current revision records the author,
+  and two sentences: what Skip keeps and what Overwrite loses ("Overwrite
+  replaces the Live edit Anna made on 1 December.");
+- held back: every entry that will not publish, and why (`skipped`,
+  `missing_target`, `depends_on_skipped`, or `cancelled`);
+- counts, and a `fingerprint`.
+
+Every entry carries a `key` (`item:{id}`, `url_alias:{id}`,
+`menu_link:{id}`, `deletion:{type}:{id}`), the key discard takes.
+
+**Fingerprint.** SHA-256, hex, of the canonical JSON (object keys sorted) of
+four things: the snapshot with every collection sorted, the plan for the
+resolution reviewed, the current revision id of every item the snapshot
+names, and each staged menu link's title, menu, weight and hidden flag. The
+snapshot is sorted before it is planned, so the same rows give the same plan
+and the same fingerprint whether they were read locked or not. The revisions
+are there because a staged item edited again keeps its `created`, which is
+all the snapshot holds of it; the menu link fields because the snapshot holds
+only a link's path and parent, and the rest reaches Live as it is when the
+link moves.
+
+**Publish what was reviewed.**
+`StageService::publish_reviewed(stage, user, &resolution, fingerprint)` loads
+the locked snapshot inside the publish transaction, plans it and recomputes
+the fingerprint. A mismatch returns a `StaleReview` error carrying a fresh
+review (built after the transaction rolls back, so no lock waits on it) and
+writes nothing; otherwise the steps run exactly as every publish runs them
+(`execute.rs`), and the outcome (`PublishOutcome`) holds the record id, the
+fingerprint, the `PublishResult` (now serde) and each item changed. The
+publish must ask for the plan the review was asked for: the fingerprint covers
+the plan, not the words of the request, so a review without an Overwrite and
+a publish with one that changes the plan do not match, while an `overwrite`
+key that names no conflict changes nothing.
+
+`publish_with_resolution` (and `publish`) run the same code without a
+fingerprint to check. The loader holds a `FOR SHARE` lock on every Live item
+the stage has a pending revision of until the commit, so a Live edit cannot land between the
+plan and the commit: one in flight is waited for, then read, and for a
+reviewed publish makes the fingerprint stale. A phase that fails rolls back
+and says which phase failed; the database's own error stays in the server
+log, since the result may go to a remote caller.
+
+**Skip by default.** Wherever a resolution names some conflicts, an unnamed
+conflict is Skip (`ConflictResolution::resolution_for`). The surfaces build
+the resolution from an `overwrite` list (Overwrite for each key named, Skip
+for every other conflict) or `cancel_on_conflict` (Cancel). So nothing on
+Live is overwritten without someone naming it. `plan_publish` itself did not
+change.
+
+**Publish record.** Each publish that writes, through any entry point, adds
+one `stage_publish` row in the same transaction: id, stage id and label, the user (none for the command
+line), started and finished times, fingerprint, the resolution, the plan,
+the counts (published, deleted, dependents, conflicts, skipped) and, per item
+moved or deleted, Live's revision before and after. The row has no foreign
+keys, so it outlives the stage and the user. `StageService::publishes(stage)`
+lists them without their plan and items; `publish_record(id)` reads one
+whole. `trovato stage publishes` takes a deleted stage's UUID. The audit row of a publish now also
+records the dependents, conflicts and skipped counts and the record id.
+
+**Discard.** `StageService::discard(stage, user, key)` removes one entry from
+the stage and never touches Live: a staged item with the stage's aliases and
+menu links pointing at it, a staged alias (by row id, or every staged alias
+of a path), a staged menu link, or a deletion record (Live keeps the item,
+which it never lost). It is audited. `discard_preview` returns the same set
+without removing it, for a confirm step. Deleting a menu link hands its
+children to its own parent, so a staged menu link with a child that is not on
+the stage (on Live, or another stage) is refused rather than changing that
+child.
+
+**A blog's host.** Review, publish and discard are refused on a blog's own
+host in `host` mode, as every stage write is: a stage holds every blog's
+content.
+
+**Has changes.** A stage has changes when it holds anything a publish would
+carry: an item, config, a URL alias, a menu link or a deletion. The stage
+lists ask for every stage in one query (`stages_with_changes`).
+
+**Permission.** `publish stages` covers review, publish and discard. A
+migration grants it to every role holding `administer site`. Listing stages
+needs `use stages`.
+
+**Surfaces**, each a permission check and one service call: the command line
+(`trovato stage list | review | publish | discard | publishes`,
+`docs/cli-reference.md`), the JSON API (`/api/v1/stages`,
+`docs/api-reference.md`) and the MCP tools `list_stages`, `review_stage`,
+`publish_stage` and `discard_from_stage`.
+
+A transcript of the command line against a running kernel, with a seeded
+stage holding one conflict of each kind and a deletion with a Live alias, is
+in `stage-review-transcript/` (the seed and the script that produced it are
+beside it).
+
+## 11. An edit in a stage is a stage revision of the item (B441)
+
+Until B441 a save while working in a stage changed the Live item at once, and
+the only representation of a staged change to a Live item was a copy: a second
+`item` row on the stage, with a new id and the original's `item_group_id`,
+which a publish then moved to Live beside the original. Live ended up with two
+rows for one page; the copy had its own id, so the alias, menu links, comments
+and files of the original stayed with the original, and the page's address
+showed the old content. The 2026-12 migrations converted those rows:
+`20261224000100_set_aside_unconvertible_copies.sql` set aside the ones that
+could not become revisions, and `20261224000102_retire_item_copies.sql` turned
+every other one into a pending revision of its original (its translations kept
+in `stage_retired_copy_translation`).
+
+**Decision.** An edit in a stage is a revision of the same item that only the
+stage sees.
+
+- `item_revision.stage_id` (nullable) names the stage a revision was written
+  in; Live revisions have none.
+- `stage_item_revision (stage_id, item_id, revision_id, base_revision_id,
+  staged_by, staged_at)`, one row per stage and item, points at the stage's
+  pending revision. `base_revision_id` is the item's current revision when
+  the stage first edited it (as the save read it, so a Live save landing
+  between that read and the write is still a conflict); a second save in the
+  stage moves `revision_id` and keeps the base and the first revision. The
+  stage reference is `RESTRICT`: a stage holding a pending revision is not
+  deleted.
+- `stage_published_revision (revision_id, item_id, published_at,
+  publish_order)` records each stage revision a publish made current. Live
+  history (the revision list, preview and compare, revert, the moderation
+  dashboard and "the latest revision" a moderated save starts from) is the
+  revisions made on Live plus these, a published one ordered by when it was
+  published; a stage's unpublished revisions are in no Live history. Times
+  are in seconds, so within one second `publish_order`, a time ordered id
+  taken at the publish, is compared with Live revision ids: a Live save made
+  just before the publish in the same second stays older than it. "The
+  latest revision" is two bounded index reads whatever the item's history:
+  its newest revision made on Live (`item_revision_live_latest`, a partial
+  index that holds no stage revision) and its newest published stage
+  revision; the newer of the two wins.
+- The `item` row, its denormalized columns, its search entry and every cache
+  are Live's and are not written by a stage save. A stage save writes the
+  revision and the pointer in one transaction (`Item::insert_stage_revision`)
+  and fires `tap_item_update` with the stage's id. A pointer is written only
+  for a revision of its own item made in its own stage
+  (`Item::point_stage_at` refuses any other pair).
+- A new item created in a stage is still an item row on the stage, and a
+  publish moves it to Live as before.
+
+**Writes.** `ItemService::update_moderated_in` (the item edit form, the
+admin content edit form, the JSON API) asks `revision_stage(item, stage)`: an
+edit of a Live item in a stage becomes a stage revision; an edit of the
+stage's own item, of another stage's item, or a move, updates the row as
+before (a publish makes a pending revision current on a Live item only, so
+nothing else is given one). Naming the stage the item is already on is no
+move, and is cleared before the save is placed. A revision holds title,
+fields and status, so a stage save that would change the item's promotion,
+sticky placement, author or authored on time is refused
+(`WriteDenied::LiveOnlyInStage`) rather than saved without it. The routes
+take the stage from `helpers::write_stage`, which never falls back to Live as
+a read does: a session stage that cannot be read fails the save, and one that
+no longer exists, or that the account may no longer use, refuses it (409)
+with what to do. On a moderated type a stage
+save starts from the stage's own pending revision (or the Live item as it
+is), never from a draft on Live. Import
+(`import/item.rs`) under a default stage other than Live writes a pending
+revision of an existing item rather than overwriting it. Two things a stage
+save of a Live item does not do: change or delete its Live menu link (the form
+says so and leaves the link alone) or its comment settings, and an emptied
+alias field clears only the stage's alias, never Live's address or another
+stage's; and translations,
+which are not revisioned, are refused in a stage for an item that is not the
+stage's own (the translate and withdraw pages say so).
+
+**Reads.** Live item and gather reads are unchanged: no join, no condition,
+no cache key gains the stage. (The Live history reads above leave a stage's
+unpublished revisions out.) A read in a stage overlays the stage's pending revision on
+the Live row: one indexed lookup on `stage_item_revision`'s primary key for an
+item (`ItemService::load_in_stage`, `load_with_overlay`, the item page, the
+edit form and the JSON item API), one query for a page of items
+(`overlay_pending_page`, the admin content list), and for a gather one `LEFT
+JOIN` of the stage's pointers and their revisions, added only when the gather
+is read in a stage (`query_builder::add_pending_join`). The overlay replaces
+the title and fields shown (a path into the fields, the whole `fields`
+column, or `SELECT *`), as a translation does; filters and sorts read the
+Live columns, so a gather in a stage finds the same rows as on Live and shows
+the stage's version of each. The admin content list filters and searches the
+same way: by Live's title and status, showing the stage's version of each row
+it finds; whether a viewer may see a row, edit or delete it is decided on the
+version it shows, as the item page decides it. No cache stores an overlaid item: the item cache
+holds Live rows, the overlay is applied per request, and the edge cache serves
+anonymous visitors, who cannot read a stage.
+
+**Search in a stage shows Live results.** The search index has one entry per
+item, Live's. A stage save does not reindex, so searching in a stage finds an
+edited item by its Live text and never by its pending text. A stage aware
+index is later work.
+
+**Publish.** The snapshot carries the stage's pending revisions
+(`PublishSnapshot.revisions`: item, revision, base, staged at, title) and, for
+each of their items, Live's current revision (`LiveState.current`). Both are
+`#[serde(default)]`, and the plan gains one step, added beside the others:
+
+```rust
+PublishStep::PublishRevision { item: Uuid, revision: Uuid }
+```
+
+in the items phase, after `MoveItem` and before `DeleteItem`. Conflicts for a
+pending revision:
+
+- `LiveModified` when Live's current revision is no longer the base. This is
+  decided by revision ids, not timestamps: a Live edit in the same second
+  counts, and a touch that writes no revision does not;
+- `CrossStage` when another stage also has a pending revision or a deletion
+  of the item;
+- `MissingTarget` when the item is no longer on Live.
+
+Publishes run one at a time (a transaction advisory lock taken before any
+row lock): two publishes sharing a Live item, from two stages or one stage
+published twice at once, would otherwise each hold a share lock on it while
+waiting to write it. The executor (`execute.rs`) locks the Live items the
+stage has revisions of (`FOR SHARE`) and then the pointers (`FOR UPDATE`):
+the item before the pointer, the order an import, which locks the item it
+changes, takes them in.
+Then in one statement per batch it makes each revision current:
+`current_revision_id`, title, status and fields from the revision, and
+`changed` the publish time, on the same item row. It resyncs the items' file
+references from the published fields (each type's field definitions read
+once), records the revisions in `stage_published_revision`, deletes the
+pointers, and queues the items for reindexing. The alias, menu links, comments, files and translations
+of the item stay where they are, on the same id. The publish record lists the
+item with Live's revision before (the old current) and after (the stage's).
+Review lists each pending revision as a changed item, keyed `revision:{item
+id}` for discard, with the Live revision it replaces and the author and time
+of the revision the stage holds (one edit's, never the first edit's time
+beside the latest edit's author); the fingerprint covers
+the pointers through the snapshot. Discard of `revision:{item id}` deletes the
+pointer and the revision.
+
+**A stage's item rows are new items.** Every writer of an item row makes the
+item its own logical item (`item_group_id` is its id), and the importers refuse
+an id that already names another item's group (config import gave groups other
+than ids before), so the planner moves a staged item as it is.
+
+**Guarantees, held by property tests** (added to section 9's list):
+
+8. after any plan no item id is on Live twice, and no logical item has a
+   second Live row;
+9. a pending revision publishes only onto its own item, on Live, not deleted
+   by the same plan, and not skipped.
+
+`item_group_id` stays: other stages' touches of an item are matched by it,
+and every new item is written as its own group.

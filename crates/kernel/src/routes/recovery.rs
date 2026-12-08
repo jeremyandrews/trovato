@@ -280,6 +280,10 @@ async fn render_recover_page(
     context.insert("csrf_token", &csrf_token);
     context.insert("identify_form", &form);
     context.insert("needs_script", &needs_script);
+    context.insert(
+        "password_min_length",
+        &crate::routes::helpers::password_minlength(state).await,
+    );
     crate::routes::helpers::inject_site_context_for(
         state,
         session,
@@ -779,7 +783,7 @@ async fn recover_reset(
         .into_response();
     }
 
-    if let Err(message) = validate_password(&body.new_password) {
+    if let Err(message) = validate_password(&state, &body.new_password).await {
         return crate::error::AppError::with_status(StatusCode::BAD_REQUEST, message)
             .into_response();
     }
@@ -1184,23 +1188,45 @@ async fn recovery_csrf(
     next.run(request).await
 }
 
+/// The routes this module serves under `/user` (`super::account`). The four
+/// recovery steps carry the recovery CSRF check as a route layer.
+pub(crate) const ACCOUNT_ROUTES: &[super::account::AccountRoute] = &[
+    super::account::AccountRoute {
+        path: "/user/recover/start",
+        param: super::account::Param::Any,
+        methods: || post(recover_start).route_layer(axum::middleware::from_fn(recovery_csrf)),
+    },
+    super::account::AccountRoute {
+        path: "/user/recover/choose",
+        param: super::account::Param::Any,
+        methods: || post(recover_choose).route_layer(axum::middleware::from_fn(recovery_csrf)),
+    },
+    super::account::AccountRoute {
+        path: "/user/recover/verify",
+        param: super::account::Param::Any,
+        methods: || post(recover_verify).route_layer(axum::middleware::from_fn(recovery_csrf)),
+    },
+    super::account::AccountRoute {
+        path: "/user/recover/reset",
+        param: super::account::Param::Any,
+        methods: || post(recover_reset).route_layer(axum::middleware::from_fn(recovery_csrf)),
+    },
+    super::account::AccountRoute {
+        path: "/user/recover",
+        param: super::account::Param::Any,
+        methods: || get(recover_page).post(recover_submit),
+    },
+    super::account::AccountRoute {
+        path: "/user/recovery-codes/generate",
+        param: super::account::Param::Any,
+        methods: || post(generate_recovery_codes),
+    },
+];
+
 /// The recovery router.
 pub fn router() -> Router<AppState> {
-    let steps = Router::new()
-        .route("/user/recover/start", post(recover_start))
-        .route("/user/recover/choose", post(recover_choose))
-        .route("/user/recover/verify", post(recover_verify))
-        .route("/user/recover/reset", post(recover_reset))
-        .route_layer(axum::middleware::from_fn(recovery_csrf));
-    Router::new()
-        .route("/user/recover", get(recover_page).post(recover_submit))
-        .merge(steps)
-        .route(
-            "/user/recovery-codes/generate",
-            post(generate_recovery_codes),
-        )
-        .route(
-            "/admin/recovery",
-            get(admin_recovery_page).post(admin_recovery_save),
-        )
+    super::account::serve(Router::new(), ACCOUNT_ROUTES).route(
+        "/admin/recovery",
+        get(admin_recovery_page).post(admin_recovery_save),
+    )
 }

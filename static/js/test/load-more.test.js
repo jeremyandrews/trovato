@@ -1,0 +1,99 @@
+// The `load_more` kernel behaviour (static/js/behaviours/load-more.js).
+//
+// A pager's next link marked `data-behaviour="load_more"` loads the next page
+// in place. These tests run the real module against a fake page and check
+// what it fetches and appends.
+//
+// Run with Node's own test runner, no packages: `node --test static/js/test/`.
+
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const vm = require('node:vm');
+
+const SOURCE = fs.readFileSync(
+  path.join(__dirname, '..', 'behaviours', 'load-more.js'),
+  'utf8',
+);
+
+// A page with one load more link to `href`; returns how to click it, settle
+// its fetches, and what was fetched and appended.
+function page(href = 'https://site.test/blog?page=2') {
+  const fetched = [];
+  const settle = [];
+  const appended = [];
+  const attributes = {};
+  let onClick = null;
+  const link = {
+    href,
+    dataset: { target: '#rows' },
+    addEventListener(type, fn) {
+      if (type === 'click') onClick = fn;
+    },
+    setAttribute(name, value) {
+      attributes[name] = String(value);
+    },
+    getAttribute(name) {
+      return name in attributes ? attributes[name] : name === 'href' ? href : null;
+    },
+    removeAttribute(name) {
+      delete attributes[name];
+    },
+    remove() {},
+  };
+  const target = { append: (...rows) => appended.push(rows) };
+  const nextPage = {
+    querySelector: (selector) => (selector === '#rows' ? { children: ['row 3', 'row 4'] } : null),
+  };
+  const context = {
+    URL,
+    window: { location: { origin: 'https://site.test', href: 'https://site.test/blog' } },
+    document: {
+      baseURI: 'https://site.test/blog',
+      querySelectorAll: (selector) => (selector === '[data-behaviour="load_more"]' ? [link] : []),
+      querySelector: (selector) => (selector === '#rows' ? target : null),
+    },
+    DOMParser: class {
+      parseFromString() {
+        return nextPage;
+      }
+    },
+    fetch(url) {
+      fetched.push(url);
+      return new Promise((resolve) => settle.push(resolve));
+    },
+  };
+  vm.createContext(context);
+  vm.runInContext(SOURCE, context);
+  assert.ok(onClick, 'the module binds a click handler to the link');
+  const click = () => {
+    const event = { prevented: false, preventDefault() { this.prevented = true; } };
+    const done = onClick(event);
+    return { event, done };
+  };
+  const respond = () =>
+    settle.shift()({ ok: true, text: async () => '<html></html>' });
+  return { click, respond, fetched, appended };
+}
+
+test('a second click while a page loads fetches and appends nothing more', async () => {
+  const p = page();
+  const first = p.click();
+  const second = p.click();
+  assert.equal(p.fetched.length, 1, 'one request');
+  assert.ok(first.event.prevented && second.event.prevented, 'neither click navigates');
+  p.respond();
+  await first.done;
+  await second.done;
+  assert.equal(p.appended.length, 1, 'the next page appended once');
+});
+
+test('a link to another site is followed, not loaded in place', async () => {
+  const p = page('https://elsewhere.test/blog?page=2');
+  const { event } = p.click();
+  assert.equal(event.prevented, false);
+  assert.equal(p.fetched.length, 0);
+});

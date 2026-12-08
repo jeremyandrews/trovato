@@ -1,0 +1,4 @@
+# The `page_builder` look (docs/design/display.md, section 2).
+label = "Page builder"
+accepts = ["page_builder"]
+draw = "kernel"

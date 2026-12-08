@@ -115,7 +115,10 @@ pub async fn authenticate_api_token(
     // See `routes::plugin_api` (G-CSRF-NO-BEARER-BYPASS).
     let mut request = request;
     request.extensions_mut().insert(ephemeral);
-    request.extensions_mut().insert(ApiTokenAuth { user_id });
+    request.extensions_mut().insert(ApiTokenAuth {
+        user_id,
+        token_id: token.token_id,
+    });
 
     // The same fact, for code that only has the session and the headers to go
     // on (`routes::helpers::require_csrf_header`). A task-local rather than a
@@ -155,4 +158,6 @@ pub fn is_token_authenticated() -> bool {
 pub struct ApiTokenAuth {
     /// The user the token authenticated.
     pub user_id: Uuid,
+    /// The token itself (its row id, never the token), for the audit.
+    pub token_id: Uuid,
 }

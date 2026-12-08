@@ -3,7 +3,7 @@
 //! Provides CRUD operations for items with automatic tap invocations
 //! for plugin taps (insert, update, delete, view, access).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -13,6 +13,7 @@ use sqlx::PgPool;
 use tracing::{info, warn};
 use uuid::Uuid;
 
+use super::field_value;
 use super::field_values;
 use super::file_refs::{self, FileReferences};
 use super::moderation;
@@ -109,6 +110,31 @@ pub(crate) fn item_embedding_text(item: &Item) -> String {
 /// Maximum entries in the item cache.
 const MAX_CAPACITY: u64 = 50_000;
 
+/// What a `tap_item_access` plugin is told about the item besides its
+/// metadata (B411): its status, and the stored fields each plugin picks its
+/// declared ones from.
+#[derive(Clone, Copy)]
+struct AccessSubject<'a> {
+    status: i16,
+    fields: &'a serde_json::Value,
+}
+
+/// Asks the plugins about a search's plugin region for one viewer
+/// ([`crate::search::PluginCheck`]).
+struct SearchPluginJudge {
+    items: ItemService,
+    viewer: UserContext,
+}
+
+#[async_trait::async_trait]
+impl crate::search::PluginJudge for SearchPluginJudge {
+    async fn judge(&self, rows: Vec<crate::search::RegionRow>) -> crate::search::PluginCorrection {
+        self.items
+            .search_plugin_correction(rows, &self.viewer)
+            .await
+    }
+}
+
 /// Every stage, and the workflow resolved against them.
 ///
 /// What a stage move is decided against, loaded in one go (two queries) by
@@ -161,12 +187,15 @@ struct ItemServiceInner {
     dispatcher: Arc<TapDispatcher>,
     /// Services template for tap dispatch — cloned per invocation.
     tap_services: RequestServices,
-    cache: Cache<Uuid, Item>,
+    /// Keyed by id alone and shared by every blog, so each entry carries the
+    /// blog its item belongs to and every read checks it (hosted tenancy
+    /// part 2).
+    cache: Cache<Uuid, (Item, Uuid)>,
     /// Cached field access decisions keyed by "perm_hash:item_type:field_name:operation".
     /// Deny-wins aggregation result, 5-minute TTL. **Shared** (`Arc`) with the
     /// `tap_services` `RequestServices` so a plugin config write flushes the same
     /// cache these read paths consult (amendment α).
-    field_access_cache: Arc<Cache<String, bool>>,
+    field_access_cache: Arc<Cache<(Option<Uuid>, String), bool>>,
     /// Counts hits and misses in every cache above.
     metrics: Arc<Metrics>,
     /// Optional embedding provider used to (re)generate item embeddings on
@@ -184,8 +213,27 @@ struct ItemServiceInner {
     /// What item writes are audited through. Set once by `AppState`; a
     /// service built without it records nothing.
     audit: std::sync::OnceLock<crate::services::audit::AuditTrail>,
+    /// The field kinds the loaded plugins declare (B314). Set once at startup;
+    /// a service built without it knows no plugin kind.
+    field_kinds: std::sync::OnceLock<crate::content::field_kinds::FieldKinds>,
     /// The item view counter (B160), with its cached on/off setting.
     view_counter: crate::content::view_counter::ViewCounter,
+    /// The group access rule source (B298a), with this server's copy of the
+    /// group types.
+    groups: crate::group::GroupRules,
+}
+
+/// The group facts for a batch of items, fetched once for a page of rows
+/// ([`ItemService::group_prefetch`]). Crate private: only the service makes
+/// one, so a caller cannot hand in `Nothing` to skip group rules.
+pub(crate) enum GroupPrefetch {
+    /// Group rules cannot affect any item of the batch, or the viewer
+    /// bypasses them.
+    Nothing,
+    /// The types and facts the batch is decided from.
+    Facts(Arc<crate::group::GroupTypeSet>, crate::group::GroupFacts),
+    /// The facts could not be read: every governed item is denied.
+    Failed,
 }
 
 /// A translation record for an item in a specific language.
@@ -233,6 +281,16 @@ pub struct ItemAccessInput {
     /// Stage machine name (e.g., "incoming", "curated", "live").
     #[serde(default)]
     pub stage_machine_name: Option<String>,
+
+    /// The item's status, `1` published (B411). Always filled by the kernel.
+    #[serde(default)]
+    pub status: Option<i16>,
+
+    /// The fields the receiving plugin declared for the item's type in its
+    /// manifest's `[access]` table, with their stored values, and no other
+    /// (B411). Each plugin gets its own map.
+    #[serde(default)]
+    pub fields: std::collections::BTreeMap<String, serde_json::Value>,
 }
 
 /// Viewer context carried in a [`FieldAccessBatchInput`].
@@ -259,18 +317,22 @@ pub struct FieldAccessUser {
 /// of `fields`. Both operations are live: every read path asks for `"view"`,
 /// and every item write path asks for `"edit"` before it persists a field.
 ///
-/// Granularity is deliberately **type-level**, and a decision is *asked* to be a
-/// pure function of `(permissions, item_type, field, operation)`, which is what
-/// lets the kernel batch one dispatch per result-set-per-type. That is **advice
-/// about batching, not a safety property**: the kernel's decision cache is keyed
-/// on the viewer as well (`user_id` and `authenticated` alongside the permission
-/// hash — see `ItemService::field_access_cache_key`), so a plugin that does read
-/// the `user` block's identity gets a per-user answer rather than leaking one
-/// user's decision to the next. See design
-/// `fr-8-field-access-and-retrieval-layer.md` §2.
+/// A decision is a pure function of the viewer, the type, the field, the
+/// operation and the optional [`FieldAccessItem`] block, and of nothing else:
+/// no item id and no field value is ever sent. That is the contract, and it is
+/// what lets the kernel batch one dispatch per type and per distinct block, and
+/// cache each answer under a key that holds the viewer, the type, the field,
+/// the operation and a hash of the block (see
+/// `ItemService::field_access_cache_key`). A plugin that reads the `user`
+/// block's identity gets a per user answer rather than leaking one user's
+/// decision to the next. See design `fr-8-field-access-and-retrieval-layer.md`
+/// §2.
 ///
-/// post-1.0: an additive optional `item` block extends this to per-item
-/// granularity (serde-default `Option`) without breaking the frozen schema.
+/// `item` is present when the decision is about a real item: it lists the
+/// groups holding it and the viewer's roles there. It is absent for a decision
+/// about a type alone (a create form outside any group, a lightweight record
+/// type). The field is optional with a serde default and skipped when `None`,
+/// so a plugin built before it existed still parses the input.
 ///
 /// SYNC: An identical struct exists in `crates/plugin-sdk/src/types.rs`
 /// (`FieldAccessBatchInput`). The kernel serializes this; plugins deserialize it.
@@ -284,6 +346,46 @@ pub struct FieldAccessBatchInput {
     pub operation: String,
     /// The batch of field names to decide.
     pub fields: Vec<String>,
+    /// The item's group context, when the decision is about a real item.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub item: Option<FieldAccessItem>,
+}
+
+/// The groups holding an item and the viewer's roles in each, carried in a
+/// [`FieldAccessBatchInput`]. The whole of what a field decision may know
+/// about the item: no id, no field values.
+///
+/// SYNC: An identical struct exists in `crates/plugin-sdk/src/types.rs`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub struct FieldAccessItem {
+    /// Every group the item is in, and the item itself when it is a group,
+    /// ordered by group id and then relation. Empty when the item is in none, or when the
+    /// group facts could not be read (a rule needing a group role then denies).
+    #[serde(default)]
+    pub groups: Vec<FieldAccessGroup>,
+}
+
+/// One group holding the item, with the viewer's standing there.
+///
+/// SYNC: An identical struct exists in `crates/plugin-sdk/src/types.rs`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub struct FieldAccessGroup {
+    /// The group's id.
+    pub group_id: Uuid,
+    /// The group's type (its machine name).
+    pub group_type: String,
+    /// `"group"` when the item is the group itself, `"content"` when it is
+    /// content in the group.
+    pub relation: String,
+    /// The viewer is an active member of the group.
+    pub member: bool,
+    /// Every role name of the group's type the viewer holds in this group,
+    /// by the rule item access uses: the type's anonymous floor, the outsider
+    /// roles mapped from their site roles (none in a private type), and as an
+    /// active member the insider roles mapped from their site roles and the
+    /// individual roles assigned to them. An administrator role is listed by
+    /// name like any other.
+    pub roles: Vec<String>,
 }
 
 /// Batch result for `tap_field_access` — the frozen 1.0 field-access result.
@@ -300,37 +402,55 @@ pub struct FieldAccessBatchResult {
     pub decisions: HashMap<String, FieldAccessResult>,
 }
 
-/// Aggregate `tap_field_access` plugin results **deny-wins** with a **fail-open**
-/// default, per design §2.3.
-///
-/// For each requested field, fold every implementing plugin's vote:
-/// 1. any `Deny` ⇒ Deny;
-/// 2. else any `Allow` ⇒ Allow;
-/// 3. else (all `NoOpinion`, no implementer, or all outputs unparseable) ⇒ the
-///    shipped default **ALLOW** (fail-open — field access refines item access).
-///
-/// A plugin whose output does not parse as a [`FieldAccessBatchResult`]
-/// contributes no vote (mirrors the dispatcher skipping a trapped handler). The
-/// returned map has an entry for every field in `fields`.
-fn aggregate_field_decisions(fields: &[String], results: &[TapResult]) -> HashMap<String, bool> {
-    // Parse each plugin's batch result once; unparseable output = no vote.
-    let parsed: Vec<FieldAccessBatchResult> = results
-        .iter()
-        .filter_map(|r| serde_json::from_str::<FieldAccessBatchResult>(&r.output).ok())
-        .collect();
+/// The largest `tap_field_access` input sent with an item block: the limit of
+/// the smallest input buffer a handler may have, so every enabled handler can
+/// receive the block and none drops out of the vote.
+const FIELD_ACCESS_INPUT_MAX_BYTES: usize = 65536;
 
-    let mut out = HashMap::with_capacity(fields.len());
-    for field in fields {
-        // Deny-wins: a field is hidden only if some plugin explicitly denies it.
-        // An explicit `Allow`, a `NoOpinion`/absent vote, no implementer, and an
-        // unparseable output all resolve to the same fail-open default (visible),
-        // so the aggregated boolean reduces to "no plugin said Deny".
-        let denied = parsed
-            .iter()
-            .any(|p| matches!(p.decisions.get(field), Some(FieldAccessResult::Deny)));
-        out.insert(field.clone(), !denied);
+/// A deny or unreadable vote hides its field. An unreadable batch hides all
+/// requested fields because the kernel cannot determine which votes it contains.
+fn aggregate_field_decisions(fields: &[String], results: &[TapResult]) -> HashMap<String, bool> {
+    /// A batch result whose votes are read one field at a time.
+    #[derive(serde::Deserialize)]
+    struct RawBatch {
+        decisions: HashMap<String, serde_json::Value>,
     }
-    out
+
+    let mut visible: HashMap<_, _> = fields.iter().cloned().map(|name| (name, true)).collect();
+    for result in results {
+        let Ok(batch) = serde_json::from_str::<RawBatch>(&result.output) else {
+            crate::access::warn_unreadable(&result.plugin_name, "tap_field_access");
+            visible.values_mut().for_each(|value| *value = false);
+            continue;
+        };
+        for (field, vote) in batch.decisions {
+            let denies = match serde_json::from_value::<FieldAccessResult>(vote) {
+                Ok(vote) => field_access_denies(&vote),
+                Err(_) => {
+                    crate::access::warn_unreadable(&result.plugin_name, "tap_field_access");
+                    true
+                }
+            };
+            if denies && let Some(value) = visible.get_mut(&field) {
+                *value = false;
+            }
+        }
+    }
+    visible
+}
+
+/// Whether one plugin's `tap_field_access` vote hides the field.
+///
+/// Fails closed: a verdict this kernel does not map, one a newer SDK added,
+/// hides the field exactly as [`FieldAccessResult::Deny`] does. Access never
+/// opens by accident. `field_access_result_mapping_names_every_variant` fails
+/// when the SDK gains a variant, so a new one gets a deliberate mapping here.
+fn field_access_denies(vote: &FieldAccessResult) -> bool {
+    match vote {
+        FieldAccessResult::Allow | FieldAccessResult::NoOpinion => false,
+        FieldAccessResult::Deny => true,
+        _ => true,
+    }
 }
 
 /// Remove from a `fields` JSON object every key whose decision is `false`
@@ -371,10 +491,28 @@ pub const DELETE_REVISIONS: &str = "delete revisions";
 /// (`routes::helpers::read_stages`).
 pub const USE_STAGES: &str = "use stages";
 
+/// The permission that reviews what publishing a stage changes, publishes
+/// it, and discards entries from it (`stage::review`).
+pub const PUBLISH_STAGES: &str = "publish stages";
+
 /// The permission that lets an author read their own unpublished items, as
 /// Drupal's permission of the same name does. Granted by no migration; a
 /// site imported from Drupal keeps it on the roles that held it there.
-pub const VIEW_OWN_UNPUBLISHED: &str = "view own unpublished content";
+pub const VIEW_OWN_UNPUBLISHED: &str = crate::access::decide::VIEW_OWN_UNPUBLISHED;
+
+/// The permission that lets a user set an item's own comment override —
+/// `inherit`, `open`, `closed` or `hidden` — whatever its content type's
+/// comment setting is (B239). The type's own setting is behind `administer
+/// site`, which does not fit a day to day editor; this is the narrower
+/// permission `trovato_comments` declares for just this. Granted by no
+/// migration; an administrator holds it implicitly.
+pub const SET_ITEM_COMMENT_STATUS: &str = "set item comment status";
+
+/// The permission [`ItemService::check_access`]'s published fast-path reads:
+/// without it, nothing is shown to a viewer by that path at all. Named here so
+/// [`ItemService::search_visibility`] can ask for it under its own name rather
+/// than a repeated string literal.
+pub const ACCESS_CONTENT: &str = "access content";
 
 /// A write refused by one of the two item write gates.
 ///
@@ -412,6 +550,14 @@ pub enum WriteDenied {
         /// The state the write asked for.
         to: String,
     },
+    /// The write would change the item's own comment override, and the user
+    /// does not hold [`SET_ITEM_COMMENT_STATUS`].
+    CommentMode,
+    /// An edit in a stage would change what a revision does not hold: the
+    /// item's promotion, sticky placement, author or authored on time. A
+    /// stage's pending revision carries title, fields and status, so the
+    /// change could never reach Live; it is made on Live instead (B441).
+    LiveOnlyInStage,
 }
 
 impl std::fmt::Display for WriteDenied {
@@ -439,6 +585,15 @@ impl std::fmt::Display for WriteDenied {
                 "you may not move this item from {} to {}",
                 moderation::label(from),
                 moderation::label(to)
+            ),
+            Self::CommentMode => write!(
+                f,
+                "changing this item's comment status requires `{SET_ITEM_COMMENT_STATUS}`"
+            ),
+            Self::LiveOnlyInStage => write!(
+                f,
+                "an edit in a stage cannot change an item's promotion, sticky placement, author \
+                 or authored on time: switch to Live to change them"
             ),
         }
     }
@@ -523,13 +678,45 @@ struct ManagedFileRefs {
     uri: String,
     filename: String,
     filemime: String,
+    filesize: i64,
     alt_text: Option<String>,
+    /// The blog the file belongs to: a file of another blog is never served,
+    /// listed or attached, and answers as a missing file does.
+    tenant_id: Uuid,
     item_ids: Vec<Uuid>,
+}
+
+/// A managed file as [`ItemService::files_for_rows`] gives it.
+#[derive(Debug, Clone)]
+pub struct RowFile {
+    /// The items that reference the file.
+    pub referenced_by: Vec<Uuid>,
+    /// The file as [`ItemService::servable_files_by_id`] gives it to a
+    /// template: `{id, url, filename, mime, size, alt}`.
+    pub entry: serde_json::Value,
+}
+
+impl ManagedFileRefs {
+    /// The file as a template reads it: `{id, url, path, filename, mime,
+    /// size, alt}`, `size` in bytes. `path` is the file's place in the file
+    /// store (its URI after `local://`), what `/files/styles/<style>/<path>`
+    /// and the `image_style_url` template function name a derivative by.
+    fn entry(&self, public_url: impl Fn(&str) -> String) -> serde_json::Value {
+        serde_json::json!({
+            "id": self.id,
+            "url": public_url(&self.uri),
+            "path": self.uri.strip_prefix("local://"),
+            "filename": self.filename,
+            "mime": self.filemime,
+            "size": self.filesize,
+            "alt": self.alt_text,
+        })
+    }
 }
 
 /// The [`ManagedFileRefs`] of every managed file whose URI is in `$1` or whose
 /// id is in `$2`.
-const MANAGED_FILE_REFS_SQL: &str = "SELECT f.id, f.owner_id, f.uri, f.filename, f.filemime, f.alt_text, \
+const MANAGED_FILE_REFS_SQL: &str = "SELECT f.id, f.owner_id, f.uri, f.filename, f.filemime, f.filesize, f.alt_text, f.tenant_id, \
      COALESCE(array_agg(fr.item_id) FILTER (WHERE fr.item_id IS NOT NULL), '{}') AS item_ids \
      FROM file_managed f LEFT JOIN file_reference fr ON fr.file_id = f.id \
      WHERE f.uri = ANY($1) OR f.id = ANY($2) GROUP BY f.id";
@@ -598,8 +785,10 @@ impl ItemService {
         // host path can flush the very cache these read paths consult (amendment
         // α). `AppState` sets the one shared instance on the tap_services template.
         let field_access_cache = tap_services.field_access_cache.clone();
+        let groups = crate::group::GroupRules::new(pool.clone());
         Self {
             inner: Arc::new(ItemServiceInner {
+                groups,
                 pool,
                 dispatcher,
                 tap_services,
@@ -613,6 +802,7 @@ impl ItemService {
                 vector_store,
                 page_builder_components: std::sync::OnceLock::new(),
                 audit: std::sync::OnceLock::new(),
+                field_kinds: std::sync::OnceLock::new(),
                 view_counter: crate::content::view_counter::ViewCounter::default(),
             }),
         }
@@ -649,6 +839,38 @@ impl ItemService {
         let _ = self.inner.audit.set(audit);
     }
 
+    /// Hold the field kinds the loaded plugins declare. Set once, at startup.
+    pub fn set_field_kinds(&self, kinds: crate::content::field_kinds::FieldKinds) {
+        let _ = self.inner.field_kinds.set(kinds);
+    }
+
+    /// The field kinds this service checks plugin kind fields against.
+    fn field_kinds(&self) -> crate::content::field_kinds::FieldKinds {
+        self.inner.field_kinds.get().cloned().unwrap_or_default()
+    }
+
+    /// What the plugins' render taps answer for the plugin kind values in
+    /// `fields`, sanitised, by `(field, delta)`: one call per involved
+    /// plugin. A value with no entry takes the default display.
+    pub async fn render_plugin_fields(
+        &self,
+        fields: &serde_json::Value,
+        definitions: &[trovato_sdk::types::FieldDefinition],
+    ) -> std::collections::HashMap<(String, usize), String> {
+        let kinds = self.field_kinds();
+        if kinds.is_empty() {
+            return Default::default();
+        }
+        crate::content::field_kind_taps::render(
+            &self.inner.dispatcher,
+            &self.inner.tap_services,
+            &kinds,
+            definitions,
+            fields,
+        )
+        .await
+    }
+
     /// Record one item write in the audit log.
     async fn audit(
         &self,
@@ -683,37 +905,76 @@ impl ItemService {
     }
 
     /// Refuse a write whose page builder fields hold a page the registry does
-    /// not accept, with every error at once.
+    /// not accept, or change a layout the writer may not edit, with every
+    /// error at once.
     ///
     /// Only a value the write changes is checked: a page stored before a
     /// rule existed does not make an unrelated edit to its item unsaveable,
-    /// and the next edit of the page itself is checked in full.
+    /// and the next edit of the page itself is checked in full. A value equal
+    /// to the one in `existing` is unchanged, and so, where `existing` holds
+    /// none, is one equal to the value in `source`: what a translation that
+    /// has no layout of its own yet starts from.
+    ///
+    /// For a writer without `use page builder`
+    /// ([`super::page_builder::may_edit_layout`]) a layout the submission
+    /// leaves out is copied back from `existing`, as a denied field is in
+    /// [`Self::gate_field_writes`], so a partial `fields` object keeps the
+    /// stored layout rather than erasing it; any other change is refused.
     async fn validate_page_builder_fields(
         &self,
         item_type: &str,
-        fields: Option<&serde_json::Value>,
+        fields: Option<&mut serde_json::Value>,
         existing: Option<&serde_json::Value>,
+        source: Option<&serde_json::Value>,
+        user: &UserContext,
     ) -> Result<()> {
-        let Some(fields) = fields.and_then(|f| f.as_object()) else {
+        let Some(fields) = fields else {
             return Ok(());
         };
         let mut conn = self.inner.pool.acquire().await?;
         let definitions = file_refs::load_field_definitions(&mut conn, item_type).await?;
         drop(conn);
+        let may_edit = super::page_builder::may_edit_layout(user);
         let registry = self.page_builder_components();
         let mut refused = Vec::new();
         for def in definitions
             .iter()
             .filter(|d| matches!(d.field_type, trovato_sdk::types::FieldType::PageBuilder))
         {
-            let Some(value) = fields.get(&def.field_name) else {
-                continue;
-            };
-            if value.is_null() || existing.and_then(|e| e.get(&def.field_name)) == Some(value) {
+            let name = &def.field_name;
+            let previous = existing.and_then(|stored| stored.get(name));
+            if !may_edit
+                && let Some(previous) = previous
+                && let Some(submitted) = fields.as_object_mut()
+                && !submitted.contains_key(name)
+            {
+                submitted.insert(name.clone(), previous.clone());
+            }
+            let value = fields.get(name);
+            if value == previous
+                || (previous.is_none()
+                    && value.is_some()
+                    && value == source.and_then(|from| from.get(name)))
+            {
                 continue;
             }
+            if !may_edit {
+                refused.push((
+                    name.clone(),
+                    super::page_builder_components::FieldError {
+                        location: String::new(),
+                        component: String::new(),
+                        field: String::new(),
+                        message: "You do not have permission to edit this layout.".into(),
+                    },
+                ));
+                continue;
+            }
+            let Some(value) = value.filter(|value| !value.is_null()) else {
+                continue;
+            };
             for error in registry.validate_page(value) {
-                refused.push((def.field_name.clone(), error));
+                refused.push((name.clone(), error));
             }
         }
         if refused.is_empty() {
@@ -821,10 +1082,35 @@ impl ItemService {
     /// permission there. On any other type the state is ignored.
     pub async fn create_moderated(
         &self,
+        input: CreateItem,
+        created: Option<i64>,
+        moderation_state: Option<&str>,
+        user: &UserContext,
+    ) -> Result<Item> {
+        self.create_inner(input, created, moderation_state, user, None)
+            .await
+    }
+
+    /// [`Self::create`] for a new group: its counts and creator membership
+    /// are written in the item's own transaction
+    /// ([`crate::group::GroupService::create_group`]).
+    pub(crate) async fn create_seeded(
+        &self,
+        input: CreateItem,
+        user: &UserContext,
+        group: &crate::group::GroupSeed,
+    ) -> Result<Item> {
+        self.create_inner(input, None, None, user, Some(group))
+            .await
+    }
+
+    async fn create_inner(
+        &self,
         mut input: CreateItem,
         created: Option<i64>,
         moderation_state: Option<&str>,
         user: &UserContext,
+        group: Option<&crate::group::GroupSeed>,
     ) -> Result<Item> {
         Self::refuse_if_too_deep()?;
         // An item that names no language is in the site's default language,
@@ -866,8 +1152,20 @@ impl ItemService {
         // say otherwise, as is its authored on time.
         let new_author = (input.author_id != user.id).then_some(input.author_id);
         Self::gate_authoring(user, new_author, created, None)?;
+        // An item created in a group is gated on the viewer's roles there;
+        // any other new item has no item context yet (type level).
+        let block = match group.and_then(|g| g.content_group()) {
+            Some(group_id) => self.field_access_block_of_new_content(group_id, user).await,
+            None => None,
+        };
         let gated_fields = self
-            .gate_field_writes(user, &input.item_type, input.fields.as_ref(), None)
+            .gate_field_writes_for(
+                user,
+                &input.item_type,
+                input.fields.as_ref(),
+                None,
+                block.as_ref(),
+            )
             .await?;
         input.fields = gated_fields;
         // A create that says nothing about promote or sticky takes the type's
@@ -911,17 +1209,23 @@ impl ItemService {
         }
 
         // Pages are checked after presave, so what is stored is what passed.
-        self.validate_page_builder_fields(&input.item_type, input.fields.as_ref(), None)
-            .await?;
+        self.validate_page_builder_fields(
+            &input.item_type,
+            input.fields.as_mut(),
+            None,
+            None,
+            user,
+        )
+        .await?;
         self.validate_owned_terms(&input.item_type, input.fields.as_ref(), None)
             .await?;
 
-        // The field values pass the one check every write runs, then the
-        // files the item will reference: any it may not attach refuse the
-        // write, and the rest are indexed and promoted in the item's own
-        // transaction.
+        // The field values are put in their canonical shape and pass the one
+        // check every write runs, then the files the item will reference: any
+        // it may not attach refuse the write, and the rest are indexed and
+        // promoted in the item's own transaction.
         let refs = self
-            .checked_file_references(&input.item_type, input.fields.as_ref(), None)
+            .checked_file_references(&input.item_type, input.fields.as_mut(), None)
             .await?;
         self.authorize_new_file_references(None, &refs, user)
             .await?;
@@ -933,10 +1237,18 @@ impl ItemService {
             Some(&refs),
             created,
             moderated_state,
+            group,
         )
         .await?;
 
         self.write_alias(&item, true).await;
+
+        // The CDN purge: a new item is a page a visitor had never asked for,
+        // but it can appear on every listing page that already is one.
+        crate::edge_cache::purge([
+            crate::edge_cache::tags::item_tag(item.id),
+            crate::edge_cache::tags::ITEMS.to_string(),
+        ]);
 
         // tap_item_insert is a notification: the row exists, and what a handler
         // returns is not read (BL-88). Failures are logged by the dispatcher.
@@ -968,15 +1280,95 @@ impl ItemService {
     pub(crate) async fn check_imported_fields(
         &self,
         item_type: &str,
-        fields: &serde_json::Value,
+        fields: &mut serde_json::Value,
         previous: Option<&serde_json::Value>,
     ) -> Result<FileReferences> {
-        self.validate_page_builder_fields(item_type, Some(fields), previous)
-            .await?;
+        self.validate_page_builder_fields(
+            item_type,
+            Some(fields),
+            previous,
+            None,
+            &UserContext::background(),
+        )
+        .await?;
         self.validate_owned_terms(item_type, Some(fields), previous)
             .await?;
         self.checked_file_references(item_type, Some(fields), previous)
             .await
+    }
+
+    /// Change a stored item from type `from` to type `to` inside the
+    /// caller's transaction: the one place an item's type is written after
+    /// it is created.
+    ///
+    /// The caller writes the new revision (with the new type's fields, which
+    /// it has checked with no `previous`, the stored ones being the old
+    /// type's) in the same transaction, and clears the item caches once it
+    /// commits, as for any update (an import clears every cache). The `type`
+    /// column is written here, and the database trigger that queues the item
+    /// for search indexing fires on that update, so the search entry follows
+    /// the new type.
+    ///
+    /// What a type owns needs nothing else: URL aliases and redirects belong
+    /// to the item, not its type, and are left alone so old URLs keep
+    /// working (a path pattern applies when an alias is generated, never to
+    /// stored ones); comments, translations and revisions hang off the item
+    /// id; the comment and publishing defaults, tile visibility rules and
+    /// gather filters read the type at request time.
+    ///
+    /// Refused when `to` is not a content type, or the item is no longer
+    /// stored as `from`, or when either type is a group type or the item is
+    /// content of a group (groups key on the type; left for a follow up).
+    pub(crate) async fn change_type_in(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        id: Uuid,
+        from: &str,
+        to: &str,
+    ) -> Result<()> {
+        // On the transaction's own connection: the item row is locked, and a
+        // second connection from the pool could wait on a saturated one.
+        let known: bool =
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM item_type WHERE type = $1)")
+                .bind(to)
+                .fetch_one(&mut **tx)
+                .await
+                .context("failed to check item type existence")?;
+        if !known {
+            anyhow::bail!("content type '{to}' does not exist");
+        }
+        // Groups key on the type: a group is an item of a group type, and a
+        // group allows only certain content types. Nothing here reconciles
+        // that, so refuse rather than leave a group's rows pointing at an
+        // item the group's rules do not allow.
+        let grouped: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM group_type WHERE machine_name IN ($2, $3)) \
+             OR EXISTS(SELECT 1 FROM group_relationship \
+                       WHERE kind = 'content' AND target_type = 'item' AND target_id = $1)",
+        )
+        .bind(id)
+        .bind(from)
+        .bind(to)
+        .fetch_one(&mut **tx)
+        .await
+        .context("failed to check the item's groups")?;
+        if grouped {
+            anyhow::bail!(
+                "item {id} cannot change type from '{from}' to '{to}': a group type is \
+                 involved, or the item is content of a group"
+            );
+        }
+        let result = sqlx::query("UPDATE item SET type = $3 WHERE id = $1 AND type = $2")
+            .bind(id)
+            .bind(from)
+            .bind(to)
+            .execute(&mut **tx)
+            .await
+            .context("failed to change the item's type")?;
+        if result.rows_affected() != 1 {
+            anyhow::bail!("item {id} is no longer stored as a '{from}'");
+        }
+        Ok(())
     }
 
     /// Whether items of `item_type` are moderated: its `moderation` setting
@@ -1010,11 +1402,20 @@ impl ItemService {
     /// title and fields of a draft ahead of the published revision, over the
     /// item row. `None` for an item whose type is not moderated. One query
     /// more than a load, on the edit form only.
-    pub async fn load_for_moderation(&self, item: &Item) -> Result<Option<(&'static str, Item)>> {
+    /// In a stage (`stage`, for an item that is not the stage's own) the
+    /// editor works on the stage's pending revision, not on a draft on Live.
+    pub async fn load_for_moderation(
+        &self,
+        item: &Item,
+        stage: Option<Uuid>,
+    ) -> Result<Option<(&'static str, Item)>> {
         if !self.is_moderated(&item.item_type).await {
             return Ok(None);
         }
-        let latest = Item::latest_revision(&self.inner.pool, item.id).await?;
+        let latest = match Self::revision_stage(item, stage, false) {
+            Some(stage) => Item::pending_revision(&self.inner.pool, stage, item.id).await?,
+            None => Item::latest_revision(&self.inner.pool, item.id).await?,
+        };
         let state = Self::moderation_state_of(item, latest.as_ref());
         let mut working = item.clone();
         if let Some(latest) = latest.filter(|r| Some(r.id) != item.current_revision_id) {
@@ -1111,28 +1512,149 @@ impl ItemService {
     }
 
     /// The cached copy of item `id`, counted as an item cache hit or miss.
-    fn cached_item(&self, id: Uuid) -> Option<Item> {
+    ///
+    /// The cache is keyed by id alone and shared by every blog, so a cached
+    /// item of another blog than the request's is no item at all here, as
+    /// [`Item::find_by_id`] has it (hosted tenancy part 2).
+    ///
+    /// `None` is a miss; `Some(None)` is a hit on another blog's item, which
+    /// is settled here without a database read, so asking again and again
+    /// for a known foreign id costs no more than a hit.
+    fn cached_item(&self, id: Uuid) -> Option<Option<Item>> {
         self.inner
             .metrics
             .cache_lookup(CacheName::Item, self.inner.cache.get(&id))
+            .map(|(item, tenant)| crate::tenant_scope::admits(tenant).then_some(item))
     }
 
     /// Load an item by ID.
     pub async fn load(&self, id: Uuid) -> Result<Option<Item>> {
         // Check cache first
-        if let Some(item) = self.cached_item(id) {
-            return Ok(Some(item));
+        if let Some(cached) = self.cached_item(id) {
+            if cached.is_some() {
+                crate::edge_cache::tags::record_item(id);
+            }
+            return Ok(cached);
         }
 
-        // Load from database
-        let item = Item::find_by_id(&self.inner.pool, id).await?;
-
-        // Cache if found
-        if let Some(ref i) = item {
-            self.inner.cache.insert(id, i.clone());
+        // Load from database, with its blog, which the cache keeps.
+        let Some((item, tenant)) = Item::find_by_id_with_tenant(&self.inner.pool, id).await? else {
+            return Ok(None);
+        };
+        self.inner.cache.insert(id, (item.clone(), tenant));
+        if !crate::tenant_scope::admits(tenant) {
+            // Another blog's item does not exist in this request's blog.
+            return Ok(None);
         }
+        crate::edge_cache::tags::record_item(id);
 
-        Ok(item)
+        Ok(Some(item))
+    }
+
+    /// Load every item `ids` names, in the order of `ids`, a repeated id
+    /// once: [`Self::load`] for a batch. The ones in the item cache cost no
+    /// query and the rest load in one, which fills the cache, so a page
+    /// pointing at many items pays one statement cold and none warm, however
+    /// many it points at. An id naming no item, or another blog's item, is
+    /// left out. Access is the caller's to decide.
+    pub async fn load_many(&self, ids: &[Uuid]) -> Result<Vec<Item>> {
+        let mut seen: std::collections::HashSet<Uuid> = std::collections::HashSet::new();
+        let unique: Vec<Uuid> = ids.iter().copied().filter(|id| seen.insert(*id)).collect();
+        let mut found: HashMap<Uuid, Item> = HashMap::new();
+        let mut missing = Vec::new();
+        for id in &unique {
+            match self.cached_item(*id) {
+                Some(Some(item)) => {
+                    found.insert(*id, item);
+                }
+                Some(None) => {}
+                None => missing.push(*id),
+            }
+        }
+        for (item, tenant) in Item::find_by_ids_with_tenant(&self.inner.pool, &missing).await? {
+            self.inner.cache.insert(item.id, (item.clone(), tenant));
+            if crate::tenant_scope::admits(tenant) {
+                found.insert(item.id, item);
+            }
+        }
+        Ok(unique
+            .into_iter()
+            .filter_map(|id| found.remove(&id))
+            .inspect(|item| crate::edge_cache::tags::record_item(item.id))
+            .collect())
+    }
+
+    /// Put `stage`'s pending revision of `item` (B441) over it: its title,
+    /// fields and status, and when it was made as `changed`. The item keeps
+    /// its id, its stage and its current revision id. One query, by the
+    /// pointer's primary key; nothing when the stage has no pending
+    /// revision of it.
+    pub async fn overlay_pending(&self, item: &mut Item, stage: Uuid) -> Result<bool> {
+        let row: Option<(String, i16, serde_json::Value, i64)> = sqlx::query_as(
+            "SELECT r.title, r.status, r.fields, r.created FROM stage_item_revision p \
+             JOIN item_revision r ON r.id = p.revision_id \
+             WHERE p.stage_id = $1 AND p.item_id = $2",
+        )
+        .bind(stage)
+        .bind(item.id)
+        .fetch_optional(&self.inner.pool)
+        .await
+        .context("failed to read the stage's pending revision")?;
+        let Some((title, status, fields, created)) = row else {
+            return Ok(false);
+        };
+        item.title = title;
+        item.status = status;
+        item.fields = fields;
+        item.changed = created;
+        Ok(true)
+    }
+
+    /// Put each stage's pending revision over the items of `items` it has
+    /// one of: the title, fields and status, as [`Self::overlay_pending`]
+    /// does for one, in one query for the page.
+    pub async fn overlay_pending_page(&self, items: &mut [Item], stage: Uuid) -> Result<()> {
+        if stage == LIVE_STAGE_ID || items.is_empty() {
+            return Ok(());
+        }
+        let ids: Vec<Uuid> = items.iter().map(|i| i.id).collect();
+        let rows: Vec<(Uuid, String, i16, serde_json::Value, i64)> = sqlx::query_as(
+            "SELECT p.item_id, r.title, r.status, r.fields, r.created FROM stage_item_revision p \
+             JOIN item_revision r ON r.id = p.revision_id \
+             WHERE p.stage_id = $1 AND p.item_id = ANY($2)",
+        )
+        .bind(stage)
+        .bind(&ids)
+        .fetch_all(&self.inner.pool)
+        .await
+        .context("failed to read the stage's pending revisions")?;
+        let mut by_id: HashMap<Uuid, (String, i16, serde_json::Value, i64)> = rows
+            .into_iter()
+            .map(|(id, title, status, fields, created)| (id, (title, status, fields, created)))
+            .collect();
+        for item in items.iter_mut() {
+            if let Some((title, status, fields, created)) = by_id.remove(&item.id) {
+                item.title = title;
+                item.status = status;
+                item.fields = fields;
+                item.changed = created;
+            }
+        }
+        Ok(())
+    }
+
+    /// Load an item as it reads in `stage`: [`Self::load`], then the
+    /// stage's pending revision of it over it (B441). `None`, Live, or the
+    /// item's own stage is [`Self::load`] alone, with no query more: a Live
+    /// read never pays for stages.
+    pub async fn load_in_stage(&self, id: Uuid, stage: Option<Uuid>) -> Result<Option<Item>> {
+        let Some(mut item) = self.load(id).await? else {
+            return Ok(None);
+        };
+        if let Some(stage) = Self::revision_stage(&item, stage, false) {
+            self.overlay_pending(&mut item, stage).await?;
+        }
+        Ok(Some(item))
     }
 
     /// Load an item by ID with stage hierarchy overlay.
@@ -1143,23 +1665,47 @@ impl ItemService {
     ///
     /// Falls back to `load()` if the item exists but isn't in any of the given stages
     /// (e.g., it was loaded by a direct UUID link).
+    ///
+    /// The first stage's pending revision of the item, when it has one, is
+    /// put over a Live item (B441, [`Self::overlay_pending`]): an item has
+    /// one row whatever stage edits it, and a stage's version of a Live item
+    /// is a revision of it. The cache holds the item row only.
     pub async fn load_with_overlay(&self, id: Uuid, stage_ids: &[Uuid]) -> Result<Option<Item>> {
+        let mut item = self.load_with_overlay_row(id, stage_ids).await?;
+        if let (Some(item), Some(stage)) = (item.as_mut(), stage_ids.first())
+            && Self::revision_stage(item, Some(*stage), false).is_some()
+        {
+            self.overlay_pending(item, *stage).await?;
+        }
+        Ok(item)
+    }
+
+    /// The item row [`Self::load_with_overlay`] starts from.
+    async fn load_with_overlay_row(&self, id: Uuid, stage_ids: &[Uuid]) -> Result<Option<Item>> {
         // Check cache first (cache is stage-agnostic — items have single stage_id)
-        if let Some(item) = self.cached_item(id) {
+        match self.cached_item(id) {
+            // Another blog's item: nothing to read.
+            Some(None) => return Ok(None),
             // Verify the item's stage is in our overlay list
-            if stage_ids.contains(&item.stage_id) {
+            Some(Some(item)) if stage_ids.contains(&item.stage_id) => {
+                crate::edge_cache::tags::record_item(id);
                 return Ok(Some(item));
             }
+            _ => {}
         }
 
         // Load from database — the item has a single stage_id
-        let item = Item::find_by_id(&self.inner.pool, id).await?;
+        let Some((item, tenant)) = Item::find_by_id_with_tenant(&self.inner.pool, id).await? else {
+            return Ok(None);
+        };
 
-        if let Some(ref i) = item {
-            // Only return if the item is in one of the visible stages
-            if stage_ids.contains(&i.stage_id) {
-                self.inner.cache.insert(id, i.clone());
-                return Ok(Some(i.clone()));
+        // Only return if the item is in one of the visible stages, and of
+        // this request's blog.
+        if stage_ids.contains(&item.stage_id) {
+            self.inner.cache.insert(id, (item.clone(), tenant));
+            if crate::tenant_scope::admits(tenant) {
+                crate::edge_cache::tags::record_item(id);
+                return Ok(Some(item));
             }
         }
 
@@ -1228,8 +1774,27 @@ impl ItemService {
                     .load_translation(item_id, language)
                     .await?
                     .map(|t| t.fields);
-                self.gate_field_writes(user, &item.item_type, Some(fields), stored.as_ref())
-                    .await?
+                let block = self.field_access_block(item.id, user).await;
+                let mut gated = self
+                    .gate_field_writes_for(
+                        user,
+                        &item.item_type,
+                        Some(fields),
+                        stored.as_ref(),
+                        block.as_ref(),
+                    )
+                    .await?;
+                // A first translation starts from the item's own layout, so
+                // carrying it over unchanged is not a change to it.
+                self.validate_page_builder_fields(
+                    &item.item_type,
+                    gated.as_mut(),
+                    stored.as_ref(),
+                    Some(&item.fields),
+                    user,
+                )
+                .await?;
+                gated
             }
             None => None,
         };
@@ -1307,6 +1872,20 @@ impl ItemService {
         .await
         .context("failed to list translations")?;
         Ok(rows)
+    }
+
+    /// The translations of every item in `item_ids`, `(item_id, language,
+    /// title)` by item and language: one query for a page of the admin content
+    /// list, which shows a row per translation.
+    pub async fn translations_of(&self, item_ids: &[Uuid]) -> Result<Vec<(Uuid, String, String)>> {
+        sqlx::query_as::<_, (Uuid, String, String)>(
+            "SELECT item_id, language, title FROM item_translation \
+             WHERE item_id = ANY($1) ORDER BY item_id, language",
+        )
+        .bind(item_ids)
+        .fetch_all(&self.inner.pool)
+        .await
+        .context("failed to list the page's translations")
     }
 
     /// Whether `user` may write a translation of `item`: `edit` access on it,
@@ -1394,7 +1973,7 @@ impl ItemService {
     /// order asked and then by language, with the field tier applied to each
     /// translation's `fields` as it is to an item's.
     ///
-    /// Three queries and one field decision per distinct type, whatever the
+    /// Three queries and one field decision per distinct (type, group context), whatever the
     /// number of items: the items, their translations, and the decisions.
     pub async fn translations_for_view(
         &self,
@@ -1419,27 +1998,22 @@ impl ItemService {
         .context("failed to list item translations")?;
 
         // The background principal reads with kernel authority, as `get-item`
-        // does for it: no field tier.
-        let mut fields_by_type: HashMap<&str, Vec<String>> = HashMap::new();
-        for row in rows.iter().filter(|_| !user.is_background()) {
-            let names = fields_by_type
-                .entry(type_of[&row.item_id].as_str())
-                .or_default();
-            for key in row.fields.as_object().into_iter().flat_map(|o| o.keys()) {
-                if !names.contains(key) {
-                    names.push(key.clone());
-                }
-            }
-        }
-        let mut decisions_by_type: HashMap<String, HashMap<String, bool>> = HashMap::new();
-        for (item_type, names) in fields_by_type {
-            let decisions = self
-                .field_access_decisions(user, item_type, &names, "view")
-                .await;
-            decisions_by_type.insert(item_type.to_string(), decisions);
-        }
-        for row in &mut rows {
-            if let Some(decisions) = decisions_by_type.get(&type_of[&row.item_id]) {
+        // does for it: no field tier. Every other viewer gets one decision per
+        // distinct (type, group context), each row decided as its own item.
+        if !user.is_background() {
+            let asked: Vec<(Uuid, String, Vec<String>)> = rows
+                .iter()
+                .map(|row| {
+                    let names = row
+                        .fields
+                        .as_object()
+                        .map(|o| o.keys().cloned().collect())
+                        .unwrap_or_default();
+                    (row.item_id, type_of[&row.item_id].clone(), names)
+                })
+                .collect();
+            let decisions = self.field_access_decisions_page(user, &asked, "view").await;
+            for (row, decisions) in rows.iter_mut().zip(&decisions) {
                 apply_field_decisions(&mut row.fields, decisions);
             }
         }
@@ -1520,7 +2094,18 @@ impl ItemService {
         id: Uuid,
         user: &UserContext,
     ) -> Result<Option<(Item, Vec<String>)>> {
-        let Some(mut item) = self.load(id).await? else {
+        self.load_for_view_in(id, user, None).await
+    }
+
+    /// [`Self::load_for_view`] as the item reads in `stage`
+    /// ([`Self::load_in_stage`]).
+    pub async fn load_for_view_in(
+        &self,
+        id: Uuid,
+        user: &UserContext,
+        stage: Option<Uuid>,
+    ) -> Result<Option<(Item, Vec<String>)>> {
+        let Some(mut item) = self.load_in_stage(id, stage).await? else {
             return Ok(None);
         };
 
@@ -1577,13 +2162,75 @@ impl ItemService {
     pub async fn update_moderated(
         &self,
         id: Uuid,
+        input: UpdateItem,
+        moderation_state: Option<&str>,
+        user: &UserContext,
+    ) -> Result<Option<Item>> {
+        self.update_moderated_in(id, input, moderation_state, None, user)
+            .await
+    }
+
+    /// [`Self::update`] made with the session in `stage` (B441).
+    pub async fn update_in_stage(
+        &self,
+        id: Uuid,
+        input: UpdateItem,
+        stage: Uuid,
+        user: &UserContext,
+    ) -> Result<Option<Item>> {
+        self.update_moderated_in(id, input, None, Some(stage), user)
+            .await
+    }
+
+    /// Whether `input` changes what an item revision does not hold: the
+    /// promotion, sticky placement, author or authored on time of `existing`.
+    /// Asking for the value already stored is no change; the authored on
+    /// time is compared to the minute, the precision the edit form posts it
+    /// in, so a form saved as it was rendered changes nothing.
+    fn changes_live_only(input: &UpdateItem, existing: &Item) -> bool {
+        input.promote.is_some_and(|v| v != existing.promote)
+            || input.sticky.is_some_and(|v| v != existing.sticky)
+            || input.author_id.is_some_and(|v| v != existing.author_id)
+            || input
+                .created
+                .is_some_and(|v| v.div_euclid(60) != existing.created.div_euclid(60))
+    }
+
+    /// The stage an edit of `item` in `stage` is a pending revision in: the
+    /// stage, when it is not Live, the item is a Live item, and the edit does
+    /// not move it (`moves`, the explicit workflow move, which stays a move).
+    /// A publish makes a pending revision current on a Live item only, so an
+    /// item of another stage is never given one: it saves on its own stage,
+    /// as an item of that stage always has.
+    pub fn revision_stage(item: &Item, stage: Option<Uuid>, moves: bool) -> Option<Uuid> {
+        stage.filter(|s| *s != LIVE_STAGE_ID && item.stage_id == LIVE_STAGE_ID && !moves)
+    }
+
+    /// [`Self::update_moderated`] made with the session in `stage`.
+    ///
+    /// An edit of an item that is not the stage's own (a Live item) is a
+    /// revision of that same item made in the stage (B441): the revision is
+    /// written with its `stage_id`, and the stage's pending revision pointer
+    /// (`stage_item_revision`) is set to it, its base being the item's
+    /// current revision on the stage's first edit. The item row, its current
+    /// revision, its file references, its search entry and the Live caches
+    /// are not touched: Live is what it was until the stage publishes. The
+    /// edit starts from the stage's own version (its pending revision, if
+    /// any). Access, the field and publish gates, moderation and the presave
+    /// tap run as for any save; `tap_item_update` hears of it with the item's
+    /// `stage_id` set to the stage, and the indexing taps and the embedding do
+    /// not run, as nothing Live changed. Returned is the stage's version.
+    pub async fn update_moderated_in(
+        &self,
+        id: Uuid,
         mut input: UpdateItem,
         moderation_state: Option<&str>,
+        stage: Option<Uuid>,
         user: &UserContext,
     ) -> Result<Option<Item>> {
         Self::refuse_if_too_deep()?;
         // Load existing item
-        let Some(existing) = self.load(id).await? else {
+        let Some(mut existing) = self.load(id).await? else {
             return Ok(None);
         };
 
@@ -1594,9 +2241,19 @@ impl ItemService {
 
         // A stage change is a move, decided by the workflow (the edit access
         // just checked is the other half of the rule). Asking for the stage the
-        // item is already on is no move at all.
+        // item is already on is no move at all, so it is cleared before the
+        // save is placed: naming the item's own stage never turns a stage save
+        // into a Live one.
         if input.stage_id == Some(existing.stage_id) {
             input.stage_id = None;
+        }
+        // The current revision the edit is built from, as read: a stage's
+        // first edit records it as the base, so a Live save after this read
+        // is a `live_modified` conflict rather than taken for the base.
+        let base = existing.current_revision_id;
+        let in_stage = Self::revision_stage(&existing, stage, input.stage_id.is_some());
+        if let Some(stage) = in_stage {
+            self.overlay_pending(&mut existing, stage).await?;
         }
         if let Some(to) = input.stage_id {
             let view = self.stage_view().await?;
@@ -1609,10 +2266,16 @@ impl ItemService {
         // Field-level and publish gates, after item-level access and before the
         // presave tap. A denied field the submission left out is copied back
         // here, so a partial `fields` object cannot erase it.
+        let mut draft_fields = None;
         let mut moderated_state = None;
         let mut forward = false;
         if self.is_moderated(&existing.item_type).await {
-            let latest = Item::latest_revision(&self.inner.pool, id).await?;
+            // In a stage the edit continues the stage's own revision (none
+            // yet: the Live item as it is), never a draft on Live.
+            let latest = match in_stage {
+                Some(stage) => Item::pending_revision(&self.inner.pool, stage, id).await?,
+                None => Item::latest_revision(&self.inner.pool, id).await?,
+            };
             let from = Self::moderation_state_of(&existing, latest.as_ref());
             let requested = match (moderation_state, input.status) {
                 (Some(name), _) => Some(name),
@@ -1634,6 +2297,7 @@ impl ItemService {
             {
                 input.title.get_or_insert_with(|| latest.title.clone());
                 input.fields.get_or_insert_with(|| latest.fields.clone());
+                draft_fields = Some(latest.fields.clone());
             }
             forward = to == moderation::DRAFT && existing.is_published();
             input.status = Some(if forward {
@@ -1641,6 +2305,12 @@ impl ItemService {
             } else {
                 moderation::status_of(to)
             });
+            // In a stage, a draft over a published item is the stage's
+            // revision, kept published as it is: the stage holds it until
+            // it publishes, which is what a forward revision is for.
+            if in_stage.is_some() {
+                forward = false;
+            }
             moderated_state = Some(to);
         } else {
             input.status = Self::gate_publish(user, input.status, Some(existing.status))?;
@@ -1657,12 +2327,20 @@ impl ItemService {
             input.created,
             Some((existing.author_id, existing.created)),
         )?;
+        // A stage's revision holds title, fields and status only: anything
+        // else the edit would change is refused, never accepted and dropped.
+        if in_stage.is_some() && Self::changes_live_only(&input, &existing) {
+            return Err(WriteDenied::LiveOnlyInStage.into());
+        }
+        let prior_fields = draft_fields.as_ref().unwrap_or(&existing.fields);
+        let block = self.field_access_block(existing.id, user).await;
         let gated_fields = self
-            .gate_field_writes(
+            .gate_field_writes_for(
                 user,
                 &existing.item_type,
                 input.fields.as_ref(),
                 Some(&existing.fields),
+                block.as_ref(),
             )
             .await?;
         input.fields = gated_fields;
@@ -1696,8 +2374,10 @@ impl ItemService {
 
         self.validate_page_builder_fields(
             &existing.item_type,
-            input.fields.as_ref(),
-            Some(&existing.fields),
+            input.fields.as_mut(),
+            Some(prior_fields),
+            None,
+            user,
         )
         .await?;
         self.validate_owned_terms(
@@ -1710,7 +2390,7 @@ impl ItemService {
         // A write that replaces `fields` has its changed values checked and
         // replaces the item's file references, in the same transaction; one
         // that leaves `fields` alone leaves them.
-        let refs = match input.fields.as_ref() {
+        let refs = match input.fields.as_mut() {
             Some(fields) => {
                 let refs = self
                     .checked_file_references(
@@ -1725,6 +2405,47 @@ impl ItemService {
             }
             None => None,
         };
+
+        if let Some(stage) = in_stage {
+            // The item is not saved past this point, so its title and fields
+            // are moved into the result rather than copied.
+            let title = input
+                .title
+                .take()
+                .unwrap_or_else(|| std::mem::take(&mut existing.title));
+            let fields = input
+                .fields
+                .take()
+                .unwrap_or_else(|| std::mem::take(&mut existing.fields));
+            let status = input.status.unwrap_or(existing.status);
+            let revision_id = Item::insert_stage_revision(
+                &self.inner.pool,
+                id,
+                stage,
+                user.id,
+                &title,
+                status,
+                &fields,
+                input.log.as_deref(),
+                moderated_state,
+                base,
+            )
+            .await?;
+            let mut staged = existing;
+            staged.title = title;
+            staged.fields = fields;
+            staged.status = status;
+            staged.stage_id = stage;
+            info!(item_id = %id, revision_id = %revision_id, stage = %stage, "revision saved in a stage");
+            let item_json = serde_json::to_string(&staged).context("serialize item")?;
+            self.dispatch_write_tap("tap_item_update", &item_json, user)
+                .await;
+            let mut details = Self::audit_details(&staged);
+            details["revision_id"] = serde_json::Value::from(revision_id.to_string());
+            details["stage_id"] = serde_json::Value::from(stage.to_string());
+            self.audit("update", id, Some(user), details).await;
+            return Ok(Some(staged));
+        }
 
         // A draft over a published item: a revision, and nothing else. The
         // item row, its alias, its file references and the search index keep
@@ -1830,12 +2551,29 @@ impl ItemService {
         // become searchable via the SemanticSimilarity gather operator. Both an
         // embedding provider and a vector store must be wired; otherwise there
         // is nothing to embed into (the same gate the sync path always had).
-        let (Some(_ai), Some(store)) = (&self.inner.ai_providers, &self.inner.vector_store) else {
+        let (Some(ai), Some(store)) = (&self.inner.ai_providers, &self.inner.vector_store) else {
             return;
         };
 
         let text = item_embedding_text(item);
         if text.trim().is_empty() {
+            return;
+        }
+
+        if ai
+            .ai_allowed(crate::services::ai_switch::AiFeature::Search)
+            .await
+            .is_err()
+        {
+            if let Err(e) = embed_index::mark_pending(
+                &self.inner.pool,
+                item.id,
+                &embed_index::embed_content_hash(&text),
+            )
+            .await
+            {
+                warn!(item_id=%item.id,error=%e,"failed to mark an item for embedding later");
+            }
             return;
         }
 
@@ -1938,6 +2676,17 @@ impl ItemService {
                     .await;
                 }
             }
+            Err(e) if crate::services::ai_switch::is_disabled(&e) => {
+                if let Err(e) = embed_index::mark_pending(
+                    &self.inner.pool,
+                    item.id,
+                    &embed_index::embed_content_hash(text),
+                )
+                .await
+                {
+                    warn!(item_id=%item.id,error=%e,"failed to mark an item for embedding later");
+                }
+            }
             // No embedding provider configured — nothing to store.
             Ok(None) => {}
             Err(e) => {
@@ -1945,6 +2694,66 @@ impl ItemService {
                 let _ = embed_index::mark_failed(&self.inner.pool, item.id, &e.to_string()).await;
             }
         }
+    }
+
+    pub(crate) async fn clear_erased_account_caches(&self, user: Uuid, item_types: &[String]) {
+        self.clear_cache();
+        self.inner.groups.forget_user(user).await;
+        for kind in item_types {
+            self.inner.groups.forget_type_everywhere(kind).await;
+        }
+    }
+
+    pub(crate) async fn notify_account_item_deletes(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        items: &[Item],
+        actor: &UserContext,
+    ) -> Result<()> {
+        let handlers = self
+            .inner
+            .dispatcher
+            .registry()
+            .get_handlers("tap_item_delete");
+        if handlers.is_empty() {
+            return Ok(());
+        }
+        let mut owners = Vec::new();
+        let mut names = Vec::new();
+        for item in items {
+            let mut input = serde_json::to_value(item)?;
+            input["account_erasure"] = serde_json::Value::Bool(true);
+            for result in self
+                .dispatch_write_tap("tap_item_delete", &input.to_string(), actor)
+                .await
+            {
+                let authorized = handlers.iter().any(|handler| {
+                    let info = &handler.plugin.info;
+                    info.name == result.plugin_name
+                        && info.capabilities.as_ref().is_some_and(|caps| {
+                            caps.host_interfaces
+                                .iter()
+                                .any(|interface| interface == "timer")
+                        })
+                });
+                if authorized
+                    && let Ok(output) = serde_json::from_str::<serde_json::Value>(&result.output)
+                    && let Some(timers) = output["cancel_timers"].as_array()
+                {
+                    for name in timers.iter().filter_map(|value| value.as_str()) {
+                        owners.push(result.plugin_name.clone());
+                        names.push(name.to_owned());
+                    }
+                }
+            }
+        }
+        if !names.is_empty() {
+            sqlx::query("WITH gone AS (DELETE FROM scheduled_timer t USING unnest($1::text[],$2::text[]) r(owner,name)
+                WHERE t.owner=r.owner AND t.name=r.name RETURNING t.run_at)
+                SELECT pg_notify($3,(extract(epoch FROM min(run_at))*1000)::bigint::text) FROM gone HAVING count(*)>0")
+                .bind(&owners).bind(&names).bind(crate::timer::NOTIFY_CHANNEL).execute(&mut **tx).await?;
+        }
+        Ok(())
     }
 
     /// Delete an item with tap_item_delete invocation.
@@ -1972,6 +2781,17 @@ impl ItemService {
         if deleted {
             // Invalidate cache
             self.invalidate(id);
+            // A group item takes its memberships with it (the delete
+            // trigger): the grants computed with its type are dropped
+            // (B298b).
+            // Whatever blog the delete runs on (the CLI, the network host):
+            // every owner's type of that name, read from this server's copy.
+            // Only the owners of a type of that name are retired.
+            if let Ok(owners) = self.inner.groups.owners_of(&item.item_type).await {
+                for owner in owners {
+                    self.inner.groups.forget_type(&item.item_type, owner).await;
+                }
+            }
             info!(item_id = %id, "item deleted");
             self.audit("delete", id, Some(user), Self::audit_details(&item))
                 .await;
@@ -1983,15 +2803,18 @@ impl ItemService {
     }
 
     /// The files `fields` references, for an item of `item_type`, after its
-    /// values pass the one field value check ([`field_values`]): `Err` carrying
-    /// [`field_values::InvalidFieldValues`] when they do not. `previous` is the stored field
-    /// map on an update or revert; a field the write leaves as it was is not
-    /// judged again. One read of the type's field definitions serves both, and
-    /// the tags the write names are looked up in one query. See [`file_refs`].
+    /// values are put in their canonical shape
+    /// ([`field_value::canonicalize_field_values`]: a Telephone's `e164`, a
+    /// Link without its empty members) and pass the one field value check
+    /// ([`field_values`]): `Err` carrying [`field_values::InvalidFieldValues`]
+    /// when they do not. `previous` is the stored field map on an update or
+    /// revert; a field the write leaves as it was is not judged again. One
+    /// read of the type's field definitions serves all three, and the tags the
+    /// write names are looked up in one query. See [`file_refs`].
     async fn checked_file_references(
         &self,
         item_type: &str,
-        fields: Option<&serde_json::Value>,
+        fields: Option<&mut serde_json::Value>,
         previous: Option<&serde_json::Value>,
     ) -> Result<FileReferences> {
         let Some(fields) = fields else {
@@ -1999,7 +2822,31 @@ impl ItemService {
         };
         let mut conn = self.inner.pool.acquire().await?;
         let definitions = file_refs::load_field_definitions(&mut conn, item_type).await?;
-        field_values::validate_field_values(&mut conn, &definitions, fields, previous).await?;
+        let kinds = self.field_kinds();
+        field_value::canonicalize_field_values(fields, &definitions, previous, &kinds);
+        if kinds.is_empty() {
+            // No plugin declares a kind: no tap to call, so the connection
+            // serves the check too.
+            field_values::validate_field_values(&mut conn, &definitions, fields, previous, &kinds)
+                .await?;
+            return Ok(file_refs::extract_file_references(fields, &definitions));
+        }
+        // Not held across a plugin call: a validate tap may itself need a
+        // pooled connection, and a connection waiting on one starves the pool.
+        drop(conn);
+        crate::content::field_kind_taps::validate(
+            &self.inner.dispatcher,
+            &self.inner.tap_services,
+            &kinds,
+            &definitions,
+            fields,
+            previous,
+        )
+        .await?;
+        let fields = &*fields;
+        let mut conn = self.inner.pool.acquire().await?;
+        field_values::validate_field_values(&mut conn, &definitions, fields, previous, &kinds)
+            .await?;
         Ok(file_refs::extract_file_references(fields, &definitions))
     }
 
@@ -2023,7 +2870,15 @@ impl ItemService {
         {
             return Ok(());
         }
-        let files = self.managed_file_refs(&refs.uris, &refs.ids).await?;
+        // A file of another blog is a file that does not exist here: it is
+        // neither refused nor attached (`sync_item_file_references` skips it),
+        // so a write answers the same whichever blog owns the file.
+        let files: Vec<ManagedFileRefs> = self
+            .managed_file_refs(&refs.uris, &refs.ids)
+            .await?
+            .into_iter()
+            .filter(|f| crate::tenant_scope::admits(f.tenant_id))
+            .collect();
         let new: Vec<ManagedFileRefs> = files
             .into_iter()
             .filter(|f| item_id.is_none_or(|id| !f.item_ids.contains(&id)))
@@ -2054,27 +2909,36 @@ impl ItemService {
     }
 
     /// Which of `files` may be streamed to `viewer` under the any-referencing
-    /// policy (D-29): the viewer is an admin; **or** an item referencing the
-    /// file passes item-level `check_access("view")`; **or** the file is
-    /// referenced by no item (orphan / in-flight upload) and the viewer is its
-    /// uploader. The referencing items of the whole set load in one query.
+    /// policy (D-29): the viewer administers files
+    /// ([`crate::file::administers_files`], B437: an administrator, or a
+    /// holder of `access files` or `administer files`, who list every file
+    /// too); **or** an item referencing the file passes item-level
+    /// `check_access("view")`; **or** the file is referenced by no item
+    /// (orphan / in-flight upload) and the viewer is its uploader. The
+    /// referencing items of the whole set load in one query.
     async fn servable_files(
         &self,
         files: &[ManagedFileRefs],
         viewer: &UserContext,
     ) -> Result<std::collections::HashSet<Uuid>> {
-        if viewer.is_admin() {
+        // A file of another blog is never servable, to anyone.
+        let files: Vec<&ManagedFileRefs> = files
+            .iter()
+            .filter(|f| crate::tenant_scope::admits(f.tenant_id))
+            .collect();
+        if crate::file::administers_files(viewer) {
             return Ok(files.iter().map(|f| f.id).collect());
         }
         let mut item_ids: Vec<Uuid> = files.iter().flat_map(|f| f.item_ids.clone()).collect();
         item_ids.sort();
         item_ids.dedup();
-        let mut viewable = std::collections::HashSet::new();
-        for item in Item::find_by_ids(&self.inner.pool, &item_ids).await? {
-            if self.check_access(&item, "view", viewer).await? {
-                viewable.insert(item.id);
-            }
-        }
+        let items = Item::find_by_ids(&self.inner.pool, &item_ids).await?;
+        let allowed = self.access_batch(&items, "view", viewer).await;
+        let viewable: std::collections::HashSet<Uuid> = items
+            .iter()
+            .zip(allowed)
+            .filter_map(|(item, allowed)| allowed.then_some(item.id))
+            .collect();
         Ok(files
             .iter()
             .filter(|f| {
@@ -2120,60 +2984,58 @@ impl ItemService {
         ))
     }
 
-    /// The File field values of `item`, resolved to the files `viewer` may be
-    /// served, keyed by field name: `{id, url, filename, mime, alt}` each, in
-    /// the field's order. One query for every file the item names, and one for
-    /// the items referencing them (the access rule of [`Self::can_serve_file`]).
-    /// A uuid naming no file, or a file the viewer may not fetch, is left out.
-    pub async fn referenced_files(
+    /// The managed files `ids` name that `viewer` may be served, keyed by
+    /// file id, each `{id, url, filename, mime, size, alt}` as a template reads
+    /// it. One query for the files and one for the items referencing them (the
+    /// access rule of [`Self::can_serve_file`]); none at all when `ids` is
+    /// empty. A uuid naming no file, or a file the viewer may not fetch, is
+    /// left out. The item page resolves every File field it shows through
+    /// this, once, and both its `referenced_files` and its rendered fields
+    /// read the result.
+    pub async fn servable_files_by_id(
         &self,
-        item: &Item,
-        definitions: &[trovato_sdk::types::FieldDefinition],
+        ids: &[Uuid],
         public_url: impl Fn(&str) -> String,
         viewer: &UserContext,
-    ) -> Result<HashMap<String, Vec<serde_json::Value>>> {
-        let file_fields: Vec<(&str, Vec<Uuid>)> = definitions
-            .iter()
-            .filter(|d| matches!(d.field_type, trovato_sdk::types::FieldType::File))
-            .map(|d| {
-                (
-                    d.field_name.as_str(),
-                    file_refs::file_field_ids(item.fields.get(&d.field_name)),
-                )
-            })
-            .filter(|(_, ids)| !ids.is_empty())
-            .collect();
-        let ids: Vec<Uuid> = file_fields
-            .iter()
-            .flat_map(|(_, ids)| ids.clone())
-            .collect();
+    ) -> Result<HashMap<Uuid, serde_json::Value>> {
         if ids.is_empty() {
             return Ok(HashMap::new());
         }
-        let files = self.managed_file_refs(&[], &ids).await?;
+        let files = self.managed_file_refs(&[], ids).await?;
         let servable = self.servable_files(&files, viewer).await?;
-        let by_id: HashMap<Uuid, &ManagedFileRefs> = files
+        Ok(files
             .iter()
             .filter(|f| servable.contains(&f.id))
-            .map(|f| (f.id, f))
-            .collect();
-        Ok(file_fields
+            .map(|f| (f.id, f.entry(&public_url)))
+            .collect())
+    }
+
+    /// The managed files `ids` name, for a gather's rows, keyed by file id.
+    /// One query, however many rows and files. Which rows may show which file
+    /// is the caller's to decide, from the items each row already passed
+    /// access for.
+    pub async fn files_for_rows(
+        &self,
+        ids: &[Uuid],
+        public_url: impl Fn(&str) -> String,
+    ) -> Result<HashMap<Uuid, RowFile>> {
+        if ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        Ok(self
+            .managed_file_refs(&[], ids)
+            .await?
             .into_iter()
-            .filter_map(|(name, ids)| {
-                let entries: Vec<serde_json::Value> = ids
-                    .iter()
-                    .filter_map(|id| by_id.get(id))
-                    .map(|f| {
-                        serde_json::json!({
-                            "id": f.id,
-                            "url": public_url(&f.uri),
-                            "filename": f.filename,
-                            "mime": f.filemime,
-                            "alt": f.alt_text,
-                        })
-                    })
-                    .collect();
-                (!entries.is_empty()).then(|| (name.to_string(), entries))
+            .filter(|f| crate::tenant_scope::admits(f.tenant_id))
+            .map(|f| {
+                let entry = f.entry(&public_url);
+                (
+                    f.id,
+                    RowFile {
+                        referenced_by: f.item_ids,
+                        entry,
+                    },
+                )
             })
             .collect())
     }
@@ -2270,17 +3132,20 @@ impl ItemService {
 
     /// FR-8 Story 3.7 — route search results through the shared access seam.
     ///
-    /// Search's own SQL applies only a coarse `status`/`author`/`stage` filter
-    /// and builds `ts_headline` snippets from the raw long text field, with no
-    /// field-level access. This runs each result row through the same seam
-    /// REST/SSR/gather use: (1) drop any result the viewer cannot see at the
-    /// item level (`check_access("view")`) — this catches plugin `tap_item_access`
-    /// denies the coarse SQL filter misses; (2) **redact the snippet** (the
+    /// Search's SQL decides which rows a viewer may see from
+    /// [`Self::search_visibility`] and builds `ts_headline` snippets from the
+    /// raw long text field, with no field-level access. This runs each result
+    /// row through the same seam REST/SSR/gather use: (1) drop any result the
+    /// viewer cannot see at the item level (`check_access("view")`), as
+    /// defence in depth: a drop means the predicate and `check_access` have
+    /// drifted, and is logged; (2) **redact the snippet** (the
     /// `ts_headline` source) for any result whose type denies the viewer that
     /// field under either of its two names, so a restricted field cannot leak
     /// through the highlight.
-    /// The field decision is **batched per distinct type** (N+1-free); the
-    /// per-result cost is one `check_access`, bounded to the page.
+    /// The field decision is **batched per distinct (type, group context)**
+    /// (N+1-free): results of one type in groups where the viewer holds the same
+    /// roles share a dispatch; the per-result cost is one `check_access`,
+    /// bounded to the page.
     ///
     /// Per-viewer/per-tier index *scoping* (OQ-5 / Cairn — excluding a
     /// restricted field from the ranked `search_vector` itself, not just the
@@ -2294,23 +3159,45 @@ impl ItemService {
         viewer: &UserContext,
     ) -> Vec<crate::search::SearchResult> {
         // Tier 1 — item-level access over each result (bounded to the page).
+        // Since B248 the SQL predicate (`search_visibility`) is built to agree
+        // with `check_access` by construction, so this loop should never drop
+        // a row in ordinary operation; a drop it logs below, because that
+        // means the two have drifted apart (or the caller handed in a
+        // `SearchVisibility` resolved for a different viewer).
         let mut visible: Vec<crate::search::SearchResult> = Vec::with_capacity(results.len());
         for r in results {
             match self.load(r.id).await {
-                Ok(Some(item))
+                Ok(Some(item)) => {
                     if self
                         .check_access(&item, "view", viewer)
                         .await
-                        .unwrap_or(false) =>
-                {
-                    visible.push(r);
+                        .unwrap_or(false)
+                    {
+                        visible.push(r);
+                    } else {
+                        warn!(
+                            item_id = %r.id,
+                            item_type = %r.item_type,
+                            reason = "check_access denied view",
+                            "search predicate drift: the search SQL returned a row \
+                             check_access denies this viewer; dropping it from the page"
+                        );
+                    }
                 }
-                _ => {} // missing or denied — absent from results entirely
+                Ok(None) => {} // deleted between the query and this load — not a drift
+                Err(e) => {
+                    warn!(
+                        item_id = %r.id,
+                        reason = "load failed",
+                        error = %e,
+                        "search result could not be loaded for its access check; dropping it"
+                    );
+                }
             }
         }
 
         // Tier 2 — redact the snippet where the long text field is denied, one
-        // field decision per distinct type. The snippet is built from that field
+        // field decision per distinct (type, group context). The snippet is built from that field
         // under either of its two names (BL-21), so a deny on either name has to
         // redact, or the name this type happens to use leaks past a deny on the
         // other.
@@ -2318,20 +3205,26 @@ impl ItemService {
             .iter()
             .map(|n| (*n).to_string())
             .collect();
-        let mut redact_by_type: HashMap<String, bool> = HashMap::new();
-        for r in &visible {
-            if !redact_by_type.contains_key(&r.item_type) {
-                let decisions = self
-                    .field_access_decisions(viewer, &r.item_type, &body_names, "view")
-                    .await;
-                let denied = body_names
+        // One decision per distinct (type, group context) of the page (B485b).
+        let rows: Vec<(Uuid, String, Vec<String>)> = visible
+            .iter()
+            .map(|r| (r.id, r.item_type.clone(), body_names.clone()))
+            .collect();
+        let decisions = self
+            .field_access_decisions_page(viewer, &rows, "view")
+            .await;
+        let redact: HashSet<Uuid> = visible
+            .iter()
+            .zip(&decisions)
+            .filter(|(_, decisions)| {
+                body_names
                     .iter()
-                    .any(|name| !decisions.get(name.as_str()).copied().unwrap_or(true));
-                redact_by_type.insert(r.item_type.clone(), denied);
-            }
-        }
+                    .any(|name| !decisions.get(name.as_str()).copied().unwrap_or(true))
+            })
+            .map(|(r, _)| r.id)
+            .collect();
         for r in &mut visible {
-            if redact_by_type.get(&r.item_type).copied().unwrap_or(false) {
+            if redact.contains(&r.id) {
                 r.snippet = None;
             }
         }
@@ -2339,177 +3232,670 @@ impl ItemService {
         visible
     }
 
+    /// What `viewer` may be shown by search (B248) — the single statement the
+    /// count query and the page query are both built from, so a total can
+    /// never count a row the page does not show. `requested_stage_ids` is
+    /// [`crate::routes::helpers::read_stages`]'s answer for the request.
+    ///
+    /// Admits exactly what [`Self::check_access`] allows `viewer` to view on
+    /// those stages (B401). When a plugin answers `tap_item_access`, the
+    /// search asks the plugins about the matching rows they may decide
+    /// ([`crate::search::PluginCheck`]) and both statements take their
+    /// answers in, up to [`crate::search::PLUGIN_REGION_LIMIT`] rows; past
+    /// that the per page check in [`Self::filter_search_results`] decides
+    /// those rows (and logs each one it drops).
+    ///
+    /// - An administrator or the background principal bypasses every rule,
+    ///   as the check's first step does: every status, on every requested
+    ///   stage.
+    /// - Anyone else gets the site rule, [`crate::access::sql::site_rule_sql`],
+    ///   built from the same table of role grants the check reads: a
+    ///   published item on a stage that is not Internal with `access
+    ///   content`, and whatever their role permissions grant on any stage,
+    ///   Internal ones included for a signed in viewer. Before B401 an
+    ///   Internal stage was dropped for every viewer but an administrator,
+    ///   even one `read_stages` had granted it to.
+    /// - Group rules (B298b) decide a governed row alone, as in the check.
+    pub async fn search_visibility(
+        &self,
+        viewer: &UserContext,
+        requested_stage_ids: &[Uuid],
+    ) -> crate::search::SearchVisibility {
+        // The viewer's id is bound as `$3`, never written into the text, so
+        // every viewer holding the same grants runs the same statement.
+        self.item_visibility(viewer, requested_stage_ids, "$3")
+            .await
+    }
+
+    /// What `viewer` may see of the media library (B437): their own
+    /// uploads, and the files an item they may view references, on the
+    /// stages [`crate::routes::helpers::read_stages`] gave the request.
+    ///
+    /// The item part is search's rule ([`Self::search_visibility`]): the
+    /// same stage list, site rule and group predicate, built once here and
+    /// carried by [`crate::file::MediaScope::VisibleTo`]. When a plugin
+    /// answers `tap_item_access`, the plugins are asked once about the rows
+    /// they may decide among items that reference a file, as search asks
+    /// them (`SearchVisibility::item_rule_with_plugins`).
+    pub async fn media_viewer(
+        &self,
+        viewer: &UserContext,
+        requested_stage_ids: &[Uuid],
+    ) -> crate::file::MediaViewer {
+        // The media statements bind the viewer's id at `$1` and the stage
+        // list at `$2`.
+        let visibility = self
+            .item_visibility(viewer, requested_stage_ids, "$1")
+            .await;
+        let item_rule = visibility
+            .item_rule_with_plugins(
+                &self.inner.pool,
+                "EXISTS (SELECT 1 FROM file_reference fr WHERE fr.item_id = item.id)",
+            )
+            .await;
+        crate::file::MediaViewer::new(viewer.id, visibility.stage_ids, item_rule)
+    }
+
+    /// [`Self::search_visibility`] with the viewer's id bound at
+    /// `author_param` in the site rule.
+    async fn item_visibility(
+        &self,
+        viewer: &UserContext,
+        requested_stage_ids: &[Uuid],
+        author_param: &str,
+    ) -> crate::search::SearchVisibility {
+        use crate::search::SearchVisibility;
+
+        if viewer.is_admin() || viewer.is_background() {
+            return SearchVisibility {
+                admin_bypass: true,
+                stage_ids: requested_stage_ids.to_vec(),
+                own_unpublished_author: None,
+                group: None,
+                site_rule: None,
+                plugins: None,
+            };
+        }
+
+        // LIVE_STAGE_ID is always Public (`Stage::update` refuses to change
+        // it), so a request for Live alone never needs the lookup. The
+        // anonymous visitor is refused every Internal stage, so those are
+        // left out of their query altogether.
+        let (stage_ids, internal) = if requested_stage_ids.iter().all(|id| *id == LIVE_STAGE_ID) {
+            (requested_stage_ids.to_vec(), Vec::new())
+        } else {
+            match self.stage_view().await {
+                Ok(view) => {
+                    let known: Vec<&Stage> = requested_stage_ids
+                        .iter()
+                        .filter_map(|id| view.stage(*id))
+                        .collect();
+                    let internal: Vec<Uuid> = known
+                        .iter()
+                        .filter(|s| s.visibility == StageVisibility::Internal)
+                        .map(|s| s.id)
+                        .collect();
+                    let stage_ids: Vec<Uuid> = known
+                        .iter()
+                        .filter(|s| viewer.authenticated || !internal.contains(&s.id))
+                        .map(|s| s.id)
+                        .collect();
+                    (stage_ids, internal)
+                }
+                Err(e) => {
+                    warn!(error = %e, "stage lookup failed for search, restricting to Live");
+                    (vec![LIVE_STAGE_ID], Vec::new())
+                }
+            }
+        };
+
+        let facts = crate::access::ViewerFacts::of(viewer);
+        let site_rule = crate::access::sql::site_rule_sql(&facts, "view", &internal, author_param);
+        let own_unpublished_author = site_rule.reads_author().then_some(viewer.id);
+
+        // Group rules (B298b) inside both statements, so a grouped item the
+        // viewer may not see is neither shown nor counted, and one a group
+        // grants them is found.
+        let group = self.listing_group_predicate(viewer, None).await;
+
+        // Plugins answer per row; search asks them about the rows they may
+        // decide, once per search, when one answers at all.
+        let plugins = self
+            .inner
+            .dispatcher
+            .registry()
+            .has_tap("tap_item_access")
+            .then(|| crate::search::PluginCheck {
+                region: crate::access::sql::plugin_region_sql(&facts, "view", &internal),
+                fields_sql: crate::access::sql::declared_fields_sql(
+                    "item.type",
+                    "item.fields",
+                    &self.access_field_declarations(),
+                ),
+                judge: std::sync::Arc::new(SearchPluginJudge {
+                    items: self.clone(),
+                    viewer: viewer.clone(),
+                }),
+            });
+
+        SearchVisibility {
+            admin_bypass: false,
+            stage_ids,
+            own_unpublished_author,
+            group,
+            site_rule: Some(site_rule),
+            plugins,
+        }
+    }
+
     /// Check if a user has access to perform an operation on an item.
     ///
-    /// Access resolution order:
+    /// The rule is [`crate::access::decide_item_access`], a pure function
+    /// (B401); this gathers its facts ([`Self::access_facts`]) and returns
+    /// its answer. Its steps, in order:
     /// 1. Admin and background-principal bypass (always allowed)
     /// 2. Stage visibility — anonymous users are denied on internal stages
-    /// 3. Published fast-path — public-stage + published + "access content"
-    /// 4. Plugin `tap_item_access` — Deny wins, then Grant
-    /// 5. Role-based fallback — generic and type-specific permission patterns
+    /// 3. Group rules — an item a group type governs is decided by them alone
+    /// 4. Published fast-path — public-stage + published + "access content"
+    /// 5. Plugin `tap_item_access` — Deny wins, then a grant that reaches the
+    ///    item's status (a plain Grant only a published item, the explicit
+    ///    unpublished grant any)
+    /// 6. Role-based fallback — generic and type-specific permission patterns
     ///
-    /// **Design note:** The published-view fast-path (step 3) runs before plugin
+    /// **Design note:** The published-view fast-path (step 4) runs before plugin
     /// dispatch. This means plugins cannot Deny published items on public stages
     /// via `tap_item_access` for "view" operations. This is intentional — it
     /// optimizes the overwhelmingly common case (anonymous/authenticated users
     /// viewing Live content) and matches the CMS convention that "published =
     /// publicly visible." If a plugin needs to restrict specific Live items,
-    /// it should use item status (unpublish) rather than access denial.
+    /// it should use item status (unpublish) rather than access denial. B411
+    /// measured asking the plugins for a Deny there: with the stock plugins a
+    /// 1,000 item listing went from p50 5.38 ms to 46.68 ms, so it was left
+    /// out (see [`crate::access::decide::step_published`]).
+    ///
+    /// Each plugin's input carries the item's status and the fields it
+    /// declared in its manifest's `[access]` table, taken from `item` as
+    /// loaded: no extra query (B411).
     pub async fn check_access(
         &self,
         item: &Item,
         operation: &str,
         user: &UserContext,
     ) -> Result<bool> {
-        // 1. Admin always has access, and so does the kernel-internal background
-        //    principal, for the reason given in [`Self::gate_field_writes`]: it
-        //    holds no permissions, and only cron and the queue worker carry it.
-        //    `item-api` hands it here only for a plugin that declared
-        //    `item_background`, so this is how a declared background write keeps
-        //    kernel authority while still going through this service.
-        if user.is_admin() || user.is_background() {
-            return Ok(true);
+        self.check_access_inner(item, operation, user, None).await
+    }
+
+    /// The group access rule source (B298a) this service checks with.
+    pub fn group_rules(&self) -> &crate::group::GroupRules {
+        &self.inner.groups
+    }
+
+    /// The group predicate for `user` viewing a listing of `item_types`
+    /// (`None` meaning every type), for a listing that runs plain SQL over
+    /// the `item` table (B298b): `None` when group rules cannot affect it
+    /// (no group types, none governing those types, or the viewer bypasses
+    /// them), so that listing's SQL is what it was. When the rules cannot be
+    /// read the answer is a predicate that admits nothing grouped or not:
+    /// a listing fails closed, as the item check does.
+    pub async fn listing_group_predicate(
+        &self,
+        user: &UserContext,
+        item_types: Option<&[String]>,
+    ) -> Option<crate::group::GroupPredicate> {
+        match self
+            .inner
+            .groups
+            .predicate_expr("view", user, item_types)
+            .await
+        {
+            Ok(p) => p,
+            Err(e) => {
+                warn!(error = %e, "group rules could not be read; the listing shows nothing");
+                Some(crate::group::GroupPredicate::nothing())
+            }
+        }
+    }
+
+    /// Whether group rules can affect any check `user` makes on this site
+    /// right now: `false` when they bypass them or the site has no group
+    /// types, so a batch caller can skip collecting its rows for
+    /// [`Self::group_prefetch`]. An error reading the types answers `true`:
+    /// the prefetch then denies what it must.
+    pub(crate) async fn groups_may_apply(&self, user: &UserContext) -> bool {
+        if crate::group::skips_group_facts(user) {
+            return false;
+        }
+        self.inner
+            .groups
+            .types()
+            .await
+            .map_or(true, |set| !set.is_empty())
+    }
+
+    /// The group facts for a batch of items about to be checked for
+    /// `operation`, in at most one query read through `conn`: none when
+    /// group rules cannot affect any of them. `None` entries (rows that
+    /// could not be read as items) are skipped.
+    pub(crate) async fn group_prefetch(
+        &self,
+        conn: &mut sqlx::PgConnection,
+        items: &[Option<Item>],
+        operation: &str,
+        user: &UserContext,
+    ) -> GroupPrefetch {
+        let refs: Vec<&Item> = items.iter().flatten().collect();
+        self.group_prefetch_of(conn, &refs, operation, user).await
+    }
+
+    /// [`Self::group_prefetch`] over borrowed items.
+    async fn group_prefetch_of(
+        &self,
+        conn: &mut sqlx::PgConnection,
+        refs: &[&Item],
+        operation: &str,
+        user: &UserContext,
+    ) -> GroupPrefetch {
+        if crate::group::skips_group_facts(user) {
+            return GroupPrefetch::Nothing;
+        }
+        let set = match self.inner.groups.types().await {
+            Ok(set) => set,
+            Err(e) => {
+                warn!(error = %e, "group types could not be loaded; denying grouped items");
+                return GroupPrefetch::Failed;
+            }
+        };
+        if set.is_empty() {
+            return GroupPrefetch::Nothing;
+        }
+        match self
+            .inner
+            .groups
+            .facts(conn, &set, refs, operation, user)
+            .await
+        {
+            Ok(facts) => GroupPrefetch::Facts(set, facts),
+            Err(e) => {
+                warn!(error = %e, "group facts could not be loaded; denying grouped items");
+                GroupPrefetch::Failed
+            }
+        }
+    }
+
+    /// [`Self::check_access`] with the group facts of the batch `item` came
+    /// in already fetched by [`Self::group_prefetch`].
+    pub(crate) async fn check_access_prefetched(
+        &self,
+        item: &Item,
+        operation: &str,
+        user: &UserContext,
+        groups: &GroupPrefetch,
+    ) -> Result<bool> {
+        self.check_access_inner(item, operation, user, Some(groups))
+            .await
+    }
+
+    async fn check_access_inner(
+        &self,
+        item: &Item,
+        operation: &str,
+        user: &UserContext,
+        groups: Option<&GroupPrefetch>,
+    ) -> Result<bool> {
+        let facts = self
+            .gather_access_facts(item, operation, user, groups, None)
+            .await?;
+        Ok(crate::access::decide_item_access(&facts).allowed)
+    }
+
+    /// The facts [`crate::access::decide_item_access`] decides `operation`
+    /// on `item` for `user` from, as [`Self::check_access`] gathers them
+    /// (B401).
+    ///
+    /// Each fact that costs a read is read only when the steps before the
+    /// one that reads it have not decided, so a check costs what it did
+    /// before the rule was pure: an administrator reads nothing, the stage
+    /// row is read off Live only, group facts past the stage step, and
+    /// plugins are asked only past the published fast path. A fact left
+    /// unread keeps a placeholder no step that runs ever reads.
+    pub async fn access_facts(
+        &self,
+        item: &Item,
+        operation: &str,
+        user: &UserContext,
+    ) -> Result<crate::access::AccessFacts> {
+        self.gather_access_facts(item, operation, user, None, None)
+            .await
+    }
+
+    /// [`Self::access_facts`] for each of `items`, read as a batch: one group
+    /// facts query and one read of the stages for the whole batch, rather
+    /// than one of each per item. The same facts, so the same decisions.
+    pub async fn access_facts_batch(
+        &self,
+        items: &[Item],
+        operation: &str,
+        user: &UserContext,
+    ) -> Result<Vec<crate::access::AccessFacts>> {
+        let stages = self.stage_view().await?;
+        let refs: Vec<&Item> = items.iter().collect();
+        let mut conn = self.inner.pool.acquire().await?;
+        let groups = self
+            .group_prefetch_of(&mut conn, &refs, operation, user)
+            .await;
+        drop(conn);
+        let mut all = Vec::with_capacity(items.len());
+        for item in items {
+            all.push(
+                self.gather_access_facts(item, operation, user, Some(&groups), Some(&stages))
+                    .await?,
+            );
+        }
+        Ok(all)
+    }
+
+    async fn gather_access_facts(
+        &self,
+        item: &Item,
+        operation: &str,
+        user: &UserContext,
+        groups: Option<&GroupPrefetch>,
+        stages: Option<&StageView>,
+    ) -> Result<crate::access::AccessFacts> {
+        use crate::access::{
+            AccessFacts, GroupAccessFacts, ItemFacts, StageFacts, ViewerFacts, decide,
+        };
+
+        let mut facts = AccessFacts {
+            operation: operation.to_string(),
+            viewer: ViewerFacts::of(user),
+            item: ItemFacts::of(item),
+            stage: StageFacts::live(),
+            groups: GroupAccessFacts::none(),
+            plugins: Vec::new(),
+        };
+
+        // Step 1 (bypass) reads the viewer alone.
+        if decide::step_bypass(&facts).is_some() {
+            return Ok(facts);
         }
 
-        // 2. Resolve stage visibility, read from Postgres: a stage change on
-        //    any server must hold on every server at once.
-        let (is_internal, stage_machine_name) = if item.stage_id == LIVE_STAGE_ID {
-            // Live stage is always public — no DB lookup needed.
-            (false, Some("live".to_string()))
-        } else {
-            match Stage::find_by_id(&self.inner.pool, item.stage_id).await {
-                Ok(Some(stage)) => {
-                    let internal = stage.visibility == StageVisibility::Internal;
-                    (internal, Some(stage.machine_name))
-                }
+        // Step 2 reads the stage, from Postgres: a stage change on any
+        // server must hold on every server at once. Live is always Public
+        // and needs no read. A stage that cannot be found or read must not
+        // make an item public: it is Missing, which denies.
+        if item.stage_id != LIVE_STAGE_ID {
+            let found = match stages {
+                Some(view) => Ok(view.stage(item.stage_id).cloned()),
+                None => Stage::find_by_id(&self.inner.pool, item.stage_id).await,
+            };
+            facts.stage = match found {
+                Ok(Some(stage)) => StageFacts::of(&stage),
                 Ok(None) => {
-                    // A stage that cannot be found must not make an item public:
-                    // deny, as the database error below does.
                     warn!(
                         stage_id = %item.stage_id,
                         item_id = %item.id,
                         "stage not found for item, denying access"
                     );
-                    return Ok(false);
+                    StageFacts::Missing
                 }
                 Err(e) => {
-                    // DB errors must not silently upgrade access — deny and log.
                     warn!(
                         stage_id = %item.stage_id,
                         item_id = %item.id,
                         error = %e,
                         "failed to resolve stage visibility, denying access"
                     );
-                    return Ok(false);
+                    StageFacts::Missing
+                }
+            };
+        }
+        if decide::step_stage(&facts).is_some() {
+            return Ok(facts);
+        }
+
+        // Step 3 reads the group facts (B298a): one query for this item, or
+        // the batch's prefetched facts.
+        facts.groups = match groups {
+            None => match self.inner.groups.access_facts(item, operation, user).await {
+                Ok(g) => g,
+                Err(e) => {
+                    warn!(item_id = %item.id, error = %e, "group access check failed, denying");
+                    GroupAccessFacts::Unreadable
+                }
+            },
+            Some(GroupPrefetch::Nothing) => GroupAccessFacts::none(),
+            Some(GroupPrefetch::Facts(set, prefetched)) => {
+                prefetched.access_facts(set, item, operation, user)
+            }
+            Some(GroupPrefetch::Failed) => match self.inner.groups.types().await {
+                Ok(set)
+                    if crate::group::normalize_operation(operation)
+                        .is_none_or(|op| !set.may_govern(&item.item_type, op)) =>
+                {
+                    GroupAccessFacts::none()
+                }
+                _ => GroupAccessFacts::Unreadable,
+            },
+        };
+        if decide::step_groups(&facts).is_some() || decide::step_published(&facts).is_some() {
+            return Ok(facts);
+        }
+
+        // Step 5 reads the plugins' `tap_item_access` answers. With no
+        // plugin answering the tap there is nothing to ask.
+        if !self.inner.dispatcher.registry().has_tap("tap_item_access") {
+            return Ok(facts);
+        }
+        facts.plugins = self
+            .plugin_verdicts(
+                item.stage_id,
+                &facts,
+                AccessSubject {
+                    status: item.status,
+                    fields: &item.fields,
+                },
+                operation,
+                user,
+            )
+            .await?;
+        Ok(facts)
+    }
+
+    /// The item fields the `tap_item_access` plugins declared in their
+    /// manifests' `[access]` tables (B411), per item type, every plugin's
+    /// together; empty when none declared any. A listing that rebuilds its
+    /// rows without their fields selects these
+    /// ([`crate::access::sql::declared_fields_sql`]); each plugin is still
+    /// sent only its own ([`declared_input_fields`]).
+    pub(crate) fn access_field_declarations(
+        &self,
+    ) -> std::collections::BTreeMap<String, std::collections::BTreeSet<String>> {
+        let mut declared: std::collections::BTreeMap<String, std::collections::BTreeSet<String>> =
+            std::collections::BTreeMap::new();
+        for handler in self
+            .inner
+            .dispatcher
+            .registry()
+            .get_handlers("tap_item_access")
+        {
+            for (item_type, fields) in &handler.plugin.info.access.fields {
+                if !fields.is_empty() {
+                    declared
+                        .entry(item_type.clone())
+                        .or_default()
+                        .extend(fields.iter().cloned());
                 }
             }
-        };
-
-        // Anonymous users cannot access items on internal stages
-        if is_internal && !user.authenticated {
-            return Ok(false);
         }
+        declared
+    }
 
-        // 3. Published content on public/live stages is viewable by anyone
-        //    with "access content". Skip this fast-path for internal stages
-        //    so plugins can enforce stage-specific permissions.
-        if operation == "view"
-            && !is_internal
-            && item.is_published()
-            && user.has_permission("access content")
-        {
-            return Ok(true);
-        }
-
-        // 4. Build access check input with full context for plugins.
-        //    stage_id and stage_machine_name are Option in the SDK for
-        //    forward-compatibility, but the kernel always populates them
-        //    here since every item has a stage_id.
+    /// The plugins' `tap_item_access` answers about the item `facts`
+    /// describe, on stage `stage_id`. Each plugin is sent the item's status
+    /// and the fields of `subject` it declared for the item's type, and no
+    /// other field (B411).
+    async fn plugin_verdicts(
+        &self,
+        stage_id: Uuid,
+        facts: &crate::access::AccessFacts,
+        subject: AccessSubject<'_>,
+        operation: &str,
+        user: &UserContext,
+    ) -> Result<Vec<crate::access::PluginVerdict>> {
+        // stage_id and stage_machine_name are Option in the SDK for forward
+        // compatibility; the kernel always fills them, since every item has
+        // a stage.
         let input = ItemAccessInput {
-            item_id: item.id,
-            item_type: item.item_type.clone(),
-            author_id: item.author_id,
+            item_id: facts.item.id,
+            item_type: facts.item.item_type.clone(),
+            author_id: facts.item.author_id,
             operation: operation.to_string(),
             user_id: user.id,
             user_authenticated: user.authenticated,
             user_permissions: user.permissions.clone(),
-            stage_id: Some(item.stage_id),
-            stage_machine_name,
+            stage_id: Some(stage_id),
+            stage_machine_name: facts.stage.machine_name().map(str::to_string),
+            status: Some(subject.status),
+            fields: std::collections::BTreeMap::new(),
         };
-
         let input_json = serde_json::to_string(&input).context("serialize access input")?;
         let state = self.tap_state(user);
 
+        // A plugin that declared no field for the type gets the shared
+        // input; one that did gets its own, with those fields alone.
+        let item_type = facts.item.item_type.as_str();
+        let input_for = |info: &crate::plugin::PluginInfo| {
+            if info.access.fields_for(item_type).is_empty() {
+                return std::borrow::Cow::Borrowed(input_json.as_str());
+            }
+            let mut own = input.clone();
+            own.fields = declared_input_fields(&info.access, item_type, subject.fields);
+            // A map of strings to JSON values always serializes; were it
+            // not to, the plugin gets no field rather than another's.
+            std::borrow::Cow::Owned(
+                serde_json::to_string(&own).unwrap_or_else(|_| input_json.clone()),
+            )
+        };
+
         // Invoke tap_item_access, with the re-entrancy marker set: a handler
         // calling item-api would ask for another decision (see `reentry`).
-        let results = reentry::deciding_access(self.inner.dispatcher.dispatch(
+        let outcomes = reentry::deciding_access(self.inner.dispatcher.dispatch_each(
             "tap_item_access",
-            &input_json,
+            input_for,
             state,
         ))
         .await;
-
-        // Aggregate results: Deny wins, then Grant, else Neutral
-        let mut has_grant = false;
-
-        for result in results {
-            if let Ok(access) = serde_json::from_str::<AccessResult>(&result.output) {
-                match access {
-                    AccessResult::Deny => return Ok(false),
-                    AccessResult::Grant => has_grant = true,
-                    AccessResult::Neutral => {}
+        // A plugin that declared fields for this type decides from them; if
+        // its call fails (a declared value too large for its input, a trap)
+        // it cannot have said no, so it counts as a Deny. A plugin that reads
+        // no field keeps the rule every tap has: a failed call is no answer.
+        let declaring: std::collections::HashSet<&str> = self
+            .inner
+            .dispatcher
+            .registry()
+            .get_handlers("tap_item_access")
+            .iter()
+            .filter(|h| !h.plugin.info.access.fields_for(item_type).is_empty())
+            .map(|h| h.plugin.info.name.as_str())
+            .collect();
+        let mut failed_closed = Vec::new();
+        let results: Vec<crate::tap::TapResult> = outcomes
+            .into_iter()
+            .filter_map(|o| {
+                if o.output.is_none() && declaring.contains(o.plugin_name.as_str()) {
+                    warn!(
+                        plugin = %o.plugin_name,
+                        item_id = %facts.item.id,
+                        "tap_item_access failed for a plugin that reads declared fields; denying"
+                    );
+                    failed_closed.push(crate::access::PluginVerdict::Deny);
                 }
-            }
-        }
+                o.ok()
+            })
+            .collect();
+        let grant_counts = crate::access::decide::plugin_grant_counts(facts);
+        Ok(failed_closed
+            .into_iter()
+            .chain(
+                results
+                    .iter()
+                    .map(|r| plugin_verdict(r, grant_counts, operation)),
+            )
+            .collect())
+    }
 
-        // If any plugin granted, allow
-        if has_grant {
-            return Ok(true);
-        }
+    /// Where the plugins change the item check's answer to `viewer` viewing
+    /// `rows`, rows no group governs and the published fast path leaves
+    /// open: [`crate::access::decide_item_access`] over each row's facts,
+    /// once with the plugins' answers and once without (B401).
+    async fn search_plugin_correction(
+        &self,
+        rows: Vec<crate::search::RegionRow>,
+        viewer: &UserContext,
+    ) -> crate::search::PluginCorrection {
+        use crate::access::{
+            AccessFacts, GroupAccessFacts, ItemFacts, StageFacts, ViewerFacts, decide_item_access,
+        };
 
-        // 5. Fall back to role-based permissions. Check both type-specific and
-        // generic patterns, plus own-vs-any variants:
-        //   "{op} any content"             — generic, any author
-        //   "{op} own content"             — generic, own items only
-        //   "{op} any {type}"              — type-specific, any author
-        //   "{op} own {type}"              — type-specific, own items only
-        //   "{op} {type} content"          — legacy pattern
-        let is_own = user.id == item.author_id;
-        let checks: &[String] = &[
-            format!("{operation} any content"),
-            format!("{operation} any {}", item.item_type),
-            format!("{operation} {} content", item.item_type),
-        ];
-        for perm in checks {
-            if user.has_permission(perm) {
-                return Ok(true);
+        let mut correction = crate::search::PluginCorrection::default();
+        let stages = match self.stage_view().await {
+            Ok(v) => v,
+            Err(e) => {
+                warn!(error = %e, "stage lookup failed; search leaves plugin answers to the page check");
+                return correction;
             }
-        }
-        // "own" variants only apply when the user authored the item
-        if is_own {
-            let own_checks: &[String] = &[
-                format!("{operation} own content"),
-                format!("{operation} own {}", item.item_type),
-            ];
-            for perm in own_checks {
-                if user.has_permission(perm) {
-                    return Ok(true);
+        };
+        let viewer_facts = ViewerFacts::of(viewer);
+        for row in rows {
+            let stage = if row.stage_id == LIVE_STAGE_ID {
+                StageFacts::live()
+            } else {
+                match stages.stage(row.stage_id) {
+                    Some(stage) => StageFacts::of(stage),
+                    None => continue,
                 }
-            }
-            // An author may read their own unpublished item with Drupal's
-            // `view own unpublished content`. Without it the item answered
-            // its own author 404 while they could still open its edit form.
-            // Only for a signed-in author: the anonymous viewer is nobody's
-            // author, whatever `author_id` a migrated item carries.
-            if operation == "view"
-                && user.authenticated
-                && !item.is_published()
-                && user.has_permission(VIEW_OWN_UNPUBLISHED)
+            };
+            let mut facts = AccessFacts {
+                operation: "view".to_string(),
+                viewer: viewer_facts.clone(),
+                item: ItemFacts {
+                    id: row.id,
+                    item_type: row.item_type,
+                    author_id: row.author_id,
+                    published: row.status == 1,
+                },
+                stage,
+                groups: GroupAccessFacts::none(),
+                plugins: Vec::new(),
+            };
+            let without = decide_item_access(&facts).allowed;
+            facts.plugins = match self
+                .plugin_verdicts(
+                    row.stage_id,
+                    &facts,
+                    AccessSubject {
+                        status: row.status,
+                        fields: &row.fields,
+                    },
+                    "view",
+                    viewer,
+                )
+                .await
             {
-                return Ok(true);
+                Ok(v) => v,
+                Err(e) => {
+                    warn!(item_id = %row.id, error = %e, "plugin access answers could not be asked");
+                    continue;
+                }
+            };
+            match (without, decide_item_access(&facts).allowed) {
+                (false, true) => correction.granted.push(row.id),
+                (true, false) => correction.denied.push(row.id),
+                _ => {}
             }
         }
-        Ok(false)
+        correction
     }
 
     /// Hash a user's permission set into the compact `perm_hash` used in the
@@ -2531,35 +3917,273 @@ impl ItemService {
     /// plugin receives ([`FieldAccessUser`]) carries `user_id` and
     /// `authenticated` as well as `permissions`, and nothing stops a plugin
     /// reading them. The documented contract asks a plugin to decide from
-    /// `(permissions, item_type, field, operation)` alone, and the in-tree
-    /// reference plugin does — but a contract is not an enforcement. With the
-    /// key on the permission hash alone, one plugin author taking the payload
-    /// at face value meant one user's answer was served to every other user
-    /// holding the same permissions for up to five minutes, an anonymous
-    /// visitor and a logged-in user with the same effective set included.
+    /// the viewer, the type, the field, the operation and the item block alone,
+    /// and the in-tree reference plugin does, but a contract is not an
+    /// enforcement. With the key on the permission hash alone, one plugin
+    /// author taking the payload at face value meant one user's answer was
+    /// served to every other user holding the same permissions for up to five
+    /// minutes, an anonymous visitor and a logged-in user with the same
+    /// effective set included.
     ///
     /// Every anonymous viewer carries the nil id and `authenticated = false`,
     /// so they still share entries with each other, which is where the cache
     /// does most of its work.
+    ///
+    /// The item block is part of the key (B485b), by a digest of its
+    /// content (`-` when the decision is about no item), so two items whose
+    /// groups or whose viewer roles differ never share an entry, while two
+    /// items in the same groups do. This changes every key: entries made by an
+    /// earlier release are not read, and the cache is in memory, so nothing is
+    /// migrated.
     fn field_access_cache_key(
         user: &UserContext,
         item_type: &str,
         field: &str,
         operation: &str,
-    ) -> String {
-        let perm_hash = Self::perm_hash(user);
-        let authenticated = u8::from(user.authenticated);
-        format!(
-            "{perm_hash:x}:{}:{authenticated}:{item_type}:{field}:{operation}",
-            user.id
+        item: Option<&FieldAccessItem>,
+    ) -> (Option<Uuid>, String) {
+        Self::field_access_cache_key_with(
+            user,
+            item_type,
+            field,
+            operation,
+            &Self::block_digest(item),
         )
     }
 
-    /// Decide access for a **batch** of fields in one `tap_field_access`
-    /// dispatch — the type-level, deny-wins, fail-open core (design §2).
+    /// A digest of an item block, wide enough that two blocks never share a
+    /// key by chance; `-` when the decision is about no item. Taken once per
+    /// batch and reused for every field's key.
+    fn block_digest(item: Option<&FieldAccessItem>) -> String {
+        use sha2::{Digest, Sha256};
+        use std::fmt::Write as _;
+        let Some(item) = item else {
+            return "-".to_string();
+        };
+        let json = serde_json::to_string(item).unwrap_or_default();
+        let digest = Sha256::digest(json.as_bytes());
+        let mut out = String::with_capacity(32);
+        for b in digest.iter().take(16) {
+            let _ = write!(out, "{b:02x}");
+        }
+        out
+    }
+
+    /// [`Self::field_access_cache_key`] with the block digest already taken.
+    fn field_access_cache_key_with(
+        user: &UserContext,
+        item_type: &str,
+        field: &str,
+        operation: &str,
+        block: &str,
+    ) -> (Option<Uuid>, String) {
+        let perm_hash = Self::perm_hash(user);
+        let authenticated = u8::from(user.authenticated);
+        // Per blog: a plugin's field rules may read its per blog variables
+        // (hosted tenancy part 4).
+        (
+            crate::tenant_scope::tenant(),
+            format!(
+                "{perm_hash:x}:{}:{authenticated}:{item_type}:{field}:{operation}:{block}",
+                user.id
+            ),
+        )
+    }
+
+    /// Decide access for a **batch** of fields about a type alone, with no
+    /// item at hand: [`Self::field_access_decisions_for`] with no item block.
     ///
-    /// Admin bypasses entirely. Cache-hit fields are served from the perm-hash
-    /// cache; the remaining (missed) fields are decided by a **single** batched
+    /// For a decision about a real item use [`Self::field_access_decisions_of`]
+    /// or one of its siblings, which send the item's group context.
+    pub async fn field_access_decisions(
+        &self,
+        user: &UserContext,
+        item_type: &str,
+        field_names: &[String],
+        operation: &str,
+    ) -> HashMap<String, bool> {
+        self.field_access_decisions_for(user, item_type, field_names, operation, None)
+            .await
+    }
+
+    /// Whether any plugin answers `tap_field_access`. Without one every field
+    /// is allowed, so no item context is worth reading.
+    fn field_access_is_decided(&self) -> bool {
+        self.inner.dispatcher.registry().has_tap("tap_field_access")
+    }
+
+    /// The field access blocks of the items `ids` for `user` (B485b): the
+    /// groups holding each item and the viewer's roles there, read in one
+    /// query. Empty when the decision cannot depend on them (an administrator,
+    /// who bypasses field access, the background principal, which holds no
+    /// group standing, or no plugin answering the tap), so a caller reads a missing id as "no block needed".
+    ///
+    /// Unreadable group facts give every item a block with no groups: a rule
+    /// that needs a group role then denies, as item access denies governed
+    /// items when its facts fail.
+    pub async fn field_access_blocks(
+        &self,
+        ids: &[Uuid],
+        user: &UserContext,
+    ) -> HashMap<Uuid, FieldAccessItem> {
+        self.field_access_blocks_on(&self.inner.pool, ids, user)
+            .await
+    }
+
+    /// [`Self::field_access_blocks`] on the caller's own connection, for a
+    /// caller holding a transaction: a second connection from the pool while the
+    /// first is held could wait on itself.
+    pub async fn field_access_blocks_on<'e, E>(
+        &self,
+        db: E,
+        ids: &[Uuid],
+        user: &UserContext,
+    ) -> HashMap<Uuid, FieldAccessItem>
+    where
+        E: sqlx::PgExecutor<'e>,
+    {
+        if ids.is_empty()
+            || user.is_admin()
+            || user.is_background()
+            || !self.field_access_is_decided()
+        {
+            return HashMap::new();
+        }
+        match self.inner.groups.field_blocks(db, ids, user).await {
+            Ok(blocks) => blocks,
+            Err(e) => {
+                warn!(error = %e, "group facts for field access could not be read; no group roles");
+                ids.iter()
+                    .map(|id| (*id, FieldAccessItem { groups: Vec::new() }))
+                    .collect()
+            }
+        }
+    }
+
+    /// [`Self::field_access_blocks`] for one item.
+    pub async fn field_access_block(
+        &self,
+        item_id: Uuid,
+        user: &UserContext,
+    ) -> Option<FieldAccessItem> {
+        self.field_access_blocks(&[item_id], user)
+            .await
+            .remove(&item_id)
+    }
+
+    /// The block of a new item that will be content of `group_id`, for the
+    /// create gate. `None` when no block is needed ([`Self::field_access_blocks`]).
+    pub(crate) async fn field_access_block_of_new_content(
+        &self,
+        group_id: Uuid,
+        user: &UserContext,
+    ) -> Option<FieldAccessItem> {
+        if user.is_admin() || user.is_background() || !self.field_access_is_decided() {
+            return None;
+        }
+        match self
+            .inner
+            .groups
+            .field_block_of_new_content(&self.inner.pool, group_id, user)
+            .await
+        {
+            Ok(block) => Some(block),
+            Err(e) => {
+                warn!(error = %e, "group facts for field access could not be read; no group roles");
+                Some(FieldAccessItem { groups: Vec::new() })
+            }
+        }
+    }
+
+    /// [`Self::field_access_decisions`] about the item `item`: its group
+    /// context is read and sent.
+    pub async fn field_access_decisions_of(
+        &self,
+        user: &UserContext,
+        item: &Item,
+        field_names: &[String],
+        operation: &str,
+    ) -> HashMap<String, bool> {
+        let block = self.field_access_block(item.id, user).await;
+        self.field_access_decisions_for(
+            user,
+            &item.item_type,
+            field_names,
+            operation,
+            block.as_ref(),
+        )
+        .await
+    }
+
+    /// The decisions for a page of items: for each row `(item id, item type,
+    /// field names)`, the decision of every one of its names, in row order.
+    ///
+    /// The group facts of every row are read once, and the tap is dispatched
+    /// once per distinct `(item type, block)`, never once per row when rows
+    /// share a context: rows in the same groups with the same viewer roles
+    /// share a dispatch, and each dispatch decides the union of their names.
+    pub async fn field_access_decisions_page(
+        &self,
+        user: &UserContext,
+        rows: &[(Uuid, String, Vec<String>)],
+        operation: &str,
+    ) -> Vec<HashMap<String, bool>> {
+        self.field_access_decisions_page_on(&self.inner.pool, user, rows, operation)
+            .await
+    }
+
+    /// [`Self::field_access_decisions_page`] reading the group facts on the
+    /// caller's own connection ([`Self::field_access_blocks_on`]).
+    pub async fn field_access_decisions_page_on<'e, E>(
+        &self,
+        db: E,
+        user: &UserContext,
+        rows: &[(Uuid, String, Vec<String>)],
+        operation: &str,
+    ) -> Vec<HashMap<String, bool>>
+    where
+        E: sqlx::PgExecutor<'e>,
+    {
+        let ids: Vec<Uuid> = rows.iter().map(|(id, _, _)| *id).collect();
+        let blocks = self.field_access_blocks_on(db, &ids, user).await;
+        // The distinct (type, block) pairs, each with the union of its names.
+        let mut contexts: Vec<(&str, Option<&FieldAccessItem>, Vec<String>)> = Vec::new();
+        let mut context_of_row: Vec<usize> = Vec::with_capacity(rows.len());
+        for (id, item_type, names) in rows {
+            let block = blocks.get(id);
+            let at = contexts
+                .iter()
+                .position(|(t, b, _)| *t == item_type.as_str() && *b == block)
+                .unwrap_or_else(|| {
+                    contexts.push((item_type.as_str(), block, Vec::new()));
+                    contexts.len() - 1
+                });
+            for name in names {
+                if !contexts[at].2.contains(name) {
+                    contexts[at].2.push(name.clone());
+                }
+            }
+            context_of_row.push(at);
+        }
+        let mut decided: Vec<HashMap<String, bool>> = Vec::with_capacity(contexts.len());
+        for (item_type, block, names) in &contexts {
+            decided.push(
+                self.field_access_decisions_for(user, item_type, names, operation, *block)
+                    .await,
+            );
+        }
+        context_of_row
+            .into_iter()
+            .map(|at| decided[at].clone())
+            .collect()
+    }
+
+    /// Decide access for a **batch** of fields in one `tap_field_access`
+    /// dispatch: deny-wins, fail-open. `item` is the group context of the item
+    /// the decision is about, `None` for a decision about a type alone.
+    ///
+    /// Admin bypasses entirely. Cache-hit fields are served from the cache;
+    /// the remaining (missed) fields are decided by a **single** batched
     /// dispatch whose result deny-wins-aggregates (see `aggregate_field_decisions`)
     /// with a fail-open default, and **every** missed field's decision is written
     /// back to the cache in that one pass. Returns a decision for every field in
@@ -2567,12 +4191,13 @@ impl ItemService {
     ///
     /// This is the one entry point the seam (Story 3.2) and every surface route
     /// through; per-field [`Self::check_field_access`] is a one-element shim over it.
-    pub async fn field_access_decisions(
+    pub async fn field_access_decisions_for(
         &self,
         user: &UserContext,
         item_type: &str,
         field_names: &[String],
         operation: &str,
+        item: Option<&FieldAccessItem>,
     ) -> HashMap<String, bool> {
         let mut decisions = HashMap::with_capacity(field_names.len());
 
@@ -2585,9 +4210,11 @@ impl ItemService {
         }
 
         // Split into cache hits (resolved now) and misses (need a dispatch).
+        let block_digest = Self::block_digest(item);
         let mut missing: Vec<String> = Vec::new();
         for name in field_names {
-            let cache_key = Self::field_access_cache_key(user, item_type, name, operation);
+            let cache_key =
+                Self::field_access_cache_key_with(user, item_type, name, operation, &block_digest);
             if let Some(allowed) = self.inner.metrics.cache_lookup(
                 CacheName::FieldAccess,
                 self.inner.field_access_cache.get(&cache_key),
@@ -2612,9 +4239,21 @@ impl ItemService {
             item_type: item_type.to_string(),
             operation: operation.to_string(),
             fields: missing.clone(),
+            item: item.cloned(),
         };
 
         let resolved = match serde_json::to_string(&input) {
+            Ok(input_json) if item.is_some() && input_json.len() > FIELD_ACCESS_INPUT_MAX_BYTES => {
+                // The block made the input too large for a handler built
+                // before B181 to receive, and a handler that cannot receive
+                // its input casts no vote, which would read as an allow.
+                // Fail closed.
+                warn!(
+                    bytes = input_json.len(),
+                    "field-access input with its item block is too large; denying the fields"
+                );
+                missing.iter().map(|f| (f.clone(), false)).collect()
+            }
             Ok(input_json) => {
                 let state = self.tap_state(user);
                 let results = reentry::deciding_access(self.inner.dispatcher.dispatch(
@@ -2636,7 +4275,8 @@ impl ItemService {
         // Batch-fill the cache for every missed field and merge into the result.
         for name in &missing {
             let allowed = resolved.get(name).copied().unwrap_or(true);
-            let cache_key = Self::field_access_cache_key(user, item_type, name, operation);
+            let cache_key =
+                Self::field_access_cache_key_with(user, item_type, name, operation, &block_digest);
             self.inner.field_access_cache.insert(cache_key, allowed);
             decisions.insert(name.clone(), allowed);
         }
@@ -2689,6 +4329,38 @@ impl ItemService {
             .collect()
     }
 
+    /// [`Self::accessible_fields`] about the item `item`: its group context is
+    /// sent with the decision.
+    pub async fn accessible_fields_of(
+        &self,
+        user: &UserContext,
+        item: &Item,
+        field_names: &[String],
+        operation: &str,
+    ) -> Vec<String> {
+        let decisions = self
+            .field_access_decisions_of(user, item, field_names, operation)
+            .await;
+        field_names
+            .iter()
+            .filter(|name| decisions.get(*name).copied().unwrap_or(true))
+            .cloned()
+            .collect()
+    }
+
+    /// [`Self::gate_field_writes_for`] for a write with no item context: a
+    /// decision about the type alone.
+    pub async fn gate_field_writes(
+        &self,
+        user: &UserContext,
+        item_type: &str,
+        submitted: Option<&serde_json::Value>,
+        stored: Option<&serde_json::Value>,
+    ) -> Result<Option<serde_json::Value>, WriteDenied> {
+        self.gate_field_writes_for(user, item_type, submitted, stored, None)
+            .await
+    }
+
     /// Refuse a write that would change a field this user may not edit, and
     /// copy back the ones they may not touch but did not submit.
     ///
@@ -2706,6 +4378,11 @@ impl ItemService {
     /// not changing fields at all, and nothing is decided. `stored` is the
     /// item's current `fields`, `None` on a create. The return value is the
     /// object to persist.
+    ///
+    /// `item` is the group context of the item written (B485b): the stored
+    /// item's on an update, revert or translation, so the decision is about the
+    /// groups it is in now, never the ones a submission names; the target
+    /// group's on a create in a group; `None` for any other create.
     ///
     /// Per key the user may not edit:
     ///
@@ -2725,12 +4402,13 @@ impl ItemService {
     ///
     /// The administrator bypass is the one in [`Self::field_access_decisions`],
     /// so it is the same bypass the read paths get, spelled once.
-    pub async fn gate_field_writes(
+    pub async fn gate_field_writes_for(
         &self,
         user: &UserContext,
         item_type: &str,
         submitted: Option<&serde_json::Value>,
         stored: Option<&serde_json::Value>,
+        item: Option<&FieldAccessItem>,
     ) -> Result<Option<serde_json::Value>, WriteDenied> {
         // The kernel-internal background principal (P11c / D-40) writes as
         // nobody: it carries no human identity and holds no permissions, so
@@ -2764,7 +4442,7 @@ impl ItemService {
         }
 
         let decisions = self
-            .field_access_decisions(user, item_type, &names, "edit")
+            .field_access_decisions_for(user, item_type, &names, "edit", item)
             .await;
 
         let mut out = submitted_obj.clone();
@@ -2906,6 +4584,59 @@ impl ItemService {
         }
     }
 
+    /// Decide whether a write may set an item's own comment override
+    /// (B239). Only a holder of [`SET_ITEM_COMMENT_STATUS`] (or the
+    /// background principal) may; unlike [`Self::gate_promotion`] this asks
+    /// nothing about what changed, because [`Self::set_comment_mode`] is
+    /// only ever called when the caller is asking to change it.
+    pub fn gate_comment_mode(user: &UserContext) -> Result<(), WriteDenied> {
+        if user.is_background() || user.can(SET_ITEM_COMMENT_STATUS) {
+            Ok(())
+        } else {
+            Err(WriteDenied::CommentMode)
+        }
+    }
+
+    /// Set `id`'s own comment override: `"open"`, `"closed"`, `"hidden"`, or
+    /// anything else (including `"inherit"`) to clear it back to the type's
+    /// own setting (B239). `Ok(None)` when no item answers `id`; the write
+    /// gate is [`Self::gate_comment_mode`], checked after the ordinary edit
+    /// access gate every other item write checks first.
+    ///
+    /// Not a revisioned write, as `promote` and `sticky` are not: it does not
+    /// fire `tap_item_presave` or `tap_item_update`, and it is not recorded as
+    /// a new revision.
+    pub async fn set_comment_mode(
+        &self,
+        id: Uuid,
+        requested: &str,
+        user: &UserContext,
+    ) -> Result<Option<Item>> {
+        let Some(existing) = self.load(id).await? else {
+            return Ok(None);
+        };
+        if !self.check_access(&existing, "edit", user).await? {
+            anyhow::bail!("access denied");
+        }
+        Self::gate_comment_mode(user)?;
+        let normalized = match requested {
+            "open" => Some("open"),
+            "closed" => Some("closed"),
+            "hidden" => Some("hidden"),
+            _ => None,
+        };
+        Item::set_comment_mode(&self.inner.pool, id, normalized).await?;
+        self.invalidate(id);
+        self.audit(
+            "update",
+            id,
+            Some(user),
+            serde_json::json!({ "comment_mode": normalized }),
+        )
+        .await;
+        self.load(id).await
+    }
+
     /// Flush this server's field-access decision cache (design amendment α).
     ///
     /// What another server's `FieldAccess` bump does here. The writing server
@@ -2920,13 +4651,13 @@ impl ItemService {
     /// `operation`, using one batched [`Self::field_access_decisions`] call for
     /// the item's type. Item-level access is the caller's responsibility (the
     /// seams below enforce it first).
-    async fn filter_item_fields(&self, item: &mut Item, user: &UserContext, operation: &str) {
+    pub async fn filter_item_fields(&self, item: &mut Item, user: &UserContext, operation: &str) {
         let field_names: Vec<String> = match item.fields.as_object() {
             Some(obj) if !obj.is_empty() => obj.keys().cloned().collect(),
             _ => return,
         };
         let decisions = self
-            .field_access_decisions(user, &item.item_type, &field_names, operation)
+            .field_access_decisions_of(user, item, &field_names, operation)
             .await;
         apply_field_decisions(&mut item.fields, &decisions);
     }
@@ -2944,7 +4675,20 @@ impl ItemService {
         user: &UserContext,
         operation: &str,
     ) -> Result<Option<Item>> {
-        let Some(mut item) = self.load(id).await? else {
+        self.load_for_view_filtered_in(id, user, operation, None)
+            .await
+    }
+
+    /// [`Self::load_for_view_filtered`] as the item reads in `stage`
+    /// ([`Self::load_in_stage`]).
+    pub async fn load_for_view_filtered_in(
+        &self,
+        id: Uuid,
+        user: &UserContext,
+        operation: &str,
+        stage: Option<Uuid>,
+    ) -> Result<Option<Item>> {
+        let Some(mut item) = self.load_in_stage(id, stage).await? else {
             return Ok(None);
         };
         if !self.check_access(&item, operation, user).await? {
@@ -2990,32 +4734,147 @@ impl ItemService {
             }
         }
 
-        // Tier 2 — field layer: one decision per distinct type (union of fields).
-        let mut fields_by_type: HashMap<String, Vec<String>> = HashMap::new();
-        for item in &visible {
-            if let Some(obj) = item.fields.as_object() {
-                let names = fields_by_type.entry(item.item_type.clone()).or_default();
-                for k in obj.keys() {
-                    if !names.contains(k) {
-                        names.push(k.clone());
-                    }
+        self.filter_visible_fields(&mut visible, user, operation)
+            .await;
+        visible
+    }
+
+    /// The items of `candidates` that `user` may `operation`, in their order,
+    /// each cut to the fields `user` may `operation`: the rule of
+    /// [`Self::filter_page_for_view`], decided for the whole batch in a fixed
+    /// number of statements however many candidates there are
+    /// ([`Self::access_batch`]). For a page resolving the items its fields
+    /// point at.
+    pub async fn filter_viewable(
+        &self,
+        candidates: Vec<Item>,
+        user: &UserContext,
+        operation: &str,
+    ) -> Vec<Item> {
+        let allowed = self.access_batch(&candidates, operation, user).await;
+        let mut visible: Vec<Item> = candidates
+            .into_iter()
+            .zip(allowed)
+            .filter_map(|(item, allowed)| allowed.then_some(item))
+            .collect();
+        self.filter_visible_fields(&mut visible, user, operation)
+            .await;
+        visible
+    }
+
+    /// Whether `user` may `operation` each of `items`, in their order: the
+    /// decision [`Self::check_access`] makes, with the facts that cost reads
+    /// read once for the batch. The stages are read once when more than one
+    /// item is off Live (one item off Live reads its own stage, as a single
+    /// check does), and the group facts of every item in at most one query.
+    /// A decision that cannot be made denies, as `check_access`'s callers do.
+    pub async fn access_batch(
+        &self,
+        items: &[Item],
+        operation: &str,
+        user: &UserContext,
+    ) -> Vec<bool> {
+        if items.is_empty() {
+            return Vec::new();
+        }
+        let off_live = items
+            .iter()
+            .filter(|item| item.stage_id != LIVE_STAGE_ID)
+            .count();
+        let stages = if off_live > 1 && !(user.is_admin() || user.is_background()) {
+            match self.stage_view().await {
+                Ok(view) => Some(view),
+                Err(e) => {
+                    // Each check then reads its own stage, as a single one does.
+                    warn!(error = %e, "stages could not be read for a batch");
+                    None
                 }
             }
+        } else {
+            None
+        };
+        let refs: Vec<&Item> = items.iter().collect();
+        let groups = match self.inner.pool.acquire().await {
+            Ok(mut conn) => {
+                self.group_prefetch_of(&mut conn, &refs, operation, user)
+                    .await
+            }
+            Err(e) => {
+                warn!(error = %e, "no connection for group facts; denying grouped items");
+                GroupPrefetch::Failed
+            }
+        };
+        let mut allowed = Vec::with_capacity(items.len());
+        for item in items {
+            let decision = self
+                .gather_access_facts(item, operation, user, Some(&groups), stages.as_deref())
+                .await
+                .map(|facts| crate::access::decide_item_access(&facts).allowed);
+            allowed.push(decision.unwrap_or_else(|e| {
+                warn!(item_id = %item.id, error = %e, "access check failed, denying");
+                false
+            }));
         }
-        let mut decisions_by_type: HashMap<String, HashMap<String, bool>> = HashMap::new();
-        for (item_type, names) in fields_by_type {
-            let decisions = self
-                .field_access_decisions(user, &item_type, &names, operation)
-                .await;
-            decisions_by_type.insert(item_type, decisions);
+        allowed
+    }
+
+    /// Check a retrieval batch before using its contents for a provider request.
+    /// An unreadable access decision aborts the whole batch.
+    pub(crate) async fn visible_context_items(
+        &self,
+        candidates: Vec<Item>,
+        user: &UserContext,
+    ) -> Result<Vec<Item>> {
+        if candidates.is_empty() {
+            return Ok(candidates);
         }
-        for item in &mut visible {
-            if let Some(decisions) = decisions_by_type.get(&item.item_type) {
+        let facts = self.access_facts_batch(&candidates, "view", user).await?;
+        let mut visible = Vec::new();
+        for (item, facts) in candidates.into_iter().zip(facts) {
+            anyhow::ensure!(
+                !matches!(facts.groups, crate::access::GroupAccessFacts::Unreadable),
+                "could not read group access facts"
+            );
+            if crate::access::decide_item_access(&facts).allowed {
+                visible.push(item);
+            }
+        }
+        self.filter_visible_fields(&mut visible, user, "view").await;
+        Ok(visible)
+    }
+
+    async fn filter_visible_fields(
+        &self,
+        visible: &mut [Item],
+        user: &UserContext,
+        operation: &str,
+    ) {
+        // Tier 2 — field layer: one decision per distinct (type, group
+        // context), over the union of that context's fields (B485b).
+        let rows: Vec<(Uuid, String, Vec<String>)> = visible
+            .iter()
+            .filter_map(|item| {
+                let obj = item.fields.as_object()?;
+                Some((
+                    item.id,
+                    item.item_type.clone(),
+                    obj.keys().cloned().collect(),
+                ))
+            })
+            .collect();
+        let decisions = self
+            .field_access_decisions_page(user, &rows, operation)
+            .await;
+        let by_id: HashMap<Uuid, &HashMap<String, bool>> = rows
+            .iter()
+            .map(|(id, _, _)| *id)
+            .zip(decisions.iter())
+            .collect();
+        for item in visible {
+            if let Some(decisions) = by_id.get(&item.id) {
                 apply_field_decisions(&mut item.fields, decisions);
             }
         }
-
-        visible
     }
 
     /// List items by type.
@@ -3026,6 +4885,34 @@ impl ItemService {
     /// List published items.
     pub async fn list_published(&self, limit: i64, offset: i64) -> Result<Vec<Item>> {
         Item::list_published(&self.inner.pool, limit, offset).await
+    }
+
+    /// The recent published Live items `viewer` may see, newest first: what
+    /// the MCP `trovato://recent-items` resource lists (B401). Before B401 it
+    /// listed every published Live item, a private group's included.
+    ///
+    /// Group rules are in the query. For a viewer holding `access content`
+    /// (the resource's own gate) that makes the query exact: a published
+    /// Live item no group governs is allowed by the item check's published
+    /// fast path, which no plugin can deny, and a governed one by the group
+    /// predicate alone. Anyone else's rows go through the item check. One of
+    /// the item listings the access agreement test checks against
+    /// [`crate::access::decide_item_access`].
+    pub async fn recent_published_for(
+        &self,
+        viewer: &UserContext,
+        limit: i64,
+    ) -> Result<Vec<Item>> {
+        let group = self.listing_group_predicate(viewer, None).await;
+        let items =
+            Item::list_published_in_groups(&self.inner.pool, group.as_ref(), limit, 0).await?;
+        if viewer.is_admin() || viewer.is_background() || viewer.has_permission("access content") {
+            return Ok(items);
+        }
+        let page_len = items.len();
+        Ok(self
+            .filter_page_for_view(items, viewer, "view", page_len)
+            .await)
     }
 
     /// List published items promoted to the front page.
@@ -3042,6 +4929,8 @@ impl ItemService {
         item_type: Option<&str>,
         status: Option<i16>,
         title_like: Option<&str>,
+        language: Option<&str>,
+        translations: bool,
         order_by: &str,
         limit: i64,
         offset: i64,
@@ -3051,6 +4940,8 @@ impl ItemService {
             item_type,
             status,
             title_like,
+            language,
+            translations,
             order_by,
             limit,
             offset,
@@ -3064,6 +4955,7 @@ impl ItemService {
         item_type: Option<&str>,
         status: Option<i16>,
         author_id: Option<Uuid>,
+        group: Option<&crate::group::GroupPredicate>,
         limit: i64,
         offset: i64,
     ) -> Result<(Vec<Item>, i64)> {
@@ -3072,22 +4964,37 @@ impl ItemService {
             item_type,
             status,
             author_id,
+            group,
             limit,
             offset,
         )
         .await?;
-        let total = Item::count_filtered(&self.inner.pool, item_type, status, author_id).await?;
+        let total =
+            Item::count_filtered(&self.inner.pool, item_type, status, author_id, group).await?;
         Ok((items, total))
+    }
+
+    /// The items of `item_type`, restricted by `group` (see
+    /// [`Self::listing_group_predicate`]): the REST list of one type, before
+    /// the caller narrows statuses and checks access.
+    pub async fn list_of_type(
+        &self,
+        item_type: &str,
+        group: Option<&crate::group::GroupPredicate>,
+    ) -> Result<Vec<Item>> {
+        Item::list_of_type(&self.inner.pool, item_type, group).await
     }
 
     /// Published items of `item_type` whose title starts with `prefix`
     /// (case-insensitive, `%` and `_` taken literally), by title, at most
-    /// `limit`: the candidates an autocomplete shows, before the caller's
-    /// access decides which of them it may (see [`Self::filter_page_for_view`]).
+    /// `limit`, restricted by `group` (see [`Self::listing_group_predicate`]): the
+    /// candidates an autocomplete shows, before the caller's access decides
+    /// which of them it may (see [`Self::filter_page_for_view`]).
     pub async fn title_prefix_candidates(
         &self,
         item_type: &str,
         prefix: &str,
+        group: Option<&crate::group::GroupPredicate>,
         limit: i64,
     ) -> Result<Vec<Item>> {
         let pattern = format!(
@@ -3097,11 +5004,16 @@ impl ItemService {
                 .replace('%', "\\%")
                 .replace('_', "\\_")
         );
-        sqlx::query_as::<_, Item>(
+        let group = group
+            .map(|g| format!(" AND {}", g.to_sql()))
+            .unwrap_or_default();
+        sqlx::query_as::<_, Item>(sqlx::AssertSqlSafe(format!(
             "SELECT id, current_revision_id, type, title, author_id, status, created, changed, \
-             promote, sticky, fields, stage_id, language, item_group_id, retention_days \
-             FROM item WHERE type = $1 AND title ILIKE $2 AND status = 1 ORDER BY title LIMIT $3",
-        )
+             promote, sticky, fields, stage_id, language, item_group_id, retention_days, comment_mode \
+             FROM item WHERE type = $1 AND title ILIKE $2 AND status = 1{tenant}{group} \
+             ORDER BY title LIMIT $3",
+            tenant = crate::tenant_scope::sql_filter("tenant_id")
+        )))
         .bind(item_type)
         .bind(&pattern)
         .bind(limit)
@@ -3191,7 +5103,7 @@ impl ItemService {
         names.dedup();
         if !names.is_empty() {
             let visible: std::collections::HashSet<String> = self
-                .accessible_fields(user, &item.item_type, &names, "view")
+                .accessible_fields_of(user, &item, &names, "view")
                 .await
                 .into_iter()
                 .collect();
@@ -3333,11 +5245,46 @@ impl ItemService {
         Ok(updated)
     }
 
+    /// An item joined or left a group (B298a). The item is not re-saved:
+    /// its cached copy and cache tags are invalidated, `event_json` goes to
+    /// `tap_group_relationship`, and `tap_item_update_index` lets search
+    /// indexers refresh its entry.
+    pub(crate) async fn grouping_changed(&self, item_id: Uuid, event_json: &str) {
+        self.invalidate(item_id);
+        self.group_event(event_json).await;
+        let background = UserContext::background();
+        match self.load(item_id).await {
+            Ok(Some(item)) => match serde_json::to_string(&item) {
+                Ok(json) => {
+                    self.dispatch_write_tap("tap_item_update_index", &json, &background)
+                        .await;
+                }
+                Err(e) => warn!(item_id = %item_id, error = %e, "serialize item for index tap"),
+            },
+            Ok(None) => {}
+            Err(e) => warn!(item_id = %item_id, error = %e, "load grouped item for index tap"),
+        }
+    }
+
+    /// Dispatch `tap_group_relationship` (B298a) with `event_json`: a
+    /// notification, its answers unread.
+    pub(crate) async fn group_event(&self, event_json: &str) {
+        let state = self.tap_state(&UserContext::background());
+        self.inner
+            .dispatcher
+            .dispatch("tap_group_relationship", event_json, state)
+            .await;
+    }
+
     /// Invalidate a cached item, here and on every other server (which clear
     /// their whole item cache). Call it after the write commits.
     pub fn invalidate(&self, id: Uuid) {
         self.inner.cache.invalidate(&id);
         bump(CacheKind::Items);
+        crate::edge_cache::purge([
+            crate::edge_cache::tags::item_tag(id),
+            crate::edge_cache::tags::ITEMS.to_string(),
+        ]);
     }
 
     /// Clear all cached items, here and on every other server.
@@ -3406,11 +5353,297 @@ impl ItemService {
     }
 }
 
+/// The plugin and operation pairs whose ignored write grant to a visitor who
+/// is not signed in has been logged (B378). A repeat costs one uncontended
+/// lock and two borrowed lookups, with no allocation.
+#[derive(Default)]
+struct IgnoredGrants {
+    seen: std::sync::Mutex<HashMap<String, std::collections::HashSet<String>>>,
+}
+
+impl IgnoredGrants {
+    /// Record `plugin` granting `operation`; `true` the first time only.
+    fn first(&self, plugin: &str, operation: &str) -> bool {
+        let Ok(mut seen) = self.seen.lock() else {
+            return false;
+        };
+        if seen.get(plugin).is_some_and(|ops| ops.contains(operation)) {
+            return false;
+        }
+        seen.entry(plugin.to_string())
+            .or_default()
+            .insert(operation.to_string())
+    }
+}
+
+/// The verdict one plugin's `tap_item_access` answer counts as, logging
+/// a grant the kernel ignores ([`warn_ignored_grant`]).
+fn plugin_verdict(
+    r: &crate::tap::TapResult,
+    grant_counts: bool,
+    operation: &str,
+) -> crate::access::PluginVerdict {
+    let Ok(a) = serde_json::from_str::<AccessResult>(&r.output) else {
+        crate::access::warn_unreadable(&r.plugin_name, "tap_item_access");
+        return crate::access::PluginVerdict::Deny;
+    };
+    let verdict = access_result_verdict(&a);
+    if matches!(
+        verdict,
+        crate::access::PluginVerdict::Grant | crate::access::PluginVerdict::GrantUnpublished
+    ) && !grant_counts
+    {
+        let _ = warn_ignored_grant(&r.plugin_name, operation);
+    }
+    verdict
+}
+
+/// The kernel verdict a plugin's [`AccessResult`] maps to.
+///
+/// Fails closed: a verdict this kernel does not map, one a newer SDK added,
+/// is [`crate::access::PluginVerdict::Deny`], never a grant. Access never opens
+/// by accident. `access_result_mapping_names_every_variant` fails when the SDK
+/// gains a variant, so a new one gets a deliberate mapping here.
+fn access_result_verdict(a: &AccessResult) -> crate::access::PluginVerdict {
+    match a {
+        AccessResult::Grant => crate::access::PluginVerdict::Grant,
+        AccessResult::GrantUnpublished => crate::access::PluginVerdict::GrantUnpublished,
+        AccessResult::Deny => crate::access::PluginVerdict::Deny,
+        AccessResult::Neutral => crate::access::PluginVerdict::Neutral,
+        other => {
+            tracing::warn!(
+                verdict = ?other,
+                "tap_item_access returned a verdict this kernel does not map; denying"
+            );
+            crate::access::PluginVerdict::Deny
+        }
+    }
+}
+
+/// The fields of `fields` (an item's stored field document) a plugin whose
+/// manifest declares `access` is sent about an item of `item_type`: those it
+/// declared for that type that the item has, and no other (B411).
+fn declared_input_fields(
+    access: &crate::plugin::AccessDecl,
+    item_type: &str,
+    fields: &serde_json::Value,
+) -> std::collections::BTreeMap<String, serde_json::Value> {
+    access
+        .fields_for(item_type)
+        .iter()
+        .filter_map(|name| fields.get(name).map(|value| (name.clone(), value.clone())))
+        .collect()
+}
+
+/// Log, once per plugin and operation in this process, that `plugin`
+/// granted `operation` to a visitor who is not signed in and that the Grant
+/// was ignored (B378): [`crate::access::decide::step_plugins`] counts it as
+/// Neutral. Returns whether it logged.
+fn warn_ignored_grant(plugin: &str, operation: &str) -> bool {
+    static WARNED: std::sync::LazyLock<IgnoredGrants> =
+        std::sync::LazyLock::new(IgnoredGrants::default);
+    log_ignored_grant(&WARNED, plugin, operation)
+}
+
+/// [`warn_ignored_grant`] against the record `seen`.
+fn log_ignored_grant(seen: &IgnoredGrants, plugin: &str, operation: &str) -> bool {
+    let first = seen.first(plugin, operation);
+    if first {
+        warn!(
+            plugin,
+            operation,
+            "tap_item_access granted an operation other than view to a visitor who is not \
+             signed in; the Grant is ignored"
+        );
+    }
+    first
+}
+
 #[cfg(test)]
 // Tests are allowed to use unwrap/expect freely.
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    /// The variant names, sorted, of `pub enum {name}` in the SDK's `types.rs`, read
+    /// from its source so a variant added there without a mapping update here
+    /// fails the mapping tests below.
+    fn sdk_enum_variants(name: &str) -> Vec<String> {
+        let source = include_str!("../../../plugin-sdk/src/types.rs");
+        let start = source
+            .find(&format!("pub enum {name} {{"))
+            .unwrap_or_else(|| panic!("pub enum {name} in the SDK"));
+        let body = &source[start..];
+        let body = &body[body.find('{').unwrap() + 1..body.find("\n}").unwrap()];
+        enum_variant_names(body)
+    }
+
+    /// The variant names in an enum body: the identifier that opens each
+    /// line at nesting depth zero, skipping comments and attributes, so the
+    /// fields of a struct or tuple variant written over several lines are
+    /// not taken for variants. Sorted.
+    fn enum_variant_names(body: &str) -> Vec<String> {
+        let mut depth = 0usize;
+        let mut names = std::collections::BTreeSet::new();
+        for line in body.lines().map(str::trim) {
+            let code = line.split("//").next().unwrap_or("");
+            if depth == 0 && !code.is_empty() && !code.starts_with('#') {
+                let name: String = code
+                    .chars()
+                    .take_while(|c| c.is_alphanumeric() || *c == '_')
+                    .collect();
+                if !name.is_empty() {
+                    names.insert(name);
+                }
+            }
+            for c in code.chars() {
+                match c {
+                    '{' | '(' | '[' => depth += 1,
+                    '}' | ')' | ']' => depth = depth.saturating_sub(1),
+                    _ => {}
+                }
+            }
+        }
+        names.into_iter().collect()
+    }
+
+    /// The variant parser takes each variant once, whatever shape it has.
+    #[test]
+    fn enum_variant_names_skip_the_fields_of_multiline_variants() {
+        let body = r#"
+    /// A unit variant.
+    Grant,
+    #[serde(rename = "x")]
+    Deny(String),
+    Detailed {
+        /// Why.
+        reason: String,
+        codes: Vec<(u8, u8)>,
+    },
+    Tuple(
+        String,
+        u32,
+    ),
+    Neutral, // trailing comment
+"#;
+        assert_eq!(
+            enum_variant_names(body),
+            ["Deny", "Detailed", "Grant", "Neutral", "Tuple"]
+        );
+    }
+
+    /// Every current `AccessResult` variant, named, with the verdict it maps
+    /// to; and the list is the SDK's whole list, so a new variant fails here
+    /// until it is mapped on purpose rather than silently denying.
+    #[test]
+    fn access_result_mapping_names_every_variant() {
+        use crate::access::PluginVerdict;
+        let mapping = [
+            ("Grant", AccessResult::Grant, PluginVerdict::Grant),
+            (
+                "GrantUnpublished",
+                AccessResult::GrantUnpublished,
+                PluginVerdict::GrantUnpublished,
+            ),
+            ("Deny", AccessResult::Deny, PluginVerdict::Deny),
+            ("Neutral", AccessResult::Neutral, PluginVerdict::Neutral),
+        ];
+        assert_eq!(
+            sdk_enum_variants("AccessResult"),
+            mapping
+                .iter()
+                .map(|(n, ..)| n.to_string())
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
+                .collect::<Vec<_>>(),
+            "AccessResult gained or lost a variant: map it in access_result_verdict"
+        );
+        for (name, result, verdict) in mapping {
+            assert_eq!(
+                serde_json::to_string(&result).unwrap(),
+                format!("\"{name}\"")
+            );
+            assert_eq!(access_result_verdict(&result), verdict, "{name}");
+        }
+    }
+
+    /// Every current `FieldAccessResult` variant, named, with whether it
+    /// hides the field; and the list is the SDK's whole list.
+    #[test]
+    fn field_access_result_mapping_names_every_variant() {
+        let mapping = [
+            ("Allow", FieldAccessResult::Allow, false),
+            ("Deny", FieldAccessResult::Deny, true),
+            ("NoOpinion", FieldAccessResult::NoOpinion, false),
+        ];
+        assert_eq!(
+            sdk_enum_variants("FieldAccessResult"),
+            mapping
+                .iter()
+                .map(|(n, ..)| n.to_string())
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
+                .collect::<Vec<_>>(),
+            "FieldAccessResult gained or lost a variant: map it in field_access_denies"
+        );
+        for (name, result, hides) in mapping {
+            assert_eq!(
+                serde_json::to_string(&result).unwrap(),
+                format!("\"{name}\"")
+            );
+            assert_eq!(field_access_denies(&result), hides, "{name}");
+        }
+    }
+
+    /// Each plugin is sent the fields it declared for the item's type and no
+    /// other: two plugins declaring different fields of one type get two
+    /// different maps, and a type a plugin declared nothing for gets none.
+    #[test]
+    fn each_plugin_gets_only_its_own_declared_fields() {
+        let doc = serde_json::json!({
+            "field_audience": "members",
+            "field_venue": "hall",
+            "field_secret": "s3cret"
+        });
+        let one = crate::plugin::AccessDecl {
+            fields: [("trip".to_string(), vec!["field_audience".to_string()])].into(),
+        };
+        let two = crate::plugin::AccessDecl {
+            fields: [(
+                "trip".to_string(),
+                vec!["field_venue".to_string(), "field_missing".to_string()],
+            )]
+            .into(),
+        };
+        let first = declared_input_fields(&one, "trip", &doc);
+        let second = declared_input_fields(&two, "trip", &doc);
+        assert_eq!(
+            first.keys().collect::<Vec<_>>(),
+            ["field_audience"],
+            "{first:?}"
+        );
+        assert_eq!(first["field_audience"], "members");
+        assert_eq!(
+            second.keys().collect::<Vec<_>>(),
+            ["field_venue"],
+            "{second:?}"
+        );
+        assert!(declared_input_fields(&one, "event", &doc).is_empty());
+        assert!(declared_input_fields(&one, "trip", &serde_json::Value::Null).is_empty());
+    }
+
+    /// An ignored write grant is logged once per plugin and operation: a
+    /// repeat is silent, and another operation or another plugin logs again.
+    #[test]
+    fn an_ignored_grant_is_logged_once_per_plugin_and_operation() {
+        let seen = IgnoredGrants::default();
+        assert!(log_ignored_grant(&seen, "blog", "edit"));
+        assert!(!log_ignored_grant(&seen, "blog", "edit"));
+        assert!(log_ignored_grant(&seen, "blog", "delete"));
+        assert!(log_ignored_grant(&seen, "media", "edit"));
+        assert!(!log_ignored_grant(&seen, "media", "edit"));
+        assert!(!log_ignored_grant(&seen, "blog", "delete"));
+    }
 
     // =======================================================================
     // G-VIEW-OUTPUT-JSON-ENCODED (Argus M3): view-tap output decoding
@@ -3481,10 +5714,13 @@ mod tests {
             user_permissions: vec![],
             stage_id: None,
             stage_machine_name: None,
+            status: Some(1),
+            fields: std::collections::BTreeMap::new(),
         };
 
         let json = serde_json::to_string(&input).unwrap();
         assert!(json.contains("\"operation\":\"view\""));
+        assert!(json.contains("\"status\":1"));
     }
 
     fn sample_item(title: &str, fields: serde_json::Value) -> Item {
@@ -3504,6 +5740,7 @@ mod tests {
             language: "en".to_string(),
             item_group_id: Uuid::nil(),
             retention_days: None,
+            comment_mode: None,
         }
     }
 
@@ -3583,10 +5820,17 @@ mod tests {
             user_permissions: vec!["edit any content".to_string()],
             stage_id: Some(stage),
             stage_machine_name: Some("curated".to_string()),
+            status: Some(0),
+            fields: std::collections::BTreeMap::from([(
+                "field_audience".to_string(),
+                serde_json::json!("members"),
+            )]),
         };
 
         let json = serde_json::to_string(&input).unwrap();
         let parsed: ItemAccessInput = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed.status, Some(0));
+        assert_eq!(parsed.fields["field_audience"], "members");
 
         assert_eq!(parsed.item_id, id1);
         assert_eq!(parsed.author_id, id2);
@@ -3602,6 +5846,22 @@ mod tests {
 
     /// Build a `TapResult` whose output is a serialized `FieldAccessBatchResult`
     /// from a list of `(field, decision)` pairs.
+    /// A vote this kernel cannot read, such as a verdict a newer SDK added,
+    /// hides that field and leaves the batch's other votes standing: a Deny
+    /// beside it still hides its own field.
+    #[test]
+    fn an_unreadable_field_vote_hides_its_field_and_keeps_the_other_votes() {
+        let fields = vec!["ssn".to_string(), "salary".to_string(), "title".to_string()];
+        let newer = TapResult {
+            plugin_name: "newer".to_string(),
+            output: r#"{"decisions":{"ssn":"Deny","salary":"Redact","title":"Allow"}}"#.to_string(),
+        };
+        let decisions = aggregate_field_decisions(&fields, &[newer]);
+        assert!(!decisions["ssn"], "the Deny beside the unknown vote counts");
+        assert!(!decisions["salary"], "the unknown vote hides its field");
+        assert!(decisions["title"], "an Allow beside it is unchanged");
+    }
+
     fn field_result(plugin: &str, votes: &[(&str, FieldAccessResult)]) -> TapResult {
         let decisions = votes
             .iter()
@@ -3625,6 +5885,7 @@ mod tests {
             item_type: "article".to_string(),
             operation: "view".to_string(),
             fields: vec!["ssn".to_string()],
+            item: None,
         };
         let json = serde_json::to_string(&input).unwrap();
         assert!(json.contains(r#""item_type":"article""#), "{json}");
@@ -3696,27 +5957,68 @@ mod tests {
     }
 
     #[test]
-    fn aggregate_unparseable_output_is_skipped() {
-        // A plugin returning garbage contributes no vote (mirrors a trapped
-        // handler being dropped by the dispatcher). The lone Deny still wins.
-        let fields = vec!["ssn".to_string()];
-        let results = vec![
-            TapResult {
-                plugin_name: "broken".to_string(),
-                output: "not json".to_string(),
-            },
-            field_result("p2", &[("ssn", FieldAccessResult::Deny)]),
-        ];
-        let d = aggregate_field_decisions(&fields, &results);
-        assert_eq!(d.get("ssn"), Some(&false));
+    fn aggregate_unreadable_batch_hides_every_requested_field() {
+        let fields = vec!["ssn".to_string(), "salary".to_string()];
+        for output in ["not json", r#"{"decisions":[]}"#] {
+            for others in [
+                vec![],
+                vec![field_result(
+                    "p2",
+                    &[
+                        ("ssn", FieldAccessResult::Deny),
+                        ("salary", FieldAccessResult::Allow),
+                    ],
+                )],
+            ] {
+                let broken = TapResult {
+                    plugin_name: "broken".into(),
+                    output: output.into(),
+                };
+                let results = std::iter::once(broken).chain(others).collect::<Vec<_>>();
+                let decisions = aggregate_field_decisions(&fields, &results);
+                for field in &fields {
+                    assert_eq!(decisions.get(field), Some(&false));
+                }
+            }
+        }
+    }
 
-        // If the ONLY plugin errors, the field falls to the fail-open default.
-        let only_broken = vec![TapResult {
-            plugin_name: "broken".to_string(),
-            output: "not json".to_string(),
-        }];
-        let d = aggregate_field_decisions(&fields, &only_broken);
-        assert_eq!(d.get("ssn"), Some(&true));
+    #[test]
+    fn unreadable_item_vote_beats_a_grant() {
+        use crate::access::*;
+        for output in [r#""FutureVote""#, "not json"] {
+            let mut facts = AccessFacts {
+                operation: "view".into(),
+                viewer: ViewerFacts {
+                    id: Uuid::nil(),
+                    authenticated: false,
+                    admin: false,
+                    background: false,
+                    permissions: vec![],
+                    site_roles: vec![],
+                },
+                item: ItemFacts {
+                    id: Uuid::from_u128(1),
+                    item_type: "page".into(),
+                    author_id: Uuid::from_u128(2),
+                    published: true,
+                },
+                stage: StageFacts::live(),
+                groups: GroupAccessFacts::none(),
+                plugins: vec![],
+            };
+            for (name, answer) in [("granter", r#""Grant""#), ("broken", output)] {
+                facts.plugins.push(plugin_verdict(
+                    &TapResult {
+                        plugin_name: name.into(),
+                        output: answer.into(),
+                    },
+                    true,
+                    "view",
+                ));
+                assert_eq!(decide_item_access(&facts).allowed, name == "granter");
+            }
+        }
     }
 
     // ---- Field-filtering primitive for the seams (Story 3.2) ----
@@ -3751,14 +6053,16 @@ mod tests {
     fn shared_field_access_cache_flush_empties_it() {
         // Amendment α: a config write flushes the whole field-access cache.
         let cache = crate::tap::new_field_access_cache();
-        cache.insert("k1".to_string(), true);
-        cache.insert("k2".to_string(), false);
+        let k1 = (None, "k1".to_string());
+        let k2 = (Some(Uuid::now_v7()), "k2".to_string());
+        cache.insert(k1.clone(), true);
+        cache.insert(k2.clone(), false);
         cache.run_pending_tasks();
-        assert_eq!(cache.get("k1"), Some(true));
+        assert_eq!(cache.get(&k1), Some(true));
         cache.invalidate_all();
         cache.run_pending_tasks();
-        assert!(cache.get("k1").is_none(), "flush must empty the cache");
-        assert!(cache.get("k2").is_none());
+        assert!(cache.get(&k1).is_none(), "flush must empty the cache");
+        assert!(cache.get(&k2).is_none());
     }
     // =======================================================================
     // S4 — the decision cache is keyed on the viewer, not only on their
@@ -3772,8 +6076,8 @@ mod tests {
     // up to five minutes.
     // =======================================================================
 
-    fn key(user: &UserContext, field: &str) -> String {
-        ItemService::field_access_cache_key(user, "person", field, "view")
+    fn key(user: &UserContext, field: &str) -> (Option<Uuid>, String) {
+        ItemService::field_access_cache_key(user, "person", field, "view", None)
     }
 
     #[test]
@@ -3810,13 +6114,49 @@ mod tests {
     #[test]
     fn the_key_still_separates_type_field_and_operation() {
         let user = UserContext::authenticated(Uuid::now_v7(), vec!["view pii".to_string()]);
-        let view = ItemService::field_access_cache_key(&user, "person", "ssn", "view");
-        let edit = ItemService::field_access_cache_key(&user, "person", "ssn", "edit");
-        let other_field = ItemService::field_access_cache_key(&user, "person", "salary", "view");
-        let other_type = ItemService::field_access_cache_key(&user, "record", "ssn", "view");
+        let view = ItemService::field_access_cache_key(&user, "person", "ssn", "view", None);
+        let edit = ItemService::field_access_cache_key(&user, "person", "ssn", "edit", None);
+        let other_field =
+            ItemService::field_access_cache_key(&user, "person", "salary", "view", None);
+        let other_type = ItemService::field_access_cache_key(&user, "record", "ssn", "view", None);
         assert_ne!(view, edit, "view and edit are different questions");
         assert_ne!(view, other_field);
         assert_ne!(view, other_type);
+    }
+
+    #[test]
+    fn the_key_separates_item_blocks_and_no_item() {
+        let user = UserContext::authenticated(Uuid::now_v7(), vec![]);
+        let group = |id: u128, roles: &[&str]| FieldAccessItem {
+            groups: vec![FieldAccessGroup {
+                group_id: Uuid::from_u128(id),
+                group_type: "trip".to_string(),
+                relation: "content".to_string(),
+                member: true,
+                roles: roles.iter().map(|r| r.to_string()).collect(),
+            }],
+        };
+        let key = |item: Option<&FieldAccessItem>| {
+            ItemService::field_access_cache_key(&user, "trip_day", "private_note", "view", item)
+        };
+        let (a, a_again) = (group(1, &["crew"]), group(1, &["crew"]));
+        assert_eq!(key(Some(&a)), key(Some(&a_again)), "equal blocks share");
+        assert_ne!(
+            key(Some(&a)),
+            key(Some(&group(2, &["crew"]))),
+            "another group"
+        );
+        assert_ne!(
+            key(Some(&a)),
+            key(Some(&group(1, &["family"]))),
+            "other roles"
+        );
+        assert_ne!(key(Some(&a)), key(None), "no item is its own context");
+        assert_ne!(
+            key(Some(&FieldAccessItem { groups: vec![] })),
+            key(None),
+            "an item in no group is not no item"
+        );
     }
 
     #[test]

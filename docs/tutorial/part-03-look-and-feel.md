@@ -69,7 +69,7 @@ lists suggestions.
 
 | What | Suggestions, in order |
 | :- | :- |
-| An item | `elements/item--{type}--{id}.html`, `elements/item--{type}.html`, `elements/item.html` |
+| An item | `elements/item--{type}--{id}.html`, `elements/item--{type}.html`, `elements/item.html`, each before the kernel's own `lens/full--{type}--{id}.html`, `lens/full--{type}.html` or `lens/full.html` at its level |
 | A gather | `gather/query--{query_id}.html`, `gather/query--{format}.html`, `gather/query.html` |
 | A page | `page--{path, with / as --}.html`, `page--admin.html` (admin paths only), `page.html` |
 | A tile | `elements/tile--{type}--{machine_name}.html`, `elements/tile--{type}.html` |
@@ -110,6 +110,29 @@ Each template gets values to draw from. The ones Ritrovo uses most:
   `exposed_filters` and `filter_values`, and `pager` when there is more than one
   page.
 
+### The comment thread
+
+An item's comments are drawn by `elements/comments.html`, under the item, and
+a site overrides it like any other template. It is given:
+
+| Variable | What it holds |
+| :- | :- |
+| `comments` | This page of the thread, in order. Each has `id`, `depth` (0 when the type's thread is flat), `created`, `author_name`, `author_url` (the author's account page, or null when this viewer may not read it), `subject` (plain text, may be null), `body_html` (already filtered by the comment's text format; print it with `safe`), `can_edit` and `can_delete` |
+| `total` | How many comments the whole thread holds |
+| `item_id` | The item's id |
+| `comments_open` | Whether the item takes new comments |
+| `can_comment` | Whether this viewer may post one; `can_reply` is the same value |
+| `user_logged_in` | Whether the viewer is signed in |
+| `current_path` | The page's path, for a login link's `destination` and the pager |
+| `comment_outcome` | The page address's `?comment=` value, or null. The kernel sets it to say what just happened to a comment this viewer posted, edited or deleted: `posted`, `pending`, `updated`, `deleted` or `error`. Anyone can put another value in a link, so compare it rather than print it unescaped |
+| `comment_page`, `comment_pages` | The thread's page shown, and how many there are |
+| `comment_form` | Only when `can_comment`: the comment form, already rendered. Print it with `{{ comment_form \| safe }}` |
+| `csrf_token` | Only when `can_comment`. Deprecated, removed in 0.107.0: the comment form's own token, for a template written before 0.106.0 that posts it in a hidden `_csrf` input. Use `comment_form` |
+
+`crates/kernel/tests/comment_site_template_test.rs` renders a template that
+prints every one of these, so a release that drops one fails its tests rather
+than a site's thread.
+
 ### When a template is wrong
 
 The kernel reads templates once, at start. After you change one, restart the
@@ -124,6 +147,11 @@ template logs `gather template render failed`. An item template logs nothing:
 the kernel prints the item's title as a heading and an unstyled list of its
 fields instead. If a page of yours turns into a plain field list, look for an
 error in its item template.
+
+A comment template that fails leaves the thread out of the page. The log has an
+error naming the template and what went wrong, once per template until the
+kernel restarts, and an administrator sees "This site's comment template
+failed to render" where the thread would be.
 
 ## Step 2: The conference page
 
@@ -141,8 +169,9 @@ down the page:
   template builds it from the conference's first topic and the topic tree. It
   carries the class
   `breadcrumb--topics`, and when `page.html` sees that class in the content it
-  leaves out the kernel's own breadcrumb, which would say "Home › Conference ›
-  Codemotion Roma 2026".
+  leaves out the kernel's own breadcrumb, which would say "Home › Upcoming
+  Conferences › Codemotion Roma 2026", following the conference's address
+  `/conferences/codemotion-roma-2026` up to the gather page at `/conferences`.
 - **The title** is `<h1 class="item__title">{{ item.title }}</h1>`.
 - **Dates, place and language**: `field_start_date` and `field_end_date`, then
   `field_city` and `field_country`, "Online" when `field_online` is set, and

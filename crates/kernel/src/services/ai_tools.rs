@@ -785,7 +785,7 @@ mod tests {
             .acquire_timeout(Duration::from_millis(50))
             .connect_lazy("postgres://trovato:unused@127.0.0.1:1/unused")
             .expect("a lazy pool never connects here");
-        AiProviderService::new(pool)
+        AiProviderService::enabled_fixture(pool)
     }
 
     /// A request carrying `messages` and `temperature`, with a 64-token limit.

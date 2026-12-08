@@ -3,7 +3,7 @@
 //!
 //! Tests for Phase 6A scheduled operations.
 
-use trovato_kernel::cron::{LastCronRun, RedisQueue};
+use trovato_kernel::cron::LastCronRun;
 
 #[test]
 fn test_last_cron_run_serde() {
@@ -21,15 +21,6 @@ fn test_last_cron_run_serde() {
     let parsed: LastCronRun = serde_json::from_str(&json).unwrap();
     assert_eq!(parsed.hostname, "server-1");
     assert_eq!(parsed.timestamp, 1707836400);
-}
-
-#[test]
-fn test_queue_key_format() {
-    let client = redis::Client::open(trovato_test_utils::env::redis_url()).unwrap();
-    let queue = RedisQueue::new(client);
-
-    // Test that queue creation doesn't panic
-    assert!(std::mem::size_of_val(&queue) > 0);
 }
 
 #[test]

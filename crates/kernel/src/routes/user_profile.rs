@@ -131,7 +131,7 @@ async fn render_account(
         "account",
         &serde_json::json!({
             "id": target.id,
-            "name": target.name,
+            "name": target.shown_name(),
             "member_for": member_for(target.created, chrono::Utc::now()),
             "created": target.created.timestamp(),
             "blocked": !target.is_active(),
@@ -194,11 +194,23 @@ pub fn member_for(
     }
 }
 
+/// The routes this module serves under `/user` (`super::account`).
+pub(crate) const ACCOUNT_ROUTES: &[super::account::AccountRoute] = &[
+    super::account::AccountRoute {
+        path: "/user",
+        param: super::account::Param::Any,
+        methods: || get(my_account),
+    },
+    super::account::AccountRoute {
+        path: "/user/{id}",
+        param: super::account::Param::Uuid,
+        methods: || get(profile_by_id),
+    },
+];
+
 /// The account page routes.
 pub fn router() -> Router<AppState> {
-    Router::new()
-        .route("/user", get(my_account))
-        .route("/user/{id}", get(profile_by_id))
+    super::account::serve(Router::new(), ACCOUNT_ROUTES)
         .route("/users/{name}", get(profile_by_name))
 }
 

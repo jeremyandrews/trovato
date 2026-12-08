@@ -1,0 +1,24 @@
+name = "trovato_groups"
+description = "Group pages, membership flows and group type administration"
+version = "0.107.0"
+api_version = "0.107"
+default_enabled = false
+dependencies = []
+
+[taps]
+implements = [
+    "tap_perm",
+    "tap_menu",
+    "tap_api",
+    "tap_admin_nav",
+]
+weight = 0
+
+# The group pages and the screens that administer group types. Membership is
+# read and changed through the `group-api` host calls, as the acting user, so
+# the group's own rules decide every action. The two lists below read the
+# group tables directly and filter every row through the item API.
+[capabilities]
+host_interfaces = ["db", "logging", "item-api", "group-api"]
+db_tables = ["group_type", "group_relationship", "group_stats", "item"]
+raw_sql = true

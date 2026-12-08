@@ -1,5 +1,6 @@
 //! HTTP route handlers.
 
+pub mod account;
 pub mod admin;
 pub mod admin_access_rules;
 pub mod admin_ai_assistant;
@@ -20,10 +21,12 @@ pub mod admin_embed;
 pub mod admin_form;
 pub mod admin_language;
 pub mod admin_list;
+pub mod admin_mail;
 pub mod admin_menu;
 pub mod admin_nav;
 pub mod admin_pathauto;
 pub mod admin_performance;
+pub mod admin_proposals;
 pub mod admin_queue;
 pub mod admin_record_type;
 pub mod admin_redirect;
@@ -31,6 +34,7 @@ pub mod admin_reports;
 pub mod admin_search;
 pub mod admin_search_index;
 pub mod admin_search_report;
+pub mod admin_security;
 pub mod admin_shell;
 pub mod admin_stage;
 pub mod admin_taxonomy;
@@ -43,7 +47,9 @@ pub mod api;
 pub mod api_ai_assist;
 pub mod api_chat;
 pub mod api_search;
+pub mod api_stage;
 pub mod api_token;
+pub mod api_tools;
 pub mod api_v1;
 pub mod assistant;
 pub mod auth;
@@ -51,6 +57,7 @@ pub mod batch;
 pub mod category;
 pub mod comment;
 pub mod cron;
+pub(crate) mod external_login;
 pub mod feed;
 pub mod file;
 pub mod flash;
@@ -64,8 +71,11 @@ pub mod image_style;
 pub mod install;
 pub mod item;
 pub mod item_form;
+pub(crate) mod linked_accounts;
+pub mod live;
 pub mod lock;
 pub mod mail_preference;
+pub mod mail_webhook;
 pub mod metrics;
 pub mod oauth;
 pub mod owned_vocabulary;
@@ -80,6 +90,8 @@ pub mod sitemap;
 pub mod static_files;
 #[cfg(test)]
 mod template_script_tests;
+pub mod tenant_domain;
+pub mod theme_sheet;
 pub mod tile_admin;
 pub mod user_data_export;
 pub mod user_delete;
@@ -116,6 +128,7 @@ plugin_gate!(gate_categories, "trovato_categories");
 plugin_gate!(gate_comments, "trovato_comments");
 plugin_gate!(gate_content_translation, "trovato_content_translation");
 plugin_gate!(gate_image_styles, "trovato_image_styles");
+plugin_gate!(gate_external_login, "trovato_oidc_login");
 plugin_gate!(gate_oauth2, "trovato_oauth2");
 plugin_gate!(gate_audit_log, "trovato_audit_log");
 plugin_gate!(gate_redirects, "trovato_redirects");
@@ -131,6 +144,7 @@ pub(crate) const RUNTIME_GATED_NAMES: &[&str] = &[
     "trovato_content_locking",
     "trovato_content_translation",
     "trovato_image_styles",
+    "trovato_oidc_login",
     "trovato_oauth2",
     "trovato_block_editor",
     "trovato_audit_log",
@@ -175,6 +189,12 @@ pub fn gated_plugin_routes(state: &AppState) -> Router<AppState> {
             image_style::router().route_layer(axum::middleware::from_fn_with_state(
                 state.clone(),
                 gate_image_styles,
+            )),
+        )
+        .merge(
+            external_login::router().route_layer(axum::middleware::from_fn_with_state(
+                state.clone(),
+                gate_external_login,
             )),
         )
         .merge(

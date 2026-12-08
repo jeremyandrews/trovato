@@ -50,6 +50,9 @@
         - listitem:
           - link "Access rules":
             - /url: /admin/people/rules
+        - listitem:
+          - link "Password policy":
+            - /url: /admin/config/people/security
     - listitem:
       - heading "Extend" [level=2]:
         - button "Extend"
@@ -97,6 +100,11 @@
         - link "Access rules":
           - /url: /admin/people/rules
       - paragraph: Names, addresses and hosts that may or may not register and sign in.
+    - listitem:
+      - heading "Password policy" [level=2]:
+        - link "Password policy":
+          - /url: /admin/config/people/security
+      - paragraph: Minimum length, which character classes are required, and how long a password may stand before it must be changed.
   - paragraph:
     - link "Who can do this?":
       - /url: /admin/people/who-can?path=/admin/people/overview

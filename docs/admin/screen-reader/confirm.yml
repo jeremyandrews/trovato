@@ -49,10 +49,10 @@
       - listitem:
         - link "Administration":
           - /url: /admin
-      - listitem: "Delete Post 1: signal glacier beacon"
-  - 'heading "Delete Post 1: signal glacier beacon" [level=1]'
+      - listitem: Delete 1 item
+  - heading "Delete 1 item" [level=1]
   - paragraph: Check what will happen before going on.
-  - paragraph: "Delete Post 1: signal glacier beacon? This cannot be undone."
-  - 'button "Delete Post 1: signal glacier beacon"'
+  - paragraph: Delete 1 selected item? This cannot be undone.
+  - button "Delete 1 item"
   - link "Cancel":
     - /url: /admin/content

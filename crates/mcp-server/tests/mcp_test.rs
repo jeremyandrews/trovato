@@ -2,23 +2,95 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 //! Integration tests for the Trovato MCP server.
 //!
-//! Tests exercise tool and resource handlers directly (no STDIO transport,
-//! except the one wire-level `tools/list` check).
-//! using a real kernel AppState with a test database.
+//! Tests call the server's `tools/list` and `tools/call` entry points
+//! directly (no STDIO transport, except the one wire-level `tools/list`
+//! check), against a real kernel `AppState` with a test database. The tools
+//! are the kernel's registry, run by the kernel's invoker, so every caller
+//! here is a real user whose permissions come from the database.
 
 mod common;
 
 use common::{run_test, shared_app};
+use rmcp::ErrorData as McpError;
 use rmcp::ServerHandler;
 use rmcp::model::*;
 use trovato_kernel::LIVE_STAGE_ID;
 use trovato_kernel::models::Item;
 use trovato_kernel::models::item::CreateItem;
 
-use trovato_mcp::server::{
-    CreateItemParams, DeleteItemParams, GetItemParams, ListItemsParams, SearchParams,
-    UpdateItemParams,
-};
+/// Call a tool and return its structured output.
+async fn call(
+    server: &trovato_mcp::server::TrovatoMcpServer,
+    name: &str,
+    args: serde_json::Value,
+) -> Result<serde_json::Value, McpError> {
+    let result = server.call_named(name, args).await?;
+    Ok(result
+        .structured_content
+        .expect("a tool answers with structured content"))
+}
+
+/// The id of the proposal a write answered with: over MCP a write is stored for a
+/// person to apply, never run.
+fn proposal_id(receipt: &serde_json::Value) -> uuid::Uuid {
+    assert!(
+        receipt["summary"].is_string() && receipt["review_url"].is_string(),
+        "a write over MCP answers with a proposal, got {receipt}"
+    );
+    receipt["proposal_id"]
+        .as_str()
+        .expect("proposal_id")
+        .parse()
+        .expect("a uuid")
+}
+
+/// Apply proposal `id` as `person`, as they would at `/admin/proposals`, and
+/// remove the row. `Ok` is the outcome a requester may read (the ids the
+/// write produced or touched), `Err` why it was refused.
+async fn apply(
+    state: &trovato_kernel::state::AppState,
+    person: uuid::Uuid,
+    id: uuid::Uuid,
+) -> Result<serde_json::Value, String> {
+    use trovato_kernel::tools::proposals::{self, DecideError};
+    let result = proposals::apply(state, person, id, true).await;
+    let _ = sqlx::query("DELETE FROM tool_proposal WHERE id = $1")
+        .bind(id)
+        .execute(state.db())
+        .await;
+    match result {
+        Ok(done) => Ok(serde_json::from_str(&done.outcome.unwrap_or_default())
+            .expect("the outcome names what the write touched")),
+        Err(DecideError::Refused(words)) => Err(words),
+        Err(other) => panic!("the apply did not run: {other:?}"),
+    }
+}
+
+/// A write over MCP, then the person applying it: what the tool produced.
+async fn call_applied(
+    state: &trovato_kernel::state::AppState,
+    person: uuid::Uuid,
+    server: &trovato_mcp::server::TrovatoMcpServer,
+    name: &str,
+    args: serde_json::Value,
+) -> serde_json::Value {
+    let receipt = call(server, name, args)
+        .await
+        .expect("the write is accepted");
+    let outcome = apply(state, person, proposal_id(&receipt))
+        .await
+        .expect("the person may apply it");
+    // The item as it is now.
+    let id: uuid::Uuid = serde_json::from_value(outcome["id"].clone()).expect("an item id");
+    sqlx::query_scalar(
+        "SELECT jsonb_build_object('id', id::text, 'title', title, 'status', status) \
+         FROM item WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_one(state.db())
+    .await
+    .expect("the applied item exists")
+}
 
 // =============================================================================
 // Tool list completeness (AC #9a)
@@ -30,31 +102,33 @@ fn tool_list_includes_all_expected_tools() {
         let ctx = shared_app().await;
         let server = ctx.mcp_server();
 
-        // Use get_info to verify capabilities
         let info = server.get_info();
         assert!(
             info.capabilities.tools.is_some(),
             "Server should advertise tool capabilities"
         );
 
-        // Verify each expected tool is registered
-        let expected_tools = [
-            "list_items",
-            "get_item",
-            "create_item",
-            "update_item",
-            "delete_item",
-            "search",
-            "list_content_types",
-            "list_categories",
-            "list_tags",
-            "run_gather",
-        ];
-
-        for name in &expected_tools {
+        let listed = server.list_tool_models().await.expect("tools/list");
+        let names: Vec<String> = listed.iter().map(|t| t.name.to_string()).collect();
+        for expected in [
+            "item_list",
+            "item_get",
+            "item_create",
+            "item_update",
+            "item_delete",
+            "search_query",
+            "content_type_list",
+            "category_list",
+            "category_list_tags",
+            "gather_run",
+            "stage_list",
+            "stage_review",
+            "stage_publish",
+            "stage_discard",
+        ] {
             assert!(
-                server.get_tool(name).is_some(),
-                "Expected tool '{name}' to be registered"
+                names.iter().any(|n| n == expected),
+                "Expected tool '{expected}' to be listed, got {names:?}"
             );
         }
     });
@@ -68,8 +142,6 @@ fn tool_list_includes_all_expected_tools() {
 fn get_item_returns_correct_data() {
     run_test(async {
         let ctx = shared_app().await;
-
-        // Create a test item
         let item = Item::create(
             ctx.state.db(),
             CreateItem {
@@ -88,24 +160,17 @@ fn get_item_returns_correct_data() {
         .await
         .expect("create item");
 
-        // Get it via MCP tool
-        let result = trovato_mcp::tools::items::get_item(
-            &ctx.state,
-            &ctx.admin_user_ctx,
-            GetItemParams {
-                id: item.id.to_string(),
-            },
+        let json = call(
+            &ctx.mcp_server(),
+            "item_get",
+            serde_json::json!({"id": item.id.to_string()}),
         )
         .await
-        .expect("get_item should succeed");
-
-        let text = extract_text(&result);
-        let json: serde_json::Value = serde_json::from_str(&text).expect("valid JSON");
+        .expect("item_get should succeed");
         assert_eq!(json["title"], "MCP Test Item");
         // Item.item_type has #[serde(rename = "type")]
         assert_eq!(json["type"], "page");
 
-        // Cleanup
         Item::delete(ctx.state.db(), item.id).await.ok();
     });
 }
@@ -114,25 +179,13 @@ fn get_item_returns_correct_data() {
 fn list_items_returns_paginated_results() {
     run_test(async {
         let ctx = shared_app().await;
-
-        let result = trovato_mcp::tools::items::list_items(
-            &ctx.state,
-            &ctx.admin_user_ctx,
-            ListItemsParams {
-                content_type: None,
-                status: Some(1),
-                author_id: None,
-                page: Some(1),
-                per_page: Some(5),
-                limit: None,
-                offset: None,
-            },
+        let json = call(
+            &ctx.mcp_server(),
+            "item_list",
+            serde_json::json!({"status": 1, "page": 1, "per_page": 5}),
         )
         .await
-        .expect("list_items should succeed");
-
-        let text = extract_text(&result);
-        let json: serde_json::Value = serde_json::from_str(&text).expect("valid JSON");
+        .expect("item_list should succeed");
         assert!(json["data"].is_array(), "response should have a data array");
         assert!(json["total"].is_number(), "response should have total");
         assert_eq!(json["page"], 1);
@@ -144,38 +197,52 @@ fn list_items_returns_paginated_results() {
 fn create_and_delete_item_via_tools() {
     run_test(async {
         let ctx = shared_app().await;
+        let server = ctx.mcp_server();
 
-        // Create via MCP tool
-        let result = trovato_mcp::tools::items::create_item(
-            &ctx.state,
-            &ctx.admin_user_ctx,
-            CreateItemParams {
-                content_type: "page".to_string(),
-                title: "MCP Created Item".to_string(),
-                status: Some(1),
-                fields: None,
-            },
-        )
-        .await
-        .expect("create_item should succeed");
+        let args =
+            serde_json::json!({"content_type": "page", "title": "MCP Created Item", "status": 1});
+        let receipt = call(&server, "item_create", args)
+            .await
+            .expect("item_create is accepted");
+        let created_id = proposal_id(&receipt);
+        let before: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM item WHERE title = 'MCP Created Item'")
+                .fetch_one(ctx.state.db())
+                .await
+                .unwrap();
+        let created = apply(&ctx.state, ctx.admin_user.id, created_id)
+            .await
+            .expect("the person applies the create");
+        let item_id = created["id"].as_str().expect("id field").to_string();
+        let after: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM item WHERE title = 'MCP Created Item'")
+                .fetch_one(ctx.state.db())
+                .await
+                .unwrap();
+        assert_eq!(after, before + 1, "the create happened when it was applied");
 
-        let text = extract_text(&result);
-        let created: serde_json::Value = serde_json::from_str(&text).expect("valid JSON");
-        let item_id = created["id"].as_str().expect("id field");
-
-        // Delete via MCP tool
-        let delete_result = trovato_mcp::tools::items::delete_item(
-            &ctx.state,
-            &ctx.admin_user_ctx,
-            DeleteItemParams {
-                id: item_id.to_string(),
-            },
-        )
-        .await
-        .expect("delete_item should succeed");
-
-        let delete_text = extract_text(&delete_result);
-        assert!(delete_text.contains("deleted successfully"));
+        let receipt = call(&server, "item_delete", serde_json::json!({"id": item_id}))
+            .await
+            .expect("item_delete is accepted");
+        assert_eq!(receipt["effect"], "destructive");
+        let still_there: bool =
+            sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM item WHERE id = $1::uuid)")
+                .bind(&item_id)
+                .fetch_one(ctx.state.db())
+                .await
+                .unwrap();
+        assert!(still_there, "nothing is deleted before a person applies it");
+        let deleted = apply(&ctx.state, ctx.admin_user.id, proposal_id(&receipt))
+            .await
+            .expect("the person applies the delete");
+        assert_eq!(deleted["id"], item_id);
+        let gone: bool =
+            sqlx::query_scalar("SELECT NOT EXISTS (SELECT 1 FROM item WHERE id = $1::uuid)")
+                .bind(&item_id)
+                .fetch_one(ctx.state.db())
+                .await
+                .unwrap();
+        assert!(gone, "the delete happened when it was applied");
     });
 }
 
@@ -183,8 +250,6 @@ fn create_and_delete_item_via_tools() {
 fn update_item_via_tool() {
     run_test(async {
         let ctx = shared_app().await;
-
-        // Create item first
         let item = Item::create(
             ctx.state.db(),
             CreateItem {
@@ -203,26 +268,20 @@ fn update_item_via_tool() {
         .await
         .expect("create item");
 
-        // Update via MCP tool
-        let result = trovato_mcp::tools::items::update_item(
+        let updated = call_applied(
             &ctx.state,
-            &ctx.admin_user_ctx,
-            UpdateItemParams {
-                id: item.id.to_string(),
-                title: Some("After Update".to_string()),
-                status: None,
-                fields: None,
-                log: Some("MCP update test".to_string()),
-            },
+            ctx.admin_user.id,
+            &ctx.mcp_server(),
+            "item_update",
+            serde_json::json!({
+                "id": item.id.to_string(),
+                "title": "After Update",
+                "log": "MCP update test",
+            }),
         )
-        .await
-        .expect("update_item should succeed");
-
-        let text = extract_text(&result);
-        let updated: serde_json::Value = serde_json::from_str(&text).expect("valid JSON");
+        .await;
         assert_eq!(updated["title"], "After Update");
 
-        // Cleanup
         Item::delete(ctx.state.db(), item.id).await.ok();
     });
 }
@@ -235,24 +294,14 @@ fn update_item_via_tool() {
 fn search_returns_results() {
     run_test(async {
         let ctx = shared_app().await;
-
         // Search for any content (may be empty in test DB, just verify no error)
-        let result = trovato_mcp::tools::search::search(
-            &ctx.state,
-            &ctx.admin_user_ctx,
-            SearchParams {
-                query: "test".to_string(),
-                page: None,
-                per_page: None,
-                limit: Some(5),
-                offset: None,
-            },
+        let json = call(
+            &ctx.mcp_server(),
+            "search_query",
+            serde_json::json!({"query": "test", "limit": 5}),
         )
         .await
         .expect("search should succeed");
-
-        let text = extract_text(&result);
-        let json: serde_json::Value = serde_json::from_str(&text).expect("valid JSON");
         assert!(json["data"].is_array());
         assert_eq!(json["per_page"], 5, "limit is an alias of per_page");
     });
@@ -266,14 +315,13 @@ fn search_returns_results() {
 fn list_content_types_returns_schema() {
     run_test(async {
         let ctx = shared_app().await;
-
-        let result =
-            trovato_mcp::tools::content_types::list_content_types(&ctx.state, &ctx.admin_user_ctx)
-                .await
-                .expect("list_content_types should succeed");
-
-        let text = extract_text(&result);
-        let json: serde_json::Value = serde_json::from_str(&text).expect("valid JSON");
+        let json = call(
+            &ctx.mcp_server(),
+            "content_type_list",
+            serde_json::json!({}),
+        )
+        .await
+        .expect("content_type_list should succeed");
         assert!(
             json["data"].is_array(),
             "should return a page of content types"
@@ -285,14 +333,9 @@ fn list_content_types_returns_schema() {
 fn list_categories_returns_data() {
     run_test(async {
         let ctx = shared_app().await;
-
-        let result =
-            trovato_mcp::tools::categories::list_categories(&ctx.state, &ctx.admin_user_ctx)
-                .await
-                .expect("list_categories should succeed");
-
-        let text = extract_text(&result);
-        let json: serde_json::Value = serde_json::from_str(&text).expect("valid JSON");
+        let json = call(&ctx.mcp_server(), "category_list", serde_json::json!({}))
+            .await
+            .expect("category_list should succeed");
         assert!(json["data"].is_array());
     });
 }
@@ -305,8 +348,6 @@ fn list_categories_returns_data() {
 fn permission_denied_delete_without_permission() {
     run_test(async {
         let ctx = shared_app().await;
-
-        // Create an item as admin so there's something to try to delete
         let item = Item::create(
             ctx.state.db(),
             CreateItem {
@@ -325,27 +366,21 @@ fn permission_denied_delete_without_permission() {
         .await
         .expect("create item");
 
-        // Use a user without "delete content" permission — service layer
-        // checks via tap_item_access + role-based fallback.
-        // Access denied is mapped to "not found" to avoid revealing item existence.
-        let result = trovato_mcp::tools::items::delete_item(
-            &ctx.state,
-            &ctx.unprivileged_user_ctx,
-            DeleteItemParams {
-                id: item.id.to_string(),
-            },
+        // Access denied is mapped to "not found" so the item's existence is
+        // not revealed.
+        let err = call(
+            &ctx.unprivileged_mcp_server(),
+            "item_delete",
+            serde_json::json!({"id": item.id.to_string()}),
         )
-        .await;
-
-        assert!(result.is_err(), "should deny delete without permission");
-        let err = result.unwrap_err();
+        .await
+        .expect_err("should deny delete without permission");
         assert!(
             err.message.contains("not found"),
             "error should say 'not found' to hide item existence: {}",
             err.message
         );
 
-        // Cleanup
         Item::delete(ctx.state.db(), item.id).await.ok();
     });
 }
@@ -354,25 +389,16 @@ fn permission_denied_delete_without_permission() {
 fn permission_denied_create_without_create_content() {
     run_test(async {
         let ctx = shared_app().await;
-
-        let result = trovato_mcp::tools::items::create_item(
-            &ctx.state,
-            &ctx.unprivileged_user_ctx,
-            CreateItemParams {
-                content_type: "page".to_string(),
-                title: "Should Fail".to_string(),
-                status: None,
-                fields: None,
-            },
+        let result = call(
+            &ctx.unprivileged_mcp_server(),
+            "item_create",
+            serde_json::json!({"content_type": "page", "title": "Should Fail"}),
         )
         .await;
-
         assert!(result.is_err(), "should deny create without permission");
     });
 }
 
-// =============================================================================
-// Resources (AC #9f)
 // =============================================================================
 
 #[test]
@@ -503,22 +529,6 @@ fn invalid_token_is_rejected() {
 // Helpers
 // =============================================================================
 
-/// Extract the text content from a `CallToolResult`.
-fn extract_text(result: &CallToolResult) -> String {
-    result
-        .content
-        .iter()
-        .filter_map(|c| {
-            if let ContentBlock::Text(t) = c {
-                Some(t.text.clone())
-            } else {
-                None
-            }
-        })
-        .collect::<Vec<_>>()
-        .join("")
-}
-
 /// The tool list as a client sees it over the wire: the server is served on
 /// one end of an in-process byte pipe, exactly as `main.rs` serves it on
 /// STDIO, and the test speaks raw JSON-RPC on the other end. This is the
@@ -611,16 +621,21 @@ fn tools_list_over_stdio_pipe_matches_the_published_tool_names() {
         assert_eq!(
             names,
             [
-                "create_item",
-                "delete_item",
-                "get_item",
-                "list_categories",
-                "list_content_types",
-                "list_items",
-                "list_tags",
-                "run_gather",
-                "search",
-                "update_item",
+                "category_list",
+                "category_list_tags",
+                "content_type_list",
+                "gather_run",
+                "item_create",
+                "item_delete",
+                "item_get",
+                "item_list",
+                "item_update",
+                "proposal_get",
+                "search_query",
+                "stage_discard",
+                "stage_list",
+                "stage_publish",
+                "stage_review",
             ]
         );
         for tool in tools {
@@ -630,23 +645,26 @@ fn tools_list_over_stdio_pipe_matches_the_published_tool_names() {
             );
         }
 
-        // The schema form the server has always published: the parameter
-        // type's title at the root, and an optional parameter as a nullable
-        // single type rather than rmcp 3's `["integer", "null"]` union. See
-        // `published_input_schema`.
-        let list_items = tools
+        // The schemas are the registry's: JSON Schema 2020-12, an optional
+        // parameter a type union with null, and an output schema on every tool.
+        let item_list = tools
             .iter()
-            .find(|t| t["name"] == "list_items")
-            .expect("list_items is listed");
-        let schema = &list_items["inputSchema"];
-        assert_eq!(schema["title"], "ListItemsParams", "got {schema}");
+            .find(|t| t["name"] == "item_list")
+            .expect("item_list is listed");
+        let schema = &item_list["inputSchema"];
         assert_eq!(
-            schema["properties"]["page"]["type"], "integer",
+            schema["properties"]["page"]["type"],
+            serde_json::json!(["integer", "null"]),
             "got {schema}"
         );
+        assert_eq!(schema["additionalProperties"], false, "got {schema}");
         assert_eq!(
-            schema["properties"]["page"]["nullable"], true,
-            "got {schema}"
+            item_list["outputSchema"]["type"], "object",
+            "got {item_list}"
+        );
+        assert_eq!(
+            item_list["annotations"]["readOnlyHint"], true,
+            "got {item_list}"
         );
 
         drop(client_write);
@@ -654,50 +672,39 @@ fn tools_list_over_stdio_pipe_matches_the_published_tool_names() {
         server.await.unwrap();
     });
 }
-
 // =============================================================================
 // S4 — the publish permission on the MCP surface
 //
-// `create_item` and `update_item` passed `params.status` straight through, so an
-// MCP client holding `create content` could put an item on the live site. The
-// gate lives in `ItemService`, so the MCP tools inherit it; these pin that the
+// `item_create` and `item_update` pass `status` straight through, so an MCP
+// client holding `create content` could put an item on the live site. The
+// gate lives in `ItemService`, so the tools inherit it; these pin that the
 // refusal reaches the client as a permission error rather than as "not found"
 // (which is how an item-level denial is reported, to avoid leaking existence)
 // or as a generic internal error.
 // =============================================================================
 
-/// `unprivileged_user_ctx` plus the named permissions, which is a real user id
-/// with a permission set of this test's choosing.
-fn user_with(ctx: &common::TestContext, permissions: &[&str]) -> trovato_kernel::tap::UserContext {
-    let mut user = ctx.unprivileged_user_ctx.clone();
-    for permission in permissions {
-        user.permissions.push((*permission).to_string());
-    }
-    user
-}
-
 #[test]
 fn create_asking_to_publish_is_refused_without_publish_content() {
     run_test(async {
         let ctx = shared_app().await;
-        let creator = user_with(ctx, &["create content"]);
+        let creator = ctx
+            .caller_holding(&["access content", "create content"])
+            .await;
 
-        let result = trovato_mcp::tools::items::create_item(
-            &ctx.state,
-            &creator,
-            CreateItemParams {
-                content_type: "page".to_string(),
-                title: "MCP publish attempt".to_string(),
-                status: Some(1),
-                fields: None,
-            },
+        // The write is stored; the gate answers when the person applies it.
+        let receipt = call(
+            &creator.server,
+            "item_create",
+            serde_json::json!({"content_type": "page", "title": "MCP publish attempt", "status": 1}),
         )
-        .await;
-
-        let err = result.expect_err("`status: 1` without `publish content` must be refused");
+        .await
+        .expect("a create is accepted as a proposal");
+        let err = apply(&ctx.state, creator.user_id, proposal_id(&receipt))
+            .await
+            .expect_err("`status: 1` without `publish content` must be refused");
         assert!(
-            err.to_string().contains("permission denied"),
-            "the client should be told it is a permission problem, got {err}"
+            err.contains("permission denied"),
+            "the person should be told it is a permission problem, got {err}"
         );
 
         let landed: bool = sqlx::query_scalar(
@@ -707,6 +714,7 @@ fn create_asking_to_publish_is_refused_without_publish_content() {
         .await
         .unwrap();
         assert!(!landed, "the refused create must not have landed");
+        creator.cleanup(ctx).await;
     });
 }
 
@@ -714,27 +722,23 @@ fn create_asking_to_publish_is_refused_without_publish_content() {
 fn create_asking_to_publish_succeeds_with_publish_content() {
     run_test(async {
         let ctx = shared_app().await;
-        let publisher = user_with(ctx, &["create content", "publish content"]);
+        let publisher = ctx
+            .caller_holding(&["access content", "create content", "publish content"])
+            .await;
 
-        let result = trovato_mcp::tools::items::create_item(
+        let created = call_applied(
             &ctx.state,
-            &publisher,
-            CreateItemParams {
-                content_type: "page".to_string(),
-                title: "MCP publish allowed".to_string(),
-                status: Some(1),
-                fields: None,
-            },
+            publisher.user_id,
+            &publisher.server,
+            "item_create",
+            serde_json::json!({"content_type": "page", "title": "MCP publish allowed", "status": 1}),
         )
-        .await
-        .expect("a holder of `publish content` may publish");
-
-        let text = extract_text(&result);
-        let created: serde_json::Value = serde_json::from_str(&text).expect("valid JSON");
+        .await;
         assert_eq!(created["status"], 1);
 
         let id: uuid::Uuid = serde_json::from_value(created["id"].clone()).unwrap();
         Item::delete(ctx.state.db(), id).await.ok();
+        publisher.cleanup(ctx).await;
     });
 }
 
@@ -742,25 +746,21 @@ fn create_asking_to_publish_succeeds_with_publish_content() {
 fn a_create_that_says_nothing_about_status_is_a_draft_without_the_permission() {
     run_test(async {
         let ctx = shared_app().await;
-        let creator = user_with(ctx, &["create content"]);
+        let creator = ctx
+            .caller_holding(&["access content", "create content"])
+            .await;
 
-        let result = trovato_mcp::tools::items::create_item(
+        let created = call_applied(
             &ctx.state,
-            &creator,
-            CreateItemParams {
-                content_type: "page".to_string(),
-                title: "MCP silent create".to_string(),
-                status: None,
-                fields: None,
-            },
+            creator.user_id,
+            &creator.server,
+            "item_create",
+            serde_json::json!({"content_type": "page", "title": "MCP silent create"}),
         )
-        .await
-        .expect("saying nothing is not a refusal");
+        .await;
 
         // `Item::create` defaults a missing status to published, so this is the
         // case where the gate has to answer rather than pass the silence on.
-        let created: serde_json::Value =
-            serde_json::from_str(&extract_text(&result)).expect("valid JSON");
         assert_eq!(
             created["status"], 0,
             "a creator without the permission drafts"
@@ -768,6 +768,7 @@ fn a_create_that_says_nothing_about_status_is_a_draft_without_the_permission() {
 
         let id: uuid::Uuid = serde_json::from_value(created["id"].clone()).unwrap();
         Item::delete(ctx.state.db(), id).await.ok();
+        creator.cleanup(ctx).await;
     });
 }
 
@@ -794,23 +795,22 @@ fn update_changing_the_status_is_refused_without_publish_content() {
         .await
         .expect("create item");
 
-        let editor = user_with(ctx, &["edit any content"]);
+        let editor = ctx
+            .caller_holding(&["access content", "edit any content"])
+            .await;
 
-        let err = trovato_mcp::tools::items::update_item(
-            &ctx.state,
-            &editor,
-            UpdateItemParams {
-                id: item.id.to_string(),
-                title: None,
-                status: Some(0),
-                fields: None,
-                log: None,
-            },
+        let receipt = call(
+            &editor.server,
+            "item_update",
+            serde_json::json!({"id": item.id.to_string(), "status": 0}),
         )
         .await
-        .expect_err("unpublishing without `publish content` must be refused");
+        .expect("an update is accepted as a proposal");
+        let err = apply(&ctx.state, editor.user_id, proposal_id(&receipt))
+            .await
+            .expect_err("unpublishing without `publish content` must be refused");
         assert!(
-            err.to_string().contains("permission denied"),
+            err.contains("permission denied"),
             "a gate refusal must not be reported as 'not found', got {err}"
         );
 
@@ -822,34 +822,28 @@ fn update_changing_the_status_is_refused_without_publish_content() {
         assert_eq!(status, 1, "the page must still be published");
 
         // The same edit that leaves the status alone still saves.
-        trovato_mcp::tools::items::update_item(
+        call_applied(
             &ctx.state,
-            &editor,
-            UpdateItemParams {
-                id: item.id.to_string(),
-                title: Some("MCP edited page".to_string()),
-                status: None,
-                fields: None,
-                log: None,
-            },
+            editor.user_id,
+            &editor.server,
+            "item_update",
+            serde_json::json!({"id": item.id.to_string(), "title": "MCP edited page"}),
         )
-        .await
-        .expect("an ordinary edit is untouched by the publish gate");
+        .await;
 
         Item::delete(ctx.state.db(), item.id).await.ok();
+        editor.cleanup(ctx).await;
     });
 }
 
 // =============================================================================
-// Problem 7 — `list_items` returned rows, not answers.
+// Problem 7 — `item_list` returned rows, not answers.
 //
 // It forced `status >= 1` for a non-administrator and then handed back
 // `list_filtered` unchanged: no stage filter, no `tap_item_access`, no role
-// check. `get_item` in the same file already routes through
-// `load_for_view_filtered`, so the two tools disagreed about the same item — one
-// would hand over a published item on an internal stage that the other reported
-// as missing. `total` stays the pre-filter count, as the REST list endpoint
-// already documents.
+// check. `item_get` routes through `load_for_view_filtered`, so the two tools
+// must agree about the same item. `total` stays the pre-filter count, as the
+// REST list endpoint already documents.
 // =============================================================================
 
 /// A fixture content type of its own, so the assertions can be about exactly
@@ -954,40 +948,28 @@ fn list_items_hides_what_get_item_would_refuse() {
         .await
         .expect("create the live-stage item");
 
-        let reader = user_with(ctx, &["access content"]);
+        let reader = ctx.caller_holding(&["access content"]).await;
 
-        // `get_item` already refuses the internal-stage item.
-        let refused = trovato_mcp::tools::items::get_item(
-            &ctx.state,
-            &reader,
-            GetItemParams {
-                id: hidden.id.to_string(),
-            },
+        // `item_get` already refuses the internal-stage item.
+        let refused = call(
+            &reader.server,
+            "item_get",
+            serde_json::json!({"id": hidden.id.to_string()}),
         )
         .await;
         assert!(
             refused.is_err(),
-            "get_item must refuse the internal-stage item, so list_items has to agree"
+            "item_get must refuse the internal-stage item, so item_list has to agree"
         );
 
-        let result = trovato_mcp::tools::items::list_items(
-            &ctx.state,
-            &reader,
-            ListItemsParams {
-                content_type: Some(ACCESS_PROBE.to_string()),
-                status: None,
-                author_id: None,
-                page: Some(1),
-                per_page: Some(50),
-                limit: None,
-                offset: None,
-            },
-        )
-        .await
-        .expect("list_items should succeed");
-
-        let json: serde_json::Value =
-            serde_json::from_str(&extract_text(&result)).expect("valid JSON");
+        let list = serde_json::json!({
+            "content_type": ACCESS_PROBE,
+            "page": 1,
+            "per_page": 50,
+        });
+        let json = call(&reader.server, "item_list", list.clone())
+            .await
+            .expect("item_list should succeed");
         let body = json.to_string();
         assert!(
             body.contains("MCP live stage item"),
@@ -995,7 +977,7 @@ fn list_items_hides_what_get_item_would_refuse() {
         );
         assert!(
             !body.contains("MCP internal stage item"),
-            "the item get_item refuses must not be listed either, got {body}"
+            "the item item_get refuses must not be listed either, got {body}"
         );
         assert_eq!(
             json["total"], 2,
@@ -1003,22 +985,10 @@ fn list_items_hides_what_get_item_would_refuse() {
         );
 
         // An administrator still sees both.
-        let result = trovato_mcp::tools::items::list_items(
-            &ctx.state,
-            &ctx.admin_user_ctx,
-            ListItemsParams {
-                content_type: Some(ACCESS_PROBE.to_string()),
-                status: None,
-                author_id: None,
-                page: Some(1),
-                per_page: Some(50),
-                limit: None,
-                offset: None,
-            },
-        )
-        .await
-        .expect("list_items should succeed");
-        let body = extract_text(&result);
+        let body = call(&ctx.mcp_server(), "item_list", list)
+            .await
+            .expect("item_list should succeed")
+            .to_string();
         assert!(
             body.contains("MCP internal stage item") && body.contains("MCP live stage item"),
             "an administrator sees both, got {body}"
@@ -1026,6 +996,7 @@ fn list_items_hides_what_get_item_would_refuse() {
 
         Item::delete(ctx.state.db(), hidden.id).await.ok();
         Item::delete(ctx.state.db(), shown.id).await.ok();
+        reader.cleanup(ctx).await;
     });
 }
 
@@ -1062,42 +1033,37 @@ fn the_category_tools_hide_an_owned_vocabulary() {
             .await
             .unwrap();
 
-        let reader = user_with(ctx, &["access content"]);
-        let listed = |user: trovato_kernel::tap::UserContext| {
-            let state = ctx.state.clone();
-            async move {
-                let result = trovato_mcp::tools::categories::list_categories(&state, &user)
-                    .await
-                    .unwrap();
-                extract_text(&result)
-            }
+        let reader = ctx.caller_holding(&["access content"]).await;
+        let listed = |server: trovato_mcp::server::TrovatoMcpServer| async move {
+            call(&server, "category_list", serde_json::json!({}))
+                .await
+                .unwrap()
+                .to_string()
         };
-        let tags = |user: trovato_kernel::tap::UserContext, category: String| {
-            let state = ctx.state.clone();
-            async move {
-                let params: trovato_mcp::server::ListTagsParams =
-                    serde_json::from_value(serde_json::json!({ "category_id": category })).unwrap();
-                let result = trovato_mcp::tools::categories::list_tags(&state, &user, params)
-                    .await
-                    .unwrap();
-                extract_text(&result)
-            }
+        let tags = |server: trovato_mcp::server::TrovatoMcpServer, category: String| async move {
+            call(
+                &server,
+                "category_list_tags",
+                serde_json::json!({ "category_id": category }),
+            )
+            .await
+            .unwrap()
+            .to_string()
         };
 
-        let text = listed(reader.clone()).await;
+        let text = listed(reader.server.clone()).await;
         assert!(!text.contains(&id), "the reader is not listed it: {text}");
-        assert!(text.contains("\"tags\""), "the reader still lists tags");
-        let hidden = tags(reader.clone(), id.clone()).await;
+        let hidden = tags(reader.server.clone(), id.clone()).await;
         assert!(!hidden.contains("Hidden term"), "{hidden}");
         assert_eq!(
             hidden,
-            tags(reader.clone(), "b189_no_such_vocabulary".to_string()).await,
+            tags(reader.server.clone(), "b189_no_such_vocabulary".to_string()).await,
             "a hidden vocabulary reads like a missing one"
         );
 
-        let text = listed(ctx.admin_user_ctx.clone()).await;
+        let text = listed(ctx.mcp_server()).await;
         assert!(text.contains(&id), "the administrator is listed it");
-        let shown = tags(ctx.admin_user_ctx.clone(), id.clone()).await;
+        let shown = tags(ctx.mcp_server(), id.clone()).await;
         assert!(shown.contains("Hidden term"), "{shown}");
 
         sqlx::query("DELETE FROM category WHERE id = $1")
@@ -1105,5 +1071,53 @@ fn the_category_tools_hide_an_owned_vocabulary() {
             .execute(ctx.state.db())
             .await
             .unwrap();
+        reader.cleanup(ctx).await;
+    });
+}
+
+/// The tool asks for `search content` as the HTTP search routes do: a caller
+/// holding `access content` alone is refused, and one holding both searches.
+#[test]
+fn search_needs_search_content_as_the_http_routes_do() {
+    run_test(async {
+        let ctx = shared_app().await;
+        let args = serde_json::json!({"query": "test", "limit": 5});
+
+        // Every signed in user also holds the `authenticated user` role, which
+        // grants `search content` on a stock site; take it off for the length of
+        // the refused call, and put it back whether or not the call was refused.
+        use trovato_kernel::models::Role;
+        let authenticated = trovato_kernel::models::role::well_known::AUTHENTICATED_ROLE_ID;
+        let had = Role::remove_permission(ctx.state.db(), authenticated, "search content")
+            .await
+            .expect("remove from the authenticated role");
+        let without = ctx.caller_holding(&["access content"]).await;
+        let result = call(&without.server, "search_query", args.clone()).await;
+        let listed = without.server.list_tool_models().await.expect("tools/list");
+        let offered = listed.iter().any(|t| t.name == "search_query");
+        without.cleanup(ctx).await;
+        if had {
+            Role::add_permission(ctx.state.db(), authenticated, "search content")
+                .await
+                .expect("restore the authenticated role");
+        }
+        assert!(
+            !offered,
+            "a caller who cannot search is not offered the tool"
+        );
+        let err = result.expect_err("access content alone must not search");
+        assert!(
+            err.message.contains("search content"),
+            "the refusal names the permission: {}",
+            err.message
+        );
+
+        let with = ctx
+            .caller_holding(&["access content", "search content"])
+            .await;
+        call(&with.server, "search_query", args)
+            .await
+            .expect("both permissions search");
+        with.cleanup(ctx).await;
     });
 }

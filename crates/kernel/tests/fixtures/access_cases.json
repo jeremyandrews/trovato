@@ -1,0 +1,1771 @@
+[
+  {
+    "name": "admin_sees_unpublished_internal",
+    "why": "The administrator bypasses every rule.",
+    "facts": {
+      "operation": "view",
+      "viewer": {
+        "id": "00000000-0000-7000-8000-000000000007",
+        "authenticated": true,
+        "admin": true,
+        "background": false,
+        "permissions": [],
+        "site_roles": []
+      },
+      "item": {
+        "id": "00000000-0000-7000-8000-000000000001",
+        "item_type": "page",
+        "author_id": "00000000-0000-7000-8000-000000000009",
+        "published": false
+      },
+      "stage": {
+        "kind": "found",
+        "machine_name": "draft",
+        "visibility": "internal"
+      },
+      "groups": {
+        "kind": "unreadable"
+      },
+      "plugins": [
+        "deny"
+      ]
+    },
+    "expected": {
+      "allowed": true,
+      "step": "bypass"
+    }
+  },
+  {
+    "name": "background_principal_updates",
+    "why": "The background principal bypasses every rule.",
+    "facts": {
+      "operation": "update",
+      "viewer": {
+        "id": "00000000-0000-0000-0000-000000000000",
+        "authenticated": false,
+        "admin": false,
+        "background": true,
+        "permissions": [],
+        "site_roles": []
+      },
+      "item": {
+        "id": "00000000-0000-7000-8000-000000000001",
+        "item_type": "page",
+        "author_id": "00000000-0000-7000-8000-000000000009",
+        "published": false
+      },
+      "stage": {
+        "kind": "missing"
+      },
+      "groups": {
+        "kind": "read",
+        "own_type": null,
+        "own_standing": {
+          "membership": "not_member",
+          "roles": []
+        },
+        "listed_as_content": false,
+        "groups": []
+      },
+      "plugins": []
+    },
+    "expected": {
+      "allowed": true,
+      "step": "bypass"
+    }
+  },
+  {
+    "name": "missing_stage_denies_view_any",
+    "why": "A stage that cannot be found denies, whatever the role grants.",
+    "facts": {
+      "operation": "view",
+      "viewer": {
+        "id": "00000000-0000-7000-8000-000000000007",
+        "authenticated": true,
+        "admin": false,
+        "background": false,
+        "permissions": [
+          "view any content"
+        ],
+        "site_roles": []
+      },
+      "item": {
+        "id": "00000000-0000-7000-8000-000000000001",
+        "item_type": "page",
+        "author_id": "00000000-0000-7000-8000-000000000009",
+        "published": true
+      },
+      "stage": {
+        "kind": "missing"
+      },
+      "groups": {
+        "kind": "read",
+        "own_type": null,
+        "own_standing": {
+          "membership": "not_member",
+          "roles": []
+        },
+        "listed_as_content": false,
+        "groups": []
+      },
+      "plugins": [
+        "grant"
+      ]
+    },
+    "expected": {
+      "allowed": false,
+      "step": "stage_missing"
+    }
+  },
+  {
+    "name": "anonymous_internal_stage",
+    "why": "An Internal stage is closed to the anonymous visitor.",
+    "facts": {
+      "operation": "view",
+      "viewer": {
+        "id": "00000000-0000-0000-0000-000000000000",
+        "authenticated": false,
+        "admin": false,
+        "background": false,
+        "permissions": [
+          "access content",
+          "view any content"
+        ],
+        "site_roles": []
+      },
+      "item": {
+        "id": "00000000-0000-7000-8000-000000000001",
+        "item_type": "page",
+        "author_id": "00000000-0000-7000-8000-000000000009",
+        "published": true
+      },
+      "stage": {
+        "kind": "found",
+        "machine_name": "draft",
+        "visibility": "internal"
+      },
+      "groups": {
+        "kind": "read",
+        "own_type": null,
+        "own_standing": {
+          "membership": "not_member",
+          "roles": []
+        },
+        "listed_as_content": false,
+        "groups": []
+      },
+      "plugins": [
+        "grant"
+      ]
+    },
+    "expected": {
+      "allowed": false,
+      "step": "internal_stage_anonymous"
+    }
+  },
+  {
+    "name": "anonymous_published_live",
+    "why": "Published on Live with access content.",
+    "facts": {
+      "operation": "view",
+      "viewer": {
+        "id": "00000000-0000-0000-0000-000000000000",
+        "authenticated": false,
+        "admin": false,
+        "background": false,
+        "permissions": [
+          "access content"
+        ],
+        "site_roles": [
+          "anonymous user"
+        ]
+      },
+      "item": {
+        "id": "00000000-0000-7000-8000-000000000001",
+        "item_type": "page",
+        "author_id": "00000000-0000-7000-8000-000000000009",
+        "published": true
+      },
+      "stage": {
+        "kind": "found",
+        "machine_name": "live",
+        "visibility": "public"
+      },
+      "groups": {
+        "kind": "read",
+        "own_type": null,
+        "own_standing": {
+          "membership": "not_member",
+          "roles": []
+        },
+        "listed_as_content": false,
+        "groups": []
+      },
+      "plugins": []
+    },
+    "expected": {
+      "allowed": true,
+      "step": "published_fast_path"
+    }
+  },
+  {
+    "name": "anonymous_without_access_content",
+    "why": "Published, but no access content and no role grant.",
+    "facts": {
+      "operation": "view",
+      "viewer": {
+        "id": "00000000-0000-0000-0000-000000000000",
+        "authenticated": false,
+        "admin": false,
+        "background": false,
+        "permissions": [],
+        "site_roles": []
+      },
+      "item": {
+        "id": "00000000-0000-7000-8000-000000000001",
+        "item_type": "page",
+        "author_id": "00000000-0000-7000-8000-000000000009",
+        "published": true
+      },
+      "stage": {
+        "kind": "found",
+        "machine_name": "live",
+        "visibility": "public"
+      },
+      "groups": {
+        "kind": "read",
+        "own_type": null,
+        "own_standing": {
+          "membership": "not_member",
+          "roles": []
+        },
+        "listed_as_content": false,
+        "groups": []
+      },
+      "plugins": []
+    },
+    "expected": {
+      "allowed": false,
+      "step": "no_grant"
+    }
+  },
+  {
+    "name": "stage_user_internal_access_content_only",
+    "why": "On an Internal stage the fast path does not apply; access content alone grants nothing.",
+    "facts": {
+      "operation": "view",
+      "viewer": {
+        "id": "00000000-0000-7000-8000-000000000007",
+        "authenticated": true,
+        "admin": false,
+        "background": false,
+        "permissions": [
+          "access content",
+          "use stages"
+        ],
+        "site_roles": []
+      },
+      "item": {
+        "id": "00000000-0000-7000-8000-000000000001",
+        "item_type": "page",
+        "author_id": "00000000-0000-7000-8000-000000000009",
+        "published": true
+      },
+      "stage": {
+        "kind": "found",
+        "machine_name": "draft",
+        "visibility": "internal"
+      },
+      "groups": {
+        "kind": "read",
+        "own_type": null,
+        "own_standing": {
+          "membership": "not_member",
+          "roles": []
+        },
+        "listed_as_content": false,
+        "groups": []
+      },
+      "plugins": []
+    },
+    "expected": {
+      "allowed": false,
+      "step": "no_grant"
+    }
+  },
+  {
+    "name": "stage_user_internal_view_any",
+    "why": "On an Internal stage a role grant for any author's items allows.",
+    "facts": {
+      "operation": "view",
+      "viewer": {
+        "id": "00000000-0000-7000-8000-000000000007",
+        "authenticated": true,
+        "admin": false,
+        "background": false,
+        "permissions": [
+          "access content",
+          "use stages",
+          "view any content"
+        ],
+        "site_roles": []
+      },
+      "item": {
+        "id": "00000000-0000-7000-8000-000000000001",
+        "item_type": "page",
+        "author_id": "00000000-0000-7000-8000-000000000009",
+        "published": true
+      },
+      "stage": {
+        "kind": "found",
+        "machine_name": "draft",
+        "visibility": "internal"
+      },
+      "groups": {
+        "kind": "read",
+        "own_type": null,
+        "own_standing": {
+          "membership": "not_member",
+          "roles": []
+        },
+        "listed_as_content": false,
+        "groups": []
+      },
+      "plugins": []
+    },
+    "expected": {
+      "allowed": true,
+      "step": "role_any"
+    }
+  },
+  {
+    "name": "accessible_stage_fast_path",
+    "why": "An Accessible stage is not Internal: the fast path applies.",
+    "facts": {
+      "operation": "view",
+      "viewer": {
+        "id": "00000000-0000-7000-8000-000000000007",
+        "authenticated": true,
+        "admin": false,
+        "background": false,
+        "permissions": [
+          "access content"
+        ],
+        "site_roles": []
+      },
+      "item": {
+        "id": "00000000-0000-7000-8000-000000000001",
+        "item_type": "page",
+        "author_id": "00000000-0000-7000-8000-000000000009",
+        "published": true
+      },
+      "stage": {
+        "kind": "found",
+        "machine_name": "preview",
+        "visibility": "accessible"
+      },
+      "groups": {
+        "kind": "read",
+        "own_type": null,
+        "own_standing": {
+          "membership": "not_member",
+          "roles": []
+        },
+        "listed_as_content": false,
+        "groups": []
+      },
+      "plugins": []
+    },
+    "expected": {
+      "allowed": true,
+      "step": "published_fast_path"
+    }
+  },
+  {
+    "name": "plugin_deny_beats_role_grant",
+    "why": "A plugin Deny wins over a role grant once the fast path does not apply.",
+    "facts": {
+      "operation": "view",
+      "viewer": {
+        "id": "00000000-0000-7000-8000-000000000007",
+        "authenticated": true,
+        "admin": false,
+        "background": false,
+        "permissions": [
+          "access content",
+          "view any content"
+        ],
+        "site_roles": []
+      },
+      "item": {
+        "id": "00000000-0000-7000-8000-000000000001",
+        "item_type": "page",
+        "author_id": "00000000-0000-7000-8000-000000000009",
+        "published": false
+      },
+      "stage": {
+        "kind": "found",
+        "machine_name": "live",
+        "visibility": "public"
+      },
+      "groups": {
+        "kind": "read",
+        "own_type": null,
+        "own_standing": {
+          "membership": "not_member",
+          "roles": []
+        },
+        "listed_as_content": false,
+        "groups": []
+      },
+      "plugins": [
+        "grant",
+        "deny"
+      ]
+    },
+    "expected": {
+      "allowed": false,
+      "step": "plugin_deny"
+    }
+  },
+  {
+    "name": "plugin_grant_without_roles",
+    "why": "A plugin explicit unpublished grant allows an unpublished item with no role grant (B411).",
+    "facts": {
+      "operation": "view",
+      "viewer": {
+        "id": "00000000-0000-7000-8000-000000000007",
+        "authenticated": true,
+        "admin": false,
+        "background": false,
+        "permissions": [],
+        "site_roles": []
+      },
+      "item": {
+        "id": "00000000-0000-7000-8000-000000000001",
+        "item_type": "page",
+        "author_id": "00000000-0000-7000-8000-000000000009",
+        "published": false
+      },
+      "stage": {
+        "kind": "found",
+        "machine_name": "live",
+        "visibility": "public"
+      },
+      "groups": {
+        "kind": "read",
+        "own_type": null,
+        "own_standing": {
+          "membership": "not_member",
+          "roles": []
+        },
+        "listed_as_content": false,
+        "groups": []
+      },
+      "plugins": [
+        "neutral",
+        "grant_unpublished"
+      ]
+    },
+    "expected": {
+      "allowed": true,
+      "step": "plugin_grant"
+    }
+  },
+  {
+    "name": "plain_plugin_grant_on_unpublished_counts_for_nothing",
+    "why": "A plain plugin Grant does not reach an unpublished item; with no role grant it is denied (B411).",
+    "facts": {
+      "operation": "view",
+      "viewer": {
+        "id": "00000000-0000-7000-8000-000000000007",
+        "authenticated": true,
+        "admin": false,
+        "background": false,
+        "permissions": [],
+        "site_roles": []
+      },
+      "item": {
+        "id": "00000000-0000-7000-8000-000000000001",
+        "item_type": "page",
+        "author_id": "00000000-0000-7000-8000-000000000009",
+        "published": false
+      },
+      "stage": {
+        "kind": "found",
+        "machine_name": "live",
+        "visibility": "public"
+      },
+      "groups": {
+        "kind": "read",
+        "own_type": null,
+        "own_standing": {
+          "membership": "not_member",
+          "roles": []
+        },
+        "listed_as_content": false,
+        "groups": []
+      },
+      "plugins": [
+        "neutral",
+        "grant"
+      ]
+    },
+    "expected": {
+      "allowed": false,
+      "step": "no_grant"
+    }
+  },
+  {
+    "name": "plain_plugin_grant_on_published",
+    "why": "A plain plugin Grant allows a published item to a viewer without access content (B411).",
+    "facts": {
+      "operation": "view",
+      "viewer": {
+        "id": "00000000-0000-7000-8000-000000000007",
+        "authenticated": true,
+        "admin": false,
+        "background": false,
+        "permissions": [],
+        "site_roles": []
+      },
+      "item": {
+        "id": "00000000-0000-7000-8000-000000000001",
+        "item_type": "page",
+        "author_id": "00000000-0000-7000-8000-000000000009",
+        "published": true
+      },
+      "stage": {
+        "kind": "found",
+        "machine_name": "live",
+        "visibility": "public"
+      },
+      "groups": {
+        "kind": "read",
+        "own_type": null,
+        "own_standing": {
+          "membership": "not_member",
+          "roles": []
+        },
+        "listed_as_content": false,
+        "groups": []
+      },
+      "plugins": [
+        "neutral",
+        "grant"
+      ]
+    },
+    "expected": {
+      "allowed": true,
+      "step": "plugin_grant"
+    }
+  },
+  {
+    "name": "plugin_deny_on_published_fast_path",
+    "why": "The published fast path runs before plugins: a plugin cannot deny it.",
+    "facts": {
+      "operation": "view",
+      "viewer": {
+        "id": "00000000-0000-7000-8000-000000000007",
+        "authenticated": true,
+        "admin": false,
+        "background": false,
+        "permissions": [
+          "access content"
+        ],
+        "site_roles": []
+      },
+      "item": {
+        "id": "00000000-0000-7000-8000-000000000001",
+        "item_type": "page",
+        "author_id": "00000000-0000-7000-8000-000000000009",
+        "published": true
+      },
+      "stage": {
+        "kind": "found",
+        "machine_name": "live",
+        "visibility": "public"
+      },
+      "groups": {
+        "kind": "read",
+        "own_type": null,
+        "own_standing": {
+          "membership": "not_member",
+          "roles": []
+        },
+        "listed_as_content": false,
+        "groups": []
+      },
+      "plugins": [
+        "deny"
+      ]
+    },
+    "expected": {
+      "allowed": true,
+      "step": "published_fast_path"
+    }
+  },
+  {
+    "name": "author_own_unpublished",
+    "why": "A signed in author with view own unpublished content sees their draft.",
+    "facts": {
+      "operation": "view",
+      "viewer": {
+        "id": "00000000-0000-7000-8000-000000000007",
+        "authenticated": true,
+        "admin": false,
+        "background": false,
+        "permissions": [
+          "access content",
+          "view own unpublished content"
+        ],
+        "site_roles": []
+      },
+      "item": {
+        "id": "00000000-0000-7000-8000-000000000001",
+        "item_type": "page",
+        "author_id": "00000000-0000-7000-8000-000000000007",
+        "published": false
+      },
+      "stage": {
+        "kind": "found",
+        "machine_name": "live",
+        "visibility": "public"
+      },
+      "groups": {
+        "kind": "read",
+        "own_type": null,
+        "own_standing": {
+          "membership": "not_member",
+          "roles": []
+        },
+        "listed_as_content": false,
+        "groups": []
+      },
+      "plugins": []
+    },
+    "expected": {
+      "allowed": true,
+      "step": "role_own_unpublished"
+    }
+  },
+  {
+    "name": "anonymous_is_nobodys_author",
+    "why": "The anonymous visitor is nobody's author for own unpublished, even on an item with a nil author.",
+    "facts": {
+      "operation": "view",
+      "viewer": {
+        "id": "00000000-0000-0000-0000-000000000000",
+        "authenticated": false,
+        "admin": false,
+        "background": false,
+        "permissions": [
+          "access content",
+          "view own unpublished content"
+        ],
+        "site_roles": []
+      },
+      "item": {
+        "id": "00000000-0000-7000-8000-000000000001",
+        "item_type": "page",
+        "author_id": "00000000-0000-0000-0000-000000000000",
+        "published": false
+      },
+      "stage": {
+        "kind": "found",
+        "machine_name": "live",
+        "visibility": "public"
+      },
+      "groups": {
+        "kind": "read",
+        "own_type": null,
+        "own_standing": {
+          "membership": "not_member",
+          "roles": []
+        },
+        "listed_as_content": false,
+        "groups": []
+      },
+      "plugins": []
+    },
+    "expected": {
+      "allowed": false,
+      "step": "no_grant"
+    }
+  },
+  {
+    "name": "update_own_type",
+    "why": "update own page on one's own page.",
+    "facts": {
+      "operation": "update",
+      "viewer": {
+        "id": "00000000-0000-7000-8000-000000000007",
+        "authenticated": true,
+        "admin": false,
+        "background": false,
+        "permissions": [
+          "update own page"
+        ],
+        "site_roles": []
+      },
+      "item": {
+        "id": "00000000-0000-7000-8000-000000000001",
+        "item_type": "page",
+        "author_id": "00000000-0000-7000-8000-000000000007",
+        "published": true
+      },
+      "stage": {
+        "kind": "found",
+        "machine_name": "live",
+        "visibility": "public"
+      },
+      "groups": {
+        "kind": "read",
+        "own_type": null,
+        "own_standing": {
+          "membership": "not_member",
+          "roles": []
+        },
+        "listed_as_content": false,
+        "groups": []
+      },
+      "plugins": []
+    },
+    "expected": {
+      "allowed": true,
+      "step": "role_own"
+    }
+  },
+  {
+    "name": "legacy_type_content_permission",
+    "why": "The legacy {op} {type} content form grants on any author's item.",
+    "facts": {
+      "operation": "view",
+      "viewer": {
+        "id": "00000000-0000-7000-8000-000000000007",
+        "authenticated": true,
+        "admin": false,
+        "background": false,
+        "permissions": [
+          "view article content"
+        ],
+        "site_roles": []
+      },
+      "item": {
+        "id": "00000000-0000-7000-8000-000000000001",
+        "item_type": "article",
+        "author_id": "00000000-0000-7000-8000-000000000009",
+        "published": false
+      },
+      "stage": {
+        "kind": "found",
+        "machine_name": "live",
+        "visibility": "public"
+      },
+      "groups": {
+        "kind": "read",
+        "own_type": null,
+        "own_standing": {
+          "membership": "not_member",
+          "roles": []
+        },
+        "listed_as_content": false,
+        "groups": []
+      },
+      "plugins": []
+    },
+    "expected": {
+      "allowed": true,
+      "step": "role_any"
+    }
+  },
+  {
+    "name": "private_group_outsider",
+    "why": "A private group's published item is not public: an outsider is denied before the fast path.",
+    "facts": {
+      "operation": "view",
+      "viewer": {
+        "id": "00000000-0000-7000-8000-000000000007",
+        "authenticated": true,
+        "admin": false,
+        "background": false,
+        "permissions": [
+          "access content"
+        ],
+        "site_roles": [
+          "authenticated user"
+        ]
+      },
+      "item": {
+        "id": "00000000-0000-7000-8000-000000000001",
+        "item_type": "page",
+        "author_id": "00000000-0000-7000-8000-000000000009",
+        "published": true
+      },
+      "stage": {
+        "kind": "found",
+        "machine_name": "live",
+        "visibility": "public"
+      },
+      "groups": {
+        "kind": "read",
+        "own_type": null,
+        "own_standing": {
+          "membership": "not_member",
+          "roles": []
+        },
+        "listed_as_content": true,
+        "groups": [
+          {
+            "group_type": {
+              "machine_name": "team",
+              "private": true,
+              "governs": [
+                "view",
+                "update",
+                "delete"
+              ],
+              "roles": [
+                {
+                  "name": "outsider_view",
+                  "scope": "outsider",
+                  "site_roles": [
+                    "authenticated user"
+                  ],
+                  "admin": false,
+                  "permissions": [
+                    "view content"
+                  ]
+                },
+                {
+                  "name": "member",
+                  "scope": "insider",
+                  "site_roles": [
+                    "authenticated user"
+                  ],
+                  "admin": false,
+                  "permissions": [
+                    "view content",
+                    "view own unpublished content"
+                  ]
+                },
+                {
+                  "name": "editor",
+                  "scope": "individual",
+                  "site_roles": [],
+                  "admin": false,
+                  "permissions": [
+                    "view unpublished content",
+                    "update any content"
+                  ]
+                }
+              ]
+            },
+            "standing": {
+              "membership": "not_member",
+              "roles": []
+            }
+          }
+        ]
+      },
+      "plugins": []
+    },
+    "expected": {
+      "allowed": false,
+      "step": "group_deny"
+    }
+  },
+  {
+    "name": "private_group_pending_member",
+    "why": "A pending member is still an outsider, and a private type gives outsiders nothing.",
+    "facts": {
+      "operation": "view",
+      "viewer": {
+        "id": "00000000-0000-7000-8000-000000000007",
+        "authenticated": true,
+        "admin": false,
+        "background": false,
+        "permissions": [
+          "access content"
+        ],
+        "site_roles": [
+          "authenticated user"
+        ]
+      },
+      "item": {
+        "id": "00000000-0000-7000-8000-000000000001",
+        "item_type": "page",
+        "author_id": "00000000-0000-7000-8000-000000000009",
+        "published": true
+      },
+      "stage": {
+        "kind": "found",
+        "machine_name": "live",
+        "visibility": "public"
+      },
+      "groups": {
+        "kind": "read",
+        "own_type": null,
+        "own_standing": {
+          "membership": "not_member",
+          "roles": []
+        },
+        "listed_as_content": true,
+        "groups": [
+          {
+            "group_type": {
+              "machine_name": "team",
+              "private": true,
+              "governs": [
+                "view",
+                "update",
+                "delete"
+              ],
+              "roles": [
+                {
+                  "name": "outsider_view",
+                  "scope": "outsider",
+                  "site_roles": [
+                    "authenticated user"
+                  ],
+                  "admin": false,
+                  "permissions": [
+                    "view content"
+                  ]
+                },
+                {
+                  "name": "member",
+                  "scope": "insider",
+                  "site_roles": [
+                    "authenticated user"
+                  ],
+                  "admin": false,
+                  "permissions": [
+                    "view content",
+                    "view own unpublished content"
+                  ]
+                },
+                {
+                  "name": "editor",
+                  "scope": "individual",
+                  "site_roles": [],
+                  "admin": false,
+                  "permissions": [
+                    "view unpublished content",
+                    "update any content"
+                  ]
+                }
+              ]
+            },
+            "standing": {
+              "membership": "pending",
+              "roles": [
+                "editor"
+              ]
+            }
+          }
+        ]
+      },
+      "plugins": []
+    },
+    "expected": {
+      "allowed": false,
+      "step": "group_deny"
+    }
+  },
+  {
+    "name": "private_group_individual_role_unpublished",
+    "why": "An active member's individual role grants an unpublished item.",
+    "facts": {
+      "operation": "view",
+      "viewer": {
+        "id": "00000000-0000-7000-8000-000000000007",
+        "authenticated": true,
+        "admin": false,
+        "background": false,
+        "permissions": [],
+        "site_roles": []
+      },
+      "item": {
+        "id": "00000000-0000-7000-8000-000000000001",
+        "item_type": "page",
+        "author_id": "00000000-0000-7000-8000-000000000009",
+        "published": false
+      },
+      "stage": {
+        "kind": "found",
+        "machine_name": "live",
+        "visibility": "public"
+      },
+      "groups": {
+        "kind": "read",
+        "own_type": null,
+        "own_standing": {
+          "membership": "not_member",
+          "roles": []
+        },
+        "listed_as_content": true,
+        "groups": [
+          {
+            "group_type": {
+              "machine_name": "team",
+              "private": true,
+              "governs": [
+                "view",
+                "update",
+                "delete"
+              ],
+              "roles": [
+                {
+                  "name": "outsider_view",
+                  "scope": "outsider",
+                  "site_roles": [
+                    "authenticated user"
+                  ],
+                  "admin": false,
+                  "permissions": [
+                    "view content"
+                  ]
+                },
+                {
+                  "name": "member",
+                  "scope": "insider",
+                  "site_roles": [
+                    "authenticated user"
+                  ],
+                  "admin": false,
+                  "permissions": [
+                    "view content",
+                    "view own unpublished content"
+                  ]
+                },
+                {
+                  "name": "editor",
+                  "scope": "individual",
+                  "site_roles": [],
+                  "admin": false,
+                  "permissions": [
+                    "view unpublished content",
+                    "update any content"
+                  ]
+                }
+              ]
+            },
+            "standing": {
+              "membership": "active",
+              "roles": [
+                "editor"
+              ]
+            }
+          }
+        ]
+      },
+      "plugins": []
+    },
+    "expected": {
+      "allowed": true,
+      "step": "group_allow"
+    }
+  },
+  {
+    "name": "bypass_group_access_private_group",
+    "why": "bypass group access skips group rules; the site rules then decide.",
+    "facts": {
+      "operation": "view",
+      "viewer": {
+        "id": "00000000-0000-7000-8000-000000000007",
+        "authenticated": true,
+        "admin": false,
+        "background": false,
+        "permissions": [
+          "access content",
+          "bypass group access"
+        ],
+        "site_roles": []
+      },
+      "item": {
+        "id": "00000000-0000-7000-8000-000000000001",
+        "item_type": "page",
+        "author_id": "00000000-0000-7000-8000-000000000009",
+        "published": true
+      },
+      "stage": {
+        "kind": "found",
+        "machine_name": "live",
+        "visibility": "public"
+      },
+      "groups": {
+        "kind": "read",
+        "own_type": null,
+        "own_standing": {
+          "membership": "not_member",
+          "roles": []
+        },
+        "listed_as_content": true,
+        "groups": [
+          {
+            "group_type": {
+              "machine_name": "team",
+              "private": true,
+              "governs": [
+                "view",
+                "update",
+                "delete"
+              ],
+              "roles": [
+                {
+                  "name": "outsider_view",
+                  "scope": "outsider",
+                  "site_roles": [
+                    "authenticated user"
+                  ],
+                  "admin": false,
+                  "permissions": [
+                    "view content"
+                  ]
+                },
+                {
+                  "name": "member",
+                  "scope": "insider",
+                  "site_roles": [
+                    "authenticated user"
+                  ],
+                  "admin": false,
+                  "permissions": [
+                    "view content",
+                    "view own unpublished content"
+                  ]
+                },
+                {
+                  "name": "editor",
+                  "scope": "individual",
+                  "site_roles": [],
+                  "admin": false,
+                  "permissions": [
+                    "view unpublished content",
+                    "update any content"
+                  ]
+                }
+              ]
+            },
+            "standing": {
+              "membership": "not_member",
+              "roles": []
+            }
+          }
+        ]
+      },
+      "plugins": []
+    },
+    "expected": {
+      "allowed": true,
+      "step": "published_fast_path"
+    }
+  },
+  {
+    "name": "bypass_group_access_keeps_a_group_grant",
+    "why": "bypass group access drops a group's Deny but keeps its Allow: an active member whose insider role grants view unpublished content still sees the unpublished item (B480).",
+    "facts": {
+      "operation": "view",
+      "viewer": {
+        "id": "00000000-0000-7000-8000-000000000007",
+        "authenticated": true,
+        "admin": false,
+        "background": false,
+        "permissions": [
+          "access content",
+          "bypass group access"
+        ],
+        "site_roles": []
+      },
+      "item": {
+        "id": "00000000-0000-7000-8000-000000000001",
+        "item_type": "page",
+        "author_id": "00000000-0000-7000-8000-000000000009",
+        "published": false
+      },
+      "stage": {
+        "kind": "found",
+        "machine_name": "live",
+        "visibility": "public"
+      },
+      "groups": {
+        "kind": "read",
+        "own_type": null,
+        "own_standing": {
+          "membership": "not_member",
+          "roles": []
+        },
+        "listed_as_content": true,
+        "groups": [
+          {
+            "group_type": {
+              "machine_name": "team",
+              "private": true,
+              "governs": [
+                "view",
+                "update",
+                "delete"
+              ],
+              "roles": [
+                {
+                  "name": "outsider_view",
+                  "scope": "outsider",
+                  "site_roles": [
+                    "authenticated user"
+                  ],
+                  "admin": false,
+                  "permissions": [
+                    "view content"
+                  ]
+                },
+                {
+                  "name": "member",
+                  "scope": "insider",
+                  "site_roles": [
+                    "authenticated user"
+                  ],
+                  "admin": false,
+                  "permissions": [
+                    "view content",
+                    "view unpublished content"
+                  ]
+                },
+                {
+                  "name": "editor",
+                  "scope": "individual",
+                  "site_roles": [],
+                  "admin": false,
+                  "permissions": [
+                    "view unpublished content",
+                    "update any content"
+                  ]
+                }
+              ]
+            },
+            "standing": {
+              "membership": "active",
+              "roles": []
+            }
+          }
+        ]
+      },
+      "plugins": []
+    },
+    "expected": {
+      "allowed": true,
+      "step": "group_allow"
+    }
+  },
+  {
+    "name": "private_group_hides_a_group_item",
+    "why": "A club listed in a private team is hidden from the team's outsiders, though the club's own type governs nothing (B480).",
+    "facts": {
+      "operation": "view",
+      "viewer": {
+        "id": "00000000-0000-7000-8000-000000000007",
+        "authenticated": true,
+        "admin": false,
+        "background": false,
+        "permissions": [
+          "access content"
+        ],
+        "site_roles": []
+      },
+      "item": {
+        "id": "00000000-0000-7000-8000-000000000001",
+        "item_type": "club",
+        "author_id": "00000000-0000-7000-8000-000000000009",
+        "published": true
+      },
+      "stage": {
+        "kind": "found",
+        "machine_name": "live",
+        "visibility": "public"
+      },
+      "groups": {
+        "kind": "read",
+        "own_type": {
+          "machine_name": "club",
+          "private": false,
+          "governs": [],
+          "roles": []
+        },
+        "own_standing": {
+          "membership": "not_member",
+          "roles": []
+        },
+        "listed_as_content": true,
+        "groups": [
+          {
+            "group_type": {
+              "machine_name": "team",
+              "private": true,
+              "governs": [
+                "view",
+                "update",
+                "delete"
+              ],
+              "roles": [
+                {
+                  "name": "outsider_view",
+                  "scope": "outsider",
+                  "site_roles": [
+                    "authenticated user"
+                  ],
+                  "admin": false,
+                  "permissions": [
+                    "view content"
+                  ]
+                },
+                {
+                  "name": "member",
+                  "scope": "insider",
+                  "site_roles": [
+                    "authenticated user"
+                  ],
+                  "admin": false,
+                  "permissions": [
+                    "view content",
+                    "view own unpublished content"
+                  ]
+                },
+                {
+                  "name": "editor",
+                  "scope": "individual",
+                  "site_roles": [],
+                  "admin": false,
+                  "permissions": [
+                    "view unpublished content",
+                    "update any content"
+                  ]
+                }
+              ]
+            },
+            "standing": {
+              "membership": "not_member",
+              "roles": []
+            }
+          }
+        ]
+      },
+      "plugins": []
+    },
+    "expected": {
+      "allowed": false,
+      "step": "group_deny"
+    }
+  },
+  {
+    "name": "group_item_active_member_exempt_from_enclosing_deny",
+    "why": "An active member of the club itself is exempt from its enclosing team's Deny; the site rules then decide (B480).",
+    "facts": {
+      "operation": "view",
+      "viewer": {
+        "id": "00000000-0000-7000-8000-000000000007",
+        "authenticated": true,
+        "admin": false,
+        "background": false,
+        "permissions": [
+          "access content"
+        ],
+        "site_roles": []
+      },
+      "item": {
+        "id": "00000000-0000-7000-8000-000000000001",
+        "item_type": "club",
+        "author_id": "00000000-0000-7000-8000-000000000009",
+        "published": true
+      },
+      "stage": {
+        "kind": "found",
+        "machine_name": "live",
+        "visibility": "public"
+      },
+      "groups": {
+        "kind": "read",
+        "own_type": {
+          "machine_name": "club",
+          "private": false,
+          "governs": [],
+          "roles": []
+        },
+        "own_standing": {
+          "membership": "active",
+          "roles": []
+        },
+        "listed_as_content": true,
+        "groups": [
+          {
+            "group_type": {
+              "machine_name": "team",
+              "private": true,
+              "governs": [
+                "view",
+                "update",
+                "delete"
+              ],
+              "roles": [
+                {
+                  "name": "outsider_view",
+                  "scope": "outsider",
+                  "site_roles": [
+                    "authenticated user"
+                  ],
+                  "admin": false,
+                  "permissions": [
+                    "view content"
+                  ]
+                },
+                {
+                  "name": "member",
+                  "scope": "insider",
+                  "site_roles": [
+                    "authenticated user"
+                  ],
+                  "admin": false,
+                  "permissions": [
+                    "view content",
+                    "view own unpublished content"
+                  ]
+                },
+                {
+                  "name": "editor",
+                  "scope": "individual",
+                  "site_roles": [],
+                  "admin": false,
+                  "permissions": [
+                    "view unpublished content",
+                    "update any content"
+                  ]
+                }
+              ]
+            },
+            "standing": {
+              "membership": "not_member",
+              "roles": []
+            }
+          }
+        ]
+      },
+      "plugins": []
+    },
+    "expected": {
+      "allowed": true,
+      "step": "published_fast_path"
+    }
+  },
+  {
+    "name": "bypass_group_access_group_item_in_private_group",
+    "why": "bypass group access drops the enclosing private team's Deny on a club; the site rules then decide (B480).",
+    "facts": {
+      "operation": "view",
+      "viewer": {
+        "id": "00000000-0000-7000-8000-000000000007",
+        "authenticated": true,
+        "admin": false,
+        "background": false,
+        "permissions": [
+          "access content",
+          "bypass group access"
+        ],
+        "site_roles": []
+      },
+      "item": {
+        "id": "00000000-0000-7000-8000-000000000001",
+        "item_type": "club",
+        "author_id": "00000000-0000-7000-8000-000000000009",
+        "published": true
+      },
+      "stage": {
+        "kind": "found",
+        "machine_name": "live",
+        "visibility": "public"
+      },
+      "groups": {
+        "kind": "read",
+        "own_type": {
+          "machine_name": "club",
+          "private": false,
+          "governs": [],
+          "roles": []
+        },
+        "own_standing": {
+          "membership": "not_member",
+          "roles": []
+        },
+        "listed_as_content": true,
+        "groups": [
+          {
+            "group_type": {
+              "machine_name": "team",
+              "private": true,
+              "governs": [
+                "view",
+                "update",
+                "delete"
+              ],
+              "roles": [
+                {
+                  "name": "outsider_view",
+                  "scope": "outsider",
+                  "site_roles": [
+                    "authenticated user"
+                  ],
+                  "admin": false,
+                  "permissions": [
+                    "view content"
+                  ]
+                },
+                {
+                  "name": "member",
+                  "scope": "insider",
+                  "site_roles": [
+                    "authenticated user"
+                  ],
+                  "admin": false,
+                  "permissions": [
+                    "view content",
+                    "view own unpublished content"
+                  ]
+                },
+                {
+                  "name": "editor",
+                  "scope": "individual",
+                  "site_roles": [],
+                  "admin": false,
+                  "permissions": [
+                    "view unpublished content",
+                    "update any content"
+                  ]
+                }
+              ]
+            },
+            "standing": {
+              "membership": "not_member",
+              "roles": []
+            }
+          }
+        ]
+      },
+      "plugins": []
+    },
+    "expected": {
+      "allowed": true,
+      "step": "published_fast_path"
+    }
+  },
+  {
+    "name": "anonymous_floor_signed_in_non_member",
+    "why": "An outsider role mapped from anonymous user grants view content in a public trip type: a signed in non member sees the page too (B485a).",
+    "facts": {
+      "operation": "view",
+      "viewer": {
+        "id": "00000000-0000-7000-8000-000000000007",
+        "authenticated": true,
+        "admin": false,
+        "background": false,
+        "permissions": [],
+        "site_roles": []
+      },
+      "item": {
+        "id": "00000000-0000-7000-8000-000000000001",
+        "item_type": "page",
+        "author_id": "00000000-0000-7000-8000-000000000009",
+        "published": true
+      },
+      "stage": {
+        "kind": "found",
+        "machine_name": "live",
+        "visibility": "public"
+      },
+      "groups": {
+        "kind": "read",
+        "own_type": null,
+        "own_standing": {
+          "membership": "not_member",
+          "roles": []
+        },
+        "listed_as_content": true,
+        "groups": [
+          {
+            "group_type": {
+              "machine_name": "trip",
+              "private": false,
+              "governs": [
+                "view",
+                "update",
+                "delete"
+              ],
+              "roles": [
+                {
+                  "name": "public",
+                  "scope": "outsider",
+                  "site_roles": [
+                    "anonymous user"
+                  ],
+                  "admin": false,
+                  "permissions": [
+                    "view group",
+                    "view content"
+                  ]
+                }
+              ]
+            },
+            "standing": {
+              "membership": "not_member",
+              "roles": []
+            }
+          }
+        ]
+      },
+      "plugins": []
+    },
+    "expected": {
+      "allowed": true,
+      "step": "group_allow"
+    }
+  },
+  {
+    "name": "anonymous_floor_active_member_without_insider_role",
+    "why": "An active member whose site roles map no insider role still holds what anonymous holds (B485a).",
+    "facts": {
+      "operation": "view",
+      "viewer": {
+        "id": "00000000-0000-7000-8000-000000000007",
+        "authenticated": true,
+        "admin": false,
+        "background": false,
+        "permissions": [],
+        "site_roles": []
+      },
+      "item": {
+        "id": "00000000-0000-7000-8000-000000000001",
+        "item_type": "page",
+        "author_id": "00000000-0000-7000-8000-000000000009",
+        "published": true
+      },
+      "stage": {
+        "kind": "found",
+        "machine_name": "live",
+        "visibility": "public"
+      },
+      "groups": {
+        "kind": "read",
+        "own_type": null,
+        "own_standing": {
+          "membership": "not_member",
+          "roles": []
+        },
+        "listed_as_content": true,
+        "groups": [
+          {
+            "group_type": {
+              "machine_name": "trip",
+              "private": false,
+              "governs": [
+                "view",
+                "update",
+                "delete"
+              ],
+              "roles": [
+                {
+                  "name": "public",
+                  "scope": "outsider",
+                  "site_roles": [
+                    "anonymous user"
+                  ],
+                  "admin": false,
+                  "permissions": [
+                    "view group",
+                    "view content"
+                  ]
+                }
+              ]
+            },
+            "standing": {
+              "membership": "active",
+              "roles": []
+            }
+          }
+        ]
+      },
+      "plugins": []
+    },
+    "expected": {
+      "allowed": true,
+      "step": "group_allow"
+    }
+  },
+  {
+    "name": "anonymous_floor_none_in_a_private_type",
+    "why": "A private type has no anonymous floor: a signed in non member sees nothing there (B485a).",
+    "facts": {
+      "operation": "view",
+      "viewer": {
+        "id": "00000000-0000-7000-8000-000000000007",
+        "authenticated": true,
+        "admin": false,
+        "background": false,
+        "permissions": [],
+        "site_roles": []
+      },
+      "item": {
+        "id": "00000000-0000-7000-8000-000000000001",
+        "item_type": "page",
+        "author_id": "00000000-0000-7000-8000-000000000009",
+        "published": true
+      },
+      "stage": {
+        "kind": "found",
+        "machine_name": "live",
+        "visibility": "public"
+      },
+      "groups": {
+        "kind": "read",
+        "own_type": null,
+        "own_standing": {
+          "membership": "not_member",
+          "roles": []
+        },
+        "listed_as_content": true,
+        "groups": [
+          {
+            "group_type": {
+              "machine_name": "trip",
+              "private": true,
+              "governs": [
+                "view",
+                "update",
+                "delete"
+              ],
+              "roles": [
+                {
+                  "name": "public",
+                  "scope": "outsider",
+                  "site_roles": [
+                    "anonymous user"
+                  ],
+                  "admin": false,
+                  "permissions": [
+                    "view group",
+                    "view content"
+                  ]
+                }
+              ]
+            },
+            "standing": {
+              "membership": "not_member",
+              "roles": []
+            }
+          }
+        ]
+      },
+      "plugins": []
+    },
+    "expected": {
+      "allowed": false,
+      "step": "group_deny"
+    }
+  }
+]

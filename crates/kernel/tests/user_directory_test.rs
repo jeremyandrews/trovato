@@ -214,9 +214,17 @@ fn a_batch_answers_public_fields_for_the_users_that_exist() {
                 .collect();
             assert_eq!(
                 keys,
-                ["created", "id", "language", "name", "status", "timezone"]
-                    .into_iter()
-                    .collect(),
+                [
+                    "created",
+                    "display_name",
+                    "id",
+                    "language",
+                    "name",
+                    "status",
+                    "timezone"
+                ]
+                .into_iter()
+                .collect(),
                 "public fields only: {user}"
             );
         }
@@ -306,9 +314,17 @@ fn find_by_name_answers_public_fields_case_insensitively() {
             .collect();
         assert_eq!(
             keys,
-            ["created", "id", "language", "name", "status", "timezone"]
-                .into_iter()
-                .collect(),
+            [
+                "created",
+                "display_name",
+                "id",
+                "language",
+                "name",
+                "status",
+                "timezone"
+            ]
+            .into_iter()
+            .collect(),
             "public fields only: {user}"
         );
     });
@@ -392,10 +408,16 @@ fn find_by_name_prefix_empty_is_refused() {
 }
 
 /// Leave the fixture plugin disabled so it does not load in other binaries.
+///
+/// Tests in this file run in parallel, so this one is not last: it first
+/// makes sure both apps are built (each `OnceLock` waits for a build already
+/// under way), because an app that read `plugin_status` after the update
+/// would start without the plugin and answer its routes with 404.
 #[test]
 fn zz_leaves_the_fixture_plugin_disabled() {
     common::run_test(async {
         let app = capable();
+        let _ = without_capability();
         sqlx::query("UPDATE plugin_status SET status = 0 WHERE name = $1")
             .bind(PLUGIN)
             .execute(&app.db)

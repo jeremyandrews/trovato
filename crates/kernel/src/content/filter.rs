@@ -170,19 +170,48 @@ impl FilteredHtmlFilter {
         "td",
         "img",
         "hr",
+        "span",
+        "div",
     ];
 
-    /// List of allowed attributes per tag.
+    /// The attributes each tag allows, as declarations ([`AttributeDecl`]):
+    /// a bare name allows any value, `class="language-*"` only the values
+    /// listed. Highlighted code keeps its `language-*` and `hljs` classes and
+    /// no other.
     ///
     /// Note: "rel" on `<a>` is managed by ammonia's `link_rel()` and must not
-    /// appear here — ammonia panics if both are set.
+    /// appear here: ammonia panics if both are set.
     pub(crate) fn allowed_attributes(tag: &str) -> &'static [&'static str] {
         match tag {
             "a" => &["href", "title", "target"],
+            "code" => &[r#"class="language-* hljs""#],
+            "pre" => &[r#"class="language-*""#],
+            "span" => &[r#"class="hljs-*""#],
             "img" => &["src", "alt", "title", "width", "height"],
             "td" | "th" => &["colspan", "rowspan"],
             _ => &[],
         }
+    }
+
+    /// The tags and declared attributes `filtered_html` is seeded with: one
+    /// definition for the stored row and for [`Policy::FilteredHtml`].
+    pub(crate) fn seeded() -> (Vec<String>, std::collections::BTreeMap<String, Vec<String>>) {
+        let tags = Self::ALLOWED_TAGS
+            .iter()
+            .map(|t| (*t).to_string())
+            .collect();
+        let attributes = Self::ALLOWED_TAGS
+            .iter()
+            .filter(|tag| !Self::allowed_attributes(tag).is_empty())
+            .map(|tag| {
+                let declared = Self::allowed_attributes(tag);
+                (
+                    (*tag).to_string(),
+                    declared.iter().map(|a| (*a).to_string()).collect(),
+                )
+            })
+            .collect();
+        (tags, attributes)
     }
 
     /// Check if a tag is allowed.
@@ -201,44 +230,207 @@ impl TextFilter for FilteredHtmlFilter {
     }
 }
 
-/// Filter that keeps only a configured set of tags and attributes: what a
-/// stored format with the `html` filter applies. With `filtered_html`'s seeded
-/// lists it is [`FilteredHtmlFilter`].
-pub struct ConfiguredHtmlFilter {
-    tags: Vec<String>,
-    attributes: std::collections::BTreeMap<String, Vec<String>>,
+/// One allowed attribute of a tag, as a format declares it: a name, and
+/// either any value (`None`) or a list of allowed values, written
+/// `class="language-* hljs"`. A value ending in `*` matches any value that
+/// starts with what comes before it and has at least one character after;
+/// any other value matches exactly.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AttributeDecl {
+    pub(crate) name: String,
+    pub(crate) values: Option<Vec<String>>,
 }
 
-impl ConfiguredHtmlFilter {
-    /// A filter keeping `tags` and, for each, its `attributes`.
+impl AttributeDecl {
+    /// Parse one declaration. The message says what to type instead.
+    pub(crate) fn parse(text: &str) -> Result<Self, String> {
+        let text = text.trim();
+        let Some((name, list)) = text.split_once('=') else {
+            return Ok(Self {
+                name: text.to_ascii_lowercase(),
+                values: None,
+            });
+        };
+        let name = name.trim().to_ascii_lowercase();
+        let Some(list) = list
+            .trim()
+            .strip_prefix('"')
+            .and_then(|l| l.strip_suffix('"'))
+        else {
+            return Err(format!(
+                "Write the values of {name} in double quotes, like {name}=\"a b\"."
+            ));
+        };
+        let mut values: Vec<String> = Vec::new();
+        for value in list.split_whitespace() {
+            if value == "*" {
+                return Err(format!(
+                    "A lone * allows every value: write {name} alone instead."
+                ));
+            }
+            if value.contains(['"', '<', '>']) {
+                return Err(format!(
+                    "A value of {name} cannot contain a quote, < or >: '{value}'."
+                ));
+            }
+            if value.find('*').is_some_and(|at| at + 1 != value.len()) {
+                return Err(format!(
+                    "A * may stand only at the end of a value of {name}: '{value}'."
+                ));
+            }
+            if !values.iter().any(|v| v == value) {
+                values.push(value.to_string());
+            }
+        }
+        if values.is_empty() {
+            return Err(format!(
+                "{name}=\"\" lists no values: write {name} alone to allow any value."
+            ));
+        }
+        Ok(Self {
+            name,
+            values: Some(values),
+        })
+    }
+
+    /// Whether `value` is one of `allowed`.
+    fn allows(allowed: &[String], value: &str) -> bool {
+        allowed.iter().any(|a| match a.strip_suffix('*') {
+            Some(prefix) => value.len() > prefix.len() && value.starts_with(prefix),
+            None => a == value,
+        })
+    }
+}
+
+impl std::fmt::Display for AttributeDecl {
+    /// The canonical stored form: `class="language-* hljs"`, or the bare name.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.values {
+            Some(values) => write!(f, "{}=\"{}\"", self.name, values.join(" ")),
+            None => f.write_str(&self.name),
+        }
+    }
+}
+
+/// What an `html` format keeps, ready to build an ammonia cleaner from: the
+/// one place a format's tags and attribute declarations become a sanitizer, for
+/// both a stored format and the code policy.
+struct HtmlRules {
+    tags: Vec<String>,
+    /// Attribute names kept, by tag.
+    names: std::collections::BTreeMap<String, Vec<String>>,
+    /// The values allowed, by tag then attribute, for the attributes that
+    /// declared a list. A bare declaration has no entry: any value stays.
+    values: std::sync::Arc<
+        std::collections::HashMap<String, std::collections::HashMap<String, Vec<String>>>,
+    >,
+}
+
+impl HtmlRules {
+    /// Rules keeping `tags` and, for each, its declared `attributes`.
     ///
     /// Names ammonia would refuse to build with (`script` and `style`, whose
-    /// content it always removes, and `rel` on `<a>`, which it sets itself)
-    /// are dropped here as well as refused when a format is saved, so a
-    /// format that reached the table some other way cannot panic a render.
-    pub fn new(
-        tags: &[String],
-        attributes: &std::collections::BTreeMap<String, Vec<String>>,
-    ) -> Self {
+    /// content it always removes, and `rel` on `<a>`, which it sets itself),
+    /// `style` and `on*` attributes, which are never kept, and declarations
+    /// that do not parse are dropped here as well as refused when a format is
+    /// saved, so a format that reached the table some other way cannot panic a
+    /// render. An attribute declared twice with different values on one tag is
+    /// dropped, as saving such a format is refused.
+    fn new(tags: &[String], attributes: &std::collections::BTreeMap<String, Vec<String>>) -> Self {
+        use std::collections::{BTreeMap, HashMap};
         let tags: Vec<String> = tags
             .iter()
             .map(|t| t.to_ascii_lowercase())
             .filter(|t| !super::text_format::FORBIDDEN_TAGS.contains(&t.as_str()))
             .collect();
-        let attributes = attributes
-            .iter()
-            .filter(|(tag, _)| tags.contains(tag))
-            .map(|(tag, attrs)| {
-                let attrs: Vec<String> = attrs
+        let mut names = BTreeMap::new();
+        let mut values: HashMap<String, HashMap<String, Vec<String>>> = HashMap::new();
+        for (tag, declared) in attributes.iter().filter(|(tag, _)| tags.contains(tag)) {
+            let parsed: Vec<AttributeDecl> = declared
+                .iter()
+                .filter_map(|d| AttributeDecl::parse(d).ok())
+                .filter(|d| {
+                    !(tag == "a" && d.name == "rel")
+                        && d.name != "style"
+                        && !d.name.starts_with("on")
+                })
+                .collect();
+            let merged: BTreeMap<String, Option<Vec<String>>> = parsed
+                .iter()
+                .filter(|d| parsed.iter().all(|o| o.name != d.name || *o == **d))
+                .map(|d| (d.name.clone(), d.values.clone()))
+                .collect();
+            if merged.is_empty() {
+                continue;
+            }
+            names.insert(tag.clone(), merged.keys().cloned().collect());
+            for (name, list) in merged {
+                if let Some(list) = list {
+                    values.entry(tag.clone()).or_default().insert(name, list);
+                }
+            }
+        }
+        Self {
+            tags,
+            names,
+            values: std::sync::Arc::new(values),
+        }
+    }
+
+    /// The cleaner: names to `tag_attributes`, and a filter that applies the
+    /// declared values. For `class` each token is kept on its own and an
+    /// attribute left with none is removed; any other attribute's whole value
+    /// must match.
+    fn builder(&self) -> ammonia::Builder<'_> {
+        let values = std::sync::Arc::clone(&self.values);
+        let mut builder = ammonia::Builder::default();
+        builder
+            .tags(self.tags.iter().map(String::as_str).collect())
+            .tag_attributes(
+                self.names
                     .iter()
-                    .filter(|a| !(tag == "a" && a.as_str() == "rel"))
-                    .cloned()
-                    .collect();
-                (tag.clone(), attrs)
+                    .map(|(tag, names)| (tag.as_str(), names.iter().map(String::as_str).collect()))
+                    .collect(),
+            )
+            .attribute_filter(move |element, attribute, value| {
+                let Some(allowed) = values.get(element).and_then(|a| a.get(attribute)) else {
+                    return Some(value.into());
+                };
+                if attribute == "class" {
+                    let mut tokens = value.split_whitespace();
+                    if tokens.clone().all(|t| AttributeDecl::allows(allowed, t)) {
+                        return tokens.next().map(|_| value.into());
+                    }
+                    let kept: Vec<&str> = tokens
+                        .filter(|token| AttributeDecl::allows(allowed, token))
+                        .collect();
+                    (!kept.is_empty()).then(|| kept.join(" ").into())
+                } else {
+                    AttributeDecl::allows(allowed, value).then(|| value.into())
+                }
             })
-            .filter(|(_, attrs)| !attrs.is_empty())
-            .collect();
-        Self { tags, attributes }
+            .link_rel(Some("noopener noreferrer"));
+        builder
+    }
+}
+
+/// Filter that keeps only a configured set of tags and attributes: what a
+/// stored format with the `html` filter applies. With `filtered_html`'s seeded
+/// lists it is [`FilteredHtmlFilter`].
+pub struct ConfiguredHtmlFilter {
+    rules: HtmlRules,
+}
+
+impl ConfiguredHtmlFilter {
+    /// A filter keeping `tags` and, for each, the attributes it declares
+    /// (`href`, or `class="language-*"` for a list of allowed values).
+    pub fn new(
+        tags: &[String],
+        attributes: &std::collections::BTreeMap<String, Vec<String>>,
+    ) -> Self {
+        Self {
+            rules: HtmlRules::new(tags, attributes),
+        }
     }
 }
 
@@ -248,21 +440,7 @@ impl TextFilter for ConfiguredHtmlFilter {
     }
 
     fn process(&self, input: &str) -> String {
-        use std::collections::{HashMap, HashSet};
-
-        let tags: HashSet<&str> = self.tags.iter().map(String::as_str).collect();
-        let tag_attributes: HashMap<&str, HashSet<&str>> = self
-            .attributes
-            .iter()
-            .map(|(tag, attrs)| (tag.as_str(), attrs.iter().map(String::as_str).collect()))
-            .collect();
-
-        ammonia::Builder::default()
-            .tags(tags)
-            .tag_attributes(tag_attributes)
-            .link_rel(Some("noopener noreferrer"))
-            .clean(input)
-            .to_string()
+        self.rules.builder().clean(input).to_string()
     }
 }
 
@@ -352,6 +530,109 @@ fn strip_dangerous_style_values(value: &str) -> String {
         .join("; ")
 }
 
+/// The origin (scheme, host and port) of the site's own `SITE_URL`, set once
+/// at start-up by [`set_site_origin`]. [`site_relative_action`] accepts an
+/// absolute form action on this origin; unset (a unit test, a tool that never
+/// builds an `AppState`), only a site path is accepted.
+static SITE_ORIGIN: std::sync::OnceLock<url::Origin> = std::sync::OnceLock::new();
+
+/// Record the site's own origin from `site_url` (the configured `SITE_URL`),
+/// so the `full_html` policy keeps a form `action` on that origin. The first
+/// call wins; a URL that does not parse, or has no host, records nothing.
+pub fn set_site_origin(site_url: &str) {
+    if let Ok(url) = url::Url::parse(site_url) {
+        let origin = url.origin();
+        if origin.is_tuple() {
+            let _ = SITE_ORIGIN.set(origin);
+        }
+    }
+}
+
+/// Whether `value` is a path on this site: a single leading `/`, not the
+/// protocol-relative `//` nor the equivalent `/\`.
+fn is_site_path(value: &str) -> bool {
+    value.starts_with('/') && !value.starts_with("//") && !value.starts_with("/\\")
+}
+
+/// A `full_html` `<form action="…">`, written as a path on this site, or
+/// `None` to drop the attribute. Kept: a site path (see [`is_site_path`]), and
+/// an absolute URL whose scheme, host and port are the site's own
+/// ([`set_site_origin`]), written out as the path, query and fragment it
+/// names. Dropped: every other absolute URL, a protocol-relative address, a
+/// `javascript:` or other scheme, and a relative path with no leading `/`
+/// (`./search`, `search`), which resolves against whatever page the form is
+/// on rather than one stable search route.
+///
+/// Every ASCII tab, carriage return and line feed is removed before the value
+/// is judged. A browser strips exactly those three characters from a URL
+/// wherever they occur, not only at its ends, before resolving it: the same
+/// trick that smuggles a `javascript:` URL past a naive filter as
+/// `java{tab}script:`. Checking `value` as written and keeping it unchanged
+/// would let `/{tab}/evil.example` through (it still starts with one `/`),
+/// while a browser, having stripped the tab, resolves it as `//evil.example`,
+/// a protocol-relative address that is not this site at all. Returning the
+/// cleaned string rather than `value` itself means the removed characters
+/// cannot survive into the page.
+fn site_relative_action(value: &str) -> Option<String> {
+    site_action(value, SITE_ORIGIN.get())
+}
+
+/// [`site_relative_action`] against `origin`, the site's own.
+fn site_action(value: &str, origin: Option<&url::Origin>) -> Option<String> {
+    let cleaned: String = value
+        .chars()
+        .filter(|c| !matches!(c, '\t' | '\r' | '\n'))
+        .collect();
+    let trimmed = cleaned.trim();
+    if is_site_path(trimmed) {
+        return Some(trimmed.to_string());
+    }
+    let origin = origin.filter(|o| o.is_tuple())?;
+    let url = url::Url::parse(trimmed).ok()?;
+    if url.origin() != *origin {
+        return None;
+    }
+    let mut path = url.path().to_string();
+    if let Some(query) = url.query() {
+        path.push('?');
+        path.push_str(query);
+    }
+    if let Some(fragment) = url.fragment() {
+        path.push('#');
+        path.push_str(fragment);
+    }
+    // `https://site//evil.example` is on the site's origin, but its path
+    // alone would be read as the protocol-relative `//evil.example`.
+    is_site_path(&path).then_some(path)
+}
+
+/// A `full_html` `<form method="…">`: `get` for a GET form, however it is
+/// written, and `dialog` for any other method. A `dialog` form outside a
+/// `<dialog>` submits nothing, so a pasted POST form (a login, a sign-up)
+/// renders but cannot send anything. Dropping its `method` instead would make
+/// it a GET form and put values meant for a request body into a URL, where
+/// they reach browser history and request logs.
+fn form_method(value: &str) -> &'static str {
+    if value.trim().eq_ignore_ascii_case("get") {
+        "get"
+    } else {
+        "dialog"
+    }
+}
+
+/// Whether `value` is a list of element ids, as `aria-labelledby` and
+/// `aria-describedby` take: one or more whitespace-separated tokens of
+/// letters, digits, `-`, `_`, `:` and `.`.
+fn is_id_reference_list(value: &str) -> bool {
+    let mut tokens = value.split_ascii_whitespace().peekable();
+    tokens.peek().is_some()
+        && tokens.all(|token| {
+            token
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ':' | '.'))
+        })
+}
+
 /// The ammonia builder [`TrustedHtmlFilter`] cleans with: built once, not per
 /// call. Ammonia's default tag and attribute allowlist (ordinary article
 /// markup: `div`, `span`, `figure`, `table`, headings, lists, images and the
@@ -367,16 +648,40 @@ fn strip_dangerous_style_values(value: &str) -> String {
 ///   (ammonia's default already keeps `align`)
 /// - `valign`, `width`, `height`, `bgcolor`, `nowrap` on `td` and `th`
 ///   (ammonia's default already keeps `align`)
+/// - a plain GET search form (B343), so a tile or page imported from a site
+///   that drew its search box as raw HTML (Drupal's "search" block) still
+///   works once sanitized: `form` (`action`, checked by
+///   [`site_relative_action`]; `method`, kept as `get` for a GET form and
+///   written as `dialog` for any other, by [`form_method`]; `role`,
+///   `aria-label`), `input` (`name`, `value`, `placeholder`, `size`,
+///   `maxlength`, `aria-label`; `type`, kept only as `text`, `search`,
+///   `submit`, `checkbox` or `radio`), `button` (`aria-label`; `type`, kept
+///   only as `submit`), `label` (`for`, `aria-label`), and `select`,
+///   `option`, `fieldset`, `legend` with no attributes of their own beyond the
+///   ones every tag gets. `form`, `input` and `button` also keep
+///   `aria-labelledby` and `aria-describedby`, each only when its value is a
+///   list of element ids ([`is_id_reference_list`]). Ammonia allowlists one
+///   attribute name at a time, with no per-tag prefix match, so these are the
+///   `aria-*` attributes a labelled search form uses, enumerated.
 ///
 /// `rel="noopener noreferrer"` is set on every link, using ammonia's default
 /// URL schemes. `script` and `style` elements and their content are always
 /// removed by ammonia's defaults, as is every `on*` attribute and a
-/// `javascript:` or `data:` URL.
+/// `javascript:` or `data:` URL, on a form's `action` exactly as on an `a`'s
+/// `href`, since ammonia treats both as URL attributes before this builder
+/// sees them at all. An off-site `action`, or an `input` of a type not listed
+/// above, loses that attribute rather than the whole element: the browser
+/// then falls back to its default (the current page; a plain text box). A
+/// form with a method other than GET keeps its markup but submits nothing
+/// (`method="dialog"`).
 static TRUSTED_HTML_BUILDER: std::sync::LazyLock<ammonia::Builder<'static>> =
     std::sync::LazyLock::new(|| {
         let mut builder = ammonia::Builder::default();
         builder
-            .add_tags(["font"])
+            .add_tags([
+                "font", "form", "input", "button", "label", "select", "option", "fieldset",
+                "legend",
+            ])
             .add_generic_attributes(["class", "id", "style"])
             .add_tag_attributes("a", ["target", "name"])
             .add_tag_attributes("font", ["color", "face", "size"])
@@ -385,10 +690,55 @@ static TRUSTED_HTML_BUILDER: std::sync::LazyLock<ammonia::Builder<'static>> =
                 "table",
                 ["border", "cellpadding", "cellspacing", "width", "bgcolor"],
             )
+            .add_tag_attributes(
+                "form",
+                [
+                    "action",
+                    "method",
+                    "role",
+                    "aria-label",
+                    "aria-labelledby",
+                    "aria-describedby",
+                ],
+            )
+            .add_tag_attributes(
+                "input",
+                [
+                    "name",
+                    "value",
+                    "placeholder",
+                    "size",
+                    "maxlength",
+                    "aria-label",
+                    "aria-labelledby",
+                    "aria-describedby",
+                ],
+            )
+            .add_tag_attribute_values(
+                "input",
+                "type",
+                ["text", "search", "submit", "checkbox", "radio"],
+            )
+            .add_tag_attributes(
+                "button",
+                ["aria-label", "aria-labelledby", "aria-describedby"],
+            )
+            .add_tag_attribute_values("button", "type", ["submit"])
+            .add_tag_attributes("label", ["for", "aria-label"])
+            .add_tag_attributes("select", ["aria-label"])
+            .add_tag_attributes("option", ["aria-label"])
+            .add_tag_attributes("fieldset", ["aria-label"])
+            .add_tag_attributes("legend", ["aria-label"])
             .filter_style_properties(TRUSTED_STYLE_PROPERTIES.iter().copied().collect())
-            .attribute_filter(|_element, attribute, value| {
+            .attribute_filter(|element, attribute, value| {
                 if attribute == "style" {
                     Some(strip_dangerous_style_values(value).into())
+                } else if element == "form" && attribute == "action" {
+                    site_relative_action(value).map(std::borrow::Cow::Owned)
+                } else if element == "form" && attribute == "method" {
+                    Some(form_method(value).into())
+                } else if matches!(attribute, "aria-labelledby" | "aria-describedby") {
+                    is_id_reference_list(value).then(|| value.into())
                 } else {
                     Some(value.into())
                 }
@@ -404,7 +754,11 @@ static TRUSTED_HTML_BUILDER: std::sync::LazyLock<ammonia::Builder<'static>> =
 /// ammonia allowlist. "Trusted" means *rich*, never *raw*: whatever the
 /// `use full_html` permission let an author write, this still strips a
 /// `<script>`, an event handler and a `javascript:`/`data:` URL, so no stored
-/// value — however it reached storage — can ever put one on a page.
+/// value — however it reached storage — can ever put one on a page. Since
+/// B343 it also keeps a plain GET search form, the one shape of `<form>` a
+/// site migrated onto the kernel is likely to have pasted into a `full_html`
+/// tile or page. A POST form is made inert, and an off-site `action` is
+/// dropped (see the `TRUSTED_HTML_BUILDER` static beside this type).
 pub struct TrustedHtmlFilter;
 
 impl TextFilter for TrustedHtmlFilter {
@@ -447,6 +801,14 @@ pub enum Policy {
     /// language and highlighter classes, table cell alignment classes,
     /// footnote ids and disabled task list checkboxes.
     Markdown,
+    /// Display markup (`docs/design/display.md`, section 6), and a plugin's
+    /// item view output: [`Policy::PageBuilder`] plus what display markup
+    /// needs and nothing that runs or styles. `picture`, `source`, the
+    /// image's `srcset` family, `button`, `dialog`, `time`, media players,
+    /// prefixed ids, `tabindex` of `0` or `-1`, `hidden`, `inert`, the ARIA
+    /// state attributes, `data-*` and `rel` from an allowlist. No `style`,
+    /// event handler, `script`, `form` or `target`.
+    Display,
 }
 
 impl Policy {
@@ -457,6 +819,7 @@ impl Policy {
             Self::TrustedHtml => &TRUSTED_HTML_BUILDER,
             Self::PageBuilder => &PAGE_BUILDER_BUILDER,
             Self::Markdown => &MARKDOWN_BUILDER,
+            Self::Display => &DISPLAY_BUILDER,
         }
     }
 }
@@ -500,19 +863,9 @@ static BASIC_BUILDER: std::sync::LazyLock<ammonia::Builder<'static>> =
 /// set.
 static FILTERED_HTML_BUILDER: std::sync::LazyLock<ammonia::Builder<'static>> =
     std::sync::LazyLock::new(|| {
-        let mut builder = ammonia::Builder::default();
-        builder
-            .tags(FilteredHtmlFilter::ALLOWED_TAGS.iter().copied().collect())
-            .tag_attributes(
-                FilteredHtmlFilter::ALLOWED_TAGS
-                    .iter()
-                    .map(|&tag| (tag, FilteredHtmlFilter::allowed_attributes(tag)))
-                    .filter(|(_, attrs)| !attrs.is_empty())
-                    .map(|(tag, attrs)| (tag, attrs.iter().copied().collect()))
-                    .collect(),
-            )
-            .link_rel(Some("noopener noreferrer"));
-        builder
+        let (tags, attributes) = FilteredHtmlFilter::seeded();
+        // Leaked once: the builder borrows its rules for the life of the process.
+        Box::leak(Box::new(HtmlRules::new(&tags, &attributes))).builder()
     });
 
 /// [`Policy::PageBuilder`].
@@ -557,6 +910,172 @@ static PAGE_BUILDER_BUILDER: std::sync::LazyLock<ammonia::Builder<'static>> =
         builder.add_generic_attributes(["aria-label", "role", "lang"]);
         builder
     });
+
+/// The `rel` values [`Policy::Display`] keeps.
+pub(crate) const DISPLAY_REL_ALLOWED: &[&str] = &[
+    "prev",
+    "next",
+    "up",
+    "nofollow",
+    "noopener",
+    "noreferrer",
+    "sponsored",
+    "ugc",
+    "tag",
+    "author",
+];
+
+/// The ARIA attributes [`Policy::Display`] keeps, beside `aria-label`.
+const DISPLAY_ARIA: &[&str] = &[
+    "aria-expanded",
+    "aria-controls",
+    "aria-current",
+    "aria-sort",
+    "aria-selected",
+    "aria-orientation",
+    "aria-roledescription",
+    "aria-live",
+    "aria-hidden",
+    "aria-labelledby",
+    "aria-describedby",
+    "aria-disabled",
+    "aria-modal",
+];
+
+/// [`Policy::Display`].
+///
+/// Built on the page builder's allowlist, without its `iframe`: a plugin's
+/// view output may not frame another site on every item page. Two
+/// departures from the design record's list, both stricter: `target` is not
+/// kept (a `_blank` link needs `noopener` beside it, which an attribute
+/// filter cannot see to add, and every current browser opens such a link
+/// without an opener anyway, so the attribute is dropped rather than half
+/// checked), and an `id` is kept only with the `display-` prefix ammonia
+/// adds, so no fragment can claim an id the page itself uses.
+static DISPLAY_BUILDER: std::sync::LazyLock<ammonia::Builder<'static>> =
+    std::sync::LazyLock::new(|| {
+        let mut builder = ammonia::Builder::default();
+        builder.add_generic_attributes(["class"]);
+        builder.add_tags([
+            "section",
+            "aside",
+            "details",
+            "summary",
+            "article",
+            "figure",
+            "figcaption",
+            "nav",
+            "picture",
+            "source",
+            "button",
+            "dialog",
+            "time",
+            "audio",
+            "video",
+            "track",
+            "header",
+            "footer",
+        ]);
+        builder.add_tag_attributes(
+            "img",
+            [
+                "loading",
+                "srcset",
+                "sizes",
+                "width",
+                "height",
+                "decoding",
+                "fetchpriority",
+            ],
+        );
+        builder.add_tag_attributes(
+            "source",
+            ["src", "srcset", "sizes", "type", "media", "width", "height"],
+        );
+        builder.add_tag_attributes("details", ["name", "open"]);
+        builder.add_tag_attributes("button", ["type"]);
+        builder.add_tag_attributes("dialog", ["open"]);
+        builder.add_tag_attributes("time", ["datetime"]);
+        for media in ["audio", "video"] {
+            builder.add_tag_attributes(
+                media,
+                [
+                    "src",
+                    "controls",
+                    "muted",
+                    "loop",
+                    "preload",
+                    "playsinline",
+                    "autoplay",
+                    "poster",
+                    "width",
+                    "height",
+                ],
+            );
+        }
+        builder.add_tag_attributes("track", ["src", "kind", "srclang", "label", "default"]);
+        builder.add_tag_attributes("a", ["rel"]);
+        builder.link_rel(None);
+        builder.add_generic_attributes([
+            "aria-label",
+            "role",
+            "lang",
+            "id",
+            "tabindex",
+            "hidden",
+            "inert",
+        ]);
+        builder.add_generic_attributes(DISPLAY_ARIA.iter().copied());
+        builder.generic_attribute_prefixes(["data-"].into_iter().collect());
+        builder.id_prefix(Some(DISPLAY_ID_PREFIX));
+        builder.attribute_filter(|_element, attribute, value| match attribute {
+            "rel" => {
+                let kept: Vec<&str> = value
+                    .split_whitespace()
+                    .filter(|token| {
+                        DISPLAY_REL_ALLOWED
+                            .iter()
+                            .any(|allowed| token.eq_ignore_ascii_case(allowed))
+                    })
+                    .collect();
+                if kept.is_empty() {
+                    None
+                } else {
+                    Some(kept.join(" ").into())
+                }
+            }
+            "tabindex" => {
+                matches!(value.trim(), "0" | "-1").then(|| value.trim().to_string().into())
+            }
+            // Every id is prefixed, so whatever names one is too: a control
+            // and the panel it names still match after cleaning.
+            "aria-controls" | "aria-labelledby" | "aria-describedby" => Some(
+                value
+                    .split_whitespace()
+                    .map(display_id)
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .into(),
+            ),
+            "href" if value.len() > 1 && value.starts_with('#') => {
+                Some(format!("#{}", display_id(&value[1..])).into())
+            }
+            _ => Some(value.into()),
+        });
+        builder
+    });
+
+/// The prefix [`Policy::Display`] gives every `id`.
+const DISPLAY_ID_PREFIX: &str = "display-";
+
+/// `id` as [`Policy::Display`] leaves it: prefixed, once.
+fn display_id(id: &str) -> String {
+    if id.starts_with(DISPLAY_ID_PREFIX) {
+        id.to_string()
+    } else {
+        format!("{DISPLAY_ID_PREFIX}{id}")
+    }
+}
 
 /// [`Policy::Markdown`].
 ///
@@ -843,15 +1362,15 @@ mod tests {
         assert!(output.contains("<p>Text</p>"));
     }
 
-    // SECURITY REGRESSION TEST — Story 27.1 (XSS): ammonia strips iframe and div
+    // SECURITY REGRESSION TEST — Story 27.1 (XSS): ammonia strips iframe and section
     #[test]
     fn filtered_html_strips_disallowed_tags() {
         let filter = FilteredHtmlFilter;
-        let input = "<div><p>Keep</p><iframe src='evil'></iframe></div>";
+        let input = "<section><p>Keep</p><iframe src='evil'></iframe></section>";
         let output = filter.process(input);
         assert!(output.contains("<p>Keep</p>"));
         assert!(!output.contains("iframe"));
-        assert!(!output.contains("div"));
+        assert!(!output.contains("section"));
     }
 
     // SECURITY REGRESSION TEST — Story 27.1 (XSS): complex XSS vectors (SVG, data URI)
@@ -1309,6 +1828,213 @@ mod tests {
         assert!(!output.contains("iframe"));
     }
 
+    // B343: a plain GET search form survives full_html intact.
+    #[test]
+    fn trusted_html_keeps_a_plain_get_search_form() {
+        let filter = TrustedHtmlFilter;
+        let input = r#"<form action="/search" method="get"><label for="edit-keys">Search</label><input type="text" name="keys" id="edit-keys"><button type="submit">Search</button></form>"#;
+        let output = filter.process(input);
+        assert!(output.contains(r#"action="/search""#), "{output}");
+        assert!(output.contains(r#"method="get""#), "{output}");
+        assert!(
+            output.contains("<label for=\"edit-keys\">Search</label>"),
+            "{output}"
+        );
+        assert!(
+            output.contains(r#"<input type="text" name="keys" id="edit-keys">"#),
+            "{output}"
+        );
+        assert!(
+            output.contains(r#"<button type="submit">Search</button>"#),
+            "{output}"
+        );
+    }
+
+    // B343c: a form whose method is anything but GET is made inert with
+    // `method="dialog"`, which outside a `<dialog>` submits nothing. Dropping
+    // the method would make it a GET form and put values meant for a request
+    // body into a URL. A GET form keeps `get`, however it is written.
+    #[test]
+    fn trusted_html_makes_a_non_get_form_inert() {
+        let filter = TrustedHtmlFilter;
+        for method in ["post", "POST", " post ", "put", "dialog", ""] {
+            let output = filter.process(&format!(
+                r#"<form action="/search" method="{method}"><input type="text" name="keys"></form>"#
+            ));
+            assert!(
+                output.contains(r#"<form action="/search" method="dialog">"#),
+                "{method:?}: {output}"
+            );
+        }
+        for method in ["get", "GET", " Get "] {
+            let output = filter.process(&format!(
+                r#"<form action="/search" method="{method}"></form>"#
+            ));
+            assert!(output.contains(r#"method="get""#), "{method:?}: {output}");
+        }
+        // A form with no method is a GET form already, and stays one.
+        let output = filter.process(r#"<form action="/search"></form>"#);
+        assert_eq!(output, r#"<form action="/search"></form>"#);
+    }
+
+    // B343: an off-site action is dropped. These run with no site origin
+    // recorded, so even an absolute URL could not be this site's own; the
+    // same-origin case is `site_action_keeps_the_sites_own_origin_as_a_path`.
+    //
+    // The tab, carriage return and line feed cases are a browser removes
+    // exactly those three characters from a URL wherever they occur, not only
+    // at its ends, before resolving it: the same trick a `javascript:` filter
+    // that only checks the written value is smuggled past. An action that
+    // only looks site-relative once a browser has done that strip (`/\t/evil.example`
+    // collapses to the protocol-relative `//evil.example`) must still be
+    // refused.
+    #[test]
+    fn trusted_html_strips_an_off_site_form_action() {
+        let filter = TrustedHtmlFilter;
+        for action in [
+            "https://evil.example/search",
+            "http://evil.example/search",
+            "//evil.example/search",
+            "javascript:alert(1)",
+            "/\t/evil.example/search",
+            "/\r\\evil.example/search",
+            "/\n/evil.example/search",
+        ] {
+            let output = filter.process(&format!(
+                r#"<form action="{action}"><input type="text" name="q"></form>"#
+            ));
+            assert!(!output.contains("evil.example"), "{action:?}: {output}");
+            assert!(!output.contains("javascript:"), "{action:?}: {output}");
+        }
+    }
+
+    // B343: `site_relative_action` strips a tab, CR or LF before judging the
+    // value, rather than trusting a check against the raw string, and the
+    // string it returns (what gets written to the page) has them removed too.
+    #[test]
+    fn site_relative_action_strips_interior_control_characters_before_checking() {
+        assert_eq!(site_relative_action("/search"), Some("/search".to_string()));
+        assert_eq!(site_relative_action("/\t/evil.example"), None);
+        assert_eq!(site_relative_action("/\r\\evil.example"), None);
+        assert_eq!(site_relative_action("/\n/evil.example"), None);
+        // A tab elsewhere in an otherwise site-relative path does not make it
+        // unsafe on its own; it is removed, not merely a disqualifier.
+        assert_eq!(
+            site_relative_action("/search\t?q=1"),
+            Some("/search?q=1".to_string())
+        );
+    }
+
+    // B343c: an absolute action on the site's own origin is written out as
+    // the site path it names; any other origin, scheme or shape is dropped.
+    #[test]
+    fn site_action_keeps_the_sites_own_origin_as_a_path() {
+        let site = url::Url::parse("https://www.example.org").unwrap().origin();
+        let site = Some(&site);
+        assert_eq!(
+            site_action("https://www.example.org/search?q=1#top", site),
+            Some("/search?q=1#top".to_string())
+        );
+        assert_eq!(
+            site_action("HTTPS://WWW.EXAMPLE.ORG:443/search", site),
+            Some("/search".to_string())
+        );
+        assert_eq!(
+            site_action("https://www.example.org", site),
+            Some("/".to_string())
+        );
+        assert_eq!(
+            site_action("https://www.example.org/\tsearch", site),
+            Some("/search".to_string())
+        );
+        for other in [
+            "http://www.example.org/search",
+            "https://www.example.org:8443/search",
+            "https://example.org/search",
+            "https://www.example.org.evil.example/search",
+            "https://evil.example/search",
+            "//www.example.org/search",
+            "/\\www.example.org/search",
+            "https://www.example.org//evil.example/search",
+            "https://www.example.org/\t/evil.example/search",
+            "javascript:alert(1)",
+            "data:text/html,x",
+            "./search",
+            "search",
+            "?q=1",
+            "",
+        ] {
+            assert_eq!(site_action(other, site), None, "{other:?}");
+        }
+    }
+
+    // B343c: with no site origin recorded, only a site path is kept.
+    #[test]
+    fn site_action_without_an_origin_keeps_only_a_site_path() {
+        assert_eq!(site_action("/search", None), Some("/search".to_string()));
+        assert_eq!(site_action("https://www.example.org/search", None), None);
+    }
+
+    // B343c: aria-labelledby and aria-describedby are kept on a form, its
+    // input and its button only when they hold element ids.
+    #[test]
+    fn trusted_html_keeps_aria_references_that_are_ids() {
+        let filter = TrustedHtmlFilter;
+        let output = filter.process(
+            r#"<form action="/search" aria-labelledby="head" aria-describedby="help more"><input type="search" name="q" aria-labelledby="head" aria-describedby="help"><button type="submit" aria-labelledby="go">Go</button></form>"#,
+        );
+        assert!(
+            output.contains(
+                r#"<form action="/search" aria-labelledby="head" aria-describedby="help more">"#
+            ),
+            "{output}"
+        );
+        assert!(
+            output.contains(
+                r#"<input type="search" name="q" aria-labelledby="head" aria-describedby="help">"#
+            ),
+            "{output}"
+        );
+        assert!(
+            output.contains(r#"<button type="submit" aria-labelledby="go">"#),
+            "{output}"
+        );
+        for bad in ["", "  ", "a<b", "x\"y", "javascript:alert(1)", "a,b", "a/b"] {
+            let escaped = bad.replace('"', "&quot;").replace('<', "&lt;");
+            let output =
+                filter.process(&format!(r#"<input name="q" aria-describedby="{escaped}">"#));
+            assert!(!output.contains("aria-describedby"), "{bad:?}: {output}");
+        }
+        // Not added to any other tag.
+        let output = filter.process(r#"<div aria-describedby="help">x</div>"#);
+        assert!(!output.contains("aria-describedby"), "{output}");
+    }
+
+    // B343: an event handler on a form or its fields is removed like anywhere
+    // else in full_html.
+    #[test]
+    fn trusted_html_strips_an_event_handler_from_a_form() {
+        let filter = TrustedHtmlFilter;
+        let output = filter.process(
+            r#"<form action="/search" onsubmit="evil()"><input type="text" name="q" onfocus="evil()"></form>"#,
+        );
+        assert!(!output.contains("onsubmit"), "{output}");
+        assert!(!output.contains("onfocus"), "{output}");
+        assert!(!output.contains("evil"), "{output}");
+    }
+
+    // B343: an input whose type is not on the allowed list loses its type
+    // (the browser then treats it as a plain text box) rather than keeping a
+    // password, file picker or hidden field a pasted body should not get.
+    #[test]
+    fn trusted_html_strips_a_disallowed_input_type() {
+        let filter = TrustedHtmlFilter;
+        for bad_type in ["password", "file", "hidden"] {
+            let output = filter.process(&format!(r#"<input type="{bad_type}" name="q">"#));
+            assert!(!output.contains(bad_type), "{bad_type}: {output}");
+        }
+    }
+
     // An unclosed tag does not panic and does not leak the rest of the
     // document as unescaped text.
     #[test]
@@ -1449,11 +2175,14 @@ pub(crate) mod sanitizer_probe {
     ];
     /// Attributes probed on every tag.
     pub(crate) const PROBE_ATTRS: &[(&str, &str)] = &[
+        ("action", "/f"),
         ("align", "left"),
         ("allow", "autoplay"),
         ("allowfullscreen", ""),
         ("alt", "a"),
         ("aria-label", "a"),
+        ("aria-describedby", "d"),
+        ("aria-labelledby", "l"),
         ("bgcolor", "red"),
         ("border", "1"),
         ("cellpadding", "1"),
@@ -1464,6 +2193,7 @@ pub(crate) mod sanitizer_probe {
         ("color", "red"),
         ("colspan", "2"),
         ("face", "x"),
+        ("for", "f"),
         ("frameborder", "0"),
         ("height", "1"),
         ("href", "/x"),
@@ -1471,6 +2201,7 @@ pub(crate) mod sanitizer_probe {
         ("id", "fn-1"),
         ("lang", "en"),
         ("loading", "lazy"),
+        ("method", "post"),
         ("name", "n"),
         ("nowrap", ""),
         ("onclick", "x()"),
@@ -1543,6 +2274,7 @@ pub(crate) mod sanitizer_probe {
                         || name == "rel"
                         || name == "id"
                         || name == "type"
+                        || name == "method"
                     {
                         format!("{name}={value}")
                     } else {
@@ -1559,6 +2291,7 @@ pub(crate) mod sanitizer_probe {
 }
 
 #[cfg(test)]
+// Tests are allowed to use unwrap/expect freely.
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod policy_tests {
     use super::sanitizer_probe::fingerprint;
@@ -1579,7 +2312,7 @@ mod policy_tests {
     /// caller's allowlist: every tag and attribute each kept, it keeps.
     #[test]
     fn every_caller_keeps_what_it_kept() {
-        let callers: [(&str, String); 8] = [
+        let callers: [(&str, String); 9] = [
             (
                 "filtered_html",
                 fingerprint(|s| FilteredHtmlFilter.process(s)),
@@ -1606,6 +2339,10 @@ mod policy_tests {
             ),
             ("strip_html", fingerprint(strip_html)),
             ("ai_chat", fingerprint(strip_html)),
+            (
+                "display",
+                fingerprint(|s| FilterPipeline::sanitize(Policy::Display, s)),
+            ),
         ];
         for (caller, now) in callers {
             assert_eq!(now, recorded(caller), "{caller} keeps something different");
@@ -1624,6 +2361,7 @@ mod policy_tests {
             Policy::TrustedHtml,
             Policy::PageBuilder,
             Policy::Markdown,
+            Policy::Display,
         ] {
             let out = FilterPipeline::sanitize(policy, input);
             assert!(!out.contains("script"), "{policy:?}: {out}");
@@ -1632,5 +2370,135 @@ mod policy_tests {
             assert!(out.contains('a') && out.contains('b'), "{policy:?}: {out}");
         }
         assert_eq!(strip_html(input), "ab");
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod attribute_value_tests {
+    use super::super::text_format;
+    use super::*;
+
+    /// Both ways `filtered_html` renders: the code policy and the seeded row.
+    fn filtered_html(input: &str) -> [String; 2] {
+        let seeded = text_format::built_in()
+            .into_iter()
+            .find(|f| f.format == "filtered_html")
+            .unwrap();
+        [
+            FilterPipeline::sanitize(Policy::FilteredHtml, input),
+            ConfiguredHtmlFilter::new(&seeded.allowed_tags, &seeded.allowed_attributes)
+                .process(input),
+        ]
+    }
+
+    #[test]
+    fn filtered_html_keeps_exactly_the_declared_classes() {
+        let cases = [
+            (
+                r#"<pre><code class="hljs language-rust"><span class="hljs-keyword">fn</span></code></pre>"#,
+                r#"<pre><code class="hljs language-rust"><span class="hljs-keyword">fn</span></code></pre>"#,
+            ),
+            (
+                r#"<code class="language-rust evil">x</code>"#,
+                r#"<code class="language-rust">x</code>"#,
+            ),
+            (r#"<span class="evil">x</span>"#, "<span>x</span>"),
+            (r#"<code class="language-">x</code>"#, "<code>x</code>"),
+            (r#"<div class="overlay">x</div>"#, "<div>x</div>"),
+            (r#"<p class="lead">x</p>"#, "<p>x</p>"),
+            (
+                r#"<pre class="language-c evil">x</pre>"#,
+                r#"<pre class="language-c">x</pre>"#,
+            ),
+            (
+                r#"<span style="color:red" onclick="x()">x</span><script>y</script>"#,
+                "<span>x</span>",
+            ),
+            ("<div>a</div><span>b</span>", "<div>a</div><span>b</span>"),
+        ];
+        for (input, expected) in cases {
+            for got in filtered_html(input) {
+                assert_eq!(got, expected, "{input}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_declared_value_list_applies_to_a_non_class_attribute_as_a_whole() {
+        let tags = vec!["a".to_string()];
+        let attrs = text_format::parse_attributes(r#"a: href target="_blank""#).unwrap();
+        let filter = ConfiguredHtmlFilter::new(&tags, &attrs);
+        let blank = filter.process(r#"<a href="https://e.com" target="_blank">x</a>"#);
+        assert!(blank.contains(r#"target="_blank""#), "{blank}");
+        let top = filter.process(r#"<a href="https://e.com" target="_top">x</a>"#);
+        assert!(!top.contains("target"), "{top}");
+    }
+
+    #[test]
+    fn a_wildcard_needs_a_character_after_the_prefix() {
+        let tags = vec!["code".to_string()];
+        let attrs = text_format::parse_attributes(r#"code: class="language-*""#).unwrap();
+        let filter = ConfiguredHtmlFilter::new(&tags, &attrs);
+        assert_eq!(
+            filter.process(r#"<code class="language-r language- language">x</code>"#),
+            r#"<code class="language-r">x</code>"#
+        );
+    }
+
+    #[test]
+    fn a_bare_class_keeps_any_class_as_before() {
+        let tags = vec!["p".to_string(), "span".to_string(), "code".to_string()];
+        let attrs = text_format::parse_attributes("p: class\nspan: class\ncode: class").unwrap();
+        assert_eq!(
+            ConfiguredHtmlFilter::new(&tags, &attrs).process(
+                r#"<p class="lead x-1">a</p><span class="anything">b</span><code class="hljs evil">c</code>"#
+            ),
+            r#"<p class="lead x-1">a</p><span class="anything">b</span><code class="hljs evil">c</code>"#
+        );
+    }
+
+    #[test]
+    fn a_declaration_that_does_not_parse_is_dropped_not_panicked_on() {
+        let tags = vec!["code".to_string()];
+        let attrs = std::collections::BTreeMap::from([(
+            "code".to_string(),
+            vec![r#"class="""#.to_string(), r#"class="a"#.to_string()],
+        )]);
+        assert_eq!(
+            ConfiguredHtmlFilter::new(&tags, &attrs).process(r#"<code class="a">x</code>"#),
+            "<code>x</code>"
+        );
+    }
+
+    #[test]
+    fn stored_declarations_for_style_and_event_handlers_are_never_kept() {
+        let tags = vec!["span".to_string()];
+        let attrs = std::collections::BTreeMap::from([(
+            "span".to_string(),
+            vec![
+                r#"onclick="x()""#.to_string(),
+                r#"style="color:red""#.to_string(),
+                "onmouseover".to_string(),
+            ],
+        )]);
+        assert_eq!(
+            ConfiguredHtmlFilter::new(&tags, &attrs)
+                .process(r#"<span onclick="x()" style="color:red" onmouseover="y">x</span>"#),
+            "<span>x</span>"
+        );
+    }
+
+    #[test]
+    fn conflicting_stored_declarations_of_one_attribute_are_dropped() {
+        let tags = vec!["code".to_string()];
+        let attrs = std::collections::BTreeMap::from([(
+            "code".to_string(),
+            vec!["class".to_string(), r#"class="a""#.to_string()],
+        )]);
+        assert_eq!(
+            ConfiguredHtmlFilter::new(&tags, &attrs).process(r#"<code class="a">x</code>"#),
+            "<code>x</code>"
+        );
     }
 }

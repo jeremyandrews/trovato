@@ -9,6 +9,10 @@ use serde_json::Value;
 /// another" for it; its value is the AJAX trigger, `add_{field}`.
 pub const ADD_ANOTHER: &str = "data-add-another";
 
+/// The attribute a repeating container sets when its values hold several
+/// controls each: how many values it shows.
+pub const SLOT_COUNT: &str = "data-slot-count";
+
 /// A complete form definition.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Form {
@@ -120,7 +124,8 @@ impl Form {
     }
 
     /// Set one HTML attribute of the `<form>` tag. A `class` is added to the
-    /// form's own `form` class.
+    /// form's own `form` class. An `id` replaces `form_id` as the tag's HTML
+    /// id only; the form is still built, altered and validated as `form_id`.
     pub fn attribute(mut self, name: &str, value: impl Into<Value>) -> Self {
         let attributes = self
             .attributes
@@ -388,12 +393,14 @@ impl FormElement {
         })
     }
 
-    /// Set one HTML attribute.
     /// The value of attribute `name`, if set.
     pub fn attr(&self, name: &str) -> Option<&Value> {
         self.attributes.as_ref().and_then(|a| a.get(name))
     }
 
+    /// Set one HTML attribute. On an `input` or `submit` element an `id`
+    /// replaces the element's name as its HTML id (an input's label `for`
+    /// follows it); the name it submits under is unchanged.
     pub fn attribute(mut self, name: &str, value: impl Into<Value>) -> Self {
         let attributes = self
             .attributes

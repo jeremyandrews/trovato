@@ -8,22 +8,26 @@
 //! Choosing a record's id and its dates is a migration power. It lives here
 //! and nowhere else: the statements that write a caller's id and dates are
 //! private to this module's children, no input struct elsewhere gained an id
-//! or a date, and the only way in is the `trovato import` command. No route,
-//! API or plugin host function calls [`import`].
+//! or a date, and the only way in is the `trovato import` command, run in its
+//! own process or handed to the running server as an import job ([`job`]),
+//! which only the command queues: `import_job` is a table no plugin may name.
+//! No route, API or plugin host function calls [`import`].
 
 mod alias;
 mod comment;
 mod file;
 mod item;
+pub mod job;
 mod record;
 mod tile;
 mod user;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::io::BufRead;
 
 use anyhow::{Context, Result};
 use sqlx::{Postgres, Transaction};
+use tracing::warn;
 use uuid::Uuid;
 
 use crate::cache::generation::CacheKind;
@@ -33,8 +37,9 @@ use crate::tap::UserContext;
 pub use record::RECORD_TYPES;
 use record::Record;
 
-/// How many records of one type an import created, updated and left alone.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+/// How many records of one type an import created, updated, left alone and
+/// deleted.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Counts {
     /// Absent before, written now.
     pub created: usize,
@@ -42,12 +47,15 @@ pub struct Counts {
     pub updated: usize,
     /// Stored and identical: nothing written.
     pub unchanged: usize,
+    /// Stored, and removed by a `delete` record. An id a `delete` named that
+    /// was not stored counts as `unchanged`, not here.
+    pub deleted: usize,
 }
 
 impl Counts {
     /// Records this import wrote.
     pub fn changes(&self) -> usize {
-        self.created + self.updated
+        self.created + self.updated + self.deleted
     }
 }
 
@@ -62,7 +70,53 @@ pub struct ImportReport {
     pub counts: BTreeMap<&'static str, Counts>,
     /// What telling the running servers came to, when anything changed.
     pub cache_note: Option<String>,
+    /// A `file` delete whose bytes could not be confirmed removed after the
+    /// commit (storage returned an error, or the check for a path reclaimed
+    /// since could not be answered): the uri, and why. Not a failure of the
+    /// import, which has already committed by the time this is known, but
+    /// still something the operator must see and act on, since nothing here
+    /// retries it.
+    pub file_cleanup_warnings: Vec<String>,
+    /// Records refused because a file was over the upload limit that applies
+    /// to its owner and type. Each is refused on its own: the rest of the file
+    /// is still imported.
+    pub refused: Vec<ImportRefusal>,
+    /// What the operator should know of a record that was imported: a file
+    /// over its limit that `skip_upload_limits` let through.
+    pub warnings: Vec<String>,
 }
+
+/// One record an import refused and went on without: the file's line and why.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ImportRefusal {
+    /// The file's line number, from 1.
+    pub line: usize,
+    /// Why the record was refused.
+    pub message: String,
+}
+
+/// What `trovato import` may be told beyond the file.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ImportOptions {
+    /// Register files over the upload limit that applies to their owner and
+    /// type (`--skip-upload-limits`), with a warning in the report each. The
+    /// files are already in the store; the limit only guards what is written
+    /// to it.
+    pub skip_upload_limits: bool,
+}
+
+/// A `file` record refused for its size: the one error an import goes on
+/// after, because nothing was written for the record.
+#[derive(Debug)]
+pub(crate) struct UploadLimitRefused(pub(crate) String);
+
+impl std::fmt::Display for UploadLimitRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for UploadLimitRefused {}
 
 impl ImportReport {
     /// Records written, of every type.
@@ -83,8 +137,8 @@ impl ImportReport {
             .filter_map(|t| self.counts.get(t).map(|c| (t, c)))
             .map(|(t, c)| {
                 format!(
-                    "  {t}: {} created, {} updated, {} unchanged",
-                    c.created, c.updated, c.unchanged
+                    "  {t}: {} created, {} updated, {} unchanged, {} deleted",
+                    c.created, c.updated, c.unchanged, c.deleted
                 )
             })
             .collect()
@@ -116,6 +170,12 @@ impl std::error::Error for ImportFailed {}
 pub(crate) struct Run<'a> {
     pub(crate) state: &'a AppState,
     pub(crate) tx: Transaction<'static, Postgres>,
+    /// The site every row this run reads by id or writes belongs to: the
+    /// tenant scope's (`tenant_scope::write_tenant`), the default tenant
+    /// outside one. A record naming an id another site holds fails
+    /// ([`refuse_other_site`]), so a job for one blog never reads or writes
+    /// another's rows.
+    pub(crate) tenant: Uuid,
     /// The site's default language, for a record that names none.
     pub(crate) default_language: String,
     /// Every text format: the importer writes as an administrator would.
@@ -128,6 +188,28 @@ pub(crate) struct Run<'a> {
     /// `(user, role)` grants this run made, recorded as `user.roles_changed`
     /// in the same transaction, as `trovato user role-add` records one.
     pub(crate) role_grants: Vec<(Uuid, Uuid)>,
+    /// `(kind, id)` an earlier line in this run created, updated or left
+    /// unchanged. A later `delete` naming one of these fails: a delete and a
+    /// create of the same id in one file are refused, in either order.
+    touched: HashSet<(&'static str, Uuid)>,
+    /// `(kind, id)` a `delete` on an earlier line in this run removed or
+    /// found already gone. A later create or change naming one of these
+    /// fails, for the same reason.
+    deleted: HashSet<(&'static str, Uuid)>,
+    /// Storage URIs a `delete` record unregistered the `file_managed` row
+    /// for, removed from storage once the transaction has committed (never
+    /// before: storage deletion cannot be rolled back, and a `file_managed`
+    /// row restored by a rollback must still have its bytes behind it).
+    pub(crate) file_bytes_to_remove: Vec<String>,
+    /// Accounts a `delete` record removed, whose sessions are ended once the
+    /// transaction has committed: Redis cannot join the transaction, and a
+    /// rolled back import (a later line failing, or `--dry-run`) must not end
+    /// a session for an account it did not, after all, delete.
+    pub(crate) users_to_revoke_sessions: Vec<Uuid>,
+    /// `--skip-upload-limits`: a file over its limit is registered anyway.
+    pub(crate) skip_upload_limits: bool,
+    /// Warnings the records raised, for the report.
+    pub(crate) warnings: Vec<String>,
 }
 
 /// What became of one record.
@@ -136,6 +218,8 @@ pub(crate) enum Outcome {
     Created,
     Updated,
     Unchanged,
+    /// Stored, and removed.
+    Deleted,
 }
 
 /// Import the records read from `input` (named `source` in messages).
@@ -147,6 +231,49 @@ pub(crate) enum Outcome {
 /// anything, every cache kind is bumped once, so running servers serve the
 /// imported content on their next request.
 pub async fn import(state: &AppState, input: impl BufRead, dry_run: bool) -> Result<ImportReport> {
+    import_with(state, input, dry_run, ImportOptions::default()).await
+}
+
+/// [`import`] with `options`.
+pub async fn import_with(
+    state: &AppState,
+    input: impl BufRead,
+    dry_run: bool,
+    options: ImportOptions,
+) -> Result<ImportReport> {
+    import_from(state, Input::Read(input.lines()), dry_run, options, None).await
+}
+
+/// The lines an import reads: a file or stdin read in this process, or a
+/// job's upload streamed from the site's file storage, one line at a time
+/// either way.
+pub(crate) enum Input<R> {
+    /// Read here, as `trovato import` in process reads its file.
+    Read(std::io::Lines<R>),
+    /// Streamed from storage, as a server reads a job's upload.
+    Stored(tokio::io::Lines<job::StoredReader>),
+}
+
+impl<R: BufRead> Input<R> {
+    async fn next_line(&mut self) -> Option<std::io::Result<String>> {
+        match self {
+            Self::Read(lines) => lines.next(),
+            Self::Stored(lines) => lines.next_line().await.transpose(),
+        }
+    }
+}
+
+/// [`import`], from either kind of [`Input`], and inside a server's job when
+/// `job` is given: its progress is counted there, and the job is marked
+/// succeeded in the import's own transaction, so the two commit together
+/// (`job::JobRun::confirm_in`).
+pub(crate) async fn import_from<R: BufRead>(
+    state: &AppState,
+    mut input: Input<R>,
+    dry_run: bool,
+    options: ImportOptions,
+    job: Option<&job::JobRun>,
+) -> Result<ImportReport> {
     let default_language = crate::models::Language::get_default(state.db())
         .await?
         .map(|l| l.id)
@@ -161,16 +288,24 @@ pub async fn import(state: &AppState, input: impl BufRead, dry_run: bool) -> Res
             .context("failed to start the import")?,
         default_language,
         formats: crate::content::submission::permitted_text_formats(&operator),
+        tenant: crate::tenant_scope::write_tenant(),
         security_events: Vec::new(),
         role_grants: Vec::new(),
+        touched: HashSet::new(),
+        deleted: HashSet::new(),
+        file_bytes_to_remove: Vec::new(),
+        users_to_revoke_sessions: Vec::new(),
+        skip_upload_limits: options.skip_upload_limits,
+        warnings: Vec::new(),
     };
     let mut report = ImportReport {
         dry_run,
         ..ImportReport::default()
     };
 
-    for (index, line) in input.lines().enumerate() {
-        let number = index + 1;
+    let mut number = 0;
+    while let Some(line) = input.next_line().await {
+        number += 1;
         let fail = |message: String| ImportFailed {
             line: number,
             message,
@@ -181,19 +316,60 @@ pub async fn import(state: &AppState, input: impl BufRead, dry_run: bool) -> Res
             continue;
         }
         let record: Record = serde_json::from_str(text).map_err(|e| fail(e.to_string()))?;
-        let record_type = record.type_name();
-        let outcome = apply(&mut run, record)
-            .await
-            .map_err(|e| fail(format!("{e:#}")))?;
+        let bucket = record.bucket().map_err(|e| fail(e.to_string()))?;
+        let key = (bucket, record.id());
+        let mut newly_touched = false;
+        if let Record::Delete(_) = &record {
+            if run.touched.contains(&key) {
+                return Err(fail(format!(
+                    "{bucket} {} was created or changed earlier in this import, and cannot \
+                     also be deleted",
+                    key.1
+                ))
+                .into());
+            }
+            run.deleted.insert(key);
+        } else {
+            if run.deleted.contains(&key) {
+                return Err(fail(format!(
+                    "{bucket} {} was deleted earlier in this import, and cannot also be \
+                     created or changed",
+                    key.1
+                ))
+                .into());
+            }
+            newly_touched = run.touched.insert(key);
+        }
+        let outcome = match apply(&mut run, record).await {
+            Ok(outcome) => outcome,
+            // A file over its limit wrote nothing: refuse it, keep going.
+            Err(e) if e.downcast_ref::<UploadLimitRefused>().is_some() => {
+                // Nothing was written, so a later delete of it is still allowed.
+                if newly_touched {
+                    run.touched.remove(&key);
+                }
+                report.refused.push(ImportRefusal {
+                    line: number,
+                    message: format!("{e:#}"),
+                });
+                continue;
+            }
+            Err(e) => return Err(fail(format!("{e:#}")).into()),
+        };
         report.records += 1;
-        let counts = report.counts.entry(record_type).or_default();
+        if let Some(job) = job {
+            job.progress(number);
+        }
+        let counts = report.counts.entry(bucket).or_default();
         match outcome {
             Outcome::Created => counts.created += 1,
             Outcome::Updated => counts.updated += 1,
             Outcome::Unchanged => counts.unchanged += 1,
+            Outcome::Deleted => counts.deleted += 1,
         }
     }
 
+    report.warnings = std::mem::take(&mut run.warnings);
     if dry_run || report.changes() == 0 {
         run.tx
             .rollback()
@@ -221,10 +397,75 @@ pub async fn import(state: &AppState, input: impl BufRead, dry_run: bool) -> Res
         .context("failed to record an imported role grant")?;
         grants.push((user_id, role_id, name));
     }
+    // A server's job is marked succeeded in this same transaction: if it is
+    // no longer this server's to finish (seen as orphaned, and failed, while
+    // this run was stalled), nothing commits.
+    if let Some(job) = job {
+        job.confirm_in(&mut run.tx, &report).await?;
+    }
     run.tx
         .commit()
         .await
         .context("failed to commit the import")?;
+
+    // The `file_managed` rows are gone now, committed; remove the bytes
+    // behind them, unless some other row has since claimed the same storage
+    // path (a later `file` record in this same file, registering new bytes
+    // at a path a `delete` just freed). Neither a failed check nor a failed
+    // storage delete is turned into a failure of the import: the row is
+    // already gone, and there is nothing left to roll back to. But a check
+    // that could not be answered skips the delete rather than risking it:
+    // unknown is treated as claimed, the direction that cannot expose bytes.
+    for uri in std::mem::take(&mut run.file_bytes_to_remove) {
+        let claimed: Result<Option<i32>, _> =
+            sqlx::query_scalar("SELECT 1 FROM file_managed WHERE uri = $1")
+                .bind(&uri)
+                .fetch_optional(state.db())
+                .await;
+        match claimed {
+            Ok(Some(_)) => continue,
+            Ok(None) => {
+                if let Err(e) = state.files().storage().delete(&uri).await {
+                    warn!(
+                        uri = %uri, error = %format!("{e:#}"),
+                        "import: failed to delete a file's bytes after its delete record committed"
+                    );
+                    report.file_cleanup_warnings.push(format!(
+                        "{uri}: its bytes could not be deleted after the delete record \
+                         committed ({e:#})"
+                    ));
+                }
+            }
+            Err(e) => {
+                warn!(
+                    uri = %uri, error = %format!("{e:#}"),
+                    "import: could not check whether another file claimed this path; its bytes \
+                     were left in place rather than risk deleting a path now in use"
+                );
+                report.file_cleanup_warnings.push(format!(
+                    "{uri}: could not check whether another file had claimed this path; its \
+                     bytes were left in place rather than risk deleting a path now in use ({e:#})"
+                ));
+            }
+        }
+    }
+
+    // Ending a deleted account's sessions is not transactional either
+    // (Redis), so it waits for the same reason the file bytes above do: a
+    // commit that already happened is the only thing that makes an account's
+    // deletion real.
+    for user_id in std::mem::take(&mut run.users_to_revoke_sessions) {
+        if let Err(e) = state
+            .session_registry()
+            .revoke_all_except(user_id, None)
+            .await
+        {
+            warn!(
+                user_id = %user_id, error = %format!("{e:#}"),
+                "import: failed to end a deleted account's sessions"
+            );
+        }
+    }
 
     for (user_id, role_id, name) in grants {
         crate::services::role::record_membership(
@@ -244,7 +485,8 @@ pub async fn import(state: &AppState, input: impl BufRead, dry_run: bool) -> Res
             (
                 *t,
                 serde_json::json!({
-                    "created": c.created, "updated": c.updated, "unchanged": c.unchanged
+                    "created": c.created, "updated": c.updated, "unchanged": c.unchanged,
+                    "deleted": c.deleted
                 }),
             )
         })
@@ -259,6 +501,10 @@ pub async fn import(state: &AppState, input: impl BufRead, dry_run: bool) -> Res
             serde_json::json!({ "counts": summary }),
         )
         .await;
+
+    // A page an edge cache holds may show an item as it was (its type
+    // included); the import does not say which, so drop them all.
+    crate::edge_cache::purge_everything();
 
     // The write has happened either way: a Redis that cannot be reached is
     // reported, not turned into a failure.
@@ -288,6 +534,15 @@ async fn apply(run: &mut Run<'_>, record: Record) -> Result<Outcome> {
         Record::User(r) => user::import_user(run, r).await,
         Record::Tile(r) => tile::import_tile(run, r).await,
         Record::File(r) => file::import_file(run, r).await,
+        Record::Delete(r) => match record::delete_kind(&r.kind)? {
+            "item" => item::delete_item(run, r.id).await,
+            "comment" => comment::delete_comment(run, r.id).await,
+            "alias" => alias::delete_alias(run, r.id).await,
+            "tile" => tile::delete_tile(run, r.id).await,
+            "file" => file::delete_file(run, r.id).await,
+            "user" => user::delete_user(run, r.id).await,
+            other => unreachable!("record::delete_kind only returns a known kind: {other}"),
+        },
     }
 }
 
@@ -324,6 +579,44 @@ pub(crate) async fn require_user(run: &mut Run<'_>, id: Uuid, what: &str) -> Res
         .context("failed to look up a user")?;
     if found.is_none() {
         anyhow::bail!("{what} {id} is not a user (stored, or on an earlier line)");
+    }
+    Ok(())
+}
+
+/// A per site table whose rows a record names by id.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum SiteTable {
+    Item,
+    Revision,
+    Comment,
+    Tile,
+    File,
+    Alias,
+}
+
+/// Refuse `id` when another site holds it in `table`: a record names only
+/// its own site's rows. Called where the run's own, tenant filtered lookup
+/// found nothing, so an id stored nowhere passes, and the insert that follows
+/// is the run's to make.
+pub(crate) async fn refuse_other_site(run: &mut Run<'_>, table: SiteTable, id: Uuid) -> Result<()> {
+    let (sql, what) = match table {
+        SiteTable::Item => ("SELECT tenant_id FROM item WHERE id = $1", "item"),
+        SiteTable::Revision => (
+            "SELECT tenant_id FROM item_revision WHERE id = $1",
+            "revision",
+        ),
+        SiteTable::Comment => ("SELECT tenant_id FROM comment WHERE id = $1", "comment"),
+        SiteTable::Tile => ("SELECT tenant_id FROM tile WHERE id = $1", "tile"),
+        SiteTable::File => ("SELECT tenant_id FROM file_managed WHERE id = $1", "file"),
+        SiteTable::Alias => ("SELECT tenant_id FROM url_alias WHERE id = $1", "alias"),
+    };
+    let holder: Option<Uuid> = sqlx::query_scalar(sql)
+        .bind(id)
+        .fetch_optional(&mut *run.tx)
+        .await
+        .with_context(|| format!("failed to look up the {what}"))?;
+    if holder.is_some_and(|holder| holder != run.tenant) {
+        anyhow::bail!("{what} {id} belongs to another site, and an import writes only its own");
     }
     Ok(())
 }

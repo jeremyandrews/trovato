@@ -4,7 +4,7 @@ Trovato has one version number (see [Versioning.md](Versioning.md)). This page
 explains how that one number reaches everything that repeats it.
 
 <!-- version:begin -->
-Current version: **0.106.0**, plugin API **(0, 106)**.
+Current version: **0.107.0**, plugin API **(0, 107)**.
 <!-- version:end -->
 
 That line is generated. So is nearly everything below it: the only thing a
@@ -62,9 +62,9 @@ supposed to follow.
 
 ### The publish workflow
 
-`.github/workflows/docker-publish.yml` reads the major and minor out of
-`Cargo.toml` in its first step and exports `BASE_VERSION`, which the nightly tag
-arithmetic then uses. The workflow carries no copy of the version.
+`.github/workflows/docker-publish.yml` computes its image version with
+`scripts/image-version.sh`, which reads the major and minor out of `Cargo.toml`
+for the nightly tag arithmetic. Neither carries a copy of the version.
 
 ### `scripts/sync-version.sh`
 
@@ -80,6 +80,7 @@ Run after a bump; takes no arguments, because there is nothing to tell it that
 | `docs/RELEASING.md` | the worked `git tag` example |
 | `SECURITY.md` | the supported-versions table |
 | `.github/ISSUE_TEMPLATE/config.yml` | the line naming the current release |
+| `AGENTS.md` | the kernel version and plugin API lines of the generated facts block |
 
 In the Markdown files the generated text sits between a `version:begin` and a
 `version:end` HTML comment, and only what is between the markers is rewritten.
@@ -87,6 +88,10 @@ Prose outside them is written to be durable: where a sentence used to name the
 current release in passing, it now describes the rule instead, and a comment
 that records what was true when it was written needs no bump and is not on this
 list.
+
+`AGENTS.md` is the exception to the markers: its two lines sit in the agent
+facts block, between `BEGIN GENERATED: agent facts` and `END GENERATED: agent
+facts`, and only those lines inside that block are rewritten.
 
 The plugin manifests are the reason the script exists. The loader reads them at
 run time, so they hold literal strings rather than anything derived, and there

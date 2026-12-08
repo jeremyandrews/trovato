@@ -13,7 +13,10 @@ use uuid::Uuid;
 
 use crate::content::FilterPipeline;
 use crate::error::AppError;
-use crate::models::comment::{SUBJECT_MAX_CHARS, normalize_subject, subject_too_long};
+use crate::models::comment::{
+    NoSubjectOrBody, SUBJECT_MAX_CHARS, normalize_subject, require_subject_or_body,
+    subject_too_long,
+};
 use crate::models::{Comment, CommentStatus, CreateComment, UpdateComment};
 use crate::pagination::{Page, PageParams};
 use crate::routes::helpers::{require_csrf_header, require_login_json, user_context_for};
@@ -25,7 +28,23 @@ const NEW_COMMENT_FORMAT: &str = "filtered_html";
 
 /// Render a comment body to HTML with safe format whitelisting.
 fn render_comment_body(comment: &Comment) -> String {
-    FilterPipeline::for_format(&comment.body_format).process(&comment.body)
+    render_body(&comment.body_format, &comment.body)
+}
+
+/// `body` through `format`, or nothing at all for a blank body: a comment
+/// with only a subject renders no empty paragraph, and the templates leave
+/// out the body's wrapper when this is empty.
+fn render_body(format: &str, body: &str) -> String {
+    if body.trim().is_empty() {
+        String::new()
+    } else {
+        FilterPipeline::for_format(format).process(body)
+    }
+}
+
+/// The 400 a comment with neither a subject nor a body earns on the JSON API.
+fn no_subject_or_body(_: NoSubjectOrBody) -> AppError {
+    AppError::with_status(StatusCode::BAD_REQUEST, NoSubjectOrBody::MESSAGE)
 }
 
 /// Normalize and length-check a submitted subject, or the 400 it earns.
@@ -82,6 +101,9 @@ pub struct AuthorInfo {
 
 #[derive(Debug, Deserialize)]
 pub struct CreateCommentRequest {
+    /// Left out, it is the empty string: a comment with a subject needs no
+    /// body ([`require_subject_or_body`]).
+    #[serde(default)]
     pub body: String,
     pub parent_id: Option<Uuid>,
     #[serde(default)]
@@ -115,7 +137,9 @@ pub struct UpdateCommentRequest {
 /// - `application/x-www-form-urlencoded` → the form `comment_form`, checked
 ///   through the forms pipeline (the `_token` hidden input, its saved state,
 ///   `tap_form_validate`), and the response is a redirect rather than JSON,
-///   because the caller is a browser following a form submission.
+///   because the caller is a browser following a form submission. A site form
+///   written before B83 posts its token in `_csrf` instead, which is accepted
+///   until 0.107.0 (`LEGACY_CSRF_FIELD`).
 #[derive(Debug, Default)]
 pub struct CommentSubmission {
     /// Comment text.
@@ -222,8 +246,9 @@ fn build_comment_form(
                 .default_value(values.subject)
                 .weight(0),
         );
+    // Not required: a subject alone is a comment too
+    // ([`require_subject_or_body`], checked on submit).
     let body = FormElement::textarea(if inline { 4 } else { 8 })
-        .required()
         .default_value(values.body)
         .weight(1);
     // Preview posts the form like the other button; `create_comment` sees
@@ -316,6 +341,15 @@ async fn list_item_comments(
         return Err(not_found());
     }
 
+    // Hidden (the item's own override, or its type's, B239) shows no
+    // comments at all, as the item page's own thread does: an empty page
+    // rather than the full list this route served before this check existed.
+    if settings_for_item(&state, &item).await.mode
+        == crate::content::comment_settings::CommentMode::Hidden
+    {
+        return Ok(Json(Page::slice(Vec::new(), paging.window(50, 100))));
+    }
+
     let include_author = query
         .include
         .as_ref()
@@ -344,7 +378,7 @@ async fn list_item_comments(
             } else if let Ok(Some(user)) = state.users().find_by_id(comment.author_id).await {
                 let info = AuthorInfo {
                     id: user.id,
-                    name: user.name.clone(),
+                    name: user.shown_name().to_string(),
                 };
                 author_cache.insert(comment.author_id, info.clone());
                 Some(info)
@@ -401,16 +435,57 @@ async fn create_comment(
     let checked = match &posted {
         Some(posted) => {
             let viewer = crate::routes::item::get_user_context(&session, &state).await;
-            match super::admin_form::check_as(
-                &state,
-                &session,
-                &viewer,
-                posted,
-                "comment_form",
-                Vec::new(),
-            )
-            .await
-            {
+            // The comment needs a subject or a body; said on the form, beside
+            // whatever else the pipeline finds. A subject over its limit is
+            // reported by `create_comment_inner`, as before.
+            let rule = match validate_subject(submission.subject.as_deref()) {
+                Ok(subject)
+                    if require_subject_or_body(subject.as_deref(), &submission.body).is_err() =>
+                {
+                    vec![crate::form::ValidationError::field(
+                        "body",
+                        NoSubjectOrBody::MESSAGE,
+                    )]
+                }
+                _ => Vec::new(),
+            };
+            let checked = match legacy_csrf_token(posted) {
+                // A pre-B83 form: no build id, so no saved state to recall.
+                Some(token) if posted.get(FORM_BUILD_ID_FIELD).is_none() => {
+                    check_legacy_form(&state, &session, &viewer, posted, token, rule).await
+                }
+                // `_csrf` beside a build id: the pipeline's own check, the
+                // token renamed, so the saved state (its form id, its owner,
+                // the fields a plugin added) is recalled as for `_token`.
+                Some(token) => {
+                    let mut aliased = posted.clone();
+                    aliased.0.push((
+                        super::helpers::CSRF_FORM_FIELD.to_string(),
+                        token.to_string(),
+                    ));
+                    super::admin_form::check_as(
+                        &state,
+                        &session,
+                        &viewer,
+                        &aliased,
+                        "comment_form",
+                        rule,
+                    )
+                    .await
+                }
+                None => {
+                    super::admin_form::check_as(
+                        &state,
+                        &session,
+                        &viewer,
+                        posted,
+                        "comment_form",
+                        rule,
+                    )
+                    .await
+                }
+            };
+            match checked {
                 // Preview: the comment as it would be posted, above the form
                 // still holding it. Nothing is written.
                 Ok(_) if posted.get(PREVIEW_BUTTON).is_some() => {
@@ -507,6 +582,83 @@ async fn create_comment(
     .into_response()
 }
 
+/// The field a site's own comment form posted its CSRF token in before the
+/// comment form moved onto the form pipeline (B83), which posts `_token`.
+///
+/// Deprecated in 0.106.0 and removed in 0.107.0: an alias of `_token` for the
+/// comment submit route only, so a site theme's `elements/comments.html`
+/// written to the old contract keeps posting for one release. It carries the
+/// same token (`csrf_token` in the thread context is the comment form's own
+/// `_token`), and is checked by the same function.
+const LEGACY_CSRF_FIELD: &str = "_csrf";
+
+/// The field the pipeline names a form's saved state with.
+const FORM_BUILD_ID_FIELD: &str = "_form_build_id";
+
+/// The token a pre-B83 site form posted in `_csrf`, when the submission has no
+/// `_token`. A submission carrying `_token` is the pipeline's, whatever else
+/// it holds, so the alias can never stand in for a `_token` that failed.
+fn legacy_csrf_token(posted: &crate::content::submission::PostedForm) -> Option<&str> {
+    if posted.get(super::helpers::CSRF_FORM_FIELD).is_some() {
+        return None;
+    }
+    posted.get(LEGACY_CSRF_FIELD)
+}
+
+/// Check a pre-B83 site form's submission, whose token is in `_csrf` and
+/// which posts no `_form_build_id` (one that does goes through the pipeline's
+/// own check, the token renamed).
+///
+/// Deprecated with [`LEGACY_CSRF_FIELD`], removed in 0.107.0. The token is
+/// checked by `form::csrf::verify_csrf_token`, the function
+/// `FormService::process` checks `_token` with: single use, bound to the
+/// session, an hour long, and an empty or wrong value refused. Such a form has
+/// no `_form_build_id`, so there is no saved state to recall; the state is
+/// the stock comment form's, built here for `viewer`, so `tap_form_validate`
+/// and `tap_form_submit` still hear of the comment under `comment_form` with
+/// the fields the stock form has.
+async fn check_legacy_form(
+    state: &AppState,
+    session: &Session,
+    viewer: &crate::tap::UserContext,
+    posted: &crate::content::submission::PostedForm,
+    token: &str,
+    mut errors: Vec<crate::form::ValidationError>,
+) -> Result<
+    crate::form::FormState,
+    Result<Vec<crate::form::ValidationError>, axum::response::Response>,
+> {
+    use axum::response::IntoResponse;
+
+    if !crate::form::csrf::verify_csrf_token(session, token)
+        .await
+        .unwrap_or(false)
+    {
+        return Err(Err(
+            AppError::forbidden("Invalid or missing CSRF token").into_response()
+        ));
+    }
+    let form = build_comment_form(Uuid::nil(), None, CommentFormValues::default(), true, "");
+    let mut form_state = crate::form::FormState::new(form.form_id.clone(), "");
+    form_state.user_id = Some(viewer.id);
+    form_state.rendered_fields = form.rendered_inputs();
+    errors.extend(
+        state
+            .forms()
+            .validate_values(
+                &form_state,
+                crate::form::posted_values(posted, &form_state.rendered_fields),
+                &super::item_form::tap_state(state, viewer),
+            )
+            .await,
+    );
+    if errors.is_empty() {
+        Ok(form_state)
+    } else {
+        Err(Ok(errors))
+    }
+}
+
 /// The reply page showing `submission` as it would look once posted: the
 /// subject and body through the text format a posted comment is stored in, in
 /// the comment pages' own markup, above the form still holding what was
@@ -529,7 +681,7 @@ async fn preview_page(
                 "author_name": viewer.name(),
                 "created": chrono::Utc::now().timestamp(),
                 "subject": subject,
-                "body_html": FilterPipeline::for_format(NEW_COMMENT_FORMAT).process(&submission.body),
+                "body_html": render_body(NEW_COMMENT_FORMAT, &submission.body),
             })),
             Vec::new(),
         ),
@@ -553,15 +705,10 @@ async fn preview_page(
     .await
 }
 
-/// The item's own address, alias included when it has one, for the post-submit
-/// redirect.
+/// The item's own address, for the post-submit redirect and the comment
+/// page's own links back to the item ([`super::helpers::item_path`]).
 async fn item_path_for(state: &AppState, item_id: Uuid) -> String {
-    let source = format!("/item/{item_id}");
-    crate::models::UrlAlias::get_canonical_alias(state.db(), &source)
-        .await
-        .ok()
-        .flatten()
-        .unwrap_or(source)
+    super::helpers::item_path(state, item_id).await
 }
 
 /// Create a comment. Shared by both request encodings.
@@ -610,10 +757,11 @@ async fn create_comment_inner(
         ));
     }
 
-    // Only an item whose type takes comments. Closed shows the thread and
-    // takes nothing new; hidden shows nothing. The form is not offered on
-    // either, and this is what stops a post that does not come from it.
-    if settings_for_type(state, &item.item_type).await.mode
+    // Only an item effectively open: its own override if it has one
+    // (B239), otherwise its type's. Closed shows the thread and takes
+    // nothing new; hidden shows nothing. The form is not offered on either,
+    // and this is what stops a post that does not come from it.
+    if settings_for_item(state, &item).await.mode
         != crate::content::comment_settings::CommentMode::Open
     {
         return Err(AppError::with_status(
@@ -645,15 +793,8 @@ async fn create_comment_inner(
         }
     }
 
-    // Validate body
-    if request.body.trim().is_empty() {
-        return Err(AppError::with_status(
-            StatusCode::BAD_REQUEST,
-            "Comment body cannot be empty",
-        ));
-    }
-
     let subject = validate_subject(request.subject.as_deref())?;
+    require_subject_or_body(subject.as_deref(), &request.body).map_err(no_subject_or_body)?;
 
     // Build UserContext with real permissions for access check
     // One loader, one context shape: the same one every read handler in this
@@ -715,7 +856,7 @@ async fn create_comment_inner(
         .flatten()
         .map(|u| AuthorInfo {
             id: u.id,
-            name: u.name,
+            name: u.shown_name().to_string(),
         });
 
     // Notify the content author, but only if this comment is visible. A comment
@@ -825,7 +966,7 @@ async fn get_comment(
             .flatten()
             .map(|u| AuthorInfo {
                 id: u.id,
-                name: u.name,
+                name: u.shown_name().to_string(),
             })
     } else {
         None
@@ -895,16 +1036,6 @@ async fn update_comment(
         ));
     }
 
-    // Validate body if provided
-    if let Some(ref body) = request.body
-        && body.trim().is_empty()
-    {
-        return Err(AppError::with_status(
-            StatusCode::BAD_REQUEST,
-            "Comment body cannot be empty",
-        ));
-    }
-
     // `request.subject` is `None` when the JSON carried no `subject` key at
     // all (leave it alone); `Some(raw)` is validated and becomes the new
     // value, including `Some(None)` when `raw` was empty (clear it).
@@ -912,6 +1043,16 @@ async fn update_comment(
         None => None,
         Some(raw) => Some(validate_subject(Some(raw))?),
     };
+
+    // The comment as it would be saved, the stored value standing in for a
+    // key the request left out, still needs a subject or a body.
+    require_subject_or_body(
+        subject
+            .as_ref()
+            .map_or(existing.subject.as_deref(), Option::as_deref),
+        request.body.as_deref().unwrap_or(&existing.body),
+    )
+    .map_err(no_subject_or_body)?;
 
     let input = UpdateComment {
         body: request.body,
@@ -925,6 +1066,11 @@ async fn update_comment(
         .update(id, input, &user_ctx)
         .await
         .map_err(|e| {
+            // Another edit, saved since the check above, emptied the field
+            // this one leaves out: the model refuses what would be stored.
+            if let Some(refusal) = e.downcast_ref::<NoSubjectOrBody>() {
+                return no_subject_or_body(*refusal);
+            }
             tracing::error!(error = %e, "failed to update comment");
             AppError::with_status(
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -941,7 +1087,7 @@ async fn update_comment(
         .flatten()
         .map(|u| AuthorInfo {
             id: u.id,
-            name: u.name,
+            name: u.shown_name().to_string(),
         });
 
     let body_html = render_comment_body(&comment);
@@ -1035,6 +1181,29 @@ pub(crate) async fn settings_for_type(
     crate::content::comment_settings::CommentSettings::of(row.as_ref().map(|t| &t.settings))
 }
 
+/// The settings that actually govern `item`: its type's, with `mode`
+/// resolved through [`crate::content::comment_settings::effective_mode`] —
+/// the item's own override when it has one (B239), otherwise the type's.
+/// Threading, order and page size are always the type's; B239 adds no
+/// per-item override for those.
+///
+/// The one place every comment surface reads an item's comment settings
+/// through: the thread, every write route (the form and the JSON API,
+/// replies included), the comment listing API and the search index (the last
+/// through the `item_search_vector` SQL function, which reads the same
+/// column directly).
+pub(crate) async fn settings_for_item(
+    state: &AppState,
+    item: &crate::models::Item,
+) -> crate::content::comment_settings::CommentSettings {
+    let mut settings = settings_for_type(state, &item.item_type).await;
+    settings.mode = crate::content::comment_settings::effective_mode(
+        item.comment_mode.as_deref(),
+        settings.mode,
+    );
+    settings
+}
+
 /// An item's published comments in the order its type shows them: threaded
 /// (each reply under its parent) or flat (by date), oldest or newest first.
 async fn ordered_thread(
@@ -1073,7 +1242,7 @@ pub(crate) async fn comment_location(state: &AppState, comment: &Comment) -> Str
     ) else {
         return item_path;
     };
-    let settings = settings_for_type(state, &item.item_type).await;
+    let settings = settings_for_item(state, &item).await;
     let page = ordered_thread(comments, item.id, settings)
         .await
         .ok()
@@ -1091,8 +1260,9 @@ pub(crate) async fn comment_location(state: &AppState, comment: &Comment) -> Str
 /// Render the comment thread and form for an item page.
 ///
 /// Returns an empty string when there is nothing to show: comments disabled,
-/// comments hidden for the item's type, or a template that failed to render.
-/// An item page must not fail because its comment section did.
+/// or comments hidden for the item's type. A template that failed to render is
+/// [`thread_render_failed`]: a notice for whoever can fix it, nothing for
+/// anyone else. An item page must not fail because its comment section did.
 ///
 /// The type's comment settings decide the rest: closed shows the thread and
 /// no form; the thread is threaded or flat, oldest or newest first, and paged
@@ -1117,7 +1287,7 @@ pub(crate) async fn render_thread(
         return String::new();
     };
 
-    let settings = settings_for_type(state, &item.item_type).await;
+    let settings = settings_for_item(state, item).await;
     if settings.mode == CommentMode::Hidden {
         return String::new();
     }
@@ -1148,7 +1318,7 @@ pub(crate) async fn render_thread(
             if may_read_profiles && user.is_active() && !user.is_anonymous() {
                 linked.insert(user.id);
             }
-            names.insert(comment.author_id, user.name);
+            names.insert(comment.author_id, user.shown_name().to_string());
         }
     }
 
@@ -1169,6 +1339,7 @@ pub(crate) async fn render_thread(
                     .contains(&comment.author_id)
                     .then(|| format!("/user/{}", comment.author_id)),
                 "body_html": render_comment_body(comment),
+                "tombstone": comment.tombstone,
                 "can_edit": crate::services::comment::permission_allows(comment, "edit", viewer),
                 "can_delete": crate::services::comment::permission_allows(comment, "delete", viewer),
             })
@@ -1198,8 +1369,21 @@ pub(crate) async fn render_thread(
         // The form posts its own `_token`; the JS layer reads the meta tag in
         // the head instead.
         let form = build_comment_form(item.id, None, CommentFormValues::default(), true, "");
-        match super::admin_form::render_as(state, session, viewer, form, &[]).await {
-            Ok(html) => context.insert("comment_form", &html),
+        match super::admin_form::build_for(state, session, viewer, form).await {
+            Ok(form) => {
+                // Deprecated in 0.106.0, removed in 0.107.0: `csrf_token`, the
+                // value a site's own `elements/comments.html` printed into a
+                // hidden `_csrf` input before B83. It is this form's own
+                // `_token`, not a second token, so either posting spends it;
+                // `check_legacy_form` accepts it under `_csrf`.
+                context.insert("csrf_token", &form.token);
+                match state.theme().render_form_with_errors(&form, &[]) {
+                    Ok(html) => context.insert("comment_form", &html),
+                    Err(e) => {
+                        tracing::error!(item_id = %item.id, error = %e, "failed to render the comment form");
+                    }
+                }
+            }
             Err(_) => tracing::warn!(item_id = %item.id, "failed to build the comment form"),
         }
     }
@@ -1209,14 +1393,57 @@ pub(crate) async fn render_thread(
         .resolve_template(&["elements/comments"])
         .unwrap_or_else(|| "elements/comments.html".to_string());
 
-    state
-        .theme()
-        .tera()
-        .render(&template, &context)
-        .unwrap_or_else(|e| {
-            tracing::warn!(error = %e, "failed to render the comment thread");
-            String::new()
-        })
+    match state.theme().tera().render(&template, &context) {
+        Ok(html) => html,
+        Err(e) => thread_render_failed(&template, &e, viewer),
+    }
+}
+
+/// The permission whose holders are told a comment thread failed to render.
+const THREAD_FAILURE_AUDIENCE: &str = "administer site";
+
+/// What the item page shows when its comment template failed to render.
+///
+/// The thread used to become an empty string with a `warn` line, and since a
+/// template usually fails on a value only some viewers are given, it vanished
+/// for exactly those viewers while everyone else still saw it. Now the site
+/// log gets the template and Tera's message at `error` (once per template per
+/// process, so a busy page does not flood the log), and a viewer who can fix
+/// the site, holding `administer site`, gets a notice in the thread's place.
+/// Everyone else gets nothing in its place, as before.
+fn thread_render_failed(
+    template: &str,
+    error: &tera::Error,
+    viewer: &crate::tap::UserContext,
+) -> String {
+    if first_thread_failure(template) {
+        tracing::error!(
+            template = %template,
+            error = %crate::theme::tera_error_text(error),
+            "the comment thread template failed to render; the thread is not shown"
+        );
+    }
+    if viewer.can(THREAD_FAILURE_AUDIENCE) {
+        format!(
+            "<p class=\"message message--error comments__notice\" role=\"alert\">\
+             This site's comment template failed to render: {}. See the site log.</p>",
+            super::helpers::html_escape(template)
+        )
+    } else {
+        String::new()
+    }
+}
+
+/// Whether this is the first time this process saw `template` fail as a
+/// comment thread, recording it if so.
+fn first_thread_failure(template: &str) -> bool {
+    static LOGGED: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+        std::sync::LazyLock::new(Default::default);
+    let mut logged = LOGGED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    // A template already recorded is looked up without copying its name.
+    !logged.contains(template) && logged.insert(template.to_string())
 }
 
 // =============================================================================
@@ -1295,13 +1522,14 @@ async fn comment_for_page(state: &AppState, comment: &Comment) -> serde_json::Va
         .await
         .ok()
         .flatten()
-        .map(|u| u.name);
+        .map(|u| u.shown_name().to_string());
     serde_json::json!({
         "id": comment.id,
         "created": comment.created,
         "author_name": author_name,
         "subject": comment.subject,
         "body_html": render_comment_body(comment),
+                "tombstone": comment.tombstone,
     })
 }
 
@@ -1380,7 +1608,7 @@ async fn reply_page(
     if !viewer.can("post comments") {
         return comment_page_forbidden("You are not authorized to post comments.");
     }
-    if settings_for_type(state, &target.item.item_type).await.mode
+    if settings_for_item(state, &target.item).await.mode
         != crate::content::comment_settings::CommentMode::Open
     {
         return comment_page_forbidden("Comments are closed for this item.");
@@ -1510,7 +1738,6 @@ fn build_edit_form(
             "body",
             FormElement::textarea(8)
                 .title("Comment")
-                .required()
                 .default_value(body)
                 .weight(1),
         )
@@ -1640,16 +1867,19 @@ async fn edit_submit(
     // partial change, so an empty subject clears it.
     let subject_field = posted.get("subject").unwrap_or_default().to_string();
     let mut errors = Vec::new();
-    if body.trim().is_empty() {
-        errors.push(crate::form::ValidationError::form(
-            "Comment body cannot be empty.",
-        ));
-    }
     let subject = validate_subject(Some(&subject_field));
-    if subject.is_err() {
-        errors.push(crate::form::ValidationError::form(format!(
+    match &subject {
+        Ok(subject) => {
+            if require_subject_or_body(subject.as_deref(), &body).is_err() {
+                errors.push(crate::form::ValidationError::field(
+                    "body",
+                    NoSubjectOrBody::MESSAGE,
+                ));
+            }
+        }
+        Err(_) => errors.push(crate::form::ValidationError::form(format!(
             "Subject cannot exceed {SUBJECT_MAX_CHARS} characters."
-        )));
+        ))),
     }
     let form_state = match super::admin_form::check_as(
         &state,
@@ -1931,7 +2161,8 @@ pub(crate) async fn comment_mail_context(
     item: &crate::models::Item,
     commenter_name: Option<&str>,
 ) -> Option<CommentMail> {
-    let email_service = state.email()?;
+    // No notice without a mail service.
+    state.email()?;
     if !crate::models::comment::notify_authors(state.db()).await {
         return None;
     }
@@ -1953,11 +2184,32 @@ pub(crate) async fn comment_mail_context(
     Some(CommentMail {
         to,
         site_name,
-        action_url: format!("{}/item/{}", email_service.site_url(), item.id),
+        // The item's own blog address (hosted tenancy part 5).
+        action_url: format!("{}/item/{}", state.base_url(), item.id),
         item_title: item.title.clone(),
         item_author_id: item.author_id,
         commenter_name: commenter_name.unwrap_or("Someone").to_string(),
     })
+}
+
+/// What the notification quotes of `comment`: its body, at most 500 bytes,
+/// or its subject when it has no body, so a subject only comment is not
+/// quoted as an empty block. Walks back to a char boundary: a multi-byte
+/// character straddling byte 500 would panic a bare slice.
+fn mail_preview(comment: &Comment) -> &str {
+    let text = if comment.body.trim().is_empty() {
+        comment.subject.as_deref().unwrap_or_default()
+    } else {
+        comment.body.as_str()
+    };
+    if text.len() <= 500 {
+        return text;
+    }
+    let mut end = 500;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
 }
 
 /// The notification mailing the content author that `comment` has just become
@@ -1990,18 +2242,7 @@ pub(crate) fn comment_notification(
         .map(str::to_string)
         .unwrap_or_else(|| format!("New comment on \"{}\" at {}", ctx.item_title, ctx.site_name));
 
-    // Truncate comment preview for email. Walks back to a char boundary: a
-    // multi-byte character straddling byte 500 would panic a bare slice.
-    let comment_text = comment.body.as_str();
-    let preview: &str = if comment_text.len() > 500 {
-        let mut end = 500;
-        while end > 0 && !comment_text.is_char_boundary(end) {
-            end -= 1;
-        }
-        &comment_text[..end]
-    } else {
-        comment_text
-    };
+    let preview = mail_preview(comment);
 
     let mut context = tera::Context::new();
     context.insert("site_name", &ctx.site_name);
@@ -2119,6 +2360,124 @@ mod tests {
         );
     }
 
+    /// `_csrf` (deprecated, removed in 0.107.0) is read only when there is no
+    /// `_token`: a submission carrying `_token` is the pipeline's, so a wrong
+    /// `_token` cannot be rescued by a second field.
+    #[test]
+    fn the_old_csrf_field_is_an_alias_only_when_there_is_no_token() {
+        let legacy = form(&[("body", "Hello"), ("_csrf", "old")]);
+        assert_eq!(
+            legacy_csrf_token(legacy.posted.as_ref().unwrap()),
+            Some("old")
+        );
+
+        let both = form(&[("_token", "new"), ("_csrf", "old")]);
+        assert_eq!(legacy_csrf_token(both.posted.as_ref().unwrap()), None);
+
+        let empty_token = form(&[("_token", ""), ("_csrf", "old")]);
+        assert_eq!(
+            legacy_csrf_token(empty_token.posted.as_ref().unwrap()),
+            None,
+            "an empty `_token` is still a `_token`, refused by the pipeline"
+        );
+
+        let neither = form(&[("body", "Hello")]);
+        assert_eq!(legacy_csrf_token(neither.posted.as_ref().unwrap()), None);
+    }
+
+    /// A failed thread template is logged once per template per process.
+    #[test]
+    fn a_failed_thread_template_is_logged_once_per_template() {
+        let first = format!("elements/comments-{}.html", Uuid::now_v7().simple());
+        let second = format!("elements/comments-{}.html", Uuid::now_v7().simple());
+        assert!(first_thread_failure(&first));
+        assert!(!first_thread_failure(&first), "the second failure is quiet");
+        assert!(first_thread_failure(&second), "another template is its own");
+    }
+
+    /// A failed thread is logged at `error` with the template and Tera's
+    /// message, and only the first time for that template.
+    #[test]
+    fn a_failed_thread_is_logged_at_error_once_with_the_template_and_message() {
+        #[derive(Clone, Default)]
+        struct Captured(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Captured {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Captured {
+            type Writer = Captured;
+            fn make_writer(&'a self) -> Self::Writer {
+                self.clone()
+            }
+        }
+
+        let captured = Captured::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(captured.clone())
+            .with_ansi(false)
+            .with_max_level(tracing::Level::TRACE)
+            .finish();
+        let template = format!("elements/comments-{}.html", Uuid::now_v7().simple());
+        let error = tera::Error::msg("Variable `csrf_token` not found in context");
+        let viewer = crate::tap::UserContext::anonymous();
+        tracing::subscriber::with_default(subscriber, || {
+            thread_render_failed(&template, &error, &viewer);
+            thread_render_failed(&template, &error, &viewer);
+        });
+
+        let log = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+        let lines: Vec<&str> = log.lines().filter(|l| l.contains(&template)).collect();
+        assert_eq!(lines.len(), 1, "logged once per template, log was:\n{log}");
+        assert!(lines[0].contains("ERROR"), "at error, log was:\n{log}");
+        assert!(
+            lines[0].contains("Variable `csrf_token` not found in context"),
+            "with Tera's message, log was:\n{log}"
+        );
+    }
+
+    /// The notice is for whoever can fix the site, and names the template
+    /// escaped; everyone else gets nothing in the thread's place.
+    #[test]
+    fn a_failed_thread_tells_an_administrator_and_no_one_else() {
+        let error = tera::Error::msg("Variable `csrf_token` not found");
+        let template = format!("elements/<comments>-{}.html", Uuid::now_v7().simple());
+
+        let administrator = crate::tap::UserContext::administrator(Uuid::nil(), Vec::new());
+        let notice = thread_render_failed(&template, &error, &administrator);
+        assert!(notice.contains("This site's comment template failed to render: "));
+        assert!(notice.contains("&lt;comments&gt;"), "{notice}");
+        assert!(notice.contains("See the site log."));
+
+        let site_administrator = crate::tap::UserContext::authenticated(
+            Uuid::from_u128(8),
+            vec![THREAD_FAILURE_AUDIENCE.to_string()],
+        );
+        assert!(
+            thread_render_failed(&template, &error, &site_administrator)
+                .contains("comment template failed to render"),
+            "holding `administer site` is enough, without being the administrator"
+        );
+
+        let member = crate::tap::UserContext::authenticated(
+            Uuid::from_u128(7),
+            vec!["post comments".to_string()],
+        );
+        assert_eq!(thread_render_failed(&template, &error, &member), "");
+        assert_eq!(
+            thread_render_failed(&template, &error, &crate::tap::UserContext::anonymous()),
+            ""
+        );
+    }
+
     /// The reply field is an empty hidden input on a top-level comment, and ""
     /// means "no parent" rather than a malformed UUID.
     #[test]
@@ -2152,6 +2511,47 @@ mod tests {
             submission.posted.as_ref().and_then(|p| p.get("_token")),
             None
         );
+    }
+
+    fn mailed(subject: Option<&str>, body: &str) -> Comment {
+        Comment {
+            tombstone: false,
+            id: Uuid::nil(),
+            item_id: Uuid::nil(),
+            parent_id: None,
+            author_id: commenter(),
+            subject: subject.map(str::to_string),
+            body: body.to_string(),
+            body_format: NEW_COMMENT_FORMAT.to_string(),
+            status: PUBLISHED,
+            created: 0,
+            changed: 0,
+            depth: 0,
+        }
+    }
+
+    /// The notice quotes the body, or the subject of a comment that has only
+    /// a subject, never an empty block.
+    #[test]
+    fn the_notice_quotes_the_body_or_else_the_subject() {
+        assert_eq!(
+            mail_preview(&mailed(Some("Hello"), "<p>Body</p>")),
+            "<p>Body</p>"
+        );
+        assert_eq!(mail_preview(&mailed(Some("Hello"), "")), "Hello");
+        assert_eq!(mail_preview(&mailed(Some("Hello"), "  ")), "Hello");
+        assert_eq!(mail_preview(&mailed(None, "Body")), "Body");
+        let long = "é".repeat(300);
+        assert_eq!(mail_preview(&mailed(None, &long)).len(), 500);
+    }
+
+    /// A blank body renders as nothing, so the templates print no empty
+    /// body wrapper for a comment with only a subject.
+    #[test]
+    fn a_blank_body_renders_as_nothing() {
+        assert_eq!(render_body(NEW_COMMENT_FORMAT, ""), "");
+        assert_eq!(render_body(NEW_COMMENT_FORMAT, " \n "), "");
+        assert!(render_body(NEW_COMMENT_FORMAT, "Text").contains("Text"));
     }
 
     /// The behaviour the defect was about: a comment created into the review

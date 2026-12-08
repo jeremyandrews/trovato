@@ -4,7 +4,6 @@
 //! exactly-once execution across multiple server instances.
 
 mod pagefind;
-mod queue;
 mod search_index;
 mod search_update;
 mod tasks;
@@ -36,7 +35,6 @@ pub use search_update::{
 
 pub use tasks::UpdateCheckConfig;
 
-pub use queue::{Queue, RedisQueue};
 pub use tasks::CronTasks;
 
 use crate::redis_conn::BoundedRedis;
@@ -95,7 +93,9 @@ const QUEUE_BACKOFF_BASE_SECS: i64 = 60;
 const QUEUE_BACKOFF_CAP_SECS: i64 = 3600;
 
 /// `site_config` key gating the opt-in resident queue-runner (P11d / D-46).
-const QUEUE_RUNNER_CONFIG_KEY: &str = "queue_runner";
+/// Set on the cron report (`/admin/reports/cron`) or with
+/// `trovato queue-runner` (B341), both through [`save_queue_runner_config`].
+pub const QUEUE_RUNNER_CONFIG_KEY: &str = "queue_runner";
 
 /// Wall-clock budget for one `drain_plugin_queues` pass, checked between
 /// batches.
@@ -134,13 +134,13 @@ const MAX_LOCK_RENEWAL_SECS: u64 = 900;
 ///
 /// The tasks had no bound of their own. A task waiting on a Redis or a database
 /// that had stopped answering waited for ever, and the run with it: in the
-/// incident behind this, one run sat in `process_queues` for ten hours while its
+/// incident behind this, one run sat in a Redis queue pop for ten hours while its
 /// heartbeat kept the lock alive and every later tick was skipped. Every task
 /// the run starts is now cut off here, logged at warn, recorded as
 /// `<task>:TIMEOUT` the way `tap_cron` already was, and the run carries on and
 /// releases the lock. Half the lock TTL, the same allowance `tap_cron` has
-/// always had: an ordinary task is a bounded batch of deletes or a few queue
-/// pops and finishes in milliseconds to seconds, so this is a backstop, not a
+/// always had: an ordinary task is a bounded batch of deletes or updates and
+/// finishes in milliseconds to seconds, so this is a backstop, not a
 /// budget anyone is expected to use.
 const CRON_TASK_TIMEOUT_SECS: u64 = LOCK_TTL_SECS / 2;
 
@@ -212,6 +212,9 @@ struct ClaimedJob {
     attempts: i32,
     /// Attempt bound after which the job is dead-lettered.
     max_attempts: i32,
+    /// The blog the job was enqueued from, `None` for a network wide job: the
+    /// job runs on it ([`crate::tenant_scope::for_job`]).
+    tenant_id: Option<uuid::Uuid>,
 }
 
 /// How far past a worker's own CPU budget the drain waits before it stops
@@ -228,6 +231,8 @@ const JOB_ABANDON_SLACK: Duration = Duration::from_secs(30);
 /// Terminal outcome of a single queue job dispatch (P11d drain stats).
 #[derive(Debug, Clone, Copy)]
 enum JobOutcome {
+    /// A policy restriction finished the job.
+    Skipped,
     /// Worker returned; the row was deleted.
     Succeeded,
     /// Worker failed and the row was rescheduled with backoff.
@@ -240,6 +245,7 @@ impl JobOutcome {
     /// Stable name for the outcome, for the per-job log line.
     fn as_str(self) -> &'static str {
         match self {
+            Self::Skipped => "skipped",
             Self::Succeeded => "succeeded",
             Self::Retried => "retried",
             Self::DeadLettered => "dead_lettered",
@@ -264,7 +270,7 @@ impl QueueDrainStats {
     /// Fold one job's terminal outcome into the running totals.
     fn record(&mut self, outcome: JobOutcome) {
         match outcome {
-            JobOutcome::Succeeded => self.succeeded += 1,
+            JobOutcome::Skipped | JobOutcome::Succeeded => self.succeeded += 1,
             JobOutcome::Retried => self.retried += 1,
             JobOutcome::DeadLettered => self.dead_lettered += 1,
         }
@@ -283,7 +289,7 @@ impl QueueDrainStats {
 /// `enabled = true`, a boot-started background task drains the plugin queue on
 /// its own cadence (`poll_interval_secs`) and the in-request cron drain steps
 /// aside to avoid double-draining.
-#[derive(Debug, Clone, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 pub struct QueueRunnerConfig {
     /// Whether the resident runner is active. Default `false`.
     #[serde(default)]
@@ -296,6 +302,106 @@ pub struct QueueRunnerConfig {
 /// Default resident-runner poll interval (seconds).
 fn default_poll_interval() -> u64 {
     5
+}
+
+/// The poll intervals a save accepts, in seconds: at least one pass a second,
+/// at most one an hour. A longer wait than the cron cadence would make the
+/// runner slower than the default it is there to beat.
+pub const QUEUE_RUNNER_POLL_RANGE: std::ops::RangeInclusive<u64> = 1..=3600;
+
+/// Why a [`QueueRunnerConfig`] was refused, in the words both the cron report
+/// and `trovato queue-runner` show.
+pub const QUEUE_RUNNER_POLL_ERROR: &str = "Enter a whole number of seconds from 1 to 3600.";
+
+impl QueueRunnerConfig {
+    /// Refuse an interval outside [`QUEUE_RUNNER_POLL_RANGE`].
+    pub fn validate(&self) -> std::result::Result<(), &'static str> {
+        if QUEUE_RUNNER_POLL_RANGE.contains(&self.poll_interval_secs) {
+            Ok(())
+        } else {
+            Err(QUEUE_RUNNER_POLL_ERROR)
+        }
+    }
+}
+
+/// Validate and save the resident queue runner's setting: the one write path
+/// for the cron report's form and `trovato queue-runner` (B341).
+///
+/// The cron drain and a running runner read the row on every pass, so
+/// turning the runner off takes effect within one cycle on every server.
+/// Turning it on takes effect when a server starts, since that is when the
+/// runner task is spawned; until then that server's cron keeps draining
+/// ([`CronService::queue_runner_running`]).
+pub async fn save_queue_runner_config(pool: &PgPool, config: &QueueRunnerConfig) -> Result<()> {
+    if let Err(message) = config.validate() {
+        anyhow::bail!("{message}");
+    }
+    crate::models::SiteConfig::set(pool, QUEUE_RUNNER_CONFIG_KEY, serde_json::to_value(config)?)
+        .await
+}
+
+/// The task a cron run lists when it left draining to this process's
+/// resident runner.
+pub const QUEUE_DRAIN_LEFT_TO_RUNNER: &str = "queue drain: left to the resident runner";
+
+/// Whether the static (Pagefind) search index is off under `resolution`: in
+/// `host` tenancy mode it is (hosted tenancy part 6), since the one bundle
+/// would hold every blog's items and be served on every blog's host.
+pub fn static_index_off(resolution: crate::middleware::TenantResolution) -> bool {
+    resolution == crate::middleware::TenantResolution::Host
+}
+
+/// Empty the static index's change queue where nothing drains it (`host`
+/// tenancy mode), so it never grows with every item ever changed or deleted.
+/// A full rebuild is requested when anything was discarded, so an install
+/// that later leaves `host` mode rebuilds its index from the items rather
+/// than applying a partial set of changes. Returns how many rows went.
+///
+/// # Errors
+///
+/// A database failure.
+pub async fn discard_static_index_queue(pool: &PgPool) -> anyhow::Result<u64> {
+    let discarded = sqlx::query("DELETE FROM search_index_queue")
+        .execute(pool)
+        .await?
+        .rows_affected();
+    if discarded > 0 {
+        pagefind::request_rebuild(pool).await;
+    }
+    Ok(discarded)
+}
+
+/// Whether cron leaves draining to the resident runner: only when the setting
+/// is on **and** this process's runner is running. On but not yet started (the
+/// runner is spawned at boot) is cron's to drain, or nobody would.
+fn runner_owns_drain(setting_on: bool, runner_running: bool) -> bool {
+    setting_on && runner_running
+}
+
+/// Load the resident queue runner's setting; [`CronService::queue_runner_config`]
+/// is this on the service's pool.
+///
+/// A cycle outside [`QUEUE_RUNNER_POLL_RANGE`] is read as the nearest end of
+/// it. Before B341 the row was written by hand and any number was taken (0
+/// ran as 1), so a stored value the form would now refuse must still load,
+/// and still save back, or turning the runner off would be refused for a
+/// cycle nobody asked to change.
+pub async fn load_queue_runner_config(pool: &PgPool) -> QueueRunnerConfig {
+    match crate::models::SiteConfig::get(pool, QUEUE_RUNNER_CONFIG_KEY).await {
+        Ok(Some(value)) => {
+            let mut config: QueueRunnerConfig = serde_json::from_value(value).unwrap_or_default();
+            config.poll_interval_secs = config.poll_interval_secs.clamp(
+                *QUEUE_RUNNER_POLL_RANGE.start(),
+                *QUEUE_RUNNER_POLL_RANGE.end(),
+            );
+            config
+        }
+        Ok(None) => QueueRunnerConfig::default(),
+        Err(e) => {
+            warn!(error = %e, "failed to read queue_runner config; runner stays off");
+            QueueRunnerConfig::default()
+        }
+    }
 }
 
 impl Default for QueueRunnerConfig {
@@ -470,14 +576,38 @@ fn parse_queue_concurrency(output: &str) -> BTreeMap<String, usize> {
     widths
 }
 
+/// Whether a `tap_queue_info` result declares `queue` shared with `sender`.
+///
+/// Each entry may carry `"shared_with": [plugin name, ...]`. Deny by default: a
+/// queue that is not declared, or declares no `shared_with`, or does not list
+/// `sender`, is not shared with it. A duplicated name is shared only when every
+/// declaration of it lists `sender`, the safe reading of a contradiction, as
+/// for `concurrency`.
+pub(crate) fn queue_shared_with(output: &str, queue: &str, sender: &str) -> bool {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(output) else {
+        return false;
+    };
+    let mut declared = value
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|q| q.get("name").and_then(serde_json::Value::as_str) == Some(queue))
+        .peekable();
+    declared.peek().is_some()
+        && declared.all(|q| {
+            q.get("shared_with")
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(|names| names.iter().any(|n| n.as_str() == Some(sender)))
+        })
+}
+
 /// Dispatch `tap_queue_worker` for one claimed job and record its terminal
 /// outcome (P11d). Runs as an independent task so a plugin's declared
 /// concurrency actually executes in parallel.
 ///
 /// Success (`tap_queue_worker` returns) deletes the row. Failure (the worker
-/// traps or returns an error result, surfaced as `None` from
-/// `dispatch_to_plugin`) either reschedules with backoff or, at
-/// `max_attempts`, dead-letters the row with the last error preserved.
+/// traps or returns an error result) reschedules with backoff until
+/// `max_attempts`. A permanent error moves straight to the dead letter list.
 ///
 /// A guest the dispatcher reports was cut off at the epoch deadline is treated
 /// differently: it is dead-lettered at once, whatever `attempts` says. See
@@ -520,6 +650,35 @@ async fn run_queue_job(
     outcome
 }
 
+const WORKER_FAILURE: &str = "tap_queue_worker failed (trap or error result)";
+
+fn worker_failure(text: &str) -> (String, bool) {
+    let envelope = serde_json::from_str::<serde_json::Value>(text).ok();
+    let permanent_reason = envelope
+        .as_ref()
+        .filter(|value| value.get("permanent").and_then(|flag| flag.as_bool()) == Some(true))
+        .and_then(|value| value.get("reason")?.as_str());
+    let reason = permanent_reason.unwrap_or(text);
+    let reason = if reason.is_empty() {
+        WORKER_FAILURE
+    } else {
+        reason
+    };
+    let mut bounded = String::new();
+    for ch in reason.chars() {
+        let ch = if ch.is_control() && !matches!(ch, '\n' | '\t') {
+            '�'
+        } else {
+            ch
+        };
+        if bounded.len() + ch.len_utf8() > 1024 {
+            break;
+        }
+        bounded.push(ch);
+    }
+    (bounded, permanent_reason.is_some())
+}
+
 async fn run_queue_job_inner(
     pool: PgPool,
     dispatcher: Arc<TapDispatcher>,
@@ -529,6 +688,8 @@ async fn run_queue_job_inner(
     job: ClaimedJob,
     invocation_sink: Arc<AtomicU64>,
 ) -> Result<JobOutcome> {
+    // A job another plugin pushed was stored already wrapped in the sender
+    // envelope by `push-to`, so every payload is delivered as stored.
     // Infallible: payload came from JSONB and round-trips to a string.
     let input_json = serde_json::to_string(&job.payload).unwrap_or_else(|_| "{}".to_string());
 
@@ -545,15 +706,25 @@ async fn run_queue_job_inner(
         .limits()
         .background_tap_epoch_deadline_secs;
     let started = std::time::Instant::now();
-    let outcome = dispatcher
-        .dispatch_to_plugin_outcome("tap_queue_worker", &input_json, &plugin_name, state)
-        .await;
+    // On the blog the job was enqueued from, so every host call the worker
+    // makes reads and writes that blog's rows (hosted tenancy part 4).
+    let outcome = crate::tenant_scope::for_job(
+        job.tenant_id,
+        dispatcher.dispatch_to_plugin_outcome("tap_queue_worker", &input_json, &plugin_name, state),
+    )
+    .await;
     let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
 
     let settled = match outcome {
-        DispatchOutcome::Ok(_) => {
+        DispatchOutcome::Ok(result) => {
             mark_job_succeeded(&pool, job.id).await?;
-            Ok(JobOutcome::Succeeded)
+            let skipped = serde_json::from_str::<serde_json::Value>(&result.output)
+                .is_ok_and(|v| v["status"] == "skipped" && v["reason"] == "ai_disabled");
+            Ok(if skipped {
+                JobOutcome::Skipped
+            } else {
+                JobOutcome::Succeeded
+            })
         }
         // The guest used its whole budget of *guest* CPU and was cut off.
         // Retrying buys another full budget burned against the same wall, so it
@@ -570,9 +741,12 @@ async fn run_queue_job_inner(
         DispatchOutcome::WallClockExceeded => {
             mark_job_wallclock_exceeded(&pool, &job, &plugin_name).await
         }
-        DispatchOutcome::NoHandler | DispatchOutcome::Failed => {
-            let err = "tap_queue_worker failed (trap or error result)";
-            mark_job_failed(&pool, &job, &plugin_name, err).await
+        DispatchOutcome::NoHandler => {
+            mark_job_failed(&pool, &job, &plugin_name, WORKER_FAILURE).await
+        }
+        DispatchOutcome::Failed(text) => {
+            let (reason, permanent) = worker_failure(&text);
+            record_job_failure(&pool, &job, &plugin_name, &reason, permanent).await
         }
     };
 
@@ -703,8 +877,18 @@ async fn mark_job_failed(
     plugin_name: &str,
     err: &str,
 ) -> Result<JobOutcome> {
+    record_job_failure(pool, job, plugin_name, err, false).await
+}
+
+async fn record_job_failure(
+    pool: &PgPool,
+    job: &ClaimedJob,
+    plugin_name: &str,
+    err: &str,
+    permanent: bool,
+) -> Result<JobOutcome> {
     let now = chrono::Utc::now().timestamp();
-    if job.attempts >= job.max_attempts {
+    if permanent || job.attempts >= job.max_attempts {
         sqlx::query(
             r#"
             UPDATE plugin_queue
@@ -723,7 +907,8 @@ async fn mark_job_failed(
             plugin = %plugin_name,
             item_id = job.id,
             attempts = job.attempts,
-            "queue item dead-lettered at max attempts"
+            permanent,
+            "queue item dead-lettered"
         );
         Ok(JobOutcome::DeadLettered)
     } else {
@@ -839,6 +1024,10 @@ async fn run_embed_job(
     // applies the P11c per-op timeout + circuit breaker internally.
     let caller = crate::services::ai_provider::AiCaller::kernel(KERNEL_EMBED_PLUGIN, true);
     match ai.embed(&text, &caller).await {
+        Err(e) if crate::services::ai_switch::is_disabled(&e) => {
+            mark_job_succeeded(&pool, job.id).await?;
+            Ok(JobOutcome::Skipped)
+        }
         Ok(Some(result)) => {
             match vector_store {
                 Some(store) if store.is_available().await => {
@@ -897,12 +1086,43 @@ async fn run_embed_job(
 /// Redis key that holds the once-a-day claim on pruning search analytics.
 const SEARCH_ANALYTICS_PRUNE_KEY: &str = "cron:search_analytics_prune";
 
+/// The plugin queue claim (`$1` plugin, `$2` lease end, `$3` now, `$4` how
+/// many, `$5` queue). Public so a test can run exactly this statement.
+///
+/// The rows are picked in a CTE, which runs once. As `WHERE id IN (subquery)`
+/// they were not always: on a table whose statistics say it is nearly empty,
+/// Postgres plans a nested loop semi join that reruns the subquery for every
+/// outer row. Each rerun skips the row the statement has just updated, so
+/// `LIMIT $4` returned the next one, and a claim of one took every ready row.
+/// A width-1 queue then ran its whole backlog at once (B371).
+pub const QUEUE_CLAIM_SQL: &str = r#"
+WITH picked AS MATERIALIZED (
+    SELECT id FROM plugin_queue
+    WHERE plugin_name = $1
+      AND queue_name = $5
+      AND attempts < max_attempts
+      AND (
+            (status = 'ready' AND next_attempt_at <= $3)
+         OR (status = 'claimed' AND locked_until <= $3)
+      )
+    ORDER BY priority DESC, created_at ASC
+    LIMIT $4
+    FOR UPDATE SKIP LOCKED
+)
+UPDATE plugin_queue q
+SET status = 'claimed',
+    locked_until = $2,
+    attempts = q.attempts + 1
+FROM picked
+WHERE q.id = picked.id
+RETURNING q.id, q.payload, q.attempts, q.max_attempts, q.tenant_id
+"#;
+
 /// Cron service for scheduled operations.
 pub struct CronService {
     redis: RedisClient,
     pool: PgPool,
     tasks: CronTasks,
-    queue: Arc<RedisQueue>,
     tap_dispatcher: Option<Arc<TapDispatcher>>,
     ai_providers: Option<Arc<AiProviderService>>,
     ai_budgets: Option<Arc<AiTokenBudgetService>>,
@@ -910,7 +1130,18 @@ pub struct CronService {
     /// builds without embedding wired; the embed drain is a no-op then.
     vector_store: Option<Arc<PgVectorStore>>,
     http: reqwest::Client,
+    /// The site's `PLUGIN_HTTP_PRIVATE_ALLOW` runtime, carried into background
+    /// dispatch so `tap_cron` and `tap_queue_worker` honor the same per-plugin
+    /// grants a request-path call does. Empty in a harness that builds a
+    /// `CronService` on its own, which is today's behaviour: no plugin
+    /// reaches a private or loopback address.
+    http_allow: Arc<crate::host::http::PluginHttpAllowRuntime>,
     pagefind_enabled: bool,
+    /// `true` in `host` tenancy mode, where the static (Pagefind) index is not
+    /// built (hosted tenancy part 6): it is one bundle for the whole install,
+    /// served to every host, and would hold every blog's items. Search on a
+    /// blog is served by the server, filtered to the blog.
+    static_index_off: bool,
     /// The item-access seam the Pagefind export is filtered through, and the
     /// item service the background dispatch services carry for `item-api`.
     /// `None` in a harness that builds a `CronService` on its own, where the
@@ -932,7 +1163,7 @@ pub struct CronService {
     /// per-plugin `mail` bucket applies from `tap_cron` and `tap_queue_worker`
     /// and not only from a request.
     rate_limiter: Option<Arc<crate::middleware::RateLimiter>>,
-    /// The site's one email service, the same `Arc` its own `email:send` queue
+    /// The site's one email service, the same `Arc` the rest of the site
     /// uses, threaded into background dispatch so a plugin's `mail` calls from
     /// `tap_cron` and `tap_queue_worker` send rather than report that SMTP is
     /// not configured.
@@ -962,26 +1193,31 @@ pub struct CronService {
     /// runs are not counted, which is what lets a test tell the scheduler's
     /// runs apart from cron that other processes run on the same site.
     scheduled_runs_completed: AtomicU64,
+    /// Whether this process's resident queue runner is running
+    /// ([`Self::run_queue_runner`]). Cron steps aside from draining only when
+    /// it is, so a setting switched on but not yet picked up by a restart
+    /// never leaves queued jobs with nobody draining them (B341).
+    queue_runner_running: std::sync::atomic::AtomicBool,
 }
 
 impl CronService {
     /// Create a new cron service.
     pub fn new(redis: RedisClient, pool: PgPool) -> Self {
-        let queue = Arc::new(RedisQueue::new(redis.clone()));
-        let tasks = CronTasks::new(pool.clone(), queue.clone());
+        let tasks = CronTasks::new(pool.clone());
         Self {
             redis,
             pool,
             tasks,
-            queue,
             tap_dispatcher: None,
             ai_providers: None,
             ai_budgets: None,
             vector_store: None,
             http: build_http_client(),
+            http_allow: Arc::new(crate::host::http::PluginHttpAllowRuntime::empty()),
             items: None,
             gather: None,
             pagefind_enabled: false,
+            static_index_off: false,
             pagefind_output_dir: PathBuf::from("./static/pagefind"),
             rate_limiter: None,
             email: None,
@@ -992,26 +1228,27 @@ impl CronService {
             search: None,
             scheduler_interval_override: None,
             scheduled_runs_completed: AtomicU64::new(0),
+            queue_runner_running: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
     /// Create a new cron service with file service for proper cleanup.
     pub fn with_file_service(redis: RedisClient, pool: PgPool, files: Arc<FileService>) -> Self {
-        let queue = Arc::new(RedisQueue::new(redis.clone()));
-        let tasks = CronTasks::with_file_service(pool.clone(), queue.clone(), files);
+        let tasks = CronTasks::with_file_service(pool.clone(), files);
         Self {
             redis,
             pool,
             tasks,
-            queue,
             tap_dispatcher: None,
             ai_providers: None,
             ai_budgets: None,
             vector_store: None,
             http: build_http_client(),
+            http_allow: Arc::new(crate::host::http::PluginHttpAllowRuntime::empty()),
             items: None,
             gather: None,
             pagefind_enabled: false,
+            static_index_off: false,
             pagefind_output_dir: PathBuf::from("./static/pagefind"),
             rate_limiter: None,
             email: None,
@@ -1022,6 +1259,7 @@ impl CronService {
             search: None,
             scheduler_interval_override: None,
             scheduled_runs_completed: AtomicU64::new(0),
+            queue_runner_running: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -1062,18 +1300,6 @@ impl CronService {
     /// on a Redis that never answers is cut off in a second, not minutes.
     pub fn set_task_timeout(&mut self, timeout: Duration) {
         self.task_timeout = timeout;
-    }
-
-    /// Point the cron tasks' Redis queue (`email:send`, `search:reindex`) at
-    /// `redis`, leaving the lock and everything else on the client the service
-    /// was built with.
-    ///
-    /// Only tests use this: it is how a run is given a queue that never answers
-    /// while its lock still works.
-    pub fn set_queue_redis(&mut self, redis: RedisClient) {
-        let queue = Arc::new(RedisQueue::new(redis));
-        self.tasks.set_queue(queue.clone());
-        self.queue = queue;
     }
 
     /// The outer bound on one queue drain inside a cron run.
@@ -1161,6 +1387,16 @@ impl CronService {
         self.gather = Some(gather);
     }
 
+    /// Set the site's `PLUGIN_HTTP_PRIVATE_ALLOW` runtime, so `tap_cron` and
+    /// `tap_queue_worker` dispatch honor the same per-plugin grants a
+    /// request-path call does.
+    ///
+    /// Wired from `AppState`, which owns the one runtime built from `Config`
+    /// at startup: the same `Arc` `tap_services` carries.
+    pub(crate) fn set_http_allow(&mut self, allow: Arc<crate::host::http::PluginHttpAllowRuntime>) {
+        self.http_allow = allow;
+    }
+
     /// Wire in search, so cron prunes its analytics past the retention window.
     pub fn set_search_service(&mut self, search: Arc<crate::search::SearchService>) {
         self.search = Some(search);
@@ -1198,6 +1434,14 @@ impl CronService {
                 }
             }));
         self.pagefind_output_dir = runtime.pagefind_output_dir.clone();
+        self.static_index_off = static_index_off(runtime.tenant_resolution);
+        if self.static_index_off {
+            warn!(
+                "the static search index (Pagefind) is off in host tenancy mode: it is one \
+                 bundle for every blog and would show each blog's items on the others; \
+                 search is answered by the server, per blog"
+            );
+        }
         self.scheduler_interval_override = runtime.cron_interval_override;
     }
 
@@ -1218,6 +1462,14 @@ impl CronService {
     ) {
         self.email = email.clone();
         self.tasks.set_email_service(email);
+    }
+
+    /// Attach the worker that prepares account data archives.
+    pub(crate) fn set_archive_worker(
+        &mut self,
+        worker: crate::services::data_export::ArchiveWorker,
+    ) {
+        self.tasks.archive_worker = Some(worker);
     }
 
     /// Run all cron tasks.
@@ -1287,6 +1539,13 @@ impl CronService {
         // Run tasks
         let mut tasks_run = Vec::new();
 
+        if let Some(worker) = &self.tasks.archive_worker {
+            match Box::pin(worker.run()).await {
+                Ok(()) => tasks_run.push("data_export".to_string()),
+                Err(e) => warn!(error=%e,"account archive processing failed"),
+            }
+        }
+
         // Cleanup temporary files
         match bounded(
             "cleanup_temp_files",
@@ -1335,23 +1594,6 @@ impl CronService {
                 tasks_run.push(format!("cleanup_form_state_cache: {count}"));
             }
             Some(Err(e)) => warn!(error = %e, "failed to cleanup form state"),
-            None => {}
-        }
-
-        // Process queues
-        match bounded(
-            "process_queues",
-            self.task_timeout,
-            &mut tasks_run,
-            self.tasks.process_queues(),
-        )
-        .await
-        {
-            Some(Ok(count)) => {
-                info!(processed = count, "processed queue items");
-                tasks_run.push(format!("process_queues: {count}"));
-            }
-            Some(Err(e)) => warn!(error = %e, "failed to process queues"),
             None => {}
         }
 
@@ -1486,6 +1728,40 @@ impl CronService {
             _ => {}
         }
 
+        // Keep the tool invocation record to its retention.
+        match bounded(
+            "cleanup_tool_invocations",
+            self.task_timeout,
+            &mut tasks_run,
+            self.tasks.cleanup_tool_invocations(),
+        )
+        .await
+        {
+            Some(Ok(count)) if count > 0 => {
+                info!(count = count, "pruned the tool invocation record");
+                tasks_run.push(format!("cleanup_tool_invocations: {count}"));
+            }
+            Some(Err(e)) => warn!(error = %e, "failed to prune the tool invocation record"),
+            _ => {}
+        }
+
+        // Close the proposals nobody decided in time.
+        match bounded(
+            "expire_tool_proposals",
+            self.task_timeout,
+            &mut tasks_run,
+            self.tasks.expire_tool_proposals(),
+        )
+        .await
+        {
+            Some(Ok(count)) if count > 0 => {
+                info!(count = count, "expired tool proposals");
+                tasks_run.push(format!("expire_tool_proposals: {count}"));
+            }
+            Some(Err(e)) => warn!(error = %e, "failed to expire tool proposals"),
+            _ => {}
+        }
+
         // Prune the kernel-internal security audit stream (one bounded policy)
         match bounded(
             "cleanup_security_audit_log",
@@ -1588,19 +1864,27 @@ impl CronService {
         // and follows the same resident-runner hand-off, but is independent of
         // any plugin `tap_queue_worker`, so it runs even when no plugin
         // implements one.
+        // The hand-off needs this process's runner to be running, not only the
+        // setting to be on: the runner is spawned at boot, so a setting switched
+        // on since then is picked up at the next restart, and until then this
+        // drain keeps going rather than leaving the queue to nobody (B341).
+        // Another server's runner draining at the same time is safe: the
+        // claims below are `SKIP LOCKED`.
         // A config read that cannot finish counts as "runner off", the answer a
         // failed read already gives: the cron drain then runs, and the `SKIP
         // LOCKED` claims make that safe even if a runner is draining too.
-        let runner_owns_drain = bounded(
+        let cron_steps_aside = bounded(
             "queue_runner_config",
             self.task_timeout,
             &mut tasks_run,
             self.queue_runner_config(),
         )
         .await
-        .is_some_and(|config| config.enabled);
-        if runner_owns_drain {
+        .is_some_and(|config| runner_owns_drain(config.enabled, self.queue_runner_running()));
+        if cron_steps_aside {
             debug!("resident queue-runner enabled; cron skips queue drains (D-46)");
+            // Said in the run's task list, so the cron report shows who drained.
+            tasks_run.push(QUEUE_DRAIN_LEFT_TO_RUNNER.to_string());
         } else {
             if let Some(ref dispatcher) = self.tap_dispatcher
                 && dispatcher.registry().has_tap("tap_queue_worker")
@@ -1673,8 +1957,21 @@ impl CronService {
             }
         }
 
+        // Where the static index is off, its change queue is emptied instead
+        // of drained.
+        if self.static_index_off {
+            match discard_static_index_queue(&self.pool).await {
+                Ok(0) => {}
+                Ok(n) => debug!(
+                    discarded = n,
+                    "static search index is off; its queue was emptied"
+                ),
+                Err(e) => warn!(error = %e, "failed to empty the static search index queue"),
+            }
+        }
+
         // Rebuild Pagefind index if the trovato_search plugin is enabled and requested it
-        if self.pagefind_enabled {
+        if self.pagefind_enabled && !self.static_index_off {
             if let Some(items) = self.items.clone() {
                 // A rebuild is never cut off part way. A requested full build
                 // clears its request before it starts and sets it again only
@@ -1868,11 +2165,6 @@ impl CronService {
         Ok(())
     }
 
-    /// Get the queue for pushing items.
-    pub fn queue(&self) -> &Arc<RedisQueue> {
-        &self.queue
-    }
-
     /// Drain the plugin queue with v2 semantics (P11d / D-45..D-47).
     ///
     /// For each plugin with claimable items, and then for **each of that
@@ -1883,7 +2175,8 @@ impl CronService {
     /// terminal outcome:
     ///
     /// - success (`tap_queue_worker` returns): the item is deleted;
-    /// - failure (worker traps or returns an error result) with
+    /// - permanent worker error: the item is dead lettered immediately;
+    /// - retryable failure (worker trap or ordinary error result) with
     ///   `attempts < max_attempts`: the item is rescheduled with exponential
     ///   backoff (`next_attempt_at = now + backoff`);
     /// - failure at `attempts >= max_attempts`: the item is dead-lettered
@@ -2201,7 +2494,15 @@ impl CronService {
                     let pool = self.pool.clone();
                     let ai = self.ai_providers.clone();
                     let vs = self.vector_store.clone();
-                    tokio::spawn(async move { run_embed_job(pool, ai, vs, job).await })
+                    tokio::spawn(async move {
+                        // On the blog the job was enqueued from: the item
+                        // load and every write are that blog's.
+                        crate::tenant_scope::for_job(
+                            job.tenant_id,
+                            run_embed_job(pool, ai, vs, job),
+                        )
+                        .await
+                    })
                 })
                 .collect();
 
@@ -2339,36 +2640,15 @@ impl CronService {
         }
         let now = chrono::Utc::now().timestamp();
         let lease_until = now + QUEUE_CLAIM_LEASE_SECS;
-        let rows = sqlx::query(
-            r#"
-            UPDATE plugin_queue
-            SET status = 'claimed',
-                locked_until = $2,
-                attempts = attempts + 1
-            WHERE id IN (
-                SELECT id FROM plugin_queue
-                WHERE plugin_name = $1
-                  AND queue_name = $5
-                  AND attempts < max_attempts
-                  AND (
-                        (status = 'ready' AND next_attempt_at <= $3)
-                     OR (status = 'claimed' AND locked_until <= $3)
-                  )
-                ORDER BY priority DESC, created_at ASC
-                LIMIT $4
-                FOR UPDATE SKIP LOCKED
-            )
-            RETURNING id, payload, attempts, max_attempts
-            "#,
-        )
-        .bind(plugin_name)
-        .bind(lease_until)
-        .bind(now)
-        .bind(limit as i64)
-        .bind(queue_name)
-        .fetch_all(&self.pool)
-        .await
-        .context("failed to claim plugin queue items")?;
+        let rows = sqlx::query(QUEUE_CLAIM_SQL)
+            .bind(plugin_name)
+            .bind(lease_until)
+            .bind(now)
+            .bind(limit as i64)
+            .bind(queue_name)
+            .fetch_all(&self.pool)
+            .await
+            .context("failed to claim plugin queue items")?;
 
         use sqlx::Row;
         Ok(rows
@@ -2379,6 +2659,7 @@ impl CronService {
                     payload: row.try_get("payload").ok()?,
                     attempts: row.try_get("attempts").ok()?,
                     max_attempts: row.try_get("max_attempts").ok()?,
+                    tenant_id: row.try_get("tenant_id").ok()?,
                 })
             })
             .collect())
@@ -2475,7 +2756,14 @@ impl CronService {
             self.ai_budgets.clone(),
             self.http.clone(),
         )
-        .with_plugin_runtime(dispatcher.runtime().clone());
+        .with_plugin_runtime(dispatcher.runtime().clone())
+        .with_http_allow(self.http_allow.clone())
+        // A fresh registry per background dispatch, not a shared one: a
+        // background drain is not the hot path `sign-jwt-es256` is for, and
+        // `CronService` has no long-lived place to hold one of its own.
+        .with_crypto_keys(Arc::new(
+            crate::services::crypto_keys::CryptoKeyRegistry::new(self.pool.clone()),
+        ));
         if let Some(limiter) = self.rate_limiter.clone() {
             services = services.with_rate_limiter(limiter);
         }
@@ -2501,20 +2789,20 @@ impl CronService {
         services
     }
 
+    /// Whether this process's resident queue runner is running: spawned at
+    /// boot because the setting was on, and not yet shut down.
+    pub fn queue_runner_running(&self) -> bool {
+        self.queue_runner_running
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     /// Load the resident queue-runner config from `site_config` (default off).
     ///
     /// Read fresh by the cron drain (to decide whether to step aside) and by the
     /// runner loop (so a runtime disable takes effect). A read error leaves the
     /// runner off so a broken config never silently starts a scheduler.
     pub async fn queue_runner_config(&self) -> QueueRunnerConfig {
-        match crate::models::SiteConfig::get(&self.pool, QUEUE_RUNNER_CONFIG_KEY).await {
-            Ok(Some(value)) => serde_json::from_value(value).unwrap_or_default(),
-            Ok(None) => QueueRunnerConfig::default(),
-            Err(e) => {
-                warn!(error = %e, "failed to read queue_runner config; runner stays off");
-                QueueRunnerConfig::default()
-            }
-        }
+        load_queue_runner_config(&self.pool).await
     }
 
     /// Run the resident queue-runner loop until `shutdown` fires (P11d / D-46).
@@ -2527,6 +2815,16 @@ impl CronService {
     /// double-delivers with a concurrent cron pass. Returns on graceful
     /// shutdown.
     pub async fn run_queue_runner(self: Arc<Self>, shutdown: tokio_util::sync::CancellationToken) {
+        self.queue_runner_running
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        // Cleared however the loop ends, so cron takes draining back.
+        struct Stopped<'a>(&'a std::sync::atomic::AtomicBool);
+        impl Drop for Stopped<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        let _stopped = Stopped(&self.queue_runner_running);
         let mut cfg = self.queue_runner_config().await;
         info!(
             poll_interval_secs = cfg.poll_interval_secs,
@@ -3303,6 +3601,27 @@ mod tests {
         // Never exceeds the ceiling, and never overflows on absurd inputs.
         assert_eq!(backoff_secs(1000), QUEUE_BACKOFF_CAP_SECS);
         assert!(backoff_secs(i32::MAX) <= QUEUE_BACKOFF_CAP_SECS);
+    }
+
+    /// The static search index is off in `host` tenancy mode only (hosted
+    /// tenancy part 6): a single site keeps it.
+    #[test]
+    fn the_static_index_is_off_in_host_mode_only() {
+        use crate::middleware::TenantResolution;
+        assert!(static_index_off(TenantResolution::Host));
+        assert!(!static_index_off(TenantResolution::Default));
+        assert!(!static_index_off(TenantResolution::Header));
+    }
+
+    #[test]
+    fn cron_keeps_draining_until_a_runner_is_running() {
+        assert!(!runner_owns_drain(false, false));
+        assert!(
+            !runner_owns_drain(true, false),
+            "switched on but not started: cron must still drain"
+        );
+        assert!(!runner_owns_drain(false, true), "switched off: cron drains");
+        assert!(runner_owns_drain(true, true));
     }
 
     #[test]

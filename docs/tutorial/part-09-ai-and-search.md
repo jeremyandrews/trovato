@@ -245,7 +245,11 @@ Configuration**:
   which only logs.
 - A grid, one row per provider and one column per role: the most tokens a member
   of that role may use in a period. `0` means unlimited. Blank means no budget
-  for that role.
+  for that role, with one exception: the `anonymous user` role, which reaches
+  the AI search endpoints with no sign in at all. A blank cell for anonymous
+  user gets a built in default cap, 100,000 tokens a period, instead of
+  unlimited, so a site that never opens this screen still has a brake on
+  anonymous spend. Put a value in, `0` included, to set your own.
 
 Ritrovo's `demo/config/variable.ai_token_budgets.yml` filled it in:
 
@@ -271,8 +275,9 @@ the account, not a role, so your own calls count against the `authenticated`
 line.
 
 Give every role that can call AI a line, because a role with no line and no
-`authenticated` line is unlimited. Never put `0` on a role unless you mean
-unlimited: a member of that role gets no limit at all.
+`authenticated` line is unlimited, the anonymous user role aside (see above).
+Never put `0` on a role unless you mean unlimited: a member of that role gets
+no limit at all.
 
 At the limit, in deny mode, the kernel refuses the call before it reaches the
 provider.
@@ -463,7 +468,7 @@ INFO trovato_mcp: Authenticated MCP user user_id=... username=editor_alice is_ad
 That line means the token works and the server loaded the site's plugins and
 templates. Before it, `loaded enabled plugins ... failed=0` says every plugin
 loaded. Ignore the WARN lines and
-`JWT_SECRET is not configured; OAuth2 disabled`: the MCP server does not use
+`OAuth2 is off: set JWT_SECRET (32 bytes or more) to turn it on`: the MCP server does not use
 OAuth2. It ends with `Error: failed to start MCP server` and
 `connection closed: initialize request`, which only means no client connected.
 If it ends with `invalid or expired API token` instead, the token file is wrong.

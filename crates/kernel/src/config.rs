@@ -11,11 +11,16 @@ const DEFAULT_CACHE_TTL: u64 = 60;
 
 /// Cache configuration loaded from `CACHE_TTL*` environment variables.
 ///
-/// Each per-cache TTL defaults to `CACHE_TTL` if its own variable is unset.
+/// The content type and gather query settings are reload intervals, not entry
+/// lifetimes (B332, B349); they keep their `CACHE_TTL_` names for
+/// compatibility. Each per-cache TTL defaults to `CACHE_TTL` if its own variable is unset.
 /// `CACHE_TTL` itself defaults to 60 seconds.
 #[derive(Debug, Clone)]
 pub struct CacheConfig {
-    /// Content type registry reload interval.
+    /// How often each server rereads the content types from the database
+    /// (`CACHE_TTL_CONTENT_TYPES`), to pick up a type written elsewhere whose
+    /// generation bump it missed. Not an expiry: the registry's entries never
+    /// expire on a clock (B332).
     pub ttl_content_types: Duration,
     /// Gather query registry reload interval.
     pub ttl_gather_queries: Duration,
@@ -35,28 +40,26 @@ impl CacheConfig {
     /// Resolution: each `CACHE_TTL_<NAME>` falls back to `CACHE_TTL`,
     /// which itself defaults to 60 seconds.
     pub fn from_env() -> Self {
-        let global = Self::parse_env_u64("CACHE_TTL").unwrap_or(DEFAULT_CACHE_TTL);
-        Self {
-            ttl_content_types: Duration::from_secs(
-                Self::parse_env_u64("CACHE_TTL_CONTENT_TYPES").unwrap_or(global),
-            ),
-            ttl_gather_queries: Duration::from_secs(
-                Self::parse_env_u64("CACHE_TTL_GATHER_QUERIES").unwrap_or(global),
-            ),
-            ttl_permissions: Duration::from_secs(
-                Self::parse_env_u64("CACHE_TTL_PERMISSIONS").unwrap_or(global),
-            ),
-            ttl_users: Duration::from_secs(Self::parse_env_u64("CACHE_TTL_USERS").unwrap_or(300)),
-            ttl_items: Duration::from_secs(Self::parse_env_u64("CACHE_TTL_ITEMS").unwrap_or(300)),
-            ttl_categories: Duration::from_secs(
-                Self::parse_env_u64("CACHE_TTL_CATEGORIES").unwrap_or(300),
-            ),
-        }
+        Self::from_lookup(&env_lookup)
     }
 
-    /// Parse an environment variable as `u64`, returning `None` if unset or invalid.
-    fn parse_env_u64(name: &str) -> Option<u64> {
-        env::var(name).ok().and_then(|v| v.parse().ok())
+    /// Resolve the cache configuration from an arbitrary settings source,
+    /// with the same fallbacks as [`Self::from_env`].
+    pub(crate) fn from_lookup(lookup: &dyn Fn(&str) -> Option<String>) -> Self {
+        let read = |name: &str| lookup(name).and_then(|v| v.parse::<u64>().ok());
+        let global = read("CACHE_TTL").unwrap_or(DEFAULT_CACHE_TTL);
+        Self {
+            ttl_content_types: Duration::from_secs(
+                read("CACHE_TTL_CONTENT_TYPES").unwrap_or(global),
+            ),
+            ttl_gather_queries: Duration::from_secs(
+                read("CACHE_TTL_GATHER_QUERIES").unwrap_or(global),
+            ),
+            ttl_permissions: Duration::from_secs(read("CACHE_TTL_PERMISSIONS").unwrap_or(global)),
+            ttl_users: Duration::from_secs(read("CACHE_TTL_USERS").unwrap_or(300)),
+            ttl_items: Duration::from_secs(read("CACHE_TTL_ITEMS").unwrap_or(300)),
+            ttl_categories: Duration::from_secs(read("CACHE_TTL_CATEGORIES").unwrap_or(300)),
+        }
     }
 }
 
@@ -88,6 +91,31 @@ pub(crate) fn parse_or<T: std::str::FromStr>(lookup: Lookup<'_>, name: &str, def
     lookup(name)
         .and_then(|v| v.trim().parse().ok())
         .unwrap_or(default)
+}
+
+/// The upload ceiling from `UPLOAD_MAX_FILE_SIZE`: bytes or a `KiB`, `MiB` or
+/// `GiB` suffix, 10 MiB when unset or empty. A value that is not a size, or is
+/// above 1 GiB (an upload is held in memory), stops the process starting with
+/// a message that says why, rather than quietly running with another number.
+pub(crate) fn upload_ceiling_from(lookup: Lookup<'_>) -> Result<u64> {
+    use crate::file::limits::{
+        DEFAULT_UPLOAD_MAX_FILE_SIZE, MAX_UPLOAD_CEILING, UPLOAD_CEILING_VARIABLE, format_size,
+        parse_size,
+    };
+    let Some(raw) = lookup(UPLOAD_CEILING_VARIABLE).filter(|v| !v.trim().is_empty()) else {
+        return Ok(DEFAULT_UPLOAD_MAX_FILE_SIZE);
+    };
+    let bytes = parse_size(&raw).map_err(|e| anyhow::anyhow!("{UPLOAD_CEILING_VARIABLE}: {e}"))?;
+    if bytes > MAX_UPLOAD_CEILING {
+        anyhow::bail!(
+            "{UPLOAD_CEILING_VARIABLE} is {}, above the {} limit: an upload is held in memory, \
+             so a larger ceiling is refused (use a value up to {})",
+            format_size(bytes),
+            format_size(MAX_UPLOAD_CEILING),
+            format_size(MAX_UPLOAD_CEILING),
+        );
+    }
+    Ok(bytes)
 }
 
 /// The shortest `HEALTH_TOKEN` accepted: it is checked on requests that no
@@ -325,6 +353,10 @@ mod tests {
 /// and `AppState` is handed to every request handler in the process.
 #[derive(Debug, Clone)]
 pub struct RuntimeConfig {
+    /// Maximum size of one downloadable archive volume.
+    pub data_export_part_max_bytes: usize,
+    /// Hours a completed archive remains available.
+    pub data_export_retention_hours: u32,
     /// Static-asset search path. A later directory wins a collision.
     pub static_dirs: Vec<PathBuf>,
 
@@ -345,6 +377,23 @@ pub struct RuntimeConfig {
 
     /// Tenant resolution strategy for each request.
     pub tenant_resolution: crate::middleware::TenantResolution,
+
+    /// A hostname that always carries the default tenant, exempt from
+    /// host-mode resolution: network administration, signup, incoming
+    /// webhooks (`NETWORK_HOST`). Only meaningful once
+    /// `TENANT_RESOLUTION_METHOD=host`.
+    pub network_host: Option<String>,
+
+    /// The base domain host-mode subdomains are created under (`BASE_DOMAIN`,
+    /// e.g. `trovato.blog`). A custom domain may not equal it or be a
+    /// subdomain of it. Only meaningful once `TENANT_RESOLUTION_METHOD=host`.
+    pub base_domain: Option<String>,
+
+    /// Bearer token gating `GET /_tenant/domain-allowed`
+    /// (`DOMAIN_CHECK_SECRET`), the reverse-proxy on-demand-TLS authorization
+    /// endpoint. Unset: only a loopback caller sees it, the same rule
+    /// `/metrics` uses (see `crate::routes::health::is_operator`).
+    pub domain_check_secret: Option<String>,
 
     /// Request duration above which a request is logged as slow, and above five
     /// times which it is logged as an error.
@@ -432,12 +481,37 @@ pub struct RuntimeConfig {
     /// precedence `UPDATE_CHECK` gives the environment over a site setting.
     pub cron_interval_override: Option<u64>,
 
+    /// Edge caching headers (B303): `EDGE_CACHE_MAX_AGE`,
+    /// `EDGE_CACHE_S_MAXAGE` and `EDGE_CACHE_TAG_HEADER`. See
+    /// `crate::middleware::edge_cache`.
+    pub edge_cache: crate::middleware::EdgeCacheConfig,
+
+    /// The largest upload the process accepts, in bytes (`UPLOAD_MAX_FILE_SIZE`,
+    /// bytes or a `KiB`, `MiB` or `GiB` suffix; default 10 MiB, at most 1 GiB).
+    /// An administrator can set lower limits on `/admin/config/media`, never
+    /// higher ones. An upload is held in memory, so concurrent uploads times
+    /// this must fit in it.
+    pub upload_max_file_size: u64,
+
     /// Process-level overrides of the timer throttles (B278):
     /// `TIMER_MAX_CONCURRENT`, `TIMER_MAX_PER_PLUGIN`, `TIMER_MIN_REPEAT_SECS`
     /// and `TIMER_MAX_PAYLOAD_BYTES`. Each one set wins over the
     /// `timer_settings` `site_config` row edited on `/admin/reports/timers`,
     /// as `CRON_INTERVAL_SECS` wins over the cron interval.
     pub timer_overrides: crate::timer::TimerOverrides,
+
+    /// Whether `/files/` and an image style derivative may serve a stored
+    /// path that has no `file_managed` row (`SERVE_UNMANAGED_FILES`, default
+    /// `true`, which serves exactly as every site has so far).
+    ///
+    /// A ported site's files are copied into the store ahead of the importer,
+    /// so between the copy and the last `file` record some, or on a flawed
+    /// migration all, of them have no row, and with no row there is no
+    /// ownership or reference check to refuse a private one with. Set to
+    /// `false`, a path with no row is `404` before storage is ever read, so a
+    /// migration that failed to register every file can never leak one; set it
+    /// back to `true` only once every migrated file has a `file` record.
+    pub serve_unmanaged_files: bool,
 }
 
 /// The SMTP configuration mail is sent with, as an administrator may see it.
@@ -503,6 +577,12 @@ pub struct Config {
     /// Plugin names to force-disable on first install (from DISABLED_PLUGINS env var).
     pub disabled_plugins: Vec<String>,
 
+    /// The one named plugin, one named private/loopback destination, one named
+    /// port each entry grants (`PLUGIN_HTTP_PRIVATE_ALLOW`). Empty (the
+    /// default) is today's behaviour: no plugin reaches a private or loopback
+    /// address. See [`crate::plugin_http_allow`].
+    pub(crate) plugin_http_private_allow: crate::plugin_http_allow::PluginHttpAllow,
+
     /// SMTP host for email delivery. When None, email is disabled.
     pub smtp_host: Option<String>,
 
@@ -520,6 +600,14 @@ pub struct Config {
 
     /// From address for outgoing email.
     pub smtp_from_email: String,
+
+    /// Which providers fill each slot (`SLOT_MAIL_TRANSPORT`, `SLOT_MAIL_TRANSPORT_BULK`).
+    /// Every slot on its built in provider unless the operator says otherwise.
+    pub slots: crate::slots::SlotChoices,
+
+    /// Days a found geocoding answer is cached (`GEOCODE_CACHE_DAYS`, default 30;
+    /// at least 1). A `not_found` answer is cached for one day regardless.
+    pub geocode_cache_days: u32,
 
     /// Public site URL for constructing links in emails.
     pub site_url: String,
@@ -592,6 +680,11 @@ pub struct Config {
 
     /// The configuration request handling reads. See [`RuntimeConfig`].
     pub runtime: RuntimeConfig,
+
+    /// The `CACHE_TTL*` settings the long-lived services read once, at
+    /// construction. Carried here so a caller (a test) can steer one app's
+    /// caches without setting a process-wide environment variable.
+    pub cache: CacheConfig,
 }
 
 /// Mail outbox, worker and limit settings (BG18, `docs/design/mail-queue.md`).
@@ -626,6 +719,19 @@ pub struct MailConfig {
     /// Bulk messages for the whole network per hour
     /// (`MAIL_NETWORK_HOURLY_LIMIT`, 20000).
     pub network_hourly_limit: i64,
+    /// The mail provider's webhook signing key (`MAIL_WEBHOOK_SIGNING_KEY`).
+    /// Unset, the bounce webhook answers 404.
+    pub webhook_signing_key: Option<WebhookKey>,
+}
+
+/// A webhook signing key: a secret, so its `Debug` never prints it.
+#[derive(Clone, PartialEq, Eq)]
+pub struct WebhookKey(pub String);
+
+impl std::fmt::Debug for WebhookKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("WebhookKey(..)")
+    }
 }
 
 impl Default for MailConfig {
@@ -652,6 +758,10 @@ impl MailConfig {
             blog_daily_limit: count("MAIL_BLOG_DAILY_LIMIT", 5000),
             blog_transactional_hourly_limit: count("MAIL_BLOG_TRANSACTIONAL_HOURLY_LIMIT", 500),
             network_hourly_limit: count("MAIL_NETWORK_HOURLY_LIMIT", 20000),
+            webhook_signing_key: lookup("MAIL_WEBHOOK_SIGNING_KEY")
+                .map(|k| k.trim().to_string())
+                .filter(|k| !k.is_empty())
+                .map(WebhookKey),
         }
     }
 }
@@ -756,6 +866,54 @@ pub(crate) fn split_search_path_value(
     }
 }
 
+/// Log one WARN for each directory the server will write that it cannot
+/// create or write to, naming the setting to change. Never fails: search and
+/// uploads report the same problem when they run.
+pub fn warn_unwritable_dirs(config: &Config) {
+    let pagefind = &config.runtime.pagefind_output_dir;
+    // The index is built in a directory beside the output directory.
+    let build_parent = pagefind
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map_or_else(|| PathBuf::from("."), PathBuf::from);
+    let mut dirs = vec![(pagefind.clone(), "PAGEFIND_OUTPUT_DIR")];
+    dirs.push((
+        build_parent,
+        "PAGEFIND_OUTPUT_DIR (the build directory beside it)",
+    ));
+    if matches!(config.file_storage, crate::file::StorageConfig::Local) {
+        dirs.push((config.uploads_dir.clone(), "UPLOADS_DIR"));
+    }
+    for (dir, setting) in dirs {
+        if let Err(e) = dir_is_writable(&dir) {
+            tracing::warn!(
+                path = %dir.display(),
+                error = %e,
+                "{setting} is not writable; set it, or DATA_DIR, to a writable directory"
+            );
+        }
+    }
+}
+
+/// Create `dir` if missing, then prove a file can be written in it.
+fn dir_is_writable(dir: &std::path::Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    // `create_new` never opens, truncates or follows anything that exists, and
+    // the nanosecond suffix keeps servers sharing a volume apart.
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let probe = dir.join(format!(
+        ".trovato-write-check-{}-{nanos}",
+        std::process::id()
+    ));
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)?;
+    std::fs::remove_file(&probe)
+}
+
 impl Config {
     /// Load configuration from environment variables.
     ///
@@ -810,8 +968,12 @@ impl Config {
         let templates_dirs = settings.search_path("TEMPLATES_DIR", "./templates");
         let themes_dirs = settings.search_path("THEMES_DIR", "./themes");
         let static_dirs = settings.search_path("STATIC_DIR", "./static");
+        // `DATA_DIR` moves both writable defaults under one directory; an
+        // explicit `UPLOADS_DIR` or `PAGEFIND_OUTPUT_DIR` still wins.
+        let data_dir = get("DATA_DIR").map(PathBuf::from);
         let pagefind_output_dir = get("PAGEFIND_OUTPUT_DIR")
             .map(PathBuf::from)
+            .or_else(|| data_dir.as_ref().map(|d| d.join("pagefind")))
             .unwrap_or_else(|| {
                 static_dirs
                     .first()
@@ -822,6 +984,7 @@ impl Config {
 
         let uploads_dir = get("UPLOADS_DIR")
             .map(PathBuf::from)
+            .or_else(|| data_dir.as_ref().map(|d| d.join("uploads")))
             .unwrap_or_else(|| PathBuf::from("./uploads"));
 
         let files_url = get("FILES_URL").unwrap_or_else(|| "/files".to_string());
@@ -837,6 +1000,16 @@ impl Config {
             .to_lowercase();
 
         let disabled_plugins = settings.csv("DISABLED_PLUGINS", &[]);
+
+        // The operator override letting one named plugin reach one named
+        // private/loopback destination. Empty ⇒ no plugin reaches one, as
+        // before. A bad entry is a hard error, the same reasoning
+        // TRUSTED_PROXIES below gets: a dropped entry would silently leave an
+        // operator believing a plugin can reach a destination it cannot.
+        let plugin_http_private_allow = crate::plugin_http_allow::PluginHttpAllow::parse(
+            &get("PLUGIN_HTTP_PRIVATE_ALLOW").unwrap_or_default(),
+        )
+        .map_err(|e| anyhow::anyhow!("PLUGIN_HTTP_PRIVATE_ALLOW: {e}"))?;
 
         let smtp_host = get("SMTP_HOST");
 
@@ -857,6 +1030,14 @@ impl Config {
 
         let smtp_from_email =
             get("SMTP_FROM_EMAIL").unwrap_or_else(|| "noreply@localhost".to_string());
+
+        // Provider slots: one setting each. A bad value is a hard error, like
+        // `COOKIE_SECURE`: a dropped entry would quietly leave mail on a
+        // transport the operator did not choose.
+        let slots = crate::slots::SlotChoices::from_settings(|k| get(k))
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+
+        let geocode_cache_days = parse_or(get, "GEOCODE_CACHE_DAYS", 30u32).clamp(1, 3650);
 
         let site_url = get("SITE_URL").unwrap_or_else(|| format!("http://localhost:{port}"));
 
@@ -900,6 +1081,18 @@ impl Config {
             Some("0" | "false" | "no" | "off") => false,
             Some(other) => anyhow::bail!("MIGRATE_ON_START must be true or false, not {other:?}"),
         };
+        // Strict, as `MIGRATE_ON_START` is: a typo here must not quietly leave
+        // a ported site's unregistered files servable to anyone.
+        let serve_unmanaged_files = match get("SERVE_UNMANAGED_FILES")
+            .map(|v| v.trim().to_ascii_lowercase())
+            .as_deref()
+        {
+            None | Some("" | "1" | "true" | "yes" | "on") => true,
+            Some("0" | "false" | "no" | "off") => false,
+            Some(other) => {
+                anyhow::bail!("SERVE_UNMANAGED_FILES must be true or false, not {other:?}")
+            }
+        };
         let default_drain = if get("KUBERNETES_SERVICE_HOST").is_some() {
             5
         } else {
@@ -936,10 +1129,25 @@ impl Config {
             cron_key: get("CRON_KEY").unwrap_or_else(|| "default-cron-key".to_string()),
             security_headers: crate::middleware::SecurityHeaders::from_lookup(get),
             tenant_resolution: crate::middleware::TenantResolution::from_lookup(get),
+            // Normalised exactly as a request's `Host` is, so the two compare
+            // equal; a value that is not a hostname at all (an IP literal,
+            // say) never matches a request and is treated as unset.
+            network_host: get("NETWORK_HOST")
+                .and_then(|h| crate::models::tenant::normalize_host(&h)),
+            base_domain: get("BASE_DOMAIN").and_then(|h| crate::models::tenant::normalize_host(&h)),
+            domain_check_secret: get("DOMAIN_CHECK_SECRET").filter(|t| !t.trim().is_empty()),
             slow_request_threshold_ms: parse_or(get, "QUERY_SLOW_THRESHOLD_MS", 100),
             server_timing: crate::middleware::ServerTimingDetail::from_setting(
                 get("SERVER_TIMING").as_deref(),
             ),
+            data_export_part_max_bytes: parse_or(
+                get,
+                "DATA_EXPORT_PART_MAX_BYTES",
+                256 * 1024 * 1024_usize,
+            )
+            .max(1),
+            data_export_retention_hours: parse_or(get, "DATA_EXPORT_RETENTION_HOURS", 168_u32)
+                .max(1),
             profile_fingerprints: false,
             metrics_token,
             security_audit_retention_days: crate::audit::retention_days_from(
@@ -976,7 +1184,10 @@ impl Config {
                 .map(|raw| raw.trim().parse::<u64>())
                 .transpose()
                 .context("CRON_INTERVAL_SECS must be a valid non-negative integer")?,
+            edge_cache: crate::middleware::EdgeCacheConfig::from_lookup(get)?,
+            upload_max_file_size: upload_ceiling_from(get)?,
             timer_overrides: crate::timer::TimerOverrides::from_lookup(get)?,
+            serve_unmanaged_files,
         };
 
         Ok(Self {
@@ -991,12 +1202,15 @@ impl Config {
             cors_allowed_origins,
             cookie_same_site,
             disabled_plugins,
+            plugin_http_private_allow,
             smtp_host,
             smtp_port,
             smtp_username,
             smtp_password,
             smtp_encryption,
             smtp_from_email,
+            slots,
+            geocode_cache_days,
             site_url,
             gather_max_page_size,
             language_negotiation_methods,
@@ -1010,6 +1224,7 @@ impl Config {
             health_token,
             mail: MailConfig::from_lookup(get),
             runtime,
+            cache: CacheConfig::from_lookup(get),
         })
     }
 }
@@ -1180,6 +1395,34 @@ mod config_tests {
         assert!(err.contains("CRON_INTERVAL_SECS"), "{err}");
     }
 
+    /// A blank signing key is no key: the webhook stays off (404) rather than
+    /// accepting HMACs under "", which anyone can compute. The key is trimmed,
+    /// and `Debug` never prints it.
+    #[test]
+    fn the_webhook_signing_key_is_trimmed_and_a_blank_one_is_unset() {
+        assert_eq!(with_db(&[]).mail.webhook_signing_key, None);
+        for blank in ["", "   ", "\t\n"] {
+            assert_eq!(
+                with_db(&[("MAIL_WEBHOOK_SIGNING_KEY", blank)])
+                    .mail
+                    .webhook_signing_key,
+                None,
+                "a blank key {blank:?} must leave the webhook off"
+            );
+        }
+        let config = with_db(&[("MAIL_WEBHOOK_SIGNING_KEY", "  key-abc-123 \n")]);
+        assert_eq!(
+            config.mail.webhook_signing_key,
+            Some(WebhookKey("key-abc-123".to_string()))
+        );
+        let debug = format!("{:?}", config.mail);
+        assert!(
+            !debug.contains("key-abc-123"),
+            "Debug printed the key: {debug}"
+        );
+        assert!(debug.contains("WebhookKey(..)"), "{debug}");
+    }
+
     /// The drain defaults to a Kubernetes endpoint update only under Kubernetes;
     /// an explicit value wins either way. `MIGRATE_ON_START` reads strictly:
     /// a value that is not a boolean fails startup.
@@ -1272,6 +1515,51 @@ mod config_tests {
             err.contains("CLIENT_IP_STORAGE") && err.contains("hashed"),
             "{err}"
         );
+    }
+
+    /// `DATA_DIR` unset leaves both writable defaults where they have always
+    /// been.
+    #[test]
+    fn data_dir_unset_keeps_the_defaults() {
+        let config = with_db(&[]);
+        assert_eq!(config.uploads_dir, PathBuf::from("./uploads"));
+        assert_eq!(
+            config.runtime.pagefind_output_dir,
+            PathBuf::from("./static/pagefind")
+        );
+    }
+
+    /// `DATA_DIR` set moves uploads and the search index under it.
+    #[test]
+    fn data_dir_moves_uploads_and_the_search_index() {
+        let config = with_db(&[("DATA_DIR", "/data")]);
+        assert_eq!(config.uploads_dir, PathBuf::from("/data/uploads"));
+        assert_eq!(
+            config.runtime.pagefind_output_dir,
+            PathBuf::from("/data/pagefind")
+        );
+    }
+
+    /// An explicit `UPLOADS_DIR` or `PAGEFIND_OUTPUT_DIR` wins over `DATA_DIR`.
+    #[test]
+    fn explicit_dirs_win_over_data_dir() {
+        let config = with_db(&[
+            ("DATA_DIR", "/data"),
+            ("UPLOADS_DIR", "/up"),
+            ("PAGEFIND_OUTPUT_DIR", "/pf"),
+        ]);
+        assert_eq!(config.uploads_dir, PathBuf::from("/up"));
+        assert_eq!(config.runtime.pagefind_output_dir, PathBuf::from("/pf"));
+    }
+
+    /// A directory that cannot be created is reported, not fatal.
+    #[test]
+    fn unwritable_dir_is_an_error_not_a_panic() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let file = tmp.path().join("plain-file");
+        std::fs::write(&file, b"").expect("file");
+        assert!(dir_is_writable(&file.join("sub")).is_err());
+        assert!(dir_is_writable(&tmp.path().join("a/b")).is_ok());
     }
 
     /// `PAGEFIND_OUTPUT_DIR` moves the index, say onto a volume every server
@@ -1653,5 +1941,149 @@ mod config_tests {
             config.runtime.static_dirs,
             vec![PathBuf::from("/srv/from_env_probe")]
         );
+    }
+
+    /// `PLUGIN_HTTP_PRIVATE_ALLOW` unset keeps the allowlist empty: today's
+    /// behaviour, no plugin reaches a private or loopback address (test h).
+    #[test]
+    fn plugin_http_private_allow_defaults_empty() {
+        assert!(with_db(&[]).plugin_http_private_allow.is_empty());
+    }
+
+    /// A well-formed entry resolves and is carried on the config.
+    #[test]
+    fn plugin_http_private_allow_parses_a_valid_entry() {
+        let config = with_db(&[(
+            "PLUGIN_HTTP_PRIVATE_ALLOW",
+            "trovato_cdn_purge@10.0.0.5:6081",
+        )]);
+        assert_eq!(config.plugin_http_private_allow.entries().len(), 1);
+        assert_eq!(
+            config.plugin_http_private_allow.entries()[0].plugin,
+            "trovato_cdn_purge"
+        );
+    }
+
+    /// A malformed entry refuses startup naming the variable and the entry
+    /// (as `COOKIE_SECURE` does), rather than silently dropping it.
+    #[test]
+    fn plugin_http_private_allow_malformed_entry_refuses_startup() {
+        let err = config_from(&[
+            ("DATABASE_URL", "postgres://x"),
+            ("PLUGIN_HTTP_PRIVATE_ALLOW", "not-even-an-entry"),
+        ])
+        .expect_err("a malformed entry must fail startup");
+        let message = err.to_string();
+        assert!(
+            message.contains("PLUGIN_HTTP_PRIVATE_ALLOW"),
+            "got: {message}"
+        );
+        assert!(message.contains("not-even-an-entry"), "got: {message}");
+    }
+
+    /// A missing port is refused, naming the variable.
+    #[test]
+    fn plugin_http_private_allow_missing_port_refuses_startup() {
+        let err = config_from(&[
+            ("DATABASE_URL", "postgres://x"),
+            ("PLUGIN_HTTP_PRIVATE_ALLOW", "p1@10.0.0.5"),
+        ])
+        .expect_err("a missing port must fail startup");
+        assert!(err.to_string().contains("PLUGIN_HTTP_PRIVATE_ALLOW"));
+    }
+
+    /// An unknown destination shape (neither an IP literal, a CIDR, nor a
+    /// hostname) is refused, naming the variable.
+    #[test]
+    fn plugin_http_private_allow_unknown_shape_refuses_startup() {
+        let err = config_from(&[
+            ("DATABASE_URL", "postgres://x"),
+            ("PLUGIN_HTTP_PRIVATE_ALLOW", "p1@not a hostname!!:80"),
+        ])
+        .expect_err("an unknown destination shape must fail startup");
+        assert!(err.to_string().contains("PLUGIN_HTTP_PRIVATE_ALLOW"));
+    }
+
+    /// Point (g): a destination in link-local (including the cloud-metadata
+    /// address), multicast, broadcast or unspecified space is refused at
+    /// startup, naming the variable, whether named as a literal or a CIDR.
+    #[test]
+    fn plugin_http_private_allow_never_allowable_destinations_refuse_startup() {
+        for bad in [
+            "p1@169.254.169.254:80", // cloud metadata
+            "p1@169.254.0.0/16:80",  // link-local CIDR
+            "p1@224.0.0.1:80",       // multicast
+            "p1@255.255.255.255:80", // broadcast
+            "p1@0.0.0.0:80",         // unspecified
+        ] {
+            let err = config_from(&[
+                ("DATABASE_URL", "postgres://x"),
+                ("PLUGIN_HTTP_PRIVATE_ALLOW", bad),
+            ])
+            .expect_err(&format!("{bad} must fail startup"));
+            let message = err.to_string();
+            assert!(
+                message.contains("PLUGIN_HTTP_PRIVATE_ALLOW"),
+                "{bad}: got {message}"
+            );
+        }
+    }
+
+    /// Loopback and RFC 1918 destinations, in contrast, are exactly what the
+    /// setting exists to allow, and must not be refused at startup.
+    #[test]
+    fn plugin_http_private_allow_loopback_and_private_destinations_start_up() {
+        for good in ["p1@127.0.0.1:80", "p1@10.0.0.5:80", "p1@[fd00::1]:80"] {
+            config_from(&[
+                ("DATABASE_URL", "postgres://x"),
+                ("PLUGIN_HTTP_PRIVATE_ALLOW", good),
+            ])
+            .unwrap_or_else(|e| panic!("{good} must start up, got: {e}"));
+        }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod upload_ceiling_tests {
+    use super::upload_ceiling_from;
+
+    fn ceiling(value: Option<&str>) -> anyhow::Result<u64> {
+        let value = value.map(str::to_string);
+        upload_ceiling_from(&move |name| {
+            assert_eq!(name, "UPLOAD_MAX_FILE_SIZE");
+            value.clone()
+        })
+    }
+
+    #[test]
+    fn unset_is_ten_mebibytes() {
+        assert_eq!(ceiling(None).unwrap(), 10 * 1024 * 1024);
+        assert_eq!(ceiling(Some("  ")).unwrap(), 10 * 1024 * 1024);
+    }
+
+    #[test]
+    fn bytes_and_suffixes_are_read() {
+        assert_eq!(ceiling(Some("2048")).unwrap(), 2048);
+        assert_eq!(ceiling(Some("64 KiB")).unwrap(), 64 * 1024);
+        assert_eq!(ceiling(Some("30MiB")).unwrap(), 30 * 1024 * 1024);
+        assert_eq!(ceiling(Some("1GiB")).unwrap(), 1024 * 1024 * 1024);
+    }
+
+    #[test]
+    fn above_a_gibibyte_or_not_a_size_stops_startup_with_a_message() {
+        let message = ceiling(Some("2 GiB")).unwrap_err().to_string();
+        assert!(
+            message.contains("UPLOAD_MAX_FILE_SIZE") && message.contains("1 GiB"),
+            "{message}"
+        );
+        assert!(ceiling(Some("1025 MiB")).is_err());
+        assert!(
+            ceiling(Some("lots"))
+                .unwrap_err()
+                .to_string()
+                .contains("UPLOAD_MAX_FILE_SIZE")
+        );
+        assert!(ceiling(Some("0")).is_err());
     }
 }

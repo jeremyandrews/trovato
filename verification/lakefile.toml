@@ -1,0 +1,19 @@
+# The Lean model of Trovato's item access rule (B400a). Lean core only: no
+# Mathlib, no Batteries, so a cold build takes seconds.
+name = "trovato_verification"
+version = "0.1.0"
+defaultTargets = ["Trovato", "trovato_spec", "decode_fixture"]
+
+# The model (Trovato.Access), its theorems (Trovato.AccessTheorems) and the
+# oracle's JSON and schema code.
+[[lean_lib]]
+name = "Trovato"
+
+# The oracle the differential test runs: JSON facts in, JSON decisions out.
+[[lean_exe]]
+name = "trovato_spec"
+root = "Main"
+
+[[lean_exe]]
+name = "decode_fixture"
+root = "DecodeFixture"

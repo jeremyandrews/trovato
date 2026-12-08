@@ -143,6 +143,7 @@ async fn do_query_raw(
         return Err(host_errors::ERR_DDL_REJECTED);
     }
     guard_raw(sql, sql_guard::check_query_raw(sql))?;
+    refuse_raw_per_blog_on_blog_host(sql)?;
 
     // Read only from the transaction's first statement. The parser above is the
     // first control and this is the second: a write the parser somehow blessed
@@ -267,6 +268,7 @@ async fn do_execute_raw(
         return Err(host_errors::ERR_DDL_REJECTED);
     }
     guard_raw(sql, sql_guard::check_execute_raw(sql))?;
+    refuse_raw_per_blog_on_blog_host(sql)?;
 
     let mut conn = pool.acquire().await.map_err(|e| {
         warn!(error = %e, "failed to acquire DB connection for plugin execute");
@@ -303,21 +305,26 @@ async fn do_execute_raw(
     };
 
     let _ = conn.execute("COMMIT").await;
-    bump_tables(sql_guard::relations(sql).iter().map(String::as_str));
+    // Hand the connection back first: a reload the clear starts needs one.
+    drop(conn);
+    clear_and_bump_tables(sql_guard::relations(sql).iter().map(String::as_str)).await;
 
     Ok(result.rows_affected())
 }
 
-/// Tell every server whose in-process cache holds rows of `tables` to clear it
-/// (`cache::generation`). A plugin write has no handle on the kernel's
-/// services, so this server clears on its own bump too, within the poll.
-fn bump_tables<'a>(tables: impl IntoIterator<Item = &'a str>) {
+/// After a plugin write has committed: clear this server's in-process cache of
+/// every kind that holds rows of `tables`, awaited, and then tell the other
+/// servers to clear theirs (`cache::generation::clear_then_bump`). The plugin's
+/// next read, or the redirect it answers with, finds the new row here. A reload
+/// that fails is logged and left to the watcher's retry; until then this server
+/// may still serve what it held before.
+async fn clear_and_bump_tables<'a>(tables: impl IntoIterator<Item = &'a str>) {
     let kinds: Vec<CacheKind> = tables
         .into_iter()
         .filter_map(CacheKind::for_table)
         .collect();
     if !kinds.is_empty() {
-        crate::cache::generation::bump_all(&kinds);
+        crate::cache::generation::clear_then_bump(&kinds).await;
     }
 }
 
@@ -328,7 +335,47 @@ fn enforce_table(policy: &DbPolicy, table: &str) -> std::result::Result<(), i32>
     policy.check_table(table).map_err(|msg| {
         warn!(denied = %msg, "plugin db call rejected: table outside allowlist");
         host_errors::ERR_TABLE_NOT_DECLARED
-    })
+    })?;
+    refuse_per_blog_on_blog_host([table])
+}
+
+/// Refuse a plugin statement naming a per blog table on a blog host in
+/// `host` resolution mode (hosted tenancy part 2).
+///
+/// Plugin SQL is written without a tenant, so on a blog's host it would read
+/// or change every blog's rows (a series' sibling titles, a book's pages).
+/// Until plugin storage is scoped per blog it fails closed there, with the
+/// code an undeclared table already returns, so the SDK is unchanged. Outside
+/// a `host` mode request, and on the network host, nothing changes.
+fn refuse_per_blog_on_blog_host<'a>(
+    tables: impl IntoIterator<Item = &'a str>,
+) -> std::result::Result<(), i32> {
+    if !crate::tenant_scope::on_blog_host() {
+        return Ok(());
+    }
+    match tables
+        .into_iter()
+        .find(|table| crate::tenant_scope::is_refused_on_blog_host(table))
+    {
+        Some(table) => {
+            warn!(
+                table,
+                "plugin db call refused: a per blog table on a blog host"
+            );
+            Err(host_errors::ERR_TABLE_NOT_DECLARED)
+        }
+        None => Ok(()),
+    }
+}
+
+/// [`refuse_per_blog_on_blog_host`] for a raw statement: every table it
+/// names. A statement that does not parse was already refused by the guard.
+fn refuse_raw_per_blog_on_blog_host(sql: &str) -> std::result::Result<(), i32> {
+    if !crate::tenant_scope::on_blog_host() {
+        return Ok(());
+    }
+    let tables = sql_guard::relations(sql);
+    refuse_per_blog_on_blog_host(tables.iter().map(String::as_str))
 }
 
 /// Build and execute a structured SELECT query.
@@ -452,7 +499,7 @@ async fn do_insert(
 
     // Bypass read-only guard since INSERT RETURNING needs row results.
     let rows = fetch_rows(pool, &sql, &params, Access::ReadWrite).await?;
-    bump_tables([table]);
+    clear_and_bump_tables([table]).await;
     Ok(rows)
 }
 
@@ -686,7 +733,7 @@ async fn do_upsert(
     );
     let params: Vec<serde_json::Value> = data.into_iter().map(|(_, v)| v).collect();
     let rows = fetch_rows(pool, &sql, &params, Access::ReadWrite).await?;
-    bump_tables([table]);
+    clear_and_bump_tables([table]).await;
     Ok(rows)
 }
 
@@ -1510,14 +1557,14 @@ mod tests {
         }
     }
 
-    /// The one shipped statement this change does stop. `trovato_ai` reads its
-    /// field rules from `site_config`, which holds the SMTP password, so the
-    /// table is on the protected floor and the read is refused. The plugin
-    /// already handles the error (it logs the code and returns no rules), and
-    /// the query was already failing for its own reason: it filters on a column
-    /// named `name` and the column is `key`.
+    /// A raw read of `site_config` stays refused. The table holds the SMTP
+    /// password and other secrets, so it is on the protected floor. This was
+    /// once the statement `trovato_ai` sent for its field rules (B374 moved
+    /// that read to the `variables` host interface, which is the supported way
+    /// for a plugin to read its own configuration); no shipped plugin sends it
+    /// now, and none may.
     #[test]
-    fn the_trovato_ai_site_config_read_is_refused_and_this_is_deliberate() {
+    fn a_raw_read_of_site_config_is_refused() {
         assert!(matches!(
             sql_guard::check_query_raw("SELECT value FROM site_config WHERE name = $1"),
             Err(sql_guard::RawSqlReject::ProtectedTable(_))
@@ -1548,6 +1595,93 @@ mod tests {
     /// disabled — the shape a `db`-declaring, non-raw plugin gets.
     fn policy_allowing(table: &str) -> DbPolicy {
         DbPolicy::from_parts("probe", [table.to_string()], false)
+    }
+
+    /// A blog host's scope (hosted tenancy, `host` mode).
+    fn on_blog() -> crate::tenant_scope::Scope {
+        crate::tenant_scope::Scope {
+            tenant: uuid::Uuid::now_v7(),
+            network_host: false,
+        }
+    }
+
+    /// The query a series plugin runs for an item's siblings: it names no
+    /// tenant, so on a blog host it is refused before it reaches the pool.
+    const SIBLINGS: &str = "SELECT i.id, i.title FROM item i \
+                            JOIN series_entry s ON s.item_id = i.id WHERE s.series = $1";
+
+    #[tokio::test]
+    async fn raw_sql_over_a_per_blog_table_is_refused_on_a_blog_host() {
+        let refused = crate::tenant_scope::scope(on_blog(), async {
+            (
+                do_query_raw(&lazy_pool(), SIBLINGS, &[]).await.unwrap_err(),
+                do_execute_raw(&lazy_pool(), "UPDATE comment SET status = 0", &[])
+                    .await
+                    .unwrap_err(),
+            )
+        })
+        .await;
+        assert_eq!(
+            refused,
+            (
+                host_errors::ERR_TABLE_NOT_DECLARED,
+                host_errors::ERR_TABLE_NOT_DECLARED
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn a_structured_call_on_a_per_blog_table_is_refused_on_a_blog_host() {
+        let policy = DbPolicy::from_parts("probe", ["item".to_string()], false);
+        let q = r#"{"table":"item","columns":["id"]}"#;
+        let refused = crate::tenant_scope::scope(on_blog(), async {
+            do_select(&policy, &lazy_pool(), q).await.unwrap_err()
+        })
+        .await;
+        assert_eq!(refused, host_errors::ERR_TABLE_NOT_DECLARED);
+    }
+
+    #[tokio::test]
+    async fn a_plugin_reads_no_blog_tagged_kernel_table_on_a_blog_host() {
+        for table in ["plugin_queue", "config_revision"] {
+            let policy = DbPolicy::from_parts("probe", [table.to_string()], false);
+            let q = format!(r#"{{"table":"{table}","columns":["id"]}}"#);
+            let (structured, raw) = crate::tenant_scope::scope(on_blog(), async {
+                (
+                    do_select(&policy, &lazy_pool(), &q).await.unwrap_err(),
+                    refuse_raw_per_blog_on_blog_host(&format!("SELECT * FROM {table}")),
+                )
+            })
+            .await;
+            assert_eq!(structured, host_errors::ERR_TABLE_NOT_DECLARED, "{table}");
+            assert_eq!(raw, Err(host_errors::ERR_TABLE_NOT_DECLARED), "{table}");
+            // Off a blog host, as before.
+            assert_eq!(
+                refuse_raw_per_blog_on_blog_host(&format!("SELECT * FROM {table}")),
+                Ok(())
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn plugin_sql_is_unchanged_off_a_blog_host() {
+        // No scope (default mode, cron, CLI) and the network host pass.
+        assert_eq!(refuse_raw_per_blog_on_blog_host(SIBLINGS), Ok(()));
+        let network = crate::tenant_scope::Scope {
+            tenant: uuid::Uuid::now_v7(),
+            network_host: true,
+        };
+        let outcome = crate::tenant_scope::scope(network, async {
+            refuse_raw_per_blog_on_blog_host(SIBLINGS)
+        })
+        .await;
+        assert_eq!(outcome, Ok(()));
+        // A plugin's own table passes on a blog host too.
+        let own = crate::tenant_scope::scope(on_blog(), async {
+            refuse_raw_per_blog_on_blog_host("SELECT * FROM series_entry")
+        })
+        .await;
+        assert_eq!(own, Ok(()));
     }
 
     #[tokio::test]

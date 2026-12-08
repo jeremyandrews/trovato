@@ -92,6 +92,16 @@ unsafe extern "C" {
         payload_len: i32,
     ) -> i32;
 
+    #[link_name = "push-to"]
+    fn __queue_push_to(
+        owner_ptr: i32,
+        owner_len: i32,
+        queue_name_ptr: i32,
+        queue_name_len: i32,
+        payload_ptr: i32,
+        payload_len: i32,
+    ) -> i32;
+
     #[link_name = "enqueue"]
     fn __queue_enqueue(
         queue_name_ptr: i32,
@@ -134,6 +144,18 @@ unsafe extern "C" {
 
     #[link_name = "constant-time-eq"]
     fn __crypto_constant_time_eq(a_ptr: i32, a_len: i32, b_ptr: i32, b_len: i32) -> i32;
+
+    #[link_name = "sign-jwt-es256"]
+    fn __crypto_sign_jwt_es256(
+        key_ref_ptr: i32,
+        key_ref_len: i32,
+        header_ptr: i32,
+        header_len: i32,
+        claims_ptr: i32,
+        claims_len: i32,
+        out_ptr: i32,
+        out_max_len: i32,
+    ) -> i32;
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -194,6 +216,39 @@ unsafe extern "C" {
 }
 
 #[cfg(target_arch = "wasm32")]
+#[link(wasm_import_module = "trovato:kernel/group-api")]
+unsafe extern "C" {
+    #[link_name = "is-member"]
+    fn __group_is_member(g_ptr: i32, g_len: i32) -> i32;
+    #[link_name = "has-permission"]
+    fn __group_has_permission(g_ptr: i32, g_len: i32, p_ptr: i32, p_len: i32) -> i32;
+    #[link_name = "member-roles"]
+    fn __group_member_roles(g_ptr: i32, g_len: i32, out_ptr: i32, out_max: i32) -> i32;
+    #[link_name = "my-groups"]
+    fn __group_my_groups(offset: i32, limit: i32, out_ptr: i32, out_max: i32) -> i32;
+    #[link_name = "group-members"]
+    fn __group_members(
+        g_ptr: i32,
+        g_len: i32,
+        offset: i32,
+        limit: i32,
+        out_ptr: i32,
+        out_max: i32,
+    ) -> i32;
+    #[link_name = "add-relationship"]
+    fn __group_add_relationship(
+        g_ptr: i32,
+        g_len: i32,
+        r_ptr: i32,
+        r_len: i32,
+        out_ptr: i32,
+        out_max: i32,
+    ) -> i32;
+    #[link_name = "remove-relationship"]
+    fn __group_remove_relationship(g_ptr: i32, g_len: i32, r_ptr: i32, r_len: i32) -> i32;
+}
+
+#[cfg(target_arch = "wasm32")]
 #[link(wasm_import_module = "trovato:kernel/vocabulary")]
 unsafe extern "C" {
     #[link_name = "create-owned"]
@@ -219,6 +274,13 @@ unsafe extern "C" {
     fn __timer_cancel(name_ptr: i32, name_len: i32) -> i32;
     #[link_name = "get"]
     fn __timer_get(name_ptr: i32, name_len: i32, out_ptr: i32, out_max_len: i32) -> i32;
+}
+
+#[cfg(target_arch = "wasm32")]
+#[link(wasm_import_module = "trovato:kernel/geo")]
+unsafe extern "C" {
+    #[link_name = "geocode"]
+    fn __geo_geocode(req_ptr: i32, req_len: i32, out_ptr: i32, out_max_len: i32) -> i32;
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -702,6 +764,50 @@ pub fn queue_push(_queue_name: &str, _payload: &serde_json::Value) -> Result<(),
     Ok(())
 }
 
+/// Push a job into a queue another plugin has shared with the caller (B81a).
+///
+/// The owner lists the caller in the `shared_with` of its `tap_queue_info`
+/// entry. The job drains under the owner's claim and width and reaches its
+/// `tap_queue_worker` as `{ "sender": <caller>, "queue": <queue_name>,
+/// "payload": <payload> }`; the sender is set by the kernel.
+///
+/// # Errors
+///
+/// Returns [`crate::host_errors::ERR_QUEUE_PUSH_REFUSED`] when the owner is not
+/// loaded, does not declare the queue, or does not list the caller, and
+/// another negative host error code if serialization fails or the insert does.
+#[cfg(target_arch = "wasm32")]
+pub fn queue_push_to(
+    owner: &str,
+    queue_name: &str,
+    payload: &serde_json::Value,
+) -> Result<(), i32> {
+    let payload_json =
+        serde_json::to_string(payload).map_err(|_| crate::host_errors::ERR_SDK_SERIALIZE)?;
+    let result = unsafe {
+        __queue_push_to(
+            owner.as_ptr() as i32,
+            owner.len() as i32,
+            queue_name.as_ptr() as i32,
+            queue_name.len() as i32,
+            payload_json.as_ptr() as i32,
+            payload_json.len() as i32,
+        )
+    };
+    if result < 0 { Err(result) } else { Ok(()) }
+}
+
+/// Push into another plugin's shared queue (stub for native testing, always
+/// succeeds).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn queue_push_to(
+    _owner: &str,
+    _queue_name: &str,
+    _payload: &serde_json::Value,
+) -> Result<(), i32> {
+    Ok(())
+}
+
 /// Push a job onto a named plugin queue with options (P11d / D-48).
 ///
 /// Additive companion to [`queue_push`]: carries an optional priority (higher
@@ -1011,6 +1117,59 @@ pub fn crypto_constant_time_eq(a: &str, b: &str) -> bool {
     result == 1
 }
 
+/// Sign a JWT with ES256, using a key the operator mapped to this plugin
+/// (B273). The key material never crosses into WASM memory: `key_ref` names
+/// the key as the operator mapped it for this plugin in the
+/// `crypto_signing_keys` site config entry (see the plugin guide's "Signing
+/// a JWT" section), never a raw environment variable or file path of the
+/// plugin's own choosing.
+///
+/// `header` is the JWS header the plugin wants; the host sets `alg` to
+/// `ES256` regardless of what `header` carries. `claims` serializes to the
+/// JWT claim set. Returns the compact JWS (`header.claims.signature`).
+///
+/// # Errors
+///
+/// Returns a negative host error code: no key is mapped for this plugin
+/// under `key_ref` — the same answer for a key mapped to a different plugin
+/// ([`crate::host_errors::ERR_CRYPTO_KEY_UNMAPPED`]); the mapped key is not a
+/// usable P-256 key ([`crate::host_errors::ERR_CRYPTO_KEY_INVALID`]); or
+/// `claims` failed to serialize
+/// ([`crate::host_errors::ERR_SDK_SERIALIZE`]).
+#[cfg(target_arch = "wasm32")]
+pub fn crypto_sign_jwt_es256<T: serde::Serialize>(
+    key_ref: &str,
+    header: &crate::types::JwtHeader,
+    claims: &T,
+) -> Result<String, i32> {
+    let header_json =
+        serde_json::to_string(header).map_err(|_| crate::host_errors::ERR_SDK_SERIALIZE)?;
+    let claims_json =
+        serde_json::to_string(claims).map_err(|_| crate::host_errors::ERR_SDK_SERIALIZE)?;
+    let mut buf = vec![0u8; MAX_OUTPUT_BUFFER];
+    let result = unsafe {
+        __crypto_sign_jwt_es256(
+            key_ref.as_ptr() as i32,
+            key_ref.len() as i32,
+            header_json.as_ptr() as i32,
+            header_json.len() as i32,
+            claims_json.as_ptr() as i32,
+            claims_json.len() as i32,
+            buf.as_mut_ptr() as i32,
+            buf.len() as i32,
+        )
+    };
+    if result < 0 {
+        return Err(result);
+    }
+    let len = result as usize;
+    if len >= MAX_OUTPUT_BUFFER {
+        return Err(crate::host_errors::ERR_SDK_OUTPUT_BUFFER_EXCEEDED);
+    }
+    buf.truncate(len);
+    String::from_utf8(buf).map_err(|_| crate::host_errors::ERR_SDK_UTF8)
+}
+
 /// Compute a SHA-256 hash (stub for native testing, returns empty string).
 #[cfg(not(target_arch = "wasm32"))]
 pub fn crypto_sha256(_data: &str) -> Result<String, i32> {
@@ -1033,6 +1192,16 @@ pub fn crypto_random_bytes(_len: u32) -> Result<String, i32> {
 #[cfg(not(target_arch = "wasm32"))]
 pub fn crypto_constant_time_eq(a: &str, b: &str) -> bool {
     a == b
+}
+
+/// Sign a JWT with ES256 (stub for native testing, returns empty string).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn crypto_sign_jwt_es256<T: serde::Serialize>(
+    _key_ref: &str,
+    _header: &crate::types::JwtHeader,
+    _claims: &T,
+) -> Result<String, i32> {
+    Ok(String::new())
 }
 
 /// Get the current user's ID as a string.
@@ -1215,6 +1384,239 @@ pub fn filter_text(text: &str, format: &str) -> Result<String, i32> {
     }
     buf.truncate(result as usize);
     String::from_utf8(buf).map_err(|_| crate::host_errors::ERR_SDK_UTF8)
+}
+
+/// Turn an address into coordinates through the site's `geo.geocode` slot.
+///
+/// The kernel validates the request, answers from its cache when it can, and
+/// otherwise asks the providers the operator chose, one at a time and never
+/// faster than each one's declared interval. **A failure to geocode is an
+/// answer, not an error**: a provider that is down, an address nobody knows and
+/// a site with only the built in provider all come back as `Ok` with
+/// [`GeocodeResponse::NotFound`], `Temporary`, `Permanent` or `Unavailable`, so a
+/// save can carry on without a point. Declare `geo` in `host_interfaces`.
+///
+/// The address leaves the site for the vendor the operator chose; see
+/// `docs/design/slots.md`.
+///
+/// # Errors
+///
+/// A host error code, for a failure of the call itself:
+/// [`ERR_NO_SERVICES`](crate::host_errors::ERR_NO_SERVICES) when the kernel has
+/// no geocoding service, [`ERR_SDK_SERIALIZE`](crate::host_errors::ERR_SDK_SERIALIZE)
+/// and [`ERR_SDK_DESERIALIZE`](crate::host_errors::ERR_SDK_DESERIALIZE) for the
+/// wire.
+#[cfg(target_arch = "wasm32")]
+pub fn geocode(
+    request: &crate::types::GeocodeRequest,
+) -> Result<crate::types::GeocodeResponse, i32> {
+    let json = serde_json::to_string(request).map_err(|_| crate::host_errors::ERR_SDK_SERIALIZE)?;
+    let mut buf = vec![0u8; 16 * 1024];
+    let result = unsafe {
+        __geo_geocode(
+            json.as_ptr() as i32,
+            json.len() as i32,
+            buf.as_mut_ptr() as i32,
+            buf.len() as i32,
+        )
+    };
+    if result < 0 {
+        return Err(result);
+    }
+    buf.truncate(result as usize);
+    serde_json::from_slice(&buf).map_err(|_| crate::host_errors::ERR_SDK_DESERIALIZE)
+}
+
+/// Geocode an address (stub for native testing): always `Unavailable`.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn geocode(
+    _request: &crate::types::GeocodeRequest,
+) -> Result<crate::types::GeocodeResponse, i32> {
+    Ok(crate::types::GeocodeResponse::Unavailable)
+}
+
+/// Whether the acting user is an active member of the group (B298c). Needs
+/// the `group-api` host interface.
+#[cfg(target_arch = "wasm32")]
+pub fn group_is_member(group_id: &str) -> Result<bool, i32> {
+    let r = unsafe { __group_is_member(group_id.as_ptr() as i32, group_id.len() as i32) };
+    if r < 0 { Err(r) } else { Ok(r == 1) }
+}
+
+/// Whether the acting user holds the group permission in the group (B298c).
+#[cfg(target_arch = "wasm32")]
+pub fn group_has_permission(group_id: &str, permission: &str) -> Result<bool, i32> {
+    let r = unsafe {
+        __group_has_permission(
+            group_id.as_ptr() as i32,
+            group_id.len() as i32,
+            permission.as_ptr() as i32,
+            permission.len() as i32,
+        )
+    };
+    if r < 0 { Err(r) } else { Ok(r == 1) }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn group_out(call: impl FnOnce(i32, i32) -> i32) -> Result<String, i32> {
+    let mut buf = vec![0u8; MAX_OUTPUT_BUFFER];
+    let result = call(buf.as_mut_ptr() as i32, buf.len() as i32);
+    if result < 0 {
+        return Err(result);
+    }
+    buf.truncate(result as usize);
+    String::from_utf8(buf).map_err(|_| crate::host_errors::ERR_SDK_UTF8)
+}
+
+/// The acting user's individual roles in the group, as a JSON array (B298c).
+#[cfg(target_arch = "wasm32")]
+pub fn group_member_roles(group_id: &str) -> Result<String, i32> {
+    group_out(|o, m| unsafe {
+        __group_member_roles(group_id.as_ptr() as i32, group_id.len() as i32, o, m)
+    })
+}
+
+/// The acting user's groups, paged, as `{"total", "groups": [...]}` (B298c).
+#[cfg(target_arch = "wasm32")]
+pub fn group_my_groups(offset: u32, limit: u32) -> Result<String, i32> {
+    group_out(|o, m| unsafe { __group_my_groups(offset as i32, limit as i32, o, m) })
+}
+
+/// A group's members, paged, as `{"total", "members": [...]}` (B298c).
+#[cfg(target_arch = "wasm32")]
+pub fn group_members(group_id: &str, offset: u32, limit: u32) -> Result<String, i32> {
+    group_out(|o, m| unsafe {
+        __group_members(
+            group_id.as_ptr() as i32,
+            group_id.len() as i32,
+            offset as i32,
+            limit as i32,
+            o,
+            m,
+        )
+    })
+}
+
+/// Add a relationship as the acting user: `{"kind": "member" | "content",
+/// "target_id": uuid, "roles"?: [...]}`. Returns `{"action": ...}` (B298c).
+#[cfg(target_arch = "wasm32")]
+pub fn group_add_relationship(group_id: &str, request_json: &str) -> Result<String, i32> {
+    group_out(|o, m| unsafe {
+        __group_add_relationship(
+            group_id.as_ptr() as i32,
+            group_id.len() as i32,
+            request_json.as_ptr() as i32,
+            request_json.len() as i32,
+            o,
+            m,
+        )
+    })
+}
+
+/// Remove a relationship as the acting user. Whether there was one (B298c).
+#[cfg(target_arch = "wasm32")]
+pub fn group_remove_relationship(group_id: &str, request_json: &str) -> Result<bool, i32> {
+    let r = unsafe {
+        __group_remove_relationship(
+            group_id.as_ptr() as i32,
+            group_id.len() as i32,
+            request_json.as_ptr() as i32,
+            request_json.len() as i32,
+        )
+    };
+    if r < 0 { Err(r) } else { Ok(r == 1) }
+}
+
+/// Native stubs for the group calls: there is no kernel.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn group_is_member(_group_id: &str) -> Result<bool, i32> {
+    Err(crate::host_errors::ERR_NO_SERVICES)
+}
+/// Native stub: there is no kernel.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn group_has_permission(_group_id: &str, _permission: &str) -> Result<bool, i32> {
+    Err(crate::host_errors::ERR_NO_SERVICES)
+}
+/// Native stub: there is no kernel.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn group_member_roles(_group_id: &str) -> Result<String, i32> {
+    Err(crate::host_errors::ERR_NO_SERVICES)
+}
+/// Native stub: there is no kernel.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn group_my_groups(_offset: u32, _limit: u32) -> Result<String, i32> {
+    Err(crate::host_errors::ERR_NO_SERVICES)
+}
+/// Native stub: there is no kernel.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn group_members(_group_id: &str, _offset: u32, _limit: u32) -> Result<String, i32> {
+    Err(crate::host_errors::ERR_NO_SERVICES)
+}
+/// Native stub: there is no kernel.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn group_add_relationship(_group_id: &str, _request_json: &str) -> Result<String, i32> {
+    Err(crate::host_errors::ERR_NO_SERVICES)
+}
+/// Native stub: there is no kernel.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn group_remove_relationship(_group_id: &str, _request_json: &str) -> Result<bool, i32> {
+    Err(crate::host_errors::ERR_NO_SERVICES)
+}
+
+#[cfg(target_arch = "wasm32")]
+#[link(wasm_import_module = "trovato:kernel/group-api")]
+unsafe extern "C" {
+    #[link_name = "group-types"]
+    fn __group_types(out_ptr: i32, out_max: i32) -> i32;
+    #[link_name = "save-group-type"]
+    fn __save_group_type(t_ptr: i32, t_len: i32) -> i32;
+}
+
+/// Every group type's config as a JSON array, for a user holding `administer
+/// group types` (B298c).
+#[cfg(target_arch = "wasm32")]
+pub fn group_types() -> Result<String, i32> {
+    group_out(|o, m| unsafe { __group_types(o, m) })
+}
+
+/// Save one group type's config, for a user holding `administer group types`
+/// (B298c).
+#[cfg(target_arch = "wasm32")]
+pub fn save_group_type(type_json: &str) -> Result<(), i32> {
+    let r = unsafe { __save_group_type(type_json.as_ptr() as i32, type_json.len() as i32) };
+    if r < 0 { Err(r) } else { Ok(()) }
+}
+
+/// Native stub: there is no kernel.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn group_types() -> Result<String, i32> {
+    Err(crate::host_errors::ERR_NO_SERVICES)
+}
+/// Native stub: there is no kernel.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn save_group_type(_type_json: &str) -> Result<(), i32> {
+    Err(crate::host_errors::ERR_NO_SERVICES)
+}
+
+#[cfg(target_arch = "wasm32")]
+#[link(wasm_import_module = "trovato:kernel/group-api")]
+unsafe extern "C" {
+    #[link_name = "group-info"]
+    fn __group_info(g_ptr: i32, g_len: i32, out_ptr: i32, out_max: i32) -> i32;
+}
+
+/// What a group page needs about one group as the acting user: the group, its
+/// join policy, the user's standing and what they may do (B298c). Refused with
+/// `ERR_GROUP_DENIED` for a user who may not view the group.
+#[cfg(target_arch = "wasm32")]
+pub fn group_info(group_id: &str) -> Result<String, i32> {
+    group_out(|o, m| unsafe { __group_info(group_id.as_ptr() as i32, group_id.len() as i32, o, m) })
+}
+
+/// Native stub: there is no kernel.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn group_info(_group_id: &str) -> Result<String, i32> {
+    Err(crate::host_errors::ERR_NO_SERVICES)
 }
 
 /// Create a vocabulary owned by one owner of a type this plugin declares
@@ -2146,16 +2548,9 @@ mod tests {
 
     #[test]
     fn ai_request_stub_returns_mock() {
-        use crate::types::{AiMessage, AiOperationType, AiRequest, AiRequestOptions};
+        use crate::types::{AiMessage, AiRequest};
 
-        let request = AiRequest {
-            operation: AiOperationType::Chat,
-            provider_id: None,
-            model: None,
-            messages: vec![AiMessage::user("Hello")],
-            input: None,
-            options: AiRequestOptions::default(),
-        };
+        let request = AiRequest::chat(vec![AiMessage::user("Hello")]);
 
         let response = ai_request(&request).unwrap();
         assert_eq!(response.content, "Mock AI response");

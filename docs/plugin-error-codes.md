@@ -39,6 +39,7 @@ An array `where` on `update` or `delete` that is empty, names an unknown op, or 
 | -25 | `ERR_AI_PROVIDER_ERROR` | Provider returned non-2xx error | Check provider status; review request parameters |
 | -26 | `ERR_AI_BUDGET_EXCEEDED` | Token budget exceeded for current period | Wait for budget reset or increase limit in admin |
 | -27 | `ERR_AI_PERMISSION_DENIED` | User lacks AI permission | Grant `use ai` or operation-specific permission |
+| -29 | `ERR_AI_DISABLED` | `ai_disabled`: AI is turned off by policy | Skip the work and log once per job |
 
 ## HTTP API Errors
 
@@ -124,6 +125,19 @@ write or read fails and `-14` for a request that is not valid JSON.
 | -91 | `ERR_VOCABULARY_INVALID` | The id is not a machine name of at most 32 characters, the label is empty, or the owner id is empty or longer than 255 | Fix the request |
 | -92 | `ERR_VOCABULARY_EXISTS` | A vocabulary with this id exists | Put the owner in the id, or list the owner's vocabularies first |
 
+## Crypto API JWT Signing Errors
+
+Returned by `host::crypto_sign_jwt_es256` (`trovato:kernel/crypto-api`
+`sign-jwt-es256`, added by B273). The key material never crosses into WASM
+memory and never appears in a log or an error.
+
+| Code | Constant | Meaning | Recovery |
+|------|----------|---------|----------|
+| -83 | `ERR_CRYPTO_KEY_UNMAPPED` | No key is mapped for this plugin under this `key-ref` — the same answer for a key mapped to a different plugin | Ask the operator to map the key under this plugin's name in `crypto_signing_keys` |
+| -84 | `ERR_CRYPTO_KEY_INVALID` | The mapped key is not a usable P-256 PKCS#8 private key | Ask the operator to check the key's curve and format |
+| -85 | `ERR_CRYPTO_JWT_INVALID_JSON` | `header` or `claims` was not valid JSON | Fix the header/claims JSON |
+| -86 | `ERR_CRYPTO_JWT_ALG_OVERRIDE` | The header named an `alg` other than `ES256` | Omit `alg`, or name `ES256` — the host never signs under anything else |
+
 ## Timer Errors
 
 Returned by `host::timer_set` (`trovato:kernel/timer` `set`, added by B278).
@@ -140,6 +154,18 @@ See [plugin-timers.md](plugin-timers.md).
 | -96 | `ERR_TIMER_PAYLOAD_TOO_LARGE` | The payload's JSON is over the site's `max_payload_bytes` (default 4096, at most 65536) | Carry an id and read the rest in the handler |
 | -97 | `ERR_TIMER_REPEAT_TOO_SHORT` | The repeat interval is under the site's `min_repeat_secs` (default 60) | Repeat less often, or use cron |
 | -98 | `ERR_TIMER_LIMIT` | A new name, and the plugin holds as many timers as the site's `max_per_plugin` (default 10,000); replacing a timer it holds is never refused for this | Cancel timers it no longer needs, or ask the operator to raise the limit |
+
+## Group Errors
+
+Returned by the `trovato:kernel/group-api` host functions (B298c).
+
+| Code | Constant | Meaning | Recovery |
+|------|----------|---------|----------|
+| -110 | `ERR_GROUP_INVALID` | The group id is not a uuid, the request is not a valid relationship, or a role or user name is unknown | Fix the request |
+| -111 | `ERR_GROUP_NOT_FOUND` | The group, item or user does not exist, or the id is not a group | Check the id |
+| -112 | `ERR_GROUP_DENIED` | The acting user may not do that in this group | Show the user why, or hide the control |
+| -113 | `ERR_GROUP_CONFLICT` | The join policy or the membership's state does not allow it: a closed group, a request already waiting, an invitation that expired, nothing to answer | Re read the membership and offer the action that fits |
+| -114 | `ERR_GROUP_LIMIT` | The group is at its `max_members` | Tell the user the group is full |
 
 ## User Directory Errors
 
@@ -177,9 +203,10 @@ parameter read, `-4` malformed payload JSON, `-5` DB insert failed. The additive
 
 | Code | Constant | Meaning | Recovery |
 |------|----------|---------|----------|
-| -34 | `ERR_QUEUE_INVALID_PAYLOAD` | `enqueue` payload was not valid JSON | Serialize a valid JSON value |
+| -34 | `ERR_QUEUE_INVALID_PAYLOAD` | `enqueue` or `push-to` payload was not valid JSON | Serialize a valid JSON value |
 | -35 | `ERR_QUEUE_INVALID_OPTS` | `enqueue` opts were not a valid `{priority?, delay?}` object | Build opts with `QueueOptions` |
-| -36 | `ERR_QUEUE_INSERT_FAILED` | `enqueue` DB insert failed | Transient — the job was not enqueued; retry |
+| -36 | `ERR_QUEUE_INSERT_FAILED` | `enqueue` or `push-to` DB insert failed | Transient — the job was not enqueued; retry |
+| -42 | `ERR_QUEUE_PUSH_REFUSED` | `push-to` refused: the owner is not loaded, does not declare the queue, or does not list the caller in `shared_with` (added by B81a) | Ask the owner to list your plugin; nothing was stored |
 
 See [`plugin-queue.md`](plugin-queue.md) for queue semantics (at-least-once delivery, backoff, dead-lettering).
 

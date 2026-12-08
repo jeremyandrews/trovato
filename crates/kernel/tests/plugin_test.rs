@@ -687,6 +687,10 @@ async fn every_known_host_interface_except_pending_is_registered() {
         (func (param i32 i32 i32 i32) (result i32)))
       (import "trovato:kernel/timer" "set"
         (func (param i32 i32) (result i32)))
+      (import "trovato:kernel/group-api" "is-member"
+        (func (param i32 i32) (result i32)))
+      (import "trovato:kernel/geo" "geocode"
+        (func (param i32 i32 i32 i32) (result i32)))
       (memory (export "memory") 1))
     "#;
 
@@ -718,6 +722,8 @@ async fn every_known_host_interface_except_pending_is_registered() {
         "query",
         "vocabulary",
         "timer",
+        "group-api",
+        "geo",
     ]
     .into_iter()
     .collect();
@@ -1108,8 +1114,10 @@ fn dependency_resolution_no_deps() {
             migrations: trovato_kernel::plugin::MigrationConfig::default(),
             capabilities: None,
             record_types: vec![],
+            slots: Default::default(),
             config: Default::default(),
             vocabulary_owners: Vec::new(),
+            access: Default::default(),
         },
     );
     plugins.insert(
@@ -1125,8 +1133,10 @@ fn dependency_resolution_no_deps() {
             migrations: trovato_kernel::plugin::MigrationConfig::default(),
             capabilities: None,
             record_types: vec![],
+            slots: Default::default(),
             config: Default::default(),
             vocabulary_owners: Vec::new(),
+            access: Default::default(),
         },
     );
 
@@ -1153,8 +1163,10 @@ fn dependency_resolution_with_deps() {
             migrations: trovato_kernel::plugin::MigrationConfig::default(),
             capabilities: None,
             record_types: vec![],
+            slots: Default::default(),
             config: Default::default(),
             vocabulary_owners: Vec::new(),
+            access: Default::default(),
         },
     );
     plugins.insert(
@@ -1170,8 +1182,10 @@ fn dependency_resolution_with_deps() {
             migrations: trovato_kernel::plugin::MigrationConfig::default(),
             capabilities: None,
             record_types: vec![],
+            slots: Default::default(),
             config: Default::default(),
             vocabulary_owners: Vec::new(),
+            access: Default::default(),
         },
     );
 
@@ -1202,8 +1216,10 @@ fn dependency_resolution_circular() {
             migrations: trovato_kernel::plugin::MigrationConfig::default(),
             capabilities: None,
             record_types: vec![],
+            slots: Default::default(),
             config: Default::default(),
             vocabulary_owners: Vec::new(),
+            access: Default::default(),
         },
     );
     plugins.insert(
@@ -1219,8 +1235,10 @@ fn dependency_resolution_circular() {
             migrations: trovato_kernel::plugin::MigrationConfig::default(),
             capabilities: None,
             record_types: vec![],
+            slots: Default::default(),
             config: Default::default(),
             vocabulary_owners: Vec::new(),
+            access: Default::default(),
         },
     );
 
@@ -1322,8 +1340,10 @@ fn db_probe_state(plugin: &str) -> PluginState {
             public_functions: vec![],
         }),
         record_types: vec![],
+        slots: Default::default(),
         config: Default::default(),
         vocabulary_owners: Vec::new(),
+        access: Default::default(),
     };
     let policy = DbPolicy::derive(&info, &dir);
     std::fs::remove_dir_all(&dir).ok();
@@ -1470,8 +1490,10 @@ async fn raw_probe_state(plugin: &str) -> PluginState {
             public_functions: vec![],
         }),
         record_types: vec![],
+        slots: Default::default(),
         config: Default::default(),
         vocabulary_owners: Vec::new(),
+        access: Default::default(),
     };
     let policy = DbPolicy::derive(&info, Path::new("/nonexistent"));
 

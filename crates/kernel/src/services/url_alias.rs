@@ -9,7 +9,7 @@
 //! aliases as part of an item write, inside `ItemService`.
 
 use anyhow::{Context, Result};
-use sqlx::PgPool;
+use sqlx::{AssertSqlSafe, PgPool};
 use uuid::Uuid;
 
 use crate::models::Item;
@@ -18,12 +18,11 @@ use crate::services::audit::AuditTrail;
 
 /// A path as aliases store it: with its leading slash.
 pub fn normalize_path(path: &str) -> String {
-    let path = path.trim();
-    if path.starts_with('/') {
-        path.to_string()
-    } else {
-        format!("/{path}")
-    }
+    // One leading slash, never more: `//host/x` (or `/\host/x`) as a
+    // redirect target is another site, and an item's alias is where its
+    // forms land after saving.
+    let path = path.trim().trim_start_matches(['/', '\\']);
+    format!("/{path}")
 }
 
 /// Service for URL alias writes.
@@ -53,9 +52,15 @@ impl UrlAliasService {
     }
 
     /// Create an alias. Both paths are stored with their leading slash.
+    ///
+    /// `alias`, the path a visitor types, may not be a kernel path
+    /// (`/user/login` and the like): see `services::reserved_path`.
     pub async fn create(&self, mut input: CreateUrlAlias) -> Result<UrlAlias> {
         input.source = normalize_path(&input.source);
         input.alias = normalize_path(&input.alias);
+        if crate::services::reserved_path::is_reserved_alias(&self.pool, &input.alias).await? {
+            anyhow::bail!("{} is a kernel path and cannot be aliased", input.alias);
+        }
         let alias = UrlAlias::create(&self.pool, input).await?;
         self.audit("create", &alias).await;
         Ok(alias)
@@ -65,6 +70,11 @@ impl UrlAliasService {
     pub async fn update(&self, id: Uuid, mut input: UpdateUrlAlias) -> Result<Option<UrlAlias>> {
         input.source = input.source.as_deref().map(normalize_path);
         input.alias = input.alias.as_deref().map(normalize_path);
+        if let Some(alias) = &input.alias
+            && crate::services::reserved_path::is_reserved_alias(&self.pool, alias).await?
+        {
+            anyhow::bail!("{alias} is a kernel path and cannot be aliased");
+        }
         let alias = UrlAlias::update(&self.pool, id, input).await?;
         if let Some(alias) = &alias {
             self.audit("update", alias).await;
@@ -85,11 +95,16 @@ impl UrlAliasService {
 
     /// Set `item`'s alias to `alias`, on the item's stage and in its language,
     /// replacing the one it has there.
+    /// A kernel path is refused here exactly as in [`Self::create`].
     pub async fn set_for_item(&self, item: &Item, alias: &str) -> Result<UrlAlias> {
+        let alias = normalize_path(alias);
+        if crate::services::reserved_path::is_reserved_alias(&self.pool, &alias).await? {
+            anyhow::bail!("{alias} is a kernel path and cannot be aliased");
+        }
         let alias = UrlAlias::upsert_for_source(
             &self.pool,
             &format!("/item/{}", item.id),
-            &normalize_path(alias),
+            &alias,
             item.stage_id,
             &item.language,
         )
@@ -97,6 +112,37 @@ impl UrlAliasService {
         .context("failed to set the item's alias")?;
         self.audit("update", &alias).await;
         Ok(alias)
+    }
+
+    /// Remove `item`'s aliases on its own stage (`item.stage_id`) only: what an
+    /// edit in a stage clears, so Live's address and other stages' stay.
+    pub async fn clear_for_item_on_its_stage(&self, item: &Item) -> Result<u64> {
+        let source = format!("/item/{}", item.id);
+        // This blog's aliases only: another blog's alias naming this item's
+        // path is that blog's row.
+        let removed = sqlx::query(AssertSqlSafe(format!(
+            "DELETE FROM url_alias WHERE source = $1 AND stage_id = $2{}",
+            crate::tenant_scope::sql_filter("tenant_id")
+        )))
+        .bind(&source)
+        .bind(item.stage_id)
+        .execute(&self.pool)
+        .await
+        .context("failed to delete the stage's url aliases")?
+        .rows_affected();
+        if removed > 0 {
+            crate::menu::invalidate_config_menus();
+            self.audit
+                .record(
+                    "delete",
+                    "url_alias",
+                    &source,
+                    None,
+                    serde_json::json!({ "source": source, "count": removed, "stage_id": item.stage_id }),
+                )
+                .await;
+        }
+        Ok(removed)
     }
 
     /// Remove every alias of `item`. Returns how many there were.
@@ -127,5 +173,12 @@ mod tests {
         assert_eq!(normalize_path("about"), "/about");
         assert_eq!(normalize_path("/about"), "/about");
         assert_eq!(normalize_path("  about "), "/about");
+    }
+
+    #[test]
+    fn a_path_cannot_name_another_host() {
+        assert_eq!(normalize_path("//evil.example/x"), "/evil.example/x");
+        assert_eq!(normalize_path("/\\evil.example"), "/evil.example");
+        assert_eq!(normalize_path("\\\\evil.example"), "/evil.example");
     }
 }

@@ -18,7 +18,7 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use anyhow::{Context, Result};
-use sqlx::PgPool;
+use sqlx::{AssertSqlSafe, PgPool};
 use tracing::{info, warn};
 use uuid::Uuid;
 
@@ -72,6 +72,12 @@ pub struct IndexDocument {
     pub event_dates: String,
     /// The human-readable created date.
     pub created_display: String,
+    /// What the `search_result` lens shows besides the title and the
+    /// excerpt (`docs/design/display.md`, section 3), in its order: each
+    /// field's name and its text as the lens's look writes it (the type's
+    /// label, a date in the look's preset). The client draws them between
+    /// the title and the query time excerpt. Text only, never markup.
+    pub lens_meta: Vec<(String, String)>,
 }
 
 /// One field's text in the static index, at its weight.
@@ -122,6 +128,7 @@ struct FieldConfigRow {
 struct TypeFieldsRow {
     #[sqlx(rename = "type")]
     item_type: String,
+    label: String,
     fields: Option<serde_json::Value>,
     settings: Option<serde_json::Value>,
 }
@@ -293,6 +300,22 @@ pub async fn maybe_rebuild_index_with<S: super::search_update::DocumentSource>(
     }
 }
 
+/// The candidate query of [`indexable_documents_for`]: published items on
+/// Live (`$1`), restricted to `$2` when it is not NULL, and to `group`, the
+/// anonymous visitor's group predicate, when there is one. Without one it is
+/// the statement this export ran before groups.
+fn candidate_sql(group: Option<&str>) -> String {
+    let group = group.map(|g| format!(" AND {g}")).unwrap_or_default();
+    format!(
+        r#"
+        SELECT id, current_revision_id, type, title, author_id, status, created, changed,
+               promote, sticky, fields, stage_id, language, item_group_id, retention_days, comment_mode
+        FROM item
+        WHERE status = 1 AND stage_id = $1 AND ($2::uuid[] IS NULL OR id = ANY($2)){group}
+        "#
+    )
+}
+
 /// The items this index may carry, and the text each contributes.
 ///
 /// The index is a **static file any visitor downloads**, so it is built as the
@@ -312,7 +335,8 @@ pub async fn maybe_rebuild_index_with<S: super::search_update::DocumentSource>(
 /// item that survived the seam, and of those only the ones the item page shows
 /// a visitor ([`VISIBLE_COMMENTS_SQL`]).
 ///
-/// Six queries whatever the number of items: the candidates, the anonymous
+/// Six queries whatever the number of items (the group predicate for the
+/// anonymous visitor reads none): the candidates, the anonymous
 /// role's permissions, the search field configuration, the declared fields of
 /// every type, the visible comments of every visible item, and the URL aliases.
 /// Live published items are decided by the access fast path, which reads
@@ -336,7 +360,7 @@ pub async fn indexable_documents_for(
     // the switches so a type switched out of search, or its comments, is left
     // out (`SearchSwitches`, both on unless set to false).
     let type_rows = sqlx::query_as::<_, TypeFieldsRow>(
-        "SELECT type, settings -> 'fields' AS fields, settings FROM item_type",
+        "SELECT type, label, settings -> 'fields' AS fields, settings FROM item_type",
     )
     .fetch_all(pool)
     .await
@@ -354,26 +378,6 @@ pub async fn indexable_documents_for(
         .collect();
     let switches_for = |item_type: &str| switches.get(item_type).copied().unwrap_or_default();
 
-    // The coarse candidate set: published, live stage. Exactly what the seam is
-    // then asked about, rather than what it is trusted to have already been.
-    let candidates = sqlx::query_as::<_, Item>(
-        r#"
-        SELECT id, current_revision_id, type, title, author_id, status, created, changed,
-               promote, sticky, fields, stage_id, language, item_group_id, retention_days
-        FROM item
-        WHERE status = 1 AND stage_id = $1 AND ($2::uuid[] IS NULL OR id = ANY($2))
-        "#,
-    )
-    .bind(LIVE_STAGE_ID)
-    .bind(ids)
-    .fetch_all(pool)
-    .await
-    .context("failed to query items for pagefind index")?;
-    let candidates: Vec<Item> = candidates
-        .into_iter()
-        .filter(|item| switches_for(&item.item_type).include)
-        .collect();
-
     // The anonymous visitor, with the anonymous role's real permission set — not
     // a bare `UserContext::anonymous()`, whose empty set would deny everything
     // and quietly publish an empty index.
@@ -382,6 +386,25 @@ pub async fn indexable_documents_for(
         .context("failed to read the anonymous role's permissions")?;
     let mut anonymous = UserContext::anonymous();
     anonymous.permissions = anon_permissions;
+
+    // The coarse candidate set: published, live stage, and what group rules
+    // let the anonymous visitor see (B298b), so a private group's item never
+    // reaches the static index's query. Exactly what the seam is then asked
+    // about, rather than what it is trusted to have already been.
+    let group = items
+        .listing_group_predicate(&anonymous, None)
+        .await
+        .map(|p| p.to_sql());
+    let candidates = sqlx::query_as::<_, Item>(AssertSqlSafe(candidate_sql(group.as_deref())))
+        .bind(LIVE_STAGE_ID)
+        .bind(ids)
+        .fetch_all(pool)
+        .await
+        .context("failed to query items for pagefind index")?;
+    let candidates: Vec<Item> = candidates
+        .into_iter()
+        .filter(|item| switches_for(&item.item_type).include)
+        .collect();
 
     let page_size = candidates.len();
     let visible = items
@@ -406,18 +429,64 @@ pub async fn indexable_documents_for(
             .push((row.field_name, pagefind_weight(letter)));
     }
 
-    let mut text_fields: HashMap<String, Vec<String>> = HashMap::new();
+    // A Telephone field's name, by type, so a config-only entry below (an
+    // admin can give any field name a search weight, not only a text one,
+    // same gap `item_search_vector`'s own `field_kinds` CTE closes) never
+    // indexes a phone number either: a field this type-agnostic and this
+    // other backend never agree is no better than one backend keeping the
+    // guarantee and the other leaking it.
+    let mut telephone_fields: HashMap<String, std::collections::HashSet<String>> = HashMap::new();
+    let mut text_fields: HashMap<String, Vec<SearchableField>> = HashMap::new();
+    // Each type's `search_result` lens and label, for the result metadata.
+    #[allow(clippy::type_complexity)] // the lens, the type's label and its fields, by type
+    let mut result_lenses: HashMap<
+        String,
+        (
+            crate::display::lens::ResolvedLens,
+            String,
+            Vec<trovato_sdk::types::FieldDefinition>,
+        ),
+    > = HashMap::new();
+    for row in &type_rows {
+        let definitions: Vec<trovato_sdk::types::FieldDefinition> = match &row.fields {
+            Some(serde_json::Value::Array(defs)) => defs
+                .iter()
+                .filter_map(|d| serde_json::from_value(d.clone()).ok())
+                .collect(),
+            _ => Vec::new(),
+        };
+        let resolved = crate::display::store::resolve(
+            &row.item_type,
+            crate::display::lens::SEARCH_RESULT,
+            &definitions,
+        );
+        result_lenses.insert(
+            row.item_type.clone(),
+            (resolved, row.label.clone(), definitions),
+        );
+    }
     for row in type_rows {
-        let names = text_fields.entry(row.item_type).or_default();
+        let names = text_fields.entry(row.item_type.clone()).or_default();
+        let telephones = telephone_fields.entry(row.item_type).or_default();
         if let Some(serde_json::Value::Array(defs)) = row.fields {
             for def in defs {
                 if let Ok(def) = serde_json::from_value::<trovato_sdk::types::FieldDefinition>(def)
-                    && crate::search::is_text_field(&def.field_type)
                 {
-                    names.push(def.field_name);
+                    if crate::search::is_text_field(&def.field_type) {
+                        names.push(SearchableField {
+                            name: def.field_name,
+                            kind: SearchFieldKind::of(&def.field_type, &def.settings),
+                        });
+                    } else if matches!(def.field_type, trovato_sdk::types::FieldType::Telephone) {
+                        telephones.insert(def.field_name);
+                    }
                 }
             }
         }
+    }
+    for (bundle, names) in &mut config_map {
+        let telephones = telephone_fields.get(bundle);
+        names.retain(|(name, _)| !telephones.is_some_and(|t| t.contains(name)));
     }
 
     // Every visible comment on every visible item whose type has comments in
@@ -493,6 +562,7 @@ pub async fn indexable_documents_for(
         .map(|r| (r.source, r.alias))
         .collect();
 
+    let empty_telephones = std::collections::HashSet::new();
     let mut documents = Vec::with_capacity(visible.len());
     for item in &visible {
         let fields = searchable_fields(
@@ -505,17 +575,34 @@ pub async fn indexable_documents_for(
                 .get(&item.item_type)
                 .map(Vec::as_slice)
                 .unwrap_or_default(),
+            telephone_fields
+                .get(&item.item_type)
+                .unwrap_or(&empty_telephones),
         );
 
         // Use friendly URL alias if available, otherwise /item/{id}
         let source_path = format!("/item/{}", item.id);
         let url = alias_map.get(&source_path).cloned().unwrap_or(source_path);
 
-        // Extract structured metadata from fields for richer result cards
+        // Extract structured metadata from fields for richer result cards.
+        // Each meta is read from a fixed field name, and none of them from a
+        // Telephone field by that name on this type: the metas are shown on
+        // the result card, so a phone number has no more business there than
+        // it does in the indexed content.
+        let item_telephones = telephone_fields
+            .get(&item.item_type)
+            .unwrap_or(&empty_telephones);
         // The long text field under either of its two names (BL-21), so a
         // `page` item's result card is not left with no description.
-        let description = extract_field_text(&item.fields, "field_description")
-            .or_else(|| crate::content::body_field::body_text(&item.fields))
+        let description = meta_field_text(&item.fields, "field_description", item_telephones)
+            .or_else(|| {
+                let name = crate::content::body_field::body_field_name(&item.fields)?;
+                if item_telephones.contains(name) {
+                    None
+                } else {
+                    crate::content::body_field::body_text(&item.fields)
+                }
+            })
             .unwrap_or_default();
         // Plain text, then truncated, for a clean description meta.
         let description_clean = plain_text(&description);
@@ -531,9 +618,22 @@ pub async fn indexable_documents_for(
             fields,
             comments: comments_by_item.remove(&item.id).unwrap_or_default(),
             description: truncate_meta(&description_clean, 200),
-            location: build_location_meta(&item.fields),
-            event_dates: build_date_range_meta(&item.fields),
+            location: build_location_meta(&item.fields, item_telephones),
+            event_dates: build_date_range_meta(&item.fields, item_telephones),
             created_display: format_unix_date(item.created),
+            lens_meta: result_lenses
+                .get(&item.item_type)
+                .map(|(lens, label, definitions)| {
+                    search_result_meta(
+                        lens,
+                        item,
+                        definitions,
+                        label,
+                        &default_language,
+                        item_telephones,
+                    )
+                })
+                .unwrap_or_default(),
         });
     }
 
@@ -589,6 +689,23 @@ pub fn render_fragment(document: &IndexDocument) -> String {
         ));
     }
 
+    // The `search_result` lens's own metadata, in its order: `lens` names
+    // the keys, `lens_<key>` holds each one's text.
+    if !document.lens_meta.is_empty() {
+        let keys: Vec<&str> = document.lens_meta.iter().map(|(k, _)| k.as_str()).collect();
+        meta_tags.push_str(&format!(
+            "\n<meta data-pagefind-meta=\"lens:{}\" />",
+            html_escape(&keys.join(","))
+        ));
+        for (key, text) in &document.lens_meta {
+            meta_tags.push_str(&format!(
+                "\n<meta data-pagefind-meta=\"lens_{}:{}\" />",
+                html_escape(key),
+                html_escape(text)
+            ));
+        }
+    }
+
     // Store the item URL as a meta tag. Pagefind treats `url` as
     // a special key that overrides the auto-detected file URL.
     meta_tags.push_str(&format!(
@@ -628,10 +745,26 @@ pub fn render_fragment(document: &IndexDocument) -> String {
     )
 }
 
+/// One meta's text, read from the field `name`, unless `name` is a
+/// Telephone field on the item's type (`telephones`).
+fn meta_field_text(
+    fields: &serde_json::Value,
+    name: &str,
+    telephones: &std::collections::HashSet<String>,
+) -> Option<String> {
+    if telephones.contains(name) {
+        return None;
+    }
+    extract_field_text(fields, name)
+}
+
 /// Build a location string from city/country fields.
-fn build_location_meta(fields: &serde_json::Value) -> String {
-    let city = extract_field_text(fields, "field_city").unwrap_or_default();
-    let country = extract_field_text(fields, "field_country").unwrap_or_default();
+fn build_location_meta(
+    fields: &serde_json::Value,
+    telephones: &std::collections::HashSet<String>,
+) -> String {
+    let city = meta_field_text(fields, "field_city", telephones).unwrap_or_default();
+    let country = meta_field_text(fields, "field_country", telephones).unwrap_or_default();
     match (city.is_empty(), country.is_empty()) {
         (true, true) => String::new(),
         (false, true) => city,
@@ -641,15 +774,81 @@ fn build_location_meta(fields: &serde_json::Value) -> String {
 }
 
 /// Build a date range string from date start/end fields.
-fn build_date_range_meta(fields: &serde_json::Value) -> String {
-    let start = extract_field_text(fields, "field_date_start").unwrap_or_default();
-    let end = extract_field_text(fields, "field_date_end").unwrap_or_default();
+fn build_date_range_meta(
+    fields: &serde_json::Value,
+    telephones: &std::collections::HashSet<String>,
+) -> String {
+    let start = meta_field_text(fields, "field_date_start", telephones).unwrap_or_default();
+    let end = meta_field_text(fields, "field_date_end", telephones).unwrap_or_default();
     match (start.is_empty(), end.is_empty()) {
         (true, true) => String::new(),
         (false, true) => start,
         (true, false) => end,
         (false, false) => format!("{start} – {end}"),
     }
+}
+
+/// What the `search_result` lens `lens` shows of `item` besides its title
+/// and excerpt, as text, in the lens's order: each field planned by the
+/// display planner exactly as a page plans it, then written as its text
+/// (the type's `label`, a date in its look's form, a range with its end).
+/// Nothing is loaded for the plan, so a look that draws another item, a
+/// file or a term writes nothing: the index never names what a visitor
+/// could not be shown. `item`'s fields already went through the anonymous
+/// visitor's field access filter. A Telephone field (`telephones`) is never
+/// written, as it is never indexed.
+fn search_result_meta(
+    lens: &crate::display::lens::ResolvedLens,
+    item: &Item,
+    definitions: &[trovato_sdk::types::FieldDefinition],
+    label: &str,
+    language: &str,
+    telephones: &std::collections::HashSet<String>,
+) -> Vec<(String, String)> {
+    use crate::display::plan;
+    let data = plan::ItemData {
+        id: Some(item.id),
+        item_type: item.item_type.clone(),
+        title: item.title.clone(),
+        fields: item.fields.clone(),
+        definitions: definitions.to_vec(),
+        meta: plan::ItemMeta {
+            created: Some(item.created),
+            changed: Some(item.changed),
+            type_label: Some(label.to_string()),
+            ..plan::ItemMeta::default()
+        },
+    };
+    let visibility = plan::FieldVisibility::allow(
+        item.fields
+            .as_object()
+            .into_iter()
+            .flat_map(|o| o.keys())
+            .filter(|name| !telephones.contains(*name))
+            .cloned(),
+    );
+    let support = plan::Support::default();
+    let context = plan::Context {
+        now: chrono::Utc::now().timestamp(),
+        ..plan::Context::default()
+    };
+    let tree = plan::plan_display(&plan::DisplayInput {
+        item: &data,
+        lens,
+        visibility: &visibility,
+        locale: language,
+        support: &support,
+        context: &context,
+        path: plan::TraversalPath::starting_at(data.id),
+    });
+    tree.lens
+        .fields()
+        .filter(|f| !matches!(f.field.as_str(), "title" | "excerpt" | "read_more"))
+        .filter_map(|f| {
+            let text = truncate_meta(f.plain_text().trim(), 200);
+            (!text.is_empty()).then(|| (f.field.clone(), text))
+        })
+        .collect()
 }
 
 /// Format a Unix timestamp as a human-readable date (YYYY-MM-DD).
@@ -671,6 +870,35 @@ fn truncate_meta(s: &str, max_len: usize) -> String {
     format!("{}…", &s[..end])
 }
 
+/// What text a field type contributes to search: a `Text`/`TextLong` value
+/// (and its summary), a Link's `title` (never its `uri`), or a List's label
+/// for the key it stores (looked up in its own `allowed_values`). A
+/// Telephone's number is never indexed.
+#[derive(Debug, Clone)]
+enum SearchFieldKind {
+    Text,
+    Link,
+    List(Vec<(String, String)>),
+}
+
+impl SearchFieldKind {
+    fn of(field_type: &trovato_sdk::types::FieldType, settings: &serde_json::Value) -> Self {
+        use trovato_sdk::types::FieldType;
+        match field_type {
+            FieldType::Link => Self::Link,
+            FieldType::List => Self::List(crate::content::field_value::list_options(settings)),
+            _ => Self::Text,
+        }
+    }
+}
+
+/// One field name this type declares text for, and what kind of text it is.
+#[derive(Debug, Clone)]
+struct SearchableField {
+    name: String,
+    kind: SearchFieldKind,
+}
+
 /// Every text field an item has text in, as plain text, heaviest first, then by
 /// field name.
 ///
@@ -683,19 +911,36 @@ fn truncate_meta(s: &str, max_len: usize) -> String {
 /// access pass, so a field the seam dropped is not there to be read.
 fn searchable_fields(
     fields: &serde_json::Value,
-    text_fields: &[String],
+    text_fields: &[SearchableField],
     configs: &[(String, f32)],
+    telephone_fields: &std::collections::HashSet<String>,
 ) -> Vec<IndexedField> {
-    let mut names: Vec<&str> = text_fields.iter().map(String::as_str).collect();
-    names.extend(configs.iter().map(|(name, _)| name.as_str()));
-    names.extend(crate::content::body_field::BODY_FIELD_NAMES);
-    names.sort_unstable();
-    names.dedup();
+    let mut names: Vec<(&str, &SearchFieldKind)> = text_fields
+        .iter()
+        .map(|f| (f.name.as_str(), &f.kind))
+        .collect();
+    for (name, _) in configs {
+        if !names.iter().any(|(n, _)| *n == name) {
+            names.push((name.as_str(), &SearchFieldKind::Text));
+        }
+    }
+    // The long text field's fallback names (BL-21) assume a field by either
+    // name is text, which held until a type could name a field `field_body`
+    // or `body` and give it a different kind: a Telephone field with one of
+    // those names must still never be indexed, so it is excluded here too,
+    // the same as a `search_field_config` entry.
+    for name in crate::content::body_field::BODY_FIELD_NAMES {
+        if !names.iter().any(|(n, _)| *n == name) && !telephone_fields.contains(name) {
+            names.push((name, &SearchFieldKind::Text));
+        }
+    }
+    names.sort_unstable_by_key(|(n, _)| *n);
+    names.dedup_by_key(|(n, _)| *n);
 
     let mut indexed: Vec<IndexedField> = names
         .into_iter()
-        .filter_map(|name| {
-            let text = field_plain_text(fields, name)?;
+        .filter_map(|(name, kind)| {
+            let text = field_plain_text(fields, name, kind)?;
             let weight = configs
                 .iter()
                 .find(|(configured, _)| configured == name)
@@ -717,11 +962,17 @@ fn searchable_fields(
     indexed
 }
 
-/// One text field's searchable text, as plain text: its value, and its summary
-/// when it has one. A field holding more than one value (an array of either
-/// shape) contributes every value. `None` when nothing is left.
-fn field_plain_text(fields: &serde_json::Value, name: &str) -> Option<String> {
-    fn collect<'a>(value: &'a serde_json::Value, out: &mut Vec<&'a str>) {
+/// One field's searchable text, as plain text, read the way its
+/// [`SearchFieldKind`] says to: a `Text`/`TextLong` value (and its summary), a
+/// Link's `title`, or a List's label for the key it stores. A field holding
+/// more than one value (an array) contributes every value. `None` when
+/// nothing is left.
+fn field_plain_text(
+    fields: &serde_json::Value,
+    name: &str,
+    kind: &SearchFieldKind,
+) -> Option<String> {
+    fn collect_text<'a>(value: &'a serde_json::Value, out: &mut Vec<&'a str>) {
         match value {
             serde_json::Value::String(s) => out.push(s),
             serde_json::Value::Object(obj) => {
@@ -733,15 +984,66 @@ fn field_plain_text(fields: &serde_json::Value, name: &str) -> Option<String> {
             }
             serde_json::Value::Array(values) => {
                 for v in values {
-                    collect(v, out);
+                    collect_text(v, out);
                 }
             }
             _ => {}
         }
     }
-    let mut parts = Vec::new();
-    collect(fields.get(name)?, &mut parts);
-    let text = plain_text(&parts.join(" "));
+    fn collect_link<'a>(value: &'a serde_json::Value, out: &mut Vec<&'a str>) {
+        match value {
+            serde_json::Value::Object(obj) => {
+                if let Some(serde_json::Value::String(s)) = obj.get("title") {
+                    out.push(s);
+                }
+            }
+            serde_json::Value::Array(values) => {
+                for v in values {
+                    collect_link(v, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    fn collect_list(
+        value: &serde_json::Value,
+        options: &[(String, String)],
+        out: &mut Vec<String>,
+    ) {
+        match value {
+            serde_json::Value::String(key) => {
+                if let Some((_, label)) = options.iter().find(|(k, _)| k == key) {
+                    out.push(label.clone());
+                }
+            }
+            serde_json::Value::Array(values) => {
+                for v in values {
+                    collect_list(v, options, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let value = fields.get(name)?;
+    let joined = match kind {
+        SearchFieldKind::Text => {
+            let mut parts = Vec::new();
+            collect_text(value, &mut parts);
+            parts.join(" ")
+        }
+        SearchFieldKind::Link => {
+            let mut parts = Vec::new();
+            collect_link(value, &mut parts);
+            parts.join(" ")
+        }
+        SearchFieldKind::List(options) => {
+            let mut parts = Vec::new();
+            collect_list(value, options, &mut parts);
+            parts.join(" ")
+        }
+    };
+    let text = plain_text(&joined);
     (!text.is_empty()).then_some(text)
 }
 
@@ -751,4 +1053,190 @@ fn field_plain_text(fields: &serde_json::Value, name: &str) -> Option<String> {
 /// `{field_name: "..."}` (plain string) formats.
 fn extract_field_text(fields: &serde_json::Value, field_name: &str) -> Option<String> {
     crate::content::body_field::field_text(fields, field_name)
+}
+
+#[cfg(test)]
+mod group_tests {
+    use super::*;
+
+    /// Without group rules the export's candidate query is the one it ran
+    /// before groups (B298b).
+    #[test]
+    fn without_group_rules_the_candidate_query_is_unchanged() {
+        assert_eq!(
+            candidate_sql(None),
+            r#"
+        SELECT id, current_revision_id, type, title, author_id, status, created, changed,
+               promote, sticky, fields, stage_id, language, item_group_id, retention_days, comment_mode
+        FROM item
+        WHERE status = 1 AND stage_id = $1 AND ($2::uuid[] IS NULL OR id = ANY($2))
+        "#
+        );
+        assert!(candidate_sql(Some("(G)")).contains("id = ANY($2)) AND (G)\n"));
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod lens_meta_tests {
+    use super::*;
+    use trovato_sdk::types::{FieldDefinition, FieldType};
+
+    fn item(fields: serde_json::Value) -> Item {
+        serde_json::from_value(serde_json::json!({
+            "id": Uuid::nil(), "current_revision_id": null, "type": "event",
+            "title": "Regatta", "author_id": Uuid::nil(), "status": 1,
+            "created": 1_894_708_800, "changed": 1_894_708_800,
+            "promote": 0, "sticky": 0, "fields": fields, "stage_id": Uuid::nil(),
+            "language": "en", "item_group_id": Uuid::nil(),
+        }))
+        .unwrap()
+    }
+
+    /// The index's metadata is what the planner prepares: a date range
+    /// writes its end with the look's separator, as the page draws it, and
+    /// a reference look writes nothing, so a target's id never reaches the
+    /// public index whether or not a visitor may view it.
+    #[test]
+    fn the_metadata_is_the_planner_s_text_and_names_no_other_item() {
+        let fields = vec![
+            FieldDefinition::new("field_start", FieldType::Date),
+            FieldDefinition::new("field_end", FieldType::Date),
+            FieldDefinition::new("field_host", FieldType::RecordReference("club".into())),
+        ];
+        let target = "0193a5a0-0001-7000-8000-0000000000aa";
+        let regatta = item(serde_json::json!({
+            "field_start": "2030-06-01",
+            "field_end": "2030-06-03",
+            "field_host": target,
+        }));
+        let configured: crate::display::lens::LensConfig = serde_json::from_value(serde_json::json!({
+            "fields": [
+                { "field": "field_start", "look": "date_range", "settings": { "end_field": "field_end", "separator": " to " } },
+                { "field": "field_host", "look": "reference_id" },
+                { "field": "field_host", "look": "reference_label" }
+            ]
+        }))
+        .unwrap();
+        let configured = crate::display::lens::ResolvedLens {
+            lens: crate::display::lens::SEARCH_RESULT.into(),
+            config: configured,
+            generated: false,
+            version: 1,
+        };
+        let meta = search_result_meta(
+            &configured,
+            &regatta,
+            &fields,
+            "Event",
+            "en",
+            &Default::default(),
+        );
+        assert_eq!(
+            meta,
+            vec![(
+                "field_start".to_string(),
+                "Jun 1, 2030 to Jun 3, 2030".to_string()
+            )]
+        );
+        assert!(!format!("{meta:?}").contains(target), "{meta:?}");
+    }
+
+    /// The generated `search_result` lens writes its type label and date,
+    /// in its order, as text; a configured one writes the fields it names,
+    /// in its looks' formats. Nothing is markup, and the fragment escapes
+    /// each value once.
+    #[test]
+    fn the_search_result_lens_writes_its_metadata() {
+        let fields = vec![
+            FieldDefinition::new("field_when", FieldType::Date),
+            FieldDefinition::new("field_venue", FieldType::Text { max_length: None }),
+        ];
+        let generated = crate::display::lens::ResolvedLens::generated(
+            crate::display::lens::SEARCH_RESULT,
+            &fields,
+        );
+        let regatta = item(serde_json::json!({
+            "field_when": 1_896_000_000,
+            "field_venue": { "value": "Pier & quay" },
+        }));
+        let meta = search_result_meta(
+            &generated,
+            &regatta,
+            &fields,
+            "Event",
+            "en",
+            &Default::default(),
+        );
+        assert_eq!(
+            meta,
+            vec![
+                ("type".to_string(), "Event".to_string()),
+                ("created".to_string(), "Jan 15, 2030".to_string()),
+            ]
+        );
+
+        let configured: crate::display::lens::LensConfig =
+            serde_json::from_value(serde_json::json!({
+                "fields": [
+                    { "field": "title", "look": "title" },
+                    { "field": "field_venue", "look": "text_plain" },
+                    { "field": "field_when", "look": "date_iso" },
+                    { "field": "field_missing", "look": "text_plain" }
+                ]
+            }))
+            .unwrap();
+        let configured = crate::display::lens::ResolvedLens {
+            lens: crate::display::lens::SEARCH_RESULT.into(),
+            config: configured,
+            generated: false,
+            version: 1,
+        };
+        let meta = search_result_meta(
+            &configured,
+            &regatta,
+            &fields,
+            "Event",
+            "en",
+            &Default::default(),
+        );
+        assert_eq!(
+            meta,
+            vec![
+                ("field_venue".to_string(), "Pier & quay".to_string()),
+                ("field_when".to_string(), "2030-01-30T10:40:00Z".to_string()),
+            ]
+        );
+        // A Telephone field is never indexed, even when the lens shows it.
+        let phones: std::collections::HashSet<String> = ["field_venue".to_string()].into();
+        let phone_meta = search_result_meta(&configured, &regatta, &fields, "Event", "en", &phones);
+        assert!(
+            phone_meta.iter().all(|(key, _)| key != "field_venue"),
+            "{phone_meta:?}"
+        );
+
+        let document = IndexDocument {
+            id: Uuid::nil(),
+            item_type: "event".into(),
+            title: "Regatta".into(),
+            language: "en".into(),
+            url: "/regatta".into(),
+            fields: Vec::new(),
+            comments: Vec::new(),
+            description: String::new(),
+            location: String::new(),
+            event_dates: String::new(),
+            created_display: "2030-01-15".into(),
+            lens_meta: meta,
+        };
+        let fragment = render_fragment(&document);
+        assert!(
+            fragment.contains("data-pagefind-meta=\"lens:field_venue,field_when\""),
+            "{fragment}"
+        );
+        assert!(
+            fragment.contains("data-pagefind-meta=\"lens_field_venue:Pier &amp; quay\""),
+            "{fragment}"
+        );
+    }
 }

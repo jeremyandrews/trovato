@@ -75,10 +75,16 @@ async fn main() -> Result<()> {
 
     tracing::info!("Kernel state initialized");
 
+    state
+        .ai_providers()
+        .ai_allowed(trovato_kernel::services::ai_switch::AiFeature::ExternalAgents)
+        .await?;
     // Resolve API token to user
-    let user = auth::resolve_token(&state, &raw_token)
+    let holder = auth::resolve_holder(&state, &raw_token)
         .await
         .context("failed to authenticate API token")?;
+    let token_id = holder.token_id;
+    let user = holder.user;
 
     // Build user context with pre-loaded permissions for service-layer calls
     let user_ctx = auth::build_user_context(&state, &user)
@@ -94,7 +100,7 @@ async fn main() -> Result<()> {
     );
 
     // Create and run the MCP server on STDIO transport
-    let server = TrovatoMcpServer::new(state, raw_token, user_ctx);
+    let server = TrovatoMcpServer::new(state, raw_token, user_ctx).with_token_id(token_id);
 
     let service = server
         .serve(rmcp::transport::stdio())

@@ -224,6 +224,7 @@ fn user_writes_are_audited() {
                     password: "test-password-123".to_string(),
                     mail: format!("{name}@example.com"),
                     is_admin: false,
+                    display_name: String::new(),
                 },
                 &admin(actor),
                 "admin",
@@ -246,9 +247,24 @@ fn user_writes_are_audited() {
             .await
             .unwrap();
 
-        let rows = audit_rows(app, "user", &user.id.to_string()).await;
+        assert!(
+            audit_rows(app, "user", &user.id.to_string())
+                .await
+                .is_empty()
+        );
+        let key: Vec<u8> = sqlx::query_scalar("SELECT secret FROM account_audit_key")
+            .fetch_one(&app.db)
+            .await
+            .unwrap();
+        let hash = trovato_kernel::services::user_erasure::audit_pseudonym(&key, user.id).unwrap();
+        let rows = audit_rows(app, "user", &hash).await;
+        assert!(rows.iter().all(|row| !row.3.to_string().contains(&name)));
         assert_eq!(actions(&rows), ["create", "update", "delete"], "{rows:?}");
         assert!(rows.iter().all(|r| r.1 == Some(actor)), "{rows:?}");
+        let details: serde_json::Value = sqlx::query_scalar("SELECT details FROM security_audit_log WHERE kind='account.deleted' AND subject_hash=$1")
+            .bind(trovato_kernel::audit::hash_subject(&user.id.to_string())).fetch_one(&app.db).await.unwrap();
+        assert_eq!(details["audit_rows_pseudonymized"], 3);
+        assert_eq!(details["audit_rows_erased"], 0);
         assert_eq!(rows[1].3["changed"], serde_json::json!(["mail"]));
     });
 }
@@ -709,5 +725,61 @@ fn the_audit_log_page_lists_the_rows() {
             .await;
         assert_eq!(response.status(), StatusCode::FORBIDDEN);
         app.state.tiles().delete(tile.id).await.unwrap();
+    });
+}
+
+#[test]
+fn erased_audit_events_disappear_for_the_subject_and_actor() {
+    run_test(async {
+        let db = trovato_test_utils::ScratchDb::create("erase_plugin_audit").await;
+        trovato_kernel::db::run_migrations(db.pool()).await.unwrap();
+        let app = TestApp::with_config(|config| config.database_url = db.url()).await;
+        common::ensure_plugin_tables(&app, "trovato_audit_log");
+        app.ensure_plugin_enabled("trovato_audit_log").await;
+        trovato_kernel::models::SiteConfig::set(
+            &app.db,
+            "account_deletion_audit_handling",
+            serde_json::json!("erase"),
+        )
+        .await
+        .unwrap();
+        let (actor, _) = new_user(&app, "eraseactor").await;
+        let (subject, _) = new_user(&app, "erasesubject").await;
+        let survivor = Uuid::now_v7();
+        for (target, user, action) in [
+            (subject, actor, "create"),
+            (subject, actor, "update"),
+            (survivor, subject, "update"),
+            (survivor, actor, "create"),
+        ] {
+            sqlx::query("INSERT INTO audit_log (action,entity_type,entity_id,user_id) VALUES ($1,'user',$2,$3)")
+                .bind(action).bind(target.to_string()).bind(user).execute(&app.db).await.unwrap();
+        }
+        let count_before: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM audit_log WHERE entity_id=$1 OR user_id=$2")
+                .bind(subject.to_string())
+                .bind(subject)
+                .fetch_one(&app.db)
+                .await
+                .unwrap();
+        assert!(
+            app.state
+                .users()
+                .delete(subject, &admin(actor), app.state.session_registry())
+                .await
+                .unwrap()
+        );
+        assert!(
+            audit_rows(&app, "user", &subject.to_string())
+                .await
+                .is_empty()
+        );
+        let surviving = audit_rows(&app, "user", &survivor.to_string()).await;
+        assert_eq!(actions(&surviving), ["create"]);
+        assert_eq!(surviving[0].1, Some(actor));
+        let details: serde_json::Value = sqlx::query_scalar("SELECT details FROM security_audit_log WHERE kind='account.deleted' AND subject_hash=$1")
+            .bind(trovato_kernel::audit::hash_subject(&subject.to_string())).fetch_one(&app.db).await.unwrap();
+        assert_eq!(details["audit_rows_erased"], count_before);
+        assert_eq!(details["audit_rows_pseudonymized"], 0);
     });
 }

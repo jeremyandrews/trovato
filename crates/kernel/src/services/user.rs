@@ -20,8 +20,18 @@ use crate::cache::generation::{CacheKind, bump};
 use crate::metrics::{CacheName, Metrics};
 use crate::models::user::ANONYMOUS_USER_ID;
 use crate::models::{CreateUser, UpdateUser, User};
+use crate::routes::helpers::validate_username;
 use crate::services::audit::AuditTrail;
 use crate::tap::{RequestServices, RequestState, TapDispatcher, UserContext};
+
+/// [`validate_username`] as the `Result` every create or rename returns, so
+/// every caller refuses the same names with the same message: registration,
+/// the installer, and the admin forms already call it themselves to build a
+/// field-level error before the write; this is the backstop for any caller
+/// (CLI, a future API) that reaches the service directly without one.
+fn check_username(name: &str) -> Result<()> {
+    validate_username(name).map_err(anyhow::Error::msg)
+}
 
 /// Permission that gates a profile link beside an author's name (item page,
 /// gather row). Declared in [`crate::models::role`]; granted to no role by
@@ -59,6 +69,7 @@ struct UserServiceInner {
     pool: PgPool,
     dispatcher: Arc<TapDispatcher>,
     tap_services: RequestServices,
+    files: Arc<crate::file::FileService>,
     cache: Cache<Uuid, User>,
     /// Counts `cache` hits and misses.
     metrics: Arc<Metrics>,
@@ -77,8 +88,11 @@ pub async fn reset_password_offline(pool: &PgPool, user_id: Uuid, password: &str
     // Hash before BEGIN: Argon2 takes a while, and a pooled connection must
     // not sit idle in a transaction meanwhile.
     let hashed = crate::models::user::hash_password(password)?;
+    let same_password = User::has_password(pool, user_id, password).await?;
     let mut tx = pool.begin().await?;
-    let Some(had_password) = User::replace_password(&mut *tx, user_id, &hashed).await? else {
+    let Some(had_password) =
+        User::replace_password(&mut *tx, user_id, &hashed, same_password).await?
+    else {
         return Ok(false);
     };
     audit
@@ -146,6 +160,25 @@ pub(crate) fn account_created_event(
         .detail("path", path)
         .detail("active", active)
         .detail("by", by)
+}
+
+/// `account.deleted`, as [`UserService::delete`] writes it, for a path that
+/// writes the account's own delete in its own transaction and queues this
+/// for after commit (`import`'s `delete` record): `subject`, not `user`,
+/// since the row is gone by the time this is written; `actor_decided` for
+/// the same reason `UserService::delete` sets it, so nothing fills an actor
+/// back in from a since-erased id; no reattribution counts, because the
+/// caller refuses the delete rather than reattribute anything.
+pub(crate) fn account_deleted_event(user_id: Uuid) -> SecurityEvent {
+    SecurityEvent::new(SecurityEventKind::AccountDeleted)
+        .subject(&user_id.to_string())
+        .actor_decided()
+        .detail("by", "operator")
+        .detail("items_deleted", 0)
+        .detail("comments_deleted", 0)
+        .detail("comments_tombstoned", 0)
+        .detail("files_deleted", 0)
+        .detail("revisions_anonymized", 0)
 }
 
 /// An account [`UserService::update_in`] changed: the account as it is now,
@@ -239,12 +272,14 @@ impl UserService {
         ttl: Duration,
         metrics: Arc<Metrics>,
         audit: AuditTrail,
+        files: Arc<crate::file::FileService>,
     ) -> Self {
         Self {
             inner: Arc::new(UserServiceInner {
                 pool,
                 dispatcher,
                 tap_services,
+                files,
                 cache: Cache::builder()
                     .max_capacity(MAX_CAPACITY)
                     .time_to_live(ttl)
@@ -351,7 +386,10 @@ impl UserService {
         unique.dedup();
 
         let found: HashMap<Uuid, String> = match self.find_many(&unique).await {
-            Ok(users) => users.into_iter().map(|(id, u)| (id, u.name)).collect(),
+            Ok(users) => users
+                .into_iter()
+                .map(|(id, u)| (id, u.shown_name().to_string()))
+                .collect(),
             Err(e) => {
                 tracing::warn!(error = %e, "failed to load author names");
                 HashMap::new()
@@ -428,6 +466,7 @@ impl UserService {
         acting_user: &UserContext,
         path: &str,
     ) -> Result<User> {
+        check_username(&input.name)?;
         let user = User::insert_hashed(&mut *tx, input, pass, status).await?;
         self.audit_created_in(tx, &user, acting_user, path, status == 1)
             .await?;
@@ -445,6 +484,7 @@ impl UserService {
         acting_user: &UserContext,
         path: &str,
     ) -> Result<User> {
+        check_username(&input.name)?;
         let pass = crate::models::user::stored_password(&input.password)?;
         let mut tx = self.inner.pool.begin().await?;
         let user = User::insert_hashed(&mut *tx, input, &pass, status).await?;
@@ -474,6 +514,7 @@ impl UserService {
         mail: impl FnOnce(&User) -> Vec<crate::services::email::NewMail>,
         path: &str,
     ) -> Result<User> {
+        check_username(&input.name)?;
         // Hash before BEGIN: Argon2 takes a while, and a pooled connection
         // must not sit idle in a transaction meanwhile.
         let pass = crate::models::user::stored_password(&input.password)?;
@@ -499,6 +540,7 @@ impl UserService {
         acting_user: &UserContext,
     ) {
         self.inner.cache.insert(user.id, user.clone());
+        bump(CacheKind::Users);
         self.dispatch_tap("tap_user_register", user.id, acting_user)
             .await;
         info!(user_id = %user.id, name = %user.name, status, "user created with status");
@@ -550,6 +592,9 @@ impl UserService {
         input: UpdateUser,
         acting_user: &UserContext,
     ) -> Result<Option<AccountUpdate>> {
+        if let Some(ref name) = input.name {
+            check_username(name)?;
+        }
         let Some((user, before)) = User::update_returning_before(&mut *tx, id, input).await? else {
             return Ok(None);
         };
@@ -576,6 +621,7 @@ impl UserService {
         let AccountUpdate { user, before } = updated;
         let id = user.id;
         self.inner.cache.insert(id, user.clone());
+        bump(CacheKind::Users);
         self.dispatch_tap("tap_user_update", id, acting_user).await;
         info!(user_id = %id, "user updated");
         let before_fields = AccountFields {
@@ -625,9 +671,10 @@ impl UserService {
         // Hash before BEGIN: Argon2 takes a while, and a pooled connection
         // must not sit idle in a transaction meanwhile.
         let hashed = crate::models::user::hash_password(new_password)?;
+        let same_password = User::has_password(&self.inner.pool, id, new_password).await?;
         let mut tx = self.inner.pool.begin().await?;
         if !self
-            .update_password_in(&mut tx, id, &hashed, acting_user, via)
+            .update_password_in(&mut tx, id, &hashed, same_password, acting_user, via)
             .await?
         {
             return Ok(false);
@@ -645,7 +692,9 @@ impl UserService {
 
     /// Store `hashed` (from `hash_password`, made before `tx` began) as the
     /// account's password on `tx`, the caller's transaction, writing
-    /// `password.set` or `password.changed` there. Returns whether there was
+    /// `password.set` or `password.changed` there. `same_password` says it is
+    /// the password the account already had (`User::has_password`), which
+    /// keeps that password's age rather than renewing it. Returns whether there was
     /// such an account; the caller calls [`Self::password_updated`] once `tx`
     /// has committed.
     pub(crate) async fn update_password_in(
@@ -653,10 +702,13 @@ impl UserService {
         tx: &mut sqlx::PgConnection,
         id: Uuid,
         hashed: &str,
+        same_password: bool,
         acting_user: &UserContext,
         via: &str,
     ) -> Result<bool> {
-        let Some(had_password) = User::replace_password(&mut *tx, id, hashed).await? else {
+        let Some(had_password) =
+            User::replace_password(&mut *tx, id, hashed, same_password).await?
+        else {
             return Ok(false);
         };
         let actor = actor_of(acting_user);
@@ -737,9 +789,7 @@ impl UserService {
     /// it does so, and a plugin table with a foreign key onto `users` could not be
     /// cleaned afterwards at all.
     ///
-    /// [`User::delete`] reattributes the account's authored content to the anonymous
-    /// author inside its own transaction; see its documentation for why that is a
-    /// bug fix and not only a policy.
+    /// Erase authored content and record its disposition in the same transaction.
     ///
     /// Ends every session the account holds, everywhere (through `sessions`,
     /// the site's session registry): no session is worth keeping for an
@@ -759,18 +809,35 @@ impl UserService {
         acting_user: &UserContext,
         sessions: &crate::services::session_registry::SessionRegistry,
     ) -> Result<bool> {
-        // Dispatch tap before deletion
-        self.dispatch_tap("tap_user_delete", id, acting_user).await;
+        self.delete_account(id, acting_user, sessions, false).await
+    }
 
-        // Counted before the row goes: afterwards there is nothing left to
-        // count, and `User::delete` reattributes rather than erases, so the
-        // counts taken now are exactly what it reattributes.
-        let items = crate::models::Item::count_by_author(&self.inner.pool, id)
-            .await
-            .unwrap_or(0);
-        let comments = crate::models::Comment::count_by_author(&self.inner.pool, id)
-            .await
-            .unwrap_or(0);
+    pub(crate) async fn delete_account(
+        &self,
+        id: Uuid,
+        acting_user: &UserContext,
+        sessions: &crate::services::session_registry::SessionRegistry,
+        reassign: bool,
+    ) -> Result<bool> {
+        anyhow::ensure!(!id.is_nil(), "cannot delete anonymous user");
+        let mut tx = self.inner.pool.begin().await?;
+        let exists: Option<Uuid> =
+            sqlx::query_scalar("SELECT id FROM users WHERE id=$1 FOR UPDATE")
+                .bind(id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        if exists.is_none() {
+            return Ok(false);
+        }
+        let requests = self
+            .inner
+            .dispatcher
+            .dispatch(
+                "tap_user_delete",
+                &serde_json::json!({"user_id": id}).to_string(),
+                RequestState::new(acting_user.clone(), self.inner.tap_services.clone()),
+            )
+            .await;
 
         // Ended before the transaction opens, so `account.deleted` can say
         // how many were: Redis cannot join the transaction, and a count taken
@@ -789,8 +856,30 @@ impl UserService {
 
         let actor = actor_of(acting_user).filter(|a| *a != id);
         let by = if actor.is_some() { "admin" } else { "self" };
-        let mut tx = self.inner.pool.begin().await?;
-        let deleted = User::delete_in(&mut tx, id).await?;
+        super::user_erasure::plugin_rows(&mut tx, id, &requests).await?;
+        let item_service = self.inner.tap_services.item_service();
+        if reassign {
+            User::reattribute_content(&mut tx, id).await?;
+        }
+        let affected_types: Vec<String> =
+            sqlx::query_scalar("SELECT machine_name FROM group_type g WHERE EXISTS (SELECT 1 FROM item i WHERE i.type=g.machine_name AND i.author_id=$1)")
+                .bind(id)
+                .fetch_all(&mut *tx)
+                .await?;
+        let counts = super::user_erasure::erase(
+            &mut tx,
+            id,
+            item_service.as_deref().map(|svc| (svc, acting_user)),
+        )
+        .await?;
+        let (audit_kept, audit_erased) = super::user_erasure::handle_audit(
+            &mut tx,
+            id,
+            actor,
+            self.inner.audit.content_enabled(),
+        )
+        .await?;
+        let deleted = User::delete_row(&mut tx, id).await?;
         if deleted {
             // Deliberately **no** `.user(...)`: `security_audit_log.user_id`
             // references `users` with `ON DELETE SET NULL`, and by now the
@@ -806,20 +895,28 @@ impl UserService {
             //
             // Written in the delete's own transaction: when it cannot be
             // written, the account is not deleted.
-            self.inner
-                .audit
-                .security_in(
-                    &mut tx,
-                    SecurityEvent::new(SecurityEventKind::AccountDeleted)
-                        .subject(&id.to_string())
-                        .maybe_actor(actor)
-                        .actor_decided()
-                        .detail("by", by)
-                        .detail("items_reattributed", items)
-                        .detail("comments_reattributed", comments)
-                        .detail("sessions_revoked", sessions_revoked),
-                )
-                .await?;
+            let event = SecurityEvent::new(SecurityEventKind::AccountDeleted)
+                .subject(&id.to_string())
+                .maybe_actor(actor)
+                .actor_decided()
+                .detail("by", by)
+                .detail("items_deleted", counts.items)
+                .detail("comments_deleted", counts.comments - counts.tombstones)
+                .detail("comments_tombstoned", counts.tombstones)
+                .detail("files_deleted", counts.files)
+                .detail("revisions_anonymized", counts.revisions)
+                .detail("audit_rows_pseudonymized", audit_kept)
+                .detail("audit_rows_erased", audit_erased)
+                .detail("sessions_revoked", sessions_revoked);
+            if actor.is_some() {
+                self.inner.audit.security_in(&mut tx, event).await?;
+            } else {
+                // A fresh request IP on this final event would identify the erased account again.
+                self.inner
+                    .audit
+                    .security_as_built_in(&mut tx, event)
+                    .await?;
+            }
         }
         tx.commit()
             .await
@@ -828,19 +925,18 @@ impl UserService {
 
         if deleted {
             self.invalidate(id);
-            // The delete gave the account's items to the anonymous author.
-            bump(CacheKind::Items);
+            if let Some(items) = item_service {
+                items.clear_erased_account_caches(id, &affected_types).await;
+            } else {
+                bump(CacheKind::Items);
+            }
+            bump(CacheKind::Gather);
+            crate::menu::invalidate_config_menus();
+            crate::edge_cache::purge([crate::edge_cache::tags::ITEMS.to_owned()]);
+            if let Err(error) = self.inner.files.erase_pending_files().await {
+                tracing::error!(%error, "account files remain queued for erasure");
+            }
             info!(user_id = %id, "user deleted");
-            self.inner
-                .audit
-                .record(
-                    "delete",
-                    "user",
-                    id,
-                    actor_of(acting_user),
-                    serde_json::json!({}),
-                )
-                .await;
 
             // A session that began between the revoke above and the commit:
             // ended without a per-session audit row, as those were, since the
@@ -902,11 +998,22 @@ impl UserService {
     pub async fn admin_page(
         &self,
         like: Option<&str>,
+        role: Option<Uuid>,
+        status: Option<i16>,
         order_by: &str,
         limit: i64,
         offset: i64,
     ) -> Result<(Vec<User>, i64)> {
-        User::admin_page(&self.inner.pool, like, order_by, limit, offset).await
+        User::admin_page(
+            &self.inner.pool,
+            like,
+            role,
+            status,
+            order_by,
+            limit,
+            offset,
+        )
+        .await
     }
 
     /// List users with pagination.
@@ -1080,6 +1187,7 @@ mod tests {
             name: name.to_string(),
             pass: String::new(),
             mail: format!("{name}@test.com"),
+            display_name: String::new(),
             status: 1,
             is_admin: false,
             created: chrono::Utc::now(),
@@ -1092,6 +1200,7 @@ mod tests {
             consent_date: None,
             consent_version: None,
             data_retention_days: None,
+            pass_changed: None,
         }
     }
 

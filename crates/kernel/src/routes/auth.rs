@@ -244,7 +244,7 @@ async fn login_form_submit(
 
     // Perform login
     match do_login(&state, &session, &request, &client_id, user_agent(&headers)).await {
-        Ok(_) => {
+        Ok(linked) => {
             state
                 .forms()
                 .submitted(
@@ -254,11 +254,25 @@ async fn login_form_submit(
                     &super::item_form::tap_state(&state, &viewer),
                 )
                 .await;
-            Redirect::to(destination.as_deref().unwrap_or("/")).into_response()
+            // A sign in that owes a password change lands on the form that
+            // makes it, whatever it asked for: anywhere else the gate would
+            // only answer with a redirect there or a refusal.
+            if crate::middleware::password_change_required(&session).await {
+                return Redirect::to("/user/profile").into_response();
+            }
+            Redirect::to(linked.as_deref().or(destination.as_deref()).unwrap_or("/"))
+                .into_response()
         }
         Err(e) => {
             let errors = [crate::form::ValidationError::form(e.message())];
-            render_login_page(&state, &session, &errors, None, destination.as_deref()).await
+            let mut page =
+                render_login_page(&state, &session, &errors, None, destination.as_deref()).await;
+            // A server failure (an unreadable policy, a flag that could not
+            // be stored) is answered as one, not as a refused password.
+            if matches!(e, LoginError::Internal(_)) {
+                *page.status_mut() = StatusCode::INTERNAL_SERVER_ERROR;
+            }
+            page
         }
     }
 }
@@ -285,6 +299,16 @@ async fn render_login_page(
     };
 
     let mut context = tera::Context::new();
+    context.insert(
+        "external_providers",
+        &super::external_login::buttons(state)
+            .await
+            .unwrap_or_default(),
+    );
+    context.insert(
+        "external_destination",
+        &destination.filter(|s| is_safe_destination(s)),
+    );
     context.insert("login_form", &form);
     if let Some(notice) = notice {
         context.insert("success", notice);
@@ -379,7 +403,7 @@ async fn do_login(
     request: &LoginRequest,
     client_ip: &str,
     user_agent: &str,
-) -> Result<(), LoginError> {
+) -> Result<Option<String>, LoginError> {
     let result = attempt_login(state, session, request, client_ip).await;
     audit_password_login(state, session, request, client_ip, user_agent, &result).await;
     match &result {
@@ -405,7 +429,14 @@ async fn do_login(
         ),
         Err(LoginError::Internal(_)) => {}
     }
-    result
+    result?;
+    if state.is_plugin_enabled("trovato_oidc_login")
+        && !crate::middleware::password_change_required(session).await
+        && let Ok(Some(id)) = session.get::<uuid::Uuid>(SESSION_USER_ID).await
+    {
+        return Ok(super::external_login::after_local_login(state, session, id).await);
+    }
+    Ok(None)
 }
 
 /// The request's `User-Agent`, or empty.
@@ -605,6 +636,20 @@ async fn attempt_login(
         tracing::warn!(error = %e, user_id = %user.id, "failed to clear login attempts");
     }
 
+    // Whether the password just used has outlived the site's maximum age.
+    // Asked here, on a password login only: the one path that proves the
+    // account used the password the policy times (passkey and recovery
+    // logins reach `setup_session` through their own routes and ask nothing
+    // of it). A policy that cannot be read refuses the sign in rather than
+    // letting it through unchecked.
+    let expired = match crate::models::PasswordPolicy::load(state.db()).await {
+        Ok(policy) => policy.expired(user.pass_changed, chrono::Utc::now()),
+        Err(e) => {
+            tracing::error!(error = %e, user_id = %user.id, "failed to load the password policy");
+            return Err(LoginError::Internal("Internal server error".to_string()));
+        }
+    };
+
     // Record login (updates timestamp + dispatches tap_user_login)
     if let Err(e) = state.users().record_login(&user).await {
         tracing::warn!(error = %e, user_id = %user.id, "failed to record login");
@@ -613,7 +658,39 @@ async fn attempt_login(
     // Create session
     setup_session(session, user.id, request.remember_me).await?;
 
+    if expired {
+        require_password_change(session, user.id).await?;
+    }
+
     info!(user_id = %user.id, "user logged in");
+    Ok(())
+}
+
+/// Flag the session just signed in for a forced password change. The
+/// session gate (`middleware::required_action`) reads the flag on every later
+/// request until the change succeeds; the notice (`routes::flash`) explains
+/// why the visitor landed on the change password form rather than where they
+/// asked to go.
+///
+/// A flag that cannot be stored fails the sign in, and the session it had
+/// just established is dropped: the account is never let in unflagged.
+async fn require_password_change(session: &Session, user_id: uuid::Uuid) -> Result<(), LoginError> {
+    if let Err(e) = session
+        .insert(crate::middleware::SESSION_PASSWORD_CHANGE_REQUIRED, true)
+        .await
+    {
+        tracing::error!(error = %e, %user_id, "failed to flag an expired password");
+        if let Err(e) = session.flush().await {
+            tracing::error!(error = %e, %user_id, "failed to drop the unflagged session");
+        }
+        return Err(LoginError::Internal("Internal server error".to_string()));
+    }
+    super::flash::set(
+        session,
+        super::flash::Level::Warning,
+        "Your password has expired. Choose a new one to continue.",
+    )
+    .await;
     Ok(())
 }
 
@@ -636,7 +713,7 @@ async fn login(
     let client_id = client_ip.0;
 
     match do_login(&state, &session, &request, &client_id, user_agent(&headers)).await {
-        Ok(()) => Ok(Json(JsonSuccess {
+        Ok(_) => Ok(Json(JsonSuccess {
             success: true,
             message: "Login successful".to_string(),
         })),
@@ -749,7 +826,7 @@ struct RegisterJsonRequest {
 /// used to read the unrelated boolean `allow_user_registration`, so the form's
 /// three-mode selector changed nothing and config import of the boolean was the
 /// only way to open registration.
-async fn registration_mode(state: &AppState) -> crate::models::RegistrationMode {
+pub(super) async fn registration_mode(state: &AppState) -> crate::models::RegistrationMode {
     crate::models::RegistrationMode::load(state.db()).await
 }
 
@@ -781,12 +858,13 @@ async fn register_form(State(state): State<AppState>, session: Session) -> Respo
         return registration_closed().into_response();
     }
 
-    render_register_form(&state, &session, &[], None, None).await
+    let values = super::external_login::prefill(&session).await;
+    render_register_form(&state, &session, &[], None, values.as_ref()).await
 }
 
 /// The registration form, `user_register`, showing `values` (username,
 /// mail) when it is shown again.
-fn build_register_form(values: Option<&serde_json::Value>) -> crate::form::Form {
+fn build_register_form(values: Option<&serde_json::Value>, min_length: &str) -> crate::form::Form {
     use crate::form::{Form, FormElement};
     let text = |key: &str| {
         values
@@ -821,7 +899,7 @@ fn build_register_form(values: Option<&serde_json::Value>) -> crate::form::Form 
             FormElement::password()
                 .title("Password")
                 .required()
-                .attribute("minlength", "12")
+                .attribute("minlength", min_length)
                 .attribute("autocomplete", "new-password")
                 .weight(2),
         )
@@ -830,7 +908,7 @@ fn build_register_form(values: Option<&serde_json::Value>) -> crate::form::Form 
             FormElement::password()
                 .title("Confirm password")
                 .required()
-                .attribute("minlength", "12")
+                .attribute("minlength", min_length)
                 .attribute("autocomplete", "new-password")
                 .weight(3),
         )
@@ -851,15 +929,23 @@ async fn render_register_form(
     if let Some(success) = success {
         context.insert("success", success);
     } else {
-        match super::admin_form::render_as(
-            state,
-            session,
-            &viewer,
-            build_register_form(values),
-            errors,
-        )
-        .await
-        {
+        context.insert(
+            "external_providers",
+            &super::external_login::buttons(state)
+                .await
+                .unwrap_or_default(),
+        );
+        let mut form =
+            build_register_form(values, &super::helpers::password_minlength(state).await);
+        if super::external_login::prefill(session).await.is_some() {
+            form.elements.remove("password");
+            form.elements.remove("confirm_password");
+            form = form.element(
+                "external_registration",
+                crate::form::FormElement::hidden().default_value("1"),
+            );
+        }
+        match super::admin_form::render_as(state, session, &viewer, form, errors).await {
             Ok(html) => context.insert("register_form", &html),
             Err(refusal) => return refusal,
         }
@@ -935,19 +1021,31 @@ async fn register_form_submit(
         Err(Ok(errors)) => Err(errors),
     };
 
+    let external = if posted.get("external_registration") == Some("1") {
+        match super::external_login::registration(&state, &session).await {
+            Ok(pending) => Some(pending),
+            Err(_) => {
+                return super::helpers::render_error(
+                    "External registration expired. Start again with your provider.",
+                );
+            }
+        }
+    } else {
+        None
+    };
     // Validate input
     let mut messages = Vec::new();
     validate_registration_input(
         &state,
         &username,
         &mail,
-        &password,
+        external.is_none().then_some(password.as_str()),
         &client_ip.0,
         &mut messages,
     )
     .await;
 
-    if password != posted.get("confirm_password").unwrap_or_default() {
+    if external.is_none() && password != posted.get("confirm_password").unwrap_or_default() {
         messages.push("Passwords do not match.".to_string());
     }
 
@@ -964,7 +1062,16 @@ async fn register_form_submit(
     };
 
     // Create inactive user
-    match do_register(&state, &username, &mail, &password, mode.needs_approval()).await {
+    match do_register(
+        &state,
+        &username,
+        &mail,
+        &password,
+        mode.needs_approval(),
+        external.as_ref(),
+    )
+    .await
+    {
         Ok(result) => {
             state
                 .forms()
@@ -975,6 +1082,9 @@ async fn register_form_submit(
                     &super::item_form::tap_state(&state, &viewer),
                 )
                 .await;
+            if external.is_some() {
+                super::external_login::clear_pending(&session).await;
+            }
             let message = registration_message(&result);
             render_register_form(&state, &session, &[], Some(&message), None).await
         }
@@ -997,7 +1107,7 @@ async fn validate_registration_input(
     state: &AppState,
     username: &str,
     mail: &str,
-    password: &str,
+    password: Option<&str>,
     client_ip: &str,
     errors: &mut Vec<String>,
 ) {
@@ -1031,8 +1141,10 @@ async fn validate_registration_input(
         errors.push("Please enter a valid email address.".to_string());
     }
 
-    if let Err(msg) = validate_password(password) {
-        errors.push(msg.to_string());
+    if let Some(password) = password
+        && let Err(msg) = validate_password(state, password).await
+    {
+        errors.push(msg);
     }
 
     // Uniqueness. A taken name is said to be taken, by name: names are public
@@ -1111,156 +1223,148 @@ async fn do_register(
     mail: &str,
     password: &str,
     needs_approval: bool,
+    external: Option<&super::external_login::Pending>,
 ) -> anyhow::Result<RegistrationResult> {
     let input = CreateUser {
         name: username.trim().to_string(),
         password: password.to_string(),
         mail: mail.trim().to_string(),
         is_admin: false,
+        display_name: String::new(),
     };
 
     // Create user with status=0 (inactive, pending email verification)
     // Registration is an anonymous action — no authenticated user context.
     let user_ctx = crate::tap::UserContext::anonymous();
 
-    let Some(email_service) = state.email() else {
-        let user = state
-            .users()
-            .create_with_status(input, 0, &user_ctx, "registration")
-            .await?;
-        tracing::warn!(
-            user_id = %user.id,
-            "SMTP not configured; verification email not sent"
-        );
-        let pending_approval =
-            mark_if_pending_approval(state, user.id, needs_approval, &user_ctx).await?;
-        info!(user_id = %user.id, "user registered (pending verification)");
-        return Ok(RegistrationResult {
-            email_sent: false,
-            pending_approval,
-        });
-    };
-
-    let site_name = SiteConfig::site_name(state.db()).await.unwrap_or_default();
-    let notify_admin = SiteConfig::get(state.db(), "notify_admin_on_register")
-        .await
-        .ok()
-        .flatten()
-        .is_some_and(|v| v.as_bool().unwrap_or(false));
-    let admin_mail = if notify_admin {
-        SiteConfig::site_mail(state.db()).await.unwrap_or_default()
+    let email = state.email();
+    let mail_settings = if let Some(email_service) = email {
+        let site_name = SiteConfig::site_name(state.db()).await.unwrap_or_default();
+        let notify_admin = SiteConfig::get(state.db(), "notify_admin_on_register")
+            .await
+            .ok()
+            .flatten()
+            .is_some_and(|v| v.as_bool().unwrap_or(false));
+        let admin_mail = if notify_admin {
+            SiteConfig::site_mail(state.db()).await.unwrap_or_default()
+        } else {
+            String::new()
+        };
+        Some((site_name, admin_mail, email_service.site_url().to_string()))
     } else {
-        String::new()
+        None
     };
-    let site_url = email_service.site_url().to_string();
-    let user_name = username.trim().to_string();
-    let user_mail = mail.trim().to_string();
-    let tera = state.theme().tera();
-
+    let pass = if external.is_some() {
+        String::new()
+    } else {
+        crate::models::user::stored_password(password)?
+    };
+    let mut tx = state.db().begin().await?;
     let user = state
         .users()
-        .create_with_status_and_mail(
-            input,
-            0,
-            &user_ctx,
-            email_service,
-            |user| {
-                let verify_url = format!(
-                    "{site_url}/user/verify/{}",
-                    crate::services::email::SECRET_MARKER
-                );
-                let body = format!(
-                    "Welcome to {site_name}!\n\n\
+        .create_in(&mut tx, input, &pass, 0, &user_ctx, "registration")
+        .await?;
+    if let Some(external) = external {
+        external.attach_registration(&mut tx, user.id).await?;
+    }
+    if let (Some(email_service), Some((site_name, admin_mail, site_url))) = (email, mail_settings) {
+        let user_name = username.trim().to_owned();
+        let user_mail = mail.trim().to_owned();
+        let tera = state.theme().tera();
+        let verify_url = format!(
+            "{site_url}/user/verify/{}",
+            crate::services::email::SECRET_MARKER
+        );
+        let body = format!(
+            "Welcome to {site_name}!\n\n\
                  To activate your account, visit the following link:\n\
                  {verify_url}\n\n\
                  If you did not register for an account, you can safely ignore this email.\n\n\
                  This link will expire in 24 hours."
-                );
-                let mut messages = vec![
-                    NewMail::account(
-                        "registration_verify",
-                        &user_mail,
-                        &format!("Verify your account at {site_name}"),
-                        &body,
-                    )
-                    .secret(MailSecret::Verification {
-                        user_id: user.id,
-                        purpose: PURPOSE_REGISTRATION.to_string(),
-                    })
-                    .dedupe(format!("register:{}", user.id)),
-                ];
-                if !admin_mail.is_empty() {
-                    let action_url = format!("{site_url}/admin/users");
-                    let subject = format!("New user registration at {site_name}: {user_name}");
-                    let mut ctx = tera::Context::new();
-                    ctx.insert("site_name", &site_name);
-                    ctx.insert("username", &user_name);
-                    ctx.insert("user_email", &user_mail);
-                    ctx.insert("action_url", &action_url);
-                    ctx.insert("subject", &subject);
-                    match crate::services::email_templates::render(tera, "admin_new_user", &ctx) {
-                        Ok((html, text)) => {
-                            let notice = NewMail::notification(
-                                "admin_new_user",
-                                &admin_mail,
-                                &subject,
-                                &text,
-                            )
+        );
+        let mut messages = vec![
+            NewMail::account(
+                "registration_verify",
+                &user_mail,
+                &format!("Verify your account at {site_name}"),
+                &body,
+            )
+            .secret(MailSecret::Verification {
+                user_id: user.id,
+                purpose: PURPOSE_REGISTRATION.to_string(),
+            })
+            .dedupe(format!("register:{}", user.id)),
+        ];
+        if !admin_mail.is_empty() {
+            let action_url = format!("{site_url}/admin/users");
+            let subject = format!("New user registration at {site_name}: {user_name}");
+            let mut ctx = tera::Context::new();
+            ctx.insert("site_name", &site_name);
+            ctx.insert("username", &user_name);
+            ctx.insert("user_email", &user_mail);
+            ctx.insert("action_url", &action_url);
+            ctx.insert("subject", &subject);
+            match crate::services::email_templates::render(tera, "admin_new_user", &ctx) {
+                Ok((html, text)) => {
+                    let notice =
+                        NewMail::notification("admin_new_user", &admin_mail, &subject, &text)
                             .html(html)
                             .dedupe(format!("admin-new-user:{}", user.id));
-                            // A notice to the site's own address that cannot be sent
-                            // must not refuse the registration.
-                            match notice.validate() {
-                                Ok(()) => messages.push(notice),
-                                Err(e) => tracing::warn!(
-                                    error = %e,
-                                    "admin registration notification cannot be sent"
-                                ),
-                            }
-                        }
+                    // A notice to the site's own address that cannot be sent
+                    // must not refuse the registration.
+                    match notice.validate() {
+                        Ok(()) => messages.push(notice),
                         Err(e) => tracing::warn!(
                             error = %e,
-                            "admin registration notification: template render failed"
+                            "admin registration notification cannot be sent"
                         ),
                     }
                 }
-                messages
-            },
-            "registration",
-        )
-        .await?;
-
-    let pending_approval =
-        mark_if_pending_approval(state, user.id, needs_approval, &user_ctx).await?;
-    info!(user_id = %user.id, "user registered (pending verification); verification email queued");
-    Ok(RegistrationResult {
-        email_sent: true,
-        pending_approval,
-    })
-}
-
-/// Under approval, mark a new account so confirming its address leaves it
-/// blocked for an administrator to activate. Returns whether it was marked.
-async fn mark_if_pending_approval(
-    state: &AppState,
-    user_id: uuid::Uuid,
-    pending: bool,
-    user_ctx: &crate::tap::UserContext,
-) -> anyhow::Result<bool> {
-    if pending {
+                Err(e) => tracing::warn!(
+                    error = %e,
+                    "admin registration notification: template render failed"
+                ),
+            }
+        }
+        for message in messages {
+            email_service.queue(&mut *tx, message).await?;
+        }
+    }
+    let approval = if needs_approval {
         state
             .users()
-            .update(
-                user_id,
+            .update_in(
+                &mut tx,
+                user.id,
                 crate::models::UpdateUser {
                     data: Some(serde_json::json!({ PENDING_APPROVAL_KEY: true })),
                     ..Default::default()
                 },
-                user_ctx,
+                &user_ctx,
             )
-            .await?;
+            .await?
+    } else {
+        None
+    };
+    tx.commit().await?;
+    if let Some(email_service) = email {
+        email_service.wake();
+    } else {
+        tracing::warn!(user_id=%user.id,"SMTP not configured; verification email not sent");
     }
-    Ok(pending)
+    let committed_user = approval.as_ref().map_or(&user, |update| &update.user);
+    state
+        .users()
+        .created_with_status(committed_user, 0, &user_ctx)
+        .await;
+    if let Some(update) = approval.as_ref() {
+        state.users().updated(update, &user_ctx).await;
+    }
+    info!(user_id = %user.id, "user registered (pending verification)");
+    Ok(RegistrationResult {
+        email_sent: email.is_some(),
+        pending_approval: needs_approval,
+    })
 }
 
 /// JSON registration handler.
@@ -1296,7 +1400,7 @@ async fn register_json(
         &state,
         &request.username,
         &request.mail,
-        &request.password,
+        Some(&request.password),
         &client_ip.0,
         &mut errors,
     )
@@ -1319,6 +1423,7 @@ async fn register_json(
         &request.mail,
         &request.password,
         mode.needs_approval(),
+        None,
     )
     .await
     {
@@ -1621,6 +1726,7 @@ async fn clear_pending_email(state: &AppState, user: &User) {
 struct ProfileFormRequest {
     name: String,
     mail: String,
+    display_name: String,
     timezone: String,
     current_password: String,
 }
@@ -1632,6 +1738,7 @@ impl ProfileFormRequest {
         Self {
             name: get("name"),
             mail: get("mail"),
+            display_name: get("display_name"),
             timezone: get("timezone"),
             current_password: get("current_password"),
         }
@@ -1679,12 +1786,24 @@ fn build_profile_form(values: &serde_json::Value, mail_required: bool) -> crate:
         )
         .element("mail", mail)
         .element(
+            "display_name",
+            FormElement::textfield()
+                .title("Display name")
+                .description(
+                    "Shown to readers in place of your username (item bylines, comments, \
+                     feeds). Leave blank to show your username.",
+                )
+                .default_value(text("display_name"))
+                .attribute("maxlength", "255")
+                .weight(2),
+        )
+        .element(
             "timezone",
             FormElement::textfield()
                 .title("Timezone")
                 .placeholder("e.g., America/New_York")
                 .default_value(text("timezone"))
-                .weight(2),
+                .weight(3),
         )
         .element(
             "current_password",
@@ -1692,14 +1811,15 @@ fn build_profile_form(values: &serde_json::Value, mail_required: bool) -> crate:
                 .title("Current password")
                 .placeholder("Required to change username or email")
                 .description("Required when changing your username or email address.")
-                .weight(3),
+                .weight(4),
         )
         .element("op", FormElement::submit("Save profile").weight(100))
 }
 
 /// The password change form on the profile page, `user_password_change`.
 /// Its inputs are all passwords, so a plugin is handed no values.
-fn build_password_form() -> crate::form::Form {
+/// `min_length` is the site's minimum, as the new password fields' `minlength`.
+fn build_password_form(min_length: &str) -> crate::form::Form {
     use crate::form::{Form, FormElement};
     let password = |title: &str, weight: i32, autocomplete: &str| {
         FormElement::password()
@@ -1716,11 +1836,11 @@ fn build_password_form() -> crate::form::Form {
         )
         .element(
             "new_password",
-            password("New password", 1, "new-password").attribute("minlength", "12"),
+            password("New password", 1, "new-password").attribute("minlength", min_length),
         )
         .element(
             "confirm_password",
-            password("Confirm new password", 2, "new-password").attribute("minlength", "12"),
+            password("Confirm new password", 2, "new-password").attribute("minlength", min_length),
         )
         .element("op", FormElement::submit("Change password").weight(100))
 }
@@ -1766,6 +1886,7 @@ pub(crate) async fn render_profile(
     let stored = serde_json::json!({
         "name": user.name,
         "mail": user.mail,
+        "display_name": user.display_name,
         "timezone": user.timezone,
     });
     let user_ctx = super::helpers::user_context_for(state, user).await;
@@ -1783,12 +1904,18 @@ pub(crate) async fn render_profile(
         Ok(html) => html,
         Err(refusal) => return refusal,
     };
-    let password_form = match render(build_password_form(), &page.password_errors).await {
+    let min_length = super::helpers::password_minlength(state).await;
+    let password_form = match render(build_password_form(&min_length), &page.password_errors).await
+    {
         Ok(html) => html,
         Err(refusal) => return refusal,
     };
 
     let mut context = tera::Context::new();
+    context.insert(
+        "external_login_enabled",
+        &state.is_plugin_enabled("trovato_oidc_login"),
+    );
     context.insert("profile_form", &form);
     context.insert("password_form", &password_form);
     if let Some(success) = page.success {
@@ -1884,6 +2011,7 @@ async fn profile_update(
 
     let name = form.name.trim();
     let mail = form.mail.trim();
+    let display_name = form.display_name.trim();
     let timezone = form.timezone.trim();
     let email_changing = !mail.eq_ignore_ascii_case(&user.mail);
     let name_changing = !name.eq_ignore_ascii_case(&user.name);
@@ -1892,10 +2020,15 @@ async fn profile_update(
     let form_values = serde_json::json!({
         "name": name,
         "mail": mail,
+        "display_name": display_name,
         "timezone": timezone,
     });
 
     if let Err(msg) = validate_username(name) {
+        errors.push(msg.to_string());
+    }
+
+    if let Err(msg) = super::helpers::validate_display_name(display_name) {
         errors.push(msg.to_string());
     }
 
@@ -1986,6 +2119,11 @@ async fn profile_update(
         },
         timezone: if timezone != user.timezone.as_deref().unwrap_or("") {
             Some(timezone.to_string())
+        } else {
+            None
+        },
+        display_name: if display_name != user.display_name {
+            Some(display_name.to_string())
         } else {
             None
         },
@@ -2184,9 +2322,19 @@ async fn password_change(
         }
         errors.push("Current password is incorrect.".to_string());
     }
+    // Only a caller who proved the current password is told whether the new
+    // one matches it; anyone else would have a guess oracle that no lockout
+    // counts.
+    let current_proved = errors.is_empty();
 
-    if let Err(msg) = validate_password(new_password) {
-        errors.push(msg.to_string());
+    if let Err(msg) = validate_password(&state, new_password).await {
+        errors.push(msg);
+    } else if current_proved && new_password == current_password {
+        // `current_password` was just verified against the stored hash, so
+        // equal to it is equal to the stored credential, with no second
+        // Argon2 run: the same credential would stay valid while its age,
+        // and any forced change it owes, started over.
+        errors.push("The new password must be different from the current one.".to_string());
     }
 
     if new_password != confirm_password {
@@ -2227,6 +2375,12 @@ async fn password_change(
                     None,
                     &super::item_form::tap_state(&state, &user_ctx),
                 )
+                .await;
+
+            // The change this session owed, if any, is made: the gate stops
+            // asking (`middleware::required_action`).
+            let _ = session
+                .remove::<bool>(crate::middleware::SESSION_PASSWORD_CHANGE_REQUIRED)
                 .await;
 
             // A changed password ends the account's sessions everywhere else:
@@ -2286,25 +2440,116 @@ async fn password_change(
     }
 }
 
+/// The routes this module serves under `/user` (`super::account`).
+pub(crate) const ACCOUNT_ROUTES: &[super::account::AccountRoute] = &[
+    super::account::AccountRoute {
+        path: "/user/login",
+        param: super::account::Param::Any,
+        methods: || get(login_form).post(login_form_submit),
+    },
+    super::account::AccountRoute {
+        path: "/user/login/json",
+        param: super::account::Param::Any,
+        methods: || post(login),
+    },
+    super::account::AccountRoute {
+        path: "/user/logout",
+        param: super::account::Param::Any,
+        methods: || get(logout_redirect).post(logout),
+    },
+    super::account::AccountRoute {
+        path: "/user/register",
+        param: super::account::Param::Any,
+        methods: || get(register_form).post(register_form_submit),
+    },
+    super::account::AccountRoute {
+        path: "/user/register/json",
+        param: super::account::Param::Any,
+        methods: || post(register_json),
+    },
+    super::account::AccountRoute {
+        path: "/user/verify/{token}",
+        param: super::account::Param::Any,
+        methods: || get(verify_email),
+    },
+    super::account::AccountRoute {
+        path: "/user/verify-email/{token}",
+        param: super::account::Param::Any,
+        methods: || get(verify_email_change),
+    },
+    super::account::AccountRoute {
+        path: "/user/profile",
+        param: super::account::Param::Any,
+        methods: || get(profile_form).post(profile_update),
+    },
+    super::account::AccountRoute {
+        path: "/user/password",
+        param: super::account::Param::Any,
+        methods: || post(password_change),
+    },
+    super::account::AccountRoute {
+        path: "/user/data-export",
+        param: super::account::Param::Any,
+        methods: || get(super::user_data_export::page).post(super::user_data_export::request),
+    },
+    super::account::AccountRoute {
+        path: "/user/data-export.json",
+        param: super::account::Param::Any,
+        methods: || get(super::user_data_export::export_my_data),
+    },
+    super::account::AccountRoute {
+        path: "/user/data-export/{id}/part/{n}",
+        param: super::account::Param::Any,
+        methods: || get(super::user_data_export::part),
+    },
+];
+
 /// Create the auth router.
 pub fn router() -> Router<AppState> {
-    Router::new()
+    super::account::serve(Router::new(), ACCOUNT_ROUTES)
         .merge(super::user_profile::router())
-        .route("/user/login", get(login_form).post(login_form_submit))
-        .route("/user/login/json", post(login))
-        .route("/user/logout", get(logout_redirect).post(logout))
-        .route(
-            "/user/register",
-            get(register_form).post(register_form_submit),
-        )
-        .route("/user/register/json", post(register_json))
-        .route("/user/verify/{token}", get(verify_email))
-        .route("/user/verify-email/{token}", get(verify_email_change))
-        .route("/user/profile", get(profile_form).post(profile_update))
-        .route("/user/password", post(password_change))
-        .route(
-            "/user/data-export",
-            get(super::user_data_export::export_my_data),
-        )
         .merge(super::mail_preference::router())
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use tower_sessions::session::{Id, Record};
+    use tower_sessions::session_store::{self, SessionStore};
+
+    /// A session store that is down: every read and write fails.
+    #[derive(Debug)]
+    struct DownStore;
+
+    #[async_trait::async_trait]
+    impl SessionStore for DownStore {
+        async fn save(&self, _: &Record) -> session_store::Result<()> {
+            Err(session_store::Error::Backend("down".into()))
+        }
+        async fn load(&self, _: &Id) -> session_store::Result<Option<Record>> {
+            Err(session_store::Error::Backend("down".into()))
+        }
+        async fn delete(&self, _: &Id) -> session_store::Result<()> {
+            Err(session_store::Error::Backend("down".into()))
+        }
+    }
+
+    /// A sign in whose password change flag cannot be stored fails as a
+    /// server error rather than signing the account in unflagged.
+    #[tokio::test]
+    async fn a_flag_that_cannot_be_stored_fails_the_sign_in() {
+        let session = Session::new(Some(Id::default()), Arc::new(DownStore), None);
+        let result = require_password_change(&session, uuid::Uuid::nil()).await;
+        assert!(
+            matches!(result, Err(LoginError::Internal(_))),
+            "{:?}",
+            result.err()
+        );
+        assert_eq!(
+            result.unwrap_err().status_code(),
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+    }
 }

@@ -173,10 +173,10 @@ struct TreeRow {
 
 /// One option in the parent select.
 #[derive(Debug, Serialize)]
-struct ParentOption {
-    id: Uuid,
+pub(crate) struct ParentOption {
+    pub(crate) id: Uuid,
     /// Title prefixed with depth markers, so the select reads as a tree.
-    label: String,
+    pub(crate) label: String,
 }
 
 /// One plugin-registered navigation entry, shown read-only.
@@ -362,7 +362,7 @@ fn build_tree(links: &[MenuLink]) -> Vec<TreeRow> {
 ///
 /// Excluding the subtree is what makes a cycle unreachable from the form rather
 /// than merely rejected by it: a link cannot be offered its own child as parent.
-fn parent_options(links: &[MenuLink], exclude: Option<Uuid>) -> Vec<ParentOption> {
+pub(crate) fn parent_options(links: &[MenuLink], exclude: Option<Uuid>) -> Vec<ParentOption> {
     let excluded = match exclude {
         Some(id) => descendants_of(links, id),
         None => std::collections::HashSet::new(),
@@ -379,7 +379,7 @@ fn parent_options(links: &[MenuLink], exclude: Option<Uuid>) -> Vec<ParentOption
 }
 
 /// `id` and everything under it.
-fn descendants_of(links: &[MenuLink], id: Uuid) -> std::collections::HashSet<Uuid> {
+pub(crate) fn descendants_of(links: &[MenuLink], id: Uuid) -> std::collections::HashSet<Uuid> {
     let mut found = std::collections::HashSet::new();
     found.insert(id);
     // Repeat until nothing new is added: the set grows by at most one row per
@@ -476,10 +476,11 @@ async fn list_menus(
         Err(redirect) => return redirect,
     };
 
-    let rows: Vec<(String, i64, i64)> = match sqlx::query_as(
+    let rows: Vec<(String, i64, i64)> = match sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT menu_name, COUNT(*), COUNT(*) FILTER (WHERE plugin = $1) \
-         FROM menu_link WHERE stage_id = $2 GROUP BY menu_name ORDER BY menu_name",
-    )
+         FROM menu_link WHERE stage_id = $2{} GROUP BY menu_name ORDER BY menu_name",
+        crate::tenant_scope::sql_filter("tenant_id")
+    )))
     .bind(CORE_PLUGIN)
     .bind(LIVE_STAGE_ID)
     .fetch_all(state.db())

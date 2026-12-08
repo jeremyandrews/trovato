@@ -1,0 +1,1 @@
+The access oracle's JSON codec is proven to round trip. Generated cases check its output against serde, and direct decode fixtures check which Lean field receives each value. The JSON mapping previously sat outside the proofs. Nightly runs replay the compiled declarations and check the proofs with a separate kernel because the original proofs relied on a single kernel.

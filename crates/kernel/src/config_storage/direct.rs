@@ -16,7 +16,7 @@ use super::{
     ConfigEntity, ConfigFile, ConfigFilter, ConfigItem, ConfigItemTranslation, ConfigStorage,
     SearchFieldConfig, entity_types, parse_tag_id,
 };
-use crate::file::{FileService, FileStatus, StoreFile};
+use crate::file::{FileService, FileStatus, MetadataChoice, StoreFile};
 use crate::gather::types::{GatherQuery, QueryDefinition, QueryDisplay};
 use crate::models::stage::LIVE_STAGE_ID;
 use crate::models::{
@@ -36,6 +36,9 @@ pub struct DirectConfigStorage {
     /// The plugins on disk. Without them, no plugin config table is an entity
     /// type and a newly installed plugin gets an empty version.
     plugins: Option<Arc<PluginConfigSet>>,
+    /// The field kinds the loaded plugins declare, set once at startup
+    /// (B314). Shared by every clone.
+    field_kinds: Arc<std::sync::OnceLock<crate::content::field_kinds::FieldKinds>>,
 }
 
 impl DirectConfigStorage {
@@ -45,7 +48,14 @@ impl DirectConfigStorage {
             pool,
             files: None,
             plugins: None,
+            field_kinds: Arc::new(std::sync::OnceLock::new()),
         }
+    }
+
+    /// Hold the field kinds the loaded plugins declare, so an import can
+    /// check a plugin kind's values. Set once, at startup.
+    pub fn set_field_kinds(&self, kinds: crate::content::field_kinds::FieldKinds) {
+        let _ = self.field_kinds.set(kinds);
     }
 
     /// The same storage, handling the config tables the plugins in `plugins`
@@ -126,7 +136,7 @@ impl DirectConfigStorage {
             .as_deref()
             .with_context(|| format!("file {} has no bytes to store", file.id))?;
         self.files()?
-            .store(StoreFile {
+            .store_within_ceiling(StoreFile {
                 id: file.id,
                 owner_id: Uuid::nil(),
                 filename: &file.filename,
@@ -135,9 +145,53 @@ impl DirectConfigStorage {
                 status: FileStatus::Permanent,
                 alt_text: file.alt_text.as_deref(),
                 tenant_id: None,
+                metadata: MetadataChoice::SiteDefault,
             })
             .await?;
         Ok(())
+    }
+
+    /// Save a lens configuration, checked strictly against its item type's
+    /// current fields: a type that does not exist, or a configuration the
+    /// checks refuse, is an error naming every problem.
+    async fn save_lens(&self, lens: &super::ConfigLens) -> Result<()> {
+        let item_type = ItemType::find_by_type(&self.pool, &lens.item_type)
+            .await?
+            .with_context(|| {
+                format!(
+                    "lens.{}.{} names item type '{}', which does not exist",
+                    lens.item_type, lens.lens, lens.item_type
+                )
+            })?;
+        let fields: Vec<trovato_sdk::types::FieldDefinition> = item_type
+            .settings
+            .get("fields")
+            .cloned()
+            .map(serde_json::from_value)
+            .transpose()
+            .context("the item type's field definitions do not parse")?
+            .unwrap_or_default();
+        match crate::display::store::save(
+            &self.pool,
+            &lens.item_type,
+            &lens.lens,
+            &lens.config(),
+            &fields,
+        )
+        .await?
+        {
+            Ok(()) => Ok(()),
+            Err(errors) => anyhow::bail!(
+                "invalid lens.{}.{}: {}",
+                lens.item_type,
+                lens.lens,
+                errors
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            ),
+        }
     }
 
     async fn delete_file(&self, id: &str) -> Result<bool> {
@@ -507,11 +561,19 @@ impl DirectConfigStorage {
 
     // ---- Variable helpers ----
 
+    // Config export/import is a network-wide administrative operation
+    // (there is no per-blog config sync in this design, see
+    // `docs/design/hosted-tenancy.md` "Per-blog settings"), so every query
+    // here is explicitly pinned to the default tenant. Explicit, not relying
+    // on "no other tenant happens to use this key": once `site_config`'s
+    // primary key is `(tenant_id, key)`, a bare `WHERE key = $1` would match
+    // every tenant's row for that key, not just the network's.
     async fn load_variable(&self, key: &str) -> Result<Option<ConfigEntity>> {
         let value = sqlx::query_scalar::<_, serde_json::Value>(
-            "SELECT value FROM site_config WHERE key = $1",
+            "SELECT value FROM site_config WHERE key = $1 AND tenant_id = $2",
         )
         .bind(key)
+        .bind(crate::models::tenant::DEFAULT_TENANT_ID)
         .fetch_optional(&self.pool)
         .await
         .context("failed to fetch variable")?;
@@ -523,31 +585,43 @@ impl DirectConfigStorage {
     }
 
     async fn save_variable(&self, key: &str, value: &serde_json::Value) -> Result<()> {
+        if key == "ai_switch" {
+            return crate::services::ai_provider::AiProviderService::from_env(self.pool.clone())?
+                .import_switch(serde_json::from_value(value.clone())?)
+                .await;
+        }
         sqlx::query(
             r#"
-            INSERT INTO site_config (key, value, updated)
-            VALUES ($1, $2, NOW())
-            ON CONFLICT (key) DO UPDATE SET value = $2, updated = NOW()
+            INSERT INTO site_config (tenant_id, key, value, updated)
+            VALUES ($1, $2, $3, NOW())
+            ON CONFLICT (tenant_id, key) DO UPDATE SET value = $3, updated = NOW()
             "#,
         )
+        .bind(crate::models::tenant::DEFAULT_TENANT_ID)
         .bind(key)
         .bind(value)
         .execute(&self.pool)
         .await
         .context("failed to save variable")?;
-        // Every server drops its in-memory site config (the front page path).
-        crate::cache::generation::bump(crate::cache::generation::CacheKind::SiteConfig);
+        // Every server drops its in-memory site config (the front page path)
+        // and, for a theme key, rebuilds its theme map.
+        crate::models::site_config::bump_for_key(key);
 
         Ok(())
     }
 
     async fn delete_variable(&self, key: &str) -> Result<bool> {
-        let result = sqlx::query("DELETE FROM site_config WHERE key = $1")
+        if key == "ai_switch" {
+            self.save_variable(key, &serde_json::json!({})).await?;
+            return Ok(true);
+        }
+        let result = sqlx::query("DELETE FROM site_config WHERE key = $1 AND tenant_id = $2")
             .bind(key)
+            .bind(crate::models::tenant::DEFAULT_TENANT_ID)
             .execute(&self.pool)
             .await
             .context("failed to delete variable")?;
-        crate::cache::generation::bump(crate::cache::generation::CacheKind::SiteConfig);
+        crate::models::site_config::bump_for_key(key);
 
         Ok(result.rows_affected() > 0)
     }
@@ -635,7 +709,15 @@ impl DirectConfigStorage {
     async fn save_gather_query(&self, query: &GatherQuery) -> Result<()> {
         // An imported gather is written straight to the table, past
         // `register_query`, so it is checked here. Execution checks it again.
-        let errors = crate::gather::GatherService::validate_definition(&query.definition);
+        let mut errors = crate::gather::GatherService::validate_definition(&query.definition);
+        // A record gather may name only the fields its record type declares,
+        // read from the manifests on disk when this storage has them.
+        if let Some(plugins) = &self.plugins {
+            errors.extend(crate::gather::GatherService::undeclared_record_fields(
+                &query.definition,
+                &|name| plugins.record_type(name),
+            ));
+        }
         if !errors.is_empty() {
             anyhow::bail!(
                 "gather query '{}' is invalid: {}",
@@ -753,13 +835,16 @@ impl DirectConfigStorage {
     /// Save a URL alias. The alias that already holds this path, language and
     /// stage (one a plugin migration seeded under a random id, say) takes the
     /// file's id and timestamp, so an exported alias reads back the same from
-    /// another install.
+    /// another install. An alias already stored under this id stays on its
+    /// own blog (an export lists every blog's aliases); a new one goes to the
+    /// writing blog.
     async fn save_url_alias(&self, alias: &UrlAlias) -> Result<()> {
         sqlx::query(
             r#"
-            INSERT INTO url_alias (id, source, alias, language, stage_id, created, changed)
-            VALUES ($1, $2, $3, $4, $5, $6, $7)
-            ON CONFLICT (alias, language, stage_id) DO UPDATE SET
+            INSERT INTO url_alias (id, source, alias, language, stage_id, created, changed, tenant_id)
+            VALUES ($1, $2, $3, $4, $5, $6, $7,
+                    COALESCE((SELECT tenant_id FROM url_alias WHERE id = $1), $8))
+            ON CONFLICT (tenant_id, alias, language, stage_id) DO UPDATE SET
                 id = EXCLUDED.id,
                 source = EXCLUDED.source,
                 created = EXCLUDED.created,
@@ -773,6 +858,7 @@ impl DirectConfigStorage {
         .bind(alias.stage_id)
         .bind(alias.created)
         .bind(alias.changed)
+        .bind(crate::tenant_scope::write_tenant())
         .execute(&self.pool)
         .await
         .context("failed to save url alias")?;
@@ -820,11 +906,13 @@ impl DirectConfigStorage {
     }
 
     async fn list_variables(&self, filter: Option<&ConfigFilter>) -> Result<Vec<ConfigEntity>> {
-        let rows =
-            sqlx::query_as::<_, VariableRow>("SELECT key, value FROM site_config ORDER BY key")
-                .fetch_all(&self.pool)
-                .await
-                .context("failed to list variables")?;
+        let rows = sqlx::query_as::<_, VariableRow>(
+            "SELECT key, value FROM site_config WHERE tenant_id = $1 ORDER BY key",
+        )
+        .bind(crate::models::tenant::DEFAULT_TENANT_ID)
+        .fetch_all(&self.pool)
+        .await
+        .context("failed to list variables")?;
 
         let mut entities: Vec<ConfigEntity> = rows
             .into_iter()
@@ -855,7 +943,7 @@ impl DirectConfigStorage {
 
         let row = sqlx::query_as::<_, crate::models::Item>(
             "SELECT id, current_revision_id, type, title, author_id, status, created, changed, \
-             promote, sticky, fields, stage_id, language, item_group_id, retention_days \
+             promote, sticky, fields, stage_id, language, item_group_id, retention_days, comment_mode \
              FROM item WHERE id = $1",
         )
         .bind(uuid)
@@ -1049,6 +1137,25 @@ impl DirectConfigStorage {
             .begin()
             .await
             .context("failed to start item import")?;
+        // An item is its own logical item (`item_group_id` is its id), so an
+        // id that already names another item's group is refused: the two rows
+        // would be one logical item, and a stage publish could put both on
+        // Live. Items this import wrote before it used their own ids keep the
+        // groups it gave them.
+        let names_a_group: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM item WHERE item_group_id = $1 AND id <> $1)",
+        )
+        .bind(item.id)
+        .fetch_one(&mut *tx)
+        .await
+        .context("failed to check the item id against stored groups")?;
+        if names_a_group {
+            anyhow::bail!(
+                "item {} is the logical item (item_group_id) of another stored item; an \
+                 imported item needs an id of its own",
+                item.id
+            );
+        }
         sqlx::query(
             r#"
             INSERT INTO item (id, type, title, author_id, status, fields, created, changed,
@@ -1077,7 +1184,7 @@ impl DirectConfigStorage {
         .bind(i16::from(item.sticky))
         .bind(crate::models::stage::LIVE_STAGE_ID)
         .bind(&item.language)
-        .bind(Uuid::now_v7()) // item_group_id
+        .bind(item.id) // item_group_id: its own logical item
         .bind(declared_created)
         .execute(&mut *tx)
         .await
@@ -1120,7 +1227,7 @@ impl DirectConfigStorage {
         let rows: Vec<crate::models::Item> = if let Some(item_type) = item_type_filter {
             sqlx::query_as(
                 "SELECT id, current_revision_id, type, title, author_id, status, created, changed, \
-                 promote, sticky, fields, stage_id, language, item_group_id, retention_days \
+                 promote, sticky, fields, stage_id, language, item_group_id, retention_days, comment_mode \
                  FROM item WHERE type = $1 ORDER BY created",
             )
             .bind(item_type)
@@ -1130,7 +1237,7 @@ impl DirectConfigStorage {
         } else {
             sqlx::query_as(
                 "SELECT id, current_revision_id, type, title, author_id, status, created, changed, \
-                 promote, sticky, fields, stage_id, language, item_group_id, retention_days \
+                 promote, sticky, fields, stage_id, language, item_group_id, retention_days, comment_mode \
                  FROM item ORDER BY created",
             )
             .fetch_all(&self.pool)
@@ -1162,7 +1269,7 @@ impl DirectConfigStorage {
     async fn load_role(&self, id: &str) -> Result<Option<ConfigEntity>> {
         let uuid = id.parse::<Uuid>().context("invalid role UUID")?;
         let row = sqlx::query_as::<_, crate::models::Role>(
-            "SELECT id, name, created FROM roles WHERE id = $1",
+            "SELECT id, name, created FROM roles WHERE id = $1 AND tenant_id IS NULL",
         )
         .bind(uuid)
         .fetch_optional(&self.pool)
@@ -1177,13 +1284,29 @@ impl DirectConfigStorage {
     /// arrives under the id its file names.
     async fn save_role(&self, role: &crate::models::Role) -> Result<()> {
         let mut tx = self.pool.begin().await?;
-        let old: Option<Uuid> =
-            sqlx::query_scalar("SELECT id FROM roles WHERE name = $1 AND id <> $2")
-                .bind(&role.name)
+        // A blog's own role is the blog's, never a config entity: an import
+        // naming its id is refused before anything is written, or the rekey
+        // below would move a network role's grants onto the blog's role.
+        let blog: Option<Option<Uuid>> =
+            sqlx::query_scalar("SELECT tenant_id FROM roles WHERE id = $1 FOR UPDATE")
                 .bind(role.id)
                 .fetch_optional(&mut *tx)
                 .await
-                .context("failed to look up the role by name")?;
+                .context("failed to look up the role by id")?;
+        if let Some(Some(_)) = blog {
+            anyhow::bail!(
+                "role {} is a blog's own role and is not imported as a network role",
+                role.id
+            );
+        }
+        let old: Option<Uuid> = sqlx::query_scalar(
+            "SELECT id FROM roles WHERE name = $1 AND id <> $2 AND tenant_id IS NULL",
+        )
+        .bind(&role.name)
+        .bind(role.id)
+        .fetch_optional(&mut *tx)
+        .await
+        .context("failed to look up the role by name")?;
         if let Some(old) = old {
             // Free the name for the row being saved.
             sqlx::query("UPDATE roles SET name = '__rekey_' || id::text WHERE id = $1")
@@ -1193,7 +1316,8 @@ impl DirectConfigStorage {
         }
         sqlx::query(
             "INSERT INTO roles (id, name, created) VALUES ($1, $2, $3) \
-             ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name, created = EXCLUDED.created",
+             ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name, created = EXCLUDED.created \
+             WHERE roles.tenant_id IS NULL",
         )
         .bind(role.id)
         .bind(&role.name)
@@ -1230,7 +1354,8 @@ impl DirectConfigStorage {
 
     async fn delete_role(&self, id: &str) -> Result<bool> {
         let uuid = id.parse::<Uuid>().context("invalid role UUID")?;
-        let r = sqlx::query("DELETE FROM roles WHERE id = $1")
+        // A blog's own role is the blog's, never a config entity.
+        let r = sqlx::query("DELETE FROM roles WHERE id = $1 AND tenant_id IS NULL")
             .bind(uuid)
             .execute(&self.pool)
             .await
@@ -1239,11 +1364,12 @@ impl DirectConfigStorage {
     }
 
     async fn list_roles(&self, _filter: Option<&ConfigFilter>) -> Result<Vec<ConfigEntity>> {
-        let rows: Vec<crate::models::Role> =
-            sqlx::query_as("SELECT id, name, created FROM roles ORDER BY name")
-                .fetch_all(&self.pool)
-                .await
-                .context("failed to list roles")?;
+        let rows: Vec<crate::models::Role> = sqlx::query_as(
+            "SELECT id, name, created FROM roles WHERE tenant_id IS NULL ORDER BY name",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .context("failed to list roles")?;
         Ok(rows.into_iter().map(ConfigEntity::Role).collect())
     }
 
@@ -1516,6 +1642,10 @@ impl DirectConfigStorage {
 
 #[async_trait]
 impl ConfigStorage for DirectConfigStorage {
+    fn field_kinds(&self) -> Option<&crate::content::field_kinds::FieldKinds> {
+        self.field_kinds.get()
+    }
+
     async fn load(&self, entity_type: &str, id: &str) -> Result<Option<ConfigEntity>> {
         match entity_type {
             entity_types::ITEM_TYPE => self.load_item_type(id).await,
@@ -1536,6 +1666,14 @@ impl ConfigStorage for DirectConfigStorage {
                 .map(ConfigEntity::TextFormat)),
             entity_types::MENU_LINK => self.load_menu_link(id).await,
             entity_types::FILE => self.load_file(id).await,
+            entity_types::LENS => {
+                let Some((item_type, lens)) = crate::display::store::split_id(id) else {
+                    return Ok(None);
+                };
+                Ok(crate::display::store::find(&self.pool, item_type, lens)
+                    .await?
+                    .map(|l| ConfigEntity::Lens(super::ConfigLens::from_stored(l))))
+            }
             entity_types::PLUGIN_STATUS => Ok(plugin_config::load_status(&self.pool, id)
                 .await?
                 .map(ConfigEntity::PluginStatus)),
@@ -1581,6 +1719,7 @@ impl ConfigStorage for DirectConfigStorage {
                 saved
             }
             ConfigEntity::File(f) => self.save_file(f).await,
+            ConfigEntity::Lens(l) => self.save_lens(l).await,
             ConfigEntity::PluginStatus(p) => self.save_plugin_status(p).await,
             ConfigEntity::PluginRow(r) => plugin_config::save_row(&self.pool, r).await,
         };
@@ -1621,6 +1760,12 @@ impl ConfigStorage for DirectConfigStorage {
             }
             entity_types::MENU_LINK => self.delete_menu_link(id).await,
             entity_types::FILE => self.delete_file(id).await,
+            entity_types::LENS => match crate::display::store::split_id(id) {
+                Some((item_type, lens)) => {
+                    crate::display::store::delete(&self.pool, item_type, lens).await
+                }
+                None => Ok(false),
+            },
             entity_types::PLUGIN_STATUS => plugin_config::delete_status(&self.pool, id).await,
             _ => Err(anyhow::anyhow!("unknown entity type: {entity_type}")),
         };
@@ -1656,6 +1801,11 @@ impl ConfigStorage for DirectConfigStorage {
                 .collect()),
             entity_types::MENU_LINK => self.list_menu_links(filter).await,
             entity_types::FILE => self.list_files(filter).await,
+            entity_types::LENS => Ok(crate::display::store::list(&self.pool)
+                .await?
+                .into_iter()
+                .map(|l| ConfigEntity::Lens(super::ConfigLens::from_stored(l)))
+                .collect()),
             entity_types::PLUGIN_STATUS => Ok(plugin_config::list_statuses(&self.pool)
                 .await?
                 .into_iter()
@@ -1672,6 +1822,14 @@ impl ConfigStorage for DirectConfigStorage {
 
     fn plugins(&self) -> Option<&PluginConfigSet> {
         self.plugins.as_deref()
+    }
+
+    fn upload_ceiling(&self) -> u64 {
+        self.files
+            .as_ref()
+            .map_or(crate::file::DEFAULT_UPLOAD_MAX_FILE_SIZE, |files| {
+                files.upload_ceiling()
+            })
     }
 }
 

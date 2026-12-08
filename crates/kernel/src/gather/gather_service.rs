@@ -18,7 +18,10 @@ use super::types::{
     MAX_GROUP_DEPTH, QueryContext, QueryDefinition, QueryDisplay, QueryFilter,
 };
 use crate::cache::generation::{CacheKind, bump};
-use crate::content::{ContentTypeRegistry, ItemService, RecordTypeRegistry};
+use crate::content::{
+    CATEGORY_TERM_RECORD_TYPE, ContentTypeRegistry, ItemService, RecordTypeRegistry,
+};
+use crate::file::FileService;
 use crate::metrics::{CacheName, Metrics};
 use crate::models::UrlAlias;
 use crate::services::ai_provider::AiProviderService;
@@ -81,10 +84,24 @@ pub struct GatherService {
     pool: PgPool,
     categories: Arc<CategoryService>,
     extensions: Arc<GatherExtensionRegistry>,
-    /// Registered queries by query_id (TTL-bounded).
+    /// Registered queries by query_id.
+    ///
+    /// Not time-to-live bounded: freshness comes from the periodic background
+    /// reload (`AppState::new`'s spawned task, which calls
+    /// [`Self::reload_from_db`] every [`Self::reload_interval`]) and from the
+    /// explicit insert/invalidate every write already does, not from expiring
+    /// entries on a clock. A query is registered at startup and read on every
+    /// request to its route; a cache that could momentarily forget it between
+    /// two deliberate updates would 404 a page that is still there (B349). The
+    /// reload removes an entry once it confirms the row is gone from the
+    /// database (`load_queries`). The one other way out is `MAX_CAPACITY`
+    /// eviction, which a site with fewer registered queries than that never
+    /// reaches.
     queries: Cache<String, GatherQuery>,
-    /// Cache of distinct field values per `"item_type::source_field"`.
-    distinct_values_cache: Cache<String, Vec<String>>,
+    /// Cache of distinct field values per blog and `"item_type::source_field"`
+    /// (the blog is [`crate::tenant_scope::tenant`], `None` outside a `host`
+    /// mode request).
+    distinct_values_cache: Cache<(Option<Uuid>, String), Vec<String>>,
     /// The outbound URL alias of `/gather/{query_id}`, with the alias row's
     /// own `changed`, per query id, for a feed with no argument home path and
     /// no `canonical_url` ([`Self::outbound_alias_for_gather`]). `None` is
@@ -92,7 +109,10 @@ pub struct GatherService {
     /// request to its feed. Cleared at once on a `url_alias` write
     /// ([`Self::clear_outbound_alias_cache`]), same as
     /// [`crate::menu::clear_local_config_menus`].
-    outbound_alias_cache: Cache<String, Option<(String, i64)>>,
+    ///
+    /// Keyed by blog too, as `distinct_values_cache` is: the alias is the
+    /// request's blog's own (hosted tenancy part 4).
+    outbound_alias_cache: Cache<(Option<Uuid>, String), Option<(String, i64)>>,
     /// Moves on every clear of `outbound_alias_cache`. A lookup notes it before
     /// reading `url_alias` and drops what it stored if it moved meanwhile, so a
     /// read that started before an alias write cannot put the old answer back
@@ -100,6 +120,9 @@ pub struct GatherService {
     outbound_alias_generation: std::sync::atomic::AtomicU64,
     /// Maximum per_page for query execution (from `GATHER_MAX_PAGE_SIZE`).
     max_page_size: u32,
+    /// How often the background task reloads the registry
+    /// ([`GatherConfig::ttl`], read by [`Self::reload_interval`]).
+    reload_interval: Duration,
     /// D-26 over-fetch and backfill bounds for access-filtered pages. Was a set
     /// of process-wide `LazyLock` statics reading the environment on first use;
     /// now an input, so two services in one process can differ.
@@ -125,12 +148,22 @@ pub struct GatherService {
     /// [`Self::item_access`]. When unset or a gather names no `record_type`, every
     /// gather is an Item gather and this is never consulted.
     record_types: OnceLock<Arc<RecordTypeRegistry>>,
+    /// Whether a viewer may read an owned vocabulary, late-bound like
+    /// [`Self::item_access`]: the answer may need the owner plugin's
+    /// `tap_vocabulary_owner_access`, which only `AppState` can dispatch.
+    /// When unset (a narrow test harness), an owned vocabulary's terms list
+    /// only for someone who may read every vocabulary.
+    vocabulary_view: OnceLock<VocabularyViewCheck>,
     /// The user service (B166), late-bound like [`Self::item_access`]: author
     /// resolution needs its cache and its batched `find_many`, and
     /// `UserService` is constructed after `GatherService` in `AppState`. When
     /// unset (a narrow test harness), rows get no `author` key at all, same as
     /// an unwired `item_access` skips the access pass rather than failing.
     users: OnceLock<Arc<UserService>>,
+    /// The file service (B337), late-bound like [`Self::users`]: it turns a
+    /// File field's stored file into the URL it is served at. When unset (a
+    /// narrow test harness), rows get no `files` key.
+    files: OnceLock<Arc<FileService>>,
     /// The content types (B207), late-bound like [`Self::item_access`]: a
     /// gather on an item type reads each field through the reader its kind
     /// calls for ([`FieldKind`]), the expression that field's index covers.
@@ -154,6 +187,19 @@ pub struct GatherService {
     site_page_size: parking_lot::RwLock<Option<(u32, std::time::Instant)>>,
     /// Counts hits and misses in `queries` and `distinct_values_cache`.
     metrics: Arc<Metrics>,
+    /// The `(record type, field)` pairs a stored gather named without the
+    /// record type declaring them, already warned about: the field is dropped
+    /// on every run, and logged on the first.
+    undeclared_warned: parking_lot::Mutex<HashSet<(String, String)>>,
+    /// The blog that owns each blog's own gather, by query id (hosted tenancy
+    /// part 5): `gather_query.tenant_id`, kept beside `queries` rather than in
+    /// [`GatherQuery`] so the definition every plugin and config file shares
+    /// is unchanged. A query id absent here is shared, served on every blog.
+    owners: parking_lot::RwLock<HashMap<String, Uuid>>,
+    /// Called after this server's registry changed (a write, a reload), so the
+    /// routes built from it (`routes::live`) are rebuilt at once. Unset until
+    /// the server installs its live routes, and in a narrow test harness.
+    on_change: OnceLock<Arc<dyn Fn() + Send + Sync>>,
 }
 
 /// Resolved context for a lightweight-record gather (P11g / D-54, D-55): the
@@ -164,7 +210,70 @@ struct RecordContext {
     name: String,
     published_column: Option<String>,
     field_targets: HashMap<String, String>,
+    /// The record's structural columns, carried so a star-selected row's
+    /// output keys can be renamed to their logical names (see
+    /// [`GatherService::rename_record_structural_keys`]) without a second
+    /// registry lookup.
+    id_column: String,
+    title_column: String,
+    created_column: String,
+    changed_column: String,
+    /// The SELECT list that projects a page onto the declared columns, over
+    /// the page aliased `t`, when the gather lists no fields and so selects
+    /// every column of the table. `None` when it lists fields: each one was
+    /// checked as declared, so the builder's own SELECT list is the projection.
+    projection: Option<String>,
+    /// For a gather that lists fields, `(logical field, result key)` for each
+    /// listed field-map entry, so a denied field is removed under the key its
+    /// row carries (a listed `fields.` path is a top-level key, not a nested
+    /// one).
+    listed_keys: Vec<(String, String)>,
 }
+
+/// Whether a viewer may read an owned vocabulary: the rule the category API
+/// applies (`content::owned_vocabulary::may_view`), handed to the gather
+/// service by `AppState` because it may ask the owner's plugin.
+pub type VocabularyViewCheck = Arc<
+    dyn Fn(
+            UserContext,
+            crate::models::Category,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send>>
+        + Send
+        + Sync,
+>;
+
+/// Whether an explicit field list (`projection`, physical names, empty for a
+/// whole row) left out the term column `key`.
+fn term_key_omitted(projection: &[String], key: &str) -> bool {
+    !projection.is_empty() && !projection.iter().any(|f| f == key)
+}
+
+/// A term row's `category_id` or `slug` for building its URL: the row's own
+/// value, or the stored one (`(category_id, slug)`) when the read did not ask
+/// for the column. A column the read asked for and the row lacks was withheld
+/// by field access and stays withheld: `None`, never the stored value.
+fn term_row_text(
+    row: &serde_json::Value,
+    key: &str,
+    projection: &[String],
+    stored: Option<&(String, Option<String>)>,
+) -> Option<String> {
+    if term_key_omitted(projection, key) {
+        stored.and_then(|(category, slug)| {
+            if key == "slug" {
+                slug.clone()
+            } else {
+                Some(category.clone())
+            }
+        })
+    } else {
+        row.get(key).and_then(|v| v.as_str()).map(str::to_string)
+    }
+}
+
+/// How many `(record type, field)` pairs [`GatherService`] remembers having
+/// warned about (see `warn_undeclared_once`).
+const UNDECLARED_WARNED_CAP: usize = 1024;
 
 /// The statement timeout a plugin's definition runs under: the raw path's
 /// (`host::db`), not the 10 seconds a site's gather gets.
@@ -173,6 +282,17 @@ const PLUGIN_STATEMENT_TIMEOUT: &str = "5s";
 /// The pseudo-field a lookup by address filters on: the key every item row
 /// comes back with (see `resolve_url_filters`).
 const URL_FIELD: &str = "url";
+
+/// Whether `filter` is the item URL filter: the base item's `url`, not a
+/// column or `exists` relationship of a joined table that is called `url`.
+fn is_url_filter(filter: &QueryFilter) -> bool {
+    filter.field == URL_FIELD
+        && filter.table_alias.is_none()
+        && !matches!(
+            filter.operator,
+            FilterOperator::Exists | FilterOperator::NotExists
+        )
+}
 
 /// What a plugin-submitted definition may reach, decided by the `query` host
 /// from the plugin's allowlist before the definition gets here.
@@ -229,7 +349,12 @@ fn item_path_id(path: &str) -> Option<Uuid> {
 /// struct replaces.
 #[derive(Debug, Clone, Copy)]
 pub struct GatherConfig {
-    /// Registered-query cache TTL.
+    /// The interval of the periodic registry reload (`CACHE_TTL_GATHER_QUERIES`).
+    ///
+    /// Not a lifetime for cached queries: [`GatherService`] never expires its
+    /// registered queries on a clock (B349). The background task in
+    /// `AppState::new` reloads the registry from the database at this interval,
+    /// read through [`GatherService::reload_interval`].
     pub ttl: Duration,
     /// Maximum `per_page` a request may ask for (`GATHER_MAX_PAGE_SIZE`).
     pub max_page_size: u32,
@@ -256,10 +381,10 @@ impl GatherService {
             pool,
             categories,
             extensions,
-            queries: Cache::builder()
-                .max_capacity(MAX_CAPACITY)
-                .time_to_live(config.ttl)
-                .build(),
+            // No `time_to_live` here (deliberately, see the field doc above):
+            // a TTL on this cache raced the very background reload meant to
+            // refresh it (B349).
+            queries: Cache::builder().max_capacity(MAX_CAPACITY).build(),
             distinct_values_cache: Cache::builder()
                 .max_capacity(DISTINCT_VALUES_CAPACITY)
                 .time_to_live(DISTINCT_VALUES_TTL)
@@ -270,6 +395,7 @@ impl GatherService {
                 .build(),
             outbound_alias_generation: std::sync::atomic::AtomicU64::new(0),
             max_page_size: config.max_page_size,
+            reload_interval: config.ttl,
             access: config.access,
             ai_providers,
             vector_store,
@@ -277,11 +403,67 @@ impl GatherService {
             writes: tokio::sync::Mutex::new(()),
             site_page_size: parking_lot::RwLock::new(None),
             record_types: OnceLock::new(),
+            vocabulary_view: OnceLock::new(),
             users: OnceLock::new(),
+            files: OnceLock::new(),
             content_types: OnceLock::new(),
             served: std::sync::RwLock::new(HashMap::new()),
             metrics,
+            undeclared_warned: parking_lot::Mutex::new(HashSet::new()),
+            owners: parking_lot::RwLock::new(HashMap::new()),
+            on_change: OnceLock::new(),
         })
+    }
+
+    /// Call `hook` whenever this server's registry changes: after every
+    /// write and every reload (`routes::live` rebuilds its routers there).
+    /// The first call wins.
+    pub fn set_on_change(&self, hook: Arc<dyn Fn() + Send + Sync>) {
+        let _ = self.on_change.set(hook);
+    }
+
+    fn changed(&self) {
+        if let Some(hook) = self.on_change.get() {
+            hook();
+        }
+    }
+
+    /// The blog that owns `query_id`, `None` for a shared gather.
+    pub fn owner_of(&self, query_id: &str) -> Option<Uuid> {
+        self.owners.read().get(query_id).copied()
+    }
+
+    /// Every registered query with the blog that owns it (`None` when shared),
+    /// whatever the current request's host: what the routes are built from.
+    pub fn all_queries_with_owners(&self) -> Vec<(GatherQuery, Option<Uuid>)> {
+        let owners = self.owners.read();
+        self.queries
+            .iter()
+            .map(|(_k, v)| {
+                let owner = owners.get(&v.query_id).copied();
+                (v, owner)
+            })
+            .collect()
+    }
+
+    /// Whether `query` is served on the current request's host: see
+    /// [`served_here`], and a blog's own gather only on that blog (and
+    /// outside a `host` scope, where nothing is filtered).
+    fn serves(&self, query: &GatherQuery) -> bool {
+        served_here(query) && self.owner_admits(&query.query_id)
+    }
+
+    /// Whether the current scope sees `query_id`'s owner: always for a
+    /// shared gather and outside a scope; otherwise only on the owning blog.
+    fn owner_admits(&self, query_id: &str) -> bool {
+        match crate::tenant_scope::tenant() {
+            None => true,
+            Some(tenant) => self
+                .owners
+                .read()
+                .get(query_id)
+                .is_none_or(|owner| *owner == tenant),
+        }
     }
 
     /// The site's items per page, for a gather that names none of its own.
@@ -333,12 +515,26 @@ impl GatherService {
         let _ = self.record_types.set(record_types);
     }
 
+    /// Late-bind the read rule for owned vocabularies, so a `category_term`
+    /// gather lists an owned vocabulary to exactly the viewers the category
+    /// API shows it to. Called once by `AppState::new`. Idempotent (first
+    /// wins).
+    pub fn set_vocabulary_view(&self, check: VocabularyViewCheck) {
+        let _ = self.vocabulary_view.set(check);
+    }
+
     /// Late-bind the user service (B166), so a row's `author_id` resolves to
     /// a name (and a profile link) through the one cached lookup the item page
     /// and `/api/item` also use. Called once by `AppState::new` after
     /// `UserService` is constructed. Idempotent (first wins).
     pub fn set_user_service(&self, users: Arc<UserService>) {
         let _ = self.users.set(users);
+    }
+
+    /// Late-bind the file service (B337), so a row's File fields are given the
+    /// URLs their files are served at. Idempotent (first wins).
+    pub fn set_file_service(&self, files: Arc<FileService>) {
+        let _ = self.files.set(files);
     }
 
     /// Whether every late binding `AppState` makes after construction is in
@@ -359,16 +555,16 @@ impl GatherService {
         let _ = self.content_types.set(content_types);
     }
 
-    /// How each field of `item_type` is read in SQL, by field name: empty
-    /// when the type is unknown or the registry is not wired.
     /// Load `item_type`'s definition into the content type cache if it is
     /// not there, before the sync readers below look at it.
     ///
-    /// The registry's cache expires its entries (`time_to_live`), and
-    /// [`Self::field_kinds`] reads it without loading, being sync. Before this,
-    /// a gather run after an entry expired saw no field kinds: every field read
-    /// from `fields` as text, with no index, and a number compared as text.
-    /// Each async entry point calls this first; the entry it loads is fresh.
+    /// [`Self::field_kinds`] reads the registry without loading, being sync.
+    /// The registry's entries no longer expire on a clock (B332), so a stored
+    /// type is normally there; this still covers a type whose row another
+    /// server wrote and whose reload has not reached this server yet. When the
+    /// registry's cache expired its entries, a gather run after an expiry saw
+    /// no field kinds: every field read from `fields` as text, with no index,
+    /// and a number compared as text. Each async entry point calls this first.
     async fn load_content_type(&self, item_type: Option<&str>) {
         if let (Some(item_type), Some(types)) = (item_type, self.content_types.get())
             && types.get(item_type).is_none()
@@ -378,6 +574,8 @@ impl GatherService {
         }
     }
 
+    /// How each field of `item_type` is read in SQL, by field name: empty
+    /// when the type is unknown or the registry is not wired.
     pub fn field_kinds(&self, item_type: Option<&str>) -> HashMap<String, FieldKind> {
         let (Some(item_type), Some(types)) = (item_type, self.content_types.get()) else {
             return HashMap::new();
@@ -448,7 +646,8 @@ impl GatherService {
         // Execution refuses an invalid definition wherever it came from; this
         // refuses it earlier, with the rule that failed, instead of storing a
         // gather that can never run.
-        let errors = Self::validate_definition(&query.definition);
+        let mut errors = Self::validate_definition(&query.definition);
+        errors.extend(self.record_field_errors(&query.definition));
         if !errors.is_empty() {
             anyhow::bail!(
                 "gather query '{query_id}' is invalid: {}",
@@ -463,16 +662,22 @@ impl GatherService {
         let definition_json = serde_json::to_value(&query.definition)?;
         let display_json = serde_json::to_value(&query.display)?;
 
-        sqlx::query(
+        // A gather first saved on a blog's own host is that blog's (hosted
+        // tenancy part 5); one saved anywhere else is shared, as every gather
+        // was before. An existing gather keeps its owner, and another blog's
+        // own gather is never overwritten from a host that does not see it.
+        let stored = sqlx::query_scalar::<_, Option<Uuid>>(
             r#"
-            INSERT INTO gather_query (query_id, label, description, definition, display, plugin, created, changed)
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+            INSERT INTO gather_query (query_id, label, description, definition, display, plugin, created, changed, tenant_id)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
             ON CONFLICT (query_id) DO UPDATE SET
                 label = EXCLUDED.label,
                 description = EXCLUDED.description,
                 definition = EXCLUDED.definition,
                 display = EXCLUDED.display,
                 changed = EXCLUDED.changed
+            WHERE $10 OR gather_query.tenant_id IS NULL OR gather_query.tenant_id = $9
+            RETURNING tenant_id
             "#,
         )
         .bind(&query.query_id)
@@ -483,9 +688,14 @@ impl GatherService {
         .bind(&query.plugin)
         .bind(now)
         .bind(now)
-        .execute(&self.pool)
+        .bind(crate::tenant_scope::job_tenant())
+        .bind(crate::tenant_scope::current().is_none())
+        .fetch_optional(&self.pool)
         .await
         .context("failed to register query")?;
+        let Some(owner) = stored else {
+            anyhow::bail!("gather query '{query_id}' belongs to another blog");
+        };
 
         // A canonical URL saved here redirects at once, not at the next reload.
         if self.sync_canonical_redirect(&query).await {
@@ -493,21 +703,38 @@ impl GatherService {
         }
 
         // Cache in memory, and tell every other server to read the queries again.
+        {
+            let mut owners = self.owners.write();
+            match owner {
+                Some(owner) => owners.insert(query_id.clone(), owner),
+                None => owners.remove(&query_id),
+            };
+        }
         self.queries.insert(query_id, query);
+        self.changed();
         bump(CacheKind::Gather);
+        crate::edge_cache::purge([crate::edge_cache::tags::SITE]);
 
         Ok(())
     }
 
     /// Get a query by ID.
+    ///
+    /// A network wide gather does not exist on a blog's own host in `host`
+    /// mode (see [`QueryDefinition::network_wide`]).
     pub fn get_query(&self, query_id: &str) -> Option<GatherQuery> {
         self.metrics
             .cache_lookup(CacheName::GatherQuery, self.queries.get(query_id))
+            .filter(|query| self.serves(query))
     }
 
-    /// List all registered queries.
+    /// List all registered queries (those served on this request's host).
     pub fn list_queries(&self) -> Vec<GatherQuery> {
-        self.queries.iter().map(|(_k, v)| v).collect()
+        self.queries
+            .iter()
+            .map(|(_k, v)| v)
+            .filter(|query| self.serves(query))
+            .collect()
     }
 
     /// The outbound URL alias of `/gather/{query_id}`, with its row's
@@ -526,7 +753,10 @@ impl GatherService {
     /// cached: the next request asks the database again rather than serving
     /// the raw gather path until the TTL runs out.
     pub async fn outbound_alias_for_gather(&self, query_id: &str) -> Option<(String, i64)> {
-        if let Some(cached) = self.outbound_alias_cache.get(query_id) {
+        if let Some(cached) = self
+            .outbound_alias_cache
+            .get(&(crate::tenant_scope::tenant(), query_id.to_string()))
+        {
             return cached;
         }
         let generation = self.outbound_alias_generation();
@@ -563,10 +793,10 @@ impl GatherService {
         generation: u64,
         alias: Option<(String, i64)>,
     ) {
-        self.outbound_alias_cache
-            .insert(query_id.to_string(), alias);
+        let key = (crate::tenant_scope::tenant(), query_id.to_string());
+        self.outbound_alias_cache.insert(key.clone(), alias);
         if self.outbound_alias_generation() != generation {
-            self.outbound_alias_cache.invalidate(query_id);
+            self.outbound_alias_cache.invalidate(&key);
         }
     }
 
@@ -593,19 +823,49 @@ impl GatherService {
         {
             return Some(query);
         }
-        self.queries.iter().map(|(_k, v)| v).find(|query| {
-            query.display.canonical_url.as_deref() == Some(path)
-                || query
-                    .display
-                    .feed
-                    .as_ref()
-                    .is_some_and(|feed| feed.path == path)
-                || query
+        self.queries
+            .iter()
+            .map(|(_k, v)| v)
+            .filter(|query| self.serves(query))
+            .find(|query| {
+                query.display.canonical_url.as_deref() == Some(path)
+                    || query
+                        .display
+                        .feed
+                        .as_ref()
+                        .is_some_and(|feed| feed.path == path)
+                    || query
+                        .display
+                        .routes
+                        .iter()
+                        .any(|route| route_pattern_matches(&route.path, path))
+            })
+    }
+
+    /// The registered gather the kernel serves at exactly `path`: its
+    /// `/gather/{query_id}`, or one of its `display.routes` that takes no
+    /// parameters. Not its `canonical_url`: that address is served only
+    /// through a URL alias to `/gather/{query_id}`, which the caller resolves
+    /// first, and without one it answers 404. Unlike [`Self::query_for_path`],
+    /// a route with parameters or a feed never matches, so another gather's
+    /// parameterised route cannot hide it.
+    pub fn page_query_at(&self, path: &str) -> Option<GatherQuery> {
+        if let Some(query_id) = path.strip_prefix("/gather/")
+            && let Some(query) = self.get_query(query_id)
+        {
+            return Some(query);
+        }
+        self.queries
+            .iter()
+            .map(|(_k, v)| v)
+            .filter(|query| self.serves(query))
+            .find(|query| {
+                query
                     .display
                     .routes
                     .iter()
-                    .any(|route| route_pattern_matches(&route.path, path))
-        })
+                    .any(|route| route.params.is_empty() && route.path == path)
+            })
     }
 
     /// The URL of the page that lists items tagged `slug` in `category`: the
@@ -617,8 +877,17 @@ impl GatherService {
     /// smallest id, then the shortest path, wins, so the answer does not depend
     /// on the order of the in-memory query cache.
     pub fn tag_url(&self, category: &str, slug: &str) -> Option<String> {
+        self.tag_route(category)
+            .map(|(path, placeholder)| path.replace(&placeholder, slug))
+    }
+
+    /// The route template and its `{segment}` placeholder that serves the terms
+    /// of `category` ([`Self::tag_url`] without the slug substituted), so a
+    /// listing of many terms searches the cached routes once.
+    fn tag_route(&self, category: &str) -> Option<(String, String)> {
         self.queries
             .iter()
+            .filter(|(_k, query)| self.owner_admits(&query.query_id))
             .flat_map(|(_k, query)| {
                 query
                     .display
@@ -637,7 +906,7 @@ impl GatherService {
                     .collect::<Vec<_>>()
             })
             .min_by(|a, b| (&a.0, a.1.len(), &a.1).cmp(&(&b.0, b.1.len(), &b.1)))
-            .map(|(_, path, placeholder)| path.replace(&placeholder, slug))
+            .map(|(_, path, placeholder)| (path, placeholder))
     }
 
     /// Maximum number of distinct values returned by [`Self::fetch_distinct_values`].
@@ -670,7 +939,12 @@ impl GatherService {
             return Ok(Vec::new());
         }
 
-        let cache_key = format!("{item_type}::{source_field}");
+        // Per blog in `host` mode: the values are the blog's own items'.
+        let tenant = crate::tenant_scope::sql_filter("tenant_id");
+        let cache_key = (
+            crate::tenant_scope::tenant(),
+            format!("{item_type}::{source_field}"),
+        );
 
         if let Some(cached) = self.metrics.cache_lookup(
             CacheName::GatherDistinct,
@@ -700,10 +974,10 @@ impl GatherService {
             // values costs 12 index probes, not a read of every item.
             format!(
                 "WITH RECURSIVE o(v) AS ( \
-                   (SELECT {reader} FROM item WHERE type = '{item_type}' AND status = 1 \
+                   (SELECT {reader} FROM item WHERE type = '{item_type}' AND status = 1{tenant} \
                       AND {reader} > '' ORDER BY 1 LIMIT 1) \
                    UNION ALL \
-                   SELECT (SELECT {reader} FROM item WHERE type = '{item_type}' AND status = 1 \
+                   SELECT (SELECT {reader} FROM item WHERE type = '{item_type}' AND status = 1{tenant} \
                              AND {reader} > o.v ORDER BY 1 LIMIT 1) \
                    FROM o WHERE o.v IS NOT NULL) \
                  SELECT v FROM o WHERE v IS NOT NULL LIMIT $1"
@@ -713,7 +987,7 @@ impl GatherService {
                 "SELECT DISTINCT {reader} \
                  FROM item \
                  WHERE type = '{item_type}' \
-                   AND status = 1 \
+                   AND status = 1{tenant} \
                    AND {reader} IS NOT NULL \
                    AND {reader} <> '' \
                  ORDER BY 1 \
@@ -935,6 +1209,8 @@ impl GatherService {
                 None => sql.push_str(" AND FALSE"),
             }
         }
+        // The blog's own items only, in `host` mode.
+        sql.push_str(&crate::tenant_scope::sql_filter("item.tenant_id"));
         (sql, binds)
     }
 
@@ -1014,18 +1290,39 @@ impl GatherService {
             plugin: String,
             created: i64,
             changed: i64,
+            tenant_id: Option<Uuid>,
         }
 
         let _reload = self.writes.lock().await;
         let rows = sqlx::query_as::<_, QueryRow>(
-            "SELECT query_id, label, description, definition, display, plugin, created, changed FROM gather_query",
+            "SELECT query_id, label, description, definition, display, plugin, created, changed, \
+             tenant_id FROM gather_query",
         )
         .fetch_all(&self.pool)
         .await
         .context("failed to load queries")?;
 
-        let rows_ids: Vec<String> = rows.iter().map(|r| r.query_id.clone()).collect();
-        for row in rows {
+        // A query deleted on another server, or by an import, leaves this one.
+        // Swept before any row is parsed: a stored row that fails to parse
+        // returns early below, and with no clock expiring entries a deleted
+        // query skipped here would be served until that row is fixed.
+        let stored: std::collections::HashSet<&str> =
+            rows.iter().map(|r| r.query_id.as_str()).collect();
+        let gone: Vec<String> = self
+            .queries
+            .iter()
+            .map(|(k, _)| (*k).clone())
+            .filter(|k| !stored.contains(k.as_str()))
+            .collect();
+        for query_id in gone {
+            self.queries.invalidate(&query_id);
+        }
+        *self.owners.write() = rows
+            .iter()
+            .filter_map(|r| r.tenant_id.map(|t| (r.query_id.clone(), t)))
+            .collect();
+
+        fn parse(row: QueryRow) -> Result<GatherQuery> {
             let definition: QueryDefinition = serde_json::from_value(row.definition).context(
                 format!("failed to parse query definition for '{}'", row.query_id),
             )?;
@@ -1033,9 +1330,8 @@ impl GatherService {
                 "failed to parse query display for '{}'",
                 row.query_id
             ))?;
-
-            let query = GatherQuery {
-                query_id: row.query_id.clone(),
+            Ok(GatherQuery {
+                query_id: row.query_id,
                 label: row.label,
                 description: row.description,
                 definition,
@@ -1043,24 +1339,23 @@ impl GatherService {
                 plugin: row.plugin,
                 created: row.created,
                 changed: row.changed,
-            };
-
-            self.queries.insert(row.query_id, query);
+            })
         }
 
-        // A query deleted on another server, or by an import, leaves this one.
-        let stored: std::collections::HashSet<String> = rows_ids.into_iter().collect();
-        let gone: Vec<String> = self
-            .queries
-            .iter()
-            .map(|(k, _)| (*k).clone())
-            .filter(|k| !stored.contains(k))
-            .collect();
-        for query_id in gone {
-            self.queries.invalidate(&query_id);
+        // The routes are rebuilt from whatever was applied, even when a row
+        // fails to parse and the rest are not read.
+        let mut applied = Ok(());
+        for row in rows {
+            match parse(row) {
+                Ok(query) => self.queries.insert(query.query_id.clone(), query),
+                Err(e) => {
+                    applied = Err(e);
+                    break;
+                }
+            }
         }
-
-        Ok(())
+        self.changed();
+        applied
     }
 
     /// Reload all queries from the database into cache.
@@ -1073,6 +1368,12 @@ impl GatherService {
         self.load_queries().await?;
         self.sync_canonical_redirects().await;
         Ok(())
+    }
+
+    /// How often the background task in `AppState::new` calls
+    /// [`Self::reload_from_db`]: [`GatherConfig::ttl`].
+    pub fn reload_interval(&self) -> Duration {
+        self.reload_interval
     }
 
     /// Read this server's queries again and drop its distinct values: what
@@ -1106,14 +1407,19 @@ impl GatherService {
         };
         let source = format!("/gather/{}", query.query_id);
         let result = sqlx::query(
-            "INSERT INTO redirect (id, source, destination, status_code, language, created) \
-                 SELECT gen_random_uuid(), $1, $2, 301, 'en', EXTRACT(EPOCH FROM NOW())::bigint \
+            "INSERT INTO redirect (id, source, destination, status_code, language, created, tenant_id) \
+                 SELECT gen_random_uuid(), $1, $2, 301, 'en', EXTRACT(EPOCH FROM NOW())::bigint, $3 \
                  WHERE NOT EXISTS ( \
-                     SELECT 1 FROM redirect WHERE source = $1 AND language = 'en' \
+                     SELECT 1 FROM redirect WHERE source = $1 AND language = 'en' AND tenant_id = $3 \
                  )",
         )
         .bind(&source)
         .bind(canonical)
+        // A blog's own gather redirects on its blog, wherever this runs.
+        .bind(
+            self.owner_of(&query.query_id)
+                .unwrap_or_else(crate::tenant_scope::write_tenant),
+        )
         .execute(&self.pool)
         .await;
 
@@ -1268,6 +1574,7 @@ impl GatherService {
     ) -> Result<GatherResult> {
         // Gander's gather choke point: every `execute*` lands here.
         crate::telemetry::profile::count_gather();
+        crate::edge_cache::tags::record_items();
         let span = tracing::trace_span!(
             target: crate::telemetry::TARGET,
             "gather.execute",
@@ -1300,14 +1607,34 @@ impl GatherService {
         context: &QueryContext,
         scope: &RunScope<'_>,
     ) -> Result<GatherResult> {
+        // A network wide definition, and any over a network only table,
+        // answers nothing on a blog host, whatever asked it (a registered
+        // gather is already hidden by `served_here`; this covers a definition
+        // run directly, one a plugin builds in code, say).
+        if crate::tenant_scope::on_blog_host()
+            && (definition.network_wide
+                || crate::tenant_scope::is_network_only_table(&definition.base_table))
+        {
+            anyhow::bail!("query not found");
+        }
         // Performance guardrails: validate definition before execution
         let validation_errors = Self::validate_definition_with(definition, scope.own_tables);
         if !validation_errors.is_empty() {
             anyhow::bail!("Query validation failed: {}", validation_errors.join("; "));
         }
-        if !scope.own_base {
-            self.check_base_table(definition)?;
-        }
+        let viewer = context
+            .viewer
+            .clone()
+            .unwrap_or_else(UserContext::anonymous);
+        let entity = if scope.own_base {
+            None
+        } else {
+            self.check_base_table(definition, &viewer)?
+        };
+        // An entity table's rows (B331) are read like a plugin's own table: no
+        // item access pass, no row URL or author, the permission
+        // `check_base_table` checks being the whole grant.
+        let plain_rows = scope.own_base || entity.is_some();
 
         // The gather's own page size, or the site's when it names none
         // (B160), capped to the configured maximum (GATHER_MAX_PAGE_SIZE).
@@ -1325,9 +1652,14 @@ impl GatherService {
         }
 
         // Apply exposed filters
-        let resolved_definition = self
+        let mut resolved_definition = self
             .resolve_exposed_filters(definition.clone(), exposed_filters)
             .await?;
+        // A table with no stages is read whole, as a plugin's own table is
+        // (`host::query`): its definition need not say `"stage_aware": false`.
+        if entity.is_some_and(|entity| !entity.staged) {
+            resolved_definition.stage_aware = false;
+        }
 
         // Resolve contextual values (CurrentUser, CurrentTime, UrlArg,
         // CurrentItem/CurrentItemField).
@@ -1345,7 +1677,7 @@ impl GatherService {
 
         // Resolve `url` filters to the items they name, for the stages and
         // language this read is made in. A plugin's own table has no URLs.
-        let mut resolved_definition = if scope.own_base {
+        let mut resolved_definition = if plain_rows {
             resolved_definition
         } else {
             self.resolve_url_filters(resolved_definition, stage_ids, context)
@@ -1358,6 +1690,42 @@ impl GatherService {
         // field targets) the builder and field-access pass need. `None` for every
         // Item gather, leaving its definition — and emitted SQL — untouched.
         let record_ctx = self.resolve_record_context(&mut resolved_definition)?;
+        let term_category = match &record_ctx {
+            Some(rc) => Self::check_term_category_filter(&resolved_definition, rc)?,
+            None => None,
+        };
+        // An owned vocabulary's terms are not for a viewer who may not read it
+        // (B189): no rows and no total, the same answer as a missing one.
+        if let Some(category) = &term_category
+            && !self.term_category_readable(category, &viewer).await?
+        {
+            return Ok(GatherResult::empty(page, requested.min(max_page)));
+        }
+        // The columns an explicit field list asked for (physical names); empty
+        // for a whole-row read. A term's URL needs its id, so a list without
+        // one gets it.
+        let term_projection: Vec<String> = if term_category.is_some() {
+            if !resolved_definition.fields.is_empty()
+                && !resolved_definition
+                    .fields
+                    .iter()
+                    .any(|f| f.table_alias.is_none() && f.field_name == "id")
+            {
+                resolved_definition.fields.push(super::types::QueryField {
+                    field_name: "id".to_string(),
+                    table_alias: None,
+                    label: None,
+                });
+            }
+            resolved_definition
+                .fields
+                .iter()
+                .filter(|f| f.table_alias.is_none())
+                .map(|f| f.field_name.clone())
+                .collect()
+        } else {
+            Vec::new()
+        };
 
         // Resolve category hierarchy for HasTagOrDescendants filters
         let resolved_definition = self
@@ -1412,15 +1780,74 @@ impl GatherService {
             _ => (HashSet::new(), false),
         };
 
+        // Group rules (B298a) inside the query, from the same rule source the
+        // post fetch `check_access` pass reads. `None` when no group type
+        // governs the queried item types: the SQL is then what it was.
+        let group_predicate = match self.item_access.get() {
+            Some(items)
+                if record_ctx.is_none() && !plain_rows && builder_def.base_table == "item" =>
+            {
+                let queried = builder_def.item_type.clone().map(|t| vec![t]);
+                let predicate = items
+                    .group_rules()
+                    .predicate_expr("view", &viewer, queried.as_deref())
+                    .await?;
+                // A network wide gather on the network host lists every
+                // blog's rows, but the rules it reads are the network's
+                // types alone: a row a blog's own group type governs is left
+                // out, failing closed (hosted tenancy part 7).
+                let crosses_blogs = builder_def.network_wide
+                    && crate::tenant_scope::current().is_some_and(|scope| scope.network_host);
+                if crosses_blogs && !crate::group::skips_group_facts(&viewer) {
+                    Some(crate::group::GroupPredicate::outside_blog_types(predicate))
+                } else {
+                    predicate
+                }
+            }
+            _ => None,
+        };
+
         // Build and execute queries (per_page clamped to the maximum above)
         let per_page = requested.min(max_page);
-        let builder = GatherQueryBuilder::new_with_stages(builder_def, stage_ids.to_vec())
+        // In `host` mode every gather over a per blog table lists the
+        // request's blog only, unless it is network wide and this request is
+        // on the network host: a definition that says nothing fails closed.
+        // A `category_term` gather reads `category_tag`, a per blog table,
+        // so its terms are the request's blog's too. (The network's workflow
+        // stages, which the category API also shows a blog, are not listed
+        // on a blog: failing closed.)
+        let tenant_filter = crate::tenant_scope::current().filter(|scope| {
+            record_ctx
+                .as_ref()
+                .is_none_or(|rc| rc.name == CATEGORY_TERM_RECORD_TYPE)
+                && crate::tenant_scope::is_per_blog_table(&builder_def.base_table)
+                && !(builder_def.network_wide && scope.network_host)
+        });
+        // Joins onto a per blog table are the request's blog's whatever the
+        // base table is: a shared base row (a redirect, a record) must not
+        // lead to another blog's tag or item.
+        let join_filter = crate::tenant_scope::current()
+            .filter(|scope| !(builder_def.network_wide && scope.network_host));
+        let mut builder = GatherQueryBuilder::new_with_stages(builder_def, stage_ids.to_vec());
+        if let Some(scope) = tenant_filter {
+            builder = builder.with_tenant(scope.tenant);
+        } else if let Some(scope) = join_filter {
+            builder = builder.with_join_tenant(scope.tenant);
+        }
+        let builder = builder
+            .with_group_predicate(group_predicate)
             .with_extensions(self.extensions.clone())
             .with_language(context.language.clone())
             .with_viewer(context.viewer.clone())
             .with_record_published(record_ctx.as_ref().and_then(|c| c.published_column.clone()))
             .with_field_kinds(field_kinds)
-            .with_served(served, type_gin);
+            .with_served(served, type_gin)
+            .with_access_fields(
+                self.item_access
+                    .get()
+                    .map(|items| items.access_field_declarations())
+                    .unwrap_or_default(),
+            );
 
         // Execute count and main queries with a statement timeout for safety.
         // Use a transaction so SET LOCAL applies correctly and resets on commit/rollback.
@@ -1445,25 +1872,20 @@ impl GatherService {
         // an exact SQL predicate, so its SQL count is already that; so is an
         // unwired harness's, which enforces nothing, and so is a plugin's own
         // table's, which has no viewer semantics.
-        let sql_total =
-            if record_ctx.is_some() || self.item_access.get().is_none() || scope.own_base {
-                let count_sql = builder.build_count();
-                let total: i64 = sqlx::query_scalar(AssertSqlSafe(count_sql))
-                    .fetch_one(&mut *tx)
-                    .await
-                    .context("failed to execute count query")?;
-                Some(total.max(0) as u64)
-            } else {
-                None
-            };
+        let sql_total = if record_ctx.is_some() || self.item_access.get().is_none() || plain_rows {
+            let count_sql = builder.build_count();
+            let total: i64 = sqlx::query_scalar(AssertSqlSafe(count_sql))
+                .fetch_one(&mut *tx)
+                .await
+                .context("failed to execute count query")?;
+            Some(total.max(0) as u64)
+        } else {
+            None
+        };
 
         // Item-access + over-fetch/backfill (Story 3.4, §4 / D-26) then
         // field-level filtering across the page.
-        let viewer = context
-            .viewer
-            .clone()
-            .unwrap_or_else(UserContext::anonymous);
-        let (mut rows, access_capped, visible_total) = if scope.own_base {
+        let (mut rows, access_capped, visible_total) = if plain_rows {
             // A plugin's own table: no access pass, no field tier. The allowlist
             // that let the plugin name it is the whole grant.
             (
@@ -1507,12 +1929,23 @@ impl GatherService {
                 .await?;
         }
 
-        // Give every row the address it is actually read at. Records have no
-        // `/item/` address, and neither does a plugin's own table, so this is for
-        // Item gathers only.
-        if record_ctx.is_none() && !scope.own_base {
-            self.resolve_row_urls(&mut rows, stage_ids, context).await;
-            self.resolve_row_authors(&mut rows, &viewer).await;
+        // Give every row the address it is actually read at. Items get
+        // `/item/{id}`; a `category_term` gather (B185) gets its term's page
+        // URL; any other record type has no address convention of its own.
+        if !plain_rows {
+            match &record_ctx {
+                None => {
+                    self.resolve_row_urls(&mut rows, stage_ids, context).await;
+                    self.resolve_row_authors(&mut rows, &viewer).await;
+                    self.resolve_row_files(&mut rows, definition.item_type.as_deref(), &viewer)
+                        .await;
+                }
+                Some(rc) if rc.name == CATEGORY_TERM_RECORD_TYPE => {
+                    self.resolve_term_row_urls(&mut rows, &term_projection, stage_ids, context)
+                        .await;
+                }
+                Some(_) => {}
+            }
         }
 
         let total = visible_total.or(sql_total).unwrap_or(0);
@@ -1546,34 +1979,19 @@ impl GatherService {
             return;
         }
 
-        let sources: Vec<String> = rows
-            .iter()
-            .filter_map(row_id)
-            .map(|id| format!("/item/{id}"))
-            .collect();
-        if sources.is_empty() {
+        let ids: Vec<String> = rows.iter().filter_map(row_id).collect();
+        if ids.is_empty() {
             return;
         }
 
         let language = context.language.as_deref().unwrap_or("en");
-        let aliases = UrlAlias::canonical_aliases_for_stages(
-            &self.pool,
-            &sources,
-            stage_ids,
-            language,
-        )
-        .await
-        .unwrap_or_else(|e| {
-            tracing::warn!(error = %e, "failed to resolve gather row URLs, falling back to /item/{{id}}");
-            HashMap::new()
-        });
+        let urls = UrlAlias::canonical_urls_for_ids(&self.pool, &ids, stage_ids, language).await;
 
         for row in rows.iter_mut() {
             let Some(id) = row_id(row) else { continue };
-            let source = format!("/item/{id}");
-            let url = aliases.get(&source).cloned().unwrap_or(source);
+            let Some(url) = urls.get(&id) else { continue };
             if let Some(object) = row.as_object_mut() {
-                object.insert("url".to_string(), serde_json::Value::String(url));
+                object.insert("url".to_string(), serde_json::Value::String(url.clone()));
             }
         }
     }
@@ -1625,6 +2043,221 @@ impl GatherService {
         }
     }
 
+    /// Give each row its File fields' files under `files.<field>`, each
+    /// `{id, url, filename, mime, size, alt}`: what the item page gives a template as
+    /// `referenced_files`, so a teaser list prints an image and its alt text.
+    ///
+    /// **One query for the whole result set**, for every file every row names.
+    /// A row's File fields are its type's (the row's `type`, else the gather's
+    /// `item_type`), read from `fields.<name>`, or from `<name>` when the
+    /// gather projected the field on its own; a row without an `id` gets
+    /// nothing. A file is given to a row only when that row's item references
+    /// it, or to an administrator. The row already passed item access, so this
+    /// is a stricter form of the rule `/files/{path}` serves a file by (any
+    /// viewable referencing item, or the uploader of an orphan), never a way
+    /// round it. A row with no such file gets no `files` key, and a gather's
+    /// own `files` (a column or an include of that name) is never replaced.
+    ///
+    /// A failed lookup is not fatal: the row keeps its bare file ids, which is
+    /// what it carried before.
+    async fn resolve_row_files(
+        &self,
+        rows: &mut [serde_json::Value],
+        item_type: Option<&str>,
+        viewer: &UserContext,
+    ) {
+        let (Some(items), Some(files), Some(types)) = (
+            self.item_access.get(),
+            self.files.get(),
+            self.content_types.get(),
+        ) else {
+            return;
+        };
+
+        // Each row's item, and the file ids each of its File fields names.
+        let mut file_fields: HashMap<String, Vec<String>> = HashMap::new();
+        let mut wanted: Vec<(usize, Uuid, NamedFiles)> = Vec::new();
+        for (index, row) in rows.iter().enumerate() {
+            let Some(item_id) = row_id(row).and_then(|id| id.parse::<Uuid>().ok()) else {
+                continue;
+            };
+            let Some(row_type) = row
+                .get("type")
+                .and_then(serde_json::Value::as_str)
+                .or(item_type)
+            else {
+                continue;
+            };
+            if !file_fields.contains_key(row_type) {
+                let names = types
+                    .get_or_load(row_type)
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|def| {
+                        def.fields
+                            .iter()
+                            .filter(|f| matches!(f.field_type, trovato_sdk::types::FieldType::File))
+                            .map(|f| f.field_name.clone())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                file_fields.insert(row_type.to_string(), names);
+            }
+            let named: Vec<(String, Vec<Uuid>)> = file_fields[row_type]
+                .iter()
+                .filter_map(|name| {
+                    let value = row
+                        .get("fields")
+                        .and_then(|fields| fields.get(name))
+                        .or_else(|| row.get(name));
+                    let ids = crate::content::file_refs::file_field_ids(value);
+                    (!ids.is_empty()).then(|| (name.clone(), ids))
+                })
+                .collect();
+            if !named.is_empty() {
+                wanted.push((index, item_id, named));
+            }
+        }
+        if wanted.is_empty() {
+            return;
+        }
+
+        let mut ids: Vec<Uuid> = wanted
+            .iter()
+            .flat_map(|(_, _, named)| named.iter().flat_map(|(_, ids)| ids.iter().copied()))
+            .collect();
+        ids.sort();
+        ids.dedup();
+        let storage = files.storage();
+        let found = match items
+            .files_for_rows(&ids, |uri| storage.public_url(uri))
+            .await
+        {
+            Ok(found) => found,
+            Err(e) => {
+                tracing::warn!(error = %e, "resolving gather row files failed");
+                return;
+            }
+        };
+
+        for (index, item_id, named) in wanted {
+            let mut by_field = serde_json::Map::new();
+            for (name, ids) in named {
+                let entries: Vec<serde_json::Value> = ids
+                    .iter()
+                    .filter_map(|id| found.get(id))
+                    .filter(|file| viewer.is_admin() || file.referenced_by.contains(&item_id))
+                    .map(|file| file.entry.clone())
+                    .collect();
+                if !entries.is_empty() {
+                    by_field.insert(name, serde_json::Value::Array(entries));
+                }
+            }
+            if !by_field.is_empty()
+                && let Some(object) = rows[index].as_object_mut()
+                && !object.contains_key("files")
+            {
+                object.insert("files".to_string(), serde_json::Value::Object(by_field));
+            }
+        }
+    }
+
+    /// [`Self::resolve_row_urls`]'s analog for a `category_term` gather (B185):
+    /// give each term row a `url`. The address a term is served at is the page
+    /// of the gather route that maps its category through `tag_category`, else
+    /// its JSON resource `/api/v1/tag/{id}`; a `url_alias` whose source is that
+    /// address replaces it, as an item's alias replaces `/item/{id}`. Each is
+    /// prefixed for the request's active language.
+    ///
+    /// `projection` is the explicit field list the rows were read with (empty
+    /// for a whole row). A row from a list that did not ask for the term's
+    /// `category_id` or `slug` gets them from one query for the page; a key
+    /// the read asked for and the row lacks was withheld by field access, so
+    /// it is never read back, and a term without a usable slug links to its
+    /// resource instead. The category's route is searched once per page.
+    async fn resolve_term_row_urls(
+        &self,
+        rows: &mut [serde_json::Value],
+        projection: &[String],
+        stage_ids: &[Uuid],
+        context: &QueryContext,
+    ) {
+        if rows.is_empty() {
+            return;
+        }
+
+        let omitted = |key: &str| term_key_omitted(projection, key);
+        let mut stored: HashMap<String, (String, Option<String>)> = HashMap::new();
+        if omitted("category_id") || omitted("slug") {
+            let ids: Vec<Uuid> = rows
+                .iter()
+                .filter_map(row_id)
+                .filter_map(|id| id.parse().ok())
+                .collect();
+            if !ids.is_empty() {
+                match sqlx::query_as::<_, (Uuid, String, Option<String>)>(
+                    "SELECT id, category_id, slug FROM category_tag WHERE id = ANY($1)",
+                )
+                .bind(&ids)
+                .fetch_all(&self.pool)
+                .await
+                {
+                    Ok(found) => {
+                        stored = found
+                            .into_iter()
+                            .map(|(id, category, slug)| (id.to_string(), (category, slug)))
+                            .collect();
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, "failed to read term slugs for gather row URLs");
+                    }
+                }
+            }
+        }
+
+        let mut routes: HashMap<String, Option<(String, String)>> = HashMap::new();
+        let mut targets: Vec<(usize, String)> = Vec::new();
+        for (index, row) in rows.iter().enumerate() {
+            let Some(id) = row_id(row) else { continue };
+            let read = |key: &str| term_row_text(row, key, projection, stored.get(&id));
+            let routed = read("category_id")
+                .zip(read("slug").filter(|s| !s.trim().is_empty()))
+                .and_then(|(category, slug)| {
+                    routes
+                        .entry(category.clone())
+                        .or_insert_with(|| self.tag_route(&category))
+                        .as_ref()
+                        .map(|(path, placeholder)| path.replace(placeholder, &slug))
+                });
+            targets.push((index, routed.unwrap_or_else(|| format!("/api/v1/tag/{id}"))));
+        }
+        if targets.is_empty() {
+            return;
+        }
+
+        let sources: Vec<String> = targets.iter().map(|(_, target)| target.clone()).collect();
+        let language = context.language.as_deref().unwrap_or("en");
+        let aliases =
+            UrlAlias::canonical_aliases_for_stages(&self.pool, &sources, stage_ids, language)
+                .await
+                .unwrap_or_else(|e| {
+                    tracing::warn!(error = %e, "failed to resolve term gather row aliases");
+                    HashMap::new()
+                });
+
+        let prefix = crate::i18n::request_language_prefix();
+        for (index, target) in targets {
+            let url = aliases.get(&target).cloned().unwrap_or(target);
+            if let Some(object) = rows[index].as_object_mut() {
+                object.insert(
+                    "url".to_string(),
+                    serde_json::Value::String(format!("{prefix}{url}")),
+                );
+            }
+        }
+    }
+
     /// One page of rows with no access pass: an unwired test harness, and a
     /// plugin's own table.
     async fn fetch_window(
@@ -1661,10 +2294,7 @@ impl GatherService {
     ) -> Result<QueryDefinition> {
         if definition.base_table != "item"
             || definition.record_type.is_some()
-            || !definition
-                .all_filters()
-                .iter()
-                .any(|f| f.field == URL_FIELD)
+            || !definition.all_filters().iter().any(|f| is_url_filter(f))
         {
             return Ok(definition);
         }
@@ -1673,7 +2303,7 @@ impl GatherService {
         for filter in definition
             .all_filters()
             .into_iter()
-            .filter(|f| f.field == URL_FIELD)
+            .filter(|f| is_url_filter(f))
         {
             paths.extend(url_filter_paths(filter)?);
         }
@@ -1690,7 +2320,7 @@ impl GatherService {
         for filter in definition
             .all_filters_mut()
             .into_iter()
-            .filter(|f| f.field == URL_FIELD)
+            .filter(|f| is_url_filter(f))
         {
             let mut ids: Vec<FilterValue> = url_filter_paths(filter)?
                 .iter()
@@ -1754,24 +2384,58 @@ impl GatherService {
         // The scan names the five columns it reads rather than turning each
         // whole row into JSON: `to_jsonb` of the row would decompress every
         // candidate's field document, up to `max_scan` of them a request.
+        //
+        // When a plugin declared item fields it decides access from (B411),
+        // the scan also reads those keys, and only for the declared types,
+        // from the column the builder projects them in.
         let scan_sql = builder.build_window(0, max_scan);
+        let access_fields = if builder.projects_access_fields() {
+            format!(", '{c}', to_jsonb(t.{c})", c = access::ACCESS_FIELDS_COLUMN)
+        } else {
+            String::new()
+        };
         let candidates: Vec<serde_json::Value> = sqlx::query_scalar(AssertSqlSafe(format!(
             "SELECT jsonb_build_object('id', to_jsonb(t.id), 'type', to_jsonb(t.type), \
              'author_id', to_jsonb(t.author_id), 'stage_id', to_jsonb(t.stage_id), \
-             'status', to_jsonb(t.status)) FROM ({scan_sql}) t"
+             'status', to_jsonb(t.status){access_fields}) FROM ({scan_sql}) t"
         )))
         .fetch_all(&mut **tx)
         .await
         .context("failed to execute access count query")?;
+        // When group rules can apply, one batch check: the group facts for
+        // every candidate come from one query on this transaction (B298a),
+        // not one per row. Otherwise each candidate is checked as it is
+        // read, holding one reconstructed row at a time, as before groups.
+        let group_aware = items.groups_may_apply(viewer).await;
         let mut visible_positions: Vec<u64> = Vec::new();
-        for (position, row) in candidates.iter().enumerate() {
-            if let Some(item) = access::access_item_from_row(row)
-                && items
-                    .check_access(&item, "view", viewer)
-                    .await
-                    .unwrap_or(false)
-            {
-                visible_positions.push(position as u64);
+        if group_aware {
+            let candidate_items: Vec<Option<crate::models::Item>> = candidates
+                .iter()
+                .map(access::access_item_from_row)
+                .collect();
+            let groups = items
+                .group_prefetch(tx, &candidate_items, "view", viewer)
+                .await;
+            for (position, item) in candidate_items.iter().enumerate() {
+                if let Some(item) = item
+                    && items
+                        .check_access_prefetched(item, "view", viewer, &groups)
+                        .await
+                        .unwrap_or(false)
+                {
+                    visible_positions.push(position as u64);
+                }
+            }
+        } else {
+            for (position, row) in candidates.iter().enumerate() {
+                if let Some(item) = access::access_item_from_row(row)
+                    && items
+                        .check_access(&item, "view", viewer)
+                        .await
+                        .unwrap_or(false)
+                {
+                    visible_positions.push(position as u64);
+                }
             }
         }
         let visible_total = visible_positions.len() as u64;
@@ -1784,6 +2448,9 @@ impl GatherService {
         let mut window = u64::from(per_page.max(1)) * u64::from(self.access.fetch_factor);
 
         let mut visible: Vec<serde_json::Value> = Vec::with_capacity(page_size);
+        // The item id of each visible row, whether or not the projection keeps
+        // an `id` column: the field decisions need the item's group context.
+        let mut visible_ids: Vec<Uuid> = Vec::with_capacity(page_size);
         let mut scanned: u64 = 0;
         let mut round: u32 = 0;
         let mut exhausted = false;
@@ -1799,27 +2466,48 @@ impl GatherService {
             .fetch_all(&mut **tx)
             .await
             .context("failed to execute main query window")?;
+            // Rebuilt before the internal columns are stripped: the declared
+            // access fields ride in one of them.
+            let batch_items: Vec<Option<crate::models::Item>> =
+                batch.iter().map(access::access_item_from_row).collect();
             strip_copy_column(&mut batch);
             let got = batch.len() as u64;
             scanned += got;
 
-            for row in batch {
-                if visible.len() >= page_size {
-                    break;
-                }
-                // A row we cannot reconstruct cannot be access-checked → drop
-                // (deny). The authoritative check_access catches plugin denies
-                // and the authenticated role tier the SQL predicate omits.
-                match access::access_item_from_row(&row) {
-                    Some(item)
-                        if items
-                            .check_access(&item, "view", viewer)
+            // A row we cannot reconstruct cannot be access-checked → drop
+            // (deny). The authoritative check_access catches plugin denies,
+            // the authenticated role tier the SQL predicate omits, and group
+            // rules again, as defence in depth.
+            if group_aware {
+                let groups = items.group_prefetch(tx, &batch_items, "view", viewer).await;
+                for (row, item) in batch.into_iter().zip(&batch_items) {
+                    if visible.len() >= page_size {
+                        break;
+                    }
+                    if let Some(item) = item
+                        && items
+                            .check_access_prefetched(item, "view", viewer, &groups)
                             .await
-                            .unwrap_or(false) =>
+                            .unwrap_or(false)
                     {
                         visible.push(row);
+                        visible_ids.push(item.id);
                     }
-                    _ => {}
+                }
+            } else {
+                for (row, item) in batch.into_iter().zip(&batch_items) {
+                    if visible.len() >= page_size {
+                        break;
+                    }
+                    if let Some(item) = item
+                        && items
+                            .check_access(item, "view", viewer)
+                            .await
+                            .unwrap_or(false)
+                    {
+                        visible.push(row);
+                        visible_ids.push(item.id);
+                    }
                 }
             }
 
@@ -1835,9 +2523,11 @@ impl GatherService {
         let access_capped = visible.len() < page_size && !exhausted;
 
         self.apply_field_filtering(
+            tx,
             items,
             viewer,
             &mut visible,
+            &visible_ids,
             is_star,
             field_map,
             whole_fields_keys,
@@ -1850,7 +2540,12 @@ impl GatherService {
 
     /// Tier-2 field-level filtering over the visible page (Story 3.4 AC-2).
     ///
-    /// One `field_access_decisions` dispatch per **distinct type** (N+1-free).
+    /// The group facts of the page are read once and the tap is dispatched
+    /// once per **distinct (type, group context)** (B485b), never once per row
+    /// when rows share a context ([`ItemService::field_access_decisions_page`]):
+    /// a viewer who holds different roles in the groups of two rows gets a
+    /// different decision on each. `item_ids` is the item id of each row of
+    /// `rows`, in order.
     /// For `SELECT item.*` rows, denied keys are dropped from the row's `fields`
     /// object. For explicit-field gathers, each row is rebuilt to only its
     /// originally-requested output keys minus denied dynamic fields — which also
@@ -1860,9 +2555,11 @@ impl GatherService {
     #[allow(clippy::too_many_arguments)] // Threaded query state; a struct would only obscure it.
     async fn apply_field_filtering(
         &self,
+        db: &mut sqlx::PgConnection,
         items: &ItemService,
         viewer: &UserContext,
         rows: &mut [serde_json::Value],
+        item_ids: &[Uuid],
         is_star: bool,
         field_map: &[(String, String)],
         whole_fields_keys: &[String],
@@ -1872,59 +2569,58 @@ impl GatherService {
             return;
         }
 
-        // Gather the field names to decide per type.
-        let mut fields_by_type: HashMap<String, HashSet<String>> = HashMap::new();
-        for row in rows.iter() {
+        // The field names to decide for each row. A row with no `type` has
+        // nothing to decide and is left as the projection made it.
+        let mut asked: Vec<(Uuid, String, Vec<String>)> = Vec::with_capacity(rows.len());
+        let mut asked_at: Vec<Option<usize>> = Vec::with_capacity(rows.len());
+        for (row, id) in rows.iter().zip(item_ids) {
             let Some(item_type) = row.get("type").and_then(|v| v.as_str()) else {
+                asked_at.push(None);
                 continue;
             };
-            let entry = fields_by_type.entry(item_type.to_string()).or_default();
+            let mut names: Vec<String> = Vec::new();
+            let mut note = |name: &str| {
+                if !names.iter().any(|n| n == name) {
+                    names.push(name.to_string());
+                }
+            };
             if is_star {
                 if let Some(obj) = row.get("fields").and_then(|v| v.as_object()) {
                     for k in obj.keys() {
-                        entry.insert(k.clone());
+                        note(k);
                     }
                 }
             } else {
                 for (_out, item_field) in field_map {
-                    entry.insert(item_field.clone());
+                    note(item_field);
                 }
                 // A whole `fields` projection is decided per nested key, as the
                 // star case is.
                 for key in whole_fields_keys {
                     if let Some(obj) = row.get(key).and_then(|v| v.as_object()) {
                         for k in obj.keys() {
-                            entry.insert(k.clone());
+                            note(k);
                         }
                     }
                 }
             }
+            asked_at.push(Some(asked.len()));
+            asked.push((*id, item_type.to_string(), names));
         }
 
-        // One dispatch per type; a `false` decision means "drop this field".
-        let mut decisions_by_type: HashMap<String, HashMap<String, bool>> = HashMap::new();
-        for (item_type, names) in fields_by_type {
-            let names: Vec<String> = names.into_iter().collect();
-            let decisions = items
-                .field_access_decisions(viewer, &item_type, &names, "view")
-                .await;
-            decisions_by_type.insert(item_type, decisions);
-        }
+        // A `false` decision means "drop this field".
+        let decisions = items
+            .field_access_decisions_page_on(db, viewer, &asked, "view")
+            .await;
 
-        for row in rows.iter_mut() {
-            let item_type = row
-                .get("type")
-                .and_then(|v| v.as_str())
-                .unwrap_or_default()
-                .to_string();
-            let decisions = decisions_by_type.get(&item_type);
+        for (row, at) in rows.iter_mut().zip(asked_at) {
             access::filter_row_fields(
                 row,
                 is_star,
                 field_map,
                 whole_fields_keys,
                 output_keys,
-                decisions,
+                at.map(|at| &decisions[at]),
             );
         }
     }
@@ -1959,27 +2655,271 @@ impl GatherService {
         definition.item_type = None;
         definition.stage_aware = false;
 
-        for filter in definition.all_filters_mut() {
+        for filter in definition
+            .all_filters_mut()
+            .into_iter()
+            .filter(|f| f.table_alias.is_none())
+        {
             if let Some(target) = def.resolve_field(&filter.field) {
                 filter.field = target.to_string();
             }
         }
-        for sort in &mut definition.sorts {
+        for sort in &mut definition
+            .sorts
+            .iter_mut()
+            .filter(|s| s.table_alias.is_none())
+        {
             if let Some(target) = def.resolve_field(&sort.field) {
                 sort.field = target.to_string();
             }
         }
-        for field in &mut definition.fields {
+        // A field the record type does not declare is never selected. Saving
+        // and importing refuse one (`undeclared_record_fields`); a gather
+        // stored before that rule, or a definition that never passed a save,
+        // runs without it.
+        for field in drop_undeclared_record_fields(definition, def) {
+            self.warn_undeclared_once(&record_name, &field);
+        }
+
+        let mut listed_keys = Vec::new();
+        for field in definition
+            .fields
+            .iter_mut()
+            .filter(|f| f.table_alias.is_none())
+        {
+            let logical = def.logical_field(&field.field_name).map(str::to_string);
             if let Some(target) = def.resolve_field(&field.field_name) {
                 field.field_name = target.to_string();
             }
+            if let Some(logical) = logical {
+                listed_keys.push((logical, result_column_name(field.result_key()).to_string()));
+            }
         }
+
+        // No fields listed selects the whole row (`SELECT table.*`), so the
+        // page is projected onto what the record type declares.
+        let projection = definition.fields.is_empty().then(|| record_projection(def));
 
         Ok(Some(RecordContext {
             name: record_name,
             published_column: def.published_column.clone(),
             field_targets: def.field_map.clone(),
+            id_column: def.id_column.clone(),
+            title_column: def.title_column.clone(),
+            created_column: def.created_column.clone(),
+            changed_column: def.changed_column.clone(),
+            projection,
+            listed_keys,
         }))
+    }
+
+    /// The bound category of a `category_term` gather (B185): the value of a
+    /// top-level `category_id = <value>` filter. Top-level filters are always
+    /// ANDed with everything else, so this constrains every returned term; a
+    /// filter inside a group (which may sit under an OR) never counts.
+    ///
+    /// Only a filter on the base table counts: one on a joined relationship
+    /// constrains the joined rows, not the listed terms.
+    fn term_category_of(definition: &QueryDefinition) -> Option<String> {
+        definition
+            .filters
+            .iter()
+            .find_map(|f| Self::bound_category(f, "category_id"))
+    }
+
+    /// The category `filter` binds the listed terms to: an equality on
+    /// `field` of the base table with one non-empty scalar value. Save time
+    /// (logical `category`) and run time (physical `category_id`) both ask
+    /// this, so a definition that saves is one that runs.
+    fn bound_category(filter: &QueryFilter, field: &str) -> Option<String> {
+        (filter.field == field
+            && filter.table_alias.is_none()
+            && filter.operator == FilterOperator::Equals)
+            .then(|| filter.value.as_string())
+            .flatten()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    }
+
+    /// Refuse a `category_term` gather (B185) with no bound filter on its
+    /// category, and return the bound category id for one that has it.
+    ///
+    /// `category_tag` holds every vocabulary's terms in one shared table, so a
+    /// gather with no `category` constraint would list them all together
+    /// rather than one vocabulary. Checked here, after
+    /// [`Self::resolve_record_context`] has rewritten the logical `category`
+    /// filter field to its physical `category_id` column, and after exposed
+    /// filters are already resolved (an exposed-but-unanswered `category`
+    /// filter has by now been dropped, see
+    /// [`Self::resolve_exposed_filters`]), so a gather that only *looks*
+    /// filtered at save time but leaves the choice to an unanswered exposed
+    /// filter is refused too. Only a top-level equality counts, the same rule
+    /// save-time validation applies. `Ok(None)` for every other gather.
+    fn check_term_category_filter(
+        definition: &QueryDefinition,
+        record_ctx: &RecordContext,
+    ) -> Result<Option<String>> {
+        if record_ctx.name != CATEGORY_TERM_RECORD_TYPE {
+            return Ok(None);
+        }
+        match Self::term_category_of(definition) {
+            Some(category) => Ok(Some(category)),
+            None => anyhow::bail!(
+                "a category-term gather must filter on 'category' with a bound value, \
+                 or it would list every vocabulary's terms together"
+            ),
+        }
+    }
+
+    /// Whether `viewer` may read the terms of vocabulary `category` (B189),
+    /// by the rule the category API applies: a site-wide vocabulary reads for
+    /// everyone; an owned one for someone who may read every vocabulary, a
+    /// holder of the owner's declared permission, or a viewer the owner's
+    /// plugin grants. A vocabulary this request cannot see (missing, or
+    /// another blog's) lists nothing.
+    async fn term_category_readable(&self, category: &str, viewer: &UserContext) -> Result<bool> {
+        let Some(vocabulary) = self.categories.get_category(category).await? else {
+            return Ok(false);
+        };
+        if vocabulary.owner().is_none()
+            || crate::content::owned_vocabulary::sees_every_vocabulary(viewer)
+        {
+            return Ok(true);
+        }
+        Ok(match self.vocabulary_view.get() {
+            Some(check) => check(viewer.clone(), vocabulary).await,
+            None => false,
+        })
+    }
+
+    /// Rename a record gather's structural output keys to their logical names
+    /// (`id`, `title`, `created`, `changed`) when the record type's physical
+    /// column differs, so a row from `SELECT <table>.*` carries the same keys
+    /// an Item row does, what the stock gather templates (`row.title`,
+    /// `row.id`) read. Applied to the built-in `category_term` type only (its `title` is
+    /// the `label` column), whole-row or an explicit field list alike, so a
+    /// plugin record type keeps the physical keys its templates already read.
+    fn rename_record_structural_keys(rows: &mut [serde_json::Value], record_ctx: &RecordContext) {
+        for row in rows.iter_mut() {
+            let Some(obj) = row.as_object_mut() else {
+                continue;
+            };
+            for (physical, logical) in [
+                (record_ctx.id_column.as_str(), "id"),
+                (record_ctx.title_column.as_str(), "title"),
+                (record_ctx.created_column.as_str(), "created"),
+                (record_ctx.changed_column.as_str(), "changed"),
+            ] {
+                if physical != logical
+                    && let Some(value) = obj.remove(physical)
+                {
+                    obj.insert(logical.to_string(), value);
+                }
+            }
+        }
+    }
+
+    /// Log, once per process, that a gather over `record_type` named `field`,
+    /// which the record type does not declare, and that it was dropped.
+    ///
+    /// At most [`UNDECLARED_WARNED_CAP`] pairs are remembered: a definition
+    /// handed to gather directly (a plugin's `query` call) can name any field,
+    /// so past the cap a drop is logged at debug level instead of being kept.
+    fn warn_undeclared_once(&self, record_type: &str, field: &str) {
+        let first = {
+            let mut warned = self.undeclared_warned.lock();
+            let key = (record_type.to_string(), field.to_string());
+            if warned.contains(&key) {
+                false
+            } else if warned.len() < UNDECLARED_WARNED_CAP {
+                warned.insert(key)
+            } else {
+                tracing::debug!(
+                    record_type,
+                    field,
+                    "a gather names a field its record type does not declare; the field is dropped"
+                );
+                false
+            }
+        };
+        if first {
+            tracing::warn!(
+                record_type,
+                field,
+                "a gather names a field its record type does not declare; the field is dropped"
+            );
+        }
+    }
+
+    /// [`Self::undeclared_record_fields`] against the record types this
+    /// service has registered: the save check of the admin form and of
+    /// [`Self::register_query`]. Empty before the registry is bound.
+    pub fn record_field_errors(&self, definition: &QueryDefinition) -> Vec<String> {
+        match self.record_types.get() {
+            Some(registry) => {
+                Self::undeclared_record_fields(definition, &|name| registry.get(name).cloned())
+            }
+            None => Vec::new(),
+        }
+    }
+
+    /// Remove from `definition` and its includes every field a record gather
+    /// names that its record type does not declare, as execution drops them,
+    /// returning one description per field removed. For an export, which
+    /// writes a stored gather as it runs.
+    pub fn strip_undeclared_record_fields(
+        definition: &mut QueryDefinition,
+        record_type: &dyn Fn(&str) -> Option<crate::content::RecordTypeDef>,
+    ) -> Vec<String> {
+        let mut removed = Vec::new();
+        if let Some(name) = definition.record_type.clone()
+            && let Some(def) = record_type(&name)
+        {
+            for field in drop_undeclared_record_fields(definition, &def) {
+                removed.push(format!(
+                    "field '{field}' is not declared by record type '{name}'"
+                ));
+            }
+        }
+        for include in definition.includes.values_mut() {
+            removed.extend(Self::strip_undeclared_record_fields(
+                &mut include.definition,
+                record_type,
+            ));
+        }
+        removed
+    }
+
+    /// Errors for every field a record gather (or any of its includes) names
+    /// that its record type does not declare, for the save and import checks.
+    /// A definition over an unknown record type yields none here: execution
+    /// refuses it.
+    pub fn undeclared_record_fields(
+        definition: &QueryDefinition,
+        record_type: &dyn Fn(&str) -> Option<crate::content::RecordTypeDef>,
+    ) -> Vec<String> {
+        let mut errors = Vec::new();
+        if let Some(name) = definition.record_type.as_deref()
+            && let Some(def) = record_type(name)
+        {
+            for field in definition
+                .fields
+                .iter()
+                .filter(|f| !reads_a_join(definition, f) && !def.declares(&f.field_name))
+            {
+                errors.push(format!(
+                    "field '{}' is not declared by record type '{name}'",
+                    field.field_name
+                ));
+            }
+        }
+        for include in definition.includes.values() {
+            errors.extend(Self::undeclared_record_fields(
+                &include.definition,
+                record_type,
+            ));
+        }
+        errors
     }
 
     /// Fetch one page of a lightweight-record gather (P11g / D-54, D-55).
@@ -2000,15 +2940,25 @@ impl GatherService {
     ) -> Result<(Vec<serde_json::Value>, bool)> {
         let offset = (page.saturating_sub(1) as u64) * u64::from(per_page);
         let main_sql = builder.build_window(offset, u64::from(per_page.max(1)));
-        let mut rows: Vec<serde_json::Value> = sqlx::query_scalar(AssertSqlSafe(format!(
-            "SELECT row_to_json(t) FROM ({main_sql}) t"
-        )))
-        .fetch_all(&mut **tx)
-        .await
-        .context("failed to execute record query window")?;
+        // Only declared columns leave: a gather listing no fields selects the
+        // whole row, which may hold columns the plugin never declared, so the
+        // page is projected onto the declared ones before it becomes JSON.
+        let sql = match &record_ctx.projection {
+            Some(projection) => {
+                format!("SELECT row_to_json(p) FROM ({projection} FROM ({main_sql}) t) p")
+            }
+            None => format!("SELECT row_to_json(t) FROM ({main_sql}) t"),
+        };
+        let mut rows: Vec<serde_json::Value> = sqlx::query_scalar(AssertSqlSafe(sql))
+            .fetch_all(&mut **tx)
+            .await
+            .context("failed to execute record query window")?;
 
         if let Some(items) = self.item_access.get() {
             Self::apply_record_field_filtering(items, viewer, &mut rows, record_ctx).await;
+        }
+        if record_ctx.name == CATEGORY_TERM_RECORD_TYPE {
+            Self::rename_record_structural_keys(&mut rows, record_ctx);
         }
 
         // Record-level visibility is the exact SQL predicate, so a short page
@@ -2040,11 +2990,7 @@ impl GatherService {
             .await;
 
         for row in rows.iter_mut() {
-            for (logical_name, target) in &record_ctx.field_targets {
-                if !decisions.get(logical_name).copied().unwrap_or(true) {
-                    remove_record_field(row, target);
-                }
-            }
+            remove_denied_record_fields(row, record_ctx, &decisions);
         }
     }
 
@@ -2131,6 +3077,7 @@ impl GatherService {
 
                 // Replace with HasAnyTag using expanded list
                 resolved_filters.push(QueryFilter {
+                    table_alias: None,
                     field: filter.field,
                     operator: FilterOperator::HasAnyTag,
                     value: FilterValue::List(
@@ -2201,18 +3148,40 @@ impl GatherService {
         // arbitrary interleave. Carried to the query builder so unsorted
         // semantic gathers return most-similar-first.
         let mut relevance_order: Option<Vec<Uuid>> = None;
+        let definition_network_wide = definition.network_wide;
         for filter in definition.filters {
             if filter.operator != FilterOperator::SemanticSimilarity {
                 resolved_filters.push(filter);
                 continue;
             }
 
-            match self.semantic_candidate_ids(&filter).await {
+            if let Some(ai) = &self.ai_providers
+                && ai
+                    .ai_allowed(crate::services::ai_switch::AiFeature::Search)
+                    .await
+                    .is_err()
+            {
+                let mut keyword = filter;
+                if keyword
+                    .value
+                    .as_string()
+                    .is_some_and(|text| text.chars().any(char::is_alphanumeric))
+                {
+                    keyword.operator = FilterOperator::FullTextSearch;
+                }
+                resolved_filters.push(keyword);
+                continue;
+            }
+            match self
+                .semantic_candidate_ids(&filter, definition_network_wide)
+                .await
+            {
                 Some(ids) if !ids.is_empty() => {
                     if relevance_order.is_none() {
                         relevance_order = Some(ids.clone());
                     }
                     resolved_filters.push(QueryFilter {
+                        table_alias: None,
                         field: "id".to_string(),
                         operator: FilterOperator::In,
                         value: FilterValue::List(ids.into_iter().map(FilterValue::Uuid).collect()),
@@ -2235,7 +3204,10 @@ impl GatherService {
     }
 
     /// What the usage log records a semantic filter's query embedding as.
-    const SEMANTIC_SEARCH_USAGE_SOURCE: &'static str = "kernel_semantic_search";
+    const SEMANTIC_SEARCH_USAGE_SOURCE: &'static str =
+        crate::services::ai_provider::KernelAiSource::SemanticFilter
+            .entry()
+            .0;
 
     /// Embed a semantic filter's query text and return the ranked candidate
     /// item ids from pgvector, or `None` on any degradation path.
@@ -2243,7 +3215,15 @@ impl GatherService {
     /// `Some(vec)` (possibly empty) means the search ran; `None` means the
     /// search could not run (no wiring, unavailable, no provider, empty text,
     /// or an error) and the caller must fall back to no-match.
-    async fn semantic_candidate_ids(&self, filter: &QueryFilter) -> Option<Vec<Uuid>> {
+    ///
+    /// The candidates are the request's blog's items in a `host` scope, and
+    /// every blog's for a `network_wide` gather on the network host (hosted
+    /// tenancy part 6), the rows the gather itself may show.
+    async fn semantic_candidate_ids(
+        &self,
+        filter: &QueryFilter,
+        network_wide: bool,
+    ) -> Option<Vec<Uuid>> {
         let (Some(ai), Some(store)) = (&self.ai_providers, &self.vector_store) else {
             return None;
         };
@@ -2275,11 +3255,15 @@ impl GatherService {
         // Over-fetch the candidate pool (Story 3.4 / D-26): access filtering runs
         // after this cap, so a restricted viewer needs a deeper pool than the
         // historical top-100 to avoid starvation. Bounded by `semantic_search_max`.
+        let tenant = crate::tenant_scope::current()
+            .filter(|scope| !(network_wide && scope.network_host))
+            .map(|scope| scope.tenant);
         match store
-            .similarity_search(
+            .similarity_search_for(
                 &embedding.vector,
                 &embedding.model,
                 self.access.semantic_search_max,
+                tenant,
             )
             .await
         {
@@ -2344,7 +3328,7 @@ impl GatherService {
         context: &QueryContext,
     ) -> (QueryDefinition, bool) {
         let mut missing_current_item = false;
-        for filter in definition.all_filters_mut() {
+        for filter in definition.filters_and_conditions_mut() {
             if let FilterValue::Contextual(ref ctx_val) = filter.value {
                 filter.value = match ctx_val {
                     ContextualValue::CurrentUser => {
@@ -2473,6 +3457,7 @@ impl GatherService {
                     .collect();
 
                 child_def.filters.push(QueryFilter {
+                    table_alias: None,
                     field: include_def.child_field.clone(),
                     operator: FilterOperator::In,
                     value: FilterValue::List(filter_values),
@@ -2612,14 +3597,27 @@ impl GatherService {
     pub async fn delete_query(&self, query_id: &str) -> Result<bool> {
         // Held from the write to the cache update; see `writes`.
         let _write = self.writes.lock().await;
-        let result = sqlx::query("DELETE FROM gather_query WHERE query_id = $1")
-            .bind(query_id)
-            .execute(&self.pool)
-            .await
-            .context("failed to delete query")?;
+        // Another blog's own gather is not this host's to delete (hosted
+        // tenancy part 5): the same rule as `register_query`'s update.
+        let result = sqlx::query(
+            "DELETE FROM gather_query WHERE query_id = $1 \
+             AND ($3 OR tenant_id IS NULL OR tenant_id = $2)",
+        )
+        .bind(query_id)
+        .bind(crate::tenant_scope::job_tenant())
+        .bind(crate::tenant_scope::current().is_none())
+        .execute(&self.pool)
+        .await
+        .context("failed to delete query")?;
+        if result.rows_affected() == 0 && !self.owner_admits(query_id) {
+            return Ok(false);
+        }
 
         self.queries.invalidate(query_id);
+        self.owners.write().remove(query_id);
+        self.changed();
         bump(CacheKind::Gather);
+        crate::edge_cache::purge([crate::edge_cache::tags::SITE]);
 
         Ok(result.rows_affected() > 0)
     }
@@ -2629,9 +3627,24 @@ impl GatherService {
     /// These provide standard queries that can replace hardcoded SQL
     /// throughout the admin interface and front-end.
     pub async fn register_default_views(&self) -> Result<()> {
+        for query in Self::default_views() {
+            let query_id = query.query_id.clone();
+            // Only register if not already in the database (don't overwrite customizations)
+            if self.get_query(&query_id).is_none() {
+                self.register_query(query)
+                    .await
+                    .context(format!("failed to register default view '{query_id}'"))?;
+            }
+        }
+
+        Ok(())
+    }
+
+    /// The stock views [`Self::register_default_views`] registers.
+    pub fn default_views() -> Vec<GatherQuery> {
         use super::types::{DisplayFormat, PagerConfig, PagerStyle, QuerySort, SortDirection};
 
-        let defaults = vec![
+        vec![
             // ── 23.7: Core Content Gather Views ──
             GatherQuery {
                 query_id: "core.published_items".to_string(),
@@ -2640,6 +3653,7 @@ impl GatherService {
                 definition: QueryDefinition {
                     base_table: "item".to_string(),
                     filters: vec![QueryFilter {
+                        table_alias: None,
                         field: "status".to_string(),
                         operator: FilterOperator::Equals,
                         value: FilterValue::Integer(1),
@@ -2648,6 +3662,7 @@ impl GatherService {
                         widget: Default::default(),
                     }],
                     sorts: vec![QuerySort {
+                        table_alias: None,
                         field: "created".to_string(),
                         direction: SortDirection::Desc,
                         nulls: None,
@@ -2677,6 +3692,7 @@ impl GatherService {
                     base_table: "item".to_string(),
                     filters: vec![
                         QueryFilter {
+                            table_alias: None,
                             field: "status".to_string(),
                             operator: FilterOperator::Equals,
                             value: FilterValue::Integer(1),
@@ -2685,6 +3701,7 @@ impl GatherService {
                             widget: Default::default(),
                         },
                         QueryFilter {
+                            table_alias: None,
                             field: "type".to_string(),
                             operator: FilterOperator::Equals,
                             value: FilterValue::String(String::new()),
@@ -2694,6 +3711,7 @@ impl GatherService {
                         },
                     ],
                     sorts: vec![QuerySort {
+                        table_alias: None,
                         field: "created".to_string(),
                         direction: SortDirection::Desc,
                         nulls: None,
@@ -2723,6 +3741,7 @@ impl GatherService {
                     base_table: "item".to_string(),
                     filters: vec![
                         QueryFilter {
+                            table_alias: None,
                             field: "status".to_string(),
                             operator: FilterOperator::Equals,
                             value: FilterValue::Integer(1),
@@ -2731,6 +3750,7 @@ impl GatherService {
                             widget: Default::default(),
                         },
                         QueryFilter {
+                            table_alias: None,
                             field: "author_id".to_string(),
                             operator: FilterOperator::Equals,
                             value: FilterValue::Contextual(ContextualValue::CurrentUser),
@@ -2740,6 +3760,7 @@ impl GatherService {
                         },
                     ],
                     sorts: vec![QuerySort {
+                        table_alias: None,
                         field: "created".to_string(),
                         direction: SortDirection::Desc,
                         nulls: None,
@@ -2762,6 +3783,7 @@ impl GatherService {
                 definition: QueryDefinition {
                     base_table: "item".to_string(),
                     sorts: vec![QuerySort {
+                        table_alias: None,
                         field: "changed".to_string(),
                         direction: SortDirection::Desc,
                         nulls: None,
@@ -2792,6 +3814,7 @@ impl GatherService {
                     base_table: "comment".to_string(),
                     stage_aware: false,
                     sorts: vec![QuerySort {
+                        table_alias: None,
                         field: "created".to_string(),
                         direction: SortDirection::Desc,
                         nulls: None,
@@ -2815,6 +3838,7 @@ impl GatherService {
                     base_table: "url_alias".to_string(),
                     stage_aware: false,
                     filters: vec![QueryFilter {
+                        table_alias: None,
                         field: "alias".to_string(),
                         operator: FilterOperator::Contains,
                         value: FilterValue::String(String::new()),
@@ -2823,6 +3847,7 @@ impl GatherService {
                         widget: Default::default(),
                     }],
                     sorts: vec![QuerySort {
+                        table_alias: None,
                         field: "alias".to_string(),
                         direction: SortDirection::Asc,
                         nulls: None,
@@ -2846,6 +3871,7 @@ impl GatherService {
                     base_table: "role".to_string(),
                     stage_aware: false,
                     sorts: vec![QuerySort {
+                        table_alias: None,
                         field: "weight".to_string(),
                         direction: SortDirection::Asc,
                         nulls: None,
@@ -2869,6 +3895,7 @@ impl GatherService {
                     base_table: "content_type".to_string(),
                     stage_aware: false,
                     sorts: vec![QuerySort {
+                        table_alias: None,
                         field: "label".to_string(),
                         direction: SortDirection::Asc,
                         nulls: None,
@@ -2884,19 +3911,26 @@ impl GatherService {
                 plugin: "core".to_string(),
                 ..Default::default()
             },
-        ];
+        ]
+    }
 
-        for query in defaults {
-            let query_id = query.query_id.clone();
-            // Only register if not already in the database (don't overwrite customizations)
-            if self.get_query(&query_id).is_none() {
-                self.register_query(query)
-                    .await
-                    .context(format!("failed to register default view '{query_id}'"))?;
-            }
-        }
-
-        Ok(())
+    /// Validate the feed of gather `query_id`, displayed as `display`, against
+    /// every other gather in `others` (which may include the gather's own
+    /// stored copy; it is ignored): one message per feed path whose RSS path,
+    /// or derived Atom path, another gather's feed already declares or
+    /// derives, naming that gather and the path.
+    ///
+    /// The one check the admin form and `trovato config import` both run before
+    /// a gather is written, so a second feed on a taken path is refused when it
+    /// is saved rather than skipped at the next start
+    /// ([`crate::routes::feed::plan_feeds`]). Paths of one gather that derive
+    /// the same Atom path share it and are accepted.
+    pub fn validate_feed_paths(
+        query_id: &str,
+        display: &QueryDisplay,
+        others: &[GatherQuery],
+    ) -> Vec<String> {
+        crate::routes::feed::feed_path_conflicts(query_id, display, others)
     }
 
     /// Validate a query definition for safety and correctness.
@@ -2915,15 +3949,7 @@ impl GatherService {
     ) -> Vec<String> {
         let mut errors = Vec::new();
 
-        // Max join depth
-        const MAX_JOIN_DEPTH: usize = 3;
-        if definition.relationships.len() > MAX_JOIN_DEPTH {
-            errors.push(format!(
-                "Too many relationships: {} (maximum {})",
-                definition.relationships.len(),
-                MAX_JOIN_DEPTH
-            ));
-        }
+        // Relationship counts, per mode (`Self::validate_relationships`).
 
         // Base table must be non-empty
         if definition.base_table.is_empty() {
@@ -2949,41 +3975,7 @@ impl GatherService {
             ));
         }
 
-        // Validate relationship table names, aliases, and field names
-        for rel in &definition.relationships {
-            if !is_safe_table_name(&rel.target_table) {
-                errors.push(format!(
-                    "Relationship target table '{}' contains invalid characters",
-                    rel.target_table
-                ));
-            } else if is_denied_gather_table(&rel.target_table)
-                || !(GATHER_JOIN_TABLES.contains(&rel.target_table.as_str())
-                    || own_tables.contains(&rel.target_table))
-            {
-                errors.push(format!(
-                    "Relationship target table '{}' may not be joined by a gather",
-                    rel.target_table
-                ));
-            }
-            if !is_safe_table_name(&rel.name) {
-                errors.push(format!(
-                    "Relationship alias '{}' contains invalid characters",
-                    rel.name
-                ));
-            }
-            if !is_valid_field_name(&rel.local_field) {
-                errors.push(format!(
-                    "Relationship local field '{}' contains invalid characters",
-                    rel.local_field
-                ));
-            }
-            if !is_valid_field_name(&rel.foreign_field) {
-                errors.push(format!(
-                    "Relationship foreign field '{}' contains invalid characters",
-                    rel.foreign_field
-                ));
-            }
-        }
+        errors.extend(Self::validate_relationships(definition, own_tables));
 
         // Validate select field names and table aliases
         for field in &definition.fields {
@@ -3045,6 +4037,26 @@ impl GatherService {
             }
         }
 
+        // A category-term gather (B185) reads `category_tag`, which holds
+        // every vocabulary's terms in one shared table. Refuse to save one with
+        // no bound `category` filter at all; `check_term_category_filter`
+        // enforces the full rule (including an exposed filter left
+        // unanswered) on every execution, since save-time validation alone
+        // cannot see that a reader left a form field blank.
+        if definition.record_type.as_deref() == Some(CATEGORY_TERM_RECORD_TYPE)
+            && !definition
+                .filters
+                .iter()
+                .any(|f| Self::bound_category(f, "category").is_some())
+        {
+            errors.push(
+                "a category-term gather ('record_type': \"category_term\") must declare a \
+                 bound 'category' filter (operator equals), or it would list every \
+                 vocabulary's terms together"
+                    .to_string(),
+            );
+        }
+
         errors.extend(Self::validate_aggregation(definition));
 
         // Validate sort field names
@@ -3073,6 +4085,316 @@ impl GatherService {
             }
         }
 
+        errors
+    }
+
+    /// The rules for relationships, and for every filter, sort and select
+    /// field that reads one: tables, aliases, modes, columns and limits.
+    /// Each message names the offending relationship.
+    fn validate_relationships(definition: &QueryDefinition, own_tables: &[String]) -> Vec<String> {
+        use super::types::RelationshipMode;
+        // Joins are capped as before; semi joins are cheap and capped apart.
+        const MAX_JOIN_DEPTH: usize = 3;
+        const MAX_EXISTS_RELATIONSHIPS: usize = 8;
+        const MAX_EXISTS_NESTING: usize = 3;
+
+        let mut errors = Vec::new();
+        let rels = &definition.relationships;
+        let joins = rels
+            .iter()
+            .filter(|r| r.mode == RelationshipMode::Join)
+            .count();
+        let exists = rels.len() - joins;
+        if joins > MAX_JOIN_DEPTH {
+            errors.push(format!(
+                "Too many relationships: {joins} (maximum {MAX_JOIN_DEPTH})"
+            ));
+        }
+        if exists > MAX_EXISTS_RELATIONSHIPS {
+            errors.push(format!(
+                "Too many exists relationships: {exists} (maximum {MAX_EXISTS_RELATIONSHIPS})"
+            ));
+        }
+        // An oversized definition is refused as it is; checking each of its
+        // relationships further would only repeat work on a rejected input.
+        if !errors.is_empty() {
+            return errors;
+        }
+
+        let find = |name: &str| rels.iter().position(|r| r.name == name);
+        let simple_operator = |op: &FilterOperator| op.is_column_comparison();
+
+        for (index, rel) in rels.iter().enumerate() {
+            let who = format!("Relationship '{}'", rel.name);
+            if !is_safe_table_name(&rel.target_table) {
+                errors.push(format!(
+                    "Relationship target table '{}' contains invalid characters",
+                    rel.target_table
+                ));
+            } else if is_denied_gather_table(&rel.target_table)
+                || !(super::joinable::is_joinable_table(&rel.target_table)
+                    || own_tables.contains(&rel.target_table))
+            {
+                errors.push(format!(
+                    "Relationship target table '{}' may not be joined by a gather",
+                    rel.target_table
+                ));
+            }
+            if !is_safe_table_name(&rel.name) {
+                errors.push(format!(
+                    "Relationship alias '{}' contains invalid characters",
+                    rel.name
+                ));
+            } else if rel.name == definition.base_table || find(&rel.name) != Some(index) {
+                errors.push(format!("{who}: the alias is already used"));
+            }
+            if !is_valid_field_name(&rel.local_field) {
+                errors.push(format!(
+                    "Relationship local field '{}' contains invalid characters",
+                    rel.local_field
+                ));
+            }
+            if !is_valid_field_name(&rel.foreign_field) {
+                errors.push(format!(
+                    "Relationship foreign field '{}' contains invalid characters",
+                    rel.foreign_field
+                ));
+            }
+
+            // Where local_field lives.
+            if let Some(local) = rel.local_table.as_deref()
+                && local != definition.base_table
+            {
+                match find(local) {
+                    None => errors.push(format!(
+                        "{who}: local_table '{local}' is not the base table or a relationship"
+                    )),
+                    Some(i) if i == index => {
+                        errors.push(format!("{who}: local_table cannot be itself"));
+                    }
+                    Some(i) => {
+                        let local_exists = rels[i].mode == RelationshipMode::Exists;
+                        if rel.mode == RelationshipMode::Join && (local_exists || i > index) {
+                            errors.push(format!(
+                                "{who}: a join can only start from the base table or an \
+                                 earlier join, not '{local}'"
+                            ));
+                        }
+                    }
+                }
+            }
+
+            // Nesting depth (and cycles) of an exists chain.
+            if rel.mode == RelationshipMode::Exists {
+                let mut depth = 1;
+                let mut at = rel;
+                while let Some(local) = at.local_table.as_deref() {
+                    match find(local) {
+                        Some(i) if rels[i].mode == RelationshipMode::Exists => {
+                            depth += 1;
+                            at = &rels[i];
+                            if depth > MAX_EXISTS_NESTING + 1 {
+                                break;
+                            }
+                        }
+                        _ => break,
+                    }
+                }
+                if depth > MAX_EXISTS_NESTING {
+                    errors.push(format!(
+                        "{who}: exists relationships nest too deep (maximum {MAX_EXISTS_NESTING})"
+                    ));
+                }
+            }
+
+            let registered = super::joinable::joinable_table(&rel.target_table);
+            if let Some(table) = &registered {
+                // A right join keeps every right hand row, so a row scope in ON
+                // would not hide another viewer's rows.
+                if rel.join_type == crate::gather::types::JoinType::Right
+                    && rel.mode == RelationshipMode::Join
+                    && table.row_scope.is_some()
+                {
+                    errors.push(format!(
+                        "{who}: a right join to the scoped table '{}' could expose rows \
+                         outside its scope; use an inner or left join",
+                        rel.target_table
+                    ));
+                }
+                if !table.allows_column(&rel.foreign_field) {
+                    errors.push(format!(
+                        "{who}: column '{}' of '{}' may not be read by a gather",
+                        rel.foreign_field, rel.target_table
+                    ));
+                }
+                // A join to a table with unique keys must bind one fully, so
+                // it cannot multiply rows.
+                if rel.mode == RelationshipMode::Join && !table.unique_keys.is_empty() {
+                    let bound = |column: &String| {
+                        *column == rel.foreign_field
+                            || rel.conditions.iter().any(|c| {
+                                c.field == *column
+                                    && c.table_alias.is_none()
+                                    && c.operator == FilterOperator::Equals
+                                    && !matches!(
+                                        c.value,
+                                        FilterValue::Null(()) | FilterValue::List(_)
+                                    )
+                            })
+                    };
+                    if !table.unique_keys.iter().any(|key| key.iter().all(bound)) {
+                        errors.push(format!(
+                            "{who}: a join to '{}' must bind one of its unique keys {:?} \
+                             (foreign_field plus equality conditions), or it can multiply rows",
+                            rel.target_table, table.unique_keys
+                        ));
+                    }
+                }
+            }
+            if let Some(local) = rel.local_table.as_deref()
+                && let Some(i) = find(local)
+                && let Some(table) = super::joinable::joinable_table(&rels[i].target_table)
+                && !table.allows_column(&rel.local_field)
+            {
+                errors.push(format!(
+                    "{who}: column '{}' of '{}' may not be read by a gather",
+                    rel.local_field, rels[i].target_table
+                ));
+            }
+
+            for cond in &rel.conditions {
+                if !is_valid_field_name(&cond.field) {
+                    errors.push(format!(
+                        "{who}: condition field '{}' contains invalid characters",
+                        cond.field
+                    ));
+                    continue;
+                }
+                if is_secret_column(&cond.field) {
+                    errors.push(format!(
+                        "{who}: condition field '{}' may not be read by a gather",
+                        cond.field
+                    ));
+                }
+                if !simple_operator(&cond.operator) {
+                    errors.push(format!(
+                        "{who}: condition on '{}' uses an operator conditions do not support",
+                        cond.field
+                    ));
+                }
+                if cond.exposed {
+                    errors.push(format!(
+                        "{who}: condition on '{}' cannot be exposed",
+                        cond.field
+                    ));
+                }
+                if cond.table_alias.is_some() {
+                    errors.push(format!(
+                        "{who}: a condition reads the relationship's own table, so it \
+                         cannot set table_alias"
+                    ));
+                }
+                if let Some(table) = &registered
+                    && !table.allows_column(&cond.field)
+                {
+                    errors.push(format!(
+                        "{who}: column '{}' of '{}' may not be read by a gather",
+                        cond.field, rel.target_table
+                    ));
+                }
+            }
+        }
+
+        // The alias a filter, sort or select field reads, checked.
+        let alias_ok = |alias: &str, column: &str, what: &str, errors: &mut Vec<String>| {
+            let Some(i) = find(alias) else {
+                errors.push(format!("{what} names unknown relationship '{alias}'"));
+                return;
+            };
+            if rels[i].mode != RelationshipMode::Join {
+                errors.push(format!(
+                    "Relationship '{alias}': an exists relationship is only a predicate, \
+                     so {what} cannot read it"
+                ));
+            }
+            if let Some(table) = super::joinable::joinable_table(&rels[i].target_table)
+                && !table.allows_column(column)
+            {
+                errors.push(format!(
+                    "Relationship '{alias}': column '{column}' of '{}' may not be read by a gather",
+                    rels[i].target_table
+                ));
+            }
+        };
+        for filter in definition.all_filters() {
+            match filter.operator {
+                FilterOperator::Exists | FilterOperator::NotExists => {
+                    match find(&filter.field) {
+                        Some(i) if rels[i].mode == RelationshipMode::Exists => {
+                            if rels[i].local_table.as_deref().is_some_and(|l| {
+                                find(l).is_some_and(|j| rels[j].mode == RelationshipMode::Exists)
+                            }) {
+                                errors.push(format!(
+                                    "Relationship '{}': a nested exists relationship applies \
+                                     inside its parent and cannot be filtered on its own",
+                                    filter.field
+                                ));
+                            }
+                        }
+                        _ => errors.push(format!(
+                            "Filter '{}' with operator exists must name a relationship in \
+                             exists mode",
+                            filter.field
+                        )),
+                    }
+                    if filter.table_alias.is_some() {
+                        errors.push(format!(
+                            "Filter '{}' with operator exists cannot set table_alias",
+                            filter.field
+                        ));
+                    }
+                }
+                _ => {
+                    if let Some(alias) = filter.table_alias.as_deref() {
+                        alias_ok(
+                            alias,
+                            &filter.field,
+                            &format!("a filter on '{}'", filter.field),
+                            &mut errors,
+                        );
+                        if !simple_operator(&filter.operator) {
+                            errors.push(format!(
+                                "Filter '{}' on relationship '{alias}' uses an operator a \
+                                 related table does not support",
+                                filter.field
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        for sort in &definition.sorts {
+            if let Some(alias) = sort.table_alias.as_deref() {
+                alias_ok(
+                    alias,
+                    &sort.field,
+                    &format!("a sort on '{}'", sort.field),
+                    &mut errors,
+                );
+            }
+        }
+        for field in &definition.fields {
+            if let Some(alias) = field.table_alias.as_deref()
+                && find(alias).is_some()
+            {
+                alias_ok(
+                    alias,
+                    &field.field_name,
+                    &format!("select field '{}'", field.field_name),
+                    &mut errors,
+                );
+            }
+        }
         errors
     }
 
@@ -3184,7 +4506,37 @@ impl GatherService {
     /// a non-item base table produced no rows only by accident: the item access
     /// pass drops a row without a `type` column, which says nothing about a
     /// table that happens to have one.
-    fn check_base_table(&self, definition: &QueryDefinition) -> Result<()> {
+    ///
+    /// A [`GatherEntityTable`](super::types::GatherEntityTable) is the third
+    /// kind (B331), returned when it is the base: read only by a `viewer`
+    /// holding its permission, and never joined to `item` or
+    /// `item_translation`, since its rows skip the item access pass that would
+    /// filter what such a join reads.
+    fn check_base_table(
+        &self,
+        definition: &QueryDefinition,
+        viewer: &UserContext,
+    ) -> Result<Option<&'static super::types::GatherEntityTable>> {
+        if let Some(entity) = super::types::gather_entity_table(definition) {
+            if let Some(rel) = definition
+                .relationships
+                .iter()
+                .find(|rel| matches!(rel.target_table.as_str(), "item" | "item_translation"))
+            {
+                anyhow::bail!(
+                    "Query validation failed: a gather over '{}' may not join '{}'",
+                    entity.table,
+                    rel.target_table
+                );
+            }
+            if !viewer.can(entity.permission) {
+                return Err(anyhow::Error::new(access::denied(
+                    viewer,
+                    entity.permission,
+                )));
+            }
+            return Ok(Some(entity));
+        }
         match definition.record_type.as_deref() {
             Some(record_name) => {
                 let table = self
@@ -3197,16 +4549,16 @@ impl GatherService {
                         "Query validation failed: record type '{record_name}' is stored in \
                          '{table}', which may not be read by a gather"
                     ),
-                    Some(_) => Ok(()),
+                    Some(_) => Ok(None),
                     None => anyhow::bail!(
                         "gather references unknown lightweight-record type '{record_name}'"
                     ),
                 }
             }
-            None if definition.base_table == "item" => Ok(()),
+            None if definition.base_table == "item" => Ok(None),
             None => anyhow::bail!(
                 "Query validation failed: base table '{}' is not a content table; a gather \
-                 reads 'item' or a registered record type",
+                 reads 'item', a registered record type, or an admin entity table",
                 definition.base_table
             ),
         }
@@ -3216,10 +4568,12 @@ impl GatherService {
 /// Tables no gather definition may read, from any source, as a base or a join.
 ///
 /// Accounts, credentials, tokens, permissions, secrets and logs that record
-/// them. It always wins over [`GATHER_JOIN_TABLES`] and over a registered
+/// them. It always wins over the joinable table registry and over a registered
 /// record type's table. Any table whose name begins with `_sqlx` or `pg_` is
 /// refused as well (see [`is_denied_gather_table`]).
 pub(crate) const GATHER_DENIED_TABLES: &[&str] = &[
+    "account_audit_key",
+    "pending_file_erasure",
     "users",
     "user_roles",
     "roles",
@@ -3232,12 +4586,14 @@ pub(crate) const GATHER_DENIED_TABLES: &[&str] = &[
     "recovery_email_challenges",
     "webauthn_credentials",
     "user_tenant",
+    "user_tenant_role",
     "security_audit_log",
     "site_config",
     "form_state_cache",
     "config_revision",
     "ai_conversation",
     "ai_proposal",
+    "tool_proposal",
     "ai_usage_log",
     "oauth_client",
     // The webhook signing secret is stored in plain text, and a gather with
@@ -3247,17 +4603,8 @@ pub(crate) const GATHER_DENIED_TABLES: &[&str] = &[
     "webhook_delivery",
     // Job payloads, which carry whatever a plugin queued.
     "plugin_queue",
-];
-
-/// The only tables a gather relationship may join.
-pub(crate) const GATHER_JOIN_TABLES: &[&str] = &[
-    "item",
-    "item_translation",
-    "category",
-    "category_tag",
-    "category_tag_hierarchy",
-    "url_alias",
-    "file_managed",
+    // Queued imports (B458): their errors quote the import file's content.
+    "import_job",
 ];
 
 /// Whether a gather route pattern (`/topics/{slug}`) matches `path`.
@@ -3324,6 +4671,197 @@ fn is_valid_field_name(name: &str) -> bool {
     }
     name.chars()
         .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.')
+}
+
+/// Whether `field` of `definition` reads a joined table: its `table_alias`
+/// names one of the definition's relationships. Any other alias, the record's
+/// own table name included, reads the base table.
+fn reads_a_join(definition: &QueryDefinition, field: &super::types::QueryField) -> bool {
+    field
+        .table_alias
+        .as_deref()
+        .is_some_and(|alias| definition.relationships.iter().any(|r| r.name == alias))
+}
+
+/// Remove from a record gather's `fields` every field of the base table that
+/// `def` does not declare, returning their names. A field whose alias names no
+/// relationship reads the base table, so it loses the alias and is held to the
+/// declaration like any other. Includes are not touched: each is resolved
+/// against its own record type when it runs.
+fn drop_undeclared_record_fields(
+    definition: &mut QueryDefinition,
+    def: &crate::content::RecordTypeDef,
+) -> Vec<String> {
+    let relationships: HashSet<String> = definition
+        .relationships
+        .iter()
+        .map(|r| r.name.clone())
+        .collect();
+    let listed = !definition.fields.is_empty();
+    let mut dropped = Vec::new();
+    definition.fields.retain_mut(|field| {
+        if field
+            .table_alias
+            .as_ref()
+            .is_some_and(|alias| relationships.contains(alias))
+        {
+            return true;
+        }
+        field.table_alias = None;
+        let keep = def.declares(&field.field_name);
+        if !keep {
+            dropped.push(field.field_name.clone());
+        }
+        keep
+    });
+    // An empty list means every declared field, so a gather that listed only
+    // undeclared ones would widen to all of them. It keeps the record's id,
+    // the least a row of it can carry.
+    if listed && definition.fields.is_empty() {
+        definition.fields.push(super::types::QueryField {
+            field_name: "id".to_string(),
+            table_alias: None,
+            label: None,
+        });
+    }
+    dropped
+}
+
+/// The name PostgreSQL gives a result column aliased `name`: identifiers
+/// longer than 63 bytes are cut to 63, at a character boundary. A row from
+/// `row_to_json` carries this key, so a listed field is looked for under it.
+fn result_column_name(name: &str) -> &str {
+    const MAX_IDENTIFIER_BYTES: usize = 63;
+    if name.len() <= MAX_IDENTIFIER_BYTES {
+        return name;
+    }
+    let mut end = MAX_IDENTIFIER_BYTES;
+    while !name.is_char_boundary(end) {
+        end -= 1;
+    }
+    &name[..end]
+}
+
+/// The SELECT list (over a page aliased `t`) that keeps only what `def`
+/// declares: its structural columns, its field map's column targets, and, for
+/// each JSONB column the map reaches into, an object holding only the mapped
+/// paths. A path the row lacks comes back as JSON `null`.
+fn record_projection(def: &crate::content::RecordTypeDef) -> String {
+    use sea_query::{Alias, Expr, Func, PostgresQueryBuilder, Query, SimpleExpr};
+    use std::collections::BTreeMap;
+
+    /// The declared paths under one JSONB column: a key the map names whole,
+    /// or one it reaches into.
+    enum Node {
+        Whole,
+        Inner(BTreeMap<String, Node>),
+    }
+
+    fn insert(tree: &mut BTreeMap<String, Node>, path: &[&str]) {
+        let Some((first, rest)) = path.split_first() else {
+            return;
+        };
+        if rest.is_empty() {
+            tree.insert((*first).to_string(), Node::Whole);
+            return;
+        }
+        let node = tree
+            .entry((*first).to_string())
+            .or_insert_with(|| Node::Inner(BTreeMap::new()));
+        if let Node::Inner(inner) = node {
+            insert(inner, rest);
+        }
+    }
+
+    /// `jsonb_build_object` over `tree`, reading each path from `source`. A
+    /// call takes at most 100 arguments, so a wider level is built in parts
+    /// joined with `||`.
+    fn object(source: &SimpleExpr, tree: &BTreeMap<String, Node>) -> SimpleExpr {
+        use sea_query::extension::postgres::PgExpr;
+        let pairs: Vec<(String, SimpleExpr)> = tree
+            .iter()
+            .map(|(key, node)| {
+                let at = source.clone().get_json_field(key.as_str());
+                let value = match node {
+                    Node::Whole => at,
+                    Node::Inner(inner) => object(&at, inner),
+                };
+                (key.clone(), value)
+            })
+            .collect();
+        let mut parts = pairs.chunks(50).map(|chunk| {
+            let mut args: Vec<SimpleExpr> = Vec::with_capacity(chunk.len() * 2);
+            for (key, value) in chunk {
+                args.push(Expr::val(key.as_str()).into());
+                args.push(value.clone());
+            }
+            SimpleExpr::from(Func::cust(Alias::new("jsonb_build_object")).args(args))
+        });
+        let first = parts
+            .next()
+            .unwrap_or_else(|| Func::cust(Alias::new("jsonb_build_object")).into());
+        parts.fold(first, |acc, part| acc.concatenate(part))
+    }
+
+    let mut columns: Vec<&str> = Vec::new();
+    let mut documents: BTreeMap<&str, BTreeMap<String, Node>> = BTreeMap::new();
+    let mut targets: Vec<&str> = def.field_map.values().map(String::as_str).collect();
+    targets.sort_unstable();
+    for column in def.structural_columns().into_iter().chain(
+        targets
+            .iter()
+            .copied()
+            .filter(|target| !target.contains('.')),
+    ) {
+        if !columns.contains(&column) {
+            columns.push(column);
+        }
+    }
+    for target in targets {
+        let mut segments = target.split('.');
+        let Some(root) = segments.next() else {
+            continue;
+        };
+        let path: Vec<&str> = segments.collect();
+        if path.is_empty() || columns.contains(&root) {
+            // A plain column, or a document the map also exposes whole.
+            continue;
+        }
+        insert(documents.entry(root).or_default(), &path);
+    }
+
+    let page = Alias::new("t");
+    let mut query = Query::select();
+    for column in columns {
+        query.column((page.clone(), Alias::new(column)));
+    }
+    for (root, tree) in &documents {
+        let source = Expr::col((page.clone(), Alias::new(*root))).into();
+        query.expr_as(object(&source, tree), Alias::new(*root));
+    }
+    query.to_string(PostgresQueryBuilder)
+}
+
+/// Remove from `row` every field of the record field access denied: its
+/// physical target, and the key a listed field of it was returned under.
+fn remove_denied_record_fields(
+    row: &mut serde_json::Value,
+    record_ctx: &RecordContext,
+    decisions: &HashMap<String, bool>,
+) {
+    let denied = |logical: &str| !decisions.get(logical).copied().unwrap_or(true);
+    for (logical_name, target) in &record_ctx.field_targets {
+        if denied(logical_name) {
+            remove_record_field(row, target);
+        }
+    }
+    for (logical_name, key) in &record_ctx.listed_keys {
+        if denied(logical_name)
+            && let Some(object) = row.as_object_mut()
+        {
+            object.remove(key);
+        }
+    }
 }
 
 /// Remove a lightweight-record field's physical target from a `row_to_json`
@@ -3427,11 +4965,9 @@ pub fn extract_field_value(item: &serde_json::Value, field_path: &str) -> Option
         // Parse fields if it's a JSON string (some drivers return JSONB as text)
         let fields_obj = if fields.is_object() {
             std::borrow::Cow::Borrowed(fields)
-        } else if let Some(s) = fields.as_str() {
-            let parsed: serde_json::Value = serde_json::from_str(s).ok()?;
-            std::borrow::Cow::Owned(parsed)
         } else {
-            return None;
+            let parsed: serde_json::Value = serde_json::from_str(fields.as_str()?).ok()?;
+            std::borrow::Cow::Owned(parsed)
         };
 
         // Traverse nested path (e.g., "nested.deep" → fields["nested"]["deep"])
@@ -3481,15 +5017,33 @@ fn row_author_id(row: &serde_json::Value) -> Option<Uuid> {
     row.get("author_id")?.as_str()?.parse().ok()
 }
 
+/// Each File field of a row that names files, with the file ids it names.
+type NamedFiles = Vec<(String, Vec<Uuid>)>;
+
 /// Remove the copy column (`item.filter_values`, B207) from rows selected
 /// as `item.*`: it repeats some of `fields` for the indexes, and is not part
-/// of an item.
+/// of an item. Also removes the access fields column (B411), which only the
+/// access pass reads.
 fn strip_copy_column(rows: &mut [serde_json::Value]) {
     for row in rows {
         if let Some(obj) = row.as_object_mut() {
             obj.remove(field_sql::COPY_COLUMN);
+            obj.remove(access::ACCESS_FIELDS_COLUMN);
         }
     }
+}
+
+/// Whether `query` is served on the current request's host: everywhere,
+/// except a network wide gather on a blog's own host in `host` mode (see
+/// [`QueryDefinition::network_wide`]).
+///
+/// A gather over a network only table (see
+/// [`crate::tenant_scope::NETWORK_ONLY_TABLES`]) is never served on a blog
+/// host either, flag or not.
+fn served_here(query: &GatherQuery) -> bool {
+    !((query.definition.network_wide
+        || crate::tenant_scope::is_network_only_table(&query.definition.base_table))
+        && crate::tenant_scope::on_blog_host())
 }
 
 #[cfg(test)]
@@ -3501,6 +5055,74 @@ mod tests {
 
     use super::*;
     use crate::gather::types::{PagerConfig, PagerStyle, QuerySort, SortDirection};
+
+    #[test]
+    fn a_term_slug_withheld_by_field_access_is_never_read_back_for_its_url() {
+        let stored = ("recipes".to_string(), Some("secret-slug".to_string()));
+        // A whole-row read whose `slug` field access removed.
+        let redacted = serde_json::json!({"id": "x", "category_id": "recipes"});
+        assert_eq!(term_row_text(&redacted, "slug", &[], Some(&stored)), None);
+        // An explicit list that asked for `slug`, removed the same way.
+        let asked = vec!["id".to_string(), "slug".to_string()];
+        assert_eq!(
+            term_row_text(&redacted, "slug", &asked, Some(&stored)),
+            None
+        );
+        // A list that never asked for it: read back to build the link.
+        let title_only = vec!["id".to_string(), "label".to_string()];
+        assert_eq!(
+            term_row_text(&redacted, "slug", &title_only, Some(&stored)).as_deref(),
+            Some("secret-slug")
+        );
+        assert_eq!(
+            term_row_text(&redacted, "category_id", &[], Some(&stored)).as_deref(),
+            Some("recipes")
+        );
+    }
+
+    #[test]
+    fn a_bound_category_is_one_scalar_on_the_base_table() {
+        let filter = |value: FilterValue, alias: Option<&str>| QueryFilter {
+            field: "category".to_string(),
+            operator: FilterOperator::Equals,
+            value,
+            exposed: false,
+            exposed_label: None,
+            widget: Default::default(),
+            table_alias: alias.map(str::to_string),
+        };
+        assert_eq!(
+            GatherService::bound_category(
+                &filter(FilterValue::String("tags".into()), None),
+                "category"
+            )
+            .as_deref(),
+            Some("tags")
+        );
+        // A joined table's category does not bind the listed terms.
+        assert_eq!(
+            GatherService::bound_category(
+                &filter(FilterValue::String("tags".into()), Some("peer")),
+                "category"
+            ),
+            None
+        );
+        // A list is not one category, at save time or at run time.
+        let list = QueryDefinition {
+            record_type: Some(CATEGORY_TERM_RECORD_TYPE.to_string()),
+            filters: vec![filter(
+                FilterValue::List(vec![FilterValue::String("tags".into())]),
+                None,
+            )],
+            ..Default::default()
+        };
+        assert!(
+            GatherService::validate_definition(&list)
+                .iter()
+                .any(|e| e.contains("category-term")),
+            "a list value is refused on save"
+        );
+    }
 
     #[test]
     fn route_pattern_matches_literal_and_named_segments() {
@@ -3547,6 +5169,128 @@ mod tests {
         let mut scalar = serde_json::json!("not-an-object");
         remove_record_field(&mut scalar, "location");
         assert_eq!(scalar, serde_json::json!("not-an-object"));
+    }
+
+    fn record_def(fields: &[(&str, &str)]) -> crate::content::RecordTypeDef {
+        crate::content::RecordTypeDef {
+            name: "device".to_string(),
+            plugin: "netgrasp".to_string(),
+            table: "device_view".to_string(),
+            id_column: "id".to_string(),
+            title_column: "hostname".to_string(),
+            created_column: "first_seen".to_string(),
+            changed_column: "last_seen".to_string(),
+            author_column: None,
+            published_column: Some("visible".to_string()),
+            field_map: fields
+                .iter()
+                .map(|(l, t)| ((*l).to_string(), (*t).to_string()))
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn record_projection_selects_only_declared_columns_and_paths() {
+        let def = record_def(&[
+            ("mac", "mac_address"),
+            ("vendor", "fields.vendor"),
+            ("port", "fields.net.port"),
+        ]);
+        let sql = record_projection(&def);
+        assert_eq!(
+            sql,
+            "SELECT \"t\".\"id\", \"t\".\"hostname\", \"t\".\"first_seen\", \
+             \"t\".\"last_seen\", \"t\".\"visible\", \"t\".\"mac_address\", \
+             jsonb_build_object('net', jsonb_build_object('port', (\"t\".\"fields\" -> 'net') -> 'port'), \
+             'vendor', \"t\".\"fields\" -> 'vendor') AS \"fields\""
+        );
+    }
+
+    #[test]
+    fn record_projection_exposes_a_document_whole_only_when_mapped_whole() {
+        let def = record_def(&[("doc", "fields"), ("vendor", "fields.vendor")]);
+        let sql = record_projection(&def);
+        assert!(sql.ends_with("\"t\".\"fields\""), "{sql}");
+        assert!(!sql.contains("jsonb_build_object"), "{sql}");
+    }
+
+    #[test]
+    fn record_projection_builds_a_wide_document_in_parts() {
+        let names: Vec<(String, String)> = (0..60)
+            .map(|i| (format!("f{i:02}"), format!("fields.k{i:02}")))
+            .collect();
+        let pairs: Vec<(&str, &str)> = names
+            .iter()
+            .map(|(l, t)| (l.as_str(), t.as_str()))
+            .collect();
+        let sql = record_projection(&record_def(&pairs));
+        assert_eq!(sql.matches("jsonb_build_object(").count(), 2, "{sql}");
+        assert!(sql.contains(") || jsonb_build_object("), "{sql}");
+    }
+
+    #[test]
+    fn result_column_name_cuts_at_63_bytes_on_a_character_boundary() {
+        assert_eq!(result_column_name("short"), "short");
+        let ascii = "a".repeat(70);
+        assert_eq!(result_column_name(&ascii), &ascii[..63]);
+        // 31 two-byte characters fill 62 bytes; the 32nd would end at 64.
+        let wide = "é".repeat(40);
+        assert_eq!(result_column_name(&wide).len(), 62);
+    }
+
+    #[test]
+    fn dropping_every_listed_field_keeps_the_id_rather_than_widening() {
+        let def = record_def(&[("mac", "mac_address")]);
+        let mut definition: QueryDefinition = serde_json::from_value(serde_json::json!({
+            "base_table": "item",
+            "record_type": "device",
+            "fields": [{ "field_name": "secret_column" }],
+        }))
+        .unwrap();
+        let dropped = drop_undeclared_record_fields(&mut definition, &def);
+        assert_eq!(dropped, vec!["secret_column".to_string()]);
+        let names: Vec<&str> = definition
+            .fields
+            .iter()
+            .map(|f| f.field_name.as_str())
+            .collect();
+        assert_eq!(names, vec!["id"]);
+
+        // An empty list stays empty: it already means every declared field.
+        let mut definition: QueryDefinition = serde_json::from_value(serde_json::json!({
+            "base_table": "item",
+            "record_type": "device",
+        }))
+        .unwrap();
+        assert!(drop_undeclared_record_fields(&mut definition, &def).is_empty());
+        assert!(definition.fields.is_empty());
+    }
+
+    #[test]
+    fn a_denied_listed_record_field_is_removed_under_its_result_key() {
+        let ctx = RecordContext {
+            name: "device".to_string(),
+            published_column: None,
+            field_targets: [("vendor".to_string(), "fields.vendor".to_string())]
+                .into_iter()
+                .collect(),
+            id_column: "id".to_string(),
+            title_column: "title".to_string(),
+            created_column: "created".to_string(),
+            changed_column: "changed".to_string(),
+            projection: None,
+            listed_keys: vec![("vendor".to_string(), "vendor".to_string())],
+        };
+        let decisions: HashMap<String, bool> =
+            [("vendor".to_string(), false)].into_iter().collect();
+        let mut row = serde_json::json!({"id": "x", "vendor": "Acme"});
+        remove_denied_record_fields(&mut row, &ctx, &decisions);
+        assert_eq!(row, serde_json::json!({"id": "x"}));
+
+        let allowed: HashMap<String, bool> = HashMap::new();
+        let mut row = serde_json::json!({"id": "x", "vendor": "Acme"});
+        remove_denied_record_fields(&mut row, &ctx, &allowed);
+        assert_eq!(row, serde_json::json!({"id": "x", "vendor": "Acme"}));
     }
 
     #[test]
@@ -3597,6 +5341,7 @@ mod tests {
                 base_table: "item".to_string(),
                 item_type: Some("blog".to_string()),
                 sorts: vec![QuerySort {
+                    table_alias: None,
                     field: "created".to_string(),
                     direction: SortDirection::Desc,
                     nulls: None,
@@ -3696,6 +5441,7 @@ mod tests {
 
         let def = QueryDefinition {
             filters: vec![QueryFilter {
+                table_alias: None,
                 field: "fields.user_id".to_string(),
                 operator: FilterOperator::Equals,
                 value: FilterValue::Contextual(ContextualValue::CurrentUser),
@@ -3719,6 +5465,7 @@ mod tests {
 
         let def = QueryDefinition {
             filters: vec![QueryFilter {
+                table_alias: None,
                 field: "fields.user_id".to_string(),
                 operator: FilterOperator::Equals,
                 value: FilterValue::Contextual(ContextualValue::CurrentUser),
@@ -3743,6 +5490,7 @@ mod tests {
 
     fn filter(field: &str, op: FilterOperator, value: FilterValue, exposed: bool) -> QueryFilter {
         QueryFilter {
+            table_alias: None,
             field: field.to_string(),
             operator: op,
             value,
@@ -3864,6 +5612,7 @@ mod tests {
 
         let def = QueryDefinition {
             filters: vec![QueryFilter {
+                table_alias: None,
                 field: "created".to_string(),
                 operator: FilterOperator::LessThan,
                 value: FilterValue::Contextual(ContextualValue::CurrentTime),
@@ -3899,6 +5648,7 @@ mod tests {
 
         let def = QueryDefinition {
             filters: vec![QueryFilter {
+                table_alias: None,
                 field: "fields.category".to_string(),
                 operator: FilterOperator::Equals,
                 value: FilterValue::Contextual(ContextualValue::UrlArg("category".to_string())),
@@ -3923,6 +5673,7 @@ mod tests {
 
         let def = QueryDefinition {
             filters: vec![QueryFilter {
+                table_alias: None,
                 field: "fields.field_start_date".to_string(),
                 operator: FilterOperator::GreaterOrEqual,
                 value: FilterValue::Contextual(ContextualValue::CurrentDate),
@@ -4162,6 +5913,9 @@ mod tests {
         let def = QueryDefinition {
             relationships: (0..4)
                 .map(|i| QueryRelationship {
+                    mode: Default::default(),
+                    conditions: Vec::new(),
+                    local_table: None,
                     name: format!("rel_{i}"),
                     target_table: format!("table_{i}"),
                     join_type: JoinType::Inner,
@@ -4181,6 +5935,9 @@ mod tests {
         use crate::gather::types::{JoinType, QueryRelationship};
         let def = QueryDefinition {
             relationships: vec![QueryRelationship {
+                mode: Default::default(),
+                conditions: Vec::new(),
+                local_table: None,
                 name: "bad_rel".to_string(),
                 target_table: "bad table!".to_string(),
                 join_type: JoinType::Inner,
@@ -4222,6 +5979,7 @@ mod tests {
     fn validate_definition_invalid_filter_field() {
         let def = QueryDefinition {
             filters: vec![QueryFilter {
+                table_alias: None,
                 field: "status; DROP TABLE".to_string(),
                 operator: FilterOperator::Equals,
                 value: FilterValue::Integer(1),
@@ -4243,6 +6001,7 @@ mod tests {
     fn validate_definition_invalid_sort_field() {
         let def = QueryDefinition {
             sorts: vec![QuerySort {
+                table_alias: None,
                 field: "bad field!".to_string(),
                 direction: SortDirection::Asc,
                 nulls: None,
@@ -4333,6 +6092,9 @@ mod tests {
         use crate::gather::types::QueryRelationship;
         let def = QueryDefinition {
             relationships: vec![QueryRelationship {
+                mode: Default::default(),
+                conditions: Vec::new(),
+                local_table: None,
                 name: "bad alias!".to_string(),
                 target_table: "users".to_string(),
                 join_type: crate::gather::types::JoinType::Inner,
@@ -4399,12 +6161,14 @@ mod tests {
             "recovery_email_challenges",
             "webauthn_credentials",
             "user_tenant",
+            "user_tenant_role",
             "security_audit_log",
             "site_config",
             "form_state_cache",
             "config_revision",
             "ai_conversation",
             "ai_proposal",
+            "tool_proposal",
             "ai_usage_log",
             "oauth_client",
             "webhook",
@@ -4499,6 +6263,7 @@ mod tests {
                     label: None,
                 }],
                 filters: vec![QueryFilter {
+                    table_alias: None,
                     field: name.to_string(),
                     operator: FilterOperator::Equals,
                     value: FilterValue::String(String::new()),
@@ -4507,6 +6272,7 @@ mod tests {
                     widget: Default::default(),
                 }],
                 sorts: vec![QuerySort {
+                    table_alias: None,
                     field: name.to_string(),
                     direction: SortDirection::Asc,
                     nulls: None,
@@ -4558,6 +6324,9 @@ mod tests {
 
     fn join(alias: &str, table: &str) -> crate::gather::types::QueryRelationship {
         crate::gather::types::QueryRelationship {
+            mode: Default::default(),
+            conditions: Vec::new(),
+            local_table: None,
             name: alias.to_string(),
             target_table: table.to_string(),
             join_type: crate::gather::types::JoinType::Left,
@@ -4599,7 +6368,10 @@ mod tests {
             None
         );
         assert!(
-            service.outbound_alias_cache.get("blog_listing").is_none(),
+            service
+                .outbound_alias_cache
+                .get(&(None, "blog_listing".to_string()))
+                .is_none(),
             "a lookup that failed must leave nothing cached"
         );
     }
@@ -4616,14 +6388,19 @@ mod tests {
         service.clear_outbound_alias_cache();
         service.remember_outbound_alias("blog_listing", started, Some(("/old".to_string(), 1)));
         assert!(
-            service.outbound_alias_cache.get("blog_listing").is_none(),
+            service
+                .outbound_alias_cache
+                .get(&(None, "blog_listing".to_string()))
+                .is_none(),
             "an answer read before the clear must not be cached after it"
         );
 
         let started = service.outbound_alias_generation();
         service.remember_outbound_alias("blog_listing", started, Some(("/blog".to_string(), 2)));
         assert_eq!(
-            service.outbound_alias_cache.get("blog_listing"),
+            service
+                .outbound_alias_cache
+                .get(&(None, "blog_listing".to_string())),
             Some(Some(("/blog".to_string(), 2)))
         );
     }

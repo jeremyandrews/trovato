@@ -87,7 +87,12 @@ pub async fn render_error_pages(
     if !response.status().is_client_error() && !response.status().is_server_error() {
         return response;
     }
-    if response.extensions().get::<PluginBody>().is_some() {
+    if response.extensions().get::<PluginBody>().is_some()
+        || response
+            .extensions()
+            .get::<crate::services::ai_switch::AiDisabled>()
+            .is_some()
+    {
         return response;
     }
 
@@ -307,7 +312,8 @@ async fn themed_page(
     // copied into the title (`AdminShell::render`).
     let in_shell = |f: &mut dyn FnMut() -> anyhow::Result<String>| -> anyhow::Result<String> {
         match &shell {
-            Some(shell) => crate::i18n::scope(&shell.lang, f)
+            Some(shell) => shell
+                .scope(f)
                 .map(|html| crate::routes::admin_nav::finish_page(&html)),
             None => f(),
         }

@@ -2,11 +2,11 @@
 //!
 //! `/admin/content/add/{type}`, `/admin/content/{id}/edit`, `/item/add/{type}`
 //! and `/item/{id}/edit` all build the same form here: `FormBuilder` turns the
-//! content type into a typed `Form`, the route adds its own elements (stage,
-//! URL alias), `FormService::build` runs `tap_form_alter` and saves the form
-//! state, and the theme renders it. A submission goes through
-//! `FormService::process`, whose built-in validation is the submission
-//! builder, and a save through `FormService::submitted`.
+//! content type into a typed `Form`, every form gets the URL alias, the route
+//! adds its own elements (the stage), `FormService::build` runs
+//! `tap_form_alter` and saves the form state, and the theme renders it. A
+//! submission goes through `FormService::process`, whose built-in validation
+//! is the submission builder, and a save through `FormService::submitted`.
 
 use std::collections::HashMap;
 
@@ -16,7 +16,9 @@ use trovato_sdk::types::{ContentTypeDefinition, FieldType};
 use uuid::Uuid;
 
 use crate::content::preview::{self, PreviewMode};
-use crate::content::submission::{PostedForm, build_item_fields, permitted_text_formats};
+use crate::content::submission::{
+    PostedForm, build_item_fields_with_kinds, permitted_text_formats,
+};
 use crate::content::{FieldMode, FormBuilder, PUBLISH_CONTENT};
 use crate::form::{ElementType, Form, FormElement, FormState, ProcessError, ValidationError};
 use crate::models::Item;
@@ -49,17 +51,17 @@ pub(crate) async fn build(
     // On a moderated type the form edits the latest revision, which can be a
     // draft ahead of the published one, and a state select replaces the
     // published checkbox.
-    let moderation = moderation_context(state, type_name, item).await;
+    let moderation = moderation_context(state, session, user, type_name, item).await;
     let working = moderation.as_ref().and_then(|m| m.working.as_ref());
     let item = working.or(item);
-    let modes =
-        super::item::field_modes_for(state, user, type_name, content_type, item.is_none()).await;
+    let modes = super::item::field_modes_for(state, user, type_name, content_type, item).await;
     let titles = match item {
         Some(item) => reference_titles(state, user, content_type, item, &modes).await,
         None => HashMap::new(),
     };
     let language = active_language(state, session).await;
-    let builder = FormBuilder::new(content_type.clone())
+    let mut builder = FormBuilder::new(content_type.clone())
+        .with_field_kinds(state.field_kinds().clone())
         .with_permitted_formats(permitted_text_formats(user))
         .with_reference_titles(titles)
         .with_item_id(item.map(|i| i.id))
@@ -71,13 +73,29 @@ pub(crate) async fn build(
         .with_default_placeholder(translate(state, "Search...", &language))
         .with_owner_hint(translate(state, "Choose the owner first", &language))
         .with_field_modes(modes)
+        .with_layout_access(user)
         .with_publish_allowed(user.can(PUBLISH_CONTENT) && moderation.is_none());
+    // A failure to read the limits leaves the size off the widget; the server
+    // still enforces the limit on the upload.
+    // Only a form with a file field has anywhere to show it.
+    let has_file_field = content_type.fields.iter().any(|f| {
+        matches!(
+            f.field_type,
+            trovato_sdk::types::FieldType::File | trovato_sdk::types::FieldType::Compound { .. }
+        )
+    });
+    if has_file_field && let Ok(limit) = state.files().upload_limit_summary(user.id).await {
+        builder = builder.with_upload_limit(limit);
+    }
     let mut extra = extra;
     if let Some(moderation) = &moderation {
         let text = super::admin_nav::AdminText::for_page(state, user, action).await;
         extra.push(moderation_element(user, &text, moderation.state));
     }
+    extra.push(url_alias_element(state, item).await);
     extra.extend(publishing_element(state, user, type_name, item).await);
+    extra.extend(menu_element(state, user, item).await);
+    extra.extend(comment_override_element(state, user, type_name, item).await);
     let mode = preview_mode(state, type_name).await;
     if mode != PreviewMode::Disabled {
         let text = super::admin_nav::AdminText::for_page(state, user, action).await;
@@ -151,13 +169,28 @@ pub(crate) async fn render_preview(
     fields: &Map<String, Value>,
     page_path: &str,
 ) -> String {
-    let (fields_html, _stylesheets, _page_root) = super::item::render_item_fields(
+    let fields = Value::Object(fields.clone());
+    let language = state.default_language();
+    let fields_html = super::item::render_item_fields(
         state,
         user,
-        &Value::Object(fields.clone()),
-        &content_type.fields,
+        crate::display::load::Request {
+            id: None,
+            item_type: &content_type.machine_name,
+            title,
+            fields: &fields,
+            definitions: &content_type.fields,
+            lens: crate::display::lens::FULL,
+            language: &language,
+            stage: None,
+            created: None,
+            changed: None,
+        },
     )
-    .await;
+    .await
+    .tree
+    .lens
+    .html();
     // The preview's own words in the admin language on an admin page
     // (`page_path`), the English source on the front end.
     let text = super::admin_nav::AdminText::for_page(state, user, page_path).await;
@@ -333,6 +366,8 @@ pub(crate) struct ModerationContext {
 /// `type_name`: `None` when the type is not moderated.
 pub(crate) async fn moderation_context(
     state: &AppState,
+    session: &Session,
+    user: &UserContext,
     type_name: &str,
     item: Option<&Item>,
 ) -> Option<ModerationContext> {
@@ -345,7 +380,14 @@ pub(crate) async fn moderation_context(
                 state: crate::content::moderation::DRAFT,
                 working: None,
             }),
-        Some(item) => match state.items().load_for_moderation(item).await {
+        Some(item) => match state
+            .items()
+            .load_for_moderation(
+                item,
+                super::helpers::viewer_stage(state, user, session).await,
+            )
+            .await
+        {
             Ok(found) => found.map(|(state, working)| ModerationContext {
                 state,
                 working: Some(working),
@@ -465,9 +507,15 @@ pub(crate) async fn process(
     // A save builds on what the form showed: on a moderated type, the latest
     // revision.
     let working = match item {
-        Some(stored) => moderation_context(state, &content_type.machine_name, Some(stored))
-            .await
-            .and_then(|m| m.working),
+        Some(stored) => moderation_context(
+            state,
+            session,
+            user,
+            &content_type.machine_name,
+            Some(stored),
+        )
+        .await
+        .and_then(|m| m.working),
         None => None,
     };
     let item = working.as_ref().or(item);
@@ -497,12 +545,13 @@ pub(crate) async fn process(
                 if posted.get("title").is_none_or(|t| t.trim().is_empty()) {
                     errors.push(ValidationError::field("title", "Title is required."));
                 }
-                let built = build_item_fields(
+                let built = build_item_fields_with_kinds(
                     item.and_then(|i| i.fields.as_object()),
                     content_type,
                     &form_state.rendered_fields,
                     posted,
                     &formats,
+                    state.field_kinds(),
                 );
                 // A page builder field's page is checked against the
                 // registry here, so the form shows each refused value at its
@@ -710,6 +759,17 @@ fn add_another(
         ));
     }
 
+    if let trovato_sdk::types::FieldType::Plugin { kind } = &definition.field_type {
+        return add_another_plugin_value(
+            state,
+            form_state,
+            &content_type,
+            &definition,
+            kind,
+            count,
+        );
+    }
+
     let placeholders = record_reference_placeholders(state, &content_type, language);
     let mut widget = FormBuilder::new(content_type)
         .with_item_id(form_state.item_id)
@@ -732,6 +792,54 @@ fn add_another(
         }
     };
     form_state.extra.insert(count_key, Value::from(count + 1));
+    AjaxResponse::new()
+        .append(format!("#{field}-items"), html)
+        .invoke(
+            "Trovato.updateFieldDelta",
+            serde_json::json!({ "field": field, "count": count + 1 }),
+        )
+}
+
+/// The next value of a multi value plugin kind field: one element per part,
+/// named `<field>[<count>]_<part>`.
+fn add_another_plugin_value(
+    state: &AppState,
+    form_state: &mut FormState,
+    content_type: &ContentTypeDefinition,
+    definition: &trovato_sdk::types::FieldDefinition,
+    kind: &str,
+    count: usize,
+) -> crate::form::AjaxResponse {
+    use crate::form::AjaxResponse;
+
+    let field = &definition.field_name;
+    let Some(registered) = state.field_kinds().get(kind) else {
+        return AjaxResponse::new();
+    };
+    let builder = FormBuilder::new(content_type.clone());
+    let mut html = String::new();
+    for (name, element) in builder.plugin_parts(
+        definition,
+        &registered.kind,
+        count,
+        None,
+        FieldMode::Editable,
+    ) {
+        match state.theme().render_form_element_html(
+            &name,
+            &element,
+            form_state.extra.contains_key(crate::form::ADMIN_FORM),
+        ) {
+            Ok(part) => html.push_str(&part),
+            Err(e) => {
+                tracing::error!(error = %e, field = %field, "failed to render another value");
+                return AjaxResponse::new().alert("An error occurred. Please try again.");
+            }
+        }
+    }
+    form_state
+        .extra
+        .insert(format!("{field}_count"), Value::from(count + 1));
     AjaxResponse::new()
         .append(format!("#{field}-items"), html)
         .invoke(
@@ -933,12 +1041,529 @@ pub(crate) async fn requested_publishing(
     }
 }
 
+/// Posted beside the comment override select when the form rendered it, so a
+/// submission that does not carry `comment_override` at all (the select was
+/// never offered) is read as "leave it" rather than "set it to inherit".
+pub(crate) const COMMENT_OVERRIDE_FIELD: &str = "comment_override";
+
+/// The item's own comment override (B239): `inherit` (the default, use the
+/// type's own `comment_mode`), or one of the type's three. Offered only to a
+/// holder of [`SET_ITEM_COMMENT_STATUS`], and only while `trovato_comments`
+/// is enabled; nothing for anyone else, so there is nothing to post and
+/// [`requested_comment_mode`] reads it as "leave it".
+///
+/// [`SET_ITEM_COMMENT_STATUS`]: crate::content::SET_ITEM_COMMENT_STATUS
+pub(crate) async fn comment_override_element(
+    state: &AppState,
+    user: &UserContext,
+    item_type: &str,
+    item: Option<&Item>,
+) -> Vec<(String, FormElement)> {
+    use crate::content::SET_ITEM_COMMENT_STATUS;
+    use crate::content::comment_settings::{COMMENT_OVERRIDE_OPTIONS, CommentOverride};
+
+    if state.comments_if_enabled().is_none() || !user.can(SET_ITEM_COMMENT_STATUS) {
+        return Vec::new();
+    }
+
+    let current = CommentOverride::parse(item.and_then(|i| i.comment_mode.as_deref()));
+    let type_mode = super::comment::settings_for_type(state, item_type)
+        .await
+        .mode;
+    let options: Vec<(String, String)> = COMMENT_OVERRIDE_OPTIONS
+        .iter()
+        .map(|(value, label)| ((*value).to_string(), (*label).to_string()))
+        .collect();
+
+    let fieldset = FormElement::fieldset()
+        .title("Comments")
+        .weight(crate::content::STATUS_WEIGHT + 6)
+        .attribute("id", "comment-status")
+        .child(
+            COMMENT_OVERRIDE_FIELD,
+            FormElement::select(options)
+                .title("Comment status")
+                .default_value(current.as_str())
+                .description(format!(
+                    "Overrides this content type's own setting, currently {}.",
+                    type_mode.as_str()
+                ))
+                .weight(0),
+        );
+    vec![("comments".to_string(), fieldset)]
+}
+
+/// The comment override a submission asked for, `None` when the select was
+/// not offered (so nothing changes): the form's raw value (`inherit`,
+/// `open`, `closed` or `hidden`) for [`ItemService::set_comment_mode`] to
+/// normalize.
+///
+/// [`ItemService::set_comment_mode`]: crate::content::ItemService::set_comment_mode
+pub(crate) fn requested_comment_mode(
+    posted: &crate::content::submission::PostedForm,
+) -> Option<String> {
+    posted
+        .get(COMMENT_OVERRIDE_FIELD)
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(str::to_string)
+}
+
 /// A `datetime-local` value (with or without seconds), read as UTC.
 fn parse_authored_on(value: &str) -> Option<i64> {
     chrono::NaiveDateTime::parse_from_str(value, AUTHORED_ON_FORMAT)
         .or_else(|_| chrono::NaiveDateTime::parse_from_str(value, AUTHORED_ON_SECONDS_FORMAT))
         .ok()
         .map(|t| t.and_utc().timestamp())
+}
+
+/// The menus the item form offers a link in: the two the theme renders.
+const ITEM_MENUS: [(&str, &str); 2] = [("main", "<Main navigation>"), ("footer", "<Footer>")];
+
+/// Posted beside the menu settings when the form rendered them: an unchecked
+/// "Provide a menu link" posts nothing, so without it "remove the link" and
+/// "never offered" are the same request.
+pub(crate) const MENU_RENDERED: &str = "_menu_rendered";
+
+/// Posted beside the menu settings: the id of the item's link the form showed,
+/// empty when it showed none. The save changes or removes only that link, so
+/// a link the form did not show (added while it was open) is left alone.
+const MENU_LINK_SHOWN: &str = "_menu_link";
+
+/// Who may set an item's menu link from its form: whoever may edit the menus.
+const MENU_PERMISSION: &str = "administer site";
+
+/// The links of the menus the form offers, on Live and, for an item on
+/// another stage, on that stage too, in menu then weight order. An error when
+/// any of them cannot be read: the form then offers no menu settings rather
+/// than settings that do not show the item's link.
+async fn offered_menu_links(
+    state: &AppState,
+    stage: Uuid,
+) -> anyhow::Result<Vec<crate::models::MenuLink>> {
+    let live = crate::models::stage::LIVE_STAGE_ID;
+    let stages = if stage == live {
+        vec![live]
+    } else {
+        vec![live, stage]
+    };
+    let mut links = Vec::new();
+    for (menu, _) in ITEM_MENUS {
+        for stage in &stages {
+            links.extend(
+                crate::models::MenuLink::find_by_menu_and_stage(state.db(), menu, *stage).await?,
+            );
+        }
+    }
+    Ok(links)
+}
+
+/// The kernel menu link that points at `item`, if it has one.
+fn item_link<'a>(
+    links: &'a [crate::models::MenuLink],
+    item: Option<&Item>,
+) -> Option<&'a crate::models::MenuLink> {
+    let item = item?;
+    let path = format!("/item/{}", item.id);
+    links.iter().find(|l| l.plugin == "core" && l.path == path)
+}
+
+/// The "Menu settings" section of the item form, as Drupal's node form has
+/// it: "Provide a menu link", the link's title, its parent (a menu, or a link
+/// in it) and its weight. Offered to a user who may edit the menus; an
+/// existing link to the item fills it in.
+pub(crate) async fn menu_element(
+    state: &AppState,
+    user: &UserContext,
+    item: Option<&Item>,
+) -> Vec<(String, FormElement)> {
+    if !user.can(MENU_PERMISSION) {
+        return Vec::new();
+    }
+    let stage = match item {
+        Some(item) => item.stage_id,
+        None => state
+            .items()
+            .stage_view()
+            .await
+            .map_or(crate::models::stage::LIVE_STAGE_ID, |view| {
+                view.default_stage()
+            }),
+    };
+    let links = match offered_menu_links(state, stage).await {
+        Ok(links) => links,
+        Err(e) => {
+            tracing::warn!(error = %e, "menu links for the item form failed");
+            return Vec::new();
+        }
+    };
+    let current = item_link(&links, item);
+
+    // Each menu's links as the menu admin lists them, in tree order and
+    // indented by depth, without the item's own link and the links under it.
+    let mut parents: Vec<(String, String)> = Vec::new();
+    for (menu, label) in ITEM_MENUS {
+        parents.push((format!("{menu}:"), label.to_string()));
+        let in_menu: Vec<crate::models::MenuLink> = links
+            .iter()
+            .filter(|l| l.menu_name == menu)
+            .cloned()
+            .collect();
+        for option in super::admin_menu::parent_options(&in_menu, current.map(|c| c.id)) {
+            parents.push((
+                format!("{menu}:{}", option.id),
+                format!("— {}", option.label),
+            ));
+        }
+    }
+    let parent_value = current.map_or_else(
+        || "main:".to_string(),
+        |c| {
+            format!(
+                "{}:{}",
+                c.menu_name,
+                c.parent_id.map(|p| p.to_string()).unwrap_or_default()
+            )
+        },
+    );
+
+    let fieldset = FormElement::fieldset()
+        .title("Menu settings")
+        .weight(crate::content::STATUS_WEIGHT + 7)
+        .attribute("id", "menu-settings")
+        .child(
+            "menu_enabled",
+            FormElement::checkbox()
+                .title("Provide a menu link")
+                .default_value(current.is_some())
+                .weight(0),
+        )
+        .child(
+            "menu_title",
+            FormElement::textfield()
+                .title("Menu link title")
+                .description("Leave empty to use the title.")
+                .default_value(current.map(|c| c.title.clone()).unwrap_or_default())
+                .weight(1),
+        )
+        .child(
+            "menu_parent",
+            FormElement::select(parents)
+                .data_options()
+                .title("Parent link")
+                .default_value(parent_value)
+                .weight(2),
+        )
+        .child(
+            "menu_weight",
+            FormElement::input("number")
+                .title("Weight")
+                .description("Links with a lower weight are listed first.")
+                .default_value(current.map(|c| c.weight).unwrap_or(0).to_string())
+                .weight(3),
+        )
+        .child(
+            MENU_RENDERED,
+            FormElement::hidden().default_value("1").weight(4),
+        )
+        .child(
+            MENU_LINK_SHOWN,
+            FormElement::hidden()
+                .default_value(current.map(|c| c.id.to_string()).unwrap_or_default())
+                .weight(5),
+        );
+    vec![("menu".to_string(), fieldset)]
+}
+
+/// Apply the menu settings a saved form asked for to `item`: create or update
+/// its link (pointing at `/item/{id}`, which the menus show at the item's
+/// alias) when "Provide a menu link" is checked, remove it when unchecked.
+/// Nothing when the form did not offer the settings, or the user may not edit
+/// the menus. The item is already saved, so a change that cannot be made is
+/// not an error for the save: it leaves the link as it was and tells the
+/// editor on the page they land on.
+pub(crate) async fn apply_menu(
+    state: &AppState,
+    session: &tower_sessions::Session,
+    user: &UserContext,
+    item: &Item,
+    posted: &PostedForm,
+) {
+    if !posted.contains(MENU_RENDERED) || !user.can(MENU_PERMISSION) {
+        return;
+    }
+    if let Err(problem) = save_menu_link(state, item, posted).await {
+        let text = match problem {
+            MenuProblem::ChangedMeanwhile => {
+                "The menu link was not changed: it was changed elsewhere while the form was open."
+            }
+            MenuProblem::ParentGone => {
+                "The menu link was not changed: the parent link chosen is no longer available."
+            }
+            MenuProblem::OnLive => {
+                "The menu link was not changed: it is on Live, and an edit in a stage does not change Live."
+            }
+            MenuProblem::Failed(e) => {
+                tracing::warn!(error = %e, item_id = %item.id, "failed to save the item's menu link");
+                "The menu link could not be saved."
+            }
+        };
+        super::flash::set(session, super::flash::Level::Warning, text).await;
+    }
+}
+
+/// Why a form's menu settings were not applied.
+enum MenuProblem {
+    /// The item's link is not the one the form showed.
+    ChangedMeanwhile,
+    /// The parent chosen is not a link the item's link can go under (any
+    /// more): deleted, in another menu, or the link's own or one under it.
+    ParentGone,
+    /// The item's link is on Live and the save is in a stage (B441): a
+    /// stage never changes Live.
+    OnLive,
+    /// Reading or writing the links failed.
+    Failed(anyhow::Error),
+}
+
+/// The write [`apply_menu`] makes, or why it made none.
+async fn save_menu_link(
+    state: &AppState,
+    item: &Item,
+    posted: &PostedForm,
+) -> Result<(), MenuProblem> {
+    let links = offered_menu_links(state, item.stage_id)
+        .await
+        .map_err(MenuProblem::Failed)?;
+    let current = item_link(&links, Some(item)).cloned();
+    let shown = posted
+        .get(MENU_LINK_SHOWN)
+        .and_then(|v| Uuid::parse_str(v.trim()).ok());
+    if current.as_ref().map(|c| c.id) != shown && current.is_some() {
+        return Err(MenuProblem::ChangedMeanwhile);
+    }
+    // A save in a stage writes the stage's rows; a link on Live is Live's
+    // (B441): a change to it is refused, an unchanged one is left alone.
+    let on_live = |link: &crate::models::MenuLink| {
+        item.stage_id != crate::models::stage::LIVE_STAGE_ID && link.stage_id != item.stage_id
+    };
+
+    if !posted.contains("menu_enabled") {
+        if let Some(link) = current {
+            if on_live(&link) {
+                return Err(MenuProblem::OnLive);
+            }
+            state
+                .menu_links()
+                .delete(link.id)
+                .await
+                .map_err(MenuProblem::Failed)?;
+        }
+        return Ok(());
+    }
+
+    let title = posted
+        .get("menu_title")
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .map_or_else(|| item.title.clone(), str::to_string);
+    let (menu, parent) = posted
+        .get("menu_parent")
+        .and_then(|v| v.split_once(':'))
+        .unwrap_or(("main", ""));
+    let menu = ITEM_MENUS
+        .iter()
+        .map(|(m, _)| *m)
+        .find(|m| *m == menu)
+        .ok_or(MenuProblem::ParentGone)?;
+    // A parent must be a link of the chosen menu, and neither the item's own
+    // link nor one under it, which would make a cycle (the menu admin refuses
+    // the same). An empty parent is the top of the menu.
+    let own_subtree = current
+        .as_ref()
+        .map(|c| super::admin_menu::descendants_of(&links, c.id))
+        .unwrap_or_default();
+    let parent_id = match parent.trim() {
+        "" => None,
+        parent => Some(
+            Uuid::parse_str(parent)
+                .ok()
+                .filter(|p| {
+                    !own_subtree.contains(p)
+                        && links.iter().any(|l| l.id == *p && l.menu_name == menu)
+                })
+                .ok_or(MenuProblem::ParentGone)?,
+        ),
+    };
+    let weight = posted
+        .get("menu_weight")
+        .and_then(|w| w.trim().parse::<i32>().ok())
+        .unwrap_or(0);
+
+    let Some(link) = current else {
+        // A new link is on the item's stage, so it goes live with the item.
+        state
+            .menu_links()
+            .create(crate::models::CreateMenuLink {
+                menu_name: Some(menu.to_string()),
+                path: format!("/item/{}", item.id),
+                title,
+                parent_id,
+                weight: Some(weight),
+                hidden: None,
+                plugin: None,
+                stage_id: Some(item.stage_id),
+            })
+            .await
+            .map_err(MenuProblem::Failed)?;
+        return Ok(());
+    };
+    if link.menu_name == menu
+        && link.title == title
+        && link.parent_id == parent_id
+        && link.weight == weight
+    {
+        // Nothing to change: no write, and the menus keep their cache.
+        return Ok(());
+    }
+    if on_live(&link) {
+        return Err(MenuProblem::OnLive);
+    }
+    if link.menu_name != menu {
+        // The links under it move with it.
+        let subtree: Vec<Uuid> = own_subtree.into_iter().collect();
+        state
+            .menu_links()
+            .move_to_menu(&subtree, menu)
+            .await
+            .map_err(MenuProblem::Failed)?;
+    }
+    state
+        .menu_links()
+        .update(
+            link.id,
+            crate::models::UpdateMenuLink {
+                menu_name: None,
+                path: None,
+                title: Some(title),
+                parent_id: Some(parent_id),
+                weight: Some(weight),
+                hidden: None,
+                plugin: None,
+                stage_id: None,
+            },
+        )
+        .await
+        .map_err(MenuProblem::Failed)?;
+    Ok(())
+}
+
+/// A Delete link beside Save on an item's edit form, to `href` (the item's
+/// delete confirmation page), for a user who may delete the item; nothing for
+/// anyone else. Drupal's edit form offers the same.
+pub(crate) async fn delete_link_element(
+    state: &AppState,
+    user: &UserContext,
+    item: &Item,
+    href: &str,
+    label: &str,
+) -> Option<(String, FormElement)> {
+    let may = state
+        .items()
+        .check_access(item, "delete", user)
+        .await
+        .unwrap_or(false);
+    may.then(|| {
+        (
+            "delete".to_string(),
+            FormElement::markup(format!(
+                r#"<a href="{}" class="button button--danger">{}</a>"#,
+                crate::routes::helpers::html_escape(href),
+                crate::routes::helpers::html_escape(label)
+            ))
+            .weight(crate::content::SUBMIT_WEIGHT + 2),
+        )
+    })
+}
+
+/// The URL alias input, on the add and the edit form alike, so an alias can be
+/// given when the item is created and not only afterwards. An existing item's
+/// current alias is filled in.
+pub(crate) async fn url_alias_element(
+    state: &AppState,
+    item: Option<&Item>,
+) -> (String, FormElement) {
+    let current = match item {
+        Some(item) => {
+            crate::models::UrlAlias::get_canonical_alias(state.db(), &format!("/item/{}", item.id))
+                .await
+                .unwrap_or(None)
+                .unwrap_or_default()
+        }
+        None => String::new(),
+    };
+    let description = if item.is_some() {
+        "Human-readable URL path. Leave empty for default (/item/id)"
+    } else {
+        "Human-readable URL path. Leave empty for the automatic alias, or /item/id when there is none."
+    };
+    (
+        "url_alias".to_string(),
+        FormElement::textfield()
+            .title("URL Alias")
+            .placeholder("/about-us")
+            .description(description)
+            .default_value(current)
+            .weight(crate::content::LOG_WEIGHT - 10),
+    )
+}
+
+/// Apply the alias a saved form asked for to `item`: a value replaces the
+/// alias the pathauto pattern gave it, if any, on the item's stage and in its
+/// language. An empty field on the edit form (`created` false) removes the
+/// item's aliases; on the add form it leaves the automatic one. `None` (the
+/// field was not posted) changes nothing. A refused alias is logged, not
+/// fatal: the item is already saved.
+///
+/// `staged` is an edit in a stage of an item that is not the stage's own
+/// (B441): `item` is the stage's version, and an empty field clears only the
+/// aliases on that stage, never Live's address or another stage's.
+pub(crate) async fn apply_url_alias(
+    state: &AppState,
+    item: &Item,
+    requested: Option<&str>,
+    created: bool,
+    staged: bool,
+) {
+    let Some(alias) = requested.map(str::trim) else {
+        return;
+    };
+    if alias.is_empty() {
+        let cleared = match (created, staged) {
+            (true, _) => Ok(0),
+            (false, true) => state.aliases().clear_for_item_on_its_stage(item).await,
+            (false, false) => state.aliases().clear_for_item(item).await,
+        };
+        if let Err(e) = cleared {
+            tracing::warn!(error = %e, "failed to delete url alias");
+        }
+        return;
+    }
+    // The edit form shows the current alias; sent back unchanged it is not
+    // written again.
+    if !created
+        && crate::models::UrlAlias::get_canonical_alias(state.db(), &format!("/item/{}", item.id))
+            .await
+            .ok()
+            .flatten()
+            .as_deref()
+            == Some(alias)
+    {
+        return;
+    }
+    if let Err(e) = state.aliases().set_for_item(item, alias).await {
+        tracing::warn!(error = %e, "failed to update url alias");
+    }
 }
 
 #[cfg(test)]

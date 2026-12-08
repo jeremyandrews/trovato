@@ -12,23 +12,45 @@ use uuid::Uuid;
 
 use super::record::{ItemRecord, RevisionRecord};
 use super::{
-    Outcome, Run, require_flag, require_id, require_language, require_order, require_user,
+    Outcome, Run, SiteTable, refuse_other_site, require_flag, require_id, require_language,
+    require_order, require_user,
 };
 use crate::content::file_refs::{self, FileReferences};
 use crate::models::Item;
 use crate::models::stage::LIVE_STAGE_ID;
 
 const ITEM_COLUMNS: &str = "id, current_revision_id, type, title, author_id, status, created, \
-     changed, promote, sticky, fields, stage_id, language, item_group_id, retention_days";
+     changed, promote, sticky, fields, stage_id, language, item_group_id, retention_days, \
+     comment_mode";
 
-/// The stored item `id`, locked for the rest of the import.
+/// Check a comment mode as the item form does: `inherit` (or absent), `open`,
+/// `closed` or `hidden`. `inherit` and absent both normalise to `None`, the
+/// stored value that defers to the content type's own setting (B239).
+fn check_comment_mode(value: Option<&str>) -> Result<Option<String>> {
+    match value {
+        None | Some("inherit") => Ok(None),
+        Some(mode @ ("open" | "closed" | "hidden")) => Ok(Some(mode.to_string())),
+        Some(other) => anyhow::bail!(
+            "comment_mode must be 'inherit', 'open', 'closed' or 'hidden', not '{other}'"
+        ),
+    }
+}
+
+/// The stored item `id` of the run's site, locked for the rest of the
+/// import. An id another site holds fails ([`refuse_other_site`]).
 async fn stored_item(run: &mut Run<'_>, id: Uuid) -> Result<Option<Item>> {
-    let sql = format!("SELECT {ITEM_COLUMNS} FROM item WHERE id = $1 FOR UPDATE");
-    sqlx::query_as::<_, Item>(sqlx::AssertSqlSafe(sql))
+    let sql =
+        format!("SELECT {ITEM_COLUMNS} FROM item WHERE id = $1 AND tenant_id = $2 FOR UPDATE");
+    let stored = sqlx::query_as::<_, Item>(sqlx::AssertSqlSafe(sql))
         .bind(id)
+        .bind(run.tenant)
         .fetch_optional(&mut *run.tx)
         .await
-        .context("failed to look up the item")
+        .context("failed to look up the item")?;
+    if stored.is_none() {
+        refuse_other_site(run, SiteTable::Item, id).await?;
+    }
+    Ok(stored)
 }
 
 /// Whether a revision `id` is stored, of any item.
@@ -57,14 +79,19 @@ fn check_title(title: &str) -> Result<()> {
 
 /// Check `fields` against `item_type` as the forms, the JSON API and
 /// `ItemService` check a write by an administrator, and return the file
-/// references they hold. `previous` is the stored fields on a change.
+/// references they hold, after putting `fields` in its canonical shape.
+/// `previous` is the stored fields on a change.
 async fn check_fields(
     run: &Run<'_>,
     item_type: &str,
-    fields: &Value,
+    fields: &mut Value,
     previous: Option<&Value>,
 ) -> Result<FileReferences> {
-    let Some(content_type) = run.state.content_types().get(item_type) else {
+    // From the database when the registry's copy has expired: an import runs
+    // longer than the registry's time to live, and the cache alone answered
+    // "does not exist" for a stored type from the moment its entry expired
+    // until the background reload put it back (B451).
+    let Some(content_type) = run.state.content_types().get_or_load(item_type).await? else {
         anyhow::bail!("content type '{item_type}' does not exist");
     };
     let Some(sent) = fields.as_object() else {
@@ -113,29 +140,62 @@ pub(crate) async fn import_item(run: &mut Run<'_>, r: ItemRecord) -> Result<Outc
         .clone()
         .unwrap_or_else(|| run.default_language.clone());
     require_language(run, &language).await?;
-    let fields = r
+    let mut fields = r
         .fields
         .clone()
         .unwrap_or_else(|| Value::Object(Default::default()));
+    let comment_mode = check_comment_mode(r.comment_mode.as_deref())?;
 
     let stored = stored_item(run, r.id).await?;
-    if let Some(stored) = &stored
-        && stored.item_type != r.item_type
-    {
-        anyhow::bail!(
-            "item {} is stored as a '{}', not a '{}'",
-            r.id,
-            stored.item_type,
-            r.item_type
-        );
-    }
+    // A record of another type than the stored item's changes its type. The
+    // fields are the new type's: the stored ones belong to the old type, so
+    // none is `previous`, and every value is judged afresh.
+    let type_change = stored
+        .as_ref()
+        .map(|s| s.item_type.as_str())
+        .filter(|from| *from != r.item_type);
+    // `check_fields` also puts the values in their canonical shape (a
+    // Telephone's `e164`), as every other write path does, so the comparison
+    // with the stored item below sees what would be written.
     let refs = check_fields(
         run,
         &r.item_type,
-        &fields,
-        stored.as_ref().map(|s| &s.fields),
+        &mut fields,
+        stored
+            .as_ref()
+            .filter(|_| type_change.is_none())
+            .map(|s| &s.fields),
     )
     .await?;
+
+    // A change to an existing item while a stage other than Live is the
+    // default stage (the one an import puts new items on) is that stage's
+    // pending revision of the item (B441), never a write to Live before the
+    // stage publishes. Only a Live item has one; an item
+    // of another stage is written on its own stage.
+    // Read only for an existing item: a new one goes where the insert puts
+    // it, which reads the default stage itself.
+    let default_stage: Option<Uuid> = match &stored {
+        Some(_) => sqlx::query_scalar("SELECT tag_id FROM stage_config WHERE is_default")
+            .fetch_optional(&mut *run.tx)
+            .await
+            .context("failed to read the default stage")?,
+        None => None,
+    };
+    if let Some(stored) = &stored
+        && let Some(stage) =
+            default_stage.filter(|s| *s != LIVE_STAGE_ID && stored.stage_id == LIVE_STAGE_ID)
+    {
+        if type_change.is_some() {
+            anyhow::bail!(
+                "item {} would change type in stage {stage}; a stage's change to an item is a \
+                 revision of it, and a revision cannot change the item's type",
+                r.id
+            );
+        }
+        return import_pending_revision(run, &r, stored, stage, status, &fields, revision_author)
+            .await;
+    }
 
     if let Some(stored) = &stored
         && stored.title == r.title
@@ -147,6 +207,8 @@ pub(crate) async fn import_item(run: &mut Run<'_>, r: ItemRecord) -> Result<Outc
         && stored.changed == r.changed
         && stored.language == language
         && stored.fields == fields
+        && stored.comment_mode == comment_mode
+        && type_change.is_none()
     {
         return Ok(Outcome::Unchanged);
     }
@@ -183,14 +245,32 @@ pub(crate) async fn import_item(run: &mut Run<'_>, r: ItemRecord) -> Result<Outc
     };
 
     if stored.is_none() {
+        // A new item is its own logical item (`item_group_id` is its id), so
+        // its id must not already name another item's group: the two rows
+        // would be one logical item, and a stage publish could put both on
+        // Live. Config import gave items groups of their own before it wrote
+        // each item's id, and those groups are still stored.
+        let names_a_group: bool =
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM item WHERE item_group_id = $1)")
+                .bind(r.id)
+                .fetch_one(&mut *run.tx)
+                .await
+                .context("failed to check the item id against stored groups")?;
+        if names_a_group {
+            anyhow::bail!(
+                "item {} is the logical item (item_group_id) of another stored item; a new \
+                 item needs an id of its own",
+                r.id
+            );
+        }
         // As `Item::create_with_file_refs`: the item without a current
         // revision, its revision, then the item pointing at it. No stage
         // named: the default one, or Live if none is marked.
         sqlx::query(
             "INSERT INTO item (id, current_revision_id, type, title, author_id, status, created, \
-             changed, promote, sticky, fields, stage_id, language, item_group_id) \
+             changed, promote, sticky, fields, stage_id, language, item_group_id, tenant_id) \
              VALUES ($1, NULL, $2, $3, $4, $5, $6, $7, $8, $9, $10, \
-             COALESCE((SELECT tag_id FROM stage_config WHERE is_default), $11), $12, $1)",
+             COALESCE((SELECT tag_id FROM stage_config WHERE is_default), $11), $12, $1, $13)",
         )
         .bind(r.id)
         .bind(&r.item_type)
@@ -204,14 +284,16 @@ pub(crate) async fn import_item(run: &mut Run<'_>, r: ItemRecord) -> Result<Outc
         .bind(&fields)
         .bind(LIVE_STAGE_ID)
         .bind(&language)
+        .bind(run.tenant)
         .execute(&mut *run.tx)
         .await
         .context("failed to insert the item")?;
     }
 
+    let log_default;
     sqlx::query(
-        "INSERT INTO item_revision (id, item_id, author_id, title, status, fields, created, log) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+        "INSERT INTO item_revision (id, item_id, author_id, title, status, fields, created, log, \
+         tenant_id) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
     )
     .bind(revision_id)
     .bind(r.id)
@@ -220,18 +302,30 @@ pub(crate) async fn import_item(run: &mut Run<'_>, r: ItemRecord) -> Result<Outc
     .bind(status)
     .bind(&fields)
     .bind(r.changed)
-    .bind(
-        r.log
-            .as_deref()
-            .or(stored.is_none().then_some("Initial revision")),
-    )
+    .bind(match (&r.log, type_change) {
+        (Some(log), _) => Some(log.as_str()),
+        (None, Some(from)) => {
+            log_default = format!("Type changed from {from} to {}", r.item_type);
+            Some(log_default.as_str())
+        }
+        (None, None) => stored.is_none().then_some("Initial revision"),
+    })
+    .bind(run.tenant)
     .execute(&mut *run.tx)
     .await
     .context("failed to insert the revision")?;
 
+    if let Some(from) = type_change {
+        run.state
+            .items()
+            .change_type_in(&mut run.tx, r.id, from, &r.item_type)
+            .await?;
+    }
+
     sqlx::query(
         "UPDATE item SET current_revision_id = $2, title = $3, author_id = $4, status = $5, \
-         promote = $6, sticky = $7, created = $8, changed = $9, language = $10, fields = $11 \
+         promote = $6, sticky = $7, created = $8, changed = $9, language = $10, fields = $11, \
+         comment_mode = $12 \
          WHERE id = $1",
     )
     .bind(r.id)
@@ -245,6 +339,7 @@ pub(crate) async fn import_item(run: &mut Run<'_>, r: ItemRecord) -> Result<Outc
     .bind(r.changed)
     .bind(&language)
     .bind(&fields)
+    .bind(&comment_mode)
     .execute(&mut *run.tx)
     .await
     .context("failed to update the item")?;
@@ -256,6 +351,95 @@ pub(crate) async fn import_item(run: &mut Run<'_>, r: ItemRecord) -> Result<Outc
     } else {
         Outcome::Updated
     })
+}
+
+/// A record's change to `stored` as `stage`'s pending revision of it: a
+/// revision made in the stage (title, status and fields, dated `changed`,
+/// with the record's revision id when it gives one), and the stage's pointer
+/// set to it, its base the item's current revision on the stage's first
+/// change. The item row and its file references are Live's and stay as they
+/// are. Unchanged when the stage's pending revision already says the same.
+async fn import_pending_revision(
+    run: &mut Run<'_>,
+    r: &ItemRecord,
+    stored: &Item,
+    stage: Uuid,
+    status: i16,
+    fields: &Value,
+    revision_author: Uuid,
+) -> Result<Outcome> {
+    let pending: Option<(String, i16, Value)> = sqlx::query_as(
+        "SELECT rv.title, rv.status, rv.fields FROM stage_item_revision p \
+         JOIN item_revision rv ON rv.id = p.revision_id \
+         WHERE p.stage_id = $1 AND p.item_id = $2 FOR UPDATE OF p",
+    )
+    .bind(stage)
+    .bind(stored.id)
+    .fetch_optional(&mut *run.tx)
+    .await
+    .context("failed to read the stage's pending revision")?;
+    let current =
+        pending.unwrap_or_else(|| (stored.title.clone(), stored.status, stored.fields.clone()));
+    if current.0 == r.title && current.1 == status && &current.2 == fields {
+        return Ok(Outcome::Unchanged);
+    }
+    let revision_id = match r.revision_id {
+        Some(id) => {
+            require_id(id, "revision_id")?;
+            if revision_exists(run, id).await? {
+                anyhow::bail!(
+                    "revision {id} is already stored; a changed item needs a new \
+                     revision_id, or none"
+                );
+            }
+            id
+        }
+        None => Uuid::now_v7(),
+    };
+    sqlx::query(
+        "INSERT INTO item_revision (id, item_id, author_id, title, status, fields, created, log, \
+         tenant_id, stage_id) \
+         SELECT $1, $2, $3, $4, $5, $6, $7, $8, tenant_id, $9 FROM item WHERE id = $2",
+    )
+    .bind(revision_id)
+    .bind(stored.id)
+    .bind(revision_author)
+    .bind(&r.title)
+    .bind(status)
+    .bind(fields)
+    .bind(r.changed)
+    .bind(r.log.as_deref())
+    .bind(stage)
+    .execute(&mut *run.tx)
+    .await
+    .context("failed to insert the stage's revision")?;
+    Item::point_stage_at(
+        &mut run.tx,
+        stage,
+        stored.id,
+        revision_id,
+        stored.current_revision_id,
+        revision_author,
+        r.changed,
+    )
+    .await?;
+    Ok(Outcome::Updated)
+}
+
+/// Import one `delete` record naming an item: remove it, with its revisions,
+/// comments, aliases, menu links and queued embed jobs, through
+/// [`Item::delete_in`], the same path `ItemService::delete` (the admin
+/// delete button) takes, inside the import's own transaction instead of its
+/// own. The search entry drops the same way too: the database trigger that
+/// queues it fires on the `DELETE FROM item` either path runs. An id that is
+/// not a stored item is unchanged, so a rerun is idempotent.
+pub(crate) async fn delete_item(run: &mut Run<'_>, id: Uuid) -> Result<Outcome> {
+    require_id(id, "id")?;
+    if stored_item(run, id).await?.is_none() {
+        return Ok(Outcome::Unchanged);
+    }
+    Item::delete_in(&mut run.tx, id).await?;
+    Ok(Outcome::Deleted)
 }
 
 /// A stored revision, as a record would describe it.
@@ -277,7 +461,7 @@ pub(crate) async fn import_revision(run: &mut Run<'_>, r: RevisionRecord) -> Res
     check_title(&r.title)?;
     let status = r.status.unwrap_or(1);
     require_flag(status, "status")?;
-    let fields = r
+    let mut fields = r
         .fields
         .clone()
         .unwrap_or_else(|| Value::Object(Default::default()));
@@ -293,12 +477,16 @@ pub(crate) async fn import_revision(run: &mut Run<'_>, r: RevisionRecord) -> Res
     };
     let stored: Option<StoredRevision> = sqlx::query_as(
         "SELECT item_id, author_id, title, status, fields, created, log \
-         FROM item_revision WHERE id = $1",
+         FROM item_revision WHERE id = $1 AND tenant_id = $2",
     )
     .bind(r.id)
+    .bind(run.tenant)
     .fetch_optional(&mut *run.tx)
     .await
     .context("failed to look up the revision")?;
+    if stored.is_none() {
+        refuse_other_site(run, SiteTable::Revision, r.id).await?;
+    }
     if let Some(stored) = stored {
         if stored == wanted {
             return Ok(Outcome::Unchanged);
@@ -333,11 +521,11 @@ pub(crate) async fn import_revision(run: &mut Run<'_>, r: RevisionRecord) -> Res
     require_user(run, r.author_id, "author_id").await?;
     // A past revision's file references are not the item's: only the
     // current revision's are recorded, as a form save records them.
-    check_fields(run, &item.item_type, &fields, None).await?;
+    check_fields(run, &item.item_type, &mut fields, None).await?;
 
     sqlx::query(
-        "INSERT INTO item_revision (id, item_id, author_id, title, status, fields, created, log) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+        "INSERT INTO item_revision (id, item_id, author_id, title, status, fields, created, log, \
+         tenant_id) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
     )
     .bind(r.id)
     .bind(r.item_id)
@@ -347,6 +535,7 @@ pub(crate) async fn import_revision(run: &mut Run<'_>, r: RevisionRecord) -> Res
     .bind(&fields)
     .bind(r.created)
     .bind(&r.log)
+    .bind(run.tenant)
     .execute(&mut *run.tx)
     .await
     .context("failed to insert the revision")?;

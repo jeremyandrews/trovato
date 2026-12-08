@@ -23,6 +23,16 @@ use trovato_kernel::models::tile::{CreateTile, Tile};
 use trovato_kernel::tap::UserContext;
 use uuid::Uuid;
 
+/// Every test here writes (items, gathers, tiles, users), and each write bumps
+/// a cache generation, which clears that whole kind on the shared app up to
+/// 250 ms later. The query count test warms the page and then counts the next
+/// request, so a sibling's bump landing between the two costs one more
+/// statement: 18 for one row and 17 for six. It holds this for writing and
+/// every other test holds it for reading, each through its cleanups; the count
+/// test settles its own writes after taking it, which also covers bumps from
+/// cleanups that ran just before.
+static COUNTS: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
+
 /// A unique marker for this test's titles, machine names and gather ids.
 ///
 /// Prefixed so it never parses as a UUID: a gather filter value is untagged,
@@ -223,6 +233,7 @@ fn linked_titles(tile: &str, marker: &str) -> Vec<String> {
 #[test]
 fn a_gather_tile_lists_the_first_rows_in_the_gathers_order() {
     run_test(async {
+        common::hold_until_cleanup(COUNTS.read().await);
         let app = shared_app().await;
         let page = sidebar_page(app).await;
         let marker = stamp();
@@ -267,6 +278,7 @@ fn a_gather_tile_lists_the_first_rows_in_the_gathers_order() {
 #[test]
 fn a_gather_the_viewer_may_not_run_renders_no_tile() {
     run_test(async {
+        common::hold_until_cleanup(COUNTS.read().await);
         let app = shared_app().await;
         let page = sidebar_page(app).await;
         let marker = stamp();
@@ -304,6 +316,7 @@ fn a_gather_the_viewer_may_not_run_renders_no_tile() {
 #[test]
 fn a_gather_on_the_current_user_shows_each_viewer_their_own_rows() {
     run_test(async {
+        common::hold_until_cleanup(COUNTS.read().await);
         let app = shared_app().await;
         let page = sidebar_page(app).await;
         let marker = stamp();
@@ -352,6 +365,7 @@ fn a_gather_on_the_current_user_shows_each_viewer_their_own_rows() {
 #[test]
 fn a_gather_tile_on_current_item_excludes_the_item_it_is_shown_on() {
     run_test(async {
+        common::hold_until_cleanup(COUNTS.read().await);
         let app = shared_app().await;
         let marker = stamp();
         let a = conference(app, &format!("B186 conf {marker} A"), Uuid::nil()).await;
@@ -404,6 +418,7 @@ fn a_gather_tile_on_current_item_excludes_the_item_it_is_shown_on() {
 #[test]
 fn a_tile_with_item_types_visibility_shows_only_on_matching_item_pages() {
     run_test(async {
+        common::hold_until_cleanup(COUNTS.read().await);
         let app = shared_app().await;
         let marker = stamp();
         let a = conference(app, &format!("B186 types {marker} A"), Uuid::nil()).await;
@@ -458,6 +473,7 @@ fn a_tile_with_item_types_visibility_shows_only_on_matching_item_pages() {
 #[test]
 fn a_gather_tile_on_a_current_item_field_lists_items_sharing_a_tag() {
     run_test(async {
+        common::hold_until_cleanup(COUNTS.read().await);
         let app = shared_app().await;
         app.ensure_conference_type().await;
         let marker = stamp();
@@ -604,9 +620,31 @@ fn statement_count(events: &[(String, tracing::Level, String)]) -> usize {
     count
 }
 
+/// The statements of two renders of `page`: the count and text of the one
+/// with fewer.
+async fn cheaper_render(app: &TestApp, page: &str) -> (usize, Vec<String>) {
+    let mut best: Option<(usize, Vec<String>)> = None;
+    for _ in 0..2 {
+        let events = events_for(app, page, "").await;
+        let count = statement_count(&events);
+        if best.as_ref().is_none_or(|(n, _)| count < *n) {
+            let sql = events
+                .into_iter()
+                .filter(|(target, _, _)| target == "sqlx::query")
+                .map(|(_, _, text)| text)
+                .collect();
+            best = Some((count, sql));
+        }
+    }
+    best.expect("two renders")
+}
+
 #[test]
 fn a_gather_tile_costs_the_same_queries_for_one_row_as_for_six() {
     run_test(async {
+        // Before any write: no sibling may bump a cache generation between
+        // the warm-up and the request counted after it.
+        common::hold_until_cleanup(COUNTS.write().await);
         let app = shared_app().await;
         let page = sidebar_page(app).await;
 
@@ -623,9 +661,13 @@ fn a_gather_tile_costs_the_same_queries_for_one_row_as_for_six() {
 
         // Warm every cache, then count with only the one-row tile placed. The
         // writes above bump cache generations; let those clears land first.
+        // Both cases warm the same way and count the cheaper of two renders:
+        // a query that grows with the rows is in every render, while a cache
+        // refill that lands in one capture is not the tile's cost.
         common::settle_cache_generations().await;
         let _ = get(app, &page, "").await;
-        let one_count = statement_count(&events_for(app, &page, "").await);
+        let _ = get(app, &page, "").await;
+        let (one_count, one_sql) = cheaper_render(app, &page).await;
         Tile::delete(&app.db, one_tile_id).await.unwrap();
 
         let six = stamp();
@@ -646,12 +688,15 @@ fn a_gather_tile_costs_the_same_queries_for_one_row_as_for_six() {
         let html = get(app, &page, "").await;
         let six_html = tile_html(&html, &six_tile).unwrap_or_else(|| panic!("{html}"));
         assert_eq!(linked_titles(six_html, &six).len(), 6, "{six_html}");
-        let six_count = statement_count(&events_for(app, &page, "").await);
+        let (six_count, six_sql) = cheaper_render(app, &page).await;
 
         assert_eq!(
-            one_count, six_count,
+            one_count,
+            six_count,
             "a gather tile's queries do not grow with its rows: {one_count} for one row, \
-             {six_count} for six"
+             {six_count} for six\none row:\n{}\nsix rows:\n{}",
+            one_sql.join("\n"),
+            six_sql.join("\n")
         );
     });
 }
@@ -659,6 +704,7 @@ fn a_gather_tile_costs_the_same_queries_for_one_row_as_for_six() {
 #[test]
 fn an_unknown_gather_renders_no_tile_and_warns_once() {
     run_test(async {
+        common::hold_until_cleanup(COUNTS.read().await);
         let app = shared_app().await;
         let page = sidebar_page(app).await;
         let marker = stamp();
@@ -799,6 +845,7 @@ fn forget_tile(app: &TestApp, machine_name: &str) {
 #[test]
 fn the_tile_form_stores_an_item_count_from_one_to_fifty() {
     run_test(async {
+        common::hold_until_cleanup(COUNTS.read().await);
         let app = shared_app().await;
         let cookies = admin_session(app).await;
 
@@ -847,6 +894,7 @@ fn the_tile_form_stores_an_item_count_from_one_to_fifty() {
 #[test]
 fn the_tile_form_refuses_an_item_count_outside_one_to_fifty() {
     run_test(async {
+        common::hold_until_cleanup(COUNTS.read().await);
         let app = shared_app().await;
         let cookies = admin_session(app).await;
 
@@ -879,6 +927,7 @@ fn the_tile_form_refuses_an_item_count_outside_one_to_fifty() {
 #[test]
 fn the_tile_form_stores_and_redisplays_item_types() {
     run_test(async {
+        common::hold_until_cleanup(COUNTS.read().await);
         let app = shared_app().await;
         let cookies = admin_session(app).await;
 
@@ -930,6 +979,7 @@ fn the_tile_form_stores_and_redisplays_item_types() {
 #[test]
 fn the_tile_form_refuses_an_invalid_item_type() {
     run_test(async {
+        common::hold_until_cleanup(COUNTS.read().await);
         let app = shared_app().await;
         let cookies = admin_session(app).await;
 

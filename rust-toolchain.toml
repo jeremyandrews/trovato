@@ -20,11 +20,9 @@
 # This is what makes future toolchain bumps non-surprising: the lints are fixed by
 # the bumper, deliberately, instead of ambushing the next unrelated CI run.
 #
-# 1.96.0 specifically: `main` is already clippy-clean against it (commit 52e8260
-# fixed those lints). Pinning to the older 1.94.1 would re-introduce the divergence.
 
 [toolchain]
-channel = "1.96.0"
+channel = "1.97.0"
 components = ["rustfmt", "clippy"]
 # wasm32-wasip1 is the plugin compile target used by the Test, Coverage, and Build
 # CI jobs; carrying it here means every consumer of the pin gets it automatically.

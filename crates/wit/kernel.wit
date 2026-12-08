@@ -179,7 +179,7 @@ interface user-api {
     /// costs one query per hundred, not one per member; a malformed id or
     /// more than 100 is refused.
     ///
-    /// Added by B73, after 0.104.0: a new function in an existing interface
+    /// Added by B73 in 0.105.0: a new function in an existing interface
     /// and a new manifest capability; no existing signature changed.
     load-users: func(user-ids: list<string>) -> result<string, string>;
 
@@ -196,7 +196,7 @@ interface user-api {
     /// No status or identity filter beyond the capability gate: a blocked
     /// account or the anonymous account answers like any other.
     ///
-    /// Added by B179, after 0.104.0: a new function in an existing interface
+    /// Added by B179 in 0.105.0: a new function in an existing interface
     /// and no new manifest capability; no existing signature changed.
     find-user-by-name: func(name: string) -> result<string, string>;
 
@@ -209,7 +209,7 @@ interface user-api {
     /// name, matching case-insensitively. `prefix` must be 1 to 255
     /// characters; the same visibility rule as `find-user-by-name` applies.
     ///
-    /// Added by B179, after 0.104.0: a new function in an existing interface
+    /// Added by B179 in 0.105.0: a new function in an existing interface
     /// and no new manifest capability; no existing signature changed.
     find-users-by-name-prefix: func(prefix: string) -> result<string, string>;
 }
@@ -244,9 +244,9 @@ interface ai-api {
 }
 
 /// Cryptographic primitives — SHA-256, HMAC-SHA256, secure random bytes,
-/// and constant-time comparison. Plugins use these instead of bundling
-/// their own crypto into WASM (large, slow, and risky). All byte outputs
-/// are hex-encoded strings.
+/// constant-time comparison, and ES256 JWT signing with an operator-held
+/// key. Plugins use these instead of bundling their own crypto into WASM
+/// (large, slow, and risky). All byte outputs are hex-encoded strings.
 ///
 /// ABI note (PF-3 / D-21): the registered host import field names now match
 /// these kebab-case identifiers exactly (`sha256`, `hmac-sha256`,
@@ -266,6 +266,34 @@ interface crypto-api {
 
     /// Constant-time equality of two byte strings (timing-attack safe).
     constant-time-eq: func(a: string, b: string) -> bool;
+
+    /// Sign a JWT with ES256, using a key the operator holds and mapped to
+    /// this plugin. The key material never crosses into WASM memory: the
+    /// plugin names it by `key-ref`, a short id the operator chose, never a
+    /// raw environment variable or file path of the plugin's own choosing.
+    ///
+    /// The operator maps `(plugin name, key-ref)` to an environment variable
+    /// or a file holding a PEM PKCS#8 P-256 private key (the `.p8` format
+    /// Apple issues for APNs), in the `crypto_signing_keys` site config entry
+    /// (see the plugin guide's "Signing a JWT" section). A plugin may use
+    /// only the keys mapped for it; the host parses and caches the key and
+    /// never returns it, logs it or puts it in an error.
+    ///
+    /// `header-json` is the JWS header the plugin wants, typically just
+    /// `{"kid": "..."}`: the host sets `alg` to `ES256` and refuses a header
+    /// that names a different one. `claims-json` is the JWT claim set,
+    /// unexamined beyond being valid JSON. Returns the compact JWS
+    /// (`header.claims.signature`, each part base64url-encoded).
+    ///
+    /// Refused, each with its own code: no key mapped for this plugin under
+    /// `key-ref` (also the answer for a key mapped to a different plugin, so
+    /// a refusal cannot be used to probe who owns a key-ref), the mapped key
+    /// is not a usable P-256 key, `header-json` or `claims-json` is not valid
+    /// JSON, and a header that names an `alg` other than `ES256`.
+    ///
+    /// Added by B273 in 0.106.0: a new function in an existing
+    /// interface; no existing signature changed.
+    sign-jwt-es256: func(key-ref: string, header-json: string, claims-json: string) -> result<string, s32>;
 }
 
 /// Outbound HTTP — the kernel performs the request on the plugin's behalf,
@@ -344,6 +372,15 @@ interface queue {
     /// applies v2 retry/backoff/dead-letter semantics regardless of entry point.
     /// `payload-json` must be well-formed JSON.
     enqueue: func(queue-name: string, payload-json: string, opts-json: string) -> result<_, string>;
+
+    /// Push into a queue another plugin has shared with the caller (B81a).
+    /// The owner declares `shared_with` in its `tap-queue-info` entry; the
+    /// kernel reads that at push time and refuses (`-42`) when the owner is not
+    /// loaded, does not declare the queue, or does not list the caller. The job
+    /// is stored under the owner and reaches its `tap-queue-worker` as
+    /// `{ "sender", "queue", "payload" }`, the sender being the caller's name
+    /// as the kernel knows it. `payload-json` must be well-formed JSON.
+    push-to: func(owner: string, queue-name: string, payload-json: string) -> result<_, string>;
 }
 
 /// Outgoing mail, narrow by construction (added at 0.101).
@@ -402,7 +439,7 @@ interface mail {
     /// code for all three); a user who opted out of this plugin's mail; and the
     /// subject and body rules `send-to-site-contacts` applies.
     ///
-    /// Added by B73, after 0.104.0: a new function in an existing interface
+    /// Added by B73 in 0.105.0: a new function in an existing interface
     /// and a new manifest capability; no existing signature changed.
     send-to-user: func(user-id: string, subject: string, body: string) -> result<_, string>;
 }
@@ -415,7 +452,7 @@ interface mail {
 /// item forms apply: `plain_text` always, `filtered_html` with
 /// `use filtered_html`, `full_html` with `use full_html`.
 ///
-/// Added by B71, after 0.104.0.
+/// Added by B71 in 0.105.0.
 interface text-format {
     /// Filter `text` through the named format. Errors when the format is
     /// unknown or the acting user may not use it; never returns the text
@@ -451,7 +488,7 @@ interface text-format {
 /// 100 rows, 32 filters, 8 sorts, 3 relationships. Statements run under a
 /// 5 second timeout (-12 when it is hit).
 ///
-/// Added by B80, after 0.105.0: a new interface; no existing signature changed.
+/// Added by B80 in 0.105.0: a new interface; no existing signature changed.
 interface query {
     run: func(definition-json: string, options-json: string) -> result<string, string>;
 }
@@ -463,10 +500,30 @@ interface query {
 /// this plugin declared (-90), the id a new machine name (-91 invalid, -92
 /// taken). `list-owned` returns the owner's vocabularies as a JSON array.
 ///
-/// Added by B108, after 0.104.0: a new interface; no existing signature changed.
+/// Added by B108 in 0.105.0: a new interface; no existing signature changed.
 interface vocabulary {
     create-owned: func(request-json: string) -> result<string, string>;
     list-owned: func(owner-type: string, owner-id: string) -> result<string, string>;
+}
+
+/// Geocoding (B320): an address to coordinates, through the `geo.geocode`
+/// provider slot (`SLOT_GEO_GEOCODE`, `docs/design/slots.md`).
+///
+/// `geocode` takes `{"v": 1, "address", "country"?, "language"?}` (the address
+/// at most 512 characters, the country a two letter code) and returns the answer
+/// as JSON discriminated by `result`: `found` with `latitude`, `longitude`,
+/// `label` and `accuracy`; `not_found`; `temporary` or `permanent` with a
+/// `message`; or `unavailable` when only the built in provider is chosen (when
+/// a plugin provider was asked and every one failed, the answer is `temporary`). A failure to geocode is an
+/// answer, never an error, so a save can go on without a point. The kernel
+/// caches answers (30 days, `not_found` one day) and keeps each provider to the
+/// minimum interval its manifest declares. The address goes to the vendor the
+/// operator chose. Errors: -10 when the kernel has no geocoding service, -14 for
+/// a request that is not JSON of this shape.
+///
+/// Added by B320 in 0.107.0: a new interface; no existing signature changed.
+interface geo {
+    geocode: func(request-json: string) -> result<string, string>;
 }
 
 /// Precise timers (B278): work due at a known second, not on the next cron run.
@@ -483,11 +540,47 @@ interface vocabulary {
 /// the site's limit, a repeat under the site's minimum, and a plugin already
 /// holding as many timers as the site allows.
 ///
-/// Added by B278, after 0.106.0: a new interface; no existing signature changed.
+/// Added by B278 in 0.106.0: a new interface; no existing signature changed.
 interface timer {
     set: func(timer-json: string) -> result<_, string>;
     cancel: func(name: string) -> result<bool, string>;
     get: func(name: string) -> result<option<string>, string>;
+}
+
+/// Group membership as the acting user (B298c). Every call is decided by the
+/// group's rules for the user the request is for, never by the plugin's own
+/// authority.
+///
+/// `is-member` and `has-permission` answer for the acting user; `member-roles`
+/// returns their individual roles as a JSON array. `my-groups` returns
+/// `{total, groups: [{group_id, title, group_type, state, member_count}]}` and
+/// `group-members` returns `{total, members: [{user_id, name, state, roles,
+/// created, expires}]}`, both paged by `offset` and `limit` (at most 100):
+/// `group-members` lists active members, and pending and invited ones too for a
+/// user who may administer members. `add-relationship` takes `{kind, target_id,
+/// roles?}`, kind `member` or `content`, and returns `{action}`; for the acting
+/// user it is a join, a request or an acceptance by the group's join policy, for
+/// another user an invitation or an addition, for content a placement.
+/// `remove-relationship` takes the same and says whether there was one.
+///
+/// Errors: -110 invalid, -111 not found, -112 denied, -113 conflict (policy or
+/// state), -114 the group is full.
+///
+/// Added by B298c in 0.106.0: a new interface; no existing signature changed.
+interface group-api {
+    is-member: func(group-id: string) -> result<bool, string>;
+    member-roles: func(group-id: string) -> result<string, string>;
+    has-permission: func(group-id: string, permission: string) -> result<bool, string>;
+    my-groups: func(offset: u32, limit: u32) -> result<string, string>;
+    group-members: func(group-id: string, offset: u32, limit: u32) -> result<string, string>;
+    add-relationship: func(group-id: string, request-json: string) -> result<string, string>;
+    remove-relationship: func(group-id: string, request-json: string) -> result<bool, string>;
+    /// What a group page needs: the group, its policy, the user's standing and what they may do.
+    group-info: func(group-id: string) -> result<string, string>;
+    /// Every group type's config, for a user holding the site permission `administer group types`.
+    group-types: func() -> result<string, string>;
+    /// Save one group type's config, for a user holding `administer group types`.
+    save-group-type: func(type-json: string) -> result<_, string>;
 }
 
 /// The plugin world — all imports and exports for a Trovato plugin.
@@ -538,6 +631,8 @@ world plugin {
     import query;
     import vocabulary;
     import timer;
+    import group-api;
+    import geo;
 
     // --- Tap export naming convention (PF-3 / D-1, sub-decision 1) ----------
     // Host *import* fields above are kebab-case and match these WIT identifiers
@@ -575,6 +670,11 @@ world plugin {
     export tap-item-insert: func(item-json: string) -> result<_, string>;
     export tap-item-update: func(item-json: string) -> result<_, string>;
     export tap-item-delete: func(item-id: string) -> result<_, string>;
+    // Item access: returns "Grant", "Deny" or "Neutral". A Deny from any
+    // plugin wins; otherwise a Grant allows. A Grant of anything but view to
+    // an unauthenticated user is ignored, and the anonymous user is never an
+    // item's author (its id, the nil UUID, is also the author of every config
+    // imported item).
     export tap-item-access: func(item-json: string, op: string) -> string;
 
     // Pre-save mutation hook — fires before insert/update; plugins may return
@@ -583,12 +683,16 @@ world plugin {
 
     // Field-level access control. The opaque `field-access-json` carries a
     // BATCH: a FieldAccessBatchInput { user{user_id,authenticated,permissions},
-    // item_type, operation ("view"|"edit"), fields[] } — one dispatch decides a
-    // whole field set for one type. The plugin returns a FieldAccessBatchResult
+    // item_type, operation ("view"|"edit"), fields[], item? } — one dispatch
+    // decides a whole field set for one type. The optional `item` block, present
+    // when the decision is about a real item, is { groups[{group_id, group_type,
+    // relation ("group"|"content"), member, roles[]}] }: the groups holding the
+    // item and the viewer's roles in each. A decision is a function of the
+    // viewer, type, field, operation and that block alone: no item id and no
+    // field value is sent. The plugin returns a FieldAccessBatchResult
     // { decisions: map<field, "Allow"|"Deny"|"NoOpinion"> }; an absent field is
     // NoOpinion. The kernel aggregates deny-wins across plugins with a fail-open
-    // default (NoOpinion / no implementer => visible). Granularity is type-level
-    // (no per-item identity); per-item is a post-1.0 additive `item` block.
+    // default (NoOpinion / no implementer => visible).
     export tap-field-access: func(field-access-json: string) -> string;
 
     // Categories (dispatch pending) — term-json/term-id payloads grounded by the
@@ -651,8 +755,8 @@ world plugin {
     // the `tap-api` response above, added at 0.101.
     //
     // `tap-theme`'s no-input `() -> string` shape has nothing to guess, and
-    // nothing consumes what it would return: in Drupal the equivalent registers
-    // templates, which needs template discovery and override resolution the
+    // nothing consumes what it would return: a tap that registered templates
+    // would need template discovery and override resolution, which the
     // kernel does not have. `tap-preprocess-item`'s context+item payload is
     // grounded by `tap-item-view`, and dispatching it means first deciding which
     // render-context keys a plugin may overwrite (`csrf_token` and
@@ -664,6 +768,20 @@ world plugin {
     // Search
     export tap-item-update-index: func(item-json: string) -> string;
 
+    // Field kinds (additive): a plugin declares kinds
+    // of field as data. `tap-field-kinds` answers a JSON array of FieldKind
+    // ({name "<plugin>:<kind>", label, parts[{name, label, required, input}]}),
+    // read once when plugins load. The two optional taps below take a
+    // FieldKindRequest {values[{field, delta, kind, settings, value}]} holding
+    // every value of the plugin's kinds in one item, once per plugin per write
+    // or render. `tap-field-validate` answers {values:[normalised...]} in the
+    // same order or {errors:[{field, delta, part, message}]}; the kernel then
+    // re-runs the structural check on what came back. `tap-field-render`
+    // answers {html:[fragment...]}; every fragment is sanitised by the kernel.
+    export tap-field-kinds: func() -> string;
+    export tap-field-validate: func(request-json: string) -> string;
+    export tap-field-render: func(request-json: string) -> string;
+
     // Cron & queues
     export tap-cron: func() -> result<_, string>;
     export tap-queue-info: func() -> string;
@@ -672,6 +790,16 @@ world plugin {
     // "run_at", "fired_at", "repeat_secs", "attempt"}`. A trap, or an object
     // with an `error` string, is a failed attempt, retried with backoff.
     export tap-timer: func(timer-json: string) -> result<_, string>;
+
+    // Edge cache purge (B303): the kernel dispatches this once per drain of
+    // its pending set, to whichever enabled plugin implements it. The input
+    // is a JSON object `{"tags": [string, ...], "all": bool}`: the cache tags
+    // that changed, or `all: true` (tags then empty) when more changed than
+    // is worth naming, or a stage publish moved everything at once. A plugin
+    // only enqueues delivery on its own queue here (`queue.enqueue`);
+    // `tap-queue-worker` does the actual purge, so the plugin queue's retry
+    // and backoff cover a CDN that is briefly unreachable.
+    export tap-cache-purge: func(purge-json: string) -> result<_, string>;
 
     // User lifecycle — the login/logout/register/update/delete taps all receive
     // a JSON object carrying the affected user's id (`{"user_id": "..."}`).
@@ -684,6 +812,32 @@ world plugin {
     // GDPR user-data export (dispatch pending) — plugins return their
     // per-user records as a JSON array of UserExportData.
     export tap-user-export: func(user-json: string) -> string;
+
+    // Provider slot `mail.transport` (B315). Called only on a plugin the
+    // operator chose for the slot (`SLOT_MAIL_TRANSPORT`), never on any other.
+    // Slot taps are named `tap-slot-` plus the slot id with dots as dashes
+    // (`mail.transport` -> `tap-slot-mail-transport`; the bulk slot shares this
+    // tap and contract). The input is a JSON object with `"v": 1` and every field of the
+    // queued message (message_id, from_name, from_address, reply_to, to,
+    // subject, text, html, attachments [filename, content_type, base64 data],
+    // unsubscribe_url). The output is `{"result":"accepted"}`,
+    // `{"result":"temporary","message":...}` or `{"result":"permanent","message":...}`.
+    // `temporary` means the message was NOT accepted: the kernel may offer it to
+    // the next provider and retries it later. A provider unsure whether the far
+    // end took it must fail (trap or unreadable output), which is retried
+    // without falling over, so one attempt never reaches two providers.
+    export tap-slot-mail-transport: func(message-json: string) -> string;
+
+    // Provider slot `geo.geocode` (B320). Called only on a plugin the operator
+    // chose for the slot (`SLOT_GEO_GEOCODE`). The input is `{"v": 1, "address",
+    // "country"?, "language"?}`; the output is `{"result":"found","latitude",
+    // "longitude","label","accuracy"}`, `{"result":"not_found"}`,
+    // `{"result":"temporary","message"}` or `{"result":"permanent","message"}`.
+    // Geocoding is idempotent: `temporary` and an unreadable answer fall over to
+    // the next provider, `found`, `not_found` and `permanent` end the chain. A
+    // manifest may declare `[slots.min_interval_ms] "geo.geocode" = 1000`, the
+    // least time between two calls to the provider on one server.
+    export tap-slot-geo-geocode: func(request-json: string) -> string;
 
     // Account-recovery extension point (FR-7c). A plugin provides one or more
     // recovery *methods*; the kernel owns the *flow* (account binding, the flow
@@ -720,6 +874,13 @@ world plugin {
     // authenticated}` in, `{owner_id, access}` out, `access` one of grant,
     // deny, neutral. Dispatched only to the plugin that declared the owner type.
     export tap-vocabulary-owner-access: func(request-json: string) -> string;
+
+    // Groups (B298a, `action` added by B298c): `{event, action, kind, group_id,
+    // group_type, target_type, target_id, state?, roles?}` in, `action` one of
+    // create, add, remove, join, leave, request, approve, reject, invite, accept,
+    // decline, expire, role_change, content_add, content_remove; `event` one of
+    // insert, update, delete; `kind` member or content. A notification: the answer is not read.
+    export tap-group-relationship: func(event-json: string) -> string;
 
     // AI governance (dispatch pending) — `tap-ai-request` decides allow/modify/
     // deny for an outbound AI request (AiRequestContext in, AiRequestDecision

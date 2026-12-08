@@ -1,0 +1,34 @@
+# The `date_range` look (docs/design/display.md, section 2).
+label = "Range"
+accepts = ["date"]
+
+[[settings]]
+name = "end_field"
+label = "End date field"
+type = "field"
+types = ["date"]
+
+[[settings]]
+name = "separator"
+label = "Separator"
+type = "text"
+max_length = 16
+default = " – "
+
+[[settings]]
+name = "collapse_same_day"
+label = "One date when both are the same day"
+type = "boolean"
+default = true
+
+[[settings]]
+name = "preset"
+label = "Format"
+type = "select"
+default = "medium"
+options = [
+  { value = "short", label = "Short" },
+  { value = "medium", label = "Medium" },
+  { value = "long", label = "Long" },
+  { value = "long_time", label = "Long with the time" },
+]

@@ -9,6 +9,7 @@ pub mod item;
 pub mod item_type;
 pub mod language;
 pub mod menu_link;
+pub mod password_policy;
 pub mod password_reset;
 pub mod role;
 pub mod site_config;
@@ -22,10 +23,7 @@ pub mod user_mail_preference;
 pub mod webauthn_credential;
 pub mod workflow;
 
-pub use assistant::{
-    Conversation, PROPOSAL_APPLIED, PROPOSAL_DISCARDED, PROPOSAL_FAILED, PROPOSAL_PROPOSED,
-    Proposal, STATUS_CLOSED, STATUS_OPEN, TranscriptEntry,
-};
+pub use assistant::{Conversation, STATUS_CLOSED, STATUS_OPEN, TranscriptEntry};
 pub use category::{
     Category, CreateCategory, CreateTag, Tag, TagHierarchy, TagTreeNode, TagWithDepth,
     UpdateCategory, UpdateTag,
@@ -36,13 +34,14 @@ pub use item::{CreateItem, Item, ItemRevision, ModeratedItem, UpdateItem};
 pub use item_type::{CreateItemType, ItemType};
 pub use language::{CreateLanguage, Language};
 pub use menu_link::{CreateMenuLink, MenuLink, UpdateMenuLink};
+pub use password_policy::{PasswordPolicy, PasswordPolicyInput, PolicyChange};
 pub use password_reset::PasswordResetToken;
 pub use role::Role;
 pub use site_config::{RegistrationMode, SiteConfig};
 pub use stage::{CreateStage, Stage, StageReferences};
 pub use subscription::Subscription;
-pub use tenant::{DEFAULT_TENANT_ID, Tenant, TenantContext};
-pub use url_alias::{CreateUrlAlias, UpdateUrlAlias, UrlAlias};
+pub use tenant::{DEFAULT_TENANT_ID, Tenant, TenantContext, TenantDomain};
+pub use url_alias::{AliasedPage, CreateUrlAlias, UpdateUrlAlias, UrlAlias};
 pub use user::{CreateUser, UpdateUser, User};
 pub use webauthn_credential::WebauthnCredential;
 

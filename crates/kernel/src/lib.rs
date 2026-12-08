@@ -6,6 +6,7 @@
 // Items exposed for integration tests and plugin use; not all are consumed by the binary.
 #![allow(dead_code)]
 
+pub mod access;
 pub mod assistant;
 pub mod audit;
 pub mod batch;
@@ -17,11 +18,16 @@ pub mod config_storage;
 pub mod content;
 pub mod cron;
 pub mod db;
+pub mod display;
+pub mod drupal;
+pub mod edge_cache;
 pub mod error;
+pub(crate) mod external_identity;
 pub mod file;
 pub mod form;
 pub mod gather;
 pub mod generate;
+pub mod group;
 pub mod host;
 pub mod i18n;
 pub mod import;
@@ -36,19 +42,24 @@ pub(crate) mod net_policy;
 pub mod pagination;
 pub mod permissions;
 pub mod plugin;
+pub(crate) mod plugin_http_allow;
 pub mod recovery;
 pub mod redis_conn;
 pub mod routes;
 pub mod search;
 pub mod services;
 pub mod session;
+pub mod settings_schema;
+pub mod slots;
 pub mod stage;
 pub mod state;
 pub mod system_log;
 pub mod tap;
 pub mod telemetry;
+pub mod tenant_scope;
 pub mod theme;
 pub mod timer;
+pub mod tools;
 pub mod update_status;
 
 // Re-export key types for testing
