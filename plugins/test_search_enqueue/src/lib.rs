@@ -8,6 +8,8 @@
 //! queues it when `enqueue` is true. It reports `{ "nonce", "updated",
 //! "queued" }` to the `result` variable, `queued` being the host's answer
 //! (rows queued, or a negative error code).
+//! With `"structured": true` it retitles through the structured `db` update
+//! instead, finding the row by its old title in `"from"`.
 
 use serde_json::{Value, json};
 use trovato_sdk::host;
@@ -30,11 +32,24 @@ fn tap_cron(_input: Value) -> Value {
             .to_string()
     };
     let id = text("id");
-    let updated = host::execute_raw(
-        "UPDATE item SET title = $1 WHERE id = $2::uuid",
-        &[json!(text("title")), json!(id)],
-    )
-    .map_or_else(i64::from, |n| n as i64);
+    let structured = step
+        .get("structured")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let updated = if structured {
+        host::db::update(
+            "item",
+            &json!({ "title": text("title") }),
+            &json!({ "title": text("from") }),
+        )
+        .map_or_else(i64::from, |n| n as i64)
+    } else {
+        host::execute_raw(
+            "UPDATE item SET title = $1 WHERE id = $2::uuid",
+            &[json!(text("title")), json!(id)],
+        )
+        .map_or_else(i64::from, |n| n as i64)
+    };
     let queued = if step
         .get("enqueue")
         .and_then(Value::as_bool)

@@ -305,21 +305,22 @@ async fn do_execute_raw(
     };
 
     let _ = conn.execute("COMMIT").await;
-    bump_tables(sql_guard::relations(sql).iter().map(String::as_str));
+    clear_and_bump_tables(sql_guard::relations(sql).iter().map(String::as_str)).await;
 
     Ok(result.rows_affected())
 }
 
-/// Tell every server whose in-process cache holds rows of `tables` to clear it
-/// (`cache::generation`). A plugin write has no handle on the kernel's
-/// services, so this server clears on its own bump too, within the poll.
-fn bump_tables<'a>(tables: impl IntoIterator<Item = &'a str>) {
+/// After a plugin write has committed: clear this server's in-process cache of
+/// every kind that holds rows of `tables`, awaited, and then tell the other
+/// servers to clear theirs (`cache::generation::clear_then_bump`). The plugin's
+/// next read, or the redirect it answers with, never sees the old row here.
+async fn clear_and_bump_tables<'a>(tables: impl IntoIterator<Item = &'a str>) {
     let kinds: Vec<CacheKind> = tables
         .into_iter()
         .filter_map(CacheKind::for_table)
         .collect();
     if !kinds.is_empty() {
-        crate::cache::generation::bump_all(&kinds);
+        crate::cache::generation::clear_then_bump(&kinds).await;
     }
 }
 
@@ -494,7 +495,7 @@ async fn do_insert(
 
     // Bypass read-only guard since INSERT RETURNING needs row results.
     let rows = fetch_rows(pool, &sql, &params, Access::ReadWrite).await?;
-    bump_tables([table]);
+    clear_and_bump_tables([table]).await;
     Ok(rows)
 }
 
@@ -728,7 +729,7 @@ async fn do_upsert(
     );
     let params: Vec<serde_json::Value> = data.into_iter().map(|(_, v)| v).collect();
     let rows = fetch_rows(pool, &sql, &params, Access::ReadWrite).await?;
-    bump_tables([table]);
+    clear_and_bump_tables([table]).await;
     Ok(rows)
 }
 

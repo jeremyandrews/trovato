@@ -1803,6 +1803,11 @@ impl AppState {
         // a bump from any server clears that cache here. A single server runs
         // this too; it then only ever sees its own bumps.
         crate::cache::generation::init(state.redis());
+        let writer = state.clone();
+        crate::cache::generation::set_local_clear(move |kind| {
+            let state = writer.clone();
+            async move { state.clear_local_cache(kind).await }
+        });
         let watched = state.clone();
         crate::cache::generation::spawn_watcher_from(
             state.redis().clone(),
