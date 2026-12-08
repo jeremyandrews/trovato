@@ -305,6 +305,8 @@ async fn do_execute_raw(
     };
 
     let _ = conn.execute("COMMIT").await;
+    // Hand the connection back first: a reload the clear starts needs one.
+    drop(conn);
     clear_and_bump_tables(sql_guard::relations(sql).iter().map(String::as_str)).await;
 
     Ok(result.rows_affected())
@@ -313,7 +315,9 @@ async fn do_execute_raw(
 /// After a plugin write has committed: clear this server's in-process cache of
 /// every kind that holds rows of `tables`, awaited, and then tell the other
 /// servers to clear theirs (`cache::generation::clear_then_bump`). The plugin's
-/// next read, or the redirect it answers with, never sees the old row here.
+/// next read, or the redirect it answers with, finds the new row here. A reload
+/// that fails is logged and left to the watcher's retry; until then this server
+/// may still serve what it held before.
 async fn clear_and_bump_tables<'a>(tables: impl IntoIterator<Item = &'a str>) {
     let kinds: Vec<CacheKind> = tables
         .into_iter()

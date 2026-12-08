@@ -106,6 +106,9 @@ async fn plugin_app() -> &'static TestApp {
                 3600,
             ));
             let app = TestApp::with_config(move |config| config.plugins_dirs = vec![plugins]).await;
+            // A watcher's first poll runs at once. Let it finish before any
+            // test primes the cache, so no later poll can clear for us.
+            tokio::time::sleep(trovato_kernel::cache::generation::SETTLE).await;
 
             for (name, status) in saved {
                 match status {

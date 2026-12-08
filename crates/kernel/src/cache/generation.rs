@@ -28,7 +28,8 @@
 //! A plugin's write through the `db` host functions clears its own server at
 //! once too: [`clear_then_bump`] runs the clear registered with
 //! [`set_local_clear`] (awaited, so the plugin's next read sees the new row)
-//! and then bumps, as a kernel write does.
+//! and then bumps, as a kernel write does. Until startup registers that clear, a
+//! plugin write only bumps, and the watcher clears this server on its next poll.
 //!
 //! No messages, no payload, no origin: a bump clears the whole kind, including
 //! on the server that wrote. When Redis cannot be reached the poller logs once
@@ -251,9 +252,10 @@ async fn clear_then(
     bump: impl FnOnce(&[CacheKind]),
 ) {
     if let Some(hook) = hook {
-        let mut seen = HashSet::new();
-        for kind in kinds.iter().copied().filter(|k| seen.insert(*k)) {
-            hook(kind).await;
+        for (i, kind) in kinds.iter().copied().enumerate() {
+            if !kinds[..i].contains(&kind) {
+                hook(kind).await;
+            }
         }
     }
     bump(kinds);
