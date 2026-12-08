@@ -357,7 +357,8 @@ ceiling raised or that flag.
 
 `trovato import` now accepts a `user` record whose `password_hash` is a
 Drupal hash (`$2y$` bcrypt, `$S$` SHA 512, `$P$` or `$H$` MD5, or a `U$`
-form from a Drupal 6 upgrade). The account signs in with its old password,
+form from a Drupal 6 upgrade), up to a bcrypt cost of 16 or a portable
+count of 2^20; a hash beyond that is refused. The account signs in with its old password,
 and that first sign in replaces the stored hash with an Argon2id hash. No
 migration; nothing else writes such a hash. Until an account signs in, its
 stored hash is a weaker one than Argon2id, so treat the import file as

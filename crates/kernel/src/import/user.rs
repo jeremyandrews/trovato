@@ -126,7 +126,8 @@ pub(crate) async fn import_user(run: &mut Run<'_>, r: UserRecord) -> Result<Outc
         anyhow::bail!(
             "password_hash is not a format Trovato verifies (an Argon2 PHC string \
              $argon2id$..., or a Drupal hash: $2y$ bcrypt, $S$ SHA 512, $P$ or $H$ MD5, \
-             or a U$ prefixed one); leave it out, and set a password with \
+             or a U$ prefixed one, with a bcrypt cost of 4 to 16 and a portable hash \
+             count character from 7 to 20 as a power of two); leave it out, and set a password with \
              `trovato user reset-password` after the import"
         );
     }

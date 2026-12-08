@@ -30,8 +30,9 @@
 //! Every comparison is constant time. The cost of a portable hash is the
 //! stored iteration count, capped at 2^20 here to bound the work an imported
 //! value can demand (Drupal's own default is 2^16); a bcrypt cost over 16 is
-//! likewise refused. Neither limit is a weakening: a hash beyond it is
-//! simply not recognised, and the account resets its password.
+//! likewise refused (Drupal allows up to 30 and PHP up to 31). Neither limit
+//! is a weakening: a hash beyond it is simply not recognised, import refuses
+//! it, and the account resets its password.
 
 use md5::Digest as _;
 use subtle::ConstantTimeEq;
@@ -48,7 +49,7 @@ const MAX_BCRYPT_COST: u32 = 16;
 const ITOA64: &[u8; 64] = b"./0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
 
 /// Which function a portable hash iterates.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Portable {
     Sha512,
     Md5,
@@ -100,7 +101,11 @@ fn recognise(hash: &str) -> Option<Format<'_>> {
         return None;
     }
     let count = ITOA64.iter().position(|c| *c == b[3])?;
+    // The last character of a 22 character MD5 digest carries two bits, so
+    // only `.`, `/`, `0` and `1` can end one; any other can never match.
+    let tail_ok = algo == Portable::Sha512 || matches!(b[33], b'.' | b'/' | b'0' | b'1');
     let valid = (MIN_COUNT_LOG2..=MAX_COUNT_LOG2).contains(&count)
+        && tail_ok
         && b[4..].iter().all(|c| ITOA64.contains(c));
     valid.then_some(Format::Portable {
         algo,
@@ -292,8 +297,26 @@ mod tests {
     }
 
     #[test]
+    fn an_md5_hash_no_digest_can_equal_is_not_recognised() {
+        // The final character of the valid `$P$` vector, replaced by one a
+        // 16 byte digest can never end in.
+        let bad = "$P$712345678fCTPDEK5pWc9v/SzXbiP6z";
+        assert!(!is_legacy_hash(bad));
+        assert!(is_legacy_hash(VECTORS[4].0));
+    }
+
+    #[test]
     fn a_password_over_the_drupal_limit_never_matches() {
-        assert!(!verify(VECTORS[0].0, &"a".repeat(513)));
+        // A bcrypt hash of 72 'a's: PHP truncates to 72 bytes, so 512 'a's
+        // match it and only the 512 byte limit refuses 513.
+        let hash = bcrypt::hash_with_result("a".repeat(72), 4)
+            .unwrap()
+            .to_string()
+            .replacen("$2b$", "$2y$", 1);
+        assert!(is_legacy_hash(&hash));
+        assert!(verify(&hash, &"a".repeat(72)));
+        assert!(verify(&hash, &"a".repeat(512)));
+        assert!(!verify(&hash, &"a".repeat(513)));
     }
 
     #[test]
