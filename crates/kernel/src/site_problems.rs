@@ -16,7 +16,7 @@
 use std::future::Future;
 
 /// The problems found in the startup settings.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SiteProblems {
     /// `SITE_URL` as configured.
     pub site_url: String,

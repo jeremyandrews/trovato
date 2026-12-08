@@ -258,6 +258,7 @@ async fn request_reset(
     let mut context = tera::Context::new();
     context.insert("stage", "sent");
     context.insert("message", answer);
+    context.insert("link_sent", &send);
     render_page(
         &state,
         &session,
