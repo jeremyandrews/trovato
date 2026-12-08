@@ -1,5 +1,8 @@
 //! Exercises the shipped upgrade grant against an isolated pre-upgrade permission table.
 
+// Integration fixtures fail the test immediately on setup errors.
+#![allow(clippy::expect_used)]
+
 mod common;
 
 #[test]

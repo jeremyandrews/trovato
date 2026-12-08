@@ -7,6 +7,14 @@ here needs nothing beyond the ordinary upgrade.
 Each entry says what changed, who it affects, and how to find out whether that
 is you **before** you upgrade.
 
+## Page builder access
+
+Fresh installations enable the page builder. An existing site keeps its recorded plugin state. A site with no recorded state uses the new default.
+
+The item form, component list and item writes now require `use page builder` to edit layouts, including on sites that disable the plugin. Editors can still change a title or body while keeping the stored layout.
+
+The upgrade grants the permission once to site roles that could create content or edit it through a role permission, including grants for individual types. Administrators already have access. Roles whose editing access comes solely from a plugin rule, such as a blog author's right to edit their own post, need an explicit grant to keep editing layouts. On the People permissions screen, select **use page builder** for each affected role and save. This also lets its members read the component list.
+
 ## Upgrading with no downtime, and rolling back
 
 These hold for every release from the one that added `trovato migrate` on.

@@ -6,13 +6,34 @@
 
 use trovato_sdk::prelude::*;
 
+/// A landing page composed with the visual editor.
+#[plugin_tap]
+pub fn tap_item_info() -> Vec<ContentTypeDefinition> {
+    vec![ContentTypeDefinition {
+        machine_name: "landing_page".into(),
+        label: "Landing page".into(),
+        description: "A page you compose from sections with the page builder.".into(),
+        title_label: None,
+        fields: vec![
+            FieldDefinition::new("layout", FieldType::PageBuilder)
+                .label("Page layout")
+                .required(),
+        ],
+    }]
+}
+
 /// Register page builder permissions.
 #[plugin_tap]
 pub fn tap_perm() -> Vec<PermissionDefinition> {
-    vec![PermissionDefinition {
+    let mut permissions = vec![PermissionDefinition {
         name: "use page builder".into(),
         description: "Create and edit pages using the visual drag-and-drop page builder".into(),
-    }]
+    }];
+    permissions.push(PermissionDefinition::new(
+        "create landing_page content",
+        "Create Landing pages",
+    ));
+    permissions
 }
 
 /// Register page builder menu items.
@@ -22,6 +43,8 @@ pub fn tap_menu() -> Vec<MenuDefinition> {
 }
 
 #[cfg(test)]
+// Tests fail immediately when the declared type is absent.
+#[allow(clippy::expect_used)]
 mod tests {
     use super::*;
 

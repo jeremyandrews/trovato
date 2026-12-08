@@ -74,6 +74,7 @@ pub(crate) async fn build(
         .with_default_placeholder(translate(state, "Search...", &language))
         .with_owner_hint(translate(state, "Choose the owner first", &language))
         .with_field_modes(modes)
+        .with_layout_access(user)
         .with_publish_allowed(user.can(PUBLISH_CONTENT) && moderation.is_none());
     // A failure to read the limits leaves the size off the widget; the server
     // still enforces the limit on the upload.

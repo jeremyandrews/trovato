@@ -866,8 +866,9 @@ impl ItemService {
         item_type: &str,
         fields: Option<&serde_json::Value>,
         existing: Option<&serde_json::Value>,
+        user: &UserContext,
     ) -> Result<()> {
-        let Some(fields) = fields.and_then(|f| f.as_object()) else {
+        let Some(fields) = fields else {
             return Ok(());
         };
         let mut conn = self.inner.pool.acquire().await?;
@@ -879,12 +880,26 @@ impl ItemService {
             .iter()
             .filter(|d| matches!(d.field_type, trovato_sdk::types::FieldType::PageBuilder))
         {
-            let Some(value) = fields.get(&def.field_name) else {
-                continue;
-            };
-            if value.is_null() || existing.and_then(|e| e.get(&def.field_name)) == Some(value) {
+            let value = fields.get(&def.field_name);
+            let previous = existing.and_then(|stored| stored.get(&def.field_name));
+            if value == previous {
                 continue;
             }
+            if !super::page_builder::may_edit_layout(user) {
+                refused.push((
+                    def.field_name.clone(),
+                    super::page_builder_components::FieldError {
+                        location: String::new(),
+                        component: String::new(),
+                        field: String::new(),
+                        message: "You do not have permission to edit this layout.".into(),
+                    },
+                ));
+                continue;
+            }
+            let Some(value) = value.filter(|value| !value.is_null()) else {
+                continue;
+            };
             for error in registry.validate_page(value) {
                 refused.push((def.field_name.clone(), error));
             }
@@ -1109,7 +1124,7 @@ impl ItemService {
         }
 
         // Pages are checked after presave, so what is stored is what passed.
-        self.validate_page_builder_fields(&input.item_type, input.fields.as_ref(), None)
+        self.validate_page_builder_fields(&input.item_type, input.fields.as_ref(), None, user)
             .await?;
         self.validate_owned_terms(&input.item_type, input.fields.as_ref(), None)
             .await?;
@@ -1177,8 +1192,13 @@ impl ItemService {
         fields: &mut serde_json::Value,
         previous: Option<&serde_json::Value>,
     ) -> Result<FileReferences> {
-        self.validate_page_builder_fields(item_type, Some(fields), previous)
-            .await?;
+        self.validate_page_builder_fields(
+            item_type,
+            Some(fields),
+            previous,
+            &UserContext::background(),
+        )
+        .await?;
         self.validate_owned_terms(item_type, Some(fields), previous)
             .await?;
         self.checked_file_references(item_type, Some(fields), previous)
@@ -1662,8 +1682,17 @@ impl ItemService {
                     .load_translation(item_id, language)
                     .await?
                     .map(|t| t.fields);
-                self.gate_field_writes(user, &item.item_type, Some(fields), stored.as_ref())
-                    .await?
+                let gated = self
+                    .gate_field_writes(user, &item.item_type, Some(fields), stored.as_ref())
+                    .await?;
+                self.validate_page_builder_fields(
+                    &item.item_type,
+                    gated.as_ref(),
+                    stored.as_ref(),
+                    user,
+                )
+                .await?;
+                gated
             }
             None => None,
         };
@@ -2140,6 +2169,7 @@ impl ItemService {
         // Field-level and publish gates, after item-level access and before the
         // presave tap. A denied field the submission left out is copied back
         // here, so a partial `fields` object cannot erase it.
+        let mut draft_fields = None;
         let mut moderated_state = None;
         let mut forward = false;
         if self.is_moderated(&existing.item_type).await {
@@ -2170,6 +2200,7 @@ impl ItemService {
             {
                 input.title.get_or_insert_with(|| latest.title.clone());
                 input.fields.get_or_insert_with(|| latest.fields.clone());
+                draft_fields = Some(latest.fields.clone());
             }
             forward = to == moderation::DRAFT && existing.is_published();
             input.status = Some(if forward {
@@ -2204,6 +2235,7 @@ impl ItemService {
         if in_stage.is_some() && Self::changes_live_only(&input, &existing) {
             return Err(WriteDenied::LiveOnlyInStage.into());
         }
+        let prior_fields = draft_fields.as_ref().unwrap_or(&existing.fields);
         let gated_fields = self
             .gate_field_writes(
                 user,
@@ -2244,7 +2276,8 @@ impl ItemService {
         self.validate_page_builder_fields(
             &existing.item_type,
             input.fields.as_ref(),
-            Some(&existing.fields),
+            Some(prior_fields),
+            user,
         )
         .await?;
         self.validate_owned_terms(

@@ -592,8 +592,20 @@ async fn browse_media(
 /// plugins declare (`components/<name>.root.toml`), in the same field format
 /// plus each one's `source`: the editor's page settings form, after the
 /// built in title.
-async fn list_page_builder_components(State(state): State<AppState>) -> impl IntoResponse {
-    Json(state.page_builder_components().api_response())
+async fn list_page_builder_components(
+    State(state): State<AppState>,
+    session: Session,
+) -> axum::response::Response {
+    if let Err(refusal) = crate::routes::helpers::require_permission_json(
+        &state,
+        &session,
+        crate::content::page_builder::USE_PAGE_BUILDER,
+    )
+    .await
+    {
+        return refusal.into_response();
+    }
+    Json(state.page_builder_components().api_response()).into_response()
 }
 
 /// Body of `POST /api/v1/page-builder/preview`.
@@ -622,8 +634,12 @@ async fn preview_page_builder_component(
     session: Session,
     Json(request): Json<PreviewRequest>,
 ) -> axum::response::Response {
-    if let Err(refusal) =
-        crate::routes::helpers::require_permission_json(&state, &session, "use page builder").await
+    if let Err(refusal) = crate::routes::helpers::require_permission_json(
+        &state,
+        &session,
+        crate::content::page_builder::USE_PAGE_BUILDER,
+    )
+    .await
     {
         return refusal.into_response();
     }
