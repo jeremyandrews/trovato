@@ -50,21 +50,12 @@ jobs:
     # under a minute. The nightly million cases add about four minutes.
     timeout-minutes: 40
     steps:
+      - uses: actions/checkout@v5
+
       - name: Validate differential test case count
         env:
           REQUESTED_CASES: ${{ github.event_name == 'schedule' && '1000000' || inputs.cases }}
-        shell: python
-        run: |
-          import os
-          from pathlib import Path
-
-          cases = os.environ["REQUESTED_CASES"]
-          if not cases.isascii() or not cases.isdecimal() or not 1 <= int(cases) <= 4294967295:
-              raise SystemExit("The differential test requires a positive 32-bit case count.")
-          with Path(os.environ["GITHUB_ENV"]).open("a") as env:
-              print(f"PROPTEST_CASES={cases}", file=env)
-
-      - uses: actions/checkout@v5
+        run: python3 scripts/lean-case-count.py >> "$GITHUB_ENV"
 
       - name: Install elan
         run: |
