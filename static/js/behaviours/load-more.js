@@ -19,27 +19,31 @@ for (const link of document.querySelectorAll('[data-behaviour="load_more"]')) {
       if (!response.ok) throw new Error(String(response.status));
       const page = new DOMParser().parseFromString(await response.text(), "text/html");
       const rows = page.querySelector(link.dataset.target);
+      const nodes = rows ? [...rows.children] : [];
       const added = [];
-      for (const node of rows ? [...rows.children] : []) {
-        // A spread's rows sit in a list or table inside the target: the next
-        // page's list or table continues the last one when it is the same
-        // kind (no group heading between them), so the rows stay one list.
-        const last = target.lastElementChild;
-        const sameKind = last && last.tagName === node.tagName && last.className === node.className;
-        const isList = node.tagName === "UL" || node.tagName === "OL" || node.classList.contains("spread-list__items");
-        if (sameKind && isList) {
-          const items = [...node.children];
-          last.append(...items);
-          added.push(...items);
-        } else if (sameKind && node.tagName === "TABLE" && last.tBodies[0] && node.tBodies[0]) {
-          const items = [...node.tBodies[0].rows];
-          last.tBodies[0].append(...items);
-          added.push(...items);
-        } else {
-          target.append(node);
-          added.push(node);
-        }
+      // A spread's rows sit in a list or table inside the target: the next
+      // page's first list or table continues the last one here when it is
+      // the same kind (no group heading between them), so the rows stay one
+      // list. Everything after it is appended as it comes.
+      const first = nodes[0];
+      const last = target.lastElementChild;
+      const sameKind = first && last && first.tagName && last.tagName === first.tagName
+        && last.className === first.className;
+      const isList = sameKind && (first.tagName === "UL" || first.tagName === "OL"
+        || (first.classList && first.classList.contains("spread-list__items")));
+      if (isList) {
+        const items = [...first.children];
+        last.append(...items);
+        added.push(...items);
+        nodes.shift();
+      } else if (sameKind && first.tagName === "TABLE" && last.tBodies[0] && first.tBodies[0]) {
+        const items = [...first.tBodies[0].rows];
+        last.tBodies[0].append(...items);
+        added.push(...items);
+        nodes.shift();
       }
+      if (nodes.length) target.append(...nodes);
+      added.push(...nodes);
       // Focus moves to the first new row, so a keyboard or screen reader
       // user continues where the appended rows start.
       if (added.length) {

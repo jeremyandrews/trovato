@@ -97,3 +97,42 @@ test('a link to another site is followed, not loaded in place', async () => {
   assert.equal(event.prevented, false);
   assert.equal(p.fetched.length, 0);
 });
+
+test('the next page of a spread continues its list instead of adding a second', async () => {
+  const appendedToList = [];
+  const appendedToTarget = [];
+  const list = { tagName: 'UL', className: 'spread spread--grid', append: (...rows) => appendedToList.push(...rows) };
+  const row = (n) => ({ id: n, setAttribute() {}, focus() {} });
+  const nextList = { tagName: 'UL', className: 'spread spread--grid', children: [row(3), row(4)] };
+  let onClick = null;
+  const link = {
+    href: 'https://site.test/blog?page=2',
+    dataset: { target: '#rows' },
+    addEventListener(type, fn) { if (type === 'click') onClick = fn; },
+    setAttribute() {},
+    getAttribute(name) { return name === 'href' ? this.href : null; },
+    removeAttribute() {},
+    remove() {},
+  };
+  const target = { lastElementChild: list, append: (...nodes) => appendedToTarget.push(...nodes) };
+  const context = {
+    URL,
+    window: { location: { origin: 'https://site.test', href: 'https://site.test/blog' } },
+    document: {
+      baseURI: 'https://site.test/blog',
+      querySelectorAll: (s) => (s === '[data-behaviour="load_more"]' ? [link] : []),
+      querySelector: (s) => (s === '#rows' ? target : null),
+    },
+    DOMParser: class {
+      parseFromString() {
+        return { querySelector: (s) => (s === '#rows' ? { children: [nextList] } : null) };
+      }
+    },
+    fetch: async () => ({ ok: true, text: async () => '<html></html>' }),
+  };
+  vm.createContext(context);
+  vm.runInContext(SOURCE, context);
+  await onClick({ preventDefault() {} });
+  assert.deepEqual(appendedToList.map((r) => r.id), [3, 4], 'the rows join the last list');
+  assert.equal(appendedToTarget.length, 0, 'no second list');
+});
