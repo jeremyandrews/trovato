@@ -1,11 +1,12 @@
+import Trovato.JsonTheorems
 import Lean
 import Trovato.AccessTheorems
 
 /-!
 # Proof hygiene
 
-Prints the axioms each theorem in `Trovato.AccessTheorems` (and the
-model's own `Trovato.Access`) depends on, and fails if any depends on
+Prints the axioms each theorem in `Trovato.JsonTheorems`,
+`Trovato.AccessTheorems` and the model's own `Trovato.Access` depends on, and fails if any depends on
 `sorryAx` or on an axiom other than `propext`, `Classical.choice` and
 `Quot.sound`. `native_decide` would show up here as `Lean.ofReduceBool`.
 Run it after `lake build`:
@@ -20,7 +21,7 @@ open Lean Elab Command
 
 def allowedAxioms : List Name := [``propext, ``Classical.choice, ``Quot.sound]
 
-def checkedModules : List Name := [`Trovato.AccessTheorems, `Trovato.Access]
+def checkedModules : List Name := [`Trovato.JsonTheorems, `Trovato.AccessTheorems, `Trovato.Access]
 
 #eval show CommandElabM Unit from do
   let env ← getEnv
