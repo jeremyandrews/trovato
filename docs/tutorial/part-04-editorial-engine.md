@@ -420,7 +420,11 @@ fit Ritrovo. It publishes an item whose fields hold `field_publish_on` as a Unix
 timestamp, and no form offers that field. It changes the published flag, not the
 stage, and Ritrovo publishes by stage. The plugin registers a **Scheduled**
 entry, which **Structure > Menus** lists under "Plugin-registered navigation",
-and its address, `/admin/content/scheduled`, answers "Page not found". To use it
+and its address, `/admin/content/scheduled`, opens a table of every item with a
+publish or an unpublish date, soonest first, with its title, type, status, both
+dates and when it last changed. Only a holder of `schedule publishing` may open
+it, and each row still follows the item access rules, so an unpublished title
+shows only to someone who may view it. To use it
 on your own type, add an Integer field named `field_publish_on` and keep the
 items on Live unpublished until then.
 

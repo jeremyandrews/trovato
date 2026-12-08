@@ -224,6 +224,6 @@ Plugins name admin pages two ways. A `tap_api` route (the plugin serves the page
 | `/admin/media` | nav only | Content | - (plugins/trovato_media/src/lib.rs:48) | served by kernel admin::media_library (kernel gate is "access files", not plugin-gated) | view media content | trovato_media |
 | `/admin/config/oauth` | nav only | Configuration | - (plugins/trovato_oauth2/src/lib.rs:19) | NOT ROUTED (404) | administer oauth clients | trovato_oauth2 |
 | `/admin/config/redirects` | nav only | Configuration | - (plugins/trovato_redirects/src/lib.rs:18) | served by kernel admin_redirect::list_redirects (since B164-2) | administer redirects | trovato_redirects |
-| `/admin/content/scheduled` | nav only | Content | - (plugins/trovato_scheduled_publishing/src/lib.rs:23) | NOT ROUTED (404) | schedule publishing | trovato_scheduled_publishing |
+| `/admin/content/scheduled` | nav only entry, page served by the `scheduled_items` gather route (`display.routes`, migration 002) | Content | plugins/trovato_scheduled_publishing/migrations/002_scheduled_items_listing.sql | 200 (403 without the permission, 401 anonymous) | schedule publishing | trovato_scheduled_publishing |
 | `/admin/config/seo` | nav only | Configuration | - (plugins/trovato_seo/src/lib.rs:27) | NOT ROUTED (404) | administer seo | trovato_seo |
 | `/admin/config/webhooks` | nav only | Configuration | - (plugins/trovato_webhooks/src/lib.rs:19) | NOT ROUTED (404) | administer webhooks | trovato_webhooks |
