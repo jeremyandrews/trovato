@@ -1335,39 +1335,40 @@ html {
 }
 
 /* ═══════════════════════════════════════════════════════════════
-   BLOG TEASER
+   BLOG TEASER: the `summary` lens
    ═══════════════════════════════════════════════════════════════ */
-.blog-teaser {
+.lens--summary {
     padding: 1.75rem 0;
     border-bottom: 1px solid var(--gray-100);
 }
 
-.blog-teaser__title {
+.lens--summary .lens__title {
     font-size: 1.25rem;
     font-weight: 700;
     margin: 0 0 0.375rem;
 }
 
-.blog-teaser__title a {
+.lens--summary .lens__title a {
     color: var(--gray-900);
     transition: color var(--transition-fast);
 }
 
-.blog-teaser__title a:hover {
+.lens--summary .lens__title a:hover {
     color: var(--primary);
 }
 
-.blog-teaser__meta {
+.lens--summary > .field--look-date,
+.lens--summary > .field--look-author {
     color: var(--gray-400);
     font-size: 0.8125rem;
 }
 
-.blog-teaser__summary {
+.lens--summary .look-summary {
     color: var(--gray-600);
     line-height: 1.65;
 }
 
-.blog-teaser__read-more {
+.lens--summary .lens__read-more {
     display: inline-flex;
     align-items: center;
     gap: 0.25rem;

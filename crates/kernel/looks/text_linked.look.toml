@@ -1,0 +1,3 @@
+# The `text_linked` look (docs/design/display.md, section 2).
+label = "Linked to the item"
+accepts = ["text", "title", "type"]

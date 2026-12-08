@@ -1,0 +1,16 @@
+# The `category_trail` look (docs/design/display.md, section 2).
+label = "Hierarchy trail"
+accepts = ["category_reference"]
+
+[[settings]]
+name = "separator"
+label = "Separator"
+type = "text"
+max_length = 16
+default = " › "
+
+[[settings]]
+name = "link"
+label = "Link each term"
+type = "boolean"
+default = true

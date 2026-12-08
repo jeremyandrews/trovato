@@ -1,0 +1,17 @@
+# The `date_relative` look (docs/design/display.md, section 2).
+label = "Relative"
+accepts = ["date"]
+
+[[settings]]
+name = "granularity"
+label = "Finest unit"
+type = "select"
+default = "minutes"
+options = [
+  { value = "seconds", label = "Seconds" },
+  { value = "minutes", label = "Minutes" },
+  { value = "hours", label = "Hours" },
+  { value = "days", label = "Days" },
+  { value = "months", label = "Months" },
+  { value = "years", label = "Years" },
+]

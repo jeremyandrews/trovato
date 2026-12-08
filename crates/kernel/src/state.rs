@@ -15,7 +15,7 @@ use crate::middleware::language::LanguageSet;
 use crate::assistant::AssistantRegistry;
 use crate::batch::BatchService;
 use crate::cache::CacheLayer;
-use crate::config::{CacheConfig, Config};
+use crate::config::Config;
 use crate::config_storage::{ConfigStorage, DirectConfigStorage};
 use crate::content::{ContentTypeRegistry, ItemService, RecordTypeRegistry};
 use crate::cron::CronService;
@@ -276,6 +276,10 @@ struct AppStateInner {
     /// at runtime changes it.
     slots: crate::slots::SlotChoices,
 
+    /// The geocoding service behind the `geo` host interface and the
+    /// `geo.geocode` slot.
+    geo: Arc<services::geo::GeoService>,
+
     // --- Optional services (available when their plugins are enabled) ---
     /// Audit logging service.
     audit: Option<Arc<services::audit::AuditService>>,
@@ -364,8 +368,8 @@ impl AppState {
         // The `full_html` sanitizer keeps a form action on this origin.
         crate::content::set_site_origin(&config.site_url);
 
-        // Load cache configuration from environment
-        let cache_config = CacheConfig::from_env();
+        // The `CACHE_TTL*` settings, resolved with the rest of the configuration.
+        let cache_config = config.cache.clone();
 
         // Create PostgreSQL pool
         let db = db::create_pool(config)
@@ -758,6 +762,36 @@ impl AppState {
                 config.mail.clone(),
             ))
         });
+
+        // The geocoding service (`geo.geocode` slot, `SLOT_GEO_GEOCODE`). The
+        // providers are the operator's choice, each with the minimum interval
+        // its manifest declared; the cache and the pace live in the service.
+        let geo_providers: Vec<services::geo::GeoProvider> = config
+            .slots
+            .providers(crate::slots::GEO_GEOCODE)
+            .iter()
+            .map(|p| services::geo::GeoProvider {
+                provider: p.clone(),
+                min_interval: match p {
+                    crate::slots::Provider::Plugin(name) => enabled_discovered
+                        .get(name)
+                        .and_then(|(info, _)| {
+                            info.slots.min_interval_ms.get(crate::slots::GEO_GEOCODE)
+                        })
+                        .map_or(std::time::Duration::ZERO, |ms| {
+                            std::time::Duration::from_millis(*ms)
+                        }),
+                    crate::slots::Provider::Builtin => std::time::Duration::ZERO,
+                },
+            })
+            .collect();
+        let geo = Arc::new(services::geo::GeoService::new(
+            db.clone(),
+            geo_providers,
+            tap_dispatcher.clone(),
+            slot_services.clone(),
+            config.geocode_cache_days,
+        ));
 
         use crate::tap::{RequestServices, RequestState, UserContext};
 
@@ -1288,6 +1322,7 @@ impl AppState {
         // shared, weak cell.
         tap_services.set_gather_service(&gather);
         tap_services.set_group_service(&groups);
+        tap_services.set_geo_service(&geo);
 
         // Late-bind the item-access seam into the gather service (Story 3.4):
         // gather is constructed before ItemService, so it holds a OnceLock the
@@ -1568,11 +1603,12 @@ impl AppState {
 
         // Spawn background cache reload tasks for collection caches.
         // These periodically reload all entries from the database so that
-        // external changes (CLI config import, second server) become visible
-        // within the TTL window.
+        // external changes (CLI config import, second server whose generation
+        // bump this one missed) become visible within one reload interval. The
+        // caches themselves never expire their entries (B332, B349).
         {
             let ct = content_types.clone();
-            let interval = cache_config.ttl_content_types;
+            let interval = ct.reload_interval();
             tokio::spawn(async move {
                 let mut tick = tokio::time::interval(interval);
                 tick.tick().await; // skip immediate first tick
@@ -1592,7 +1628,7 @@ impl AppState {
             if let Err(e) = rules.reload().await {
                 warn!(error = %e, "failed to load group types");
             }
-            let interval = cache_config.ttl_content_types;
+            let interval = content_types.reload_interval();
             tokio::spawn(async move {
                 let mut tick = tokio::time::interval(interval);
                 tick.tick().await; // skip immediate first tick
@@ -1684,6 +1720,7 @@ impl AppState {
                 email,
                 smtp_summary: config.smtp_summary(),
                 slots: config.slots.clone(),
+                geo,
                 audit,
                 content_lock,
                 image_styles,
@@ -2247,6 +2284,11 @@ impl AppState {
     /// The operator's provider choice for every slot.
     pub fn slots(&self) -> &crate::slots::SlotChoices {
         &self.inner.slots
+    }
+
+    /// The geocoding service (`geo.geocode` slot).
+    pub fn geo(&self) -> &Arc<services::geo::GeoService> {
+        &self.inner.geo
     }
 
     /// The SMTP configuration the email service was built from, without the

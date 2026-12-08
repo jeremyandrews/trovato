@@ -1,0 +1,3 @@
+# The `reference_id` look (docs/design/display.md, section 2).
+label = "Id"
+accepts = ["record_reference"]

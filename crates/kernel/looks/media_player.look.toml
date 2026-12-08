@@ -1,0 +1,32 @@
+# The `media_player` look (docs/design/display.md, section 2).
+label = "Audio or video player"
+accepts = ["file"]
+
+[[settings]]
+name = "controls"
+label = "Controls"
+type = "boolean"
+default = true
+
+[[settings]]
+name = "loop"
+label = "Loop"
+type = "boolean"
+default = false
+
+[[settings]]
+name = "muted"
+label = "Muted"
+type = "boolean"
+default = false
+
+[[settings]]
+name = "autoplay"
+label = "Autoplay"
+type = "boolean"
+default = false
+
+[[constraints]]
+rule = "requires"
+when = "autoplay"
+then = "muted"

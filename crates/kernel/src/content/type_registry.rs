@@ -1,9 +1,11 @@
 //! Content type registry.
 //!
 //! Manages content type definitions collected from plugins via tap_item_info
-//! and synced to the database. Uses a TTL-based Moka cache with a background
-//! reload task so that external database changes (CLI config import, second
-//! server instance) become visible within a bounded window.
+//! and synced to the database. Holds them in a Moka cache whose entries never
+//! expire on a clock (B332): every write updates the cache and bumps the
+//! cross-server generation, and a background reload task rereads the rows so
+//! that a change this server missed (a config import, a second server, a direct
+//! database write) becomes visible within one reload interval.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -18,7 +20,15 @@ use crate::models::{CreateItemType, ItemType};
 use crate::tap::TapDispatcher;
 use trovato_sdk::types::{ContentTypeDefinition, FieldDefinition, FieldType};
 
+/// The shortest reload interval the registry accepts. `tokio::time::interval`
+/// panics on zero, which would end the reload task and leave a type deleted
+/// behind this server's back cached until a restart.
+const MIN_RELOAD_INTERVAL: Duration = Duration::from_secs(1);
+
 /// Maximum entries in the content type cache.
+///
+/// Far above the dozens of types typical of a large site. Sites exceeding
+/// this capacity can still evict entries by size.
 const MAX_CAPACITY: u64 = 500;
 
 /// Registry of content types.
@@ -33,7 +43,25 @@ pub struct ContentTypeRegistry {
 
 struct ContentTypeRegistryInner {
     pool: PgPool,
+
+    /// Every stored content type, by machine name.
+    ///
+    /// Not time-to-live bounded: freshness comes from the explicit insert or
+    /// invalidate every write does here (with a generation bump that makes every
+    /// other server reload), and from the periodic background reload
+    /// (`AppState::new`'s spawned task, which calls [`ContentTypeRegistry::reload_from_db`]
+    /// every [`ContentTypeRegistry::reload_interval`]) for a bump a server
+    /// missed. The reload removes an entry only once it confirms the row is
+    /// gone. Before B332 the cache's time to live was the reload interval, so
+    /// every entry expired at about the moment the reload that would refill it
+    /// was due, and between the two `list()` answered empty and `get()` said
+    /// "unknown type", as the gather query registry did before B349. The one
+    /// other way out is `MAX_CAPACITY` eviction, which no real site reaches.
     types: Cache<String, ContentTypeDefinition>,
+
+    /// How often the background task in `AppState::new` rereads the types
+    /// (`CACHE_TTL_CONTENT_TYPES`).
+    reload_interval: Duration,
 
     /// Serializes this server's writes with its reloads. A write holds it from
     /// its database write until its definition is cached; a reload holds it
@@ -276,14 +304,19 @@ fn normalize_label(s: &str) -> Option<String> {
 
 impl ContentTypeRegistry {
     /// Create a new content type registry.
-    pub fn new(pool: PgPool, ttl: Duration, metrics: Arc<Metrics>) -> Self {
+    ///
+    /// `reload_interval` (`CACHE_TTL_CONTENT_TYPES`) is how often the caller's
+    /// background task should call [`Self::reload_from_db`], at least
+    /// one second; the registry's entries never expire on a clock.
+    pub fn new(pool: PgPool, reload_interval: Duration, metrics: Arc<Metrics>) -> Self {
         Self {
             inner: Arc::new(ContentTypeRegistryInner {
                 pool,
-                types: Cache::builder()
-                    .max_capacity(MAX_CAPACITY)
-                    .time_to_live(ttl)
-                    .build(),
+                // No `time_to_live` here (deliberately, see the field doc): a
+                // time to live on this cache raced the very reload meant to
+                // refresh it (B332).
+                types: Cache::builder().max_capacity(MAX_CAPACITY).build(),
+                reload_interval: reload_interval.max(MIN_RELOAD_INTERVAL),
                 writes: tokio::sync::Mutex::new(()),
                 metrics,
                 field_kinds: std::sync::OnceLock::new(),
@@ -449,10 +482,18 @@ impl ContentTypeRegistry {
         }
     }
 
+    /// How often the background task in `AppState::new` calls
+    /// [`Self::reload_from_db`].
+    pub fn reload_interval(&self) -> Duration {
+        self.inner.reload_interval
+    }
+
     /// Reload all content types from the database into cache.
     ///
-    /// Called periodically by the background reload task to keep the
-    /// cache fresh so that external database changes become visible.
+    /// Called periodically by the background reload task, and on another
+    /// server's generation bump, so that external database changes become
+    /// visible. With no time to live on the cache, this is the only thing that
+    /// drops a type deleted behind this server's back.
     pub async fn reload_from_db(&self) -> Result<()> {
         let _reload = self.inner.writes.lock().await;
         let db_types = ItemType::list(&self.inner.pool).await?;
@@ -484,7 +525,15 @@ impl ContentTypeRegistry {
             return Ok(Some(def));
         }
 
-        // Cache miss — load from database
+        // Cache miss: load from the database, holding `writes` so a reload
+        // cannot drop a type deleted elsewhere between this read and the
+        // insert below, which would put the deleted type back until the next
+        // reload. No caller holds `writes` here.
+        let _load = self.inner.writes.lock().await;
+        // A preceding load or write may have filled the cache while we waited.
+        if let Some(def) = self.inner.types.get(type_name) {
+            return Ok(Some(def));
+        }
         let db_type = ItemType::find_by_type(&self.inner.pool, type_name).await?;
         if let Some(db_type) = db_type {
             let def = self.definition_from_row(&db_type);

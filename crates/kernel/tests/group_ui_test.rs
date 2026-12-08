@@ -496,3 +496,58 @@ fn the_directory_and_the_roles_screen_render() {
         assert!(html.contains(&w.group_type));
     });
 }
+
+/// The directory names the network's group types only: a type one blog owns
+/// is that blog's alone and never offered on the network's directory.
+#[test]
+fn the_directory_never_names_a_blogs_own_group_type() {
+    run_test(async {
+        let w = world("blogtype", JoinPolicy::Open, GroupVisibility::Public).await;
+        let (_, visitor_cookies, _) = w.user("visitor").await;
+        let blog = Uuid::now_v7();
+        let own = format!("{}own", w.marker);
+        let db = app().db.clone();
+        sqlx::query("INSERT INTO tenant (id, name, machine_name) VALUES ($1, $2, $2)")
+            .bind(blog)
+            .bind(format!("b298ui-{}", blog.simple()))
+            .execute(&db)
+            .await
+            .expect("create a blog");
+        // Deleting the blog deletes the type it owns.
+        defer_cleanup(move || async move {
+            let _ = sqlx::query("DELETE FROM tenant WHERE id = $1")
+                .bind(blog)
+                .execute(&db)
+                .await;
+        });
+        let mut config =
+            serde_json::to_value(GroupType::new(&own, "Blog only", GroupVisibility::Public))
+                .expect("serialize a group type");
+        if let Some(obj) = config.as_object_mut() {
+            obj.remove("machine_name");
+            obj.remove("label");
+        }
+        sqlx::query(
+            "INSERT INTO group_type (machine_name, label, config, tenant_id, created, changed) \
+             VALUES ($1, $2, $3, $4, 0, 0)",
+        )
+        .bind(&own)
+        .bind(format!("Label {own}"))
+        .bind(&config)
+        .bind(blog)
+        .execute(&app().db)
+        .await
+        .expect("a blog's own group type");
+
+        let (status, html) = get(&visitor_cookies, "/groups").await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            html.contains(&format!("/groups?type={}", w.group_type)),
+            "the network type is offered: {html}"
+        );
+        assert!(
+            !html.contains(&own),
+            "the network's directory names a blog's own type: {html}"
+        );
+    });
+}

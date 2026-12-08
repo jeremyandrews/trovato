@@ -1,0 +1,21 @@
+# The `image_background` look (docs/design/display.md, section 2).
+label = "Background"
+accepts = ["file"]
+
+[[settings]]
+name = "image_style"
+label = "Image style"
+type = "text"
+max_length = 64
+default = ""
+
+[[settings]]
+name = "image_set"
+label = "Image set"
+type = "image_set"
+
+[[settings]]
+name = "decorative"
+label = "Decorative (no text alternative)"
+type = "boolean"
+default = false

@@ -1119,6 +1119,88 @@ pub enum MailTransportResponse {
     },
 }
 
+// ---- Provider slot `geo.geocode` (`tap_slot_geo_geocode`, B320) --------------
+//
+// A plugin the operator chose for the `geo.geocode` slot receives one address
+// per call and answers with coordinates, "not found", or a failure. The same
+// request and answer travel through the `geo` host interface
+// (`host::geocode`), so a plugin that needs a point asks the kernel, which
+// caches answers and keeps each provider to its declared call rate.
+//
+//   #[plugin_tap]
+//   pub fn tap_slot_geo_geocode(request: GeocodeRequest) -> GeocodeResponse { … }
+
+/// Wire version of the `geo.geocode` request.
+pub const GEOCODE_REQUEST_VERSION: u32 = 1;
+
+/// Most characters an address may have.
+pub const GEOCODE_ADDRESS_MAX_CHARS: usize = 512;
+
+/// Input to `tap_slot_geo_geocode` and to `host::geocode`: one address.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GeocodeRequest {
+    /// Wire version, `1`.
+    pub v: u32,
+    /// The address as one string, at most 512 characters.
+    pub address: String,
+    /// A two letter country code (ISO 3166-1 alpha-2) the answer should favour.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub country: Option<String>,
+    /// The site language, a code such as `en`, for the label.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
+}
+
+impl GeocodeRequest {
+    /// A version 1 request for `address`, with no country bias and no language.
+    pub fn new(address: impl Into<String>) -> Self {
+        Self {
+            v: GEOCODE_REQUEST_VERSION,
+            address: address.into(),
+            country: None,
+            language: None,
+        }
+    }
+}
+
+/// Output of `tap_slot_geo_geocode`, discriminated by `result`.
+///
+/// Geocoding is idempotent, so the kernel falls over to the next provider of
+/// the chain on `temporary`, and stops on `found`, `not_found` and `permanent`.
+/// `not_found` is an answer, not an error: the kernel caches it for a day.
+/// `unavailable` is never answered by a provider: it is what `host::geocode`
+/// returns when only the built in provider is chosen. When a plugin provider was
+/// asked and every one failed temporarily, the answer is `temporary`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "result", rename_all = "snake_case")]
+pub enum GeocodeResponse {
+    /// The address is a place.
+    Found {
+        /// Degrees north, -90 to 90.
+        latitude: f64,
+        /// Degrees east, -180 to 180.
+        longitude: f64,
+        /// The provider's normalised label for the place.
+        label: String,
+        /// The provider's own accuracy word (`house`, `street`, `city`, ...).
+        accuracy: String,
+    },
+    /// The provider answered and knows no such place.
+    NotFound,
+    /// The provider could not answer now; another provider may.
+    Temporary {
+        /// What went wrong.
+        message: String,
+    },
+    /// The request cannot be answered by retrying it.
+    Permanent {
+        /// What is wrong.
+        message: String,
+    },
+    /// Host only: no provider could answer.
+    Unavailable,
+}
+
 /// Menu route definition returned by `tap_menu`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MenuDefinition {

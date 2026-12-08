@@ -581,6 +581,8 @@ async fn view_item(
             lens: crate::display::lens::FULL,
             language: &active_language,
             stage: Some(item.stage_id),
+            created: Some(item.created),
+            changed: Some(item.changed),
         },
         &page,
     )
@@ -711,6 +713,10 @@ async fn view_item(
     context.insert("children", &children_html);
     // The planned display tree the `lens/full*` templates walk.
     context.insert("display", &display);
+    context.insert(
+        "display_behaviours",
+        &crate::display::behaviour::scripts(&display.behaviours),
+    );
     context.insert("page_stylesheets", &page_stylesheets);
     // The page's root values (declared defaults when it has no page builder
     // content), for the item and page templates and every tile on the page.
@@ -2448,6 +2454,8 @@ async fn preview_revision(
             lens: crate::display::lens::FULL,
             language: &item.language,
             stage: None,
+            created: Some(item.created),
+            changed: Some(revision.created),
         },
     )
     .await;
@@ -2549,6 +2557,8 @@ async fn latest_version(
             lens: crate::display::lens::FULL,
             language: &item.language,
             stage: None,
+            created: Some(item.created),
+            changed: Some(revision.created),
         },
     )
     .await;

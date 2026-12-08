@@ -1,0 +1,18 @@
+# The `image_carousel` look (docs/design/display.md, section 2).
+label = "Carousel"
+accepts = ["file"]
+values = "all"
+behaviour = "carousel"
+
+[[settings]]
+name = "image_style"
+label = "Image style"
+type = "text"
+max_length = 64
+default = ""
+
+[[settings]]
+name = "loop"
+label = "Loop"
+type = "boolean"
+default = true

@@ -1,0 +1,2 @@
+{#- `date_range` look (docs/design/display.md, section 2): a start and an end, one date when both are the same day. Context: `display.values` (prepared by the plan), `display.settings`. -#}
+{%- for value in display.values -%}<time datetime="{{ value.start_datetime }}">{{ value.start_text }}</time>{% if value.end_text %}{{ display.settings.separator }}<time datetime="{{ value.end_datetime }}">{{ value.end_text }}</time>{% endif %}{%- endfor -%}

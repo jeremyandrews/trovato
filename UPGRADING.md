@@ -98,6 +98,44 @@ applied, so `trovato migrate` finds nothing to do.
 
 ## Unreleased
 
+### Groups are per blog: planned downtime
+
+**Who is affected:** anyone who upgrades by rolling image replacement rather
+than planned downtime, anyone running `TENANT_RESOLUTION_METHOD=host`, and
+anyone with their own SQL that writes `group_type` with `ON CONFLICT
+(machine_name)` or reads the group tables from a plugin on a blog's host.
+Apart from such SQL, nobody running a single server with brief downtime at
+each release needs to act; that SQL must be changed (below) whatever the
+downtime.
+
+**What changed.** Hosted tenancy part 7
+([docs/design/hosted-tenancy.md](docs/design/hosted-tenancy.md)) makes
+groups per blog. `20261231000100_incompatible_groups_per_tenant.sql` adds
+`tenant_id` to `group_type` (NULL, a network type every blog sees, for every
+existing row) and replaces its `machine_name` primary key with two partial
+unique indexes, `(machine_name) WHERE tenant_id IS NULL` and `(tenant_id,
+machine_name) WHERE tenant_id IS NOT NULL`. The previous release's group
+type save names the old key as its `ON CONFLICT` arbiter, so it would fail
+against the new schema; the migration is therefore named `_incompatible_`,
+and older binaries refuse to start against it. It also adds `tenant_id` to
+`group_relationship` (each existing row takes its group item's blog, so on a
+single site every row stays on the default tenant), removes any stored link
+of a group to an item on another blog (the item stays, outside the group),
+adds a trigger refusing a relationship not on its group's blog or a grouped
+item not on it, and adds an index on `(tenant_id, target_id, group_id)` for
+memberships. On a single site groups
+behave exactly as before. In `host` mode a plugin's own SQL over
+`group_type`, `group_relationship`, `group_stats` or `group_membership_role`
+is refused on a blog's host, so the `trovato_groups` directory, a group's
+content tab and its counts show nothing there for now.
+
+**What to do.** Take the site offline (or drain to maintenance mode) before
+running `trovato migrate`, replace every server with this release's binary,
+then bring it back. Rolling back after the migration means restoring from
+backup, as with any `_incompatible_` migration. Change your own SQL that
+writes `group_type` with `ON CONFLICT (machine_name)` to name
+`(machine_name) WHERE tenant_id IS NULL`.
+
 ### Signed in users and members see at least what anonymous visitors see in a group (behavior change)
 
 **Behavior change.** **Who is affected:** a site with a group type that is not
@@ -122,6 +160,29 @@ and individual roles.
 **How to find out.** For each group type that is not private, look for an
 outsider role whose site roles include `anonymous user`. Every permission it
 grants is now granted to every viewer of that type's groups.
+
+### Geocoding through a plugin: the `geo.geocode` slot, `geocode_cache`, `GEOCODE_CACHE_DAYS`
+
+**What changed.** A plugin can now turn an address into coordinates through the
+`geo.geocode` provider slot and the new `geo` host interface. One migration adds
+the `geocode_cache` table (expand only: nothing reads it but the new service, so
+the previous release ignores it and a rollback leaves it in place). Two settings
+are new and both optional: `SLOT_GEO_GEOCODE` (`builtin` by default) and
+`GEOCODE_CACHE_DAYS` (30).
+
+**Who it affects.** Nobody, unless you choose a provider: with the default the
+slot answers "not available", nothing is cached and no address leaves the site.
+A site that sets `SLOT_GEO_GEOCODE=plugin:trovato_geo_nominatim` (or another
+provider) sends the addresses its plugins ask about to that vendor, which is a
+privacy decision to take first (see [docs/deployment/geocoding.md](docs/deployment/geocoding.md)),
+and must set the plugin's `contact_email` variable for the public Nominatim.
+
+**What to check first.** Nothing is required. A plugin you wrote that already
+declares a host interface named `geo` is not affected either (the name was
+refused before this release). To use it: enable the provider plugin, set
+`SLOT_GEO_GEOCODE`, restart. A chosen plugin that is missing, disabled or does
+not offer the slot stops the server at startup, naming it.
+
 
 ## v0.106.0 — 2026-12-06
 

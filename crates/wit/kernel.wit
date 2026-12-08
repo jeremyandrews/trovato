@@ -497,6 +497,26 @@ interface vocabulary {
     list-owned: func(owner-type: string, owner-id: string) -> result<string, string>;
 }
 
+/// Geocoding (B320): an address to coordinates, through the `geo.geocode`
+/// provider slot (`SLOT_GEO_GEOCODE`, `docs/design/slots.md`).
+///
+/// `geocode` takes `{"v": 1, "address", "country"?, "language"?}` (the address
+/// at most 512 characters, the country a two letter code) and returns the answer
+/// as JSON discriminated by `result`: `found` with `latitude`, `longitude`,
+/// `label` and `accuracy`; `not_found`; `temporary` or `permanent` with a
+/// `message`; or `unavailable` when only the built in provider is chosen (when
+/// a plugin provider was asked and every one failed, the answer is `temporary`). A failure to geocode is an
+/// answer, never an error, so a save can go on without a point. The kernel
+/// caches answers (30 days, `not_found` one day) and keeps each provider to the
+/// minimum interval its manifest declares. The address goes to the vendor the
+/// operator chose. Errors: -10 when the kernel has no geocoding service, -14 for
+/// a request that is not JSON of this shape.
+///
+/// Added by B320 in 0.107.0: a new interface; no existing signature changed.
+interface geo {
+    geocode: func(request-json: string) -> result<string, string>;
+}
+
 /// Precise timers (B278): work due at a known second, not on the next cron run.
 ///
 /// A plugin sets, cancels and reads its **own** timers only: the owner is the
@@ -603,6 +623,7 @@ world plugin {
     import vocabulary;
     import timer;
     import group-api;
+    import geo;
 
     // --- Tap export naming convention (PF-3 / D-1, sub-decision 1) ----------
     // Host *import* fields above are kebab-case and match these WIT identifiers
@@ -793,6 +814,17 @@ world plugin {
     // end took it must fail (trap or unreadable output), which is retried
     // without falling over, so one attempt never reaches two providers.
     export tap-slot-mail-transport: func(message-json: string) -> string;
+
+    // Provider slot `geo.geocode` (B320). Called only on a plugin the operator
+    // chose for the slot (`SLOT_GEO_GEOCODE`). The input is `{"v": 1, "address",
+    // "country"?, "language"?}`; the output is `{"result":"found","latitude",
+    // "longitude","label","accuracy"}`, `{"result":"not_found"}`,
+    // `{"result":"temporary","message"}` or `{"result":"permanent","message"}`.
+    // Geocoding is idempotent: `temporary` and an unreadable answer fall over to
+    // the next provider, `found`, `not_found` and `permanent` end the chain. A
+    // manifest may declare `[slots.min_interval_ms] "geo.geocode" = 1000`, the
+    // least time between two calls to the provider on one server.
+    export tap-slot-geo-geocode: func(request-json: string) -> string;
 
     // Account-recovery extension point (FR-7c). A plugin provides one or more
     // recovery *methods*; the kernel owns the *flow* (account binding, the flow

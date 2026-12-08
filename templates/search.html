@@ -30,17 +30,12 @@
             {% elif results | length > 0 %}
                 <div class="search-results">
                     {% for result in results %}
-                    <article class="search-result">
-                        {# `result.url` is the item's URL alias when it has one, `/item/{id}`
-                           otherwise, resolved once for the whole page of results and already
-                           carrying the language prefix. #}
-                        <h2><a href="{{ result.url }}">{{ result.title }}</a></h2>
-                        <div class="result-meta">{{ result.item_type }}</div>
-                        {% if result.snippet %}
-                            {# SAFE: the one place a search snippet is printed unescaped. crate::search::snippet::render built it: tags stripped from the source before highlighting, the text escaped exactly once, then only its own markers turned into <mark>. Do not escape it again. #}
-                            <div class="result-snippet">{{ result.snippet | safe }}</div>
-                        {% endif %}
-                    </article>
+                    {# SAFE: `result.html` is the result drawn by the kernel through the
+                       `search_result` lens (crate::display::listing): its title and type
+                       escaped by their looks, its excerpt the snippet
+                       crate::search::snippet::render built (tags stripped, text escaped
+                       exactly once, only its own markers turned into <mark>). #}
+                    {{ result.html | safe }}
                     {% endfor %}
                 </div>
 

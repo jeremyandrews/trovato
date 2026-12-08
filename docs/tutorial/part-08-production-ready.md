@@ -203,13 +203,17 @@ defaults. Ritrovo's own demo sets `CACHE_TTL_ITEMS=10` for a gap this kernel has
 closed.
 
 A change made behind the kernel's back is the exception: a row changed with
-`psql` bumps no counter. The kernel serves the old copy until it expires.
+`psql` bumps no counter. The kernel serves the old copy until it expires, or,
+for content types and gather queries, until the next reload: those two caches
+never expire their entries, so a type or query is never briefly missing, and
+each server instead rereads all of them from the database on a fixed interval.
 Environment variables set how long that takes:
 
 | Variable | Default |
 | :- | :- |
 | `CACHE_TTL` | 60 seconds |
-| `CACHE_TTL_CONTENT_TYPES`, `CACHE_TTL_GATHER_QUERIES`, `CACHE_TTL_PERMISSIONS` | `CACHE_TTL` |
+| `CACHE_TTL_CONTENT_TYPES`, `CACHE_TTL_GATHER_QUERIES` (reload interval, not an expiry) | `CACHE_TTL` |
+| `CACHE_TTL_PERMISSIONS` | `CACHE_TTL` |
 | `CACHE_TTL_ITEMS`, `CACHE_TTL_USERS`, `CACHE_TTL_CATEGORIES` | 300 seconds |
 
 When you change something behind the kernel's back, clear the caches instead

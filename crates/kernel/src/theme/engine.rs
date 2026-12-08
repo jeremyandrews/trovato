@@ -396,7 +396,7 @@ pub fn render_markdown(text: &str, min_heading: usize) -> String {
 /// Covers 14 languages with genitive forms where applicable (e.g.,
 /// Polish uses genitive case for month names in dates: "marca" not "marzec").
 /// Unknown locales fall back to English.
-fn localized_month_name(month: u32, locale: &str) -> &'static str {
+pub(crate) fn localized_month_name(month: u32, locale: &str) -> &'static str {
     let primary = locale.split('-').next().unwrap_or(locale);
     let idx = month.saturating_sub(1).min(11) as usize;
     static EN: [&str; 12] = [
@@ -576,7 +576,7 @@ fn localized_month_name(month: u32, locale: &str) -> &'static str {
 /// - German:  "30. März 2026"
 /// - Japanese: "2026年3月30日"
 /// - Arabic:  "30 مارس 2026"
-fn format_date_localized(dt: &chrono::DateTime<chrono::Utc>, locale: &str) -> String {
+pub(crate) fn format_date_localized(dt: &chrono::DateTime<chrono::Utc>, locale: &str) -> String {
     let primary = locale.split('-').next().unwrap_or(locale);
     let day = dt.format("%-d").to_string();
     let month_num = dt.format("%-m").to_string();
@@ -596,7 +596,7 @@ fn format_date_localized(dt: &chrono::DateTime<chrono::Utc>, locale: &str) -> St
 }
 /// `date` (already localized) with the time of day: `{date}, {time}` in
 /// most languages, the 24 hour clock everywhere but English.
-fn format_date_time_localized(
+pub(crate) fn format_date_time_localized(
     date: &str,
     dt: &chrono::DateTime<chrono::Utc>,
     locale: &str,

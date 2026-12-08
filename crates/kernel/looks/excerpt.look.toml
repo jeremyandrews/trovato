@@ -1,0 +1,3 @@
+# The `excerpt` look (docs/design/display.md, section 2).
+label = "Highlighted excerpt"
+accepts = ["excerpt"]

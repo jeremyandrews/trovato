@@ -114,6 +114,7 @@ refuses the call with a documented error rather than truncating it.
 | **System** | `tap_cache_purge` | `{tags: [string], all: bool}` | `Result<_, String>`, enqueue only, see [cdn.md](deployment/cdn.md) |
 | **System** | `tap_timer` | `TimerInput {name, payload, run_at, fired_at, repeat_secs, attempt}` | `{}` or `{"error": "..."}` |
 | **Slots** | `tap_slot_mail_transport` | `MailTransportRequest {v, message_id, from_name, from_address, reply_to, to, subject, text, html, attachments[{filename, content_type, data (base64)}], unsubscribe_url}` | `MailTransportResponse`: `accepted`, `temporary` (not accepted) or `permanent`. Called only on a plugin the operator chose (`SLOT_MAIL_TRANSPORT`); the manifest needs `[slots] provides = ["mail.transport"]`. See [design/slots.md](design/slots.md), [deployment/mail-slot.md](deployment/mail-slot.md) |
+| **Slots** | `tap_slot_geo_geocode` | `GeocodeRequest {v, address (at most 512 chars), country?, language?}` | `GeocodeResponse`: `found {latitude, longitude, label, accuracy}`, `not_found`, `temporary` (falls over), `permanent`. Called only on a plugin the operator chose (`SLOT_GEO_GEOCODE`); manifest `[slots] provides = ["geo.geocode"]`, optional `[slots.min_interval_ms] "geo.geocode" = 1000`. See [design/slots.md](design/slots.md), [deployment/geocoding.md](deployment/geocoding.md) |
 | **Lifecycle** | `tap_install` | - | `Result<(), String>` |
 | **Lifecycle** | `tap_enable`, `tap_disable` | declared in the WIT, not called by the kernel yet | |
 
@@ -374,6 +375,15 @@ let v = host::create_owned_vocabulary(
     &OwnedVocabularyRequest::new("group", &group_id, "group_7_topics", "Topics"))?;
 let all = host::list_owned_vocabularies("group", &group_id)?;
 // Err(-90): owner type not declared  Err(-91): bad id or label  Err(-92): id taken
+```
+
+### Geocoding
+Needs `geo` in `host_interfaces`. A failure is an answer, never an error; the address goes to the operator's vendor. See plugin-development.md "Geocoding".
+```rust
+match host::geocode(&GeocodeRequest::new("10 Downing St, London"))? {
+    GeocodeResponse::Found { latitude, longitude, label, accuracy } => { /* fill the point */ }
+    _ => { /* NotFound, Temporary, Permanent, Unavailable: leave it empty */ }
+}
 ```
 
 ### Timers

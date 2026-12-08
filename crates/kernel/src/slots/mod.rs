@@ -57,6 +57,9 @@ pub const MAIL_TRANSPORT: &str = "mail.transport";
 /// The transport for bulk mail (a message with an unsubscribe address).
 pub const MAIL_TRANSPORT_BULK: &str = "mail.transport.bulk";
 
+/// The geocoding slot: address to coordinates.
+pub const GEO_GEOCODE: &str = "geo.geocode";
+
 /// The mail slots' failure rule: fall over only when the provider is certain it
 /// did not accept the message.
 const MAIL_FAILURE_RULE: &str = "services::mail_slot::ChainMailTransport::deliver";
@@ -82,6 +85,19 @@ pub const SLOTS: &[SlotDef] = &[
         failure_rule: MAIL_FAILURE_RULE,
         forbidden_interfaces: &["mail"],
         default_from: Some(MAIL_TRANSPORT),
+    },
+    SlotDef {
+        id: GEO_GEOCODE,
+        tap: "tap_slot_geo_geocode",
+        builtin: "builtin",
+        mode: Mode::Chain,
+        // Geocoding is idempotent, so any failure that is not permanent falls
+        // over to the next provider.
+        failure_rule: "services::geo::GeoService::lookup",
+        // A provider reads no site data and sends no mail: it is handed an
+        // address and answers a point.
+        forbidden_interfaces: &["db", "mail"],
+        default_from: None,
     },
 ];
 
@@ -583,6 +599,48 @@ mod tests {
         }
     }
 
+    #[test]
+    fn the_geocode_slot_is_a_chain_with_its_own_setting_and_tap() {
+        let def = slot(GEO_GEOCODE).unwrap();
+        assert_eq!(def.setting(), "SLOT_GEO_GEOCODE");
+        assert_eq!(def.tap, "tap_slot_geo_geocode");
+        assert_eq!(def.mode, Mode::Chain);
+        assert_eq!(def.default_from, None);
+        assert_eq!(
+            parse_selection(GEO_GEOCODE, "plugin:a,plugin:b,builtin")
+                .unwrap()
+                .len(),
+            3
+        );
+        let c = SlotChoices::from_settings(env(&[])).unwrap();
+        assert_eq!(c.providers(GEO_GEOCODE), [Provider::Builtin]);
+        // Choosing the mail transport does not choose the geocoder.
+        let c = SlotChoices::from_settings(env(&[("SLOT_MAIL_TRANSPORT", "plugin:x")])).unwrap();
+        assert_eq!(c.providers(GEO_GEOCODE), [Provider::Builtin]);
+    }
+
+    #[test]
+    fn a_geocoder_declaring_db_or_mail_is_refused_at_startup() {
+        let chosen =
+            SlotChoices::from_settings(env(&[("SLOT_GEO_GEOCODE", "plugin:geo")])).unwrap();
+        let ok = facts(true, &["geo.geocode"], &["tap_slot_geo_geocode"], &["http"]);
+        check_providers(&chosen, |_| Some(ok.clone())).unwrap();
+        for bad in ["db", "mail"] {
+            let f = facts(
+                true,
+                &["geo.geocode"],
+                &["tap_slot_geo_geocode"],
+                &["http", bad],
+            );
+            let e = check_providers(&chosen, |_| Some(f.clone())).unwrap_err();
+            assert!(e.0.contains("geo.geocode"), "{e}");
+            assert!(e.0.contains(&format!("'{bad}' host interface")), "{e}");
+        }
+        // A mail transport offering does not fill the geocoding slot.
+        let wrong = facts(true, &["mail.transport"], &["tap_slot_geo_geocode"], &[]);
+        let e = check_providers(&chosen, |_| Some(wrong.clone())).unwrap_err();
+        assert!(e.0.contains("does not declare the slot"), "{e}");
+    }
     #[test]
     fn filled_by_names_the_slots_a_plugin_holds() {
         let c = chosen();

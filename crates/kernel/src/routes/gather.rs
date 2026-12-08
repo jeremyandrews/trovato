@@ -729,6 +729,40 @@ pub async fn execute_and_render(
         None => String::new(),
     };
 
+    // A list of items is a list of posts: each row drawn through a lens, as
+    // the theme's `post_list` asks ([`crate::display::post_list`]), with one
+    // batched load for the whole page. The rows already went through the
+    // field access filter in the gather service. A list holding any row that
+    // is not an item keeps the row template.
+    let language = query_context
+        .language
+        .clone()
+        .unwrap_or_else(|| state.default_language());
+    let post_list = match (
+        gather_query.definition.base_table.as_str(),
+        &gather_query.display.format,
+        query_context.viewer.as_ref(),
+    ) {
+        ("item", crate::gather::types::DisplayFormat::List, Some(viewer))
+            if !result.items.is_empty() =>
+        {
+            let item_type = gather_query.definition.item_type.as_deref();
+            let rows: Option<Vec<crate::display::listing::Row>> = result
+                .items
+                .iter()
+                .map(|row| crate::display::listing::Row::from_gather(row, item_type))
+                .collect();
+            match rows {
+                Some(rows) => Some(
+                    crate::display::post_list::render(state, viewer, rows, &language, &stage_ids)
+                        .await,
+                ),
+                None => None,
+            }
+        }
+        _ => None,
+    };
+
     // Render gather content (either via theme template or fallback HTML)
     let term = params.term.as_ref();
     let content_html = render_gather_with_theme(
@@ -740,6 +774,7 @@ pub async fn execute_and_render(
         &preload,
         &filter_form,
         term,
+        post_list.as_ref().map(|p| p.html.as_str()),
     )
     .unwrap_or_else(|| {
         render_gather_content_html(
@@ -788,6 +823,9 @@ pub async fn execute_and_render(
         );
     }
     super::helpers::inject_site_context(state, session, &mut context, base_path).await;
+    if let Some(post_list) = &post_list {
+        context.insert("display_behaviours", &post_list.scripts);
+    }
     if !params.feeds.is_empty() {
         let mut feeds = params.feeds.clone();
         feeds.extend(state.feeds().links.iter().cloned());
@@ -865,6 +903,9 @@ fn gather_columns(query: &GatherQuery, rows: &[serde_json::Value]) -> Vec<serde_
         .unwrap_or_default()
 }
 
+// The rendered parts of the page, each its own argument, as the page
+// template takes them.
+#[allow(clippy::too_many_arguments)]
 fn render_gather_with_theme(
     state: &AppState,
     query: &GatherQuery,
@@ -874,6 +915,7 @@ fn render_gather_with_theme(
     preload: &WidgetPreloadData,
     filter_form: &str,
     term: Option<&serde_json::Value>,
+    post_list: Option<&str>,
 ) -> Option<String> {
     // Try to find a template for this query
     let suggestions = [
@@ -889,6 +931,11 @@ fn render_gather_with_theme(
     let mut context = tera::Context::new();
     context.insert("query", query);
     context.insert("rows", &result.items);
+    // The rows drawn through their lens, when they are items
+    // (`execute_and_render`).
+    if let Some(post_list) = post_list {
+        context.insert("post_list", post_list);
+    }
     if let Some(term) = term {
         context.insert("term", term);
     }
