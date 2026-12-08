@@ -19,5 +19,9 @@ cp "$source_dir/LeanExport.lean" "$build/ExportCli.lean"
 mkdir -p "$output"
 cp "$build"/.lake/build/bin/{exporter,replay} "$output/"
 export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-"$build/target"}
-cargo build --manifest-path "$nanoda/Cargo.toml" --locked --release
+# Cargo discovers the enclosing Trovato workspace for a nested Actions checkout.
+# Build the pinned tree in the standalone scratch directory on both platforms.
+mkdir "$build/nanoda"
+git -C "$nanoda" archive "$nanoda_sha" | tar -x -C "$build/nanoda"
+cargo build --manifest-path "$build/nanoda/Cargo.toml" --locked --release
 cp "$CARGO_TARGET_DIR/release/nanoda_bin" "$output/"
