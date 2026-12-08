@@ -1,0 +1,2 @@
+{#- `category_chip` look (docs/design/display.md, section 2): the term as a chip. Context: `display.values` (prepared by the plan), `display.settings`. -#}
+{%- for value in display.values -%}{% if display.settings.link and value.href %}<a class="chip" href="{{ value.href }}" rel="tag">{{ value.text }}</a>{% else %}<span class="chip">{{ value.text }}</span>{% endif %}{%- endfor -%}

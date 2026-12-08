@@ -1,0 +1,4 @@
+# The `text_plain` look (docs/design/display.md, section 2).
+label = "Plain text"
+accepts = ["text", "integer", "float", "boolean", "date", "email", "category_reference", "title", "type"]
+draw = "kernel"

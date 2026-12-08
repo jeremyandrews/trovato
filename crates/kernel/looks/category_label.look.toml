@@ -1,0 +1,3 @@
+# The `category_label` look (docs/design/display.md, section 2).
+label = "Label"
+accepts = ["category_reference"]

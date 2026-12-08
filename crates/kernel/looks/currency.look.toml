@@ -1,0 +1,28 @@
+# The `currency` look (docs/design/display.md, section 2).
+label = "Currency"
+accepts = ["integer", "float"]
+
+[[settings]]
+name = "currency"
+label = "Currency code"
+type = "text"
+max_length = 3
+default = "USD"
+
+[[settings]]
+name = "scale"
+label = "Decimals"
+type = "integer"
+min = 0
+max = 4
+default = 2
+
+[[settings]]
+name = "display"
+label = "Show"
+type = "select"
+default = "symbol"
+options = [
+  { value = "symbol", label = "Symbol" },
+  { value = "code", label = "Code" },
+]

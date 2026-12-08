@@ -1,0 +1,2 @@
+{#- `text_linked` look (docs/design/display.md, section 2): the text linked to the item. Context: `display.values` (prepared by the plan), `display.settings`. -#}
+{%- for value in display.values -%}{% if value.href %}<a href="{{ value.href }}">{{ value.text }}</a>{% else %}{{ value.text }}{% endif %}{%- endfor -%}

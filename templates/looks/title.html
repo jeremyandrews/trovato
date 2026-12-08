@@ -1,0 +1,2 @@
+{#- `title` look (docs/design/display.md, section 2): the item's title as a heading, linked to the item; the level is relative to where the lens is drawn. Context: `display.values` (prepared by the plan), `display.settings`. -#}
+{%- for value in display.values -%}{%- set level = display.settings.heading_level | default(value=2) -%}<h{{ level }} class="lens__title">{% if display.settings.link and value.href %}<a href="{{ value.href }}">{{ value.text }}</a>{% else %}{{ value.text }}{% endif %}</h{{ level }}>{%- endfor -%}

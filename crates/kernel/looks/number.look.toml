@@ -1,0 +1,30 @@
+# The `number` look (docs/design/display.md, section 2).
+label = "Number"
+accepts = ["integer", "float"]
+
+[[settings]]
+name = "thousands"
+label = "Thousands separator"
+type = "boolean"
+default = true
+
+[[settings]]
+name = "scale"
+label = "Decimals"
+type = "integer"
+min = 0
+max = 10
+
+[[settings]]
+name = "prefix"
+label = "Prefix"
+type = "text"
+max_length = 16
+default = ""
+
+[[settings]]
+name = "suffix"
+label = "Suffix"
+type = "text"
+max_length = 16
+default = ""

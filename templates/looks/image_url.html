@@ -1,0 +1,2 @@
+{#- `image_url` look (docs/design/display.md, section 2): the image's address. Context: `display.values` (prepared by the plan), `display.settings`. -#}
+{%- for value in display.values -%}{{ value.src }}{%- endfor -%}

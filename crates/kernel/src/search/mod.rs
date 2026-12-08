@@ -117,6 +117,9 @@ pub struct SearchResult {
     pub rank: f32,
     /// Snippet with highlighted matches.
     pub snippet: Option<String>,
+    /// When the item was created, for the `search_result` lens's date.
+    #[serde(default)]
+    pub created: i64,
 }
 
 /// What a search may return to a viewer: the single statement the count query
@@ -923,7 +926,8 @@ impl SearchService {
                         {source},
                         to_tsquery('english', $1),
                         '{options}'
-                    ) as snippet
+                    ) as snippet,
+                    created
                 FROM item
                 LEFT JOIN unnest($6::text[], $7::real[]) AS boost(item_type, factor)
                     ON boost.item_type = item.type
@@ -1094,6 +1098,7 @@ struct SearchResultRow {
     title: String,
     rank: f32,
     snippet: Option<String>,
+    created: i64,
 }
 
 impl From<SearchResultRow> for SearchResult {
@@ -1105,6 +1110,7 @@ impl From<SearchResultRow> for SearchResult {
             rank: row.rank,
             // The one place a snippet is built: see [`snippet`].
             snippet: row.snippet.as_deref().map(snippet::render),
+            created: row.created,
         }
     }
 }
@@ -1226,6 +1232,7 @@ mod tests {
                 title: "Test Page".to_string(),
                 rank: 0.5,
                 snippet: Some("<mark>Test</mark> content".to_string()),
+                created: 0,
             }],
             total: 1,
             offset: 0,

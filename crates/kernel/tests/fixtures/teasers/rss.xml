@@ -1,0 +1,8 @@
+<item>
+      <title>The harbour zqteasersnapshot</title>
+      <link>http://localhost:3000/item/{ID}</link>
+      <guid isPermaLink="false">urn:uuid:{ID}</guid>
+      <dc:creator>anonymous</dc:creator>
+      <description>The harbour at dawn is a quiet place, where the fishing boats come home one by one and the gulls wait on the pilings for whatever the nets let fall. Nobody hurries here; the tide sets the pace and everyone knows it, from the harbourmaster to the youngest deckhand.A second paragraph that no...</description>
+      <pubDate>Tue, 15 Jan 2030 12:00:00 +0000</pubDate>
+    </item>

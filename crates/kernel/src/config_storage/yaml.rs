@@ -2448,10 +2448,11 @@ fn deserialize_entity(entity_type: &str, content: &str) -> Result<ParsedFile> {
             let lens: super::ConfigLens =
                 serde_yml::from_str(content).context("invalid lens YAML")?;
             // Checked against the type's fields when it is saved, since the
-            // type may arrive in the same set; the name is checked here.
-            if !crate::display::lens::lens_names().contains(&lens.lens) {
+            // type may arrive in the same set; the name is checked here. A
+            // name that is not a kernel lens adds one (a site builder's).
+            if !crate::display::lens::is_lens_name(&lens.lens) {
                 anyhow::bail!(
-                    "invalid lens.{}.{}: there is no lens '{}'",
+                    "invalid lens.{}.{}: '{}' is not a lens name",
                     lens.item_type,
                     lens.lens,
                     lens.lens

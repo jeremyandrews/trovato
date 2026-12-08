@@ -1,0 +1,3 @@
+{#- `text_summary_or_trimmed` look (docs/design/display.md, section 2): the summary field, else the body trimmed. Context: `display.values` (prepared by the plan), `display.settings`. -#}
+{%- for value in display.values -%}<div class="look-summary">{{ value.html | safe }}</div>{%- endfor -%}
+{#- SAFE: value.html is text through its own text format (trimmed with balanced tags), or text the plan escaped -#}

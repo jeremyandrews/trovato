@@ -1,0 +1,3 @@
+# The `category_link` look (docs/design/display.md, section 2).
+label = "Linked label"
+accepts = ["category_reference"]

@@ -171,6 +171,8 @@ pub(crate) async fn render_preview(
             lens: crate::display::lens::FULL,
             language: &language,
             stage: None,
+            created: None,
+            changed: None,
         },
     )
     .await

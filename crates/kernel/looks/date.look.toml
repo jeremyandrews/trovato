@@ -1,0 +1,15 @@
+# The `date` look (docs/design/display.md, section 2).
+label = "Date"
+accepts = ["date"]
+
+[[settings]]
+name = "preset"
+label = "Format"
+type = "select"
+default = "medium"
+options = [
+  { value = "short", label = "Short" },
+  { value = "medium", label = "Medium" },
+  { value = "long", label = "Long" },
+  { value = "long_time", label = "Long with the time" },
+]
