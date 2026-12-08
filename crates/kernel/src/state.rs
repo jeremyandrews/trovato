@@ -15,7 +15,7 @@ use crate::middleware::language::LanguageSet;
 use crate::assistant::AssistantRegistry;
 use crate::batch::BatchService;
 use crate::cache::CacheLayer;
-use crate::config::{CacheConfig, Config};
+use crate::config::Config;
 use crate::config_storage::{ConfigStorage, DirectConfigStorage};
 use crate::content::{ContentTypeRegistry, ItemService, RecordTypeRegistry};
 use crate::cron::CronService;
@@ -368,8 +368,8 @@ impl AppState {
         // The `full_html` sanitizer keeps a form action on this origin.
         crate::content::set_site_origin(&config.site_url);
 
-        // Load cache configuration from environment
-        let cache_config = CacheConfig::from_env();
+        // The `CACHE_TTL*` settings, resolved with the rest of the configuration.
+        let cache_config = config.cache.clone();
 
         // Create PostgreSQL pool
         let db = db::create_pool(config)
@@ -1603,11 +1603,12 @@ impl AppState {
 
         // Spawn background cache reload tasks for collection caches.
         // These periodically reload all entries from the database so that
-        // external changes (CLI config import, second server) become visible
-        // within the TTL window.
+        // external changes (CLI config import, second server whose generation
+        // bump this one missed) become visible within one reload interval. The
+        // caches themselves never expire their entries (B332, B349).
         {
             let ct = content_types.clone();
-            let interval = cache_config.ttl_content_types;
+            let interval = ct.reload_interval();
             tokio::spawn(async move {
                 let mut tick = tokio::time::interval(interval);
                 tick.tick().await; // skip immediate first tick
@@ -1627,7 +1628,7 @@ impl AppState {
             if let Err(e) = rules.reload().await {
                 warn!(error = %e, "failed to load group types");
             }
-            let interval = cache_config.ttl_content_types;
+            let interval = content_types.reload_interval();
             tokio::spawn(async move {
                 let mut tick = tokio::time::interval(interval);
                 tick.tick().await; // skip immediate first tick

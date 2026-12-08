@@ -555,16 +555,16 @@ impl GatherService {
         let _ = self.content_types.set(content_types);
     }
 
-    /// How each field of `item_type` is read in SQL, by field name: empty
-    /// when the type is unknown or the registry is not wired.
     /// Load `item_type`'s definition into the content type cache if it is
     /// not there, before the sync readers below look at it.
     ///
-    /// The registry's cache expires its entries (`time_to_live`), and
-    /// [`Self::field_kinds`] reads it without loading, being sync. Before this,
-    /// a gather run after an entry expired saw no field kinds: every field read
-    /// from `fields` as text, with no index, and a number compared as text.
-    /// Each async entry point calls this first; the entry it loads is fresh.
+    /// [`Self::field_kinds`] reads the registry without loading, being sync.
+    /// The registry's entries no longer expire on a clock (B332), so a stored
+    /// type is normally there; this still covers a type whose row another
+    /// server wrote and whose reload has not reached this server yet. When the
+    /// registry's cache expired its entries, a gather run after an expiry saw
+    /// no field kinds: every field read from `fields` as text, with no index,
+    /// and a number compared as text. Each async entry point calls this first.
     async fn load_content_type(&self, item_type: Option<&str>) {
         if let (Some(item_type), Some(types)) = (item_type, self.content_types.get())
             && types.get(item_type).is_none()
@@ -574,6 +574,8 @@ impl GatherService {
         }
     }
 
+    /// How each field of `item_type` is read in SQL, by field name: empty
+    /// when the type is unknown or the registry is not wired.
     pub fn field_kinds(&self, item_type: Option<&str>) -> HashMap<String, FieldKind> {
         let (Some(item_type), Some(types)) = (item_type, self.content_types.get()) else {
             return HashMap::new();
