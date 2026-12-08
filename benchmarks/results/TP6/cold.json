@@ -1,41 +1,42 @@
 {
-  "label": "TP6-cold",
-  "requests": 30,
+  "label": "tp6-379c18ce cold",
+  "requests": 200,
   "concurrency": 1,
   "cold": true,
+  "signed_in": false,
   "pages": {
     "category": {
       "path": "/blog/tag/topic-1",
-      "median_ms": 15.151914000000001,
-      "p99_ms": 21.152028,
+      "median_ms": 19.560916000000002,
+      "p99_ms": 27.925333,
       "runs": [
         {
-          "median_ms": 15.151914000000001,
-          "p99_ms": 21.152028,
+          "median_ms": 19.560916000000002,
+          "p99_ms": 27.925333,
           "errors": 0
         }
       ]
     },
     "front": {
       "path": "/",
-      "median_ms": 26.506893,
-      "p99_ms": 33.440501999999995,
+      "median_ms": 27.474583,
+      "p99_ms": 35.736875,
       "runs": [
         {
-          "median_ms": 26.506893,
-          "p99_ms": 33.440501999999995,
+          "median_ms": 27.474583,
+          "p99_ms": 35.736875,
           "errors": 0
         }
       ]
     },
     "item": {
       "path": "/item/a591c6c4-50e5-480f-1005-e982d8a76703",
-      "median_ms": 12.753696999999999,
-      "p99_ms": 23.883379,
+      "median_ms": 16.635125000000002,
+      "p99_ms": 20.254084,
       "runs": [
         {
-          "median_ms": 12.753696999999999,
-          "p99_ms": 23.883379,
+          "median_ms": 16.635125000000002,
+          "p99_ms": 20.254084,
           "errors": 0
         }
       ]

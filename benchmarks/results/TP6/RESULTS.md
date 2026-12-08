@@ -1,122 +1,97 @@
-# TP6 pod run
+# TP6: the first runs of the cold, signed in and save benchmarks
 
-First real runs of the new benchmark tools, against `bench_10k` (10,000
-items, seed 1, `trovato generate --items 10000 --seed 1 --admin-password
-bench-password-1`), on this pod. `system-info.txt` has the host. These are
-pod numbers, for proving the tools work, never a baseline (`benchmarks/baseline.json`
-is untouched).
+These runs prove the tools work. They are one build measured once, not a
+baseline and not a before and after; nothing here is compared with
+`benchmarks/baseline.json`.
 
-Only `trovato_blog` and `trovato_search` were built and loaded (the same two
-`docs/performance-tests.md`'s own fixture harness uses), copied into an
-isolated `PLUGINS_DIR` alongside their built `.wasm`, the way
-`scripts/ci-build-plugins.sh` builds them (`cargo build -p trovato_blog -p
-trovato_search --target wasm32-wasip1 --release`). The server ran with
-`SERVER_TIMING=all` and every rate-limit bucket the runs below touch raised
-(see "Rate limits" below).
+- Machine and software: `system-info.txt` (Mac Studio, Apple M3 Ultra, 32
+  cores; PostgreSQL 16 and Redis 7 in local containers). The machine is
+  shared with other work, which was not stopped for these runs: its load
+  average reached 80 right after them, so treat the spread, above all the p99
+  figures, as an upper bound.
+- Site: `trovato generate --items 10000 --seed 1 --admin-password
+  bench-password-1`, a fresh database, blog and search plugins built by
+  `scripts/ci-build-plugins.sh`.
+- Server: release build, `SERVER_TIMING=all`, every rate limit raised.
+- Commands: `docs/performance/MEASURING.md`'s `measure` round, with 45 s
+  between parts (see "Ephemeral ports" below).
 
-## scripts/bench.sh, warm
+## scripts/bench.sh (whole response, milliseconds)
 
-3 runs, 2000 requests, 8 workers (`admin` run separately, since it needs
-`--login`).
+Warm: 200 untimed then 2000 timed requests from 8 workers, 3 runs, median
+of the runs. Cold: 200 requests one at a time, each after a full clear and a
+settle wait, 1 run.
 
-| page | median ms | p99 ms | errors |
-|---|---|---|---|
-| front | 210.98 | 389.62 | 0 |
-| item | 91.76 | 100.49 | 0 |
-| feed | 210.22 | 394.35 | 0 |
-| category | 93.29 | 101.56 | 0 |
-| admin | 87.65 | 102.69 | 0 |
+| page | warm median | warm p99 | cold median | cold p99 | errors |
+|---|---|---|---|---|---|
+| item | 12.07 | 15.00 | 16.64 | 20.25 | 0 |
+| front | 23.07 | 34.48 | 27.47 | 35.74 | 0 |
+| category | 15.73 | 20.71 | 19.56 | 27.93 | 0 |
+| feed | 20.42 | 29.99 | not run | not run | 0 |
+| admin, signed in | 16.69 | 32.20 | 27.27 | 44.40 | 0 |
 
-## scripts/bench.sh, cold (`--cold`)
+Reports: `warm.json`, `warm-admin.json`, `cold.json`, `cold-admin.json`.
 
-1 run, 30 requests (reduced from the 200 default to keep this pod's own
-smoke run short; each cold request costs a cache clear and a two-part settle
-wait, roughly 2 seconds, by design: `clear_cold`'s own settle wait on top of
-`trovato cache clear`'s own, so a `--clear-command` that does not wait
-itself still cannot race the next timed request). A future fix's own before
-and after run uses the 200-request default (`docs/performance/MEASURING.md`).
+## Goose (time to response headers, milliseconds, 120 s each)
 
-| page | median ms | p99 ms | errors |
-|---|---|---|---|
-| item | 12.75 | 23.88 | 0 |
-| front | 26.51 | 33.44 | 0 |
-| category | 15.15 | 21.15 | 0 |
-| admin | 37.08 | 50.28 | 0 |
+| scenario | request | requests | failures | median | p99 | req/s |
+|---|---|---|---|---|---|---|
+| anonymous, 8 users | front | 8,564 | 0 | 22 | 32 | 71 |
+| | item | 25,686 | 0 | 17 | 26 | 214 |
+| | tag | 8,562 | 0 | 20 | 29 | 71 |
+| | feed | 8,561 | 0 | 18 | 26 | 71 |
+| anonymous, 100 users | front | 7,500 | 0 | 216 | 1,778 | 63 |
+| | item | 22,350 | 0 | 245 | 2,040 | 186 |
+| | tag | 7,472 | 0 | 249 | 2,089 | 62 |
+| | feed | 7,445 | 0 | 132 | 1,106 | 62 |
+| editor, 8 users | admin_content | 7,080 | 0 | 20 | 33 | 59 |
+| | edit_form | 7,085 | 0 | 31 | 49 | 59 |
+| | save | 7,085 | 0 | 80 | 121 | 59 |
 
-### Cold really misses the caches
+Reports: `anonymous-8.md`/`.json`, `anonymous-100.md`/`.json`,
+`editor-8.md`/`.json`. At 100 users the server delivers fewer requests a
+second than at 8 (373 against 428 in total), so 8 users already saturate it
+on this machine and the 100 user latencies are queueing. The feed answered
+every request with `200` in both runs; the burst of `500`s seen on the feed
+before did not occur.
 
-`SERVER_TIMING=all`, the same item, right after `trovato cache clear`
-against right after (warm):
+`save` is the form post plus the item page it redirects to, and counts only
+when that page says the item with the new title has been updated. The
+database agrees: after the run, 8 items (one per virtual user) carry a
+`TP6 load test save <user>-<n>` title, and 7,099 revisions carry such a
+title (the 7,085 counted saves plus those made before Goose's metrics reset
+at the end of its start up phase).
 
-| | queries | cache gets | cache misses |
-|---|---|---|---|
-| cold | 18 | 13 | 10 |
-| warm | 13 | 13 | 2 |
+## Cold against warm, per request
 
-`tests/fixtures/performance_counts.toml`'s `item.anonymous.cold` row (a 40
-post fixture site) shows 14 misses against this site's 10; the same order of
-magnitude, the gap explained by a different site shape (10,000 posts, a
-much bigger generated tag and comment set) rather than caches not actually
-being cold.
+`server-timing.txt` has the `Server-Timing` breakdown of one cold and two
+warm requests per page.
 
-## Goose (`benchmarks/load-test`, binary `loadtest`)
-
-120 seconds each, after users ramped up.
-
-| scenario | users | requests | failures | notes |
+| page | cold queries | warm queries | cold cache misses | warm cache misses |
 |---|---|---|---|---|
-| anonymous | 8 | 6,897 | 0 | front, item (weighted 3x), tag, feed |
-| anonymous | 100 | 7,608 | 3 (0.04%) | 2 `feed` 500s (BL-164, out of scope), 1 `tag` 404 (new, see below) |
-| editor | 8 | 8,231 (2,746 saves) | 3 saves (0.11%) | signs in, views the list, saves a changed title through the real form |
+| item | 22 | 14 | 168 of 169 | 158 of 169 |
+| front | 20 | 15 | 230 of 239 | 214 of 239 |
+| category | 24 | 17 | 226 of 237 | 215 of 237 |
+| admin, signed in | 17 | 11 | 671 of 679 | 618 of 679 |
 
-Full reports: `anonymous-8.md`/`.json`, `anonymous-100.md`/`.json`,
-`editor-8.md`/`.json`.
+`performance_counts.toml`'s `item.anonymous.cold` row is 21 queries with 14
+of 15 cache gets missing, and `item.anonymous.warm` 13 queries with 2
+misses: the cold item here (22 queries, every get but one missing) is that
+row on a bigger site, and warm saves the same 8 queries. Two findings for
+later fixes, not acted on here:
 
-### BL-164, confirmed
-
-`anonymous` at 100 users reproduced the feed's known 500s under a burst
-(BL-164): 2 of 1,261 `feed` requests. Reported, not hidden, and out of
-scope for this pull request (the task that fixes it is its own).
-
-### A new, much rarer anonymous failure
-
-The same 100-user run also saw one `tag` request answer 404 (1 of 1,271).
-Not BL-164 (a different status, a different route) and not reproduced on a
-second look at the report; noted here rather than silently folded into
-BL-164's count. Also out of scope: finding its cause is a kernel change.
-
-### The save check caught 3 real ambiguous saves
-
-3 of 2,746 `POST save` requests answered `200` but did not show this
-save's own title on the content list afterward; `save_succeeded` correctly
-counted them as failures rather than successes. With 8 editors able to pick
-the same few most-recently-changed rows (`/admin/content`'s own default
-sort), a save can land between two others on the same row; this is the
-"never on a bare 200" rule (`benchmarks/load-test/src/main.rs`'s
-`save_succeeded`) catching a real race, not the synthetic stale-form-token
-case its own unit tests use. The database confirms real saves landed:
-
-```
-select count(*) as changed_titles, count(distinct id) as distinct_items
-  from item where title like 'TP6 load test save%';
- changed_titles | distinct_items
-----------------+----------------
-              4 |              4
-```
-
-(4, not more: later saves on the same few hot rows overwrite an earlier
-save's own title, which is exactly the race above; every individual save
-that returned a 200 and was counted a success did show its own title in
-that response, which is all `save_succeeded` claims.)
-
-## Rate limits raised
-
-Beyond the three the task named (`TROVATO_RATE_LIMIT_PAGE`,
-`TROVATO_RATE_LIMIT_STATIC`, `TROVATO_RATE_LIMIT_SEARCH`), the `editor`
-scenario's sign-in and saves also need `TROVATO_RATE_LIMIT_LOGIN` (default 5
-a minute, which a handful of concurrent virtual users signing in at once
-already exceeds) and `TROVATO_RATE_LIMIT_FORMS` (default 30 a minute, which
-`POST /admin/content/{id}/edit` falls under) raised too, or the editor
-scenario measures the rate limiter, not the save path. `TROVATO_RATE_LIMIT_API`
-was raised as well for headroom. `docs/performance/MEASURING.md` names all
-of these.
+- **Most cache gets miss even warm.** A warm item page makes 169 cache
+  gets and 158 of them miss, every time; the test fixture's small site
+  makes 15. Something on a generated site (likely one lookup per comment
+  or per comment author) asks a cache that never fills.
+- **Ephemeral ports.** The kernel opens a new Redis connection for each
+  rate limit check, each session index update and each cache generation
+  bump (`redis_conn::bounded_connection`). A signed in run at 8 workers
+  therefore leaves thousands of sockets in TIME_WAIT, and macOS's 16,384
+  ephemeral ports run out: the first attempt at these runs lost its server
+  connections that way (`Can't assign requested address`, os error 49) and
+  was discarded. With 45 s pauses every timed request above succeeded, but
+  the server still logged 3,530 such failures during the warm signed in run
+  (the rate limiter then lets the request through) and 48,775 during the
+  editor run, 12,137 of them failed cache generation bumps after a save, so
+  under that load other servers would not have heard of those saves.

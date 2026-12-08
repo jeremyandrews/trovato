@@ -118,6 +118,14 @@ measure() {   # measure <label> <build>
 }
 ```
 
+On macOS, wait about 45 s between the parts of a round (a `sleep 45`
+before each command). The server opens a new Redis connection for each rate
+limit check and session update, so a signed in run leaves thousands of
+sockets waiting to close, and macOS has only 16,384 ports to give out: run
+the next part too soon and the server's Redis connections fail
+(`Can't assign requested address`), which `benchmarks/results/TP6/RESULTS.md`
+records. Read the server's log for that warning after every round.
+
 `--login` signs every page of its run in, which is why the anonymous and the
 signed in pages are separate runs: an item page measured with the
 administrator's cookie is a different page from the one a visitor gets.
@@ -174,10 +182,11 @@ with the error counts.
   sysctl -n machdep.cpu.brand_string hw.ncpu hw.memsize 2>/dev/null ||
     { lscpu; free -h; }
   rustc --version; cargo --version
-  psql "$DATABASE_URL" -Atc 'select version()'
   git -C "$BEFORE" rev-parse HEAD; git -C "$AFTER" rev-parse HEAD
 } > benchmarks/results/<ID>/system-info.txt
 ```
+
+Add the PostgreSQL and Redis server versions by hand, and say where they ran.
 
 `benchmarks/results/TP6/` is the first such folder: the runs that proved
 these tools, one build only, not a baseline.

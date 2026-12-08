@@ -1,17 +1,18 @@
 {
-  "label": "TP6-cold",
-  "requests": 30,
+  "label": "tp6-379c18ce cold signed in",
+  "requests": 200,
   "concurrency": 1,
   "cold": true,
+  "signed_in": true,
   "pages": {
     "admin": {
       "path": "/admin/content",
-      "median_ms": 37.077003,
-      "p99_ms": 50.283675,
+      "median_ms": 27.270125,
+      "p99_ms": 44.402208,
       "runs": [
         {
-          "median_ms": 37.077003,
-          "p99_ms": 50.283675,
+          "median_ms": 27.270125,
+          "p99_ms": 44.402208,
           "errors": 0
         }
       ]

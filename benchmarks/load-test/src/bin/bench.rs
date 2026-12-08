@@ -312,8 +312,11 @@ async fn clear_cold(clear_command: &str, redis_url: Option<&str>, signed_in: boo
     let program = parts
         .next()
         .unwrap_or_else(|| panic!("--clear-command is empty"));
+    // Its stdout (one "Cleared: ..." line per clear) would bury the
+    // results; its stderr still shows, so a failing clear explains itself.
     let status = Command::new(program)
         .args(parts)
+        .stdout(std::process::Stdio::null())
         .status()
         .unwrap_or_else(|e| panic!("run `{clear_command}`: {e}"));
     assert!(
