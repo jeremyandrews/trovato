@@ -3,7 +3,7 @@
 //! Two problems are detected: a site address (`SITE_URL`) nobody else can open,
 //! and no mail transport. Both come from settings read when the process starts.
 //! No configuration reload exists, so the startup state is final for the
-//! process; what makes the notices live is [`request_is_public`], the per
+//! process; what makes the notices live is [`request_public_host`], the per
 //! request test of the `Host` header. A developer on `http://localhost:3000`
 //! sees nothing. `Host` only decides whether to show a notice, it never builds
 //! a URL.

@@ -779,12 +779,6 @@ impl AppState {
             ))
         });
 
-        let site_problems = crate::site_problems::detect(
-            &config.site_url,
-            email.is_some(),
-            &config.smtp_from_email,
-        );
-
         // The geocoding service (`geo.geocode` slot, `SLOT_GEO_GEOCODE`). The
         // providers are the operator's choice, each with the minimum interval
         // its manifest declared; the cache and the pace live in the service.
@@ -1765,7 +1759,11 @@ impl AppState {
                 session_registry,
                 recovery_flows,
                 recovery_providers,
-                site_problems,
+                site_problems: crate::site_problems::detect(
+                    &config.site_url,
+                    email.is_some(),
+                    &config.smtp_from_email,
+                ),
                 email,
                 smtp_summary: config.smtp_summary(),
                 slots: config.slots.clone(),
