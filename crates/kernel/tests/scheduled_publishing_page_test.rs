@@ -1,5 +1,5 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
-//! The admin "Scheduled" link opens a page (B394), and no in tree plugin menu
+//! The ad.filter(|m| !m.path.contains('{') && !m.path.contains(':'))in "Scheduled" link opens a page (B394), and no in tree plugin menu
 //! entry under an admin section answers 404 unannounced.
 //!
 //! Two defects were reproduced here first, on `a21a5444`:
@@ -35,8 +35,9 @@ const LIVE_STAGE: &str = "0193a5a0-0000-7000-8000-000000000001";
 /// 4, `docs/admin/inventory.md`). Fixing them is a separate piece of work. The
 /// test fails on a 404 not named here, and on a path named here that no longer
 /// answers 404, so the list can only shrink on purpose.
+// Not listed: `/admin/config/ai` (declared with no parent, so it is not drawn
+// under a section) and `/admin/categories/:id/terms` (takes a parameter).
 const KNOWN_UNROUTED: &[&str] = &[
-    "/admin/config/ai",
     "/admin/config/translate",
     "/admin/config/content-locking",
     "/admin/config/image-styles",
@@ -46,7 +47,6 @@ const KNOWN_UNROUTED: &[&str] = &[
     "/admin/config/seo",
     "/admin/config/webhooks",
     "/admin/categories",
-    "/admin/categories/add",
 ];
 
 static APP: std::sync::OnceLock<TestApp> = std::sync::OnceLock::new();
@@ -118,6 +118,20 @@ async fn build_app() -> TestApp {
 /// each and several conflict with one another.
 fn in_tree_plugins() -> Vec<String> {
     let dir = common::project_root().join("plugins");
+    // A plugin that declares menu entries must have its module built, or the guard
+    // below would silently never see its entries.
+    for entry in std::fs::read_dir(&dir).expect("read plugins/").flatten() {
+        let n = entry.file_name().to_string_lossy().into_owned();
+        let manifest = dir.join(&n).join(format!("{n}.info.toml"));
+        if n.starts_with("trovato_")
+            && std::fs::read_to_string(&manifest).is_ok_and(|m| m.contains("tap_menu"))
+            && !dir.join(&n).join(format!("{n}.wasm")).exists()
+        {
+            panic!(
+                "{n} declares tap_menu but has no built module; add it to scripts/ci-build-plugins.sh"
+            );
+        }
+    }
     let mut names: Vec<String> = std::fs::read_dir(&dir)
         .expect("read plugins/")
         .filter_map(|e| e.ok())
@@ -320,6 +334,14 @@ fn no_plugin_admin_menu_entry_answers_404_unannounced() {
                 healed.push(format!("{path} answers {status}"));
             }
         }
+        let unseen: Vec<&&str> = KNOWN_UNROUTED
+            .iter()
+            .filter(|k| !entries.iter().any(|(p, _)| p == **k))
+            .collect();
+        assert!(
+            unseen.is_empty(),
+            "KNOWN_UNROUTED names paths no plugin registers any more; remove them: {unseen:?}"
+        );
         assert!(
             unannounced.is_empty(),
             "admin menu entries answer 404 and are not in KNOWN_UNROUTED: {unannounced:?}"

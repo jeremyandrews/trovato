@@ -82,6 +82,17 @@ PLUGINS=(
   test_geo_caller
   test_geo_provider
   test_mail_slot_faulty
+  trovato_categories
+  trovato_comments
+  trovato_config_translation
+  trovato_content_translation
+  trovato_image_styles
+  trovato_locale
+  trovato_media
+  trovato_oauth2
+  trovato_redirects
+  trovato_seo
+  trovato_webhooks
 )
 
 if [ "${1:-}" = "--list" ]; then
