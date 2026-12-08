@@ -184,6 +184,7 @@ trovato-kernel::gather_pager_test 4.5
 trovato-kernel::gather_permission_test 5.4
 trovato-kernel::gather_query_reload_race_test 2.3
 trovato-kernel::gather_relationship_sql_test 4.7
+trovato-kernel::gather_route_alias_test 5.6
 trovato-kernel::gather_row_author_test 6.2
 trovato-kernel::gather_row_files_test 6.2
 trovato-kernel::gather_row_url_test 4.1

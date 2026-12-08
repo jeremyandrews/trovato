@@ -428,8 +428,20 @@ the same path its JSON response and feed take: authorized for the viewer,
 filtered by item access, on the viewer's stages, in the page's language, with
 `current_user` meaning the viewer. Only the page size changes: the tile asks
 for page 1 with `items` rows. It is not the full gather page. A tile has no
-pager, no exposed filters and no URL arguments; a gather that needs them is
-better linked than placed.
+pager and no exposed filters; a gather that needs them is better linked than
+placed.
+
+**Route arguments**. A tile whose config sets `"route_args": true` (the tile
+form's "Use the page's route arguments") runs its gather with the arguments of
+the gather route page it is shown on: the route's path segments by name, and
+the gather arguments the route maps them to (a tag slug resolved to the tag's
+id, an account name to the account's id). Placed on `/trips/{year}/{month}`, a
+tile whose gather filters on `{"url_arg": "month"}` lists that month's rows.
+On a page that is no gather route there are no route arguments, so the tile
+runs as one without the setting, and every `url_arg` filter is unconstrained.
+Off by default. The arguments reach the tile through
+`TileRenderContext::route_args`, which `inject_site_context_for` reads back
+from the `route_args` the gather route put in the page context.
 
 **The item in view**. On an item page the tile also knows which item
 the page shows, so a filter can name it. `"value": "current_item"` is that

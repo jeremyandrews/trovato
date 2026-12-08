@@ -15,7 +15,7 @@ use crate::form::{FormElement, ValidationError};
 use crate::models::User;
 use crate::models::tile::{
     CreateTile, GATHER_TILE_DEFAULT_ITEMS, Tile, UpdateTile, gather_tile_items,
-    parse_gather_tile_items,
+    gather_tile_route_args, parse_gather_tile_items,
 };
 use crate::state::AppState;
 
@@ -60,6 +60,9 @@ pub struct TileFormData {
     pub query_id: String,
     /// A `gather_query` tile's row count, as typed; blank for the default.
     pub items: String,
+    /// Whether a `gather_query` tile runs its gather with the arguments of
+    /// the gather route page it is shown on.
+    pub route_args: bool,
     /// A `search_form` tile's visible label. Blank for "Search".
     pub search_label: String,
     /// A `search_form` tile's placeholder text. Blank for "Search…".
@@ -201,6 +204,7 @@ impl TileFormData {
             items: gather_tile_items(&tile.config)
                 .unwrap_or(GATHER_TILE_DEFAULT_ITEMS)
                 .to_string(),
+            route_args: gather_tile_route_args(&tile.config),
             search_label: config("label", ""),
             search_placeholder: config("placeholder", ""),
             weight: tile.weight.to_string(),
@@ -239,6 +243,7 @@ impl TileFormData {
             menu_name: value("menu_name"),
             query_id: value("query_id"),
             items: value("items"),
+            route_args: posted.get("route_args").is_some(),
             search_label: value("search_label"),
             search_placeholder: value("search_placeholder"),
             weight: value("weight"),
@@ -280,10 +285,18 @@ impl TileFormData {
             "menu" => serde_json::json!({
                 "menu_name": or(&self.menu_name, "main"),
             }),
-            "gather_query" => serde_json::json!({
-                "query_id": self.query_id,
-                "items": parse_gather_tile_items(&self.items)?,
-            }),
+            "gather_query" => {
+                let mut config = serde_json::json!({
+                    "query_id": self.query_id,
+                    "items": parse_gather_tile_items(&self.items)?,
+                });
+                // Written only when set, so a tile saved without it keeps the
+                // config it always had.
+                if self.route_args {
+                    config["route_args"] = serde_json::Value::Bool(true);
+                }
+                config
+            }
             "search_form" => serde_json::json!({
                 "label": self.search_label,
                 "placeholder": self.search_placeholder,
@@ -461,8 +474,18 @@ async fn tile_form(
                 .attribute("min", "1")
                 .attribute("max", "50")
                 .attribute("step", "1")
-                .suffix(GROUP_END)
                 .weight(8),
+        )
+        .element(
+            "route_args",
+            FormElement::checkbox()
+                .title("Use the page's route arguments")
+                .description(
+                    "On a gather route page, such as /trips/2031/05, run the gather with that page's arguments.",
+                )
+                .default_value(values.route_args)
+                .suffix(GROUP_END)
+                .weight(9),
         )
         .element(
             "search_label",
@@ -471,7 +494,7 @@ async fn tile_form(
                 .description("The visible label above the search box. \"Search\" when blank.")
                 .default_value(values.search_label.clone())
                 .prefix(group_start("search_form"))
-                .weight(9),
+                .weight(10),
         )
         .element(
             "search_placeholder",
@@ -482,7 +505,7 @@ async fn tile_form(
                 )
                 .default_value(values.search_placeholder.clone())
                 .suffix(GROUP_END)
-                .weight(10),
+                .weight(11),
         )
         .element(
             "chat_note",
@@ -497,7 +520,7 @@ async fn tile_form(
                     text.html("Configure AI chat", &[])
                 ),
             )
-            .weight(11),
+            .weight(12),
         )
         .element(
             "language_switcher_note",
@@ -508,7 +531,7 @@ async fn tile_form(
                     &[],
                 ),
             )
-            .weight(12),
+            .weight(13),
         )
         .element(
             "user_login_note",
@@ -519,7 +542,7 @@ async fn tile_form(
                     &[],
                 ),
             )
-            .weight(13),
+            .weight(14),
         )
         .element(
             "audience",
@@ -528,7 +551,7 @@ async fn tile_form(
                 .description("Who may see this tile, regardless of its other visibility rules.")
                 .default_value(values.audience.clone())
                 .required()
-                .weight(14),
+                .weight(15),
         )
         .element(
             "item_types",
@@ -541,21 +564,21 @@ async fn tile_form(
                 .default_value(values.item_types.clone())
                 .attribute("spellcheck", "false")
                 .attribute("autocapitalize", "none")
-                .weight(15),
+                .weight(16),
         )
         .element(
             "weight",
             FormElement::input("number")
                 .title("Weight")
                 .default_value(values.weight.clone())
-                .weight(16),
+                .weight(17),
         )
         .element(
             "status",
             FormElement::checkbox()
                 .title("Active")
                 .default_value(values.status)
-                .weight(17),
+                .weight(18),
         )
         .element(
             "op",

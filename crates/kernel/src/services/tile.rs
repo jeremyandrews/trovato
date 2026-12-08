@@ -9,7 +9,9 @@ use sqlx::PgPool;
 
 use crate::gather::{GatherDenied, GatherQuery};
 use crate::menu::MenuTreeLink;
-use crate::models::tile::{CreateTile, Tile, UpdateTile, gather_tile_items};
+use crate::models::tile::{
+    CreateTile, Tile, UpdateTile, gather_tile_items, gather_tile_route_args,
+};
 use crate::routes::gather::{ExecuteParams, execute_query_only, query_language};
 use crate::routes::helpers::{TranslationLink, html_escape};
 use crate::services::audit::AuditTrail;
@@ -57,6 +59,11 @@ pub struct TileRenderContext<'a> {
     /// placed in a region can filter out, or filter by a field of, the item
     /// it is rendered beside.
     pub current_item: Option<&'a crate::models::Item>,
+    /// The arguments of the gather route this page was reached by (B415a):
+    /// the route's path segments by name, and the gather arguments they map
+    /// to. `None` on a page that is no gather route. A `gather_query` tile
+    /// whose config sets `"route_args": true` runs its gather with them.
+    pub route_args: Option<&'a HashMap<String, String>>,
 }
 
 /// Service for loading and rendering tiles.
@@ -216,6 +223,12 @@ fn wrap_tile(tile: &Tile, body: &str) -> String {
 /// tile is left off the page (and `GatherService` itself returns no rows
 /// rather than an unfiltered list).
 ///
+/// With `"route_args": true` in its config (B415a), the gather runs with the
+/// arguments of the gather route page the tile is shown on
+/// (`render.route_args`), so a tile on `/trips/{year}/{month}` can list that
+/// month. On any other page there are none, and the tile runs as one without
+/// the setting. Off by default.
+///
 /// `None`, and so no tile, when the viewer may not run the gather; when the
 /// gather does not exist, the config is invalid or the run fails, also with a
 /// warning naming the tile.
@@ -244,10 +257,16 @@ async fn render_gather_tile(tile: &Tile, render: &TileRenderContext<'_>) -> Opti
         }
     };
 
+    let arguments = if gather_tile_route_args(&tile.config) {
+        render.route_args.cloned().unwrap_or_default()
+    } else {
+        HashMap::new()
+    };
+
     let result = match execute_query_only(
         state,
         query_id,
-        ExecuteParams::new(1, String::new(), HashMap::new()),
+        ExecuteParams::new(1, String::new(), arguments),
         query_language(state, render.language),
         render.viewer.clone(),
         Some(items),

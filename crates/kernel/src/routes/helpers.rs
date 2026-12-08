@@ -523,6 +523,14 @@ pub async fn inject_site_context_for(
         .get("item")
         .and_then(|value| serde_json::from_value(value.clone()).ok());
 
+    // The arguments of the gather route this page was reached by, when it was
+    // reached by one: the gather route puts them in the context as
+    // `route_args`, read back the same way, for a `gather_query` tile set to
+    // run its gather with them. `None` on every other page.
+    let route_args: Option<std::collections::HashMap<String, String>> = context
+        .get("route_args")
+        .and_then(|value| serde_json::from_value(value.clone()).ok());
+
     // Load tiles for all regions filtered by request path and user roles, each
     // rendered for this viewer, in this language, from the menus built above,
     // with the page's root values.
@@ -537,6 +545,7 @@ pub async fn inject_site_context_for(
         current_path: &requested_path,
         translations: translations.as_deref(),
         current_item: current_item.as_ref(),
+        route_args: route_args.as_ref(),
     };
     for region in &["header", "navigation", "sidebar", "footer"] {
         let region_html = state

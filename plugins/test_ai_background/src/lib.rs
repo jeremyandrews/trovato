@@ -17,7 +17,7 @@
 
 use serde_json::json;
 use trovato_sdk::plugin_tap;
-use trovato_sdk::types::{AiMessage, AiOperationType, AiRequest, AiRequestOptions};
+use trovato_sdk::types::{AiMessage, AiRequest};
 
 /// Background-AI driver, dispatched by the P11c suite via `TapDispatcher`.
 ///
@@ -25,17 +25,7 @@ use trovato_sdk::types::{AiMessage, AiOperationType, AiRequest, AiRequestOptions
 /// test can assert the exact authorization outcome.
 #[plugin_tap]
 fn tap_cron(_input: serde_json::Value) -> serde_json::Value {
-    let request = AiRequest {
-        operation: AiOperationType::Chat,
-        provider_id: None,
-        model: None,
-        messages: vec![AiMessage {
-            role: "user".to_string(),
-            content: "ping".to_string(),
-        }],
-        input: None,
-        options: AiRequestOptions::default(),
-    };
+    let request = AiRequest::chat(vec![AiMessage::user("ping")]);
 
     match trovato_sdk::host::ai_request(&request) {
         Ok(response) => json!({ "ok": response.content }),

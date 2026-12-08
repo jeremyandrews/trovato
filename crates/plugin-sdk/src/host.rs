@@ -2494,16 +2494,9 @@ mod tests {
 
     #[test]
     fn ai_request_stub_returns_mock() {
-        use crate::types::{AiMessage, AiOperationType, AiRequest, AiRequestOptions};
+        use crate::types::{AiMessage, AiRequest};
 
-        let request = AiRequest {
-            operation: AiOperationType::Chat,
-            provider_id: None,
-            model: None,
-            messages: vec![AiMessage::user("Hello")],
-            input: None,
-            options: AiRequestOptions::default(),
-        };
+        let request = AiRequest::chat(vec![AiMessage::user("Hello")]);
 
         let response = ai_request(&request).unwrap();
         assert_eq!(response.content, "Mock AI response");
