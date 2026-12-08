@@ -385,6 +385,54 @@ Refusals are `-110` invalid, `-111` not found, `-112` denied, `-113` conflict
 `invite`, `accept`, `decline`, `expire`, `role_change`, `content_add` or
 `content_remove`.
 
+## Field tiers per group
+
+A field can be shown or hidden by the roles a viewer holds in the groups that
+hold the item, so one person can see more on one group's items than on
+another's. A site builder does this with a plugin that implements
+`tap_field_access`; the stock reference plugin `trovato_field_access_ref`
+does it from its `field_rules` variable.
+
+For every decision about a real item the kernel sends the plugin an `item`
+block: the groups holding the item (and the item itself when it is a group),
+each with the group's type, whether the viewer is an active member and every
+role of the type the viewer holds there. The roles follow the item access rule:
+the type's anonymous floor (nothing in a private type), the outsider roles
+mapped from the viewer's site roles when they are not an active member, and
+as an active member the insider roles mapped from their site roles and the
+individual roles assigned to them. Because the floor is part of everyone's
+roles, a signed in person who belongs to nothing gets exactly the tier an
+anonymous visitor gets on an item the anonymous visitor may view.
+
+A travel site whose trips are groups: type `trip` has the individual roles
+`family` and `crew`, and a `trip_day` item holds a `public_note`, a
+`family_note` and a `private_note`. With the reference plugin enabled:
+
+```json
+{
+  "group_role_rules": {
+    "trip_day": {
+      "family_note": ["trip/family", "trip/crew"],
+      "private_note": ["trip/crew"]
+    }
+  }
+}
+```
+
+stored as the plugin variable `field_rules`. Someone who is `crew` on trip A
+and `family` on trip B sees all three notes on a day of A and only the public
+and family notes on a day of B. A signed in person who belongs to neither, and
+an anonymous visitor, see the public note on both. The same tier holds on the
+item page, `GET /api/v1/item/<id>`, Gather listings, search snippets, the MCP
+`item_get` tool, the edit form, and the save, which refuses a change to a
+field the viewer's roles in the item's own groups do not allow.
+
+A rule that needs a group role denies when the item is in no group, and when
+the group facts cannot be read (the plugin then sees `groups: []`). A decision
+about a type alone, with no item (a create form outside any group), carries no
+block, so such a rule denies there; a create made inside a group sends that
+group as `relation: "content"`.
+
 ## Groups inside a blog
 
 In `host` mode (hosted tenancy, `docs/design/hosted-tenancy.md`) groups work

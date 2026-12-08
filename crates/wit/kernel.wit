@@ -683,12 +683,16 @@ world plugin {
 
     // Field-level access control. The opaque `field-access-json` carries a
     // BATCH: a FieldAccessBatchInput { user{user_id,authenticated,permissions},
-    // item_type, operation ("view"|"edit"), fields[] } — one dispatch decides a
-    // whole field set for one type. The plugin returns a FieldAccessBatchResult
+    // item_type, operation ("view"|"edit"), fields[], item? } — one dispatch
+    // decides a whole field set for one type. The optional `item` block, present
+    // when the decision is about a real item, is { groups[{group_id, group_type,
+    // relation ("group"|"content"), member, roles[]}] }: the groups holding the
+    // item and the viewer's roles in each. A decision is a function of the
+    // viewer, type, field, operation and that block alone: no item id and no
+    // field value is sent. The plugin returns a FieldAccessBatchResult
     // { decisions: map<field, "Allow"|"Deny"|"NoOpinion"> }; an absent field is
     // NoOpinion. The kernel aggregates deny-wins across plugins with a fail-open
-    // default (NoOpinion / no implementer => visible). Granularity is type-level
-    // (no per-item identity); per-item is a post-1.0 additive `item` block.
+    // default (NoOpinion / no implementer => visible).
     export tap-field-access: func(field-access-json: string) -> string;
 
     // Categories (dispatch pending) — term-json/term-id payloads grounded by the

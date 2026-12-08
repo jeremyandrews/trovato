@@ -775,6 +775,33 @@ pub fn scope_has(
         })
 }
 
+/// The names of every role of type `t` that `viewer`, with `standing` in a
+/// group of that type, holds there, in the order the type lists them.
+///
+/// The rule [`scope_has`] reads, spelled as names: everyone holds the type's
+/// anonymous floor roles ([`anonymous_floor_has`]), none in a private type;
+/// an outsider (not an active member) also holds the outsider roles mapped
+/// from one of their site roles; an active member also holds the insider
+/// roles mapped from their site roles and the individual roles assigned to
+/// them. A role with `admin: true` is listed by name like any other: that it
+/// grants every permission is the permission rule's business, not a name's.
+pub fn roles_held(t: &GroupTypeFacts, viewer: &ViewerFacts, standing: &Standing) -> Vec<String> {
+    let member = standing.membership == Membership::Active;
+    let mapped = |r: &GroupRoleFacts| r.site_roles.iter().any(|s| holds_site_role(viewer, s));
+    t.roles
+        .iter()
+        .filter(|r| match r.scope {
+            RoleScope::Outsider => {
+                !t.private
+                    && (r.site_roles.iter().any(|s| s == ANONYMOUS_ROLE) || (!member && mapped(r)))
+            }
+            RoleScope::Insider => member && mapped(r),
+            RoleScope::Individual => member && standing.roles.iter().any(|n| *n == r.name),
+        })
+        .map(|r| r.name.clone())
+        .collect()
+}
+
 /// The anonymous floor of type `t` (B485a): whether `t` is not private and
 /// an outsider role of `t` mapped from `anonymous user` grants `permission`.
 /// What the anonymous visitor holds as an outsider, every viewer holds,
@@ -1370,5 +1397,185 @@ mod tests {
             ..viewer(true, &[])
         };
         assert!(scope_has(&t, &editor, &outsider, "view group"));
+    }
+}
+
+#[cfg(test)]
+mod roles_held_tests {
+    use super::*;
+
+    fn role(
+        name: &str,
+        scope: RoleScope,
+        site: &[&str],
+        perms: &[&str],
+        admin: bool,
+    ) -> GroupRoleFacts {
+        GroupRoleFacts {
+            name: name.to_string(),
+            scope,
+            site_roles: site.iter().map(|s| s.to_string()).collect(),
+            admin,
+            permissions: perms.iter().map(|s| s.to_string()).collect(),
+        }
+    }
+
+    fn trip(private: bool) -> GroupTypeFacts {
+        GroupTypeFacts {
+            machine_name: "trip".to_string(),
+            private,
+            governs: vec!["view".to_string()],
+            roles: vec![
+                role(
+                    "public",
+                    RoleScope::Outsider,
+                    &[ANONYMOUS_ROLE],
+                    &["view content"],
+                    false,
+                ),
+                role(
+                    "guest",
+                    RoleScope::Outsider,
+                    &[AUTHENTICATED_ROLE],
+                    &["view group"],
+                    false,
+                ),
+                role("editor_out", RoleScope::Outsider, &["editor"], &[], false),
+                role(
+                    "insider",
+                    RoleScope::Insider,
+                    &[AUTHENTICATED_ROLE],
+                    &["view group"],
+                    false,
+                ),
+                role("staff", RoleScope::Insider, &["editor"], &[], false),
+                role(
+                    "family",
+                    RoleScope::Individual,
+                    &[],
+                    &["view content"],
+                    false,
+                ),
+                role("crew", RoleScope::Individual, &[], &[], true),
+            ],
+        }
+    }
+
+    fn viewer(authenticated: bool, site_roles: &[&str]) -> ViewerFacts {
+        ViewerFacts {
+            id: if authenticated {
+                Uuid::from_u128(7)
+            } else {
+                Uuid::nil()
+            },
+            authenticated,
+            admin: false,
+            background: false,
+            permissions: Vec::new(),
+            site_roles: site_roles.iter().map(|s| s.to_string()).collect(),
+        }
+    }
+
+    fn standing(membership: Membership, roles: &[&str]) -> Standing {
+        Standing {
+            membership,
+            roles: roles.iter().map(|s| s.to_string()).collect(),
+        }
+    }
+
+    #[test]
+    fn anonymous_holds_only_the_floor() {
+        let held = roles_held(&trip(false), &viewer(false, &[]), &Standing::default());
+        assert_eq!(held, ["public"]);
+    }
+
+    #[test]
+    fn a_signed_in_outsider_holds_the_floor_and_the_mapped_outsider_roles() {
+        let held = roles_held(
+            &trip(false),
+            &viewer(true, &["editor"]),
+            &Standing::default(),
+        );
+        assert_eq!(held, ["public", "guest", "editor_out"]);
+        let held = roles_held(&trip(false), &viewer(true, &[]), &Standing::default());
+        assert_eq!(held, ["public", "guest"]);
+    }
+
+    #[test]
+    fn a_pending_or_invited_member_is_an_outsider_and_their_roles_do_not_count() {
+        for m in [
+            Membership::Pending,
+            Membership::Invited,
+            Membership::NotMember,
+        ] {
+            let held = roles_held(&trip(false), &viewer(true, &[]), &standing(m, &["family"]));
+            assert_eq!(held, ["public", "guest"], "{m:?}");
+        }
+    }
+
+    #[test]
+    fn an_active_member_holds_the_floor_insider_and_individual_roles_not_outsider_ones() {
+        let held = roles_held(
+            &trip(false),
+            &viewer(true, &["editor"]),
+            &standing(Membership::Active, &["family", "crew", "nosuchrole"]),
+        );
+        assert_eq!(held, ["public", "insider", "staff", "family", "crew"]);
+    }
+
+    #[test]
+    fn a_private_type_gives_outsiders_nothing_and_members_their_own_roles() {
+        let t = trip(true);
+        assert!(roles_held(&t, &viewer(false, &[]), &Standing::default()).is_empty());
+        assert!(roles_held(&t, &viewer(true, &["editor"]), &Standing::default()).is_empty());
+        let held = roles_held(
+            &t,
+            &viewer(true, &[]),
+            &standing(Membership::Active, &["family"]),
+        );
+        assert_eq!(held, ["insider", "family"]);
+    }
+
+    /// The names say what `scope_has` says: a permission is held exactly when
+    /// a role held grants it, in every scope, standing and type.
+    #[test]
+    fn the_roles_held_grant_what_scope_has_grants() {
+        let perms = ["view group", "view content", "update any content"];
+        for private in [false, true] {
+            let t = trip(private);
+            for v in [
+                viewer(false, &[]),
+                viewer(true, &[]),
+                viewer(true, &["editor"]),
+            ] {
+                for m in [
+                    Membership::NotMember,
+                    Membership::Pending,
+                    Membership::Active,
+                ] {
+                    for assigned in [
+                        &[][..],
+                        &["family"][..],
+                        &["crew"][..],
+                        &["family", "crew"][..],
+                    ] {
+                        let s = standing(m, assigned);
+                        let held = roles_held(&t, &v, &s);
+                        for p in perms {
+                            let by_names = t
+                                .roles
+                                .iter()
+                                .filter(|r| held.contains(&r.name))
+                                .any(|r| role_grants(r, p));
+                            assert_eq!(
+                                by_names,
+                                scope_has(&t, &v, &s, p),
+                                "private {private} {m:?} {assigned:?} {p}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 }

@@ -21,7 +21,7 @@ use crate::error::AppError;
 use crate::form::FormElement;
 use crate::middleware::language::ResolvedLanguage;
 use crate::models::stage::LIVE_STAGE_ID;
-use crate::models::{CreateItem, UpdateItem, UrlAlias};
+use crate::models::{CreateItem, Item, UpdateItem, UrlAlias};
 use crate::pagination::{Page, PageParams};
 use crate::state::AppState;
 use crate::tap::UserContext;
@@ -463,21 +463,38 @@ pub(crate) async fn field_modes_for(
     user: &UserContext,
     item_type: &str,
     content_type: &trovato_sdk::types::ContentTypeDefinition,
-    creating: bool,
+    item: Option<&Item>,
 ) -> std::collections::HashMap<String, FieldMode> {
+    let creating = item.is_none();
     let names: Vec<String> = content_type
         .fields
         .iter()
         .map(|f| f.field_name.clone())
         .collect();
-    let may_view = state
-        .items()
-        .field_access_decisions(user, item_type, &names, "view")
-        .await;
-    let may_edit = state
-        .items()
-        .field_access_decisions(user, item_type, &names, "edit")
-        .await;
+    // The item's own group context decides both, so the form shows what the
+    // viewer's roles in the item's groups allow; a new item has none yet.
+    let (may_view, may_edit) = match item {
+        Some(item) => (
+            state
+                .items()
+                .field_access_decisions_of(user, item, &names, "view")
+                .await,
+            state
+                .items()
+                .field_access_decisions_of(user, item, &names, "edit")
+                .await,
+        ),
+        None => (
+            state
+                .items()
+                .field_access_decisions(user, item_type, &names, "view")
+                .await,
+            state
+                .items()
+                .field_access_decisions(user, item_type, &names, "edit")
+                .await,
+        ),
+    };
     names
         .into_iter()
         .map(|name| {
@@ -539,7 +556,7 @@ async fn view_item(
         if !names.is_empty() {
             let allowed: std::collections::HashSet<String> = state
                 .items()
-                .accessible_fields(&user, &item.item_type, &names, "view")
+                .accessible_fields_of(&user, &item, &names, "view")
                 .await
                 .into_iter()
                 .collect();
@@ -2535,7 +2552,7 @@ async fn latest_version(
     if let Some(fields) = revision.fields.as_object_mut() {
         let names: Vec<String> = fields.keys().cloned().collect();
         let visible: std::collections::HashSet<String> = items
-            .accessible_fields(&viewer, &item.item_type, &names, "view")
+            .accessible_fields_of(&viewer, &item, &names, "view")
             .await
             .into_iter()
             .collect();

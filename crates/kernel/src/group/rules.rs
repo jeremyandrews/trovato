@@ -57,6 +57,7 @@ use uuid::Uuid;
 
 use super::types::{GroupType, RoleScope, normalize_operation};
 use crate::cache::CacheLayer;
+use crate::content::item_service::{FieldAccessGroup, FieldAccessItem};
 use crate::models::Item;
 use crate::models::tenant::DEFAULT_TENANT_ID;
 // The unit tests below name the implied site roles.
@@ -172,6 +173,39 @@ impl GroupTypeSet {
         } else {
             None
         }
+    }
+
+    /// The field access block for an item whose group facts are `facts`: one
+    /// entry per group of a known type, ordered by group id then relation,
+    /// each with the roles `viewer` holds there.
+    pub(super) fn field_block(
+        &self,
+        facts: &[FieldGroupFact],
+        viewer: &ViewerFacts,
+    ) -> FieldAccessItem {
+        let mut groups: Vec<FieldAccessGroup> = facts
+            .iter()
+            .filter_map(|f| {
+                let t = self.type_facts(&f.group_type)?;
+                let standing = Standing {
+                    membership: if f.member {
+                        Membership::Active
+                    } else {
+                        Membership::NotMember
+                    },
+                    roles: f.roles.clone(),
+                };
+                Some(FieldAccessGroup {
+                    group_id: f.group_id,
+                    group_type: f.group_type.clone(),
+                    relation: if f.is_self { "group" } else { "content" }.to_string(),
+                    member: f.member,
+                    roles: rule::roles_held(t, viewer, &standing),
+                })
+            })
+            .collect();
+        groups.sort_by(|a, b| (a.group_id, &a.relation).cmp(&(b.group_id, &b.relation)));
+        FieldAccessItem { groups }
     }
 
     /// The type named `name` as the access rule reads it.
@@ -340,6 +374,18 @@ impl GroupFact {
             roles: self.roles.clone(),
         }
     }
+}
+
+/// One group holding an item (or, `is_self`, the item being the group), with
+/// the viewer's standing there, as the field access block reads it.
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub(super) struct FieldGroupFact {
+    pub(super) item_id: Uuid,
+    pub(super) group_id: Uuid,
+    pub(super) group_type: String,
+    pub(super) is_self: bool,
+    pub(super) member: bool,
+    pub(super) roles: Vec<String>,
 }
 
 /// The facts for a batch of items, fetched in one query for one viewer and
@@ -1494,6 +1540,101 @@ impl GroupRules {
             .facts(&self.inner.pool, &set, &[item], op, user)
             .await?;
         Ok(facts.access_facts(&set, item, op, user))
+    }
+
+    /// The field access block of each of `ids` for `user` (B485b): the groups
+    /// holding the item, and the item itself when it is a group, with the
+    /// viewer's membership and the roles they hold there ([`rule::roles_held`]).
+    ///
+    /// Read for every item, governed by group rules or not: a field tier keys
+    /// on the roles a viewer holds in a group whatever the group's rules say
+    /// about viewing. One query for the whole batch, none when the site has no
+    /// group types. Every id asked about has an entry.
+    pub async fn field_blocks<'e, E>(
+        &self,
+        db: E,
+        ids: &[Uuid],
+        user: &UserContext,
+    ) -> Result<HashMap<Uuid, FieldAccessItem>>
+    where
+        E: sqlx::PgExecutor<'e>,
+    {
+        let set = self.types().await?;
+        let mut blocks: HashMap<Uuid, FieldAccessItem> = ids
+            .iter()
+            .map(|id| (*id, FieldAccessItem { groups: Vec::new() }))
+            .collect();
+        if set.is_empty() || ids.is_empty() {
+            return Ok(blocks);
+        }
+        let group_types: Vec<String> = set.iter().map(|t| t.machine_name.clone()).collect();
+        let rows: Vec<FieldGroupFact> = sqlx::query_as(
+            "SELECT gc.target_id AS item_id, g.id AS group_id, g.type AS group_type, \
+                    FALSE AS is_self, gm.id IS NOT NULL AS member, \
+                    ARRAY(SELECT r.role::text FROM group_membership_role r \
+                          WHERE r.relationship_id = gm.id) AS roles \
+             FROM group_relationship gc \
+             JOIN item g ON g.id = gc.group_id \
+             LEFT JOIN group_relationship gm ON gm.group_id = gc.group_id \
+                  AND gm.kind = 'member' AND gm.target_type = 'user' \
+                  AND gm.target_id = $3 AND gm.state = 'active' \
+             WHERE gc.kind = 'content' AND gc.target_type = 'item' AND gc.target_id = ANY($1) \
+             UNION ALL \
+             SELECT g.id, g.id, g.type, TRUE, gm.id IS NOT NULL, \
+                    ARRAY(SELECT r.role::text FROM group_membership_role r \
+                          WHERE r.relationship_id = gm.id) \
+             FROM item g \
+             LEFT JOIN group_relationship gm ON gm.group_id = g.id \
+                  AND gm.kind = 'member' AND gm.target_type = 'user' \
+                  AND gm.target_id = $3 AND gm.state = 'active' \
+             WHERE g.id = ANY($1) AND g.type = ANY($2)",
+        )
+        .bind(ids)
+        .bind(&group_types)
+        .bind(user.id)
+        .fetch_all(db)
+        .await
+        .context("load field access group facts")?;
+        let viewer = ViewerFacts::of(user);
+        let mut by_item: HashMap<Uuid, Vec<FieldGroupFact>> = HashMap::new();
+        for row in rows {
+            by_item.entry(row.item_id).or_default().push(row);
+        }
+        for (id, facts) in by_item {
+            blocks.insert(id, set.field_block(&facts, &viewer));
+        }
+        Ok(blocks)
+    }
+
+    /// The field access block of a new item that is content of `group_id`
+    /// (B485b): that one group, with the viewer's standing in it.
+    pub async fn field_block_of_new_content<'e, E>(
+        &self,
+        db: E,
+        group_id: Uuid,
+        user: &UserContext,
+    ) -> Result<FieldAccessItem>
+    where
+        E: sqlx::PgExecutor<'e>,
+    {
+        let set = self.types().await?;
+        let rows: Vec<FieldGroupFact> = sqlx::query_as(
+            "SELECT g.id AS item_id, g.id AS group_id, g.type AS group_type, \
+                    FALSE AS is_self, gm.id IS NOT NULL AS member, \
+                    ARRAY(SELECT r.role::text FROM group_membership_role r \
+                          WHERE r.relationship_id = gm.id) AS roles \
+             FROM item g \
+             LEFT JOIN group_relationship gm ON gm.group_id = g.id \
+                  AND gm.kind = 'member' AND gm.target_type = 'user' \
+                  AND gm.target_id = $2 AND gm.state = 'active' \
+             WHERE g.id = $1",
+        )
+        .bind(group_id)
+        .bind(user.id)
+        .fetch_all(db)
+        .await
+        .context("load field access group facts of a group")?;
+        Ok(set.field_block(&rows, &ViewerFacts::of(user)))
     }
 
     /// The facts for every item in `items` group rules may govern for `op`,

@@ -9,8 +9,8 @@
 //!    Story 3.8's integration test drives this plugin through the real kernel
 //!    `TapDispatcher`, round-tripping `FieldAccessBatchInput` →
 //!    `FieldAccessBatchResult`.
-//! 2. **Document the two downstream patterns** every FR-8 consumer (Cairn,
-//!    Argus, Ritrovo) builds on, both **type-level** (D-22):
+//! 2. **Document the downstream patterns** every FR-8 consumer (Cairn,
+//!    Argus, Ritrovo) builds on:
 //!    - **Ritrovo role pattern** — a field on a type requires a permission to
 //!      view; a viewer lacking it is denied that field (`role_rules`).
 //!    - **Cairn encryption-tier pattern** — a field on a type carries a
@@ -18,6 +18,9 @@
 //!      (`tier_rules`). A field's tier is a property of the field *definition on
 //!      the type*, not of the individual item — which is exactly why type-level
 //!      granularity suffices.
+//!    - **Group role pattern** — a field on a type requires a role the viewer
+//!      holds in a group that holds the item (`group_role_rules`, keyed on the
+//!      `item` block the kernel sends for a real item).
 //!
 //! Rules are read from the plugin's own `variables` config (key `field_rules`),
 //! with the baked-in [`DEFAULT_RULES`] as the fallback. Because the kernel
@@ -37,7 +40,8 @@ use std::collections::HashMap;
 use serde::Deserialize;
 use trovato_sdk::plugin_tap;
 use trovato_sdk::types::{
-    FieldAccessBatchInput, FieldAccessBatchResult, FieldAccessResult, PermissionDefinition,
+    FieldAccessBatchInput, FieldAccessBatchResult, FieldAccessItem, FieldAccessResult,
+    PermissionDefinition,
 };
 
 /// Default field-access rules, used when the `field_rules` variable is unset or
@@ -47,12 +51,21 @@ use trovato_sdk::types::{
 ///   (Ritrovo role pattern).
 /// - `record`: `secret_notes` is tier 3, `top_secret` is tier 5; a viewer needs
 ///   clearance ≥ the tier (Cairn encryption-tier pattern).
+/// - `trip_day`: `family_note` needs the group role `family` or `crew` of a
+///   `trip` group holding the item, `private_note` needs `crew` (group role
+///   pattern).
 pub const DEFAULT_RULES: &str = r#"{
   "role_rules": {
     "person": { "ssn": "view pii", "salary": "view salary" }
   },
   "tier_rules": {
     "record": { "secret_notes": 3, "top_secret": 5 }
+  },
+  "group_role_rules": {
+    "trip_day": {
+      "family_note": ["trip/family", "trip/crew"],
+      "private_note": ["trip/crew"]
+    }
   }
 }"#;
 
@@ -65,6 +78,12 @@ struct Rules {
     /// Cairn encryption-tier pattern: `type -> field -> minimum clearance tier`.
     #[serde(default)]
     tier_rules: HashMap<String, HashMap<String, u32>>,
+    /// Group role pattern: `type -> field -> ["group_type/role", ...]`. The
+    /// viewer may see (and edit) the field when, in some group holding the
+    /// item, they hold one of the listed roles of that group's type; else it
+    /// is denied, and always denied when the decision is about no item.
+    #[serde(default)]
+    group_role_rules: HashMap<String, HashMap<String, Vec<String>>>,
 }
 
 /// Load the rules from the `field_rules` variable, falling back to
@@ -89,11 +108,29 @@ fn viewer_clearance(permissions: &[String]) -> u32 {
         .unwrap_or(0)
 }
 
+/// Whether the viewer holds, in some group of the item, one of `wanted` (each
+/// `group_type/role`). No item, or an item in no group, holds none.
+fn holds_group_role(item: Option<&FieldAccessItem>, wanted: &[String]) -> bool {
+    item.is_some_and(|item| {
+        item.groups.iter().any(|g| {
+            g.roles.iter().any(|role| {
+                wanted
+                    .iter()
+                    .any(|w| *w == format!("{}/{role}", g.group_type))
+            })
+        })
+    })
+}
+
 /// Reference `tap_field_access`: decide a batch of fields for one type/operation,
 /// type-level, deny-wins-compatible.
 #[plugin_tap]
 pub fn tap_field_access(input: FieldAccessBatchInput) -> FieldAccessBatchResult {
-    let rules = load_rules();
+    decide(&load_rules(), &input)
+}
+
+/// The decisions `rules` give for `input`: every pattern, deny wins.
+fn decide(rules: &Rules, input: &FieldAccessBatchInput) -> FieldAccessBatchResult {
     let permissions = &input.user.permissions;
     let clearance = viewer_clearance(permissions);
     let mut decisions: HashMap<String, FieldAccessResult> = HashMap::new();
@@ -132,6 +169,25 @@ pub fn tap_field_access(input: FieldAccessBatchInput) -> FieldAccessBatchResult 
         }
     }
 
+    // Group role pattern: governed field => Allow iff the viewer holds a listed
+    // role in a group holding the item, else Deny (also when there is no item).
+    // Deny wins over what the patterns above said.
+    if let Some(type_groups) = rules.group_role_rules.get(&input.item_type) {
+        for field in &input.fields {
+            if let Some(wanted) = type_groups.get(field) {
+                let verdict = if holds_group_role(input.item.as_ref(), wanted) {
+                    FieldAccessResult::Allow
+                } else {
+                    FieldAccessResult::Deny
+                };
+                let entry = decisions.entry(field.clone()).or_insert(verdict.clone());
+                if *entry != FieldAccessResult::Deny {
+                    *entry = verdict;
+                }
+            }
+        }
+    }
+
     FieldAccessBatchResult { decisions }
 }
 
@@ -151,7 +207,7 @@ pub fn tap_perm() -> Vec<PermissionDefinition> {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
-    use trovato_sdk::types::FieldAccessUser;
+    use trovato_sdk::types::{FieldAccessGroup, FieldAccessUser};
 
     fn input(item_type: &str, perms: &[&str], fields: &[&str]) -> FieldAccessBatchInput {
         FieldAccessBatchInput {
@@ -163,6 +219,7 @@ mod tests {
             item_type: item_type.to_string(),
             operation: "view".to_string(),
             fields: fields.iter().map(|s| s.to_string()).collect(),
+            item: None,
         }
     }
 
@@ -213,6 +270,108 @@ mod tests {
     fn unknown_type_has_no_opinion() {
         let r = __inner_tap_field_access(input("article", &[], &["title", "body"]));
         assert!(r.decisions.is_empty(), "no rules for type ⇒ all NoOpinion");
+    }
+
+    fn in_groups(groups: &[(&str, &[&str])]) -> Option<FieldAccessItem> {
+        Some(FieldAccessItem {
+            groups: groups
+                .iter()
+                .map(|(group_type, roles)| FieldAccessGroup {
+                    group_id: uuid::Uuid::nil(),
+                    group_type: group_type.to_string(),
+                    relation: "content".to_string(),
+                    member: true,
+                    roles: roles.iter().map(|r| r.to_string()).collect(),
+                })
+                .collect(),
+        })
+    }
+
+    fn trip(item: Option<FieldAccessItem>) -> FieldAccessBatchInput {
+        let mut i = input(
+            "trip_day",
+            &[],
+            &["public_note", "family_note", "private_note"],
+        );
+        i.item = item;
+        i
+    }
+
+    #[test]
+    fn group_role_pattern_allows_the_listed_roles_of_the_listed_type() {
+        let r = __inner_tap_field_access(trip(in_groups(&[("trip", &["family"])])));
+        assert!(!r.decisions.contains_key("public_note"), "ungoverned");
+        assert_eq!(
+            r.decisions.get("family_note"),
+            Some(&FieldAccessResult::Allow)
+        );
+        assert_eq!(
+            r.decisions.get("private_note"),
+            Some(&FieldAccessResult::Deny)
+        );
+        let r = __inner_tap_field_access(trip(in_groups(&[("trip", &["crew", "family"])])));
+        assert_eq!(
+            r.decisions.get("private_note"),
+            Some(&FieldAccessResult::Allow)
+        );
+    }
+
+    #[test]
+    fn group_role_pattern_denies_a_role_of_another_group_type() {
+        let r = __inner_tap_field_access(trip(in_groups(&[("tour", &["crew", "family"])])));
+        assert_eq!(
+            r.decisions.get("family_note"),
+            Some(&FieldAccessResult::Deny)
+        );
+        assert_eq!(
+            r.decisions.get("private_note"),
+            Some(&FieldAccessResult::Deny)
+        );
+    }
+
+    #[test]
+    fn group_role_pattern_allows_when_any_group_gives_the_role() {
+        let r = __inner_tap_field_access(trip(in_groups(&[("trip", &[]), ("trip", &["crew"])])));
+        assert_eq!(
+            r.decisions.get("private_note"),
+            Some(&FieldAccessResult::Allow)
+        );
+    }
+
+    #[test]
+    fn group_role_pattern_denies_without_an_item_or_without_groups() {
+        for item in [None, in_groups(&[])] {
+            let r = __inner_tap_field_access(trip(item));
+            assert_eq!(
+                r.decisions.get("family_note"),
+                Some(&FieldAccessResult::Deny)
+            );
+            assert_eq!(
+                r.decisions.get("private_note"),
+                Some(&FieldAccessResult::Deny)
+            );
+            assert!(!r.decisions.contains_key("public_note"));
+        }
+    }
+
+    #[test]
+    fn group_role_pattern_denies_what_another_pattern_denies() {
+        // `group_role_rules` allows the field, `role_rules` denies it: deny wins.
+        let mut rules = Rules::default();
+        rules.role_rules.insert(
+            "t".into(),
+            HashMap::from([("f".to_string(), "view pii".to_string())]),
+        );
+        rules.group_role_rules.insert(
+            "t".into(),
+            HashMap::from([("f".to_string(), vec!["trip/crew".to_string()])]),
+        );
+        let r = decide(&rules, &{
+            let mut i = input("t", &[], &["f"]);
+            i.item = in_groups(&[("trip", &["crew"])]);
+            i
+        });
+        assert_eq!(r.decisions.get("f"), Some(&FieldAccessResult::Deny));
     }
 
     #[test]

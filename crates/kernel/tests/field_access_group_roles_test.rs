@@ -240,7 +240,7 @@ impl Fixture {
             .expect("set roles");
     }
 
-    /// A trip, with one day in it.
+    /// A trip with one day in it, both with `status` (published or not).
     async fn trip_with_day(&self, app: &TestApp, name: &str, status: i16) -> (Uuid, Day) {
         let admin = UserContext::administrator(Uuid::nil(), vec![]);
         let trip = self
@@ -259,7 +259,7 @@ impl Fixture {
             public: format!("pubval{name}{}", self.marker),
             family: format!("famval{name}{}", self.marker),
             private: format!("privval{name}{}", self.marker),
-            body: format!("bodyval{name}{} lantern", self.marker),
+            body: format!("bodyval{name}{}", self.marker),
         };
         let id = app
             .state
@@ -269,14 +269,17 @@ impl Fixture {
                     item_type: self.day_type.clone(),
                     title: format!("{} day {name}", self.marker),
                     author_id: Uuid::nil(),
-                    status: Some(1),
+                    // A day of an unpublished trip is a draft too: a published item
+                    // stays visible whatever the state of the group holding it, which
+                    // is item access and not what this file is about.
+                    status: Some(status),
                     promote: Some(0),
                     sticky: Some(0),
                     fields: Some(serde_json::json!({
                         "public_note": day.public,
                         "family_note": day.family,
                         "private_note": day.private,
-                        "body": day.body,
+                        "body": format!("{} lantern", day.body),
                     })),
                     stage_id: Some(LIVE_STAGE_ID),
                     language: Some("en".to_string()),
