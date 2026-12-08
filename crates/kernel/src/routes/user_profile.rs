@@ -6,8 +6,8 @@
 //! `/user` is the signed-in user's own page; the edit form stays at
 //! `/user/profile`, linked from it as a tab.
 //!
-//! A viewer without the permission is refused before anything is looked up, so
-//! that refusal never tells an account apart from no account. A blocked account
+//! A viewer without the permission is refused before the answer can depend on
+//! the account, so that refusal never tells an account apart from no account. A blocked account
 //! answers `403`, not `404`, to everyone but its owner and an administrator of
 //! users: the login form (destination the requested page) to nobody signed in,
 //! the plain access denied page to a signed in viewer. This is parity with
