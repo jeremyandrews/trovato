@@ -21,8 +21,9 @@ use trovato_sdk::plugin_tap;
 /// A command from the integration test telling the driver what to invoke.
 ///
 /// `function == "@exists"` is a sentinel: instead of `invoke`, the driver calls
-/// `plugin_exists(target)` and returns `{"exists": bool}`. Otherwise it calls
-/// `invoke(target, function, payload)`.
+/// `plugin_exists(target)` and returns `{"exists": bool}`; `@caller` returns
+/// `{"caller": invoke_caller()}`, `null` in a tap the kernel dispatched.
+/// Otherwise it calls `invoke(target, function, payload)`.
 #[derive(Deserialize)]
 struct DriverCommand {
     /// Target plugin machine name.
@@ -47,6 +48,9 @@ struct DriverCommand {
 /// frozen `invoke` error string verbatim, so the test can assert exact prefixes.
 #[plugin_tap]
 fn tap_cron(cmd: DriverCommand) -> serde_json::Value {
+    if cmd.function == "@caller" {
+        return json!({ "caller": trovato_sdk::host::invoke_caller() });
+    }
     if cmd.function == "@exists" {
         return json!({ "exists": trovato_sdk::host::plugin_exists(&cmd.target) });
     }
