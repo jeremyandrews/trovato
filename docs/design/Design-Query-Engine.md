@@ -352,6 +352,10 @@ fixtures, standing in for a site's own tables.
 }
 ```
 
+The `EXISTS` form below is the general statement, which the builder emits for a
+deep page or a definition the keyed read (next example) does not cover. A
+shallow page of this very definition is the keyed read.
+
 ```sql
 SELECT "item".* FROM "item" WHERE "item"."status" = '1'
   AND EXISTS(SELECT 1 FROM "test_follow" AS "f"
@@ -446,10 +450,42 @@ ORDER BY "cnt"."n" DESC, "item"."id" DESC LIMIT 21 OFFSET 0
 The count query is `SELECT COUNT(*) FROM "item" INNER JOIN ...` with the same
 join, which is one row per item because `test_count` is unique on `item_id`.
 
-**Page two and the count** of the follow feed use the same predicate. Page two
-(`LIMIT 20 OFFSET 20`) ends `... AND "f"."follower_id" = '<viewer uuid>')
-ORDER BY "item"."created" DESC, "item"."id" DESC LIMIT 20 OFFSET 20`, and the
-count is:
+**A page of the follow feed is read through its keys.** With `EXISTS` and
+`ORDER BY created DESC LIMIT 20`, PostgreSQL walks the created index backwards
+testing each row: fast when the followed authors post often, a scan of most of
+the table when they rarely do, and its statistics cannot tell which. So when
+the relationship's keys are one owner's (the registered table has a unique key
+whose other columns the conditions pin to a value, here `(follower_id,
+followed_id)` with `follower_id` pinned), every other relationship is an
+`exists`, the sorts are plain base columns, and the window is at most 1,000 rows
+deep, the builder reads the page from one index probe per key instead:
+
+```sql
+SELECT "item".* FROM "item" WHERE "item"."status" = '1'
+  AND "item"."id" IN (
+    SELECT "x"."id"
+    FROM (SELECT "f"."followed_id" AS "key" FROM "test_follow" AS "f"
+          WHERE "f"."follower_id" = '<viewer uuid>') AS "gather_keys"
+    INNER JOIN LATERAL (
+      SELECT "item"."created", "item"."id" FROM "item"
+      WHERE "item"."status" = '1' AND "item"."author_id" = "gather_keys"."key"
+      ORDER BY "item"."created" DESC, "item"."id" DESC LIMIT 21) AS "x" ON TRUE
+    ORDER BY "x"."created" DESC, "x"."id" DESC LIMIT 21 OFFSET 0)
+ORDER BY "item"."created" DESC, "item"."id" DESC LIMIT 21
+```
+
+The probe's `LIMIT` is `offset + limit`. The rows are the same rows in the same
+order; the work is bounded by the number of keys, whichever authors post. The
+shape knows nothing about follows: any `exists` whose keys the registry says are
+one owner's gets it. A deeper page, a count, an `exists` named by a filter
+(`or` groups, `not_exists`) stay `EXISTS`. Measured at 1,000,000 items, 100,000
+users and 500 follows each: [Relationship gathers at
+scale](../benchmarks/gather-relationships.md). A relationship gather that sorts
+and filters on `item.author_id` is served by the migration's
+`idx_item_author_published_created`; a plugin's own base table needs the matching index.
+
+**Page two and the count** of the follow feed: page two is the same keyed page
+(`LIMIT 40` per key, `LIMIT 20 OFFSET 20`), and the count is:
 
 ```sql
 SELECT COUNT(*) FROM "item" WHERE "item"."status" = '1'

@@ -363,7 +363,7 @@ tests that read and write rows assert on the query, and stay up.
 Proposals only, in order, each one pull request. Savings are estimates in CI
 seconds, from run 47029921885 and the weights file.
 
-1. **The kernel binary uses the library.** Make `crates/kernel/src/main.rs`
+1. **Done in B488.** **The kernel binary uses the library.** Make `crates/kernel/src/main.rs`
    call `trovato_kernel` instead of declaring its modules again. Shard 2's
    binary unit step would stop building and running 2,352 duplicate tests.
    At most about 280 s off that step (309 s less its 25.6 s of tests; the
@@ -372,7 +372,11 @@ seconds, from run 47029921885 and the weights file.
    the same on Coverage shard 2. The first thing that pull request measures
    is the step before and after. A runtime change: anything only the binary uses
    (`parse_cache_kind`) moves into the library or stays in `main.rs`.
-2. **Fold the unit only targets into `src/`.** The 11 targets the census
+2. **Not done (B488): the build saving is gone.** Since B488 a shard's
+   kernel targets build as one bundle (`scripts/ci-test-shard.sh`), so a
+   target costs about 0.5 s of building, not 3.2 s, and folding these would
+   save about 1 s a shard. Still right for the pyramid's own reasons.
+   **Fold the unit only targets into `src/`.** The 11 targets the census
    finds with only unit tests (136 tests), and the 26 sampled tests that use
    nothing, as `#[test]`s beside the code they check. About 35 s of binary
    builds (11 times `@per_target` 3.2 s), about 9 s a shard; their own
