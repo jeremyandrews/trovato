@@ -1031,10 +1031,30 @@ struct MediaValues {
     /// `strip`, `uploader_choice` or `keep`.
     policy: String,
     keep_location: bool,
+    /// The site wide upload limit as typed: a size, or empty for none.
+    default_limit: String,
+    /// The limit of each file type group as typed, by group.
+    type_limits: std::collections::BTreeMap<String, String>,
+    /// Every role with its limit as typed: `(id, name, text)`.
+    role_limits: Vec<(uuid::Uuid, String, String)>,
+}
+
+/// The name of the form field for a role's limit.
+fn role_limit_field(id: uuid::Uuid) -> String {
+    format!("upload_limit_role_{id}")
 }
 
 impl MediaValues {
     async fn load(state: &AppState) -> Self {
+        let roles = crate::models::Role::list(state.db())
+            .await
+            .unwrap_or_default();
+        Self::load_with(state, roles).await
+    }
+
+    /// The values over a role list the caller already holds, so a save can
+    /// refuse to go on when the list could not be read.
+    async fn load_with(state: &AppState, roles: Vec<crate::models::Role>) -> Self {
         let pool = state.db();
         let policy = SiteConfig::get(pool, crate::models::site_config::FILE_METADATA_POLICY_KEY)
             .await
@@ -1052,19 +1072,60 @@ impl MediaValues {
         .flatten()
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
+        let limits = SiteConfig::get(pool, crate::file::UPLOAD_LIMITS_KEY)
+            .await
+            .ok()
+            .flatten()
+            .map(|v| crate::file::UploadLimits::from_value(&v))
+            .unwrap_or_default();
+        let shown = |limit: Option<u64>| limit.map(crate::file::format_size).unwrap_or_default();
         Self {
             policy,
             keep_location,
+            default_limit: shown(limits.default),
+            type_limits: crate::file::TYPE_GROUPS
+                .iter()
+                .map(|(group, _)| {
+                    (
+                        (*group).to_string(),
+                        shown(limits.types.get(*group).copied().flatten()),
+                    )
+                })
+                .collect(),
+            role_limits: roles
+                .into_iter()
+                .map(|r| {
+                    let text = shown(limits.roles.get(&r.name).copied().flatten());
+                    (r.id, r.name, text)
+                })
+                .collect(),
         }
     }
 
-    fn posted(posted: &PostedForm) -> Self {
+    /// What was just submitted, over the roles these values hold.
+    fn posted(&self, posted: &PostedForm) -> Self {
+        let typed = |name: &str| posted.get(name).unwrap_or_default().trim().to_string();
         Self {
             policy: posted
                 .get("file_metadata_policy")
                 .unwrap_or_default()
                 .to_string(),
             keep_location: posted.contains("file_metadata_keep_location"),
+            default_limit: typed("upload_limit_default"),
+            type_limits: crate::file::TYPE_GROUPS
+                .iter()
+                .map(|(group, _)| {
+                    (
+                        (*group).to_string(),
+                        typed(&format!("upload_limit_type_{group}")),
+                    )
+                })
+                .collect(),
+            role_limits: self
+                .role_limits
+                .iter()
+                .map(|(id, name, _)| (*id, name.clone(), typed(&role_limit_field(*id))))
+                .collect(),
         }
     }
 }
@@ -1073,7 +1134,7 @@ impl MediaValues {
 const MEDIA_POLICIES: [&str; 3] = ["strip", "uploader_choice", "keep"];
 
 /// The files and uploads form.
-fn media_form(text: &AdminText, values: &MediaValues) -> crate::form::Form {
+fn media_form(text: &AdminText, values: &MediaValues, ceiling: u64) -> crate::form::Form {
     let options = vec![
         (
             "strip".to_string(),
@@ -1124,6 +1185,7 @@ fn media_form(text: &AdminText, values: &MediaValues) -> crate::form::Form {
                         .weight(2),
                 ),
         )
+        .element("upload_limits", upload_limits_fieldset(text, values, ceiling))
         .element(
             "effect",
             FormElement::markup(format!(
@@ -1139,6 +1201,107 @@ fn media_form(text: &AdminText, values: &MediaValues) -> crate::form::Form {
         .element("op", FormElement::submit("Save settings").weight(10))
 }
 
+/// One typed limit: empty is no limit, otherwise a size no larger than the
+/// ceiling. The error is the message shown beside the field.
+fn parse_limit(text: &str, ceiling: u64) -> Result<Option<u64>, String> {
+    if text.trim().is_empty() {
+        return Ok(None);
+    }
+    let bytes = crate::file::parse_size(text)?;
+    if bytes > ceiling {
+        return Err(format!(
+            "At most {}, the ceiling the server was started with (UPLOAD_MAX_FILE_SIZE).",
+            crate::file::format_size(ceiling)
+        ));
+    }
+    Ok(Some(bytes))
+}
+
+/// The limits typed on the form, with an error on each field that is not a
+/// size or is above the ceiling. A field in error counts as no limit; nothing
+/// is saved while there is an error.
+fn check_upload_limits(
+    values: &MediaValues,
+    ceiling: u64,
+    errors: &mut Vec<ValidationError>,
+) -> crate::file::UploadLimits {
+    let mut check = |field: &str, text: &str| match parse_limit(text, ceiling) {
+        Ok(limit) => limit,
+        Err(message) => {
+            errors.push(ValidationError::field(field, &message));
+            None
+        }
+    };
+    let mut limits = crate::file::UploadLimits {
+        default: check("upload_limit_default", &values.default_limit),
+        ..Default::default()
+    };
+    for (group, text) in &values.type_limits {
+        let limit = check(&format!("upload_limit_type_{group}"), text);
+        limits.types.insert(group.clone(), limit);
+    }
+    for (id, name, text) in &values.role_limits {
+        let limit = check(&role_limit_field(*id), text);
+        limits.roles.insert(name.clone(), limit);
+    }
+    limits
+}
+
+/// The "Upload size limits" section: the ceiling read only, then the site
+/// wide limit, one field per type group and one per role.
+fn upload_limits_fieldset(text: &AdminText, values: &MediaValues, ceiling: u64) -> FormElement {
+    let ceiling_text = crate::file::format_size(ceiling);
+    let mut fieldset = FormElement::fieldset()
+        .title("Upload size limits")
+        .weight(5)
+        .child(
+            "upload_limits_help",
+            FormElement::markup(format!(
+                r#"<p class="description">{}</p><p class="description"><strong>{}</strong> {}</p>"#,
+                text.html(
+                    "The largest file a person can upload. The most specific rule wins: a role's limit (the largest one among a person's roles) replaces the site wide limit, then the limit of the file's type caps it, and the server's ceiling caps everything. Leave a field empty for no limit of its own. Write a size such as 25 MiB; KiB, MiB and GiB are understood.",
+                    &[]
+                ),
+                text.html("Server ceiling (read only):", &[]),
+                text.html(
+                    "{size}. Set by the environment variable {variable} when the server starts. No limit here can be higher.",
+                    &[
+                        ("size", ceiling_text.as_str()),
+                        ("variable", crate::file::UPLOAD_CEILING_VARIABLE)
+                    ]
+                ),
+            ))
+            .weight(0),
+        )
+        .child(
+            "upload_limit_default",
+            FormElement::textfield()
+                .title("Site wide limit")
+                .description("Applies to everyone whose roles have no limit of their own.")
+                .default_value(values.default_limit.clone())
+                .weight(1),
+        );
+    for (i, (group, label)) in crate::file::TYPE_GROUPS.iter().enumerate() {
+        fieldset = fieldset.child(
+            format!("upload_limit_type_{group}"),
+            FormElement::textfield()
+                .title(format!("{label}: limit by file type"))
+                .default_value(values.type_limits.get(*group).cloned().unwrap_or_default())
+                .weight(10 + i as i32),
+        );
+    }
+    for (i, (id, name, limit)) in values.role_limits.iter().enumerate() {
+        fieldset = fieldset.child(
+            role_limit_field(*id),
+            FormElement::textfield()
+                .title(format!("Role {name}: limit"))
+                .default_value(limit.clone())
+                .weight(100 + i as i32),
+        );
+    }
+    fieldset
+}
+
 async fn render_media(
     state: &AppState,
     session: &Session,
@@ -1148,11 +1311,18 @@ async fn render_media(
 ) -> Response {
     let viewer = super::helpers::user_context_for(state, user).await;
     let text = AdminText::for_page(state, &viewer, MEDIA_PATH).await;
-    let form_html =
-        match admin_form::render(state, session, user, media_form(&text, values), errors).await {
-            Ok(html) => html,
-            Err(response) => return response,
-        };
+    let form_html = match admin_form::render(
+        state,
+        session,
+        user,
+        media_form(&text, values, state.files().upload_ceiling()),
+        errors,
+    )
+    .await
+    {
+        Ok(html) => html,
+        Err(response) => return response,
+    };
     let mut context = tera::Context::new();
     context.insert("media_form", &form_html);
     context.insert("path", MEDIA_PATH);
@@ -1190,7 +1360,17 @@ async fn media_config_submit(
         Ok(user) => user,
         Err(redirect) => return redirect,
     };
-    let values = MediaValues::posted(&posted);
+    let ceiling = state.files().upload_ceiling();
+    // The role fields are chosen from the roles read here; saving with a list
+    // that failed to load would replace every stored role limit with none.
+    let roles = match crate::models::Role::list(state.db()).await {
+        Ok(roles) => roles,
+        Err(error) => {
+            tracing::error!(%error, "failed to read the roles for the upload limits");
+            return render_server_error("Failed to save file settings.");
+        }
+    };
+    let values = MediaValues::load_with(&state, roles).await.posted(&posted);
     let mut errors = Vec::new();
     if !MEDIA_POLICIES.contains(&values.policy.as_str()) {
         errors.push(ValidationError::field(
@@ -1198,6 +1378,7 @@ async fn media_config_submit(
             "Choose what happens to the metadata of uploaded images.",
         ));
     }
+    let limits = check_upload_limits(&values, ceiling, &mut errors);
     let form_state =
         match admin_form::check(&state, &session, &user, &posted, MEDIA_FORM_ID, errors).await {
             Ok(form_state) => form_state,
@@ -1228,6 +1409,12 @@ async fn media_config_submit(
             tracing::error!(%error, key, "failed to save a file setting");
             return render_server_error("Failed to save file settings.");
         }
+    }
+    if let Err(error) =
+        SiteConfig::set(pool, crate::file::UPLOAD_LIMITS_KEY, limits.to_value()).await
+    {
+        tracing::error!(%error, "failed to save the upload limits");
+        return render_server_error("Failed to save file settings.");
     }
 
     admin_form::submitted(&state, &user, &form_state, &posted).await;

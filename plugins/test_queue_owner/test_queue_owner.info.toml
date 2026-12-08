@@ -1,0 +1,13 @@
+name = "test_queue_owner"
+description = "Owner of shared queues for integration tests"
+version = "0.107.0"
+api_version = "0.107"
+default_enabled = false
+dependencies = []
+
+[taps]
+implements = ["tap_cron", "tap_queue_info", "tap_queue_worker"]
+weight = 0
+
+[capabilities]
+host_interfaces = ["logging", "queue"]

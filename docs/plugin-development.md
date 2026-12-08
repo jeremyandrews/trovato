@@ -694,8 +694,8 @@ use `tap_form_validate` for that.
 | `tap_admin_nav` | None | `Vec<AdminNavDefinition>` | Admin sidebar links and dashboard cards ([below](#admin-sidebar-links-and-dashboard-cards)) |
 | `tap_cron` | `CronInput` (`timestamp`) | `Result<(), String>` | Background tasks |
 | `tap_timer` | `TimerInput` | `{}`, or `{"error": "..."}` (fail) | One of the plugin's timers is due ([timer docs](plugin-timers.md)): **should be idempotent** |
-| `tap_queue_info` | None | `[{name, concurrency}]` | Declare owned queues + worker concurrency ([queue docs](plugin-queue.md)) |
-| `tap_queue_worker` | Job payload | Any plain return succeeds. Result workers may return a retryable or permanent error | Process one queued job — **must be idempotent** ([queue docs](plugin-queue.md)) |
+| `tap_queue_info` | None | `[{name, concurrency, shared_with?}]` | Declare owned queues, worker concurrency and the plugins that may `queue_push_to` a queue ([queue docs](plugin-queue.md#sharing-a-queue-with-other-plugins)) |
+| `tap_queue_worker` | Job payload, or `{sender, queue, payload}` for a job another plugin pushed | Any plain return succeeds. Result workers may return a retryable or permanent error | Process one queued job — **must be idempotent** ([queue docs](plugin-queue.md)) |
 | `tap_cache_purge` | `{tags: [string], all: bool}` | `Result<_, String>` | Edge cache purge (B303): the tags that changed, or `all: true` for everything. A notification: only enqueue delivery (`queue_push`/`queue_enqueue`) and let `tap_queue_worker` do the actual purge, so the plugin queue's retry and backoff cover a CDN that is briefly unreachable. See [docs/deployment/cdn.md](deployment/cdn.md). |
 | `tap_install` | None | `Result<(), String>` | First-time setup |
 | `tap_enable`, `tap_disable` | | | Declared in the WIT, not called by the kernel yet |
