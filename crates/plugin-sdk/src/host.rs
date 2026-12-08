@@ -92,6 +92,16 @@ unsafe extern "C" {
         payload_len: i32,
     ) -> i32;
 
+    #[link_name = "push-to"]
+    fn __queue_push_to(
+        owner_ptr: i32,
+        owner_len: i32,
+        queue_name_ptr: i32,
+        queue_name_len: i32,
+        payload_ptr: i32,
+        payload_len: i32,
+    ) -> i32;
+
     #[link_name = "enqueue"]
     fn __queue_enqueue(
         queue_name_ptr: i32,
@@ -751,6 +761,50 @@ pub fn queue_push(queue_name: &str, payload: &serde_json::Value) -> Result<(), i
 /// Push a job onto a named plugin queue (stub for native testing, always succeeds).
 #[cfg(not(target_arch = "wasm32"))]
 pub fn queue_push(_queue_name: &str, _payload: &serde_json::Value) -> Result<(), i32> {
+    Ok(())
+}
+
+/// Push a job into a queue another plugin has shared with the caller (B81a).
+///
+/// The owner lists the caller in the `shared_with` of its `tap_queue_info`
+/// entry. The job drains under the owner's claim and width and reaches its
+/// `tap_queue_worker` as `{ "sender": <caller>, "queue": <queue_name>,
+/// "payload": <payload> }`; the sender is set by the kernel.
+///
+/// # Errors
+///
+/// Returns [`crate::host_errors::ERR_QUEUE_PUSH_REFUSED`] when the owner is not
+/// loaded, does not declare the queue, or does not list the caller, and
+/// another negative host error code if serialization fails or the insert does.
+#[cfg(target_arch = "wasm32")]
+pub fn queue_push_to(
+    owner: &str,
+    queue_name: &str,
+    payload: &serde_json::Value,
+) -> Result<(), i32> {
+    let payload_json =
+        serde_json::to_string(payload).map_err(|_| crate::host_errors::ERR_SDK_SERIALIZE)?;
+    let result = unsafe {
+        __queue_push_to(
+            owner.as_ptr() as i32,
+            owner.len() as i32,
+            queue_name.as_ptr() as i32,
+            queue_name.len() as i32,
+            payload_json.as_ptr() as i32,
+            payload_json.len() as i32,
+        )
+    };
+    if result < 0 { Err(result) } else { Ok(()) }
+}
+
+/// Push into another plugin's shared queue (stub for native testing, always
+/// succeeds).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn queue_push_to(
+    _owner: &str,
+    _queue_name: &str,
+    _payload: &serde_json::Value,
+) -> Result<(), i32> {
     Ok(())
 }
 
