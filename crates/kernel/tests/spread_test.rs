@@ -149,6 +149,18 @@ fn main_part<'a>(html: &'a str, query_id: &str) -> &'a str {
     &drawn[..end]
 }
 
+/// One tile's markup, from `start` to the next tile or the end of the
+/// sidebar: another test's tile may be drawn in the same sidebar.
+fn tile_part(html: &str, start: usize) -> &str {
+    let rest = &html[start..];
+    let end = ["id=\"tile-", "</aside>"]
+        .iter()
+        .filter_map(|marker| rest[1..].find(marker).map(|i| i + 1))
+        .min()
+        .unwrap_or(rest.len());
+    &rest[..end]
+}
+
 /// The markup of the gather's own wrapper on a page.
 fn wrapper<'a>(html: &'a str, query_id: &str) -> &'a str {
     let start = html
@@ -668,7 +680,7 @@ fn a_tile_draws_its_gather_through_the_spread_it_names() {
         let start = html
             .find(&format!("id=\"tile-{machine_name}\""))
             .unwrap_or_else(|| panic!("no tile:\n{html}"));
-        let drawn = &html[start..];
+        let drawn = tile_part(&html, start);
         assert!(
             drawn.contains("spread--grid") && drawn.contains("spread-grid--cols-3"),
             "{drawn}"
@@ -898,7 +910,7 @@ fn a_tile_over_a_grid_format_draws_the_grid() {
             serde_json::json!({ "query_id": query_id, "items": 2 }),
         )
         .await;
-        let drawn = &html[start..];
+        let drawn = tile_part(&html, start);
         assert!(drawn.contains("spread--grid"), "{drawn}");
         assert_eq!(drawn.matches("spread-grid__cell").count(), 2, "{drawn}");
     });
@@ -935,7 +947,7 @@ fn a_table_tile_links_its_sorts_to_the_gather_page() {
             serde_json::json!({ "query_id": query_id, "items": 2 }),
         )
         .await;
-        let drawn = &html[start..];
+        let drawn = tile_part(&html, start);
         assert!(
             drawn.contains(&format!(
                 "href=\"/gather/{query_id}?sort=title&amp;order=desc\""
