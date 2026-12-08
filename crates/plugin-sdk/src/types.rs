@@ -850,18 +850,21 @@ pub struct FieldAccessUser {
 /// on every write path, so a rule that only makes sense for one of them has to
 /// test `operation`.
 ///
-/// Granularity is deliberately **type-level**, and a decision is *asked* to be a
-/// pure function of `(permissions, item_type, field, operation)`, which is what
-/// lets the kernel batch per result-set-per-type. Treat that as **advice about
-/// batching, not a safety property**: the kernel's decision cache is keyed on the
-/// viewer's id and authenticated flag as well as their permissions, so a plugin
-/// that does decide from [`FieldAccessUser::user_id`] gets a per-user answer
-/// rather than having one user's decision served to the next. See design
+/// A decision is a pure function of the viewer, the type, the field, the
+/// operation and the optional [`FieldAccessItem`] block, and of nothing else:
+/// no item id and no field value is ever sent. That is the contract. It is
+/// what lets the kernel batch one dispatch per type and per distinct block,
+/// and cache each answer under a key that holds the viewer's id and
+/// authenticated flag, their permissions, the type, the field, the operation
+/// and a hash of the block, so a plugin that decides from
+/// [`FieldAccessUser::user_id`] gets a per user answer rather than having one
+/// user's decision served to the next. See design
 /// `fr-8-field-access-and-retrieval-layer.md` §2.
 ///
-/// post-1.0: an additive optional `item` block
-/// (`#[serde(default)] item: Option<FieldItemContext>`) extends this to per-item
-/// granularity without breaking the frozen schema — old plugins ignore it.
+/// `item` is present when the decision is about a real item: the groups
+/// holding it and the viewer's roles in each. It is `None` for a decision
+/// about a type alone. It is optional with a serde default, so a plugin built
+/// before it existed still parses the input.
 ///
 /// SYNC: An identical struct exists in
 /// `crates/kernel/src/content/item_service.rs`. The kernel serializes its copy;
@@ -877,6 +880,47 @@ pub struct FieldAccessBatchInput {
     pub operation: String,
     /// The batch of field names to decide — one dispatch decides all of them.
     pub fields: Vec<String>,
+    /// The item's group context, when the decision is about a real item.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub item: Option<FieldAccessItem>,
+}
+
+/// The groups holding an item and the viewer's roles in each, carried in a
+/// [`FieldAccessBatchInput`]. The whole of what a field decision may know
+/// about the item: no id, no field values.
+///
+/// SYNC: An identical struct exists in
+/// `crates/kernel/src/content/item_service.rs`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct FieldAccessItem {
+    /// Every group the item is in, and the item itself when it is a group,
+    /// ordered by group id and then relation. Empty when the item is in none, or when the group
+    /// facts could not be read: a rule that needs a group role then denies.
+    #[serde(default)]
+    pub groups: Vec<FieldAccessGroup>,
+}
+
+/// One group holding the item, with the viewer's standing there.
+///
+/// SYNC: An identical struct exists in
+/// `crates/kernel/src/content/item_service.rs`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct FieldAccessGroup {
+    /// The group's id.
+    pub group_id: uuid::Uuid,
+    /// The group's type (its machine name).
+    pub group_type: String,
+    /// `"group"` when the item is the group itself, `"content"` when it is
+    /// content in the group.
+    pub relation: String,
+    /// The viewer is an active member of the group.
+    pub member: bool,
+    /// Every role name of the group's type the viewer holds in this group:
+    /// the type's anonymous floor, the outsider roles mapped from their site
+    /// roles (none in a private type), and as an active member the insider
+    /// roles mapped from their site roles and the individual roles assigned to
+    /// them. An administrator role is listed by name like any other.
+    pub roles: Vec<String>,
 }
 
 /// Batch result for `tap_field_access` (the frozen 1.0 field-access result).
@@ -3763,6 +3807,7 @@ mod tests {
             item_type: "article".to_string(),
             operation: "view".to_string(),
             fields: vec!["ssn".to_string(), "salary".to_string()],
+            item: None,
         };
         let json = serde_json::to_string(&input).unwrap();
         // Nested user object, top-level item_type/operation/fields.
@@ -3771,6 +3816,48 @@ mod tests {
         assert!(json.contains(r#""operation":"view""#), "{json}");
         assert!(json.contains(r#""fields":["ssn","salary"]"#), "{json}");
         let back: FieldAccessBatchInput = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, input);
+    }
+
+    #[test]
+    fn the_item_block_is_additive() {
+        // What a plugin built before the block parses: the input without it.
+        #[derive(Deserialize)]
+        #[allow(dead_code)]
+        struct Old {
+            user: FieldAccessUser,
+            item_type: String,
+            operation: String,
+            fields: Vec<String>,
+        }
+        let mut input = FieldAccessBatchInput {
+            user: FieldAccessUser {
+                user_id: Uuid::nil(),
+                authenticated: true,
+                permissions: vec![],
+            },
+            item_type: "trip_day".to_string(),
+            operation: "view".to_string(),
+            fields: vec!["private_note".to_string()],
+            item: None,
+        };
+        let without = serde_json::to_string(&input).unwrap();
+        assert!(!without.contains("\"item\""), "{without}");
+        let back: FieldAccessBatchInput = serde_json::from_str(&without).unwrap();
+        assert_eq!(back.item, None);
+        input.item = Some(FieldAccessItem {
+            groups: vec![FieldAccessGroup {
+                group_id: Uuid::nil(),
+                group_type: "trip".to_string(),
+                relation: "content".to_string(),
+                member: true,
+                roles: vec!["crew".to_string()],
+            }],
+        });
+        let with = serde_json::to_string(&input).unwrap();
+        let old: Old = serde_json::from_str(&with).unwrap();
+        assert_eq!(old.item_type, "trip_day");
+        let back: FieldAccessBatchInput = serde_json::from_str(&with).unwrap();
         assert_eq!(back, input);
     }
 

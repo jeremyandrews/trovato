@@ -1694,6 +1694,43 @@ unpublished item is Neutral. If all plugins return Neutral, the kernel falls bac
 
 **A visitor with no session cannot be granted a write.** A `Grant` of any operation but `view` to a user whose `user_authenticated` is false is ignored: the kernel counts it as Neutral and logs a warning naming the plugin, once per plugin and operation. The anonymous user is never an item's author either: its id is the nil UUID, which is also the author of every item written by config import, so the "own" permissions never reach it. A site that does want anonymous visitors to edit grants the anonymous role a permission for any author's items, such as `edit {type} content` (declared by `crud_for_type`) or `edit any content`, which still works. A `Grant` of `view` to the anonymous visitor works as before.
 
+### Field access (`tap_field_access`)
+
+`tap_field_access` decides which fields of a type a viewer may see (`"view"`)
+or change (`"edit"`). One dispatch decides a batch of fields:
+
+```rust
+#[plugin_tap]
+pub fn tap_field_access(input: FieldAccessBatchInput) -> FieldAccessBatchResult { /* ... */ }
+```
+
+`FieldAccessBatchInput` carries `user` (`user_id`, `authenticated`,
+`permissions`), `item_type`, `operation`, `fields` and an optional `item`.
+`item` is present when the decision is about a real item and holds
+`groups`: every group that holds the item (and the item itself when it is a
+group), each with `group_id`, `group_type`, `relation` (`"group"` when the
+item is the group, `"content"` when it is content in it), `member` (the viewer
+is an active member) and `roles` (every role name of the group's type the
+viewer holds there, by the rule item access uses, the anonymous floor
+included). `item` is `None` when the decision is about a type alone, such as
+a create form outside any group.
+
+**The contract.** A decision must be a function of the viewer, the type, the
+field, the operation and the `item` block, and of nothing else. No separate item
+id and no field value is sent (when the item is itself a group, its entry
+names the group id, which is the item's id), so a decision keyed on anything
+but the block is outside the contract; the kernel
+caches each answer under the viewer, the type, the field, the operation and a
+hash of the block, and a decision that read anything else could be served to
+the wrong item. When the group facts cannot be read the block is sent with
+`groups: []`, so a rule that needs a group role denies.
+
+`item` is optional with a serde default: a plugin built before it existed
+still parses the input. A field a plugin leaves out of its result is
+`NoOpinion`, which the kernel treats as visible; any `Deny` wins. See
+`plugins/trovato_field_access_ref` for the three rule patterns, including
+`group_role_rules`, and [Field tiers per group](groups.md#field-tiers-per-group).
+
 ---
 
 ## Menus and Permissions

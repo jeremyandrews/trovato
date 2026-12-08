@@ -29,3 +29,6 @@ pub use types::{
     GROUP_PERMISSIONS, GroupContentType, GroupRole, GroupType, GroupTypeError, GroupVisibility,
     JoinPolicy, MemberState, OPERATIONS, RoleScope, normalize_operation,
 };
+
+#[cfg(test)]
+mod field_block_props;
