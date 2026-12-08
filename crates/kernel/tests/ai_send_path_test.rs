@@ -825,3 +825,227 @@ fn search_off_saves_pending_items_and_semantic_queries_find_keyword_matches() {
         }
     });
 }
+
+/// A long answer checks the switch between every chunk, but those checks are
+/// answered from the process cache: the row is read about once a second, not
+/// once per chunk, so streams do not queue behind the database.
+#[test]
+fn stream_chunk_checks_do_not_read_the_setting_per_chunk() {
+    use serde_json::json;
+    use tokio_stream::StreamExt;
+    use trovato_kernel::services::ai_chat::ChatStreamEvent;
+    use trovato_kernel::services::ai_provider::{AiCaller, AiOperationType, ChatRequest};
+    use trovato_kernel::services::ai_switch::site_reads;
+
+    const CHUNKS: usize = 200;
+    run_test(async {
+        let app = shared_app().await;
+        common::hold_until_cleanup(SERIAL.lock().await);
+        for key in ["ai_providers", "ai_defaults", "ai_switch"] {
+            preserve_config(app, key).await;
+        }
+        SiteConfig::set(&app.db, "ai_switch", json!({}))
+            .await
+            .unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let router = axum::Router::new().route(
+                "/chat/completions",
+                post(|| async {
+                    let event = "data: {\"choices\":[{\"delta\":{\"content\":\"w\"}}]}\n\n";
+                    format!("{}data: [DONE]\n\n", event.repeat(CHUNKS))
+                }),
+            );
+            axum::serve(listener, router).await.unwrap();
+        });
+        common::defer_cleanup(move || async move { server.abort() });
+        allow_loopback_provider_for_tests(&base);
+        point_chat_at(app, &base).await;
+        let ai = app.state.ai_providers();
+        let resolved = ai
+            .resolve_provider(AiOperationType::Chat, None)
+            .await
+            .unwrap()
+            .unwrap();
+        let started = std::time::Instant::now();
+        let before = site_reads();
+        let mut stream = ai
+            .chat_stream(
+                &resolved,
+                &AiCaller::anonymous("kernel_chat"),
+                &ChatRequest::system_and_user("", "hello", 10),
+            )
+            .await
+            .unwrap();
+        let mut tokens = 0;
+        while let Some(event) = stream.next().await {
+            if matches!(event, ChatStreamEvent::Token(_)) {
+                tokens += 1;
+            }
+        }
+        let reads = site_reads() - before;
+        assert_eq!(tokens, CHUNKS);
+        // One read per elapsed second of cache life, plus the start and a
+        // margin for other tests in this binary sharing the cache.
+        let bound = started.elapsed().as_secs() + 4;
+        assert!(
+            reads <= bound,
+            "{reads} reads for {CHUNKS} chunks, expected at most {bound}"
+        );
+    });
+}
+
+/// With the database unreachable the switch reads as off, which fences only
+/// the provider hosts last seen: plugin HTTP to any other host still goes out,
+/// with or without a provider service in the request services.
+#[test]
+fn plugin_http_to_other_hosts_survives_an_unreadable_switch() {
+    use serde_json::json;
+    use trovato_kernel::services::ai_provider::AiProviderService;
+    use trovato_sdk::host_errors::ERR_AI_DISABLED;
+
+    run_test(async {
+        let app = shared_app().await;
+        common::hold_until_cleanup(SERIAL.lock().await);
+        for key in ["ai_providers", "ai_defaults", "ai_switch"] {
+            preserve_config(app, key).await;
+        }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let other_url = format!("http://{}/integration", listener.local_addr().unwrap());
+        trovato_kernel::host::allow_loopback_http_for_tests(&other_url);
+        let server = tokio::spawn(async move {
+            axum::serve(listener, axum::Router::new().fallback(|| async { "ok" }))
+                .await
+                .unwrap();
+        });
+        common::defer_cleanup(move || async move { server.abort() });
+        let mut runtime = PluginRuntime::new(&PluginConfig::default()).unwrap();
+        runtime
+            .load_plugin(&plugins_dir().join("test_ai_background"))
+            .unwrap();
+        let runtime = Arc::new(runtime);
+        let dispatcher = TapDispatcher::new(
+            runtime.clone(),
+            Arc::new(TapRegistry::from_plugins(&runtime)),
+        );
+        let fetch = |services: RequestServices, url: String| {
+            let dispatcher = &dispatcher;
+            async move {
+                let state = RequestState::new(UserContext::background(), services);
+                let result = dispatcher
+                    .dispatch_to_plugin(
+                        "tap_cron",
+                        &json!({ "http_url": url }).to_string(),
+                        "test_ai_background",
+                        state,
+                    )
+                    .await
+                    .unwrap();
+                serde_json::from_str::<serde_json::Value>(&result.output).unwrap()
+            }
+        };
+
+        // Learn the provider hosts while the database answers and AI is off.
+        point_chat_at(app, "https://provider.example").await;
+        SiteConfig::set(&app.db, "ai_switch", json!({"emergency_off": true}))
+            .await
+            .unwrap();
+        let reachable =
+            RequestServices::for_background(app.db.clone(), None, None, reqwest::Client::new())
+                .with_plugin_runtime(runtime.clone());
+        let output = fetch(reachable, "https://provider.example/v1".into()).await;
+        assert_eq!(output["http_code"], ERR_AI_DISABLED, "{output}");
+
+        let unreachable = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .acquire_timeout(std::time::Duration::from_millis(50))
+            .connect_lazy("postgres://trovato:unused@127.0.0.1:1/unused")
+            .unwrap();
+        let service =
+            Arc::new(AiProviderService::with_operator(unreachable.clone(), "on").unwrap());
+        for ai in [None, Some(service)] {
+            let services = RequestServices::for_background(
+                unreachable.clone(),
+                ai,
+                None,
+                reqwest::Client::new(),
+            )
+            .with_plugin_runtime(runtime.clone());
+            let output = fetch(services.clone(), other_url.clone()).await;
+            assert_eq!(output["http_status"], 200, "{output}");
+            let output = fetch(services, "https://provider.example/v1".into()).await;
+            assert_eq!(output["http_code"], ERR_AI_DISABLED, "{output}");
+        }
+    });
+}
+
+/// The chat route answers 503 with the plain message, and `/health` stays
+/// healthy while reporting the AI state.
+#[test]
+fn chat_route_refuses_and_health_reports_ai_state() {
+    use serde_json::json;
+
+    run_test(async {
+        let app = shared_app().await;
+        common::hold_until_cleanup(SERIAL.lock().await);
+        for key in ["ai_providers", "ai_defaults", "ai_switch"] {
+            preserve_config(app, key).await;
+        }
+        let (base, hits) = counting_stub().await;
+        allow_loopback_provider_for_tests(&base);
+        point_chat_at(app, &base).await;
+        let health = |app: &'static TestApp| async move {
+            let response = app
+                .request(Request::get("/health").body(Body::empty()).unwrap())
+                .await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let body: serde_json::Value =
+                serde_json::from_str(&body_string(response).await).unwrap();
+            body["ai"].as_str().unwrap().to_owned()
+        };
+        let name = common::username("ai_switch_chat");
+        let cookies = app
+            .create_and_login_admin(&name, "Password123!", &format!("{name}@test.local"))
+            .await;
+        let db = app.db.clone();
+        let owned = name.clone();
+        common::defer_cleanup(move || async move {
+            sqlx::query("DELETE FROM users WHERE name = $1")
+                .bind(owned)
+                .execute(&db)
+                .await
+                .ok();
+        });
+        for (config, chat_off, state) in [
+            (json!({"emergency_off": true}), true, "off"),
+            (json!({"features_off": ["visitor_chat"]}), true, "partial"),
+            (json!({"features_off": ["search"]}), false, "partial"),
+            (json!({}), false, "on"),
+        ] {
+            SiteConfig::set(&app.db, "ai_switch", config.clone())
+                .await
+                .unwrap();
+            assert_eq!(health(app).await, state, "{config}");
+            if chat_off {
+                let token = csrf_token(app, &cookies).await;
+                let response = app
+                    .request_with_cookies(
+                        Request::post("/api/v1/chat")
+                            .header(header::CONTENT_TYPE, "application/json")
+                            .header("x-csrf-token", token)
+                            .header("x-forwarded-for", common::test_ip_for(&name))
+                            .body(Body::from(r#"{"message":"hello"}"#))
+                            .unwrap(),
+                        &cookies,
+                    )
+                    .await;
+                let status = response.status();
+                let body = body_string(response).await;
+                assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{config}");
+                assert_eq!(body, "AI is turned off on this site.");
+            }
+        }
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+    });
+}

@@ -240,7 +240,7 @@ async fn health(State(state): State<AppState>, request: Request) -> Response {
             "postgres": deps.postgres,
             "redis": deps.redis,
             "pool": pool,
-            "ai": tokio::time::timeout(CHECK_TIMEOUT,state.ai_providers().ai_status()).await.map_or("off",|s|s.state),
+            "ai": tokio::time::timeout(CHECK_TIMEOUT,state.ai_providers().ai_status()).await.map_or("unknown",|s|s.state),
             "services": services,
         }),
     )

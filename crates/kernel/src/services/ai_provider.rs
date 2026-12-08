@@ -942,16 +942,7 @@ impl AiProviderService {
 
     /// Construct a service with the immutable startup setting.
     pub fn from_env(db: PgPool) -> Result<Self> {
-        static SETTING: std::sync::OnceLock<std::result::Result<String, String>> =
-            std::sync::OnceLock::new();
-        let operator = SETTING
-            .get_or_init(|| match std::env::var("TROVATO_AI") {
-                Ok(setting) => Ok(setting),
-                Err(std::env::VarError::NotPresent) => Ok("on".into()),
-                Err(e) => Err(format!("invalid TROVATO_AI: {e}")),
-            })
-            .as_ref()
-            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        let operator = super::ai_switch::operator_setting()?;
         let service = Self::with_operator(db, operator)?;
         static LOG: std::sync::Once = std::sync::Once::new();
         LOG.call_once(|| tracing::info!(operator, "loaded TROVATO_AI"));
@@ -1005,7 +996,7 @@ impl AiProviderService {
     }
 
     pub(crate) async fn global_refusal(&self) -> Option<super::ai_switch::AiDisabled> {
-        self.switch.check(None, "status").await.err()
+        self.switch.peek(None).await
     }
 
     pub(crate) async fn import_switch(&self, config: super::ai_switch::SwitchConfig) -> Result<()> {
@@ -2271,6 +2262,80 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A caller built from a free form source name would fall through the
+    /// feature table to `Generation`. Every production construction of a
+    /// kernel side caller must name a constant drawn from [`KernelAiSource`],
+    /// so a new caller cannot reach a provider without a row in the table.
+    #[test]
+    fn every_kernel_caller_source_comes_from_the_feature_table() {
+        fn rust_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    rust_files(&path, out);
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    out.push(path);
+                }
+            }
+        }
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut files = Vec::new();
+        rust_files(&root.join("src"), &mut files);
+        rust_files(&root.join("../mcp-server/src"), &mut files);
+        // Production text only: unit test modules may build callers freely.
+        let sources: Vec<String> = files
+            .iter()
+            .map(|path| {
+                let text = std::fs::read_to_string(path).unwrap();
+                match text.find("\n#[cfg(test)]\n") {
+                    Some(at) => text[..at].to_owned(),
+                    None => text,
+                }
+            })
+            .collect();
+        let all = sources.concat();
+        let defined_from_table = |ident: &str| {
+            let needle = format!("const {ident}: &");
+            all.match_indices(&needle).any(|(at, _)| {
+                let definition = &all[at..];
+                let end = definition.find(';').unwrap_or(definition.len());
+                definition[..end].contains("KernelAiSource::")
+            })
+        };
+        let mut seen = 0;
+        for text in &sources {
+            for (constructor, position) in [("user", 1), ("anonymous", 0), ("kernel", 0)] {
+                let call = format!("AiCaller::{constructor}(");
+                for (at, _) in text.match_indices(&call) {
+                    let rest = &text[at + call.len()..];
+                    let (mut depth, mut args, mut current) = (0, Vec::new(), String::new());
+                    for c in rest.chars() {
+                        match c {
+                            '(' => depth += 1,
+                            ')' if depth == 0 => break,
+                            ')' => depth -= 1,
+                            ',' if depth == 0 => {
+                                args.push(std::mem::take(&mut current));
+                                continue;
+                            }
+                            _ => (),
+                        }
+                        current.push(c);
+                    }
+                    args.push(current);
+                    let source = args[position].trim();
+                    let ident = source.rsplit("::").next().unwrap();
+                    assert!(
+                        defined_from_table(ident),
+                        "AiCaller::{constructor} with source {source} is not a KernelAiSource constant"
+                    );
+                    seen += 1;
+                }
+            }
+        }
+        assert!(seen >= 8, "found only {seen} kernel caller constructions");
     }
 
     #[test]

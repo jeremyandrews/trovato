@@ -578,36 +578,29 @@ fn resolve_outbound_client<'a>(
 /// Destination snapshot carried through the HTTP client's redirect callbacks.
 struct ProviderFence {
     disabled: Option<crate::services::ai_switch::AiDisabled>,
-    hosts: std::collections::HashSet<String>,
+    hosts: std::sync::Arc<std::collections::HashSet<String>>,
 }
 
 impl ProviderFence {
+    /// Snapshot the global restriction and, only while one applies, the
+    /// provider hosts it covers. Both reads come from process-wide caches, so
+    /// ordinary plugin HTTP costs no query and builds no client. A database
+    /// outage leaves the switch unreadable, which counts as off, but only the
+    /// last known provider hosts are fenced: other destinations stay reachable.
     async fn load(services: &crate::tap::RequestServices, destination: &str) -> Result<Self, i32> {
-        let local;
-        let ai = match services.ai_providers.as_deref() {
-            Some(ai) => ai,
-            None => {
-                local =
-                    crate::services::ai_provider::AiProviderService::from_env(services.db.clone())
-                        .map_err(|_| host_errors::ERR_AI_DISABLED)?;
-                &local
-            }
+        let disabled = match services.ai_providers.as_deref() {
+            Some(ai) => ai.global_refusal().await,
+            None => match crate::services::ai_switch::AiSwitch::from_env(services.db.clone()) {
+                Ok(switch) => switch.peek(None).await,
+                // Startup refuses an invalid TROVATO_AI, so this only guards a
+                // context that skipped startup: treat it as off for providers.
+                Err(_) => Some(crate::services::ai_switch::AiDisabled::unavailable(None)),
+            },
         };
-        let disabled = ai.global_refusal().await;
-        let mut hosts = std::collections::HashSet::new();
-        if disabled.is_some() {
-            for provider in ai
-                .list_providers()
-                .await
-                .map_err(|_| host_errors::ERR_AI_DISABLED)?
-            {
-                if let Ok(url) = Url::parse(&provider.base_url)
-                    && let Some(host) = url.host_str()
-                {
-                    hosts.insert(host.trim_end_matches('.').to_ascii_lowercase());
-                }
-            }
-        }
+        let hosts = match disabled {
+            Some(_) => crate::services::ai_switch::provider_hosts(&services.db).await,
+            None => Default::default(),
+        };
         let fence = Self { disabled, hosts };
         if let Ok(url) = Url::parse(destination)
             && let Some(refusal) = fence.refusal(&url)
@@ -619,7 +612,7 @@ impl ProviderFence {
     }
 
     fn refusal(&self, url: &Url) -> Option<crate::services::ai_switch::AiDisabled> {
-        let host = url.host_str()?.trim_end_matches('.').to_ascii_lowercase();
+        let host = crate::services::ai_switch::normalize_host(url.host_str()?);
         self.hosts
             .contains(&host)
             .then(|| self.disabled.clone())

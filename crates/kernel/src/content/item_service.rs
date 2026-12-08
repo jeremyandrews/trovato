@@ -2544,12 +2544,15 @@ impl ItemService {
                 }
             }
             Err(e) if crate::services::ai_switch::is_disabled(&e) => {
-                let _ = embed_index::mark_pending(
+                if let Err(e) = embed_index::mark_pending(
                     &self.inner.pool,
                     item.id,
                     &embed_index::embed_content_hash(text),
                 )
-                .await;
+                .await
+                {
+                    warn!(item_id=%item.id,error=%e,"failed to mark an item for embedding later");
+                }
             }
             // No embedding provider configured — nothing to store.
             Ok(None) => {}
