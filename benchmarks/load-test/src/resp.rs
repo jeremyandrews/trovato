@@ -43,6 +43,25 @@ fn invalid(message: String) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message)
 }
 
+/// `url` fit to print: a password in it is replaced by `***`, so an error
+/// message never discloses it.
+#[must_use]
+pub fn redact(url: &str) -> String {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return url.to_string();
+    };
+    let authority_end = rest.find(['/', '?']).unwrap_or(rest.len());
+    let (authority, tail) = rest.split_at(authority_end);
+    match authority.rsplit_once('@') {
+        Some((userinfo, host)) => {
+            let user = userinfo.split_once(':').map_or(userinfo, |(user, _)| user);
+            let secret = if userinfo.contains(':') { ":***" } else { "" };
+            format!("{scheme}://{user}{secret}@{host}{tail}")
+        }
+        None => url.to_string(),
+    }
+}
+
 /// `%XX` escapes decoded, as a URL's user and password may carry them.
 fn percent_decode(s: &str) -> String {
     let bytes = s.as_bytes();
@@ -74,7 +93,8 @@ fn percent_decode(s: &str) -> String {
 pub fn parse_url(url: &str) -> io::Result<Target> {
     let rest = url.strip_prefix("redis://").ok_or_else(|| {
         invalid(format!(
-            "{url:?}: only plain redis:// URLs are supported (no TLS, no Unix socket)"
+            "{:?}: only plain redis:// URLs are supported (no TLS, no Unix socket)",
+            redact(url)
         ))
     })?;
     let rest = rest.split_once('?').map_or(rest, |(before, _)| before);
@@ -110,8 +130,12 @@ pub fn parse_url(url: &str) -> io::Result<Target> {
     let db = if db.is_empty() {
         0
     } else {
-        db.parse()
-            .map_err(|_| invalid(format!("{url:?}: the database {db:?} is not a number")))?
+        db.parse().map_err(|_| {
+            invalid(format!(
+                "{:?}: the database {db:?} is not a number",
+                redact(url)
+            ))
+        })?
     };
     Ok(Target {
         addr,
@@ -314,6 +338,25 @@ mod tests {
         );
         assert!(parse_url("rediss://redis:6380").is_err());
         assert!(parse_url("redis://redis/x").is_err());
+    }
+
+    #[test]
+    fn a_printed_url_never_shows_its_password() {
+        assert_eq!(
+            redact("redis://bench:s3cret@redis:6380/2"),
+            "redis://bench:***@redis:6380/2"
+        );
+        assert_eq!(redact("redis://:s3cret@redis"), "redis://:***@redis");
+        assert_eq!(redact("redis://bench@redis"), "redis://bench@redis");
+        assert_eq!(redact("redis://redis:6379"), "redis://redis:6379");
+        let refused = parse_url("rediss://:s3cret@redis")
+            .err()
+            .map(|e| e.to_string());
+        assert!(refused.as_deref().is_some_and(|e| !e.contains("s3cret")));
+        let bad_db = parse_url("redis://:s3cret@redis/x")
+            .err()
+            .map(|e| e.to_string());
+        assert!(bad_db.as_deref().is_some_and(|e| !e.contains("s3cret")));
     }
 
     #[test]

@@ -8,7 +8,9 @@ under concurrent load.
 deletes every Redis key but the cache generations and the sessions, and
 waits for every server to settle; requests then run one at a time with no
 warmup, and only the request is timed. Every session survives the clear,
-not just the benchmark's own. `--login NAME:PASSWORD` signs in through the
+not just the benchmark's own. The clear command is pointed at the same
+Redis the wipe empties, and a signed in run refuses a Redis that does not
+hold its own session, since clearing any other makes nothing cold. `--login NAME:PASSWORD` signs in through the
 real login form and carries the session, and a new `admin` page measures
 `/admin/content`, which needs it. `--out FILE` gives a before and an after
 run each their own report, and `--compare` still reads
@@ -20,7 +22,8 @@ session was lost counts as an error instead of timing the login page.
 requests only hit `/health`, is now a Goose load test with three scenarios:
 `anonymous` (front page, the newest item, a tag page and the feed),
 `search`, and `editor`, which signs in, views the content list, and saves
-an item with a changed title through the real form. Each editor claims an
+an item with a changed title through the real form. It needs
+`TROVATO_ADMIN_PASSWORD` and never guesses one. Each editor claims an
 item of its own, so no two virtual users race on one row, and a save counts
 only when the page it lands on says the item with the new title has been
 updated: a validation error answers `200` with the title echoed back, so a

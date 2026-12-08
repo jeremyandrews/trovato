@@ -49,9 +49,11 @@ Reports: `warm.json`, `warm-admin.json`, `cold.json`, `cold-admin.json`.
 | | save | 7,085 | 0 | 80 | 121 | 59 |
 
 Reports: `anonymous-8.md`/`.json`, `anonymous-100.md`/`.json`,
-`editor-8.md`/`.json`. At 100 users the server delivers fewer requests a
-second than at 8 (373 against 428 in total), so 8 users already saturate it
-on this machine and the 100 user latencies are queueing. The feed answered
+`editor-8.md`/`.json`. At 100 users the server delivered fewer requests a
+second than at 8 (373 against 428 in total) at more than ten times the
+median latency, so at 100 users requests were mostly queueing. These two
+points do not say where between 8 and 100 users throughput peaks: that needs
+a sweep of user counts, on a machine nothing else is using. The feed answered
 every request with `200` in both runs; the burst of `500`s seen on the feed
 before did not occur.
 

@@ -300,14 +300,17 @@ const DEL_BATCH: usize = 500;
 /// site with nothing queued, but `--cold` should never run against a live
 /// site's Redis.
 ///
-/// `signed_in` says this run holds a session, which then must be in that
-/// Redis (see the check below).
+/// `redis_url` is both what the clear command is pointed at (as its
+/// `REDIS_URL`) and what is wiped, so the generation bump and the wipe can
+/// never land in two different Redis databases. `wipe` is false only in
+/// this tool's own test of the clear command's invocation and timing,
+/// which has no real Redis.
 ///
-/// `redis_url` is `None` only in this tool's own test of the clear-command
-/// invocation and timing behavior, which has no real Redis to wipe; the CLI
-/// always resolves one (`--redis-url`, `REDIS_URL`, or the kernel's own
-/// default) and passes it.
-async fn clear_cold(clear_command: &str, redis_url: Option<&str>, signed_in: bool) {
+/// `own_session` is this run's session id when it is signed in. That exact
+/// record must be in the Redis being wiped: if it is not, the Redis is not
+/// the server's, and clearing it would make nothing cold.
+async fn clear_cold(clear_command: &str, redis_url: &str, wipe: bool, own_session: Option<&str>) {
+    let shown = resp::redact(redis_url);
     let mut parts = clear_command.split_whitespace();
     let program = parts
         .next()
@@ -316,6 +319,7 @@ async fn clear_cold(clear_command: &str, redis_url: Option<&str>, signed_in: boo
     // results; its stderr still shows, so a failing clear explains itself.
     let status = Command::new(program)
         .args(parts)
+        .env("REDIS_URL", redis_url)
         .stdout(std::process::Stdio::null())
         .status()
         .unwrap_or_else(|e| panic!("run `{clear_command}`: {e}"));
@@ -324,28 +328,27 @@ async fn clear_cold(clear_command: &str, redis_url: Option<&str>, signed_in: boo
         "`{clear_command}` failed with {status}; a cold request cannot be trusted"
     );
 
-    if let Some(redis_url) = redis_url {
+    if wipe {
         let mut redis = resp::Conn::connect(redis_url)
-            .unwrap_or_else(|e| panic!("connect to Redis at {redis_url}: {e}"));
+            .unwrap_or_else(|e| panic!("connect to Redis at {shown}: {e}"));
         let (kept, doomed): (Vec<String>, Vec<String>) = redis
             .keys()
-            .unwrap_or_else(|e| panic!("list Redis keys at {redis_url}: {e}"))
+            .unwrap_or_else(|e| panic!("list Redis keys at {shown}: {e}"))
             .into_iter()
             .partition(|key| keep_redis_key(key));
-        // Signed in, this tool's own session record is in the server's
-        // Redis. Not finding any session at all means `REDIS_URL` names a
-        // Redis the server does not use, where clearing makes nothing cold.
-        assert!(
-            !signed_in || kept.iter().any(|key| !key.contains(':')),
-            "no session record in the Redis at {redis_url}, though this run is signed in: \
-             is it the server's Redis? Set REDIS_URL (or --redis-url) to the one the server uses"
-        );
+        if let Some(session) = own_session {
+            assert!(
+                holds_session(&kept, session),
+                "this run's session is not in the Redis at {shown}: is it the server's Redis? \
+                 Set REDIS_URL (or --redis-url) to the one the server uses"
+            );
+        }
         for batch in doomed.chunks(DEL_BATCH) {
             let mut del = vec!["DEL"];
             del.extend(batch.iter().map(String::as_str));
             redis
                 .command(&del)
-                .unwrap_or_else(|e| panic!("delete Redis keys at {redis_url}: {e}"));
+                .unwrap_or_else(|e| panic!("delete Redis keys at {shown}: {e}"));
         }
     }
 
@@ -354,6 +357,23 @@ async fn clear_cold(clear_command: &str, redis_url: Option<&str>, signed_in: boo
     // waits inside `trovato cache clear`, so a custom `--clear-command`
     // cannot race the next timed request.
     tokio::time::sleep(SETTLE).await;
+}
+
+/// Whether the keys a cold wipe keeps include this run's own session
+/// record, keyed by its bare session id.
+fn holds_session(kept: &[String], session_id: &str) -> bool {
+    kept.iter().any(|key| key == session_id)
+}
+
+/// The value of the `id` session cookie `jar` sends to `base_url`, if any.
+fn session_id(jar: &Jar, base_url: &reqwest::Url) -> Option<String> {
+    let header = jar.cookies(base_url)?;
+    header
+        .to_str()
+        .ok()?
+        .split(';')
+        .find_map(|kv| kv.trim().strip_prefix("id="))
+        .map(str::to_string)
 }
 
 /// One timed GET: the latency in milliseconds when the page answered `2xx`
@@ -414,12 +434,21 @@ async fn hammer_cold(
     url: &str,
     count: usize,
     clear_command: &str,
-    redis_url: Option<&str>,
-    signed_in: bool,
+    redis_url: &str,
+    wipe: bool,
+    session: Option<(&Jar, &reqwest::Url)>,
 ) -> (Vec<f64>, usize) {
     let (mut times, mut errors) = (Vec::with_capacity(count), 0);
     for _ in 0..count {
-        clear_cold(clear_command, redis_url, signed_in).await;
+        // Read afresh each time, in case the server issued a new id.
+        let own_session = session.and_then(|(jar, url)| session_id(jar, url));
+        if session.is_some() {
+            assert!(
+                own_session.is_some(),
+                "the signed in session cookie is gone"
+            );
+        }
+        clear_cold(clear_command, redis_url, wipe, own_session.as_deref()).await;
         match timed_get(client, url).await {
             Some(ms) => times.push(ms),
             None => errors += 1,
@@ -534,6 +563,7 @@ async fn main() {
         signed_in,
         pages: BTreeMap::new(),
     };
+    let base = reqwest::Url::parse(&args.base_url).expect("--base-url is not a URL");
     for (name, path) in &pages {
         let url = format!("{}{}", args.base_url.trim_end_matches('/'), path);
         let mut runs = Vec::new();
@@ -544,8 +574,9 @@ async fn main() {
                     &url,
                     requests,
                     &args.clear_command,
-                    Some(&redis_url),
-                    signed_in,
+                    &redis_url,
+                    true,
+                    args.login.as_ref().map(|_| (jar.as_ref(), &base)),
                 )
                 .await
             } else {
@@ -695,6 +726,20 @@ mod tests {
         }
     }
 
+    /// A signed in cold run checks for its own session record, not just
+    /// any session: a Redis that holds someone else's session but not this
+    /// run's is not the server's Redis.
+    #[test]
+    fn the_wipe_target_must_hold_this_runs_own_session() {
+        let kept: Vec<String> = ["cache:gen", "otherUsersSession00001"]
+            .map(String::from)
+            .to_vec();
+        assert!(!holds_session(&kept, "bHvPEdFRovNvFT7KhI4bqQ"));
+        let mut with_own = kept.clone();
+        with_own.push("bHvPEdFRovNvFT7KhI4bqQ".to_string());
+        assert!(holds_session(&with_own, "bHvPEdFRovNvFT7KhI4bqQ"));
+    }
+
     /// A report written before cold mode existed (the checked in
     /// `benchmarks/baseline.json` is one) still reads, as a warm run, so
     /// `scripts/bench.sh --compare` works against it.
@@ -730,12 +775,12 @@ mod tests {
         addr
     }
 
-    /// TP6 step 5: `--cold` runs the clear command exactly once per timed
-    /// request, and times only the request, never the clear or the settle
-    /// wait. A clear command that appends one line per run proves the
-    /// count; the fake server answers instantly, so a recorded time at or
-    /// above `SETTLE` (1 second) would mean the clear or the wait leaked
-    /// into the clock.
+    /// `--cold` runs the clear command exactly once per timed request,
+    /// points it at the Redis it then wipes, and times only the request.
+    /// The fake clear command takes 500 ms and records its `REDIS_URL`; the
+    /// fake server answers at once, so a timed request of 250 ms or more
+    /// means the command (or the settle wait after it) leaked into the
+    /// clock.
     #[tokio::test]
     async fn cold_mode_clears_once_per_request_and_never_times_the_clear() {
         let addr = spawn_test_server();
@@ -745,27 +790,30 @@ mod tests {
         std::fs::create_dir_all(&dir).expect("make a scratch dir");
         let counter = dir.join("clear-calls");
         let script = dir.join("clear.sh");
-        std::fs::write(&script, "#!/bin/sh\necho x >> \"$1\"\n")
-            .expect("write the fake clear script");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\nsleep 0.5\necho \"$REDIS_URL\" >> \"$1\"\n",
+        )
+        .expect("write the fake clear script");
         let clear_command = format!("sh {} {}", script.display(), counter.display());
+        let redis_url = "redis://bench-redis:6390/3";
 
         let client = reqwest::Client::new();
-        let (times, errors) = hammer_cold(&client, &url, 3, &clear_command, None, false).await;
+        let (times, errors) =
+            hammer_cold(&client, &url, 3, &clear_command, redis_url, false, None).await;
 
         let calls = std::fs::read_to_string(&counter).unwrap_or_default();
         assert_eq!(
-            calls.lines().count(),
-            3,
-            "the clear command must run exactly once per timed request"
+            calls.lines().collect::<Vec<_>>(),
+            vec![redis_url; 3],
+            "the clear command must run exactly once per timed request, against the wiped Redis"
         );
         assert_eq!(errors, 0);
         assert_eq!(times.len(), 3);
         for ms in times {
             assert!(
-                ms < SETTLE.as_millis() as f64,
-                "a timed request of {ms} ms is as long as the settle wait alone \
-                 ({} ms): the clear or the wait was counted in it",
-                SETTLE.as_millis()
+                ms < 250.0,
+                "a timed request of {ms} ms: the 500 ms clear command was counted in it"
             );
         }
 
