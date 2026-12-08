@@ -446,3 +446,105 @@ fn the_routes_serve_the_index_and_refuse_a_chunk_that_is_no_number() {
         }
     });
 }
+
+/// A type with a checkbox field and a text field, for the content type form.
+async fn form_type(app: &TestApp, name: &str) {
+    item_type(
+        app,
+        name,
+        serde_json::json!({ "fields": [
+            { "field_name": "hide", "field_type": "Boolean", "label": "Hide", "required": false,
+              "cardinality": 1, "settings": {}, "personal_data": false },
+            { "field_name": "note", "field_type": "TextLong", "label": "Note", "required": false,
+              "cardinality": 1, "settings": {}, "personal_data": false },
+        ] }),
+    )
+    .await;
+}
+
+/// The edit form of `name` as an administrator, posted with `extra` after the
+/// form's own fields; the response and the cookies.
+async fn post_type_form(app: &TestApp, name: &str, extra: &str) -> axum::response::Response {
+    let cookies = app
+        .create_and_login_admin(
+            &common::username("b501form"),
+            "correct-horse-battery-staple",
+            &format!("{}@test.local", common::username("b501form")),
+        )
+        .await;
+    let path = format!("/admin/structure/types/{name}/edit");
+    let page = app
+        .request_with_cookies(Request::get(&path).body(Body::empty()).unwrap(), &cookies)
+        .await;
+    let cookies = [cookies.clone(), common::extract_cookies(&page)].join("; ");
+    let html = body(page).await;
+    let form = common::form_in(&html, "content_type_form").expect("the form is on the page");
+    assert!(
+        form.contains("List this type&#x27;s pages in the sitemap")
+            || form.contains("List this type's pages in the sitemap"),
+        "the form offers the type switch"
+    );
+    let post = format!(
+        "{}&label=Form+type&machine_name={name}&title_label=Title{extra}",
+        common::form_fields(&html, "content_type_form")
+    );
+    app.request_with_cookies(
+        Request::post(&path)
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(Body::from(post))
+            .unwrap(),
+        &cookies,
+    )
+    .await
+}
+
+async fn stored_settings(app: &TestApp, name: &str) -> serde_json::Value {
+    sqlx::query_scalar("SELECT settings FROM item_type WHERE type = $1")
+        .bind(name)
+        .fetch_one(&app.db)
+        .await
+        .expect("the type has a row")
+}
+
+#[test]
+fn the_content_type_form_saves_both_sitemap_settings() {
+    run_test(async {
+        let app = shared_app().await;
+        form_type(app, "b501_form_saved").await;
+
+        // `sitemap` is left unchecked, which a browser sends as nothing.
+        let response = post_type_form(app, "b501_form_saved", "&sitemap_exclude_field=hide").await;
+        assert!(response.status().is_redirection(), "{}", response.status());
+
+        let settings = stored_settings(app, "b501_form_saved").await;
+        assert_eq!(settings["sitemap"], false, "{settings}");
+        assert_eq!(settings["sitemap_exclude_field"], "hide", "{settings}");
+    });
+}
+
+#[test]
+fn the_content_type_form_refuses_a_field_that_is_not_a_checkbox() {
+    run_test(async {
+        let app = shared_app().await;
+        form_type(app, "b501_form_refused").await;
+
+        let response = post_type_form(
+            app,
+            "b501_form_refused",
+            "&sitemap=1&sitemap_exclude_field=note",
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK, "the form is shown again");
+        let html = body(response).await;
+        assert!(
+            html.contains("Choose one of this content type&#x27;s checkbox fields.")
+                || html.contains("Choose one of this content type's checkbox fields."),
+            "the inline error is missing: {html}"
+        );
+        let settings = stored_settings(app, "b501_form_refused").await;
+        assert!(
+            settings.get("sitemap_exclude_field").is_none(),
+            "{settings}"
+        );
+    });
+}
