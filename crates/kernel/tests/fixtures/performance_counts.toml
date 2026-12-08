@@ -1009,7 +1009,7 @@ sql = "insert into mail_outbox (tenant_id, kind, priority, category, recipient, 
 count = 1
 sql = "select id, current_revision_id, type, title, author_id, status, created, changed, promote, sticky, fields, stage_id, language, item_group_id, retention_days, comment_mode, tenant_id from item where id = $?"
 
-["comment.admin.post".statements."select:item_type:4deef075"]
+["comment.admin.post".statements."select:item_type:e27377fa"]
 count = 1
 sql = "select type as type_name, label, description, has_title, title_label, plugin, coalesce(settings, ?::jsonb) as settings from item_type where type = $?"
 
@@ -1383,7 +1383,7 @@ sql = "select id, current_revision_id, type, title, author_id, status, created, 
 count = 1
 sql = "select language from item_translation where item_id = $? order by language"
 
-["item.anonymous.cold".statements."select:item_type:4deef075"]
+["item.anonymous.cold".statements."select:item_type:e27377fa"]
 count = 1
 sql = "select type as type_name, label, description, has_title, title_label, plugin, coalesce(settings, ?::jsonb) as settings from item_type where type = $?"
 
@@ -1441,7 +1441,7 @@ sql = "select id, current_revision_id, type, title, author_id, status, created, 
 count = 1
 sql = "select language from item_translation where item_id = $? order by language"
 
-["item.anonymous.warm".statements."select:item_type:4deef075"]
+["item.anonymous.warm".statements."select:item_type:e27377fa"]
 count = 1
 sql = "select type as type_name, label, description, has_title, title_label, plugin, coalesce(settings, ?::jsonb) as settings from item_type where type = $?"
 
@@ -1495,7 +1495,7 @@ sql = "select id, current_revision_id, type, title, author_id, status, created, 
 count = 1
 sql = "select language from item_translation where item_id = $? order by language"
 
-["item.user.cold".statements."select:item_type:4deef075"]
+["item.user.cold".statements."select:item_type:e27377fa"]
 count = 1
 sql = "select type as type_name, label, description, has_title, title_label, plugin, coalesce(settings, ?::jsonb) as settings from item_type where type = $?"
 
@@ -1561,7 +1561,7 @@ sql = "select id, current_revision_id, type, title, author_id, status, created, 
 count = 1
 sql = "select language from item_translation where item_id = $? order by language"
 
-["item.user.warm".statements."select:item_type:4deef075"]
+["item.user.warm".statements."select:item_type:e27377fa"]
 count = 1
 sql = "select type as type_name, label, description, has_title, title_label, plugin, coalesce(settings, ?::jsonb) as settings from item_type where type = $?"
 
@@ -1683,7 +1683,7 @@ sql = "select id, current_revision_id, type, title, author_id, status, created, 
 count = 1
 sql = "select language from item_translation where item_id = $? order by language"
 
-["media_refs_1.anonymous.cold".statements."select:item_type:4deef075"]
+["media_refs_1.anonymous.cold".statements."select:item_type:e27377fa"]
 count = 1
 sql = "select type as type_name, label, description, has_title, title_label, plugin, coalesce(settings, ?::jsonb) as settings from item_type where type = $?"
 
@@ -1745,7 +1745,7 @@ sql = "select id, current_revision_id, type, title, author_id, status, created, 
 count = 1
 sql = "select language from item_translation where item_id = $? order by language"
 
-["media_refs_1.anonymous.warm".statements."select:item_type:4deef075"]
+["media_refs_1.anonymous.warm".statements."select:item_type:e27377fa"]
 count = 1
 sql = "select type as type_name, label, description, has_title, title_label, plugin, coalesce(settings, ?::jsonb) as settings from item_type where type = $?"
 
@@ -1807,7 +1807,7 @@ sql = "select id, current_revision_id, type, title, author_id, status, created, 
 count = 1
 sql = "select language from item_translation where item_id = $? order by language"
 
-["media_refs_10.anonymous.cold".statements."select:item_type:4deef075"]
+["media_refs_10.anonymous.cold".statements."select:item_type:e27377fa"]
 count = 1
 sql = "select type as type_name, label, description, has_title, title_label, plugin, coalesce(settings, ?::jsonb) as settings from item_type where type = $?"
 
@@ -1869,7 +1869,7 @@ sql = "select id, current_revision_id, type, title, author_id, status, created, 
 count = 1
 sql = "select language from item_translation where item_id = $? order by language"
 
-["media_refs_10.anonymous.warm".statements."select:item_type:4deef075"]
+["media_refs_10.anonymous.warm".statements."select:item_type:e27377fa"]
 count = 1
 sql = "select type as type_name, label, description, has_title, title_label, plugin, coalesce(settings, ?::jsonb) as settings from item_type where type = $?"
 
