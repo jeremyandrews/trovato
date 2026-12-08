@@ -73,6 +73,7 @@ pub const OWNER_PERMISSIONS: &[&str] = &[
     "view own blog mail",
     "administer blog members",
     "use filtered_html",
+    "use page builder",
 ];
 
 /// What [`AUTHOR`] holds on its blog.
@@ -90,6 +91,7 @@ pub const AUTHOR_PERMISSIONS: &[&str] = &[
     "edit own comments",
     "delete own comments",
     "use filtered_html",
+    "use page builder",
 ];
 
 /// What [`MODERATOR`] holds on its blog.

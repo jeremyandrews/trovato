@@ -1261,7 +1261,7 @@ and the code was followed:
   `administer site`, which is network only); the owner's allowlisted
   settings arrive with the admin screens (BG4j).
 
-**What changed.** Migration `20261231000400` (expand only) adds
+**What changed.** Migration `20261231000500` (expand only) adds
 `roles.tenant_id`, `roles.local_name` and `user_tenant_role`, with the two
 triggers above. `services::blog_roles` seeds, adds roles, adds, lists and
 removes members, and disables and enables a blog; `trovato blog member`,

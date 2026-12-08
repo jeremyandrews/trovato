@@ -256,6 +256,7 @@ pub const BLOG_USABLE_FORMAT_PERMISSIONS: &[&str] = &[
     "use ai embeddings",
     "use ai image generation",
     "use block editor",
+    "use page builder",
 ];
 
 /// Whether `permission` is one no blog role holds
