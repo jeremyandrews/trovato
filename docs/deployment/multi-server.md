@@ -12,12 +12,19 @@ sticky sessions. A single server needs none of this and none of its settings.
 | One Postgres | All content, configuration, users, plugin status and the cron lock | `DATABASE_URL`, the same on every server |
 | One Redis | Sessions, rate limit counters, the shared cache, queues, cron locks and the cache generations | `REDIS_URL`, the same on every server |
 | One file store | Uploads and their image derivatives | `UPLOADS_DIR` on the shared directory, or an S3 bucket: `FILE_STORAGE=s3` and the `S3_*` settings, the same on every server |
-| One shared directory | The Pagefind index, and uploads when they are not in a bucket | `PAGEFIND_OUTPUT_DIR` (and `UPLOADS_DIR`) pointing into it |
+| One shared directory | The Pagefind index, and uploads when they are not in a bucket | `DATA_DIR` on the shared directory, or `PAGEFIND_OUTPUT_DIR` (and `UPLOADS_DIR`) pointing into it |
 
 The shared directory is a filesystem every server mounts read-write: a
 Kubernetes `PersistentVolumeClaim` with access mode `ReadWriteMany`, an NFS
 export, or Amazon EFS. Mount the volume one level above the directories
-Trovato writes, for example at `/shared`, and set:
+Trovato writes, for example at `/shared`, and set one directory:
+
+```sh
+DATA_DIR=/shared
+```
+
+That puts uploads in `/shared/uploads` and the index in `/shared/pagefind`. To
+place them separately, set:
 
 ```sh
 UPLOADS_DIR=/shared/uploads

@@ -106,10 +106,9 @@ Press `/` on any admin page, outside a text field, or click **Quick search**, to
 find a screen by name. Your preferences (`/admin/preferences`) can add
 Control+K (Command+K on a Mac).
 
-The dashboard's **Recent errors** panel already lists
-`JWT_SECRET is not configured; OAuth2 disabled`. The bundled OAuth2 plugin needs
-a signing secret and has none yet. Nothing in this tutorial uses OAuth2. Part 8
-sets the secret, and from then on the kernel stops logging it.
+The bundled OAuth2 plugin needs a signing secret and has none yet, so it stays
+off; the log says so once at INFO, and the dashboard shows no error for it.
+Nothing in this tutorial uses OAuth2. Part 8 sets the secret.
 
 ## Step 2: A content type
 

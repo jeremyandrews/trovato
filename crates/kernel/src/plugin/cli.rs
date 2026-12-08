@@ -408,7 +408,8 @@ pub async fn cmd_plugin_install(pool: &PgPool, plugins_dirs: &[PathBuf], name: &
         .join("wasm32-wasip1")
         .join("release")
         .join(format!("{name}.wasm"));
-    if wasm_src.exists() {
+    let built = wasm_src.is_file();
+    if built {
         std::fs::copy(&wasm_src, &wasm_dest).with_context(|| {
             format!(
                 "failed to copy WASM from '{}' to '{}'",
@@ -419,13 +420,7 @@ pub async fn cmd_plugin_install(pool: &PgPool, plugins_dirs: &[PathBuf], name: &
     }
     println!(
         "{}",
-        wasm_message(
-            name,
-            wasm_src.exists(),
-            wasm_dest.exists(),
-            &wasm_src,
-            &wasm_dest
-        )
+        wasm_message(name, built, wasm_dest.is_file(), &wasm_src, &wasm_dest)
     );
 
     // Run any pending migrations (safe to call whether or not already installed;
@@ -455,10 +450,7 @@ pub async fn cmd_plugin_install(pool: &PgPool, plugins_dirs: &[PathBuf], name: &
     } else {
         // Ensure the plugin is enabled (it may have been disabled or auto-inserted
         // with default_enabled=false). Always update version to match current build.
-        let was_disabled = status::get_all_statuses(pool)
-            .await?
-            .iter()
-            .any(|s| s.name == name && s.status == status::STATUS_DISABLED);
+        let was_disabled = status::is_disabled(pool, name).await?;
         status::set_status(pool, name, status::STATUS_ENABLED).await?;
         status::install_plugin(pool, name, &info.version).await?;
         println!("{}", enable_message(name, &info.version, was_disabled));

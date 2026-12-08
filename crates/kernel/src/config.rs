@@ -898,8 +898,19 @@ pub fn warn_unwritable_dirs(config: &Config) {
 /// Create `dir` if missing, then prove a file can be written in it.
 fn dir_is_writable(dir: &std::path::Path) -> std::io::Result<()> {
     std::fs::create_dir_all(dir)?;
-    let probe = dir.join(format!(".trovato-write-check-{}", std::process::id()));
-    std::fs::write(&probe, b"")?;
+    // `create_new` never opens, truncates or follows anything that exists, and
+    // the nanosecond suffix keeps servers sharing a volume apart.
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let probe = dir.join(format!(
+        ".trovato-write-check-{}-{nanos}",
+        std::process::id()
+    ));
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)?;
     std::fs::remove_file(&probe)
 }
 
@@ -1544,10 +1555,11 @@ mod config_tests {
     /// A directory that cannot be created is reported, not fatal.
     #[test]
     fn unwritable_dir_is_an_error_not_a_panic() {
-        assert!(dir_is_writable(std::path::Path::new("/proc/trovato-no")).is_err());
-        let tmp = std::env::temp_dir().join(format!("trovato-dd-{}", std::process::id()));
-        assert!(dir_is_writable(&tmp.join("a/b")).is_ok());
-        std::fs::remove_dir_all(&tmp).expect("cleanup");
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let file = tmp.path().join("plain-file");
+        std::fs::write(&file, b"").expect("file");
+        assert!(dir_is_writable(&file.join("sub")).is_err());
+        assert!(dir_is_writable(&tmp.path().join("a/b")).is_ok());
     }
 
     /// `PAGEFIND_OUTPUT_DIR` moves the index, say onto a volume every server
