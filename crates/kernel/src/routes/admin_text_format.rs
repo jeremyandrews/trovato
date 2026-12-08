@@ -369,8 +369,10 @@ fn format_form(
                 FormElement::textarea(5)
                     .title("Allowed attributes")
                     .description(
-                        "One allowed tag per line: a: href title target. Event handlers \
-                         (on…) and style are never kept.",
+                        "One allowed tag per line: a: href title target. Quote a list to allow only \
+                         those values; a * ends a value that may continue: \
+                         code: class=\"language-* hljs\". An attribute with no list keeps any \
+                         value. Event handlers (on…) and style are never kept.",
                     )
                     .default_value(values.attributes.clone())
                     .weight(4),

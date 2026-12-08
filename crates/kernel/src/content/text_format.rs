@@ -24,8 +24,8 @@ use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 
 use super::filter::{
-    ConfiguredHtmlFilter, FilterPipeline, FilteredHtmlFilter, HtmlEscapeFilter, NewlineFilter,
-    TrustedHtmlFilter, UrlFilter,
+    AttributeDecl, ConfiguredHtmlFilter, FilterPipeline, FilteredHtmlFilter, HtmlEscapeFilter,
+    NewlineFilter, TrustedHtmlFilter, UrlFilter,
 };
 
 /// The format every user may use, and the fallback for an unknown one.
@@ -147,22 +147,7 @@ pub fn permission_for(format: &str) -> Option<String> {
 /// The formats as the kernel defined them in code before they were stored:
 /// what the migration seeds, and what the registry holds until it is loaded.
 pub fn built_in() -> Vec<TextFormat> {
-    let tags: Vec<String> = FilteredHtmlFilter::ALLOWED_TAGS
-        .iter()
-        .map(|t| (*t).to_string())
-        .collect();
-    let attributes: BTreeMap<String, Vec<String>> = FilteredHtmlFilter::ALLOWED_TAGS
-        .iter()
-        .filter_map(|tag| {
-            let attrs = FilteredHtmlFilter::allowed_attributes(tag);
-            (!attrs.is_empty()).then(|| {
-                (
-                    (*tag).to_string(),
-                    attrs.iter().map(|a| (*a).to_string()).collect(),
-                )
-            })
-        })
-        .collect();
+    let (tags, attributes) = FilteredHtmlFilter::seeded();
     vec![
         TextFormat {
             format: "filtered_html".to_string(),
@@ -420,7 +405,23 @@ pub fn validate(format: &TextFormat, existing: Option<&TextFormat>) -> Vec<(&'st
                     format!("Attributes are listed for <{tag}>, which is not an allowed tag."),
                 ));
             }
-            for attr in attrs {
+            let mut seen: Vec<String> = Vec::new();
+            for declared in attrs {
+                let decl = match AttributeDecl::parse(declared) {
+                    Ok(decl) => decl,
+                    Err(message) => {
+                        problems.push(("allowed_attributes", message));
+                        continue;
+                    }
+                };
+                let attr = decl.name.as_str();
+                if seen.iter().any(|s| s == attr) {
+                    problems.push((
+                        "allowed_attributes",
+                        format!("Declare {attr} once on <{tag}>: list {attr} once on <{tag}>."),
+                    ));
+                }
+                seen.push(decl.name.clone());
                 if !is_name(attr) {
                     problems.push((
                         "allowed_attributes",
@@ -492,15 +493,43 @@ pub fn parse_attributes(input: &str) -> Result<BTreeMap<String, Vec<String>>, St
             .trim_matches(|c| c == '<' || c == '>')
             .to_ascii_lowercase();
         let entry = map.entry(tag).or_default();
-        for attr in attrs.split(|c: char| c.is_whitespace() || c == ',') {
-            let attr = attr.trim().to_ascii_lowercase();
-            if !attr.is_empty() && !entry.contains(&attr) {
+        for token in split_declarations(attrs)? {
+            // One that does not parse stays as typed, for `validate` to refuse.
+            let attr = AttributeDecl::parse(&token).map_or(token, |d| d.to_string());
+            if !entry.contains(&attr) {
                 entry.push(attr);
             }
         }
     }
     map.retain(|_, attrs| !attrs.is_empty());
     Ok(map)
+}
+
+/// Split `attrs` at whitespace and commas outside double quotes, so a quoted
+/// list of values stays one declaration.
+fn split_declarations(attrs: &str) -> Result<Vec<String>, String> {
+    let (mut tokens, mut current, mut quoted) = (Vec::new(), String::new(), false);
+    for c in attrs.chars() {
+        match c {
+            '"' => {
+                quoted = !quoted;
+                current.push(c);
+            }
+            c if !quoted && (c.is_whitespace() || c == ',') => {
+                if !current.is_empty() {
+                    tokens.push(std::mem::take(&mut current));
+                }
+            }
+            c => current.push(c),
+        }
+    }
+    if quoted {
+        return Err(format!("'{attrs}' has a quote that is never closed."));
+    }
+    if !current.is_empty() {
+        tokens.push(current);
+    }
+    Ok(tokens)
 }
 
 /// The allowed attributes as the form shows them.

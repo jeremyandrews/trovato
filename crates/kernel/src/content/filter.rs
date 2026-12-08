@@ -170,19 +170,48 @@ impl FilteredHtmlFilter {
         "td",
         "img",
         "hr",
+        "span",
+        "div",
     ];
 
-    /// List of allowed attributes per tag.
+    /// The attributes each tag allows, as declarations ([`AttributeDecl`]):
+    /// a bare name allows any value, `class="language-*"` only the values
+    /// listed. Highlighted code keeps its `language-*` and `hljs` classes and
+    /// no other.
     ///
     /// Note: "rel" on `<a>` is managed by ammonia's `link_rel()` and must not
-    /// appear here — ammonia panics if both are set.
+    /// appear here: ammonia panics if both are set.
     pub(crate) fn allowed_attributes(tag: &str) -> &'static [&'static str] {
         match tag {
             "a" => &["href", "title", "target"],
+            "code" => &[r#"class="language-* hljs""#],
+            "pre" => &[r#"class="language-*""#],
+            "span" => &[r#"class="hljs-*""#],
             "img" => &["src", "alt", "title", "width", "height"],
             "td" | "th" => &["colspan", "rowspan"],
             _ => &[],
         }
+    }
+
+    /// The tags and declared attributes `filtered_html` is seeded with: one
+    /// definition for the stored row and for [`Policy::FilteredHtml`].
+    pub(crate) fn seeded() -> (Vec<String>, std::collections::BTreeMap<String, Vec<String>>) {
+        let tags = Self::ALLOWED_TAGS
+            .iter()
+            .map(|t| (*t).to_string())
+            .collect();
+        let attributes = Self::ALLOWED_TAGS
+            .iter()
+            .filter(|tag| !Self::allowed_attributes(tag).is_empty())
+            .map(|tag| {
+                let declared = Self::allowed_attributes(tag);
+                (
+                    (*tag).to_string(),
+                    declared.iter().map(|a| (*a).to_string()).collect(),
+                )
+            })
+            .collect();
+        (tags, attributes)
     }
 
     /// Check if a tag is allowed.
@@ -201,44 +230,215 @@ impl TextFilter for FilteredHtmlFilter {
     }
 }
 
-/// Filter that keeps only a configured set of tags and attributes: what a
-/// stored format with the `html` filter applies. With `filtered_html`'s seeded
-/// lists it is [`FilteredHtmlFilter`].
-pub struct ConfiguredHtmlFilter {
-    tags: Vec<String>,
-    attributes: std::collections::BTreeMap<String, Vec<String>>,
+/// One allowed attribute of a tag, as a format declares it: a name, and
+/// either any value (`None`) or a list of allowed values, written
+/// `class="language-* hljs"`. A value ending in `*` matches any value that
+/// starts with what comes before it and has at least one character after;
+/// any other value matches exactly.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AttributeDecl {
+    pub(crate) name: String,
+    pub(crate) values: Option<Vec<String>>,
 }
 
-impl ConfiguredHtmlFilter {
-    /// A filter keeping `tags` and, for each, its `attributes`.
+impl AttributeDecl {
+    /// Parse one declaration. The message says what to type instead.
+    pub(crate) fn parse(text: &str) -> Result<Self, String> {
+        let text = text.trim();
+        let Some((name, list)) = text.split_once('=') else {
+            return Ok(Self {
+                name: text.to_ascii_lowercase(),
+                values: None,
+            });
+        };
+        let name = name.trim().to_ascii_lowercase();
+        let Some(list) = list
+            .trim()
+            .strip_prefix('"')
+            .and_then(|l| l.strip_suffix('"'))
+        else {
+            return Err(format!(
+                "Write the values of {name} in double quotes, like {name}=\"a b\"."
+            ));
+        };
+        let mut values: Vec<String> = Vec::new();
+        for value in list.split_whitespace() {
+            if value == "*" {
+                return Err(format!(
+                    "A lone * allows every value: write {name} alone instead."
+                ));
+            }
+            if value.contains(['"', '<', '>']) {
+                return Err(format!(
+                    "A value of {name} cannot contain a quote, < or >: '{value}'."
+                ));
+            }
+            if value.find('*').is_some_and(|at| at + 1 != value.len()) {
+                return Err(format!(
+                    "A * may stand only at the end of a value of {name}: '{value}'."
+                ));
+            }
+            if !values.iter().any(|v| v == value) {
+                values.push(value.to_string());
+            }
+        }
+        if values.is_empty() {
+            return Err(format!(
+                "{name}=\"\" lists no values: write {name} alone to allow any value."
+            ));
+        }
+        Ok(Self {
+            name,
+            values: Some(values),
+        })
+    }
+
+    /// Whether `value` is one of `allowed`.
+    fn allows(allowed: &[String], value: &str) -> bool {
+        allowed.iter().any(|a| match a.strip_suffix('*') {
+            Some(prefix) => value.len() > prefix.len() && value.starts_with(prefix),
+            None => a == value,
+        })
+    }
+}
+
+impl std::fmt::Display for AttributeDecl {
+    /// The canonical stored form: `class="language-* hljs"`, or the bare name.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.values {
+            Some(values) => write!(f, "{}=\"{}\"", self.name, values.join(" ")),
+            None => f.write_str(&self.name),
+        }
+    }
+}
+
+/// What an `html` format keeps, ready to build an ammonia cleaner from: the
+/// one place a format's tags and attribute declarations become a sanitizer, for
+/// both a stored format and the code policy.
+struct HtmlRules {
+    tags: Vec<String>,
+    /// Attribute names kept, by tag.
+    names: std::collections::BTreeMap<String, Vec<String>>,
+    /// The values allowed, by tag then attribute, for the attributes that
+    /// declared a list. A bare declaration has no entry: any value stays.
+    values: std::sync::Arc<
+        std::collections::HashMap<String, std::collections::HashMap<String, Vec<String>>>,
+    >,
+}
+
+impl HtmlRules {
+    /// Rules keeping `tags` and, for each, its declared `attributes`.
     ///
     /// Names ammonia would refuse to build with (`script` and `style`, whose
     /// content it always removes, and `rel` on `<a>`, which it sets itself)
-    /// are dropped here as well as refused when a format is saved, so a
-    /// format that reached the table some other way cannot panic a render.
-    pub fn new(
-        tags: &[String],
-        attributes: &std::collections::BTreeMap<String, Vec<String>>,
-    ) -> Self {
+    /// and declarations that do not parse are dropped here as well as refused
+    /// when a format is saved, so a format that reached the table some other
+    /// way cannot panic a render. An attribute declared both bare and with a
+    /// list keeps any value; two lists are joined.
+    fn new(tags: &[String], attributes: &std::collections::BTreeMap<String, Vec<String>>) -> Self {
+        use std::collections::{BTreeMap, HashMap, btree_map::Entry};
         let tags: Vec<String> = tags
             .iter()
             .map(|t| t.to_ascii_lowercase())
             .filter(|t| !super::text_format::FORBIDDEN_TAGS.contains(&t.as_str()))
             .collect();
-        let attributes = attributes
-            .iter()
-            .filter(|(tag, _)| tags.contains(tag))
-            .map(|(tag, attrs)| {
-                let attrs: Vec<String> = attrs
+        let mut names = BTreeMap::new();
+        let mut values: HashMap<String, HashMap<String, Vec<String>>> = HashMap::new();
+        for (tag, declared) in attributes.iter().filter(|(tag, _)| tags.contains(tag)) {
+            let mut merged: BTreeMap<String, Option<Vec<String>>> = BTreeMap::new();
+            for decl in declared
+                .iter()
+                .filter_map(|d| AttributeDecl::parse(d).ok())
+                .filter(|d| !(tag == "a" && d.name == "rel"))
+            {
+                match merged.entry(decl.name) {
+                    Entry::Vacant(slot) => {
+                        slot.insert(decl.values);
+                    }
+                    Entry::Occupied(mut slot) => {
+                        let joined = match (slot.get_mut().take(), decl.values) {
+                            (Some(mut have), Some(more)) => {
+                                more.into_iter().for_each(|v| {
+                                    if !have.contains(&v) {
+                                        have.push(v);
+                                    }
+                                });
+                                Some(have)
+                            }
+                            _ => None,
+                        };
+                        *slot.get_mut() = joined;
+                    }
+                }
+            }
+            if merged.is_empty() {
+                continue;
+            }
+            names.insert(tag.clone(), merged.keys().cloned().collect());
+            for (name, list) in merged {
+                if let Some(list) = list {
+                    values.entry(tag.clone()).or_default().insert(name, list);
+                }
+            }
+        }
+        Self {
+            tags,
+            names,
+            values: std::sync::Arc::new(values),
+        }
+    }
+
+    /// The cleaner: names to `tag_attributes`, and a filter that applies the
+    /// declared values. For `class` each token is kept on its own and an
+    /// attribute left with none is removed; any other attribute's whole value
+    /// must match.
+    fn builder(&self) -> ammonia::Builder<'_> {
+        let values = std::sync::Arc::clone(&self.values);
+        let mut builder = ammonia::Builder::default();
+        builder
+            .tags(self.tags.iter().map(String::as_str).collect())
+            .tag_attributes(
+                self.names
                     .iter()
-                    .filter(|a| !(tag == "a" && a.as_str() == "rel"))
-                    .cloned()
-                    .collect();
-                (tag.clone(), attrs)
+                    .map(|(tag, names)| (tag.as_str(), names.iter().map(String::as_str).collect()))
+                    .collect(),
+            )
+            .attribute_filter(move |element, attribute, value| {
+                let Some(allowed) = values.get(element).and_then(|a| a.get(attribute)) else {
+                    return Some(value.into());
+                };
+                if attribute == "class" {
+                    let kept: Vec<&str> = value
+                        .split_whitespace()
+                        .filter(|token| AttributeDecl::allows(allowed, token))
+                        .collect();
+                    (!kept.is_empty()).then(|| kept.join(" ").into())
+                } else {
+                    AttributeDecl::allows(allowed, value).then(|| value.into())
+                }
             })
-            .filter(|(_, attrs)| !attrs.is_empty())
-            .collect();
-        Self { tags, attributes }
+            .link_rel(Some("noopener noreferrer"));
+        builder
+    }
+}
+
+/// Filter that keeps only a configured set of tags and attributes: what a
+/// stored format with the `html` filter applies. With `filtered_html`'s seeded
+/// lists it is [`FilteredHtmlFilter`].
+pub struct ConfiguredHtmlFilter {
+    rules: HtmlRules,
+}
+
+impl ConfiguredHtmlFilter {
+    /// A filter keeping `tags` and, for each, the attributes it declares
+    /// (`href`, or `class="language-*"` for a list of allowed values).
+    pub fn new(
+        tags: &[String],
+        attributes: &std::collections::BTreeMap<String, Vec<String>>,
+    ) -> Self {
+        Self {
+            rules: HtmlRules::new(tags, attributes),
+        }
     }
 }
 
@@ -248,21 +448,7 @@ impl TextFilter for ConfiguredHtmlFilter {
     }
 
     fn process(&self, input: &str) -> String {
-        use std::collections::{HashMap, HashSet};
-
-        let tags: HashSet<&str> = self.tags.iter().map(String::as_str).collect();
-        let tag_attributes: HashMap<&str, HashSet<&str>> = self
-            .attributes
-            .iter()
-            .map(|(tag, attrs)| (tag.as_str(), attrs.iter().map(String::as_str).collect()))
-            .collect();
-
-        ammonia::Builder::default()
-            .tags(tags)
-            .tag_attributes(tag_attributes)
-            .link_rel(Some("noopener noreferrer"))
-            .clean(input)
-            .to_string()
+        self.rules.builder().clean(input).to_string()
     }
 }
 
@@ -685,19 +871,9 @@ static BASIC_BUILDER: std::sync::LazyLock<ammonia::Builder<'static>> =
 /// set.
 static FILTERED_HTML_BUILDER: std::sync::LazyLock<ammonia::Builder<'static>> =
     std::sync::LazyLock::new(|| {
-        let mut builder = ammonia::Builder::default();
-        builder
-            .tags(FilteredHtmlFilter::ALLOWED_TAGS.iter().copied().collect())
-            .tag_attributes(
-                FilteredHtmlFilter::ALLOWED_TAGS
-                    .iter()
-                    .map(|&tag| (tag, FilteredHtmlFilter::allowed_attributes(tag)))
-                    .filter(|(_, attrs)| !attrs.is_empty())
-                    .map(|(tag, attrs)| (tag, attrs.iter().copied().collect()))
-                    .collect(),
-            )
-            .link_rel(Some("noopener noreferrer"));
-        builder
+        let (tags, attributes) = FilteredHtmlFilter::seeded();
+        // Leaked once: the builder borrows its rules for the life of the process.
+        Box::leak(Box::new(HtmlRules::new(&tags, &attributes))).builder()
     });
 
 /// [`Policy::PageBuilder`].
@@ -1194,15 +1370,15 @@ mod tests {
         assert!(output.contains("<p>Text</p>"));
     }
 
-    // SECURITY REGRESSION TEST — Story 27.1 (XSS): ammonia strips iframe and div
+    // SECURITY REGRESSION TEST — Story 27.1 (XSS): ammonia strips iframe and section
     #[test]
     fn filtered_html_strips_disallowed_tags() {
         let filter = FilteredHtmlFilter;
-        let input = "<div><p>Keep</p><iframe src='evil'></iframe></div>";
+        let input = "<section><p>Keep</p><iframe src='evil'></iframe></section>";
         let output = filter.process(input);
         assert!(output.contains("<p>Keep</p>"));
         assert!(!output.contains("iframe"));
-        assert!(!output.contains("div"));
+        assert!(!output.contains("section"));
     }
 
     // SECURITY REGRESSION TEST — Story 27.1 (XSS): complex XSS vectors (SVG, data URI)
