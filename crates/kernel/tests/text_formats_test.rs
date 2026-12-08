@@ -506,3 +506,44 @@ fn fields_offer_only_the_formats_an_editors_roles_may_use() {
         );
     });
 }
+
+/// A value list typed on the formats page is stored as declared, rendered
+/// with its values enforced, and a refused list shows its message on the field.
+#[test]
+fn the_formats_page_stores_attribute_value_declarations() {
+    run_test(async {
+        let app = shared_app().await;
+        let name = machine("b346fmt");
+        let (_, cookies) = user_holding(app, "b346fman", &["administer text formats"]).await;
+        delete_format_on_exit(app, &name);
+        let add = "/admin/config/formats/add";
+        let post = |pairs: String, attributes: &str| {
+            let cookies = cookies.clone();
+            let body = format!(
+                "{pairs}&name=Code&format={name}&filter=html&allowed_tags=%3Ccode%3E&weight=5&allowed_attributes={}",
+                urlencoding::encode(attributes)
+            );
+            async move { post_form(app, &cookies, add, body).await }
+        };
+
+        let (_, html) = get(app, &cookies, add).await;
+        let response = post(form_pairs(&html, add), r#"code: class="*""#).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let html = body_string(response).await;
+        assert!(html.contains("write class alone"), "the message is shown");
+        assert!(text_format::find(&app.db, &name).await.unwrap().is_none());
+
+        let response = post(form_pairs(&html, add), r#"code: class="language-* hljs""#).await;
+        assert!(response.status().is_redirection(), "{}", response.status());
+        let stored = text_format::find(&app.db, &name).await.unwrap().unwrap();
+        assert_eq!(
+            stored.allowed_attributes["code"],
+            vec![r#"class="language-* hljs""#]
+        );
+        assert_eq!(
+            FilterPipeline::for_format(&name)
+                .process(r#"<code class="language-rust evil">x</code>"#),
+            r#"<code class="language-rust">x</code>"#
+        );
+    });
+}

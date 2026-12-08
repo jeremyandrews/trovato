@@ -213,7 +213,12 @@ Rich text in the other fields goes through a text format. As `admin`, open
 Filtered HTML keeps the tags in its list, such as `<p>`, `<a>`, `<strong>`,
 headings, lists, tables and `<img>`, and on them only these attributes: `href`,
 `title` and `target` on a link, `src`, `alt`, `title`, `width` and `height` on
-an image, and `colspan` and `rowspan` on a table cell. Every link gets
+an image, and `colspan` and `rowspan` on a table cell. `<span>` and `<div>` are
+kept too, and a highlighted code block keeps its classes and no others:
+`language-*` and `hljs` on `<code>`, `language-*` on `<pre>` and `hljs-*` on
+`<span>`. A format lists such values in Allowed attributes, one tag per line,
+with a trailing wildcard: `code: class="language-* hljs"`. An attribute
+listed with no values keeps any value. Every link gets
 `rel="noopener noreferrer"`. An editor chooses a format in the **Text format**
 select under a long text field; on a conference that is **Summary**. Blocks do
 not use a text format: the kernel checks block text against its own fixed list.
