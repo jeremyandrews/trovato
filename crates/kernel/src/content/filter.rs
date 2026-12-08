@@ -2203,3 +2203,102 @@ mod policy_tests {
         assert_eq!(strip_html(input), "ab");
     }
 }
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod attribute_value_tests {
+    use super::super::text_format;
+    use super::*;
+
+    /// Both ways `filtered_html` renders: the code policy and the seeded row.
+    fn filtered_html(input: &str) -> [String; 2] {
+        let seeded = text_format::built_in()
+            .into_iter()
+            .find(|f| f.format == "filtered_html")
+            .unwrap();
+        [
+            FilterPipeline::sanitize(Policy::FilteredHtml, input),
+            ConfiguredHtmlFilter::new(&seeded.allowed_tags, &seeded.allowed_attributes)
+                .process(input),
+        ]
+    }
+
+    #[test]
+    fn filtered_html_keeps_exactly_the_declared_classes() {
+        let cases = [
+            (
+                r#"<pre><code class="hljs language-rust"><span class="hljs-keyword">fn</span></code></pre>"#,
+                r#"<pre><code class="hljs language-rust"><span class="hljs-keyword">fn</span></code></pre>"#,
+            ),
+            (
+                r#"<code class="language-rust evil">x</code>"#,
+                r#"<code class="language-rust">x</code>"#,
+            ),
+            (r#"<span class="evil">x</span>"#, "<span>x</span>"),
+            (r#"<code class="language-">x</code>"#, "<code>x</code>"),
+            (r#"<div class="overlay">x</div>"#, "<div>x</div>"),
+            (r#"<p class="lead">x</p>"#, "<p>x</p>"),
+            (
+                r#"<pre class="language-c evil">x</pre>"#,
+                r#"<pre class="language-c">x</pre>"#,
+            ),
+            (
+                r#"<span style="color:red" onclick="x()">x</span><script>y</script>"#,
+                "<span>x</span>",
+            ),
+            ("<div>a</div><span>b</span>", "<div>a</div><span>b</span>"),
+        ];
+        for (input, expected) in cases {
+            for got in filtered_html(input) {
+                assert_eq!(got, expected, "{input}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_declared_value_list_applies_to_a_non_class_attribute_as_a_whole() {
+        let tags = vec!["a".to_string()];
+        let attrs = text_format::parse_attributes(r#"a: href target="_blank""#).unwrap();
+        let filter = ConfiguredHtmlFilter::new(&tags, &attrs);
+        let blank = filter.process(r#"<a href="https://e.com" target="_blank">x</a>"#);
+        assert!(blank.contains(r#"target="_blank""#), "{blank}");
+        let top = filter.process(r#"<a href="https://e.com" target="_top">x</a>"#);
+        assert!(!top.contains("target"), "{top}");
+    }
+
+    #[test]
+    fn a_wildcard_needs_a_character_after_the_prefix() {
+        let tags = vec!["code".to_string()];
+        let attrs = text_format::parse_attributes(r#"code: class="language-*""#).unwrap();
+        let filter = ConfiguredHtmlFilter::new(&tags, &attrs);
+        assert_eq!(
+            filter.process(r#"<code class="language-r language- language">x</code>"#),
+            r#"<code class="language-r">x</code>"#
+        );
+    }
+
+    #[test]
+    fn a_bare_class_keeps_any_class_as_before() {
+        let tags = vec!["p".to_string(), "span".to_string(), "code".to_string()];
+        let attrs = text_format::parse_attributes("p: class\nspan: class\ncode: class").unwrap();
+        assert_eq!(
+            ConfiguredHtmlFilter::new(&tags, &attrs).process(
+                r#"<p class="lead x-1">a</p><span class="anything">b</span><code class="hljs evil">c</code>"#
+            ),
+            r#"<p class="lead x-1">a</p><span class="anything">b</span><code class="hljs evil">c</code>"#
+        );
+    }
+
+    #[test]
+    fn a_declaration_that_does_not_parse_is_dropped_not_panicked_on() {
+        let tags = vec!["code".to_string()];
+        let attrs = std::collections::BTreeMap::from([(
+            "code".to_string(),
+            vec![r#"class="""#.to_string(), r#"class="a"#.to_string()],
+        )]);
+        assert_eq!(
+            ConfiguredHtmlFilter::new(&tags, &attrs).process(r#"<code class="a">x</code>"#),
+            "<code>x</code>"
+        );
+    }
+}

@@ -568,6 +568,70 @@ mod tests {
     }
 
     #[test]
+    fn attribute_value_lists_round_trip_canonically() {
+        let attrs = parse_attributes(
+            "code: class=\"language-*  hljs hljs\", title\nspan: class=\"hljs-*\"",
+        )
+        .unwrap();
+        assert_eq!(attrs["code"], vec![r#"class="language-* hljs""#, "title"]);
+        assert_eq!(
+            format_attributes(&attrs),
+            "code: class=\"language-* hljs\" title\nspan: class=\"hljs-*\""
+        );
+        assert_eq!(parse_attributes(&format_attributes(&attrs)).unwrap(), attrs);
+        assert!(parse_attributes(r#"code: class="a b"#).is_err());
+    }
+
+    #[test]
+    fn validation_refuses_malformed_value_lists_with_what_to_type_instead() {
+        let cases = [
+            (r#"code: class class="a""#, "list class once on <code>"),
+            (r#"code: class="a" class="b""#, "list class once on <code>"),
+            (r#"code: class="""#, "write class alone"),
+            (r#"code: class="*""#, "write class alone"),
+            (r#"code: class="a*b""#, "only at the end"),
+            (r#"code: class="*a""#, "only at the end"),
+            (r#"code: class="a<b""#, "quote"),
+            (r#"code: style="color:red""#, "style attribute can never"),
+            (r#"code: onclick="x""#, "onclick attribute can never"),
+        ];
+        for (input, message) in cases {
+            let mut format = built_in()
+                .into_iter()
+                .find(|f| f.format == "filtered_html")
+                .unwrap();
+            format.allowed_attributes = parse_attributes(input).unwrap();
+            let problems: Vec<String> = validate(&format, None)
+                .into_iter()
+                .map(|(_, m)| m)
+                .collect();
+            assert!(
+                problems.iter().any(|m| m.contains(message)),
+                "{input}: {problems:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_seeded_filtered_html_declares_the_highlighting_classes() {
+        let seeded = built_in()
+            .into_iter()
+            .find(|f| f.format == "filtered_html")
+            .unwrap();
+        assert!(validate(&seeded, None).is_empty());
+        assert_eq!(
+            seeded.allowed_attributes["code"],
+            vec![r#"class="language-* hljs""#]
+        );
+        assert_eq!(
+            seeded.allowed_attributes["pre"],
+            vec![r#"class="language-*""#]
+        );
+        assert_eq!(seeded.allowed_attributes["span"], vec![r#"class="hljs-*""#]);
+        assert!(seeded.allowed_tags.iter().any(|t| t == "div"));
+        assert!(!seeded.allowed_attributes.contains_key("div"));
+    }
+    #[test]
     fn validation_refuses_dangerous_or_malformed_formats() {
         let mut format = built_in()
             .into_iter()
