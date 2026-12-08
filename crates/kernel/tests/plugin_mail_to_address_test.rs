@@ -325,6 +325,7 @@ fn an_address_that_is_not_one_plain_mailbox_is_refused() {
             ("control character", format!("{good}\u{7}")),
             ("two at signs", format!("a@b@{GUEST_DOMAIN}")),
             ("no dot in domain", "guest@localhost".to_string()),
+            ("non ascii domain", "guest@ｅxample.test".to_string()),
             ("too long", long),
         ];
         for (label, address) in cases {

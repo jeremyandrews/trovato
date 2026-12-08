@@ -198,10 +198,11 @@ the other two by B179).
 | -76 | `ERR_USER_NAME_INVALID` | `find-user-by-name`'s name was empty or longer than 255 characters | Pass a name within that range |
 | -77 | `ERR_USER_NAME_PREFIX_INVALID` | `find-users-by-name-prefix`'s prefix was empty or longer than 255 characters | Pass a prefix within that range |
 
-## Mail to Member Errors
+## Mail to Member and Address Errors
 
 Returned by `host::mail_send_to_user` (`trovato:kernel/mail` `send-to-user`,
-added by B73), besides the `ERR_MAIL_*` codes `mail_send_to_site_contacts`
+added by B73) and `host::mail_send_to_address` (`send-to-address`, added by
+B483), besides the `ERR_MAIL_*` codes `mail_send_to_site_contacts`
 returns for a malformed message (-52), no SMTP host (-50), a failed delivery
 (-54) and a spent bucket (-55).
 

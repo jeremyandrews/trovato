@@ -2,6 +2,9 @@
 //!
 //! # Why the plugin does not name the recipient
 //!
+//! (True of `send-to-site-contacts` and `send-to-user`. The one exception,
+//! `send-to-address`, is described after them and is opt in twice.)
+//!
 //! A host function that sends to an address the caller supplies is a spam relay
 //! wearing a CMS. Every plugin is code the site owner installed, but "installed
 //! it" is not "audited it", and the blast radius of a relay is the site's
@@ -61,8 +64,9 @@
 //! The order is the contract: capability, operator, the `mail_addresses` bucket
 //! per plugin (200 an hour), parse the request, validate the address (exactly
 //! one plain mailbox), the `mail_address` bucket per plugin and a SHA-256 of the
-//! trimmed, lowercased address (5 an hour), validate subject and body, then
-//! queue a transactional notification with a footer naming the site and why the
+//! trimmed, lowercased address (5 an hour), refuse a site with no SMTP host,
+//! validate subject and body, then queue a transactional notification with a
+//! footer naming the site and why the
 //! reader got it. No attachments and no unsubscribe link. The address is never
 //! written to a log line at info or above, an error string or a return value;
 //! logs carry the plugin and the first 12 hex characters of the hash.
@@ -514,7 +518,13 @@ struct AddressMailRequest {
 /// `@`, and accepted by [`crate::routes::helpers::is_valid_email`].
 fn clean_address(raw: &str) -> Option<&str> {
     let address = raw.trim();
-    if address.is_empty() || address.len() > MAX_ADDRESS_BYTES || has_control(address) {
+    // ASCII only: a non ASCII domain has several spellings of one mailbox, which
+    // would give each its own per recipient bucket.
+    if address.is_empty()
+        || address.len() > MAX_ADDRESS_BYTES
+        || !address.is_ascii()
+        || has_control(address)
+    {
         return None;
     }
     let forbidden = |c: char| {
@@ -555,6 +565,12 @@ async fn send_to_address(
     plugin: &str,
     request_json: &str,
 ) -> i32 {
+    // No limiter means no bound, and this call is only allowed when it is bounded:
+    // refuse rather than send unmetered.
+    if services.rate_limiter.is_none() {
+        warn!(plugin = %plugin, "address mail refused: no rate limiter to bound it");
+        return host_errors::ERR_NO_SERVICES;
+    }
     if let Some(limiter) = services.rate_limiter.as_ref()
         && let Err(retry_after) = limiter
             .check("mail_addresses", &format!("plugin:{plugin}"))
@@ -667,6 +683,7 @@ mod address_tests {
             "Guest <guest@example.com>",
             "a@example.com, b@example.com",
             "a@example.com;b@example.com",
+            "bob@ｅxample.com",
             "a@example.com\r\nBcc: x@example.com",
             "a@@example.com",
             "a@b@example.com",
