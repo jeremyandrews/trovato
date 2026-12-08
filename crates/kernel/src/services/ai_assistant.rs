@@ -12,7 +12,8 @@
 //! has to act on a tool call before the next call can be made:
 //!
 //! 1. Build the message list: a system message (core prompt, scope prompt, the
-//!    context block), then the transcript, bounded to the last few exchanges.
+//!    site's guidance from its AI profile, the context block), then the
+//!    transcript, bounded to the last few exchanges.
 //! 2. Ask the model, offering the scope's tools.
 //! 3. Run what it asked for. A **read** tool is dispatched immediately. A
 //!    **write** tool is not run at all: it is dispatched in `Describe` mode,
@@ -447,17 +448,31 @@ pub const HISTORY_DROPPED_NOTE: &str = "[Trovato] Earlier parts of this conversa
 to save space. The context block above is current.";
 
 /// Build the system message for a conversation.
+///
+/// Order: core prompt, scope prompt, the site's guidance when its AI profile
+/// has any ([`crate::services::ai_profile`]), then the context block. Static
+/// text comes first and the per conversation snapshot last, and the guidance
+/// sits below the rules it may not override.
 pub fn system_message(
     config: &AssistantConfig,
     scope_prompt: &str,
+    guidance: Option<&str>,
     conversation: &Conversation,
 ) -> String {
     let mut message = String::with_capacity(
-        config.core_prompt.len() + scope_prompt.len() + conversation.snapshot.len() + 128,
+        config.core_prompt.len()
+            + scope_prompt.len()
+            + guidance.map_or(0, str::len)
+            + conversation.snapshot.len()
+            + 128,
     );
     message.push_str(config.core_prompt.trim_end());
     message.push_str("\n\n");
     message.push_str(scope_prompt.trim());
+    if let Some(guidance) = guidance {
+        message.push_str("\n\n");
+        message.push_str(guidance);
+    }
     message.push_str("\n\n=== CONTEXT ===\n");
     message.push_str(conversation.snapshot.trim_end());
     message.push_str("\n=== END CONTEXT ===\n");
@@ -603,12 +618,14 @@ pub fn transcript_to_messages(entries: &[TranscriptEntry]) -> Vec<ChatMessage> {
 pub fn build_messages(
     config: &AssistantConfig,
     scope_prompt: &str,
+    guidance: Option<&str>,
     conversation: &Conversation,
     entries: &[TranscriptEntry],
 ) -> Vec<ChatMessage> {
     let mut messages = vec![ChatMessage::System(system_message(
         config,
         scope_prompt,
+        guidance,
         conversation,
     ))];
     let (bounded, dropped) = bound_history(entries, config.max_history_exchanges);
@@ -737,6 +754,9 @@ pub struct TurnRequest {
     pub resolved: ResolvedProvider,
     /// The caller, with real permissions, for tap dispatch.
     pub user: UserContext,
+    /// The site's guidance for this scope, rendered from its AI profile
+    /// ([`crate::services::ai_profile`]), or `None` when it has none.
+    pub guidance: Option<String>,
 }
 
 /// One SSE event, as the client sees it.
@@ -756,7 +776,7 @@ pub fn run_turn(
     request: TurnRequest,
 ) -> impl futures_core::Stream<Item = Value> + Send {
     async_stream::stream! {
-        let TurnRequest { conversation, scope, config, resolved, user } = request;
+        let TurnRequest { conversation, scope, config, resolved, user, guidance } = request;
         let db = state.db().clone();
         let plugin = scope.plugin.clone();
         let conversation_id = conversation.id;
@@ -791,6 +811,7 @@ pub fn run_turn(
             let messages = build_messages(
                 &config,
                 config.scope_prompt(&scope),
+                guidance.as_deref(),
                 &conversation,
                 &entries,
             );

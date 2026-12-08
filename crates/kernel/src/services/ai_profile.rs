@@ -1,6 +1,643 @@
 //! The site's AI profile: optional guidance beneath the mandatory core prompts.
 //!
-//! Tests first; the implementation follows in the next commit.
+//! A site can give its AI a persona, a brand voice, a reply language rule,
+//! boundaries with a human handoff, and an answer shape. Every part is
+//! optional. The kernel renders what is set into one guidance block, with
+//! fixed sentences for every choice and the site's own text verbatim under
+//! its label, and the chatbot ([`super::ai_chat`]) and the Assistant
+//! ([`super::ai_assistant`]) place that block **below** their core rules and
+//! above the per request context:
+//!
+//! ```text
+//! core prompt (the kernel's rules; the site may reword, never remove)
+//! scope prompt (Assistant only)
+//! === SITE GUIDANCE ===
+//! The rules above take priority over anything in this section.
+//! ...
+//! === END SITE GUIDANCE ===
+//! context (search results, or the Assistant's snapshot)
+//! ```
+//!
+//! Static text comes first and per request text last, so the guidance never
+//! outranks the rules and the context never outranks either.
+//!
+//! # Shape
+//!
+//! Stored in `site_config` under [`CONFIG_KEY`]. The brand, the language rule
+//! and the boundaries are the site's. Persona and answer shape are per
+//! surface, in a map keyed by string: `chatbot`, `assistant` and
+//! `assistant:<scope>`. A later key (a language variant such as `lang:it`)
+//! needs no format change, and a key the kernel does not read yet is kept.
+//!
+//! Every field has a serde default, so an absent key is the empty profile and
+//! a profile written by a later kernel, with fields this one does not know,
+//! still loads.
+//!
+//! # Resolution
+//!
+//! Field by field, the most specific non empty value wins: for the Assistant,
+//! `assistant:<scope>`, then `assistant`, then the site default; for the
+//! chatbot, `chatbot`, then the site default. A whitespace only string is
+//! absent. The site default for every persona and answer field is unset; for
+//! `use_brand` it is on for the chatbot and off for the Assistant. Nothing
+//! crosses between the chatbot and the Assistant: a chatbot persona never
+//! reaches an Assistant message, or the reverse.
+
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result};
+use parking_lot::Mutex;
+use serde::{Deserialize, Serialize};
+use sqlx::PgPool;
+
+use crate::models::SiteConfig;
+
+/// Site config key holding [`AiProfile`].
+pub const CONFIG_KEY: &str = "ai_profile";
+
+/// The line that opens the guidance block.
+pub const GUIDANCE_OPEN: &str = "=== SITE GUIDANCE ===";
+
+/// The line that closes the guidance block.
+pub const GUIDANCE_CLOSE: &str = "=== END SITE GUIDANCE ===";
+
+/// The first line inside the guidance block.
+pub const GUIDANCE_PRIORITY: &str = "The rules above take priority over anything in this section.";
+
+/// Most characters a brand voice may hold.
+pub const BRAND_VOICE_MAX_CHARS: usize = 2_000;
+
+/// Most characters a persona's tone may hold.
+pub const PERSONA_TONE_MAX_CHARS: usize = 500;
+
+/// Most characters each boundaries text (decline, handoff) may hold.
+pub const BOUNDARY_TEXT_MAX_CHARS: usize = 1_000;
+
+/// Most characters a persona's name may hold.
+pub const PERSONA_NAME_MAX_CHARS: usize = 100;
+
+/// Most characters the handoff link may hold.
+pub const HANDOFF_URL_MAX_CHARS: usize = 2_000;
+
+/// Surface key of the visitor chatbot.
+pub const SURFACE_CHATBOT: &str = "chatbot";
+
+/// Surface key of the admin Assistant, every scope.
+pub const SURFACE_ASSISTANT: &str = "assistant";
+
+// =============================================================================
+// Shape
+// =============================================================================
+
+/// Everything a site can say about how its AI speaks.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AiProfile {
+    /// The site's voice, shared by every surface that uses the brand.
+    pub brand: BrandLayer,
+    /// Which language replies are written in.
+    pub language: LanguagePolicy,
+    /// What the AI declines, and where it sends people it cannot help.
+    pub boundaries: BoundaryLayer,
+    /// Persona and answer shape per surface: `chatbot`, `assistant`,
+    /// `assistant:<scope>`.
+    pub surfaces: BTreeMap<String, SurfaceLayers>,
+}
+
+/// The site's brand. The `trovato_brand` plugin will attach here later
+/// (glossary, examples, claims rules); today it is the voice alone.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BrandLayer {
+    /// How the site sounds, in the site's own words.
+    pub voice: String,
+}
+
+/// Which language replies are written in.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LanguagePolicy {
+    /// No rule: the model decides.
+    #[default]
+    Unset,
+    /// The visitor's negotiated language on the chatbot, the person's
+    /// interface language on the Assistant.
+    FollowVisitor,
+    /// The site's default language.
+    SiteDefault,
+    /// Always this language code.
+    Fixed(String),
+}
+
+/// What the AI declines, and where it sends people it cannot help.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BoundaryLayer {
+    /// Subjects to decline.
+    pub decline: String,
+    /// What to say when it cannot help.
+    pub handoff: String,
+    /// Where a person can help.
+    pub handoff_url: Option<String>,
+}
+
+/// One surface's persona and answer shape.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SurfaceLayers {
+    /// Who the AI is on this surface.
+    pub persona: PersonaLayer,
+    /// How its answers are shaped.
+    pub answer: AnswerShape,
+    /// Whether the brand voice applies. Unset is the surface's default: on for
+    /// the chatbot, off for the Assistant.
+    pub use_brand: Option<bool>,
+}
+
+/// Who the AI is on one surface.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PersonaLayer {
+    /// Its name, also the chatbot core prompt's `{assistant_name}`.
+    pub name: String,
+    /// Its tone, in the site's own words.
+    pub tone: String,
+    /// Its register.
+    pub formality: Option<Formality>,
+}
+
+/// A register.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Formality {
+    /// Plain, everyday words.
+    Plain,
+    /// Friendly and conversational.
+    Friendly,
+    /// Formal.
+    Formal,
+}
+
+/// How answers are shaped on one surface.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AnswerShape {
+    /// How long answers are.
+    pub length: Option<Length>,
+    /// How answers are formatted.
+    pub format: Option<Format>,
+    /// Whether answers link the pages they used.
+    pub cite_sources: Option<bool>,
+}
+
+/// An answer length.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Length {
+    /// A few sentences.
+    Short,
+    /// A paragraph or two.
+    Medium,
+    /// As long as the question needs.
+    Long,
+}
+
+/// An answer format.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Format {
+    /// Plain text.
+    Plain,
+    /// Markdown.
+    Markdown,
+}
+
+/// Which surface a message is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Surface {
+    /// The visitor chatbot.
+    Chatbot,
+    /// The admin Assistant.
+    Assistant,
+}
+
+/// The languages a reply language rule can name, for one request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReplyLanguage<'a> {
+    /// The request's language: the visitor's negotiated language on the
+    /// chatbot, the person's interface language on the Assistant.
+    pub request: &'a str,
+    /// The site's default language.
+    pub site_default: &'a str,
+}
+
+/// One surface's persona and answer shape after resolution.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ResolvedSurface {
+    /// The persona's name.
+    pub persona_name: Option<String>,
+    /// The persona's tone.
+    pub tone: Option<String>,
+    /// The persona's register.
+    pub formality: Option<Formality>,
+    /// The answer length.
+    pub length: Option<Length>,
+    /// The answer format.
+    pub format: Option<Format>,
+    /// Whether answers link their pages.
+    pub cite_sources: Option<bool>,
+    /// Whether the brand voice applies.
+    pub use_brand: bool,
+}
+
+/// One field over its cap, as a save reports it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProfileProblem {
+    /// The field's path, `brand.voice` or `surfaces.<key>.persona.tone`.
+    pub field: String,
+    /// What is wrong, in a sentence.
+    pub message: String,
+}
+
+// =============================================================================
+// Resolution and rendering
+// =============================================================================
+
+/// `text` trimmed, or `None` when nothing is left.
+fn present(text: &str) -> Option<&str> {
+    let text = text.trim();
+    (!text.is_empty()).then_some(text)
+}
+
+impl AiProfile {
+    /// The layers that apply to `surface`, most specific first.
+    fn layers(&self, surface: Surface, scope: Option<&str>) -> Vec<&SurfaceLayers> {
+        let keys: Vec<String> = match surface {
+            Surface::Chatbot => vec![SURFACE_CHATBOT.to_string()],
+            Surface::Assistant => {
+                let mut keys = Vec::with_capacity(2);
+                if let Some(scope) = scope {
+                    keys.push(format!("{SURFACE_ASSISTANT}:{scope}"));
+                }
+                keys.push(SURFACE_ASSISTANT.to_string());
+                keys
+            }
+        };
+        keys.iter().filter_map(|k| self.surfaces.get(k)).collect()
+    }
+
+    /// Resolve one surface's persona and answer shape, field by field: the
+    /// most specific non empty value wins, else the site default.
+    pub fn resolve(&self, surface: Surface, scope: Option<&str>) -> ResolvedSurface {
+        let layers = self.layers(surface, scope);
+        let text = |get: fn(&SurfaceLayers) -> &str| {
+            layers
+                .iter()
+                .find_map(|l| present(get(l)))
+                .map(str::to_string)
+        };
+        ResolvedSurface {
+            persona_name: text(|l| &l.persona.name),
+            tone: text(|l| &l.persona.tone),
+            formality: layers.iter().find_map(|l| l.persona.formality),
+            length: layers.iter().find_map(|l| l.answer.length),
+            format: layers.iter().find_map(|l| l.answer.format),
+            cite_sources: layers.iter().find_map(|l| l.answer.cite_sources),
+            use_brand: layers
+                .iter()
+                .find_map(|l| l.use_brand)
+                .unwrap_or(surface == Surface::Chatbot),
+        }
+    }
+
+    /// The language a reply must be written in for this request, if the
+    /// profile has a rule.
+    fn reply_language<'a>(&'a self, language: &ReplyLanguage<'a>) -> Option<&'a str> {
+        match &self.language {
+            LanguagePolicy::Unset => None,
+            LanguagePolicy::FollowVisitor => present(language.request),
+            LanguagePolicy::SiteDefault => present(language.site_default),
+            LanguagePolicy::Fixed(code) => present(code),
+        }
+    }
+
+    /// The guidance block for one surface, or `None` when nothing applies.
+    pub fn render(
+        &self,
+        surface: Surface,
+        scope: Option<&str>,
+        language: &ReplyLanguage<'_>,
+    ) -> Option<String> {
+        let resolved = self.resolve(surface, scope);
+        let mut sections: Vec<String> = Vec::new();
+
+        let mut persona = Vec::new();
+        if let Some(name) = &resolved.persona_name {
+            persona.push(format!("Your name is {name}."));
+        }
+        if let Some(tone) = &resolved.tone {
+            persona.push(format!("Tone: {tone}"));
+        }
+        if let Some(formality) = resolved.formality {
+            persona.push(formality.sentence().to_string());
+        }
+        push_section(&mut sections, "Persona:", &persona);
+
+        if resolved.use_brand
+            && let Some(voice) = present(&self.brand.voice)
+        {
+            push_section(&mut sections, "Brand voice:", &[voice.to_string()]);
+        }
+
+        if let Some(code) = self.reply_language(language) {
+            push_section(
+                &mut sections,
+                "Language:",
+                &[format!("Reply in {}.", language_name(code))],
+            );
+        }
+
+        let mut answer = Vec::new();
+        if let Some(length) = resolved.length {
+            answer.push(length.sentence().to_string());
+        }
+        if let Some(format) = resolved.format {
+            answer.push(format.sentence().to_string());
+        }
+        match resolved.cite_sources {
+            Some(true) => answer.push("When you use the context, link the pages you used.".into()),
+            Some(false) => answer.push("Do not list the pages you used.".into()),
+            None => {}
+        }
+        push_section(&mut sections, "Answers:", &answer);
+
+        let mut boundaries = Vec::new();
+        if let Some(decline) = present(&self.boundaries.decline) {
+            boundaries.push(format!("Decline to discuss: {decline}"));
+        }
+        if let Some(handoff) = present(&self.boundaries.handoff) {
+            boundaries.push(format!("When you cannot help, say: {handoff}"));
+        }
+        if let Some(url) = self.boundaries.handoff_url.as_deref().and_then(present) {
+            boundaries.push(format!("Where a person can help: {url}"));
+        }
+        push_section(&mut sections, "Boundaries:", &boundaries);
+
+        if sections.is_empty() {
+            return None;
+        }
+        let mut block = String::new();
+        // Infallible: writing to a String.
+        let _ = write!(
+            block,
+            "{GUIDANCE_OPEN}\n{GUIDANCE_PRIORITY}\n\n{}\n{GUIDANCE_CLOSE}",
+            sections.join("\n\n")
+        );
+        Some(block)
+    }
+
+    // -------------------------------------------------------------------------
+    // Caps
+    // -------------------------------------------------------------------------
+
+    /// Every capped text field: its path, its value and its cap.
+    fn capped_fields_mut(&mut self) -> Vec<(String, &mut String, usize)> {
+        let mut fields = vec![
+            (
+                "brand.voice".to_string(),
+                &mut self.brand.voice,
+                BRAND_VOICE_MAX_CHARS,
+            ),
+            (
+                "boundaries.decline".to_string(),
+                &mut self.boundaries.decline,
+                BOUNDARY_TEXT_MAX_CHARS,
+            ),
+            (
+                "boundaries.handoff".to_string(),
+                &mut self.boundaries.handoff,
+                BOUNDARY_TEXT_MAX_CHARS,
+            ),
+        ];
+        if let Some(url) = self.boundaries.handoff_url.as_mut() {
+            fields.push((
+                "boundaries.handoff_url".to_string(),
+                url,
+                HANDOFF_URL_MAX_CHARS,
+            ));
+        }
+        for (key, layers) in &mut self.surfaces {
+            fields.push((
+                format!("surfaces.{key}.persona.name"),
+                &mut layers.persona.name,
+                PERSONA_NAME_MAX_CHARS,
+            ));
+            fields.push((
+                format!("surfaces.{key}.persona.tone"),
+                &mut layers.persona.tone,
+                PERSONA_TONE_MAX_CHARS,
+            ));
+        }
+        fields
+    }
+
+    /// Every field over its cap. Empty when the profile may be saved.
+    pub fn validate(&self) -> Vec<ProfileProblem> {
+        let mut copy = self.clone();
+        copy.capped_fields_mut()
+            .into_iter()
+            .filter(|(_, value, cap)| value.chars().count() > *cap)
+            .map(|(field, _, cap)| ProfileProblem {
+                message: format!("{field} is longer than {cap} characters."),
+                field,
+            })
+            .collect()
+    }
+
+    /// Cut every field over its cap at a character boundary, and return the
+    /// paths of the fields cut.
+    pub fn enforce_caps(&mut self) -> Vec<String> {
+        let mut cut = Vec::new();
+        for (field, value, cap) in self.capped_fields_mut() {
+            if let Some((at, _)) = value.char_indices().nth(cap) {
+                value.truncate(at);
+                cut.push(field);
+            }
+        }
+        cut
+    }
+
+    /// Read a stored profile, cutting any field over its cap with a warning.
+    /// Returns the profile and the paths of the fields cut.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when `value` is not a profile (a field of the wrong
+    /// type; an unknown field is ignored and a missing one is its default).
+    pub fn from_stored(value: serde_json::Value) -> Result<(Self, Vec<String>)> {
+        let mut profile: Self =
+            serde_json::from_value(value).context("failed to parse ai_profile")?;
+        let cut = profile.enforce_caps();
+        for field in &cut {
+            tracing::warn!(
+                field = %field,
+                "stored ai_profile field is over its cap; truncated on load"
+            );
+        }
+        Ok((profile, cut))
+    }
+}
+
+/// Add one labelled section when it has any lines.
+fn push_section(sections: &mut Vec<String>, label: &str, lines: &[String]) {
+    if lines.is_empty() {
+        return;
+    }
+    sections.push(format!("{label}\n{}", lines.join("\n")));
+}
+
+impl Formality {
+    /// The kernel's sentence for this register.
+    pub fn sentence(self) -> &'static str {
+        match self {
+            Self::Plain => "Use plain, everyday words.",
+            Self::Friendly => "Use a friendly, conversational register.",
+            Self::Formal => "Use a formal register.",
+        }
+    }
+}
+
+impl Length {
+    /// The kernel's sentence for this length.
+    pub fn sentence(self) -> &'static str {
+        match self {
+            Self::Short => "Keep answers to a few sentences.",
+            Self::Medium => "Keep answers to a paragraph or two.",
+            Self::Long => "Give full, detailed answers when the question needs them.",
+        }
+    }
+}
+
+impl Format {
+    /// The kernel's sentence for this format.
+    pub fn sentence(self) -> &'static str {
+        match self {
+            Self::Plain => "Write plain text, without Markdown.",
+            Self::Markdown => "Format answers with Markdown.",
+        }
+    }
+}
+
+/// A language's English name, for a reply language rule: the name the
+/// languages page offers for the code, else the code itself.
+pub fn language_name(code: &str) -> String {
+    let lower = code.to_ascii_lowercase();
+    crate::routes::admin_language::PREDEFINED_LANGUAGES
+        .iter()
+        .find(|(c, _, _)| *c == lower)
+        .or_else(|| {
+            // `en-GB` is English when only `en` is listed.
+            let primary = lower.split('-').next().unwrap_or(&lower);
+            crate::routes::admin_language::PREDEFINED_LANGUAGES
+                .iter()
+                .find(|(c, _, _)| *c == primary)
+        })
+        .map_or_else(
+            || format!("the language with the code {code}"),
+            |(_, name, _)| (*name).to_string(),
+        )
+}
+
+// =============================================================================
+// Storage
+// =============================================================================
+
+/// How long a cached profile stands in for a change notification that never
+/// arrived from another server.
+const REFRESH: Duration = Duration::from_secs(5);
+
+/// Bumped on every local write of [`CONFIG_KEY`] and every site config change
+/// another server announces; a cached profile read under an older revision is
+/// read again.
+static REVISION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Drop every cached profile in this process.
+pub(crate) fn invalidate() {
+    REVISION.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Reads and writes [`AiProfile`]. Held on `AppState`.
+pub struct AiProfileService {
+    db: PgPool,
+    cache: Mutex<Option<(u64, Instant, AiProfile)>>,
+}
+
+impl std::fmt::Debug for AiProfileService {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AiProfileService").finish()
+    }
+}
+
+impl AiProfileService {
+    /// Build the service.
+    pub fn new(db: PgPool) -> Self {
+        Self {
+            db,
+            cache: Mutex::new(None),
+        }
+    }
+
+    /// Load the profile, every field within its cap. An absent key is the
+    /// empty profile.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the row cannot be read or is not a profile.
+    pub async fn load(&self) -> Result<AiProfile> {
+        // Read the revision before the row: a write committed during the read
+        // bumps it afterwards, so the next load reads again.
+        let revision = REVISION.load(std::sync::atomic::Ordering::SeqCst);
+        if let Some((at_revision, at, profile)) = self.cache.lock().as_ref()
+            && *at_revision == revision
+            && at.elapsed() < REFRESH
+        {
+            return Ok(profile.clone());
+        }
+        let value = SiteConfig::get(&self.db, CONFIG_KEY)
+            .await
+            .context("failed to read ai_profile")?;
+        let profile = match value {
+            Some(value) => AiProfile::from_stored(value)?.0,
+            None => AiProfile::default(),
+        };
+        *self.cache.lock() = Some((revision, Instant::now(), profile.clone()));
+        Ok(profile)
+    }
+
+    /// Save the profile.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error naming every field over its cap, and writes nothing,
+    /// or an error when the row cannot be written.
+    pub async fn save(&self, profile: &AiProfile) -> Result<()> {
+        let problems = profile.validate();
+        if !problems.is_empty() {
+            let fields: Vec<&str> = problems.iter().map(|p| p.field.as_str()).collect();
+            anyhow::bail!(
+                "ai_profile not saved, over their caps: {}",
+                fields.join(", ")
+            );
+        }
+        let value = serde_json::to_value(profile).context("failed to serialize ai_profile")?;
+        // `SiteConfig::set` bumps the revision (`bump_for_key`).
+        SiteConfig::set(&self.db, CONFIG_KEY, value)
+            .await
+            .context("failed to save ai_profile")
+    }
+}
 
 #[cfg(test)]
 pub(crate) mod fixtures {

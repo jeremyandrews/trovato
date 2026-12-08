@@ -65,7 +65,7 @@ impl ChatValues {
     /// The values of the stored configuration.
     fn of(config: &ChatConfig) -> Self {
         Self {
-            system_prompt: config.system_prompt.clone(),
+            system_prompt: config.core_prompt.clone(),
             rag_enabled: config.rag_enabled,
             rag_max_results: config.rag_max_results.to_string(),
             rag_min_score: config.rag_min_score.to_string(),
@@ -104,8 +104,9 @@ fn chat_form(text: &AdminText, values: ChatValues) -> crate::form::Form {
             FormElement::textarea(6)
                 .title("System prompt")
                 .description(
-                    "Use {site_name} as a placeholder for the site name. This prompt is sent to \
-                     the AI provider as context before user messages.",
+                    "The rules every answer follows, sent before the site's AI profile \
+                     guidance and the search context. Use {site_name} for the site name and \
+                     {assistant_name} for the chatbot persona's name.",
                 )
                 .default_value(values.system_prompt)
                 .weight(0),
@@ -265,6 +266,7 @@ fn read_chat(posted: &PostedForm) -> Result<ChatConfig, Vec<ValidationError>> {
         return Err(errors);
     }
     Ok(ChatConfig {
+        core_prompt: system_prompt.clone(),
         system_prompt,
         rag_enabled: posted.contains("rag_enabled"),
         rag_max_results: rag_max_results.clamp(1, 20),

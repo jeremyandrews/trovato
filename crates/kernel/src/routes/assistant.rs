@@ -112,6 +112,38 @@ struct Resolved {
     config: AssistantConfig,
 }
 
+/// The site's guidance for one Assistant scope, from its AI profile, in the
+/// person's interface language when the profile follows the visitor. A
+/// profile that cannot be read is logged and leaves the turn without
+/// guidance: the core rules still hold.
+async fn site_guidance(state: &AppState, user: &UserContext, scope: &str) -> Option<String> {
+    use crate::services::ai_profile::{ReplyLanguage, Surface};
+    let profile = match state.ai_profile().load().await {
+        Ok(profile) => profile,
+        Err(e) => {
+            tracing::warn!(error = %e, "could not load the AI profile; no site guidance");
+            return None;
+        }
+    };
+    let site_default = state.default_language();
+    // The preferences are read only when the profile needs them.
+    let request = if profile.language == crate::services::ai_profile::LanguagePolicy::FollowVisitor
+    {
+        let prefs = super::admin_nav::Preferences::load(state.db(), user.id).await;
+        super::admin_nav::admin_language(state, &prefs)
+    } else {
+        site_default.clone()
+    };
+    profile.render(
+        Surface::Assistant,
+        Some(scope),
+        &ReplyLanguage {
+            request: &request,
+            site_default: &site_default,
+        },
+    )
+}
+
 /// Resolve the caller and the configuration, or say why not.
 ///
 /// An anonymous caller is refused as every other kernel route refuses nobody:
@@ -827,6 +859,8 @@ async fn run_message(
         ..conversation
     };
 
+    let guidance = site_guidance(&state, &user, &conversation.scope).await;
+
     // Polled by the server after the request's tenant scope has ended: the
     // turn's tool calls keep the request's blog (hosted tenancy part 2).
     let stream = crate::tenant_scope::scoped_stream(run_turn(
@@ -837,6 +871,7 @@ async fn run_message(
             config,
             resolved,
             user,
+            guidance,
         },
     ));
 
