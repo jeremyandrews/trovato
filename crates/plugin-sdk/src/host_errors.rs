@@ -64,6 +64,14 @@
 //!   - `-14`: no rows, or rows that disagree on their columns
 //!   - `≥ 0`: rows inserted, all of them in one statement
 //!
+//! - **`batch(ops_ptr, ops_len, out_ptr, out_max_len) → i32`** (B491)
+//!   - `-82`: more than 50 ops ([`ERR_DB_BATCH_TOO_LARGE`]), nothing written
+//!   - `-14`: no ops, or an op that is malformed, unknown, or has neither `set` nor `add`
+//!   - `-16`: an op names a table outside the allowlist; `-15`: a bad identifier
+//!   - `-87`: a guarded op matched no row ([`ERR_DB_GUARD_UNMATCHED`]), rolled back
+//!   - `-88`: a unique or exclusion constraint refused a write ([`ERR_DB_CONSTRAINT`]), rolled back
+//!   - `≥ 0`: bytes written (a JSON array, one entry per op), all ops committed together
+//!
 //! - **`execute-raw(sql_ptr, sql_len, params_ptr, params_len) → i64`**
 //!   - `-1`: memory missing, `-2`: SQL read failed, `-3`: params read failed
 //!   - `≥ 0`: rows affected
@@ -374,6 +382,19 @@ pub const ERR_RAW_SQL_NOT_DECLARED: i32 = -17;
 ///
 /// Added by B80 in 0.105.0.
 pub const ERR_DB_BATCH_TOO_LARGE: i32 = -82;
+
+/// A guarded `update` or `delete` of `batch` matched no row. The whole batch is
+/// rolled back: nothing it held was written.
+///
+/// Added by B491 in 0.107.0.
+pub const ERR_DB_GUARD_UNMATCHED: i32 = -87;
+
+/// A unique or exclusion constraint refused a write of `batch`, which is rolled
+/// back whole. It tells "this fact was already recorded" from a broken database
+/// ([`ERR_SQL_FAILED`]).
+///
+/// Added by B491 in 0.107.0.
+pub const ERR_DB_CONSTRAINT: i32 = -88;
 
 // =============================================================================
 // AI API errors (`trovato:kernel/ai-api`)

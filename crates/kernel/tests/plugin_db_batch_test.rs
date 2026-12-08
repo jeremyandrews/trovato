@@ -13,6 +13,7 @@ use std::sync::Arc;
 
 use common::{TestApp, run_test};
 use serde_json::{Value, json};
+use sqlx::AssertSqlSafe;
 use trovato_kernel::cache::generation::{self, CacheKind};
 use trovato_kernel::host;
 use trovato_kernel::plugin::limits::ResourceLimits;
@@ -109,14 +110,17 @@ impl Run {
               provider_synced_at bigint NOT NULL DEFAULT 0)",
             "CREATE TABLE IF NOT EXISTS b491_grant (id text PRIMARY KEY, run text NOT NULL)",
         ] {
-            sqlx::query(ddl).execute(&mut *tx).await.expect("create table");
+            sqlx::query(ddl)
+                .execute(&mut *tx)
+                .await
+                .expect("create table");
         }
         tx.commit().await.expect("commit table create");
         let id = Uuid::now_v7().simple().to_string();
         let (pool, run) = (app.db.clone(), id.clone());
         common::defer_cleanup(move || async move {
             for table in ["b491_ledger", "b491_balance", "b491_grant"] {
-                sqlx::query(&format!("DELETE FROM {table} WHERE run = $1"))
+                sqlx::query(AssertSqlSafe(format!("DELETE FROM {table} WHERE run = $1")))
                     .bind(&run)
                     .execute(&pool)
                     .await
@@ -166,11 +170,13 @@ impl Run {
     }
 
     async fn count(&self, app: &TestApp, table: &str) -> i64 {
-        sqlx::query_scalar(&format!("SELECT count(*) FROM {table} WHERE run = $1"))
-            .bind(&self.id)
-            .fetch_one(&app.db)
-            .await
-            .expect("count rows")
+        sqlx::query_scalar(AssertSqlSafe(format!(
+            "SELECT count(*) FROM {table} WHERE run = $1"
+        )))
+        .bind(&self.id)
+        .fetch_one(&app.db)
+        .await
+        .expect("count rows")
     }
 
     async fn refundable(&self, app: &TestApp) -> i64 {
@@ -185,7 +191,7 @@ impl Run {
 #[test]
 fn inserts_on_two_tables_commit_together() {
     run_test(async {
-        let app = TestApp::new().await;
+        let app = common::shared_app().await;
         let run = Run::new(&app).await;
         let ops = json!([
             run.ledger("a"),
@@ -205,7 +211,7 @@ fn inserts_on_two_tables_commit_together() {
 #[test]
 fn a_unique_violation_leaves_earlier_ops_unwritten() {
     run_test(async {
-        let app = TestApp::new().await;
+        let app = common::shared_app().await;
         let run = Run::new(&app).await;
         let ops = json!([run.ledger("a"), run.ledger("b"), run.ledger("a")]);
         assert_eq!(batch(&app, &ops).await.code, ERR_DB_CONSTRAINT);
@@ -216,7 +222,7 @@ fn a_unique_violation_leaves_earlier_ops_unwritten() {
 #[test]
 fn a_guarded_add_aborts_the_batch_when_the_balance_is_short() {
     run_test(async {
-        let app = TestApp::new().await;
+        let app = common::shared_app().await;
         for (balance, aborts, left, ledger_rows) in [(300, true, 300, 0), (800, false, 300, 1)] {
             let run = Run::new(&app).await;
             run.seed_balance(&app, balance, 0).await;
@@ -230,7 +236,11 @@ fn a_guarded_add_aborts_the_batch_when_the_balance_is_short() {
                 );
             }
             assert_eq!(run.refundable(&app).await, left, "balance {balance}");
-            assert_eq!(run.count(&app, "b491_ledger").await, ledger_rows, "balance {balance}");
+            assert_eq!(
+                run.count(&app, "b491_ledger").await,
+                ledger_rows,
+                "balance {balance}"
+            );
         }
     });
 }
@@ -238,7 +248,7 @@ fn a_guarded_add_aborts_the_batch_when_the_balance_is_short() {
 #[test]
 fn two_reservations_started_together_let_exactly_one_through() {
     run_test(async {
-        let app = TestApp::new().await;
+        let app = common::shared_app().await;
         let run = Run::new(&app).await;
         for round in 0..50 {
             run.seed_balance(&app, 1000, 0).await;
@@ -247,13 +257,20 @@ fn two_reservations_started_together_let_exactly_one_through() {
                 .execute(&app.db)
                 .await
                 .expect("clear ledger");
-            let (a, b) = tokio::join!(
-                batch(&app, &run.reserve(&format!("a{round}"), 600)),
-                batch(&app, &run.reserve(&format!("b{round}"), 600)),
+            let (first, second) = (
+                run.reserve(&format!("a{round}"), 600),
+                run.reserve(&format!("b{round}"), 600),
             );
+            let (a, b) = tokio::join!(batch(&app, &first), batch(&app, &second));
             let mut codes = [a.code > 0, b.code > 0];
             codes.sort();
-            assert_eq!(codes, [false, true], "round {round}: {} and {}", a.code, b.code);
+            assert_eq!(
+                codes,
+                [false, true],
+                "round {round}: {} and {}",
+                a.code,
+                b.code
+            );
             assert_eq!(run.refundable(&app).await, 400, "round {round}");
             assert_eq!(run.count(&app, "b491_ledger").await, 1, "round {round}");
         }
@@ -263,7 +280,7 @@ fn two_reservations_started_together_let_exactly_one_through() {
 #[test]
 fn a_stale_snapshot_drops_the_grant_written_with_it() {
     run_test(async {
-        let app = TestApp::new().await;
+        let app = common::shared_app().await;
         let run = Run::new(&app).await;
         run.seed_balance(&app, 100, 10).await;
         let ops = json!([
@@ -281,23 +298,55 @@ fn a_stale_snapshot_drops_the_grant_written_with_it() {
 #[test]
 fn a_refused_batch_writes_nothing() {
     run_test(async {
-        let app = TestApp::new().await;
+        let app = common::shared_app().await;
         let run = Run::new(&app).await;
         let fifty_one: Vec<Value> = (0..51).map(|i| run.ledger(&format!("n{i}"))).collect();
         let cases: [(&str, Value, i32); 6] = [
-            ("table outside the allowlist", json!({"op": "insert", "table": "b491_other", "data": {"a": 1}}), ERR_TABLE_NOT_DECLARED),
-            ("protected table", json!({"op": "delete", "table": "users", "where": {"name": "x"}}), ERR_TABLE_NOT_DECLARED),
-            ("update with neither set nor add", json!({"op": "update", "table": "b491_balance", "where": {"id": "x"}}), ERR_PARAM_DESERIALIZE),
-            ("unknown op", json!({"op": "truncate", "table": "b491_ledger"}), ERR_PARAM_DESERIALIZE),
-            ("add that is not an integer", json!({"op": "update", "table": "b491_balance", "add": {"refundable": 1.5}, "where": {"id": "x"}}), ERR_PARAM_DESERIALIZE),
-            ("empty where", json!({"op": "delete", "table": "b491_ledger", "where": {}}), ERR_PARAM_DESERIALIZE),
+            (
+                "table outside the allowlist",
+                json!({"op": "insert", "table": "b491_other", "data": {"a": 1}}),
+                ERR_TABLE_NOT_DECLARED,
+            ),
+            (
+                "protected table",
+                json!({"op": "delete", "table": "users", "where": {"name": "x"}}),
+                ERR_TABLE_NOT_DECLARED,
+            ),
+            (
+                "update with neither set nor add",
+                json!({"op": "update", "table": "b491_balance", "where": {"id": "x"}}),
+                ERR_PARAM_DESERIALIZE,
+            ),
+            (
+                "unknown op",
+                json!({"op": "truncate", "table": "b491_ledger"}),
+                ERR_PARAM_DESERIALIZE,
+            ),
+            (
+                "add that is not an integer",
+                json!({"op": "update", "table": "b491_balance", "add": {"refundable": 1.5}, "where": {"id": "x"}}),
+                ERR_PARAM_DESERIALIZE,
+            ),
+            (
+                "empty where",
+                json!({"op": "delete", "table": "b491_ledger", "where": {}}),
+                ERR_PARAM_DESERIALIZE,
+            ),
         ];
         for (name, bad, code) in cases {
             let ops = json!([run.ledger("first"), bad]);
             assert_eq!(batch(&app, &ops).await.code, code, "{name}");
         }
-        assert_eq!(batch(&app, &json!(fifty_one)).await.code, ERR_DB_BATCH_TOO_LARGE, "51 ops");
-        assert_eq!(batch(&app, &json!([])).await.code, ERR_PARAM_DESERIALIZE, "no ops");
+        assert_eq!(
+            batch(&app, &json!(fifty_one)).await.code,
+            ERR_DB_BATCH_TOO_LARGE,
+            "51 ops"
+        );
+        assert_eq!(
+            batch(&app, &json!([])).await.code,
+            ERR_PARAM_DESERIALIZE,
+            "no ops"
+        );
         assert_eq!(run.count(&app, "b491_ledger").await, 0);
     });
 }
@@ -305,7 +354,7 @@ fn a_refused_batch_writes_nothing() {
 #[test]
 fn cache_generations_bump_once_after_a_commit_and_not_after_a_rollback() {
     run_test(async {
-        let app = TestApp::new().await;
+        let app = common::shared_app().await;
         let run = Run::new(&app).await;
         let group = |name: &str| {
             json!({"op": "insert", "table": "group_type",
@@ -322,7 +371,11 @@ fn cache_generations_bump_once_after_a_commit_and_not_after_a_rollback() {
         let before = generation().await;
         let rolled_back = json!([group("a"), run.ledger("x"), run.ledger("x")]);
         assert_eq!(batch(&app, &rolled_back).await.code, ERR_DB_CONSTRAINT);
-        assert_eq!(generation().await, before, "a rolled back batch bumps nothing");
+        assert_eq!(
+            generation().await,
+            before,
+            "a rolled back batch bumps nothing"
+        );
 
         let committed = json!([group("a"), group("b")]);
         assert!(batch(&app, &committed).await.code > 0);

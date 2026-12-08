@@ -441,10 +441,6 @@ async fn caller_in_a_nested_invoke_is_the_direct_caller() {
 #[tokio::test]
 async fn caller_is_none_in_a_tap_the_kernel_dispatched() {
     let runtime = shared_runtime();
-    let outcome = drive(
-        &runtime,
-        json!({ "target": "", "function": "@caller" }),
-    )
-    .await;
+    let outcome = drive(&runtime, json!({ "target": "", "function": "@caller" })).await;
     assert_eq!(outcome, json!({ "caller": null }));
 }

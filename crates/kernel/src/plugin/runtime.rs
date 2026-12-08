@@ -61,6 +61,9 @@ pub struct PluginState {
     /// (deny) for the constructors used by linker/instantiation probes; the
     /// production dispatch path sets it via [`PluginState::with_ai_background`].
     pub ai_background: bool,
+    /// The plugin whose `invoke` started this call, read by `plugin-api.caller`.
+    /// Set by the kernel when it dispatches an invoke and nowhere else.
+    pub invoked_by: Option<String>,
     /// Whether this plugin declared the `item_background` manifest capability.
     /// Read once at load and carried per call, so the `item-api` host functions
     /// can tell a background call that may act with kernel authority from one
@@ -135,6 +138,8 @@ impl PluginState {
         db_policy: Arc<DbPolicy>,
         limits: ResourceLimits,
     ) -> Self {
+        let mut request = request;
+        let invoked_by = request.invoked_by.take();
         let limiter = PluginResourceLimiter::new(limits, plugin_name.clone());
         // Allocate the id first and publish it to whoever asked for it, so a
         // caller holding the other end of the sink can name this call's host
@@ -149,6 +154,7 @@ impl PluginState {
             db_policy,
             limiter,
             ai_background: false,
+            invoked_by,
             item_background: false,
             user_directory: false,
             mail_users: false,
