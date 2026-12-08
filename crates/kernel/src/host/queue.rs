@@ -302,10 +302,11 @@ pub fn register_queue_functions(linker: &mut Linker<PluginState>) -> Result<()> 
 
                     let sender = caller.data().plugin_name.clone();
                     let state = caller.data().request.clone();
+                    let db = state.db().clone();
                     let runtime = state.services().and_then(|s| s.plugin_runtime().cloned());
                     let shared = match runtime {
                         Some(rt) => {
-                            owner_shares_queue(rt.as_ref(), &state, &owner, &queue_name, &sender)
+                            owner_shares_queue(rt.as_ref(), state, &owner, &queue_name, &sender)
                                 .await
                         }
                         None => false,
@@ -314,16 +315,15 @@ pub fn register_queue_functions(linker: &mut Linker<PluginState>) -> Result<()> 
                         return host_errors::ERR_QUEUE_PUSH_REFUSED;
                     }
 
-                    match insert_job(
-                        state.db(),
-                        &owner,
-                        &queue_name,
-                        &payload,
-                        0,
-                        0,
-                        Some(&sender),
-                    )
-                    .await
+                    // The kernel wraps the payload as it stores it, so a drainer of
+                    // any version delivers the sender the kernel recorded; the guest
+                    // cannot forge it.
+                    let envelope = serde_json::json!({
+                        "sender": sender,
+                        "queue": queue_name,
+                        "payload": payload,
+                    });
+                    match insert_job(&db, &owner, &queue_name, &envelope, 0, 0, Some(&sender)).await
                     {
                         Ok(()) => 0i32,
                         Err(e) => {
@@ -353,7 +353,7 @@ pub fn register_queue_functions(linker: &mut Linker<PluginState>) -> Result<()> 
 /// past the same bound `invoke` has.
 async fn owner_shares_queue(
     runtime: &PluginRuntime,
-    state: &RequestState,
+    state: RequestState,
     owner: &str,
     queue: &str,
     sender: &str,
@@ -361,12 +361,25 @@ async fn owner_shares_queue(
     let Some(plugin) = runtime.get_plugin(owner) else {
         return false;
     };
+    // Only a tap the manifest registers may run, as in every other dispatch.
+    if !plugin
+        .info
+        .taps
+        .implements
+        .iter()
+        .any(|t| t == "tap_queue_info")
+    {
+        return false;
+    }
     let depth = state.invocation_depth + 1;
     if depth >= MAX_INVOCATION_DEPTH {
         return false;
     }
-    let mut child = state.clone();
+    let mut child = state;
     child.invocation_depth = depth;
+    // The declaration call is its own invocation; it must not overwrite the
+    // caller's id that timeout diagnostics read.
+    child.invocation_sink = None;
     match instantiate_and_call_export(
         runtime,
         plugin.as_ref(),

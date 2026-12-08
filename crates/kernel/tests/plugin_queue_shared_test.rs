@@ -6,6 +6,8 @@
 //!
 //! Build the fixtures first: `./scripts/ci-build-plugins.sh`.
 
+mod common;
+
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -18,6 +20,8 @@ use trovato_sdk::host_errors::ERR_QUEUE_PUSH_REFUSED;
 
 const OWNER: &str = "test_queue_owner";
 const SENDER: &str = "test_queue_sender";
+/// Every name a job of this test could be stored under, including the wrong ones.
+const PLUGINS: [&str; 3] = [OWNER, SENDER, "no_such_plugin"];
 
 fn plugins_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -42,8 +46,9 @@ fn dispatcher() -> Arc<TapDispatcher> {
 
 async fn pool() -> PgPool {
     trovato_test_utils::env::load_dotenv();
-    let url = std::env::var("DATABASE_URL")
-        .unwrap_or_else(|_| "postgres://trovato:trovato@localhost:5432/trovato".to_string());
+    // No fallback: this test migrates, deletes and drains the database it is
+    // given, so it never guesses at the application database.
+    let url = std::env::var("DATABASE_URL").expect("DATABASE_URL names the test database");
     let pool = PgPool::connect(&url).await.expect("connect test DB");
     trovato_kernel::db::run_migrations(&pool)
         .await
@@ -52,8 +57,8 @@ async fn pool() -> PgPool {
 }
 
 async fn clean(pool: &PgPool) {
-    sqlx::query("DELETE FROM plugin_queue WHERE plugin_name = $1")
-        .bind(OWNER)
+    sqlx::query("DELETE FROM plugin_queue WHERE plugin_name = ANY($1)")
+        .bind(PLUGINS)
         .execute(pool)
         .await
         .unwrap();
@@ -78,16 +83,18 @@ fn push_to(owner: &str, queue: &str, payload: serde_json::Value) -> String {
     serde_json::json!({ "owner": owner, "queue": queue, "payload": payload }).to_string()
 }
 
-/// Rows the owner has, as (queue, sender).
+/// Rows any of the test's plugin names has, as (queue, sender).
 async fn rows(pool: &PgPool) -> Vec<(String, Option<String>)> {
-    sqlx::query("SELECT queue_name, sender FROM plugin_queue WHERE plugin_name = $1 ORDER BY id")
-        .bind(OWNER)
-        .fetch_all(pool)
-        .await
-        .unwrap()
-        .iter()
-        .map(|r| (r.get("queue_name"), r.get("sender")))
-        .collect()
+    sqlx::query(
+        "SELECT queue_name, sender FROM plugin_queue WHERE plugin_name = ANY($1) ORDER BY id",
+    )
+    .bind(PLUGINS)
+    .fetch_all(pool)
+    .await
+    .unwrap()
+    .iter()
+    .map(|r| (r.get("queue_name"), r.get("sender")))
+    .collect()
 }
 
 /// Drain the owner's queues, then return the worker's `last_error`, which the
@@ -113,10 +120,17 @@ async fn drain_and_read_input(
 }
 
 /// One test body: the queue is the owner's alone, so the cases share it in turn.
-#[tokio::test]
-async fn shared_queue_push_to() {
+#[test]
+fn shared_queue_push_to() {
+    common::run_test(shared_queue_push_to_body());
+}
+
+async fn shared_queue_push_to_body() {
     let pool = pool().await;
     clean(&pool).await;
+    // Runs on a failing assert too, so no claimable job outlives the test.
+    let cleanup_pool = pool.clone();
+    common::defer_cleanup(move || async move { clean(&cleanup_pool).await });
     let disp = dispatcher();
 
     // A listed sender reaches the owner's worker with the sender envelope. The
