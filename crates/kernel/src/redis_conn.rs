@@ -16,11 +16,14 @@
 //! Sessions do not use this client: they go through the `fred` pool in
 //! [`crate::session`], which is given the same two values.
 
+use std::collections::HashMap;
 use std::future::Future;
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
-use redis::aio::MultiplexedConnection;
-use redis::{AsyncConnectionConfig, Client, RedisResult};
+use redis::aio::{ConnectionManager, ConnectionManagerConfig};
+use redis::{Client, RedisResult};
+use tokio::sync::OnceCell;
 
 /// How long opening a connection may take, setup commands included.
 ///
@@ -39,33 +42,60 @@ pub const REDIS_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// has stopped answering fails every caller in the same way at the same time.
 pub const REDIS_RESPONSE_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Opens bounded async connections. Implemented for [`redis::Client`].
+/// Hands out the shared, bounded Redis connection. Implemented for
+/// [`redis::Client`].
+///
+/// One multiplexed connection serves every caller of a server, so a page view
+/// opens no connection of its own. Commands that block or hold connection
+/// state (`BLPOP`, `SUBSCRIBE`, `WATCH`, `SELECT`, `CLIENT`) must not be sent
+/// over it; none of the kernel's callers sends one.
 pub trait BoundedRedis {
-    /// A multiplexed connection with [`REDIS_CONNECT_TIMEOUT`] on the connect
-    /// and [`REDIS_RESPONSE_TIMEOUT`] on every command sent over it.
-    fn bounded_connection(&self)
-    -> impl Future<Output = RedisResult<MultiplexedConnection>> + Send;
+    /// A clone of the shared connection, with [`REDIS_CONNECT_TIMEOUT`] on every
+    /// connect and [`REDIS_RESPONSE_TIMEOUT`] on every command sent over it.
+    ///
+    /// The first call connects; a connection that breaks is replaced by the
+    /// next command that finds it broken, so a Redis that goes away and returns
+    /// is picked up without a restart. When the first connect fails nothing is
+    /// cached and the next call tries again, so a Redis that is down at startup
+    /// fails as it did when every call opened its own connection.
+    fn bounded_connection(&self) -> impl Future<Output = RedisResult<ConnectionManager>> + Send;
 }
 
+/// One shared connection per (server, runtime). The runtime is part of the key
+/// because the connection's driver task lives on the runtime that built it. A
+/// running server has one runtime; each test runtime gets its own connection.
+type Key = (String, Option<tokio::runtime::Id>);
+
+static SHARED: LazyLock<Mutex<HashMap<Key, Arc<OnceCell<ConnectionManager>>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
 impl BoundedRedis for Client {
-    fn bounded_connection(
-        &self,
-    ) -> impl Future<Output = RedisResult<MultiplexedConnection>> + Send {
-        connect(self)
+    fn bounded_connection(&self) -> impl Future<Output = RedisResult<ConnectionManager>> + Send {
+        let key = (
+            format!("{:?}", self.get_connection_info()),
+            tokio::runtime::Handle::try_current().ok().map(|h| h.id()),
+        );
+        let cell = SHARED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry(key)
+            .or_default()
+            .clone();
+        let client = self.clone();
+        // Boxed so the callers' async bodies stay shallow to lay out.
+        Box::pin(async move { cell.get_or_try_init(|| connect(client)).await.cloned() })
     }
 }
 
-/// The connection config every kernel connection is built with.
-pub fn connection_config(response_timeout: Duration) -> AsyncConnectionConfig {
-    AsyncConnectionConfig::new()
+async fn connect(client: Client) -> RedisResult<ConnectionManager> {
+    // No retries inside the manager: a failed connect surfaces as an error
+    // within `REDIS_CONNECT_TIMEOUT`, and the next command tries again, so a
+    // caller waits no longer than it did before.
+    let config = ConnectionManagerConfig::new()
         .set_connection_timeout(REDIS_CONNECT_TIMEOUT)
-        .set_response_timeout(response_timeout)
-}
-
-async fn connect(client: &Client) -> RedisResult<MultiplexedConnection> {
-    client
-        .get_multiplexed_async_connection_with_config(&connection_config(REDIS_RESPONSE_TIMEOUT))
-        .await
+        .set_response_timeout(REDIS_RESPONSE_TIMEOUT)
+        .set_number_of_retries(0);
+    ConnectionManager::new_with_config(client, config).await
 }
 
 #[cfg(test)]
@@ -84,7 +114,7 @@ mod tests {
         "get_async_std_connection",
         "get_tokio_connection",
         "connection_manager",
-        "ConnectionManager",
+        "ConnectionManager::new",
         "get_async_pubsub",
         "get_async_monitor",
         "get_connection(",
