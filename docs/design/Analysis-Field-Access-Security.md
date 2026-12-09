@@ -200,6 +200,10 @@ The following can be added later if needed:
 
 ---
 
+## The kernel rule beside plugin votes (B531)
+
+The kernel also holds a configured rule, set per field on the content type's Field access tab. A field operation is open or limited, stored as `settings.access` on the field, and a limited one is denied unless the viewer holds the permission `view field <type> <field>` or `edit field <type> <field>`. The check is in `field_access_decisions_for`, in memory and before the cache and the plugin dispatch, so no page gains a lookup. Plugin votes still apply to every field and deny wins; administrators and the background principal bypass both. The rule is the kernel's and not a plugin's because field access is enforced on every read and write path through that one function, and a screen backed by a plugin variable would put a security rule behind a plugin that is off by default.
+
 ## Appendix: Why Handle-Based Doesn't Solve the Problem
 
 Even with handle-based access, a determined malicious plugin could:

@@ -46,10 +46,7 @@ const OPERATIONS: [&str; 2] = ["view", "edit"];
 
 /// The routes of the tab.
 pub fn router() -> Router<AppState> {
-    Router::new().route(
-        "/admin/structure/types/{type}/access",
-        get(show).post(save),
-    )
+    Router::new().route("/admin/structure/types/{type}/access", get(show).post(save))
 }
 
 /// One role as a column.
@@ -305,7 +302,10 @@ async fn render(
     context.insert("errors", errors);
     context.insert("form", &form_html);
     context.insert("form_id", FORM_ID);
-    context.insert("path", &format!("/admin/structure/types/{type_name}/access"));
+    context.insert(
+        "path",
+        &format!("/admin/structure/types/{type_name}/access"),
+    );
     let mut response =
         render_admin_template(state, &viewer, "admin/field-access.html", context).await;
     if response.status() == StatusCode::OK {
@@ -362,13 +362,12 @@ async fn save(
         Ok(user) => user,
         Err(refusal) => return refusal,
     };
-    let form_state = match admin_form::check(&state, &session, &user, &posted, FORM_ID, Vec::new())
-        .await
-    {
-        Ok(form_state) => form_state,
-        Err(Ok(errors)) => return admin_form::refused(&errors),
-        Err(Err(response)) => return response,
-    };
+    let form_state =
+        match admin_form::check(&state, &session, &user, &posted, FORM_ID, Vec::new()).await {
+            Ok(form_state) => form_state,
+            Err(Ok(errors)) => return admin_form::refused(&errors),
+            Err(Err(response)) => return response,
+        };
     let Some(content_type) = state.content_types().get(&type_name) else {
         return render_not_found();
     };
@@ -403,7 +402,11 @@ async fn save(
     let limits: Vec<(String, FieldLimits)> = fields
         .iter()
         .map(|f| {
-            let limited = |op| choices.get(&(f.field_name.clone(), op)).is_some_and(|c| !c.anyone);
+            let limited = |op| {
+                choices
+                    .get(&(f.field_name.clone(), op))
+                    .is_some_and(|c| !c.anyone)
+            };
             (
                 f.field_name.clone(),
                 FieldLimits {
@@ -469,6 +472,11 @@ async fn save(
     }
     admin_form::submitted(&state, &user, &form_state, &posted).await;
     tracing::info!(log_type = "config", user_id = %user.id, content_type = %type_name, "field access changed");
-    flash::set(&session, flash::Level::Status, "The field access was saved.").await;
+    flash::set(
+        &session,
+        flash::Level::Status,
+        "The field access was saved.",
+    )
+    .await;
     Redirect::to(&format!("/admin/structure/types/{type_name}/access")).into_response()
 }
