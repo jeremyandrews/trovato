@@ -388,7 +388,7 @@ fn a_page_builder_page_using_every_standard_component_carries_no_blocked_style()
         let rendered = app
             .state
             .theme()
-            .render_page_builder_content(&page, &ResolvedReferences::default())
+            .render_page_builder_content(&page, &ResolvedReferences::default(), false)
             .expect("render");
         let expected = std::fs::read_to_string(
             common::project_root()
