@@ -10,6 +10,8 @@
 --
 -- `ON CONFLICT DO NOTHING`: a site that already made a format named
 -- `markdown` keeps it as it is.
+--
+-- trovato:contract 0.106.0: the filter check is replaced by a wider one; every value the previous release writes (escape, html, none) still passes it, and no ON CONFLICT names the constraint
 
 ALTER TABLE text_format DROP CONSTRAINT IF EXISTS text_format_filter_check;
 ALTER TABLE text_format
