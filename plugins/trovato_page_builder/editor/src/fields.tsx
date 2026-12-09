@@ -24,12 +24,15 @@ import type { Field, Fields } from "@measured/puck";
 import React, { useEffect, useState } from "react";
 
 import { tr } from "./i18n";
+import type { Preview, PreviewBatcher } from "./preview";
 import type { FieldDefinition, ImageValue } from "./registry";
 
 /** What a custom field needs from the page it is mounted on. */
 export type EditorContext = {
-  /** `POST` target that renders one component as the page would. */
+  /** `POST` target that renders components as the page would. */
   previewUrl: string;
+  /** The canvas's batched, cached previews; one is made if not given. */
+  batcher?: PreviewBatcher;
 };
 
 /** Built when a field is, so the words are in the viewer's language. */
@@ -203,6 +206,9 @@ function RichTextField(props: {
     <FieldLabel label={label} el="div">
       <textarea
         style={{ ...inputStyle, minHeight: 120 }}
+        // FieldLabel draws its label as a div here (the field holds a
+        // button too), so the textarea is named by the same words.
+        aria-label={label}
         value={value}
         readOnly={readOnly}
         onChange={(e) => onChange(e.currentTarget.value)}
@@ -417,12 +423,6 @@ function ReferenceField(props: {
 // Server preview
 // ---------------------------------------------------------------------------
 
-/** The kernel's rendering of one component, and its validation errors. */
-export type Preview = {
-  html: string;
-  stylesheets: string[];
-  errors: Array<{ field: string; message: string }>;
-};
 
 /** Ask the kernel to render one component exactly as a page would. */
 export async function renderPreview(

@@ -1677,7 +1677,15 @@ uses). Nothing had changed since part (b).
   for stock), and `blog_stylesheet()` reading the shared theme map for the
   render's blog (empty with no blog in scope and on `/admin`). No inline
   style or script was added. A theme that replaces `base.html` links what it
-  wants, as before.
+  wants, as before. Since B538 the stock `base.html` links
+  `site_stylesheets()` (`theme::engine::site_stylesheets`), by part:
+  `base`, `theme_css` (stock only), `chain` and `blog`, the same URLs in
+  the same order and the same bytes around them as before. The page builder
+  canvas links the same sheets as one list for the blog's front end,
+  `canvas_stylesheets()`, with `page-builder.css` after it.
+  `theme_stylesheets()` and `blog_stylesheet()` remain for a theme's own
+  `base.html`; the canvas does not follow such a template, only the
+  sheets of the theme's chain.
 - `theme_asset(path=…)`: `/static/themes/<machine name>/<path>?v=<hash>`,
   the first 16 hex characters of the content hash of the file that URL
   serves, computed at start along the theme's chain with `content_hashes`

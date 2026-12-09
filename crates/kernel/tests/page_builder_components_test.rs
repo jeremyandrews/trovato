@@ -19,6 +19,10 @@
 //! footer, an invalid root value is refused at its field, and a page saved
 //! before root fields existed validates and renders the same HTML.
 //!
+//! B538: it also declares `RecentShort` and `RecentLong`, one gather
+//! reference each at two and four rows, so a preview holding both can show
+//! each its own rows.
+//!
 //! Requires Postgres, Redis and the `test_page_builder_components` fixture
 //! `.wasm` (built by CI before the test job).
 
@@ -264,7 +268,7 @@ fn a_page_using_them_saves_and_renders_the_snapshot() {
         let rendered = app
             .state
             .theme()
-            .render_page_builder_content(&landing_page(), &ResolvedReferences::default())
+            .render_page_builder_content(&landing_page(), &ResolvedReferences::default(), false)
             .expect("render");
         let snapshot = fixture_path("plugin-components.html");
         if std::env::var_os("TROVATO_UPDATE_FIXTURES").is_some() {
@@ -810,7 +814,7 @@ fn a_page_saved_before_root_fields_validates_and_renders_the_same_html() {
         let rendered = app
             .state
             .theme()
-            .render_page_builder_content(&page, &ResolvedReferences::default())
+            .render_page_builder_content(&page, &ResolvedReferences::default(), false)
             .expect("render");
         let expected =
             std::fs::read_to_string(fixture_path("standard-page-pre-registry.html")).unwrap();
@@ -1141,5 +1145,381 @@ fn the_landing_page_type_is_registered_and_shows_its_layout_unlabelled() {
         let html = body_string(response).await;
         assert!(html.contains("Composed for"), "the layout renders");
         assert!(!html.contains("Page layout"), "no field label: {html}");
+    });
+}
+
+// =============================================================================
+// B538: the canvas renders through the kernel
+// =============================================================================
+
+/// `text` with the entities Tera's HTML escaper writes decoded.
+fn unescape(text: &str) -> String {
+    text.replace("&quot;", "\"")
+        .replace("&#x2F;", "/")
+        .replace("&#x27;", "'")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&amp;", "&")
+}
+
+async fn preview(app: &TestApp, cookies: &str, body: Value) -> (StatusCode, String) {
+    let response = app
+        .request_with_cookies(
+            Request::post("/api/v1/page-builder/preview")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+            cookies,
+        )
+        .await;
+    let status = response.status();
+    (status, body_string(response).await)
+}
+
+/// A batch is answered in order, one result per component, each what the
+/// single body answers for it but for the canvas's zone slots; more than 50
+/// is refused; the single body is answered as before.
+#[test]
+fn a_batched_preview_answers_each_component_in_order() {
+    run_test(async {
+        let app = app();
+        let (_, cookies) =
+            common::user_holding(app, "pb-batch", &["access content", "use page builder"]).await;
+        let components = vec![
+            json!({ "type": "TextBlock", "props": { "content": "Alpha **one**" } }),
+            json!({ "type": "Hero", "props": { "title": "Beta two" } }),
+            json!({ "type": "PromoCards", "props": { "heading": "Gamma three", "cards": [] } }),
+            json!({ "type": "Columns", "props": { "layout": "1/2+1/2" },
+                    "zones": { "zone-0": [], "zone-1": [] } }),
+        ];
+        let (status, body) = preview(app, &cookies, json!({ "components": components })).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let answer: Value = serde_json::from_str(&body).unwrap();
+        let results = answer["results"].as_array().expect("results");
+        assert_eq!(results.len(), 4, "{body}");
+        for (result, expected) in results.iter().zip(["Alpha", "Beta two", "Gamma three"]) {
+            assert!(
+                result["html"].as_str().unwrap().contains(expected),
+                "{expected}: {result}"
+            );
+            assert_eq!(result["errors"], json!([]), "{result}");
+        }
+        assert!(
+            results[0]["html"]
+                .as_str()
+                .unwrap()
+                .contains("<strong>one</strong>")
+        );
+        let columns = results[3]["html"].as_str().unwrap();
+        assert!(columns.contains("pb-zone-slot--zone-0"), "{columns}");
+        assert!(columns.contains("pb-zone-slot--zone-1"), "{columns}");
+        assert!(
+            results[2]["stylesheets"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|s| s.as_str().unwrap().ends_with("promo-cards.css")),
+            "{}",
+            results[2]
+        );
+
+        // The single body: the same answer it always had.
+        for (i, component) in components.iter().enumerate() {
+            let (status, body) = preview(app, &cookies, json!({ "component": component })).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            let single: Value = serde_json::from_str(&body).unwrap();
+            let keys: Vec<&str> = single
+                .as_object()
+                .unwrap()
+                .keys()
+                .map(String::as_str)
+                .collect();
+            assert_eq!(keys.len(), 4, "{body}");
+            for key in ["html", "stylesheets", "scripts", "errors"] {
+                assert!(single.get(key).is_some(), "{key}: {body}");
+            }
+            if i == 3 {
+                // The single body draws a component whole, zones included,
+                // as it always did: no canvas slots.
+                let html = single["html"].as_str().unwrap();
+                assert!(!html.contains("pb-zone-slot"), "{body}");
+                assert_eq!(single["errors"], results[i]["errors"], "{body}");
+                assert_eq!(single["stylesheets"], results[i]["stylesheets"], "{body}");
+            } else {
+                assert_eq!(single, results[i], "component {i}");
+            }
+        }
+
+        // A single Columns still draws its zones' children.
+        let (status, body) = preview(
+            app,
+            &cookies,
+            json!({ "component": { "type": "Columns", "props": { "layout": "1/2+1/2" },
+                "zones": { "zone-0": [ { "type": "TextBlock", "props": { "content": "Inner delta" } } ],
+                           "zone-1": [] } } }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(body.contains("Inner delta"), "{body}");
+        assert!(!body.contains("pb-zone-slot"), "{body}");
+
+        // Validation errors still come back, per component.
+        let (_, body) = preview(
+            app,
+            &cookies,
+            json!({ "components": [
+                { "type": "Hero", "props": { "title": "Fine" } },
+                { "type": "Hero", "props": { "title": "Bad", "headingLevel": 1 } }
+            ] }),
+        )
+        .await;
+        let answer: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(answer["results"][0]["errors"], json!([]), "{body}");
+        assert_ne!(answer["results"][1]["errors"], json!([]), "{body}");
+
+        // 50 is the limit.
+        let fifty: Vec<Value> = (0..50)
+            .map(|i| json!({ "type": "TextBlock", "props": { "content": format!("n{i}") } }))
+            .collect();
+        let (status, body) = preview(app, &cookies, json!({ "components": fifty })).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let answer: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(answer["results"].as_array().unwrap().len(), 50);
+        assert!(
+            answer["results"][49]["html"]
+                .as_str()
+                .unwrap()
+                .contains("n49")
+        );
+        let mut fifty_one = fifty.clone();
+        fifty_one.push(json!({ "type": "TextBlock", "props": { "content": "one too many" } }));
+        let (status, body) = preview(app, &cookies, json!({ "components": fifty_one })).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(!body.contains("one too many"), "{body}");
+    });
+}
+
+/// Without `use page builder` the preview answers nothing, single or batched.
+#[test]
+fn the_preview_gives_nothing_without_layout_permission() {
+    run_test(async {
+        let app = app();
+        let (_, cookies) = common::user_holding(
+            app,
+            "pb-no-preview",
+            &["access content", "edit any content"],
+        )
+        .await;
+        let component = json!({ "type": "TextBlock", "props": { "content": "Secret words" } });
+        for body in [
+            json!({ "component": component }),
+            json!({ "components": [component] }),
+        ] {
+            let (status, text) = preview(app, &cookies, body).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{text}");
+            assert!(!text.contains("Secret words"), "{text}");
+            assert!(!text.contains("\"html\""), "{text}");
+            assert!(!text.contains("\"results\""), "{text}");
+        }
+        // Nor to nobody signed in.
+        let (status, text) = preview(app, "", json!({ "components": [component] })).await;
+        assert!(
+            status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN,
+            "{status} {text}"
+        );
+        assert!(!text.contains("Secret words"), "{text}");
+    });
+}
+
+/// The canvas links the sheets the item's public page links: the widget's
+/// `data-canvas-stylesheets`, then what the previews of the page's
+/// components add, are the public page's `<link rel="stylesheet">` hrefs,
+/// in order.
+#[test]
+fn the_canvas_links_the_stylesheets_the_public_page_links() {
+    run_test(async {
+        let app = app();
+        let page = landing_page();
+        let id = create(page.clone()).await.unwrap();
+        let (_, cookies) = common::user_holding(
+            app,
+            "pb-canvas-sheets",
+            &["access content", "edit any content", "use page builder"],
+        )
+        .await;
+
+        let response = app
+            .request_with_cookies(
+                Request::get(format!("/item/{id}/edit"))
+                    .body(Body::empty())
+                    .unwrap(),
+                &cookies,
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let form = body_string(response).await;
+        let marker = r#"data-canvas-stylesheets=""#;
+        let start = form
+            .find(marker)
+            .expect("the widget lists the canvas sheets")
+            + marker.len();
+        let raw = &form[start..start + form[start..].find('"').unwrap()];
+        let mut canvas: Vec<String> = serde_json::from_str(&unescape(raw)).unwrap();
+
+        let (status, body) = preview(app, &cookies, json!({ "components": page["content"] })).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let answer: Value = serde_json::from_str(&body).unwrap();
+        for result in answer["results"].as_array().unwrap() {
+            for sheet in result["stylesheets"].as_array().unwrap() {
+                let sheet = sheet.as_str().unwrap().to_string();
+                if !canvas.contains(&sheet) {
+                    canvas.push(sheet);
+                }
+            }
+        }
+
+        let response = app
+            .request_with_cookies(
+                Request::get(format!("/item/{id}"))
+                    .body(Body::empty())
+                    .unwrap(),
+                &cookies,
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let public = body_string(response).await;
+        let linked: Vec<String> = public
+            .split(r#"<link rel="stylesheet" href=""#)
+            .skip(1)
+            .map(|rest| unescape(&rest[..rest.find('"').unwrap()]))
+            // The comment form under the item attaches the form sheet
+            // (form::assets); it is not the layout's, and the canvas holds
+            // no form.
+            .filter(|href| href != "/static/css/forms.css")
+            .collect();
+        assert!(
+            linked.iter().any(|s| s.starts_with("/static/css/base.css")),
+            "{linked:?}"
+        );
+        assert!(
+            linked.iter().any(|s| s.ends_with("promo-cards.css")),
+            "{linked:?}"
+        );
+        assert_eq!(canvas, linked);
+    });
+}
+
+/// Two components reading one gather at different row limits each get their
+/// own rows and their gather's spread sheet, batched as alone, in either
+/// order.
+#[test]
+fn a_batch_gives_each_gather_reference_its_own_row_limit() {
+    run_test(async {
+        let app = app();
+        let marker = format!("pbref{}", Uuid::now_v7().simple());
+        app.ensure_conference_type().await;
+        for n in 1..=5 {
+            let id = app
+                .state
+                .items()
+                .create(
+                    CreateItem {
+                        item_type: "conference".to_string(),
+                        title: format!("Ref {marker} {n}"),
+                        author_id: Uuid::nil(),
+                        status: Some(1),
+                        promote: Some(0),
+                        sticky: Some(0),
+                        fields: Some(json!({})),
+                        stage_id: Some(LIVE_STAGE_ID),
+                        language: Some("en".to_string()),
+                        log: None,
+                    },
+                    &admin(),
+                )
+                .await
+                .expect("a conference saves")
+                .id;
+            let pool = app.db.clone();
+            common::defer_cleanup(move || async move {
+                let _ = sqlx::query("DELETE FROM url_alias WHERE source = $1")
+                    .bind(format!("/item/{id}"))
+                    .execute(&pool)
+                    .await;
+                let _ = sqlx::query("DELETE FROM item WHERE id = $1")
+                    .bind(id)
+                    .execute(&pool)
+                    .await;
+            });
+        }
+        let query_id = format!("pb_ref_{marker}");
+        let query: trovato_kernel::gather::GatherQuery = serde_json::from_value(json!({
+            "query_id": query_id,
+            "label": format!("Refs {marker}"),
+            "definition": {
+                "base_table": "item",
+                "item_type": "conference",
+                "filters": [{ "exposed": false, "field": "title",
+                              "operator": "contains", "value": marker }],
+                "sorts": [{ "field": "title", "direction": "asc", "nulls": null }],
+                "stage_aware": true,
+            },
+            "display": { "format": "list", "items_per_page": 20,
+                         "spread": { "name": "grid" }, "row": { "lens": "card" } },
+            "plugin": "core"
+        }))
+        .expect("the gather deserializes");
+        app.state
+            .gather()
+            .register_query(query)
+            .await
+            .expect("the gather registers");
+        let state = app.state.clone();
+        let cleanup_id = query_id.clone();
+        common::defer_cleanup(move || async move {
+            let _ = state.gather().delete_query(&cleanup_id).await;
+        });
+        let (_, cookies) =
+            common::user_holding(app, "pb-refs", &["access content", "use page builder"]).await;
+
+        let short = json!({ "type": "RecentShort", "props": { "recent": query_id } });
+        let long = json!({ "type": "RecentLong", "props": { "recent": query_id } });
+        let mut alone = Vec::new();
+        for component in [&short, &long] {
+            let (status, body) = preview(app, &cookies, json!({ "components": [component] })).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            let answer: Value = serde_json::from_str(&body).unwrap();
+            alone.push(answer["results"][0].clone());
+        }
+        assert!(
+            alone[0]["html"].as_str().unwrap().contains(">2/5<"),
+            "{}",
+            alone[0]
+        );
+        assert!(
+            alone[1]["html"].as_str().unwrap().contains(">4/5<"),
+            "{}",
+            alone[1]
+        );
+        for result in &alone {
+            assert!(
+                result["stylesheets"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|s| s.as_str().unwrap().ends_with("spreads/grid.css")),
+                "{result}"
+            );
+        }
+        for (order, expected) in [
+            (vec![&short, &long], vec![&alone[0], &alone[1]]),
+            (vec![&long, &short], vec![&alone[1], &alone[0]]),
+        ] {
+            let (status, body) = preview(app, &cookies, json!({ "components": order })).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            let answer: Value = serde_json::from_str(&body).unwrap();
+            let results: Vec<&Value> = answer["results"].as_array().unwrap().iter().collect();
+            assert_eq!(results, expected, "{body}");
+        }
     });
 }

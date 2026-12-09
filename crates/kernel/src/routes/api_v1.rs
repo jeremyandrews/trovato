@@ -94,7 +94,7 @@ pub fn kernel_api_for(upload_body_limit: usize) -> ApiRoutes {
         .post(
             "/page-builder/preview",
             preview_page_builder_component,
-            doc("Render one page builder component as a page would (`use page builder`)"),
+            doc("Render page builder components as a page would, one or a batch of up to 50 (`use page builder`)"),
         )
         .merge(super::item::api())
         .merge(super::admin_queue::api())
@@ -629,20 +629,53 @@ fn layout_refusal(viewer: &crate::tap::UserContext) -> Option<crate::error::AppE
     }
 }
 
-/// Body of `POST /api/v1/page-builder/preview`.
+/// The most components one preview request renders.
+pub const MAX_PREVIEW_COMPONENTS: usize = 50;
+
+/// Body of `POST /api/v1/page-builder/preview`: one component, or a batch.
 #[derive(Debug, serde::Deserialize)]
-struct PreviewRequest {
-    /// One component as a page stores it: `{ type, props, zones? }`.
-    component: serde_json::Value,
+#[serde(untagged)]
+enum PreviewRequest {
+    /// `{ "components": [ ... ] }`, at most [`MAX_PREVIEW_COMPONENTS`],
+    /// answered `{ "results": [ ... ] }` in the same order.
+    Batch {
+        /// Each as a page stores it: `{ type, props, zones? }`.
+        components: Vec<serde_json::Value>,
+    },
+    /// `{ "component": { type, props, zones? } }`, answered with one result.
+    One {
+        /// One component as a page stores it.
+        component: serde_json::Value,
+    },
 }
 
-/// POST /api/v1/page-builder/preview — render one component as a page would.
+/// `component` as a page of one, or `None` when it is not a component (the
+/// render that follows refuses it with the reason).
+fn parse_preview_page(
+    component: serde_json::Value,
+) -> Option<crate::content::page_builder::PuckPage> {
+    serde_json::from_value(serde_json::json!({ "root": {}, "content": [component] })).ok()
+}
+
+/// POST /api/v1/page-builder/preview — render components as a page would.
 ///
-/// The editor shows a component it has no React preview for (any plugin's)
-/// with this HTML, so the canvas is what the page will be: the same template,
-/// the same normalization, the same sanitizer, the references resolved as the
-/// signed-in editor sees them. The answer also carries the component's
+/// The editor's canvas shows every component with this HTML, so the canvas
+/// is what the page will be: the same template, the same normalization, the
+/// same sanitizer, the references resolved as the signed-in editor sees them,
+/// and a component that cannot be drawn shown as the placeholder the page
+/// shows an editor. Each answer also carries the component's stylesheets and
 /// validation errors, so the editor can show them before a save refuses them.
+///
+/// The body is one component (`{ "component": ... }`, answered `{ html,
+/// stylesheets, scripts, errors }`, drawn whole, zones and their children
+/// included, as it always was) or the canvas's batch (`{ "components": [...]
+/// }`, at most 50, answered `{ "results": [ { html, stylesheets, scripts,
+/// errors } ] }` in order). In a batch a component's zones are drawn as empty
+/// `pb-zone-slot` divs, one per zone it holds, for the canvas to mount its
+/// drop zones in; their children are previewed on their own. Each batched
+/// component's references are resolved as they would be were it sent alone,
+/// at most 20 a component as on a page, and each reference (a gather with
+/// its row limit) at most once a request.
 ///
 /// Requires `use page builder`. It takes no CSRF token: it changes nothing,
 /// and CSRF tokens are single use, so checking one would spend the token the
@@ -659,17 +692,60 @@ async fn preview_page_builder_component(
     if let Some(refusal) = layout_refusal(&viewer) {
         return refusal.into_response();
     }
-    let page = serde_json::json!({ "root": {}, "content": [request.component] });
-    let errors = state.page_builder_components().validate_page(&page);
-    match crate::routes::helpers::render_page_builder_field(&state, &viewer, &page).await {
-        Ok(rendered) => Json(serde_json::json!({
-            "html": rendered.html,
-            "stylesheets": rendered.stylesheets,
-            "scripts": rendered.scripts,
-            "errors": errors,
-        }))
-        .into_response(),
-        Err(e) => crate::error::AppError::bad_request(format!("{e:#}")).into_response(),
+    let (components, batch) = match request {
+        PreviewRequest::Batch { components } => (components, true),
+        PreviewRequest::One { component } => (vec![component], false),
+    };
+    if components.len() > MAX_PREVIEW_COMPONENTS {
+        return crate::error::AppError::bad_request(format!(
+            "at most {MAX_PREVIEW_COMPONENTS} components may be previewed at once"
+        ))
+        .into_response();
+    }
+    // Each component's references as it would have them alone; one cache
+    // for the request, so a reference several hold is resolved once.
+    let mut cache = crate::routes::helpers::ReferenceCache::default();
+    let mut references = Vec::with_capacity(components.len());
+    for component in &components {
+        let mut resolved_from = component.clone();
+        // In a batch the zones are the canvas's slots: their children are
+        // previewed on their own, so their references are not this one's.
+        if batch && let Some(obj) = resolved_from.as_object_mut() {
+            obj.remove("zones");
+        }
+        let resolved = match parse_preview_page(resolved_from) {
+            Some(page) => {
+                crate::routes::helpers::resolve_page_references_cached(
+                    &state, &viewer, &page, &mut cache,
+                )
+                .await
+            }
+            None => crate::routes::helpers::PageReferences::default(),
+        };
+        references.push(resolved);
+    }
+    let mut results = Vec::with_capacity(components.len());
+    for (component, references) in components.into_iter().zip(&references) {
+        let page = serde_json::json!({ "root": {}, "content": [component] });
+        let errors = state.page_builder_components().validate_page(&page);
+        match crate::routes::helpers::render_page_builder_with(
+            &state, &viewer, &page, references, batch,
+        ) {
+            Ok(rendered) => results.push(serde_json::json!({
+                "html": rendered.html,
+                "stylesheets": rendered.stylesheets,
+                "scripts": rendered.scripts,
+                "errors": errors,
+            })),
+            Err(e) => {
+                return crate::error::AppError::bad_request(format!("{e:#}")).into_response();
+            }
+        }
+    }
+    if batch {
+        Json(serde_json::json!({ "results": results })).into_response()
+    } else {
+        Json(results.pop().unwrap_or_default()).into_response()
     }
 }
 

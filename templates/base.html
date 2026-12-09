@@ -51,30 +51,25 @@
     <link rel="icon" type="image/png" sizes="32x32" href="/static/brand/favicon-32.png">
     <link rel="icon" type="image/png" sizes="64x64" href="/static/brand/favicon-64.png">
     <link rel="apple-touch-icon" sizes="180x180" href="/static/brand/trovato-appicon-180.png">
-    {# The kernel component sheet every theme shares: messages, buttons,
+    {% set site = site_stylesheets() %}{# The site's sheets (theme::engine::site_stylesheets), the list the page builder canvas links too (canvas_stylesheets()). Each line keeps the whitespace the page has always had. SAFE (every `| safe` below): URLs built by the kernel: fixed /static paths with the kernel version, a theme's machine name (is_machine_name: lowercase letters, digits, `_`, `-`) with a hex content hash, or `/_theme/` and a 64 character hex hash; no quote, angle bracket or ampersand can be in one. Raw so the `/` stay `/`. #}
+    <link rel="stylesheet" href="{{ site.base | safe }}">
+    {# The kernel component sheet every theme shares above: messages, buttons,
        tables, comments, pager, gather chrome, forms, the login card and the
-       account pages, all driven by custom properties. It used to be inline
-       here, which left a site theme that replaced this template without it. #}
-    <link rel="stylesheet" href="/static/css/base.css?v={{ asset_version() }}">
+       account pages, all driven by custom properties. #}
     {# The stock theme's look (its palette, fonts and decoration): only when
        the stock theme renders. Another theme that keeps this template brings
        its own sheet instead (docs/design/themes.md, "Stock CSS split"). #}
-    {% set rendering_theme = theme_name() %}
-    {% if rendering_theme == "stock" %}<link rel="stylesheet" href="/static/css/theme.css?v={{ asset_version() }}">{% endif %}
+    {% if site.theme_css %}<link rel="stylesheet" href="{{ site.theme_css | safe }}">{% endif %}
     {# Each theme's own sheet along its `base` chain, the farthest base first
        and the rendering theme last, where the theme has
-       static/css/<machine name>.css; none for the stock theme. Then the
-       blog's own sheet: its theme settings compiled to custom properties
-       (docs/design/themes.md, "Compilation (part (c))"). #}
-    {% for href in theme_stylesheets() %}
-    {# SAFE: built by the kernel from a theme's machine name (checked by
-       is_machine_name: lowercase letters, digits, `_`, `-`) and a hex content
-       hash; no quote, angle bracket or ampersand can be in it. Raw so the
-       `/` stay `/`. #}
+       static/css/<machine name>.css; none for the stock theme. #}
+    {% for href in site.chain %}
+    {# SAFE: see above. #}
     <link rel="stylesheet" href="{{ href | safe }}">{% endfor %}
-    {% set blog_sheet = blog_stylesheet() %}
-    {# SAFE: `/_theme/` and a 64 character hex hash, built by the kernel. #}
-    {% if blog_sheet %}<link rel="stylesheet" href="{{ blog_sheet | safe }}">{% endif %}
+    {# Then the blog's own sheet: its theme settings compiled to custom
+       properties (docs/design/themes.md, "Compilation (part (c))"). #}
+    {# SAFE: see above. #}
+    {% if site.blog %}<link rel="stylesheet" href="{{ site.blog | safe }}">{% endif %}
     {# The stylesheets the page builder components on this page declared: the
        standard set's, then each plugin component's, each once. #}
     {% if page_stylesheets is defined %}{% for href in page_stylesheets %}

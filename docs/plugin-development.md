@@ -2925,8 +2925,18 @@ the one `target` kept, and such a link gets `rel="noopener noreferrer"`.
 
 The kernel's accessibility checks apply to plugin components too: an `image`
 field without alt text that is not marked decorative is refused on save, and
-the component renders as an accessibility error rather than as an unlabelled
-image. A page whose headings skip a level is logged as a warning.
+a stored one is not drawn rather than drawn as an unlabelled image. A page
+whose headings skip a level is logged as a warning.
+
+A component that cannot be drawn, because its template fails (a variable it
+does not guard with `default`, a filter given the wrong type), its template is
+missing, or it fails the accessibility checks, hides only itself: the rest of
+the page renders. A visitor sees nothing in its place; someone with `use page
+builder` sees `<div class="pb-render-error" role="note">` saying the
+component, by its `label`, could not be shown, in the canvas and on the page
+(`templates/pb/render-error.html`); a component with zones shows none of its
+children then, on either. The failure is logged with the component type and
+the item.
 
 ### Stylesheets
 
@@ -2934,8 +2944,10 @@ image. A page whose headings skip a level is logged as a warning.
 kernel serves an enabled plugin's `static/` at `/static/plugins/<plugin>/`,
 and a page links each stylesheet in its `<head>` once, and only if a component
 that declares it is on the page. The standard components' styles,
-`/static/css/page-builder.css`, are linked the same way. The editor loads a
-component's stylesheets into the canvas too, so the preview matches the page.
+`/static/css/page-builder.css`, are linked the same way. The editor's canvas
+is a frame that links the site's own sheets (those the stock `base.html`
+links for the item's page) and the stylesheets of the components on the
+canvas, in page order, so the canvas matches the page.
 
 Write the CSS against your own classes, and set colours on the component's
 own elements: the theme colours headings and paragraphs, and a heading on a
@@ -2944,13 +2956,17 @@ as specific (`.promo-cards .promo-cards__title`).
 
 ### In the editor
 
-The editor needs no change for a new component. Each field type has its
-editor control (a textarea for `rich_text` with a server-rendered preview, a
-media library picker with an alt text box and a decorative checkbox for
-`image`, a search box for `reference`, a sortable list for `list`), and the
-canvas shows a plugin component by asking the kernel to render it
-(`POST /api/v1/page-builder/preview`) with the same template, sanitizer and
-checks as the page, so what the editor shows is what the page will show.
+The editor needs no change for a new component, and a component needs no
+React code. Each field type has its editor control (a textarea for
+`rich_text` with a server-rendered preview, a media library picker with an alt
+text box and a decorative checkbox for `image`, a search box for `reference`,
+a sortable list for `list`). The canvas draws every component, the standard
+set's and yours alike, by asking the kernel to render it
+(`POST /api/v1/page-builder/preview`, batched) with the same template,
+sanitizer and checks as the page, in a frame styled by the site's own
+stylesheets, so what the editor shows is what the page will show. A component
+with zones gets the editor's drop zones where its template draws each zone's
+children. See [page-builder.md](page-builder.md#the-canvas).
 
 ### A complete example
 
