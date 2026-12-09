@@ -414,6 +414,10 @@ async fn the_network_site_config_sets_the_front_page_and_reimports_unchanged() {
         "one alias, /hosting: {aliases:?}"
     );
     assert_eq!(
+        snapshots[0][0][0]["comment_mode"], "hidden",
+        "the page takes no comments"
+    );
+    assert_eq!(
         snapshots[0], snapshots[1],
         "the second import changed a row"
     );
@@ -2798,6 +2802,7 @@ async fn an_imported_item_is_its_own_group_and_never_joins_another() {
         sticky: false,
         created: 0,
         changed: 0,
+        comment_mode: None,
     };
     let storage = db.storage();
 

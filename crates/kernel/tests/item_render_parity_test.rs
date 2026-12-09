@@ -165,6 +165,7 @@ async fn put_item(
             sticky: false,
             created: CREATED,
             changed: CREATED,
+            comment_mode: None,
         }))
         .await
         .expect("save the item");

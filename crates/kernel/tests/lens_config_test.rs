@@ -367,6 +367,7 @@ fn a_file_two_lenses_down_is_drawn() {
                     sticky: false,
                     created: 1_773_480_413,
                     changed: 1_773_480_413,
+                    comment_mode: None,
                 },
             ))
             .await

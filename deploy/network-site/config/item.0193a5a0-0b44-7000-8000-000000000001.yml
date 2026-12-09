@@ -14,6 +14,7 @@ language: en
 status: 1
 promote: false
 sticky: false
+comment_mode: hidden
 created: 1796688000
 changed: 1796688000
 fields:
