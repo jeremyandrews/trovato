@@ -294,7 +294,7 @@ neither.
 | Route | Method | Permission |
 |---|---|---|
 | `/system/ajax` | POST | `administer site` (until B71 Part 4; see below) |
-| `/admin/structure/types` and all its field and search routes | GET, POST | `administer site` |
+| `/admin/structure/types` and all its field, search and field access routes | GET, POST | `administer site` |
 | `/admin/structure/records` and its listing routes | GET | `administer site` |
 | `/admin/structure/menus` and all its link routes | GET, POST | `administer site` |
 | `/admin/structure/stages` and all its routes | GET, POST | `administer site` |
@@ -324,6 +324,23 @@ While the `trovato_redirects` plugin is enabled, a row on the 404 log's report
 offers a "Create redirect" link to whoever also holds `administer redirects`;
 the link is just a prefilled `/admin/config/redirects/add`, so it checks
 nothing of its own.
+
+## Who can see each field
+
+Each content type has a Field access tab (`/admin/structure/types/{type}/access`, `administer site`). It lists every field of the type twice, once for who may see it and once for who may change it.
+
+A field operation is either open or limited:
+
+- **Open** is the default: anyone who can see the item can see the field, and anyone who can change the item can change it. Tick "Anyone who can see the item" to leave a row open. A ticked "Anyone" wins over any role ticked in the same row.
+- **Limited** means only the roles ticked in that row, and administrators, who always can. Untick "Anyone" and tick the roles. A row with no role ticked is for administrators alone.
+
+A role that may change a field must also be able to see it, so a save that ticks "change" for a role without "see" is refused with an error on that row.
+
+A limit is stored with the field, so it travels with the content type when the site's configuration is exported. Who passes it is a permission on each role, `view field <type> <field>` or `edit field <type> <field>`. Those permissions appear on the permission grid under "Field access", only for fields that are limited, and a role's grants export with the role. Deleting a field, or a content type, takes its permissions from every role.
+
+A limited field is withheld from everyone without the grant on every path that reads it (the item page, the edit form, the JSON API, the MCP tools, Gather listings, feeds, site search and the search index), and a save that changes it is refused. A field limited to see is left out of the search index, so no word in it finds the item. Any plugin that answers `tap_field_access` still votes on every field and deny wins.
+
+Rules by role inside a group are not on this screen yet.
 
 ## Redirects
 

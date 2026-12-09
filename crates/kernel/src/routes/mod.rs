@@ -20,6 +20,7 @@ pub mod admin_customise;
 pub mod admin_dashboard;
 #[cfg(test)]
 mod admin_design_tests;
+pub mod admin_field_access;
 pub mod admin_form;
 pub mod admin_language;
 pub mod admin_list;
@@ -43,7 +44,6 @@ pub mod admin_site_plugins;
 pub mod admin_stage;
 pub mod admin_stage_publish;
 pub mod admin_taxonomy;
-pub mod admin_field_access;
 pub mod admin_text_format;
 pub mod admin_timers;
 pub mod admin_translation;

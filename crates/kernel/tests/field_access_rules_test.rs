@@ -94,20 +94,38 @@ impl Fixture {
             .set_field_limits(
                 &type_name,
                 &[
-                    ("private_note".into(), FieldLimits { view: true, edit: false }),
-                    ("budget".into(), FieldLimits { view: false, edit: true }),
+                    (
+                        "private_note".into(),
+                        FieldLimits {
+                            view: true,
+                            edit: false,
+                        },
+                    ),
+                    (
+                        "budget".into(),
+                        FieldLimits {
+                            view: false,
+                            edit: true,
+                        },
+                    ),
                 ],
             )
             .await
             .expect("limit fields");
 
         let crew = Role::create(&app.db, &format!("crew{sfx}")).await.unwrap();
-        let lead = Role::create(&app.db, &format!("crew_lead{sfx}")).await.unwrap();
-        common::track_test_role(&app.db, crew.id);
-        common::track_test_role(&app.db, lead.id);
-        Role::add_permission(&app.db, crew.id, &permission("view", &type_name, "private_note"))
+        let lead = Role::create(&app.db, &format!("crew_lead{sfx}"))
             .await
             .unwrap();
+        common::track_test_role(&app.db, crew.id);
+        common::track_test_role(&app.db, lead.id);
+        Role::add_permission(
+            &app.db,
+            crew.id,
+            &permission("view", &type_name, "private_note"),
+        )
+        .await
+        .unwrap();
         Role::add_permission(&app.db, lead.id, &permission("edit", &type_name, "budget"))
             .await
             .unwrap();
@@ -125,10 +143,22 @@ impl Fixture {
             app.state.permissions().invalidate_user(id);
             let db = app.db.clone();
             defer_cleanup(move || async move {
-                sqlx::query("DELETE FROM item WHERE author_id = $1").bind(id).execute(&db).await.ok();
-                sqlx::query("DELETE FROM users WHERE id = $1").bind(id).execute(&db).await.ok();
+                sqlx::query("DELETE FROM item WHERE author_id = $1")
+                    .bind(id)
+                    .execute(&db)
+                    .await
+                    .ok();
+                sqlx::query("DELETE FROM users WHERE id = $1")
+                    .bind(id)
+                    .execute(&db)
+                    .await
+                    .ok();
             });
-            viewers.push(Viewer { who, cookies, id: Some(id) });
+            viewers.push(Viewer {
+                who,
+                cookies,
+                id: Some(id),
+            });
         }
         let (private, public, budget) = (
             format!("privval{marker}"),
@@ -171,7 +201,11 @@ impl Fixture {
             c,
             l,
             m,
-            anon: Viewer { who: "anonymous", cookies: String::new(), id: None },
+            anon: Viewer {
+                who: "anonymous",
+                cookies: String::new(),
+                id: None,
+            },
         })
     }
 
@@ -197,7 +231,9 @@ async fn get(app: &TestApp, path: &str, v: &Viewer) -> (StatusCode, String) {
         )
         .await;
     let status = response.status();
-    let body = to_bytes(response.into_body(), 64 * 1024 * 1024).await.unwrap();
+    let body = to_bytes(response.into_body(), 64 * 1024 * 1024)
+        .await
+        .unwrap();
     (status, String::from_utf8_lossy(&body).into_owned())
 }
 
@@ -238,7 +274,11 @@ fn a_limited_field_reaches_only_the_viewers_with_the_grant_on_every_read_path() 
             let (status, page) = get(app, &format!("/item/{}", fx.item), v).await;
             assert_eq!(status, StatusCode::OK, "{who} item page");
             assert!(page.contains(&fx.public), "{who} sees the open field");
-            assert_eq!(page.contains(&fx.private), sees, "{who} item page private_note");
+            assert_eq!(
+                page.contains(&fx.private),
+                sees,
+                "{who} item page private_note"
+            );
             // `budget` is limited to change, not to see.
             assert!(page.contains(&fx.budget), "{who} sees budget");
 
@@ -266,10 +306,16 @@ fn a_limited_field_reaches_only_the_viewers_with_the_grant_on_every_read_path() 
 
             // Site search: a word only `private_note` holds finds nothing.
             let (_, found) = get(app, "/search?q=lanternword", v).await;
-            assert!(!found.contains(&fx.marker), "{who} /search hit on a limited field");
+            assert!(
+                !found.contains(&fx.marker),
+                "{who} /search hit on a limited field"
+            );
         }
         assert!(
-            ItemType::find_by_type(&app.db, &fx.type_name).await.unwrap().is_some()
+            ItemType::find_by_type(&app.db, &fx.type_name)
+                .await
+                .unwrap()
+                .is_some()
         );
     });
 }
@@ -280,8 +326,14 @@ fn a_limited_change_is_refused_without_the_grant_and_applied_with_it() {
         let app = app();
         let fx = Fixture::new(app).await;
         // C may see everything C may see but not change `budget`.
-        assert_eq!(save_budget(app, &fx, &fx.c, "changed-by-c").await, StatusCode::FORBIDDEN);
-        assert_eq!(save_budget(app, &fx, &fx.l, "changed-by-l").await, StatusCode::OK);
+        assert_eq!(
+            save_budget(app, &fx, &fx.c, "changed-by-c").await,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            save_budget(app, &fx, &fx.l, "changed-by-l").await,
+            StatusCode::OK
+        );
         let stored: serde_json::Value = sqlx::query_scalar("SELECT fields FROM item WHERE id = $1")
             .bind(fx.item)
             .fetch_one(&app.db)

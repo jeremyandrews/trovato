@@ -162,7 +162,11 @@ mod tests {
     #[test]
     fn store_writes_only_true_keys() {
         let mut s = json!({"other": 1});
-        FieldLimits { view: true, edit: false }.store(&mut s);
+        FieldLimits {
+            view: true,
+            edit: false,
+        }
+        .store(&mut s);
         assert_eq!(s, json!({"other": 1, "access": {"view": true}}));
         FieldLimits::default().store(&mut s);
         assert_eq!(s, json!({"other": 1}));
@@ -170,10 +174,24 @@ mod tests {
 
     #[test]
     fn permission_names_are_built_in_one_place() {
-        assert_eq!(permission("view", "trip_day", "budget"), "view field trip_day budget");
-        assert!(is_permission_of("edit field trip_day budget", "trip_day", "budget"));
-        assert!(!is_permission_of("edit field trip_day budget", "trip_day", "note"));
-        assert!(is_permission_of_type("view field trip_day budget", "trip_day"));
+        assert_eq!(
+            permission("view", "trip_day", "budget"),
+            "view field trip_day budget"
+        );
+        assert!(is_permission_of(
+            "edit field trip_day budget",
+            "trip_day",
+            "budget"
+        ));
+        assert!(!is_permission_of(
+            "edit field trip_day budget",
+            "trip_day",
+            "note"
+        ));
+        assert!(is_permission_of_type(
+            "view field trip_day budget",
+            "trip_day"
+        ));
         assert!(!is_permission_of_type("view field trip_days x", "trip_day"));
         assert!(!is_permission_of_type("view field trip_day ", "trip_day"));
     }
