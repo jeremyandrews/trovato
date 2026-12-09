@@ -1315,12 +1315,12 @@ these places, and the code was followed:
   by the static index job only) and `lens_config` (display lenses) are keyed
   by type name alone and were not widened; see "Left for later".
 
-**What changed.** Migration `20261231000900` (expand only) creates
+**What changed.** Migration `20261231001000` (expand only) creates
 `blog_item_type`, the shadowing triggers (a blog's type never takes a network
 name, a network type never takes a blog's, under a lock per name), replaces
 the `item.type` foreign key with triggers, and gives every existing blog's
 owner role `administer blog item types`, `administer blog gathers` and
-`administer blog text formats`. Migration `20261231001000` creates
+`administer blog text formats`. Migration `20261231001100` creates
 `blog_text_format`, whose `filter` the database limits to `escape` and `html`,
 so no write of any kind stores an unfiltered blog format, with the same
 shadowing triggers.

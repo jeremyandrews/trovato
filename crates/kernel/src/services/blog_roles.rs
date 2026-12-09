@@ -482,7 +482,7 @@ mod tests {
             })
             .collect();
         assert_eq!(seeded, expected);
-        let part_nine = include_str!("../../migrations/20261231000900_blog_item_type.sql");
+        let part_nine = include_str!("../../migrations/20261231001000_blog_item_type.sql");
         for p in PART_NINE {
             assert!(part_nine.contains(&format!("('{p}')")), "{p}");
             assert!(OWNER_PERMISSIONS.contains(&p));
