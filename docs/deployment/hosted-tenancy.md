@@ -358,13 +358,14 @@ The first loads a starting page from the repository: one Basic Page item,
 its alias `/hosting`, and `site_front_page` set to that alias, so `/` on the
 network serves it. Before importing, check the contact address in
 `deploy/network-site/config/item.0193a5a0-0b44-7000-8000-000000000001.yml`
-(`hosting@trovato.site`): it is the one value meant to be changed. Running
+(`hosting@trovato.site`, in the "Request an invite" link and the last line):
+it is the one value meant to be changed. Running
 the import again writes the same rows, so it changes nothing; it also puts
 back any edit made since in the item editor, so after the first import edit
 the page there, not the file.
 
-The second routes `trovato.blog` to the default blog, the network itself, at
-once and with no restart. Only the default blog may take the `BASE_DOMAIN`
+The second routes `trovato.blog` to the default blog, the network itself,
+with no restart: running servers pick it up within a poll (250&nbsp;ms). Only the default blog may take the `BASE_DOMAIN`
 apex; `NETWORK_HOST` is refused for every blog, and a name another blog
 already holds is refused naming that blog. The network's links and canonical
 addresses stay on `SITE_URL` on both names, and signing in on `trovato.blog`
@@ -378,11 +379,18 @@ and `/` answers the blog's own listing, after one lookup and a `404` render
 (logged once as "front page answered 404"). A blog that gives one of its own
 items the alias `/hosting` would show that item at its `/`.
 
-To list a hosted site, edit the page (Content, then "Trovato hosting") and
-replace the line "None yet: the first sites are moving in now." with one
-list line per site, its name linked to its full address and one line saying
-what it is:
+To feature a hosted site, once its owner has opted in, edit the page
+(Content, then "Sites built with Trovato") and replace the line "None yet:
+the first sites are moving in now." in the `featured-sites` list with one
+line per site, each in the same markup: its name linked to its full address
+and one line saying what it is:
 
 ```html
 <li><a href="https://jibnotes.trovato.blog">Jib notes</a>: notes on sailing small boats.</li>
 ```
+
+The "Want a site here?" section (`id="get-a-site"`) has one link, "Request
+an invite", mailing `hosting@trovato.site`. It is the single place a later
+invite request form at `/invite`, and after 1.0 signup, takes over: change
+that link and nothing else. The body is Full HTML, because Filtered HTML
+removes the ids the list and that section carry.

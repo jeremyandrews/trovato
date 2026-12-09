@@ -600,6 +600,18 @@ blog needs its own feed route) — "live without a restart" falls out of
 reusing the generation-bump/rebuild mechanism above rather than being a
 separate guarantee to maintain.
 
+### Signup (after 1.0)
+
+Signup lives on the network host and is by invite. An invite request form at
+`/invite` comes first; signup itself follows after 1.0 and ends in
+`create_blog` with the new account as the blog's owner. `/invite` and
+`/signup` are kept free on the network host for them: on `main` at BG44
+nothing routes either (the only near names are the groups plugin's
+`/group/{id}/invite` and account registration at `/user/register`). Until
+then the network front page's "Request an invite" link
+(`deploy/network-site/config`) is the single place that later form takes
+over. Nothing for this is built yet: no form, route, table or setting.
+
 ## What this design chose not to build (named explicitly)
 
 - Self-service custom domains with DNS proof — backlog, per the prompt.

@@ -409,9 +409,12 @@ async fn the_network_site_config_sets_the_front_page_and_reimports_unchanged() {
         .expect("failed to read the front page");
     assert_eq!(front.as_deref(), Some("/hosting"));
     let aliases = snapshots[0][1].as_array().expect("the alias");
+    let item_path = format!("/item/{}", snapshots[0][0][0]["id"].as_str().unwrap());
     assert!(
-        aliases.len() == 1 && aliases[0]["alias"] == "/hosting",
-        "one alias, /hosting: {aliases:?}"
+        aliases.len() == 1
+            && aliases[0]["alias"] == "/hosting"
+            && aliases[0]["source"] == item_path,
+        "one alias, /hosting, for the page: {aliases:?}"
     );
     assert_eq!(
         snapshots[0][0][0]["comment_mode"], "hidden",
@@ -420,6 +423,32 @@ async fn the_network_site_config_sets_the_front_page_and_reimports_unchanged() {
     assert_eq!(
         snapshots[0], snapshots[1],
         "the second import changed a row"
+    );
+    db.cleanup().await;
+}
+
+/// A mistyped `comment_mode` fails the import, naming the file, rather than
+/// leaving comments as the type has them.
+#[tokio::test]
+async fn an_unknown_comment_mode_fails_the_import() {
+    let db = ScratchDb::new("commentmode").await;
+    let dir = TempConfigDir::new("commentmode");
+    let id = uuid::Uuid::now_v7();
+    let file = format!("item.{id}.yml");
+    dir.write(
+        &file,
+        &format!("id: {id}\ntype: page\ntitle: Typo\ncomment_mode: hiddne\n"),
+    );
+
+    let err = import_config(&db.storage(), db.pool(), dir.path(), false)
+        .await
+        .expect_err("an unknown comment_mode must fail the import");
+    let failed = err.downcast_ref::<ConfigImportFailed>().unwrap();
+    assert_eq!(failed.imported_total(), 0, "nothing should be written");
+    assert!(
+        failed.failures[0].filename.contains(&file) && failed.failures[0].error.contains("hiddne"),
+        "got: {:?}",
+        failed.failures
     );
     db.cleanup().await;
 }

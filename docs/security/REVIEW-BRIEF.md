@@ -634,9 +634,9 @@ The CSP in full (`security_headers.rs:40-48`):
 ```
 default-src 'self';
 script-src 'self' 'wasm-unsafe-eval' https://cdn.jsdelivr.net;
-style-src 'self' 'unsafe-inline' https://fonts.googleapis.com;
+style-src 'self' 'unsafe-inline';
 img-src 'self' data:;
-font-src 'self' https://fonts.gstatic.com;
+font-src 'self';
 connect-src 'self';
 frame-ancestors 'none'
 ```

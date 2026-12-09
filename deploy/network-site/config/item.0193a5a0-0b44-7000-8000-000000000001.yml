@@ -2,14 +2,21 @@
 #   trovato config import deploy/network-site/config
 # and edit it afterwards in the item editor, or edit this file first.
 #
-# Check before importing: the contact address in the last paragraph,
-# hosting@trovato.site, is the one value meant to be changed.
+# Check before importing: hosting@trovato.site, in the "Request an invite"
+# link and the last paragraph, is the one value meant to be changed.
 #
-# To list a hosted site, replace the "None yet" line with one line per site:
+# Featured sites: a site is listed only when its owner has opted in. Replace
+# the "None yet" line with one line per site, each in the same markup:
 #   <li><a href="https://jibnotes.trovato.blog">Jib notes</a>: notes on sailing small boats.</li>
+#
+# "Request an invite" is the single place a later invite request form at
+# /invite, and after 1.0 signup, takes over: change only that link.
+#
+# The body is Full HTML because the list and the invite section carry ids,
+# which Filtered HTML removes.
 id: 0193a5a0-0b44-7000-8000-000000000001
 type: page
-title: Trovato hosting
+title: Sites built with Trovato
 language: en
 status: 1
 promote: false
@@ -19,12 +26,17 @@ created: 1796688000
 changed: 1796688000
 fields:
   body:
-    format: filtered_html
+    format: full_html
     value: |
-      <p>This is a small hosting network for websites built with Trovato, run from Italy. It is in early preview: a handful of sites, added by hand.</p>
-      <h2>Sites hosted here</h2>
-      <ul>
+      <p>Websites hosted on the Trovato network, run from Italy. Each site here chose to be featured. The network is in early preview: a handful of sites, added by hand.</p>
+      <h2>Featured sites</h2>
+      <ul id="featured-sites">
       <li>None yet: the first sites are moving in now.</li>
       </ul>
+      <section id="get-a-site">
+      <h2>Want a site here?</h2>
+      <p>Signup is by invite only. Tell us about the site you have in mind and we will be in touch.</p>
+      <p><a href="mailto:hosting@trovato.site">Request an invite</a></p>
+      </section>
       <p>Trovato is an open source content management system; learn more at <a href="https://trovato.rs">trovato.rs</a>.</p>
       <p>Questions: write to <a href="mailto:hosting@trovato.site">hosting@trovato.site</a>.</p>

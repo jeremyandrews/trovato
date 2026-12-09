@@ -199,10 +199,15 @@ fn may_take(
     base_domain: Option<&str>,
     network_host: Option<&str>,
 ) -> bool {
-    let apex_for_the_network = tenant == DEFAULT_TENANT_ID
-        && base_domain == Some(hostname)
-        && network_host != Some(hostname);
-    apex_for_the_network || !is_reserved_domain(hostname, base_domain, network_host)
+    let apex_for_the_network = tenant == DEFAULT_TENANT_ID && base_domain == Some(hostname);
+    // The apex skips the `BASE_DOMAIN` rule only: the network host and the
+    // special-use names stay refused even when `BASE_DOMAIN` is one of them.
+    let base_domain = if apex_for_the_network {
+        None
+    } else {
+        base_domain
+    };
+    !is_reserved_domain(hostname, base_domain, network_host)
 }
 
 /// A machine name safe to use in a hostname label and as a `tenant.machine_name`.
@@ -241,17 +246,19 @@ mod tests {
     #[test]
     fn only_the_default_blog_may_take_the_base_domain_apex() {
         let blog = Uuid::now_v7();
-        for (hostname, tenant, allowed) in [
-            ("trovato.blog", DEFAULT_TENANT_ID, true),
-            ("trovato.blog", blog, false),
-            ("trovato.site", DEFAULT_TENANT_ID, false),
-            ("a.trovato.blog", DEFAULT_TENANT_ID, false),
-            ("blog.example.org", blog, true),
+        for (hostname, tenant, base, allowed) in [
+            ("trovato.blog", DEFAULT_TENANT_ID, "trovato.blog", true),
+            ("trovato.blog", blog, "trovato.blog", false),
+            ("trovato.site", DEFAULT_TENANT_ID, "trovato.blog", false),
+            ("a.trovato.blog", DEFAULT_TENANT_ID, "trovato.blog", false),
+            ("blog.example.org", blog, "trovato.blog", true),
+            ("office.local", DEFAULT_TENANT_ID, "office.local", false),
+            ("localhost", DEFAULT_TENANT_ID, "localhost", false),
         ] {
             assert_eq!(
-                may_take(hostname, tenant, Some("trovato.blog"), Some("trovato.site")),
+                may_take(hostname, tenant, Some(base), Some("trovato.site")),
                 allowed,
-                "{hostname} on {tenant}"
+                "{hostname} on {tenant} under {base}"
             );
         }
     }

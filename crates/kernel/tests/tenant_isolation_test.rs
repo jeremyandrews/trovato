@@ -7639,6 +7639,17 @@ fn the_base_domain_apex_serves_the_network_front_page_once_added_to_the_default_
             .await
             .expect("promote A's item");
 
+        // The apex must be free, so the cleanup below removes only the row
+        // this test adds.
+        let (status, _) = front_page_on(app, BASE_DOMAIN).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "the apex before it is added");
+        let taken: bool =
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM tenant_domain WHERE hostname = $1)")
+                .bind(BASE_DOMAIN)
+                .fetch_one(&app.db)
+                .await
+                .expect("look for the apex");
+        assert!(!taken, "the apex is already registered");
         let db = app.db.clone();
         defer_cleanup(move || async move {
             let _ = sqlx::query("DELETE FROM tenant_domain WHERE hostname = $1")
@@ -7649,8 +7660,6 @@ fn the_base_domain_apex_serves_the_network_front_page_once_added_to_the_default_
                 trovato_kernel::cache::generation::CacheKind::TenantDomains,
             );
         });
-        let (status, _) = front_page_on(app, BASE_DOMAIN).await;
-        assert_eq!(status, StatusCode::NOT_FOUND, "the apex before it is added");
         add_domain(
             &app.db,
             "default",

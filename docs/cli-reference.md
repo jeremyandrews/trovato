@@ -233,7 +233,7 @@ trovato blog domain add <machine_name> <hostname>
 ```
 
 Adds `hostname` to an existing blog as a further, non-primary domain,
-serving at once with no restart, through `services::tenant_service::add_domain`.
+served with no restart (running servers pick it up within a poll), through `services::tenant_service::add_domain`.
 It is refused for the same names `blog create --domain` refuses, and for a
 name another blog already holds (the error names that blog). One exception:
 `default`, the network itself, may take the bare `BASE_DOMAIN`, so the
