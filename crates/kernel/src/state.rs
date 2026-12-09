@@ -1345,6 +1345,14 @@ impl AppState {
         tap_services.set_group_service(&groups);
         tap_services.set_geo_service(&geo);
 
+        // The document conversion service, for the `doc-convert` host interface.
+        // Cron holds the strong reference, as the services hold it weakly.
+        let doc_convert = Arc::new(services::doc_convert::DocConvertService::new(
+            db.clone(),
+            files.clone(),
+        ));
+        tap_services.set_doc_convert_service(&doc_convert);
+
         // Late-bind the item-access seam into the gather service (Story 3.4):
         // gather is constructed before ItemService, so it holds a OnceLock the
         // item service fills here. Every gather read path now runs the shared
@@ -1371,6 +1379,7 @@ impl AppState {
         // And the gather service, so `query` from `tap_cron` and
         // `tap_queue_worker` runs on the same one request dispatch binds above.
         cron.set_gather_service(gather.clone());
+        cron.set_doc_convert_service(doc_convert.clone());
         // Same allowlist runtime `tap_services` carries, so `tap_cron` and
         // `tap_queue_worker` dispatch honor the same per-plugin grants a
         // request-path call does.

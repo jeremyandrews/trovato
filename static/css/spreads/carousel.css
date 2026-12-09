@@ -1,0 +1,184 @@
+/* The `carousel` spread (crates/kernel/spreads/carousel.spread.toml). The
+   server draws one scroll snap row that works without script; the kernel
+   `carousel` behaviour marks the carousel `data-enhanced` and adds its
+   controls. Slides per view are a finite set of classes per breakpoint (the
+   stock theme's breakpoint widths); nothing is an inline style. Attached
+   only to pages that draw a carousel. */
+.spread--carousel {
+    --spread-carousel-gap: var(--gap-md, 1rem);
+    --spread-carousel-per-view: 1;
+    --spread-carousel-peek: 0px;
+    position: relative;
+    margin: 0 0 var(--gap-md, 1rem);
+}
+
+.spread-carousel--peek { --spread-carousel-peek: 12%; }
+
+.spread-carousel__track {
+    display: flex;
+    gap: var(--spread-carousel-gap);
+    overflow-x: auto;
+    overscroll-behavior-x: contain;
+    scroll-snap-type: x mandatory;
+    scroll-behavior: smooth;
+    scrollbar-width: thin;
+    padding-block-end: 0.5rem;
+}
+
+.spread-carousel__track:focus-visible {
+    outline: 3px solid var(--primary, #1d4ed8);
+    outline-offset: 2px;
+}
+
+.spread-carousel__slide {
+    flex: 0 0 calc((100% - var(--spread-carousel-peek) - (var(--spread-carousel-per-view) - 1) * var(--spread-carousel-gap)) / var(--spread-carousel-per-view));
+    min-width: 0;
+    scroll-snap-align: start;
+    scroll-snap-stop: always;
+    overflow-wrap: break-word;
+}
+
+.spread-carousel--per-view-1 { --spread-carousel-per-view: 1; }
+.spread-carousel--per-view-2 { --spread-carousel-per-view: 2; }
+.spread-carousel--per-view-3 { --spread-carousel-per-view: 3; }
+.spread-carousel--per-view-4 { --spread-carousel-per-view: 4; }
+
+@media (min-width: 640px) {
+    .spread-carousel--sm-per-view-1 { --spread-carousel-per-view: 1; }
+    .spread-carousel--sm-per-view-2 { --spread-carousel-per-view: 2; }
+    .spread-carousel--sm-per-view-3 { --spread-carousel-per-view: 3; }
+    .spread-carousel--sm-per-view-4 { --spread-carousel-per-view: 4; }
+}
+
+@media (min-width: 768px) {
+    .spread-carousel--md-per-view-1 { --spread-carousel-per-view: 1; }
+    .spread-carousel--md-per-view-2 { --spread-carousel-per-view: 2; }
+    .spread-carousel--md-per-view-3 { --spread-carousel-per-view: 3; }
+    .spread-carousel--md-per-view-4 { --spread-carousel-per-view: 4; }
+}
+
+@media (min-width: 1024px) {
+    .spread-carousel--lg-per-view-1 { --spread-carousel-per-view: 1; }
+    .spread-carousel--lg-per-view-2 { --spread-carousel-per-view: 2; }
+    .spread-carousel--lg-per-view-3 { --spread-carousel-per-view: 3; }
+    .spread-carousel--lg-per-view-4 { --spread-carousel-per-view: 4; }
+}
+
+@media (min-width: 1280px) {
+    .spread-carousel--xl-per-view-1 { --spread-carousel-per-view: 1; }
+    .spread-carousel--xl-per-view-2 { --spread-carousel-per-view: 2; }
+    .spread-carousel--xl-per-view-3 { --spread-carousel-per-view: 3; }
+    .spread-carousel--xl-per-view-4 { --spread-carousel-per-view: 4; }
+}
+
+/* With the behaviour: the controls. Each target is at least 44 CSS pixels
+   (dots 24), and every control shows its focus. */
+.spread-carousel__controls {
+    display: flex;
+    align-items: center;
+    gap: var(--gap-sm, 0.5rem);
+    margin-block-end: var(--gap-sm, 0.5rem);
+}
+
+.spread-carousel__button {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 44px;
+    min-height: 44px;
+    padding: 0 0.75rem;
+    border: 1px solid var(--gray-500, #6b7280);
+    border-radius: var(--radius-full, 999px);
+    background: var(--white, #fff);
+    color: var(--gray-900, #111827);
+    font: inherit;
+    font-size: 1.25rem;
+    line-height: 1;
+    cursor: pointer;
+}
+
+.spread-carousel__button:hover { background: var(--gray-100, #f3f4f6); }
+
+.spread-carousel__button:focus-visible,
+.spread-carousel__dot:focus-visible {
+    outline: 3px solid var(--primary, #1d4ed8);
+    outline-offset: 2px;
+}
+
+.spread-carousel__button:disabled {
+    opacity: 0.45;
+    cursor: default;
+}
+
+.spread-carousel__rotation { font-size: 1rem; }
+
+.spread-carousel__count {
+    min-width: 4.5em;
+    text-align: center;
+    font-variant-numeric: tabular-nums;
+    color: var(--gray-700, #374151);
+}
+
+.spread-carousel__dots {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: center;
+    gap: 0.25rem;
+    margin-block-start: var(--gap-sm, 0.5rem);
+}
+
+.spread-carousel__dot {
+    width: 24px;
+    height: 24px;
+    padding: 0;
+    border: 0;
+    background: transparent;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+}
+
+.spread-carousel__dot::before {
+    content: "";
+    width: 12px;
+    height: 12px;
+    border-radius: 50%;
+    border: 2px solid var(--gray-600, #4b5563);
+    background: transparent;
+}
+
+.spread-carousel__dot[aria-selected="true"]::before {
+    background: var(--gray-900, #111827);
+    border-color: var(--gray-900, #111827);
+}
+
+.spread-carousel__controls[hidden],
+.spread-carousel__dots[hidden],
+.spread-carousel__dot[hidden] { display: none; }
+
+/* A fade shows one slide at a time, the others stacked beneath it. Only
+   with the behaviour: without it the slides stay one scrolling row. */
+.spread-carousel--fade[data-enhanced] .spread-carousel__track {
+    display: grid;
+    overflow: hidden;
+    scroll-snap-type: none;
+    touch-action: pan-y;
+}
+
+.spread-carousel--fade[data-enhanced] .spread-carousel__slide {
+    grid-area: 1 / 1;
+    opacity: 0;
+    visibility: hidden;
+    transition: opacity 0.4s ease, visibility 0.4s;
+}
+
+.spread-carousel--fade[data-enhanced] .spread-carousel__slide[data-current] {
+    opacity: 1;
+    visibility: visible;
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .spread-carousel__track { scroll-behavior: auto; }
+    .spread-carousel--fade[data-enhanced] .spread-carousel__slide { transition: none; }
+}

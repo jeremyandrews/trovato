@@ -415,3 +415,32 @@ async fn greedy_callee_stopped_by_limiter_surfaces_target_errored() {
         "the target-errored detail must carry the attributed limiter message, got: {err}"
     );
 }
+
+// =============================================================================
+// plugin-api.caller: the direct calling plugin, none in a kernel dispatched tap.
+// =============================================================================
+
+#[tokio::test]
+async fn caller_is_the_plugin_that_invoked() {
+    let runtime = shared_runtime();
+    let outcome = invoke(&runtime, "test_e2e_callee", "whoami", "{}").await;
+    let seen: Value = serde_json::from_str(ok_of(&outcome)).expect("whoami result is JSON");
+    assert_eq!(seen, json!({ "caller": "test_e2e_caller" }));
+}
+
+#[tokio::test]
+async fn caller_in_a_nested_invoke_is_the_direct_caller() {
+    let runtime = shared_runtime();
+    let outcome = invoke(&runtime, "test_e2e_callee", "relay", "{}").await;
+    let relayed: Value = serde_json::from_str(ok_of(&outcome)).expect("relay result is JSON");
+    let inner: Value = serde_json::from_str(relayed["inner"].as_str().expect("inner result"))
+        .expect("inner result is JSON");
+    assert_eq!(inner, json!({ "caller": "test_e2e_callee" }));
+}
+
+#[tokio::test]
+async fn caller_is_none_in_a_tap_the_kernel_dispatched() {
+    let runtime = shared_runtime();
+    let outcome = drive(&runtime, json!({ "target": "", "function": "@caller" })).await;
+    assert_eq!(outcome, json!({ "caller": null }));
+}

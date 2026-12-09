@@ -25,14 +25,14 @@ use sqlx::PgPool;
 
 use super::filter::{
     AttributeDecl, ConfiguredHtmlFilter, FilterPipeline, FilteredHtmlFilter, HtmlEscapeFilter,
-    NewlineFilter, TrustedHtmlFilter, UrlFilter,
+    MarkdownFilter, NewlineFilter, TrustedHtmlFilter, UrlFilter,
 };
 
 /// The format every user may use, and the fallback for an unknown one.
 pub const PLAIN_TEXT: &str = "plain_text";
 
 /// The formats the kernel ships, which cannot be deleted.
-pub const BUILT_IN: [&str; 3] = ["plain_text", "filtered_html", "full_html"];
+pub const BUILT_IN: [&str; 4] = ["plain_text", "filtered_html", "full_html", "markdown"];
 
 /// Tags a format may never allow: ammonia removes their content whatever the
 /// allow list says, and refuses a list that names them.
@@ -49,6 +49,9 @@ pub enum FilterKind {
     /// Trusted rich HTML, cleaned by a fixed, permissive ammonia allowlist
     /// ([`super::TrustedHtmlFilter`]): never rendered raw, whatever wrote it.
     None,
+    /// Markdown, rendered by the kernel's one Markdown renderer and cleaned
+    /// by [`super::Policy::Markdown`] (added by B297c).
+    Markdown,
 }
 
 impl FilterKind {
@@ -58,6 +61,7 @@ impl FilterKind {
             FilterKind::Escape => "escape",
             FilterKind::Html => "html",
             FilterKind::None => "none",
+            FilterKind::Markdown => "markdown",
         }
     }
 
@@ -67,6 +71,7 @@ impl FilterKind {
             "escape" => Some(FilterKind::Escape),
             "html" => Some(FilterKind::Html),
             "none" => Some(FilterKind::None),
+            "markdown" => Some(FilterKind::Markdown),
             _ => None,
         }
     }
@@ -77,6 +82,7 @@ impl FilterKind {
             FilterKind::Escape => "Escape all HTML",
             FilterKind::Html => "Limit to allowed tags",
             FilterKind::None => "Trusted HTML (scripts and event handlers removed)",
+            FilterKind::Markdown => "Markdown",
         }
     }
 }
@@ -128,6 +134,7 @@ impl TextFormat {
                 &self.allowed_attributes,
             )),
             FilterKind::None => pipeline.add(TrustedHtmlFilter),
+            FilterKind::Markdown => pipeline.add(MarkdownFilter),
         };
         if self.convert_newlines {
             pipeline = pipeline.add(NewlineFilter);
@@ -177,6 +184,16 @@ pub fn built_in() -> Vec<TextFormat> {
             allowed_tags: Vec::new(),
             allowed_attributes: BTreeMap::new(),
             convert_newlines: true,
+            convert_urls: false,
+        },
+        TextFormat {
+            format: "markdown".to_string(),
+            name: "Markdown".to_string(),
+            weight: 3,
+            filter: FilterKind::Markdown,
+            allowed_tags: Vec::new(),
+            allowed_attributes: BTreeMap::new(),
+            convert_newlines: false,
             convert_urls: false,
         },
     ]

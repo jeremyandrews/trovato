@@ -23,9 +23,11 @@ The authoritative source is `crates/plugin-sdk/src/host_errors.rs`.
 | -13 | `ERR_SERIALIZE_FAILED` | Result serialization to JSON failed | Kernel bug — file issue |
 | -14 | `ERR_PARAM_DESERIALIZE` | JSON parameter deserialization failed | Check parameter JSON format |
 | -15 | `ERR_INVALID_IDENTIFIER` | Invalid table or column name | Names must match `[a-zA-Z_][a-zA-Z0-9_]*` |
-| -82 | `ERR_DB_BATCH_TOO_LARGE` | `insert-many` was given more than 500 rows, or `search-index-enqueue` more than 10,000 ids; nothing was written (added by B80; B218) | Split the batch |
+| -82 | `ERR_DB_BATCH_TOO_LARGE` | `insert-many` was given more than 500 rows, `batch` more than 50 ops or a `batch` answer too large for the output buffer (rolled back), or `search-index-enqueue` more than 10,000 ids; nothing was written (added by B80; B218) | Split the batch |
+| -87 | `ERR_DB_GUARD_UNMATCHED` | A guarded `update` or `delete` of `batch` matched no row; the whole batch was rolled back (added by B491) | Treat it as "the condition no longer holds", for example a balance that is too low |
+| -88 | `ERR_DB_CONSTRAINT` | A unique or exclusion constraint refused a write of `batch`; the whole batch was rolled back (added by B491) | Treat it as "this fact was already recorded" |
 
-An array `where` on `update` or `delete` that is empty, names an unknown op, or has an empty `in` list is `-14`, as are `insert-many` rows that disagree on their columns, and a `search-index-enqueue` argument that is not a JSON array of UUIDs.
+An array `where` on `update` or `delete` that is empty, names an unknown op, or has an empty `in` list is `-14`, as are a `batch` that is empty or holds a malformed op, an `update` op with neither `set` nor `add`, `insert-many` rows that disagree on their columns, and a `search-index-enqueue` argument that is not a JSON array of UUIDs.
 
 ## AI API Errors
 
@@ -166,6 +168,20 @@ Returned by the `trovato:kernel/group-api` host functions (B298c).
 | -112 | `ERR_GROUP_DENIED` | The acting user may not do that in this group | Show the user why, or hide the control |
 | -113 | `ERR_GROUP_CONFLICT` | The join policy or the membership's state does not allow it: a closed group, a request already waiting, an invitation that expired, nothing to answer | Re read the membership and offer the action that fits |
 | -114 | `ERR_GROUP_LIMIT` | The group is at its `max_members` | Tell the user the group is full |
+
+## Document Conversion Errors
+
+Returned by `host::convert_file` (`trovato:kernel/doc-convert` `convert-file`, B297c). The WIT contract names each by a short code.
+
+| Code | Constant | Meaning | Recovery |
+|------|----------|---------|----------|
+| -120 | `ERR_DOC_NOT_FOUND` (`not-found`) | No such file, the id is not a uuid, or its bytes are gone from storage | Check the id |
+| -121 | `ERR_DOC_TOO_LARGE` (`too-large`) | Over the site's `max_input_bytes` or `max_pages`, a ZIP bomb, or a result larger than the output buffer | Ask for a smaller document |
+| -122 | `ERR_DOC_NEEDS_OCR` (`needs-ocr`) | A PDF with no text layer; not a failure of the file | Offer OCR elsewhere, or keep the file as it is |
+| -123 | `ERR_DOC_MALFORMED` (`malformed`) | Not a valid document of its kind, or the converter failed on it | Tell the user the file is damaged |
+| -124 | `ERR_DOC_UNSUPPORTED` (`unsupported`) | A file type the converter does not handle | Convert only DOCX, ODT, PDF and plain text |
+| -125 | `ERR_DOC_TIMED_OUT` (`timed-out`) | The conversion passed the site's `time_limit_secs` and was abandoned | Try a smaller document |
+| -126 | `ERR_DOC_DENIED` (`denied`) | The acting user may not view the file, or a background call from a plugin without `item_background` | Check access, or declare `item_background` |
 
 ## User Directory Errors
 

@@ -617,6 +617,8 @@ pub const KNOWN_HOST_INTERFACES: &[&str] = &[
     "geo",
     // Membership as the acting user (added by B298c).
     "group-api",
+    // Convert a stored document to Markdown (added by B297c).
+    "doc-convert",
 ];
 
 fn default_true() -> bool {

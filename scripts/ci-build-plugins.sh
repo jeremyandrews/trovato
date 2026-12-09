@@ -81,6 +81,7 @@ PLUGINS=(
   trovato_geo_nominatim
   test_geo_caller
   test_geo_provider
+  test_doc_convert
   test_mail_slot_faulty
   trovato_categories
   trovato_comments

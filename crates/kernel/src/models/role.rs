@@ -187,6 +187,7 @@ pub const KERNEL_PERMISSIONS: &[&str] = &[
     "administer languages",
     "use filtered_html",
     "use full_html",
+    "use markdown",
     "use ai",
     "use ai chat",
     "use ai assistant",

@@ -1,0 +1,38 @@
+query_id: stories_tabs
+label: Story tabs
+description: The stories by place.
+definition:
+  base_table: item
+  fields: []
+  filters:
+  - exposed: false
+    exposed_label: null
+    field: status
+    operator: equals
+    value: 1
+  includes: {}
+  item_type: story
+  relationships: []
+  sorts:
+  - direction: asc
+    field: created
+    nulls: null
+  stage_aware: true
+display:
+  canonical_url: null
+  empty_text: null
+  footer: null
+  format: list
+  header: null
+  items_per_page: 6
+  pager:
+    enabled: false
+    show_count: false
+    style: full
+  spread:
+    name: tabs
+    settings:
+      label_field: field_place
+  row:
+    lens: card
+plugin: core

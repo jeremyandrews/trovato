@@ -1,0 +1,95 @@
+/* The `gallery` spread (crates/kernel/spreads/gallery.spread.toml):
+   thumbnails in a grid, columns per breakpoint, gap and aspect ratio as a
+   finite set of classes; the lightbox dialog the `lightbox` behaviour
+   opens. Attached only to pages that draw a gallery. */
+.spread--gallery {
+    display: grid;
+    list-style: none;
+    margin: 0 0 var(--gap-md, 1rem);
+    padding: 0;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+.spread-gallery__cell { min-width: 0; overflow-wrap: break-word; }
+.spread-gallery__figure { margin: 0; }
+
+.spread-gallery__link {
+    display: block;
+    border-radius: var(--radius-lg, 0.5rem);
+    overflow: hidden;
+}
+
+.spread-gallery__link:focus-visible {
+    outline: 3px solid var(--primary, #1d4ed8);
+    outline-offset: 2px;
+}
+
+.spread-gallery__image {
+    display: block;
+    width: 100%;
+    height: auto;
+    object-fit: cover;
+}
+
+.spread-gallery__caption {
+    margin-block-start: 0.25rem;
+    font-size: 0.875rem;
+}
+
+.spread-gallery--cols-1 { grid-template-columns: repeat(1, minmax(0, 1fr)); }
+.spread-gallery--cols-2 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.spread-gallery--cols-3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.spread-gallery--cols-4 { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+.spread-gallery--cols-5 { grid-template-columns: repeat(5, minmax(0, 1fr)); }
+.spread-gallery--cols-6 { grid-template-columns: repeat(6, minmax(0, 1fr)); }
+
+@media (min-width: 640px) {
+    .spread-gallery--sm-cols-1 { grid-template-columns: repeat(1, minmax(0, 1fr)); }
+    .spread-gallery--sm-cols-2 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .spread-gallery--sm-cols-3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+    .spread-gallery--sm-cols-4 { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+    .spread-gallery--sm-cols-5 { grid-template-columns: repeat(5, minmax(0, 1fr)); }
+    .spread-gallery--sm-cols-6 { grid-template-columns: repeat(6, minmax(0, 1fr)); }
+}
+
+@media (min-width: 768px) {
+    .spread-gallery--md-cols-1 { grid-template-columns: repeat(1, minmax(0, 1fr)); }
+    .spread-gallery--md-cols-2 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .spread-gallery--md-cols-3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+    .spread-gallery--md-cols-4 { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+    .spread-gallery--md-cols-5 { grid-template-columns: repeat(5, minmax(0, 1fr)); }
+    .spread-gallery--md-cols-6 { grid-template-columns: repeat(6, minmax(0, 1fr)); }
+}
+
+@media (min-width: 1024px) {
+    .spread-gallery--lg-cols-1 { grid-template-columns: repeat(1, minmax(0, 1fr)); }
+    .spread-gallery--lg-cols-2 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .spread-gallery--lg-cols-3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+    .spread-gallery--lg-cols-4 { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+    .spread-gallery--lg-cols-5 { grid-template-columns: repeat(5, minmax(0, 1fr)); }
+    .spread-gallery--lg-cols-6 { grid-template-columns: repeat(6, minmax(0, 1fr)); }
+}
+
+@media (min-width: 1280px) {
+    .spread-gallery--xl-cols-1 { grid-template-columns: repeat(1, minmax(0, 1fr)); }
+    .spread-gallery--xl-cols-2 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .spread-gallery--xl-cols-3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+    .spread-gallery--xl-cols-4 { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+    .spread-gallery--xl-cols-5 { grid-template-columns: repeat(5, minmax(0, 1fr)); }
+    .spread-gallery--xl-cols-6 { grid-template-columns: repeat(6, minmax(0, 1fr)); }
+}
+
+.spread-gallery--gap-none { gap: var(--gap-none, 0); }
+.spread-gallery--gap-xs { gap: var(--gap-xs, 0.25rem); }
+.spread-gallery--gap-sm { gap: var(--gap-sm, 0.5rem); }
+.spread-gallery--gap-md { gap: var(--gap-md, 1rem); }
+.spread-gallery--gap-lg { gap: var(--gap-lg, 1.5rem); }
+.spread-gallery--gap-xl { gap: var(--gap-xl, 2rem); }
+/* The thumbnails at the chosen ratio. */
+.spread-gallery--ratio-1-1 .spread-gallery__image { aspect-ratio: 1 / 1; }
+.spread-gallery--ratio-4-3 .spread-gallery__image { aspect-ratio: 4 / 3; }
+.spread-gallery--ratio-3-2 .spread-gallery__image { aspect-ratio: 3 / 2; }
+.spread-gallery--ratio-16-9 .spread-gallery__image { aspect-ratio: 16 / 9; }
+.spread-gallery--ratio-21-9 .spread-gallery__image { aspect-ratio: 21 / 9; }
+.spread-gallery--ratio-2-3 .spread-gallery__image { aspect-ratio: 2 / 3; }
+.spread-gallery--ratio-3-4 .spread-gallery__image { aspect-ratio: 3 / 4; }
