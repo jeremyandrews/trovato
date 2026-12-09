@@ -65,7 +65,7 @@
 //!   - `≥ 0`: rows inserted, all of them in one statement
 //!
 //! - **`batch(ops_ptr, ops_len, out_ptr, out_max_len) → i32`** (B491)
-//!   - `-82`: more than 50 ops ([`ERR_DB_BATCH_TOO_LARGE`]), nothing written
+//!   - `-82`: more than 50 ops, or an answer too large for the buffer ([`ERR_DB_BATCH_TOO_LARGE`]), nothing written
 //!   - `-14`: no ops, or an op that is malformed, unknown, or has neither `set` nor `add`
 //!   - `-16`: an op names a table outside the allowlist; `-15`: a bad identifier
 //!   - `-87`: a guarded op matched no row ([`ERR_DB_GUARD_UNMATCHED`]), rolled back

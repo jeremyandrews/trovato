@@ -138,7 +138,8 @@ interface db {
     /// ERR_DB_GUARD_UNMATCHED). A unique or exclusion violation rolls it back
     /// with -88 (ERR_DB_CONSTRAINT). Every op passes its single call's checks
     /// before anything runs, so one refusal writes nothing; more than 50 ops
-    /// is -82 and a malformed op or an empty array is -14. Ops run in order and
+    /// or an answer too large for the output buffer (rolled back) is -82 and a
+    /// malformed op or an empty array is -14. Ops run in order and
     /// cannot refer to one another's results, so a plugin that needs an id
     /// supplies its own. Each statement has the single calls' timeout, and the
     /// batch is rolled back past three times it. Returns a JSON array with one

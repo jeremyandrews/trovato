@@ -2,7 +2,7 @@
 //! B491: `db.batch`, up to 50 structured writes in one transaction.
 //!
 //! A WAT probe calls the real host function with the allowlist of a plugin
-//! that owns three tables (`b491_ledger`, `b491_balance`, `b491_grant`) and
+//! that owns four tables (`b491_ledger`, `b491_balance`, `b491_grant`, `b491_unique`) and
 //! `lens_config`, a kernel table whose cache generation a write bumps.
 //!
 //! Requires Postgres and Redis.
@@ -45,7 +45,7 @@ fn batch_wat(ops: &str) -> String {
 fn policy() -> DbPolicy {
     let manifest = "name = \"batch_probe\"\ndescription = \"probe\"\nversion = \"0.1.0\"\n\
          [capabilities]\nhost_interfaces = [\"db\"]\n\
-         db_tables = [\"b491_ledger\", \"b491_balance\", \"b491_grant\", \"lens_config\"]\n";
+         db_tables = [\"b491_ledger\", \"b491_balance\", \"b491_grant\", \"b491_unique\", \"lens_config\"]\n";
     let info = PluginInfo::parse_str(manifest, std::path::Path::new("batch_probe.info.toml"))
         .expect("probe manifest parses");
     DbPolicy::derive(&info, std::path::Path::new("."))
@@ -109,6 +109,8 @@ impl Run {
              (id text PRIMARY KEY, run text NOT NULL, refundable bigint NOT NULL, \
               provider_synced_at bigint NOT NULL DEFAULT 0)",
             "CREATE TABLE IF NOT EXISTS b491_grant (id text PRIMARY KEY, run text NOT NULL)",
+            "CREATE TABLE IF NOT EXISTS b491_unique (id text PRIMARY KEY, run text NOT NULL, tag text, \
+             UNIQUE (run, tag) DEFERRABLE INITIALLY DEFERRED)",
         ] {
             sqlx::query(ddl)
                 .execute(&mut *tx)
@@ -119,7 +121,7 @@ impl Run {
         let id = Uuid::now_v7().simple().to_string();
         let (pool, run) = (app.db.clone(), id.clone());
         common::defer_cleanup(move || async move {
-            for table in ["b491_ledger", "b491_balance", "b491_grant"] {
+            for table in ["b491_ledger", "b491_balance", "b491_grant", "b491_unique"] {
                 sqlx::query(AssertSqlSafe(format!("DELETE FROM {table} WHERE run = $1")))
                     .bind(&run)
                     .execute(&pool)
@@ -262,15 +264,9 @@ fn two_reservations_started_together_let_exactly_one_through() {
                 run.reserve(&format!("b{round}"), 600),
             );
             let (a, b) = tokio::join!(batch(app, &first), batch(app, &second));
-            let mut codes = [a.code > 0, b.code > 0];
+            let mut codes = [a.code.min(0), b.code.min(0)];
             codes.sort();
-            assert_eq!(
-                codes,
-                [false, true],
-                "round {round}: {} and {}",
-                a.code,
-                b.code
-            );
+            assert_eq!(codes, [ERR_DB_GUARD_UNMATCHED, 0], "round {round}");
             assert_eq!(run.refundable(app).await, 400, "round {round}");
             assert_eq!(run.count(app, "b491_ledger").await, 1, "round {round}");
         }
@@ -360,25 +356,64 @@ fn cache_generations_bump_once_after_a_commit_and_not_after_a_rollback() {
             json!({"op": "insert", "table": "lens_config",
                    "data": {"item_type": format!("b491_{}", run.id), "lens": name, "changed": 0}})
         };
-        let generation = || async {
-            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        let read = || async {
             generation::current(app.state.redis(), CacheKind::Lenses)
                 .await
                 .unwrap_or(0)
         };
+        // The bump runs on a spawned task, so wait for it rather than guess.
+        let wait_for = |want: i64| async move {
+            for _ in 0..100 {
+                if read().await >= want {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+            panic!("the generation never reached {want}");
+        };
 
-        let before = generation().await;
+        let before = read().await;
         let rolled_back = json!([lens("a"), run.ledger("x"), run.ledger("x")]);
         assert_eq!(batch(app, &rolled_back).await.code, ERR_DB_CONSTRAINT);
-        assert_eq!(
-            generation().await,
-            before,
-            "a rolled back batch bumps nothing"
-        );
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        assert_eq!(read().await, before, "a rolled back batch bumps nothing");
 
         let committed = json!([lens("a"), lens("b")]);
         assert!(batch(app, &committed).await.code > 0);
-        assert_eq!(generation().await, before + 1, "one bump for two writes");
+        wait_for(before + 1).await;
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        assert_eq!(read().await, before + 1, "one bump for two writes");
+    });
+}
+
+#[test]
+fn a_deferred_constraint_failing_at_commit_answers_the_constraint_code() {
+    run_test(async {
+        let app = common::shared_app().await;
+        let run = Run::new(app).await;
+        let row = |name: &str| {
+            json!({"op": "insert", "table": "b491_unique",
+                   "data": {"id": run.key(name), "run": run.id, "tag": "same"}})
+        };
+        let answer = batch(app, &json!([run.ledger("a"), row("1"), row("2")])).await;
+        assert_eq!(answer.code, ERR_DB_CONSTRAINT);
+        assert_eq!(run.count(app, "b491_ledger").await, 0);
+        assert_eq!(run.count(app, "b491_unique").await, 0);
+    });
+}
+
+#[test]
+fn an_answer_too_large_for_the_buffer_rolls_the_batch_back() {
+    run_test(async {
+        let app = common::shared_app().await;
+        let run = Run::new(app).await;
+        let wide = json!({"op": "insert", "table": "b491_ledger",
+            "data": {"id": run.key("wide"), "run": run.id, "note": "x".repeat(300_000)}});
+        assert_eq!(
+            batch(app, &json!([wide])).await.code,
+            ERR_DB_BATCH_TOO_LARGE
+        );
+        assert_eq!(run.count(app, "b491_ledger").await, 0);
     });
 }
 

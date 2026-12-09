@@ -2261,8 +2261,9 @@ match batch {
 }
 ```
 
-Two requests reserving at once cannot both succeed: the second update waits for
-the first to commit, then finds the balance too low and matches no row.
+Two requests reserving at once cannot overspend: the second update waits for
+the first to commit, then checks the balance that is left. With 1,000 left,
+reservations of 600 and 600 let one through, while 400 and 400 both fit.
 
 Ops cannot refer to one another's results, so a row whose id a later op needs
 gets an id the plugin made itself, such as a UUID. More than 50 ops is `-82`,
@@ -2271,8 +2272,8 @@ same column in both, or a delta that is not an integer, is `-14`. A table outsid
 your allowlist is `-16`, and a bad name `-15`. Each statement has the 5 second
 limit a single call has, and the batch is rolled back past 15 seconds in all
 (`-12`). The answer comes back through the same 256 KiB output buffer as an
-`insert`'s, so a batch of very wide rows can commit and still report an error
-to read it; keep returned rows small. There is no raw SQL in a batch.
+`insert`'s, so a batch whose answer would not fit is rolled back and answers `-82`;
+keep returned rows small. There is no raw SQL in a batch.
 
 ### Raw SQL (Requires `raw_sql`)
 

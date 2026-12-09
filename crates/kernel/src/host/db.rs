@@ -358,7 +358,7 @@ fn refuse_per_blog_on_blog_host<'a>(
     }
     match tables
         .into_iter()
-        .find(|table| crate::tenant_scope::is_refused_on_blog_host(table))
+        .find(|table| crate::tenant_scope::is_refused_on_blog_host(&table.to_ascii_lowercase()))
     {
         Some(table) => {
             warn!(
@@ -916,10 +916,13 @@ async fn run_batch(
 ///
 /// Each statement keeps the single calls' timeout; the batch as a whole is
 /// rolled back past three times it. Caches are cleared once, after the commit.
+/// An answer that would not fit `out_max` bytes rolls the batch back
+/// ([`host_errors::ERR_DB_BATCH_TOO_LARGE`]), so an error never follows a commit.
 async fn do_batch(
     policy: &DbPolicy,
     pool: &PgPool,
     ops_json: &str,
+    out_max: usize,
 ) -> std::result::Result<String, i32> {
     let ops: Vec<serde_json::Value> =
         serde_json::from_str(ops_json).map_err(|_| host_errors::ERR_PARAM_DESERIALIZE)?;
@@ -931,7 +934,10 @@ async fn do_batch(
     }
     let plan = ops
         .into_iter()
-        .map(|op| plan_op(policy, op))
+        .enumerate()
+        .map(|(i, op)| {
+            plan_op(policy, op).inspect_err(|code| warn!(op = i, code, "plugin batch refused"))
+        })
         .collect::<std::result::Result<Vec<_>, _>>()?;
 
     let failed = |e: sqlx::Error| {
@@ -946,7 +952,7 @@ async fn do_batch(
     .map_err(failed)?;
     let budget = std::time::Duration::from_millis(u64::from(PLUGIN_QUERY_TIMEOUT_MS) * 3);
     let answers = match tokio::time::timeout(budget, run_batch(&mut tx, &plan)).await {
-        Ok(Ok(answers)) => answers,
+        Ok(Ok(answers)) => serde_json::to_string(&answers).ok(),
         Ok(Err(code)) => {
             let _ = tx.rollback().await;
             return Err(code);
@@ -957,9 +963,21 @@ async fn do_batch(
             return Err(host_errors::ERR_SQL_FAILED);
         }
     };
-    tx.commit().await.map_err(failed)?;
+    let answers = match answers {
+        Some(answers) if answers.len() < out_max => answers,
+        Some(_) => {
+            warn!("plugin batch rolled back: its answer does not fit the output buffer");
+            let _ = tx.rollback().await;
+            return Err(host_errors::ERR_DB_BATCH_TOO_LARGE);
+        }
+        None => {
+            let _ = tx.rollback().await;
+            return Err(host_errors::ERR_SERIALIZE_FAILED);
+        }
+    };
+    tx.commit().await.map_err(|e| batch_error(plan.len(), &e))?;
     clear_and_bump_tables(plan.iter().map(|p| p.stmt.table.as_str())).await;
-    serde_json::to_string(&answers).map_err(|_| host_errors::ERR_SERIALIZE_FAILED)
+    Ok(answers)
 }
 
 /// Most rows one `insert-many` writes.
@@ -1343,7 +1361,14 @@ pub fn register_db_functions(linker: &mut Linker<PluginState>) -> Result<()> {
                         return host_errors::ERR_NO_SERVICES;
                     };
                     let pool = services.db.clone();
-                    match do_batch(&policy, &pool, &ops).await {
+                    match do_batch(
+                        &policy,
+                        &pool,
+                        &ops,
+                        usize::try_from(out_max_len).unwrap_or(0),
+                    )
+                    .await
+                    {
                         Ok(result) => write_string_to_memory(
                             &memory,
                             &mut caller,
@@ -1889,6 +1914,19 @@ mod tests {
                 host_errors::ERR_TABLE_NOT_DECLARED
             )
         );
+    }
+
+    #[tokio::test]
+    async fn a_batch_op_names_a_per_blog_table_in_any_case_on_a_blog_host() {
+        let policy = DbPolicy::from_parts("probe", ["Item".to_string()], false);
+        let ops = r#"[{"op":"insert","table":"Item","data":{"title":"x"}}]"#;
+        let refused = crate::tenant_scope::scope(on_blog(), async {
+            do_batch(&policy, &lazy_pool(), ops, 1024)
+                .await
+                .unwrap_err()
+        })
+        .await;
+        assert_eq!(refused, host_errors::ERR_TABLE_NOT_DECLARED);
     }
 
     #[tokio::test]
