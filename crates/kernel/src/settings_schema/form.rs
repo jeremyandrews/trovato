@@ -176,7 +176,7 @@ fn element_for(
             .attribute("step", "0.001")
             .attribute("min", seconds(*min))
             .attribute("max", seconds(*max))
-            .suffix("seconds"),
+            .unit("seconds"),
         FieldKind::HeadingLevel => FormElement::select(
             (2..=6)
                 .map(|l| (l.to_string(), format!("Heading {l}")))

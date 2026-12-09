@@ -276,6 +276,11 @@ pub struct FormElement {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub suffix: Option<String>,
 
+    /// The unit a number is entered in ("seconds"): English text the
+    /// template translates and shows after the input, which it describes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unit: Option<String>,
+
     /// AJAX callback configuration.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ajax: Option<AjaxConfig>,
@@ -426,6 +431,7 @@ impl FormElement {
             placeholder: None,
             prefix: None,
             suffix: None,
+            unit: None,
             ajax: None,
             data_options: false,
         }
@@ -509,6 +515,12 @@ impl FormElement {
     /// Set suffix markup.
     pub fn suffix(mut self, suffix: impl Into<String>) -> Self {
         self.suffix = Some(suffix.into());
+        self
+    }
+
+    /// Set the unit a number is entered in, translated when drawn.
+    pub fn unit(mut self, unit: impl Into<String>) -> Self {
+        self.unit = Some(unit.into());
         self
     }
 }

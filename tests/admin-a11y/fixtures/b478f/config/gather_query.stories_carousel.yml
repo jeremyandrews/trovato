@@ -1,0 +1,41 @@
+query_id: stories_carousel
+label: Story carousel
+description: Photo stories from around Tuscany, one slide at a time.
+definition:
+  base_table: item
+  fields: []
+  filters:
+  - exposed: false
+    exposed_label: null
+    field: status
+    operator: equals
+    value: 1
+  includes: {}
+  item_type: story
+  relationships: []
+  sorts:
+  - direction: asc
+    field: created
+    nulls: null
+  stage_aware: true
+display:
+  canonical_url: null
+  empty_text: null
+  footer: null
+  format: list
+  header: null
+  items_per_page: 14
+  pager:
+    enabled: false
+    show_count: false
+    style: full
+  spread:
+    name: carousel
+    settings:
+      per_view:
+        base: 1
+        md: 2
+        lg: 3
+  row:
+    lens: card
+plugin: core

@@ -222,8 +222,7 @@ async fn lens_rows(
             id: row.id,
             lens: Some(row.tree.lens.lens.clone()),
             html: row.html,
-            cells: Vec::new(),
-            group_values: Vec::new(),
+            ..PlannedRow::default()
         }));
     }
     Some(planned)
@@ -414,7 +413,7 @@ fn field_rows(
                 lens: None,
                 html,
                 cells,
-                group_values: Vec::new(),
+                ..PlannedRow::default()
             }
         })
         .collect()
@@ -496,7 +495,15 @@ pub async fn render(state: &AppState, page: Page<'_>, effective: &Effective) -> 
     } else {
         page.heading_level
     };
-    let row_level = spread_plan::row_heading_level(&wrapper.grouping, base);
+    let mut row_level = spread_plan::row_heading_level(&wrapper.grouping, base);
+    let tokens_theme = state.theme().current_tokens();
+    let named = named_rows(effective, &tokens_theme, &page.query.query_id);
+    // An accordion's or tabs' rows sit under their own row headings.
+    if let Some(named) = &named
+        && named.titled
+    {
+        row_level = spread_plan::row_title_level(&named.settings, row_level);
+    }
     let mut shape: ThemeShape = (None, Vec::new());
 
     let (mut rows, fields_used) = match &effective.row {
@@ -541,6 +548,9 @@ pub async fn render(state: &AppState, page: Page<'_>, effective: &Effective) -> 
             .map(|level| row_value(raw, &level.field))
             .collect();
     }
+    if let Some(named) = &named {
+        name_rows(state, &page, named, &mut rows);
+    }
 
     let escape_text = |s: &str| s.to_string();
     let escape_html = |s: &str| crate::routes::helpers::html_escape(s);
@@ -564,7 +574,6 @@ pub async fn render(state: &AppState, page: Page<'_>, effective: &Effective) -> 
             ))
         })
     };
-    let tokens_theme = state.theme().current_tokens();
     let columns = fields_used
         .as_ref()
         .map(|f| columns(f, &page))
@@ -603,6 +612,7 @@ pub async fn render(state: &AppState, page: Page<'_>, effective: &Effective) -> 
         },
         heading_level: page.heading_level,
         extra_classes: shape.1,
+        gather_label: &page.query.label,
     };
     let mut tree = spread_plan::plan_spread(input);
     finish_columns(&mut tree);
@@ -637,6 +647,155 @@ pub async fn render(state: &AppState, page: Page<'_>, effective: &Effective) -> 
         scripts,
         hidden: false,
     }
+}
+
+/// What an interactive spread reads from each row beyond its drawing.
+struct Named {
+    /// The spread's settings, normalised.
+    settings: Map<String, Value>,
+    /// The setting naming the field a row's label comes from.
+    label_field: &'static str,
+    /// Whether each row is drawn under its own heading (accordion, tabs).
+    titled: bool,
+    /// Whether each row shows its image (gallery).
+    image: bool,
+}
+
+/// What `effective`'s spread reads from each row, `None` for a spread that
+/// names no row (list, grid, table, carousel).
+fn named_rows(
+    effective: &Effective,
+    tokens: &crate::theme::tokens::ThemeTokens,
+    gather: &str,
+) -> Option<Named> {
+    let (label_field, titled, image) = match effective.spread.name() {
+        spread::ACCORDION => ("heading_field", true, false),
+        spread::TABS => ("label_field", true, false),
+        spread::GALLERY => ("caption_field", false, true),
+        _ => return None,
+    };
+    let ctx = crate::settings_schema::ValidationContext::new(tokens);
+    let settings = effective.spread.schema().read(
+        &effective.settings,
+        &ctx,
+        &format!("gather_display:{gather}"),
+    );
+    Some(Named {
+        settings,
+        label_field,
+        titled,
+        image,
+    })
+}
+
+/// `value` as one line of plain text: a string with its tags taken out, a
+/// number, the first of a list, an object's `value` (or `label`, `title`);
+/// `None` when that is empty.
+pub fn plain_text(value: &Value) -> Option<String> {
+    let text = match value {
+        Value::String(s) if s.contains('<') || s.contains('&') => {
+            crate::content::page_meta::text_of(s)
+        }
+        Value::String(s) => s.clone(),
+        Value::Number(n) => n.to_string(),
+        Value::Array(values) => return values.iter().find_map(plain_text),
+        Value::Object(obj) => {
+            return ["value", "label", "title"]
+                .iter()
+                .find_map(|k| obj.get(*k).and_then(plain_text));
+        }
+        _ => return None,
+    };
+    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    (!text.is_empty()).then_some(text)
+}
+
+/// Give each row its label and, for a gallery, its image, read from the
+/// gather's own row: its fields already cut by the field access pass, its
+/// files already resolved by the gather (`files`), so nothing is loaded.
+fn name_rows(state: &AppState, page: &Page<'_>, named: &Named, rows: &mut [PlannedRow]) {
+    let chosen = |key: &str| {
+        named
+            .settings
+            .get(key)
+            .and_then(Value::as_str)
+            .filter(|f| !f.is_empty())
+            .map(str::to_string)
+    };
+    let label_field = chosen(named.label_field);
+    let image_field = chosen("image_field");
+    // The image field of each item type, found once per type.
+    let mut type_image: std::collections::HashMap<String, Option<String>> =
+        std::collections::HashMap::new();
+    for (row, raw) in rows.iter_mut().zip(&page.result.items) {
+        let title = raw.get("title").and_then(plain_text);
+        row.label = label_field
+            .as_deref()
+            .and_then(|f| plain_text(&row_value(raw, f)))
+            .or(title);
+        if !named.image {
+            continue;
+        }
+        let item_type = raw
+            .get("type")
+            .and_then(Value::as_str)
+            .or(page.query.definition.item_type.as_deref())
+            .unwrap_or("")
+            .to_string();
+        let field = match &image_field {
+            Some(f) => Some(f.clone()),
+            None => type_image
+                .entry(item_type.clone())
+                .or_insert_with(|| {
+                    state.content_types().get(&item_type).and_then(|ct| {
+                        super::lens::image_field(&ct.fields).map(|f| f.field_name.clone())
+                    })
+                })
+                .clone(),
+        };
+        row.image = field.and_then(|f| row_image(raw, &f, row.label.as_deref()));
+    }
+}
+
+/// The first image of `field` in a gather row, from the files the gather
+/// resolved for it (only those the viewer may be served). Its text
+/// alternative is the file's, else `label`: the thumbnail is a link's only
+/// content and needs a name.
+fn row_image(raw: &Value, field: &str, label: Option<&str>) -> Option<spread_plan::RowImage> {
+    let name = field.strip_prefix("fields.").unwrap_or(field);
+    // The field itself must have survived the field access pass.
+    let allowed = raw
+        .get("fields")
+        .and_then(|f| f.get(name))
+        .or_else(|| raw.get(name))
+        .is_some_and(|v| !v.is_null());
+    if !allowed {
+        return None;
+    }
+    let file = raw
+        .get("files")
+        .and_then(|f| f.get(name))
+        .and_then(Value::as_array)?
+        .iter()
+        .find(|f| {
+            f.get("mime")
+                .and_then(Value::as_str)
+                .is_some_and(|m| m.starts_with("image/"))
+        })?;
+    let url = file.get("url").and_then(Value::as_str)?.to_string();
+    let alt = file
+        .get("alt")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|a| !a.is_empty())
+        .or(label)
+        .unwrap_or(name)
+        .to_string();
+    Some(spread_plan::RowImage {
+        href: url.clone(),
+        src: url,
+        alt,
+    })
 }
 
 /// The table's column settings applied: sort links only when its headings
@@ -712,4 +871,57 @@ fn bare(tree: &SpreadTree) -> String {
     }
     html.push_str("</ul>");
     html
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plain_text_reads_each_shape_of_value() {
+        assert_eq!(plain_text(&Value::from("  Pisa ")), Some("Pisa".into()));
+        assert_eq!(
+            plain_text(
+                &serde_json::json!({ "value": "<p>Fog &amp; <b>herons</b></p>", "format": "x" })
+            ),
+            Some("Fog & herons".into())
+        );
+        assert_eq!(
+            plain_text(&serde_json::json!(["", "Lucca"])),
+            Some("Lucca".into())
+        );
+        assert_eq!(plain_text(&Value::from(2026)), Some("2026".into()));
+        assert_eq!(plain_text(&Value::from("   ")), None);
+        assert_eq!(plain_text(&Value::Null), None);
+    }
+
+    #[test]
+    fn a_row_image_is_the_first_image_its_field_kept() {
+        let row = serde_json::json!({
+            "title": "Harbour",
+            "fields": { "field_image": ["a", "b"], "field_doc": "c" },
+            "files": {
+                "field_image": [
+                    { "id": "a", "url": "/files/a.pdf", "mime": "application/pdf" },
+                    { "id": "b", "url": "/files/b.jpg", "mime": "image/jpeg", "alt": " " },
+                ],
+                "field_secret": [{ "id": "s", "url": "/files/s.jpg", "mime": "image/jpeg" }],
+            },
+        });
+        let image = row_image(&row, "field_image", Some("Harbour")).unwrap();
+        assert_eq!(image.href, "/files/b.jpg");
+        assert_eq!(
+            image.alt, "Harbour",
+            "blank alt text: the label names the link"
+        );
+        assert_eq!(
+            row_image(&row, "fields.field_image", None).unwrap().alt,
+            "field_image"
+        );
+        // A field the field access pass took out of the row shows nothing,
+        // whatever files arrived beside it.
+        assert!(row_image(&row, "field_secret", None).is_none());
+        assert!(row_image(&row, "field_doc", None).is_none());
+    }
 }

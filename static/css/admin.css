@@ -1216,6 +1216,13 @@
         color: var(--text-muted);
     }
 
+    /* The unit a number is entered in, after its input. */
+    .form-item__unit {
+        display: inline-block;
+        margin-block-start: var(--space-1);
+        color: var(--text-muted);
+    }
+
     /* Widths sized to the value expected: a few characters, 10, 20, 30. */
     .form-text--w4 {
         max-inline-size: calc(4ch + 2 * var(--space-3) + 2px + 1.5rem);
