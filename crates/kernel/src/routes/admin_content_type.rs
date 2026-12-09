@@ -24,6 +24,20 @@ use super::helpers::{
     render_not_found, render_server_error, require_permission,
 };
 
+/// Require `administer site`, and refuse every blog's host as a missing page:
+/// what is keyed by a type's machine name alone (the search field
+/// configuration and the reindex of a type's items) is the network's, and a
+/// blog's own type of the same name would share it.
+async fn require_network_type_admin(
+    state: &AppState,
+    session: &Session,
+) -> Result<crate::models::User, axum::response::Response> {
+    if crate::tenant_scope::blog_host_tenant().is_some() {
+        return Err(render_not_found());
+    }
+    require_permission(state, session, "administer site").await
+}
+
 /// Require the permission that administers item types here: `administer site`
 /// on the network host and a single site, and on a blog's own host
 /// `administer blog item types`, which opens that blog's own types only. A
@@ -2277,7 +2291,7 @@ async fn add_search_config(
     Form(pairs): Form<Vec<(String, String)>>,
 ) -> Response {
     let posted = PostedForm(pairs);
-    let user = match require_type_admin(&state, &session, Some(&type_name)).await {
+    let user = match require_network_type_admin(&state, &session).await {
         Ok(user) => user,
         Err(redirect) => return redirect,
     };
@@ -2352,7 +2366,7 @@ async fn remove_search_config_form(
     session: Session,
     Path((type_name, field_name)): Path<(String, String)>,
 ) -> Response {
-    let user = match require_type_admin(&state, &session, Some(&type_name)).await {
+    let user = match require_network_type_admin(&state, &session).await {
         Ok(user) => user,
         Err(redirect) => return redirect,
     };
@@ -2398,7 +2412,7 @@ async fn remove_search_config(
     Form(pairs): Form<Vec<(String, String)>>,
 ) -> Response {
     let posted = PostedForm(pairs);
-    let user = match require_type_admin(&state, &session, Some(&type_name)).await {
+    let user = match require_network_type_admin(&state, &session).await {
         Ok(user) => user,
         Err(redirect) => return redirect,
     };
@@ -2453,7 +2467,7 @@ async fn reindex_content_type(
     Form(pairs): Form<Vec<(String, String)>>,
 ) -> Response {
     let posted = PostedForm(pairs);
-    let user = match require_type_admin(&state, &session, Some(&type_name)).await {
+    let user = match require_network_type_admin(&state, &session).await {
         Ok(user) => user,
         Err(redirect) => return redirect,
     };

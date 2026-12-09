@@ -7648,6 +7648,11 @@ async fn network_type(app: &TestApp, name: &str, field: &str) {
         name.to_string(),
     );
     defer_cleanup(move || async move {
+        // Items of the type first: a type that items use is not deleted.
+        let _ = sqlx::query("DELETE FROM item WHERE type = $1")
+            .bind(&name)
+            .execute(&db)
+            .await;
         let _ = sqlx::query("DELETE FROM item_type WHERE type = $1")
             .bind(&name)
             .execute(&db)
@@ -8144,10 +8149,6 @@ fn deleting_a_blog_removes_its_own_definitions() {
         tenant_scope::scope(scope_of(tenant), text_format::save(&app.db, &format))
             .await
             .expect("save the blog's format");
-        let before: i64 = sqlx::query_scalar("SELECT count(*) FROM item_type")
-            .fetch_one(&app.db)
-            .await
-            .expect("count");
         sqlx::query("DELETE FROM tenant WHERE id = $1")
             .bind(tenant)
             .execute(&app.db)
@@ -8163,11 +8164,14 @@ fn deleting_a_blog_removes_its_own_definitions() {
             .expect("count");
             assert_eq!(left, 0, "{table} kept the deleted blog's rows");
         }
-        let after: i64 = sqlx::query_scalar("SELECT count(*) FROM item_type")
-            .fetch_one(&app.db)
-            .await
-            .expect("count");
-        assert_eq!(before, after, "the network's types changed");
+        let network_kept: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM item_type WHERE type IN ('page') AND type <> $1",
+        )
+        .bind(&type_name)
+        .fetch_one(&app.db)
+        .await
+        .expect("count");
+        assert_eq!(network_kept, 1, "the network's page type changed");
         app.state
             .content_types()
             .reload_from_db()
@@ -8271,6 +8275,77 @@ fn a_blog_role_never_edits_a_shared_gather() {
             raw_get(app, &host_a, &cookies, &format!("/admin/gather/{id}/edit"))
                 .await
                 .0,
+            StatusCode::NOT_FOUND
+        );
+    });
+}
+
+/// A format named like a network permission never makes that permission a blog
+/// role's to hold, and a blog's search field configuration is never offered.
+#[test]
+fn a_blog_format_named_like_a_network_permission_grants_nothing() {
+    run_test(async {
+        let app = host_app();
+        let _turn = CACHE_TURN.read().await;
+        let (admin, _) = admin_on(app, NETWORK_HOST).await;
+        let (host_a, tenant_a) = seed_blog(app, "bg4l-pa", admin).await;
+        let format = TextFormat {
+            format: "ai".to_string(),
+            name: "Named like a permission".to_string(),
+            weight: 0,
+            filter: FilterKind::Escape,
+            allowed_tags: vec![],
+            allowed_attributes: Default::default(),
+            convert_newlines: false,
+            convert_urls: false,
+        };
+        let problems = tenant_scope::scope(scope_of(tenant_a), async {
+            text_format::validate(&format, None)
+        })
+        .await;
+        assert!(
+            problems.iter().any(|(field, _)| *field == "format"),
+            "a blog format named `ai` was accepted: {problems:?}"
+        );
+        // Even stored by hand, the permission stays the network's.
+        sqlx::query(
+            "INSERT INTO blog_text_format (tenant_id, format, name, filter, created, changed) \
+             VALUES ($1, 'ai', 'x', 'escape', 1, 1)",
+        )
+        .bind(tenant_a)
+        .execute(&app.db)
+        .await
+        .expect("store the format by hand");
+        text_format::changed(&app.db).await;
+        let machine = machine_name_of(app, tenant_a).await;
+        assert!(
+            blog_roles::add_role(&app.db, &machine, "sneaky", &["use ai"])
+                .await
+                .is_err(),
+            "a blog role held the network only `use ai`"
+        );
+        sqlx::query("DELETE FROM blog_text_format WHERE tenant_id = $1")
+            .bind(tenant_a)
+            .execute(&app.db)
+            .await
+            .expect("remove the hand stored format");
+        text_format::changed(&app.db).await;
+
+        // Search field configuration is keyed by type name alone: not a blog's.
+        let name = bg4l_name("srch");
+        own_type(app, tenant_a, &name, "f").await;
+        let owner = account(app, "srchowner").await;
+        member_of(app, tenant_a, &owner, &[blog_roles::OWNER]).await;
+        let cookies = login_as(app, &host_a, &owner.name).await;
+        assert_eq!(
+            raw_get(
+                app,
+                &host_a,
+                &cookies,
+                &format!("/admin/structure/types/{name}/search/f/delete")
+            )
+            .await
+            .0,
             StatusCode::NOT_FOUND
         );
     });

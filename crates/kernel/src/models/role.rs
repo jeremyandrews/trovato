@@ -283,9 +283,12 @@ pub fn is_network_only(permission: &str) -> bool {
 /// Whether `permission` is `use <format>` for a text format `blog` owns, the
 /// one `use ...` permission outside the network's list a blog role may hold.
 pub fn is_blog_format_permission(blog: Uuid, permission: &str) -> bool {
-    permission
-        .strip_prefix("use ")
-        .is_some_and(|format| crate::content::text_format::blog_owns(blog, format))
+    // A format named like a network permission (`ai`, `stages`) never makes
+    // that permission the blog's to hold.
+    !NETWORK_ONLY_PERMISSIONS.contains(&permission)
+        && permission
+            .strip_prefix("use ")
+            .is_some_and(|format| crate::content::text_format::blog_owns(blog, format))
 }
 
 /// A user's assignments on one blog: the names of the roles assigned there

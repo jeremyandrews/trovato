@@ -488,7 +488,8 @@ async fn render_format_form(
     let permission =
         text_format::permission_for(&values.format).unwrap_or_else(|| "use new format".to_string());
     let roles = role_grants(state, &permission).await.unwrap_or_default();
-    let roles_editable = editing.is_none() || may_grant(state, user, &permission).await;
+    let roles_editable = crate::tenant_scope::blog_host_tenant().is_none()
+        && (editing.is_none() || may_grant(state, user, &permission).await);
     let viewer = super::helpers::user_context_for(state, user).await;
     let text = super::admin_nav::AdminText::for_page(state, &viewer, &action).await;
     let form_html = match admin_form::render(
@@ -644,7 +645,11 @@ async fn save(
 
     // Who may use it: the `use <format>` grant on each role, within what the
     // editor holds.
-    if let Some(permission) = format.permission()
+    // Not on a blog's host: the roles listed here are the network's, and a
+    // blog's own format is granted to the blog's own roles
+    // (`trovato blog role add`), never to a network role.
+    if crate::tenant_scope::blog_host_tenant().is_none()
+        && let Some(permission) = format.permission()
         && may_grant(&state, &user, &permission).await
     {
         let wanted: Vec<Uuid> = values.roles.iter().filter_map(|r| r.parse().ok()).collect();

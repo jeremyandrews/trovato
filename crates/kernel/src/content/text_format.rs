@@ -586,7 +586,12 @@ pub fn validate(format: &TextFormat, existing: Option<&TextFormat>) -> Vec<(&'st
                     .to_string(),
             ));
         }
-        if existing.is_none() && is_network_format(&format.format) {
+        if existing.is_none()
+            && (is_network_format(&format.format)
+                || permission_for(&format.format).is_some_and(|permission| {
+                    crate::models::role::NETWORK_ONLY_PERMISSIONS.contains(&permission.as_str())
+                }))
+        {
             problems.push((
                 "format",
                 "A network format already has this machine name.".to_string(),
