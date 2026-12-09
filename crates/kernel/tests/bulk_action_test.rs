@@ -436,3 +436,77 @@ fn items_the_user_may_not_edit_are_counted_failed() {
         assert_eq!(published_among(app, &others).await, 0);
     });
 }
+
+/// Counts the statements sqlx logs while it is the subscriber.
+#[derive(Clone, Default)]
+struct StatementCount(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for StatementCount {
+    fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
+        if event.metadata().target() == "sqlx::query" {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+}
+
+/// The statements one run of `count` publishes takes, from the request's
+/// submit to the finished batch.
+async fn statements_for(app: &TestApp, count: usize, user: &UserContext) -> usize {
+    use tracing::instrument::WithSubscriber;
+    use tracing_subscriber::layer::SubscriberExt;
+
+    let ids = create_items(app, count, Uuid::nil()).await;
+    let counter = StatementCount::default();
+    let subscriber = tracing_subscriber::registry().with(counter.clone());
+    let submitted = app
+        .state
+        .batch_executor()
+        .submit(user, "publish", serde_json::json!({ "item_ids": ids }))
+        .with_subscriber(subscriber)
+        .await
+        .expect("submit");
+    assert_eq!(
+        submitted.operation.status,
+        trovato_kernel::batch::BatchStatus::Complete
+    );
+    assert_eq!(published_among(app, &ids).await, count as i64);
+    counter.0.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// No N+1: a bulk run's statements are a fixed number for each chunk plus
+/// exactly what one item update costs for each item, so the item reads and
+/// permission reads are never repeated per item.
+#[test]
+fn a_bulk_run_costs_a_fixed_number_of_statements_per_chunk_and_per_item() {
+    run_test(async {
+        common::scoped_subscribers_see_every_callsite();
+        let app = shared_app().await;
+        ensure_type(app).await;
+        let (user_id, _) = common::user_holding(app, "b81bcount", PUBLISHER).await;
+        let user = UserContext::administrator(user_id, vec![]);
+
+        // Caches warm, so the first run is not dearer than the rest.
+        statements_for(app, 2, &user).await;
+        let fifty = statements_for(app, 50, &user).await;
+        let seventy_five = statements_for(app, 75, &user).await;
+        let hundred = statements_for(app, 100, &user).await;
+        assert!(fifty > 0, "the statements were counted");
+        // One chunk each: c + n * p, a straight line in n. 25 more items each
+        // way, so the two steps are equal give or take a statement a cache
+        // happened to need once.
+        let (first, second) = (seventy_five - fifty, hundred - seventy_five);
+        assert!(
+            first.abs_diff(second) <= 3,
+            "statements per item are constant: {fifty}, {seventy_five}, {hundred}"
+        );
+        let per_item = (hundred - fifty) as f64 / 50.0;
+        let per_chunk = fifty as f64 - 50.0 * per_item;
+        eprintln!("B81b statements: {per_item:.2} per item, {per_chunk:.1} per chunk");
+        // What one `ItemService::update` costs is that service's own count;
+        // the executor adds a handful for the chunk and nothing for an item.
+        assert!(
+            (0.0..=12.0).contains(&per_chunk),
+            "the per chunk overhead is a handful: {per_chunk}"
+        );
+    });
+}

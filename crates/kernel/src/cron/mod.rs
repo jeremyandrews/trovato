@@ -2625,7 +2625,7 @@ impl CronService {
     /// dead letter bookkeeping, and `SKIP LOCKED` claims that make it safe to
     /// run from a request's nudge, from cron and from the resident runner at
     /// once. Each claimed job runs one batch to its end, chunk by chunk
-    /// ([`run_batch_job`]); a pass cancelled from outside leaves the spawned
+    /// (`run_batch_job`); a pass cancelled from outside leaves the spawned
     /// run going.
     ///
     /// A no-op when no executor is wired.
