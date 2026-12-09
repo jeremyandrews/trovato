@@ -31,7 +31,8 @@ for (const link of document.querySelectorAll('[data-behaviour="load_more"]')) {
       const sameKind = first && last && first.tagName && last.tagName === first.tagName
         && last.className === first.className;
       const isList = sameKind && (first.tagName === "UL" || first.tagName === "OL"
-        || (first.classList && first.classList.contains("spread-list__items")));
+        || (first.classList && first.classList.contains("spread-list__items"))
+        || first.hasAttribute("data-rows-list"));
       if (isList) {
         const items = [...first.children];
         last.append(...items);
@@ -59,6 +60,9 @@ for (const link of document.querySelectorAll('[data-behaviour="load_more"]')) {
           .replace("{to}", loaded.dataset.to)
           .replace("{total}", loaded.dataset.total);
       }
+      // The behaviours of the rows' spread enhance what was appended (an
+      // accordion puts its buttons on the new items).
+      target.dispatchEvent(new CustomEvent("display:rows-added", { bubbles: true, detail: { rows: added } }));
       // Focus moves to the first new row, so a keyboard or screen reader
       // user continues where the appended rows start.
       if (added.length) {

@@ -796,8 +796,8 @@ Authoring Practices pattern:
 pseudo fields and an on page table of contents, which documentation sites
 want, are left to a plugin or a later release.
 
-**Carousel looping.** Looping uses inert clones: the module adds clones of the
-first and last slides with `inert` and `aria-hidden="true"`, moves by buttons,
+**Carousel looping.** Looping uses clones: the module adds clones of the
+first and last slides with `aria-hidden="true"`, moves by buttons,
 keys and swipe, and when a move lands on a clone, re-centres on the real slide
 on `scrollend` without animation. The visible count is always the real
 slide's index plus one. Without a loop, arrows are disabled at the ends.
@@ -972,11 +972,25 @@ differences:
   (`slide` or `fade`; a fade shows one slide at a time), `peek`, `autoplay`
   (off), `interval` and `pause_button`, which a `forces` constraint turns on
   with autoplay. Stopping on hover and focus is always on, not a setting.
+  A carousel or tabs is one widget over its page's rows, so its rows are
+  never trimmed by the `show_more` pager (its link to every result stays)
+  and `load_more` is drawn as the `mini` pager's previous and next links:
+  slides appended after the loop's clones, or sections after a tab list
+  built once, would sit outside the widget. The accordion takes rows
+  loaded in place: `load_more` appends the next page's items into the
+  accordion (`data-rows-list`) and announces them (`display:rows-added`),
+  and the behaviour gives each a closed button under the one open rule.
   A fade without dots draws its arrows whatever `arrows` says, since it has
   no row a mouse could scroll. Left and Right move it when the track or a
   control has the focus, never from a link inside a slide, which the move
   would carry out of view. Autoplay without `loop` starts again from the
   first slide when it reaches the end.
+  The clones are not `inert`: with several slides in view the row often
+  rests with a clone in view (at the last real slide, the first slides
+  follow it as clones), and an inert card there could not be clicked. A
+  clone's links and buttons are out of the tab order (keyboard users reach
+  them on the real slide) and a click on one clicks its twin on the real
+  slide, so behaviours bound there run.
   Without script it is the scroll snap row: a `section` named for screen
   readers, a track with `tabindex="0"` and `role="group"` ("Slides"), each
   slide a `group` with `aria-roledescription="slide"` named "N of M".
@@ -989,15 +1003,15 @@ differences:
   ("Slide 3 of 12"), off while rotating and polite otherwise (the track's
   `aria-live` follows it); with dots, a `tablist` of dots and slides as
   `tabpanel`s. The loop is the one section 4 describes: clones as many as
-  can be in view or moved past at once, `inert` and `aria-hidden`, and on
+  can be in view or moved past at once, `aria-hidden`, and on
   `scrollend` (a short debounce of `scroll` where the event is missing) a
   move without animation from a clone to the same place among the real
   slides. Moves use `scrollTo`, never `scrollBy`: with
   `scroll-snap-stop: always` (one slide a swipe), a relative scroll stops at
   the next slide. When every slide fits in view nothing moves and no clone
-  or control shows. Focus entering anything but the rotation button stops
-  rotation until the button is pressed; focus arriving on the button only
-  holds it, so pressing the button decides.
+  or control shows. Focus entering the carousel, the rotation button included,
+  stops rotation until the button is pressed; a pointer press on the
+  button is a press, not focus arriving, so the click decides.
 - **Gallery.** Settings: `label`, `image_field`, `caption_field`, `columns`
   per breakpoint, `gap`, `aspect_ratio` (1:1), `show_captions` and `loop`.
   Each thumbnail links to the full image; a row without an image is drawn
@@ -1016,7 +1030,11 @@ differences:
   `orientation`, `activation` (manual by default) and `accordion_below`
   (`md` by default, or `none`). Each section stays a heading over its panel
   in the markup; the behaviour builds the tab list at and above the width
-  and the accordion below it, and redraws when the width crosses it.
+  and the accordion below it, and redraws when the width crosses it,
+  keeping the shown section and the focus. With manual activation the
+  arrows move the tab stop with the focus; focus leaving the tab list gives
+  it back to the selected tab, so Tab and Shift+Tab return to the tab whose
+  panel is shown.
 - **Grouping.** The gallery and the accordion draw group headings as the
   grid does. A carousel and tabs draw their rows in one run, without group
   headings: one row of slides or one tab list has no place for them.
@@ -1024,7 +1042,9 @@ differences:
   "Admin accessibility" job over photo stories `scripts/seed-stories.sh`
   writes (called by `seed-site.sh`): each spread by keyboard alone, the
   carousel by touch at 390 pixels (a swipe from the last slide lands on the
-  first, and back), with script refused, with reduced motion and with
+  first, and back; where a synthetic touch pans nothing at all, as in
+  headless Chromium on Linux, a plain scroller asked first says so and the
+  same drag is sent as a scroll gesture), with script refused, with reduced motion and with
   autoplay, the lightbox's focus trap, and axe on each page.
   `tests/admin-a11y/b478f-spreads.mjs` takes the screenshots in
   `docs/screenshots/b478f/`.

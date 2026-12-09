@@ -83,31 +83,53 @@ async function restsOn(page, n, root) {
   }, { timeout: 5000 }).toBe(n);
 }
 
+/** Whether a synthetic touch gesture pans a scroller in this browser:
+ * headless Chromium on Linux (CI) pans nothing for one, on any page, with
+ * or without script. Asked of a plain scroller added for the purpose, so
+ * the carousel's own handling plays no part in the answer. */
+async function touchPans(page) {
+  const box = await page.evaluate(() => {
+    const probe = document.createElement('div');
+    probe.id = 'touch-probe';
+    probe.style.cssText = 'position:fixed;inset-block-start:0;inset-inline-start:0;inline-size:200px;block-size:100px;overflow-x:auto;z-index:2147483647;background:#fff';
+    const inner = document.createElement('div');
+    inner.style.cssText = 'inline-size:2000px;block-size:100px';
+    probe.append(inner);
+    document.body.append(probe);
+    return { x: 100, y: 50 };
+  });
+  const client = await page.context().newCDPSession(page);
+  await client.send('Input.synthesizeScrollGesture', {
+    x: box.x, y: box.y, xDistance: -150, yDistance: 0, speed: 1200, gestureSourceType: 'touch',
+  });
+  await page.waitForTimeout(300);
+  return page.evaluate(() => {
+    const probe = document.getElementById('touch-probe');
+    const moved = probe.scrollLeft > 0;
+    probe.remove();
+    return moved;
+  });
+}
+
 /** A swipe across most of a slide: `direction` -1 moves the finger left
  * (onward on a left to right page). Most of a slide, because a synthetic
  * gesture may carry no fling, and scroll snap then returns a drag of under
- * half a slide to where it began. A touch gesture first; headless Chromium
- * on Linux (CI) pans nothing for a synthetic touch, on any page, with or
- * without script, so there the same drag is sent as the compositor's own
- * scroll gesture, which still drives the row's scroll, its `scrollend` and
- * the loop's re-centre. */
-async function swipe(page, direction) {
-  const track = page.locator('.spread-carousel__track');
-  const box = await track.boundingBox();
+ * half a slide to where it began. A touch gesture wherever touch pans
+ * (`touchPans`), so the track must answer touch; where synthetic touch
+ * pans nothing at all, the same drag as the compositor's own scroll
+ * gesture, which still drives the row's scroll, its `scrollend` and the
+ * loop's re-centre. */
+async function swipe(page, direction, touch) {
+  const box = await page.locator('.spread-carousel__track').boundingBox();
   const client = await page.context().newCDPSession(page);
-  const gesture = (source) => client.send('Input.synthesizeScrollGesture', {
+  await client.send('Input.synthesizeScrollGesture', {
     x: Math.round(box.x + box.width / 2),
     y: Math.round(box.y + Math.min(box.height / 2, 120)),
     xDistance: Math.round(direction * box.width * 0.75),
     yDistance: 0,
     speed: 1200,
-    ...(source ? { gestureSourceType: source } : {}),
+    ...(touch ? { gestureSourceType: 'touch' } : {}),
   });
-  const before = await track.evaluate((t) => t.scrollLeft);
-  await gesture('touch');
-  await page.waitForTimeout(300);
-  const after = await track.evaluate((t) => t.scrollLeft);
-  if (after === before) await gesture(null);
 }
 
 test.describe('carousel', () => {
@@ -146,8 +168,18 @@ test.describe('carousel', () => {
     // The carousel's roles.
     await expect(page.locator('[data-spread="carousel"]')).toHaveAttribute('aria-roledescription', 'carousel');
     await expect(page.locator('[data-spread="carousel"] [data-clone]').first()).toHaveAttribute('aria-hidden', 'true');
-    expect(await page.locator('[data-spread="carousel"] [data-clone]').evaluateAll((els) => els.every((e) => e.inert))).toBe(true);
+    // A clone's controls are out of the tab order.
+    expect(await page.locator('[data-spread="carousel"] [data-clone] a').evaluateAll((els) => els.every((e) => e.tabIndex === -1))).toBe(true);
+    // At the last slide the first slides follow it as clones, in view: a
+    // click on one acts on its real slide.
+    await page.locator('.spread-carousel__previous').click();
+    await restsOn(page, 1);
+    await page.locator('.spread-carousel__previous').click();
+    await restsOn(page, STORIES);
+    const href = await page.locator('[id$="-slide-1"] a').first().getAttribute('href');
     expect(errors).toEqual([]);
+    await page.locator(`[id$="-slide-${STORIES}"] + [data-clone] a`).first().click();
+    await page.waitForURL((url) => url.pathname === new URL(href, url).pathname);
     await context.close();
   });
 
@@ -168,13 +200,15 @@ test.describe('carousel', () => {
     expect(state.count).toBe(`${STORIES} of ${STORIES}`);
     expect(state.live).toBe(`Slide ${STORIES} of ${STORIES}`);
     // Swipe on: from the last slide to the first.
-    await swipe(page, -1);
+    const touch = await touchPans(page);
+    info.annotations.push({ type: 'swipe', description: touch ? 'touch gesture' : 'scroll gesture (synthetic touch pans nothing here)' });
+    await swipe(page, -1, touch);
     await restsOn(page, 1);
     state = await carousel(page);
     expect(state.count).toBe(`1 of ${STORIES}`);
     expect(state.live).toBe(`Slide 1 of ${STORIES}`);
     // Swipe back: from the first slide to the last.
-    await swipe(page, 1);
+    await swipe(page, 1, touch);
     await restsOn(page, STORIES);
     state = await carousel(page);
     expect(state.count).toBe(`${STORIES} of ${STORIES}`);
@@ -274,6 +308,19 @@ test.describe('carousel', () => {
     await page.locator('body').focus();
     await page.waitForTimeout(3600);
     expect((await carousel(page)).atStart).toBe(focused);
+
+    // Focus arriving on the rotation button stops it too, and leaving the
+    // button without pressing it does not start it again.
+    await rotation.click();
+    await page.mouse.move(5, 5);
+    await page.evaluate(() => document.activeElement.blur());
+    await expect(rotation).toHaveAttribute('aria-label', 'Stop slide rotation');
+    await rotation.focus();
+    await expect(rotation).toHaveAttribute('aria-label', 'Start slide rotation');
+    await page.evaluate(() => document.activeElement.blur());
+    const left = (await carousel(page)).atStart;
+    await page.waitForTimeout(3600);
+    expect((await carousel(page)).atStart).toBe(left);
     expect(errors).toEqual([]);
     await context.close();
   });
@@ -387,6 +434,29 @@ test.describe('accordion', () => {
     await context.close();
   });
 
+  test('rows loaded in place join the accordion, one open at a time', async ({ browser }, info) => {
+    const { context, page, errors } = await open(browser, info, '/gather/stories_accordion_more');
+    const accordion = page.locator('[data-spread="accordion"]');
+    const buttons = accordion.locator('.spread-accordion__toggle');
+    await expect(buttons).toHaveCount(5);
+    await page.locator('.spread-load-more__link').click();
+    await expect(buttons).toHaveCount(10);
+    await expect(accordion).toHaveCount(1);
+    const added = buttons.nth(7);
+    await expect(added).toHaveAttribute('aria-expanded', 'false');
+    await expect(page.locator(`#${await added.getAttribute('aria-controls')}`)).toBeHidden();
+    await expect(buttons.first()).toHaveAttribute('aria-expanded', 'true');
+    await added.click();
+    await expect(added).toHaveAttribute('aria-expanded', 'true');
+    await expect(page.locator(`#${await added.getAttribute('aria-controls')}`)).toBeVisible();
+    await expect(buttons.first()).toHaveAttribute('aria-expanded', 'false');
+    // Ten panels: none is a region now.
+    await expect(accordion.locator('[role="region"]')).toHaveCount(0);
+    await expectNoAxeViolations(page, 'accordion loaded in place');
+    expect(errors).toEqual([]);
+    await context.close();
+  });
+
   test('without script every panel shows under its heading', async ({ browser }, info) => {
     const { context, page } = await open(browser, info, '/gather/stories_accordion', { blockScripts: true });
     await expect(page.locator('.spread-accordion__heading')).toHaveCount(STORIES);
@@ -422,6 +492,11 @@ test.describe('tabs', () => {
     // Tab moves from the tab list into the panel.
     await page.keyboard.press('Tab');
     expect(await page.evaluate(() => document.activeElement.getAttribute('role'))).toBe('tabpanel');
+    // And Shift+Tab comes back on the selected tab, not the one focus had
+    // last moved to.
+    await page.keyboard.press('Shift+Tab');
+    await expect(tabs.nth(1)).toBeFocused();
+    await expect(tabs.nth(1)).toHaveAttribute('aria-selected', 'true');
     expect(errors).toEqual([]);
     await context.close();
   });

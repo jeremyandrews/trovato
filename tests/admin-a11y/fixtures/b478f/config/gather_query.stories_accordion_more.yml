@@ -1,0 +1,40 @@
+query_id: stories_accordion_more
+label: Story accordion, five at a time
+description: One story open at a time, more loaded in place.
+definition:
+  base_table: item
+  fields: []
+  filters:
+  - exposed: false
+    exposed_label: null
+    field: status
+    operator: equals
+    value: 1
+  includes: {}
+  item_type: story
+  relationships: []
+  sorts:
+  - direction: asc
+    field: created
+    nulls: null
+  stage_aware: true
+display:
+  canonical_url: null
+  empty_text: null
+  footer: null
+  format: list
+  header: null
+  items_per_page: 5
+  pager:
+    enabled: false
+    show_count: false
+    style: full
+  spread:
+    name: accordion
+    settings:
+      open: one
+  row:
+    lens: summary
+  wrapper:
+    pager: load_more
+plugin: core

@@ -579,8 +579,20 @@ pub fn plan_spread(input: SpreadInput<'_>) -> SpreadTree {
         ),
     }
 
-    let pager_kind = input.pager.kind.unwrap_or(PagerKind::None);
-    let show = input.pager.show_more_count.max(1);
+    // A carousel or tabs is its rows as one widget: rows trimmed by
+    // `show_more` or appended by `load_more` would sit outside it (a
+    // carousel's loop, a tab list built once). They show every row of the
+    // page, and `load_more` is the previous and next links instead.
+    let whole = matches!(spread.name(), super::spread::CAROUSEL | super::spread::TABS);
+    let pager_kind = match input.pager.kind.unwrap_or(PagerKind::None) {
+        PagerKind::LoadMore if whole => PagerKind::Mini,
+        kind => kind,
+    };
+    let show = if whole {
+        u32::try_from(total_rows).unwrap_or(u32::MAX).max(1)
+    } else {
+        input.pager.show_more_count.max(1)
+    };
     let mut behaviours = BTreeSet::new();
     let mut position = 0usize;
     let mut rows: Vec<Option<PlannedRow>> = input.rows.into_iter().map(Some).collect();
@@ -681,10 +693,9 @@ pub fn plan_spread(input: SpreadInput<'_>) -> SpreadTree {
         input.tokens,
         title_text.unwrap_or(input.gather_label),
         row_heading_level(input.grouping, base),
-        total_rows,
     );
     let cell_widths = spread
-        .cell_widths(&settings, input.tokens)
+        .cell_widths(&cell_settings(spread.name(), &settings), input.tokens)
         .into_iter()
         .map(|(bp, w)| (bp.as_str().to_string(), w))
         .collect();
@@ -749,6 +760,23 @@ pub fn row_title_level(settings: &Map<String, Value>, row_level: u8) -> u8 {
     resolve_heading_level(setting, row_level)
 }
 
+/// The settings a spread's cell widths are read from: a fading carousel
+/// shows one slide at a time at every width, so its `per_view` is one
+/// whatever was chosen; every other spread's settings as they are.
+fn cell_settings<'s>(
+    spread: &str,
+    settings: &'s Map<String, Value>,
+) -> std::borrow::Cow<'s, Map<String, Value>> {
+    let fade = spread == super::spread::CAROUSEL
+        && settings.get("effect").and_then(Value::as_str) == Some("fade");
+    if !fade {
+        return std::borrow::Cow::Borrowed(settings);
+    }
+    let mut one = settings.clone();
+    one.insert("per_view".into(), serde_json::json!({ "base": 1 }));
+    std::borrow::Cow::Owned(one)
+}
+
 /// What an interactive spread's template reads beyond its settings:
 ///
 /// - `label`: its name for screen readers, the `label` setting, else `name`
@@ -764,7 +792,6 @@ fn widget(
     tokens: &ThemeTokens,
     name: &str,
     row_level: u8,
-    rows: usize,
 ) -> Map<String, Value> {
     let mut out = Map::new();
     if spread_behaviour(spread).is_none() {
@@ -798,7 +825,6 @@ fn widget(
                 .clamp(1, MAX_PER_VIEW);
             out.insert("per_view_max".into(), Value::from(most));
             out.insert("per_move".into(), Value::from(per_move));
-            out.insert("slides".into(), Value::from(rows));
         }
         super::spread::ACCORDION | super::spread::TABS => {
             out.insert(
@@ -984,7 +1010,6 @@ mod tests {
         assert!(tree.classes.contains(&"spread-carousel--peek".to_string()));
         assert_eq!(tree.widget["per_view_max"], 3);
         assert_eq!(tree.widget["per_move"], 2);
-        assert_eq!(tree.widget["slides"], 2);
         assert_eq!(tree.widget["label"], "Posts", "named by the title");
         assert!(tree.behaviours.contains(&Behaviour::Carousel));
         assert_eq!(
@@ -1016,6 +1041,12 @@ mod tests {
         assert!(!tree.classes.contains(&"spread-carousel--peek".to_string()));
         assert_eq!(tree.widget["per_view_max"], 1);
         assert_eq!(tree.widget["label"], "Lead stories", "its own label wins");
+        // Its one slide is the row's whole width, whatever `per_view` says.
+        assert_eq!(
+            tree.cell_widths,
+            [("base".to_string(), "100vw".to_string())],
+            "a fade's cells are one per view"
+        );
     }
 
     #[test]
@@ -1258,6 +1289,32 @@ mod tests {
         assert_eq!(flags.iter().filter(|m| !**m).count(), 3);
         assert_eq!(tree.pager.more_url.as_deref(), Some("/x"));
         assert!(tree.behaviours.contains(&Behaviour::ShowMore));
+
+        // A carousel and tabs are one widget over the page's rows: none is
+        // trimmed by `show_more` (the link to every result stays), and
+        // `load_more` is the previous and next links.
+        for name in [
+            crate::display::spread::CAROUSEL,
+            crate::display::spread::TABS,
+        ] {
+            let spread = find(name).unwrap();
+            let rows: Vec<PlannedRow> = (0..10).map(|i| row(i, vec![])).collect();
+            let mut more = input(spread, &Value::Null, &tokens, &wrapper, &[], rows.clone());
+            more.pager.kind = Some(PagerKind::ShowMore);
+            let tree = plan_spread(more);
+            assert!(
+                tree.sections.iter().flat_map(|s| &s.rows).all(|r| !r.more),
+                "{name}: every row shown"
+            );
+            assert!(!tree.behaviours.contains(&Behaviour::ShowMore), "{name}");
+            assert_eq!(tree.pager.show, 10, "{name}");
+            assert_eq!(tree.pager.more_url.as_deref(), Some("/x"), "{name}");
+            let mut load = input(spread, &Value::Null, &tokens, &wrapper, &[], rows);
+            load.pager.kind = Some(PagerKind::LoadMore);
+            let tree = plan_spread(load);
+            assert_eq!(tree.pager.kind, "mini", "{name}");
+            assert!(!tree.behaviours.contains(&Behaviour::LoadMore), "{name}");
+        }
 
         let tree = plan_spread(input(
             list,

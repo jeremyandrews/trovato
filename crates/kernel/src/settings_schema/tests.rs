@@ -1279,11 +1279,17 @@ fn the_form_renders_every_kind_and_submits_unchanged_as_the_defaults() {
         "a text field is not an image field"
     );
     assert!(html.contains("value=\"5\""), "the interval in seconds");
-    // The unit is told in a description the form translates, never in an
-    // untranslated suffix.
-    assert!(html.contains("In seconds."), "the interval's unit");
+    // The unit is drawn translated beside the input, which it describes.
+    let interval = html
+        .split("<input")
+        .find(|i| i.contains("name=\"interval\""))
+        .unwrap();
     assert!(
-        !html.contains("> seconds") && !html.contains("seconds <"),
+        interval.contains("aria-describedby=\"interval-unit\""),
+        "{interval}"
+    );
+    assert!(
+        html.contains("<span class=\"form-item__unit\" id=\"interval-unit\">seconds</span>"),
         "{html}"
     );
     // Autoplay is off: the pause control is the author's to set.
@@ -1770,4 +1776,30 @@ fn a_post_naming_an_input_the_form_lacks_is_refused() {
         ("op".into(), "Save".into()),
     ]);
     assert!(form::values_from_post(&schema, &posted, &Map::new(), &ctx).is_ok());
+}
+
+#[test]
+fn a_duration_with_help_still_names_its_unit() {
+    let engine = engine();
+    let schema = SettingsSchema::parse(
+        "[[settings]]\nname = \"every\"\nlabel = \"Refresh\"\nhelp = \"Time between updates\"\n\
+         type = \"duration\"\nmin = 1000\nmax = 60000\ndefault = 5000\n",
+    )
+    .unwrap();
+    let tokens = ThemeTokens::default();
+    let fields = item_fields();
+    let r = registries();
+    let ctx = full_ctx(&tokens, &fields, &r);
+    let current = schema.read(&Value::Null, &ctx, "form");
+    let form = form::build_form(&schema, &current, &ctx, "f", "/admin/f");
+    let html = engine.render_form(&form).unwrap();
+    assert!(html.contains("Time between updates"), "{html}");
+    assert!(
+        html.contains("<span class=\"form-item__unit\" id=\"every-unit\">seconds</span>"),
+        "{html}"
+    );
+    assert!(
+        html.contains("aria-describedby=\"every-hint every-unit\""),
+        "{html}"
+    );
 }

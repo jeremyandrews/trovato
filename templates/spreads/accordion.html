@@ -14,7 +14,7 @@
     {% for heading in section.headings %}
     <h{{ heading.level }} class="spread__group-heading">{{ heading.label }}</h{{ heading.level }}>
     {% endfor %}
-    <div class="{{ display.classes | join(sep=" ") }}" data-behaviour="accordion" data-spread="accordion" data-open="{{ s.open }}" data-first-open="{{ s.first_open }}">
+    <div class="{{ display.classes | join(sep=" ") }}" data-behaviour="accordion" data-spread="accordion" data-rows-list data-open="{{ s.open }}" data-first-open="{{ s.first_open }}">
         {% for row in section.rows %}
         <div class="spread-accordion__item"{% if row.more %} data-more{% endif %}>
             <h{{ level }} class="spread-accordion__heading">{{ row.label | default(value=loop.index) }}</h{{ level }}>

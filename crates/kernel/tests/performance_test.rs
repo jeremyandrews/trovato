@@ -1420,7 +1420,9 @@ fn spread_listing(query_id: &str, items: u32, spread: &str) -> trovato_kernel::g
             "row": { "lens": "card" },
         }),
         "gallery" => serde_json::json!({
-            "spread": { "name": "gallery", "settings": { "caption_field": "title" } },
+            "spread": { "name": "gallery", "settings": {
+                "image_field": "field_image", "caption_field": "title",
+            } },
             "row": { "lens": "card" },
         }),
         _ => serde_json::json!({
@@ -1433,8 +1435,14 @@ fn spread_listing(query_id: &str, items: u32, spread: &str) -> trovato_kernel::g
         }),
     })
     .expect("spread layout");
+    if spread == "gallery" {
+        query.definition.item_type = Some(PHOTO_TYPE.to_string());
+    }
     query
 }
+
+/// The content type a gallery is measured over: one image per item.
+const PHOTO_TYPE: &str = "perf_photo";
 
 /// A spread draws its rows at one cost whatever their number (B478e): a grid
 /// of 20 posts through `card` and a table of 20 run the same statements, the
@@ -1515,16 +1523,98 @@ fn a_grid_and_a_table_cost_the_same_at_5_and_20_rows() {
 
 /// The interactive spreads draw their rows at one cost whatever their
 /// number (B478f): a carousel of 20 posts through `card` and a gallery of 20
-/// run the same statements, the same number of times, with no more plugin
-/// calls, as the same carousel and gallery of 5. A carousel's slides and a
-/// gallery's labels and thumbnails are read from the gather's own rows (their
-/// files resolved by the gather in one batch); no row calls a plugin.
+/// photos, each with its image, run the same statements, the same number of
+/// times, with no more plugin calls, as the same carousel and gallery of 5.
+/// A carousel's slides and a gallery's labels and thumbnails are read from
+/// the gather's own rows (their files resolved by the gather in one batch);
+/// no row calls a plugin.
+///
+/// The generator makes no images, so the test makes a photo type and 20
+/// photos, each with an uploaded image, while it holds the site alone, and
+/// removes them before it lets go. The counts are checked after that, so a
+/// failed check cannot leave them behind.
 #[test]
 fn a_carousel_and_a_gallery_cost_the_same_at_5_and_20_rows() {
     run_test(async {
+        let _rows = COMMENT_ROWS.lock().await;
         let site = shared_site();
         let app = &site.app;
+        let admin = trovato_kernel::tap::UserContext::administrator(
+            uuid::Uuid::nil(),
+            vec!["administer site".to_string()],
+        );
         let alone = site.alone().await;
+
+        // A fallback should the setup itself fail: the explicit removal
+        // below is what the other tests rely on.
+        app.cleanup_content_type_on_exit(PHOTO_TYPE);
+        {
+            let pool = app.db.clone();
+            common::defer_cleanup(move || async move {
+                let _ = sqlx::query("DELETE FROM item WHERE type = $1")
+                    .bind(PHOTO_TYPE)
+                    .execute(&pool)
+                    .await;
+            });
+        }
+        let fields = vec![trovato_sdk::types::FieldDefinition::new(
+            "field_image",
+            trovato_sdk::types::FieldType::File,
+        )];
+        app.state
+            .content_types()
+            .replace(
+                PHOTO_TYPE,
+                "Gallery photo probe",
+                None,
+                serde_json::json!({ "fields": serde_json::to_value(fields).unwrap() }),
+            )
+            .await
+            .unwrap();
+        let mut files = Vec::new();
+        let mut photos = Vec::new();
+        for n in 1..=20 {
+            let up = app
+                .state
+                .files()
+                .upload(
+                    uuid::Uuid::nil(),
+                    &format!("perf-photo-{n}.png"),
+                    "image/png",
+                    &small_png(),
+                )
+                .await
+                .unwrap();
+            let file_id = up.id;
+            let store = app.state.files().clone();
+            common::defer_cleanup(move || async move {
+                let _ = store.delete(file_id).await;
+            });
+            files.push(file_id);
+            let id = app
+                .state
+                .items()
+                .create(
+                    trovato_kernel::models::CreateItem {
+                        item_type: PHOTO_TYPE.to_string(),
+                        title: format!("Perf photo {n}"),
+                        author_id: uuid::Uuid::nil(),
+                        status: Some(1),
+                        promote: Some(0),
+                        sticky: Some(0),
+                        fields: Some(serde_json::json!({ "field_image": file_id.to_string() })),
+                        stage_id: Some(trovato_kernel::models::stage::LIVE_STAGE_ID),
+                        language: Some("en".to_string()),
+                        log: None,
+                    },
+                    &admin,
+                )
+                .await
+                .unwrap()
+                .id;
+            photos.push(id);
+        }
+
         let queries = [
             spread_listing("perf_carousel_5", 5, "carousel"),
             spread_listing("perf_carousel_20", 20, "carousel"),
@@ -1554,6 +1644,8 @@ fn a_carousel_and_a_gallery_cost_the_same_at_5_and_20_rows() {
                 visits.push(alone.visit(page, Visitor::Anonymous, caches, path).await);
             }
         }
+
+        // Remove everything before any other test may visit.
         for query in &queries {
             app.state
                 .gather()
@@ -1561,25 +1653,40 @@ fn a_carousel_and_a_gallery_cost_the_same_at_5_and_20_rows() {
                 .await
                 .expect("remove the spread");
         }
+        for id in photos {
+            app.state.items().delete(id, &admin).await.unwrap();
+        }
+        sqlx::query("DELETE FROM item_type WHERE type = $1")
+            .bind(PHOTO_TYPE)
+            .execute(&app.db)
+            .await
+            .unwrap();
+        app.state.content_types().invalidate(PHOTO_TYPE);
+        for id in files {
+            app.state.files().delete(id).await.unwrap();
+        }
+        common::settle_cache_generations().await;
         drop(alone);
 
         // carousel 5 cold, warm; carousel 20 cold, warm; gallery 5 cold, warm; gallery 20 cold, warm.
         for (i, visit) in visits.iter().enumerate() {
-            let (marker, want) = if i < 4 {
-                (
-                    "class=\"spread-carousel__slide\"",
-                    if i < 2 { 5 } else { 20 },
-                )
+            let want = if i % 4 < 2 { 5 } else { 20 };
+            // A carousel's slides; a gallery's thumbnails, each a link to
+            // its own image (a row without one would be a text cell).
+            let markers: &[&str] = if i < 4 {
+                &["class=\"spread-carousel__slide\""]
             } else {
-                ("class=\"spread-gallery__cell", if i < 6 { 5 } else { 20 })
+                &["class=\"spread-gallery__cell\"", "data-lightbox-item"]
             };
-            assert_eq!(
-                visit.body.matches(marker).count(),
-                want,
-                "{}: {}",
-                visit.key,
-                visit.body
-            );
+            for marker in markers {
+                assert_eq!(
+                    visit.body.matches(marker).count(),
+                    want,
+                    "{} {marker}: {}",
+                    visit.key,
+                    visit.body
+                );
+            }
             check(visit);
         }
         for (five, twenty) in [(0, 2), (1, 3), (4, 6), (5, 7)] {

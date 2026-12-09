@@ -19,9 +19,12 @@
 // carousel, stopped for good once focus has come in, and by its rotation
 // button, which is the first control; a fade instead of a slide.
 //
-// The loop: inert, `aria-hidden` clones of the last slides go before the
-// first and of the first slides after the last, as many as can be in view
-// at once. Buttons, keys and swipes move onto a clone like onto any slide;
+// The loop: `aria-hidden` clones of the last slides go before the first
+// and of the first slides after the last, as many as can be in view at
+// once. A clone's links and buttons are out of the tab order (keyboard
+// users reach the same content on its real slide), and a click on one acts
+// on its twin in the real slide, so a clone in view is as usable by pointer
+// as the slide it copies. Buttons, keys and swipes move onto a clone like onto any slide;
 // when the row comes to rest (`scrollend`) on a clone, it is moved without
 // animation to the same place among the real slides. So every move wraps
 // both ways, and the count and the live region always name the real
@@ -65,15 +68,41 @@ function button(className, text, label) {
   return b;
 }
 
-/** A copy of `slide` for the loop: never focused, never read. */
+// What can take focus inside a slide.
+const FOCUSABLE = "a[href], button, input, select, textarea, summary, iframe, [tabindex], [contenteditable]";
+
+// Each clone's real slide, for a click on the clone.
+const twinOf = new WeakMap();
+
+/** A copy of `slide` for the loop: never focused, never read, clicked
+ * through to the real slide. */
 function cloneOf(slide) {
   const copy = slide.cloneNode(true);
   copy.removeAttribute("id");
   for (const el of copy.querySelectorAll("[id]")) el.removeAttribute("id");
-  copy.setAttribute("inert", "");
   copy.setAttribute("aria-hidden", "true");
+  for (const el of copy.querySelectorAll(FOCUSABLE)) el.tabIndex = -1;
   copy.dataset.clone = "true";
+  twinOf.set(copy, slide);
   return copy;
+}
+
+/** A click on a control in a clone: the same control on the real slide is
+ * clicked instead, so any behaviour bound to it (a lightbox, say) runs. A
+ * click with a modifier key is left to the browser (the clone's link has
+ * the same address). */
+function clickThrough(event) {
+  if (event.button !== 0 || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+  const clone = event.target.closest("[data-clone]");
+  const twin = clone && twinOf.get(clone);
+  if (!twin) return;
+  const control = event.target.closest("a, button, summary, label, input, select, textarea");
+  if (!control || !clone.contains(control)) return;
+  const place = [...clone.querySelectorAll("*")].indexOf(control);
+  const real = twin.querySelectorAll("*")[place];
+  if (!real) return;
+  event.preventDefault();
+  real.click();
 }
 
 let carousels = 0;
@@ -119,6 +148,7 @@ function enhance(root, track, spread) {
   if (k) {
     track.prepend(...real.slice(n - k).map(cloneOf));
     track.append(...real.slice(0, k).map(cloneOf));
+    track.addEventListener("click", clickThrough);
   }
   const all = () => [...track.children];
   const realOf = (slot) => ((((slot - k) % n) + n) % n);
@@ -228,10 +258,11 @@ function enhance(root, track, spread) {
     status.textContent = text;
     if (previous) previous.disabled = !loop && index <= 0;
     if (following) following.disabled = !loop && index >= lastStart();
+    const last = lastStart();
     dotButtons.forEach((dot, i) => {
       // Without the loop the row stops when its last slide is in view:
       // a dot for a later start would select a slide it cannot reach.
-      dot.hidden = !loop && !fade && i > lastStart();
+      dot.hidden = !loop && !fade && i > last;
       const on = i === index;
       dot.setAttribute("aria-selected", String(on));
       dot.tabIndex = on ? 0 : -1;
@@ -408,17 +439,15 @@ function enhance(root, track, spread) {
   }
 
   // Autoplay. `playing` is the visitor's choice (the rotation button), off
-  // from the start when they ask for reduced motion, and off for good once
-  // focus has come to anything in the carousel but the rotation button,
-  // until they press it. The pointer over the carousel, or focus on the
-  // rotation button before it is pressed, holds the rotation while there.
+  // from the start when they ask for reduced motion, and off once focus
+  // has come into the carousel, until they press the button. The pointer
+  // over the carousel holds the rotation while there.
   let playing = autoplay && !reducedMotion.matches;
   let hovered = false;
-  let held = false;
   let timer = 0;
   const rotate = () => {
     clearInterval(timer);
-    const running = playing && !hovered && !held && !still();
+    const running = playing && !hovered && !still();
     // The live region is quiet while the slides move by themselves.
     status.setAttribute("aria-live", running ? "off" : "polite");
     track.setAttribute("aria-live", running ? "off" : "polite");
@@ -431,10 +460,16 @@ function enhance(root, track, spread) {
     const atEnd = () => !loop && index >= (fade ? n - 1 : lastStart());
     if (running) timer = setInterval(() => (atEnd() ? goTo(0) : go(perMove)), interval);
   };
+  // A press on the rotation button focuses it before its click: that
+  // focus is the press, not focus arriving, and the click decides.
+  let pressing = false;
   if (rotation) {
+    rotation.addEventListener("pointerdown", () => {
+      pressing = true;
+    });
     rotation.addEventListener("click", () => {
       playing = !playing;
-      held = false;
+      pressing = false;
       rotate();
     });
   }
@@ -446,20 +481,15 @@ function enhance(root, track, spread) {
     hovered = false;
     rotate();
   });
+  // Focus arriving anywhere in the carousel, the rotation button too,
+  // stops the rotation until the button is pressed.
   root.addEventListener("focusin", (event) => {
-    if (event.target === rotation) {
-      // Arriving on the rotation button holds the rotation; pressing the
-      // button decides.
-      if (!event.relatedTarget || !root.contains(event.relatedTarget)) held = true;
-    } else {
-      playing = false;
-      held = false;
-    }
+    if (!(event.target === rotation && pressing)) playing = false;
     rotate();
   });
   root.addEventListener("focusout", (event) => {
+    pressing = false;
     if (event.relatedTarget && root.contains(event.relatedTarget)) return;
-    held = false;
     rotate();
   });
   reducedMotion.addEventListener("change", () => {

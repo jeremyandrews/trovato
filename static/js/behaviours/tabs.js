@@ -85,6 +85,15 @@ function tabList(panels, headings, options) {
       tabs[to].focus();
     });
   });
+  // Focus leaving the tab list gives the tab stop back to the selected
+  // tab, so Tab and Shift+Tab come back into the list on the tab whose
+  // panel is shown, wherever manual activation had moved the focus.
+  list.addEventListener("focusout", (event) => {
+    if (event.relatedTarget && list.contains(event.relatedTarget)) return;
+    tabs.forEach((tab) => {
+      tab.tabIndex = tab.getAttribute("aria-selected") === "true" ? 0 : -1;
+    });
+  });
   panels[0].before(list);
   select(Math.min(Math.max(0, options.selected || 0), tabs.length - 1));
   const undo = () => {
