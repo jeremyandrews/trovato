@@ -93,8 +93,11 @@ fixed order:
 6. **Stage, blog and type.** Restrict `stage_id` to the stages being read,
    `tenant_id` to the request's blog, and `type` to `item_type`.
 7. **Grouping.** Apply `group_by`, `having` and `distinct`.
-8. **Sorts and window.** Order, then `LIMIT` and `OFFSET`. Where related
-   tables are in play a sort ends with the base `id`, so that paging is stable.
+8. **Sorts and window.** Order, then `LIMIT` and `OFFSET`. An item gather's
+   sort, and any gather's sort on related tables, ends with the base `id` in
+   the direction of the last sort (ascending when there is none), so that
+   tied rows keep one order on every page. A grouped or distinct gather keeps
+   its own order, since the base `id` is not in scope for it.
    With no explicit sort, a semantic search orders by similarity.
 
 `build_count` builds the matching `COUNT(*)`, and `build_window` builds any
@@ -134,9 +137,54 @@ the candidates' access columns in rank order, in one query up to a scan cap
 (`GATHER_ACCESS_MAX_SCAN`, 1000 by default), decides each, and counts the
 visible ones. The `total` and the pager are that count, and page N starts at
 the raw position of the visible row that opens it, so pages neither repeat
-nor skip a row. Past the cap the count is of what was scanned: it can
-under-report, and it never counts a row the viewer cannot see. Field
-visibility is applied to the projected fields afterwards.
+nor skip a row. Past the cap the count is of what was scanned: it is a lower
+bound, and it never counts a row the viewer cannot see. Field visibility is
+applied to the projected fields afterwards.
+
+### Paging guarantee
+
+For every viewer, data set, sort and page size, page N of an access checked
+gather holds exactly the rows that page N of "drop every row `check_access`
+denies, then paginate" holds, in the same order, and `total` is that
+visible count; or the page says it could not, by one of two labels.
+
+The bounds are `GATHER_ACCESS_MAX_SCAN` (1000), the most candidates one
+request counts, and `GATHER_ACCESS_FETCH_FACTOR` and
+`GATHER_ACCESS_MAX_ROUNDS`, which size the windows that read the page's
+rows. No request counts more than `max_scan` candidates, and none reads
+more than `max_scan` whole rows.
+
+Placing page N needs the count of visible rows before it, which one request
+can only take over its first `max_scan` candidates. So every pager link past
+page 1 carries a `page_at` anchor: a fact the page that drew the link learned,
+"this many visible rows lie before candidate position P". The next request
+checks that the candidate just before P is still the one it was, and counts
+on from P, so a reader who follows Next or Previous goes on past the first
+`max_scan` candidates, and through the whole listing, a bounded scan at a
+time. The anchor is bound to the query and the viewer by a digest; any other
+anchor, or one whose candidate has moved, is ignored and the page is counted
+from the first candidate. An anchor never changes what `check_access`
+answers; it only chooses where counting starts.
+
+What a viewer sees at the bounds:
+
+- `total_is_lower_bound`: the count stopped at the scan cap before the
+  candidates ran out. The pager offers the next page and says "at least".
+- `access_capped`: the page is short because a bound stopped the read, not
+  because the rows ran out. Its rows are still the first rows of the right
+  page, in order, never rows of another page. A page asked for by number
+  alone, far past the cap, comes back empty and capped rather than guessed;
+  when the scan ran out before the page's first row, its Next link counts on
+  from where the scan stopped.
+
+The model is `crates/kernel/src/gather/paging.rs`: `PagePlanner` makes every
+paging decision and `GatherService::fetch_access_filtered` only runs the SQL
+it asks for. `filter_then_paginate` there is the reference, and the property
+test `a_page_is_filter_then_paginate` compares them over random candidate
+lists (up to 5,000 rows, any visibility, clustered or not, page sizes 1 to
+100, every page, every link a page offers, and a reader following Next to the
+end). `crates/kernel/tests/gather_paging_ties_test.rs` walks a real gather
+whose rows all tie on the sort.
 
 A gather over a record type or one of the admin entity tables has no item
 access. A record type with a published column is restricted to published rows
@@ -335,7 +383,8 @@ relationships, 8 `exists` relationships, nesting depth 3.
 A filter or a sort can read a `join` alias with `table_alias`, the same name
 and meaning as on a select field. An `exists` alias is only a predicate and is
 refused there. A sort on related tables ends with a tie breaker on the base
-table's `id`, in the direction of the last sort, so paging is stable.
+table's `id`, in the direction of the last sort, so paging is stable (as an
+item gather's sort always does).
 
 The anonymous viewer is the nil uuid: `current_user` resolves to it and keeps
 constraining, so a feed scoped to the viewer is empty for them, never all rows.

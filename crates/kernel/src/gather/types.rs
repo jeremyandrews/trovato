@@ -820,6 +820,12 @@ pub struct QueryContext {
     /// that translated content is returned when available, falling back to
     /// the original values.
     pub language: Option<String>,
+
+    /// The `page_at` value of the pager link the request followed (B399):
+    /// where an access checked gather counts the page from. Ignored unless
+    /// it was made for this very query and viewer, and its row is still
+    /// where it was.
+    pub page_at: Option<String>,
 }
 
 /// Sort specification.
@@ -1659,6 +1665,25 @@ pub struct GatherResult {
     /// `false` it means "genuinely no more".
     #[serde(default)]
     pub access_capped: bool,
+
+    /// Whether `total` is only a lower bound (B399): the access pass counts
+    /// at most its scan cap of candidates a request, and stopped there before
+    /// they ran out. `total_pages` is then at least the pages counted, and
+    /// `has_next` says whether to offer the next one.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub total_is_lower_bound: bool,
+
+    /// The `page_at` value a pager link to each of these pages carries
+    /// (B399): where the access pass counts that page from, so a reader can
+    /// page past the scan cap. A page not listed is linked by number alone.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub page_at: std::collections::BTreeMap<u32, String>,
+
+    /// The `page_at` value of the "next" link when it asks for this page
+    /// again (B399): the scan's budget ran out before this page's first row,
+    /// and the link counts on from where it stopped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_at: Option<String>,
 }
 
 impl GatherResult {
@@ -1679,7 +1704,41 @@ impl GatherResult {
             has_next: page < total_pages,
             has_prev: page > 1,
             access_capped: false,
+            total_is_lower_bound: false,
+            page_at: std::collections::BTreeMap::new(),
+            retry_at: None,
         }
+    }
+
+    /// Set what the access pass learned about paging (B399): whether the
+    /// total is a lower bound, the page a "next" link asks for with its
+    /// `page_at`, and the `page_at` of the pages around this one.
+    #[must_use]
+    pub fn with_access_paging(
+        mut self,
+        total_is_lower_bound: bool,
+        next: Option<(u32, Option<String>)>,
+        page_at: std::collections::BTreeMap<u32, String>,
+    ) -> Self {
+        self.total_is_lower_bound = total_is_lower_bound;
+        self.page_at = page_at;
+        match next {
+            Some((next_page, token)) if next_page == self.page => {
+                self.has_next = true;
+                self.retry_at = token;
+            }
+            Some((next_page, token)) => {
+                self.has_next = true;
+                if let Some(token) = token {
+                    self.page_at.insert(next_page, token);
+                }
+            }
+            None => self.has_next = false,
+        }
+        if self.has_next && self.total_pages <= self.page {
+            self.total_pages = self.page.saturating_add(1);
+        }
+        self
     }
 
     /// Set the access-capped signal (Story 3.4 / D-26), consuming and returning
@@ -1702,6 +1761,9 @@ impl GatherResult {
             has_next: false,
             has_prev: false,
             access_capped: false,
+            total_is_lower_bound: false,
+            page_at: std::collections::BTreeMap::new(),
+            retry_at: None,
         }
     }
 }

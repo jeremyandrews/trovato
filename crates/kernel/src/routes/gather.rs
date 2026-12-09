@@ -135,6 +135,11 @@ pub struct ExecuteParams {
     /// active stage is used for them.
     #[serde(default)]
     stage: String,
+    /// `?page_at=`: where an access checked gather counts this page from,
+    /// as the pager link that led here wrote it (B399,
+    /// [`crate::gather::QueryContext::page_at`]).
+    #[serde(default)]
+    page_at: Option<String>,
     /// Exposed filter values as JSON-encoded strings
     #[serde(flatten)]
     filters: HashMap<String, String>,
@@ -167,10 +172,14 @@ impl ExecuteParams {
     ///
     /// `page` is clamped to a minimum of 1. `stage` is parsed downstream with
     /// a fallback to `LIVE_STAGE_ID` if invalid.
-    pub fn new(page: u32, stage: String, filters: HashMap<String, String>) -> Self {
+    /// A `page_at` among `filters` is taken out of them, as the request
+    /// extractor would.
+    pub fn new(page: u32, stage: String, mut filters: HashMap<String, String>) -> Self {
+        let page_at = filters.remove("page_at");
         Self {
             page: page.max(1),
             stage,
+            page_at,
             filters,
             feeds: Vec::new(),
             link_base: None,
@@ -251,20 +260,66 @@ fn page_href(prefix: &str, page: u32, zero_based: bool) -> String {
     }
 }
 
+/// The address of page `page` of `result`'s listing: [`page_href`], with the
+/// `page_at` the access pass gave that page when it gave one (B399), so the
+/// page is counted from where this one learned it starts.
+fn result_page_href(
+    prefix: &str,
+    result: &crate::gather::GatherResult,
+    page: u32,
+    zero_based: bool,
+) -> String {
+    let href = page_href(prefix, page, zero_based);
+    match result.page_at.get(&page) {
+        Some(token) if page > 1 => format!("{href}&page_at={}", urlencoding::encode(token)),
+        _ => href,
+    }
+}
+
+/// The address of `result`'s "next" link, when it has one: the next page,
+/// or this page again counted on from where its scan stopped
+/// ([`crate::gather::GatherResult::retry_at`]).
+fn next_page_href(
+    prefix: &str,
+    result: &crate::gather::GatherResult,
+    zero_based: bool,
+) -> Option<String> {
+    if !result.has_next {
+        return None;
+    }
+    Some(match &result.retry_at {
+        Some(token) => format!(
+            "{}&page_at={}",
+            page_href(prefix, result.page, zero_based),
+            urlencoding::encode(token)
+        ),
+        None => result_page_href(prefix, result, result.page.saturating_add(1), zero_based),
+    })
+}
+
 /// The `pager` a gather template reads.
 ///
 /// `pages` (numbers and `"..."`) and `page_url_prefix` are kept for templates
 /// written against them; the URLs beside them (`links`, `first_url`,
 /// `prev_url`, `next_url`, `last_url`) are the ones to link with, because only
-/// they know whether the pager counts from 0.
-fn pager_context(prefix: &str, current: u32, total: u32, zero_based: bool) -> serde_json::Value {
+/// they know whether the pager counts from 0, and where an access checked
+/// gather counts a page past its scan cap from (`page_at`). When
+/// `total_is_lower_bound` is set, `total_pages` counts only the pages seen
+/// so far.
+fn pager_context(
+    prefix: &str,
+    result: &crate::gather::GatherResult,
+    zero_based: bool,
+) -> serde_json::Value {
+    let current = result.page;
+    let total = result.total_pages;
     let pages = compute_page_list(current, total);
     let links: Vec<serde_json::Value> = pages
         .iter()
         .map(|p| match p.as_u64().and_then(|n| u32::try_from(n).ok()) {
             Some(n) => serde_json::json!({
                 "page": n,
-                "url": page_href(prefix, n, zero_based),
+                "url": result_page_href(prefix, result, n, zero_based),
                 "current": n == current,
             }),
             None => serde_json::json!({ "page": "...", "ellipsis": true }),
@@ -273,14 +328,15 @@ fn pager_context(prefix: &str, current: u32, total: u32, zero_based: bool) -> se
     serde_json::json!({
         "current_page": current,
         "total_pages": total,
+        "total_is_lower_bound": result.total_is_lower_bound,
         "page_url_prefix": prefix,
         "pages": pages,
         "links": links,
         "zero_based": zero_based,
         "first_url": page_href(prefix, 1, zero_based),
-        "last_url": page_href(prefix, total, zero_based),
-        "prev_url": (current > 1).then(|| page_href(prefix, current - 1, zero_based)),
-        "next_url": (current < total).then(|| page_href(prefix, current + 1, zero_based)),
+        "last_url": result_page_href(prefix, result, total, zero_based),
+        "prev_url": (current > 1).then(|| result_page_href(prefix, result, current - 1, zero_based)),
+        "next_url": next_page_href(prefix, result, zero_based),
     })
 }
 
@@ -412,6 +468,7 @@ async fn execute_query(
         viewer: Some(viewer),
         url_args: params.filters.clone(),
         language,
+        page_at: params.page_at.clone(),
         ..Default::default()
     };
 
@@ -604,6 +661,7 @@ pub async fn execute_query_only(
         language,
         current_item_id: current_item.map(|item| item.id),
         current_item_fields: current_item.map(|item| item.fields.clone()),
+        page_at: params.page_at.clone(),
     };
 
     let exposed_filters = parse_filter_params(&params.filters);
@@ -654,6 +712,7 @@ pub async fn execute_and_render(
         viewer: Some(viewer),
         url_args: params.filters.clone(),
         language,
+        page_at: params.page_at.clone(),
         ..Default::default()
     };
 
@@ -718,7 +777,10 @@ pub async fn execute_and_render(
 
     // A page past the last one does not exist. Not on the front page, whose
     // 404 would fall back to the stock front page instead.
-    if result.page > 1 && result.page > result.total_pages && !super::front::is_front_page_request()
+    if result.page > 1
+        && result.page > result.total_pages
+        && !result.total_is_lower_bound
+        && !super::front::is_front_page_request()
     {
         return Err(GatherPageError::PastTheEnd);
     }
@@ -1014,7 +1076,18 @@ pub async fn run_gather(
         .skip(start as usize)
         .take(size as usize)
         .collect();
-    Ok(crate::gather::GatherResult::new(items, total, page, size).with_access_capped(capped))
+    let lower_bound = result.total_is_lower_bound;
+    let mut paged =
+        crate::gather::GatherResult::new(items, total, page, size).with_access_capped(capped);
+    if lower_bound {
+        // The window's page anchors are for its own page size, not this one's.
+        paged = paged.with_access_paging(
+            true,
+            Some((page.saturating_add(1), None)),
+            Default::default(),
+        );
+    }
+    Ok(paged)
 }
 
 /// The rows an offset gather pages through: those after its offset within
@@ -1056,12 +1129,7 @@ pub fn spread_links(
 ) -> crate::display::spread_render::Links {
     let prefix = build_page_url_prefix(link_base, filter_values);
     let pager = if result.total_pages > 1 {
-        pager_context(
-            &prefix,
-            result.page,
-            result.total_pages,
-            query.display.pager.zero_based,
-        )
+        pager_context(&prefix, result, query.display.pager.zero_based)
     } else {
         serde_json::Value::Null
     };
@@ -1191,8 +1259,7 @@ fn render_gather_with_theme(
             "pager",
             &pager_context(
                 &build_page_url_prefix(base_path, filter_values),
-                result.page,
-                result.total_pages,
+                result,
                 query.display.pager.zero_based,
             ),
         );
@@ -1810,10 +1877,17 @@ fn render_gather_content_html(
         html.push_str("<div class=\"pager\">\n");
 
         if query.display.pager.show_count {
-            html.push_str(&format!(
-                "<span>Showing page {} of {} ({} total)</span>\n",
-                result.page, result.total_pages, result.total
-            ));
+            if result.total_is_lower_bound {
+                html.push_str(&format!(
+                    "<span>Showing page {} of at least {} (at least {} total)</span>\n",
+                    result.page, result.total_pages, result.total
+                ));
+            } else {
+                html.push_str(&format!(
+                    "<span>Showing page {} of {} ({} total)</span>\n",
+                    result.page, result.total_pages, result.total
+                ));
+            }
         }
 
         let prefix = build_page_url_prefix(base_path, filter_values);
@@ -1821,15 +1895,17 @@ fn render_gather_content_html(
         if result.has_prev {
             html.push_str(&format!(
                 "<a href=\"{}\">Previous</a>\n",
-                escape_html(&page_href(&prefix, result.page - 1, zero_based))
+                escape_html(&result_page_href(
+                    &prefix,
+                    result,
+                    result.page - 1,
+                    zero_based
+                ))
             ));
         }
 
-        if result.has_next {
-            html.push_str(&format!(
-                "<a href=\"{}\">Next</a>\n",
-                escape_html(&page_href(&prefix, result.page + 1, zero_based))
-            ));
+        if let Some(next) = next_page_href(&prefix, result, zero_based) {
+            html.push_str(&format!("<a href=\"{}\">Next</a>\n", escape_html(&next)));
         }
 
         html.push_str("</div>\n");

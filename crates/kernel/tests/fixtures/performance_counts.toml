@@ -821,17 +821,17 @@ sql = "select id, menu_name, path, title, parent_id, weight, hidden, plugin, sta
 count = 1
 sql = "select permission from role_permissions where role_id = $?"
 
-["category.anonymous.cold".statements."select:select:289b112e"]
+["category.anonymous.cold".statements."select:select:4d5cc95f"]
 count = 1
-sql = 'select jsonb_build_object(?, to_jsonb(t.id), ?, to_jsonb(t.type), ?, to_jsonb(t.author_id), ?, to_jsonb(t.stage_id), ?, to_jsonb(t.status)) from (select "item".* from "item" where "item"."status" = ? and (trovato_field_list(item.filter_values->?) @> array_append(?::text[], ?::text)) and "item"."status" = ? and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc limit ? offset ?) t'
+sql = 'select row_to_json(t) from (select "item".* from "item" where "item"."status" = ? and (trovato_field_list(item.filter_values->?) @> array_append(?::text[], ?::text)) and "item"."status" = ? and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc, "item"."id" desc limit ? offset ?) t'
 
 ["category.anonymous.cold".statements."select:select:6f638508"]
 count = 1
 sql = "select a.alias as page_alias, a.source as page_source, i.id, i.current_revision_id, i.type, i.title as title, i.author_id, i.status, i.created, i.changed, i.promote, i.sticky, ?::jsonb as fields, i.stage_id, i.language, i.item_group_id, i.retention_days, i.comment_mode from ( select distinct on (alias) alias, source from url_alias where alias = any($?) and stage_id = any($?) order by alias, array_position($?, stage_id), case when language = $? then ? when language = ? then ? else ? end, created desc, id desc ) a left join item i on i.id = case when a.source ~ ? then substring(a.source from ?)::uuid end"
 
-["category.anonymous.cold".statements."select:select:d449cb9c"]
+["category.anonymous.cold".statements."select:select:a02a61da"]
 count = 1
-sql = 'select row_to_json(t) from (select "item".* from "item" where "item"."status" = ? and (trovato_field_list(item.filter_values->?) @> array_append(?::text[], ?::text)) and "item"."status" = ? and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc limit ? offset ?) t'
+sql = 'select jsonb_build_object(?, to_jsonb(t.id), ?, to_jsonb(t.type), ?, to_jsonb(t.author_id), ?, to_jsonb(t.stage_id), ?, to_jsonb(t.status)) from (select "item".* from "item" where "item"."status" = ? and (trovato_field_list(item.filter_values->?) @> array_append(?::text[], ?::text)) and "item"."status" = ? and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc, "item"."id" desc limit ? offset ?) t'
 
 ["category.anonymous.cold".statements."select:site_config:5ae99b77"]
 count = 1
@@ -883,17 +883,17 @@ sql = "commit"
 count = 1
 sql = "select id, category_id, label, description, slug, weight, created, changed from category_tag where category_id = $? and slug = $?"
 
-["category.anonymous.warm".statements."select:select:289b112e"]
+["category.anonymous.warm".statements."select:select:4d5cc95f"]
 count = 1
-sql = 'select jsonb_build_object(?, to_jsonb(t.id), ?, to_jsonb(t.type), ?, to_jsonb(t.author_id), ?, to_jsonb(t.stage_id), ?, to_jsonb(t.status)) from (select "item".* from "item" where "item"."status" = ? and (trovato_field_list(item.filter_values->?) @> array_append(?::text[], ?::text)) and "item"."status" = ? and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc limit ? offset ?) t'
+sql = 'select row_to_json(t) from (select "item".* from "item" where "item"."status" = ? and (trovato_field_list(item.filter_values->?) @> array_append(?::text[], ?::text)) and "item"."status" = ? and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc, "item"."id" desc limit ? offset ?) t'
 
 ["category.anonymous.warm".statements."select:select:6f638508"]
 count = 1
 sql = "select a.alias as page_alias, a.source as page_source, i.id, i.current_revision_id, i.type, i.title as title, i.author_id, i.status, i.created, i.changed, i.promote, i.sticky, ?::jsonb as fields, i.stage_id, i.language, i.item_group_id, i.retention_days, i.comment_mode from ( select distinct on (alias) alias, source from url_alias where alias = any($?) and stage_id = any($?) order by alias, array_position($?, stage_id), case when language = $? then ? when language = ? then ? else ? end, created desc, id desc ) a left join item i on i.id = case when a.source ~ ? then substring(a.source from ?)::uuid end"
 
-["category.anonymous.warm".statements."select:select:d449cb9c"]
+["category.anonymous.warm".statements."select:select:a02a61da"]
 count = 1
-sql = 'select row_to_json(t) from (select "item".* from "item" where "item"."status" = ? and (trovato_field_list(item.filter_values->?) @> array_append(?::text[], ?::text)) and "item"."status" = ? and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc limit ? offset ?) t'
+sql = 'select jsonb_build_object(?, to_jsonb(t.id), ?, to_jsonb(t.type), ?, to_jsonb(t.author_id), ?, to_jsonb(t.stage_id), ?, to_jsonb(t.status)) from (select "item".* from "item" where "item"."status" = ? and (trovato_field_list(item.filter_values->?) @> array_append(?::text[], ?::text)) and "item"."status" = ? and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc, "item"."id" desc limit ? offset ?) t'
 
 ["category.anonymous.warm".statements."select:site_config:5ae99b77"]
 count = 1
@@ -957,17 +957,17 @@ sql = "select permission from role_permissions where role_id = $?"
 count = 1
 sql = "select r.* from roles r join user_roles ur on r.id = ur.role_id where ur.user_id = $? order by r.name"
 
-["category.user.cold".statements."select:select:3f9064ec"]
+["category.user.cold".statements."select:select:4e3972cd"]
 count = 1
-sql = 'select row_to_json(t) from (select "item".* from "item" where "item"."status" = ? and (trovato_field_list(item.filter_values->?) @> array_append(?::text[], ?::text)) and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc limit ? offset ?) t'
+sql = 'select row_to_json(t) from (select "item".* from "item" where "item"."status" = ? and (trovato_field_list(item.filter_values->?) @> array_append(?::text[], ?::text)) and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc, "item"."id" desc limit ? offset ?) t'
 
 ["category.user.cold".statements."select:select:6f638508"]
 count = 1
 sql = "select a.alias as page_alias, a.source as page_source, i.id, i.current_revision_id, i.type, i.title as title, i.author_id, i.status, i.created, i.changed, i.promote, i.sticky, ?::jsonb as fields, i.stage_id, i.language, i.item_group_id, i.retention_days, i.comment_mode from ( select distinct on (alias) alias, source from url_alias where alias = any($?) and stage_id = any($?) order by alias, array_position($?, stage_id), case when language = $? then ? when language = ? then ? else ? end, created desc, id desc ) a left join item i on i.id = case when a.source ~ ? then substring(a.source from ?)::uuid end"
 
-["category.user.cold".statements."select:select:a0d27005"]
+["category.user.cold".statements."select:select:b107e5fd"]
 count = 1
-sql = 'select jsonb_build_object(?, to_jsonb(t.id), ?, to_jsonb(t.type), ?, to_jsonb(t.author_id), ?, to_jsonb(t.stage_id), ?, to_jsonb(t.status)) from (select "item".* from "item" where "item"."status" = ? and (trovato_field_list(item.filter_values->?) @> array_append(?::text[], ?::text)) and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc limit ? offset ?) t'
+sql = 'select jsonb_build_object(?, to_jsonb(t.id), ?, to_jsonb(t.type), ?, to_jsonb(t.author_id), ?, to_jsonb(t.stage_id), ?, to_jsonb(t.status)) from (select "item".* from "item" where "item"."status" = ? and (trovato_field_list(item.filter_values->?) @> array_append(?::text[], ?::text)) and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc, "item"."id" desc limit ? offset ?) t'
 
 ["category.user.cold".statements."select:site_config:5ae99b77"]
 count = 1
@@ -1019,17 +1019,17 @@ sql = "commit"
 count = 1
 sql = "select id, category_id, label, description, slug, weight, created, changed from category_tag where category_id = $? and slug = $?"
 
-["category.user.warm".statements."select:select:3f9064ec"]
+["category.user.warm".statements."select:select:4e3972cd"]
 count = 1
-sql = 'select row_to_json(t) from (select "item".* from "item" where "item"."status" = ? and (trovato_field_list(item.filter_values->?) @> array_append(?::text[], ?::text)) and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc limit ? offset ?) t'
+sql = 'select row_to_json(t) from (select "item".* from "item" where "item"."status" = ? and (trovato_field_list(item.filter_values->?) @> array_append(?::text[], ?::text)) and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc, "item"."id" desc limit ? offset ?) t'
 
 ["category.user.warm".statements."select:select:6f638508"]
 count = 1
 sql = "select a.alias as page_alias, a.source as page_source, i.id, i.current_revision_id, i.type, i.title as title, i.author_id, i.status, i.created, i.changed, i.promote, i.sticky, ?::jsonb as fields, i.stage_id, i.language, i.item_group_id, i.retention_days, i.comment_mode from ( select distinct on (alias) alias, source from url_alias where alias = any($?) and stage_id = any($?) order by alias, array_position($?, stage_id), case when language = $? then ? when language = ? then ? else ? end, created desc, id desc ) a left join item i on i.id = case when a.source ~ ? then substring(a.source from ?)::uuid end"
 
-["category.user.warm".statements."select:select:a0d27005"]
+["category.user.warm".statements."select:select:b107e5fd"]
 count = 1
-sql = 'select jsonb_build_object(?, to_jsonb(t.id), ?, to_jsonb(t.type), ?, to_jsonb(t.author_id), ?, to_jsonb(t.stage_id), ?, to_jsonb(t.status)) from (select "item".* from "item" where "item"."status" = ? and (trovato_field_list(item.filter_values->?) @> array_append(?::text[], ?::text)) and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc limit ? offset ?) t'
+sql = 'select jsonb_build_object(?, to_jsonb(t.id), ?, to_jsonb(t.type), ?, to_jsonb(t.author_id), ?, to_jsonb(t.stage_id), ?, to_jsonb(t.status)) from (select "item".* from "item" where "item"."status" = ? and (trovato_field_list(item.filter_values->?) @> array_append(?::text[], ?::text)) and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc, "item"."id" desc limit ? offset ?) t'
 
 ["category.user.warm".statements."select:site_config:5ae99b77"]
 count = 1
@@ -1119,13 +1119,13 @@ sql = "select i.id, i.changed, nullif(btrim(u.display_name), ?) as display_name,
 count = 1
 sql = "select permission from role_permissions where role_id = $?"
 
-["feed.anonymous.cold".statements."select:select:0e348cbb"]
+["feed.anonymous.cold".statements."select:select:aea93f94"]
 count = 1
-sql = 'select row_to_json(t) from (select "item".* from "item" where "item"."status" = ? and "item"."status" = ? and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc limit ? offset ?) t'
+sql = 'select jsonb_build_object(?, to_jsonb(t.id), ?, to_jsonb(t.type), ?, to_jsonb(t.author_id), ?, to_jsonb(t.stage_id), ?, to_jsonb(t.status)) from (select "item".* from "item" where "item"."status" = ? and "item"."status" = ? and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc, "item"."id" desc limit ? offset ?) t'
 
-["feed.anonymous.cold".statements."select:select:e5881287"]
+["feed.anonymous.cold".statements."select:select:ee976521"]
 count = 1
-sql = 'select jsonb_build_object(?, to_jsonb(t.id), ?, to_jsonb(t.type), ?, to_jsonb(t.author_id), ?, to_jsonb(t.stage_id), ?, to_jsonb(t.status)) from (select "item".* from "item" where "item"."status" = ? and "item"."status" = ? and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc limit ? offset ?) t'
+sql = 'select row_to_json(t) from (select "item".* from "item" where "item"."status" = ? and "item"."status" = ? and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc, "item"."id" desc limit ? offset ?) t'
 
 ["feed.anonymous.cold".statements."select:site_config:897f0424"]
 count = 1
@@ -1173,13 +1173,13 @@ sql = "select id, label from category_tag where id = any($?)"
 count = 1
 sql = "select i.id, i.changed, nullif(btrim(u.display_name), ?) as display_name, u.name from item i left join users u on u.id = i.author_id where i.id = any($?)"
 
-["feed.anonymous.warm".statements."select:select:0e348cbb"]
+["feed.anonymous.warm".statements."select:select:aea93f94"]
 count = 1
-sql = 'select row_to_json(t) from (select "item".* from "item" where "item"."status" = ? and "item"."status" = ? and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc limit ? offset ?) t'
+sql = 'select jsonb_build_object(?, to_jsonb(t.id), ?, to_jsonb(t.type), ?, to_jsonb(t.author_id), ?, to_jsonb(t.stage_id), ?, to_jsonb(t.status)) from (select "item".* from "item" where "item"."status" = ? and "item"."status" = ? and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc, "item"."id" desc limit ? offset ?) t'
 
-["feed.anonymous.warm".statements."select:select:e5881287"]
+["feed.anonymous.warm".statements."select:select:ee976521"]
 count = 1
-sql = 'select jsonb_build_object(?, to_jsonb(t.id), ?, to_jsonb(t.type), ?, to_jsonb(t.author_id), ?, to_jsonb(t.stage_id), ?, to_jsonb(t.status)) from (select "item".* from "item" where "item"."status" = ? and "item"."status" = ? and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc limit ? offset ?) t'
+sql = 'select row_to_json(t) from (select "item".* from "item" where "item"."status" = ? and "item"."status" = ? and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc, "item"."id" desc limit ? offset ?) t'
 
 ["feed.anonymous.warm".statements."select:site_config:897f0424"]
 count = 1
@@ -1219,13 +1219,13 @@ sql = "select id, menu_name, path, title, parent_id, weight, hidden, plugin, sta
 count = 1
 sql = "select permission from role_permissions where role_id = $?"
 
-["front.anonymous.cold".statements."select:select:0e348cbb"]
+["front.anonymous.cold".statements."select:select:aea93f94"]
 count = 1
-sql = 'select row_to_json(t) from (select "item".* from "item" where "item"."status" = ? and "item"."status" = ? and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc limit ? offset ?) t'
+sql = 'select jsonb_build_object(?, to_jsonb(t.id), ?, to_jsonb(t.type), ?, to_jsonb(t.author_id), ?, to_jsonb(t.stage_id), ?, to_jsonb(t.status)) from (select "item".* from "item" where "item"."status" = ? and "item"."status" = ? and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc, "item"."id" desc limit ? offset ?) t'
 
-["front.anonymous.cold".statements."select:select:e5881287"]
+["front.anonymous.cold".statements."select:select:ee976521"]
 count = 1
-sql = 'select jsonb_build_object(?, to_jsonb(t.id), ?, to_jsonb(t.type), ?, to_jsonb(t.author_id), ?, to_jsonb(t.stage_id), ?, to_jsonb(t.status)) from (select "item".* from "item" where "item"."status" = ? and "item"."status" = ? and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc limit ? offset ?) t'
+sql = 'select row_to_json(t) from (select "item".* from "item" where "item"."status" = ? and "item"."status" = ? and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc, "item"."id" desc limit ? offset ?) t'
 
 ["front.anonymous.cold".statements."select:site_config:5ae99b77"]
 count = 1
@@ -1273,13 +1273,13 @@ renders = 1
 count = 1
 sql = "commit"
 
-["front.anonymous.warm".statements."select:select:0e348cbb"]
+["front.anonymous.warm".statements."select:select:aea93f94"]
 count = 1
-sql = 'select row_to_json(t) from (select "item".* from "item" where "item"."status" = ? and "item"."status" = ? and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc limit ? offset ?) t'
+sql = 'select jsonb_build_object(?, to_jsonb(t.id), ?, to_jsonb(t.type), ?, to_jsonb(t.author_id), ?, to_jsonb(t.stage_id), ?, to_jsonb(t.status)) from (select "item".* from "item" where "item"."status" = ? and "item"."status" = ? and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc, "item"."id" desc limit ? offset ?) t'
 
-["front.anonymous.warm".statements."select:select:e5881287"]
+["front.anonymous.warm".statements."select:select:ee976521"]
 count = 1
-sql = 'select jsonb_build_object(?, to_jsonb(t.id), ?, to_jsonb(t.type), ?, to_jsonb(t.author_id), ?, to_jsonb(t.stage_id), ?, to_jsonb(t.status)) from (select "item".* from "item" where "item"."status" = ? and "item"."status" = ? and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc limit ? offset ?) t'
+sql = 'select row_to_json(t) from (select "item".* from "item" where "item"."status" = ? and "item"."status" = ? and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc, "item"."id" desc limit ? offset ?) t'
 
 ["front.anonymous.warm".statements."select:site_config:5ae99b77"]
 count = 1
@@ -1339,13 +1339,13 @@ sql = "select permission from role_permissions where role_id = $?"
 count = 1
 sql = "select r.* from roles r join user_roles ur on r.id = ur.role_id where ur.user_id = $? order by r.name"
 
-["front.user.cold".statements."select:select:aef516c8"]
+["front.user.cold".statements."select:select:c7f2167b"]
 count = 1
-sql = 'select row_to_json(t) from (select "item".* from "item" where "item"."status" = ? and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc limit ? offset ?) t'
+sql = 'select row_to_json(t) from (select "item".* from "item" where "item"."status" = ? and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc, "item"."id" desc limit ? offset ?) t'
 
-["front.user.cold".statements."select:select:fcc4855e"]
+["front.user.cold".statements."select:select:f7415109"]
 count = 1
-sql = 'select jsonb_build_object(?, to_jsonb(t.id), ?, to_jsonb(t.type), ?, to_jsonb(t.author_id), ?, to_jsonb(t.stage_id), ?, to_jsonb(t.status)) from (select "item".* from "item" where "item"."status" = ? and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc limit ? offset ?) t'
+sql = 'select jsonb_build_object(?, to_jsonb(t.id), ?, to_jsonb(t.type), ?, to_jsonb(t.author_id), ?, to_jsonb(t.stage_id), ?, to_jsonb(t.status)) from (select "item".* from "item" where "item"."status" = ? and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc, "item"."id" desc limit ? offset ?) t'
 
 ["front.user.cold".statements."select:site_config:5ae99b77"]
 count = 1
@@ -1393,13 +1393,13 @@ renders = 1
 count = 1
 sql = "commit"
 
-["front.user.warm".statements."select:select:aef516c8"]
+["front.user.warm".statements."select:select:c7f2167b"]
 count = 1
-sql = 'select row_to_json(t) from (select "item".* from "item" where "item"."status" = ? and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc limit ? offset ?) t'
+sql = 'select row_to_json(t) from (select "item".* from "item" where "item"."status" = ? and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc, "item"."id" desc limit ? offset ?) t'
 
-["front.user.warm".statements."select:select:fcc4855e"]
+["front.user.warm".statements."select:select:f7415109"]
 count = 1
-sql = 'select jsonb_build_object(?, to_jsonb(t.id), ?, to_jsonb(t.type), ?, to_jsonb(t.author_id), ?, to_jsonb(t.stage_id), ?, to_jsonb(t.status)) from (select "item".* from "item" where "item"."status" = ? and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc limit ? offset ?) t'
+sql = 'select jsonb_build_object(?, to_jsonb(t.id), ?, to_jsonb(t.type), ?, to_jsonb(t.author_id), ?, to_jsonb(t.stage_id), ?, to_jsonb(t.status)) from (select "item".* from "item" where "item"."status" = ? and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc, "item"."id" desc limit ? offset ?) t'
 
 ["front.user.warm".statements."select:site_config:5ae99b77"]
 count = 1
@@ -1687,13 +1687,13 @@ sql = "select i.id, i.changed, nullif(btrim(u.display_name), ?) as display_name,
 count = 1
 sql = "select permission from role_permissions where role_id = $?"
 
-["lens_feed_20.anonymous.cold".statements."select:select:0e348cbb"]
+["lens_feed_20.anonymous.cold".statements."select:select:aea93f94"]
 count = 1
-sql = 'select row_to_json(t) from (select "item".* from "item" where "item"."status" = ? and "item"."status" = ? and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc limit ? offset ?) t'
+sql = 'select jsonb_build_object(?, to_jsonb(t.id), ?, to_jsonb(t.type), ?, to_jsonb(t.author_id), ?, to_jsonb(t.stage_id), ?, to_jsonb(t.status)) from (select "item".* from "item" where "item"."status" = ? and "item"."status" = ? and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc, "item"."id" desc limit ? offset ?) t'
 
-["lens_feed_20.anonymous.cold".statements."select:select:e5881287"]
+["lens_feed_20.anonymous.cold".statements."select:select:ee976521"]
 count = 1
-sql = 'select jsonb_build_object(?, to_jsonb(t.id), ?, to_jsonb(t.type), ?, to_jsonb(t.author_id), ?, to_jsonb(t.stage_id), ?, to_jsonb(t.status)) from (select "item".* from "item" where "item"."status" = ? and "item"."status" = ? and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc limit ? offset ?) t'
+sql = 'select row_to_json(t) from (select "item".* from "item" where "item"."status" = ? and "item"."status" = ? and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc, "item"."id" desc limit ? offset ?) t'
 
 ["lens_feed_20.anonymous.cold".statements."select:site_config:897f0424"]
 count = 1
@@ -1741,13 +1741,13 @@ sql = "select id, label from category_tag where id = any($?)"
 count = 1
 sql = "select i.id, i.changed, nullif(btrim(u.display_name), ?) as display_name, u.name from item i left join users u on u.id = i.author_id where i.id = any($?)"
 
-["lens_feed_20.anonymous.warm".statements."select:select:0e348cbb"]
+["lens_feed_20.anonymous.warm".statements."select:select:aea93f94"]
 count = 1
-sql = 'select row_to_json(t) from (select "item".* from "item" where "item"."status" = ? and "item"."status" = ? and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc limit ? offset ?) t'
+sql = 'select jsonb_build_object(?, to_jsonb(t.id), ?, to_jsonb(t.type), ?, to_jsonb(t.author_id), ?, to_jsonb(t.stage_id), ?, to_jsonb(t.status)) from (select "item".* from "item" where "item"."status" = ? and "item"."status" = ? and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc, "item"."id" desc limit ? offset ?) t'
 
-["lens_feed_20.anonymous.warm".statements."select:select:e5881287"]
+["lens_feed_20.anonymous.warm".statements."select:select:ee976521"]
 count = 1
-sql = 'select jsonb_build_object(?, to_jsonb(t.id), ?, to_jsonb(t.type), ?, to_jsonb(t.author_id), ?, to_jsonb(t.stage_id), ?, to_jsonb(t.status)) from (select "item".* from "item" where "item"."status" = ? and "item"."status" = ? and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc limit ? offset ?) t'
+sql = 'select row_to_json(t) from (select "item".* from "item" where "item"."status" = ? and "item"."status" = ? and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc, "item"."id" desc limit ? offset ?) t'
 
 ["lens_feed_20.anonymous.warm".statements."select:site_config:897f0424"]
 count = 1
@@ -1791,13 +1791,13 @@ sql = "select i.id, i.changed, nullif(btrim(u.display_name), ?) as display_name,
 count = 1
 sql = "select permission from role_permissions where role_id = $?"
 
-["lens_feed_5.anonymous.cold".statements."select:select:0e348cbb"]
+["lens_feed_5.anonymous.cold".statements."select:select:aea93f94"]
 count = 1
-sql = 'select row_to_json(t) from (select "item".* from "item" where "item"."status" = ? and "item"."status" = ? and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc limit ? offset ?) t'
+sql = 'select jsonb_build_object(?, to_jsonb(t.id), ?, to_jsonb(t.type), ?, to_jsonb(t.author_id), ?, to_jsonb(t.stage_id), ?, to_jsonb(t.status)) from (select "item".* from "item" where "item"."status" = ? and "item"."status" = ? and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc, "item"."id" desc limit ? offset ?) t'
 
-["lens_feed_5.anonymous.cold".statements."select:select:e5881287"]
+["lens_feed_5.anonymous.cold".statements."select:select:ee976521"]
 count = 1
-sql = 'select jsonb_build_object(?, to_jsonb(t.id), ?, to_jsonb(t.type), ?, to_jsonb(t.author_id), ?, to_jsonb(t.stage_id), ?, to_jsonb(t.status)) from (select "item".* from "item" where "item"."status" = ? and "item"."status" = ? and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc limit ? offset ?) t'
+sql = 'select row_to_json(t) from (select "item".* from "item" where "item"."status" = ? and "item"."status" = ? and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc, "item"."id" desc limit ? offset ?) t'
 
 ["lens_feed_5.anonymous.cold".statements."select:site_config:897f0424"]
 count = 1
@@ -1845,13 +1845,13 @@ sql = "select id, label from category_tag where id = any($?)"
 count = 1
 sql = "select i.id, i.changed, nullif(btrim(u.display_name), ?) as display_name, u.name from item i left join users u on u.id = i.author_id where i.id = any($?)"
 
-["lens_feed_5.anonymous.warm".statements."select:select:0e348cbb"]
+["lens_feed_5.anonymous.warm".statements."select:select:aea93f94"]
 count = 1
-sql = 'select row_to_json(t) from (select "item".* from "item" where "item"."status" = ? and "item"."status" = ? and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc limit ? offset ?) t'
+sql = 'select jsonb_build_object(?, to_jsonb(t.id), ?, to_jsonb(t.type), ?, to_jsonb(t.author_id), ?, to_jsonb(t.stage_id), ?, to_jsonb(t.status)) from (select "item".* from "item" where "item"."status" = ? and "item"."status" = ? and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc, "item"."id" desc limit ? offset ?) t'
 
-["lens_feed_5.anonymous.warm".statements."select:select:e5881287"]
+["lens_feed_5.anonymous.warm".statements."select:select:ee976521"]
 count = 1
-sql = 'select jsonb_build_object(?, to_jsonb(t.id), ?, to_jsonb(t.type), ?, to_jsonb(t.author_id), ?, to_jsonb(t.stage_id), ?, to_jsonb(t.status)) from (select "item".* from "item" where "item"."status" = ? and "item"."status" = ? and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc limit ? offset ?) t'
+sql = 'select row_to_json(t) from (select "item".* from "item" where "item"."status" = ? and "item"."status" = ? and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc, "item"."id" desc limit ? offset ?) t'
 
 ["lens_feed_5.anonymous.warm".statements."select:site_config:897f0424"]
 count = 1
@@ -1891,13 +1891,13 @@ sql = "select id, menu_name, path, title, parent_id, weight, hidden, plugin, sta
 count = 1
 sql = "select permission from role_permissions where role_id = $?"
 
-["lens_listing_20.anonymous.cold".statements."select:select:0e348cbb"]
+["lens_listing_20.anonymous.cold".statements."select:select:aea93f94"]
 count = 1
-sql = 'select row_to_json(t) from (select "item".* from "item" where "item"."status" = ? and "item"."status" = ? and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc limit ? offset ?) t'
+sql = 'select jsonb_build_object(?, to_jsonb(t.id), ?, to_jsonb(t.type), ?, to_jsonb(t.author_id), ?, to_jsonb(t.stage_id), ?, to_jsonb(t.status)) from (select "item".* from "item" where "item"."status" = ? and "item"."status" = ? and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc, "item"."id" desc limit ? offset ?) t'
 
-["lens_listing_20.anonymous.cold".statements."select:select:e5881287"]
+["lens_listing_20.anonymous.cold".statements."select:select:ee976521"]
 count = 1
-sql = 'select jsonb_build_object(?, to_jsonb(t.id), ?, to_jsonb(t.type), ?, to_jsonb(t.author_id), ?, to_jsonb(t.stage_id), ?, to_jsonb(t.status)) from (select "item".* from "item" where "item"."status" = ? and "item"."status" = ? and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc limit ? offset ?) t'
+sql = 'select row_to_json(t) from (select "item".* from "item" where "item"."status" = ? and "item"."status" = ? and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc, "item"."id" desc limit ? offset ?) t'
 
 ["lens_listing_20.anonymous.cold".statements."select:site_config:5ae99b77"]
 count = 1
@@ -1941,13 +1941,13 @@ renders = 1
 count = 1
 sql = "commit"
 
-["lens_listing_20.anonymous.warm".statements."select:select:0e348cbb"]
+["lens_listing_20.anonymous.warm".statements."select:select:aea93f94"]
 count = 1
-sql = 'select row_to_json(t) from (select "item".* from "item" where "item"."status" = ? and "item"."status" = ? and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc limit ? offset ?) t'
+sql = 'select jsonb_build_object(?, to_jsonb(t.id), ?, to_jsonb(t.type), ?, to_jsonb(t.author_id), ?, to_jsonb(t.stage_id), ?, to_jsonb(t.status)) from (select "item".* from "item" where "item"."status" = ? and "item"."status" = ? and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc, "item"."id" desc limit ? offset ?) t'
 
-["lens_listing_20.anonymous.warm".statements."select:select:e5881287"]
+["lens_listing_20.anonymous.warm".statements."select:select:ee976521"]
 count = 1
-sql = 'select jsonb_build_object(?, to_jsonb(t.id), ?, to_jsonb(t.type), ?, to_jsonb(t.author_id), ?, to_jsonb(t.stage_id), ?, to_jsonb(t.status)) from (select "item".* from "item" where "item"."status" = ? and "item"."status" = ? and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc limit ? offset ?) t'
+sql = 'select row_to_json(t) from (select "item".* from "item" where "item"."status" = ? and "item"."status" = ? and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc, "item"."id" desc limit ? offset ?) t'
 
 ["lens_listing_20.anonymous.warm".statements."select:site_config:5ae99b77"]
 count = 1
@@ -1995,13 +1995,13 @@ sql = "select id, menu_name, path, title, parent_id, weight, hidden, plugin, sta
 count = 1
 sql = "select permission from role_permissions where role_id = $?"
 
-["lens_listing_5.anonymous.cold".statements."select:select:0e348cbb"]
+["lens_listing_5.anonymous.cold".statements."select:select:aea93f94"]
 count = 1
-sql = 'select row_to_json(t) from (select "item".* from "item" where "item"."status" = ? and "item"."status" = ? and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc limit ? offset ?) t'
+sql = 'select jsonb_build_object(?, to_jsonb(t.id), ?, to_jsonb(t.type), ?, to_jsonb(t.author_id), ?, to_jsonb(t.stage_id), ?, to_jsonb(t.status)) from (select "item".* from "item" where "item"."status" = ? and "item"."status" = ? and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc, "item"."id" desc limit ? offset ?) t'
 
-["lens_listing_5.anonymous.cold".statements."select:select:e5881287"]
+["lens_listing_5.anonymous.cold".statements."select:select:ee976521"]
 count = 1
-sql = 'select jsonb_build_object(?, to_jsonb(t.id), ?, to_jsonb(t.type), ?, to_jsonb(t.author_id), ?, to_jsonb(t.stage_id), ?, to_jsonb(t.status)) from (select "item".* from "item" where "item"."status" = ? and "item"."status" = ? and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc limit ? offset ?) t'
+sql = 'select row_to_json(t) from (select "item".* from "item" where "item"."status" = ? and "item"."status" = ? and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc, "item"."id" desc limit ? offset ?) t'
 
 ["lens_listing_5.anonymous.cold".statements."select:site_config:5ae99b77"]
 count = 1
@@ -2045,13 +2045,13 @@ renders = 1
 count = 1
 sql = "commit"
 
-["lens_listing_5.anonymous.warm".statements."select:select:0e348cbb"]
+["lens_listing_5.anonymous.warm".statements."select:select:aea93f94"]
 count = 1
-sql = 'select row_to_json(t) from (select "item".* from "item" where "item"."status" = ? and "item"."status" = ? and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc limit ? offset ?) t'
+sql = 'select jsonb_build_object(?, to_jsonb(t.id), ?, to_jsonb(t.type), ?, to_jsonb(t.author_id), ?, to_jsonb(t.stage_id), ?, to_jsonb(t.status)) from (select "item".* from "item" where "item"."status" = ? and "item"."status" = ? and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc, "item"."id" desc limit ? offset ?) t'
 
-["lens_listing_5.anonymous.warm".statements."select:select:e5881287"]
+["lens_listing_5.anonymous.warm".statements."select:select:ee976521"]
 count = 1
-sql = 'select jsonb_build_object(?, to_jsonb(t.id), ?, to_jsonb(t.type), ?, to_jsonb(t.author_id), ?, to_jsonb(t.stage_id), ?, to_jsonb(t.status)) from (select "item".* from "item" where "item"."status" = ? and "item"."status" = ? and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc limit ? offset ?) t'
+sql = 'select row_to_json(t) from (select "item".* from "item" where "item"."status" = ? and "item"."status" = ? and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc, "item"."id" desc limit ? offset ?) t'
 
 ["lens_listing_5.anonymous.warm".statements."select:site_config:5ae99b77"]
 count = 1
@@ -2921,13 +2921,13 @@ sql = "select id, menu_name, path, title, parent_id, weight, hidden, plugin, sta
 count = 1
 sql = "select permission from role_permissions where role_id = $?"
 
-["spread_carousel_20.anonymous.cold".statements."select:select:0e348cbb"]
+["spread_carousel_20.anonymous.cold".statements."select:select:aea93f94"]
 count = 1
-sql = 'select row_to_json(t) from (select "item".* from "item" where "item"."status" = ? and "item"."status" = ? and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc limit ? offset ?) t'
+sql = 'select jsonb_build_object(?, to_jsonb(t.id), ?, to_jsonb(t.type), ?, to_jsonb(t.author_id), ?, to_jsonb(t.stage_id), ?, to_jsonb(t.status)) from (select "item".* from "item" where "item"."status" = ? and "item"."status" = ? and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc, "item"."id" desc limit ? offset ?) t'
 
-["spread_carousel_20.anonymous.cold".statements."select:select:e5881287"]
+["spread_carousel_20.anonymous.cold".statements."select:select:ee976521"]
 count = 1
-sql = 'select jsonb_build_object(?, to_jsonb(t.id), ?, to_jsonb(t.type), ?, to_jsonb(t.author_id), ?, to_jsonb(t.stage_id), ?, to_jsonb(t.status)) from (select "item".* from "item" where "item"."status" = ? and "item"."status" = ? and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc limit ? offset ?) t'
+sql = 'select row_to_json(t) from (select "item".* from "item" where "item"."status" = ? and "item"."status" = ? and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc, "item"."id" desc limit ? offset ?) t'
 
 ["spread_carousel_20.anonymous.cold".statements."select:site_config:5ae99b77"]
 count = 1
@@ -2971,13 +2971,13 @@ renders = 1
 count = 1
 sql = "commit"
 
-["spread_carousel_20.anonymous.warm".statements."select:select:0e348cbb"]
+["spread_carousel_20.anonymous.warm".statements."select:select:aea93f94"]
 count = 1
-sql = 'select row_to_json(t) from (select "item".* from "item" where "item"."status" = ? and "item"."status" = ? and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc limit ? offset ?) t'
+sql = 'select jsonb_build_object(?, to_jsonb(t.id), ?, to_jsonb(t.type), ?, to_jsonb(t.author_id), ?, to_jsonb(t.stage_id), ?, to_jsonb(t.status)) from (select "item".* from "item" where "item"."status" = ? and "item"."status" = ? and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc, "item"."id" desc limit ? offset ?) t'
 
-["spread_carousel_20.anonymous.warm".statements."select:select:e5881287"]
+["spread_carousel_20.anonymous.warm".statements."select:select:ee976521"]
 count = 1
-sql = 'select jsonb_build_object(?, to_jsonb(t.id), ?, to_jsonb(t.type), ?, to_jsonb(t.author_id), ?, to_jsonb(t.stage_id), ?, to_jsonb(t.status)) from (select "item".* from "item" where "item"."status" = ? and "item"."status" = ? and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc limit ? offset ?) t'
+sql = 'select row_to_json(t) from (select "item".* from "item" where "item"."status" = ? and "item"."status" = ? and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc, "item"."id" desc limit ? offset ?) t'
 
 ["spread_carousel_20.anonymous.warm".statements."select:site_config:5ae99b77"]
 count = 1
@@ -3025,13 +3025,13 @@ sql = "select id, menu_name, path, title, parent_id, weight, hidden, plugin, sta
 count = 1
 sql = "select permission from role_permissions where role_id = $?"
 
-["spread_carousel_5.anonymous.cold".statements."select:select:0e348cbb"]
+["spread_carousel_5.anonymous.cold".statements."select:select:aea93f94"]
 count = 1
-sql = 'select row_to_json(t) from (select "item".* from "item" where "item"."status" = ? and "item"."status" = ? and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc limit ? offset ?) t'
+sql = 'select jsonb_build_object(?, to_jsonb(t.id), ?, to_jsonb(t.type), ?, to_jsonb(t.author_id), ?, to_jsonb(t.stage_id), ?, to_jsonb(t.status)) from (select "item".* from "item" where "item"."status" = ? and "item"."status" = ? and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc, "item"."id" desc limit ? offset ?) t'
 
-["spread_carousel_5.anonymous.cold".statements."select:select:e5881287"]
+["spread_carousel_5.anonymous.cold".statements."select:select:ee976521"]
 count = 1
-sql = 'select jsonb_build_object(?, to_jsonb(t.id), ?, to_jsonb(t.type), ?, to_jsonb(t.author_id), ?, to_jsonb(t.stage_id), ?, to_jsonb(t.status)) from (select "item".* from "item" where "item"."status" = ? and "item"."status" = ? and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc limit ? offset ?) t'
+sql = 'select row_to_json(t) from (select "item".* from "item" where "item"."status" = ? and "item"."status" = ? and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc, "item"."id" desc limit ? offset ?) t'
 
 ["spread_carousel_5.anonymous.cold".statements."select:site_config:5ae99b77"]
 count = 1
@@ -3075,13 +3075,13 @@ renders = 1
 count = 1
 sql = "commit"
 
-["spread_carousel_5.anonymous.warm".statements."select:select:0e348cbb"]
+["spread_carousel_5.anonymous.warm".statements."select:select:aea93f94"]
 count = 1
-sql = 'select row_to_json(t) from (select "item".* from "item" where "item"."status" = ? and "item"."status" = ? and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc limit ? offset ?) t'
+sql = 'select jsonb_build_object(?, to_jsonb(t.id), ?, to_jsonb(t.type), ?, to_jsonb(t.author_id), ?, to_jsonb(t.stage_id), ?, to_jsonb(t.status)) from (select "item".* from "item" where "item"."status" = ? and "item"."status" = ? and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc, "item"."id" desc limit ? offset ?) t'
 
-["spread_carousel_5.anonymous.warm".statements."select:select:e5881287"]
+["spread_carousel_5.anonymous.warm".statements."select:select:ee976521"]
 count = 1
-sql = 'select jsonb_build_object(?, to_jsonb(t.id), ?, to_jsonb(t.type), ?, to_jsonb(t.author_id), ?, to_jsonb(t.stage_id), ?, to_jsonb(t.status)) from (select "item".* from "item" where "item"."status" = ? and "item"."status" = ? and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc limit ? offset ?) t'
+sql = 'select row_to_json(t) from (select "item".* from "item" where "item"."status" = ? and "item"."status" = ? and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc, "item"."id" desc limit ? offset ?) t'
 
 ["spread_carousel_5.anonymous.warm".statements."select:site_config:5ae99b77"]
 count = 1
@@ -3133,13 +3133,13 @@ sql = "select id, menu_name, path, title, parent_id, weight, hidden, plugin, sta
 count = 1
 sql = "select permission from role_permissions where role_id = $?"
 
-["spread_gallery_20.anonymous.cold".statements."select:select:0e348cbb"]
+["spread_gallery_20.anonymous.cold".statements."select:select:aea93f94"]
 count = 1
-sql = 'select row_to_json(t) from (select "item".* from "item" where "item"."status" = ? and "item"."status" = ? and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc limit ? offset ?) t'
+sql = 'select jsonb_build_object(?, to_jsonb(t.id), ?, to_jsonb(t.type), ?, to_jsonb(t.author_id), ?, to_jsonb(t.stage_id), ?, to_jsonb(t.status)) from (select "item".* from "item" where "item"."status" = ? and "item"."status" = ? and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc, "item"."id" desc limit ? offset ?) t'
 
-["spread_gallery_20.anonymous.cold".statements."select:select:e5881287"]
+["spread_gallery_20.anonymous.cold".statements."select:select:ee976521"]
 count = 1
-sql = 'select jsonb_build_object(?, to_jsonb(t.id), ?, to_jsonb(t.type), ?, to_jsonb(t.author_id), ?, to_jsonb(t.stage_id), ?, to_jsonb(t.status)) from (select "item".* from "item" where "item"."status" = ? and "item"."status" = ? and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc limit ? offset ?) t'
+sql = 'select row_to_json(t) from (select "item".* from "item" where "item"."status" = ? and "item"."status" = ? and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc, "item"."id" desc limit ? offset ?) t'
 
 ["spread_gallery_20.anonymous.cold".statements."select:site_config:5ae99b77"]
 count = 1
@@ -3183,13 +3183,13 @@ sql = "commit"
 count = 1
 sql = "select f.id, f.owner_id, f.uri, f.filename, f.filemime, f.filesize, f.alt_text, f.tenant_id, coalesce(array_agg(fr.item_id) filter (where fr.item_id is not null), ?) as item_ids from file_managed f left join file_reference fr on fr.file_id = f.id where f.uri = any($?) or f.id = any($?) group by f.id"
 
-["spread_gallery_20.anonymous.warm".statements."select:select:0e348cbb"]
+["spread_gallery_20.anonymous.warm".statements."select:select:aea93f94"]
 count = 1
-sql = 'select row_to_json(t) from (select "item".* from "item" where "item"."status" = ? and "item"."status" = ? and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc limit ? offset ?) t'
+sql = 'select jsonb_build_object(?, to_jsonb(t.id), ?, to_jsonb(t.type), ?, to_jsonb(t.author_id), ?, to_jsonb(t.stage_id), ?, to_jsonb(t.status)) from (select "item".* from "item" where "item"."status" = ? and "item"."status" = ? and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc, "item"."id" desc limit ? offset ?) t'
 
-["spread_gallery_20.anonymous.warm".statements."select:select:e5881287"]
+["spread_gallery_20.anonymous.warm".statements."select:select:ee976521"]
 count = 1
-sql = 'select jsonb_build_object(?, to_jsonb(t.id), ?, to_jsonb(t.type), ?, to_jsonb(t.author_id), ?, to_jsonb(t.stage_id), ?, to_jsonb(t.status)) from (select "item".* from "item" where "item"."status" = ? and "item"."status" = ? and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc limit ? offset ?) t'
+sql = 'select row_to_json(t) from (select "item".* from "item" where "item"."status" = ? and "item"."status" = ? and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc, "item"."id" desc limit ? offset ?) t'
 
 ["spread_gallery_20.anonymous.warm".statements."select:site_config:5ae99b77"]
 count = 1
@@ -3241,13 +3241,13 @@ sql = "select id, menu_name, path, title, parent_id, weight, hidden, plugin, sta
 count = 1
 sql = "select permission from role_permissions where role_id = $?"
 
-["spread_gallery_5.anonymous.cold".statements."select:select:0e348cbb"]
+["spread_gallery_5.anonymous.cold".statements."select:select:aea93f94"]
 count = 1
-sql = 'select row_to_json(t) from (select "item".* from "item" where "item"."status" = ? and "item"."status" = ? and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc limit ? offset ?) t'
+sql = 'select jsonb_build_object(?, to_jsonb(t.id), ?, to_jsonb(t.type), ?, to_jsonb(t.author_id), ?, to_jsonb(t.stage_id), ?, to_jsonb(t.status)) from (select "item".* from "item" where "item"."status" = ? and "item"."status" = ? and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc, "item"."id" desc limit ? offset ?) t'
 
-["spread_gallery_5.anonymous.cold".statements."select:select:e5881287"]
+["spread_gallery_5.anonymous.cold".statements."select:select:ee976521"]
 count = 1
-sql = 'select jsonb_build_object(?, to_jsonb(t.id), ?, to_jsonb(t.type), ?, to_jsonb(t.author_id), ?, to_jsonb(t.stage_id), ?, to_jsonb(t.status)) from (select "item".* from "item" where "item"."status" = ? and "item"."status" = ? and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc limit ? offset ?) t'
+sql = 'select row_to_json(t) from (select "item".* from "item" where "item"."status" = ? and "item"."status" = ? and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc, "item"."id" desc limit ? offset ?) t'
 
 ["spread_gallery_5.anonymous.cold".statements."select:site_config:5ae99b77"]
 count = 1
@@ -3291,13 +3291,13 @@ sql = "commit"
 count = 1
 sql = "select f.id, f.owner_id, f.uri, f.filename, f.filemime, f.filesize, f.alt_text, f.tenant_id, coalesce(array_agg(fr.item_id) filter (where fr.item_id is not null), ?) as item_ids from file_managed f left join file_reference fr on fr.file_id = f.id where f.uri = any($?) or f.id = any($?) group by f.id"
 
-["spread_gallery_5.anonymous.warm".statements."select:select:0e348cbb"]
+["spread_gallery_5.anonymous.warm".statements."select:select:aea93f94"]
 count = 1
-sql = 'select row_to_json(t) from (select "item".* from "item" where "item"."status" = ? and "item"."status" = ? and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc limit ? offset ?) t'
+sql = 'select jsonb_build_object(?, to_jsonb(t.id), ?, to_jsonb(t.type), ?, to_jsonb(t.author_id), ?, to_jsonb(t.stage_id), ?, to_jsonb(t.status)) from (select "item".* from "item" where "item"."status" = ? and "item"."status" = ? and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc, "item"."id" desc limit ? offset ?) t'
 
-["spread_gallery_5.anonymous.warm".statements."select:select:e5881287"]
+["spread_gallery_5.anonymous.warm".statements."select:select:ee976521"]
 count = 1
-sql = 'select jsonb_build_object(?, to_jsonb(t.id), ?, to_jsonb(t.type), ?, to_jsonb(t.author_id), ?, to_jsonb(t.stage_id), ?, to_jsonb(t.status)) from (select "item".* from "item" where "item"."status" = ? and "item"."status" = ? and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc limit ? offset ?) t'
+sql = 'select row_to_json(t) from (select "item".* from "item" where "item"."status" = ? and "item"."status" = ? and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc, "item"."id" desc limit ? offset ?) t'
 
 ["spread_gallery_5.anonymous.warm".statements."select:site_config:5ae99b77"]
 count = 1
@@ -3345,13 +3345,13 @@ sql = "select id, menu_name, path, title, parent_id, weight, hidden, plugin, sta
 count = 1
 sql = "select permission from role_permissions where role_id = $?"
 
-["spread_grid_20.anonymous.cold".statements."select:select:0e348cbb"]
+["spread_grid_20.anonymous.cold".statements."select:select:aea93f94"]
 count = 1
-sql = 'select row_to_json(t) from (select "item".* from "item" where "item"."status" = ? and "item"."status" = ? and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc limit ? offset ?) t'
+sql = 'select jsonb_build_object(?, to_jsonb(t.id), ?, to_jsonb(t.type), ?, to_jsonb(t.author_id), ?, to_jsonb(t.stage_id), ?, to_jsonb(t.status)) from (select "item".* from "item" where "item"."status" = ? and "item"."status" = ? and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc, "item"."id" desc limit ? offset ?) t'
 
-["spread_grid_20.anonymous.cold".statements."select:select:e5881287"]
+["spread_grid_20.anonymous.cold".statements."select:select:ee976521"]
 count = 1
-sql = 'select jsonb_build_object(?, to_jsonb(t.id), ?, to_jsonb(t.type), ?, to_jsonb(t.author_id), ?, to_jsonb(t.stage_id), ?, to_jsonb(t.status)) from (select "item".* from "item" where "item"."status" = ? and "item"."status" = ? and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc limit ? offset ?) t'
+sql = 'select row_to_json(t) from (select "item".* from "item" where "item"."status" = ? and "item"."status" = ? and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc, "item"."id" desc limit ? offset ?) t'
 
 ["spread_grid_20.anonymous.cold".statements."select:site_config:5ae99b77"]
 count = 1
@@ -3395,13 +3395,13 @@ renders = 1
 count = 1
 sql = "commit"
 
-["spread_grid_20.anonymous.warm".statements."select:select:0e348cbb"]
+["spread_grid_20.anonymous.warm".statements."select:select:aea93f94"]
 count = 1
-sql = 'select row_to_json(t) from (select "item".* from "item" where "item"."status" = ? and "item"."status" = ? and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc limit ? offset ?) t'
+sql = 'select jsonb_build_object(?, to_jsonb(t.id), ?, to_jsonb(t.type), ?, to_jsonb(t.author_id), ?, to_jsonb(t.stage_id), ?, to_jsonb(t.status)) from (select "item".* from "item" where "item"."status" = ? and "item"."status" = ? and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc, "item"."id" desc limit ? offset ?) t'
 
-["spread_grid_20.anonymous.warm".statements."select:select:e5881287"]
+["spread_grid_20.anonymous.warm".statements."select:select:ee976521"]
 count = 1
-sql = 'select jsonb_build_object(?, to_jsonb(t.id), ?, to_jsonb(t.type), ?, to_jsonb(t.author_id), ?, to_jsonb(t.stage_id), ?, to_jsonb(t.status)) from (select "item".* from "item" where "item"."status" = ? and "item"."status" = ? and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc limit ? offset ?) t'
+sql = 'select row_to_json(t) from (select "item".* from "item" where "item"."status" = ? and "item"."status" = ? and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc, "item"."id" desc limit ? offset ?) t'
 
 ["spread_grid_20.anonymous.warm".statements."select:site_config:5ae99b77"]
 count = 1
@@ -3449,13 +3449,13 @@ sql = "select id, menu_name, path, title, parent_id, weight, hidden, plugin, sta
 count = 1
 sql = "select permission from role_permissions where role_id = $?"
 
-["spread_grid_5.anonymous.cold".statements."select:select:0e348cbb"]
+["spread_grid_5.anonymous.cold".statements."select:select:aea93f94"]
 count = 1
-sql = 'select row_to_json(t) from (select "item".* from "item" where "item"."status" = ? and "item"."status" = ? and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc limit ? offset ?) t'
+sql = 'select jsonb_build_object(?, to_jsonb(t.id), ?, to_jsonb(t.type), ?, to_jsonb(t.author_id), ?, to_jsonb(t.stage_id), ?, to_jsonb(t.status)) from (select "item".* from "item" where "item"."status" = ? and "item"."status" = ? and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc, "item"."id" desc limit ? offset ?) t'
 
-["spread_grid_5.anonymous.cold".statements."select:select:e5881287"]
+["spread_grid_5.anonymous.cold".statements."select:select:ee976521"]
 count = 1
-sql = 'select jsonb_build_object(?, to_jsonb(t.id), ?, to_jsonb(t.type), ?, to_jsonb(t.author_id), ?, to_jsonb(t.stage_id), ?, to_jsonb(t.status)) from (select "item".* from "item" where "item"."status" = ? and "item"."status" = ? and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc limit ? offset ?) t'
+sql = 'select row_to_json(t) from (select "item".* from "item" where "item"."status" = ? and "item"."status" = ? and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc, "item"."id" desc limit ? offset ?) t'
 
 ["spread_grid_5.anonymous.cold".statements."select:site_config:5ae99b77"]
 count = 1
@@ -3499,13 +3499,13 @@ renders = 1
 count = 1
 sql = "commit"
 
-["spread_grid_5.anonymous.warm".statements."select:select:0e348cbb"]
+["spread_grid_5.anonymous.warm".statements."select:select:aea93f94"]
 count = 1
-sql = 'select row_to_json(t) from (select "item".* from "item" where "item"."status" = ? and "item"."status" = ? and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc limit ? offset ?) t'
+sql = 'select jsonb_build_object(?, to_jsonb(t.id), ?, to_jsonb(t.type), ?, to_jsonb(t.author_id), ?, to_jsonb(t.stage_id), ?, to_jsonb(t.status)) from (select "item".* from "item" where "item"."status" = ? and "item"."status" = ? and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc, "item"."id" desc limit ? offset ?) t'
 
-["spread_grid_5.anonymous.warm".statements."select:select:e5881287"]
+["spread_grid_5.anonymous.warm".statements."select:select:ee976521"]
 count = 1
-sql = 'select jsonb_build_object(?, to_jsonb(t.id), ?, to_jsonb(t.type), ?, to_jsonb(t.author_id), ?, to_jsonb(t.stage_id), ?, to_jsonb(t.status)) from (select "item".* from "item" where "item"."status" = ? and "item"."status" = ? and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc limit ? offset ?) t'
+sql = 'select row_to_json(t) from (select "item".* from "item" where "item"."status" = ? and "item"."status" = ? and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc, "item"."id" desc limit ? offset ?) t'
 
 ["spread_grid_5.anonymous.warm".statements."select:site_config:5ae99b77"]
 count = 1
@@ -3553,13 +3553,13 @@ sql = "select id, menu_name, path, title, parent_id, weight, hidden, plugin, sta
 count = 1
 sql = "select permission from role_permissions where role_id = $?"
 
-["spread_table_20.anonymous.cold".statements."select:select:0e348cbb"]
+["spread_table_20.anonymous.cold".statements."select:select:aea93f94"]
 count = 1
-sql = 'select row_to_json(t) from (select "item".* from "item" where "item"."status" = ? and "item"."status" = ? and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc limit ? offset ?) t'
+sql = 'select jsonb_build_object(?, to_jsonb(t.id), ?, to_jsonb(t.type), ?, to_jsonb(t.author_id), ?, to_jsonb(t.stage_id), ?, to_jsonb(t.status)) from (select "item".* from "item" where "item"."status" = ? and "item"."status" = ? and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc, "item"."id" desc limit ? offset ?) t'
 
-["spread_table_20.anonymous.cold".statements."select:select:e5881287"]
+["spread_table_20.anonymous.cold".statements."select:select:ee976521"]
 count = 1
-sql = 'select jsonb_build_object(?, to_jsonb(t.id), ?, to_jsonb(t.type), ?, to_jsonb(t.author_id), ?, to_jsonb(t.stage_id), ?, to_jsonb(t.status)) from (select "item".* from "item" where "item"."status" = ? and "item"."status" = ? and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc limit ? offset ?) t'
+sql = 'select row_to_json(t) from (select "item".* from "item" where "item"."status" = ? and "item"."status" = ? and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc, "item"."id" desc limit ? offset ?) t'
 
 ["spread_table_20.anonymous.cold".statements."select:site_config:5ae99b77"]
 count = 1
@@ -3603,13 +3603,13 @@ renders = 1
 count = 1
 sql = "commit"
 
-["spread_table_20.anonymous.warm".statements."select:select:0e348cbb"]
+["spread_table_20.anonymous.warm".statements."select:select:aea93f94"]
 count = 1
-sql = 'select row_to_json(t) from (select "item".* from "item" where "item"."status" = ? and "item"."status" = ? and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc limit ? offset ?) t'
+sql = 'select jsonb_build_object(?, to_jsonb(t.id), ?, to_jsonb(t.type), ?, to_jsonb(t.author_id), ?, to_jsonb(t.stage_id), ?, to_jsonb(t.status)) from (select "item".* from "item" where "item"."status" = ? and "item"."status" = ? and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc, "item"."id" desc limit ? offset ?) t'
 
-["spread_table_20.anonymous.warm".statements."select:select:e5881287"]
+["spread_table_20.anonymous.warm".statements."select:select:ee976521"]
 count = 1
-sql = 'select jsonb_build_object(?, to_jsonb(t.id), ?, to_jsonb(t.type), ?, to_jsonb(t.author_id), ?, to_jsonb(t.stage_id), ?, to_jsonb(t.status)) from (select "item".* from "item" where "item"."status" = ? and "item"."status" = ? and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc limit ? offset ?) t'
+sql = 'select row_to_json(t) from (select "item".* from "item" where "item"."status" = ? and "item"."status" = ? and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc, "item"."id" desc limit ? offset ?) t'
 
 ["spread_table_20.anonymous.warm".statements."select:site_config:5ae99b77"]
 count = 1
@@ -3657,13 +3657,13 @@ sql = "select id, menu_name, path, title, parent_id, weight, hidden, plugin, sta
 count = 1
 sql = "select permission from role_permissions where role_id = $?"
 
-["spread_table_5.anonymous.cold".statements."select:select:0e348cbb"]
+["spread_table_5.anonymous.cold".statements."select:select:aea93f94"]
 count = 1
-sql = 'select row_to_json(t) from (select "item".* from "item" where "item"."status" = ? and "item"."status" = ? and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc limit ? offset ?) t'
+sql = 'select jsonb_build_object(?, to_jsonb(t.id), ?, to_jsonb(t.type), ?, to_jsonb(t.author_id), ?, to_jsonb(t.stage_id), ?, to_jsonb(t.status)) from (select "item".* from "item" where "item"."status" = ? and "item"."status" = ? and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc, "item"."id" desc limit ? offset ?) t'
 
-["spread_table_5.anonymous.cold".statements."select:select:e5881287"]
+["spread_table_5.anonymous.cold".statements."select:select:ee976521"]
 count = 1
-sql = 'select jsonb_build_object(?, to_jsonb(t.id), ?, to_jsonb(t.type), ?, to_jsonb(t.author_id), ?, to_jsonb(t.stage_id), ?, to_jsonb(t.status)) from (select "item".* from "item" where "item"."status" = ? and "item"."status" = ? and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc limit ? offset ?) t'
+sql = 'select row_to_json(t) from (select "item".* from "item" where "item"."status" = ? and "item"."status" = ? and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc, "item"."id" desc limit ? offset ?) t'
 
 ["spread_table_5.anonymous.cold".statements."select:site_config:5ae99b77"]
 count = 1
@@ -3707,13 +3707,13 @@ renders = 1
 count = 1
 sql = "commit"
 
-["spread_table_5.anonymous.warm".statements."select:select:0e348cbb"]
+["spread_table_5.anonymous.warm".statements."select:select:aea93f94"]
 count = 1
-sql = 'select row_to_json(t) from (select "item".* from "item" where "item"."status" = ? and "item"."status" = ? and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc limit ? offset ?) t'
+sql = 'select jsonb_build_object(?, to_jsonb(t.id), ?, to_jsonb(t.type), ?, to_jsonb(t.author_id), ?, to_jsonb(t.stage_id), ?, to_jsonb(t.status)) from (select "item".* from "item" where "item"."status" = ? and "item"."status" = ? and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc, "item"."id" desc limit ? offset ?) t'
 
-["spread_table_5.anonymous.warm".statements."select:select:e5881287"]
+["spread_table_5.anonymous.warm".statements."select:select:ee976521"]
 count = 1
-sql = 'select jsonb_build_object(?, to_jsonb(t.id), ?, to_jsonb(t.type), ?, to_jsonb(t.author_id), ?, to_jsonb(t.stage_id), ?, to_jsonb(t.status)) from (select "item".* from "item" where "item"."status" = ? and "item"."status" = ? and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc limit ? offset ?) t'
+sql = 'select row_to_json(t) from (select "item".* from "item" where "item"."status" = ? and "item"."status" = ? and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc, "item"."id" desc limit ? offset ?) t'
 
 ["spread_table_5.anonymous.warm".statements."select:site_config:5ae99b77"]
 count = 1

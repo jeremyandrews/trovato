@@ -80,6 +80,17 @@ const OUTBOUND_ALIAS_CAPACITY: u64 = 500;
 // access pass — compose over. No hard cosine-distance cutoff is applied
 // (thresholds are model-specific and easy to misconfigure, PF-4 sub-decision 2).
 
+/// What an access checked page tells its pager beyond its rows
+/// (`gather/paging.rs`).
+struct AccessPaging {
+    /// Whether the total is only a lower bound.
+    total_is_lower_bound: bool,
+    /// The page a "next" link asks for, and its `page_at` token.
+    next: Option<(u32, Option<String>)>,
+    /// `page_at` tokens for the pages around this one.
+    page_at: std::collections::BTreeMap<u32, String>,
+}
+
 /// Service for executing Gather queries.
 pub struct GatherService {
     pool: PgPool,
@@ -1886,12 +1897,13 @@ impl GatherService {
 
         // Item-access + over-fetch/backfill (Story 3.4, §4 / D-26) then
         // field-level filtering across the page.
-        let (mut rows, access_capped, visible_total) = if plain_rows {
+        let (mut rows, access_capped, visible_total, access_paging) = if plain_rows {
             // A plugin's own table: no access pass, no field tier. The allowlist
             // that let the plugin name it is the whole grant.
             (
                 Self::fetch_window(&builder, page, per_page, &mut tx).await?,
                 false,
+                None,
                 None,
             )
         } else if let Some(rc) = &record_ctx {
@@ -1902,7 +1914,7 @@ impl GatherService {
             let (rows, capped) = self
                 .fetch_record_page(&builder, &viewer, page, per_page, &mut tx, rc)
                 .await?;
-            (rows, capped, None)
+            (rows, capped, None, None)
         } else {
             self.fetch_access_filtered(
                 &builder,
@@ -1914,6 +1926,7 @@ impl GatherService {
                 &field_map,
                 &whole_fields_keys,
                 &output_keys,
+                context.page_at.as_deref(),
             )
             .await?
         };
@@ -1950,7 +1963,13 @@ impl GatherService {
         }
 
         let total = visible_total.or(sql_total).unwrap_or(0);
-        Ok(GatherResult::new(rows, total, page, per_page).with_access_capped(access_capped))
+        let mut result =
+            GatherResult::new(rows, total, page, per_page).with_access_capped(access_capped);
+        if let Some(paging) = access_paging {
+            result =
+                result.with_access_paging(paging.total_is_lower_bound, paging.next, paging.page_at);
+        }
+        Ok(result)
     }
 
     /// Give each row a `url`: its URL alias when it has one, `/item/{id}`
@@ -2361,12 +2380,19 @@ impl GatherService {
         field_map: &[(String, String)],
         whole_fields_keys: &[String],
         output_keys: &[String],
-    ) -> Result<(Vec<serde_json::Value>, bool, Option<u64>)> {
+        page_at: Option<&str>,
+    ) -> Result<(
+        Vec<serde_json::Value>,
+        bool,
+        Option<u64>,
+        Option<AccessPaging>,
+    )> {
         let Some(items) = self.item_access.get() else {
             // Unwired test harness: no enforcement, single window.
             return Ok((
                 Self::fetch_window(builder, page, per_page, tx).await?,
                 false,
+                None,
                 None,
             ));
         };
@@ -2374,9 +2400,31 @@ impl GatherService {
         // Every paging decision (where the page starts, each window's size,
         // which rows it keeps, the total and the capped signal) is the
         // planner's (`gather/paging.rs`); SQL only fetches what it names.
-        let request = paging::PageRequest::page(page);
+        //
+        // A pager link past page 1 carries an anchor (`page_at`): how many
+        // visible rows lie before a candidate position, bound to this query
+        // and viewer by a fingerprint and to the candidate before it by its
+        // id, which is read back first. A page counts on from there, so a
+        // reader reaches pages past the first `max_scan` candidates while no
+        // request reads more than `max_scan` of them.
+        let fingerprint = paging::query_fingerprint(&builder.build_window(0, 1), viewer.id);
+        let anchor = page_at.and_then(|t| paging::PageAnchor::from_token(t, &fingerprint));
+        let request = match anchor {
+            Some(anchor) => paging::PageRequest::anchored(page, anchor),
+            None => paging::PageRequest::page(page),
+        };
         let mut planner = paging::PagePlanner::new(&request, per_page, self.access);
         let page_size = per_page.max(1) as usize;
+
+        if let Some(position) = planner.guard_check() {
+            let guard_sql = builder.build_window(position, 1);
+            let found: Option<Uuid> =
+                sqlx::query_scalar(AssertSqlSafe(format!("SELECT t.id FROM ({guard_sql}) t")))
+                    .fetch_optional(&mut **tx)
+                    .await
+                    .context("failed to execute page anchor check")?;
+            planner.confirm_guard(found);
+        }
 
         // What the viewer can see, counted: the candidates' access columns in
         // rank order, one query up to the scan cap, each decided by the same
@@ -2493,9 +2541,8 @@ impl GatherService {
                         .unwrap_or(false),
                     (None, _) => false,
                 };
-                if planner.offer(allowed)
-                    && let Some(item) = item
-                {
+                let kept = planner.offer(item.as_ref().map_or(Uuid::nil(), |i| i.id), allowed);
+                if kept && let Some(item) = item {
                     visible.push(row);
                     visible_ids.push(item.id);
                 }
@@ -2506,6 +2553,18 @@ impl GatherService {
         let outcome = planner.outcome();
         let access_capped = outcome.capped;
         let visible_total = outcome.total;
+        let access_paging = AccessPaging {
+            total_is_lower_bound: outcome.total_is_lower_bound,
+            next: outcome
+                .next
+                .as_ref()
+                .map(|next| (next.page, next.anchor.map(|a| a.to_token(&fingerprint)))),
+            page_at: outcome
+                .anchors
+                .iter()
+                .map(|(page, anchor)| (*page, anchor.to_token(&fingerprint)))
+                .collect(),
+        };
 
         self.apply_field_filtering(
             tx,
@@ -2520,7 +2579,12 @@ impl GatherService {
         )
         .await;
 
-        Ok((visible, access_capped, Some(visible_total)))
+        Ok((
+            visible,
+            access_capped,
+            Some(visible_total),
+            Some(access_paging),
+        ))
     }
 
     /// Tier-2 field-level filtering over the visible page (Story 3.4 AC-2).

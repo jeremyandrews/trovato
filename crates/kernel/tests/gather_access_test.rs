@@ -245,25 +245,40 @@ fn gather_backfills_past_invisible_for_authenticated_viewer() {
     });
 }
 
-/// AC-5/AC-6 — the hard scan cap terminates the backfill and sets the
-/// `access_capped` signal. With more invisible candidates than the geometric
-/// backfill scans for a one-item page, an under-filled page is returned as
-/// correct behaviour (not an error) carrying `access_capped = true`.
+/// AC-5/AC-6 — the hard scan cap terminates the read and sets the
+/// `access_capped` signal. With more invisible candidates than one request
+/// counts (`max_scan`, 1000), an under-filled page is returned as correct
+/// behaviour (not an error) carrying `access_capped = true`, and its total is
+/// labelled a lower bound.
+///
+/// Until B399 130 drafts were enough: the backfill loop gave up after 126
+/// rows. The paging planner now sees every candidate the counting scan read,
+/// so with 130 it knows the viewer can see none and says so, uncapped; the
+/// cap is reached only past `max_scan` candidates.
 #[test]
 fn gather_access_capped_signal_when_starved() {
     run_test(async {
         let app = shared_app().await;
         app.ensure_conference_type().await;
 
-        // Bulk-insert 130 unpublished conferences under a unique title marker —
-        // more than the default backfill scans (2+4+8+16+32+64 = 126 over 6
-        // rounds) for a page_size of 1.
+        // Bulk-insert 1010 unpublished conferences under a unique title
+        // marker: more than one request counts (the default `max_scan`, 1000).
         let marker = format!("GACC-cap-{}", Uuid::now_v7().simple());
+        {
+            let pool = app.db.clone();
+            let marker = marker.clone();
+            common::defer_cleanup(move || async move {
+                let _ = sqlx::query("DELETE FROM item WHERE title LIKE $1 || '%'")
+                    .bind(&marker)
+                    .execute(&pool)
+                    .await;
+            });
+        }
         sqlx::query(
             "INSERT INTO item (id, type, title, author_id, status, created, changed, stage_id) \
              SELECT gen_random_uuid(), 'conference', $1 || ' ' || gs::text, \
                     '00000000-0000-0000-0000-000000000000', 0, 0, 0, $2 \
-             FROM generate_series(1, 130) AS gs",
+             FROM generate_series(1, 1010) AS gs",
         )
         .bind(&marker)
         .bind(LIVE_STAGE_ID)
@@ -272,14 +287,18 @@ fn gather_access_capped_signal_when_starved() {
         .expect("bulk insert drafts");
 
         // Authenticated viewer with no unpublished-granting permission: no SQL
-        // predicate applies, so all 130 drafts are scanned candidates that the
-        // post-fetch pass denies — the loop hits its round/scan cap.
+        // predicate applies, so all 1010 drafts are candidates that the
+        // access pass denies, and the scan stops at its cap.
         let viewer = UserContext::authenticated(Uuid::now_v7(), vec!["access content".to_string()]);
         let result = gather_conferences(app, Some(viewer), Some(&marker), 1).await;
         assert!(result.items.is_empty(), "viewer can see none of the drafts");
         assert!(
             result.access_capped,
             "under-filled page beyond the scan cap must signal access_capped"
+        );
+        assert!(
+            result.total_is_lower_bound,
+            "a count stopped at the scan cap is a lower bound"
         );
     });
 }
