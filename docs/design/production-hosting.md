@@ -407,9 +407,8 @@ directory, so single server and self hosted installs work exactly as before.
 **The crate: `object_store` 0.14** (Apache Arrow project; used by Arrow, Delta
 Lake and InfluxDB). Nothing in the workspace speaks S3, and the standard set has
 no S3 client. Built with `default-features = false` and
-`aws-base, reqwest, ring`: `ring` is already in the tree (the default would add
-`aws-lc-rs` and a C build), and TLS comes from `reqwest` 0.13 with native TLS,
-which the kernel already enables for OTLP export. It adds a handful of small
+`aws-base, reqwest, aws-lc-rs`, and TLS comes from `reqwest` 0.13 with rustls on
+`aws-lc-rs`, which the kernel also enables for OTLP export. It adds a handful of small
 crates (`quick-xml`, `crc-fast`, `md-5`, `humantime`), against about a hundred
 for the AWS SDK (`aws-sdk-s3` with `aws-config`, which brings its own HTTP and
 TLS stack). Writing a SigV4 client by hand was rejected: signing is small, but
@@ -1048,6 +1047,8 @@ The README's "Moving billing to a company" has the steps for both.
 
 ### 18. TLS to Postgres and Redis, and the crates it adds (part 2)
 
+(B532 moved the provider from `ring` to `aws-lc-rs`; see section 19.)
+
 RDS takes TLS only (`rds.force_ssl`), and ElastiCache's transit encryption is
 `required`. Trovato had no TLS for either (see "What `main` does today").
 Part 2 turns on features of crates already in the workspace, with no new
@@ -1055,9 +1056,9 @@ direct dependency:
 
 | Crate | Feature | Why this one |
 |---|---|---|
-| `sqlx` 0.9 | `tls-rustls-ring-webpki` | rustls with `ring`, which the tree already has (`object_store`, `reqwest`); not `-aws-lc-rs` (a C build) and not native TLS (OpenSSL at run time). `sslmode=verify-full` with `sslrootcert` checks the RDS certificate against the region's bundle. |
+| `sqlx` 0.9 | `tls-rustls-ring-webpki` | rustls on `aws-lc-rs` with the webpki roots (section 19); not native TLS (OpenSSL at run time). `sslmode=verify-full` with `sslrootcert` checks the RDS certificate against the region's bundle. |
 | `redis` 0.27 | `tokio-rustls-comp` | `rediss://` for the cache, rate limits and locks. |
-| `fred` 10 | `enable-rustls-ring` | `rediss://` for sessions (`tower-sessions`), `ring` only. |
+| `fred` 10 | `enable-rustls` | `rediss://` for sessions (`tower-sessions`), on `aws-lc-rs`. |
 
 New crates in the lock file, all transitive: `rustls-native-certs` (the
 system's roots, which sign ElastiCache's certificates; the image has
@@ -1080,6 +1081,39 @@ local TLS server with a test certificate authority
 Each test fails on `main`'s features with the errors quoted above. Single
 server and self hosted installs are unchanged: a `postgres://` URL without
 `sslmode` and a `redis://` URL connect as before.
+
+### 19. Key exchange groups (B532)
+
+Every TLS connection the `trovato` binary opens (Postgres, Redis, SMTP, S3,
+outbound HTTP for plugins and AI providers, external login, OTLP) is rustls on
+`aws-lc-rs`, because `ring` has no ML-KEM. `trovato::tls::install_crypto_provider`
+runs first in `main` and sets the order the clients offer, from most to least
+preferred:
+
+1. `X25519MLKEM768`, the post quantum hybrid;
+2. `secp384r1`;
+3. `x25519`;
+4. `secp256r1`.
+
+No group is removed, so a managed endpoint that offers only classical groups
+still connects. A server that supports the hybrid negotiates it; one that does
+not gets P-384 if it has it, and otherwise X25519 or P-256.
+
+HTTPS for visitors is not Trovato's: the load balancer or ingress in front of
+it terminates it, and its policy (groups, protocol versions, certificates) is
+set there. Trovato's own connections are the outbound ones above.
+
+To check what a managed database negotiated, connect through a proxy that logs
+it or read it from the server's side. From a workstation with OpenSSL 3.5 or
+later, `openssl s_client -starttls postgres -connect HOST:5432 -groups X25519MLKEM768`
+prints `Negotiated TLS1.3 group:` for what that endpoint accepts; for Redis use
+`openssl s_client -connect HOST:6379 -groups X25519MLKEM768`. The kernel's own
+check is `tls_connections_test`, which reads the group from the server side of a
+stand in for each client path.
+
+The `redis` 0.27 crate still enables `rustls/ring` in its own manifest, so
+`ring` stays compiled in beside `aws-lc-rs`; it is never the process default,
+and the provider chosen above is what `redis` connects with.
 
 ## Monthly cost
 

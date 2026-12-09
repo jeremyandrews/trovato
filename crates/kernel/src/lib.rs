@@ -63,6 +63,7 @@ pub mod telemetry;
 pub mod tenant_scope;
 pub mod theme;
 pub mod timer;
+pub mod tls;
 pub mod tools;
 pub mod update_status;
 pub mod votes;
