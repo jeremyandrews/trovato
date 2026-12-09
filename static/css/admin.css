@@ -2799,3 +2799,17 @@
     gap: 0.25rem;
     margin-bottom: 1rem;
 }
+
+/* The content list's bulk action progress (B81b): the bar and the sentence
+   above the table while a bulk action runs, and its result after. */
+.batch-progress__text {
+    margin: 0 0 0.5rem;
+}
+.batch-progress__bar {
+    display: block;
+    width: 100%;
+    height: 0.75rem;
+}
+.batch-progress__cancel {
+    margin-top: 0.75rem;
+}

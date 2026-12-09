@@ -153,8 +153,9 @@ impl PermissionService {
         {
             return Ok(cached);
         }
-
-        self.load_access(user_id, anonymous).await
+        let access = self.load_access(user_id, anonymous).await?;
+        self.inner.user_cache.insert(key, access.clone());
+        Ok(access)
     }
 
     /// A user's access read from the database now, bypassing the cache and
@@ -162,11 +163,27 @@ impl PermissionService {
     /// process takes effect on the very next call, not when the cache entry
     /// or the cross process invalidation catches up.
     pub async fn user_access_fresh(&self, user: &User) -> Result<UserAccess> {
-        self.load_access(user.id, user.is_anonymous()).await
+        let access = self.load_access(user.id, user.is_anonymous()).await?;
+        self.inner
+            .user_cache
+            .insert((crate::tenant_scope::tenant(), user.id), access.clone());
+        Ok(access)
     }
 
+    /// A [`UserContext`](crate::tap::UserContext) built from the database,
+    /// never from the cache (the cache is still refreshed with what is read).
+    ///
+    /// For work that outlives the request that started it, such as a batch
+    /// run: a role taken away after the work began must stop it, and the
+    /// cache's TTL, or another server's late invalidation, must not decide
+    /// that.
+    pub async fn fresh_user_context(&self, user: &User) -> Result<crate::tap::UserContext> {
+        let access = self.user_access_fresh(user).await?;
+        Ok(context_from_permissions(user, access.permissions).with_roles(access.roles.to_vec()))
+    }
+
+    /// Read a user's permissions and role names from the database.
     async fn load_access(&self, user_id: Uuid, anonymous: bool) -> Result<UserAccess> {
-        let key = (crate::tenant_scope::tenant(), user_id);
         let on_blog = self.blog_assignments(user_id, anonymous).await?;
         let mut permissions = self.load_permissions(user_id, anonymous).await?;
         let network_roles = if anonymous {
@@ -194,13 +211,11 @@ impl PermissionService {
             }
             None => Arc::clone(&network_roles),
         };
-        let access = UserAccess {
+        Ok(UserAccess {
             permissions,
             roles,
             network_roles,
-        };
-        self.inner.user_cache.insert(key, access.clone());
-        Ok(access)
+        })
     }
 
     /// Load all permissions for a user from the database, bypassing the cache.

@@ -50,6 +50,7 @@ use sqlx::PgPool;
 use tokio::sync::watch;
 use tracing::{debug, error, info, warn};
 
+use crate::batch::{BATCH_QUEUE_NAME, KERNEL_BATCH_PLUGIN};
 use crate::content::ItemService;
 use crate::file::FileService;
 use crate::gather::GatherService;
@@ -1083,6 +1084,58 @@ async fn run_embed_job(
     }
 }
 
+/// How many batch jobs the kernel batch arm runs at once.
+const KERNEL_BATCH_CONCURRENCY: usize = 2;
+
+/// Run one batch job: step the batch until it is done.
+///
+/// The row's claim lease is pushed out after every chunk, so a long batch is
+/// never claimed a second time while it is still running. A step that errs
+/// (the batch store or the database failed) is the queue's retry; the batch is
+/// failed only when the retries are spent, and a retry goes on from the chunk
+/// after the last one recorded.
+async fn run_batch_job(
+    pool: PgPool,
+    executor: Arc<crate::batch::BatchExecutor>,
+    job: ClaimedJob,
+) -> Result<JobOutcome> {
+    let batch_id = job
+        .payload
+        .get("batch_id")
+        .and_then(|v| v.as_str())
+        .and_then(|s| uuid::Uuid::parse_str(s).ok());
+    let Some(batch_id) = batch_id else {
+        // A kernel-produced payload is always well-formed; discard the rest.
+        warn!(row_id = job.id, "malformed batch job payload; discarding");
+        mark_job_succeeded(&pool, job.id).await?;
+        return Ok(JobOutcome::Succeeded);
+    };
+    loop {
+        match executor.step(batch_id).await {
+            Ok(crate::batch::Step::More) => {
+                sqlx::query("UPDATE plugin_queue SET locked_until = $2 WHERE id = $1")
+                    .bind(job.id)
+                    .bind(chrono::Utc::now().timestamp() + QUEUE_CLAIM_LEASE_SECS)
+                    .execute(&pool)
+                    .await
+                    .context("failed to extend the batch job lease")?;
+            }
+            Ok(crate::batch::Step::Done) => {
+                mark_job_succeeded(&pool, job.id).await?;
+                return Ok(JobOutcome::Succeeded);
+            }
+            Err(e) => {
+                let err = format!("batch chunk failed: {e:#}");
+                let outcome = mark_job_failed(&pool, &job, KERNEL_BATCH_PLUGIN, &err).await?;
+                if matches!(outcome, JobOutcome::DeadLettered) {
+                    executor.abandon(batch_id, &err).await;
+                }
+                return Ok(outcome);
+            }
+        }
+    }
+}
+
 /// Redis key that holds the once-a-day claim on pruning search analytics.
 const SEARCH_ANALYTICS_PRUNE_KEY: &str = "cron:search_analytics_prune";
 
@@ -1149,6 +1202,10 @@ pub struct CronService {
     /// world-readable file, so "no access model available" has to mean "publish
     /// nothing".
     items: Option<Arc<ItemService>>,
+    /// Runs the batch jobs of the kernel queue ([`crate::batch::KERNEL_BATCH_PLUGIN`]).
+    /// `None` in a harness that builds a `CronService` on its own: the drain
+    /// then claims nothing.
+    batch_executor: Option<Arc<crate::batch::BatchExecutor>>,
     /// The gather service the background dispatch services carry for the
     /// `query` host interface. `None` only in a harness that builds a
     /// `CronService` on its own; a `query` call from `tap_cron` or
@@ -1218,6 +1275,7 @@ impl CronService {
             http: build_http_client(),
             http_allow: Arc::new(crate::host::http::PluginHttpAllowRuntime::empty()),
             items: None,
+            batch_executor: None,
             gather: None,
             doc_convert: None,
             pagefind_enabled: false,
@@ -1250,6 +1308,7 @@ impl CronService {
             http: build_http_client(),
             http_allow: Arc::new(crate::host::http::PluginHttpAllowRuntime::empty()),
             items: None,
+            batch_executor: None,
             gather: None,
             doc_convert: None,
             pagefind_enabled: false,
@@ -1390,6 +1449,11 @@ impl CronService {
         service: Arc<crate::services::doc_convert::DocConvertService>,
     ) {
         self.doc_convert = Some(service);
+    }
+
+    /// Set the executor the kernel batch queue is drained with.
+    pub fn set_batch_executor(&mut self, executor: Arc<crate::batch::BatchExecutor>) {
+        self.batch_executor = Some(executor);
     }
 
     /// Set the gather service `tap_cron` and `tap_queue_worker` reach the
@@ -1932,6 +1996,22 @@ impl CronService {
                     }
                 }
                 Some(Err(e)) => warn!(error = %e, "embed queue drain failed"),
+                None => {}
+            }
+            match bounded(
+                "batch_jobs",
+                self.drain_timeout(),
+                &mut tasks_run,
+                self.drain_batch_jobs(),
+            )
+            .await
+            {
+                Some(Ok(stats)) => {
+                    if stats.total() > 0 || stats.errors > 0 {
+                        tasks_run.push(format!("batch_jobs: {}", stats.total()));
+                    }
+                }
+                Some(Err(e)) => warn!(error = %e, "batch queue drain failed"),
                 None => {}
             }
         }
@@ -2538,6 +2618,70 @@ impl CronService {
         Ok(stats)
     }
 
+    /// Drain the kernel batch queue (B81b).
+    ///
+    /// The native consumer arm for [`KERNEL_BATCH_PLUGIN`], claimed as the
+    /// embed arm claims its own: the same `claim_batch`, the same retry and
+    /// dead letter bookkeeping, and `SKIP LOCKED` claims that make it safe to
+    /// run from a request's nudge, from cron and from the resident runner at
+    /// once. Each claimed job runs one batch to its end, chunk by chunk
+    /// ([`run_batch_job`]); a pass cancelled from outside leaves the spawned
+    /// run going.
+    ///
+    /// A no-op when no executor is wired.
+    pub async fn drain_batch_jobs(&self) -> Result<QueueDrainStats> {
+        let mut stats = QueueDrainStats::default();
+        let Some(executor) = self.batch_executor.clone() else {
+            return Ok(stats);
+        };
+        if let Err(e) = self.reap_exhausted_jobs(KERNEL_BATCH_PLUGIN).await {
+            warn!(error = %e, "failed to reap exhausted batch queue items");
+        }
+        let mut processed: i64 = 0;
+        while processed < MAX_QUEUE_ITEMS_PER_CYCLE {
+            let claimed = self
+                .claim_batch(
+                    KERNEL_BATCH_PLUGIN,
+                    BATCH_QUEUE_NAME,
+                    KERNEL_BATCH_CONCURRENCY,
+                )
+                .await?;
+            if claimed.is_empty() {
+                break;
+            }
+            processed += claimed.len() as i64;
+            let handles: Vec<_> = claimed
+                .into_iter()
+                .map(|job| {
+                    let pool = self.pool.clone();
+                    let executor = executor.clone();
+                    tokio::spawn(async move {
+                        // On the blog the batch was submitted from.
+                        crate::tenant_scope::for_job(
+                            job.tenant_id,
+                            run_batch_job(pool, executor, job),
+                        )
+                        .await
+                    })
+                })
+                .collect();
+            for handle in handles {
+                match handle.await {
+                    Ok(Ok(outcome)) => stats.record(outcome),
+                    Ok(Err(e)) => {
+                        warn!(error = %e, "batch job bookkeeping failed");
+                        stats.errors += 1;
+                    }
+                    Err(e) => {
+                        warn!(error = %e, "batch job task panicked");
+                        stats.errors += 1;
+                    }
+                }
+            }
+        }
+        Ok(stats)
+    }
+
     /// Retire rows that reached `max_attempts` without ever recording a terminal
     /// outcome, and whose claim lease has expired.
     ///
@@ -2887,6 +3031,10 @@ impl CronService {
                 }
                 Ok(_) => {}
                 Err(e) => warn!(error = %e, "queue-runner embed drain failed"),
+            }
+            // And the kernel batch queue (B81b).
+            if let Err(e) = self.drain_batch_jobs().await {
+                warn!(error = %e, "queue-runner batch drain failed");
             }
         }
     }

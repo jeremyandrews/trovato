@@ -1,0 +1,358 @@
+//! The one executor of bulk actions.
+//!
+//! The content list form and `POST /api/batch` both create a batch record and
+//! hand it here. A batch of [`INLINE_MAX`] items or fewer runs in the request
+//! that submitted it; a larger one is queued as a kernel job
+//! ([`KERNEL_BATCH_PLUGIN`]) that the queue drain runs. Either way the work is
+//! [`BatchExecutor::step`]: one chunk of [`CHUNK`] items.
+//!
+//! Before every chunk the batch is read again (a cancelled batch stops) and
+//! the submitting user is loaded and their permissions are read from the
+//! database, not the cache. A user who no longer holds what the action needs
+//! stops the run and the batch is failed. The items are always changed as that
+//! user, never as the background principal, so a selection of items they may
+//! not edit counts those items as failed and touches nothing.
+//!
+//! Queries for a run of `N` items in `c = ceil(N / 100)` chunks: per chunk one
+//! user load and the permission reads (a constant), and per item exactly the
+//! statements one `ItemService::update` or `delete` runs. Nothing is read per
+//! item beyond that.
+
+use std::sync::Arc;
+
+use anyhow::{Context, Result};
+use sqlx::PgPool;
+use uuid::Uuid;
+
+use super::actions::{BulkAction, BulkActionRegistry};
+use super::service::BatchService;
+use super::types::{BatchOperation, BatchStatus, CreateBatch};
+use crate::content::ItemService;
+use crate::models::User;
+use crate::permissions::PermissionService;
+use crate::tap::UserContext;
+
+/// How many items one chunk works on.
+pub const CHUNK: usize = 100;
+
+/// The largest selection that runs in the request that submitted it.
+pub const INLINE_MAX: usize = CHUNK;
+
+/// Reserved `plugin_queue.plugin_name` for the kernel's batch jobs. Plugin
+/// machine names begin with a lowercase letter, so no plugin can have it; the
+/// drain routes these rows to [`BatchExecutor`] and not to a plugin's
+/// `tap_queue_worker`.
+pub const KERNEL_BATCH_PLUGIN: &str = "__kernel_batch";
+
+/// The one queue of [`KERNEL_BATCH_PLUGIN`].
+pub const BATCH_QUEUE_NAME: &str = "batch";
+
+/// Why a batch was not created.
+#[derive(Debug)]
+pub enum SubmitError {
+    /// No bulk action has this name.
+    Unknown(String),
+    /// The user may not run the action.
+    Forbidden,
+    /// The parameters do not name a selection the action can run.
+    Invalid(String),
+    /// The batch could not be stored or queued.
+    Internal(anyhow::Error),
+}
+
+/// A batch that was created, and whether it has already run.
+#[derive(Debug)]
+pub struct Submitted {
+    /// The batch as it stood when `submit` returned: finished when it ran in
+    /// the request, pending when it was queued.
+    pub operation: BatchOperation,
+    /// Whether a drain of the batch queue is waiting to be started.
+    pub queued: bool,
+}
+
+/// Whether [`BatchExecutor::step`] has more to do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Step {
+    /// A chunk ran and more are left.
+    More,
+    /// The batch is finished, failed or cancelled: there is nothing to run.
+    Done,
+}
+
+/// Runs bulk action batches.
+#[derive(Clone)]
+pub struct BatchExecutor {
+    batch: Arc<BatchService>,
+    items: Arc<ItemService>,
+    permissions: PermissionService,
+    pool: PgPool,
+    registry: Arc<BulkActionRegistry>,
+}
+
+impl BatchExecutor {
+    /// An executor over the site's services.
+    pub fn new(
+        batch: Arc<BatchService>,
+        items: Arc<ItemService>,
+        permissions: PermissionService,
+        pool: PgPool,
+        registry: Arc<BulkActionRegistry>,
+    ) -> Self {
+        Self {
+            batch,
+            items,
+            permissions,
+            pool,
+            registry,
+        }
+    }
+
+    /// The bulk actions this executor runs.
+    pub fn registry(&self) -> &BulkActionRegistry {
+        &self.registry
+    }
+
+    /// Create a batch of the action `name` for `submitter`, after checking the
+    /// name, the submitter's permissions and the parameters.
+    ///
+    /// A selection of [`INLINE_MAX`] or fewer is run before this returns. A
+    /// larger one is queued as a kernel job and `queued` is set: the caller
+    /// starts a drain of the batch queue so nobody waits for cron.
+    pub async fn submit(
+        &self,
+        submitter: &UserContext,
+        name: &str,
+        params: serde_json::Value,
+    ) -> Result<Submitted, SubmitError> {
+        let action = self
+            .registry
+            .get(name)
+            .ok_or_else(|| SubmitError::Unknown(name.chars().take(64).collect()))?;
+        if !action.permits(submitter) {
+            return Err(SubmitError::Forbidden);
+        }
+        let selection = action.parse_params(&params).map_err(SubmitError::Invalid)?;
+        // Stored as read: each id once, a move's stage trimmed.
+        let params = serde_json::json!({
+            "item_ids": selection.item_ids,
+            "stage": selection.stage,
+        });
+        let operation = self
+            .batch
+            .create(
+                CreateBatch {
+                    operation_type: name.to_string(),
+                    params,
+                },
+                submitter.id,
+            )
+            .await
+            .map_err(SubmitError::Internal)?;
+
+        if selection.item_ids.len() <= INLINE_MAX {
+            self.run(operation.id)
+                .await
+                .map_err(SubmitError::Internal)?;
+            let operation = self
+                .batch
+                .get(operation.id)
+                .await
+                .map_err(SubmitError::Internal)?
+                .unwrap_or(operation);
+            return Ok(Submitted {
+                operation,
+                queued: false,
+            });
+        }
+
+        crate::host::enqueue_kernel_job(
+            &self.pool,
+            KERNEL_BATCH_PLUGIN,
+            BATCH_QUEUE_NAME,
+            &serde_json::json!({ "batch_id": operation.id }),
+            0,
+            0,
+        )
+        .await
+        .map_err(|e| SubmitError::Internal(e.into()))?;
+        Ok(Submitted {
+            operation,
+            queued: true,
+        })
+    }
+
+    /// Run a batch to its end, chunk by chunk.
+    pub async fn run(&self, id: Uuid) -> Result<()> {
+        while self.step(id).await? == Step::More {}
+        Ok(())
+    }
+
+    /// Run the next chunk of a batch.
+    ///
+    /// The next chunk is the one after the `processed` items the batch record
+    /// says were done, so a batch picked up again after a crash goes on where
+    /// it was. A finished, failed or cancelled batch is [`Step::Done`] without
+    /// a change. An `Err` is a store or database failure the queue retries.
+    pub async fn step(&self, id: Uuid) -> Result<Step> {
+        let Some(operation) = self.batch.get(id).await.context("read batch")? else {
+            return Ok(Step::Done);
+        };
+        if !matches!(
+            operation.status,
+            BatchStatus::Pending | BatchStatus::Running
+        ) {
+            return Ok(Step::Done);
+        }
+        let Some(action) = self.registry.get(&operation.operation_type) else {
+            return self.stop(id, "No bulk action has this name.").await;
+        };
+        let params = match action.parse_params(&operation.params) {
+            Ok(params) => params,
+            Err(reason) => return self.stop(id, &reason).await,
+        };
+
+        // Who the work is done as: the submitter, as the database has them now.
+        let user = User::find_by_id(&self.pool, operation.owner_id)
+            .await
+            .context("load the submitting user")?
+            .filter(User::is_active);
+        let Some(user) = user else {
+            return self
+                .stop(id, "The user who started this is no longer active.")
+                .await;
+        };
+        let submitter = self
+            .permissions
+            .fresh_user_context(&user)
+            .await
+            .context("read the submitting user's permissions")?;
+        if !action.permits(&submitter) {
+            return self
+                .stop(
+                    id,
+                    "The user who started this no longer holds the permission for it.",
+                )
+                .await;
+        }
+
+        let total = params.item_ids.len();
+        let done = usize::try_from(operation.progress.processed)
+            .unwrap_or(total)
+            .min(total);
+        let chunk = &params.item_ids[done..(done + CHUNK).min(total)];
+        let mut tally = Tally::of(operation.result.as_ref());
+        for item_id in chunk {
+            if self.apply(action, *item_id, params.stage, &submitter).await {
+                tally.succeeded += 1;
+            } else {
+                tally.failed += 1;
+            }
+        }
+        tally.chunks += 1;
+        let processed = done + chunk.len();
+
+        if processed < total {
+            self.batch
+                .record_progress(
+                    id,
+                    processed as u64,
+                    total as u64,
+                    Some(action.label.clone()),
+                    Some(tally.json(None)),
+                )
+                .await
+                .context("record progress")?;
+            return Ok(Step::More);
+        }
+        self.batch
+            .record_progress(id, processed as u64, total as u64, None, None)
+            .await
+            .context("record progress")?;
+        let message = action.message(tally.succeeded, tally.failed);
+        self.batch
+            .complete(id, Some(tally.json(Some(&message))))
+            .await
+            .context("complete batch")?;
+        Ok(Step::Done)
+    }
+
+    /// Fail a batch whose job the queue gave up on. A store that cannot be
+    /// reached leaves the batch as it was, for its day long record to expire.
+    pub async fn abandon(&self, id: Uuid, reason: &str) {
+        if let Err(e) = self.batch.fail(id, reason).await {
+            tracing::warn!(batch_id = %id, error = %e, "could not fail an abandoned batch");
+        }
+    }
+
+    /// Fail the batch with a reason and stop.
+    async fn stop(&self, id: Uuid, reason: &str) -> Result<Step> {
+        self.batch.fail(id, reason).await.context("fail batch")?;
+        Ok(Step::Done)
+    }
+
+    /// Change one item as `user`. Whether it worked: an item that does not
+    /// exist, that the user may not change or whose save errs is a failure.
+    async fn apply(
+        &self,
+        action: &BulkAction,
+        item_id: Uuid,
+        stage: Option<Uuid>,
+        user: &UserContext,
+    ) -> bool {
+        let outcome = match action.update(stage) {
+            Some(update) => self
+                .items
+                .update(item_id, update, user)
+                .await
+                .map(|item| item.is_some()),
+            None => self.items.delete(item_id, user).await,
+        };
+        match outcome {
+            Ok(done) => done,
+            Err(e) => {
+                tracing::warn!(item_id = %item_id, action = %action.name, error = %e, "bulk action failed");
+                false
+            }
+        }
+    }
+}
+
+/// What a batch has done so far, kept in its `result` between chunks.
+#[derive(Debug, Default)]
+struct Tally {
+    succeeded: u32,
+    failed: u32,
+    chunks: u32,
+}
+
+impl Tally {
+    fn of(result: Option<&serde_json::Value>) -> Self {
+        let count = |key: &str| {
+            result
+                .and_then(|r| r.get(key))
+                .and_then(|v| v.as_u64())
+                .and_then(|v| u32::try_from(v).ok())
+                .unwrap_or(0)
+        };
+        Self {
+            succeeded: count("succeeded"),
+            failed: count("failed"),
+            chunks: count("chunks"),
+        }
+    }
+
+    /// The `result` JSON: the counts, and once finished the sentence for the
+    /// person (`message`, in English, and `message_ui`, the translatable one).
+    fn json(&self, message: Option<&crate::i18n::UiMessage>) -> serde_json::Value {
+        let mut result = serde_json::json!({
+            "succeeded": self.succeeded,
+            "failed": self.failed,
+            "chunks": self.chunks,
+        });
+        if let Some(message) = message {
+            result["message"] = message.text(None, "en").into();
+            result["message_ui"] = serde_json::to_value(message).unwrap_or_default();
+        }
+        result
+    }
+}

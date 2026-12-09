@@ -211,6 +211,10 @@ struct AppStateInner {
     /// Batch operations service.
     batch: Arc<BatchService>,
 
+    /// Runs the bulk actions of the content list and `/api/batch`; holds the
+    /// registry of them.
+    batch_executor: Arc<crate::batch::BatchExecutor>,
+
     /// Stage service for publish operations.
     stage: Arc<StageService>,
 
@@ -1387,6 +1391,16 @@ impl AppState {
 
         // Create batch service
         let batch = Arc::new(BatchService::new(redis.clone()));
+        // The one executor of bulk actions, and the cron service that drains
+        // the batch queue with it.
+        let batch_executor = Arc::new(crate::batch::BatchExecutor::new(
+            batch.clone(),
+            items.clone(),
+            permissions.clone(),
+            db.clone(),
+            Arc::new(crate::batch::BulkActionRegistry::kernel_actions()),
+        ));
+        cron.set_batch_executor(batch_executor.clone());
 
         // Create stage service
         let stage = Arc::new(
@@ -1737,6 +1751,7 @@ impl AppState {
                 metrics,
                 rate_limiter,
                 batch,
+                batch_executor,
                 stage,
                 languages: parking_lot::RwLock::new(language_set),
                 users,
@@ -2253,6 +2268,11 @@ impl AppState {
     /// Get the batch service.
     pub fn batch(&self) -> &Arc<BatchService> {
         &self.inner.batch
+    }
+
+    /// The executor of bulk actions, and through it their registry.
+    pub fn batch_executor(&self) -> &Arc<crate::batch::BatchExecutor> {
+        &self.inner.batch_executor
     }
 
     /// Get the stage service.

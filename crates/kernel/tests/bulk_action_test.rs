@@ -345,7 +345,11 @@ fn a_cancelled_batch_stops_after_its_current_chunk() {
         assert_eq!(cancel.status(), StatusCode::OK);
         lock.rollback().await.unwrap();
 
-        // Give the executor time to finish the chunk it was in and look again.
+        // The executor finishes the chunk it was in, then looks again and stops.
+        wait_until(app, &cookies, &ip, &id, "the second chunk", |s| {
+            s["progress"]["processed"] == 200
+        })
+        .await;
         tokio::time::sleep(Duration::from_secs(2)).await;
         let state = batch(app, &cookies, &ip, &id).await;
         assert_eq!(state["status"], "cancelled", "{state}");
