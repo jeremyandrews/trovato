@@ -136,6 +136,7 @@ FieldType::CategoryReference("topics".into())      // Tags of one category
 FieldType::Link                             // {"uri", "title"?, "new_tab"?}
 FieldType::List                              // chosen key; allowed_values in settings
 FieldType::Telephone                         // {"value", "e164"?}
+FieldType::DateTime                          // {"value", "zone", "utc"} (utc computed by the kernel)
 FieldType::Plugin { kind: "myplugin:point".into() }  // a kind a plugin declares (tap_field_kinds)
 ```
 

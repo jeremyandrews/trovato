@@ -257,6 +257,48 @@ pub fn build_item_fields_with_kinds(
             continue;
         }
 
+        // A DateTime is single valued: the picker posts the local time under
+        // the field's name and the zone select posts under `<name>_zone`. The
+        // kernel computes `utc` from the two; an unchanged pair keeps the
+        // stored value byte for byte.
+        if matches!(field.field_type, FieldType::DateTime) {
+            let local = posted.get(name).unwrap_or("").trim();
+            let zone = posted.get(&format!("{name}_zone")).unwrap_or("").trim();
+            if local.is_empty() {
+                if field.required {
+                    errors.push(required_error(field));
+                } else {
+                    out.remove(name);
+                }
+                continue;
+            }
+            if editing
+                && prior.is_some_and(|p| {
+                    field_value::form_text(&field.field_type, Some(p)) == local
+                        && field_value::form_datetime_zone(Some(p)).as_deref() == Some(zone)
+                })
+            {
+                continue;
+            }
+            match crate::content::datetime::resolve(local, zone) {
+                Ok(resolved) => {
+                    out.insert(
+                        name.clone(),
+                        serde_json::json!({
+                            "value": resolved.local,
+                            "zone": resolved.zone,
+                            "utc": resolved.utc,
+                        }),
+                    );
+                }
+                Err(error) => errors.push(ValidationError::field(
+                    name,
+                    format!("{}: {error}", field.label),
+                )),
+            }
+            continue;
+        }
+
         // A Link is single valued only (admin refuses another cardinality on
         // the field edit form): its three parts are read from their own
         // posted keys, the `_format` sibling pattern extended to two

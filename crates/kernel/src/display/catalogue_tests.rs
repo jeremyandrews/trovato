@@ -265,6 +265,12 @@ fn cases() -> Vec<Case> {
         case("date_badge", FieldType::Date, json!(1_894_708_800))
             .plan(&["\"day\":15", "\"month\":\"Jan\""])
             .html(&["15", "Jan", "2030"]),
+        case(
+            "datetime",
+            FieldType::DateTime,
+            json!({ "value": "2030-01-15T22:00", "zone": "America/New_York", "utc": "2030-01-16T03:00:00Z" }),
+        )
+        .html(&["Tuesday 15 January 2030, 22:00 EST", "datetime=\"2030-01-16T03:00:00Z\""]),
         // Contact.
         case(
             "contact_link",

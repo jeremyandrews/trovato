@@ -268,6 +268,7 @@ fn parse_field_type(
         "link" => FieldType::Link,
         "list" => FieldType::List,
         "telephone" => FieldType::Telephone,
+        "datetime" => FieldType::DateTime,
         _ => return None,
     })
 }

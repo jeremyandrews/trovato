@@ -609,6 +609,17 @@ async fn job_row(app: &TestApp, label: &str, state: &str, finished: bool) -> Job
         .write(&job::upload_uri(id), b"{}\n")
         .await
         .unwrap();
+    // Checked before the row exists: once it is a finished job, another test's
+    // server pass may remove its upload at any moment.
+    assert!(
+        app.state
+            .files()
+            .storage()
+            .exists(&job::upload_uri(id))
+            .await
+            .unwrap(),
+        "the upload was written"
+    );
     forget_job(app, id);
     sqlx::query(
         "INSERT INTO import_job (id, tenant_id, source, file_uri, dry_run, state, claimed_by, \
@@ -633,7 +644,6 @@ fn an_upload_a_finished_job_could_not_remove_is_removed_by_the_next_server_pass(
     run_test(async {
         let app = shared_app().await;
         let left = job_row(app, "b458-left", "failed", true).await;
-        assert!(upload_exists(app, &left).await);
 
         let _ = job::run_next(&app.state, INSTANCE).await.unwrap();
         let after = job::load(&app.db, left.id).await.unwrap().unwrap();

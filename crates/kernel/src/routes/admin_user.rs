@@ -826,7 +826,7 @@ async fn add_user_submit(
             membership_committed(&state, user.id, &changed).await;
             admin_form::submitted(&state, &current_user, &form_state, &posted).await;
             tracing::info!(name = %values.name, "user created");
-            if values.notify {
+            if values.notify && !state.account_mail_unavailable() {
                 // After the answer, as every kernel mail is: the request does
                 // not wait on the mail server.
                 // In the blog's front end theme, as before: a spawned task

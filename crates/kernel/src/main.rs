@@ -1267,10 +1267,7 @@ async fn run_server(log_receiver: system_log::SystemLogReceiver) -> Result<()> {
     // with axum's message instead of an explanation of what to do about it.
     routes::sitemap::ensure_reserved_paths_unclaimed(&plugin_menus)?;
 
-    // Every absolute URL a feed or the sitemap emits is built from SITE_URL,
-    // never from the request's Host header; say so once when it cannot be a
-    // public address.
-    routes::feed::warn_if_site_url_unusable(&state.runtime().site_url);
+    state.site_problems().log();
     warn_missing_field_indexes(&state).await;
     state.reconcile_field_indexes();
 

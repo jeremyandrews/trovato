@@ -52,6 +52,7 @@ pub mod search;
 pub mod services;
 pub mod session;
 pub mod settings_schema;
+pub mod site_problems;
 pub mod slots;
 pub mod stage;
 pub mod state;
