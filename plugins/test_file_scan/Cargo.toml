@@ -1,0 +1,18 @@
+[package]
+name = "test_file_scan"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Fixture: a scripted file.scan provider for the slot contract tests"
+
+[lints]
+workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+trovato-sdk = { path = "../../crates/plugin-sdk" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+base64 = { workspace = true }

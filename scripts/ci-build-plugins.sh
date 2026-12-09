@@ -86,6 +86,8 @@ PLUGINS=(
   test_geo_provider
   test_doc_convert
   trovato_doc_ingest
+  test_file_scan
+  test_file_scan_hash
   test_mail_slot_faulty
   test_text_translate
   trovato_message_twilio
