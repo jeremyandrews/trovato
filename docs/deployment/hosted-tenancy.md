@@ -368,9 +368,15 @@ once and with no restart. Only the default blog may take the `BASE_DOMAIN`
 apex; `NETWORK_HOST` is refused for every blog, and a name another blog
 already holds is refused naming that blog. The network's links and canonical
 addresses stay on `SITE_URL` on both names, and signing in on `trovato.blog`
-is a separate session from `trovato.site`. A blog's own host keeps its own
-front page: the alias `/hosting` is the network's, so on a blog `/` falls
-back to the blog's listing.
+is a separate session from `trovato.site`. `trovato.blog` is not the network
+host: network administration, the audit log and network wide gathers answer
+on `trovato.site` only, so keep the front page an ordinary item, as shipped.
+
+`site_front_page` is the network's setting, and every blog's `/` tries it
+first. The alias `/hosting` belongs to the network, so on a blog it misses
+and `/` answers the blog's own listing, after one lookup and a `404` render
+(logged once as "front page answered 404"). A blog that gives one of its own
+items the alias `/hosting` would show that item at its `/`.
 
 To list a hosted site, edit the page (Content, then "Trovato hosting") and
 replace the line "None yet: the first sites are moving in now." with one

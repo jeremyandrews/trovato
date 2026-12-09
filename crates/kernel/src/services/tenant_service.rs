@@ -154,7 +154,7 @@ pub async fn create_blog(
 /// Add `hostname` to the existing blog `machine_name` as a further,
 /// non-primary domain, live without a restart, and return it normalised.
 ///
-/// Refused when the name is reserved (see [`may_take`]) or already routed,
+/// Refused when the name is reserved (`may_take`) or already routed,
 /// naming the blog that holds it.
 pub async fn add_domain(
     pool: &PgPool,
