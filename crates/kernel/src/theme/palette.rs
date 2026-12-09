@@ -111,7 +111,10 @@ impl Tokens {
     fn check(&self, mode: Mode) -> Result<(), String> {
         for (name, colour) in self.named() {
             if !colour.in_gamut() {
-                return Err(format!("--{name} is outside the sRGB gamut"));
+                let Oklch { l, c, h } = colour;
+                return Err(format!(
+                    "--{name} oklch({l} {c} {h}) is outside the sRGB gamut"
+                ));
             }
         }
         for (name, colour) in SURFACES.into_iter().zip(self.surfaces()) {
@@ -318,8 +321,10 @@ pub(crate) mod tests {
     const COVE: &str = include_str!("../../tests/fixtures/bg27b_themes/cove/theme.toml");
 
     /// Harbour's `[[palettes]]` tables, for a test manifest.
-    pub(crate) fn harbour_palettes_toml() -> &'static str {
-        &HARBOUR[HARBOUR.find("[[palettes]]").unwrap()..]
+    pub(crate) fn harbour_palettes_toml() -> String {
+        let mut manifest: toml::Table = toml::from_str(HARBOUR).unwrap();
+        manifest.retain(|key, _| key == "palettes");
+        toml::to_string(&manifest).unwrap()
     }
 
     fn parse_palettes(manifest: &str) -> Vec<Result<Palette, String>> {
@@ -358,7 +363,7 @@ pub(crate) mod tests {
         assert!(
             refused
                 .iter()
-                .all(|(t, _)| !t.machine_name.starts_with("bg27")),
+                .all(|(_, reason)| !reason.starts_with("palette ")),
             "{refused:?}"
         );
         let mut palettes: Vec<Palette> = Vec::new();
@@ -399,7 +404,7 @@ pub(crate) mod tests {
             (
                 Mode::Light,
                 |t| t.accent = oklch(0.6, 0.35, 150.0),
-                "--accent is outside the sRGB gamut",
+                "--accent oklch(0.6 0.35 150) is outside the sRGB gamut",
             ),
             (
                 Mode::Light,

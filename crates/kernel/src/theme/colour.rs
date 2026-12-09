@@ -382,15 +382,17 @@ mod tests {
         }
     }
 
-    /// WCAG 2 relative luminance and contrast ratio; the grey pairs are the
-    /// ones WebAIM's contrast checker publishes.
+    /// WCAG 2 relative luminance (the primaries carry its coefficients)
+    /// and contrast ratio; the grey pairs are the ones WebAIM's contrast
+    /// checker publishes.
     #[test]
     fn wcag_contrast_matches_known_pairs() {
+        let primaries = [0xffffff, 0x000000, 0xff0000, 0x00ff00, 0x0000ff];
         assert_close(
-            &[luminance(srgb(0xffffff)), luminance(srgb(0))],
-            &[1.0, 0.0],
+            &primaries.map(|hex| luminance(srgb(hex))),
+            &[1.0, 0.0, 0.2126, 0.7152, 0.0722],
             1e-12,
-            "",
+            "luminance",
         );
         for (a, b, ratio, tolerance) in [
             (0xffffff, 0x000000, 21.0, 1e-9),
@@ -487,9 +489,10 @@ mod tests {
 
     #[test]
     fn achromatopsia_keeps_luminance_only() {
-        let rgb = srgb(0x2a9d8f);
+        // Red's WCAG luminance, in every channel.
+        let rgb = srgb(0xff0000);
         let grey = Vision::Achromatopsia.simulate(rgb);
-        assert_close(&grey, &[luminance(rgb); 3], 1e-12, "grey of its luminance");
+        assert_close(&grey, &[0.2126; 3], 1e-12, "grey of its luminance");
         assert_eq!(Vision::Typical.simulate(rgb), rgb);
     }
 

@@ -68,6 +68,14 @@ fn seen(colour: Oklch) -> [f64; 6] {
     Vision::ALL.map(|v| luminance(v.simulate(colour.to_linear())))
 }
 
+/// The first rule an accent breaks, as numbers: the search tries a thousand
+/// lightnesses and only a palette's own accent needs the sentence.
+struct Miss {
+    vision: Vision,
+    surface: &'static str,
+    ratio: f64,
+}
+
 /// The luminance each [`Vision`] sees of a mode's surfaces and `--text`,
 /// worked out once per mode rather than once per lightness tried.
 struct Grounds {
@@ -100,17 +108,17 @@ impl Grounds {
         }
     }
 
-    fn check(&self, accent: Oklch) -> Result<OnAccent, String> {
+    fn check(&self, accent: Oklch) -> Result<OnAccent, Miss> {
         let seen = seen(accent);
-        for (v, vision) in Vision::ALL.iter().enumerate() {
-            for (name, surface) in SURFACES.iter().zip(self.surfaces[v]) {
-                let r = ratio(seen[v], surface);
-                if r < LINK_CONTRAST {
-                    return Err(format!(
-                        "--accent on --{name} is {r:.2}:1 under {}; links need \
-                         {LINK_CONTRAST}:1",
-                        vision.as_str()
-                    ));
+        for (v, vision) in Vision::ALL.into_iter().enumerate() {
+            for (surface, ground) in SURFACES.into_iter().zip(self.surfaces[v]) {
+                let ratio = ratio(seen[v], ground);
+                if ratio < LINK_CONTRAST {
+                    return Err(Miss {
+                        vision,
+                        surface,
+                        ratio,
+                    });
                 }
             }
         }
@@ -121,7 +129,14 @@ impl Grounds {
 /// Whether `accent` meets every accent rule on `tokens`, and with which
 /// `--on-accent`.
 pub fn check(tokens: &Tokens, accent: Oklch) -> Result<OnAccent, String> {
-    Grounds::new(tokens).check(accent)
+    Grounds::new(tokens).check(accent).map_err(|miss| {
+        format!(
+            "--accent on --{} is {:.2}:1 under {}; links need {LINK_CONTRAST}:1",
+            miss.surface,
+            miss.ratio,
+            miss.vision.as_str()
+        )
+    })
 }
 
 /// The owner's accent (`#rrggbb`; `None` or empty for the palette's own)
@@ -136,7 +151,7 @@ pub fn adjust(palette: &Palette, input: Option<&str>) -> AdjustedAccent {
         let own = |fallback: Option<String>| ModeAccent {
             accent: tokens.accent,
             on_accent: grounds.on_accent(&seen(tokens.accent)),
-            moved: false,
+            moved: fallback.is_some(),
             fallback,
         };
         match wanted {
@@ -157,26 +172,41 @@ pub fn adjust(palette: &Palette, input: Option<&str>) -> AdjustedAccent {
     }
 }
 
-/// The passing lightness nearest `wanted`'s, searching outwards a [`STEP`]
-/// at a time, lighter first on a tie.
+/// The passing lightness nearest `wanted`'s: found a [`STEP`] at a time
+/// outwards, lighter first on a tie, then narrowed by halving towards the
+/// step nearer the owner's, which failed, to within [`STEP`] / 1024.
 fn nearest(grounds: &Grounds, wanted: Oklch) -> Option<ModeAccent> {
+    let at = |l: f64| {
+        let accent = Oklch { l, ..wanted }.fit_gamut();
+        grounds
+            .check(accent)
+            .ok()
+            .map(|on_accent| (accent, on_accent))
+    };
     let steps = (1.0 / STEP).round() as i32;
-    (0..=steps)
+    let (k, (mut accent, mut on_accent)) = (0..=steps)
         .flat_map(|k| [k, -k])
         // 0 and -0 are one lightness.
         .skip(1)
-        .map(|k| wanted.l + f64::from(k) * STEP)
-        .filter(|l| (0.0..=1.0).contains(l))
-        .find_map(|l| {
-            let accent = Oklch { l, ..wanted }.fit_gamut();
-            let on_accent = grounds.check(accent).ok()?;
-            Some(ModeAccent {
-                accent,
-                on_accent,
-                moved: accent != wanted,
-                fallback: None,
-            })
-        })
+        .map(|k| (k, wanted.l + f64::from(k) * STEP))
+        .filter(|(_, l)| (0.0..=1.0).contains(l))
+        .find_map(|(k, l)| Some((k, at(l)?)))?;
+    if k != 0 {
+        let mut failing = wanted.l + f64::from(k - k.signum()) * STEP;
+        for _ in 0..10 {
+            let middle = f64::midpoint(failing, accent.l);
+            match at(middle) {
+                Some(found) => (accent, on_accent) = found,
+                None => failing = middle,
+            }
+        }
+    }
+    Some(ModeAccent {
+        accent,
+        on_accent,
+        moved: accent != wanted,
+        fallback: None,
+    })
 }
 
 #[cfg(test)]
@@ -242,7 +272,8 @@ mod tests {
                         assert!(ratio >= 4.5, "--on-accent {vision:?} {ratio}: {at}");
                     }
                     if got.moved {
-                        let closer = got.accent.l + STEP * (wanted.l - got.accent.l).signum();
+                        let closer =
+                            got.accent.l + STEP / 1000.0 * (wanted.l - got.accent.l).signum();
                         let closer = Oklch {
                             l: closer,
                             ..wanted
@@ -279,7 +310,7 @@ mod tests {
         palette.light.surface_header = palette.dark.surface_header;
         let adjusted = adjust(&palette, Some("#2a9d8f"));
         assert_eq!(adjusted.light.accent, palette.light.accent);
-        assert!(!adjusted.light.moved);
+        assert!(adjusted.light.moved, "not the owner's colour");
         let reason = adjusted.light.fallback.unwrap();
         assert!(reason.contains("no lightness"), "{reason}");
         assert_eq!(adjusted.dark.fallback, None, "each mode on its own");
@@ -293,6 +324,7 @@ mod tests {
             for mode in Mode::ALL {
                 let got = adjusted.mode(mode);
                 assert_eq!(got.accent, palette.tokens(mode).accent, "{input}");
+                assert!(got.moved, "{input}");
                 assert!(
                     got.fallback.as_deref().unwrap().contains("#rrggbb"),
                     "{input}"

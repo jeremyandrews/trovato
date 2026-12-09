@@ -1759,10 +1759,12 @@ manifests do.
 - `crates/kernel/src/theme/accent.rs`: `adjust(palette, accent)`, a pure
   function giving per mode the accent as `Oklch`, `--on-accent` (`--text`
   or `--page`, whichever has more contrast on the fill, at least 4.5:1),
-  whether it moved, and a fallback reason. It moves OKLCH lightness only,
-  in steps of 0.001 outwards from the owner's, and takes the first
-  lightness at which the accent reaches 4.5:1 on every surface of the mode
-  (so UI parts their 3:1) and `--on-accent` 4.5:1 on it, in every vision;
+  whether it differs from the owner's colour, and a fallback reason. It
+  moves OKLCH lightness only, in steps of 0.001 outwards from the owner's
+  to the first lightness at which the accent reaches 4.5:1 on every surface
+  of the mode (so UI parts their 3:1) and `--on-accent` 4.5:1 on it, in
+  every vision, then halves the last step ten times towards the owner's,
+  so it lands within about a millionth of the nearest passing lightness;
   with none, the palette's own accent and the reason. Under the polarity
   rule black on a light palette and white on a dark one always pass, so an
   owner's colour is always reachable on a palette discovery accepts; the
@@ -1774,11 +1776,12 @@ manifests do.
   replaces the earlier "returns the value to store (part (d) adds the
   adjusted accent)"; `ThemeSettings::validate` and `choice::write` are
   unchanged, since adjustment never refuses.
-- **Speed.** In a release build on the Mac Studio, `adjust` takes 93
+- **Speed.** In a release build on the Mac Studio, `adjust` takes 82
   microseconds on average over the 24 hue inputs and the three fixture
-  palettes, 420 at the slowest, and 258 when one mode tries every
-  lightness and falls back; checking a palette takes about 5. So it runs
-  once per blog per theme map rebuild without a cache.
+  palettes, 369 at the slowest, and 230 when one mode tries every
+  lightness and falls back; checking a palette takes about 8. So the
+  second half can call it once per blog per theme map rebuild without a
+  cache; nothing calls it yet.
 - **Fixtures.** `bg27b_themes/harbour` declares `bonaccia` (cool, a blue
   accent) and `burrasca` (warm, a brick accent), and `cove` adds `secca`
   (green), each passing every rule; the unit tests read their palettes from
