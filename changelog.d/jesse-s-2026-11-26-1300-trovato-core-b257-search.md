@@ -25,7 +25,7 @@ access check and body redaction, so a plugin never sees through it an item that
 user could not see on the search page, and `total` counts after those checks.
 `item_ids` restricts the search to a plugin's own grouping, for example the
 posts of one group; more than 10,000 ids is refused with the new
-`ERR_ITEM_SEARCH_IDS_TOO_MANY` (-66), never truncated. `limit` is at most 50.
+`ERR_ITEM_SEARCH_IDS_TOO_MANY` (-67), never truncated. `limit` is at most 50.
 The excerpt is HTML, text escaped and matches in `<mark>`. From cron or a queue
 worker the call needs `item_background`, as the other item calls do. The Pagefind
 browser search is a static index and takes no parameters; a request with `type`

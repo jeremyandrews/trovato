@@ -520,7 +520,7 @@ pub const ERR_ITEM_INVALID_FIELDS: i32 = -65;
 /// plugin named.
 ///
 /// Added by B257.
-pub const ERR_ITEM_SEARCH_IDS_TOO_MANY: i32 = -66;
+pub const ERR_ITEM_SEARCH_IDS_TOO_MANY: i32 = -67;
 
 // =============================================================================
 // Text format errors (`trovato:kernel/text-format`)

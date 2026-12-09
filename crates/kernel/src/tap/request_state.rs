@@ -352,6 +352,11 @@ pub struct RequestServices {
     /// gather service holds the item service, which holds a `RequestServices`.
     pub(crate) gather_service: Arc<std::sync::OnceLock<std::sync::Weak<GatherService>>>,
 
+    /// The search service, for the `search-items` host call (B257): weak and
+    /// late-bound like [`Self::item_service`].
+    pub(crate) search_service:
+        Arc<std::sync::OnceLock<std::sync::Weak<crate::search::SearchService>>>,
+
     /// The group service, for the `group-api` host interface (B298c). `Weak` and
     /// late-bound for the reason [`Self::item_service`] is.
     pub(crate) group_service: Arc<std::sync::OnceLock<std::sync::Weak<crate::group::GroupService>>>,
@@ -409,6 +414,7 @@ impl RequestServices {
             rate_limiter: None,
             item_service: Arc::new(std::sync::OnceLock::new()),
             gather_service: Arc::new(std::sync::OnceLock::new()),
+            search_service: Arc::new(std::sync::OnceLock::new()),
             group_service: Arc::new(std::sync::OnceLock::new()),
             geo_service: Arc::new(std::sync::OnceLock::new()),
             doc_convert_service: Arc::new(std::sync::OnceLock::new()),
@@ -438,6 +444,7 @@ impl RequestServices {
             rate_limiter: None,
             item_service: Arc::new(std::sync::OnceLock::new()),
             gather_service: Arc::new(std::sync::OnceLock::new()),
+            search_service: Arc::new(std::sync::OnceLock::new()),
             group_service: Arc::new(std::sync::OnceLock::new()),
             geo_service: Arc::new(std::sync::OnceLock::new()),
             doc_convert_service: Arc::new(std::sync::OnceLock::new()),
@@ -502,6 +509,16 @@ impl RequestServices {
     /// Same contract as [`Self::set_item_service`]: once, first wins, weak.
     pub fn set_gather_service(&self, gather: &Arc<GatherService>) {
         let _ = self.gather_service.set(Arc::downgrade(gather));
+    }
+
+    /// Late-bind the search service the `search-items` host call runs with.
+    pub fn set_search_service(&self, search: &Arc<crate::search::SearchService>) {
+        let _ = self.search_service.set(Arc::downgrade(search));
+    }
+
+    /// The search service, `None` in a context that never wired one.
+    pub fn search_service(&self) -> Option<Arc<crate::search::SearchService>> {
+        self.search_service.get().and_then(std::sync::Weak::upgrade)
     }
 
     /// Late-bind the group service the `group-api` host interface runs with.

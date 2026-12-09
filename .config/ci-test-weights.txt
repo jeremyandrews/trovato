@@ -321,6 +321,7 @@ trovato-kernel::search_ai_lockdown_test 5.8
 trovato-kernel::search_analytics_test 3.9
 trovato-kernel::search_coverage_test 4.5
 trovato-kernel::search_endpoints_test 4.1
+trovato-kernel::search_filter_test 5.0
 trovato-kernel::search_expansion_cache_test 3.9
 trovato-kernel::search_index_gates_test 19.5
 trovato-kernel::search_index_writers_test 9.5
