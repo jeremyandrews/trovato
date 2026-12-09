@@ -79,6 +79,24 @@ Each decision below has a short survey. The systems and the sources read:
 - **Payload**: fields, <https://payloadcms.com/docs/fields/overview>; field access, <https://payloadcms.com/docs/access-control/fields>; form builder plugin, <https://payloadcms.com/docs/plugins/form-builder>; nested docs plugin, <https://payloadcms.com/docs/plugins/nested-docs>
 - **PostgreSQL**: partitioning, <https://www.postgresql.org/docs/current/ddl-partitioning.html>
 
+Every decision's survey names the systems that answer it differently; the
+table below gives every system's answer for every decision, so a system a
+survey paragraph leaves out is accounted for. Where a system has no such
+feature in core, the cell says so. Drupal's answer to each decision is in
+that decision's survey paragraph.
+
+| Decision | Ghost | Wagtail | Directus | Strapi | Payload | WordPress |
+|---|---|---|---|---|---|---|
+| Kinds | posts and pages share one `posts` table told apart by `type` | one page tree, each page type a model; snippets apart | a table per collection | a table per collection | a collection each | `post_type` on `wp_posts` |
+| Validation | fixed schema, no site constraints | Django field validators and block validation, in code | required and a validation filter per field, and conditions | required, lengths, bounds in the schema | required, lengths, bounds, `validate` per field | none; REST schema for REST only |
+| Unique | database unique on slugs and emails | Django `unique=True`, a database constraint | a unique index per field from the app | checked by query | a database index | none |
+| Counts | counted on read | none in core | aggregate queries on read | counted on read | counted on read | columns per kind |
+| Comments | members only, one level of replies | none in core | none in core | none in core | none in core | parent id, tree in memory |
+| Tags | flat, fixed fields | `django-taggit`, flat | a related collection | a related collection | a collection with nested docs | terms with term meta |
+| Profiles | members, fixed fields | the user model, extended in code | `directus_users` gains fields | the user model gains attributes | the users collection, field access | `wp_usermeta` |
+| Forms | none in core | form pages, JSON submissions, CSV | none in core | none in core | a plugin: forms and submissions collections | none in core |
+| Editable types | no custom types | models in code, migrations | schema in the database, editable; snapshots apply over it | editable in development only | schema in code | types in code |
+
 The WordPress database description page and the Directus fields page refused
 an automated fetch when this was written (403 and a 404 after a redirect), so
 the facts taken from them are from their documented and widely used behaviour
@@ -315,9 +333,13 @@ applying it in one helper and testing every path.
   (`/comment/{id}`, the tag's route, `/user/{id}`) and 404 for a submission,
   whatever the viewer's permissions; submissions are read on their admin
   screen only.
-- Non-content kinds are always written on Live. A save in a stage of a
-  comment, tag, submission or profile is refused, as comments and categories
-  are not stageable today. Making them stageable later is an addition.
+- Until part 20 lands, non-content kinds are written on Live only: a save in
+  a stage of a comment, tag or profile is refused, as comments and categories
+  are not stageable today, so their moves keep today's behaviour exactly.
+  Part 20 then makes tags, comments and profiles stageable through the same
+  stage revisions as content (principle 1). Submissions are never staged: a
+  visitor's submission is a record of what was sent, and it is written on
+  Live whatever stage the visitor could read.
 - A test holds the helper to every path: one item of each kind, every
   listing of the access table in
   [Design-Content-Model.md](Design-Content-Model.md#the-sql-predicates) plus
@@ -425,11 +447,17 @@ became required stays editable, and it is why a rule names its fields.
 
 **Under the row lock.** An update takes `SELECT ... FOR UPDATE` on the item
 row inside the write transaction, merges the input over the locked row (not
-the cached copy it loaded earlier) and runs `check_item` again before writing.
-Two concurrent saves, one clearing `title` and one clearing `body` of a
-comment, can then not both pass "at least one of `title`, `body`": the second
-sees the first's result. The first check, before the transaction, gives the
-fast answer to forms; the second is the guarantee.
+the cached copy it loaded earlier) and runs the kernel's constraints and rules
+again before writing. Two concurrent saves, one clearing `title` and one
+clearing `body` of a comment, can then not both pass "at least one of
+`title`, `body`": the second sees the first's result. The first check, before
+the transaction, gives the fast answer to forms; the second is the guarantee.
+Only the kernel's constraints and rules run under the lock: they are pure
+functions of the merged values, so the lock is held for microseconds of CPU.
+Plugin `tap_field_validate` judges a field's own value, not the locked state,
+and runs once, before the transaction; a plugin kind field whose stored value
+changed between the two reads is judged against its posted value, which is
+what is written.
 
 **One message path.** A failure is `ItemError::InvalidFieldValues(Vec<FieldError>)`
 with `FieldError { field, code, message }`, `code` one of `required`,
@@ -439,8 +467,13 @@ The message is built in one function per code from the field labels, through
 the translation layer. Forms show it next to the field (or above the form
 for a rule), the JSON API answers 422 with the list, MCP answers a tool error
 with the list (today it answers an internal error), plugin `save-item`
-answers `ERR_ITEM_INVALID_FIELDS` with the list as JSON in the error string,
-import reports the row and the list. No new error code is needed.
+answers `ERR_ITEM_INVALID_FIELDS`, import reports the row and the list. No new
+error code is needed. The SDK's `save_item` returns only the code
+(`Result<Option<Item>, i32>`), so a plugin could not read the list: part 1
+adds, as an addition, the host writing the list as JSON into the call's
+output buffer when it answers `ERR_ITEM_INVALID_FIELDS`, and a new SDK
+function `save_item_checked` returning `Result<Option<Item>, SaveError>` with
+`SaveError { code, errors: Vec<FieldError> }`; `save_item` is unchanged.
 
 **Plugin field kinds** compose: `tap_field_validate` runs inside
 `check_item` after the kernel's constraints, for the same changed fields, and
@@ -496,8 +529,11 @@ CREATE INDEX item_unique_item ON item_unique (item_id);
   normalized value: trimmed, Unicode NFC, lower cased for `Email` (and for
   `Text` when the field's `unique` says `case_insensitive`), the canonical
   form for numbers, dates, links (`content::field_value` already
-  canonicalizes) and telephones (`e164`); a key longer than 256 bytes is
-  stored as `sha256:<hex>` of it. Each value of a multi value field is a row.
+  canonicalizes) and telephones (`e164`). The stored key is `v:` and the
+  normalized value when that is at most 256 bytes, otherwise `h:` and the
+  SHA-256 hex of it; the two prefixes are disjoint, so a short value that
+  happens to read like a digest can never equal a long value's key. Each
+  value of a multi value field is a row.
 - Written in the item write transaction: an insert of the new keys
   (`INSERT ... ON CONFLICT DO NOTHING RETURNING`), a delete of keys the item
   no longer holds. A conflict is the `unique` field error naming the field;
@@ -528,11 +564,18 @@ CREATE INDEX item_unique_item ON item_unique (item_id);
   is one key.
 - **What the later upsert relies on.** A later additive `item-api` host call
   (`upsert-item-by(type, field, value, item)`, for importers and feed
-  aggregators) does, in one transaction: claim
-  `(tenant_id, type, field, value_key)` with a placeholder or find the owner
-  with `SELECT item_id FROM item_unique WHERE ... FOR UPDATE`, then create or
-  update that item through `ItemService`. The primary key above is the whole
-  of what it needs; no schema change follows. It can be built as soon as the
+  aggregators) does, in one transaction: take
+  `pg_advisory_xact_lock` on a 64 bit hash of
+  `(tenant_id, type, field, value_key)`, which serializes every upsert of that
+  key (a hash collision only serializes two unrelated keys, never merges
+  them); read `SELECT item_id FROM item_unique WHERE <primary key>`; if a row
+  is found, update that item through `ItemService`; if not, create the item
+  through `ItemService`, whose `apply_row_effects` inserts the claim with the
+  new item's id, so no claim row ever exists without its item and the foreign
+  key holds. A plain save racing the upsert without the advisory lock loses
+  at the primary key and gets the `unique` error; the upsert then sees the
+  winner's claim on retry. The primary key above is the whole of what it
+  needs; no schema change follows. It can be built as soon as the
   unique part lands, before any of the moves.
 
 ## Maintained counts: the aggregate store
@@ -572,16 +615,31 @@ CREATE TABLE item_aggregate (
   total or limit.
 - One row set per access scope: a count is kept for each scope a reader may
   be in, never filtered at read time. For comments: `public` (published
-  comments, what a visitor sees) and `all` (every status, what a moderator
-  sees). For tags: `public` (published Live content items holding the tag).
-  For submissions: `all`.
-- `trovato aggregates rebuild [name]` recounts by keyset over the source and
-  replaces the rows, for repair and after a migration.
-- Contention: every new comment on one post updates one row. A row update
-  under its lock takes well under a millisecond, which caps one post at
-  hundreds of comments per second, far above any real thread; the row lock is
-  also what serializes thread key allocation (below), so it costs nothing
-  extra.
+  comments whose ancestors are all published, what a visitor sees of a host
+  the visitor may view) and `all` (every status, what a moderator sees). For
+  tags: `published` (published Live content items holding the tag). For
+  submissions: `retained` (submissions not yet deleted or swept).
+- A count is shown to a reader only when the reader's access to the counted
+  rows is exactly the scope's. `tagged` cannot be, because group rules,
+  per type view permissions and `tap_item_access` hide some published items
+  from some readers; it is therefore shown only to holders of
+  `administer categories` and the bypass, and used for sorting tags by use.
+  A public tag page shows no total: it pages by cursor with "next" and
+  "previous", so it never reveals that hidden items exist.
+- `trovato aggregates rebuild [name]` walks the keys by keyset and, for each
+  key in its own short transaction, first locks the aggregate row
+  (`INSERT ... ON CONFLICT DO NOTHING`, then `SELECT ... FOR UPDATE`), then
+  counts the source, then writes the count. A writer's delta needs the same
+  row lock, so a writer that committed before the lock is in the count, one
+  that holds the lock is waited for (the count statement then starts after its
+  commit), and one that comes after applies its delta to the recounted value:
+  no committed delta is lost and none is counted twice. It runs online, for
+  repair and after a migration.
+- Contention: every new comment on one post updates one row and holds its
+  lock until the transaction commits; the same lock serializes thread key
+  allocation (below). The comment items part measures the lock hold and wait
+  on one host under concurrent inserts in its performance test and records
+  the result here; no throughput is claimed before that.
 - `item.comment_count` and its trigger are dropped by the comment move; it
   counted spam and pending and nothing read it. `group_stats` and
   `item_counter` (view statistics) are left alone: they are not counts of
@@ -621,6 +679,16 @@ reads a page of a million comment thread from an index in order.
   key carries the structure, the field carries it for the API and for
   revisions. `depth` is the number of segments less one, computed, not
   stored.
+- Deleting a comment deletes its whole subtree, as the `parent_id` cascade
+  does today: in the delete transaction, under the host's `comments`
+  aggregate row lock (which a concurrent reply also needs, so no reply can be
+  added to the subtree meanwhile), `ItemService` deletes every comment item
+  with `host_id = $1 AND thread >= $key AND thread < $key || '/'` (`/` sorts
+  right after `.`), applies the count deltas for every deleted row by status,
+  and fires `tap_comment_delete` for the comment itself only, as the cascade
+  does today. A subtree larger than 10,000 comments is deleted in batches by
+  the queue after the root is removed and its subtree hidden, so one request
+  never deletes a million rows.
 - Allocation: a new top level comment takes the next segment after the
   host's greatest root key, a reply the next after its parent's greatest
   child key. Both are read under the lock of the host's `comments`
@@ -642,9 +710,15 @@ reads a page of a million comment thread from an index in order.
 ### Reading a thread
 
 - Oldest first: `WHERE host_id = $1 AND kind = 1 AND thread > $cursor ORDER BY
-  thread LIMIT $n`, the cursor the last key shown. Newest first: page the
-  roots by `thread DESC`, then read each root's subtree by range in key
-  order. Flat: by `(created, id)` on the same partial index family.
+  thread LIMIT $n`, the cursor the last key shown. Newest first: the cursor is
+  a pair, the current root and the last key shown inside it; a page reads the
+  rest of the current root's subtree by range from that key with
+  `LIMIT` the page's remaining budget, then the next roots by `thread DESC`,
+  each subtree read with the remaining budget, and stops when `$n` rows are
+  read. The page never reads more than `$n` comment rows plus one root key per
+  root it starts, whatever a subtree's size, and the next page resumes inside
+  the subtree it stopped in. Flat: by `(created, id)` on the same partial
+  index family.
 - A published reply under an unpublished parent stays hidden, as today: the
   page reads the host's non-published keys that are either inside the page's
   key range or a prefix of the page's first key (its ancestors, one key per
@@ -653,8 +727,12 @@ reads a page of a million comment thread from an index in order.
   page that starts inside a hidden subtree still hides it.
 - The item page shows a page of the thread by cursor (`?after=<key>`);
   `/comment/{id}` keeps redirecting to the page holding the comment, now by
-  cursor. `?page=N` links still work: they are read as "the Nth page from the
-  start" by walking keys, and answer 301 to the cursor URL.
+  cursor. `?page=N` links from before the move still work for
+  `N <= 200`: the Nth page's first key is found by an index only scan of at
+  most `200 × per page` keys (10,000 at the default 50), and the link answers
+  301 to the cursor URL; a larger `N` answers 301 to the thread's first page.
+  The bound is a constant, so a crawler replaying old links cannot make a
+  request read a whole thread.
 
 ### Writing
 
@@ -683,8 +761,12 @@ reads a page of a million comment thread from an index in order.
 The fold of every published comment into the host's search vector stops: it
 rebuilds the host's vector over the whole thread on every comment write
 (quadratic over a 1,000,000 comment thread) and a `tsvector` cannot exceed
-1 MB. Instead each published comment item keeps its own `search_vector` (the
-item trigger already writes one per row), and a search whose type has
+1 MB. Instead each comment item keeps its own `search_vector` (the item
+trigger already writes one per row), which is empty unless the comment is
+visible in the thread: published and every ancestor published. When a
+comment's status changes, the search index queue recomputes its subtree's
+vectors (one range read), so hiding a parent removes its replies' text from
+search and publishing it again restores it. A search whose type has
 `search.comments` on matches a content item either directly or through a
 matching published comment of it:
 
@@ -740,9 +822,16 @@ parent lookup that a JSON array cannot give.
   one index read with no new column.
 - Item ids are the tag ids, so every `CategoryReference` value, every gather
   filter value and every stored `has_tag` stays valid with no rewrite.
-- Counts: the aggregate part keeps `tagged` per tag in scope `public`
+- Counts: the aggregate part keeps `tagged` per tag in scope `published`
   (published Live content items holding it), from the `CategoryReference`
   deltas of each content item write.
+- Tag pages read an ordered index of the field, `item_tag_index(tag_id,
+  item_id, created)` with `(tag_id, created DESC, item_id)`, one row per
+  published Live content item and tag it holds, written by
+  `apply_row_effects` from the same deltas. Like `filter_values` it is a copy
+  kept for one query, rebuildable from the fields, not a second source: a GIN
+  over the field finds the items holding a tag but in no order, so a common
+  tag would fetch and sort every match to show 50.
 - The `category_term` record type becomes a gather over items of kind `tag`
   with a category filter; stored gathers naming it keep working through a
   rewrite in the gather service, kept for 1.x.
@@ -758,15 +847,16 @@ extended with attributes. Directus lets `directus_users` gain fields. Ghost
 members have a fixed set of fields. Best: the profile as its own content
 record owned by the account (Drupal's Profile, Payload's field access),
 because it keeps credentials out of content (principle 1) and gives revisions,
-field access and search for free, which fields on the account row do not.
+and field access for free, which fields on the account row do not.
 
 ### Shape
 
-- A profile is an item of a type of kind `profile`. The default type is
-  `profile`; a site may add fields to it, and may add more profile types.
+- A profile is an item of the one type of kind `profile`, `profile`; a site
+  adds fields to it. A second type of kind `profile` is refused, so a user
+  has one profile, not one per type.
 - It belongs to its user through `item.author_id`, with
-  `UNIQUE (author_id, type) WHERE kind = 4`: exactly one profile of each
-  profile type per user. No new column.
+  `UNIQUE (author_id) WHERE kind = 4`: exactly one profile per user. No new
+  column.
 - Profiles are network wide, like the accounts they belong to: a profile
   item is written with the network's default `tenant_id` and read through an
   explicit network scope (`tenant_scope::network`), never the request's blog
@@ -795,8 +885,10 @@ the profile), `members` (signed in users), `private` (the owner and holders
 of `administer users`). New profile fields default to `private`. The kernel
 applies it in the existing field access path (`tap_field_access` and the
 gather field projection), so a private field never reaches a template, a
-gather row, search, the JSON API, MCP or the data export of someone else. A
-profile's search vector holds only `public` fields.
+gather row, search, the JSON API, MCP or the data export of someone else.
+Profiles are not searchable in this plan: their search vector is empty, as for
+every kind but content and comments. A people search is a gather over
+profiles that projects `public` fields only.
 
 ### Notification preferences
 
@@ -844,7 +936,8 @@ a submission an item.
   | `submit_permission` | the permission needed to submit, `submit <type> form`, granted per role; anonymous when granted to the anonymous role |
   | `confirmation` | a message, or a path to redirect to |
   | `notify` | addresses or roles to mail each submission to, through the mail queue (`EmailService::queue` in the save transaction), and an optional copy to a signed in submitter's own account address; never to an address typed into the form, which would let anyone mail anyone |
-  | `limit_total`, `limit_per_user`, `limit_per_ip` with a window | submission limits: the total from the aggregate store, per user (signed in submitters only; an anonymous submitter is limited per IP) by an index read of at most the limit's rows (`(author_id, type) WHERE kind = 3`), per IP by a short lived Redis counter |
+  | `limit_total` | a quota on retained submissions, no window: the form closes when the `retained` count reaches it, and deleting a submission frees a place |
+  | `limit_per_user`, `limit_per_ip`, each with a window | per signed in submitter (an anonymous submitter is limited per IP) by an index read of at most the limit's rows within the window on `(tenant_id, author_id, type, created) WHERE kind = 3`; per IP by a short lived Redis counter |
   | `opens`, `closes` | open and close dates; outside them the form shows a closed message |
   | `retention_days` | written to each submission's existing `item.retention_days` column; the submissions part adds the sweep that deletes expired submissions (nothing reads the column today), by keyset over `(type, created)` in batches |
   | `listed` | whether the form appears at `/forms` |
@@ -932,9 +1025,11 @@ admin afterwards; nothing is locked. Each source treats later admin edits so:
   changed (label, required, constraints, visibility, filterable; today only
   `filterable` is kept); a field the plugin stops declaring is left in place
   and reported on the plugin's admin page. The registry keeps, per field, the
-  hash of the plugin's last declaration in `settings.declared_hash`; a setting
-  is the plugin's to change only while it still equals what the plugin
-  declared last.
+  plugin's whole last declaration in `settings.declared` and compares setting
+  by setting: a setting whose current value still equals the last declared
+  value takes the plugin's new value; a setting that differs was changed by an
+  administrator and is kept. An admin label change and a plugin `required`
+  change to the same field therefore both survive.
 - **Config import**: the file is the truth for what it names. Importing an
   item type replaces its label, description, title settings, form settings,
   rules and fields with the file's, so admin edits made since the export are
@@ -1031,11 +1126,11 @@ observe them on the scale fixture.
 | Tags of a category in order, 1,000,000 tags | `(category_id, trovato_field_numeric(COALESCE(fields->'weight'->'value', fields->'weight')), title, id) WHERE kind = 2` | Index Scan with keyset, Limit; `trovato_field_numeric` (the field index's IMMUTABLE reader) returns NULL for a value that is not a number instead of raising, so no stored value can make a write fail |
 | Tag autocomplete | `(category_id, lower(title) text_pattern_ops) WHERE kind = 2` | Index Scan on the prefix range, Limit 10 |
 | Children and descendants of a tag | `item_tag_parent (parent_id)` | Recursive CTE, one Index Scan per level; the work is proportional to the subtree, as today |
-| Items holding a tag (tag page) | the existing GIN on the field's `filter_values` list, plus `(type, created)` | Bitmap Index Scan on the GIN; the tag's `tagged` count comes from `item_aggregate`, so the pager never counts |
+| Items holding a tag (tag page), newest first | `item_tag_index (tag_id, created DESC, item_id)` | Index Scan with keyset `(created, item_id) < ($c, $i)`, Limit 50, then the access check; the entries visited are bounded by the page for a common and a rare tag alike, and no total is counted |
 | Submissions of a form, newest first, 10,000,000 rows | `(tenant_id, type, created DESC, id) WHERE kind = 3` | Index Scan with keyset, Limit 50 |
-| Submission count, total limit | `item_aggregate` | one row |
-| Per user limit | `(author_id, type) WHERE kind = 3` | Index Only Scan, Limit the limit |
-| Profile of a user | unique `(author_id, type) WHERE kind = 4` | Index Scan, one row |
+| Submission count, total quota | `item_aggregate` | one row |
+| Per user limit within a window | `(tenant_id, author_id, type, created) WHERE kind = 3` | Index Only Scan on `created >= now - window`, Limit the limit: expired history and other blogs are outside the range and never visited |
+| Profile of a user | unique `(author_id) WHERE kind = 4` | Index Scan, one row |
 | Unique claim | `item_unique` primary key | Index Scan, one row per value |
 | Every content listing | its existing indexes, rebuilt with `WHERE kind = 0` where they serve listings (`idx_item_author_published_created`, the front page and feed's `(promote, sticky, created)` and `(type, created)` family, the field index `created` indexes) | as today; the predicate is implied by the index, so no filter step |
 | Comment search | GIN `(search_vector) WHERE kind = 1 AND status = 1` beside the existing one, made `WHERE kind = 0` | two Bitmap Index Scans, then the join on `host_id` |
@@ -1100,16 +1195,26 @@ allows.
   procedure; the second, `-- no-transaction`, holds only `CALL` of it, which
   is a top level statement and may commit each batch; the third checks the
   counts (stopping the migration if any row is missing) and drops the source.
-  The procedure moves one host's whole thread (comments) or 10,000 rows
-  (tags, profiles) per committed batch, by keyset, so a large site never
-  holds one giant transaction and a crash resumes where it stopped (a row is
-  moved when its item exists).
-- Thread keys are computed per host in tree order (parents before replies,
-  siblings by `created`, then `id`), not by id: imported comment ids come from
-  the import file, so a reply's id may sort before its parent's.
+  The procedure moves 10,000 rows per committed batch, by keyset, so a large
+  site never holds one giant transaction, a million comment thread is a
+  hundred batches, and a crash resumes where it stopped.
+- Comments: the first file fills a work table `comment_move(id, host_id,
+  thread)` with every comment's thread key, computed per host in tree order
+  (parents before replies, siblings by `created`, then `id`), not by id:
+  imported comment ids come from the import file, so a reply's id may sort
+  before its parent's. The procedure then moves rows in `(host_id, thread)`
+  order, so a parent is always moved in the same or an earlier batch than its
+  replies, and the work table's position is the durable cursor.
+- Before anything moves, the first file checks that no comment or tag id is
+  already an item id (and that no comment id equals a tag id), and stops the
+  migration listing the colliding ids if any is; ids from different systems
+  imported into different tables could collide. A row counts as moved only
+  when an item with its id exists with the right kind and, for a comment, the
+  right `host_id`, never by id alone; the count check of the third file uses
+  the same test.
 - Ids are stable: a comment's item id is its comment id, a tag's item id is its
-  tag id. No mapping table is needed, every stored reference stays valid, and
-  the moves are idempotent.
+  tag id. With the collision check above no mapping table is needed, every
+  stored reference stays valid, and the moves are idempotent.
 - Each moved row gets one `item_revision` with its author, `created` and
   `changed`, and its `tenant_id`. Comments keep status, tombstone, parent and
   a thread key computed from the old tree in creation order. Tags keep label,
@@ -1140,7 +1245,8 @@ allows.
 - No multi page forms, no save and resume drafts of submissions.
 - No payments in forms.
 - No per field revision history or diff UI beyond what items have.
-- No stageable comments, tags, submissions or profiles in this plan.
+- No stageable submissions: a submission is written on Live (part 20
+  stages the other three kinds).
 - No partitioning of `item`.
 - No closure table for the tag graph; the recursive CTE with an indexed
   parent lookup stays until a measured page needs more.
@@ -1179,8 +1285,9 @@ checks and nothing is built on the hardcoded ones; unique fields as part 4, so
 the upsert host call can follow right after it without waiting for any move;
 kinds and their access step (5, 6) before any kind exists; the aggregate
 store (7) before its first consumers; then comments (8 to 11), tags (12, 13),
-profiles (14), and forms last (15 to 19), because the form builder needs all
-of the above and nothing needs it.
+profiles (14), forms (15 to 19), because the form builder needs all of the
+above and nothing needs it; and stages for the moved kinds last (20), once
+every kind is an item.
 
 1. **Field constraints, enforced once (BG11b).**
    Scope: `settings.constraints` (`min_length`, `max_length`, `min`, `max`,
@@ -1202,8 +1309,10 @@ of the above and nothing needs it.
    form, the JSON API, MCP, plugin `save-item` (via `test_item_writer`) and
    import each refused with the same code and message (on `main` the JSON API
    and MCP accept it); a required field missing in a JSON create is refused
-   (accepted on `main`); an update that leaves an invalid legacy value alone
-   saves; a unit test of each code's message.
+   (accepted on `main`); inside the test plugin, `save_item_checked` returns
+   the field, code and message list (on `main` the plugin sees only the code);
+   an update that leaves an invalid legacy value alone saves; a unit test of
+   each code's message.
    Depends on: nothing.
 
 2. **Rules across fields (BG11c).**
@@ -1219,8 +1328,11 @@ of the above and nothing needs it.
    `cfp_closes < event_ends` refuses the reverse on create and on an update
    that changes either date, and saves an update touching neither; "at least
    one of title, body" refuses both empty; `required_when` topic = other;
-   two concurrent updates, one clearing `title` and one clearing `body`, leave
-   exactly one refused (run 50 times). All fail on `main`, which has no rules.
+   two concurrent updates, one clearing `title` and one clearing `body`, held
+   by a test barrier (a `#[cfg(test)]` hook in `ItemService` between the first
+   check and the transaction) until both have passed their first check, leave
+   exactly one refused; with the locked recheck disabled the same test fails
+   every time. All fail on `main`, which has no rules.
    Depends on: 1.
 
 3. **Constraints in the field UI and config; editable types (BG11d).**
@@ -1228,7 +1340,7 @@ of the above and nothing needs it.
    type form gains a rules editor (rows of rule kind and fields, no
    JavaScript required); config export and import round trip both; plugin
    declared fields keep admin edits of every setting through
-   `settings.declared_hash`; `config import --dry-run` and the admin import
+   `settings.declared`, compared setting by setting; `config import --dry-run` and the admin import
    screen list what an import replaces; an import that would remove a field
    holding values stops.
    Files: `crates/kernel/src/routes/admin_content_type.rs`,
@@ -1238,7 +1350,9 @@ of the above and nothing needs it.
    Tests first: `crates/kernel/tests/field_constraints_admin_test.rs`: set
    `max_length` and a rule in the admin, export, import into a clean type,
    compare; a plugin declared field whose `required` an admin changed keeps
-   it after a reboot of the registry (lost on `main`); a dry run lists a
+   it after a reboot of the registry (lost on `main`); an admin label change
+   and a new plugin declaration changing `required` on the same field both
+   survive the next boot; a dry run lists a
    changed label; an import dropping a field with values stops.
    Depends on: 2.
 
@@ -1255,7 +1369,9 @@ of the above and nothing needs it.
    a taken value is refused; deleting the owner frees the value; a stage
    revision's claim survives a Live edit of the same item and its publish
    releases the old value; two rows of one `trovato import` file and one
-   config import with the same value are refused; enabling `unique` on a field
+   config import with the same value are refused; a short value that reads
+   like a hashed key and the long value it would hash to both save; enabling
+   `unique` on a field
    with duplicates lists them and leaves it off. All fail on `main` (no
    `unique`).
    Depends on: 1. The `item-api` upsert host call can follow right after.
@@ -1297,19 +1413,27 @@ of the above and nothing needs it.
    Depends on: 5.
 
 7. **The aggregate store (BG11h).**
-   Scope: `item_aggregate` as specified, `aggregate::apply` called by
+   Scope: `item_aggregate` as specified, `item_tag_index`, `aggregate::apply` called by
    `ItemService` with per kind deltas, `trovato aggregates rebuild`; its first
    consumer is `tagged` (published Live content items per tag) from
-   `CategoryReference` deltas, shown as the tag page's total instead of a
-   count (BL-166). If a separate kernel aggregates part has created the table
-   first, this part only adds `tagged` and the rebuild.
+   `CategoryReference` deltas, shown to category administrators and used to
+   sort tags by use; the tag page drops its `count(*)` and pages by cursor over
+   `item_tag_index` (BL-166). If a separate kernel aggregates part has created
+   the table first, this part only adds `tagged`, the tag index and the
+   rebuild.
    Files: a kernel migration, `crates/kernel/src/aggregate/mod.rs`,
    `crates/kernel/src/content/item_service.rs`, `crates/kernel/src/main.rs`,
-   `crates/kernel/src/gather/gather_service.rs` (tag page total),
+   `crates/kernel/src/gather/gather_service.rs` (tag page by keyset over
+   `item_tag_index`, no total),
    `AGENTS.md` facts (a new CLI subcommand).
    Tests first: `crates/kernel/tests/item_aggregate_test.rs`: tagging,
    untagging, unpublishing and deleting a post move `tagged` by one each;
-   20 concurrent taggings end at 20; `rebuild` restores a hand corrupted row;
+   20 concurrent taggings end at 20; `rebuild` restores a hand corrupted row,
+   and a tagging committed while `rebuild` holds a key between its count and
+   its write (a test barrier) is still in the final value; the tag page reads
+   `item_tag_index` by keyset, its `EXPLAIN` visits at most one page of index
+   entries for a tag on 100,000 posts at a deep cursor, and an anonymous
+   visitor sees no total;
    a tagged post created in a stage counts once its stage is published, and
    a post brought in by `trovato import` counts; the tag page runs no
    `count(*)` (on `main` it does).
@@ -1331,7 +1455,13 @@ of the above and nothing needs it.
    of comment items through `ItemService`; keys sort into thread order; a
    reply to another host's comment is refused; 20 concurrent replies to one
    parent get 20 distinct keys; a hidden parent hides its subtree, also on a
-   page that starts inside that subtree; counts
+   page that starts inside that subtree; deleting a comment deletes its
+   subtree and moves the counts by the subtree's size, and a reply posted
+   concurrently to a comment being deleted is either refused or deleted with
+   it, never orphaned; a newest first page of a root with 100,000 replies
+   reads at most one page of rows and the next page resumes inside it; the
+   lock hold of 20 concurrent inserts on one host is measured and recorded;
+   counts
    follow status changes; a recording plugin receives `tap_comment_insert`
    with exactly today's JSON keys; the access cases of today's comment rule
    pass on comment items. Fails on `main`: no kind 1.
@@ -1358,7 +1488,11 @@ of the above and nothing needs it.
    to assert the generic `at_least_one` code and message through the form,
    the JSON API, import and plugin `save-item`; a migration test seeding 3
    level threads in the old table on a fresh database and asserting ids,
-   order, status, counts and URLs after; a site setting `min_length` 10 on
+   order, status, counts and URLs after, with a thread larger than one
+   batch whose replies' ids sort before their parents'; a comment whose id
+   equals an existing item's id stops the migration naming it; `?page=N` up
+   to 200 answers 301 to the right cursor and a larger N to the first page;
+   a site setting `min_length` 10 on
    `body` refuses a short comment through every path (impossible on `main`);
    `trovato_spam`'s verdict fires `tap_comment_update`; an `UPDATE` through
    the `comment` view is refused; a stored gather on the `comment` base
@@ -1386,7 +1520,9 @@ of the above and nothing needs it.
     Files: a kernel migration, `crates/kernel/src/search/mod.rs`,
     `crates/kernel/src/cron/search_index.rs`.
     Tests first: `crates/kernel/tests/comment_search_test.rs`: a word only in
-    a published comment finds the host; only in a spam comment, nothing; a
+    a published comment finds the host; only in a spam comment, nothing; only
+    in a published reply under an unpublished parent, nothing, and after the
+    parent is published again, the host; a
     host the viewer cannot see is not found through its comment; writing a
     comment on a host with 10,000 comments enqueues one row, not the host
     rebuild: the queued row is the comment's id and the host's row and
@@ -1441,7 +1577,8 @@ of the above and nothing needs it.
     `crates/kernel/src/routes/{user_profile,user_data_export}.rs`,
     `crates/kernel/src/access/decide.rs`, `templates/user/`.
     Tests first: `crates/kernel/tests/profile_items_test.rs`: registering
-    creates exactly one profile; a second is refused; a `private` field is
+    creates exactly one profile; a second profile, and a second type of kind
+    `profile`, are refused; profiles never appear in search; a `private` field is
     absent for another viewer on the page, in a gather row, in search, in the
     API and in MCP and present for the owner; `digest_frequency` saves from
     `/user/profile`; a user who registered on one blog sees and edits the same
@@ -1483,7 +1620,10 @@ of the above and nothing needs it.
     Tests first: `crates/kernel/tests/form_builder_test.rs`: build a form in
     the admin with a required email and a `required_when`; an anonymous
     visitor submits when granted and is refused when not; the 4th submission
-    over a limit of 3 is refused; two anonymous visitors from different
+    over a quota of 3 is refused and deleting one frees a place; a signed in
+    submitter with 50 submissions from earlier windows submits under a per
+    user limit of 1 per day, and the per user check's `EXPLAIN` visits no
+    expired row; two anonymous visitors from different
     addresses under a per user limit of 1 both submit, and an anonymous
     visitor granted `view own` sees no submission; submissions on two blogs
     count toward each blog's own `limit_total`; the submitter copy goes only
@@ -1519,7 +1659,24 @@ of the above and nothing needs it.
     (accepted on `main`, since the token is never rendered).
     Depends on: 18.
 
-Nineteen parts, about 1.5 to 2 hours each: roughly 35 hours of agent work.
+20. **Stages for tags, comments and profiles (BG11u).**
+    Scope: a save of a tag, comment or profile item in a stage becomes a
+    stage revision like a content item's (`stage_item_revision`), and a new
+    one an item on that stage; the publish plan's item steps cover them; tag
+    hierarchy edges, thread keys, aggregate deltas and unique claims are
+    applied at publish through `apply_row_effects`; the Live only refusal is
+    removed for those three kinds. Submissions stay Live only.
+    Files: `crates/kernel/src/stage/{plan,execute}.rs`,
+    `crates/kernel/src/content/{item_service,item_write}.rs`.
+    Tests first: `crates/kernel/tests/stage_non_content_kinds_test.rs`: a tag
+    renamed and a new tag added in a stage are invisible on Live until the
+    publish and then both appear with the right parents and counts; a comment
+    edited in a stage keeps its Live text on Live until publish; a submission
+    saved while reading a stage lands on Live. Fails before this part, which
+    refuses the stage saves.
+    Depends on: 9, 13, 14.
+
+Twenty parts, about 1.5 to 2 hours each: roughly 37 hours of agent work.
 Parts 1, 5 and 15 have no dependencies and can start at once.
 
 ## Where each requirement is answered
@@ -1540,3 +1697,4 @@ Parts 1, 5 and 15 have no dependencies and can start at once.
 | Migrations and URLs | [Upgrades](#upgrades) |
 | Config import and admin edits | [Editable types](#editable-types) |
 | Constraints on BG15 | [Constraints on later work](#constraints-on-later-work) |
+| Stages for the moved kinds | [Item kinds](#item-kinds), part 20 |
