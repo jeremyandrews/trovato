@@ -4718,6 +4718,18 @@ fn a_blogs_feeds_sitemap_and_links_name_its_own_address() {
                 ("sitemap", "/sitemap.xml".to_string()),
             ] {
                 let (status, body) = send(app, host, cookies, Method::GET, &path, None).await;
+                // The sitemap is an index: read its item chunks too.
+                let mut body = body;
+                if what == "sitemap" && status == StatusCode::OK {
+                    for chunk in common::sitemap_chunk_paths(&body.clone()) {
+                        let (chunk_status, chunk_body) =
+                            send(app, host, cookies, Method::GET, &chunk, None).await;
+                        if chunk_status != StatusCode::OK {
+                            failures.push(format!("{chunk} on {host}: {chunk_status}"));
+                        }
+                        body.push_str(&chunk_body);
+                    }
+                }
                 if status != StatusCode::OK {
                     failures.push(format!("{what} on {host}: {status}"));
                 }
