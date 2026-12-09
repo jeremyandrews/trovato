@@ -368,6 +368,7 @@ pub fn render_puck_page(
     tera: &tera::Tera,
     registry: &ComponentRegistry,
     references: &ResolvedReferences,
+    _may_edit: bool,
 ) -> Result<RenderedPage> {
     let renderer = Renderer {
         tera,
@@ -399,6 +400,17 @@ pub fn render_puck_page(
         scripts: Vec::new(),
         root,
     })
+}
+
+/// Not yet written: B538 red test glue.
+pub fn render_puck_preview(
+    page: &PuckPage,
+    tera: &tera::Tera,
+    registry: &ComponentRegistry,
+    references: &ResolvedReferences,
+    may_edit: bool,
+) -> Result<RenderedPage> {
+    render_puck_page(page, tera, registry, references, may_edit)
 }
 
 /// A page's root values as page, region and tile templates receive them, in
@@ -786,6 +798,7 @@ mod tests {
             tera,
             &ComponentRegistry::new(),
             &ResolvedReferences::default(),
+            false,
         )
         .unwrap()
         .html
@@ -997,6 +1010,7 @@ mod tests {
             &tera,
             &ComponentRegistry::new(),
             &ResolvedReferences::default(),
+            false,
         );
         assert!(result.is_err());
     }
@@ -1015,9 +1029,21 @@ mod tests {
         }))
         .unwrap();
 
+        // Blocked: nothing for a visitor, the placeholder for an editor.
         let html = render(&page, &tera);
-        assert!(html.contains("a11y error"), "should block: {html}");
-        assert!(!html.contains("pb-feature"));
+        assert_eq!(html.trim(), "", "should block: {html}");
+        let editor = render_puck_page(
+            &page,
+            &tera,
+            &ComponentRegistry::new(),
+            &ResolvedReferences::default(),
+            true,
+        )
+        .unwrap()
+        .html;
+        assert!(editor.contains("pb-render-error"), "should block: {editor}");
+        assert!(editor.contains("Content Feature"), "names it: {editor}");
+        assert!(!editor.contains("pb-feature"));
     }
 
     #[test]
@@ -1150,6 +1176,7 @@ mod tests {
             engine().tera(),
             &registry,
             &ResolvedReferences::default(),
+            false,
         )
         .unwrap();
         assert_eq!(rendered.html, fixture("standard-page-pre-registry.html"));
@@ -1170,6 +1197,7 @@ mod tests {
             engine().tera(),
             &registry,
             &ResolvedReferences::default(),
+            false,
         )
         .unwrap();
         assert_eq!(rendered.html, fixture("standard-page-pre-registry.html"));
@@ -1397,6 +1425,7 @@ type = "list"
             &tiles_tera(),
             &registry,
             &ResolvedReferences::default(),
+            false,
         )
         .unwrap();
         let html = rendered.html;
@@ -1422,6 +1451,9 @@ type = "list"
         );
     }
 
+    /// A declared image without alt text keeps its component off the page:
+    /// a visitor sees nothing there, an editor the placeholder naming it, and
+    /// neither the image.
     #[test]
     fn a_declared_image_without_alt_is_not_rendered() {
         let registry = tiles_registry();
@@ -1429,16 +1461,156 @@ type = "list"
             { "type": "Tiles", "props": { "hero": { "src": "/files/h.png", "alt": "" } } }
         ] }))
         .unwrap();
-        let html = render_puck_page(
+        let reason = validate_accessibility("Tiles", &page.content[0].props, registry.get("Tiles"))
+            .unwrap_err();
+        assert!(reason.contains("field 'hero'"), "{reason}");
+        let draw = |may_edit| {
+            render_puck_page(
+                &page,
+                &tiles_tera(),
+                &registry,
+                &ResolvedReferences::default(),
+                may_edit,
+            )
+            .unwrap()
+            .html
+        };
+        let visitor = draw(false);
+        assert_eq!(visitor.trim(), "", "{visitor}");
+        let editor = draw(true);
+        assert!(
+            editor.contains(
+                r#"<div class="pb-render-error" role="note">The Tiles component could not be shown.</div>"#
+            ),
+            "{editor}"
+        );
+        assert!(!editor.contains("/files/h.png"), "{editor}");
+    }
+
+    const BROKEN: &str = r#"
+type = "Broken"
+label = "Broken banner"
+category = "marketing"
+[[fields]]
+name = "title"
+type = "text"
+"#;
+
+    /// The standard set and `Broken`, whose template fails at render.
+    fn broken_registry() -> ComponentRegistry {
+        let dir = std::env::temp_dir().join(format!("trovato-pb-broken-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("components")).unwrap();
+        std::fs::write(dir.join("components/broken.component.toml"), BROKEN).unwrap();
+        let registry = ComponentRegistry::load(&[
+            crate::content::page_builder_components::PluginComponentSource {
+                name: "site".into(),
+                dir: dir.clone(),
+            },
+        ])
+        .unwrap();
+        std::fs::remove_dir_all(dir).ok();
+        registry
+    }
+
+    fn broken_tera() -> tera::Tera {
+        let mut tera = engine().tera().clone();
+        // Parses, and fails when drawn: the variable does not exist.
+        tera.add_raw_template(
+            "pb/broken.html",
+            r#"<div class="broken">{{ no_such_value.inner }}</div>"#,
+        )
+        .unwrap();
+        tera
+    }
+
+    /// B538: a component whose template fails hides only itself, at the top
+    /// level and inside a zone: the components around it render, a visitor
+    /// sees nothing in its place, an editor the placeholder naming it.
+    #[test]
+    fn a_component_that_fails_to_render_hides_only_itself() {
+        let registry = broken_registry();
+        let tera = broken_tera();
+        let page: PuckPage = serde_json::from_value(json!({ "content": [
+            { "type": "TextBlock", "props": { "content": "First block" } },
+            { "type": "Broken", "props": { "title": "never shown" } },
+            { "type": "Columns", "props": { "layout": "1/2+1/2" }, "zones": {
+                "zone-0": [
+                    { "type": "TextBlock", "props": { "content": "Nested before" } },
+                    { "type": "Broken", "props": { "title": "never shown" } },
+                    { "type": "TextBlock", "props": { "content": "Nested after" } }
+                ]
+            } }
+        ] }))
+        .unwrap();
+        let draw = |may_edit| {
+            render_puck_page(
+                &page,
+                &tera,
+                &registry,
+                &ResolvedReferences::default(),
+                may_edit,
+            )
+            .expect("one failing component does not fail the page")
+            .html
+        };
+        let placeholder = r#"<div class="pb-render-error" role="note">The Broken banner component could not be shown.</div>"#;
+
+        let visitor = draw(false);
+        for shown in ["First block", "pb-columns", "Nested before", "Nested after"] {
+            assert!(visitor.contains(shown), "{shown} missing: {visitor}");
+        }
+        assert!(!visitor.contains("pb-render-error"), "{visitor}");
+        assert!(!visitor.contains("broken"), "{visitor}");
+
+        let editor = draw(true);
+        for shown in ["First block", "pb-columns", "Nested before", "Nested after"] {
+            assert!(editor.contains(shown), "{shown} missing: {editor}");
+        }
+        assert_eq!(editor.matches(placeholder).count(), 2, "{editor}");
+        let nested = editor.find("Nested before").unwrap();
+        let nested_placeholder = editor.rfind(placeholder).unwrap();
+        assert!(
+            nested < nested_placeholder
+                && nested_placeholder < editor.find("Nested after").unwrap(),
+            "the nested placeholder stands where its component was: {editor}"
+        );
+        assert!(
+            editor.find("First block").unwrap() < editor.find(placeholder).unwrap(),
+            "{editor}"
+        );
+    }
+
+    /// The canvas preview draws a component's zones as empty slots, one per
+    /// zone it holds, and nothing of their children.
+    #[test]
+    fn the_canvas_preview_draws_zones_as_slots() {
+        let page: PuckPage = serde_json::from_value(json!({ "content": [
+            { "type": "Columns", "props": { "layout": "1/2+1/2" }, "zones": {
+                "zone-0": [ { "type": "TextBlock", "props": { "content": "Child" } } ],
+                "zone-1": [],
+                "bad zone\"": []
+            } }
+        ] }))
+        .unwrap();
+        let html = render_puck_preview(
             &page,
-            &tiles_tera(),
-            &registry,
+            &engine().tera().clone(),
+            &ComponentRegistry::new(),
             &ResolvedReferences::default(),
+            true,
         )
         .unwrap()
         .html;
-        assert!(html.contains("a11y error"), "{html}");
-        assert!(html.contains("field 'hero'"), "{html}");
+        assert!(
+            html.contains(r#"<div class="pb-zone-slot pb-zone-slot--zone-0"></div>"#),
+            "{html}"
+        );
+        assert!(
+            html.contains(r#"<div class="pb-zone-slot pb-zone-slot--zone-1"></div>"#),
+            "{html}"
+        );
+        assert!(!html.contains("Child"), "{html}");
+        assert!(!html.contains("bad"), "{html}");
     }
 
     #[test]
@@ -1514,7 +1686,7 @@ limit = 3
             };
             resolved.insert(key, value);
         }
-        let html = render_puck_page(&page, &tera, &registry, &resolved)
+        let html = render_puck_page(&page, &tera, &registry, &resolved, false)
             .unwrap()
             .html;
         assert!(html.contains(">A blog post</a>"), "{html}");

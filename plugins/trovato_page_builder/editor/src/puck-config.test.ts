@@ -1,8 +1,10 @@
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
+import type React from "react";
 import { describe, expect, it } from "vitest";
 
-import { buildConfig, variantClass } from "./puck-config";
+import * as puckConfig from "./puck-config";
+import { buildConfig, ServerPreview, variantClass } from "./puck-config";
 import type { ComponentDefinition } from "./registry";
 
 // The standard registry exactly as the kernel serves it (the kernel test
@@ -92,6 +94,20 @@ describe("the standard components, built from the registry", () => {
     expect(d("SectionWrapper")).toEqual({ background: "", padding: "default", maxWidth: "default" });
     expect(d("BlockquoteExtended")).toEqual({ text: "Quote text here." });
     expect(d("YouTubeEmbed")).toEqual({ aspectRatio: "16:9" });
+  });
+
+  it("are every one drawn by the kernel, none by a React copy of its template", () => {
+    expect(Object.keys(puckConfig)).not.toContain("standardRenders");
+    for (const def of standard) {
+      const component = config.components[def.type_name];
+      const element = component.render({
+        id: `${def.type_name}-1`,
+        editMode: true,
+        puck: { renderDropZone: () => null, isEditing: true },
+        ...(component.defaultProps ?? {}),
+      } as any) as React.ReactElement;
+      expect(element.type, def.type_name).toBe(ServerPreview);
+    }
   });
 
   it("add a variant's class only when the component declares it", () => {

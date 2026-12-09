@@ -1852,7 +1852,7 @@ pub async fn render_page_builder_field(
     }
     let mut rendered = state
         .theme()
-        .render_page_builder_content(value, &resolved)?;
+        .render_page_builder_content(value, &resolved, false)?;
     for sheet in spread_stylesheets {
         if !rendered.stylesheets.contains(&sheet) {
             rendered.stylesheets.push(sheet);

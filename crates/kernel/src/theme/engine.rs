@@ -2211,6 +2211,7 @@ impl ThemeEngine {
         &self,
         page_json: &serde_json::Value,
         references: &crate::content::page_builder::ResolvedReferences,
+        may_edit: bool,
     ) -> Result<crate::content::page_builder::RenderedPage> {
         let page: crate::content::page_builder::PuckPage =
             serde_json::from_value(page_json.clone())
@@ -2220,6 +2221,7 @@ impl ThemeEngine {
             self.tera(),
             &self.components,
             references,
+            may_edit,
         )
     }
 
