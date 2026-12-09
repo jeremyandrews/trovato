@@ -12,6 +12,7 @@ use super::category_service::CategoryService;
 use super::extension::GatherExtensionRegistry;
 use super::field_sql::{self, FieldKind};
 use super::handlers::is_safe_identifier;
+use super::paging;
 use super::query_builder::GatherQueryBuilder;
 use super::types::{
     AggregateFunction, ContextualValue, FilterOperator, FilterValue, GatherQuery, GatherResult,
@@ -2370,16 +2371,16 @@ impl GatherService {
             ));
         };
 
+        // Every paging decision (where the page starts, each window's size,
+        // which rows it keeps, the total and the capped signal) is the
+        // planner's (`gather/paging.rs`); SQL only fetches what it names.
+        let request = paging::PageRequest::page(page);
+        let mut planner = paging::PagePlanner::new(&request, per_page, self.access);
         let page_size = per_page.max(1) as usize;
-        let max_scan = u64::from(self.access.max_scan);
 
         // What the viewer can see, counted: the candidates' access columns in
         // rank order, one query up to the scan cap, each decided by the same
-        // `check_access` the page uses. `total` and the pager are this count, so
-        // they never include a row the viewer cannot see; past the cap they
-        // count what was scanned. Page N starts at the raw position of the
-        // visible row that opens it, so pages neither overlap nor skip; a page
-        // the count does not reach starts where the raw offset would have.
+        // `check_access` the page uses.
         //
         // The scan names the five columns it reads rather than turning each
         // whole row into JSON: `to_jsonb` of the row would decompress every
@@ -2388,7 +2389,8 @@ impl GatherService {
         // When a plugin declared item fields it decides access from (B411),
         // the scan also reads those keys, and only for the declared types,
         // from the column the builder projects them in.
-        let scan_sql = builder.build_window(0, max_scan);
+        let scan = planner.count_scan();
+        let scan_sql = builder.build_window(scan.offset, scan.limit);
         let access_fields = if builder.projects_access_fields() {
             format!(", '{c}', to_jsonb(t.{c})", c = access::ACCESS_FIELDS_COLUMN)
         } else {
@@ -2407,7 +2409,7 @@ impl GatherService {
         // not one per row. Otherwise each candidate is checked as it is
         // read, holding one reconstructed row at a time, as before groups.
         let group_aware = items.groups_may_apply(viewer).await;
-        let mut visible_positions: Vec<u64> = Vec::new();
+        let mut scanned_candidates: Vec<paging::Candidate> = Vec::with_capacity(candidates.len());
         if group_aware {
             let candidate_items: Vec<Option<crate::models::Item>> = candidates
                 .iter()
@@ -2416,50 +2418,44 @@ impl GatherService {
             let groups = items
                 .group_prefetch(tx, &candidate_items, "view", viewer)
                 .await;
-            for (position, item) in candidate_items.iter().enumerate() {
-                if let Some(item) = item
-                    && items
+            for item in &candidate_items {
+                let visible = match item {
+                    Some(item) => items
                         .check_access_prefetched(item, "view", viewer, &groups)
                         .await
-                        .unwrap_or(false)
-                {
-                    visible_positions.push(position as u64);
-                }
+                        .unwrap_or(false),
+                    None => false,
+                };
+                scanned_candidates.push(paging::Candidate {
+                    id: item.as_ref().map(|i| i.id).unwrap_or_default(),
+                    visible,
+                });
             }
         } else {
-            for (position, row) in candidates.iter().enumerate() {
-                if let Some(item) = access::access_item_from_row(row)
-                    && items
-                        .check_access(&item, "view", viewer)
+            for row in &candidates {
+                let item = access::access_item_from_row(row);
+                let visible = match &item {
+                    Some(item) => items
+                        .check_access(item, "view", viewer)
                         .await
-                        .unwrap_or(false)
-                {
-                    visible_positions.push(position as u64);
-                }
+                        .unwrap_or(false),
+                    None => false,
+                };
+                scanned_candidates.push(paging::Candidate {
+                    id: item.map(|i| i.id).unwrap_or_default(),
+                    visible,
+                });
             }
         }
-        let visible_total = visible_positions.len() as u64;
-        let first_visible = (page.saturating_sub(1) as usize) * page_size;
-        let base_offset = visible_positions
-            .get(first_visible)
-            .copied()
-            .unwrap_or((page.saturating_sub(1) as u64) * per_page as u64);
-        let max_rounds = self.access.max_backfill_rounds;
-        let mut window = u64::from(per_page.max(1)) * u64::from(self.access.fetch_factor);
+        planner.record_count_scan(&scanned_candidates);
 
         let mut visible: Vec<serde_json::Value> = Vec::with_capacity(page_size);
         // The item id of each visible row, whether or not the projection keeps
         // an `id` column: the field decisions need the item's group context.
         let mut visible_ids: Vec<Uuid> = Vec::with_capacity(page_size);
-        let mut scanned: u64 = 0;
-        let mut round: u32 = 0;
-        let mut exhausted = false;
 
-        while visible.len() < page_size && scanned < max_scan && round < max_rounds {
-            round += 1;
-            // Clamp so the cumulative scan never exceeds the hard cap.
-            let this_window = window.min(max_scan - scanned);
-            let main_sql = builder.build_window(base_offset + scanned, this_window);
+        while let Some(window) = planner.next_window() {
+            let main_sql = builder.build_window(window.offset, window.limit);
             let mut batch: Vec<serde_json::Value> = sqlx::query_scalar(AssertSqlSafe(format!(
                 "SELECT row_to_json(t) FROM ({main_sql}) t"
             )))
@@ -2472,55 +2468,44 @@ impl GatherService {
                 batch.iter().map(access::access_item_from_row).collect();
             strip_copy_column(&mut batch);
             let got = batch.len() as u64;
-            scanned += got;
 
             // A row we cannot reconstruct cannot be access-checked → drop
             // (deny). The authoritative check_access catches plugin denies,
             // the authenticated role tier the SQL predicate omits, and group
             // rules again, as defence in depth.
-            if group_aware {
-                let groups = items.group_prefetch(tx, &batch_items, "view", viewer).await;
-                for (row, item) in batch.into_iter().zip(&batch_items) {
-                    if visible.len() >= page_size {
-                        break;
-                    }
-                    if let Some(item) = item
-                        && items
-                            .check_access_prefetched(item, "view", viewer, &groups)
-                            .await
-                            .unwrap_or(false)
-                    {
-                        visible.push(row);
-                        visible_ids.push(item.id);
-                    }
-                }
+            let groups = if group_aware {
+                Some(items.group_prefetch(tx, &batch_items, "view", viewer).await)
             } else {
-                for (row, item) in batch.into_iter().zip(&batch_items) {
-                    if visible.len() >= page_size {
-                        break;
-                    }
-                    if let Some(item) = item
-                        && items
-                            .check_access(item, "view", viewer)
-                            .await
-                            .unwrap_or(false)
-                    {
-                        visible.push(row);
-                        visible_ids.push(item.id);
-                    }
+                None
+            };
+            for (row, item) in batch.into_iter().zip(&batch_items) {
+                if planner.page_full() {
+                    break;
+                }
+                let allowed = match (item, &groups) {
+                    (Some(item), Some(groups)) => items
+                        .check_access_prefetched(item, "view", viewer, groups)
+                        .await
+                        .unwrap_or(false),
+                    (Some(item), None) => items
+                        .check_access(item, "view", viewer)
+                        .await
+                        .unwrap_or(false),
+                    (None, _) => false,
+                };
+                if planner.offer(allowed)
+                    && let Some(item) = item
+                {
+                    visible.push(row);
+                    visible_ids.push(item.id);
                 }
             }
-
-            if got < this_window {
-                exhausted = true;
-                break;
-            }
-            window = window.saturating_mul(2);
+            planner.end_window(window.limit, got);
         }
 
-        // Capped iff the page never filled and we stopped on the scan/round cap
-        // rather than exhausting the candidate source.
-        let access_capped = visible.len() < page_size && !exhausted;
+        let outcome = planner.outcome();
+        let access_capped = outcome.capped;
+        let visible_total = outcome.total;
 
         self.apply_field_filtering(
             tx,

@@ -15,6 +15,7 @@ pub mod field_sql;
 mod gather_service;
 mod handlers;
 pub mod joinable;
+mod paging;
 mod query_builder;
 pub mod types;
 
