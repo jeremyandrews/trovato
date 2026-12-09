@@ -39,13 +39,13 @@ fi
 # a profile file with a corrupt header, and one bad file fails the whole merge.
 # A healthy shard goes straight to the report. Only when the report fails are the
 # profiles checked, and only a file llvm-profdata reports as having a corrupt
-# header is dropped; any other failure stays a failure with its diagnostic.
+# header (checked by merging it alone, as `show` did not catch it in run 48288747984) is dropped; any other failure stays a failure with its diagnostic.
 if ! cargo llvm-cov report --lcov --output-path lcov.info; then
   PROFDATA=$(find "$(rustc --print sysroot)" -name llvm-profdata -type f 2>/dev/null | head -n 1)
   dropped=0
   if [ -n "$PROFDATA" ]; then
     while read -r f; do
-      if "$PROFDATA" show "$f" 2>&1 >/dev/null | grep -q "file header is corrupt"; then
+      if "$PROFDATA" merge -sparse "$f" -o /dev/null 2>&1 | grep -q "file header is corrupt"; then
         echo "::warning::dropping profile file with a corrupt header: $f"
         rm -f "$f"
         dropped=1
