@@ -1,0 +1,1464 @@
+# Everything is an item
+
+Status: design and part plan (BG11a). No code yet; each part in
+[the part plan](#part-plan) becomes its own pull request. Until those parts
+land, [Design-Content-Model.md](Design-Content-Model.md), the tutorial's
+[part 6](../tutorial/part-06-community.md) and the
+[migrator](drupal-migrator.md) describe the code as it is, and this document
+describes the target.
+
+Trovato promises that everything is an item and that any item type can carry
+extra fields. The code drifted from that promise: comments, category tags and
+the data kept about a user live in tables of their own with no fields, and a
+form that is not an item form is code. Every feature that lands on one of
+those separate systems is work that is thrown away when it moves. This
+document moves comments, tags, form submissions and user profiles into the
+item model, defines one generic field validation for every field of every
+item type, and splits the build into ordered parts.
+
+## Contents
+
+1. [Principles](#principles)
+2. [Where `main` stands](#where-main-stands)
+3. [What is an item, what is config, what is neither](#what-is-an-item-what-is-config-what-is-neither)
+4. [Item kinds](#item-kinds)
+5. [Generic field validation](#generic-field-validation)
+6. [Unique fields](#unique-fields)
+7. [Maintained counts: the aggregate store](#maintained-counts-the-aggregate-store)
+8. [Comments as items](#comments-as-items)
+9. [Tags as items](#tags-as-items)
+10. [Profiles as items](#profiles-as-items)
+11. [Forms and submissions](#forms-and-submissions)
+12. [Record types stay](#record-types-stay)
+13. [Editable types](#editable-types)
+14. [Access and privacy](#access-and-privacy)
+15. [Performance at scale](#performance-at-scale)
+16. [Plugin API compatibility](#plugin-api-compatibility)
+17. [Upgrades](#upgrades)
+18. [What we chose not to build](#what-we-chose-not-to-build)
+19. [Constraints on later work](#constraints-on-later-work)
+20. [Part plan](#part-plan)
+21. [Where each requirement is answered](#where-each-requirement-is-answered)
+
+## Principles
+
+These bind this document and every part that builds it. They are also stated
+for every contributor in [Design-Overview.md](Design-Overview.md#design-principles).
+
+1. **Everything that is content is an item.** Comments, category tags, form
+   submissions and user profiles become item types with fields, revisions,
+   access, stages, search indexing and tenancy, with no parallel system.
+   Definitions (content types, categories as containers, forms as
+   definitions, roles, text formats) are config. Generated runtime state
+   (sessions, tokens, logs, queues, caches) is neither. Credentials and
+   secrets (password hash, email address, second factor secrets, recovery
+   codes, tokens) stay in `users` and its sibling tables and are never copied
+   into an item.
+2. **Best in class.** For each decision, survey how the current releases of
+   the leading systems solve it, name the best solution with a source, and
+   choose it unless this document records why not.
+3. **Every item query is fast at scale.** Design for 100,000,000 items per
+   install, one post with 1,000,000 comments, a category with 1,000,000 tags
+   and a form with 10,000,000 submissions. Keyset pagination only, maintained
+   counts, an index for each hot query. Performance is never a reason to keep
+   content out of the item model.
+4. **Access applies on every read path:** gathers, search, feeds, sitemaps,
+   the JSON API, MCP and the page cache.
+5. **Never build or extend something the plan will throw away.**
+
+### Systems surveyed
+
+Each decision below has a short survey. The systems and the sources read:
+
+- **Drupal 10 and 11**: Entity validation API, <https://www.drupal.org/docs/drupal-apis/entity-api/entity-validation-api>; constraints on fields, <https://www.drupal.org/docs/drupal-apis/entity-api/entity-validation-api/providing-a-custom-validation-constraint>; `UniqueFieldConstraint`, <https://api.drupal.org/api/drupal/core%21lib%21Drupal%21Core%21Validation%21Plugin%21Validation%21Constraint%21UniqueFieldConstraint.php/class/UniqueFieldConstraint/10>; content entities (comments, terms, users), <https://www.drupal.org/docs/drupal-apis/entity-api/content-entity>; Webform, <https://www.drupal.org/project/webform>; Profile, <https://www.drupal.org/project/profile>; Contact Storage, <https://www.drupal.org/project/contact_storage>; configuration management, <https://www.drupal.org/docs/configuration-management/managing-your-sites-configuration>
+- **WordPress**: `wp_comments`, `wp_commentmeta`, `wp_termmeta`, `wp_usermeta` and the `comment_count` and term `count` columns (database description in the WordPress developer handbook); `register_meta`, <https://developer.wordpress.org/reference/functions/register_meta/>
+- **Ghost**: members and tiers, <https://docs.ghost.org/members/>; native comments for members, flat tags, no custom fields
+- **Wagtail**: form builder, <https://docs.wagtail.org/en/stable/reference/contrib/forms/index.html>
+- **Strapi**: model attributes and their validations, <https://docs.strapi.io/cms/backend-customization/models>
+- **Directus**: field validation and conditions (the data model documentation of the Directus app)
+- **Payload**: fields, <https://payloadcms.com/docs/fields/overview>; field access, <https://payloadcms.com/docs/access-control/fields>; form builder plugin, <https://payloadcms.com/docs/plugins/form-builder>; nested docs plugin, <https://payloadcms.com/docs/plugins/nested-docs>
+- **PostgreSQL**: partitioning, <https://www.postgresql.org/docs/current/ddl-partitioning.html>
+
+The WordPress database description page and the Directus fields page refused
+an automated fetch when this was written (403 and a 404 after a redirect), so
+the facts taken from them are from their documented and widely used behaviour
+and are marked as such where they decide something.
+
+## Where `main` stands
+
+Rechecked on `main` at `21912ea9` (2026-12-09). The brief's facts that changed
+or were wrong are marked **changed**.
+
+### Comments
+
+- Table `comment` (`crates/kernel/migrations/20260214000001_create_comments.sql`):
+  `id`, `item_id` (cascade), `parent_id` (cascade), `author_id`, `body`,
+  `body_format`, `status`, `created`, `changed`, `depth`; later `tenant_id`
+  (`20260330000007`), `subject` with an inline `char_length(subject) <= 255`
+  check (`20261128000001`) and `tombstone` (`20261229000101`). Indexes on
+  `item_id`, `parent_id`, `status`, `author_id`, `tenant_id`; none on
+  `(item_id, status, created)`. No stage, no revisions, no fields.
+- `item.comment_count` is kept by a trigger that adds one on every insert and
+  removes one on every delete **whatever the status**, so pending and spam
+  comments are counted. Nothing in the kernel reads it. **Changed**: the brief
+  did not mention it.
+- `depth` is set by a trigger; the thread order is a recursive CTE building a
+  sort path per request (`Comment::list_for_item_ordered`), the whole thread
+  is loaded and sliced in memory for the item page, and the API and admin page
+  use `LIMIT`/`OFFSET`. No keyset pagination anywhere.
+- `require_subject_or_body` and `SUBJECT_MAX_CHARS = 255` live in
+  `crates/kernel/src/models/comment.rs` and are called from `Comment::update_in`,
+  `import/comment.rs`, the new comment form and JSON path
+  (`routes/comment.rs`, two places), the JSON `PUT`, the front end edit form and
+  the admin moderation edit (`routes/admin.rs`). `SUBJECT_MAX_CHARS` also sets
+  `maxlength` on three forms and backs `validate_subject`. MCP has no comment
+  tools at all.
+- **Changed**: almost everything is kernel code. `plugins/trovato_comments`
+  declares six permissions, one menu entry and two migrations (a seeded admin
+  gather and the `comment_moderator` role); the kernel mounts the comment
+  routes, forms, templates and service only while the plugin is enabled.
+- Taps: `tap_comment_insert` and `tap_comment_update` fire after commit with the
+  whole serialized `Comment` (`id`, `item_id`, `parent_id`, `author_id`,
+  `subject`, `body`, `body_format`, `status`, `created`, `changed`,
+  `tombstone`, `depth`; no `tenant_id`); `tap_comment_delete` fires before the
+  delete with the same payload; `tap_comment_access` gets
+  `{comment_id, item_id, author_id, operation, user_id}`, Deny wins, then Grant,
+  else the permission fallback. Import writes SQL and fires none of them.
+- Status: 0 unpublished, 1 published, 2 pending, 3 spam. The trust ladder
+  (`comment_trust_threshold`, default 3) and `skip comment approval` decide a
+  new comment's status. `trovato_spam` queues the **body only** from
+  `tap_comment_insert`, classifies it in its queue worker and writes `status`
+  straight into the `comment` table through the plugin `db` interface
+  (`db_tables = ["comment"]`), so its verdict fires no tap and purges no cache.
+- **Changed**: form encoded comment posts (new, edit, delete, moderation) do go
+  through `FormService::process` and `tap_form_validate`. JSON posts and the
+  JSON `PUT` and `DELETE` do not.
+- Search folds the published comments' subject and body into the host item's
+  search vector at weight D; feeds ignore comments; gathers may use `comment`
+  as an admin only base table.
+- Erasure (`services/user_erasure.rs`) turns an erased account's comments that
+  have replies into tombstones and deletes the rest.
+
+### Category tags
+
+- `category` (machine name primary key, `hierarchy` 0 flat, 1 single parent,
+  2 several parents, `owner_type`/`owner_id` for a plugin owned category,
+  `tenant_id`), `category_tag` (`label`, `description`, `slug` unique per
+  category when set, `weight`, `created`, `changed`, `tenant_id`) and
+  `category_tag_hierarchy` (`tag_id`, `parent_id`, a NULL parent for a root,
+  `tenant_id` with no index). No item to tag join table: a
+  `CategoryReference` field stores a JSON array of tag ids in `item.fields`,
+  and a filterable one is copied into `item.filter_values` and indexed with a
+  GIN over its elements (`gather/field_sql.rs`).
+- Gather has `has_tag`, `has_any_tag`, `has_all_tags` (containment) and
+  `has_tag_or_descendants` (a recursive CTE). Tag pages are gather routes
+  whose `tag_category` parameter resolves a slug. A built in record type,
+  `category_term`, lists one category's tags in a gather.
+- **Changed**: `tap_categories_term_insert`, `_update` and `_delete` are
+  declared in `crates/wit/kernel.wit` but **never dispatched**.
+  `tap_vocabulary_owner_access` is dispatched to the owning plugin.
+- **Changed**: stages are tags of the built in `stages` category, and
+  `item.stage_id` (and the stage column of `url_alias`, `menu_link` and
+  `tile`) references `category_tag(id)`. Categories are not stageable.
+- `plugins/trovato_categories` holds four permissions, a menu entry and a
+  seeded gather; the kernel holds the service, routes and admin pages.
+- Tags carry no fields.
+
+### Fields and validation
+
+- `FieldType` (`crates/plugin-sdk/src/types.rs`, `#[non_exhaustive]`):
+  `Text { max_length }`, `TextLong`, `Integer`, `Float`, `Boolean`,
+  `RecordReference`, `File`, `Date`, `Email`, `Compound`, `Blocks`,
+  `PageBuilder`, `CategoryReference`, `Link`, `List`, `Telephone`,
+  `Plugin { kind }`. Link and List are on `main` (B302, #360).
+- `FieldDefinition` has `field_name`, `field_type`, `label`, `required`,
+  `cardinality`, `settings` (JSON) and `personal_data`, and is **not**
+  `#[non_exhaustive]`; neither is `ContentTypeDefinition`, which in-tree
+  plugins build as struct literals. A new struct field would break them, so
+  every addition in this design goes into `settings` JSON or a new SDK
+  function.
+- Field definitions are `item_type.settings.fields`. `item_type` has **no**
+  `tenant_id` (types are shared by every blog until BG4l) and no kind flag.
+- **Changed**: there is **no single save path**. `ItemService::create_inner`
+  and `update_moderated_in` run the shared checks (`check_field_values`:
+  cardinality, the shape of List, Link and Telephone values, category
+  membership, plugin kind parts; plugin `tap_field_validate`), judging only
+  changed fields. `required` is checked only by the HTML form submission
+  builder and by `trovato import`; `Text.max_length` only as an HTML
+  `maxlength` (and inside compound sections); Integer, Float, Email and Date
+  shapes only by the form parser and the JSON shape check. Paths:
+
+  | Path | Before the service | Through `ItemService` |
+  |---|---|---|
+  | Admin and item forms | submission builder: required, parsing, cardinality, compound, `tap_form_validate` | yes |
+  | JSON API create and update | JSON shape, text format, cardinality, `tap_form_validate` as `json_item_{type}`; no required | yes |
+  | MCP `item_create`, `item_update` | title and type only; `InvalidFieldValues` comes back as an internal error | yes |
+  | Plugin `save-item` | create permission | yes |
+  | `trovato import` | JSON shape, required, `check_imported_fields` | **no**, its own SQL |
+  | Config import of items | `check_field_values` | **no**, `INSERT ... ON CONFLICT` |
+  | `trovato generate`, stage publish, type change | none | no |
+
+- **Changed**: no item update takes a row lock (`SELECT ... FOR UPDATE`).
+- No unique index on any field value.
+
+### Users and profiles
+
+- `users` holds the account, including `display_name`, `timezone`,
+  `language`, consent columns and `data` JSONB. `data` holds account state
+  only: `pending_approval`, `pending_email` and `ai_budget_overrides`.
+  Sibling tables hold passkeys, recovery codes, tokens, role assignments and
+  per blog membership; sessions are in Redis.
+- **Changed**: no account fields or profile types on `main`. Unmerged work
+  (`origin/jesse/b292-fields-on-accounts-and-profile-types-ite-wip`, B292)
+  built account fields and profile types as their own config and tables,
+  which is the parallel system this design removes; it is superseded, and the
+  profile parts may reuse its screens and people directory.
+- Mail opt out is `user_mail_preference(user_id, plugin, token, opted_out_at)`,
+  read by the `mail.send-to-user` host call.
+
+### Forms
+
+- `FormService` (`crates/kernel/src/form/`) builds with a chained
+  `tap_form_alter`, processes with CSRF, form state, the built in checks and
+  `tap_form_validate`, and fires `tap_form_submit` after the caller saved.
+  `form_state_cache` is the only form table.
+- **Changed**: `trovato_contact` does not hand write HTML: it hands the
+  kernel a JSON form through `ApiResponse::with_form` (B83b), mails the site
+  contacts and stores nothing.
+- **Changed**: `trovato_captcha` validates `cf-turnstile-response` in
+  `tap_form_validate` but never renders it, and `FormService` drops values
+  the form did not render, so it never refuses anything.
+
+### Stages and tenancy
+
+- Stage revisions (B441, `d018c0f3`, `43498e60`, `903762b0`) are on `main`: an
+  edit of a Live item in a stage is a revision of the same item, pointed at by
+  `stage_item_revision`. Comments are not staged.
+- Per blog rows carry `tenant_id` (`tenant_scope::PER_BLOG_TABLES`), including
+  `item`, `item_revision`, `comment`, `category`, `category_tag`,
+  `category_tag_hierarchy`, `url_alias` and `redirect`.
+
+### Documents that disagree with the code
+
+- `Design-Content-Model.md` and the tutorial's part 6 describe comments and
+  tags as they are; part 6 **no longer has** a "Why Comments Are Items"
+  section (**changed**).
+- `docs/alignment/drupal6-mapping.md` **was deleted** by B355d (**changed**);
+  the migrator's design ([drupal-migrator.md](drupal-migrator.md)) reports
+  fields on comments, tags and users as unmapped, which this design makes
+  mappable.
+- `docs/design/Overview.md` does not exist; the overview is
+  [Design-Overview.md](Design-Overview.md) (**changed**).
+- [kernel-minimality-audit.md](../kernel-minimality-audit.md) keeps the
+  category service in the kernel as a gather dependency; that stays true.
+
+## What is an item, what is config, what is neither
+
+| Thing | Becomes | Why |
+|---|---|---|
+| Comment | item of a type of kind `comment` | content a person writes and others read |
+| Category tag | item of a type of kind `tag` | content with a name, description and now fields |
+| Form submission | item of a type of kind `form` | content a visitor writes, private by default |
+| User profile | item of a type of kind `profile` | content a person writes about themself |
+| Category (the container) | config, the `category` row | a definition |
+| Form (the definition) | config: an item type of kind `form` | a definition |
+| Stage | config: stays a row of the `stages` category | a definition every item row points at |
+| Account, password hash, email, passkeys, recovery codes, tokens | `users` and its sibling tables | credentials, never copied into an item |
+| `users.data` keys (pending approval, pending email, AI budget overrides) | stay in `users.data` | account state, not profile content |
+| Sessions, form state, queues, logs, caches, mail outbox, unsubscribe tokens | stay where they are | generated runtime state |
+| Pipeline data a plugin keeps (crawled articles, scores) | plugin record type | see [Record types stay](#record-types-stay) |
+
+Stage rows are the one part of `category_tag` that does not move. Every item
+row, alias, menu link and tile references a stage by its tag id, a stage is a
+definition, and making stages items would make the item table point at
+itself for its own visibility. After the tag move `category_tag` holds only
+the `stages` category's rows; renaming it to a stage table is a rename, not a
+model change, and is left out of this plan.
+
+## Item kinds
+
+**Survey.** Drupal keeps comments, terms, users and nodes as separate entity
+types over one Field API, so a node listing never sees a comment
+(content entities, cited above). WordPress puts menu items, attachments and
+custom post types in `wp_posts` and tells listings apart by `post_type`
+(and `exclude_from_search`, `publicly_queryable` flags on the registered
+type). Payload, Strapi and Directus keep each collection in its own table.
+Best: one storage with an explicit type flag that every listing reads, as
+WordPress does, because it keeps one save path, one access rule and one
+query engine, which separate tables per entity type do not; the WordPress
+weakness, that each listing must remember the flag, is removed here by
+applying it in one helper and testing every path.
+
+**Decision.**
+
+- `item_type.kind`, a text enum: `content` (default), `comment`, `tag`,
+  `form`, `profile`. A type's kind is set when it is created and cannot
+  change once it has items.
+- `item.kind`, a `SMALLINT NOT NULL DEFAULT 0` copy of the type's kind,
+  written at insert and never updated, so listings filter without joining
+  `item_type` and partial indexes can be keyed on it. 0 content, 1 comment,
+  2 tag, 3 form submission, 4 profile.
+- One helper, `content::kind::listable_predicate()`, adds `kind = 0` to every
+  listing that is not about a non-content kind: gathers (an optional
+  `kinds` list on the query definition, default `["content"]`, additive JSON),
+  the server search, the Pagefind export, feeds (they are gathers), the
+  sitemap, `GET /api/v1/items` and `/items/{type}`, autocomplete, MCP
+  `list_items`, `trovato://recent-items` and search, the front page, the
+  admin content list and the dashboard panel. `item_search_vector` returns an
+  empty vector for every kind but `content` and `comment` (comments, below).
+- `GET /item/{id}` for a non-content kind answers 301 to the kind's own URL
+  (`/comment/{id}`, the tag's route, `/user/{id}`) and 404 for a submission,
+  whatever the viewer's permissions; submissions are read on their admin
+  screen only.
+- Non-content kinds are always written on Live. A save in a stage of a
+  comment, tag, submission or profile is refused, as comments and categories
+  are not stageable today. Making them stageable later is an addition.
+- A test holds the helper to every path: one item of each kind, every
+  listing of the access table in
+  [Design-Content-Model.md](Design-Content-Model.md#the-sql-predicates) plus
+  feeds and the admin list, each asserted to return the content item only.
+
+## Generic field validation
+
+**Survey.** Drupal validates entities through constraints attached to fields
+and entity types, run by the entity rather than the form, so REST, forms and
+migrations share them (Entity validation API, cited above); a site can add
+constraints per field, and `UniqueField` checks by query. WordPress has no
+field constraints: `register_meta` takes a `sanitize_callback` and REST schema
+validation applies to REST only. Strapi declares `required`, `minLength`,
+`maxLength`, `min`, `max` and `unique` per attribute in the model schema and
+enforces them in its document service for every caller. Payload declares
+`required`, `minLength`, `maxLength`, `min`, `max`, `unique` and a `validate`
+function per field, run on every operation of the local API, and conditions
+for the admin only. Directus sets required and a validation filter per field
+and conditions that make a field required or hidden from other values (from
+its documented behaviour). Best: declarative constraints on the field, stored
+with the schema, enforced by the data layer for every caller, with
+cross field rules (Directus conditions, Drupal entity level constraints). That
+is what this design takes, with one difference from all of them: uniqueness is
+enforced by the database, not by a query that a concurrent write can race.
+
+### The constraints
+
+Set per field, on every field of every item type, in the field UI and in
+config. Stored in the field's `settings.constraints` (JSON, so existing
+config and plugin struct literals keep working); `required` stays the
+existing `FieldDefinition.required`.
+
+| Constraint | Applies to | Meaning |
+|---|---|---|
+| `required` | every kind of field | a value is present and not empty (an empty string, empty array or a `TextLong` whose `value` is blank is empty) |
+| `min_length`, `max_length` | `Text`, `TextLong` (the text, not the markup), `Email`, `Link` (the URI), `Telephone` | Unicode scalar count, after trimming |
+| `min`, `max` | `Integer`, `Float`, `Date` (ISO date or date time compared as dates) | inclusive bounds |
+| `pattern` | `Text`, `Email`, `Telephone`, `Link` | a regular expression of the `regex` crate, anchored, size limited (compiled once per type load; a pattern over 1 KB or that fails to compile is refused when the field is saved) |
+| `allowed_values` | `Text`, `Integer`, `List` (already) | the value is one of a list |
+| `unique` | `Text`, `Email`, `Integer`, `Link`, `Telephone`, `Date` | see [Unique fields](#unique-fields) |
+
+`Text { max_length }` in `FieldType` is read as the default `max_length`.
+
+### Rules across fields
+
+Stored on the type, in `item_type.settings.rules`, a list:
+
+| Rule | Shape | Meaning |
+|---|---|---|
+| at least one | `{"at_least_one": ["title", "body"]}` | at least one named field is not empty |
+| comparison | `{"compare": {"left": "cfp_closes", "op": "lt", "right": "event_ends"}}` | `lt`, `le`, `gt`, `ge`, `eq`, `ne` between two fields of the same item, of the same comparable kind (numbers, dates, text); skipped when either side is empty, so pair it with `required` when both must exist |
+| required when | `{"required_when": {"field": "other_detail", "when": {"field": "topic", "equals": "other"}}}` or `"when": {"field": "company", "not_empty": true}` | `field` is required when the condition holds |
+
+`title` may be named in every rule and gets `required`, `min_length`,
+`max_length` and `pattern` like a field; its column caps it at 255.
+
+`required_when` and the existing `visible_when` agree: a field whose
+`visible_when` is false keeps its stored value and skips its required check
+(as today), and a `required_when` naming a hidden field is refused when the
+type is saved, so a form never demands a field it does not show.
+
+A plugin declares rules through new SDK builder functions
+(`FieldDefinition::min_length(n)`, `max_length`, `min`, `max`, `pattern`,
+`unique`, and `FieldDefinition::rule(Rule)`, which anchors a type rule on the
+field's `settings.rules`); `ContentTypeDefinition` gains no field. The type
+registry lifts field anchored rules into the type's rules. These are
+additions to `trovato-sdk`.
+
+### One enforcement point
+
+`content::constraints::check(def, stored, input) -> Result<(), Vec<FieldError>>`
+is the only place the constraints and rules are judged, and
+`content::item_checks::check_item` is the only function that calls it with
+the existing shape, cardinality, category, page builder, file reference and
+plugin kind checks. Every write path calls `check_item`:
+
+- `ItemService::create_inner` and `update_moderated_in` (forms, the JSON API,
+  MCP, plugin `save-item`, comments, tags, profiles, submissions);
+- `trovato import` and config import of items, which keep their own SQL
+  for speed but call `check_item` on each row first (they already call
+  `check_imported_fields` and `check_field_values`; those become
+  `check_item`);
+- stage publish does not re-judge: what it applies was judged when saved.
+
+The submission builder and the JSON shape check keep parsing (a posted
+string becomes a number) and stop judging: the form's own `required` check is
+removed and the form shows the errors `check_item` returns. The HTML
+`maxlength`, `min`, `max`, `pattern` and `required` attributes are printed
+from the same constraints so the browser can say it first.
+
+**What is judged.** On create, everything. On update, a constraint is judged
+when the write changes a field it names; a rule when the write changes any
+field it names. That is the existing rule ("a field a write leaves as it was is
+not judged again") extended to the new checks, so an item saved before a field
+became required stays editable, and it is why a rule names its fields.
+
+**Under the row lock.** An update takes `SELECT ... FOR UPDATE` on the item
+row inside the write transaction, merges the input over the locked row (not
+the cached copy it loaded earlier) and runs `check_item` again before writing.
+Two concurrent saves, one clearing `title` and one clearing `body` of a
+comment, can then not both pass "at least one of `title`, `body`": the second
+sees the first's result. The first check, before the transaction, gives the
+fast answer to forms; the second is the guarantee.
+
+**One message path.** A failure is `ItemError::InvalidFieldValues(Vec<FieldError>)`
+with `FieldError { field, code, message }`, `code` one of `required`,
+`min_length`, `max_length`, `min`, `max`, `pattern`, `allowed_values`,
+`unique`, `at_least_one`, `compare`, `required_when`, `cardinality`, `shape`.
+The message is built in one function per code from the field labels, through
+the translation layer. Forms show it next to the field (or above the form
+for a rule), the JSON API answers 422 with the list, MCP answers a tool error
+with the list (today it answers an internal error), plugin `save-item`
+answers `ERR_ITEM_INVALID_FIELDS` with the list as JSON in the error string,
+import reports the row and the list. No new error code is needed.
+
+**Plugin field kinds** compose: `tap_field_validate` runs inside
+`check_item` after the kernel's constraints, for the same changed fields, and
+its refusals join the same list. A plugin kind may declare which constraints
+it accepts (`required` and `unique` always; others only if its kind says its
+value has a text or number part), checked when a field is saved.
+
+### Comments under the generic rules
+
+The default comment type is `comment`, `has_title` with the label "Subject",
+not required, and a `TextLong` field `body`:
+
+- `require_subject_or_body` becomes the type rule
+  `{"at_least_one": ["title", "body"]}`;
+- `SUBJECT_MAX_CHARS = 255` becomes `max_length: 255` on `title` (and the
+  column caps it);
+- `normalize_subject` (trim, empty to none) becomes the generic trimming that
+  every `Text` and title value gets before the checks.
+
+The comment move part deletes `require_subject_or_body`, `NoSubjectOrBody`,
+`SUBJECT_MAX_CHARS`, `subject_too_long` and `validate_subject` and all their
+callers in `routes/comment.rs`, `routes/admin.rs` and `import/comment.rs`, and
+rewrites `crates/kernel/tests/comment_subject_or_body_test.rs` to assert the
+same outcomes through the form, the JSON API, import and plugin `save-item`.
+A site can then set a minimum body length, require the subject, or add a field
+to its comments from the field UI.
+
+## Unique fields
+
+**Survey.** Drupal's `UniqueField` constraint runs a query before save, so two
+concurrent saves can both pass. Strapi's `unique` is checked by a query in its
+document service, with the same race. Payload's `unique: true` creates a
+database unique index on the field. WordPress has none. Best: a database
+constraint, as Payload does, so the guarantee holds under concurrency and for
+every writer.
+
+**Decision.** A claims table, not one expression index per field:
+
+```sql
+CREATE TABLE item_unique (
+    tenant_id  UUID        NOT NULL,
+    item_type  VARCHAR(32) NOT NULL,
+    field      VARCHAR(64) NOT NULL,
+    value_key  TEXT        NOT NULL,
+    item_id    UUID        NOT NULL REFERENCES item(id) ON DELETE CASCADE,
+    PRIMARY KEY (tenant_id, item_type, field, value_key)
+);
+CREATE INDEX item_unique_item ON item_unique (item_id);
+```
+
+- Scoped per item type and per blog by the key. `value_key` is the
+  normalized value: trimmed, Unicode NFC, lower cased for `Email` (and for
+  `Text` when the field's `unique` says `case_insensitive`), the canonical
+  form for numbers, dates, links (`content::field_value` already
+  canonicalizes) and telephones (`e164`); a key longer than 256 bytes is
+  stored as `sha256:<hex>` of it. Each value of a multi value field is a row.
+- Written in the item write transaction: an insert of the new keys
+  (`INSERT ... ON CONFLICT DO NOTHING RETURNING`), a delete of keys the item
+  no longer holds. A conflict is the `unique` field error naming the field;
+  the transaction rolls back. The database decides, so two concurrent
+  creates of the same value give one item and one `unique` error.
+- Why not a unique expression index per field: it needs DDL on a
+  100,000,000 row table each time a site ticks "unique", a failed concurrent
+  build leaves an invalid index, a duplicate in existing data fails the build
+  with no list of the offenders, and a multi value field cannot be expressed.
+  The claims table costs one small row per unique value, only for unique
+  fields.
+- Turning `unique` on for a field with data queues a batched backfill
+  (1,000 rows per transaction, the upgrade rule's size) that claims every
+  value; the field shows "unique: being checked" until it finishes, saves
+  are judged against the claims already written plus a query for the rest
+  during that time, and duplicates found are listed on the field's page
+  and leave the field not unique until resolved. Turning it off deletes the
+  claims.
+- Stages: a new item in a stage claims its values when saved, so Live cannot
+  take them meanwhile; a stage revision of a Live item claims new values when
+  saved and releases them if the stage is discarded. Strict by design: the
+  publish can never fail on uniqueness.
+- **What the later upsert relies on.** A later additive `item-api` host call
+  (`upsert-item-by(type, field, value, item)`, for importers and feed
+  aggregators) does, in one transaction: claim
+  `(tenant_id, type, field, value_key)` with a placeholder or find the owner
+  with `SELECT item_id FROM item_unique WHERE ... FOR UPDATE`, then create or
+  update that item through `ItemService`. The primary key above is the whole
+  of what it needs; no schema change follows. It can be built as soon as the
+  unique part lands, before any of the moves.
+
+## Maintained counts: the aggregate store
+
+**Survey.** WordPress keeps `comment_count` on `wp_posts` and `count` on
+`wp_term_taxonomy`, one column per kind, updated by PHP and recountable.
+Drupal keeps comment statistics in `comment_entity_statistics`, one row per
+host entity and comment field. Ghost and Payload count on read. Best: a
+maintained count updated in the same transaction as the write, with a
+recount for repair; one generic store rather than a column per kind, because
+every kind here needs a count and none should add a column to `item`.
+
+**Decision.** One table, created by this plan's aggregate part unless a
+separate kernel aggregates part lands first, in which case that part creates
+it in this exact shape and this plan's part only adds its rows:
+
+```sql
+CREATE TABLE item_aggregate (
+    name   TEXT   NOT NULL,   -- e.g. 'comments', 'submissions', 'tagged'
+    key    TEXT   NOT NULL,   -- what is counted: an item or tag id, a form type name
+    scope  TEXT   NOT NULL,   -- the access scope the count is for
+    value  BIGINT NOT NULL,
+    PRIMARY KEY (name, key, scope)
+);
+```
+
+- Maintained by delta inside the item write transaction
+  (`INSERT ... ON CONFLICT (name, key, scope) DO UPDATE SET value =
+  item_aggregate.value + EXCLUDED.value`), from one function,
+  `aggregate::apply(tx, deltas)`, that `ItemService` calls with the deltas
+  each kind computes from the old and new row. Never a trigger, so a write
+  that skips the service is visible as a bug rather than a silent drift.
+- One row set per access scope: a count is kept for each scope a reader may
+  be in, never filtered at read time. For comments: `public` (published
+  comments, what a visitor sees) and `all` (every status, what a moderator
+  sees). For tags: `public` (published Live content items holding the tag).
+  For submissions: `all`.
+- `trovato aggregates rebuild [name]` recounts by keyset over the source and
+  replaces the rows, for repair and after a migration.
+- Contention: every new comment on one post updates one row. A row update
+  under its lock takes well under a millisecond, which caps one post at
+  hundreds of comments per second, far above any real thread; the row lock is
+  also what serializes thread key allocation (below), so it costs nothing
+  extra.
+- `item.comment_count` and its trigger are dropped by the comment move; it
+  counted spam and pending and nothing read it. `group_stats` and
+  `item_counter` (view statistics) are left alone: they are not counts of
+  items by access scope.
+
+## Comments as items
+
+**Survey.** Drupal comments are fieldable content entities of a comment
+type, attached to a host through a comment field, threaded by a `thread`
+string (a materialized path of base 36 segments) so one indexed range read
+returns a thread in order, with counts in `comment_entity_statistics`.
+WordPress stores `comment_parent` only and builds the tree in PHP after
+loading every comment of a post (with `wp_commentmeta` for extra values),
+which is why large threads are paginated by top level comment and are
+slow. Ghost has members only native comments with replies one level deep.
+Wagtail, Strapi, Directus and Payload have no comments in core. Best:
+the materialized path thread key, because it is the only one here that
+reads a page of a million comment thread from an index in order.
+
+### Shape
+
+- A comment is an item of a type of kind `comment`. The default type is
+  `comment` (title "Subject", `body`); a site may add comment types with
+  their own fields, and each content type names the comment type its items
+  use in `settings.comment_type` (default `comment`), beside the existing
+  `comment_*` settings.
+- Two new columns on `item`, both NULL for every other kind:
+  - `host_id UUID REFERENCES item(id) ON DELETE CASCADE`: the item the
+    comment is on. A real column because every hot comment query starts
+    from it, and deleting the host must delete its thread.
+  - `thread TEXT COLLATE "C"`: the thread key, one segment per level joined
+    by `.`; a segment is a length digit and a base 36 number (the scheme the
+    Drupal thread column uses), so `1a` < `1a.10` < `1a.11` < `1b`. A
+    parent's key is a prefix of its descendants', so a subtree is one range.
+- The parent comment is a reference field `parent` (a `RecordReference` to
+  the comment type, cardinality 1, not editable after create); the thread
+  key carries the structure, the field carries it for the API and for
+  revisions. `depth` is the number of segments less one, computed, not
+  stored.
+- Allocation: a new top level comment takes the next segment after the
+  host's greatest root key, a reply the next after its parent's greatest
+  child key. Both are read under the lock of the host's `comments`
+  aggregate row, which the insert updates anyway, so two concurrent replies
+  cannot get one key.
+- Status keeps its four values in `item.status` for kind `comment`: 0
+  unpublished, 1 published, 2 pending, 3 spam. A check constraint allows 2
+  and 3 for kind 1 only. Every reader that treats `status = 1` as visible
+  stays right; the comment items part greps every `status` reader of `item`
+  for one that treats anything but 0 as published, and a test feeds a spam
+  comment to each listing.
+- The trust ladder, the default status and `skip comment approval` decide
+  the status of a new comment item in the comment kind's create hook inside
+  `ItemService`, exactly as `CommentStatus::for_new_comment` does today.
+- `tombstone` becomes a Boolean system field of the comment type, not shown
+  on forms; erasure writes it through `ItemService` and deletes the
+  comment's earlier revisions (below).
+
+### Reading a thread
+
+- Oldest first: `WHERE host_id = $1 AND kind = 1 AND thread > $cursor ORDER BY
+  thread LIMIT $n`, the cursor the last key shown. Newest first: page the
+  roots by `thread DESC`, then read each root's subtree by range in key
+  order. Flat: by `(created, id)` on the same partial index family.
+- A published reply under an unpublished parent stays hidden, as today: the
+  page reads the host's non-published keys inside the page's key range from
+  a partial index (`status <> 1`, normally a handful of rows) and drops every
+  row under one of them.
+- The item page shows a page of the thread by cursor (`?after=<key>`);
+  `/comment/{id}` keeps redirecting to the page holding the comment, now by
+  cursor. `?page=N` links still work: they are read as "the Nth page from the
+  start" by walking keys, and answer 301 to the cursor URL.
+
+### Writing
+
+- Every comment write goes through `ItemService` with kind `comment`: the
+  host must exist, be viewable by the writer and have comments open; the
+  parent, when given, must be a comment of the same host. The generic checks
+  replace the hardcoded ones. The form, the JSON API, import, the admin
+  moderation actions and `trovato_spam` all reach the same function.
+- `CommentService` remains as a thin facade over `ItemService` for the
+  routes, so the route code changes little; its model SQL on `comment` goes.
+- Comment forms are built by `FormBuilder` from the comment type, so a
+  comment's extra fields render, save and validate like any item's, and the
+  form id stays `comment_form` (and `comment_edit`, `comment_delete`) so
+  `tap_form_alter` and `tap_form_validate` handlers keep matching.
+- The JSON API comment `POST`, `PUT` and `DELETE` run `tap_form_validate`
+  with the same form ids, as the JSON item API does with `json_item_{type}`,
+  closing today's gap.
+- `trovato_spam` stops writing `comment` through `db`: its verdict is an
+  `item-api` `save-item` of the status as the background principal
+  (`item_background`), so the verdict fires `tap_comment_update`, purges the
+  host's cache and moves the counts. It also classifies the subject and the
+  fields the comment type marks for it, not the body alone.
+
+### Search
+
+The fold of every published comment into the host's search vector stops: it
+rebuilds the host's vector over the whole thread on every comment write
+(quadratic over a 1,000,000 comment thread) and a `tsvector` cannot exceed
+1 MB. Instead each published comment item keeps its own `search_vector` (the
+item trigger already writes one per row), and a search whose type has
+`search.comments` on matches a content item either directly or through a
+matching published comment of it:
+
+```sql
+-- shape only; the part writes it with SeaQuery
+SELECT ... FROM item i WHERE i.kind = 0 AND i.search_vector @@ $q
+UNION
+SELECT ... FROM item c JOIN item i ON i.id = c.host_id
+ WHERE c.kind = 1 AND c.status = 1 AND c.search_vector @@ $q
+   AND i.kind = 0
+```
+
+Each branch uses its own partial GIN index; the host rows then go through
+the same `SearchVisibility` predicate as every search, so a comment never
+surfaces a host the viewer may not see, and a comment is never a result of
+its own.
+
+## Tags as items
+
+**Survey.** Drupal terms are fieldable content entities whose bundle is the
+vocabulary, with parents in a multi value `parent` base field
+(`taxonomy_term__parent`), so a term can have several parents. WordPress keeps
+`wp_terms`, `wp_term_taxonomy` (with `parent` and a maintained `count`) and
+`wp_termmeta` for extra values, a tree only. Payload's nested docs plugin adds
+a `parent` field and stored `breadcrumbs` to any collection. Strapi and
+Directus model tags as an ordinary collection with a relation. Ghost has flat
+tags with a few fixed fields. Best: tags as ordinary content with fields and
+a parent reference field (Drupal, Payload), with an edge table for a graph of
+several parents, because the recursive descendant filter needs an indexed
+parent lookup that a JSON array cannot give.
+
+### Shape
+
+- A tag is an item of a type of kind `tag`. The default type is `tag`
+  (title the label, `TextLong` `description`, `Integer` `weight`, `Text`
+  `slug`); a site may add tag types with fields, and each category names its
+  tag type (`category.tag_type`, default `tag`). The category stays config,
+  with its `hierarchy` and owner.
+- One new column, `item.category_id VARCHAR(32) REFERENCES category(id)`,
+  NULL for every other kind: every tag query starts from the category, and
+  the slug is unique per category.
+- Parents: a `parent` reference field to tags of the same category
+  (cardinality 1 when `hierarchy` is 1, unlimited when 2, absent when 0), and
+  the existing `category_tag_hierarchy` table, re-pointed at item ids and
+  renamed `item_tag_parent(tag_id, parent_id)` with its indexes, written by
+  `ItemService` in the same transaction from the field, as the field index is
+  written from `filter_values`. It is an index of the field, not a second
+  source of truth: a rebuild recomputes it from the fields.
+- The slug stays unique per category: `UNIQUE (tenant_id, category_id, ((fields->>'slug')))`
+  as a partial index `WHERE kind = 2 AND fields ? 'slug'`, so a slug lookup is
+  one index read with no new column.
+- Item ids are the tag ids, so every `CategoryReference` value, every gather
+  filter value and every stored `has_tag` stays valid with no rewrite.
+- Counts: the aggregate part keeps `tagged` per tag in scope `public`
+  (published Live content items holding it), from the `CategoryReference`
+  deltas of each content item write.
+- The `category_term` record type becomes a gather over items of kind `tag`
+  with a category filter; stored gathers naming it keep working through a
+  rewrite in the gather service, kept for 1.x.
+
+## Profiles as items
+
+**Survey.** Drupal core puts fields on the user entity itself, and the
+Profile module adds profile types as separate fieldable entities owned by a
+user, with private fields. WordPress keeps `wp_usermeta` key values. Payload
+makes the users collection an ordinary collection with fields and field
+level read access. Strapi lets the users and permissions user model be
+extended with attributes. Directus lets `directus_users` gain fields. Ghost
+members have a fixed set of fields. Best: the profile as its own content
+record owned by the account (Drupal's Profile, Payload's field access),
+because it keeps credentials out of content (principle 1) and gives revisions,
+field access and search for free, which fields on the account row do not.
+
+### Shape
+
+- A profile is an item of a type of kind `profile`. The default type is
+  `profile`; a site may add fields to it, and may add more profile types.
+- It belongs to its user through `item.author_id`, with
+  `UNIQUE (author_id, type) WHERE kind = 4`: exactly one profile of each
+  profile type per user. No new column. `{op} own` permissions then mean what
+  they should: a user edits their own profile.
+- Created with the account, in the same transaction as the `users` row, by
+  `UserService::create_in` (registration, admin creation, bulk creation,
+  import, external login). The profile migration creates one for every
+  existing account, batched.
+- `display_name`, `timezone` and `language` stay on `users`: they are read on
+  every request to render the account, and a profile field must not be on that
+  path. The profile type may show them on its form as account elements, not
+  fields.
+- Deleted with the account in the same transaction; erasure deletes it and
+  its revisions.
+- `/user/{id}` and `/users/{name}` render the account with its profile item
+  through the profile type's lens; `/user/profile` is the profile item's edit
+  form built by `FormBuilder`, with the account elements beside it.
+
+### Field access per field
+
+Each profile field has `settings.visibility`: `public` (anyone who may view
+the profile), `members` (signed in users), `private` (the owner and holders
+of `administer users`). New profile fields default to `private`. The kernel
+applies it in the existing field access path (`tap_field_access` and the
+gather field projection), so a private field never reaches a template, a
+gather row, search, the JSON API, MCP or the data export of someone else. A
+profile's search vector holds only `public` fields.
+
+### Notification preferences
+
+The default profile type ships these fields, so a later notifications
+plugin stores preferences as profile fields and never in its own table:
+
+| Field | Type | Meaning |
+|---|---|---|
+| `notify_email` | Boolean, default true | opt in to notification mail |
+| `notify_site` | Boolean, default true | opt in to notifications shown on the site |
+| `notify_push` | Boolean, default false | opt in to push notifications, for a plugin that sends them |
+| `digest_frequency` | List: `immediately`, `daily`, `weekly`, `never` | how notifications are batched |
+| `quiet_hours_start`, `quiet_hours_end` | Text, pattern `HH:MM` | no immediate notifications between them, in the account's `timezone` |
+
+All are `private`. A plugin adds a channel by adding a Boolean field to the
+profile type in its install config (`notify_<channel>`), which the editable
+types rule below keeps editable. `user_mail_preference` stays: it is the
+one click unsubscribe ledger behind a token in each mail, runtime state the
+law requires to work without signing in, and the mail host call keeps
+honouring both it and `notify_email`.
+
+## Forms and submissions
+
+**Survey.** Drupal Webform defines a form as config, stores each submission
+as an entity with its values in a key value table, and offers handlers
+(mail), limits, open and close dates, conditional logic and CSV export;
+core's contact forms store nothing unless Contact Storage turns messages
+into entities. WordPress has no form builder in core. Wagtail's form builder
+makes a form a page with form fields, stores submissions as JSON with the
+page, mails them and exports CSV. Payload's form builder plugin has a
+`forms` collection and a `form-submissions` collection, mails on submit,
+and uses ordinary collection access. Ghost and Strapi have none in core.
+Best: a form is a definition built with the same field UI as content, and
+each submission is a record of the same model as content (Payload,
+Webform's entities), which this design makes literal: a form is an item type,
+a submission an item.
+
+### Shape
+
+- A form is an item type of kind `form`, built with the same field UI, with
+  form settings in `item_type.settings.form`:
+
+  | Setting | Meaning |
+  |---|---|
+  | `submit_permission` | the permission needed to submit, `submit <type> form`, granted per role; anonymous when granted to the anonymous role |
+  | `confirmation` | a message, or a path to redirect to |
+  | `notify` | addresses or roles to mail each submission to, through the mail queue (`EmailService::queue` in the save transaction), and an optional copy to the submitter |
+  | `limit_total`, `limit_per_user`, `limit_per_ip` with a window | submission limits: the total from the aggregate store, per user by an index read of at most the limit's rows (`(author_id, type) WHERE kind = 3`), per IP by a short lived Redis counter |
+  | `opens`, `closes` | open and close dates; outside them the form shows a closed message |
+  | `retention_days` | written to each submission's existing `item.retention_days` column; the submissions part adds the sweep that deletes expired submissions (nothing reads the column today), by keyset over `(type, created)` in batches |
+  | `listed` | whether the form appears at `/forms` |
+
+- A submission is an item of the form type, `status` 0 always, `author_id`
+  the submitter (the nil id when anonymous), on Live, in the blog it was
+  submitted on. It belongs to its form through `item.type`; no new column.
+- The form is served at `/form/{type}` (and any alias), built by
+  `FormBuilder` and `FormService` with form id `form_{type}`, so
+  `tap_form_alter`, `tap_form_validate` (captcha and spam) and
+  `tap_form_submit` run as for every form; the save is `ItemService` with the
+  generic checks.
+- Comment forms use the same pipeline (above); the form builder does not
+  add a second one.
+- Captcha: `trovato_captcha` gains a `tap_form_alter` that renders its widget
+  into the forms it protects, so its `tap_form_validate` sees the token. Its
+  fix lands with the contact part, the first form that needs it.
+- Per blog forms need per blog item types (BG4l). Until then a form type is
+  network wide like every type, its submissions are per blog, and a blog
+  administrator cannot create a form; see [Constraints on later work](#constraints-on-later-work).
+
+### Submissions admin and export
+
+- `/admin/structure/forms/{type}/submissions` lists submissions newest first
+  by keyset, viewed one at a time, deleted singly or in bulk, gated by
+  `view <type> submissions` and `delete <type> submissions`.
+- Export uses the kernel's generic gather CSV output: a gather of format
+  `csv` over the form's submissions, run on the batch executor by keyset
+  cursor into a private file the requester downloads once. There is no
+  submissions specific CSV writer. **Dependency**: neither the CSV output nor
+  a batch executor exists on `main` (`gather/types.rs` `DisplayFormat` has no
+  CSV; `crates/kernel/src/batch/` is a progress tracker with no executor), so
+  the plan builds both as generic parts, and drops them if another run builds
+  them first.
+- `trovato_contact` becomes a builder form shipped as its default config
+  (`item_type.contact.yml` of kind `form`: name, email, subject, message,
+  notify the site contacts), its route `/contact` an alias of `/form/contact`,
+  and its submissions stored and retained 30 days by default (a site may set
+  0 days, which stores nothing past the mail). Its permissions keep their
+  names.
+
+## Record types stay
+
+**Decision.** Plugin owned record types survive, for pipeline data that is
+not content: the articles a news ingest plugin crawls and scores, a feed
+aggregator's fetch log, a job's intermediate results. They stay rows in the
+plugin's own tables, declared with `[[record_types]]`, listed in gathers by
+their declared fields only (the record gather already projects only declared
+fields, `docs/plugin-development.md`), with no item access, revisions, stages
+or search.
+
+**The line.** A row is an item when a person writes it or a visitor reads it
+as content: it needs fields an administrator can add, revisions, access per
+viewer, search or a page of its own. A row is a record when a plugin writes it
+for its own processing and it reaches people only through what the plugin
+makes of it. When a record becomes something people read (a crawled article
+promoted to a post), the plugin creates an item from it. A plugin must not use
+a record type to hold comments, tags, submissions or profiles of its own.
+
+**Survey.** Payload, Strapi and Directus have only collections, so pipeline
+data and content share one model and the admin; Drupal draws the same line
+between content entities and custom tables a module keeps for itself.
+Keeping records separate is the better choice here because a plugin's
+pipeline tables are sandboxed to that plugin (`db_tables`), which items by
+design are not.
+
+## Editable types
+
+**Survey.** Drupal installs a module's config once and thereafter the site
+owns it: a module update changes it only through an explicit update hook, and
+a configuration import replaces the active config with the sync directory's,
+admin edits included, which is why Config Ignore exists in contrib. Payload,
+Strapi and Directus keep the schema in code or in the database, and an admin
+edit to a code defined schema is either impossible (Payload) or written back
+to code (Strapi's content type builder in development only). Best: a type
+stays editable however it was created, with the rule for each source stated.
+
+**Decision.** Any type or field, whatever created it, is editable in the
+admin afterwards; nothing is locked. Each source treats later admin edits so:
+
+- **Admin**: the admin owns it.
+- **Plugin** (`tap_item_info`, every boot, as today): the plugin's
+  declaration is merged, not imposed. A field the plugin declares and the type
+  lacks is added; a field the type has keeps every setting an administrator
+  changed (label, required, constraints, visibility, filterable; today only
+  `filterable` is kept); a field the plugin stops declaring is left in place
+  and reported on the plugin's admin page. The registry keeps, per field, the
+  hash of the plugin's last declaration in `settings.declared_hash`; a setting
+  is the plugin's to change only while it still equals what the plugin
+  declared last.
+- **Config import**: the file is the truth for what it names. Importing an
+  item type replaces its label, description, title settings, form settings,
+  rules and fields with the file's, so admin edits made since the export are
+  replaced, as today. `trovato config import --dry-run` and the admin import
+  screen list, per type, each field or setting the import will replace or
+  remove, before anything is written. A field present in the database and not
+  in the file is removed only if it holds no values; otherwise the import
+  stops with that field named, so an import never deletes content.
+- **Importer** (`trovato import`, the migrator): creates types through config
+  import, then the admin owns them.
+
+## Access and privacy
+
+Every kind is decided by `access::decide_item_access`, which gains one step,
+**Kind**, right after Bypass: a non-content item is decided by its kind's
+rule alone, and the later steps (stage, groups, the published fast path,
+`tap_item_access`, roles) never see it. The Lean model
+(`verification/Trovato/Access.lean`) gains the same step, with a proof that
+a submission is never visible to a viewer without a grant on its form, and
+the differential test covers it.
+
+| Kind | View | Create | Update, delete |
+|---|---|---|---|
+| comment | today's rule exactly: the host is viewable; published, or the viewer is its signed in author, or holds `administer comments`; then `tap_comment_access` (Deny wins, then Grant), then `access content` | host viewable and comments open, `post comments` | today's: own with `edit own comments` / `delete own comments`, or `administer comments`, then `tap_comment_access` |
+| tag | today's category rule: `access content`; an owned category asks `tap_vocabulary_owner_access` | `administer categories` or the owner's answer | same |
+| form submission | holders of `view <type> submissions` (on that blog), and the submitter for their own when the form grants `view own <type> submissions`; nobody else, not `access content`, not `view any content`, not an editor | `submit <type> form`, within dates and limits | `delete <type> submissions`; submissions are not editable after submit except by `edit <type> submissions` |
+| profile | the profile item: `access user profiles` or own; each field: its `visibility` | the kernel only, with the account | own, or `administer users` |
+
+The role grants that open content (`view any content`, `edit any content`,
+`{op} any {type}`) never apply to a non-content kind, because the Kind step
+decides first.
+
+Submissions are private by default on every read path: kind 3 is outside the
+listable predicate (gathers, search, feeds, sitemaps, `/api/v1/items`, MCP),
+their status is 0 so even a listing that forgot the predicate fails closed
+on the `status = 1` it already applies, `/item/{id}` answers 404, their pages
+send `Cache-Control: private, no-store` and carry no edge cache tags, and
+`item_search_vector` returns an empty vector for them. A role may be granted
+view per form; a gather over a form's submissions is possible only with an
+explicit `kinds: ["form"]` and is checked row by row by the Kind step. The
+same holds for unpublished comments (a gather over comments checks each row)
+and private profile fields (field access).
+
+Cross blog: every new table and column is per blog (`item_unique` keys on
+`tenant_id`, `item_aggregate` keys on items or tags that are themselves per
+blog, the new item columns live on per blog rows), and the comment, tag and
+profile rules read the host, category or account within the request's blog
+through `tenant_scope`, as today. A comment's host and a reply's parent must
+be in the comment's blog; a tag's parent in its category's blog.
+
+Erasure: revisions are append only, so an erased comment, profile or
+submission would keep its text in older revisions. Erasure therefore deletes
+every revision of the item but the tombstone (for a comment with replies) or
+deletes the item with its revisions (every other case), through
+`item revision-delete`'s path, in the erasure transaction.
+
+## Performance at scale
+
+Targets: 100,000,000 items, one post with 1,000,000 comments, a category
+with 1,000,000 tags, a form with 10,000,000 submissions. Each part adds its
+statements to `performance_test` with a seeded scale fixture (`trovato
+generate`) and checks the plan below with `EXPLAIN` in a test that fails on a
+sequential scan of `item`.
+
+### Partitioning: no
+
+`item` is not partitioned by kind. A partitioned table needs the partition
+key in every unique constraint and primary key, so `item.id` would become
+`(id, kind)`, and every foreign key to `item` (revisions, aliases, menu links,
+file references, stage tables, group tables, and the new `host_id`) would
+have to carry `kind` too; that is a rewrite of the schema for a gain that
+partial indexes already give, since every hot query below names its kind.
+Revisit when one install passes 1,000,000,000 rows or `item` vacuum time
+becomes the limit; `item_revision`, which is append only, is the better
+first candidate (by time).
+
+### Indexes and plans
+
+All indexes are partial on `kind` and built concurrently in their own
+`-- no-transaction` migrations. Plans are described as each part must
+observe them on the scale fixture.
+
+| Hot query | Index | Plan |
+|---|---|---|
+| Thread page, oldest first, of a post with 1,000,000 comments | `(host_id, thread) WHERE kind = 1` | Index Scan on it, `host_id = $1 AND thread > $2`, Limit 50: reads 50 index entries and 50 heap rows whatever the thread size |
+| Thread roots, newest first | `(host_id, thread DESC) WHERE kind = 1 AND strpos(thread, '.') = 0` | Index Scan, Limit; then one range Index Scan per root subtree on the first index |
+| Hidden subtrees in a page | `(host_id, thread) WHERE kind = 1 AND status <> 1` | Index Scan over the page's key range: a handful of rows |
+| Comment count on an item page | `item_aggregate` primary key | Index Scan, one row; no `count(*)` |
+| Moderation queue (by status, newest first) | `(tenant_id, status, created DESC, id) WHERE kind = 1` | Index Scan with keyset `(created, id) < ($c, $i)`, Limit |
+| Trust ladder: has the author 3 published comments | `(author_id, created) WHERE kind = 1 AND status = 1` | Index Only Scan, Limit 3 |
+| Tag by slug | unique `(tenant_id, category_id, (fields->>'slug')) WHERE kind = 2` | Index Scan, one row |
+| Tags of a category in order, 1,000,000 tags | `(category_id, ((fields->>'weight')::int), title, id) WHERE kind = 2` | Index Scan with keyset, Limit; the cast is safe because `weight` is an `Integer` field the check judged |
+| Tag autocomplete | `(category_id, lower(title) text_pattern_ops) WHERE kind = 2` | Index Scan on the prefix range, Limit 10 |
+| Children and descendants of a tag | `item_tag_parent (parent_id)` | Recursive CTE, one Index Scan per level; the work is proportional to the subtree, as today |
+| Items holding a tag (tag page) | the existing GIN on the field's `filter_values` list, plus `(type, created)` | Bitmap Index Scan on the GIN; the tag's `tagged` count comes from `item_aggregate`, so the pager never counts |
+| Submissions of a form, newest first, 10,000,000 rows | `(tenant_id, type, created DESC, id) WHERE kind = 3` | Index Scan with keyset, Limit 50 |
+| Submission count, total limit | `item_aggregate` | one row |
+| Per user limit | `(author_id, type) WHERE kind = 3` | Index Only Scan, Limit the limit |
+| Profile of a user | unique `(author_id, type) WHERE kind = 4` | Index Scan, one row |
+| Unique claim | `item_unique` primary key | Index Scan, one row per value |
+| Every content listing | its existing indexes, rebuilt with `WHERE kind = 0` where they serve listings (`idx_item_author_published_created`, the front page and feed's `(promote, sticky, created)` and `(type, created)` family, the field index `created` indexes) | as today; the predicate is implied by the index, so no filter step |
+| Comment search | GIN `(search_vector) WHERE kind = 1 AND status = 1` beside the existing one, made `WHERE kind = 0` | two Bitmap Index Scans, then the join on `host_id` |
+
+No statement uses `OFFSET`. Every pager that showed a total over a non-content
+kind shows the maintained count.
+
+## Plugin API compatibility
+
+The contract is frozen except by addition until 1.0
+([Versioning.md](Versioning.md)), so every existing tap keeps firing with the
+same payload, through shims driven by item events, for all of 1.x; they may go
+only in a 2.0.
+
+- `tap_comment_insert`, `tap_comment_update`, `tap_comment_delete` fire from
+  `ItemService` writes of kind `comment`, at the same moments (after commit,
+  and before the delete), with the old JSON built from the item:
+  `id`, `item_id` (the `host_id`), `parent_id` (the `parent` field), `author_id`,
+  `subject` (the title), `body` and `body_format` (from the `body` field),
+  `status`, `created`, `changed`, `tombstone`, `depth`. New fields of a site's
+  comment type are added under `fields`, an addition.
+- `tap_comment_access` keeps its payload and its place in the comment rule.
+- `tap_categories_term_insert`, `_update` and `_delete` were never dispatched;
+  the tag items part starts dispatching them from tag item writes with the
+  payload `rules.md` planned (`term_id`, `vocabulary`, `name`, `parent_id`, and
+  `fields`). That is new behaviour on declared taps, not a change.
+- `tap_vocabulary_owner_access` keeps its payload.
+- `tap_item_insert`, `_update`, `_delete`, `_presave`, `_view`, `_access` fire for
+  kind `content` only, exactly as today, so a plugin that mails on every new
+  item does not start mailing on every comment. A plugin that wants items of
+  another kind declares it in a new optional manifest key,
+  `item_tap_kinds = ["comment", "tag", ...]` (an addition); the payload then
+  carries `kind` (an addition).
+- `tap_user_register`, `_update`, `_delete` are unchanged; a profile edit fires
+  `tap_user_update` as an edit on `/user/profile` does today, and
+  `tap_item_update` only for plugins that list `profile`.
+- A plugin that declared `db_tables = ["comment"]` (in tree, only
+  `trovato_spam`, which moves to `item-api`) reads a view `comment` with the
+  old columns over the comment items for 1.x; writes through it are refused
+  with `ERR_SQL_FAILED`. Kernel table shapes are not part of the frozen
+  contract, the manifest's meaning is, and a refused write is what an
+  undeclared table already gives. No plugin declares `category_tag`, so it
+  gets no view.
+
+## Upgrades
+
+Before launch, faster development beats zero downtime: each move is an
+`_incompatible_` migration with planned downtime, documented in
+`UPGRADING.md`, and the expand then contract rule is waived for these
+migrations by their name, as
+[upgrades-and-probes.md](upgrades-and-probes.md#3-the-compatibility-rule-expand-then-contract)
+allows.
+
+- One forward migration per kind: comments, tags, profiles (submissions are
+  new, nothing to move). Each is a `-- no-transaction` migration calling a
+  procedure that moves 10,000 rows per committed batch by keyset over the
+  source id, so a large site never holds one giant transaction and a crash
+  resumes where it stopped (a row is moved when its item exists; the source
+  table is dropped at the end of the same migration, after a count check that
+  stops the migration if any row is missing).
+- Ids are stable: a comment's item id is its comment id, a tag's item id is its
+  tag id. No mapping table is needed, every stored reference stays valid, and
+  the moves are idempotent.
+- Each moved row gets one `item_revision` with its author, `created` and
+  `changed`, and its `tenant_id`. Comments keep status, tombstone, parent and
+  a thread key computed from the old tree in creation order. Tags keep label,
+  description, slug, weight and parents. The counts are rebuilt
+  (`trovato aggregates rebuild`) at the end.
+- URLs: `/comment/{id}`, `/comment/{id}/edit` and `/delete`, the comment API,
+  the category and tag API, tag gather routes and `/user/{id}` keep answering
+  with the same paths and JSON. `/api/v1/tag/{id}` keeps its JSON; a tag's
+  `/item/{id}` answers 301 to its route. `?page=N` thread links answer 301 to
+  the cursor URL. Nothing that answered 200 answers 404.
+- The comment and tag tables' plugin users (`trovato_spam`,
+  `trovato_comments`' and `trovato_categories`' seeded gathers on `comment`
+  and `category_term`) are rewritten in the same part as the move.
+
+## What we chose not to build
+
+- No rules engine. The constraints and the three rule kinds are fixed
+  declarative checks; behaviour on events is `rules.md`'s business.
+- No conditional form logic beyond `visible_when` and `required_when`: no
+  computed values, no branching, no calculated fields.
+- No multi page forms, no save and resume drafts of submissions.
+- No payments in forms.
+- No per field revision history or diff UI beyond what items have.
+- No stageable comments, tags, submissions or profiles in this plan.
+- No partitioning of `item`.
+- No closure table for the tag graph; the recursive CTE with an indexed
+  parent lookup stays until a measured page needs more.
+- No migration of WordPress or other sources' comments, terms or forms: the
+  model is ready for importers, which are their own work.
+
+## Constraints on later work
+
+- **BG15 (files and media, menu links and tiles as items)** takes from this
+  design: the kind column and listable predicate (a media item is a new kind,
+  or content), the Kind access step, the aggregate store for its counts, the
+  generic constraints for its fields, the `host_id` column if an item belongs
+  to another (a menu link to its menu), and the rule that a definition (a
+  menu, an image style) stays config. It must not add a kind specific table.
+  `menu_link`, `tile` and `url_alias` carry a stage like items do; BG15 should
+  keep the stage rows in `category_tag` that this design keeps.
+- **BG4l (per blog item types)** is needed before a blog administrator can
+  create a form, comment type, tag type or profile type of the blog's own.
+- **The upsert host call** builds on `item_unique` with no schema change.
+- **Importers** map comments, terms, users' extra fields and form submissions
+  onto items; the migrator's "unmapped" reports for fields on comments, terms
+  and users become mappings once the moves land.
+- **A notifications plugin** stores preferences in profile fields.
+
+## Part plan
+
+Each part is one pull request of under two hours of agent work, based on
+`main`, with its tests written first and failing on `main` before the code.
+Each part updates the documents its change makes wrong (the content model,
+the tutorial, the plugin guide, `UPGRADING.md` for a migration) and the
+`performance_test` counts when it changes a page's statements. Suggested run
+ids follow BG11a.
+
+Order: validation first (parts 1 to 4), so every move lands on the generic
+checks and nothing is built on the hardcoded ones; unique fields as part 4, so
+the upsert host call can follow right after it without waiting for any move;
+kinds and their access step (5, 6) before any kind exists; the aggregate
+store (7) before its first consumers; then comments (8 to 11), tags (12, 13),
+profiles (14), and forms last (15 to 19), because the form builder needs all
+of the above and nothing needs it.
+
+1. **Field constraints, enforced once (BG11b).**
+   Scope: `settings.constraints` (`min_length`, `max_length`, `min`, `max`,
+   `pattern`, `allowed_values`) and `required`, judged by
+   `content::constraints::check` inside a new `content::item_checks::check_item`
+   that `ItemService`, `trovato import` and config import of items all call;
+   the submission builder and JSON shape check stop judging `required`; the
+   update path takes `SELECT ... FOR UPDATE` and re-runs `check_item` on the
+   locked row; `FieldError { field, code, message }` and its mapping in the
+   form, the JSON API (422), MCP (a tool error, not internal) and plugin
+   `save-item`; HTML attributes printed from the constraints; SDK builder
+   functions for the constraints (an addition).
+   Files: `crates/kernel/src/content/{constraints,item_checks,item_service,submission,field_value,field_values}.rs`,
+   `crates/kernel/src/import/item.rs`, `crates/kernel/src/config_storage/yaml.rs`,
+   `crates/kernel/src/tools/builtin.rs`, `crates/kernel/src/routes/item.rs`,
+   `crates/plugin-sdk/src/types.rs`, `docs/design/Design-Content-Model.md`.
+   Tests first: `crates/kernel/tests/field_constraints_test.rs`: a type with
+   `max_length` 5, `min` 1 and a `pattern`; the same bad value through the
+   form, the JSON API, MCP, plugin `save-item` (via `test_item_writer`) and
+   import each refused with the same code and message (on `main` the JSON API
+   and MCP accept it); a required field missing in a JSON create is refused
+   (accepted on `main`); an update that leaves an invalid legacy value alone
+   saves; a unit test of each code's message.
+   Depends on: nothing.
+
+2. **Rules across fields (BG11c).**
+   Scope: `item_type.settings.rules` with `at_least_one`, `compare` and
+   `required_when`, judged by `check_item` with the same error path; the
+   field anchored rules a plugin declares (`FieldDefinition::rule`) lifted by
+   the type registry; a type save refuses a rule naming an unknown field, a
+   `compare` across incomparable kinds and a `required_when` on a field with a
+   `visible_when` that can hide it; the concurrency guarantee for rules.
+   Files: `crates/kernel/src/content/{constraints,type_registry}.rs`,
+   `crates/plugin-sdk/src/types.rs`.
+   Tests first: `crates/kernel/tests/field_rules_test.rs`: a type "event" with
+   `cfp_closes < event_ends` refuses the reverse on create and on an update
+   that changes either date, and saves an update touching neither; "at least
+   one of title, body" refuses both empty; `required_when` topic = other;
+   two concurrent updates, one clearing `title` and one clearing `body`, leave
+   exactly one refused (run 50 times). All fail on `main`, which has no rules.
+   Depends on: 1.
+
+3. **Constraints in the field UI and config; editable types (BG11d).**
+   Scope: the field edit form gains the constraints (per field type), the
+   type form gains a rules editor (rows of rule kind and fields, no
+   JavaScript required); config export and import round trip both; plugin
+   declared fields keep admin edits of every setting through
+   `settings.declared_hash`; `config import --dry-run` and the admin import
+   screen list what an import replaces; an import that would remove a field
+   holding values stops.
+   Files: `crates/kernel/src/routes/admin_content_type.rs`,
+   `crates/kernel/src/content/type_registry.rs`,
+   `crates/kernel/src/config_storage/{yaml,direct}.rs`, `crates/kernel/src/main.rs`,
+   `templates/admin/` field and type forms, `docs/` admin and CLI references.
+   Tests first: `crates/kernel/tests/field_constraints_admin_test.rs`: set
+   `max_length` and a rule in the admin, export, import into a clean type,
+   compare; a plugin declared field whose `required` an admin changed keeps
+   it after a reboot of the registry (lost on `main`); a dry run lists a
+   changed label; an import dropping a field with values stops.
+   Depends on: 2.
+
+4. **Unique fields (BG11e).**
+   Scope: `item_unique` as specified; claims written and released in the item
+   write transaction; `unique` in the field UI and config; turning it on queues
+   the batched backfill with a duplicate report; stage claims and release on
+   discard; the `unique` error code.
+   Files: a kernel migration, `crates/kernel/src/content/{unique,item_service,item_checks}.rs`,
+   `crates/kernel/src/stage/execute.rs` (discard), `crates/kernel/src/routes/admin_content_type.rs`.
+   Tests first: `crates/kernel/tests/unique_fields_test.rs`: two concurrent
+   creates of one `email` value on one blog give one item and one `unique`
+   error; the same value on two blogs and on two types both save; an update to
+   a taken value is refused; deleting the owner frees the value; enabling
+   `unique` on a field with duplicates lists them and leaves it off. All fail
+   on `main` (no `unique`).
+   Depends on: 1. The `item-api` upsert host call can follow right after.
+
+5. **Item kinds and listing exclusion (BG11f).**
+   Scope: `item_type.kind` and `item.kind`; the listable predicate on every
+   path named in [Item kinds](#item-kinds); the gather `kinds` key;
+   `item_search_vector` per kind; listing indexes rebuilt `WHERE kind = 0`
+   concurrently; `/item/{id}` for a non-content kind; non-content kinds refused
+   in a stage.
+   Files: kernel migrations (one `-- no-transaction` for the indexes),
+   `crates/kernel/src/content/kind.rs`, `crates/kernel/src/gather/{types,query_builder}.rs`,
+   `crates/kernel/src/search/mod.rs`, `crates/kernel/src/cron/pagefind.rs`,
+   `crates/kernel/src/routes/{sitemap,item,front,admin_content,admin_dashboard}.rs`,
+   `crates/kernel/src/tools/builtin.rs`, `crates/kernel/src/models/item.rs`.
+   Tests first: `crates/kernel/tests/item_kinds_listing_test.rs`: a type of
+   each kind with one published Live item; every listing (gather, feed,
+   search, Pagefind documents, sitemap, `/api/v1/items`, `/items/{type}`,
+   autocomplete, MCP list and recent and search, front page, admin content,
+   dashboard) returns the content item only (on `main` there is no kind, so
+   the test cannot even create the types); `EXPLAIN` of the front page and
+   feed statements uses the rebuilt partial indexes.
+   Depends on: nothing; may run beside 1 to 4.
+
+6. **The Kind access step (BG11g).**
+   Scope: `decide_item_access` gains Kind after Bypass, with a deny rule for
+   every non-content kind until its part supplies the rule (no such items
+   exist before then); the Lean model and its theorems gain the step and the
+   "a submission is never visible without a grant" property; the differential
+   test and `access_agreement_test` cover kinds; `view any content` and the
+   other role grants proven not to reach a non-content kind.
+   Files: `crates/kernel/src/access/{decide,sql}.rs`, `verification/Trovato/Access.lean`,
+   `verification/Trovato/AccessTheorems.lean`, `crates/kernel/tests/access_*`.
+   Tests first: cases in `crates/kernel/tests/fixtures/access_cases.json` for a
+   kind 3 item and a holder of `view any content` (allowed on `main`, since
+   there is no kind step), and the Lean differential test.
+   Depends on: 5.
+
+7. **The aggregate store (BG11h).**
+   Scope: `item_aggregate` as specified, `aggregate::apply` called by
+   `ItemService` with per kind deltas, `trovato aggregates rebuild`; its first
+   consumer is `tagged` (published Live content items per tag) from
+   `CategoryReference` deltas, shown as the tag page's total instead of a
+   count (BL-166). If a separate kernel aggregates part has created the table
+   first, this part only adds `tagged` and the rebuild.
+   Files: a kernel migration, `crates/kernel/src/aggregate/mod.rs`,
+   `crates/kernel/src/content/item_service.rs`, `crates/kernel/src/main.rs`,
+   `crates/kernel/src/gather/gather_service.rs` (tag page total),
+   `AGENTS.md` facts (a new CLI subcommand).
+   Tests first: `crates/kernel/tests/item_aggregate_test.rs`: tagging,
+   untagging, unpublishing and deleting a post move `tagged` by one each;
+   20 concurrent taggings end at 20; `rebuild` restores a hand corrupted row;
+   the tag page runs no `count(*)` (on `main` it does).
+   Depends on: 5 (the count is of kind 0).
+
+8. **Comment items: the kind in `ItemService` (BG11i).**
+   Scope: `host_id` and `thread` columns and their partial indexes; the
+   `comment` type seeded (title "Subject", `body`, `parent`, `tombstone`, the
+   at least one rule, `max_length` 255); `ItemService` create, update and
+   delete for kind 1 (host, parent, open check, thread allocation under the
+   aggregate row lock, status with the trust ladder, counts `public` and
+   `all`); the comment Kind rule (today's rule exactly, `tap_comment_access`);
+   tap shims with the old payload; keyset thread reads (oldest, newest, flat,
+   hidden subtrees) as new functions. The routes still use the `comment`
+   table; nothing is migrated yet.
+   Files: a kernel migration, `crates/kernel/src/content/comment_kind.rs`,
+   `crates/kernel/src/content/item_service.rs`, `crates/kernel/src/access/decide.rs`.
+   Tests first: `crates/kernel/tests/comment_items_test.rs`: create a thread
+   of comment items through `ItemService`; keys sort into thread order; a
+   reply to another host's comment is refused; 20 concurrent replies to one
+   parent get 20 distinct keys; a hidden parent hides its subtree; counts
+   follow status changes; a recording plugin receives `tap_comment_insert`
+   with exactly today's JSON keys; the access cases of today's comment rule
+   pass on comment items. Fails on `main`: no kind 1.
+   Depends on: 1, 2, 5, 6, 7.
+
+9. **Comments move (BG11j).**
+   Scope: the `_incompatible_` batched migration from `comment` to items
+   (ids kept, thread keys from the old tree, one revision each, counts
+   rebuilt, `item.comment_count` and its trigger dropped, the `comment` table
+   replaced by a read only view); `CommentService` becomes a facade over
+   `ItemService` and the new reads; item page, `/comment/{id}`, API, admin
+   moderation and import on items; `?page=N` to cursor 301s; JSON comment
+   writes run `tap_form_validate`; `require_subject_or_body`,
+   `NoSubjectOrBody`, `SUBJECT_MAX_CHARS`, `subject_too_long`,
+   `validate_subject` and their callers deleted; `trovato_spam` moves to
+   `item-api` and classifies subject and body; erasure on comment items;
+   `UPGRADING.md` downtime note.
+   Files: a kernel migration, `crates/kernel/src/models/comment.rs` (most of it
+   deleted), `crates/kernel/src/services/{comment,user_erasure}.rs`,
+   `crates/kernel/src/routes/{comment,admin,item}.rs`, `crates/kernel/src/import/comment.rs`,
+   `plugins/trovato_spam/`, `plugins/trovato_comments/migrations/` (the seeded
+   gather), `docs/tutorial/part-06-community.md`.
+   Tests first: rewrite `crates/kernel/tests/comment_subject_or_body_test.rs`
+   to assert the generic `at_least_one` code and message through the form,
+   the JSON API, import and plugin `save-item`; a migration test seeding 3
+   level threads in the old table on a fresh database and asserting ids,
+   order, status, counts and URLs after; a site setting `min_length` 10 on
+   `body` refuses a short comment through every path (impossible on `main`);
+   `trovato_spam`'s verdict fires `tap_comment_update`.
+   Depends on: 8. Split if the agent's first hour shows it will run over:
+   the move of reads and writes is one part, erasure and spam a second.
+
+10. **Comment fields and forms (BG11k).**
+    Scope: comment forms built by `FormBuilder` from the comment type (form
+    ids kept); the field UI for comment types; `settings.comment_type` on
+    content types; extra comment fields in the thread templates, the API JSON
+    (under `fields`) and the shim payload.
+    Files: `crates/kernel/src/routes/{comment,admin_content_type}.rs`,
+    `templates/elements/comment-single.html`, `templates/admin/`.
+    Tests first: `crates/kernel/tests/comment_fields_test.rs`: add a required
+    `rating` Integer field with `min` 1 `max` 5 to the comment type in the
+    admin; the comment form renders it, refuses 6, saves 4, the thread shows
+    it and the API returns it. Fails on `main`.
+    Depends on: 3, 9.
+
+11. **Comment search entries (BG11l).**
+    Scope: the host fold removed from `item_search_vector`; the comment
+    branch of the search union with its partial GIN; the incremental index
+    queue entries for a comment write limited to the comment.
+    Files: a kernel migration, `crates/kernel/src/search/mod.rs`,
+    `crates/kernel/src/cron/search_index.rs`.
+    Tests first: `crates/kernel/tests/comment_search_test.rs`: a word only in
+    a published comment finds the host; only in a spam comment, nothing; a
+    host the viewer cannot see is not found through its comment; writing a
+    comment on a host with 10,000 comments enqueues one row, not the host
+    rebuild (on `main` it rebuilds the host).
+    Depends on: 9.
+
+12. **Tag items: the kind in `ItemService` (BG11m).**
+    Scope: `item.category_id`, the `tag` type seeded, `category.tag_type`,
+    the `parent` field and `item_tag_parent` written in the transaction,
+    the slug and ordering indexes, the tag Kind rule (today's category rule,
+    `tap_vocabulary_owner_access`), `tap_categories_term_*` dispatched.
+    Files: a kernel migration, `crates/kernel/src/content/tag_kind.rs`,
+    `crates/kernel/src/content/item_service.rs`, `crates/kernel/src/access/decide.rs`.
+    Tests first: `crates/kernel/tests/tag_items_test.rs`: tag items with
+    several parents in a hierarchy 2 category; a parent from another category
+    refused; a duplicate slug refused; descendants through `item_tag_parent`;
+    a recording plugin receives `tap_categories_term_insert` (never fired on
+    `main`); an owned category's access answer applies.
+    Depends on: 1, 5, 6, 7.
+
+13. **Tags move (BG11n).**
+    Scope: the batched `_incompatible_` migration of every non-stage
+    `category_tag` row to tag items (ids kept, one revision each, counts
+    rebuilt), `category_tag_hierarchy` re-pointed and renamed, stage rows
+    left; `CategoryService` reads and writes tag items; the `category_term`
+    record type rewritten to a tag gather; the tag admin forms built by
+    `FormBuilder` with the tag type's fields; API JSON unchanged; a tag's
+    `/item/{id}` 301.
+    Files: a kernel migration, `crates/kernel/src/gather/category_service.rs`,
+    `crates/kernel/src/models/category.rs`, `crates/kernel/src/content/record_type.rs`,
+    `crates/kernel/src/routes/{admin_taxonomy,category}.rs`, `docs/design/Design-Content-Model.md`.
+    Tests first: a migration test seeding categories with a graph of tags and
+    tagged items, asserting ids, slugs, parents, `has_tag_or_descendants`
+    results and the API JSON byte for byte before and after; a field added to
+    the tag type shows on the tag form and saves (impossible on `main`).
+    Depends on: 3, 12.
+
+14. **Profiles as items (BG11o).**
+    Scope: the `profile` type seeded with the notification preference fields;
+    created in `UserService::create_in`'s transaction; the batched migration
+    creating one per existing account; `settings.visibility` per field in
+    field access, gathers, search, the API, MCP and the data export;
+    `/user/{id}`, `/users/{name}` and `/user/profile` on the profile item;
+    the Kind rule for profiles; erasure; the B292 branch's people directory
+    and screens reused where they fit.
+    Files: a kernel migration, `crates/kernel/src/content/profile_kind.rs`,
+    `crates/kernel/src/services/{user,user_erasure}.rs`,
+    `crates/kernel/src/routes/{user_profile,user_data_export}.rs`,
+    `crates/kernel/src/access/decide.rs`, `templates/user/`.
+    Tests first: `crates/kernel/tests/profile_items_test.rs`: registering
+    creates exactly one profile; a second is refused; a `private` field is
+    absent for another viewer on the page, in a gather row, in search, in the
+    API and in MCP and present for the owner; `digest_frequency` saves from
+    `/user/profile`; erasure leaves no profile revision. Fails on `main`.
+    Depends on: 1, 3, 5, 6.
+
+15. **Batch executor for gathers (BG11p).**
+    Scope: a generic executor that runs a stored gather by keyset cursor in
+    queue jobs of bounded size, writing to a private file and reporting
+    through the existing `batch` progress tracker; the file downloadable once
+    by its requester. Dropped if another run has built it.
+    Files: `crates/kernel/src/batch/`, `crates/kernel/src/gather/`, a route.
+    Tests first: `crates/kernel/tests/gather_batch_test.rs`: a 25,000 row
+    gather runs in jobs of at most 1,000 rows, the file holds every row once,
+    another user cannot download it, and no statement uses `OFFSET`.
+    Depends on: nothing.
+
+16. **Gather CSV output (BG11q).**
+    Scope: `DisplayFormat::Csv` (an addition): a header from the gather's
+    projected fields, values rendered as text (escaping per RFC 4180, cells
+    starting with `=`, `+`, `-` or `@` prefixed against formula injection),
+    run on the batch executor; field access applied per row.
+    Files: `crates/kernel/src/gather/{types,gather_service}.rs`.
+    Tests first: `crates/kernel/tests/gather_csv_test.rs`: a gather with a
+    private field and a `=SUM(...)` value exports the escaped value and not
+    the private field. Fails on `main`: no CSV.
+    Depends on: 15.
+
+17. **The form builder (BG11r).**
+    Scope: kind `form` types created in the field UI; the form settings;
+    `/form/{type}` through `FormBuilder`, `FormService` and `ItemService`;
+    submissions written with status 0 on Live; the submit permission per form;
+    limits, open and close dates; notification mail through the queue in the
+    save transaction; the form Kind rule; `submissions` counts.
+    Files: `crates/kernel/src/content/form_kind.rs`,
+    `crates/kernel/src/routes/{form_builder,admin_content_type}.rs`,
+    `crates/kernel/src/access/decide.rs`, `templates/`.
+    Tests first: `crates/kernel/tests/form_builder_test.rs`: build a form in
+    the admin with a required email and a `required_when`; an anonymous
+    visitor submits when granted and is refused when not; the 4th submission
+    over a limit of 3 is refused; a closed form refuses; one mail is queued;
+    the submission is absent from every listing of the kinds test and from
+    `/item/{id}` (404) for a holder of `view any content`. Fails on `main`.
+    Depends on: 2, 3, 5, 6, 7.
+
+18. **Submissions admin and export (BG11s).**
+    Scope: the submissions list (keyset), view, delete, bulk delete,
+    the retention sweep over `retention_days` (a cron job, batched), CSV export through the gather CSV
+    output; the per form view and delete permissions.
+    Files: `crates/kernel/src/routes/admin_form_submissions.rs`, `templates/admin/`.
+    Tests first: `crates/kernel/tests/form_submissions_admin_test.rs`: a
+    holder of `view contact submissions` lists and exports; a holder of
+    `administer content` without it gets 403; an expired submission is swept;
+    the export of 25,000 submissions holds them all. Fails on `main`.
+    Depends on: 16, 17.
+
+19. **Contact form on the builder (BG11t).**
+    Scope: `trovato_contact` ships `item_type.contact.yml` (kind `form`) as
+    default config and its `/contact` route becomes an alias of
+    `/form/contact`; mail to the site contacts as today; submissions stored
+    and kept 30 days by default; `trovato_captcha` gains `tap_form_alter` so
+    it protects the contact form and any builder form that names it; the
+    "target" notes in the content model doc, tutorial part 6 and the
+    migrator doc removed if every earlier part has landed.
+    Files: `plugins/trovato_contact/`, `plugins/trovato_captcha/`, docs.
+    Tests first: `crates/kernel/tests/contact_form_test.rs`: a contact post
+    stores one submission, queues one mail and appears in the submissions
+    list; a post without a captcha token is refused when captcha is enabled
+    (accepted on `main`, since the token is never rendered).
+    Depends on: 18.
+
+Nineteen parts, about 1.5 to 2 hours each: roughly 35 hours of agent work.
+Parts 1, 5 and 15 have no dependencies and can start at once.
+
+## Where each requirement is answered
+
+| Requirement | Section |
+|---|---|
+| Comparison and "required when" rules | [Rules across fields](#rules-across-fields), part 2 |
+| The unique field part and the upsert's index shape | [Unique fields](#unique-fields), part 4 |
+| Notification preference profile fields | [Notification preferences](#notification-preferences), part 14 |
+| The record types decision | [Record types stay](#record-types-stay) |
+| The aggregate store for counters | [Maintained counts](#maintained-counts-the-aggregate-store), part 7 |
+| Submissions export through the gather CSV output | [Submissions admin and export](#submissions-admin-and-export), parts 15, 16, 18 |
+| Kinds and listing exclusion | [Item kinds](#item-kinds), part 5 |
+| Generic validation and the comment rules | [Generic field validation](#generic-field-validation), parts 1 to 3, 9 |
+| Partitioning | [Partitioning: no](#partitioning-no) |
+| Security of submissions, comments, profiles | [Access and privacy](#access-and-privacy) |
+| Tap compatibility | [Plugin API compatibility](#plugin-api-compatibility) |
+| Migrations and URLs | [Upgrades](#upgrades) |
+| Config import and admin edits | [Editable types](#editable-types) |
+| Constraints on BG15 | [Constraints on later work](#constraints-on-later-work) |
