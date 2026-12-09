@@ -8346,3 +8346,100 @@ fn a_blog_format_named_like_a_network_permission_grants_nothing() {
         );
     });
 }
+
+/// Search switches and a field weight saved on one blog reindex and queue that
+/// blog's items of the type only: another blog may own a type of the same name.
+#[test]
+fn a_reindex_of_a_blog_type_leaves_another_blogs_same_name_items_alone() {
+    run_test(async {
+        let app = host_app();
+        let _turn = CACHE_TURN.read().await;
+        let (admin, _) = admin_on(app, NETWORK_HOST).await;
+        let (_host_a, tenant_a) = seed_blog(app, "bg4l-ra", admin).await;
+        let (_host_b, tenant_b) = seed_blog(app, "bg4l-rb", admin).await;
+        let name = bg4l_name("rix");
+        own_type(app, tenant_a, &name, "f").await;
+        own_type(app, tenant_b, &name, "f").await;
+        let item_a = typed_item_on(app, tenant_a, &name, admin)
+            .await
+            .expect("A's item");
+        let item_b = typed_item_on(app, tenant_b, &name, admin)
+            .await
+            .expect("B's item");
+        let db = app.db.clone();
+        defer_cleanup(move || async move {
+            let _ = sqlx::query("DELETE FROM search_index_queue WHERE item_id = ANY($1)")
+                .bind(vec![item_a, item_b])
+                .execute(&db)
+                .await;
+        });
+        let queued = |id: Uuid| {
+            let db = app.db.clone();
+            async move {
+                sqlx::query_scalar::<_, i64>(
+                    "SELECT count(*) FROM search_index_queue WHERE item_id = $1",
+                )
+                .bind(id)
+                .fetch_one(&db)
+                .await
+                .expect("count the queue")
+            }
+        };
+        sqlx::query("DELETE FROM search_index_queue WHERE item_id = ANY($1)")
+            .bind(vec![item_a, item_b])
+            .execute(&app.db)
+            .await
+            .expect("clear the queue");
+
+        tenant_scope::scope(scope_of(tenant_a), async {
+            app.state
+                .search()
+                .reindex_bundle(&name)
+                .await
+                .expect("reindex on A");
+        })
+        .await;
+        assert_eq!(queued(item_a).await, 1, "A's item was not queued");
+        assert_eq!(queued(item_b).await, 0, "B's item was queued from A");
+
+        // A format a blog owns is known to a process that only loads it.
+        let format = "bg4l_cli";
+        sqlx::query(
+            "INSERT INTO blog_text_format (tenant_id, format, name, filter, created, changed) \
+             VALUES ($1, $2, 'x', 'escape', 1, 1)",
+        )
+        .bind(tenant_a)
+        .bind(format)
+        .execute(&app.db)
+        .await
+        .expect("store the format");
+        text_format::replace_blog_owned(Default::default());
+        assert!(!text_format::blog_owns(tenant_a, format));
+        text_format::reload(&app.db)
+            .await
+            .expect("load the formats");
+        assert!(text_format::blog_owns(tenant_a, format));
+        sqlx::query("DELETE FROM blog_text_format WHERE tenant_id = $1")
+            .bind(tenant_a)
+            .execute(&app.db)
+            .await
+            .expect("remove the format");
+        text_format::changed(&app.db).await;
+
+        // The database refuses a rename onto a blog's name and a rename of a
+        // type that items use.
+        let renamed = sqlx::query("UPDATE item_type SET type = $1 WHERE type = 'page'")
+            .bind(&name)
+            .execute(&app.db)
+            .await;
+        assert!(renamed.is_err(), "a network type took a blog's name");
+        let stranded =
+            sqlx::query("UPDATE blog_item_type SET type = $2 WHERE tenant_id = $1 AND type = $3")
+                .bind(tenant_a)
+                .bind(bg4l_name("moved"))
+                .bind(&name)
+                .execute(&app.db)
+                .await;
+        assert!(stranded.is_err(), "a used blog type was renamed");
+    });
+}

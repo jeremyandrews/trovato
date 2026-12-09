@@ -325,7 +325,8 @@ also own types and formats of its own, which only that blog sees and uses:
   `/admin/structure/types`, `/admin/gather` and `/admin/config/formats` on
   the blog's host to add and edit the blog's own definitions. A network
   type, gather or format shows as not found there and is never edited from a
-  blog: it is changed on the network host with `administer site`.
+  blog: it is changed on the network host with `administer site` (formats:
+  `administer text formats`).
 - Two blogs may each own a type of one machine name with different fields.
   A blog's type never takes a name the network already uses, and the network
   cannot later create one a blog already owns (the install refuses it with a

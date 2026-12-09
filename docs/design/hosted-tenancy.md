@@ -1336,7 +1336,7 @@ shadowing triggers.
 - Permissions: `administer blog item types`, `administer blog gathers` and
   `administer blog text formats`, held by every blog's `owner` role and
   network only in no sense: they are blog permissions. The admin screens
-  require `administer site` on the network host and a single site, and the
+  require `administer site` (`administer text formats` for formats) on the network host and a single site, and the
   blog permission on a blog's host, where a definition that is not the
   blog's own answers `404` as a missing one. `use <format>` for a format a
   blog owns is the one `use ...` permission outside the network's list that a

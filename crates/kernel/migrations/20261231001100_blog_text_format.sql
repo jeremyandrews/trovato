@@ -46,5 +46,5 @@ CREATE TRIGGER blog_text_format_no_shadow
     BEFORE INSERT OR UPDATE OF format ON blog_text_format
     FOR EACH ROW EXECUTE FUNCTION blog_text_format_no_shadow();
 CREATE TRIGGER text_format_no_shadow
-    BEFORE INSERT ON text_format
+    BEFORE INSERT OR UPDATE OF format ON text_format
     FOR EACH ROW EXECUTE FUNCTION blog_text_format_no_shadow();

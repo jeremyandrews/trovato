@@ -46,21 +46,26 @@ CREATE TRIGGER blog_item_type_no_shadow
     BEFORE INSERT OR UPDATE OF type ON blog_item_type
     FOR EACH ROW EXECUTE FUNCTION blog_item_type_no_shadow();
 CREATE TRIGGER item_type_no_shadow
-    BEFORE INSERT ON item_type
+    BEFORE INSERT OR UPDATE OF type ON item_type
     FOR EACH ROW EXECUTE FUNCTION blog_item_type_no_shadow();
 
 -- `item.type` named `item_type(type)` as a foreign key, which a blog's own
 -- type cannot satisfy. The same rule now holds as triggers: an item's type is
--- a network type or one of its own blog's, and a type that items use is not
--- deleted.
+-- a network type or one of its own blog's, and a type that items use is neither
+-- deleted nor renamed. The checks on the type table run AFTER the change, so
+-- that they see an item a concurrent transaction has just committed.
 ALTER TABLE item DROP CONSTRAINT IF EXISTS item_type_fkey;
 
 CREATE FUNCTION item_type_known() RETURNS trigger AS $$
 BEGIN
-    IF NOT EXISTS (SELECT 1 FROM item_type WHERE type = NEW.type)
-       AND NOT EXISTS (
-           SELECT 1 FROM blog_item_type WHERE type = NEW.type AND tenant_id = NEW.tenant_id
-       ) THEN
+    -- FOR KEY SHARE, as the foreign key took it: a concurrent delete of the
+    -- type waits for this transaction, and its own check then sees this item.
+    PERFORM 1 FROM item_type WHERE type = NEW.type FOR KEY SHARE;
+    IF NOT FOUND THEN
+        PERFORM 1 FROM blog_item_type
+            WHERE type = NEW.type AND tenant_id = NEW.tenant_id FOR KEY SHARE;
+    END IF;
+    IF NOT FOUND THEN
         RAISE EXCEPTION 'item type % is not a type of this blog', NEW.type
             USING ERRCODE = 'foreign_key_violation';
     END IF;
@@ -74,6 +79,9 @@ CREATE TRIGGER item_type_known
 
 CREATE FUNCTION item_type_unused() RETURNS trigger AS $$
 BEGIN
+    IF TG_OP = 'UPDATE' AND NEW.type IS NOT DISTINCT FROM OLD.type THEN
+        RETURN NULL;
+    END IF;
     IF TG_TABLE_NAME = 'blog_item_type' THEN
         -- A blog deleted with its types takes its items in the same statement.
         IF EXISTS (SELECT 1 FROM tenant WHERE id = OLD.tenant_id)
@@ -85,15 +93,15 @@ BEGIN
         RAISE EXCEPTION 'items of type % still exist', OLD.type
             USING ERRCODE = 'foreign_key_violation';
     END IF;
-    RETURN OLD;
+    RETURN NULL;
 END;
 $$ LANGUAGE plpgsql;
 
 CREATE TRIGGER blog_item_type_unused
-    BEFORE DELETE ON blog_item_type
+    AFTER DELETE OR UPDATE OF type ON blog_item_type
     FOR EACH ROW EXECUTE FUNCTION item_type_unused();
 CREATE TRIGGER item_type_unused
-    BEFORE DELETE ON item_type
+    AFTER DELETE OR UPDATE OF type ON item_type
     FOR EACH ROW EXECUTE FUNCTION item_type_unused();
 
 -- The blog permissions that administer a blog's own definitions, held by every

@@ -2150,6 +2150,11 @@ async fn run_blog_command(action: BlogAction) -> Result<()> {
         .await
         .context("failed to create database pool")?;
     prepare_schema_for_cli(&pool, &config).await?;
+    // A role grant validates `use <format>` against the blogs' own formats,
+    // which this process has not loaded.
+    content::text_format::reload(&pool)
+        .await
+        .context("failed to load the text formats")?;
 
     match action {
         BlogAction::Create {
