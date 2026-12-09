@@ -4,6 +4,7 @@
 {% block page_intro %}<p class="page-intro">{{ t(s="Whether this content type is in site search, and how much a match in each of its fields counts.") }}</p>{% endblock page_intro %}
 {% block page_actions %}
 <a href="/admin/structure/types/{{ content_type.machine_name }}/fields" class="button button--secondary">{{ t(s="Manage fields") }}</a>
+<a href="/admin/structure/types/{{ content_type.machine_name }}/access" class="button button--secondary">{{ t(s="Field access") }}</a>
 <a href="/admin/structure/types/{{ content_type.machine_name }}/edit" class="button button--secondary">{{ t(s="Edit content type") }}</a>
 {% endblock page_actions %}
 

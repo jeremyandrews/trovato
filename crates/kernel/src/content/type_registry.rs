@@ -264,8 +264,9 @@ fn merge_settings_sql(table: &str, patch_param: &str) -> String {
 /// `field_name` the plugin declares is replaced whole by the declared one,
 /// each existing field it does not declare (one an admin added, or one a newer
 /// plugin version stopped declaring) stays unchanged, and declared fields the
-/// row lacks are appended in declared order. One key of an existing field
-/// survives its replacement: `settings.filterable`, the site's "Filterable and
+/// row lacks are appended in declared order. Two keys of an existing field
+/// survive their replacement: `settings.access` (B531), the site's field limits, and `settings.filterable`, the site's
+/// "Filterable and
 /// sortable" choice (B207), which is the site's to make, not the plugin's. A
 /// column that is not an object, or a `fields` that is not an array, is read as
 /// no fields, so a fresh or unreadable row gets the declared list as it is.
@@ -287,7 +288,8 @@ fn merge_declared_fields_sql(declared_param: &str) -> String {
                               (CASE WHEN jsonb_typeof(d.field -> 'settings') = 'object' \
                                THEN d.field -> 'settings' ELSE '{{}}'::jsonb END) \
                               || jsonb_strip_nulls(jsonb_build_object('filterable', \
-                                   e.field -> 'settings' -> 'filterable'))) \
+                                   e.field -> 'settings' -> 'filterable', \
+                                   'access', e.field -> 'settings' -> 'access'))) \
                      FROM jsonb_array_elements({declared}) \
                        WITH ORDINALITY AS d(field, ord) \
                      WHERE d.field ->> 'field_name' = e.field ->> 'field_name' \
@@ -742,6 +744,28 @@ impl ContentTypeRegistry {
             .unwrap_or_default()
     }
 
+    /// The limited fields of a type and their limits, read from the loaded
+    /// definition without counting a cache lookup: the field access decision
+    /// asks on every read, and a page must not gain a lookup for it (B531).
+    pub fn limited_fields(
+        &self,
+        type_name: &str,
+    ) -> Vec<(String, crate::content::field_limits::FieldLimits)> {
+        let Some(def) = self.inner.types.get(type_name) else {
+            return Vec::new();
+        };
+        def.fields
+            .iter()
+            .map(|f| {
+                (
+                    f.field_name.clone(),
+                    crate::content::field_limits::FieldLimits::from_settings(&f.settings),
+                )
+            })
+            .filter(|(_, limits)| !limits.is_open())
+            .collect()
+    }
+
     /// Get a content type by machine name with DB fallback on cache miss.
     pub async fn get_or_load(&self, type_name: &str) -> Result<Option<ContentTypeDefinition>> {
         if let Some(def) = self.get(type_name) {
@@ -1178,6 +1202,32 @@ impl ContentTypeRegistry {
         }
         self.persist_fields(type_name, &def).await?;
         info!(type_name = %type_name, field = %field_name, key, "field setting updated");
+        Ok(())
+    }
+
+    /// Store the limits of several fields of a type in one write (B531):
+    /// `settings.access` of each named field, removed when it is open. The
+    /// type's other settings and fields are kept.
+    pub async fn set_field_limits(
+        &self,
+        type_name: &str,
+        limits: &[(String, crate::content::field_limits::FieldLimits)],
+    ) -> Result<()> {
+        let _write = self.inner.writes.lock().await;
+        let row = ItemType::find_by_type(&self.inner.pool, type_name)
+            .await?
+            .context("content type not found")?;
+        let mut def = self.definition_from_row(&row);
+        for (name, wanted) in limits {
+            let field = def
+                .fields
+                .iter_mut()
+                .find(|f| &f.field_name == name)
+                .with_context(|| format!("field '{name}' not found"))?;
+            wanted.store(&mut field.settings);
+        }
+        self.persist_fields_locked(type_name, &def).await?;
+        info!(type_name = %type_name, "field limits updated");
         Ok(())
     }
 

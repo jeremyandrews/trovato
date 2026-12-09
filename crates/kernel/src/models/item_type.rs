@@ -373,23 +373,33 @@ impl ItemType {
 
     /// Delete a content type: the request's blog's own on a blog's host (never
     /// a network type), the network's elsewhere.
+    ///
+    /// A network type's field permissions leave every role in the same
+    /// transaction (B531).
     pub async fn delete(pool: &PgPool, type_name: &str) -> Result<bool> {
+        let mut tx = pool.begin().await.context("failed to begin")?;
         let result = match crate::tenant_scope::blog_host_tenant() {
             Some(blog) => {
                 sqlx::query("DELETE FROM blog_item_type WHERE tenant_id = $1 AND type = $2")
                     .bind(blog)
                     .bind(type_name)
-                    .execute(pool)
+                    .execute(&mut *tx)
                     .await
             }
             None => {
-                sqlx::query("DELETE FROM item_type WHERE type = $1")
+                let result = sqlx::query("DELETE FROM item_type WHERE type = $1")
                     .bind(type_name)
-                    .execute(pool)
-                    .await
+                    .execute(&mut *tx)
+                    .await;
+                if result.is_ok() {
+                    crate::models::Role::revoke_field_permissions(&mut *tx, type_name, None)
+                        .await?;
+                }
+                result
             }
         }
         .context("failed to delete item type")?;
+        tx.commit().await.context("failed to commit")?;
 
         Ok(result.rows_affected() > 0)
     }

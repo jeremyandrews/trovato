@@ -1,0 +1,474 @@
+//! The Field access tab of a content type (B531):
+//! `/admin/structure/types/{type}/access`.
+//!
+//! One table says, for each field of the type, who may see it and who may
+//! change it: a first column "Anyone who can see the item" (ticked means open,
+//! today's behaviour) and one column per role. A limit is stored on the field
+//! (`content::field_limits`), who passes it is the permission
+//! `view field <type> <field>` or `edit field <type> <field>` on each role, so
+//! the grants show on the permission grid under "Field access". The kernel
+//! enforces both in `ItemService::field_access_decisions_for`, beside any
+//! plugin's votes. The rules are the kernel's rather than a plugin's: a screen
+//! backed by a plugin variable would put a security rule behind a plugin that
+//! is off by default.
+//!
+//! The table's boxes are drawn by the template and join the pipeline form
+//! through their `form` attribute, as the permission grid's do. Without
+//! JavaScript every box submits and the server decides: a ticked "Anyone"
+//! makes the operation open whatever roles are ticked.
+//!
+//! Rules by role inside a group (the item block of `tap_field_access`) are not
+//! on this screen; a follow up adds a second table for group roles.
+
+use std::collections::{BTreeMap, HashSet};
+
+use axum::extract::{Path, State};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Redirect, Response};
+use axum::routing::get;
+use axum::{Form, Router};
+use serde::Serialize;
+use tower_sessions::Session;
+use uuid::Uuid;
+
+use super::admin_form::{self, FieldError};
+use super::flash;
+use super::helpers::{
+    render_admin_template, render_not_found, render_server_error, require_permission,
+};
+use crate::content::field_limits::{self, FieldLimits};
+use crate::content::submission::PostedForm;
+use crate::form::Form as PipelineForm;
+use crate::state::AppState;
+
+const FORM_ID: &str = "field_access_form";
+const OPERATIONS: [&str; 2] = ["view", "edit"];
+
+/// The routes of the tab.
+pub fn router() -> Router<AppState> {
+    Router::new().route(
+        "/admin/structure/types/{type}/access",
+        get(show).post(save),
+    )
+}
+
+/// One role as a column.
+struct RoleColumn {
+    id: Uuid,
+    name: String,
+    /// The permissions it holds now.
+    held: HashSet<String>,
+}
+
+/// What one row says: the operation is open, or limited to these roles.
+#[derive(Clone)]
+struct Choice {
+    anyone: bool,
+    roles: HashSet<Uuid>,
+}
+
+/// The choices of a whole type, by (field, operation).
+type Choices = BTreeMap<(String, &'static str), Choice>;
+
+fn anyone_name(field: &str, op: &str) -> String {
+    format!("any__{field}__{op}")
+}
+
+fn role_name(role: Uuid, field: &str, op: &str) -> String {
+    format!("role__{role}__{field}__{op}")
+}
+
+/// The choices as stored: limits on the fields, grants on the roles.
+fn stored_choices(
+    type_name: &str,
+    fields: &[trovato_sdk::types::FieldDefinition],
+    roles: &[RoleColumn],
+) -> Choices {
+    let mut out = Choices::new();
+    for field in fields {
+        let limits = FieldLimits::from_settings(&field.settings);
+        for op in OPERATIONS {
+            let permission = field_limits::permission(op, type_name, &field.field_name);
+            out.insert(
+                (field.field_name.clone(), op),
+                Choice {
+                    anyone: !limits.limits(op),
+                    roles: roles
+                        .iter()
+                        .filter(|r| r.held.contains(&permission))
+                        .map(|r| r.id)
+                        .collect(),
+                },
+            );
+        }
+    }
+    out
+}
+
+/// The choices as posted. A ticked "Anyone" wins over the roles.
+fn posted_choices(
+    posted: &PostedForm,
+    fields: &[trovato_sdk::types::FieldDefinition],
+    roles: &[RoleColumn],
+) -> Choices {
+    let mut out = Choices::new();
+    for field in fields {
+        for op in OPERATIONS {
+            out.insert(
+                (field.field_name.clone(), op),
+                Choice {
+                    anyone: posted.contains(&anyone_name(&field.field_name, op)),
+                    roles: roles
+                        .iter()
+                        .filter(|r| posted.contains(&role_name(r.id, &field.field_name, op)))
+                        .map(|r| r.id)
+                        .collect(),
+                },
+            );
+        }
+    }
+    out
+}
+
+/// A role ticked to change a limited field that it may not see is refused:
+/// the problem per box, tied to it.
+fn problems(
+    fields: &[trovato_sdk::types::FieldDefinition],
+    roles: &[RoleColumn],
+    choices: &Choices,
+) -> Vec<FieldError> {
+    let mut errors = Vec::new();
+    for field in fields {
+        let (Some(view), Some(edit)) = (
+            choices.get(&(field.field_name.clone(), "view")),
+            choices.get(&(field.field_name.clone(), "edit")),
+        ) else {
+            continue;
+        };
+        if view.anyone || edit.anyone {
+            continue;
+        }
+        for role in roles {
+            if edit.roles.contains(&role.id) && !view.roles.contains(&role.id) {
+                errors.push(FieldError::on(
+                    &format!("role-{}-{}-edit", role.id, field.field_name),
+                    crate::i18n::UiMessage::new(
+                        "{role} may change {field} but not see it. Tick see for {role} too, or \
+                         untick change.",
+                    )
+                    .arg("role", role.name.clone())
+                    .arg("field", field.label.clone())
+                    .error(),
+                ));
+            }
+        }
+    }
+    errors
+}
+
+#[derive(Serialize)]
+struct Cell {
+    id: String,
+    name: String,
+    role: String,
+    checked: bool,
+}
+
+#[derive(Serialize)]
+struct Row {
+    key: String,
+    label: String,
+    verb: &'static str,
+    anyone_id: String,
+    anyone_name: String,
+    anyone: bool,
+    cells: Vec<Cell>,
+}
+
+#[derive(Serialize)]
+struct Summary {
+    label: String,
+    verb: &'static str,
+    who: String,
+}
+
+async fn roles_with_grants(state: &AppState) -> anyhow::Result<Vec<RoleColumn>> {
+    let mut out = Vec::new();
+    for role in state.roles().list().await? {
+        let held = state
+            .roles()
+            .get_permissions(role.id)
+            .await?
+            .into_iter()
+            .collect();
+        out.push(RoleColumn {
+            id: role.id,
+            name: role.name,
+            held,
+        });
+    }
+    Ok(out)
+}
+
+/// What the page shows: the choices in the boxes, the roles as columns, the
+/// problems and the status.
+struct View<'a> {
+    choices: &'a Choices,
+    roles: &'a [RoleColumn],
+    errors: &'a [FieldError],
+    status: StatusCode,
+}
+
+/// The page, its table showing `view`.
+async fn render(
+    state: &AppState,
+    session: &Session,
+    user: &crate::models::User,
+    type_name: &str,
+    view: View<'_>,
+) -> Response {
+    let View {
+        choices,
+        roles,
+        errors,
+        status,
+    } = view;
+    let Some(content_type) = state.content_types().get(type_name) else {
+        return render_not_found();
+    };
+    let mut rows = Vec::new();
+    let mut summary = Vec::new();
+    let mut inputs: Vec<String> = Vec::new();
+    let mut form = PipelineForm::new(FORM_ID)
+        .action(format!("/admin/structure/types/{type_name}/access"))
+        .element("op", crate::form::FormElement::submit("Save").weight(10));
+    form.libraries.push("form_states".to_string());
+    for field in &content_type.fields {
+        for (op, verb) in [("view", "see"), ("edit", "change")] {
+            let Some(choice) = choices.get(&(field.field_name.clone(), op)) else {
+                continue;
+            };
+            let any = anyone_name(&field.field_name, op);
+            inputs.push(any.clone());
+            let cells = roles
+                .iter()
+                .map(|r| {
+                    let name = role_name(r.id, &field.field_name, op);
+                    inputs.push(name.clone());
+                    Cell {
+                        id: name.replace("__", "-"),
+                        name,
+                        role: r.name.clone(),
+                        checked: choice.roles.contains(&r.id),
+                    }
+                })
+                .collect();
+            if !choice.anyone {
+                let names: Vec<&str> = roles
+                    .iter()
+                    .filter(|r| choice.roles.contains(&r.id))
+                    .map(|r| r.name.as_str())
+                    .collect();
+                summary.push(Summary {
+                    label: field.label.clone(),
+                    verb: if op == "view" { "seen" } else { "changed" },
+                    who: names.join(", "),
+                });
+            }
+            rows.push(Row {
+                key: format!("{}-{op}", field.field_name),
+                label: field.label.clone(),
+                verb,
+                anyone_id: any.replace("__", "-"),
+                anyone_name: any,
+                anyone: choice.anyone,
+                cells,
+            });
+        }
+    }
+    for name in inputs {
+        form = form.associated_input(name);
+    }
+    let form_html = match admin_form::render(state, session, user, form, &[]).await {
+        Ok(html) => html,
+        Err(response) => return response,
+    };
+    let viewer = super::helpers::user_context_for(state, user).await;
+    let mut context = tera::Context::new();
+    context.insert("content_type", &content_type);
+    context.insert("rows", &rows);
+    context.insert(
+        "roles",
+        &roles.iter().map(|r| r.name.clone()).collect::<Vec<_>>(),
+    );
+    context.insert("summary", &summary);
+    context.insert("errors", errors);
+    context.insert("form", &form_html);
+    context.insert("form_id", FORM_ID);
+    context.insert("path", &format!("/admin/structure/types/{type_name}/access"));
+    let mut response =
+        render_admin_template(state, &viewer, "admin/field-access.html", context).await;
+    if response.status() == StatusCode::OK {
+        *response.status_mut() = status;
+    }
+    response
+}
+
+/// GET /admin/structure/types/{type}/access
+async fn show(
+    State(state): State<AppState>,
+    session: Session,
+    Path(type_name): Path<String>,
+) -> Response {
+    let user = match require_permission(&state, &session, "administer site").await {
+        Ok(user) => user,
+        Err(refusal) => return refusal,
+    };
+    let Some(content_type) = state.content_types().get(&type_name) else {
+        return render_not_found();
+    };
+    let roles = match roles_with_grants(&state).await {
+        Ok(roles) => roles,
+        Err(e) => {
+            tracing::error!(error = %e, "failed to read the roles");
+            return render_server_error("The roles could not be loaded.");
+        }
+    };
+    let choices = stored_choices(&type_name, &content_type.fields, &roles);
+    render(
+        &state,
+        &session,
+        &user,
+        &type_name,
+        View {
+            choices: &choices,
+            roles: &roles,
+            errors: &[],
+            status: StatusCode::OK,
+        },
+    )
+    .await
+}
+
+/// POST /admin/structure/types/{type}/access
+async fn save(
+    State(state): State<AppState>,
+    session: Session,
+    Path(type_name): Path<String>,
+    Form(pairs): Form<Vec<(String, String)>>,
+) -> Response {
+    let posted = PostedForm(pairs);
+    let user = match require_permission(&state, &session, "administer site").await {
+        Ok(user) => user,
+        Err(refusal) => return refusal,
+    };
+    let form_state = match admin_form::check(&state, &session, &user, &posted, FORM_ID, Vec::new())
+        .await
+    {
+        Ok(form_state) => form_state,
+        Err(Ok(errors)) => return admin_form::refused(&errors),
+        Err(Err(response)) => return response,
+    };
+    let Some(content_type) = state.content_types().get(&type_name) else {
+        return render_not_found();
+    };
+    let roles = match roles_with_grants(&state).await {
+        Ok(roles) => roles,
+        Err(e) => {
+            tracing::error!(error = %e, "failed to read the roles");
+            return render_server_error("The roles could not be loaded.");
+        }
+    };
+    let fields = &content_type.fields;
+    let choices = posted_choices(&posted, fields, &roles);
+    let errors = problems(fields, &roles, &choices);
+    if !errors.is_empty() {
+        return render(
+            &state,
+            &session,
+            &user,
+            &type_name,
+            View {
+                choices: &choices,
+                roles: &roles,
+                errors: &errors,
+                status: StatusCode::UNPROCESSABLE_ENTITY,
+            },
+        )
+        .await;
+    }
+
+    // The limits, one write for the type.
+    let before = stored_choices(&type_name, fields, &roles);
+    let limits: Vec<(String, FieldLimits)> = fields
+        .iter()
+        .map(|f| {
+            let limited = |op| choices.get(&(f.field_name.clone(), op)).is_some_and(|c| !c.anyone);
+            (
+                f.field_name.clone(),
+                FieldLimits {
+                    view: limited("view"),
+                    edit: limited("edit"),
+                },
+            )
+        })
+        .collect();
+    let view_changed = fields.iter().any(|f| {
+        let key = (f.field_name.clone(), "view");
+        before.get(&key).map(|c| c.anyone) != choices.get(&key).map(|c| c.anyone)
+    });
+    if let Err(e) = state
+        .content_types()
+        .set_field_limits(&type_name, &limits)
+        .await
+    {
+        tracing::error!(error = %e, content_type = %type_name, "failed to save field limits");
+        return render_server_error("The field access could not be saved.");
+    }
+
+    // The grants of every limited row, within what the editor holds. An open
+    // row's grants are left as they are.
+    let editor = super::helpers::user_context_for(&state, &user).await;
+    for ((field, op), choice) in &choices {
+        if choice.anyone {
+            continue;
+        }
+        let permission = field_limits::permission(op, &type_name, field);
+        if !(user.is_admin || editor.can(&permission)) {
+            continue;
+        }
+        for role in &roles {
+            let want = choice.roles.contains(&role.id);
+            let held = role.held.contains(&permission);
+            let result = if want && !held {
+                state.roles().add_permission(role.id, &permission).await
+            } else if !want && held {
+                state.roles().remove_permission(role.id, &permission).await
+            } else {
+                Ok(())
+            };
+            if let Err(e) = result {
+                tracing::error!(error = %e, role_id = %role.id, "failed to change a field grant");
+            }
+        }
+    }
+
+    // A decision cached under the old limits goes now, on every server.
+    state.items().flush_field_access_cache();
+    crate::cache::generation::bump(crate::cache::generation::CacheKind::FieldAccess);
+    if view_changed {
+        // The search vector leaves out a field limited to see.
+        if let Err(e) = state.search().reindex_bundle(&type_name).await {
+            tracing::error!(error = %e, content_type = %type_name, "failed to reindex after field limits");
+        }
+        if let Err(e) =
+            crate::search::index_queue::enqueue_type(state.db(), &type_name, "type_settings").await
+        {
+            tracing::error!(error = %e, content_type = %type_name, "failed to queue the type for the search index");
+        }
+    }
+    admin_form::submitted(&state, &user, &form_state, &posted).await;
+    tracing::info!(log_type = "config", user_id = %user.id, content_type = %type_name, "field access changed");
+    flash::set(&session, flash::Level::Status, "The field access was saved.").await;
+    Redirect::to(&format!("/admin/structure/types/{type_name}/access")).into_response()
+}

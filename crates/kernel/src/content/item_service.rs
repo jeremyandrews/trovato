@@ -216,6 +216,10 @@ struct ItemServiceInner {
     /// The field kinds the loaded plugins declare (B314). Set once at startup;
     /// a service built without it knows no plugin kind.
     field_kinds: std::sync::OnceLock<crate::content::field_kinds::FieldKinds>,
+    /// The loaded content types, whose fields carry the limits a site builder
+    /// set (B531). Set once by `AppState`; a service built without it knows no
+    /// limit.
+    content_types: std::sync::OnceLock<crate::content::ContentTypeRegistry>,
     /// The item view counter (B160), with its cached on/off setting.
     view_counter: crate::content::view_counter::ViewCounter,
     /// The group access rule source (B298a), with this server's copy of the
@@ -857,6 +861,7 @@ impl ItemService {
                 page_builder_components: std::sync::OnceLock::new(),
                 audit: std::sync::OnceLock::new(),
                 field_kinds: std::sync::OnceLock::new(),
+                content_types: std::sync::OnceLock::new(),
                 view_counter: crate::content::view_counter::ViewCounter::default(),
             }),
         }
@@ -896,6 +901,11 @@ impl ItemService {
     /// Hold the field kinds the loaded plugins declare. Set once, at startup.
     pub fn set_field_kinds(&self, kinds: crate::content::field_kinds::FieldKinds) {
         let _ = self.inner.field_kinds.set(kinds);
+    }
+
+    /// Hold the content types whose field limits the decisions apply. Set once.
+    pub fn set_content_types(&self, types: crate::content::ContentTypeRegistry) {
+        let _ = self.inner.content_types.set(types);
     }
 
     /// The field kinds this service checks plugin kind fields against.
@@ -4449,6 +4459,20 @@ impl ItemService {
             .await
     }
 
+    /// The fields of `item_type` whose `operation` is limited, read from the
+    /// loaded definition: no lookup is counted and none leaves memory.
+    fn limits_of(&self, item_type: &str, operation: &str) -> Vec<String> {
+        let Some(types) = self.inner.content_types.get() else {
+            return Vec::new();
+        };
+        types
+            .limited_fields(item_type)
+            .into_iter()
+            .filter(|(_, limits)| limits.limits(operation))
+            .map(|(name, _)| name)
+            .collect()
+    }
+
     /// Whether any plugin answers `tap_field_access`. Without one every field
     /// is allowed, so no item context is worth reading.
     fn field_access_is_decided(&self) -> bool {
@@ -4652,6 +4676,12 @@ impl ItemService {
             return decisions;
         }
 
+        // The limits a site builder set (B531), decided in memory before any
+        // cache or plugin: a limited field the viewer holds no grant for is
+        // denied whatever a plugin would say, and a plugin may still deny the
+        // rest.
+        let limited = self.limits_of(item_type, operation);
+
         // Split into cache hits (resolved now) and misses (need a dispatch).
         // Read before the dispatch, the epoch of the plugins each blog runs
         // (`plugin::blog_plugins`, hosted tenancy part 10) leads the block
@@ -4665,6 +4695,15 @@ impl ItemService {
         );
         let mut missing: Vec<String> = Vec::new();
         for name in field_names {
+            if !user.is_background()
+                && limited.contains(name)
+                && !user.has_permission(&crate::content::field_limits::permission(
+                    operation, item_type, name,
+                ))
+            {
+                decisions.insert(name.clone(), false);
+                continue;
+            }
             let cache_key =
                 Self::field_access_cache_key_with(user, item_type, name, operation, &block_digest);
             if let Some(allowed) = self.inner.metrics.cache_lookup(

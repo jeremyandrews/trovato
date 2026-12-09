@@ -420,6 +420,16 @@ impl RoleService {
         Ok(())
     }
 
+    /// Revoke the field permissions of a deleted field (or, with `None`, of
+    /// all of a type's fields) from every role (B531).
+    pub async fn revoke_field_permissions(&self, item_type: &str, field: Option<&str>) -> Result<()> {
+        let revoked = Role::revoke_field_permissions(&self.inner.pool, item_type, field).await?;
+        if revoked > 0 {
+            self.inner.permissions.invalidate_all();
+        }
+        Ok(())
+    }
+
     /// Get all roles for a user.
     pub async fn get_user_roles(&self, user_id: Uuid) -> Result<Vec<Role>> {
         Role::get_user_roles(&self.inner.pool, user_id).await

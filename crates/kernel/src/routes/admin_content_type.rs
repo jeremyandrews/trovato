@@ -2126,6 +2126,15 @@ async fn delete_field_submit(
                 field = %field_name,
                 "field deleted"
             );
+            // Its field permissions go from every role (B531); a permission for a
+            // field that no longer exists is never shown and never checked.
+            if let Err(e) = state
+                .roles()
+                .revoke_field_permissions(&type_name, Some(&field_name))
+                .await
+            {
+                tracing::error!(error = %e, "failed to revoke the deleted field's permissions");
+            }
             // Drop the deleted field's index, if it had one (B207).
             state.reconcile_field_indexes();
             Redirect::to(&format!("/admin/structure/types/{type_name}/fields")).into_response()

@@ -634,6 +634,41 @@ impl Role {
         Ok(result.rows_affected() > 0)
     }
 
+    /// Remove from every role the field permissions of `item_type`: of one
+    /// `field`, or of all its fields when `None` (B531). Returns how many
+    /// grants went.
+    pub async fn revoke_field_permissions<'e, E: sqlx::PgExecutor<'e>>(
+        conn: E,
+        item_type: &str,
+        field: Option<&str>,
+    ) -> Result<u64> {
+        let result = match field {
+            Some(field) => {
+                let names = ["view", "edit"]
+                    .map(|op| crate::content::field_limits::permission(op, item_type, field));
+                sqlx::query("DELETE FROM role_permissions WHERE permission = ANY($1)")
+                    .bind(names.to_vec())
+                    .execute(conn)
+                    .await
+            }
+            None => {
+                // `starts_with`, not LIKE: a machine name holds `_`.
+                let prefixes = ["view", "edit"]
+                    .map(|op| crate::content::field_limits::permission(op, item_type, ""));
+                sqlx::query(
+                    "DELETE FROM role_permissions WHERE starts_with(permission, $1) \
+                     OR starts_with(permission, $2)",
+                )
+                .bind(&prefixes[0])
+                .bind(&prefixes[1])
+                .execute(conn)
+                .await
+            }
+        }
+        .context("failed to revoke field permissions")?;
+        Ok(result.rows_affected())
+    }
+
     /// Get all roles for a user.
     pub async fn get_user_roles<'e, E: sqlx::PgExecutor<'e>>(
         pool: E,
