@@ -7,7 +7,7 @@
     <h1 class="account-page__title account-page__title--tight">{{ t(s="API tokens") }}</h1>
     <p class="account-page__lede">
         {{ t(s="An API token lets a program act as you: send it as {header}.", header="Authorization: Bearer <token>") }}
-        {{ t(s="It can do anything your account can, and it counts against your account's request limit.") }}
+        {{ t(s="What it may do is what your account may do, limited to the scopes you give it, and it counts against your account's request limit.") }}
         {{ t(s="Revoke a token you no longer use.") }}
     </p>
 
@@ -38,6 +38,7 @@
         <thead>
             <tr>
                 <th>{{ t(s="Name") }}</th>
+                <th>{{ t(s="May do") }}</th>
                 <th>{{ t(s="Created") }}</th>
                 <th>{{ t(s="Last used") }}</th>
                 <th>{{ t(s="Expires") }}</th>
@@ -48,9 +49,10 @@
         {% for token in tokens %}
             <tr data-token-id="{{ token.id }}">
                 <td>{{ token.name | escape }}</td>
+                <td class="account-table__muted">{{ token.scopes }}{% if token.tools %}; {{ t(s="tools") }}: {{ token.tools | escape }}{% endif %}{% if token.apply %}; {{ t(s="applies writes") }}{% endif %}</td>
                 <td class="account-table__muted">{{ token.created }}</td>
                 <td class="account-table__muted">{% if token.last_used %}{{ token.last_used }}{% else %}{{ t(s="never") }}{% endif %}</td>
-                <td class="account-table__muted">{% if token.expires_at %}{{ token.expires_at }}{% else %}{{ t(s="never") }}{% endif %}</td>
+                <td class="account-table__muted">{{ token.expires_at }}</td>
                 <td class="account-table__actions">
                     <button type="button" class="api-token-revoke account-row-button" data-id="{{ token.id }}"
                             data-name="{{ token.name | escape }}">{{ t(s="Revoke") }}</button>

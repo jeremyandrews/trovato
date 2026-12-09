@@ -460,6 +460,8 @@ async fn audit_password_login(
 
     let event = match result {
         Ok(()) => {
+            // Identity alone is correct (B419c): the audit row names who just
+            // signed in; a login is by password, never by a token.
             let user_id = session
                 .get::<uuid::Uuid>(SESSION_USER_ID)
                 .await
@@ -756,6 +758,8 @@ async fn logout(
         return resp;
     }
 
+    // Identity alone is correct (B419c): logout ends the browser session whose
+    // user this is, and a token request is refused under `/user` before here.
     // Extract user_id and the device id before `flush` clears them: the device
     // id is what the session index is keyed by.
     let user_id: Option<uuid::Uuid> = session.get(SESSION_USER_ID).await.ok().flatten();

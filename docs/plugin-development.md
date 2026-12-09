@@ -1944,6 +1944,12 @@ body size cap (`MAX_REQUEST_BODY`, the 8 MiB plugin I/O ceiling) applies to
 this case exactly as it always has, because `request.body` still crosses the
 WASM boundary.
 
+`request.csrf_token` is a stand in, not yet a token. Write it into the page
+verbatim (escaping is fine, hashing or splitting is not); when the page is
+served the kernel replaces it with one real, single use token, and only then
+opens the session. A page that never writes it mints no token. A stand in
+in a response header or a redirect location is left as is.
+
 **A file in the form is different.** When the request's `Content-Type` is
 `multipart/form-data`, the kernel parses it itself before dispatch: every part
 carrying a filename is stored through the same `FileService` `/file/upload`
@@ -2128,9 +2134,9 @@ line break or another control character is dropped with a warning. A themed
 response ignores `content-disposition`. `cache-control` is kept only on a
 response no visitor's session or credentials went into: when the request
 carries the session cookie or an `Authorization` header, or the response sets
-a cookie, the kernel serves `private, no-store` instead. Every request not
-authenticated by a bearer token mints a CSRF token into the visitor's session,
-and a bearer request carries `Authorization`, so today that is every response.
+a cookie, the kernel serves `private, no-store` instead. A page that renders
+no form and sets no status message opens no session and sets no cookie, so its
+`cache-control` survives.
 
 A response may redirect. `ApiResponse::redirect(location)` answers 303, and
 `redirect_with_status(location, status)` takes 301, 302, 303, 307 or 308. A

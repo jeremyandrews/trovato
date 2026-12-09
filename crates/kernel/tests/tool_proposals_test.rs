@@ -61,15 +61,27 @@ fn cleanup_for(app: &TestApp, user: Uuid) {
 }
 
 async fn mint(app: &TestApp, user: Uuid) -> (Uuid, String) {
-    let (token, raw) = ApiToken::create(&app.db, user, "proposals test", None)
-        .await
-        .unwrap();
+    let (token, raw) = ApiToken::create(
+        &app.db,
+        user,
+        "proposals test",
+        &trovato_kernel::auth_scope::TokenGrant::full(),
+    )
+    .await
+    .unwrap();
     let pool = app.db.clone();
     let id = token.id;
     common::defer_cleanup(move || async move {
         let _ = ApiToken::delete(&pool, id, user).await;
     });
     (token.id, raw)
+}
+
+/// A principal for a real token of `user`: the invoker reads the token's grant
+/// from the database on every call, so a principal must name one.
+async fn token_principal(app: &TestApp, user: Uuid) -> Principal {
+    let (id, _) = mint(app, user).await;
+    Principal::api_token(user, id)
 }
 
 async fn api(app: &TestApp, raw: &str, name: &str, body: Value) -> (StatusCode, Value) {
@@ -196,14 +208,10 @@ fn the_caller_by_effect_matrix() {
             ("session", Principal::session(a.admin), Channel::Api),
             (
                 "api_token",
-                Principal::api_token(a.admin, Uuid::nil()),
+                token_principal(app, a.admin).await,
                 Channel::Api,
             ),
-            (
-                "mcp",
-                Principal::api_token(a.admin, Uuid::nil()),
-                Channel::Mcp,
-            ),
+            ("mcp", token_principal(app, a.admin).await, Channel::Mcp),
             ("assistant", Principal::session(a.admin), Channel::Assistant),
         ];
         for (name, principal, channel) in callers {
@@ -308,7 +316,7 @@ fn applying_runs_the_stored_input_as_the_person_and_is_audited() {
         let title = format!("applied-{}", Uuid::now_v7().simple());
         let out = invoke(
             &app.state,
-            &Principal::api_token(a.admin, Uuid::nil()),
+            &token_principal(app, a.admin).await,
             Channel::Mcp,
             "item_create",
             json!({"content_type": "page", "title": title, "fields": {}}),
@@ -383,7 +391,7 @@ fn a_person_without_the_permission_cannot_apply() {
         let title = format!("denied-{}", Uuid::now_v7().simple());
         let out = invoke(
             &app.state,
-            &Principal::api_token(a.admin, Uuid::nil()),
+            &token_principal(app, a.admin).await,
             Channel::Mcp,
             "item_create",
             json!({"content_type": "page", "title": title, "fields": {}}),
@@ -424,7 +432,7 @@ fn applying_after_the_item_became_inaccessible_is_refused() {
         let item = make_item(app, a.admin, &format!("gone-{}", Uuid::now_v7().simple())).await;
         let out = invoke(
             &app.state,
-            &Principal::api_token(a.admin, Uuid::nil()),
+            &token_principal(app, a.admin).await,
             Channel::Mcp,
             "item_update",
             json!({"id": item, "title": "renamed", "fields": {}}),
@@ -461,7 +469,7 @@ fn rejecting_and_expiring_change_nothing_and_leave_records() {
         let propose = || async {
             invoke(
                 &app.state,
-                &Principal::api_token(a.admin, Uuid::nil()),
+                &token_principal(app, a.admin).await,
                 Channel::Mcp,
                 "item_delete",
                 json!({"id": victim}),
@@ -531,7 +539,7 @@ fn proposal_get_shows_a_requester_only_their_own() {
         cleanup_for(app, other);
         let out = invoke(
             &app.state,
-            &Principal::api_token(a.admin, Uuid::nil()),
+            &token_principal(app, a.admin).await,
             Channel::Mcp,
             "item_create",
             json!({"content_type": "page", "title": format!("pg-{}", Uuid::now_v7().simple()), "fields": {}}),
@@ -544,7 +552,7 @@ fn proposal_get_shows_a_requester_only_their_own() {
 
         let mine = invoke(
             &app.state,
-            &Principal::api_token(a.admin, Uuid::nil()),
+            &token_principal(app, a.admin).await,
             Channel::Mcp,
             "proposal_get",
             json!({"proposal_id": id}),
@@ -557,7 +565,7 @@ fn proposal_get_shows_a_requester_only_their_own() {
 
         let theirs = invoke(
             &app.state,
-            &Principal::api_token(other, Uuid::nil()),
+            &token_principal(app, other).await,
             Channel::Mcp,
             "proposal_get",
             json!({"proposal_id": id}),
@@ -575,7 +583,7 @@ fn proposal_get_shows_a_requester_only_their_own() {
 async fn mcp_proposal(app: &TestApp, requester: Uuid, tool: &str, input: Value) -> String {
     invoke(
         &app.state,
-        &Principal::api_token(requester, Uuid::nil()),
+        &token_principal(app, requester).await,
         Channel::Mcp,
         tool,
         input,
@@ -611,7 +619,7 @@ fn a_requester_reads_only_ids_of_what_another_person_applied() {
 
         let seen = invoke(
             &app.state,
-            &Principal::api_token(requester, Uuid::nil()),
+            &token_principal(app, requester).await,
             Channel::Mcp,
             "proposal_get",
             json!({"proposal_id": id}),

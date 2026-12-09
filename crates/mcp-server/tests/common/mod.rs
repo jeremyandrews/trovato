@@ -76,6 +76,10 @@ pub struct TestContext {
     pub admin_user_ctx: UserContext,
     /// Unprivileged user context (no roles/permissions).
     pub unprivileged_user_ctx: UserContext,
+    /// A `full` token of the admin user, for [`TestContext::mcp_server`].
+    pub admin_token: String,
+    /// A `full` token of the unprivileged user.
+    unprivileged_token: String,
 }
 
 impl TestContext {
@@ -113,31 +117,56 @@ impl TestContext {
                 .await
                 .expect("build unprivileged user context");
 
+        let admin_token = full_token(&state, admin_user.id).await;
+        let unprivileged_token = full_token(&state, unprivileged_user.id).await;
+
         Self {
             state,
             admin_user,
             admin_user_ctx,
             unprivileged_user_ctx,
+            admin_token,
+            unprivileged_token,
         }
     }
 
     /// Build an MCP server instance for the unprivileged user.
     pub fn unprivileged_mcp_server(&self) -> TrovatoMcpServer {
-        TrovatoMcpServer::new(
-            self.state.clone(),
-            "test_token_for_mcp".to_string(),
-            self.unprivileged_user_ctx.clone(),
-        )
+        TrovatoMcpServer::new(self.state.clone(), self.unprivileged_token.clone())
     }
 
     /// Build an MCP server instance for the admin user.
     pub fn mcp_server(&self) -> TrovatoMcpServer {
-        TrovatoMcpServer::new(
-            self.state.clone(),
-            "test_token_for_mcp".to_string(),
-            self.admin_user_ctx.clone(),
-        )
+        TrovatoMcpServer::new(self.state.clone(), self.admin_token.clone())
     }
+}
+
+/// A `full` token for `user_id`, under a name of its own.
+///
+/// The accounts are shared by every test binary, so a token is never deleted by
+/// the shared name: another binary's live token would go with it. The binary
+/// that minted one cannot delete it when it exits (nothing runs after the last
+/// test), so a day old token of this name is swept at the next start instead;
+/// the user rows outlive a run, and the tokens go with them when a test
+/// deletes its user.
+async fn full_token(state: &AppState, user_id: Uuid) -> String {
+    let _ = sqlx::query(
+        "DELETE FROM api_tokens WHERE user_id = $1 AND name LIKE 'mcp test %' \
+         AND created < NOW() - INTERVAL '1 day'",
+    )
+    .bind(user_id)
+    .execute(state.db())
+    .await;
+    let name = format!("mcp test {}", Uuid::now_v7().simple());
+    let (_, raw) = trovato_kernel::models::api_token::ApiToken::create(
+        state.db(),
+        user_id,
+        &name,
+        &trovato_kernel::auth_scope::TokenGrant::full(),
+    )
+    .await
+    .expect("mint a test token");
+    raw
 }
 
 /// Create a test user in the database, returning the `User` model.
@@ -221,15 +250,9 @@ impl TestContext {
             .await
             .expect("assign role");
         self.state.permissions().invalidate_user(user.id);
-        let user_ctx = trovato_mcp::auth::build_user_context(&self.state, &user)
-            .await
-            .expect("build user context");
+        let raw = full_token(&self.state, user.id).await;
         Caller {
-            server: TrovatoMcpServer::new(
-                self.state.clone(),
-                "test_token_for_mcp".to_string(),
-                user_ctx,
-            ),
+            server: TrovatoMcpServer::new(self.state.clone(), raw),
             user_id: user.id,
             role_id: role.id,
         }

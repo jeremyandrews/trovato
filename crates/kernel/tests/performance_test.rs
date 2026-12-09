@@ -982,7 +982,7 @@ fn create_token(html: &str) -> axum::http::Request<axum::body::Body> {
         .header("content-type", "application/json")
         .header("x-csrf-token", meta_csrf(html))
         .body(axum::body::Body::from(
-            serde_json::json!({ "name": "perf", "expires_in_days": 30 }).to_string(),
+            serde_json::json!({ "name": "perf", "scopes": ["content:read"], "expires_in_days": 30 }).to_string(),
         ))
         .unwrap()
 }

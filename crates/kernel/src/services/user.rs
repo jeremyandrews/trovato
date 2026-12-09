@@ -1200,6 +1200,8 @@ mod tests {
             consent_date: None,
             consent_version: None,
             data_retention_days: None,
+            credential_grant: None,
+            underlying_admin: false,
             pass_changed: None,
         }
     }

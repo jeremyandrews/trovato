@@ -432,7 +432,7 @@ fn a_bearer_authenticated_write_needs_no_csrf_token() {
             &app.db,
             user,
             "k1 test token",
-            None,
+            &trovato_kernel::auth_scope::TokenGrant::full(),
         )
         .await
         .expect("mint api token");

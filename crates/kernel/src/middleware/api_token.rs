@@ -77,6 +77,8 @@ pub async fn authenticate_api_token(
     }
 
     // If session already has a user (cookie auth), let it take precedence.
+    // Identity alone is correct (B419c): the cookie user keeps their own rights
+    // and the token is ignored, so no grant applies.
     if let Ok(Some(_)) = session.get::<Uuid>(SESSION_USER_ID).await {
         return next.run(request).await;
     }
@@ -94,13 +96,35 @@ pub async fn authenticate_api_token(
         }
     };
     let user_id = token.user.id;
+    // Judged on the path with any language prefix removed (`/it/user/password`
+    // is the password form too); an alias rewrite is judged again where it
+    // happens (`path_alias_fallback`), on the path it rewrites to.
+    let (judged, _) = crate::middleware::path_alias::strip_language_prefix(
+        request.uri().path(),
+        &state.known_languages(),
+    );
+    if let Some(refusal) = account_refusal(request.method(), &judged, &token.grant) {
+        return refusal;
+    }
+    let grant = token.grant.clone();
 
     // An ephemeral session for the rest of this request, holding the token's
     // user, in place of the cookie session the session layer created. The
     // layer's own session object is left untouched, so it is not saved and no
     // cookie is sent.
     let ephemeral = Session::new(None, Arc::new(MemoryStore::default()), None);
+    // The grant rides in the same ephemeral session, resolved just now from the
+    // database: the web helpers read it back to intersect the user's rights
+    // with it (`auth_scope::effective_rights`). A cookie session never holds it.
     if let Err(e) = ephemeral.insert(SESSION_USER_ID, user_id).await {
+        tracing::error!(error = %e, "failed to build the request session for an API token");
+        return AppError::with_status(StatusCode::INTERNAL_SERVER_ERROR, "Internal server error")
+            .into_response();
+    }
+    if let Err(e) = ephemeral
+        .insert(crate::auth_scope::SESSION_TOKEN_GRANT, &token.grant)
+        .await
+    {
         tracing::error!(error = %e, "failed to build the request session for an API token");
         return AppError::with_status(StatusCode::INTERNAL_SERVER_ERROR, "Internal server error")
             .into_response();
@@ -118,6 +142,7 @@ pub async fn authenticate_api_token(
     request.extensions_mut().insert(ApiTokenAuth {
         user_id,
         token_id: token.token_id,
+        grant,
     });
 
     // The same fact, for code that only has the session and the headers to go
@@ -125,6 +150,54 @@ pub async fn authenticate_api_token(
     // session key: it exists only while this request's future runs, only this
     // middleware can set it, and no cookie session can ever carry it.
     TOKEN_AUTHENTICATED.scope((), next.run(request)).await
+}
+
+/// Whether `path` is account management: a token without `full` is refused it.
+///
+/// Everything under `/user` (password, email, profile, sessions, passkeys,
+/// recovery codes, account deletion, the token form), the token API, and
+/// `/oauth/authorize`, which no token may use because only a person in a
+/// browser consents. A GET of another user's public page `/user/<id>` is a read
+/// and stays open. Refusing by prefix means a route added under `/user` later
+/// is refused to a narrow token unless it is listed here as open.
+pub(crate) fn account_refusal(
+    method: &axum::http::Method,
+    path: &str,
+    grant: &crate::auth_scope::TokenGrant,
+) -> Option<Response> {
+    let path = path.trim_end_matches('/');
+    if path == "/oauth/authorize" {
+        return Some(
+            AppError::forbidden(
+                "/oauth/authorize needs a person in a browser; no token may consent",
+            )
+            .into_response(),
+        );
+    }
+    if grant.is_full() {
+        return None;
+    }
+    let public_profile = method == axum::http::Method::GET
+        && path
+            .strip_prefix("/user/")
+            .is_some_and(|id| Uuid::parse_str(id).is_ok());
+    // Every administration page: a token without `full` is never an
+    // administrator, and a role of its owner that happens to hold a content
+    // permission an admin screen asks for does not open the screen.
+    let admin = path == "/admin" || path.starts_with("/admin/");
+    let account = admin
+        || path == "/user"
+        || path.starts_with("/user/")
+        || path == "/api/tokens"
+        || path.starts_with("/api/tokens/")
+        || path == "/api/v1/tokens"
+        || path.starts_with("/api/v1/tokens/");
+    (account && !public_profile).then(|| {
+        AppError::forbidden(
+            "Account management and administration need a token with the `full` scope",
+        )
+        .into_response()
+    })
 }
 
 /// The 401 for a token that does not authenticate anyone: unknown, expired,
@@ -154,10 +227,12 @@ pub fn is_token_authenticated() -> bool {
 /// Deliberately not inserted when a session cookie already identified the user:
 /// in that case the bearer header was ignored and the request is cookie-
 /// authenticated, so it is CSRF-exposed exactly as before.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct ApiTokenAuth {
     /// The user the token authenticated.
     pub user_id: Uuid,
     /// The token itself (its row id, never the token), for the audit.
     pub token_id: Uuid,
+    /// What the token may do, as resolved for this request.
+    pub grant: crate::auth_scope::TokenGrant,
 }

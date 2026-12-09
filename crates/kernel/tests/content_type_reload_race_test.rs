@@ -193,9 +193,14 @@ async fn reader_token(app: &TestApp) -> String {
             .execute(&pool)
             .await;
     });
-    let (token, raw) = ApiToken::create(&app.db, user_id, "content type reload test", None)
-        .await
-        .expect("mint token");
+    let (token, raw) = ApiToken::create(
+        &app.db,
+        user_id,
+        "content type reload test",
+        &trovato_kernel::auth_scope::TokenGrant::full(),
+    )
+    .await
+    .expect("mint token");
     let pool: PgPool = app.db.clone();
     common::defer_cleanup(move || async move {
         let _ = ApiToken::delete(&pool, token.id, user_id).await;

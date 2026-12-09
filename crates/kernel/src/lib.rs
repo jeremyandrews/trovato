@@ -9,6 +9,7 @@
 pub mod access;
 pub mod assistant;
 pub mod audit;
+pub mod auth_scope;
 pub mod batch;
 pub mod cache;
 pub mod circuit_breaker;
