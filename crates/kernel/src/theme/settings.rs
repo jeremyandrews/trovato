@@ -243,13 +243,7 @@ impl<'de> Deserialize<'de> for TextSize {
     }
 }
 
-/// A palette a theme offers. Its light and dark token sets are part (d)'s;
-/// here only its id and name are read, and every other key is left for it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Palette {
-    pub id: String,
-    pub name: String,
-}
+pub use super::palette::Palette;
 
 /// `[options]` in `theme.toml`: which structural options the theme offers,
 /// with which values, and which fonts. An option left out is not offered.

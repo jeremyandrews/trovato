@@ -1,3 +1,310 @@
+//! Palettes (themes part (d), `docs/design/themes.md`, "Colour and contrast
+//! (part (d))" and "Light and dark (part (d))"): a light and a dark set of
+//! the design's colour tokens, written in OKLCH in `theme.toml`, and the
+//! rules a palette must pass before its theme loads.
+//!
+//! ```toml
+//! [[palettes]]
+//! id = "bonaccia"
+//! name = "Bonaccia"
+//! light = { page = "oklch(0.985 0.005 230)", surface = "oklch(0.96 0.012 230)", … }
+//! dark = { page = "oklch(0.21 0.015 240)", … }
+//! ```
+//!
+//! (`[palettes.light]` and `[palettes.dark]` tables are the same TOML.) A
+//! palette missing a token, with a value not written `oklch(L C H)`, or
+//! breaking a rule refuses its theme with the palette, the mode, the rule and
+//! the numbers.
+
+use serde::{Deserialize, Serialize};
+
+use super::accent;
+use super::colour::{Oklch, Vision, apca_lc, contrast, distance, luminance};
+
+/// A colour scheme.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    Light,
+    Dark,
+}
+
+impl Mode {
+    pub const ALL: [Self; 2] = [Self::Light, Self::Dark];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Light => "light",
+            Self::Dark => "dark",
+        }
+    }
+}
+
+/// One mode's tokens; each is the custom property of the same name.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct Tokens {
+    pub page: Oklch,
+    /// Cards.
+    pub surface: Oklch,
+    pub surface_quote: Oklch,
+    pub surface_code: Oklch,
+    pub surface_header: Oklch,
+    pub text: Oklch,
+    pub text_muted: Oklch,
+    pub text_faint: Oklch,
+    pub border: Oklch,
+    /// The palette's own accent, before any owner's accent is adjusted.
+    pub accent: Oklch,
+    pub ok: Oklch,
+    pub warn: Oklch,
+    pub error: Oklch,
+    pub diff_add: Oklch,
+    pub diff_del: Oklch,
+}
+
+/// The surfaces' names, in [`Tokens::surfaces`] order.
+pub const SURFACES: [&str; 5] = [
+    "page",
+    "surface",
+    "surface-quote",
+    "surface-code",
+    "surface-header",
+];
+
+impl Tokens {
+    /// Everything text and the accent are drawn on.
+    pub fn surfaces(&self) -> [Oklch; 5] {
+        [
+            self.page,
+            self.surface,
+            self.surface_quote,
+            self.surface_code,
+            self.surface_header,
+        ]
+    }
+
+    fn named(&self) -> [(&'static str, Oklch); 15] {
+        let [page, surface, quote, code, header] = SURFACES;
+        [
+            (page, self.page),
+            (surface, self.surface),
+            (quote, self.surface_quote),
+            (code, self.surface_code),
+            (header, self.surface_header),
+            ("text", self.text),
+            ("text-muted", self.text_muted),
+            ("text-faint", self.text_faint),
+            ("border", self.border),
+            ("accent", self.accent),
+            ("ok", self.ok),
+            ("warn", self.warn),
+            ("error", self.error),
+            ("diff-add", self.diff_add),
+            ("diff-del", self.diff_del),
+        ]
+    }
+
+    /// Every rule of the design but the accent's, which [`accent::check`]
+    /// holds; the first broken, with its numbers.
+    fn check(&self, mode: Mode) -> Result<(), String> {
+        for (name, colour) in self.named() {
+            if !colour.in_gamut() {
+                return Err(format!("--{name} is outside the sRGB gamut"));
+            }
+        }
+        for (name, colour) in SURFACES.into_iter().zip(self.surfaces()) {
+            let y = luminance(colour.to_linear());
+            match mode {
+                Mode::Light if y < 0.5 => {
+                    return Err(format!(
+                        "--{name} has relative luminance {y:.3}; light mode needs every surface \
+                         at 0.5 or more"
+                    ));
+                }
+                Mode::Dark if y > 0.05 => {
+                    return Err(format!(
+                        "--{name} has relative luminance {y:.3}; dark mode needs every surface \
+                         at 0.05 or less"
+                    ));
+                }
+                _ => {}
+            }
+        }
+        if mode == Mode::Dark {
+            if self.page.l < 0.18 {
+                return Err(format!("--page lightness {:.3} is under 0.18", self.page.l));
+            }
+            if self.text.l > 0.95 {
+                return Err(format!("--text lightness {:.3} is over 0.95", self.text.l));
+            }
+            for (name, ground) in [("page", self.page), ("surface", self.surface)] {
+                let (text, ground) = (self.text.to_linear(), ground.to_linear());
+                let ratio = contrast(text, ground);
+                if !(7.0..=15.0).contains(&ratio) {
+                    return Err(format!(
+                        "--text on --{name} is {ratio:.2}:1; body text needs 7:1 to 15:1 in \
+                         dark mode"
+                    ));
+                }
+                let lc = apca_lc(text, ground).abs();
+                if lc < 75.0 {
+                    return Err(format!(
+                        "--text on --{name} has APCA Lc {lc:.1}; dark mode needs 75 or more"
+                    ));
+                }
+            }
+        }
+        let body = 7.0;
+        let secondary = 4.5;
+        let pairs = [
+            ("text", self.text, "page", self.page, body, "body text"),
+            (
+                "text",
+                self.text,
+                "surface",
+                self.surface,
+                body,
+                "body text",
+            ),
+            (
+                "text",
+                self.text,
+                "diff-add",
+                self.diff_add,
+                body,
+                "body text",
+            ),
+            (
+                "text",
+                self.text,
+                "diff-del",
+                self.diff_del,
+                body,
+                "body text",
+            ),
+            (
+                "text-muted",
+                self.text_muted,
+                "page",
+                self.page,
+                secondary,
+                "muted text",
+            ),
+            (
+                "text-muted",
+                self.text_muted,
+                "surface",
+                self.surface,
+                secondary,
+                "muted text",
+            ),
+            (
+                "text-faint",
+                self.text_faint,
+                "page",
+                self.page,
+                secondary,
+                "faint text",
+            ),
+            (
+                "text-faint",
+                self.text_faint,
+                "surface",
+                self.surface,
+                secondary,
+                "faint text",
+            ),
+        ];
+        let apart = [
+            ("ok", self.ok, "error", self.error),
+            ("diff-add", self.diff_add, "diff-del", self.diff_del),
+        ];
+        for vision in Vision::ALL {
+            let seen = |colour: Oklch| vision.simulate(colour.to_linear());
+            for (fg, fg_colour, bg, bg_colour, least, role) in pairs {
+                let ratio = contrast(seen(fg_colour), seen(bg_colour));
+                if ratio < least {
+                    return Err(format!(
+                        "--{fg} on --{bg} is {ratio:.2}:1 under {}; {role} needs {least}:1",
+                        vision.as_str()
+                    ));
+                }
+            }
+            for (a, a_colour, b, b_colour) in apart {
+                let d = distance(seen(a_colour), seen(b_colour));
+                if d < 0.08 {
+                    return Err(format!(
+                        "--{a} and --{b} are {d:.3} apart in OKLab under {}; they need 0.08",
+                        vision.as_str()
+                    ));
+                }
+            }
+        }
+        accent::check(self, self.accent).map(drop)
+    }
+}
+
+/// A palette a theme offers, its token sets checked.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Palette {
+    pub id: String,
+    pub name: String,
+    pub light: Tokens,
+    pub dark: Tokens,
+}
+
+impl Palette {
+    pub fn tokens(&self, mode: Mode) -> &Tokens {
+        match mode {
+            Mode::Light => &self.light,
+            Mode::Dark => &self.dark,
+        }
+    }
+
+    /// Every rule, in both modes.
+    pub fn check(&self) -> Result<(), String> {
+        for mode in Mode::ALL {
+            self.tokens(mode)
+                .check(mode)
+                .map_err(|e| format!("palette {}, {}: {e}", self.id, mode.as_str()))?;
+        }
+        Ok(())
+    }
+}
+
+/// A `[[palettes]]` table as written. Its token sets are read only by
+/// [`ManifestPalette::check`], so a palette missing one refuses its theme
+/// with a reason instead of failing to parse.
+#[derive(Debug, Clone, Deserialize)]
+pub struct ManifestPalette {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    light: Option<toml::Value>,
+    #[serde(default)]
+    dark: Option<toml::Value>,
+}
+
+impl ManifestPalette {
+    /// The palette, its tokens parsed into numbers and every rule passed.
+    pub fn check(self) -> Result<Palette, String> {
+        let id = self.id;
+        let tokens = |set: Option<toml::Value>, mode: Mode| -> Result<Tokens, String> {
+            set.ok_or_else(|| format!("palette {id} has no {} token set", mode.as_str()))?
+                .try_into()
+                .map_err(|e| format!("palette {id}, {}: {e}", mode.as_str()))
+        };
+        let palette = Palette {
+            light: tokens(self.light, Mode::Light)?,
+            dark: tokens(self.dark, Mode::Dark)?,
+            id,
+            name: self.name,
+        };
+        palette.check()?;
+        Ok(palette)
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 pub(crate) mod tests {
@@ -130,7 +437,7 @@ pub(crate) mod tests {
             (
                 Mode::Dark,
                 |t| t.text_faint = oklch(0.6, 0.02, 235.0),
-                "--text-faint on --page",
+                "--text-faint on --surface",
             ),
             (
                 Mode::Light,

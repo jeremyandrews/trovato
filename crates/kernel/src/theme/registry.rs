@@ -177,23 +177,29 @@ struct Manifest {
     #[serde(default)]
     defaults: super::settings::SettingsInput,
     #[serde(default)]
-    palettes: Vec<super::settings::Palette>,
+    palettes: Vec<super::palette::ManifestPalette>,
     /// `[breakpoints]`, `[gap_scale]` and `color_tokens` (B478b).
     #[serde(flatten)]
     tokens: super::tokens::ManifestTokens,
 }
 
 impl Manifest {
-    fn settings(&self) -> super::settings::ManifestSettings {
-        super::settings::ManifestSettings {
+    /// The settings, each palette's token sets parsed and checked.
+    fn settings(&self) -> Result<super::settings::ManifestSettings, String> {
+        Ok(super::settings::ManifestSettings {
             options: self.options.clone(),
             defaults: self.defaults.clone(),
-            palettes: self.palettes.clone(),
+            palettes: self
+                .palettes
+                .iter()
+                .cloned()
+                .map(super::palette::ManifestPalette::check)
+                .collect::<Result<_, _>>()?,
             font_budget_kb: self.font_budget_kb,
             font_budget_reason: self.font_budget_reason.clone(),
             font_code: self.font_code,
             tokens: self.tokens.clone(),
-        }
+        })
     }
 }
 
@@ -372,7 +378,7 @@ fn resolve_bases(found: Vec<(ThemeInfo, Manifest)>) -> (Vec<ThemeInfo>, Vec<(The
                     .map_err(|_| format!("its base {base} is refused"))?;
                 (parent.schema.clone(), parent.chain_dirs(), false)
             };
-            let schema = manifest.settings().apply(&base_schema, base_is_stock)?;
+            let schema = manifest.settings()?.apply(&base_schema, base_is_stock)?;
             let mut chain = base_chain;
             chain.extend(info.dir.clone());
             Ok(ThemeInfo {

@@ -1,3 +1,189 @@
+//! The owner's accent, adjusted to a palette (themes part (d),
+//! `docs/design/themes.md`, "Colour and contrast (part (d))").
+//!
+//! The owner's `#rrggbb` is what is stored; the light and dark accents drawn
+//! from it are derived wherever they are needed, never stored. Each mode
+//! moves the colour's OKLCH lightness only, hue and chroma kept (chroma
+//! drops only to stay in the sRGB gamut), to the lightness nearest the
+//! owner's at which links reach 4.5:1 against every surface of the mode
+//! (and so UI parts their 3:1), and `--on-accent`, the palette's `--text`
+//! or `--page`, reaches 4.5:1 on the accent fill, in every [`Vision`]. With
+//! no lightness that does, the palette's own accent is used, with the
+//! reason.
+
+use super::colour::{Oklch, Vision, linear_from_srgb, luminance, luminance_ratio as ratio};
+use super::palette::{Mode, Palette, SURFACES, Tokens};
+
+/// The lightness step the search moves by.
+pub const STEP: f64 = 0.001;
+
+/// Links on every surface. UI parts need 3:1, which this implies.
+const LINK_CONTRAST: f64 = 4.5;
+
+/// What is drawn on an accent fill.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OnAccent {
+    Text,
+    Page,
+}
+
+/// One mode's accent.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ModeAccent {
+    pub accent: Oklch,
+    pub on_accent: OnAccent,
+    /// Whether the accent differs from the owner's colour.
+    pub moved: bool,
+    /// Why the palette's own accent is used instead of the owner's.
+    pub fallback: Option<String>,
+}
+
+/// The owner's accent in each mode.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AdjustedAccent {
+    pub light: ModeAccent,
+    pub dark: ModeAccent,
+}
+
+impl AdjustedAccent {
+    pub fn mode(&self, mode: Mode) -> &ModeAccent {
+        match mode {
+            Mode::Light => &self.light,
+            Mode::Dark => &self.dark,
+        }
+    }
+}
+
+/// `#rrggbb`.
+fn from_hex(hex: &str) -> Option<Oklch> {
+    let digits = hex.strip_prefix('#').filter(|d| d.len() == 6)?;
+    let value = u32::from_str_radix(digits, 16).ok()?;
+    let rgb = [16, 8, 0].map(|shift| linear_from_srgb(f64::from((value >> shift) & 0xff) / 255.0));
+    Some(Oklch::from_linear(rgb))
+}
+
+/// The luminance each [`Vision`] sees of a mode's surfaces, `--text` and
+/// `--page`, worked out once per mode rather than once per lightness tried.
+struct Grounds {
+    surfaces: [[f64; 5]; 6],
+    text: [f64; 6],
+    page: [f64; 6],
+}
+
+impl Grounds {
+    fn new(tokens: &Tokens) -> Self {
+        let seen = |colour: Oklch| Vision::ALL.map(|v| luminance(v.simulate(colour.to_linear())));
+        let surfaces = tokens.surfaces().map(seen);
+        Self {
+            surfaces: std::array::from_fn(|v| surfaces.map(|s| s[v])),
+            text: seen(tokens.text),
+            page: seen(tokens.page),
+        }
+    }
+
+    /// `--on-accent` for `accent`, and the least contrast it has on it in
+    /// any vision.
+    fn on_accent(&self, accent: &[f64; 6]) -> (OnAccent, f64) {
+        let least = |ground: &[f64; 6]| {
+            (0..6)
+                .map(|v| ratio(ground[v], accent[v]))
+                .fold(f64::INFINITY, f64::min)
+        };
+        let (text, page) = (least(&self.text), least(&self.page));
+        if text >= page {
+            (OnAccent::Text, text)
+        } else {
+            (OnAccent::Page, page)
+        }
+    }
+
+    fn check(&self, accent: Oklch) -> Result<OnAccent, String> {
+        let seen = Vision::ALL.map(|v| luminance(v.simulate(accent.to_linear())));
+        for (v, vision) in Vision::ALL.iter().enumerate() {
+            for (name, surface) in SURFACES.iter().zip(self.surfaces[v]) {
+                let r = ratio(seen[v], surface);
+                if r < LINK_CONTRAST {
+                    return Err(format!(
+                        "--accent on --{name} is {r:.2}:1 under {}; links need \
+                         {LINK_CONTRAST}:1",
+                        vision.as_str()
+                    ));
+                }
+            }
+        }
+        let (on_accent, r) = self.on_accent(&seen);
+        if r < LINK_CONTRAST {
+            return Err(format!(
+                "neither --text nor --page reaches {LINK_CONTRAST}:1 on --accent (at best \
+                 {r:.2}:1)"
+            ));
+        }
+        Ok(on_accent)
+    }
+}
+
+/// Whether `accent` meets every accent rule on `tokens`, and with which
+/// `--on-accent`.
+pub fn check(tokens: &Tokens, accent: Oklch) -> Result<OnAccent, String> {
+    Grounds::new(tokens).check(accent)
+}
+
+/// The owner's accent (`#rrggbb`; `None` or empty for the palette's own)
+/// in each mode of `palette`.
+pub fn adjust(palette: &Palette, input: Option<&str>) -> AdjustedAccent {
+    let wanted = input
+        .filter(|hex| !hex.is_empty())
+        .map(|hex| (hex, from_hex(hex)));
+    let in_mode = |mode: Mode| {
+        let tokens = palette.tokens(mode);
+        let grounds = Grounds::new(tokens);
+        let own = |fallback: Option<String>| {
+            let seen = Vision::ALL.map(|v| luminance(v.simulate(tokens.accent.to_linear())));
+            ModeAccent {
+                accent: tokens.accent,
+                on_accent: grounds.on_accent(&seen).0,
+                moved: false,
+                fallback,
+            }
+        };
+        match wanted {
+            None => own(None),
+            Some((hex, None)) => own(Some(format!("{hex} is not a colour written #rrggbb"))),
+            Some((hex, Some(wanted))) => nearest(&grounds, wanted).unwrap_or_else(|| {
+                own(Some(format!(
+                    "no lightness of {hex} keeps links readable on every {} surface; the \
+                     palette's own accent is used",
+                    mode.as_str()
+                )))
+            }),
+        }
+    };
+    AdjustedAccent {
+        light: in_mode(Mode::Light),
+        dark: in_mode(Mode::Dark),
+    }
+}
+
+/// The passing lightness nearest `wanted`'s, searching outwards a [`STEP`]
+/// at a time, lighter first on a tie.
+fn nearest(grounds: &Grounds, wanted: Oklch) -> Option<ModeAccent> {
+    let steps = (1.0 / STEP).round() as i32;
+    (0..=steps)
+        .flat_map(|k| [k, -k])
+        .map(|k| wanted.l + f64::from(k) * STEP)
+        .filter(|l| (0.0..=1.0).contains(l))
+        .find_map(|l| {
+            let accent = Oklch { l, ..wanted }.fit_gamut();
+            let on_accent = grounds.check(accent).ok()?;
+            Some(ModeAccent {
+                accent,
+                on_accent,
+                moved: accent != wanted,
+                fallback: None,
+            })
+        })
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
