@@ -75,6 +75,12 @@ fn role_name(role: Uuid, field: &str, op: &str) -> String {
     format!("role__{role}__{field}__{op}")
 }
 
+/// The element id of the box named `name`: one rule for the box and for the
+/// error that points at it.
+fn box_id(name: &str) -> String {
+    name.replace("__", "-")
+}
+
 /// The choices as stored: limits on the fields, grants on the roles.
 fn stored_choices(
     type_name: &str,
@@ -107,19 +113,33 @@ fn posted_choices(
     posted: &PostedForm,
     fields: &[trovato_sdk::types::FieldDefinition],
     roles: &[RoleColumn],
+    stored: &Choices,
 ) -> Choices {
     let mut out = Choices::new();
     for field in fields {
         for op in OPERATIONS {
+            let key = (field.field_name.clone(), op);
+            let anyone = posted.contains(&anyone_name(&field.field_name, op));
+            // The browser does not post the boxes a ticked "Anyone" disabled,
+            // so a row left open keeps what is stored: a page shown again
+            // after a refusal must not lose it.
+            let ticked = if anyone {
+                stored
+                    .get(&key)
+                    .map(|c| c.roles.clone())
+                    .unwrap_or_default()
+            } else {
+                roles
+                    .iter()
+                    .filter(|r| posted.contains(&role_name(r.id, &field.field_name, op)))
+                    .map(|r| r.id)
+                    .collect()
+            };
             out.insert(
-                (field.field_name.clone(), op),
+                key,
                 Choice {
-                    anyone: posted.contains(&anyone_name(&field.field_name, op)),
-                    roles: roles
-                        .iter()
-                        .filter(|r| posted.contains(&role_name(r.id, &field.field_name, op)))
-                        .map(|r| r.id)
-                        .collect(),
+                    anyone,
+                    roles: ticked,
                 },
             );
         }
@@ -148,7 +168,7 @@ fn problems(
         for role in roles {
             if edit.roles.contains(&role.id) && !view.roles.contains(&role.id) {
                 errors.push(FieldError::on(
-                    &format!("role-{}-{}-edit", role.id, field.field_name),
+                    &box_id(&role_name(role.id, &field.field_name, "edit")),
                     crate::i18n::UiMessage::new(
                         "{role} may change {field} but not see it. Tick see for {role} too, or \
                          untick change.",
@@ -253,7 +273,7 @@ async fn render(
                     let name = role_name(r.id, &field.field_name, op);
                     inputs.push(name.clone());
                     Cell {
-                        id: name.replace("__", "-"),
+                        id: box_id(&name),
                         name,
                         role: r.name.clone(),
                         checked: choice.roles.contains(&r.id),
@@ -276,7 +296,7 @@ async fn render(
                 key: format!("{}-{op}", field.field_name),
                 label: field.label.clone(),
                 verb,
-                anyone_id: any.replace("__", "-"),
+                anyone_id: box_id(&any),
                 anyone_name: any,
                 anyone: choice.anyone,
                 cells,
@@ -379,7 +399,8 @@ async fn save(
         }
     };
     let fields = &content_type.fields;
-    let choices = posted_choices(&posted, fields, &roles);
+    let before = stored_choices(&type_name, fields, &roles);
+    let choices = posted_choices(&posted, fields, &roles, &before);
     let errors = problems(fields, &roles, &choices);
     if !errors.is_empty() {
         return render(
@@ -398,7 +419,6 @@ async fn save(
     }
 
     // The limits, one write for the type.
-    let before = stored_choices(&type_name, fields, &roles);
     let limits: Vec<(String, FieldLimits)> = fields
         .iter()
         .map(|f| {
@@ -432,6 +452,7 @@ async fn save(
     // The grants of every limited row, within what the editor holds. An open
     // row's grants are left as they are.
     let editor = super::helpers::user_context_for(&state, &user).await;
+    let mut grants_failed = false;
     for ((field, op), choice) in &choices {
         if choice.anyone {
             continue;
@@ -452,6 +473,7 @@ async fn save(
             };
             if let Err(e) = result {
                 tracing::error!(error = %e, role_id = %role.id, "failed to change a field grant");
+                grants_failed = true;
             }
         }
     }
@@ -459,6 +481,11 @@ async fn save(
     // A decision cached under the old limits goes now, on every server.
     state.items().flush_field_access_cache();
     crate::cache::generation::bump(crate::cache::generation::CacheKind::FieldAccess);
+    if grants_failed {
+        return render_server_error(
+            "Some of the roles could not be changed. Open the page again to see what was saved.",
+        );
+    }
     if view_changed {
         // The search vector leaves out a field limited to see.
         if let Err(e) = state.search().reindex_bundle(&type_name).await {
