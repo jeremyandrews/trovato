@@ -335,15 +335,28 @@ fn a_role_removed_mid_session_takes_effect_on_the_next_mcp_call() {
         // invalidating: another server removing the role leaves this one's
         // cache stale until the cross process signal arrives, and a token
         // call must not depend on that.
+        // Other test processes share this Redis and publish their own cache
+        // invalidations, which clear this process's cache at any moment, so
+        // the stale state is set up again if one lands between the steps.
         let record = app.state.users().find_by_id(user).await.unwrap().unwrap();
-        let warm = app.state.permissions().user_access(&record).await.unwrap();
-        assert!(warm.permissions.contains("create content"));
-        Role::remove_from_user(&app.db, user, role.id)
-            .await
-            .unwrap();
-        let stale = app.state.permissions().user_access(&record).await.unwrap();
+        let mut stale_seen = false;
+        for _ in 0..10 {
+            let warm = app.state.permissions().user_access(&record).await.unwrap();
+            assert!(warm.permissions.contains("create content"));
+            Role::remove_from_user(&app.db, user, role.id)
+                .await
+                .unwrap();
+            let stale = app.state.permissions().user_access(&record).await.unwrap();
+            if stale.permissions.contains("create content") {
+                stale_seen = true;
+                break;
+            }
+            // A foreign signal emptied the cache: restore the role, start over.
+            Role::assign_to_user(&app.db, user, role.id).await.unwrap();
+            app.state.permissions().invalidate_user(user);
+        }
         assert!(
-            stale.permissions.contains("create content"),
+            stale_seen,
             "the cache is stale, as on a server that has not heard of the change"
         );
         let after = catalog(&app.state, &principal).await.unwrap();
