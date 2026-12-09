@@ -3,7 +3,7 @@
 //!
 //! A WAT probe calls the real host function with the allowlist of a plugin
 //! that owns three tables (`b491_ledger`, `b491_balance`, `b491_grant`) and
-//! `group_type`, a kernel table whose cache generation a write bumps.
+//! `lens_config`, a kernel table whose cache generation a write bumps.
 //!
 //! Requires Postgres and Redis.
 
@@ -45,7 +45,7 @@ fn batch_wat(ops: &str) -> String {
 fn policy() -> DbPolicy {
     let manifest = "name = \"batch_probe\"\ndescription = \"probe\"\nversion = \"0.1.0\"\n\
          [capabilities]\nhost_interfaces = [\"db\"]\n\
-         db_tables = [\"b491_ledger\", \"b491_balance\", \"b491_grant\", \"group_type\"]\n";
+         db_tables = [\"b491_ledger\", \"b491_balance\", \"b491_grant\", \"lens_config\"]\n";
     let info = PluginInfo::parse_str(manifest, std::path::Path::new("batch_probe.info.toml"))
         .expect("probe manifest parses");
     DbPolicy::derive(&info, std::path::Path::new("."))
@@ -126,8 +126,8 @@ impl Run {
                     .await
                     .ok();
             }
-            sqlx::query("DELETE FROM group_type WHERE machine_name LIKE $1")
-                .bind(format!("b491_{run}%"))
+            sqlx::query("DELETE FROM lens_config WHERE item_type = $1")
+                .bind(format!("b491_{run}"))
                 .execute(&pool)
                 .await
                 .ok();
@@ -192,19 +192,19 @@ impl Run {
 fn inserts_on_two_tables_commit_together() {
     run_test(async {
         let app = common::shared_app().await;
-        let run = Run::new(&app).await;
+        let run = Run::new(app).await;
         let ops = json!([
             run.ledger("a"),
             run.ledger("b"),
             {"op": "insert", "table": "b491_grant", "data": {"id": run.key("g"), "run": run.id}},
         ]);
-        let answer = batch(&app, &ops).await;
+        let answer = batch(app, &ops).await;
         assert!(answer.code > 0, "batch refused with {}", answer.code);
         let results = answer.body.as_array().expect("one entry per op");
         assert_eq!(results.len(), 3);
         assert_eq!(results[0]["id"], run.key("a"));
-        assert_eq!(run.count(&app, "b491_ledger").await, 2);
-        assert_eq!(run.count(&app, "b491_grant").await, 1);
+        assert_eq!(run.count(app, "b491_ledger").await, 2);
+        assert_eq!(run.count(app, "b491_grant").await, 1);
     });
 }
 
@@ -212,10 +212,10 @@ fn inserts_on_two_tables_commit_together() {
 fn a_unique_violation_leaves_earlier_ops_unwritten() {
     run_test(async {
         let app = common::shared_app().await;
-        let run = Run::new(&app).await;
+        let run = Run::new(app).await;
         let ops = json!([run.ledger("a"), run.ledger("b"), run.ledger("a")]);
-        assert_eq!(batch(&app, &ops).await.code, ERR_DB_CONSTRAINT);
-        assert_eq!(run.count(&app, "b491_ledger").await, 0);
+        assert_eq!(batch(app, &ops).await.code, ERR_DB_CONSTRAINT);
+        assert_eq!(run.count(app, "b491_ledger").await, 0);
     });
 }
 
@@ -224,9 +224,9 @@ fn a_guarded_add_aborts_the_batch_when_the_balance_is_short() {
     run_test(async {
         let app = common::shared_app().await;
         for (balance, aborts, left, ledger_rows) in [(300, true, 300, 0), (800, false, 300, 1)] {
-            let run = Run::new(&app).await;
-            run.seed_balance(&app, balance, 0).await;
-            let answer = batch(&app, &run.reserve("refund", 500)).await;
+            let run = Run::new(app).await;
+            run.seed_balance(app, balance, 0).await;
+            let answer = batch(app, &run.reserve("refund", 500)).await;
             if aborts {
                 assert_eq!(answer.code, ERR_DB_GUARD_UNMATCHED);
             } else {
@@ -235,9 +235,9 @@ fn a_guarded_add_aborts_the_batch_when_the_balance_is_short() {
                     json!([{"rows": 1}, {"id": run.key("refund"), "run": run.id, "note": null}])
                 );
             }
-            assert_eq!(run.refundable(&app).await, left, "balance {balance}");
+            assert_eq!(run.refundable(app).await, left, "balance {balance}");
             assert_eq!(
-                run.count(&app, "b491_ledger").await,
+                run.count(app, "b491_ledger").await,
                 ledger_rows,
                 "balance {balance}"
             );
@@ -249,9 +249,9 @@ fn a_guarded_add_aborts_the_batch_when_the_balance_is_short() {
 fn two_reservations_started_together_let_exactly_one_through() {
     run_test(async {
         let app = common::shared_app().await;
-        let run = Run::new(&app).await;
+        let run = Run::new(app).await;
         for round in 0..50 {
-            run.seed_balance(&app, 1000, 0).await;
+            run.seed_balance(app, 1000, 0).await;
             sqlx::query("DELETE FROM b491_ledger WHERE run = $1")
                 .bind(&run.id)
                 .execute(&app.db)
@@ -261,7 +261,7 @@ fn two_reservations_started_together_let_exactly_one_through() {
                 run.reserve(&format!("a{round}"), 600),
                 run.reserve(&format!("b{round}"), 600),
             );
-            let (a, b) = tokio::join!(batch(&app, &first), batch(&app, &second));
+            let (a, b) = tokio::join!(batch(app, &first), batch(app, &second));
             let mut codes = [a.code > 0, b.code > 0];
             codes.sort();
             assert_eq!(
@@ -271,8 +271,8 @@ fn two_reservations_started_together_let_exactly_one_through() {
                 a.code,
                 b.code
             );
-            assert_eq!(run.refundable(&app).await, 400, "round {round}");
-            assert_eq!(run.count(&app, "b491_ledger").await, 1, "round {round}");
+            assert_eq!(run.refundable(app).await, 400, "round {round}");
+            assert_eq!(run.count(app, "b491_ledger").await, 1, "round {round}");
         }
     });
 }
@@ -281,17 +281,17 @@ fn two_reservations_started_together_let_exactly_one_through() {
 fn a_stale_snapshot_drops_the_grant_written_with_it() {
     run_test(async {
         let app = common::shared_app().await;
-        let run = Run::new(&app).await;
-        run.seed_balance(&app, 100, 10).await;
+        let run = Run::new(app).await;
+        run.seed_balance(app, 100, 10).await;
         let ops = json!([
             {"op": "update", "table": "b491_balance", "set": {"refundable": 0}, "guard": true,
              "where": [{"field": "id", "op": "=", "value": run.key("bal")},
                        {"field": "provider_synced_at", "op": "<", "value": 5}]},
             {"op": "insert", "table": "b491_grant", "data": {"id": run.key("g"), "run": run.id}},
         ]);
-        assert_eq!(batch(&app, &ops).await.code, ERR_DB_GUARD_UNMATCHED);
-        assert_eq!(run.count(&app, "b491_grant").await, 0);
-        assert_eq!(run.refundable(&app).await, 100);
+        assert_eq!(batch(app, &ops).await.code, ERR_DB_GUARD_UNMATCHED);
+        assert_eq!(run.count(app, "b491_grant").await, 0);
+        assert_eq!(run.refundable(app).await, 100);
     });
 }
 
@@ -299,7 +299,7 @@ fn a_stale_snapshot_drops_the_grant_written_with_it() {
 fn a_refused_batch_writes_nothing() {
     run_test(async {
         let app = common::shared_app().await;
-        let run = Run::new(&app).await;
+        let run = Run::new(app).await;
         let fifty_one: Vec<Value> = (0..51).map(|i| run.ledger(&format!("n{i}"))).collect();
         let cases: [(&str, Value, i32); 6] = [
             (
@@ -335,19 +335,19 @@ fn a_refused_batch_writes_nothing() {
         ];
         for (name, bad, code) in cases {
             let ops = json!([run.ledger("first"), bad]);
-            assert_eq!(batch(&app, &ops).await.code, code, "{name}");
+            assert_eq!(batch(app, &ops).await.code, code, "{name}");
         }
         assert_eq!(
-            batch(&app, &json!(fifty_one)).await.code,
+            batch(app, &json!(fifty_one)).await.code,
             ERR_DB_BATCH_TOO_LARGE,
             "51 ops"
         );
         assert_eq!(
-            batch(&app, &json!([])).await.code,
+            batch(app, &json!([])).await.code,
             ERR_PARAM_DESERIALIZE,
             "no ops"
         );
-        assert_eq!(run.count(&app, "b491_ledger").await, 0);
+        assert_eq!(run.count(app, "b491_ledger").await, 0);
     });
 }
 
@@ -355,30 +355,67 @@ fn a_refused_batch_writes_nothing() {
 fn cache_generations_bump_once_after_a_commit_and_not_after_a_rollback() {
     run_test(async {
         let app = common::shared_app().await;
-        let run = Run::new(&app).await;
-        let group = |name: &str| {
-            json!({"op": "insert", "table": "group_type",
-                   "data": {"machine_name": format!("b491_{}{name}", run.id),
-                            "label": "b491", "created": 0, "changed": 0}})
+        let run = Run::new(app).await;
+        let lens = |name: &str| {
+            json!({"op": "insert", "table": "lens_config",
+                   "data": {"item_type": format!("b491_{}", run.id), "lens": name,
+                            "config": "{}", "changed": 0}})
         };
         let generation = || async {
             tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-            generation::current(app.state.redis(), CacheKind::GroupTypes)
+            generation::current(app.state.redis(), CacheKind::Lenses)
                 .await
                 .unwrap_or(0)
         };
 
         let before = generation().await;
-        let rolled_back = json!([group("a"), run.ledger("x"), run.ledger("x")]);
-        assert_eq!(batch(&app, &rolled_back).await.code, ERR_DB_CONSTRAINT);
+        let rolled_back = json!([lens("a"), run.ledger("x"), run.ledger("x")]);
+        assert_eq!(batch(app, &rolled_back).await.code, ERR_DB_CONSTRAINT);
         assert_eq!(
             generation().await,
             before,
             "a rolled back batch bumps nothing"
         );
 
-        let committed = json!([group("a"), group("b")]);
-        assert!(batch(&app, &committed).await.code > 0);
+        let committed = json!([lens("a"), lens("b")]);
+        assert!(batch(app, &committed).await.code > 0);
         assert_eq!(generation().await, before + 1, "one bump for two writes");
+    });
+}
+
+#[test]
+fn upsert_delete_and_set_with_add_answer_and_a_guarded_delete_that_matches_nothing_aborts() {
+    run_test(async {
+        let app = common::shared_app().await;
+        let run = Run::new(app).await;
+        run.seed_balance(app, 100, 0).await;
+        let note = |text: &str| {
+            json!({"op": "upsert", "table": "b491_ledger", "conflict": {"target": ["id"]},
+                   "data": {"id": run.key("u"), "run": run.id, "note": text}})
+        };
+        let ops = json!([
+            note("one"),
+            note("two"),
+            {"op": "update", "table": "b491_balance", "set": {"provider_synced_at": 7},
+             "add": {"refundable": 5}, "where": {"id": run.key("bal")}},
+            {"op": "delete", "table": "b491_ledger", "where": {"id": run.key("none")}},
+        ]);
+        let answer = batch(app, &ops).await;
+        assert_eq!(answer.body[0]["note"], "one");
+        assert_eq!(answer.body[1]["note"], "two");
+        assert_eq!(answer.body[2..], [json!({"rows": 1}), json!({"rows": 0})]);
+        assert_eq!(run.refundable(app).await, 105);
+
+        let ops = json!([
+            note("three"),
+            {"op": "delete", "table": "b491_ledger", "guard": true, "where": {"id": run.key("none")}},
+        ]);
+        assert_eq!(batch(app, &ops).await.code, ERR_DB_GUARD_UNMATCHED);
+        let kept: String = sqlx::query_scalar("SELECT note FROM b491_ledger WHERE id = $1")
+            .bind(run.key("u"))
+            .fetch_one(&app.db)
+            .await
+            .expect("read ledger");
+        assert_eq!(kept, "two");
     });
 }

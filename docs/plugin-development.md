@@ -2266,8 +2266,13 @@ the first to commit, then finds the balance too low and matches no row.
 
 Ops cannot refer to one another's results, so a row whose id a later op needs
 gets an id the plugin made itself, such as a UUID. More than 50 ops is `-82`,
-a malformed op or an empty array is `-14`, and each statement has the same
-5 second limit a single call has. There is no raw SQL in a batch.
+a malformed op, an empty array, or an `update` with neither `set` nor `add`, the
+same column in both, or a delta that is not an integer, is `-14`. A table outside
+your allowlist is `-16`, and a bad name `-15`. Each statement has the 5 second
+limit a single call has, and the batch is rolled back past 15 seconds in all
+(`-12`). The answer comes back through the same 256 KiB output buffer as an
+`insert`'s, so a batch of very wide rows can commit and still report an error
+to read it; keep returned rows small. There is no raw SQL in a batch.
 
 ### Raw SQL (Requires `raw_sql`)
 
