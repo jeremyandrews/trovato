@@ -12,9 +12,9 @@
  * every component in it is drawn by the kernel (see `puck-config.tsx`).
  */
 
-import { Puck } from "@measured/puck";
+import { createUsePuck, Puck } from "@measured/puck";
 import "@measured/puck/no-external.css";
-import React, { useEffect } from "react";
+import React, { useEffect, useRef } from "react";
 import { createRoot } from "react-dom/client";
 
 import { keepCanvasStyles, parseCanvasStylesheets } from "./canvas";
@@ -32,6 +32,47 @@ function CanvasFrame(props: { children: React.ReactNode; document?: Document; sh
   const { children, document: frame, sheets } = props;
   useEffect(() => (frame ? keepCanvasStyles(frame, sheets) : undefined), [frame, sheets]);
   return <>{children}</>;
+}
+
+/** The zone Puck keeps the page's top level components in. */
+const ROOT_ZONE = "root:default-zone";
+
+const usePuckStore = createUsePuck();
+
+/**
+ * A drawer item that Enter or Space adds to the page. Puck makes each drawer
+ * item a focusable button but inserts a component only by dragging it with a
+ * pointer; here the key puts the component at the end of the page and
+ * selects it, its fields then next in the tab order.
+ */
+function DrawerItem(props: { children: React.ReactNode; name: string }) {
+  const { children, name } = props;
+  const dispatch = usePuckStore((s) => s.dispatch);
+  const count = usePuckStore((s) => s.appState.data.content.length);
+  const ref = useRef<HTMLDivElement>(null);
+  const insert = useRef<() => void>(() => undefined);
+  insert.current = () => {
+    dispatch({ type: "insert", componentType: name, destinationIndex: count, destinationZone: ROOT_ZONE });
+    dispatch({ type: "setUi", ui: { itemSelector: { index: count, zone: ROOT_ZONE } } });
+  };
+  useEffect(() => {
+    const item = ref.current?.closest<HTMLElement>("[data-puck-drawer-item]");
+    if (!item) return undefined;
+    const onKey = (e: KeyboardEvent) => {
+      // Only the draggable copy is a button; Puck draws a still one behind it.
+      if (item.getAttribute("role") !== "button" || e.target !== item) return;
+      if (e.key !== "Enter" && e.key !== " ") return;
+      e.preventDefault();
+      insert.current();
+    };
+    item.addEventListener("keydown", onKey);
+    return () => item.removeEventListener("keydown", onKey);
+  }, []);
+  return (
+    <div ref={ref} className="pb-drawer-item">
+      {children}
+    </div>
+  );
 }
 
 async function mount(host: HTMLElement): Promise<void> {
@@ -79,6 +120,7 @@ async function mount(host: HTMLElement): Promise<void> {
       overrides={{
         // The form's own Save button saves the page; Puck's Publish is not used.
         headerActions: () => <span className="pb-editor__hint">{tr("Saved with the form")}</span>,
+        drawerItem: ({ children, name }) => <DrawerItem name={name}>{children}</DrawerItem>,
         iframe: ({ children, document: frame }) => (
           <CanvasFrame document={frame} sheets={sheets}>
             {children}

@@ -22,7 +22,7 @@
  */
 
 import type { Config } from "@measured/puck";
-import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 
 import { addCanvasStylesheet } from "./canvas";
@@ -129,6 +129,10 @@ export function ServerPreview(props: {
   }, [key, batcher]);
 
   const html = preview?.html ?? "";
+  // One object per HTML string: React sets the HTML again whenever this
+  // object changes, which would undo `quiet` and take the zone slots (and
+  // the drop zones mounted in them) away on every render.
+  const inner = useMemo(() => ({ __html: html }), [html]);
   const zoneList = zones.join(" ");
   useLayoutEffect(() => {
     const el = ref.current;
@@ -158,7 +162,7 @@ export function ServerPreview(props: {
         </ul>
       ) : null}
       {/* The kernel's sanitized rendering of this component. */}
-      <div ref={ref} className="pb-server-preview__html" dangerouslySetInnerHTML={{ __html: html }} />
+      <div ref={ref} className="pb-server-preview__html" dangerouslySetInnerHTML={inner} />
       {renderDropZone
         ? zones.map((zone) =>
             slots[zone] ? (
@@ -192,6 +196,20 @@ export function rootConfig(rootFields: FieldDefinition[], ctx: EditorContext): N
       ...puckFields(rootFields, ctx, false),
     },
     defaultProps: { title: "", ...defaultProps(rootFields) },
+    // The wrappers an item page draws its page builder field in (base.html,
+    // the item template), so the site's sheets lay the canvas out as they
+    // lay out the page. Divs, not landmarks: the canvas is not a page.
+    render: ({ children }: { children?: React.ReactNode }) => (
+      <div className="main">
+        <div className="container">
+          <div className="item">
+            <div className="item__content">
+              <div className="field field--page-builder">{children}</div>
+            </div>
+          </div>
+        </div>
+      </div>
+    ),
   };
 }
 
