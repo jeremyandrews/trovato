@@ -69,7 +69,7 @@ impl LockoutService {
         self
     }
 
-    async fn conn(&self) -> Result<redis::aio::ConnectionManager> {
+    async fn conn(&self) -> Result<crate::redis_conn::SharedConnection> {
         self.redis
             .bounded_connection()
             .await
@@ -210,7 +210,7 @@ impl LockoutService {
 }
 
 /// Increment a windowed counter, starting its window on the first increment.
-async fn bump(conn: &mut redis::aio::ConnectionManager, key: &str) -> Result<u32> {
+async fn bump(conn: &mut crate::redis_conn::SharedConnection, key: &str) -> Result<u32> {
     let attempts: u32 = conn
         .incr(key, 1)
         .await

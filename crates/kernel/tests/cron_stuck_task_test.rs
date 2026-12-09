@@ -27,7 +27,7 @@ const CRON_LOCK_KEY: &str = "cron:lock";
 /// Every test here takes and releases the one global cron lock.
 static CRON_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-async fn redis_conn() -> redis::aio::ConnectionManager {
+async fn redis_conn() -> trovato_kernel::redis_conn::SharedConnection {
     use trovato_kernel::redis_conn::BoundedRedis;
     redis::Client::open(trovato_test_utils::env::redis_url())
         .unwrap()

@@ -145,3 +145,26 @@ async fn a_cron_run_against_a_silent_redis_comes_back() {
 async fn a_cron_run_against_a_redis_that_resets_comes_back() {
     cron_run(Mode::ResetOnCommand).await;
 }
+
+/// A peer that went silent and then came back is used again without a restart:
+/// the command that timed out drops the shared connection, so the next call
+/// connects afresh instead of waiting on a socket nothing will ever answer
+/// (TP11). Against a connection kept after its timeout this second `GET` would
+/// itself wait out the timeout and fail.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_peer_that_comes_back_after_going_silent_is_used_again() {
+    let _serial = SERIAL.lock().await;
+    let url = fake_redis(Mode::SilentThenHealthy).await;
+    let client = redis::Client::open(url.as_str()).unwrap();
+    let get = || async {
+        let mut conn = client.bounded_connection().await?;
+        redis::cmd("GET")
+            .arg("tp11:recover")
+            .query_async::<Option<String>>(&mut conn)
+            .await
+    };
+    let first = must_return("the GET to the silent peer", get()).await;
+    assert!(first.is_err(), "the silent peer answered: {first:?}");
+    let second = must_return("the GET after the peer came back", get()).await;
+    assert_eq!(second.unwrap(), None, "the shared connection was kept");
+}

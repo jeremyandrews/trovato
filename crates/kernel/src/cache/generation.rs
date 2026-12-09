@@ -618,7 +618,7 @@ impl Generations {
     /// blocks it). `ask_info` remembers that for later polls.
     async fn poll_with_fallback(
         &self,
-        conn: &mut redis::aio::ConnectionManager,
+        conn: &mut crate::redis_conn::SharedConnection,
         ask_info: &mut bool,
     ) -> redis::RedisResult<Snapshot> {
         match self.poll(conn, *ask_info).await {
@@ -641,7 +641,7 @@ impl Generations {
     /// the epoch if it is missing, and read the hash.
     async fn poll(
         &self,
-        conn: &mut redis::aio::ConnectionManager,
+        conn: &mut crate::redis_conn::SharedConnection,
         with_info: bool,
     ) -> redis::RedisResult<Snapshot> {
         let owed: Vec<CacheKind> = std::mem::take(&mut *self.owed_set()).into_iter().collect();

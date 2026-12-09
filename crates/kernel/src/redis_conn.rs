@@ -21,8 +21,8 @@ use std::future::Future;
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
-use redis::aio::{ConnectionManager, ConnectionManagerConfig};
-use redis::{Client, RedisResult};
+use redis::aio::{ConnectionLike, ConnectionManager, ConnectionManagerConfig};
+use redis::{Client, ErrorKind, RedisError, RedisFuture, RedisResult};
 use tokio::sync::OnceCell;
 
 /// How long opening a connection may take, setup commands included.
@@ -50,15 +50,19 @@ pub const REDIS_RESPONSE_TIMEOUT: Duration = Duration::from_secs(5);
 /// state (`BLPOP`, `SUBSCRIBE`, `WATCH`, `SELECT`, `CLIENT`) must not be sent
 /// over it; none of the kernel's callers sends one.
 pub trait BoundedRedis {
-    /// A clone of the shared connection, with [`REDIS_CONNECT_TIMEOUT`] on every
-    /// connect and [`REDIS_RESPONSE_TIMEOUT`] on every command sent over it.
+    /// A handle on the shared connection, with [`REDIS_CONNECT_TIMEOUT`] on
+    /// every connect and [`REDIS_RESPONSE_TIMEOUT`] on every command sent over
+    /// it.
     ///
-    /// The first call connects; a connection that breaks is replaced by the
-    /// next command that finds it broken, so a Redis that goes away and returns
-    /// is picked up without a restart. When the first connect fails nothing is
-    /// cached and the next call tries again, so a Redis that is down at startup
-    /// fails as it did when every call opened its own connection.
-    fn bounded_connection(&self) -> impl Future<Output = RedisResult<ConnectionManager>> + Send;
+    /// The first call connects. A connection that Redis closes is replaced by
+    /// the manager on the next command; one that stops answering (a black
+    /// hole, where no close ever arrives) is dropped by the handle when a
+    /// command times out, and the next call connects afresh. So a Redis that
+    /// goes away and returns is picked up without a restart. When a connect
+    /// fails nothing is cached and the next call tries again, so a Redis that
+    /// is down at startup fails as it did when every call opened its own
+    /// connection.
+    fn bounded_connection(&self) -> impl Future<Output = RedisResult<SharedConnection>> + Send;
 }
 
 /// One shared connection per (server, runtime). The runtime is part of the key
@@ -66,24 +70,97 @@ pub trait BoundedRedis {
 /// running server has one runtime; each test runtime gets its own connection.
 type Key = (String, Option<tokio::runtime::Id>);
 
-static SHARED: LazyLock<Mutex<HashMap<Key, Arc<OnceCell<ConnectionManager>>>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
+type Cell = Arc<OnceCell<ConnectionManager>>;
+
+static SHARED: LazyLock<Mutex<HashMap<Key, Cell>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn shared() -> std::sync::MutexGuard<'static, HashMap<Key, Cell>> {
+    SHARED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// A clone of the shared connection. Use it like any redis connection
+/// (`&mut conn` with `redis::cmd(..).query_async` or `AsyncCommands`).
+///
+/// The redis crate's manager replaces a connection that errors or is closed,
+/// but a response timeout is not one of those: the socket is still open, so
+/// every later command would wait out its own five seconds on it until the
+/// operating system gave the socket up. A command that times out, or fails
+/// because the manager could not set a new connection up (authentication, a
+/// server still loading), therefore removes the shared connection, and the next
+/// [`BoundedRedis::bounded_connection`] builds a new one.
+#[derive(Clone)]
+pub struct SharedConnection {
+    manager: ConnectionManager,
+    key: Key,
+    cell: Cell,
+}
+
+impl SharedConnection {
+    /// Drop the shared connection if it is still the one this handle came from.
+    fn note(&self, error: &RedisError) {
+        let replace = error.is_timeout()
+            || matches!(
+                error.kind(),
+                ErrorKind::AuthenticationFailed | ErrorKind::BusyLoadingError
+            );
+        if replace {
+            let mut map = shared();
+            if map
+                .get(&self.key)
+                .is_some_and(|cell| Arc::ptr_eq(cell, &self.cell))
+            {
+                map.remove(&self.key);
+            }
+        }
+    }
+}
+
+impl ConnectionLike for SharedConnection {
+    fn req_packed_command<'a>(&'a mut self, cmd: &'a redis::Cmd) -> RedisFuture<'a, redis::Value> {
+        Box::pin(async move {
+            let result = self.manager.req_packed_command(cmd).await;
+            if let Err(e) = &result {
+                self.note(e);
+            }
+            result
+        })
+    }
+
+    fn req_packed_commands<'a>(
+        &'a mut self,
+        cmd: &'a redis::Pipeline,
+        offset: usize,
+        count: usize,
+    ) -> RedisFuture<'a, Vec<redis::Value>> {
+        Box::pin(async move {
+            let result = self.manager.req_packed_commands(cmd, offset, count).await;
+            if let Err(e) = &result {
+                self.note(e);
+            }
+            result
+        })
+    }
+
+    fn get_db(&self) -> i64 {
+        self.manager.get_db()
+    }
+}
 
 impl BoundedRedis for Client {
-    fn bounded_connection(&self) -> impl Future<Output = RedisResult<ConnectionManager>> + Send {
-        let key = (
+    fn bounded_connection(&self) -> impl Future<Output = RedisResult<SharedConnection>> + Send {
+        let key: Key = (
             format!("{:?}", self.get_connection_info()),
             tokio::runtime::Handle::try_current().ok().map(|h| h.id()),
         );
-        let cell = SHARED
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .entry(key)
-            .or_default()
-            .clone();
+        let cell = shared().entry(key.clone()).or_default().clone();
         let client = self.clone();
         // Boxed so the callers' async bodies stay shallow to lay out.
-        Box::pin(async move { cell.get_or_try_init(|| connect(client)).await.cloned() })
+        Box::pin(async move {
+            let manager = cell.get_or_try_init(|| connect(client)).await.cloned()?;
+            Ok(SharedConnection { manager, key, cell })
+        })
     }
 }
 

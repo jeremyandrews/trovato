@@ -19,7 +19,7 @@ use trovato_kernel::cache::generation::{CacheKind, bump, current};
 use trovato_kernel::redis_conn::BoundedRedis;
 
 /// Redis's count of connections accepted since it started.
-async fn connections_received(app: &TestApp) -> u64 {
+async fn connections_received() -> u64 {
     let mut conn = redis::Client::open(trovato_test_utils::env::redis_url())
         .unwrap()
         .get_multiplexed_async_connection()
@@ -30,7 +30,6 @@ async fn connections_received(app: &TestApp) -> u64 {
         .query_async(&mut conn)
         .await
         .unwrap();
-    let _ = app;
     info.lines()
         .find_map(|l| l.strip_prefix("total_connections_received:"))
         .expect("INFO stats has total_connections_received")
@@ -77,7 +76,7 @@ fn page_views_open_no_redis_connection_of_their_own() {
         get(app, &item, "", &name).await;
         get(app, "/admin/content", &cookies, &name).await;
 
-        let before = connections_received(app).await;
+        let before = connections_received().await;
         for _ in 0..50 {
             assert_eq!(get(app, &item, "", &name).await, StatusCode::OK);
         }
@@ -87,7 +86,7 @@ fn page_views_open_no_redis_connection_of_their_own() {
                 StatusCode::OK
             );
         }
-        let after = connections_received(app).await;
+        let after = connections_received().await;
         // The probe's own connection is one (measured: 1 here, 21 on the code before the
         // shared connection, from 70 requests); the rest is slack for other
         // tests' servers sharing this Redis; never proportional to the 70
@@ -190,6 +189,12 @@ fn the_connection_is_replaced_after_redis_drops_it() {
             .query_async(&mut conn)
             .await
             .unwrap();
+        let back: Option<String> = redis::cmd("GET")
+            .arg(&key)
+            .query_async(&mut conn)
+            .await
+            .unwrap();
+        assert_eq!(back.as_deref(), Some("1"));
         assert_eq!(get(app, &item, "", "tp11-kill").await, StatusCode::OK);
     });
 }
