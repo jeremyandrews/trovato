@@ -92,10 +92,16 @@ impl FileScanConfig {
     /// few times over within its memory limit
     /// ([`crate::plugin::limits::DEFAULT_MAX_MEMORY_BYTES`]).
     pub fn max_possible_bytes() -> u64 {
+        Self::max_possible_bytes_within(crate::plugin::limits::DEFAULT_MAX_MEMORY_BYTES)
+    }
+
+    /// [`Self::max_possible_bytes`] for a plugin memory limit of `memory` bytes
+    /// (`PLUGIN_LIMIT_MEMORY_BYTES`).
+    pub fn max_possible_bytes_within(memory: usize) -> u64 {
         let by_input = (trovato_sdk::abi::PLUGIN_IO_MAX_BYTES - REQUEST_OVERHEAD) / 4 * 3;
         // The request string, its decoded copy and the parsed fields live in the
         // plugin at once: allow eight times the bytes.
-        let by_memory = crate::plugin::limits::DEFAULT_MAX_MEMORY_BYTES / 8;
+        let by_memory = memory / 8;
         by_input.min(by_memory) as u64
     }
 
@@ -122,12 +128,17 @@ impl FileScanConfig {
                 bail!("FILE_SCAN_OVERSIZE is '{other}'; use 'refuse' or 'hash_only'")
             }
         };
+        // The plugin memory limit in force, not the default: a smaller limit
+        // lowers what a byte provider can be handed.
+        let memory = get("PLUGIN_LIMIT_MEMORY_BYTES")
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(crate::plugin::limits::DEFAULT_MAX_MEMORY_BYTES);
+        let most = Self::max_possible_bytes_within(memory);
         let max_bytes = match get("FILE_SCAN_MAX_BYTES").filter(|v| !v.trim().is_empty()) {
-            None => DEFAULT_MAX_BYTES,
+            None => DEFAULT_MAX_BYTES.min(most),
             Some(raw) => crate::file::limits::parse_size(&raw)
                 .map_err(|e| anyhow::anyhow!("FILE_SCAN_MAX_BYTES: {e}"))?,
         };
-        let most = Self::max_possible_bytes();
         if max_bytes == 0 || max_bytes > most {
             bail!(
                 "FILE_SCAN_MAX_BYTES is {max_bytes} bytes; it must be between 1 and {most} bytes \
@@ -287,9 +298,16 @@ impl FileScanService {
             return Err(UploadRejected::NotScanned(message).into());
         }
 
+        // One serialized request per input mode, shared by every provider of it.
+        let hash_request = Self::request(&file, &sha256, size, false);
+        let bytes_request = (!oversize && asked.iter().any(|p| p.input == ScanInput::Bytes))
+            .then(|| Self::request(&file, &sha256, size, true));
         let answers = slots::ask_all(&asked, |p| {
-            let sha256 = &sha256;
-            async move { (p.provider.label(), self.ask(p, &file, sha256, size).await) }
+            let request = match (p.input, &bytes_request) {
+                (ScanInput::Bytes, Some(r)) => r,
+                _ => &hash_request,
+            };
+            async move { (p.provider.label(), self.ask(p, request).await) }
         })
         .await;
 
@@ -310,8 +328,9 @@ impl FileScanService {
                 Answer::Error(_) | Answer::Clean => {}
             }
         }
-        let provider = self
-            .providers
+        // Only the providers that were asked: an oversize file under `hash_only`
+        // was never shown to a bytes provider.
+        let provider = asked
             .iter()
             .map(|p| p.provider.label())
             .collect::<Vec<_>>()
@@ -337,13 +356,15 @@ impl FileScanService {
         })
     }
 
-    /// Ask one plugin provider. Every failure is an [`Answer::Error`].
-    async fn ask(&self, p: &ScanProvider, file: &ScanFile<'_>, sha256: &str, size: u64) -> Answer {
-        let Provider::Plugin(plugin) = &p.provider else {
-            return Answer::Clean;
-        };
-        let bytes = (p.input == ScanInput::Bytes && size <= self.config.max_bytes)
-            .then(|| base64::engine::general_purpose::STANDARD.encode(file.data));
+    /// The serialized request for one input mode: with the bytes (base64) or
+    /// without. The error says why it could not be built.
+    fn request(
+        file: &ScanFile<'_>,
+        sha256: &str,
+        size: u64,
+        with_bytes: bool,
+    ) -> Result<String, String> {
+        let bytes = with_bytes.then(|| base64::engine::general_purpose::STANDARD.encode(file.data));
         let request = FileScanRequest {
             v: FILE_SCAN_REQUEST_VERSION,
             sha256: sha256.to_string(),
@@ -352,9 +373,17 @@ impl FileScanService {
             filename: file.filename.to_string(),
             bytes,
         };
-        let input = match serde_json::to_string(&request) {
-            Ok(i) => i,
-            Err(e) => return Answer::Error(format!("cannot encode the request: {e}")),
+        serde_json::to_string(&request).map_err(|e| format!("cannot encode the request: {e}"))
+    }
+
+    /// Ask one plugin provider. Every failure is an [`Answer::Error`].
+    async fn ask(&self, p: &ScanProvider, input: &Result<String, String>) -> Answer {
+        let Provider::Plugin(plugin) = &p.provider else {
+            return Answer::Clean;
+        };
+        let input = match input {
+            Ok(i) => i.as_str(),
+            Err(e) => return Answer::Error(e.clone()),
         };
         if input.len() > trovato_sdk::abi::PLUGIN_IO_MAX_BYTES {
             return Answer::Error(
@@ -367,7 +396,7 @@ impl FileScanService {
         let state = RequestState::new(UserContext::background(), self.services.clone());
         let output = match self
             .dispatcher
-            .dispatch_to_plugin_outcome(tap, &input, plugin, state)
+            .dispatch_to_plugin_outcome(tap, input, plugin, state)
             .await
         {
             DispatchOutcome::Ok(result) => result.output,
@@ -419,5 +448,39 @@ impl FileScanService {
             event = event.actor(file.owner_id);
         }
         self.audit.emit(event).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn settings(pairs: &'static [(&'static str, &'static str)]) -> impl Fn(&str) -> Option<String> {
+        move |k| {
+            pairs
+                .iter()
+                .find(|(name, _)| *name == k)
+                .map(|(_, v)| (*v).to_string())
+        }
+    }
+
+    /// The limit is checked against the plugin memory limit in force, not the
+    /// default one.
+    #[test]
+    fn the_byte_limit_follows_the_plugin_memory_limit() {
+        // 4 MiB of plugin memory carries at most 512 KiB of file.
+        let small = &[("PLUGIN_LIMIT_MEMORY_BYTES", "4194304")];
+        match FileScanConfig::from_settings(settings(small)) {
+            Ok(config) => assert_eq!(config.max_bytes, 512 * 1024, "the default clamps"),
+            Err(e) => panic!("the default must clamp: {e}"),
+        }
+        let too_big = &[
+            ("PLUGIN_LIMIT_MEMORY_BYTES", "4194304"),
+            ("FILE_SCAN_MAX_BYTES", "5 MiB"),
+        ];
+        match FileScanConfig::from_settings(settings(too_big)) {
+            Ok(_) => panic!("5 MiB cannot be carried"),
+            Err(e) => assert!(e.to_string().contains("524288"), "{e}"),
+        }
     }
 }

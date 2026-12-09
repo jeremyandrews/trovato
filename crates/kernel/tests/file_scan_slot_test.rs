@@ -78,6 +78,14 @@ async fn last_seen(db: &sqlx::PgPool, plugin: &str) -> Option<Value> {
 }
 
 async fn enable(db: &sqlx::PgPool, name: &str) {
+    // What the row was before, so cleanup puts it back (or removes the row this
+    // test created).
+    let before: Option<i16> =
+        sqlx::query_scalar("SELECT status FROM plugin_status WHERE name = $1")
+            .bind(name)
+            .fetch_optional(db)
+            .await
+            .unwrap();
     status::install_plugin(db, name, "0.107.0").await.unwrap();
     status::set_status(db, name, status::STATUS_ENABLED)
         .await
@@ -85,9 +93,18 @@ async fn enable(db: &sqlx::PgPool, name: &str) {
     let db = db.clone();
     let name = name.to_string();
     defer_cleanup(move || async move {
-        status::set_status(&db, &name, status::STATUS_DISABLED)
-            .await
-            .ok();
+        match before {
+            Some(prior) => {
+                status::set_status(&db, &name, prior).await.ok();
+            }
+            None => {
+                sqlx::query("DELETE FROM plugin_status WHERE name = $1")
+                    .bind(&name)
+                    .execute(&db)
+                    .await
+                    .ok();
+            }
+        }
     });
 }
 
@@ -712,9 +729,21 @@ fn an_oversize_file_follows_the_oversize_policy() {
         .await;
         set_var(&app.db, BYTES, "verdict", "infected").await;
         set_var(&app.db, HASH, "verdict", "clean").await;
-        upload(&app, &unique("b321a-big3", "txt"), &big)
+        let name = unique("b321a-big3", "txt");
+        upload(&app, &name, &big)
             .await
             .expect("the hash provider is the only one asked");
+        let recorded: Option<String> =
+            sqlx::query_scalar("SELECT scan_provider FROM file_managed WHERE filename = $1")
+                .bind(&name)
+                .fetch_one(&app.db)
+                .await
+                .unwrap();
+        assert_eq!(
+            recorded.as_deref(),
+            Some("plugin:test_file_scan_hash"),
+            "the bytes provider never saw the file, so it is not credited"
+        );
         assert!(last_seen(&app.db, BYTES).await.is_none());
         assert_eq!(last_seen(&app.db, HASH).await.unwrap()["had_bytes"], false);
         set_var(&app.db, HASH, "verdict", "infected").await;
@@ -793,4 +822,69 @@ fn a_provider_declaring_db_or_mail_is_refused_at_load() {
     }
     let bad_input = manifest("\"logging\"").replace("\"bytes\"", "\"everything\"");
     assert!(PluginInfo::parse_str(&bad_input, path).is_err());
+}
+
+// ---------------------------------------------------------------------------
+// What the scanner sees is what is stored
+// ---------------------------------------------------------------------------
+
+/// The CRC 32 of a PNG chunk.
+fn crc32(data: &[u8]) -> u32 {
+    let mut crc = !0u32;
+    for &b in data {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            crc = if crc & 1 == 1 {
+                (crc >> 1) ^ 0xEDB8_8320
+            } else {
+                crc >> 1
+            };
+        }
+    }
+    !crc
+}
+
+/// A PNG carrying a `tEXt` chunk, which metadata stripping removes.
+fn png_with_text() -> Vec<u8> {
+    let plain = png();
+    let mut body = b"Comment\0written by a camera".to_vec();
+    let mut checked = b"tEXt".to_vec();
+    checked.append(&mut body);
+    let mut chunk = ((checked.len() - 4) as u32).to_be_bytes().to_vec();
+    chunk.extend(&checked);
+    chunk.extend(crc32(&checked).to_be_bytes());
+    // After the signature (8) and the IHDR chunk (4 + 4 + 13 + 4).
+    let at = 8 + 25;
+    let mut out = plain[..at].to_vec();
+    out.extend(chunk);
+    out.extend(&plain[at..]);
+    out
+}
+
+#[test]
+fn the_scanner_is_handed_the_bytes_that_are_stored_not_the_original() {
+    use sha2::{Digest, Sha256};
+    run_test(async {
+        take_turn().await;
+        let app = site("plugin:test_file_scan", default_scan()).await;
+        set_var(&app.db, BYTES, "verdict", "clean").await;
+        let original = png_with_text();
+        let name = unique("b321a-stripped", "png");
+        forget(&app, &name);
+        app.state
+            .files()
+            .upload(Uuid::nil(), &name, "image/png", &original)
+            .await
+            .expect("stored");
+        let uri: String = sqlx::query_scalar("SELECT uri FROM file_managed WHERE filename = $1")
+            .bind(&name)
+            .fetch_one(&app.db)
+            .await
+            .unwrap();
+        let stored = app.state.files().storage().read(&uri).await.unwrap();
+        assert_ne!(stored, original, "the text chunk was stripped");
+        let seen = last_seen(&app.db, BYTES).await.expect("asked");
+        assert_eq!(seen["sha256"], hex::encode(Sha256::digest(&stored)));
+        assert_ne!(seen["sha256"], hex::encode(Sha256::digest(&original)));
+    });
 }
