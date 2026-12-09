@@ -14,6 +14,7 @@ pub mod ai_provider;
 pub mod ai_switch;
 pub mod ai_token_budget;
 pub mod ai_tools;
+pub mod anonymous_release;
 pub mod api_token;
 pub mod audit;
 pub mod blog_roles;

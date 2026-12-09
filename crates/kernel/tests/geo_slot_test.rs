@@ -622,8 +622,10 @@ fn a_provider_is_never_called_faster_than_its_interval() {
 
         // Three different addresses at once, 300 ms apart.
         let interval = Duration::from_millis(300);
-        // Arrival at the mock is measured, not the start of the call.
-        const SLACK: Duration = Duration::from_millis(60);
+        // Arrival at the mock is measured, not the start of the call, so scheduler
+        // jitter on a loaded runner (236 ms against 300 ms under coverage) shows;
+        // an unthrottled provider would be near 0 ms apart.
+        const SLACK: Duration = Duration::from_millis(120);
         let geo = service(&app.db, &d, vec![(plugin(NOMINATIM), interval)]);
         let addresses: Vec<String> = (0..3)
             .map(|i| fresh(&app.db, &format!("Street {i}")))
@@ -649,7 +651,9 @@ fn a_provider_is_never_called_faster_than_its_interval() {
                 pair[1] - pair[0]
             );
         }
-        assert!(started.elapsed() >= interval * 2 - SLACK);
+        // The total runs from before the first call to after the last, so it
+        // carries no arrival jitter and keeps the tighter bound.
+        assert!(started.elapsed() >= interval * 2 - Duration::from_millis(60));
 
         // The same uncached address asked twice at once: the second waits for
         // its turn, finds the first one's answer in the cache and does not
