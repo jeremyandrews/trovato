@@ -181,4 +181,22 @@ mod tests {
             assert!(!is_valid_machine_name(bad), "{bad} should be invalid");
         }
     }
+
+    #[test]
+    fn only_the_default_blog_may_take_the_base_domain_apex() {
+        let blog = Uuid::now_v7();
+        for (hostname, tenant, allowed) in [
+            ("trovato.blog", DEFAULT_TENANT_ID, true),
+            ("trovato.blog", blog, false),
+            ("trovato.site", DEFAULT_TENANT_ID, false),
+            ("a.trovato.blog", DEFAULT_TENANT_ID, false),
+            ("blog.example.org", blog, true),
+        ] {
+            assert_eq!(
+                may_take(hostname, tenant, Some("trovato.blog"), Some("trovato.site")),
+                allowed,
+                "{hostname} on {tenant}"
+            );
+        }
+    }
 }

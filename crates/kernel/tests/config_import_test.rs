@@ -376,6 +376,50 @@ async fn the_fixture_config_set_is_idempotent() {
     db.cleanup().await;
 }
 
+/// The hosted network's own front page (`deploy/network-site/config`): it
+/// sets `site_front_page` on a fresh install, and importing it again leaves
+/// every row it wrote as it was.
+#[tokio::test]
+async fn the_network_site_config_sets_the_front_page_and_reimports_unchanged() {
+    let db = ScratchDb::new("networksite").await;
+    let storage = db.storage();
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../deploy/network-site/config");
+    let snapshot = || async {
+        sqlx::query_scalar::<_, serde_json::Value>(
+            "SELECT jsonb_build_array( \
+               (SELECT jsonb_agg(to_jsonb(i) ORDER BY i.id) FROM item i), \
+               (SELECT jsonb_agg(to_jsonb(a) ORDER BY a.id) FROM url_alias a), \
+               (SELECT value FROM site_config WHERE key = 'site_front_page'))",
+        )
+        .fetch_one(db.pool())
+        .await
+        .expect("failed to read what the import wrote")
+    };
+
+    let mut snapshots = Vec::new();
+    for run in 1..=2 {
+        if let Err(e) = import_config(&storage, db.pool(), &dir, false).await {
+            panic!("import run {run} of the network site config failed: {e}");
+        }
+        snapshots.push(snapshot().await);
+    }
+
+    let front = trovato_kernel::models::SiteConfig::front_page(db.pool())
+        .await
+        .expect("failed to read the front page");
+    assert_eq!(front.as_deref(), Some("/hosting"));
+    let aliases = snapshots[0][1].as_array().expect("the alias");
+    assert!(
+        aliases.len() == 1 && aliases[0]["alias"] == "/hosting",
+        "one alias, /hosting: {aliases:?}"
+    );
+    assert_eq!(
+        snapshots[0], snapshots[1],
+        "the second import changed a row"
+    );
+    db.cleanup().await;
+}
+
 /// The operator-facing half of the reporting fix: the CLI itself must exit
 /// non-zero and print the offending filename. Asserted through the real binary
 /// because the exit code is what an operator and a deploy script react to.
