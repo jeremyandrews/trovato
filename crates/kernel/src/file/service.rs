@@ -386,6 +386,10 @@ pub struct FileService {
     upload_ceiling: u64,
     /// The `file.scan` slot, set once at startup; unset, every file is clean.
     scanner: std::sync::OnceLock<Arc<FileScanService>>,
+    /// Set when the operator chose a plugin scanner but this process loads no
+    /// plugins (the config CLI): every store is then refused rather than
+    /// recorded as scanned.
+    scan_unavailable: bool,
 }
 
 impl FileService {
@@ -396,6 +400,7 @@ impl FileService {
             storage,
             upload_ceiling: DEFAULT_UPLOAD_MAX_FILE_SIZE,
             scanner: std::sync::OnceLock::new(),
+            scan_unavailable: false,
         }
     }
 
@@ -430,8 +435,22 @@ impl FileService {
                     })
                     .await
             }
+            None if self.scan_unavailable => Err(UploadRejected::NotScanned(
+                "The file could not be scanned: SLOT_FILE_SCAN names a plugin scanner, which \
+                 only the running server loads. Add the file through the server."
+                    .into(),
+            )
+            .into()),
             None => Ok(ScanRecord::builtin()),
         }
+    }
+
+    /// The same service for a process that cannot run plugin scanners although
+    /// the operator chose some: with no scanner set, every scan is refused.
+    #[must_use]
+    pub fn with_scan_unavailable(mut self, unavailable: bool) -> Self {
+        self.scan_unavailable = unavailable;
+        self
     }
 
     /// The same service with `ceiling` bytes as the largest upload it accepts.
@@ -1767,5 +1786,24 @@ mod tests {
         // JPEG magic bytes: FF D8 FF
         let jpeg_data = [0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0x4A, 0x46, 0x49, 0x46];
         assert!(validate_magic_bytes(&jpeg_data, "image/jpeg").is_ok());
+    }
+
+    /// A process that loads no plugins (the config CLI) must not record a file
+    /// as scanned when the operator chose a plugin scanner.
+    #[tokio::test]
+    async fn a_process_without_plugins_refuses_when_a_plugin_scanner_is_chosen() {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://nobody:nothing@127.0.0.1:1/none")
+            .expect("a lazy pool does not connect");
+        let storage = Arc::new(crate::file::LocalFileStorage::new(
+            std::env::temp_dir().join("trovato-scan-unavailable"),
+            "http://localhost/files",
+        ));
+        let service = FileService::new(pool, storage).with_scan_unavailable(true);
+        let refused = service
+            .scan(Uuid::nil(), "a.txt", "text/plain", b"hello")
+            .await
+            .expect_err("no scanner can run here");
+        assert!(refused.downcast_ref::<UploadRejected>().is_some());
     }
 }

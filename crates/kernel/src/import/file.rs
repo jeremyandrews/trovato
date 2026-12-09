@@ -171,7 +171,7 @@ pub(crate) async fn import_file(run: &mut Run<'_>, r: FileRecord) -> Result<Outc
                 crate::file::format_size(limit)
             ));
         } else {
-            return Err(super::UploadLimitRefused(format!(
+            return Err(super::FileRefused(format!(
                 "'{path}' is too large: {size} bytes (max {}); \
                  raise the limit on /admin/config/media, or import with --skip-upload-limits",
                 crate::file::format_size(limit)
@@ -206,17 +206,19 @@ pub(crate) async fn import_file(run: &mut Run<'_>, r: FileRecord) -> Result<Outc
 
     // The one scan, before the row is written or changed: the file store already
     // holds the bytes, but nothing in the site can reach them until this row
-    // exists. An infected file is refused like an over limit one: nothing was
+    // exists. The audit actor is nil: the record's owner may be created in this
+    // still open transaction (a separate connection cannot see it), and owning a
+    // file is not running the import. An infected file is refused like an over limit one: nothing was
     // written for the record, so the import goes on with the rest.
     let scanned = match run
         .state
         .files()
-        .scan(r.owner_id, filename, &r.mime_type, &data)
+        .scan(Uuid::nil(), filename, &r.mime_type, &data)
         .await
     {
         Ok(scanned) => scanned,
         Err(e) if e.downcast_ref::<UploadRejected>().is_some() => {
-            return Err(super::UploadLimitRefused(format!("'{path}': {e}")).into());
+            return Err(super::FileRefused(format!("'{path}': {e}")).into());
         }
         Err(e) => return Err(e),
     };

@@ -346,7 +346,9 @@ before the storage write, so no file is visible before its scan is done. Every
 path into storage goes through it: `/file/upload`, the block editor upload, a
 plugin's multipart route, config import (`store_within_ceiling`) and `trovato
 import`, which registers files already in the store and calls the same
-`FileService::scan` before the row is written.
+`FileService::scan` before the row is written (its audit event names no actor). The
+config CLI loads no plugins, so with a plugin scanner chosen it refuses every file it
+would store: import through the server instead.
 
 **The contract.** The provider's manifest declares what it needs:
 `[slots.input] "file.scan" = "bytes"` or `"hash"` (the default). The request is
@@ -367,13 +369,14 @@ without a call: with only it chosen nothing changes and no limit applies.
 **The byte limit.** A plugin gets one request of at most 8 MiB
 (`PLUGIN_IO_MAX_BYTES`) and 64 MiB of memory, and bytes travel as base64, a third
 larger. `FILE_SCAN_MAX_BYTES` (default 5 MiB) is therefore refused at startup above
-6,242,304 bytes, (8 MiB less 64 KiB for the JSON) times three quarters, with that
+6,242,304 bytes (8 MiB less 64 KiB for the JSON, times three quarters), or less when
+`PLUGIN_LIMIT_MEMORY_BYTES` is lowered (an eighth of it), with that
 number in the message. A file over the limit follows `FILE_SCAN_OVERSIZE`: `refuse`
 (the default) refuses it with a message naming the setting; `hash_only` asks only
 the `hash` providers, and refuses the file when there are none.
 
 **The record.** `file_managed.scan_verdict` (`clean`, or `error` for an accepted
-scanner error) and `scan_provider` (the providers asked, as written in the
+scanner error) and `scan_provider` (the providers actually asked, as written in the
 setting) are set on every stored file; both are null for a file stored before the
 slot existed. A refused upload is a `file.upload_refused` security audit event
 with the file name, hash, size, reason, provider and signature, never the bytes.
