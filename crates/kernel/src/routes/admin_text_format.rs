@@ -327,7 +327,12 @@ fn format_form(
         form.element(
             "filter",
             FormElement::radio(
-                [FilterKind::Html, FilterKind::Escape, FilterKind::None]
+                [
+                    FilterKind::Html,
+                    FilterKind::Escape,
+                    FilterKind::None,
+                    FilterKind::Markdown,
+                ]
                     .iter()
                     .map(|k| (k.as_str().to_string(), k.label().to_string()))
                     .collect(),

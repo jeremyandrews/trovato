@@ -36,6 +36,7 @@ pub const EXTENSION_MIME_TYPES: &[(&str, &str)] = &[
         "docx",
         "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
     ),
+    ("odt", ODT_MIME),
     ("xls", "application/vnd.ms-excel"),
     (
         "xlsx",
@@ -92,6 +93,9 @@ impl std::fmt::Display for UploadRejected {
 
 impl std::error::Error for UploadRejected {}
 
+/// OpenDocument text (`.odt`), allowed for upload by B297c.
+pub const ODT_MIME: &str = "application/vnd.oasis.opendocument.text";
+
 /// Allowed MIME types for upload.
 pub const ALLOWED_MIME_TYPES: &[&str] = &[
     // Images (SVG excluded: XML-based format enables stored XSS)
@@ -103,6 +107,7 @@ pub const ALLOWED_MIME_TYPES: &[&str] = &[
     "application/pdf",
     "application/msword",
     "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    ODT_MIME,
     "application/vnd.ms-excel",
     "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
     "text/plain",
@@ -128,6 +133,7 @@ pub const MIME_TYPE_GROUPS: &[(&str, &str)] = &[
         "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
         "document",
     ),
+    (ODT_MIME, "document"),
     ("application/vnd.ms-excel", "document"),
     (
         "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
@@ -1409,6 +1415,7 @@ fn validate_magic_bytes(data: &[u8], declared_mime: &str) -> Result<()> {
             &["application/zip"]
         }
         // Legacy Office formats have OLE magic bytes detected as application/x-ole-storage
+        ODT_MIME => return validate_odt(data),
         "application/msword" | "application/vnd.ms-excel" => return Ok(()),
         // Text-based formats have no reliable magic bytes
         "text/plain" | "text/csv" => return Ok(()),
@@ -1435,6 +1442,27 @@ fn validate_magic_bytes(data: &[u8], declared_mime: &str) -> Result<()> {
                 _ => bail!("could not verify file content for declared type {declared_mime}"),
             }
         }
+    }
+}
+
+/// An ODT is a ZIP whose first entry is `mimetype`, stored uncompressed, holding
+/// exactly the ODT MIME type. A renamed ZIP of anything else fails.
+fn validate_odt(data: &[u8]) -> Result<()> {
+    const NAME: &[u8] = b"mimetype";
+    let ok = data.len() >= 30
+        && data.starts_with(b"PK\x03\x04")
+        && u16::from_le_bytes([data[8], data[9]]) == 0
+        && u16::from_le_bytes([data[26], data[27]]) as usize == NAME.len()
+        && data.get(30..30 + NAME.len()) == Some(NAME)
+        && {
+            let extra = u16::from_le_bytes([data[28], data[29]]) as usize;
+            let start = 30 + NAME.len() + extra;
+            data.get(start..start + ODT_MIME.len()) == Some(ODT_MIME.as_bytes())
+        };
+    if ok {
+        Ok(())
+    } else {
+        bail!("file content is not an OpenDocument text document")
     }
 }
 

@@ -671,6 +671,50 @@ pub const ERR_GROUP_CONFLICT: i32 = -113;
 pub const ERR_GROUP_LIMIT: i32 = -114;
 
 // =============================================================================
+// Document conversion errors (`trovato:kernel/doc-convert`)
+// =============================================================================
+
+/// The file does not exist, its id is not a uuid, or its bytes are gone from
+/// storage (`not-found`).
+///
+/// Added by B297c in 0.107.0.
+pub const ERR_DOC_NOT_FOUND: i32 = -120;
+
+/// The file or its page count is over the site's conversion limits, or the
+/// result does not fit the output buffer (`too-large`).
+///
+/// Added by B297c in 0.107.0.
+pub const ERR_DOC_TOO_LARGE: i32 = -121;
+
+/// A PDF with no text layer: it needs OCR, which is not a failure of the
+/// file (`needs-ocr`).
+///
+/// Added by B297c in 0.107.0.
+pub const ERR_DOC_NEEDS_OCR: i32 = -122;
+
+/// The file is not a valid document of its kind, or the converter failed on
+/// it (`malformed`).
+///
+/// Added by B297c in 0.107.0.
+pub const ERR_DOC_MALFORMED: i32 = -123;
+
+/// A file type the converter does not handle (`unsupported`).
+///
+/// Added by B297c in 0.107.0.
+pub const ERR_DOC_UNSUPPORTED: i32 = -124;
+
+/// The conversion ran past the time limit and was abandoned (`timed-out`).
+///
+/// Added by B297c in 0.107.0.
+pub const ERR_DOC_TIMED_OUT: i32 = -125;
+
+/// The acting user may not view the file, or the call came from cron or the
+/// queue worker and the plugin does not declare `item_background` (`denied`).
+///
+/// Added by B297c in 0.107.0.
+pub const ERR_DOC_DENIED: i32 = -126;
+
+// =============================================================================
 // HTTP API errors (`trovato:kernel/http`)
 // =============================================================================
 

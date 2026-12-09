@@ -724,6 +724,7 @@ async fn every_known_host_interface_except_pending_is_registered() {
         "timer",
         "group-api",
         "geo",
+        "doc-convert",
     ]
     .into_iter()
     .collect();

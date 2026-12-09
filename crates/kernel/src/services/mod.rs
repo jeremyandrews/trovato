@@ -20,6 +20,7 @@ pub mod blog_roles;
 pub mod comment;
 pub mod content_lock;
 pub mod crypto_keys;
+pub mod doc_convert;
 pub mod data_export;
 pub mod email;
 pub mod email_templates;

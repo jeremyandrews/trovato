@@ -1154,6 +1154,9 @@ pub struct CronService {
     /// `CronService` on its own; a `query` call from `tap_cron` or
     /// `tap_queue_worker` then gets `ERR_NO_SERVICES`.
     gather: Option<Arc<GatherService>>,
+    /// The document conversion service the background dispatch services carry
+    /// for the `doc-convert` host interface (B297c).
+    doc_convert: Option<Arc<crate::services::doc_convert::DocConvertService>>,
     /// The directory the generated Pagefind index is written to.
     ///
     /// Defaults to `./static/pagefind` so a harness without a `Config` still has
@@ -1216,6 +1219,7 @@ impl CronService {
             http_allow: Arc::new(crate::host::http::PluginHttpAllowRuntime::empty()),
             items: None,
             gather: None,
+            doc_convert: None,
             pagefind_enabled: false,
             static_index_off: false,
             pagefind_output_dir: PathBuf::from("./static/pagefind"),
@@ -1247,6 +1251,7 @@ impl CronService {
             http_allow: Arc::new(crate::host::http::PluginHttpAllowRuntime::empty()),
             items: None,
             gather: None,
+            doc_convert: None,
             pagefind_enabled: false,
             static_index_off: false,
             pagefind_output_dir: PathBuf::from("./static/pagefind"),
@@ -1383,6 +1388,15 @@ impl CronService {
     ///
     /// Wired from `AppState`, which owns the one `GatherService` request
     /// dispatch already binds, so a background read runs the same seam.
+    /// Set the conversion service `tap_cron` and `tap_queue_worker` reach the
+    /// `doc-convert` host interface with.
+    pub fn set_doc_convert_service(
+        &mut self,
+        service: Arc<crate::services::doc_convert::DocConvertService>,
+    ) {
+        self.doc_convert = Some(service);
+    }
+
     pub fn set_gather_service(&mut self, gather: Arc<GatherService>) {
         self.gather = Some(gather);
     }
@@ -2785,6 +2799,9 @@ impl CronService {
         // viewer and `item_background` before it reads this.
         if let Some(gather) = &self.gather {
             services.set_gather_service(gather);
+        }
+        if let Some(doc_convert) = &self.doc_convert {
+            services.set_doc_convert_service(doc_convert);
         }
         services
     }

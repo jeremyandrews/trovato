@@ -7,6 +7,7 @@ mod ai;
 mod cache;
 mod crypto;
 mod db;
+pub mod doc_convert;
 pub mod geo;
 pub mod group;
 pub(crate) mod http;
@@ -34,6 +35,7 @@ pub use ai::register_ai_functions;
 pub use cache::{register_cache_functions, scoped_plugin_cache_key, scoped_plugin_cache_tag};
 pub use crypto::register_crypto_functions;
 pub use db::register_db_functions;
+pub use doc_convert::register_doc_convert_functions;
 pub use geo::register_geo_functions;
 pub use group::register_group_functions;
 #[doc(hidden)]
@@ -91,6 +93,7 @@ pub const HOST_INTERFACE_REGISTRARS: &[(&str, HostInterfaceRegistrar)] = &[
     ("timer", register_timer_functions),
     ("group-api", register_group_functions),
     ("geo", register_geo_functions),
+    ("doc-convert", register_doc_convert_functions),
 ];
 
 /// Register every known host interface with the linker.

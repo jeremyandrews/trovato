@@ -444,6 +444,21 @@ impl TextFilter for ConfiguredHtmlFilter {
     }
 }
 
+/// Renders Markdown with the kernel's one Markdown renderer
+/// ([`crate::theme::render_markdown`], whose output is cleaned by
+/// [`Policy::Markdown`]). Headings start at `<h1>`. Added by B297c.
+pub struct MarkdownFilter;
+
+impl TextFilter for MarkdownFilter {
+    fn name(&self) -> &str {
+        "markdown"
+    }
+
+    fn process(&self, input: &str) -> String {
+        crate::theme::render_markdown(input, 1)
+    }
+}
+
 /// CSS properties kept in a `style` attribute on `full_html` content: enough
 /// to reproduce legacy presentational markup (text color and weight, table
 /// and cell layout, spacing) without positioning or anything that can load

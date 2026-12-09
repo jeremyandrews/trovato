@@ -219,6 +219,20 @@ unsafe extern "C" {
 }
 
 #[cfg(target_arch = "wasm32")]
+#[link(wasm_import_module = "trovato:kernel/doc-convert")]
+unsafe extern "C" {
+    #[link_name = "convert-file"]
+    fn __doc_convert_file(
+        id_ptr: i32,
+        id_len: i32,
+        opt_ptr: i32,
+        opt_len: i32,
+        out_ptr: i32,
+        out_max_len: i32,
+    ) -> i32;
+}
+
+#[cfg(target_arch = "wasm32")]
 #[link(wasm_import_module = "trovato:kernel/group-api")]
 unsafe extern "C" {
     #[link_name = "is-member"]
@@ -1387,6 +1401,69 @@ pub fn filter_text(text: &str, format: &str) -> Result<String, i32> {
     }
     buf.truncate(result as usize);
     String::from_utf8(buf).map_err(|_| crate::host_errors::ERR_SDK_UTF8)
+}
+
+/// Convert a stored file to Markdown.
+///
+/// `file_id` is a `file_managed` id, `options_json` is `{max_pages?,
+/// max_input_bytes?, save_images?}` or an empty string. Returns the JSON
+/// `{markdown, images, report}`: the images are file ids, saved as permanent
+/// files of the source file's owner, and the Markdown points at them. Declare
+/// `doc-convert` in `host_interfaces`; from cron or the queue worker also
+/// declare `item_background`.
+///
+/// # Errors
+///
+/// [`ERR_DOC_NOT_FOUND`](crate::host_errors::ERR_DOC_NOT_FOUND),
+/// [`ERR_DOC_TOO_LARGE`](crate::host_errors::ERR_DOC_TOO_LARGE),
+/// [`ERR_DOC_NEEDS_OCR`](crate::host_errors::ERR_DOC_NEEDS_OCR),
+/// [`ERR_DOC_MALFORMED`](crate::host_errors::ERR_DOC_MALFORMED),
+/// [`ERR_DOC_UNSUPPORTED`](crate::host_errors::ERR_DOC_UNSUPPORTED),
+/// [`ERR_DOC_TIMED_OUT`](crate::host_errors::ERR_DOC_TIMED_OUT) and
+/// [`ERR_DOC_DENIED`](crate::host_errors::ERR_DOC_DENIED), named by
+/// [`doc_convert_error_name`] as the contract's short codes.
+#[cfg(target_arch = "wasm32")]
+pub fn convert_file(file_id: &str, options_json: &str) -> Result<String, i32> {
+    let mut buf = vec![0u8; 16 * 1024 * 1024];
+    let result = unsafe {
+        __doc_convert_file(
+            file_id.as_ptr() as i32,
+            file_id.len() as i32,
+            options_json.as_ptr() as i32,
+            options_json.len() as i32,
+            buf.as_mut_ptr() as i32,
+            buf.len() as i32,
+        )
+    };
+    if result < 0 {
+        return Err(result);
+    }
+    buf.truncate(result as usize);
+    String::from_utf8(buf).map_err(|_| crate::host_errors::ERR_SDK_UTF8)
+}
+
+/// Convert a stored file to Markdown (stub for native testing: there is no
+/// kernel to ask, so every file is `ERR_DOC_NOT_FOUND`).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn convert_file(_file_id: &str, _options_json: &str) -> Result<String, i32> {
+    Err(crate::host_errors::ERR_DOC_NOT_FOUND)
+}
+
+/// The contract's short name for a [`convert_file`] error code (`not-found`,
+/// `too-large`, `needs-ocr`, `malformed`, `unsupported`, `timed-out`,
+/// `denied`), `None` for any other code.
+pub fn doc_convert_error_name(code: i32) -> Option<&'static str> {
+    use crate::host_errors::*;
+    match code {
+        ERR_DOC_NOT_FOUND => Some("not-found"),
+        ERR_DOC_TOO_LARGE => Some("too-large"),
+        ERR_DOC_NEEDS_OCR => Some("needs-ocr"),
+        ERR_DOC_MALFORMED => Some("malformed"),
+        ERR_DOC_UNSUPPORTED => Some("unsupported"),
+        ERR_DOC_TIMED_OUT => Some("timed-out"),
+        ERR_DOC_DENIED => Some("denied"),
+        _ => None,
+    }
 }
 
 /// Turn an address into coordinates through the site's `geo.geocode` slot.
