@@ -357,7 +357,9 @@ impl FileScanService {
             Err(e) => return Answer::Error(format!("cannot encode the request: {e}")),
         };
         if input.len() > trovato_sdk::abi::PLUGIN_IO_MAX_BYTES {
-            return Answer::Error("the request is over the limit on what a plugin is handed".into());
+            return Answer::Error(
+                "the request is over the limit on what a plugin is handed".into(),
+            );
         }
         let Some(tap) = slots::slot(slots::FILE_SCAN).map(|s| s.tap) else {
             return Answer::Error("the file.scan slot is not registered".into());

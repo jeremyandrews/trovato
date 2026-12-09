@@ -31,7 +31,7 @@ use serde_json::{Value, json};
 use trovato_kernel::config_storage::yaml::import_config;
 use trovato_kernel::import::{ImportOptions, import_with};
 use trovato_kernel::models::SiteConfig;
-use trovato_kernel::plugin::info_parser::PluginInfo;
+use trovato_kernel::plugin::PluginInfo;
 use trovato_kernel::plugin::status;
 use trovato_kernel::services::file_scan::{FileScanConfig, ScanOnError, ScanOversize};
 use trovato_kernel::slots::SlotChoices;
@@ -111,6 +111,9 @@ async fn site(setting: &'static str, scan: FileScanConfig) -> TestApp {
             SlotChoices::from_settings(|k| (k == "SLOT_FILE_SCAN").then(|| setting.to_string()))
                 .unwrap();
         c.file_scan = scan;
+        // Each app here is kept alive for the rest of the run: a small pool keeps
+        // the many apps this file builds within the database connection limit.
+        c.database_max_connections = 4;
     })
     .await
 }
@@ -252,7 +255,12 @@ async fn post_upload(
                     format!("multipart/form-data; boundary={boundary}"),
                 )
                 .header("X-CSRF-Token", &session.1)
-                .body(Body::from(multipart(boundary, filename, content_type, data)))
+                .body(Body::from(multipart(
+                    boundary,
+                    filename,
+                    content_type,
+                    data,
+                )))
                 .unwrap(),
             &session.0,
         )
@@ -279,7 +287,10 @@ fn eicar_text() -> Vec<u8> {
 }
 
 fn assert_refusal(status: StatusCode, body: &Value, path: &str) {
-    assert!(status.is_client_error(), "{path}: refused, got {status}: {body}");
+    assert!(
+        status.is_client_error(),
+        "{path}: refused, got {status}: {body}"
+    );
     let text = body.to_string();
     assert!(
         text.contains("Eicar-Test-Signature") && text.to_lowercase().contains("malware"),
@@ -300,8 +311,15 @@ fn a_clean_file_is_stored_and_its_verdict_recorded() {
         let name = unique("b321a-clean", "txt");
         forget(&app, &name);
         let session = admin(&app, "b321a_clean").await;
-        let (status, body) =
-            post_upload(&app, &session, "/file/upload", &name, "text/plain", b"hello").await;
+        let (status, body) = post_upload(
+            &app,
+            &session,
+            "/file/upload",
+            &name,
+            "text/plain",
+            b"hello",
+        )
+        .await;
         assert_eq!(status, StatusCode::OK, "{body}");
         let row: (Option<String>, Option<String>) = sqlx::query_as(
             "SELECT scan_verdict, scan_provider FROM file_managed WHERE filename = $1",
@@ -312,7 +330,9 @@ fn a_clean_file_is_stored_and_its_verdict_recorded() {
         .unwrap();
         assert_eq!(row.0.as_deref(), Some("clean"));
         assert_eq!(row.1.as_deref(), Some("plugin:test_file_scan"));
-        let seen = last_seen(&app.db, BYTES).await.expect("the provider was asked");
+        let seen = last_seen(&app.db, BYTES)
+            .await
+            .expect("the provider was asked");
         assert_eq!(seen["had_bytes"], true);
         assert_eq!(seen["size"], 5);
     });
@@ -332,13 +352,12 @@ fn with_the_builtin_provider_nothing_changes() {
             .await
             .expect("the built in provider answers clean");
         assert_eq!(stored.filename, name);
-        let row: (Option<String>, Option<String>) = sqlx::query_as(
-            "SELECT scan_verdict, scan_provider FROM file_managed WHERE id = $1",
-        )
-        .bind(stored.id)
-        .fetch_one(&app.db)
-        .await
-        .unwrap();
+        let row: (Option<String>, Option<String>) =
+            sqlx::query_as("SELECT scan_verdict, scan_provider FROM file_managed WHERE id = $1")
+                .bind(stored.id)
+                .fetch_one(&app.db)
+                .await
+                .unwrap();
         assert_eq!(row.0.as_deref(), Some("clean"));
         assert_eq!(row.1.as_deref(), Some("builtin"));
         assert!(refusals_audited(app, &name).await.is_empty());
@@ -409,6 +428,7 @@ fn an_infected_file_is_refused_by_the_block_editor_upload() {
         assert_eq!(refusals_audited(&app, &name).await.len(), 1);
         // And the same route stores a clean image.
         set_var(&app.db, BYTES, "verdict", "clean").await;
+        let session = (session.0.clone(), csrf_token(&app, &session.0).await);
         let (status, body) = post_upload(
             &app,
             &session,
@@ -515,9 +535,14 @@ fn trovato_import_refuses_an_infected_record_and_carries_on() {
             )
         };
         let lines = format!("{}{}", line(&bad), line(&good));
-        let report = import_with(&app.state, lines.as_bytes(), false, ImportOptions::default())
-            .await
-            .expect("a refused record does not fail the import");
+        let report = import_with(
+            &app.state,
+            lines.as_bytes(),
+            false,
+            ImportOptions::default(),
+        )
+        .await
+        .expect("a refused record does not fail the import");
         assert_eq!(report.refused.len(), 1, "{report:?}");
         assert!(
             report.refused[0].message.contains("Eicar-Test-Signature"),
@@ -630,7 +655,11 @@ fn a_provider_error_is_accepted_when_the_operator_says_so() {
                 .fetch_one(&app.db)
                 .await
                 .unwrap();
-        assert_eq!(verdict.as_deref(), Some("error"), "the record says it was not scanned");
+        assert_eq!(
+            verdict.as_deref(),
+            Some("error"),
+            "the record says it was not scanned"
+        );
         // An infected answer is never an error to accept.
         set_var(&app.db, BYTES, "verdict", "infected").await;
         let bad = unique("b321a-accept-bad", "txt");
@@ -669,7 +698,9 @@ fn an_oversize_file_follows_the_oversize_policy() {
         .await;
         set_var(&app.db, BYTES, "verdict", "clean").await;
         let name = unique("b321a-big2", "txt");
-        upload(&app, &name, &big).await.expect_err("no hash provider");
+        upload(&app, &name, &big)
+            .await
+            .expect_err("no hash provider");
         nothing_stored(&app, &name).await;
         drop(app);
 
@@ -688,7 +719,9 @@ fn an_oversize_file_follows_the_oversize_policy() {
         assert_eq!(last_seen(&app.db, HASH).await.unwrap()["had_bytes"], false);
         set_var(&app.db, HASH, "verdict", "infected").await;
         let name = unique("b321a-big4", "txt");
-        upload(&app, &name, &big).await.expect_err("infected by hash");
+        upload(&app, &name, &big)
+            .await
+            .expect_err("infected by hash");
         nothing_stored(&app, &name).await;
     });
 }

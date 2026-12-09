@@ -877,9 +877,7 @@ impl AppState {
                         services::file_scan::ScanInput::from_manifest(
                             enabled_discovered
                                 .get(name)
-                                .and_then(|(info, _)| {
-                                    info.slots.input.get(crate::slots::FILE_SCAN)
-                                })
+                                .and_then(|(info, _)| info.slots.input.get(crate::slots::FILE_SCAN))
                                 .map(String::as_str),
                         )
                     }
