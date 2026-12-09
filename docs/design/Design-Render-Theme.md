@@ -9,7 +9,10 @@ all of this is a set of Tera templates that a theme can override.
 
 For the theme system itself (choosing a theme, settings, per blog stylesheets)
 see [themes.md](themes.md). This document covers the template engine, the render
-tree, the variables a template receives, and the Form API.
+tree, the variables a template receives, and the Form API. How items, fields and
+gather results are to be shown (spreads, lenses, looks and the display plan
+that replaces the field dump and the teaser code) is designed in
+[display.md](display.md).
 
 ---
 
@@ -95,7 +98,7 @@ development is found.
 
 | Kind | Suggestions, most specific first |
 |---|---|
-| Item | `elements/item--{type}--{id}`, `elements/item--{type}`, `elements/item` |
+| Item | `elements/item--{type}--{id}`, `lens/full--{type}--{id}`, `elements/item--{type}`, `lens/full--{type}`, `elements/item`, `lens/full`: a theme's `elements/item*` override first at each level, the kernel shipping the `lens/full*` ones ([display.md](display.md)) |
 | Page | `page--{path}` with `/` written as `--`, then `page--admin` for an `/admin` path, then `page` |
 | Tile | `elements/tile--{type}--{machine_name}`, `elements/tile--{type}` |
 
@@ -232,7 +235,7 @@ through `inject_site_context`; an item template gets neither.
 An item template gets `author`, resolved through `UserService::author_views`,
 which reads the same user cache `/api/item`'s `include=author` uses, so a theme
 prints who wrote the page without hardcoding a name or printing
-`item.author_id`. The shipped `elements/item.html` and `elements/item--blog.html`
+`item.author_id`. The shipped `lens/full.html` and `lens/full--blog.html`
 print it:
 
 | Key | What it holds |
@@ -318,6 +321,9 @@ front page has no trail. The kernel's `page.html` links every crumb but the
 last and marks the last `aria-current="page"`.
 
 ### Plugin Output on the Item Template
+
+A string answer from `tap_item_view` reaches the page unsanitized today; the
+display layer sanitizes it ([display.md](display.md#3-lenses)).
 
 An item template gets two strings of rendered HTML:
 
@@ -422,8 +428,20 @@ the same path its JSON response and feed take: authorized for the viewer,
 filtered by item access, on the viewer's stages, in the page's language, with
 `current_user` meaning the viewer. Only the page size changes: the tile asks
 for page 1 with `items` rows. It is not the full gather page. A tile has no
-pager, no exposed filters and no URL arguments; a gather that needs them is
-better linked than placed.
+pager and no exposed filters; a gather that needs them is better linked than
+placed.
+
+**Route arguments**. A tile whose config sets `"route_args": true` (the tile
+form's "Use the page's route arguments") runs its gather with the arguments of
+the gather route page it is shown on: the route's path segments by name, and
+the gather arguments the route maps them to (a tag slug resolved to the tag's
+id, an account name to the account's id). Placed on `/trips/{year}/{month}`, a
+tile whose gather filters on `{"url_arg": "month"}` lists that month's rows.
+On a page that is no gather route there are no route arguments, so the tile
+runs as one without the setting, and every `url_arg` filter is unconstrained.
+Off by default. The arguments reach the tile through
+`TileRenderContext::route_args`, which `inject_site_context_for` reads back
+from the `route_args` the gather route put in the page context.
 
 **The item in view**. On an item page the tile also knows which item
 the page shows, so a filter can name it. `"value": "current_item"` is that

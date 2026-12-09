@@ -1,0 +1,21 @@
+{#
+  The `tabs` spread (crates/kernel/spreads/tabs.spread.toml): every row a
+  heading over its section, readable in order without script. The kernel
+  `tabs` behaviour (static/js/behaviours/tabs.js) turns them into a tab
+  list (`tablist`, `tab`, `tabpanel`, roving tabindex, arrows, Home and
+  End) at and above `data-accordion-below` CSS pixels, and into the
+  accordion below it. Group headings are not drawn: one tab list has no
+  place for them.
+#}
+{%- set s = display.settings -%}
+{%- set level = display.widget.heading_level -%}
+<div class="spread__rows {{ display.classes | join(sep=" ") }}" id="{{ display.rows_id }}" role="region" aria-label="{{ display.widget.label }}" data-behaviour="tabs" data-spread="tabs" data-orientation="{{ s.orientation }}" data-activation="{{ s.activation }}" data-accordion-below="{{ display.widget.accordion_below }}">
+    {%- for section in display.sections -%}
+    {%- for row in section.rows %}
+    <section class="spread-tabs__section">
+        <h{{ level }} class="spread-tabs__heading">{{ row.label | default(value=loop.index) }}</h{{ level }}>
+        <div class="spread-tabs__panel">{{ row.html | safe }}</div> {# SAFE: plan produced row html (lens template or looks) #}
+    </section>
+    {%- endfor -%}
+    {%- endfor %}
+</div>

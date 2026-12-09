@@ -1,0 +1,15 @@
+name = "test_view_output"
+description = "B478c fixture: answers tap_item_view with a script, an inline handler and JSON-LD on test_view_output items"
+version = "0.107.0"
+api_version = "0.107"
+default_enabled = false
+dependencies = []
+
+[taps]
+implements = ["tap_item_view"]
+weight = 0
+
+# `logging` because the #[plugin_tap] macro references the logging import on
+# its error paths. Nothing else: the fixture only answers with a string.
+[capabilities]
+host_interfaces = ["logging"]

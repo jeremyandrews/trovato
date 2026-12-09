@@ -17,6 +17,14 @@ pub struct SiteConfig {
     pub updated: chrono::DateTime<chrono::Utc>,
 }
 
+/// Site setting naming what happens to the metadata of an uploaded image:
+/// `strip` (the default when absent), `uploader_choice` or `keep`.
+pub const FILE_METADATA_POLICY_KEY: &str = "file_metadata_policy";
+
+/// Site setting (boolean, default false): keep the location in the metadata of
+/// an image the site keeps metadata of.
+pub const FILE_METADATA_KEEP_LOCATION_KEY: &str = "file_metadata_keep_location";
+
 /// Site setting naming who may create an account.
 pub const USER_REGISTRATION_KEY: &str = "user_registration";
 
@@ -165,6 +173,12 @@ impl RegistrationMode {
 /// site config (the front page path), and for a key the theme map is built
 /// from, rebuilds that map too (`theme::choice::is_theme_key`).
 pub(crate) fn bump_for_key(key: &str) {
+    if matches!(key, "ai_switch" | "ai_providers") {
+        crate::services::ai_switch::invalidate();
+    }
+    if key == crate::services::ai_profile::CONFIG_KEY {
+        crate::services::ai_profile::invalidate();
+    }
     crate::cache::generation::bump(crate::cache::generation::CacheKind::SiteConfig);
     if crate::theme::choice::is_theme_key(key) {
         crate::cache::generation::bump(crate::cache::generation::CacheKind::Themes);

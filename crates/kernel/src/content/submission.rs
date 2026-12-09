@@ -14,6 +14,7 @@
 use serde_json::{Map, Value};
 use trovato_sdk::types::{ContentTypeDefinition, FieldDefinition, FieldType};
 
+use super::field_kinds::FieldKinds;
 use super::field_value::{self, is_truthy};
 use crate::form::ValidationError;
 use crate::tap::UserContext;
@@ -179,6 +180,30 @@ pub fn build_item_fields(
     posted: &PostedForm,
     permitted_formats: &[String],
 ) -> Result<Map<String, Value>, Vec<ValidationError>> {
+    build_item_fields_with_kinds(
+        stored,
+        content_type,
+        rendered,
+        posted,
+        permitted_formats,
+        &FieldKinds::default(),
+    )
+}
+
+/// [`build_item_fields`] with the field kinds the loaded plugins declare: a
+/// plugin kind field is built from its parts (`<field>_<part>` posted
+/// keys, `<field>[<delta>]_<part>` for a multi value field), each part
+/// parsed by its input and the whole value checked structurally
+/// ([`crate::content::field_kinds::check_value`]), every refusal beside its
+/// part. No plugin is called here.
+pub fn build_item_fields_with_kinds(
+    stored: Option<&Map<String, Value>>,
+    content_type: &ContentTypeDefinition,
+    rendered: &[String],
+    posted: &PostedForm,
+    permitted_formats: &[String],
+    kinds: &FieldKinds,
+) -> Result<Map<String, Value>, Vec<ValidationError>> {
     let mut out = stored.cloned().unwrap_or_default();
     let mut errors = Vec::new();
 
@@ -211,6 +236,66 @@ pub fn build_item_fields(
                 json_inputs.insert(name.clone(), Value::String(raw.to_string()));
             }
             json_defs.push(field.clone());
+            continue;
+        }
+
+        if let FieldType::Plugin { kind } = &field.field_type {
+            // A kind that is not available was not offered (its element is
+            // disabled), so there is nothing to read and the stored value
+            // stays.
+            if let Some(registered) = kinds.get(kind) {
+                plugin_field(
+                    field,
+                    &registered.kind,
+                    prior,
+                    editing,
+                    posted,
+                    &mut out,
+                    &mut errors,
+                );
+            }
+            continue;
+        }
+
+        // A DateTime is single valued: the picker posts the local time under
+        // the field's name and the zone select posts under `<name>_zone`. The
+        // kernel computes `utc` from the two; an unchanged pair keeps the
+        // stored value byte for byte.
+        if matches!(field.field_type, FieldType::DateTime) {
+            let local = posted.get(name).unwrap_or("").trim();
+            let zone = posted.get(&format!("{name}_zone")).unwrap_or("").trim();
+            if local.is_empty() {
+                if field.required {
+                    errors.push(required_error(field));
+                } else {
+                    out.remove(name);
+                }
+                continue;
+            }
+            if editing
+                && prior.is_some_and(|p| {
+                    field_value::form_text(&field.field_type, Some(p)) == local
+                        && field_value::form_datetime_zone(Some(p)).as_deref() == Some(zone)
+                })
+            {
+                continue;
+            }
+            match crate::content::datetime::resolve(local, zone) {
+                Ok(resolved) => {
+                    out.insert(
+                        name.clone(),
+                        serde_json::json!({
+                            "value": resolved.local,
+                            "zone": resolved.zone,
+                            "utc": resolved.utc,
+                        }),
+                    );
+                }
+                Err(error) => errors.push(ValidationError::field(
+                    name,
+                    format!("{}: {error}", field.label),
+                )),
+            }
             continue;
         }
 
@@ -401,6 +486,100 @@ pub fn build_item_fields(
         Ok(out)
     } else {
         Err(errors)
+    }
+}
+
+/// Read one plugin kind field from the posted parts into `out`, and every
+/// refusal beside the part it belongs to into `errors`.
+fn plugin_field(
+    field: &FieldDefinition,
+    kind: &trovato_sdk::types::FieldKind,
+    prior: Option<&Value>,
+    editing: bool,
+    posted: &PostedForm,
+    out: &mut Map<String, Value>,
+    errors: &mut Vec<ValidationError>,
+) {
+    use crate::content::field_kinds::{build_value, check_value, posted_deltas};
+
+    let name = &field.field_name;
+    let many = crate::content::field_values::stores_a_list(field);
+    let element = |delta: Option<usize>, part: &str| match delta {
+        Some(d) => format!("{name}[{d}]_{part}"),
+        None => format!("{name}_{part}"),
+    };
+    let deltas: Vec<Option<usize>> = if many {
+        posted_deltas(posted.0.iter().map(|(k, _)| k.as_str()), name)
+            .into_iter()
+            .map(Some)
+            .collect()
+    } else {
+        vec![None]
+    };
+    let shown = field_value::form_values(prior);
+    // One pass over the post, so each part is found without a scan.
+    let mut index: std::collections::HashMap<&str, &str> = std::collections::HashMap::new();
+    for (k, v) in &posted.0 {
+        index.entry(k.as_str()).or_insert(v.as_str());
+    }
+
+    let mut values: Vec<Value> = Vec::new();
+    for delta in deltas {
+        let was = shown.get(delta.unwrap_or(0)).copied();
+        let (built, problems) = build_value(kind, was, &|part| {
+            index
+                .get(element(delta, part).as_str())
+                .copied()
+                .unwrap_or("")
+                .to_string()
+        });
+        let mut refused = !problems.is_empty();
+        for problem in problems {
+            let at = problem
+                .part
+                .as_deref()
+                .map_or(name.clone(), |p| element(delta, p));
+            errors.push(ValidationError::field(at, problem.message));
+        }
+        let Some(value) = built else { continue };
+        if !refused {
+            for problem in check_value(kind, &value) {
+                refused = true;
+                let at = problem
+                    .part
+                    .as_deref()
+                    .map_or(name.clone(), |p| element(delta, p));
+                errors.push(ValidationError::field(at, problem.message));
+            }
+        }
+        if !refused {
+            values.push(value);
+        }
+    }
+
+    if many {
+        if let Some(message) = crate::content::field_values::too_many_values(field, values.len()) {
+            errors.push(ValidationError::field(name, message));
+        }
+        if field.required && values.is_empty() {
+            errors.push(required_error(field));
+        }
+        if editing && values.iter().eq(shown.iter().copied()) {
+            return;
+        }
+        out.insert(name.clone(), Value::Array(values));
+    } else {
+        match values.pop() {
+            Some(value) => {
+                if !(editing && prior == Some(&value)) {
+                    out.insert(name.clone(), value);
+                }
+            }
+            None if field.required => errors.push(required_error(field)),
+            None => {
+                out.remove(name);
+            }
+        }
     }
 }
 

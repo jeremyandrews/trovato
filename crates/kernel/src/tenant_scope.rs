@@ -153,7 +153,11 @@ pub const PER_BLOG_TABLES: &[&str] = &[
 /// plugin reaches its jobs through the `queue` host interface. The search
 /// tables (hosted tenancy part 6) are here too: item embeddings, the search
 /// statistics, the assistant conversations and the proposals name their
-/// blog, and a plugin's SQL over them would read every blog's.
+/// blog, and a plugin's SQL over them would read every blog's. So do the
+/// group tables (hosted tenancy part 7): a group type (`NULL` for the
+/// network's) and a relationship name their blog, and the counts and
+/// individual roles hang off a blog's group; a plugin reaches groups through
+/// the `group-api` host interface, which answers per blog.
 pub const BLOG_TAGGED_TABLES: &[&str] = &[
     "plugin_queue",
     "config_revision",
@@ -163,6 +167,10 @@ pub const BLOG_TAGGED_TABLES: &[&str] = &[
     "search_query_daily",
     "ai_conversation",
     "tool_proposal",
+    "group_type",
+    "group_relationship",
+    "group_stats",
+    "group_membership_role",
 ];
 
 /// Whether a plugin's own SQL over `table` is refused on a blog host: a
@@ -194,6 +202,12 @@ pub fn is_network_only_table(table: &str) -> bool {
 /// Whether `table` holds one blog's rows (see [`PER_BLOG_TABLES`]).
 pub fn is_per_blog_table(table: &str) -> bool {
     PER_BLOG_TABLES.contains(&table)
+}
+
+/// `"{column} = '{tenant}'"` in a scope, `None` outside one: the tenant
+/// filter as a condition of its own, for a statement that puts it first.
+pub fn sql_condition(column: &str) -> Option<String> {
+    tenant().map(|tenant| format!("{column} = '{tenant}'::uuid"))
 }
 
 /// `" AND {column} = '{tenant}'"` in a scope, `""` outside one.

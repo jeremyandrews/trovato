@@ -17,12 +17,13 @@
 #       the shard's ten most expensive targets. Reported, not failed, when
 #       the shard restored no exact cache.
 #   ./scripts/ci-time-budgets.sh drift <dir>...
-#       Every shard's targets against their weights in
-#       .config/ci-test-weights.txt, by the `drift` factor.
+#       Every shard's targets, divided by the shard's runner index (below),
+#       against their weights in .config/ci-test-weights.txt, by the `drift`
+#       factor.
 #   ./scripts/ci-time-budgets.sh suite <dir>...
-#       Every shard's work added up, against the last `suite` baseline plus
-#       `suite_tolerance` percent. Reported, not failed, when a shard
-#       restored no exact cache.
+#       Every shard's test time, both passes, divided by that shard's runner
+#       index (below) and added up, against the last `suite` baseline plus
+#       `suite_tolerance` percent.
 #   ./scripts/ci-time-budgets.sh summary <dir>...
 #       A Markdown table of the shards and the suite against their budgets,
 #       for the job summary. Never fails on a budget.
@@ -148,6 +149,43 @@ gate_fail() { # gate_fail <message>: an error, or with REPORT_ONLY a warning
   if [ -n "$REPORT_ONLY" ]; then echo "::warning::$*"; else echo "::error::$*"; FAILED=1; fi
 }
 
+# runner <dir>: `<test seconds> <index> <normalized seconds> <targets indexed>`
+# for one shard. Its test time is every target's time over both passes. Its
+# runner index is how fast this runner ran the targets it shares with
+# .config/ci-test-weights.txt: the median, over the shard's targets weighted
+# there at `index_min` seconds or more, of measured time over weight. On a
+# runner a tenth slower every one of those targets takes about a tenth
+# longer and the index is about 1.1; a pull request that slows one target,
+# or adds one, moves the median of about forty by nothing. The normalized
+# seconds are the test time divided by the index: what the shard's tests
+# would have taken on the runner the weights were measured on. With fewer
+# than five such targets the index is 1, unmeasured.
+runner() {
+  local d=$1 min
+  min=$(budget index_min) || exit 1
+  [ -r "$WEIGHTS" ] || die "cannot read the target weights file $WEIGHTS"
+  per_target "$d/pass-1.txt" "$d/pass-2.txt" > "$TMP/runner"
+  awk -v wf="$WEIGHTS" -v min="$min" '
+    BEGIN {
+      while ((getline line < wf) > 0) {
+        sub(/#.*/, "", line)
+        if (line !~ /[^ \t]/) continue
+        split(line, c, " ")
+        if (c[1] !~ /^@/) w[c[1]] = c[2] + 0
+      }
+    }
+    { total += $1; if (($2 in w) && w[$2] >= min) printf "%.6f\n", $1 / w[$2] > "/dev/stderr" }
+    END { printf "%.3f\n", total }' "$TMP/runner" 2> "$TMP/ratios" > "$TMP/total"
+  sort -n "$TMP/ratios" | awk -v t="$(cat "$TMP/total")" '
+    { r[NR] = $1 }
+    END {
+      if (NR < 5) idx = 1
+      else if (NR % 2) idx = r[(NR + 1) / 2]
+      else idx = (r[NR / 2] + r[NR / 2 + 1]) / 2
+      printf "%.1f %.3f %.1f %d\n", t, idx, t / idx, NR
+    }'
+}
+
 cmd_target() {
   [ "$#" -gt 0 ] || die "usage: $0 target <pass-N.tests>..."
   local limit out
@@ -214,11 +252,19 @@ cmd_shard() {
 
 cmd_drift() {
   [ "$#" -gt 0 ] || die "usage: $0 drift <dir>..."
-  local factor d out files=()
+  local factor d out idx
   factor=$(budget drift)
   [ -r "$WEIGHTS" ] || die "cannot read the target weights file $WEIGHTS"
-  for d in "$@"; do d=$(dir "$d"); files+=("$d/pass-1.txt" "$d/pass-2.txt"); done
-  per_target "${files[@]}" > "$TMP/targets"
+  # Each shard's targets divided by its runner index (see runner), so a
+  # target is compared with its weight on the weights' own scale, not
+  # stretched by the runner it drew.
+  : > "$TMP/drift"
+  for d in "$@"; do
+    d=$(dir "$d")
+    idx=$(runner "$d" | awk '{ print $2 }') || exit 1
+    per_target "$d/pass-1.txt" "$d/pass-2.txt" | awk -v i="$idx" '{ printf "%.3f %s\n", $1 / i, $2 }' >> "$TMP/drift"
+  done
+  awk '{ s[$2] += $1 } END { for (k in s) printf "%.3f %s\n", s[k], k }' "$TMP/drift" | sort -k1,1 -rn -k2,2 > "$TMP/targets"
   out=$(awk -v f="$factor" -v wf="$WEIGHTS" '
     BEGIN {
       dflt = 10
@@ -234,7 +280,7 @@ cmd_drift() {
       m = $1; k = $2
       if (!(k in w)) {
         if (m > 2 * dflt)
-          printf "%s measured %.1f s over both passes and is not in .config/ci-test-weights.txt, so it is scheduled at @default (%s), over twice that. Add the line: %s %.1f\n", k, m, dflt, k, m
+          printf "%s measured %.1f s over both passes at its runner index and is not in .config/ci-test-weights.txt, so it is scheduled at @default (%s), over twice that. Add the line: %s %.1f\n", k, m, dflt, k, m
         next
       }
       x = w[k]
@@ -242,7 +288,7 @@ cmd_drift() {
       # partition cannot place a few seconds better.
       if (m - x <= dflt && x - m <= dflt) next
       if (m > f * x || x > f * m)
-        printf "%s measured %.1f s over both passes, against its weight of %s in .config/ci-test-weights.txt, more than %s times off. Change its line to: %s %.1f\n", k, m, x, f, k, m
+        printf "%s measured %.1f s over both passes at its runner index, against its weight of %s in .config/ci-test-weights.txt, more than %s times off. Change its line to: %s %.1f\n", k, m, x, f, k, m
     }' "$TMP/targets")
   if [ -n "$out" ]; then
     FAILED=0
@@ -258,57 +304,55 @@ EOF
 
 cmd_suite() {
   [ "$#" -gt 0 ] || die "usage: $0 suite <dir>..."
-  local base tol total=0 warm=0 cold="" d w ceiling pct
+  local base tol d r total=0 wall=0 n=0 ceiling pct
   base=$(baseline); tol=$(budget suite_tolerance)
+  echo "each shard's test time over both passes, and its runner index against .config/ci-test-weights.txt:"
   for d in "$@"; do
+    n=$((n + 1))
     d=$(dir "$d")
-    w=$(work "$d")
-    per_target "$d/pass-1.txt" "$d/pass-2.txt" > /dev/null
-    total=$((total + w))
-    if cache_hit "$d"; then warm=$((warm + w)); else cold="$cold $d"; fi
+    r=$(runner "$d") || exit 1
+    wall=$((wall + $(work "$d")))
+    total=$(awk -v a="$total" -v b="$(echo "$r" | awk '{ print $3 }')" 'BEGIN { printf "%.1f", a + b }')
+    echo "$r" | awk -v n="$n" '{ printf "  shard %d: %.0f s of tests, runner index %.3f (from %d targets), %.0f s normalized\n", n, $1, $2, $4, $3 }'
   done
+  total=$(awk -v t="$total" 'BEGIN { printf "%d", t + 0.5 }')
   ceiling=$(awk -v b="$base" -v t="$tol" 'BEGIN { printf "%d", b * (1 + t / 100) }')
   pct=$(awk -v a="$total" -v b="$base" 'BEGIN { printf "%+.1f", (a - b) * 100 / b }')
-  echo "the suite: ${total} s over $# shard(s), ${pct}% against the ${base} s baseline (fails over ${ceiling} s, ${tol}% over)"
+  echo "the suite: ${total} s of normalized test time over $# shard(s), ${pct}% against the ${base} s baseline (fails over ${ceiling} s, ${tol}% over); its integration passes took ${wall} s of wall time"
   if [ "$total" -gt "$ceiling" ]; then
-    local msg="the suite's integration passes took ${total} s, ${pct}% over the ${base} s baseline in .config/ci-budgets.txt. Make the new tests faster, or, if the time is worth it, add a line under the last \`suite\` line there: suite ${total} | <date and run>: <why the added time is worth it>"
-    # A cold shard also builds its dependencies, so the total is not
-    # comparable; the warm shards alone still are. Over the ceiling without
-    # the cold shard at all, the growth is in the tests, and that fails.
-    if [ -n "$cold" ] && [ "$warm" -le "$ceiling" ]; then
-      echo "::warning::$msg. Not failed: a shard restored no exact cache:$cold (the warm shards alone took ${warm} s)"
-      return
-    fi
-    FAILED=0; gate_fail "$msg"
+    FAILED=0
+    gate_fail "the suite's tests took ${total} s of normalized test time, ${pct}% over the ${base} s baseline in .config/ci-budgets.txt. Make the new or slower tests faster, or, if the time is worth it, add a line under the last \`suite\` line there: suite ${total} | <date and run>: <why the added time is worth it>"
     [ "$FAILED" -eq 0 ] || exit 1
     return
   fi
   if [ "$total" -lt "$base" ]; then
-    echo "under the baseline: a pull request that made the suite faster may lower it with a new line, suite ${total} | <date and run>: <what got faster>"
+    echo "under the baseline: a pull request that made the tests faster may lower it with a new line, suite ${total} | <date and run>: <what got faster>"
   fi
 }
 
 cmd_summary() {
   [ "$#" -gt 0 ] || die "usage: $0 summary <dir>... (shard 1 first)"
-  local limit base tol total=0 d w n=0 hit
+  local limit base tol wall=0 norm=0 d w n=0 hit r
   base=$(baseline); tol=$(budget suite_tolerance)
   echo "### Test shard time budgets"
   echo
-  echo "Each shard's two integration passes (building, linking and running its targets), from \`.config/ci-budgets.txt\`."
+  echo "Each shard's two integration passes (building, linking and running its targets) against its budget, and its tests' time divided by its runner index (\`.config/ci-budgets.txt\`, docs/testing-ci.md)."
   echo
-  echo "| Shard | Own work | Budget | Used | Exact cache |"
-  echo "| --- | --- | --- | --- | --- |"
+  echo "| Shard | Own work | Budget | Used | Exact cache | Test time | Runner index | Normalized |"
+  echo "| --- | --- | --- | --- | --- | --- | --- | --- |"
   for d in "$@"; do
     n=$((n + 1))
     limit=$(shard_budget "$n")
     d=$(dir "$d")
     w=$(work "$d")
-    total=$((total + w))
+    r=$(runner "$d") || exit 1
+    wall=$((wall + w))
+    norm=$(awk -v a="$norm" -v b="$(echo "$r" | awk '{ print $3 }')" 'BEGIN { printf "%.1f", a + b }')
     if cache_hit "$d"; then hit=yes; else hit=no; fi
-    awk -v n="$n" -v w="$w" -v l="$limit" -v h="$hit" 'BEGIN { printf "| %d | %d s | %d s | %.0f%% | %s |\n", n, w, l, w * 100 / l, h }'
+    echo "$r" | awk -v n="$n" -v w="$w" -v l="$limit" -v h="$hit" '{ printf "| %d | %d s | %d s | %.0f%% | %s | %.0f s | %.3f | %.0f s |\n", n, w, l, w * 100 / l, h, $1, $2, $3 }'
   done
-  awk -v t="$total" -v b="$base" -v tol="$tol" 'BEGIN {
-    printf "| All | %d s | baseline %d s, fails over %d s | %+.1f%% against the baseline | |\n", t, b, b * (1 + tol / 100), (t - b) * 100 / b }'
+  awk -v t="$wall" -v nm="$norm" -v b="$base" -v tol="$tol" 'BEGIN {
+    printf "| All | %d s | | | | | | %.0f s: %+.1f%% against the %d s baseline, fails over %d s |\n", t, nm, (nm - b) * 100 / b, b, b * (1 + tol / 100) }'
 }
 
 [ "$#" -ge 1 ] || { sed -n '3,30p' "$0" >&2; exit 2; }

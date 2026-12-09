@@ -61,6 +61,10 @@ pub struct RateLimitConfig {
     pub page: (u32, Duration),
     /// Search queries
     pub search: (u32, Duration),
+    /// The browser search beacon (`/api/v1/search/log`): one post per search a
+    /// visitor runs in the page, so it must not draw from the page-load
+    /// `search` budget.
+    pub search_log: (u32, Duration),
     /// File uploads
     pub uploads: (u32, Duration),
     /// User registration
@@ -173,6 +177,16 @@ pub struct RateLimitConfig {
     /// person's inbox while staying inside its total.
     pub mail_recipient: (u32, Duration),
 
+    /// Mail a plugin sends to addresses it supplies through
+    /// `mail.send-to-address`, per plugin. Checked inside the host function on
+    /// every path.
+    pub mail_addresses: (u32, Duration),
+
+    /// Mail one plugin sends to one address, keyed by plugin and a hash of the
+    /// address, so a plugin in a loop cannot fill one stranger's inbox while
+    /// staying inside its total.
+    pub mail_address: (u32, Duration),
+
     /// Bounce and complaint reports from the mail provider, per client IP
     /// (`POST /mail/webhook/...`). A provider posts one request per event, so a
     /// burst of bounces would pass the `forms` bucket in seconds.
@@ -237,12 +251,13 @@ pub fn role_config_key(bucket: &str, role: &str) -> String {
 /// The one list: [`RateLimitConfig::bucket`] and its private `bucket_mut` twin
 /// resolve each of these to a field, and `every_bucket_resolves_to_a_field` fails
 /// if a name here has no field behind it.
-pub const BUCKETS: [&str; 23] = [
+pub const BUCKETS: [&str; 26] = [
     "login",
     "forms",
     "api",
     "page",
     "search",
+    "search_log",
     "uploads",
     "register",
     "verify_email",
@@ -260,6 +275,8 @@ pub const BUCKETS: [&str; 23] = [
     "reset_mail",
     "mail_users",
     "mail_recipient",
+    "mail_addresses",
+    "mail_address",
     "mail_webhook",
 ];
 
@@ -289,6 +306,7 @@ impl Default for RateLimitConfig {
             api: (100, Duration::from_secs(60)),         // 100 per minute
             page: (600, Duration::from_secs(60)),        // 600 per minute
             search: (20, Duration::from_secs(60)),       // 20 per minute
+            search_log: (60, Duration::from_secs(60)),   // 60 per minute
             uploads: (10, Duration::from_secs(60)),      // 10 per minute
             register: (3, Duration::from_secs(3600)),    // 3 per hour
             verify_email: (10, Duration::from_secs(60)), // 10 per minute
@@ -307,6 +325,8 @@ impl Default for RateLimitConfig {
             reset_mail: (3, Duration::from_secs(3600)),   // 3 per hour, per address
             mail_users: (1000, Duration::from_secs(3600)), // 1000 per hour, per plugin
             mail_recipient: (10, Duration::from_secs(3600)), // 10 per hour, per plugin and member
+            mail_addresses: (200, Duration::from_secs(3600)), // 200 per hour, per plugin
+            mail_address: (5, Duration::from_secs(3600)), // 5 per hour, per plugin and address
             mail_webhook: (600, Duration::from_secs(60)), // 600 per minute
             by_role: BTreeMap::new(),
         }
@@ -322,6 +342,7 @@ impl RateLimitConfig {
             "api" => self.api,
             "page" => self.page,
             "search" => self.search,
+            "search_log" => self.search_log,
             "uploads" => self.uploads,
             "register" => self.register,
             "verify_email" => self.verify_email,
@@ -339,6 +360,8 @@ impl RateLimitConfig {
             "reset_mail" => self.reset_mail,
             "mail_users" => self.mail_users,
             "mail_recipient" => self.mail_recipient,
+            "mail_addresses" => self.mail_addresses,
+            "mail_address" => self.mail_address,
             "mail_webhook" => self.mail_webhook,
             _ => return None,
         })
@@ -352,6 +375,7 @@ impl RateLimitConfig {
             "api" => &mut self.api,
             "page" => &mut self.page,
             "search" => &mut self.search,
+            "search_log" => &mut self.search_log,
             "uploads" => &mut self.uploads,
             "register" => &mut self.register,
             "verify_email" => &mut self.verify_email,
@@ -369,6 +393,8 @@ impl RateLimitConfig {
             "reset_mail" => &mut self.reset_mail,
             "mail_users" => &mut self.mail_users,
             "mail_recipient" => &mut self.mail_recipient,
+            "mail_addresses" => &mut self.mail_addresses,
+            "mail_address" => &mut self.mail_address,
             "mail_webhook" => &mut self.mail_webhook,
             _ => return None,
         })
@@ -596,6 +622,23 @@ impl RateLimiter {
         self.check_at(category, identifier, limit).await
     }
 
+    /// Like [`RateLimiter::check`], but a counter that cannot be read refuses
+    /// instead of allowing: for a bucket that is the only bound on something
+    /// that cannot be undone (mail to an address a plugin supplies).
+    pub async fn check_closed(&self, category: &str, identifier: &str) -> Result<(), u64> {
+        let (limit, window) = self.get_limit(category);
+        let key = format!("rate:{category}:{identifier}");
+        let window_secs = window.as_secs();
+        match self.increment(&key, window_secs).await {
+            Ok(count) if count <= limit as i64 => Ok(()),
+            Ok(_) => Err(window_secs),
+            Err(e) => {
+                warn!(error = %e, "rate limit check failed, refusing request");
+                Err(window_secs)
+            }
+        }
+    }
+
     /// Check a request against the count [`RateLimitConfig::count_for`] gives
     /// `caller` in `category`.
     pub async fn check_as(
@@ -795,12 +838,11 @@ pub fn categorize_path_with<S: AsRef<str>>(
         "ai_assist"
     } else if is_comment_write(path, method) {
         "comment"
-    } else if path.starts_with("/search")
-        || matches!(
-            path.trim_end_matches('/'),
-            "/api/v1/search" | "/api/v1/search/log"
-        )
-    {
+    } else if method == "POST" && path.trim_end_matches('/') == "/api/v1/search/log" {
+        // The beacon fires per in-browser search; page loads must not share
+        // its budget, nor it theirs.
+        "search_log"
+    } else if path.starts_with("/search") || path.trim_end_matches('/') == "/api/v1/search" {
         "search"
     } else if path.starts_with("/api/") {
         "api"
@@ -984,6 +1026,9 @@ fn presents_bearer(headers: &axum::http::HeaderMap) -> bool {
 }
 
 /// The user a session names, if any.
+///
+/// Identity alone is correct here (B419c): the rate limit buckets by user and
+/// grants nothing.
 async fn session_user(session: Option<tower_sessions::Session>) -> Option<uuid::Uuid> {
     session?
         .get::<uuid::Uuid>(crate::routes::auth::SESSION_USER_ID)
@@ -1308,8 +1353,8 @@ mod tests {
         assert_eq!(categorize_path("/search", "GET"), "search");
         assert_eq!(categorize_path("/api/search", "GET"), "search");
         assert_eq!(categorize_path("/api/v1/search", "GET"), "search");
-        assert_eq!(categorize_path("/api/v1/search/log", "POST"), "search");
-        assert_eq!(categorize_path("/api/search/log", "POST"), "search");
+        assert_eq!(categorize_path("/api/v1/search/log", "POST"), "search_log");
+        assert_eq!(categorize_path("/api/search/log", "POST"), "search_log");
     }
 
     /// A deprecated alias is counted in its `/api/v1` route's bucket.
@@ -1444,6 +1489,7 @@ mod tests {
         let limiter_config = RateLimitConfig::default();
         let expected = [
             ("comment", limiter_config.comment),
+            ("search_log", limiter_config.search_log),
             ("search_expand", limiter_config.search_expand),
             ("search_summarize", limiter_config.search_summarize),
             ("search_followup", limiter_config.search_followup),

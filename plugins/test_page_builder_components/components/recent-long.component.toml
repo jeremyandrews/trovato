@@ -1,0 +1,13 @@
+# A gather's first 4 rows: with its twin, the same gather at another row
+# limit, so a page or a preview holding both shows each its own rows.
+type = "RecentLong"
+label = "Recent (long)"
+category = "content"
+description = "The first 4 rows of a gather."
+
+[[fields]]
+name = "recent"
+type = "reference"
+target = "gather"
+label = "Gather"
+limit = 4

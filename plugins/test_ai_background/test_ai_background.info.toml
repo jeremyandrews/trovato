@@ -1,7 +1,7 @@
 name = "test_ai_background"
 description = "P11c e2e fixture: background-AI principal (D-40/D-41)"
-version = "0.106.0"
-api_version = "0.106"
+version = "0.107.0"
+api_version = "0.107"
 default_enabled = false
 dependencies = []
 
@@ -14,5 +14,5 @@ weight = 0
 # (P11c / D-40) authorizes an AI call from tap_cron. `logging` is present because
 # the #[plugin_tap] macro references the logging import.
 [capabilities]
-host_interfaces = ["logging", "ai-api"]
+host_interfaces = ["logging", "ai-api", "http"]
 ai_background = true

@@ -25,14 +25,23 @@
 //! takes. `verification/tla/CacheGenerations.tla` models all of this, and
 //! `docs/design/cache-invalidation.md` states the bound it gives.
 //!
+//! A plugin's write through the `db` host functions clears its own server at
+//! once too: [`clear_then_bump`] runs the clear registered with
+//! [`set_local_clear`] (awaited, so the plugin's next read sees the new row)
+//! and then bumps, as a kernel write does. Until startup registers that clear, a
+//! plugin write only bumps, and the watcher clears this server on its next poll.
+//!
 //! No messages, no payload, no origin: a bump clears the whole kind, including
 //! on the server that wrote. When Redis cannot be reached the poller logs once
-//! and keeps trying, and the caches' own TTLs bound how stale they get.
+//! and keeps trying, and the caches' own TTLs bound how stale they get (for
+//! content types and gather queries, whose entries never expire, their periodic
+//! reload does).
 
 use crate::redis_conn::BoundedRedis;
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::pin::Pin;
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Duration;
 
 use redis::AsyncCommands;
@@ -47,6 +56,25 @@ const EPOCH_FIELD: &str = "_epoch";
 
 /// How often each server reads the counters.
 const POLL_INTERVAL: Duration = Duration::from_millis(250);
+
+/// A poll interval a test sets, in milliseconds, before it builds a state; 0
+/// means [`POLL_INTERVAL`]. Lets a test keep the watcher from clearing while
+/// it asserts that a write cleared its own server without it.
+static POLL_OVERRIDE_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Make watchers started after this call poll every `interval`. For tests.
+#[doc(hidden)]
+pub fn set_poll_interval_for_tests(interval: Duration) {
+    let ms = u64::try_from(interval.as_millis()).unwrap_or(u64::MAX);
+    POLL_OVERRIDE_MS.store(ms, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn poll_interval() -> Duration {
+    match POLL_OVERRIDE_MS.load(std::sync::atomic::Ordering::Relaxed) {
+        0 => POLL_INTERVAL,
+        ms => Duration::from_millis(ms),
+    }
+}
 
 /// How long a process that bumped waits before it says the servers have
 /// cleared: four polls, so a server whose poll runs a little late under load
@@ -96,11 +124,13 @@ pub enum CacheKind {
     TenantDomains,
     /// Group types (`group::GroupRules`, B298a).
     GroupTypes,
+    /// Stored lens configurations (`display::store`, B478c).
+    Lenses,
 }
 
 impl CacheKind {
     /// Every kind, for a writer that may have touched any of them.
-    pub const ALL: [CacheKind; 16] = [
+    pub const ALL: [CacheKind; 17] = [
         CacheKind::Permissions,
         CacheKind::Users,
         CacheKind::Items,
@@ -117,6 +147,7 @@ impl CacheKind {
         CacheKind::Languages,
         CacheKind::TenantDomains,
         CacheKind::GroupTypes,
+        CacheKind::Lenses,
     ];
 
     /// The field name in the Redis hash.
@@ -138,6 +169,7 @@ impl CacheKind {
             CacheKind::Languages => "languages",
             CacheKind::TenantDomains => "tenant_domains",
             CacheKind::GroupTypes => "group_types",
+            CacheKind::Lenses => "lenses",
         }
     }
 
@@ -152,7 +184,9 @@ impl CacheKind {
         let table = table.trim_matches('"').rsplit('.').next().unwrap_or(table);
         Some(match table {
             "users" => CacheKind::Users,
-            "roles" | "role_permissions" | "user_roles" => CacheKind::Permissions,
+            "roles" | "role_permissions" | "user_roles" | "user_tenant_role" => {
+                CacheKind::Permissions
+            }
             "item" | "item_revision" | "item_translation" => CacheKind::Items,
             "item_type" => CacheKind::ContentTypes,
             "category" | "category_tag" | "category_tag_hierarchy" => CacheKind::Categories,
@@ -165,6 +199,7 @@ impl CacheKind {
             "language" => CacheKind::Languages,
             "tenant_domain" => CacheKind::TenantDomains,
             "group_type" => CacheKind::GroupTypes,
+            "lens_config" => CacheKind::Lenses,
             _ => return None,
         })
     }
@@ -174,6 +209,58 @@ impl CacheKind {
 /// process that builds several states keeps the first one's Redis.
 pub fn init(redis: &redis::Client) {
     let _ = GLOBAL.set(Generations::new(redis.clone(), GENERATION_KEY));
+}
+
+/// How this server clears its own cache of one kind, as the watcher does.
+type LocalClear =
+    Arc<dyn Fn(CacheKind) -> Pin<Box<dyn Future<Output = bool> + Send>> + Send + Sync>;
+
+/// The clear a write on this server runs before it bumps. Set by the server's
+/// state; the last state built in a process wins.
+static LOCAL_CLEAR: RwLock<Option<LocalClear>> = RwLock::new(None);
+
+/// Register `clear` as how a write on this server drops its own cache of a
+/// kind (the same callback the watcher uses).
+pub fn set_local_clear<F, Fut, O>(clear: F)
+where
+    F: Fn(CacheKind) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = O> + Send + 'static,
+    O: ClearOutcome + 'static,
+{
+    let hook: LocalClear = Arc::new(move |kind| {
+        let fut = clear(kind);
+        Box::pin(async move { fut.await.cleared() })
+    });
+    *LOCAL_CLEAR.write().unwrap_or_else(|e| e.into_inner()) = Some(hook);
+}
+
+/// Clear this server's cache of each of `kinds` and wait for it, then bump
+/// them for every server. For a write that has committed and has no handle on
+/// the kernel's services (a plugin's, through the `db` host functions): the
+/// plugin's next read on this server sees the new rows. A clear that could not
+/// reload is logged by the clear itself and left to the watcher's retry; it
+/// never fails the write.
+pub async fn clear_then_bump(kinds: &[CacheKind]) {
+    let hook = LOCAL_CLEAR
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    clear_then(hook, kinds, bump_all).await;
+}
+
+async fn clear_then(
+    hook: Option<LocalClear>,
+    kinds: &[CacheKind],
+    bump: impl FnOnce(&[CacheKind]),
+) {
+    if let Some(hook) = hook {
+        for (i, kind) in kinds.iter().copied().enumerate() {
+            if !kinds[..i].contains(&kind) {
+                hook(kind).await;
+            }
+        }
+    }
+    bump(kinds);
 }
 
 /// Tell every server, this one included, to clear `kind`.
@@ -435,7 +522,7 @@ impl Generations {
             let mut failing = false;
             let mut ask_info = true;
             let mut warned_no_info = false;
-            let mut tick = tokio::time::interval(POLL_INTERVAL);
+            let mut tick = tokio::time::interval(poll_interval());
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
                 tick.tick().await;
@@ -663,5 +750,44 @@ mod tests {
             Some(CacheKind::Locale)
         );
         assert_eq!(CacheKind::for_table("comment"), None);
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)] // a poisoned test log should fail the test
+mod clear_then_bump_tests {
+    use super::*;
+    use std::sync::Mutex as StdMutex;
+
+    /// The local clear runs, and finishes (it yields first), before the bump
+    /// is sent, and once per kind.
+    #[tokio::test]
+    async fn the_local_clear_is_awaited_before_the_bump() {
+        let log: Arc<StdMutex<Vec<String>>> = Arc::default();
+        let clear_log = log.clone();
+        let hook: LocalClear = Arc::new(move |kind| {
+            let log = clear_log.clone();
+            Box::pin(async move {
+                tokio::task::yield_now().await;
+                log.lock().unwrap().push(format!("clear {}", kind.as_str()));
+                true
+            })
+        });
+        let bump_log = log.clone();
+        clear_then(
+            Some(hook),
+            &[CacheKind::Items, CacheKind::Items, CacheKind::Menus],
+            move |kinds| {
+                bump_log
+                    .lock()
+                    .unwrap()
+                    .push(format!("bump {}", kinds.len()));
+            },
+        )
+        .await;
+        assert_eq!(
+            *log.lock().unwrap(),
+            ["clear items", "clear menus", "bump 3"]
+        );
     }
 }

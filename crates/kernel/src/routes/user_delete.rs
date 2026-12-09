@@ -141,6 +141,17 @@ fn build_final_form() -> crate::form::Form {
     Form::new("user_delete_final")
         .action("/user/delete/confirm")
         .element(
+            "release_anonymous",
+            FormElement::checkbox()
+                .title("Keep my posts and comments on the site, without my name")
+                .description(
+                    "Leave this unticked to delete them with your account. Content whose type \
+                     does not allow release is deleted either way.",
+                )
+                .default_value(false)
+                .weight(0),
+        )
+        .element(
             "op",
             FormElement::submit("Delete my account permanently")
                 .attribute(
@@ -521,6 +532,10 @@ async fn render_confirm(
     }
     context.insert("username", &user.name);
     context.insert("email", &user.mail);
+    let Ok(release) = state.users().release_preview(user.id).await else {
+        return render_server_error("Could not count the content that could be released.");
+    };
+    context.insert("release", &release);
     context.insert("impact", &counts);
     context.insert("last_admin", &last_admin);
     let mut page = render_user_template(state, session, "user/delete-confirm.html", context).await;
@@ -622,11 +637,19 @@ async fn delete_confirm_submit(
     // so it is not repeated here.
     let acting = crate::tap::UserContext::authenticated(user.id, Vec::new());
     // Every session, everywhere, including this one, ends inside `delete`.
-    match state
-        .users()
-        .delete(user.id, &acting, state.session_registry())
-        .await
-    {
+    let release = posted.get("release_anonymous").is_some();
+    let deleted = if release {
+        state
+            .users()
+            .delete_releasing(user.id, &acting, state.session_registry())
+            .await
+    } else {
+        state
+            .users()
+            .delete(user.id, &acting, state.session_registry())
+            .await
+    };
+    match deleted {
         Ok(true) => {}
         Ok(false) => return render_server_error("That account no longer exists."),
         Err(e) => {

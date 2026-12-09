@@ -67,9 +67,14 @@ async fn fresh_user(app: &TestApp, prefix: &str) -> (Uuid, String) {
 /// Mint a token the way the token admin surface does, and delete it again when
 /// the test ends.
 async fn mint(app: &TestApp, user_id: Uuid, name: &str) -> (Uuid, String) {
-    let (token, raw) = ApiToken::create(&app.db, user_id, name, None)
-        .await
-        .expect("mint api token");
+    let (token, raw) = ApiToken::create(
+        &app.db,
+        user_id,
+        name,
+        &trovato_kernel::auth_scope::TokenGrant::full(),
+    )
+    .await
+    .expect("mint api token");
     let pool = app.db.clone();
     let id = token.id;
     common::defer_cleanup(move || async move {
@@ -293,7 +298,7 @@ fn a_token_write_needs_no_csrf_but_a_cookie_write_still_does() {
                     .header(header::CONTENT_TYPE, "application/json")
                     .header(header::AUTHORIZATION, format!("Bearer {raw}"))
                     .header("x-forwarded-for", &ip)
-                    .body(Body::from(r#"{"name":"made by a token"}"#))
+                    .body(Body::from(r#"{"name":"made by a token","scopes":["content:read"],"expires_in_days":30}"#))
                     .unwrap(),
             )
             .await;
@@ -310,7 +315,7 @@ fn a_token_write_needs_no_csrf_but_a_cookie_write_still_does() {
             .request_with_cookies(
                 Request::post("/api/tokens")
                     .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(r#"{"name":"made by a cookie"}"#))
+                    .body(Body::from(r#"{"name":"made by a cookie","scopes":["content:read"],"expires_in_days":30}"#))
                     .unwrap(),
                 &cookies,
             )

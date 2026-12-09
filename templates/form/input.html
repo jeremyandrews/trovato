@@ -20,11 +20,15 @@
         {% if element.placeholder %}placeholder="{{ t(s=element.placeholder) }}"{% endif %}
         {% if element.required %}required{% endif %}
         {% if element.disabled %}disabled{% endif %}
-        {% if field_error %}aria-describedby="error-{{ field_id }}" aria-invalid="true"{% endif %}
+        {% if element.description or field_error or element.unit %}
+        aria-describedby="{% if element.description %}description-{{ field_id }}{% endif %}{% if element.description and field_error %} {% endif %}{% if field_error %}error-{{ field_id }}{% endif %}{% if element.unit %}{% if element.description or field_error %} {% endif %}unit-{{ field_id }}{% endif %}"
+        {% endif %}
+        {% if field_error %}aria-invalid="true"{% endif %}
         {% if element.attributes %}{% for key, value in element.attributes %}{% if key != "id" %} {{ key }}="{{ value }}"{% endif %}{% endfor %}{% endif %}
         {% if element.ajax %}data-ajax-trigger="{{ element.ajax.callback }}" data-ajax-event="{{ element.ajax.event | default(value='change') }}"{% endif %}
     >
 
+    {% if element.unit %}<span id="unit-{{ field_id }}" class="form-item__unit">{{ t(s=element.unit) }}</span>{% endif %}
     {% if element.suffix %}{{ element.suffix | safe }}{% endif %} {# SAFE: kernel FormBuilder-generated HTML — prefix/suffix are kernel-controlled strings #}
 
     {% if field_error %}
@@ -32,6 +36,6 @@
     {% endif %}
 
     {% if element.description %}
-    <p class="form-item__description">{{ t(s=element.description) }}</p>
+    <p id="description-{{ field_id }}" class="form-item__description">{{ t(s=element.description) }}</p>
     {% endif %}
 </div>

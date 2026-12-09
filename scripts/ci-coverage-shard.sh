@@ -35,4 +35,26 @@ if [ "$unit" -ne 0 ] || [ "$integration" -ne 0 ]; then
   [ "$integration" -ne 0 ] && echo "::error::the shard's integration tests failed (exit $integration)"
   exit 1
 fi
-cargo llvm-cov report --lcov --output-path lcov.info
+# A test that kills a child process at a random moment (incremental.rs) can leave
+# a profile file with a corrupt header, and one bad file fails the whole merge.
+# A healthy shard goes straight to the report. Only when the report fails are the
+# profiles checked, and only a file llvm-profdata reports as having a corrupt
+# header (checked by merging it alone, as `show` did not catch it in run 48288747984) is dropped; any other failure stays a failure with its diagnostic.
+if ! cargo llvm-cov report --lcov --output-path lcov.info; then
+  PROFDATA=$(find "$(rustc --print sysroot)" -name llvm-profdata -type f 2>/dev/null | head -n 1)
+  dropped=0
+  if [ -n "$PROFDATA" ]; then
+    while read -r f; do
+      # Captured first: the merge exits nonzero on a bad file, and under pipefail
+      # that would fail the pipeline even when grep matches.
+      merged=$("$PROFDATA" merge -sparse "$f" -o /dev/null 2>&1 || true)
+      if grep -q "file header is corrupt" <<<"$merged"; then
+        echo "::warning::dropping profile file with a corrupt header: $f"
+        rm -f "$f"
+        dropped=1
+      fi
+    done < <(find "$ROOT/target/llvm-cov-target" -name '*.profraw' -type f 2>/dev/null)
+  fi
+  [ "$dropped" -eq 1 ] || exit 1
+  cargo llvm-cov report --lcov --output-path lcov.info
+fi

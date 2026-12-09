@@ -42,7 +42,7 @@ fn cases() -> (serde_json::Value, Vec<Case>) {
 #[test]
 fn every_hand_written_case_gets_its_expected_answer() {
     let (_, cases) = cases();
-    assert_eq!(cases.len(), 22, "the fixture holds 22 cases");
+    assert_eq!(cases.len(), 29, "the fixture holds 29 cases");
     let mut names = std::collections::BTreeSet::new();
     let mut wrong = Vec::new();
     for case in &cases {

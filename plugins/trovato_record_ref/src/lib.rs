@@ -114,6 +114,7 @@ mod tests {
             item_type: item_type.to_string(),
             operation: "view".to_string(),
             fields: fields.iter().map(|s| s.to_string()).collect(),
+            item: None,
         }
     }
 

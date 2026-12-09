@@ -9,6 +9,10 @@ use serde_json::Value;
 /// another" for it; its value is the AJAX trigger, `add_{field}`.
 pub const ADD_ANOTHER: &str = "data-add-another";
 
+/// The attribute a repeating container sets when its values hold several
+/// controls each: how many values it shows.
+pub const SLOT_COUNT: &str = "data-slot-count";
+
 /// A complete form definition.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Form {
@@ -272,6 +276,11 @@ pub struct FormElement {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub suffix: Option<String>,
 
+    /// The unit a number is entered in ("seconds"): English text the
+    /// template translates and shows after the input, which it describes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unit: Option<String>,
+
     /// AJAX callback configuration.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ajax: Option<AjaxConfig>,
@@ -281,6 +290,12 @@ pub struct FormElement {
     /// templates translate.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub data_options: bool,
+
+    /// A select's options in labelled groups (`<optgroup>`), shown after
+    /// `options`: `(group label, [(value, label)])`. Group labels are site
+    /// data, shown as they are.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub option_groups: Vec<(String, Vec<(String, String)>)>,
 }
 
 impl FormElement {
@@ -422,9 +437,17 @@ impl FormElement {
             placeholder: None,
             prefix: None,
             suffix: None,
+            unit: None,
             ajax: None,
             data_options: false,
+            option_groups: Vec::new(),
         }
+    }
+
+    /// Offer a select's options in labelled groups.
+    pub fn option_groups(mut self, groups: Vec<(String, Vec<(String, String)>)>) -> Self {
+        self.option_groups = groups;
+        self
     }
 
     /// Show the option labels as they are: they are site data, not English
@@ -505,6 +528,12 @@ impl FormElement {
     /// Set suffix markup.
     pub fn suffix(mut self, suffix: impl Into<String>) -> Self {
         self.suffix = Some(suffix.into());
+        self
+    }
+
+    /// Set the unit a number is entered in, translated when drawn.
+    pub fn unit(mut self, unit: impl Into<String>) -> Self {
+        self.unit = Some(unit.into());
         self
     }
 }

@@ -1074,3 +1074,84 @@ fn the_category_tools_hide_an_owned_vocabulary() {
         reader.cleanup(ctx).await;
     });
 }
+
+/// The tool asks for `search content` as the HTTP search routes do: a caller
+/// holding `access content` alone is refused, and one holding both searches.
+#[test]
+fn search_needs_search_content_as_the_http_routes_do() {
+    run_test(async {
+        let ctx = shared_app().await;
+        let args = serde_json::json!({"query": "test", "limit": 5});
+
+        // Every signed in user also holds the `authenticated user` role, which
+        // grants `search content` on a stock site; take it off for the length of
+        // the refused call, and put it back whether or not the call was refused.
+        use trovato_kernel::models::Role;
+        let authenticated = trovato_kernel::models::role::well_known::AUTHENTICATED_ROLE_ID;
+        let had = Role::remove_permission(ctx.state.db(), authenticated, "search content")
+            .await
+            .expect("remove from the authenticated role");
+        let without = ctx.caller_holding(&["access content"]).await;
+        let result = call(&without.server, "search_query", args.clone()).await;
+        let listed = without.server.list_tool_models().await.expect("tools/list");
+        let offered = listed.iter().any(|t| t.name == "search_query");
+        without.cleanup(ctx).await;
+        if had {
+            Role::add_permission(ctx.state.db(), authenticated, "search content")
+                .await
+                .expect("restore the authenticated role");
+        }
+        assert!(
+            !offered,
+            "a caller who cannot search is not offered the tool"
+        );
+        let err = result.expect_err("access content alone must not search");
+        assert!(
+            err.message.contains("search content"),
+            "the refusal names the permission: {}",
+            err.message
+        );
+
+        let with = ctx
+            .caller_holding(&["access content", "search content"])
+            .await;
+        call(&with.server, "search_query", args)
+            .await
+            .expect("both permissions search");
+        with.cleanup(ctx).await;
+    });
+}
+
+#[test]
+fn a_revoked_token_is_refused_the_resource_lists_too() {
+    use trovato_kernel::auth_scope::TokenGrant;
+    use trovato_kernel::models::api_token::ApiToken;
+    run_test(async {
+        let ctx = shared_app().await;
+        let caller = ctx.caller_holding(&["access content"]).await;
+        let (token, raw) = ApiToken::create(
+            ctx.state.db(),
+            caller.user_id,
+            "mcp revoked",
+            &TokenGrant::full(),
+        )
+        .await
+        .expect("mint a token");
+        let server = trovato_mcp::server::TrovatoMcpServer::new(ctx.state.clone(), raw);
+        assert!(server.list_resource_models().await.is_ok());
+        assert!(server.list_resource_template_models().await.is_ok());
+
+        ApiToken::delete(ctx.state.db(), token.id, caller.user_id)
+            .await
+            .expect("revoke");
+        assert!(
+            server.list_resource_models().await.is_err(),
+            "a revoked token lists no resources"
+        );
+        assert!(
+            server.list_resource_template_models().await.is_err(),
+            "a revoked token lists no resource templates"
+        );
+        caller.cleanup(ctx).await;
+    });
+}

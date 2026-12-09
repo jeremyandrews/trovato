@@ -1,0 +1,39 @@
+query_id: stories_gallery
+label: Story gallery
+description: Every story's photo; open one to see it large.
+definition:
+  base_table: item
+  fields: []
+  filters:
+  - exposed: false
+    exposed_label: null
+    field: status
+    operator: equals
+    value: 1
+  includes: {}
+  item_type: story
+  relationships: []
+  sorts:
+  - direction: asc
+    field: created
+    nulls: null
+  stage_aware: true
+display:
+  canonical_url: null
+  empty_text: null
+  footer: null
+  format: list
+  header: null
+  items_per_page: 14
+  pager:
+    enabled: false
+    show_count: false
+    style: full
+  spread:
+    name: gallery
+    settings:
+      caption_field: field_place
+      show_captions: true
+  row:
+    lens: card
+plugin: core

@@ -12,7 +12,7 @@ Columns: the path as registered; its methods; its group; the handler and where i
 - Appearance: 3 routes
 - People: 18 routes
 - Extend: 13 routes
-- Configuration: 28 routes
+- Configuration: 29 routes
 - Reports: 8 routes
 
 <!-- kernel routes -->
@@ -121,6 +121,11 @@ Columns: the path as registered; its methods; its group; the handler and where i
 | `/admin/extend/overview` | GET | Extend | `landing` (crates/kernel/src/routes/admin_shell.rs) | admin/landing.html | require_permission("access administration pages"); lists only pages whose own gate admits the viewer; 404 when none |
 | `/admin/plugins` | GET | Extend | `list_plugins` (crates/kernel/src/routes/plugin_admin.rs:58) | admin/plugin-error.html, admin/plugin-list.html | require_admin (is_admin only) |
 | `/admin/plugins/toggle` | POST | Extend | `toggle_plugin` (crates/kernel/src/routes/plugin_admin.rs:157) | redirect (re-renders admin/plugin-error.html on error) | require_admin (is_admin only) |
+| `/admin/system/ai` | GET | Extend | `page` (crates/kernel/src/routes/admin_ai_switch.rs) | admin/ai-switch.html | require_permission("configure ai") |
+| `/admin/system/ai/feature/{name}/{turn}` | POST | Extend | `feature` (crates/kernel/src/routes/admin_ai_switch.rs) | redirect (re-renders admin/ai-switch.html on error) | require_permission("configure ai"); 409 for a feature TROVATO_AI turns off |
+| `/admin/system/ai/off` | POST | Extend | `off` (crates/kernel/src/routes/admin_ai_switch.rs) | admin/ai-switch-confirm.html (re-renders admin/ai-switch.html on error) | require_permission("configure ai"); 409 while TROVATO_AI=off |
+| `/admin/system/ai/off/confirm` | POST | Extend | `confirm` (crates/kernel/src/routes/admin_ai_switch.rs) | redirect | require_permission("configure ai"); 409 while TROVATO_AI=off |
+| `/admin/system/ai/on` | POST | Extend | `on` (crates/kernel/src/routes/admin_ai_switch.rs) | redirect | require_permission("configure ai"); 409 while TROVATO_AI=off |
 | `/admin/system/ai-assistant` | GET,POST | Extend | `GET: assistant_config_page \| POST: save_assistant_config` (GET: crates/kernel/src/routes/admin_ai_assistant.rs:94 \| POST: crates/kernel/src/routes/admin_ai_assistant.rs:202) | GET: admin/ai-assistant.html \| POST: redirect | require_permission("configure ai") |
 | `/admin/system/ai-budgets` | GET,POST | Extend | `GET: budget_dashboard \| POST: save_budget_config` (GET: crates/kernel/src/routes/admin_ai_budget.rs:79 \| POST: crates/kernel/src/routes/admin_ai_budget.rs:238) | GET: admin/ai-budgets.html \| POST: redirect | GET: require_permission("view ai usage") \| POST: require_permission("configure ai") |
 | `/admin/system/ai-budgets/user/{id}` | GET,POST | Extend | `GET: user_budget_detail \| POST: save_user_override` (GET: crates/kernel/src/routes/admin_ai_budget.rs:319 \| POST: crates/kernel/src/routes/admin_ai_budget.rs:415) | GET: admin/ai-budget-user.html \| POST: redirect | require_permission("configure ai") |
@@ -147,6 +152,7 @@ Columns: the path as registered; its methods; its group; the handler and where i
 | `/admin/config/performance` | GET,POST | Configuration | `GET: performance_page \| POST: clear_caches` (crates/kernel/src/routes/admin_performance.rs) | GET: admin/config/performance.html \| POST: redirect | require_any_permission("clear caches", "administer site"); CSRF on POST |
 | `/admin/config/search` | GET,POST | Configuration | `GET: show_form \| POST: save_form` (GET: crates/kernel/src/routes/admin_search.rs:638 \| POST: crates/kernel/src/routes/admin_search.rs:655) | GET: admin/config/search.html \| POST: redirect (re-renders admin/config/search.html on error) | require_permission("administer site") |
 | `/admin/config/search/embedding` | POST | Configuration | `save_embedding` (crates/kernel/src/routes/admin_embed.rs:123) | redirect | require_permission("administer site") |
+| `/admin/config/media` | GET,POST | Configuration | `GET: media_config_form \| POST: media_config_submit` (crates/kernel/src/routes/admin_config.rs) | GET: admin/config/media.html \| POST: redirect (re-renders admin/config/media.html on error) | require_permission("administer site") |
 | `/admin/config/site` | GET,POST | Configuration | `GET: site_config_form \| POST: site_config_submit` (GET: crates/kernel/src/routes/admin_config.rs:81 \| POST: crates/kernel/src/routes/admin_config.rs:168) | GET: admin/config/site.html \| POST: redirect (re-renders admin/config/site.html on error) | require_permission("administer site") |
 | `/admin/config/site/maintenance` | POST | Configuration | `maintenance_submit` (crates/kernel/src/routes/admin_config.rs:523) | redirect | require_permission("administer site") |
 | `/admin/config/site/test-email` | POST | Configuration | `test_email` (crates/kernel/src/routes/admin_config.rs:374) | redirect | require_permission("administer site") |
@@ -218,6 +224,6 @@ Plugins name admin pages two ways. A `tap_api` route (the plugin serves the page
 | `/admin/media` | nav only | Content | - (plugins/trovato_media/src/lib.rs:48) | served by kernel admin::media_library (kernel gate is "access files", not plugin-gated) | view media content | trovato_media |
 | `/admin/config/oauth` | nav only | Configuration | - (plugins/trovato_oauth2/src/lib.rs:19) | NOT ROUTED (404) | administer oauth clients | trovato_oauth2 |
 | `/admin/config/redirects` | nav only | Configuration | - (plugins/trovato_redirects/src/lib.rs:18) | served by kernel admin_redirect::list_redirects (since B164-2) | administer redirects | trovato_redirects |
-| `/admin/content/scheduled` | nav only | Content | - (plugins/trovato_scheduled_publishing/src/lib.rs:23) | NOT ROUTED (404) | schedule publishing | trovato_scheduled_publishing |
+| `/admin/content/scheduled` | nav only entry, page served by the `scheduled_items` gather route (`display.routes`, migration 002) | Content | plugins/trovato_scheduled_publishing/migrations/002_scheduled_items_listing.sql | 200 (403 without the permission, 401 anonymous) | schedule publishing | trovato_scheduled_publishing |
 | `/admin/config/seo` | nav only | Configuration | - (plugins/trovato_seo/src/lib.rs:27) | NOT ROUTED (404) | administer seo | trovato_seo |
 | `/admin/config/webhooks` | nav only | Configuration | - (plugins/trovato_webhooks/src/lib.rs:19) | NOT ROUTED (404) | administer webhooks | trovato_webhooks |

@@ -9,3 +9,39 @@ docs/design/Design-Project-Meta.md | Map Drupal 6's `term_item` table to JSONB f
 docs/design/import.md | migrated from Drupal 6 maps `node.comment`: `0` (disabled) to `hidden`, `1` | import format: names the Drupal source the importer reads
 docs/design/import.md | already has. Older sites (Drupal 4 and 5) stored comments with a subject and | import format: names the Drupal source the importer reads
 docs/design/import.md | A hash from another system (Drupal's `$S$`, bcrypt, MD5) is not accepted and | import format: names the Drupal source the importer reads
+docs/cli-reference.md | ## `trovato drupal extract` | the migrator names the site it reads
+docs/cli-reference.md | trovato drupal extract --source <postgres url> --out <dir> [--site-key <key>] | the migrator names the site it reads
+docs/cli-reference.md | Reads a Drupal 10 or 11 site's content types, fields, vocabularies, roles and | the migrator names the site it reads
+docs/cli-reference.md | [`docs/design/drupal-migrator.md`](design/drupal-migrator.md). | the migrator names the site it reads
+docs/design/drupal-migrator.md | # The Drupal migrator | the migrator names the site it reads
+docs/design/drupal-migrator.md | `trovato drupal extract` reads the database of a Drupal 10 or 11 site, read | the migrator names the site it reads
+docs/design/drupal-migrator.md | trovato drupal extract --source <postgres url> --out <dir> [--site-key <key>] | the migrator names the site it reads
+docs/design/drupal-migrator.md | The shapes below were read from Drupal 10.3.14 (`2c5ca7aca6286a0cb14d26c046490f6db19c591a`), | the migrator names the site it reads
+docs/design/drupal-migrator.md | paths relative to `core/`. Drupal 11 keeps them. | the migrator names the site it reads
+docs/design/drupal-migrator.md | ## Where Drupal keeps config | the migrator names the site it reads
+docs/design/drupal-migrator.md | Each line below is the thing, what Drupal stores, and the file and lines cited. | the migrator names the site it reads
+docs/design/drupal-migrator.md | - The table: `config(collection, name, data)`, primary key `(collection, name)`, `data` a blob. Cite: `lib/Drupal/Core/Config/DatabaseStorage.php:198-226` | the migrator names the site it reads
+docs/design/drupal-migrator.md | - The encoding: `serialize($data)`, PHP's own format. Cite: `lib/Drupal/Core/Config/DatabaseStorage.php:264-266` | the migrator names the site it reads
+docs/design/drupal-migrator.md | machine name Drupal already has. Roles need a UUID, and so will every | the migrator names the site it reads
+docs/design/drupal-migrator.md | entity of the later parts: `uuid_v5(namespace, "<entity type>:<drupal id>")`, | the migrator names the site it reads
+docs/design/drupal-migrator.md | `crates/kernel/src/drupal/`, a module and not a crate: it is one command over | the migrator names the site it reads
+docs/design/Design-Overview.md | (Drupal 10 and 11, WordPress, Ghost, Wagtail, Strapi, Directus, Payload), | design principle 2 names the systems every design surveys, a source system the importers read among them
+docs/design/everything-is-an-item.md | [migrator](drupal-migrator.md) describe the code as it is, and this document | links the migrator's design by its file name
+docs/design/everything-is-an-item.md | - **Drupal 10 and 11**: Entity validation API, <https://www.drupal.org/docs/drupal-apis/entity-api/entity-validation-api>; constraints on fields, <https://www.drupal.org/docs/drupal-apis/entity-api/entity-validation-api/providing-a-custom-validation-constraint>; `UniqueFieldConstraint`, <https://api.drupal.org/api/drupal/core%21lib%21Drupal%21Core%21Validation%21Plugin%21Validation%21Constraint%21UniqueFieldConstraint.php/class/UniqueFieldConstraint/10>; content entities (comments, terms, users), <https://www.drupal.org/docs/drupal-apis/entity-api/content-entity>; Webform, <https://www.drupal.org/project/webform>; Profile, <https://www.drupal.org/project/profile>; Contact Storage, <https://www.drupal.org/project/contact_storage>; configuration management, <https://www.drupal.org/docs/configuration-management/managing-your-sites-configuration> | BG11 design principle 2: surveys how a source system the importers read solves each decision
+docs/design/everything-is-an-item.md | feature in core, the cell says so. Drupal's answer to each decision is in | BG11 design principle 2: surveys how a source system the importers read solves each decision
+docs/design/everything-is-an-item.md | - `docs/alignment/drupal6-mapping.md` **was deleted** by B355d (**changed**); | BG11 design principle 2: surveys how a source system the importers read solves each decision
+docs/design/everything-is-an-item.md | the migrator's design ([drupal-migrator.md](drupal-migrator.md)) reports | links the migrator's design by its file name
+docs/design/everything-is-an-item.md | **Survey.** Drupal keeps comments, terms, users and nodes as separate entity | BG11 design principle 2: surveys how a source system the importers read solves each decision
+docs/design/everything-is-an-item.md | **Survey.** Drupal validates entities through constraints attached to fields | BG11 design principle 2: surveys how a source system the importers read solves each decision
+docs/design/everything-is-an-item.md | cross field rules (Directus conditions, Drupal entity level constraints). That | BG11 design principle 2: surveys how a source system the importers read solves each decision
+docs/design/everything-is-an-item.md | **Survey.** Drupal's `UniqueField` constraint runs a query before save, so two | BG11 design principle 2: surveys how a source system the importers read solves each decision
+docs/design/everything-is-an-item.md | Drupal keeps comment statistics in `comment_entity_statistics`, one row per | BG11 design principle 2: surveys how a source system the importers read solves each decision
+docs/design/everything-is-an-item.md | **Survey.** Drupal comments are fieldable content entities of a comment | BG11 design principle 2: surveys how a source system the importers read solves each decision
+docs/design/everything-is-an-item.md | Drupal thread column uses), so `1a` < `1a.10` < `1a.11` < `1b`. A | BG11 design principle 2: surveys how a source system the importers read solves each decision
+docs/design/everything-is-an-item.md | **Survey.** Drupal terms are fieldable content entities whose bundle is the | BG11 design principle 2: surveys how a source system the importers read solves each decision
+docs/design/everything-is-an-item.md | a parent reference field (Drupal, Payload), with an edge table for a graph of | BG11 design principle 2: surveys how a source system the importers read solves each decision
+docs/design/everything-is-an-item.md | **Survey.** Drupal core puts fields on the user entity itself, and the | BG11 design principle 2: surveys how a source system the importers read solves each decision
+docs/design/everything-is-an-item.md | record owned by the account (Drupal's Profile, Payload's field access), | BG11 design principle 2: surveys how a source system the importers read solves each decision
+docs/design/everything-is-an-item.md | **Survey.** Drupal Webform defines a form as config, stores each submission | BG11 design principle 2: surveys how a source system the importers read solves each decision
+docs/design/everything-is-an-item.md | data and content share one model and the admin; Drupal draws the same line | BG11 design principle 2: surveys how a source system the importers read solves each decision
+docs/design/everything-is-an-item.md | **Survey.** Drupal installs a module's config once and thereafter the site | BG11 design principle 2: surveys how a source system the importers read solves each decision

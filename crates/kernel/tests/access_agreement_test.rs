@@ -13,7 +13,11 @@
 //! holders reading a chosen stage, type specific and own permissions,
 //! `view own unpublished content`, an administrator, `bypass group access`
 //! holders, group outsiders, pending and invited members, active members
-//! with and without a group role). For every viewer it computes `V`, the
+//! with and without a group role; B480 adds clubs, a group type listed as
+//! content of the private type that does not govern view, two of them in a
+//! private group, leagues (a listed group type that does govern view), an
+//! active member of one club, and a `bypass group access` holder whose group role
+//! grants unpublished items). For every viewer it computes `V`, the
 //! items the rule lets them view, from the facts `check_access` gathers, and
 //! runs every predicate over the same items.
 //!
@@ -40,7 +44,9 @@
 //! The generator is seeded, so a failure reproduces.
 //!
 //! Written before any predicate is fixed, and not edited by the steps that
-//! fix them.
+//! fix them. Extended once, by B480, whose brief asked for cases covering its
+//! two changes: the clubs, the leagues and the two viewers above, nothing
+//! else.
 //!
 //! Requires Postgres + Redis (the shared `TestApp`).
 
@@ -271,6 +277,8 @@ fn every_sql_visibility_predicate_agrees_with_the_access_rule() {
         let t2 = format!("b401b{sfx}");
         let pub_t = format!("b401p{sfx}");
         let priv_t = format!("b401q{sfx}");
+        let club_t = format!("b401c{sfx}");
+        let league_t = format!("b401d{sfx}");
         let made: Arc<Mutex<Vec<Uuid>>> = Arc::new(Mutex::new(Vec::new()));
         let stages_made: Arc<Mutex<Vec<Uuid>>> = Arc::new(Mutex::new(Vec::new()));
 
@@ -278,7 +286,14 @@ fn every_sql_visibility_predicate_agrees_with_the_access_rule() {
         // then a check that nothing the test made is left.
         {
             let db = app.db.clone();
-            let types = vec![t1.clone(), t2.clone(), pub_t.clone(), priv_t.clone()];
+            let types = vec![
+                t1.clone(),
+                t2.clone(),
+                pub_t.clone(),
+                priv_t.clone(),
+                club_t.clone(),
+                league_t.clone(),
+            ];
             let (marker, made, stages_made) = (marker.clone(), made.clone(), stages_made.clone());
             let groups = app.state.groups().clone();
             defer_cleanup(move || async move {
@@ -437,13 +452,45 @@ fn every_sql_visibility_predicate_agrees_with_the_access_rule() {
         let mut private_type = GroupType::new(&priv_t, "B401 private", GroupVisibility::Private);
         private_type.content_types = content.clone();
         private_type.roles = roles.clone();
-        for t in [&public_type, &private_type] {
+        // A public club type that does not govern view itself (B480): a club
+        // in a private group is hidden by that group alone.
+        let mut club_type = GroupType::new(&club_t, "B480 club", GroupVisibility::Public);
+        club_type.governs = vec!["update".to_string(), "delete".to_string()];
+        club_type.roles = roles.clone();
+        // A league type that does govern view (B480): a league in Q1 is
+        // decided by its own type and by Q1, so their answers can differ.
+        let mut league_type = GroupType::new(&league_t, "B480 league", GroupVisibility::Public);
+        league_type.roles = roles.clone();
+        for t in [&club_type, &league_type, &public_type, &private_type] {
             app.state
                 .groups()
                 .save_type(t)
                 .await
                 .expect("save group type");
         }
+        // The private type lists the club as content (B480). `save_type`
+        // refuses a group type listed as content (`GroupTypeError::Nested`),
+        // so this is written into the stored config directly, as only a
+        // write past the kernel's validation could; the rule hides such a
+        // club all the same.
+        sqlx::query(
+            "UPDATE group_type SET config = jsonb_set(config, '{content_types}', \
+             (config->'content_types') || $2::jsonb) WHERE machine_name = $1",
+        )
+        .bind(&priv_t)
+        .bind(serde_json::json!([
+            { "item_type": club_t, "cardinality": 1 },
+            { "item_type": league_t, "cardinality": 1 },
+        ]))
+        .execute(&app.db)
+        .await
+        .expect("list the club type as content of the private type");
+        app.state
+            .items()
+            .group_rules()
+            .reload()
+            .await
+            .expect("reload the group types");
 
         // Viewers.
         let base =
@@ -598,6 +645,16 @@ fn every_sql_visibility_predicate_agrees_with_the_access_rule() {
                 Some(internal),
             ),
             ("active private member without access content", vec![], None),
+            (
+                "active member of club C1 in the private group Q1",
+                vec!["access content"],
+                None,
+            ),
+            (
+                "holder of bypass group access with the editor role in the private groups",
+                vec!["access content", "bypass group access"],
+                None,
+            ),
         ];
         for (name, perms, requested) in signed_in {
             let id = real_user(app, &made).await;
@@ -636,6 +693,15 @@ fn every_sql_visibility_predicate_agrees_with_the_access_rule() {
             ("public group P2 (unpublished)", &pub_t, 0),
             ("private group Q1", &priv_t, 1),
             ("private group Q2 (unpublished)", &priv_t, 0),
+            ("club C1 in the private group Q1", &club_t, 1),
+            ("club C2 in the private group Q1 (unpublished)", &club_t, 0),
+            ("club C3 in no group", &club_t, 1),
+            ("league L1 in the private group Q1", &league_t, 1),
+            (
+                "league L2 in the private group Q1 (unpublished)",
+                &league_t,
+                0,
+            ),
         ] {
             let g = groups
                 .create_group(t, &format!("{marker} {key}"), status, &creator)
@@ -717,18 +783,55 @@ fn every_sql_visibility_predicate_agrees_with_the_access_rule() {
                 "active private member without access content",
                 MemberState::Active,
             ),
+            member(
+                group_ids["club C1 in the private group Q1"],
+                "active member of club C1 in the private group Q1",
+                MemberState::Active,
+            ),
+            member(
+                q1,
+                "holder of bypass group access with the editor role in the private groups",
+                MemberState::Active,
+            ),
+            member(
+                q2,
+                "holder of bypass group access with the editor role in the private groups",
+                MemberState::Active,
+            ),
         ] {
             groups.add_member(g, uid, state).await.expect("add member");
         }
         for g in [q1, q2] {
-            groups
-                .set_individual_roles(
-                    g,
-                    by_name("active private member with the editor role"),
-                    &["editor".to_string()],
-                )
-                .await
-                .expect("editor role");
+            for who in [
+                "active private member with the editor role",
+                "holder of bypass group access with the editor role in the private groups",
+            ] {
+                groups
+                    .set_individual_roles(g, by_name(who), &["editor".to_string()])
+                    .await
+                    .expect("editor role");
+            }
+        }
+        // The clubs listed in Q1 (B480), written directly: `add_content`
+        // refuses a group item as content (`GroupError::Nested`).
+        for club in [
+            "club C1 in the private group Q1",
+            "club C2 in the private group Q1 (unpublished)",
+            "league L1 in the private group Q1",
+            "league L2 in the private group Q1 (unpublished)",
+        ] {
+            sqlx::query(
+                "INSERT INTO group_relationship \
+                 (id, group_id, kind, target_type, target_id, state, created) \
+                 VALUES ($1, $2, 'content', 'item', $3, 'active', $4)",
+            )
+            .bind(Uuid::now_v7())
+            .bind(q1)
+            .bind(group_ids[club])
+            .bind(chrono::Utc::now().timestamp())
+            .execute(&app.db)
+            .await
+            .expect("list the club in Q1");
         }
         let everywhere = by_name(
             "active member of every group with the editor role, reading the Internal stage",
@@ -840,6 +943,10 @@ fn every_sql_visibility_predicate_agrees_with_the_access_rule() {
                 Made {
                     item_type: if key.starts_with("public") {
                         "public group"
+                    } else if key.starts_with("club") {
+                        "club"
+                    } else if key.starts_with("league") {
+                        "league"
                     } else {
                         "private group"
                     }
@@ -875,7 +982,14 @@ fn every_sql_visibility_predicate_agrees_with_the_access_rule() {
             .map(|i| i.id)
             .collect();
         let stage_of: HashMap<Uuid, Uuid> = items.iter().map(|i| (i.id, i.stage_id)).collect();
-        let type_names = [t1.clone(), t2.clone(), pub_t.clone(), priv_t.clone()];
+        let type_names = [
+            t1.clone(),
+            t2.clone(),
+            pub_t.clone(),
+            priv_t.clone(),
+            club_t.clone(),
+            league_t.clone(),
+        ];
 
         // ---------------------------------------------------------------
         // The rule and the predicates
@@ -903,6 +1017,46 @@ fn every_sql_visibility_predicate_agrees_with_the_access_rule() {
                 .filter(|(_, f)| decide_item_access(f).allowed)
                 .map(|(i, _)| i.id)
                 .collect();
+            // B480's two changes, pinned to the answers the design gives,
+            // so the rule cannot pass by agreeing with itself: a club in a
+            // private group is hidden from that group's outsiders though its
+            // own type does not govern view, its own active member is exempt
+            // from that group's Deny, and `bypass group access` keeps what a
+            // group role grants.
+            let pins: Vec<(&str, bool)> = match viewer.name.as_str() {
+                // L1's own type allows its outsiders `view group`; Q1's Deny
+                // still hides it.
+                "group outsider" => vec![
+                    ("club C1 in the private group Q1", false),
+                    ("club C2 in the private group Q1 (unpublished)", false),
+                    ("club C3 in no group", true),
+                    ("league L1 in the private group Q1", false),
+                ],
+                // Q1's editor role allows the unpublished L2 as content;
+                // L2's own type, where they are an outsider, denies it.
+                "active private member with the editor role" => {
+                    vec![("league L2 in the private group Q1 (unpublished)", false)]
+                }
+                "active member of club C1 in the private group Q1" => {
+                    vec![("club C1 in the private group Q1", true)]
+                }
+                "holder of bypass group access with the editor role in the private groups" => vec![
+                    ("club C1 in the private group Q1", true),
+                    ("club C2 in the private group Q1 (unpublished)", true),
+                    ("private group Q2 (unpublished)", true),
+                ],
+                _ => Vec::new(),
+            };
+            for (key, visible) in pins {
+                if allowed.contains(&group_ids[key]) != visible {
+                    tally.failures.push(format!(
+                        "pinned, {}: {key} should be {}",
+                        viewer.name,
+                        if visible { "visible" } else { "hidden" }
+                    ));
+                }
+            }
+
             // The batch facts decide as `check_access` does, item by item.
             for item in items.iter().step_by(97) {
                 let full = service

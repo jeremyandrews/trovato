@@ -18,9 +18,11 @@ zoom. This page says how that is checked and what a screen reader user hears.
 | The accessibility tree of each page type, and of the open command palette | `tests/admin-a11y/specs/aria.spec.mjs` | same |
 | The dashboard's panels (regions named by their headings, state in words), "Who can do this?" (last in `main`, answers for its page) and the accessibility report | `tests/admin-a11y/specs/dashboard.spec.mjs` | CI job "Admin accessibility" |
 | The command palette: modal, combobox and grouped listbox, Up/Down/Enter/Escape, focus returned, `/` ignored in text fields, the live count, the same results as the page, axe on the open palette | `tests/admin-a11y/specs/palette.spec.mjs` (also run under WebKit, Safari's engine, by hand) | CI job "Admin accessibility" |
+| The interactive spreads on the front end (docs/design/display.md, section 4): the carousel by keyboard, by touch at 390 px (a swipe wraps from the last slide to the first and back), with script refused, with reduced motion and with autoplay stopped by hover, focus and its button; the gallery's lightbox (focus kept inside and given back, keys, swipe, loop); the accordion; tabs and their narrow screen accordion; axe on each. Light mode only, over the photo stories `scripts/seed-stories.sh` writes | `tests/admin-a11y/specs/spreads.spec.mjs` | CI job "Admin accessibility" |
 
 Running the browser checks locally, against a site started with
-`TROVATO_PSEUDO_LOCALES=1` and seeded with `trovato generate`:
+`TROVATO_PSEUDO_LOCALES=1` and seeded with `scripts/seed-site.sh` (which runs
+`trovato generate`, then `scripts/seed-stories.sh`):
 
 ```sh
 cd tests/admin-a11y

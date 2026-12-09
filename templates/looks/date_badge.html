@@ -1,0 +1,2 @@
+{#- `date_badge` look (docs/design/display.md, section 2): a calendar badge, the day over the month. Context: `display.values` (prepared by the plan), `display.settings`. -#}
+{%- for value in display.values -%}<time class="look-date-badge" datetime="{{ value.datetime }}"><span class="look-date-badge__day" aria-hidden="true">{{ value.day }}</span><span class="look-date-badge__month" aria-hidden="true">{{ value.month }}</span><span class="visually-hidden">{{ value.text }}</span></time>{%- endfor -%}

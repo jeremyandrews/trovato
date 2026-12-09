@@ -21,7 +21,7 @@ pub mod types;
 pub use flows::{ADMINISTER_MEMBERS, CREATE_CONTENT, MemberRow, UserGroup};
 pub use rules::{
     BYPASS_GROUP_ACCESS, GroupDecision, GroupFact, GroupFacts, GroupGrants, GroupPredicate,
-    GroupRules, GroupTypeSet, PermissionLists, TypeGrants, bypasses,
+    GroupRules, GroupTypeSet, PermissionLists, TypeGrants, bypasses, skips_group_facts,
 };
 pub(crate) use service::GroupSeed;
 pub use service::{GroupError, GroupService, GroupStats};
@@ -29,3 +29,6 @@ pub use types::{
     GROUP_PERMISSIONS, GroupContentType, GroupRole, GroupType, GroupTypeError, GroupVisibility,
     JoinPolicy, MemberState, OPERATIONS, RoleScope, normalize_operation,
 };
+
+#[cfg(test)]
+mod field_block_props;

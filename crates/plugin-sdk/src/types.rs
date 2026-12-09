@@ -310,6 +310,266 @@ pub enum FieldType {
     /// Added in the next release. Additive: a plugin that matches on
     /// `FieldType` needs a `_` arm or this one.
     Telephone,
+    /// A wall clock date and time in an IANA time zone, with the UTC instant
+    /// it names.
+    ///
+    /// Storage format: `{"value": "YYYY-MM-DDTHH:MM[:SS]", "zone": "<IANA
+    /// name>", "utc": "<RFC 3339 instant>"}`, for example `{"value":
+    /// "2026-12-01T22:00", "zone": "America/New_York", "utc":
+    /// "2026-12-02T03:00:00Z"}`. A writer sends `value` and `zone`; the kernel
+    /// computes `utc` (always in UTC, written with a `Z`) on every write and
+    /// ignores one the client sent. A zone the time zone database does not
+    /// know, an unparseable `value`, a missing zone and a local time that does
+    /// not exist in the zone (inside a spring forward gap) are refused. A
+    /// local time that happens twice (a fall back overlap) is the earlier
+    /// instant. Gather sorts and compares the field by `utc`. The field is
+    /// single valued and is not indexed by search. A field's optional
+    /// `settings.default_zone` names the zone its form selects first.
+    ///
+    /// Added in the next release. Additive: a plugin that matches on
+    /// `FieldType` needs a `_` arm or this one.
+    DateTime,
+    /// A kind of field a plugin declares (an address, a geographic point, a
+    /// rating scale): `kind` is `<plugin machine name>:<name>`, and the
+    /// kernel looks up its parts in the declaring plugin's [`FieldKind`]
+    /// (see `tap_field_kinds`).
+    ///
+    /// Storage format: one JSON object mapping part names to values, strings
+    /// for every input but `number` (a JSON number) and `checkbox` (a
+    /// boolean); an empty optional part is omitted. A multi value field
+    /// stores an array of such objects.
+    ///
+    /// Added in the next release. Additive: a plugin that matches on
+    /// `FieldType` needs a `_` arm or this one.
+    Plugin {
+        /// The kind's full name, `<plugin>:<name>`.
+        kind: String,
+    },
+}
+
+/// A kind of field a plugin declares through `tap_field_kinds`: a short
+/// ordered list of named parts, each one of the kernel's existing inputs.
+///
+/// The kernel builds the form, stores and checks the value, and renders a
+/// safe default display from this declaration alone. Added in the next
+/// release.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FieldKind {
+    /// `<plugin machine name>:<name>`; the prefix must be the declaring
+    /// plugin's own name.
+    pub name: String,
+    /// What the add field form lists.
+    pub label: String,
+    /// One to sixteen parts, in form order.
+    pub parts: Vec<FieldKindPart>,
+}
+
+/// One named part of a [`FieldKind`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FieldKindPart {
+    /// `[a-z][a-z0-9_]{0,31}`, unique in the kind.
+    pub name: String,
+    /// The label of the part's input and of its display.
+    pub label: String,
+    /// Whether a value must hold the part (default false).
+    #[serde(default)]
+    pub required: bool,
+    /// The input the part is edited with, and so the type it is stored as.
+    pub input: PartInput,
+}
+
+/// A selectable key and its label, for [`PartInput::Select`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PartOption {
+    /// The stored key.
+    pub key: String,
+    /// What is shown.
+    pub label: String,
+}
+
+/// The input a [`FieldKindPart`] is edited with.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum PartInput {
+    /// A single line of text, stored as a string.
+    Text {
+        /// Longest value in characters; 4096 when absent.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_length: Option<usize>,
+    },
+    /// Several lines of text, stored as a string.
+    Textarea {
+        /// Longest value in characters; 4096 when absent.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_length: Option<usize>,
+    },
+    /// A number, stored as a JSON number.
+    Number {
+        /// Smallest allowed value.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        min: Option<f64>,
+        /// Largest allowed value.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max: Option<f64>,
+        /// The input's step.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        step: Option<f64>,
+    },
+    /// A `YYYY-MM-DD` date, stored as a string.
+    Date,
+    /// A checkbox, stored as a boolean.
+    Checkbox,
+    /// An email address, stored as a string.
+    Email,
+    /// A telephone input, stored as a string.
+    Tel,
+    /// One choice from one to 256 options, stored as the option's key.
+    Select {
+        /// The allowed choices, in order.
+        options: Vec<PartOption>,
+    },
+}
+
+impl FieldKind {
+    /// A kind named `name` (`<plugin>:<name>`) with no parts yet.
+    pub fn new(name: &str, label: &str) -> Self {
+        Self {
+            name: name.into(),
+            label: label.into(),
+            parts: Vec::new(),
+        }
+    }
+
+    /// Append a part.
+    pub fn part(mut self, part: FieldKindPart) -> Self {
+        self.parts.push(part);
+        self
+    }
+}
+
+impl FieldKindPart {
+    /// An optional part `name`, labelled `label`, edited with `input`.
+    pub fn new(name: &str, label: &str, input: PartInput) -> Self {
+        Self {
+            name: name.into(),
+            label: label.into(),
+            required: false,
+            input,
+        }
+    }
+
+    /// Make the part required.
+    pub fn required(mut self) -> Self {
+        self.required = true;
+        self
+    }
+}
+
+impl PartInput {
+    /// A text input with the default length cap.
+    pub fn text() -> Self {
+        Self::Text { max_length: None }
+    }
+
+    /// A number input with no bounds.
+    pub fn number() -> Self {
+        Self::Number {
+            min: None,
+            max: None,
+            step: None,
+        }
+    }
+
+    /// A select over `(key, label)` options.
+    pub fn select(options: &[(&str, &str)]) -> Self {
+        Self::Select {
+            options: options
+                .iter()
+                .map(|(key, label)| PartOption {
+                    key: (*key).into(),
+                    label: (*label).into(),
+                })
+                .collect(),
+        }
+    }
+}
+
+/// One stored value of a plugin kind, as `tap_field_validate` and
+/// `tap_field_render` receive it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FieldKindValue {
+    /// The field's machine name.
+    pub field: String,
+    /// The value's position in a multi value field, 0 for a single value.
+    pub delta: usize,
+    /// The kind's full name.
+    pub kind: String,
+    /// The field's `settings`, as stored.
+    #[serde(default)]
+    pub settings: serde_json::Value,
+    /// The value: one object of part values.
+    pub value: serde_json::Value,
+}
+
+/// The request of `tap_field_validate` and `tap_field_render`: every value of
+/// the plugin's kinds in one item, in field then delta order.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FieldKindRequest {
+    /// The values.
+    pub values: Vec<FieldKindValue>,
+}
+
+/// One refusal in a [`FieldValidateResponse`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FieldValueRefusal {
+    /// The field's machine name.
+    pub field: String,
+    /// The value's delta.
+    #[serde(default)]
+    pub delta: usize,
+    /// The part the message belongs beside; absent for the whole value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub part: Option<String>,
+    /// What is wrong, for the person who wrote it.
+    pub message: String,
+}
+
+/// The answer of `tap_field_validate`: `values` (the normalised values, in
+/// the request's order) or `errors`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct FieldValidateResponse {
+    /// The normalised values, one per request value, in the same order.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub values: Option<Vec<serde_json::Value>>,
+    /// The refusals; when any, the write is refused.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub errors: Vec<FieldValueRefusal>,
+}
+
+impl FieldValidateResponse {
+    /// Accept, answering the (normalised) `values`.
+    pub fn accept(values: Vec<serde_json::Value>) -> Self {
+        Self {
+            values: Some(values),
+            errors: Vec::new(),
+        }
+    }
+
+    /// Refuse with `errors`.
+    pub fn refuse(errors: Vec<FieldValueRefusal>) -> Self {
+        Self {
+            values: None,
+            errors,
+        }
+    }
+}
+
+/// The answer of `tap_field_render`: one HTML fragment per request value, in
+/// the same order. The kernel sanitises every fragment.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct FieldRenderResponse {
+    /// The fragments.
+    pub html: Vec<String>,
 }
 
 /// A content type definition returned by `tap_item_info`.
@@ -517,7 +777,14 @@ impl ItemAccessInput {
 /// (`user_authenticated == false`) is ignored: the kernel counts it as
 /// Neutral and logs a warning naming the plugin. The anonymous user is
 /// never an item's author.
+///
+/// `#[non_exhaustive]`: a future minor release may add a verdict, so a plugin
+/// returns these variants as now and matches them with a wildcard arm. The
+/// kernel fails closed on a verdict it does not map: it counts as Deny, never
+/// as a grant. Applied at the 1.0 freeze boundary so post-1.0 additions stay
+/// minor under cargo-semver-checks.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub enum AccessResult {
     /// Grant access to a published item. On an unpublished item it counts as
     /// Neutral. To a user who is not signed in, only a grant of `view`
@@ -539,7 +806,14 @@ pub enum AccessResult {
 ///
 /// Plugins return this to control per-field visibility. `Deny` wins
 /// across all plugins (same aggregation as `AccessResult` for items).
+///
+/// `#[non_exhaustive]`: a future minor release may add a verdict, so a plugin
+/// returns these variants as now and matches them with a wildcard arm. The
+/// kernel fails closed on a verdict it does not map: it hides the field, as
+/// for Deny. Applied at the 1.0 freeze boundary so post-1.0 additions stay
+/// minor under cargo-semver-checks.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub enum FieldAccessResult {
     /// Allow access to this field.
     Allow,
@@ -595,18 +869,21 @@ pub struct FieldAccessUser {
 /// on every write path, so a rule that only makes sense for one of them has to
 /// test `operation`.
 ///
-/// Granularity is deliberately **type-level**, and a decision is *asked* to be a
-/// pure function of `(permissions, item_type, field, operation)`, which is what
-/// lets the kernel batch per result-set-per-type. Treat that as **advice about
-/// batching, not a safety property**: the kernel's decision cache is keyed on the
-/// viewer's id and authenticated flag as well as their permissions, so a plugin
-/// that does decide from [`FieldAccessUser::user_id`] gets a per-user answer
-/// rather than having one user's decision served to the next. See design
+/// A decision is a pure function of the viewer, the type, the field, the
+/// operation and the optional [`FieldAccessItem`] block, and of nothing else:
+/// no item id and no field value is ever sent. That is the contract. It is
+/// what lets the kernel batch one dispatch per type and per distinct block,
+/// and cache each answer under a key that holds the viewer's id and
+/// authenticated flag, their permissions, the type, the field, the operation
+/// and a hash of the block, so a plugin that decides from
+/// [`FieldAccessUser::user_id`] gets a per user answer rather than having one
+/// user's decision served to the next. See design
 /// `fr-8-field-access-and-retrieval-layer.md` §2.
 ///
-/// post-1.0: an additive optional `item` block
-/// (`#[serde(default)] item: Option<FieldItemContext>`) extends this to per-item
-/// granularity without breaking the frozen schema — old plugins ignore it.
+/// `item` is present when the decision is about a real item: the groups
+/// holding it and the viewer's roles in each. It is `None` for a decision
+/// about a type alone. It is optional with a serde default, so a plugin built
+/// before it existed still parses the input.
 ///
 /// SYNC: An identical struct exists in
 /// `crates/kernel/src/content/item_service.rs`. The kernel serializes its copy;
@@ -622,6 +899,47 @@ pub struct FieldAccessBatchInput {
     pub operation: String,
     /// The batch of field names to decide — one dispatch decides all of them.
     pub fields: Vec<String>,
+    /// The item's group context, when the decision is about a real item.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub item: Option<FieldAccessItem>,
+}
+
+/// The groups holding an item and the viewer's roles in each, carried in a
+/// [`FieldAccessBatchInput`]. The whole of what a field decision may know
+/// about the item: no id, no field values.
+///
+/// SYNC: An identical struct exists in
+/// `crates/kernel/src/content/item_service.rs`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct FieldAccessItem {
+    /// Every group the item is in, and the item itself when it is a group,
+    /// ordered by group id and then relation. Empty when the item is in none, or when the group
+    /// facts could not be read: a rule that needs a group role then denies.
+    #[serde(default)]
+    pub groups: Vec<FieldAccessGroup>,
+}
+
+/// One group holding the item, with the viewer's standing there.
+///
+/// SYNC: An identical struct exists in
+/// `crates/kernel/src/content/item_service.rs`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct FieldAccessGroup {
+    /// The group's id.
+    pub group_id: uuid::Uuid,
+    /// The group's type (its machine name).
+    pub group_type: String,
+    /// `"group"` when the item is the group itself, `"content"` when it is
+    /// content in the group.
+    pub relation: String,
+    /// The viewer is an active member of the group.
+    pub member: bool,
+    /// Every role name of the group's type the viewer holds in this group:
+    /// the type's anonymous floor, the outsider roles mapped from their site
+    /// roles (none in a private type), and as an active member the insider
+    /// roles mapped from their site roles and the individual roles assigned to
+    /// them. An administrator role is listed by name like any other.
+    pub roles: Vec<String>,
 }
 
 /// Batch result for `tap_field_access` (the frozen 1.0 field-access result).
@@ -878,6 +1196,88 @@ pub enum MailTransportResponse {
     },
 }
 
+// ---- Provider slot `geo.geocode` (`tap_slot_geo_geocode`, B320) --------------
+//
+// A plugin the operator chose for the `geo.geocode` slot receives one address
+// per call and answers with coordinates, "not found", or a failure. The same
+// request and answer travel through the `geo` host interface
+// (`host::geocode`), so a plugin that needs a point asks the kernel, which
+// caches answers and keeps each provider to its declared call rate.
+//
+//   #[plugin_tap]
+//   pub fn tap_slot_geo_geocode(request: GeocodeRequest) -> GeocodeResponse { … }
+
+/// Wire version of the `geo.geocode` request.
+pub const GEOCODE_REQUEST_VERSION: u32 = 1;
+
+/// Most characters an address may have.
+pub const GEOCODE_ADDRESS_MAX_CHARS: usize = 512;
+
+/// Input to `tap_slot_geo_geocode` and to `host::geocode`: one address.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GeocodeRequest {
+    /// Wire version, `1`.
+    pub v: u32,
+    /// The address as one string, at most 512 characters.
+    pub address: String,
+    /// A two letter country code (ISO 3166-1 alpha-2) the answer should favour.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub country: Option<String>,
+    /// The site language, a code such as `en`, for the label.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
+}
+
+impl GeocodeRequest {
+    /// A version 1 request for `address`, with no country bias and no language.
+    pub fn new(address: impl Into<String>) -> Self {
+        Self {
+            v: GEOCODE_REQUEST_VERSION,
+            address: address.into(),
+            country: None,
+            language: None,
+        }
+    }
+}
+
+/// Output of `tap_slot_geo_geocode`, discriminated by `result`.
+///
+/// Geocoding is idempotent, so the kernel falls over to the next provider of
+/// the chain on `temporary`, and stops on `found`, `not_found` and `permanent`.
+/// `not_found` is an answer, not an error: the kernel caches it for a day.
+/// `unavailable` is never answered by a provider: it is what `host::geocode`
+/// returns when only the built in provider is chosen. When a plugin provider was
+/// asked and every one failed temporarily, the answer is `temporary`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "result", rename_all = "snake_case")]
+pub enum GeocodeResponse {
+    /// The address is a place.
+    Found {
+        /// Degrees north, -90 to 90.
+        latitude: f64,
+        /// Degrees east, -180 to 180.
+        longitude: f64,
+        /// The provider's normalised label for the place.
+        label: String,
+        /// The provider's own accuracy word (`house`, `street`, `city`, ...).
+        accuracy: String,
+    },
+    /// The provider answered and knows no such place.
+    NotFound,
+    /// The provider could not answer now; another provider may.
+    Temporary {
+        /// What went wrong.
+        message: String,
+    },
+    /// The request cannot be answered by retrying it.
+    Permanent {
+        /// What is wrong.
+        message: String,
+    },
+    /// Host only: no provider could answer.
+    Unavailable,
+}
+
 /// Menu route definition returned by `tap_menu`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MenuDefinition {
@@ -1063,6 +1463,17 @@ pub struct MenuRoute {
     /// Whether this is a local task (tab-style navigation).
     #[serde(default)]
     pub local_task: bool,
+    /// Request headers an `api` route is handed in [`ApiRequest::headers`].
+    ///
+    /// The kernel lowercases them when it registers the route and refuses,
+    /// with a warning, a name that is not a valid header name, one past the
+    /// first 16, and `cookie`, `authorization` and `proxy-authorization`,
+    /// which never reach a plugin.
+    ///
+    /// Added in 0.107.0 (B489); `#[serde(default)]`, so a route declared
+    /// before it reads no headers.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub request_headers: Vec<String>,
 }
 
 impl MenuRoute {
@@ -1088,6 +1499,7 @@ impl MenuRoute {
             method: method.into().to_uppercase(),
             handler_type: "api".into(),
             local_task: false,
+            request_headers: Vec::new(),
         }
     }
 
@@ -1104,6 +1516,7 @@ impl MenuRoute {
             method: "GET".into(),
             handler_type: "page".into(),
             local_task: false,
+            request_headers: Vec::new(),
         }
     }
 
@@ -1142,6 +1555,13 @@ impl MenuRoute {
         self.local_task = true;
         self
     }
+
+    /// Name the request headers this route reads; see the `request_headers`
+    /// field.
+    pub fn request_headers<S: Into<String>>(mut self, names: impl IntoIterator<Item = S>) -> Self {
+        self.request_headers = names.into_iter().map(Into::into).collect();
+        self
+    }
 }
 
 impl From<MenuDefinition> for MenuRoute {
@@ -1157,6 +1577,7 @@ impl From<MenuDefinition> for MenuRoute {
             method: "GET".into(),
             handler_type: "page".into(),
             local_task: menu.local_task,
+            request_headers: Vec::new(),
         }
     }
 }
@@ -1262,8 +1683,11 @@ pub struct ApiRequest {
     ///
     /// A plugin serving an HTML form has to put a valid token in it, and
     /// `tap_api` is one call with no way to ask the kernel for one. The kernel
-    /// mints a token per request and hands it over here. Write it into a hidden
-    /// `_token` input and the POST is accepted without any JavaScript:
+    /// hands over a stand in here: write it into the page verbatim (escaping is
+    /// fine, hashing or splitting is not) and the kernel replaces it with a real
+    /// token when the page is served; a page that never writes it mints no
+    /// token. Put it in a hidden `_token` input and the POST is accepted
+    /// without any JavaScript:
     ///
     /// ```ignore
     /// format!(
@@ -1278,7 +1702,7 @@ pub struct ApiRequest {
     ///
     /// Present on a POST as well as a GET: a token is single-use, so a submission
     /// that fails the plugin's own validation has already spent the one it
-    /// arrived with, and re-rendering the form needs this one.
+    /// arrived with, and re-rendering the form needs a fresh one.
     ///
     /// **Empty when the caller authenticated with an `Authorization: Bearer`
     /// token**, which needs no CSRF token and is not being served a form. Treat
@@ -1335,10 +1759,21 @@ pub struct ApiRequest {
     /// `None` for every other request; [`Self::body`] still carries the raw
     /// body either way.
     ///
-    /// Added after 0.105.0 (B83b); `#[serde(default)]`, so a payload from a
+    /// Added in 0.106.0 (B83b); `#[serde(default)]`, so a payload from a
     /// kernel that does not send it deserializes with it `None`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub form_values: Option<serde_json::Map<String, serde_json::Value>>,
+    /// The request headers the route declared in
+    /// [`MenuRoute::request_headers`] that this request carried, keyed by
+    /// lowercase name. A header sent more than once is one value joined with
+    /// `, `; a value that is not UTF-8 is left out. Read one with
+    /// [`Self::header`].
+    ///
+    /// Added in 0.107.0 (B489); `#[serde(default)]`, so a payload from a
+    /// kernel that does not send it deserializes with it empty, and it is
+    /// left out of the payload when empty.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub headers: HashMap<String, String>,
 }
 
 impl ApiRequest {
@@ -1351,6 +1786,14 @@ impl ApiRequest {
             serde_json::Value::Array(values) => values.first()?.as_str(),
             _ => None,
         }
+    }
+
+    /// A declared request header, whatever the case of `name`; see
+    /// [`Self::headers`].
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .get(&name.to_ascii_lowercase())
+            .map(String::as_str)
     }
 
     /// Construct a request. Optional fields default to empty.
@@ -1373,6 +1816,7 @@ impl ApiRequest {
             csrf_token: String::new(),
             files: Vec::new(),
             form_values: None,
+            headers: HashMap::new(),
         }
     }
 
@@ -1388,7 +1832,9 @@ impl ApiRequest {
 
 /// What a plugin's `tap_api` returns for one request.
 ///
-/// The kernel serves `status`, `headers` and `body` as-is. A plugin is
+/// The kernel serves `status`, `body` and `content_type` as given, the
+/// [`Self::headers`] on its list, and a redirect to a [`Self::location`] it
+/// accepts. A plugin is
 /// responsible for escaping anything it puts in an HTML body; the kernel does
 /// not sanitize a plugin's response, and `content_type` defaults to JSON for
 /// that reason.
@@ -1468,7 +1914,7 @@ pub struct ApiResponse {
     ///
     /// An unthemed response carrying a form is served as HTML.
     ///
-    /// Added after 0.105.0 (B83b); `#[serde(default)]`, so a response from a
+    /// Added in 0.106.0 (B83b); `#[serde(default)]`, so a response from a
     /// plugin built before it deserializes with it `None`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub form: Option<serde_json::Value>,
@@ -1483,14 +1929,39 @@ pub struct ApiResponse {
     ///     .with_message(StatusMessage::status("You are subscribed."))
     /// ```
     ///
-    /// Boxed so the response stays the size it was: a plugin returning
-    /// `Result<_, ApiResponse>` under clippy's `result_large_err` keeps
-    /// building. Read it with `messages()`.
+    /// Boxed, read it with `messages()`. Since 0.107.0 the response is past
+    /// clippy's `result_large_err` threshold whatever this is, so a plugin
+    /// returning `Result<_, ApiResponse>` allows that lint or boxes the error.
     ///
-    /// Added after 0.105.0 (B85b); `#[serde(default)]`, so a response from a
+    /// Added in 0.106.0 (B85b); `#[serde(default)]`, so a response from a
     /// plugin built before it deserializes with none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub messages: Option<Box<Vec<StatusMessage>>>,
+    /// Response headers, by name. The kernel serves only `cache-control`,
+    /// `content-disposition`, `content-language`, `etag`, `expires`,
+    /// `last-modified`, `link`, `retry-after`, `vary` and `x-robots-tag`, and
+    /// ignores any other name; a value holding a control character is
+    /// dropped. A themed response ignores `content-disposition`.
+    /// `cache-control` becomes `private, no-store` on a response a visitor's
+    /// session cookie or credentials went into, or that sets a cookie. Set
+    /// one with [`Self::with_header`].
+    ///
+    /// Added in 0.107.0 (B489); `#[serde(default)]`, so a response from a
+    /// plugin built before it deserializes with none.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub headers: HashMap<String, String>,
+    /// Where to redirect the visitor, under a [`Self::status`] of 301, 302,
+    /// 303, 307 or 308: a path on this site starting with one `/`, or an
+    /// absolute `https://` URL (`http://` only when the site's own URL is).
+    /// The kernel serves any other location or status as 500. With a
+    /// location the body, `theme`, `title` and `form` are ignored, and the
+    /// status messages are kept for the page the visitor lands on. Build one
+    /// with [`Self::redirect`].
+    ///
+    /// Added in 0.107.0 (B489); `#[serde(default)]`, so a response from a
+    /// plugin built before it deserializes with none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub location: Option<String>,
 }
 
 /// How a [`StatusMessage`] is shown.
@@ -1562,15 +2033,7 @@ impl ApiResponse {
     /// # Errors
     /// Returns the serde error when `value` cannot be serialized.
     pub fn json<T: Serialize>(value: &T) -> Result<Self, serde_json::Error> {
-        Ok(Self {
-            status: 200,
-            body: serde_json::to_string(value)?,
-            content_type: default_api_content_type(),
-            theme: false,
-            title: String::new(),
-            form: None,
-            messages: None,
-        })
+        Ok(Self::with_status(200, serde_json::to_string(value)?))
     }
 
     /// A response with an explicit status and JSON body.
@@ -1583,20 +2046,14 @@ impl ApiResponse {
             title: String::new(),
             form: None,
             messages: None,
+            headers: HashMap::new(),
+            location: None,
         }
     }
 
     /// A `{"error": "…"}` body under the given status.
     pub fn error(status: u16, message: &str) -> Self {
-        Self {
-            status,
-            body: serde_json::json!({ "error": message }).to_string(),
-            content_type: default_api_content_type(),
-            theme: false,
-            title: String::new(),
-            form: None,
-            messages: None,
-        }
+        Self::with_status(status, serde_json::json!({ "error": message }).to_string())
     }
 
     /// A `200` HTML page rendered into the site's theme.
@@ -1610,13 +2067,10 @@ impl ApiResponse {
     /// visitor.
     pub fn themed(title: impl Into<String>, body: impl Into<String>) -> Self {
         Self {
-            status: 200,
-            body: body.into(),
             content_type: "text/html; charset=utf-8".to_string(),
             theme: true,
             title: title.into(),
-            form: None,
-            messages: None,
+            ..Self::with_status(200, body)
         }
     }
 
@@ -1631,6 +2085,28 @@ impl ApiResponse {
             status,
             ..Self::themed(title, body)
         }
+    }
+
+    /// A `303 See Other` to `location`, the answer to a POST; see the
+    /// `location` field.
+    pub fn redirect(location: impl Into<String>) -> Self {
+        Self::redirect_with_status(location, 303)
+    }
+
+    /// A redirect to `location` under 301, 302, 303, 307 or 308; the kernel
+    /// serves any other status as 500.
+    pub fn redirect_with_status(location: impl Into<String>, status: u16) -> Self {
+        Self {
+            location: Some(location.into()),
+            ..Self::with_status(status, String::new())
+        }
+    }
+
+    /// Set a response header; see the `headers` field for which are served.
+    pub fn with_header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        self.headers
+            .insert(name.into().to_ascii_lowercase(), value.into());
+        self
     }
 
     /// Override the content type.
@@ -1734,7 +2210,7 @@ pub struct QueueOptions {
 /// A precise timer to set (B278), for [`crate::host::timer_set`].
 ///
 /// Setting a name the plugin already holds replaces that timer. Added by
-/// B278, after 0.106.0.
+/// B278 in 0.106.0.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct TimerRequest {
     /// Unique among this plugin's timers.
@@ -1751,7 +2227,7 @@ pub struct TimerRequest {
 
 /// One of this plugin's timers, as [`crate::host::timer_get`] answers.
 ///
-/// Added by B278, after 0.106.0.
+/// Added by B278 in 0.106.0.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct TimerInfo {
     pub name: String,
@@ -1771,7 +2247,7 @@ pub struct TimerInfo {
 ///
 /// Return an object with an `error` string (or trap) to fail the attempt:
 /// it is retried with backoff, then left `failed` for an administrator.
-/// Added by B278, after 0.106.0.
+/// Added by B278 in 0.106.0.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct TimerInput {
     /// The timer's name.
@@ -1984,8 +2460,14 @@ pub enum LogLevel {
 ///
 /// Must use the same `snake_case` serde representation as the kernel's
 /// `AiOperationType` so JSON is wire-compatible.
+///
+/// `#[non_exhaustive]`: a future minor release may add an operation, so match
+/// with a wildcard arm. A plugin that meets an operation it does not handle
+/// should refuse it rather than treat it as one it knows. Applied at the 1.0
+/// freeze boundary so post-1.0 additions stay minor under cargo-semver-checks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum AiOperationType {
     /// Conversational / completion.
     Chat,
@@ -2002,7 +2484,14 @@ pub enum AiOperationType {
 }
 
 /// A single message in a chat conversation.
+///
+/// `#[non_exhaustive]`: additive fields may appear in a future minor release,
+/// so construct with [`AiMessage::new`], [`AiMessage::system`],
+/// [`AiMessage::user`] or [`AiMessage::assistant`] and match with `..`.
+/// Applied at the 1.0 freeze boundary so post-1.0 additions stay minor under
+/// cargo-semver-checks.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct AiMessage {
     /// Message role: `"system"`, `"user"`, or `"assistant"`.
     pub role: String,
@@ -2011,33 +2500,39 @@ pub struct AiMessage {
 }
 
 impl AiMessage {
-    /// Create a system message.
-    pub fn system(content: impl Into<String>) -> Self {
+    /// Create a message with any role. The kernel accepts `"system"`,
+    /// `"user"` and `"assistant"` and refuses a request carrying any other.
+    pub fn new(role: impl Into<String>, content: impl Into<String>) -> Self {
         Self {
-            role: "system".to_string(),
+            role: role.into(),
             content: content.into(),
         }
+    }
+
+    /// Create a system message.
+    pub fn system(content: impl Into<String>) -> Self {
+        Self::new("system", content)
     }
 
     /// Create a user message.
     pub fn user(content: impl Into<String>) -> Self {
-        Self {
-            role: "user".to_string(),
-            content: content.into(),
-        }
+        Self::new("user", content)
     }
 
     /// Create an assistant message.
     pub fn assistant(content: impl Into<String>) -> Self {
-        Self {
-            role: "assistant".to_string(),
-            content: content.into(),
-        }
+        Self::new("assistant", content)
     }
 }
 
 /// Options for controlling AI request behavior.
+///
+/// `#[non_exhaustive]`: additive fields may appear in a future minor release,
+/// so construct with [`AiRequestOptions::new`] (or `Default`) and the `with_`
+/// setters, and match with `..`. Applied at the 1.0 freeze boundary so
+/// post-1.0 additions stay minor under cargo-semver-checks.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct AiRequestOptions {
     /// Maximum tokens to generate.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -2053,8 +2548,61 @@ pub struct AiRequestOptions {
     pub stop: Option<Vec<String>>,
 }
 
+impl AiRequestOptions {
+    /// No options set: the provider's defaults apply. The same as `Default`.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Set the maximum tokens to generate.
+    #[must_use]
+    pub fn with_max_tokens(mut self, max_tokens: u32) -> Self {
+        self.max_tokens = Some(max_tokens);
+        self
+    }
+
+    /// Set the sampling temperature.
+    #[must_use]
+    pub fn with_temperature(mut self, temperature: f32) -> Self {
+        self.temperature = Some(temperature);
+        self
+    }
+
+    /// Set top-p nucleus sampling.
+    #[must_use]
+    pub fn with_top_p(mut self, top_p: f32) -> Self {
+        self.top_p = Some(top_p);
+        self
+    }
+
+    /// Set the stop sequences.
+    #[must_use]
+    pub fn with_stop(mut self, stop: Vec<String>) -> Self {
+        self.stop = Some(stop);
+        self
+    }
+}
+
 /// A request to the AI provider, serialized as JSON for the `ai_request()` host function.
+///
+/// `#[non_exhaustive]`: additive fields may appear in a future minor release,
+/// so construct with [`AiRequest::chat`], [`AiRequest::embedding`] or
+/// [`AiRequest::new`] and the `with_` setters, and match with `..`. Applied at
+/// the 1.0 freeze boundary so post-1.0 additions stay minor under
+/// cargo-semver-checks.
+///
+/// ```
+/// use trovato_sdk::types::{AiMessage, AiRequest, AiRequestOptions};
+///
+/// let request = AiRequest::chat(vec![
+///     AiMessage::system("Answer in one word."),
+///     AiMessage::user("Is the sky blue?"),
+/// ])
+/// .with_options(AiRequestOptions::new().with_max_tokens(8));
+/// assert_eq!(request.messages.len(), 2);
+/// ```
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct AiRequest {
     /// Operation type (determines which provider/model is used).
     pub operation: AiOperationType,
@@ -2075,8 +2623,73 @@ pub struct AiRequest {
     pub options: AiRequestOptions,
 }
 
+impl AiRequest {
+    /// A request for `operation` with no messages, no input, the site's
+    /// default provider and model, and no options.
+    pub fn new(operation: AiOperationType) -> Self {
+        Self {
+            operation,
+            provider_id: None,
+            model: None,
+            messages: Vec::new(),
+            input: None,
+            options: AiRequestOptions::default(),
+        }
+    }
+
+    /// A chat request carrying `messages`.
+    pub fn chat(messages: Vec<AiMessage>) -> Self {
+        Self::new(AiOperationType::Chat).with_messages(messages)
+    }
+
+    /// An embedding request for `input`.
+    pub fn embedding(input: impl Into<String>) -> Self {
+        Self::new(AiOperationType::Embedding).with_input(input)
+    }
+
+    /// Use this provider instead of the site default.
+    #[must_use]
+    pub fn with_provider(mut self, provider_id: impl Into<String>) -> Self {
+        self.provider_id = Some(provider_id.into());
+        self
+    }
+
+    /// Use this model instead of the provider's configured one.
+    #[must_use]
+    pub fn with_model(mut self, model: impl Into<String>) -> Self {
+        self.model = Some(model.into());
+        self
+    }
+
+    /// Replace the messages.
+    #[must_use]
+    pub fn with_messages(mut self, messages: Vec<AiMessage>) -> Self {
+        self.messages = messages;
+        self
+    }
+
+    /// Set the input text.
+    #[must_use]
+    pub fn with_input(mut self, input: impl Into<String>) -> Self {
+        self.input = Some(input.into());
+        self
+    }
+
+    /// Replace the options.
+    #[must_use]
+    pub fn with_options(mut self, options: AiRequestOptions) -> Self {
+        self.options = options;
+        self
+    }
+}
+
 /// Token usage statistics from the provider.
+///
+/// `#[non_exhaustive]`: additive fields may appear in a future minor release,
+/// so construct with [`AiUsage::new`] and match with `..`. Applied at the 1.0
+/// freeze boundary so post-1.0 additions stay minor under cargo-semver-checks.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct AiUsage {
     /// Tokens used in the prompt/input.
     pub prompt_tokens: u32,
@@ -2084,6 +2697,25 @@ pub struct AiUsage {
     pub completion_tokens: u32,
     /// Total tokens (prompt + completion).
     pub total_tokens: u32,
+}
+
+impl AiUsage {
+    /// Usage of `prompt` input tokens and `completion` generated tokens; the
+    /// total is their sum (saturating).
+    pub fn new(prompt: u32, completion: u32) -> Self {
+        Self {
+            prompt_tokens: prompt,
+            completion_tokens: completion,
+            total_tokens: prompt.saturating_add(completion),
+        }
+    }
+
+    /// Replace the computed total with the one a provider reported.
+    #[must_use]
+    pub fn with_total_tokens(mut self, total_tokens: u32) -> Self {
+        self.total_tokens = total_tokens;
+        self
+    }
 }
 
 /// Normalized response from an AI provider.
@@ -2156,8 +2788,14 @@ pub struct UserExportData {
 /// Context passed to `tap_ai_request` for governance policy decisions.
 ///
 /// Plugins implementing `tap_ai_request` use this to decide whether to
-/// allow, modify, or deny an AI request.
+/// allow or deny an AI request.
+///
+/// `#[non_exhaustive]`: additive fields may appear in a future minor release,
+/// so construct with [`AiRequestContext::new`] and the `with_` setters, and
+/// match with `..`. Applied at the 1.0 freeze boundary so post-1.0 additions
+/// stay minor under cargo-semver-checks.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct AiRequestContext {
     /// User who initiated the request.
     pub user_id: Uuid,
@@ -2177,15 +2815,57 @@ pub struct AiRequestContext {
     pub field_name: Option<String>,
 }
 
+impl AiRequestContext {
+    /// Context for a request `plugin_name` makes on behalf of `user_id`, with
+    /// no item and no field.
+    pub fn new(
+        user_id: Uuid,
+        plugin_name: impl Into<String>,
+        operation_type: AiOperationType,
+    ) -> Self {
+        Self {
+            user_id,
+            plugin_name: plugin_name.into(),
+            operation_type,
+            item_id: None,
+            field_name: None,
+        }
+    }
+
+    /// The item the request is about.
+    #[must_use]
+    pub fn with_item(mut self, item_id: Uuid) -> Self {
+        self.item_id = Some(item_id);
+        self
+    }
+
+    /// The field the request fills.
+    #[must_use]
+    pub fn with_field(mut self, field_name: impl Into<String>) -> Self {
+        self.field_name = Some(field_name.into());
+        self
+    }
+}
+
 /// Decision from a `tap_ai_request` handler.
 ///
 /// Uses deny-wins aggregation: if any plugin returns `Deny`, the request
 /// is blocked regardless of other plugins' decisions.
+///
+/// `#[non_exhaustive]`: a future minor release may add a decision (one that
+/// carries a modified request is planned), so match with a wildcard arm. The
+/// kernel counts a decision it does not know as allow, with a warning, never as
+/// deny. Applied at the 1.0 freeze boundary so post-1.0 additions stay minor
+/// under cargo-semver-checks.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[non_exhaustive]
 pub enum AiRequestDecision {
     /// Allow the request as-is.
     Allow,
-    /// Allow the request after modifications made by the tap handler.
+    /// Reserved. Until `tap_ai_request` dispatches with a modified request the
+    /// kernel treats this exactly as [`AiRequestDecision::Allow`]. A later
+    /// minor release adds a separate variant that carries the modified
+    /// request; this one stays a payloadless allow.
     AllowModified,
     /// Deny the request with a reason.
     Deny(String),
@@ -2801,6 +3481,13 @@ impl JwtHeader {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_request_without_headers_serializes_as_before() {
+        let request = ApiRequest::new("cb", "GET", "/x", "u", false);
+        let value = serde_json::to_value(&request).unwrap();
+        assert!(value.get("headers").is_none(), "{value}");
+    }
+
     /// Every `FieldType` kind, matched exhaustively. Inside this crate
     /// `#[non_exhaustive]` does not apply, so adding a variant stops this from
     /// compiling: the kernel matches `FieldType` with `_` arms (it has to, from
@@ -2827,13 +3514,19 @@ mod tests {
                 | FieldType::PageBuilder
                 | FieldType::Link
                 | FieldType::List
-                | FieldType::Telephone => {}
+                | FieldType::Telephone
+                | FieldType::DateTime
+                | FieldType::Plugin { .. } => {}
             }
         }
         handled(&FieldType::CategoryReference("topics".into()));
         handled(&FieldType::Link);
         handled(&FieldType::List);
         handled(&FieldType::Telephone);
+        handled(&FieldType::DateTime);
+        handled(&FieldType::Plugin {
+            kind: "plugin:kind".into(),
+        });
     }
 
     #[test]
@@ -2932,21 +3625,16 @@ mod tests {
 
     #[test]
     fn ai_request_serde_roundtrip() {
-        let req = AiRequest {
-            operation: AiOperationType::Chat,
-            provider_id: None,
-            model: Some("gpt-4o".to_string()),
-            messages: vec![
-                AiMessage::system("You are helpful."),
-                AiMessage::user("Hello"),
-            ],
-            input: None,
-            options: AiRequestOptions {
-                max_tokens: Some(200),
-                temperature: Some(0.3),
-                ..Default::default()
-            },
-        };
+        let req = AiRequest::chat(vec![
+            AiMessage::system("You are helpful."),
+            AiMessage::user("Hello"),
+        ])
+        .with_model("gpt-4o")
+        .with_options(
+            AiRequestOptions::new()
+                .with_max_tokens(200)
+                .with_temperature(0.3),
+        );
         let json = serde_json::to_string(&req).unwrap();
         let back: AiRequest = serde_json::from_str(&json).unwrap();
         assert_eq!(back.operation, AiOperationType::Chat);
@@ -2961,11 +3649,7 @@ mod tests {
         let mut resp = AiResponse::new(
             "Hello!".to_string(),
             "gpt-4o".to_string(),
-            AiUsage {
-                prompt_tokens: 10,
-                completion_tokens: 5,
-                total_tokens: 15,
-            },
+            AiUsage::new(10, 5),
             234,
             Some("stop".to_string()),
         );
@@ -3227,6 +3911,7 @@ mod tests {
             item_type: "article".to_string(),
             operation: "view".to_string(),
             fields: vec!["ssn".to_string(), "salary".to_string()],
+            item: None,
         };
         let json = serde_json::to_string(&input).unwrap();
         // Nested user object, top-level item_type/operation/fields.
@@ -3235,6 +3920,48 @@ mod tests {
         assert!(json.contains(r#""operation":"view""#), "{json}");
         assert!(json.contains(r#""fields":["ssn","salary"]"#), "{json}");
         let back: FieldAccessBatchInput = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, input);
+    }
+
+    #[test]
+    fn the_item_block_is_additive() {
+        // What a plugin built before the block parses: the input without it.
+        #[derive(Deserialize)]
+        #[allow(dead_code)]
+        struct Old {
+            user: FieldAccessUser,
+            item_type: String,
+            operation: String,
+            fields: Vec<String>,
+        }
+        let mut input = FieldAccessBatchInput {
+            user: FieldAccessUser {
+                user_id: Uuid::nil(),
+                authenticated: true,
+                permissions: vec![],
+            },
+            item_type: "trip_day".to_string(),
+            operation: "view".to_string(),
+            fields: vec!["private_note".to_string()],
+            item: None,
+        };
+        let without = serde_json::to_string(&input).unwrap();
+        assert!(!without.contains("\"item\""), "{without}");
+        let back: FieldAccessBatchInput = serde_json::from_str(&without).unwrap();
+        assert_eq!(back.item, None);
+        input.item = Some(FieldAccessItem {
+            groups: vec![FieldAccessGroup {
+                group_id: Uuid::nil(),
+                group_type: "trip".to_string(),
+                relation: "content".to_string(),
+                member: true,
+                roles: vec!["crew".to_string()],
+            }],
+        });
+        let with = serde_json::to_string(&input).unwrap();
+        let old: Old = serde_json::from_str(&with).unwrap();
+        assert_eq!(old.item_type, "trip_day");
+        let back: FieldAccessBatchInput = serde_json::from_str(&with).unwrap();
         assert_eq!(back, input);
     }
 

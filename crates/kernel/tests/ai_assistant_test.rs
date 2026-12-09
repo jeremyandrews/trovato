@@ -2905,3 +2905,257 @@ fn a_copied_proposal_stays_decided_for_the_previous_release() {
         assert_eq!(widget_color(app).await, None);
     });
 }
+
+#[test]
+fn disabled_assistant_turn_returns_503_without_contacting_provider() {
+    common::run_test(async {
+        let app = app();
+        common::hold_until_cleanup(SITE_LOCK.lock().await);
+        for key in [
+            "ai_switch",
+            "ai_assistant_config",
+            "ai_providers",
+            "ai_defaults",
+        ] {
+            let old = SiteConfig::get(&app.db, key).await.unwrap();
+            let db = app.db.clone();
+            common::defer_cleanup(move || async move {
+                match old {
+                    Some(value) => SiteConfig::set(&db, key, value).await.unwrap(),
+                    None => {
+                        SiteConfig::delete(&db, key).await.unwrap();
+                    }
+                }
+            });
+        }
+        set_config(app, base_config()).await;
+        let recorder = use_provider(app, "open_ai_compatible").await;
+        let name = common::username("ai_switch_assistant");
+        let admin = app
+            .create_and_login_admin(&name, "Password123!", &format!("{name}@test.local"))
+            .await;
+        let user = user_id_of(app, &name).await;
+        let cleanup = app.db.clone();
+        common::defer_cleanup(move || async move {
+            sqlx::query("DELETE FROM users WHERE id=$1")
+                .bind(user)
+                .execute(&cleanup)
+                .await
+                .unwrap();
+        });
+        let id = open_conversation(app, &admin, "w-switch").await;
+        let db = app.db.clone();
+        common::defer_cleanup(move || async move {
+            sqlx::query("DELETE FROM ai_conversation WHERE id=$1")
+                .bind(id)
+                .execute(&db)
+                .await
+                .unwrap();
+        });
+        for config in [
+            serde_json::json!({"emergency_off":true}),
+            serde_json::json!({"features_off":["assistant"]}),
+        ] {
+            SiteConfig::set(&app.db, "ai_switch", config).await.unwrap();
+            let token = csrf_token(app, &admin).await;
+            let response = app
+                .request_with_cookies(
+                    Request::post(format!("/api/v1/assistant/{id}/message"))
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .header("X-CSRF-Token", token)
+                        .body(Body::from(r#"{"message":"hello"}"#))
+                        .unwrap(),
+                    &admin,
+                )
+                .await;
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert!(
+                body_string(response)
+                    .await
+                    .contains("AI is turned off on this site.")
+            );
+            assert_eq!(recorder.request_count(), 0);
+        }
+    });
+}
+
+/// B409b: the launcher is not shown while the Assistant feature, or all AI,
+/// is off, and comes back when it is on again.
+#[test]
+fn the_launcher_is_hidden_while_the_assistant_is_switched_off() {
+    common::run_test(async {
+        let app = app();
+        common::hold_until_cleanup(SITE_LOCK.lock().await);
+        let old = SiteConfig::get(&app.db, "ai_switch").await.unwrap();
+        let db = app.db.clone();
+        common::defer_cleanup(move || async move {
+            match old {
+                Some(value) => SiteConfig::set(&db, "ai_switch", value).await.unwrap(),
+                None => {
+                    SiteConfig::delete(&db, "ai_switch").await.unwrap();
+                }
+            }
+        });
+        set_config(app, base_config()).await;
+        app.ensure_conference_type().await;
+        let name = common::username("asst_launch_off");
+        let admin = app
+            .create_and_login_admin(&name, "Password123!", &format!("{name}@test.local"))
+            .await;
+        let author = user_id_of(app, &name).await;
+        let conference = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO item (id, type, title, fields, status, author_id, stage_id, created, changed) \
+             VALUES ($1, 'conference', 'Launcher switch conference', '{}'::jsonb, 1, $2, \
+                     $3::uuid, $4, $4)",
+        )
+        .bind(conference)
+        .bind(author)
+        .bind(Uuid::parse_str(trovato_sdk::types::LIVE_STAGE_UUID).unwrap())
+        .bind(chrono::Utc::now().timestamp())
+        .execute(&app.db)
+        .await
+        .expect("seed a conference");
+        let db = app.db.clone();
+        common::defer_cleanup(move || async move {
+            sqlx::query("DELETE FROM item WHERE id = $1")
+                .bind(conference)
+                .execute(&db)
+                .await
+                .unwrap();
+        });
+        let page = || async {
+            body_string(
+                app.request_with_cookies(
+                    Request::get(format!("/item/{conference}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                    &admin,
+                )
+                .await,
+            )
+            .await
+        };
+
+        SiteConfig::set(&app.db, "ai_switch", serde_json::json!({}))
+            .await
+            .unwrap();
+        assert!(
+            page().await.contains("assistant-launch"),
+            "on: the launcher"
+        );
+        for config in [
+            serde_json::json!({"features_off": ["assistant"]}),
+            serde_json::json!({"emergency_off": true}),
+        ] {
+            SiteConfig::set(&app.db, "ai_switch", config.clone())
+                .await
+                .unwrap();
+            assert!(
+                !page().await.contains("assistant-launch"),
+                "{config}: no launcher"
+            );
+        }
+        // Another feature off leaves the launcher alone.
+        SiteConfig::set(
+            &app.db,
+            "ai_switch",
+            serde_json::json!({"features_off": ["generation"]}),
+        )
+        .await
+        .unwrap();
+        assert!(page().await.contains("assistant-launch"));
+    });
+}
+
+/// The Assistant's system message carries the site guidance for this
+/// conversation's scope, in the person's admin interface language rather than
+/// the site default, and the scope's own layer wins over the Assistant's.
+#[test]
+fn the_site_guidance_follows_the_scope_and_the_admin_language() {
+    use trovato_kernel::services::ai_profile::{
+        AiProfile, CONFIG_KEY, LanguagePolicy, SurfaceLayers,
+    };
+    common::run_test(async {
+        let app = app();
+        common::hold_until_cleanup(SITE_LOCK.lock().await);
+        set_config(app, base_config()).await;
+        clear_widget_color(app).await;
+
+        let old = SiteConfig::get(&app.db, CONFIG_KEY).await.unwrap();
+        let db = app.db.clone();
+        common::defer_cleanup(move || async move {
+            match old {
+                Some(value) => SiteConfig::set(&db, CONFIG_KEY, value).await.unwrap(),
+                None => {
+                    SiteConfig::delete(&db, CONFIG_KEY).await.unwrap();
+                }
+            }
+        });
+        let mut profile = AiProfile {
+            language: LanguagePolicy::FollowVisitor,
+            ..AiProfile::default()
+        };
+        let mut assistant = SurfaceLayers::default();
+        assistant.persona.name = "Max".into();
+        assistant.persona.tone = "brisk".into();
+        profile.surfaces.insert("assistant".into(), assistant);
+        let mut scoped = SurfaceLayers::default();
+        scoped.persona.tone = "patient with widgets".into();
+        profile
+            .surfaces
+            .insert(format!("assistant:{SCOPE}"), scoped);
+        let mut other = SurfaceLayers::default();
+        other.persona.tone = "for conferences only".into();
+        profile
+            .surfaces
+            .insert(format!("assistant:{ITEM_SCOPE}"), other);
+        let mut chatbot = SurfaceLayers::default();
+        chatbot.persona.name = "Ada".into();
+        profile.surfaces.insert("chatbot".into(), chatbot);
+        app.state.ai_profile().save(&profile).await.unwrap();
+
+        let recorder = use_provider(app, "open_ai_compatible").await;
+        recorder.push(says("Va bene."));
+        let admin = admin_who_may_configure(app, "asst_guidance").await;
+        let user = user_id_of(app, "asst_guidance").await;
+        // The admin works in Italian; the site default stays English.
+        sqlx::query(
+            "INSERT INTO admin_preference (user_id, prefs, changed) \
+             VALUES ($1, '{\"language\": \"it\"}'::jsonb, now()) \
+             ON CONFLICT (user_id) DO UPDATE SET prefs = EXCLUDED.prefs, changed = now()",
+        )
+        .bind(user)
+        .execute(&app.db)
+        .await
+        .unwrap();
+        let db = app.db.clone();
+        common::defer_cleanup(move || async move {
+            sqlx::query("DELETE FROM admin_preference WHERE user_id = $1")
+                .bind(user)
+                .execute(&db)
+                .await
+                .ok();
+        });
+        assert_eq!(app.state.default_language(), "en");
+
+        let conversation = open_conversation(app, &admin, "w-guidance").await;
+        send_message(app, &admin, conversation, "che colore?").await;
+
+        let sent = &recorder.requests()[0];
+        let system = sent["messages"][0]["content"].as_str().unwrap_or_default();
+        let scope_prompt = system.find("You configure a test widget.").unwrap();
+        let open = system.find("=== SITE GUIDANCE ===").unwrap();
+        let context = system.find("=== CONTEXT ===").unwrap();
+        assert!(scope_prompt < open && open < context, "{system}");
+        assert!(system.contains("\nReply in Italian.\n"), "{system}");
+        assert!(system.contains("\nYour name is Max.\n"), "{system}");
+        assert!(
+            system.contains("\nTone: patient with widgets\n"),
+            "{system}"
+        );
+        assert!(!system.contains("brisk"), "the scope's tone wins: {system}");
+        assert!(!system.contains("for conferences only"), "{system}");
+        assert!(!system.contains("Ada"), "{system}");
+    });
+}

@@ -57,7 +57,8 @@ The order, as built:
 3. resolve the principal: load the user and their permissions fresh
    (`Unauthenticated` for a missing, blocked or unknown user);
 4. check the permission (`Forbidden { permission }`);
-5. check the credential grant (a hook that grants everything until B419c);
+5. check the credential grant (a token's tool allowlist; the scopes were applied to the
+   permissions already, in step 3, by `auth_scope::effective_rights`);
 6. apply the rate limit for the principal and effect (`RateLimited`);
 7. apply the AI token budget when the channel is an AI one;
 8. apply the write policy (section 3): a write that is not for this caller to
@@ -87,7 +88,7 @@ One rule for every surface, in `tools::proposals::runs_directly`:
 - A `write` or `destructive` call runs directly only for **(a)** a person in an
   interactive browser session (cookie plus CSRF, which the surface checked), or
   **(b)** an API token holding the `apply` grant, on the JSON API. The grant
-  arrives with B419c; until then no token holds it.
+  is read from the token row on every call.
 - Every other caller gets a **proposal**, always: MCP, the Assistant and any in
   site AI channel, whatever their credential says.
 
@@ -134,12 +135,48 @@ the conversation and scope, only the conversation's owner sees them, and apply
 hands them to the plugin dispatch as the person applying instead of the invoker.
 B419e replaces that with registry tools.
 
-## 4. Credential grants (planned, B419c)
+## 4. Credential grants (built, B419c)
 
-The user's permissions intersected with the credential's scope set
-(`content:read`, `content:write`, `full`, mapped from permission names in one
-table), an optional tool allowlist, an `apply` grant and an expiry; resolved
-fresh on every call. Until then the grant hook grants everything.
+What a token may do is the user's permissions intersected with its grant,
+computed by one function, `auth_scope::effective_rights(user, grant)`. The
+invoker uses it to list and call tools, and `routes::helpers` uses the same
+function for `get_user_context`, `user_context_for`, `require_login`,
+`require_admin`, `require_permission` and their `_json` forms, so a token has
+the same rights on the JSON API, on an admin page and over MCP.
+
+The grant on an API token (`api_tokens`):
+
+- `scopes`, at least one. One table in `auth_scope.rs` maps a permission name to
+  the narrowest scope that grants it. `content:read`: `access content`,
+  `access files`, `access user profiles`, `search content` and the read only
+  `view` permissions (never `access administration pages` or `access metrics`).
+  `content:write`: all of that, plus create, edit and delete content and
+  comments, `publish content` and the built in text formats' `use` permissions.
+  `full`: everything the user can do. A permission not in the table, every
+  plugin permission and every `use ai` permission included, needs `full`.
+- `tools`, an optional allowlist of exact tool names or `<owner>_*`. A tool
+  outside it is not listed and is refused (`OutOfScope`).
+- `apply`, default false: a write runs directly on the JSON API instead of
+  becoming a proposal. Never honoured on MCP or an AI channel.
+- `expires_at`, required, at most one year; `last_used` records use.
+
+A token without `full` never carries the administrator flag: an
+administrator's `content:write` token writes content and is refused every admin
+page. The grant is not cached anywhere. The token middleware and the invoker
+load the token (revoked, expired, owner blocked) and the user's roles on every
+request; the MCP server holds only the raw token, and its session permission
+cache is gone.
+
+A token without `full` is refused account management: `/api/tokens`, everything
+under `/user` (password, email, profile, sessions, passkeys, recovery codes,
+account deletion, the token form). No token at all may use
+`/oauth/authorize`, because only a person in a browser consents. No
+`trovato_oidc_login` plugin exists yet, so there are no linked external accounts
+to protect.
+
+Seam for B419g: an OAuth principal's grant comes from `credential_grant_of` in
+`tools/invoke.rs`, which holds no scopes (so grants nothing) until OAuth scopes
+map onto a `TokenGrant`.
 
 ## 5. One audit record per invocation
 
@@ -181,7 +218,7 @@ Planned: every kernel JSON route becomes a thin adapter over the invoker
 | `item_create` | write | `create content` |
 | `item_update` | write | `access content` (object level check in the service) |
 | `item_delete` | destructive | `access content` (object level check in the service) |
-| `search_query` | read | `access content` |
+| `search_query` | read | `search content` (and `access content`) |
 | `content_type_list` | read | `access content` |
 | `category_list` | read | `access content` |
 | `category_list_tags` | read | `access content` |

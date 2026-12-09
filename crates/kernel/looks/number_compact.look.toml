@@ -1,0 +1,11 @@
+# The `number_compact` look (docs/design/display.md, section 2).
+label = "Compact"
+accepts = ["integer", "float"]
+
+[[settings]]
+name = "scale"
+label = "Decimals"
+type = "integer"
+min = 0
+max = 3
+default = 1

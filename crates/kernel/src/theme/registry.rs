@@ -22,8 +22,12 @@
 //! extends (templates and static files fall back along the chain to stock,
 //! at most [`MAX_DEPTH`] deep, resolved through the discovered list only),
 //! `extra_only`, a font budget, and the settings it offers (`[options]`,
-//! `[defaults]`, `[[palettes]]`, checked against `theme::settings`). Every
-//! key is optional, so a theme written before still loads unchanged.
+//! `[defaults]`, `[[palettes]]`, checked against `theme::settings`, each
+//! palette's OKLCH token sets since part (d) by `theme::palette`), and
+//! since B478b the display tokens (`[breakpoints]`, `[gap_scale]`,
+//! `color_tokens`, checked by `theme::tokens`). Every key is optional, so a
+//! theme written before still loads unchanged, except that since part (d) a
+//! palette must carry its token sets.
 //!
 //! Which theme each blog uses is stored in `site_config` (`theme_default`
 //! per blog, `theme_admin` for the network; see `theme::choice`), read at
@@ -175,19 +179,29 @@ struct Manifest {
     #[serde(default)]
     defaults: super::settings::SettingsInput,
     #[serde(default)]
-    palettes: Vec<super::settings::Palette>,
+    palettes: Vec<super::palette::ManifestPalette>,
+    /// `[breakpoints]`, `[gap_scale]` and `color_tokens` (B478b).
+    #[serde(flatten)]
+    tokens: super::tokens::ManifestTokens,
 }
 
 impl Manifest {
-    fn settings(&self) -> super::settings::ManifestSettings {
-        super::settings::ManifestSettings {
+    /// The settings, each palette's token sets parsed and checked.
+    fn settings(&self) -> Result<super::settings::ManifestSettings, String> {
+        Ok(super::settings::ManifestSettings {
             options: self.options.clone(),
             defaults: self.defaults.clone(),
-            palettes: self.palettes.clone(),
+            palettes: self
+                .palettes
+                .iter()
+                .cloned()
+                .map(super::palette::ManifestPalette::check)
+                .collect::<Result<_, _>>()?,
             font_budget_kb: self.font_budget_kb,
             font_budget_reason: self.font_budget_reason.clone(),
             font_code: self.font_code,
-        }
+            tokens: self.tokens.clone(),
+        })
     }
 }
 
@@ -366,7 +380,7 @@ fn resolve_bases(found: Vec<(ThemeInfo, Manifest)>) -> (Vec<ThemeInfo>, Vec<(The
                     .map_err(|_| format!("its base {base} is refused"))?;
                 (parent.schema.clone(), parent.chain_dirs(), false)
             };
-            let schema = manifest.settings().apply(&base_schema, base_is_stock)?;
+            let schema = manifest.settings()?.apply(&base_schema, base_is_stock)?;
             let mut chain = base_chain;
             chain.extend(info.dir.clone());
             Ok(ThemeInfo {
@@ -508,7 +522,8 @@ mod tests {
         theme(
             &root,
             "bolina",
-            r#"name = "Bolina"
+            &format!(
+                r#"name = "Bolina"
 description = "A logbook."
 for = "Sailing logs"
 base = "stock"
@@ -528,11 +543,9 @@ palette = "bonaccia"
 font_body = "literata"
 post_list = "cards"
 
-[[palettes]]
-id = "bonaccia"
-name = "Bonaccia"
-light = { page = "oklch(0.98 0.01 230)" }
-"#,
+{}"#,
+                crate::theme::palette::tests::harbour_palettes_toml()
+            ),
         );
         theme(&root, "plain", "name = \"Plain\"\ndescription = \"Old\"\n");
         let (themes, refused) = discover_with_refusals(std::slice::from_ref(&root));
@@ -561,6 +574,51 @@ light = { page = "oklch(0.98 0.01 230)" }
         std::fs::remove_dir_all(&root).ok();
     }
 
+    /// B478b: `[breakpoints]`, `[gap_scale]` and `color_tokens` parse, a
+    /// child inherits what it does not declare, a theme declaring none has
+    /// the stock tokens, and a bad declaration refuses the theme.
+    #[test]
+    fn a_manifest_declares_display_tokens_and_a_child_inherits_them() {
+        use super::super::tokens::{Breakpoint, ThemeTokens};
+        let root = scratch("b478b_tokens");
+        theme(
+            &root,
+            "lake",
+            "name = \"Lake\"\ncolor_tokens = [\"brand\"]\n[breakpoints]\nsm = 600\nlg = 1100\n\
+             [gap_scale]\nxl = 3\n",
+        );
+        theme(
+            &root,
+            "pond",
+            "name = \"Pond\"\nbase = \"lake\"\ncolor_tokens = [\"reed\"]\n",
+        );
+        theme(
+            &root,
+            "shrinking",
+            "name = \"S\"\n[breakpoints]\nsm = 900\nmd = 700\n",
+        );
+        theme(&root, "plain", "name = \"Plain\"\n");
+        let (themes, refused) = discover_with_refusals(std::slice::from_ref(&root));
+        let get = |name: &str| themes.iter().find(|t| t.machine_name == name).unwrap();
+        let lake = &get("lake").schema.tokens;
+        assert_eq!(
+            lake.breakpoints,
+            vec![(Breakpoint::Sm, 600), (Breakpoint::Lg, 1100)]
+        );
+        assert_eq!(lake.gaps.last().unwrap(), &("xl".to_string(), 3.0));
+        let pond = &get("pond").schema.tokens;
+        assert_eq!(pond.breakpoints, lake.breakpoints, "inherited");
+        assert!(pond.has_color("brand") && pond.has_color("reed"));
+        assert_eq!(get("plain").schema.tokens, ThemeTokens::default());
+        assert!(
+            refused
+                .iter()
+                .any(|(t, r)| t.machine_name == "shrinking" && r.contains("wider")),
+            "{refused:?}"
+        );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
     /// A value outside the kernel enum, more than three structural values or
     /// a default outside its own list refuses the theme with its reason.
     #[test]
@@ -586,6 +644,11 @@ light = { page = "oklch(0.98 0.01 230)" }
             "invented",
             "name = \"I\"\n[options]\nlogo = [\"x\"]\n",
         );
+        theme(
+            &root,
+            "pale",
+            "name = \"P\"\n[[palettes]]\nid = \"bare\"\nname = \"Bare\"\n",
+        );
         theme(&root, "fine", "name = \"Fine\"\n");
         let (themes, refused) = discover_with_refusals(std::slice::from_ref(&root));
         let names: Vec<&str> = themes.iter().map(|t| t.machine_name.as_str()).collect();
@@ -605,6 +668,10 @@ light = { page = "oklch(0.98 0.01 230)" }
         assert!(
             reason("outside").unwrap().starts_with("[defaults]"),
             "{refused:?}"
+        );
+        assert_eq!(
+            reason("pale").as_deref(),
+            Some("palette bare has no light token set")
         );
         std::fs::remove_dir_all(&root).ok();
     }

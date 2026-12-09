@@ -396,7 +396,7 @@ pub fn render_markdown(text: &str, min_heading: usize) -> String {
 /// Covers 14 languages with genitive forms where applicable (e.g.,
 /// Polish uses genitive case for month names in dates: "marca" not "marzec").
 /// Unknown locales fall back to English.
-fn localized_month_name(month: u32, locale: &str) -> &'static str {
+pub(crate) fn localized_month_name(month: u32, locale: &str) -> &'static str {
     let primary = locale.split('-').next().unwrap_or(locale);
     let idx = month.saturating_sub(1).min(11) as usize;
     static EN: [&str; 12] = [
@@ -576,7 +576,7 @@ fn localized_month_name(month: u32, locale: &str) -> &'static str {
 /// - German:  "30. März 2026"
 /// - Japanese: "2026年3月30日"
 /// - Arabic:  "30 مارس 2026"
-fn format_date_localized(dt: &chrono::DateTime<chrono::Utc>, locale: &str) -> String {
+pub(crate) fn format_date_localized(dt: &chrono::DateTime<chrono::Utc>, locale: &str) -> String {
     let primary = locale.split('-').next().unwrap_or(locale);
     let day = dt.format("%-d").to_string();
     let month_num = dt.format("%-m").to_string();
@@ -596,7 +596,7 @@ fn format_date_localized(dt: &chrono::DateTime<chrono::Utc>, locale: &str) -> St
 }
 /// `date` (already localized) with the time of day: `{date}, {time}` in
 /// most languages, the 24 hour clock everywhere but English.
-fn format_date_time_localized(
+pub(crate) fn format_date_time_localized(
     date: &str,
     dt: &chrono::DateTime<chrono::Utc>,
     locale: &str,
@@ -714,6 +714,42 @@ fn check_templates_parse(files: &[(PathBuf, Option<String>)]) -> Result<(), Temp
     }
 }
 
+/// Whether a template may be loaded under the display template lint
+/// ([`crate::display::lint`]): a display template (`lens/`, `looks/`,
+/// `spreads/`) that prints anything but the tree's `html` or the sanitised
+/// plugin fragment unescaped is disabled with an error naming its file and
+/// line; so is one that does not parse. The template of that name it
+/// overrides is loaded in its place, or, with none, the page falls back to
+/// the next suggestion. Never a failed start. Any other template, and one
+/// that cannot be read (which the parse check reports), passes.
+fn lint_display_template(path: &Path, name: Option<&str>) -> bool {
+    if !name.is_some_and(crate::display::lint::applies_to) {
+        return true;
+    };
+    let Ok(source) = std::fs::read_to_string(path) else {
+        return true;
+    };
+    let name = name.unwrap_or_default();
+    if let Err(e) = tera::Template::new(name, Some(path.display().to_string()), &source) {
+        tracing::error!(
+            template = %path.display(),
+            error = %tera_error_text(&e),
+            "display template does not parse; disabled"
+        );
+        return false;
+    }
+    let problems = crate::display::lint::check(&source);
+    if problems.is_empty() {
+        return true;
+    }
+    tracing::error!(
+        template = %path.display(),
+        problems = %problems.join("; "),
+        "display template refused by the template lint; disabled"
+    );
+    false
+}
+
 /// The per blog theme map, shared by the engine and the Tera functions that
 /// read it.
 type SharedMap = Arc<std::sync::RwLock<Arc<super::choice::ThemeMap>>>;
@@ -723,6 +759,90 @@ fn read_map(shared: &SharedMap) -> Arc<super::choice::ThemeMap> {
     match shared.read() {
         Ok(map) => map.clone(),
         Err(poisoned) => poisoned.into_inner().clone(),
+    }
+}
+
+/// Each loaded theme's own sheets along its `base` chain
+/// ([`chain_stylesheets`]), by machine name: the themes a render can be drawn
+/// by besides stock. Filled as [`ThemeEngine::with_themes`] loads them.
+type ChainTable = Arc<std::sync::RwLock<HashMap<String, Vec<String>>>>;
+
+/// The URL of `tenant`'s compiled sheet, `/_theme/{sha256}.css` (themes
+/// part (c)), read from the theme map.
+fn blog_sheet_url(map: &SharedMap, tenant: uuid::Uuid) -> String {
+    let sha256 = read_map(map).blog(tenant).sheet.sha256.clone();
+    format!("/_theme/{sha256}.css")
+}
+
+/// The stylesheets a page drawn in a render scope links before its page
+/// builder sheets, by part, in the order they are linked: see
+/// [`site_stylesheets`].
+#[derive(Debug, Clone, serde::Serialize)]
+struct SiteSheets {
+    /// The shared component sheet, `base.css`.
+    base: String,
+    /// The stock look, `theme.css`, when the stock theme draws the page.
+    theme_css: Option<String>,
+    /// Otherwise each theme's own sheet along its `base` chain, the farthest
+    /// base first.
+    chain: Vec<String>,
+    /// The blog's compiled sheet, outside `/admin`.
+    blog: Option<String>,
+}
+
+impl SiteSheets {
+    /// Every sheet, in the order `base.html` links them.
+    fn into_list(self) -> Vec<String> {
+        let mut out = vec![self.base];
+        out.extend(self.theme_css);
+        out.extend(self.chain);
+        out.extend(self.blog);
+        out
+    }
+}
+
+/// The stylesheets a page drawn in `scope` links before its page builder
+/// sheets: the shared `base.css`; the stock look `theme.css` when the stock
+/// theme draws it, otherwise each theme's own sheet along its `base` chain;
+/// then the blog's compiled sheet, outside `/admin`.
+///
+/// `base.html` links exactly these (`site_stylesheets()`, by part), and the
+/// page builder canvas links them for the blog's front end
+/// (`canvas_stylesheets()`, as one list), so the canvas is styled as the
+/// page is.
+fn site_stylesheets(
+    map: &SharedMap,
+    chains: &ChainTable,
+    scope: Option<RenderScope>,
+) -> SiteSheets {
+    let version = crate::update_status::running_version();
+    let theme = match scope {
+        None => super::registry::STOCK.to_string(),
+        Some(scope) if scope.admin => read_map(map).admin.clone(),
+        Some(scope) => read_map(map).blog(scope.tenant).theme.clone(),
+    };
+    let chain = match chains.read() {
+        Ok(table) => table.get(&theme).cloned(),
+        Err(poisoned) => poisoned.into_inner().get(&theme).cloned(),
+    };
+    let (theme_css, chain) = match chain {
+        // A theme that is loaded draws the page with its own sheets.
+        Some(chain) => (None, chain),
+        // The stock theme, and the stock set drawing for a theme that is
+        // not loaded ([`ThemeEngine::tera`]).
+        None => (
+            Some(format!("/static/css/theme.css?v={version}")),
+            Vec::new(),
+        ),
+    };
+    let blog = scope
+        .filter(|scope| !scope.admin)
+        .map(|scope| blog_sheet_url(map, scope.tenant));
+    SiteSheets {
+        base: format!("/static/css/base.css?v={version}"),
+        theme_css,
+        chain,
+        blog,
     }
 }
 
@@ -799,6 +919,9 @@ pub struct ThemeEngine {
     /// Shared with each template set's `blog_stylesheet()` function, which
     /// links the request's blog's sheet.
     map: SharedMap,
+    /// Each loaded theme's chain sheets, shared with each template set's
+    /// `site_stylesheets()` and `canvas_stylesheets()` functions.
+    chains: ChainTable,
     /// The compiled per blog stylesheets served at `/_theme/{sha256}.css`
     /// (themes part (c)).
     sheets: super::sheet::SheetCache,
@@ -853,23 +976,37 @@ impl ThemeEngine {
         // at construction time, and the whole engine falls back to empty, so
         // the site silently renders untemplated. One instance, names resolved
         // across all roots, is what makes an overlay usable at all.
-        let mut by_name: std::collections::HashMap<String, PathBuf> =
+        let mut by_name: std::collections::HashMap<String, Vec<PathBuf>> =
             std::collections::HashMap::new();
         let mut order: Vec<String> = Vec::new();
 
         for dir in template_dirs {
             for (path, name) in Self::collect_templates(dir) {
                 // A later root replaces an earlier template of the same name,
-                // which is how an app overrides a kernel template.
-                if by_name.insert(name.clone(), path).is_none() {
+                // which is how an app overrides a kernel template. Every
+                // candidate is kept, latest last.
+                let candidates = by_name.entry(name.clone()).or_default();
+                if candidates.is_empty() {
                     order.push(name);
                 }
+                candidates.push(path);
             }
         }
 
+        // The latest candidate of each name, except that a display template
+        // the lint refuses, or that does not parse, gives way to the one it
+        // overrides: a broken override never removes the stock template, and
+        // never stops a start.
         let files: Vec<(PathBuf, Option<String>)> = order
             .into_iter()
-            .filter_map(|name| by_name.get(&name).map(|p| (p.clone(), Some(name))))
+            .filter_map(|name| {
+                let candidates = by_name.get(&name)?;
+                candidates
+                    .iter()
+                    .rev()
+                    .find(|path| lint_display_template(path, Some(&name)))
+                    .map(|path| (path.clone(), Some(name)))
+            })
             .collect();
 
         // A syntax error is named with its file and Tera's message (B138).
@@ -905,12 +1042,15 @@ impl ThemeEngine {
     ) -> Result<Self> {
         let mut tera = Self::build_tera(template_dirs, locale)?;
         let map = SharedMap::default();
+        let chains = ChainTable::default();
         Self::register_blog_stylesheet(&mut tera, map.clone());
+        Self::register_site_stylesheets(&mut tera, map.clone(), chains.clone());
         Ok(Self {
             tera,
             themes: Vec::new(),
             refused: Vec::new(),
             map,
+            chains,
             sheets: Default::default(),
             repairs: Default::default(),
             defaults: Self::stock_defaults(),
@@ -974,6 +1114,7 @@ impl ThemeEngine {
             themes: Vec::new(),
             refused: Vec::new(),
             map: SharedMap::default(),
+            chains: ChainTable::default(),
             sheets: Default::default(),
             repairs: Default::default(),
             defaults: Self::stock_defaults(),
@@ -1005,13 +1146,39 @@ impl ThemeEngine {
             "blog_stylesheet",
             move |_: &std::collections::HashMap<String, tera::Value>| {
                 let url = match current_render_scope() {
-                    Some(scope) if !scope.admin => {
-                        let sha256 = read_map(&map).blog(scope.tenant).sheet.sha256.clone();
-                        format!("/_theme/{sha256}.css")
-                    }
+                    Some(scope) if !scope.admin => blog_sheet_url(&map, scope.tenant),
                     _ => String::new(),
                 };
                 Ok(tera::Value::String(url))
+            },
+        );
+    }
+
+    /// Register `site_stylesheets()` and `canvas_stylesheets()` on `tera`.
+    ///
+    /// `site_stylesheets()`: the sheets `base.html` links for the current
+    /// render, by part (`base`, `theme_css`, `chain`, `blog`:
+    /// [`site_stylesheets`]). `canvas_stylesheets()`: the sheets the
+    /// page builder canvas links, those a front end page of the current
+    /// render's blog links before its components' own, the standard
+    /// components' sheet last, whatever page (an `/admin` form) renders it.
+    fn register_site_stylesheets(tera: &mut Tera, map: SharedMap, chains: ChainTable) {
+        let (site_map, site_chains) = (map.clone(), chains.clone());
+        tera.register_function(
+            "site_stylesheets",
+            move |_: &std::collections::HashMap<String, tera::Value>| {
+                let sheets = site_stylesheets(&site_map, &site_chains, current_render_scope());
+                serde_json::to_value(sheets).map_err(|e| tera::Error::msg(e.to_string()))
+            },
+        );
+        tera.register_function(
+            "canvas_stylesheets",
+            move |_: &std::collections::HashMap<String, tera::Value>| {
+                let mut sheets = site_stylesheets(&map, &chains, current_blog_scope()).into_list();
+                sheets.push(crate::content::page_builder::STANDARD_STYLESHEET.to_string());
+                Ok(tera::Value::Array(
+                    sheets.into_iter().map(tera::Value::String).collect(),
+                ))
             },
         );
     }
@@ -1384,6 +1551,18 @@ impl ThemeEngine {
             .unwrap_or(&self.tera)
     }
 
+    /// The breakpoints, gap scale and colour tokens of the theme this request
+    /// renders with: what display settings are read against
+    /// (`theme::tokens`). The stock tokens for the stock theme.
+    pub fn current_tokens(&self) -> super::tokens::ThemeTokens {
+        let name = self.current_theme_name();
+        self.themes
+            .iter()
+            .find(|(info, _)| info.machine_name == name)
+            .map(|(info, _)| info.schema.tokens.clone())
+            .unwrap_or_default()
+    }
+
     /// The stock theme's Tera instance, whatever theme is active.
     pub fn stock_tera(&self) -> &Tera {
         &self.tera
@@ -1607,6 +1786,19 @@ impl ThemeEngine {
                     Self::register_theme_name(&mut tera, &info.machine_name);
                     Self::register_theme_assets(&mut tera, Some(&info));
                     Self::register_blog_stylesheet(&mut tera, self.map.clone());
+                    Self::register_site_stylesheets(
+                        &mut tera,
+                        self.map.clone(),
+                        self.chains.clone(),
+                    );
+                    match self.chains.write() {
+                        Ok(mut table) => {
+                            table.insert(info.machine_name.clone(), chain_stylesheets(&info))
+                        }
+                        Err(poisoned) => poisoned
+                            .into_inner()
+                            .insert(info.machine_name.clone(), chain_stylesheets(&info)),
+                    };
                     self.defaults.insert(
                         info.machine_name.clone(),
                         Arc::new(info.schema.defaults.clone()),
@@ -1656,6 +1848,13 @@ impl ThemeEngine {
         &mut self.tera
     }
 
+    /// Whether the active templates hold `name` (a theme's or the stock
+    /// one), looked up directly: no suggestion cache, so a template that is
+    /// usually absent costs no cache miss.
+    pub fn has_template(&self, name: &str) -> bool {
+        self.tera().get_template(name).is_ok()
+    }
+
     /// Resolve the best template from a list of suggestions.
     ///
     /// Templates are tried in order; the first one that exists is returned.
@@ -1701,21 +1900,11 @@ impl ThemeEngine {
         None
     }
 
-    /// Generate template suggestions for an item.
-    ///
-    /// Returns suggestions from most specific to least:
-    /// - `item--{type}--{id}`
-    /// - `item--{type}`
-    /// - `item`
+    /// Template suggestions for an item, most specific first: at each level
+    /// a theme's `elements/item*` override, then the stock `lens/full*`
+    /// template ([`crate::display::item_template_suggestions`]).
     pub fn item_suggestions(item: &Item) -> Vec<String> {
-        let type_name = &item.item_type;
-        let id = item.id;
-
-        vec![
-            format!("elements/item--{}--{}", type_name, id),
-            format!("elements/item--{}", type_name),
-            "elements/item".to_string(),
-        ]
+        crate::display::item_template_suggestions(&item.item_type, item.id)
     }
 
     /// Render a RenderElement tree to HTML.
@@ -1753,6 +1942,32 @@ impl ThemeEngine {
         }
     }
 
+    /// A plugin's `tap_item_view` output as page HTML: a render tree drawn as
+    /// [`Self::render_plugin_output`] draws it, and anything else, which is a
+    /// string of HTML, cleaned by [`crate::display::plugin_output::sanitize`]
+    /// (`Policy::Display`, JSON-LD reprinted) so no string answer puts a
+    /// script, a form, a style or an event handler on an item page. A render
+    /// tree is drawn as it always was (`docs/design/display.md`, "Plugin view
+    /// output"), under the render element rules, not `Policy::Display`.
+    pub fn render_view_output(&self, raw: &str) -> String {
+        let trimmed = raw.trim();
+        if trimmed.starts_with('{')
+            && let Ok(element) = serde_json::from_str::<RenderElement>(trimmed)
+        {
+            return match self.render_element(&element, &mut tera::Context::new()) {
+                Ok(html) => html,
+                Err(e) => {
+                    tracing::warn!(error = %e, "failed to render a plugin's render tree");
+                    String::new()
+                }
+            };
+        }
+        if trimmed.is_empty() {
+            return String::new();
+        }
+        crate::display::plugin_output::sanitize(raw)
+    }
+
     /// Render an item using template suggestions.
     pub fn render_item(&self, item: &Item, element: &RenderElement) -> Result<String> {
         crate::telemetry::render("item", || self.render_item_inner(item, element))
@@ -1764,7 +1979,7 @@ impl ThemeEngine {
 
         let template = self
             .resolve_template(&suggestion_refs)
-            .unwrap_or_else(|| "elements/item.html".to_string());
+            .unwrap_or_else(|| "lens/full.html".to_string());
 
         let mut context = tera::Context::new();
         context.insert("item", item);
@@ -1773,6 +1988,22 @@ impl ThemeEngine {
         // Render children first, then the wrapper template
         let children_html = self.render_element(element, &mut context)?;
         context.insert("children", &children_html);
+        // The `lens/full*` templates walk a display tree: here it is the one
+        // the element drew, a stacked lens holding it as its only part.
+        context.insert(
+            "display",
+            &serde_json::json!({
+                "lens": {
+                    "lens": crate::display::lens::FULL,
+                    "layout": "stack",
+                    "regions": [{
+                        "name": "body",
+                        "items": [{ "kind": "field", "field": { "html": children_html } }],
+                    }],
+                },
+            }),
+        );
+        context.insert("plugin_output", "");
 
         self.tera()
             .render(&template, &context)
@@ -2103,6 +2334,9 @@ impl ThemeEngine {
     /// resolved to for this viewer (empty if it has none; see
     /// `routes::helpers::render_page_builder_field`).
     ///
+    /// A component that cannot be drawn hides only itself; `may_edit` (the
+    /// viewer may compose layouts) shows a placeholder naming it instead.
+    ///
     /// Call this from route handlers before passing content to Tera context.
     /// The rendered HTML string can then be output with `| safe` in templates,
     /// and the stylesheets linked in the page head.
@@ -2110,6 +2344,7 @@ impl ThemeEngine {
         &self,
         page_json: &serde_json::Value,
         references: &crate::content::page_builder::ResolvedReferences,
+        may_edit: bool,
     ) -> Result<crate::content::page_builder::RenderedPage> {
         let page: crate::content::page_builder::PuckPage =
             serde_json::from_value(page_json.clone())
@@ -2119,6 +2354,28 @@ impl ThemeEngine {
             self.tera(),
             &self.components,
             references,
+            may_edit,
+        )
+    }
+
+    /// [`Self::render_page_builder_content`] for the editor's canvas: the
+    /// top level components' zones drawn as empty slots
+    /// (`content::page_builder::render_puck_preview`).
+    pub fn render_page_builder_preview(
+        &self,
+        page_json: &serde_json::Value,
+        references: &crate::content::page_builder::ResolvedReferences,
+        may_edit: bool,
+    ) -> Result<crate::content::page_builder::RenderedPage> {
+        let page: crate::content::page_builder::PuckPage =
+            serde_json::from_value(page_json.clone())
+                .context("failed to parse page builder JSON")?;
+        crate::content::page_builder::render_puck_preview(
+            &page,
+            self.tera(),
+            &self.components,
+            references,
+            may_edit,
         )
     }
 
@@ -2256,10 +2513,13 @@ mod tests {
         };
 
         let suggestions = ThemeEngine::item_suggestions(&item);
-        assert_eq!(suggestions.len(), 3);
-        assert!(suggestions[0].contains("item--blog--"));
-        assert_eq!(suggestions[1], "elements/item--blog");
-        assert_eq!(suggestions[2], "elements/item");
+        assert_eq!(suggestions.len(), 6);
+        assert!(suggestions[0].starts_with("elements/item--blog--"));
+        assert!(suggestions[1].starts_with("lens/full--blog--"));
+        assert_eq!(suggestions[2], "elements/item--blog");
+        assert_eq!(suggestions[3], "lens/full--blog");
+        assert_eq!(suggestions[4], "elements/item");
+        assert_eq!(suggestions[5], "lens/full");
     }
 
     #[test]
@@ -2933,6 +3193,33 @@ mod tests {
             .render("elements/item.html", &tera::Context::new())
             .expect("renders");
         assert_eq!(rendered, "APP", "the later root must win");
+
+        std::fs::remove_dir_all(&kernel).ok();
+        std::fs::remove_dir_all(&app).ok();
+    }
+
+    /// A display override the lint refuses, or that does not parse, gives
+    /// way to the stock template it overrides, and the engine still builds.
+    #[test]
+    fn a_broken_display_override_falls_back_to_the_stock_template() {
+        let kernel = scratch_root("kernel_lens_fallback");
+        let app = scratch_root("app_lens_fallback");
+
+        write_template(&kernel, "lens/full.html", "STOCK");
+        write_template(&app, "lens/full.html", "{{ item.title | safe }}");
+        write_template(&app, "lens/full--x.html", "{% if %}broken");
+
+        let engine = ThemeEngine::new(&[kernel.clone(), app.clone()], None, Default::default())
+            .expect("a broken display override never stops a start");
+        let rendered = engine
+            .tera
+            .render("lens/full.html", &tera::Context::new())
+            .expect("the stock template is still there");
+        assert_eq!(rendered, "STOCK");
+        assert!(
+            engine.tera.get_template("lens/full--x.html").is_err(),
+            "the override that does not parse is not loaded"
+        );
 
         std::fs::remove_dir_all(&kernel).ok();
         std::fs::remove_dir_all(&app).ok();

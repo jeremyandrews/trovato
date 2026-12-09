@@ -50,7 +50,7 @@
 //!   session-establishing round-trip.
 //! - **Forms without JavaScript.** The token is read from the `X-CSRF-Token`
 //!   header or from a `_token` field in a form-urlencoded body, and the plugin
-//!   is handed a freshly minted token in [`ApiRequest::csrf_token`] to render
+//!   is handed a stand in for a token in [`ApiRequest::csrf_token`] to render
 //!   into a hidden input. A plain HTML `<form>` cannot set a header, so before
 //!   both halves existed a plugin-served form was refused with 403 whatever it
 //!   rendered, and a public-facing plugin needed JavaScript to post anything.
@@ -75,10 +75,16 @@
 //!   response body — a plugin that emits HTML is responsible for escaping it,
 //!   the same contract view taps have — and `content_type` defaults to
 //!   `application/json` for that reason.
+//! - **Headers and redirects (B489).** A route is handed only the request
+//!   headers it declares, never `cookie`, `authorization` or
+//!   `proxy-authorization`; a response sets only the headers on
+//!   `PLUGIN_RESPONSE_HEADERS`; a redirect goes only to a path on this site,
+//!   an `https://` URL, or an `http://` URL when the site's own URL is
+//!   `http://`, and anything else is served as 500.
 //! - **Body size.** Capped at [`MAX_REQUEST_BODY`] — [`trovato_sdk::abi::
 //!   PLUGIN_IO_MAX_BYTES`], the one ceiling the whole tap/route memory
 //!   protocol shares (B181) — because the body crosses the WASM boundary
-//!   through that same channel. Axum refuses a [`Bytes`] body over 2 MB by
+//!   through that same channel. Axum refuses a `Bytes` body over 2 MB by
 //!   default, below this cap, so the router raises its limit explicitly
 //!   ([`build_plugin_api_router`]) rather than silently capping every plugin
 //!   route at the framework default. A `multipart/form-data` request is the
@@ -87,7 +93,7 @@
 //!   same size limit, MIME allowlist and magic-byte check `/file/upload` gets —
 //!   and hands the plugin [`ApiRequest::files`], a list of ids and metadata, in
 //!   place of the bytes. No file's bytes cross the WASM boundary; the overall
-//!   request is capped at [`crate::file::MAX_UPLOAD_BODY_SIZE`] by the router's
+//!   request is capped at the upload ceiling plus the multipart overhead ([`crate::file::FileService::upload_body_limit`]) by the router's
 //!   own body limit, same as a direct upload. The request's other fields still
 //!   reach the plugin, re-encoded as a JSON object in [`ApiRequest::body`].
 
@@ -96,16 +102,15 @@ use std::sync::Arc;
 
 use axum::{
     Extension, Router,
-    body::Bytes,
     extract::{DefaultBodyLimit, FromRequest, Multipart, OriginalUri, Path, Query, Request, State},
-    http::{HeaderMap, HeaderValue, Method, StatusCode, header},
+    http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header},
     response::{IntoResponse, Response},
     routing::{delete, get, post, put},
 };
+use rand::RngCore;
 use tower_sessions::Session;
 
 use crate::content::submission::PostedForm;
-use crate::file::MAX_UPLOAD_BODY_SIZE;
 use crate::form::{ElementType, Form, FormElement, FormState, ProcessError, ValidationError};
 use crate::menu::MenuDefinition;
 use crate::middleware::api_token::ApiTokenAuth;
@@ -126,6 +131,27 @@ pub const MAX_REQUEST_BODY: usize = trovato_sdk::abi::PLUGIN_IO_MAX_BYTES;
 
 /// The `handler_type` value that marks a menu entry as plugin-served.
 const API_HANDLER_TYPE: &str = "api";
+
+/// Request headers never handed to a plugin, whatever its route declares:
+/// the visitor's session and credentials.
+const NEVER_FORWARDED: [&str; 3] = ["cookie", "authorization", "proxy-authorization"];
+
+/// How many request headers one route may declare.
+const MAX_REQUEST_HEADERS: usize = 16;
+
+/// The response headers a plugin may set; every other name is ignored.
+const PLUGIN_RESPONSE_HEADERS: [&str; 10] = [
+    "cache-control",
+    "content-disposition",
+    "content-language",
+    "etag",
+    "expires",
+    "last-modified",
+    "link",
+    "retry-after",
+    "vary",
+    "x-robots-tag",
+];
 
 /// Menu entries that name a callback the kernel will never dispatch to.
 ///
@@ -174,7 +200,10 @@ pub fn warn_unreachable_callbacks(menus: &[MenuDefinition]) {
 /// handler), a path that is not absolute, an unsupported method, or a path that
 /// collides with one already registered — axum panics on a route conflict, and a
 /// plugin must not be able to take the process down by declaring a duplicate.
-pub fn build_plugin_api_router(menus: &[MenuDefinition]) -> Router<AppState> {
+pub fn build_plugin_api_router(
+    menus: &[MenuDefinition],
+    upload_body_limit: usize,
+) -> Router<AppState> {
     let mut router = Router::new();
     let (served, skipped) = served_api_entries(menus);
 
@@ -188,7 +217,17 @@ pub fn build_plugin_api_router(menus: &[MenuDefinition]) -> Router<AppState> {
     }
 
     for entry in served {
-        let menu = entry.menu;
+        let mut menu = entry.menu.clone();
+        let (declared, refused) = declared_request_headers(&menu.request_headers);
+        for (name, reason) in refused {
+            tracing::warn!(
+                plugin = %menu.plugin,
+                path = %menu.path,
+                header = %name,
+                "refusing a request header the route declares: {reason}"
+            );
+        }
+        menu.request_headers = declared;
         let config = Arc::new(menu.clone());
         let handler = {
             let config = Arc::clone(&config);
@@ -242,12 +281,12 @@ pub fn build_plugin_api_router(menus: &[MenuDefinition]) -> Router<AppState> {
     // Axum refuses a body over its 2 MB framework default before any handler
     // runs, whatever this module checks later, so the ceiling is raised here
     // to admit both cases `serve` handles: a body up to `MAX_REQUEST_BODY`
-    // (B181), and a `multipart/form-data` upload up to `MAX_UPLOAD_BODY_SIZE`,
+    // (B181), and a `multipart/form-data` upload up to the upload body limit,
     // the number `/file/upload` is layered with. Neither is loosened: `serve`
     // still enforces `MAX_REQUEST_BODY` on a non-multipart body and
-    // `MAX_UPLOAD_BODY_SIZE` on a multipart one, after this layer admits it.
+    // the upload body limit on a multipart one, after this layer admits it.
     router.layer(DefaultBodyLimit::max(
-        MAX_REQUEST_BODY.max(MAX_UPLOAD_BODY_SIZE),
+        MAX_REQUEST_BODY.max(upload_body_limit),
     ))
 }
 
@@ -304,6 +343,45 @@ pub fn served_api_entries(
     }
 
     (served, skipped)
+}
+
+/// A route's declared request headers, lowercased, and each name refused
+/// with the reason.
+fn declared_request_headers(declared: &[String]) -> (Vec<String>, Vec<(String, &'static str)>) {
+    let mut kept: Vec<String> = Vec::new();
+    let mut refused = Vec::new();
+    for name in declared.iter().map(|name| name.to_ascii_lowercase()) {
+        let reason = if HeaderName::from_bytes(name.as_bytes()).is_err() {
+            "not a valid header name"
+        } else if NEVER_FORWARDED.contains(&name.as_str()) {
+            "never handed to a plugin"
+        } else if kept.contains(&name) {
+            continue;
+        } else if kept.len() == MAX_REQUEST_HEADERS {
+            "past the first 16"
+        } else {
+            kept.push(name);
+            continue;
+        };
+        refused.push((name, reason));
+    }
+    (kept, refused)
+}
+
+/// The `declared` headers `headers` carries, a repeated one joined with
+/// `, ` (RFC 9110 section 5.3) and a value that is not UTF-8 left out.
+fn forwarded_headers(headers: &HeaderMap, declared: &[String]) -> HashMap<String, String> {
+    declared
+        .iter()
+        .filter_map(|name| {
+            let values: Vec<&str> = headers
+                .get_all(name.as_str())
+                .iter()
+                .filter_map(|value| std::str::from_utf8(value.as_bytes()).ok())
+                .collect();
+            (!values.is_empty()).then(|| (name.clone(), values.join(", ")))
+        })
+        .collect()
 }
 
 /// Translate a menu path pattern to axum's syntax: `/x/:id` → `/x/{id}`.
@@ -379,12 +457,20 @@ async fn serve(
             Err(response) => return response,
         }
     } else {
-        let body = match Bytes::from_request(http_request, &state).await {
+        // Read at most `MAX_REQUEST_BODY` off the wire: the router's layered
+        // limit is the upload body limit, which a raised ceiling makes far
+        // larger than a non-upload request may ever use.
+        let body = match axum::body::to_bytes(http_request.into_body(), MAX_REQUEST_BODY).await {
             Ok(body) => body,
-            // `Bytes` only rejects when the body exceeds the router's layered
-            // limit or fails to read off the wire; its `IntoResponse` already
-            // answers with the right status.
-            Err(rejection) => return rejection.into_response(),
+            Err(e) => {
+                let too_large = std::error::Error::source(&e)
+                    .is_some_and(|s| s.is::<http_body_util::LengthLimitError>());
+                return if too_large {
+                    error_response(StatusCode::PAYLOAD_TOO_LARGE, "Request body too large")
+                } else {
+                    error_response(StatusCode::BAD_REQUEST, "Failed to read request body")
+                };
+            }
         };
 
         // CSRF, with the bearer exemption argued in the module docs.
@@ -439,22 +525,14 @@ async fn serve(
         (body, Vec::new(), form_post)
     };
 
-    // A token for the plugin to embed in a form it serves.
-    //
-    // Accepting `_token` is only half of a no-JS form: the plugin also has to be
-    // able to *render* a valid token, and `tap_api` is a one-shot call with no
-    // way to ask for one. So the kernel mints it here, before dispatch, and the
-    // plugin writes it into a hidden input.
-    //
-    // Minted for a POST as well as a GET. Tokens are single-use, so a submission
-    // that fails the plugin's own validation has already spent the one it
-    // arrived with, and re-rendering the form needs a fresh one.
-    //
-    // Not minted for a bearer-authenticated caller: CSRF does not apply to it
-    // (see the module docs), it is an API client rather than a browser, and
-    // minting writes the session store on every request.
+    // A stand in for the token the plugin embeds in a form it serves. `tap_api`
+    // is a one shot call with no way to ask for a token, and minting writes the
+    // session, which a page with no form must not do (it would never be cached
+    // publicly). `finish` swaps the stand in for a real token only when the
+    // plugin's body carries it. Not given to a bearer caller, which needs no
+    // token (see the module docs).
     let csrf_token = if bearer.is_none() {
-        crate::form::csrf::generate_csrf_token(&session).await
+        stand_in_token()
     } else {
         String::new()
     };
@@ -471,6 +549,7 @@ async fn serve(
     request.body = body;
     request.csrf_token = csrf_token;
     request.files = files;
+    request.headers = forwarded_headers(&headers, &menu.request_headers);
 
     // Dispatch with services attached — this is the whole point. A tap with no
     // DB handle could not write the table this exists to let it write.
@@ -507,6 +586,7 @@ async fn serve(
                     form_id: &form_state.form_id,
                     posted: &posted,
                     errors: &errors,
+                    headers: &headers,
                 };
                 return show_failed_form(
                     &state,
@@ -526,8 +606,13 @@ async fn serve(
         Ok(parsed) => parsed,
         Err(response) => return response,
     };
+    // A redirect the kernel refuses is a 500, so its submission did not happen.
     if let Some((form_state, posted)) = &submitted
         && parsed.status < 400
+        && parsed
+            .location
+            .as_deref()
+            .is_none_or(|location| redirect_target(&state, parsed.status, location).is_some())
     {
         state
             .forms()
@@ -540,6 +625,7 @@ async fn serve(
         &menu.plugin,
         &tap_state,
         &request,
+        &menu.request_headers,
         parsed,
         None,
     )
@@ -593,6 +679,56 @@ async fn dispatch_api(
     }
 }
 
+/// A random value shaped like a CSRF token (64 lowercase hex digits) and
+/// stored nowhere, so it verifies as nothing.
+fn stand_in_token() -> String {
+    let mut bytes = [0u8; 32];
+    rand::thread_rng().fill_bytes(&mut bytes);
+    hex::encode(bytes)
+}
+
+/// Replace the stand in `request` carried with one real token, minted only if
+/// the plugin's body or title holds it. A header or a redirect location is left alone,
+/// because a token never belongs in a URL or a cacheable header.
+async fn substitute_csrf_token(session: &Session, request: &ApiRequest, parsed: &mut ApiResponse) {
+    let stand_in = &request.csrf_token;
+    if stand_in.is_empty() {
+        return;
+    }
+    let in_header = parsed
+        .headers
+        .values()
+        .any(|v| v.contains(stand_in.as_str()))
+        || parsed
+            .location
+            .as_deref()
+            .is_some_and(|l| l.contains(stand_in.as_str()));
+    if in_header {
+        tracing::debug!("a plugin put its CSRF token in a header or location; left as is");
+    }
+    // A redirect's body is never served.
+    if parsed.location.is_some() {
+        return;
+    }
+    let hits = |text: &str| -> Vec<usize> {
+        text.match_indices(stand_in.as_str())
+            .map(|(at, _)| at)
+            .collect()
+    };
+    let (in_body, in_title) = (hits(&parsed.body), hits(&parsed.title));
+    if in_body.is_empty() && in_title.is_empty() {
+        return;
+    }
+    // Token and stand in are the same length, so each hit is overwritten where
+    // it lies and the body is not copied.
+    let token = crate::form::csrf::generate_csrf_token(session).await;
+    for (text, at) in [(&mut parsed.body, in_body), (&mut parsed.title, in_title)] {
+        for i in at {
+            text.replace_range(i..i + stand_in.len(), &token);
+        }
+    }
+}
+
 /// Serve a plugin's answer: its form, if it sent one, built and rendered
 /// after the body, then the body themed or as is.
 ///
@@ -604,9 +740,24 @@ async fn finish(
     plugin: &str,
     tap_state: &RequestState,
     request: &ApiRequest,
+    declared_headers: &[String],
     mut parsed: ApiResponse,
     failed: Option<FailedForm<'_>>,
 ) -> Response {
+    substitute_csrf_token(session, request, &mut parsed).await;
+    // A refused redirect is a 500 that shows none of the plugin's messages.
+    let redirect = match parsed.location.take() {
+        Some(location) => match redirect_response(state, plugin, &parsed, &location) {
+            Some(response) => Some(response),
+            None => {
+                return error_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Plugin returned an invalid redirect",
+                );
+            }
+        },
+        None => None,
+    };
     // The plugin's status messages, kept for the next page this visitor sees:
     // the themed page below takes them at once (`inject_site_context`).
     for message in parsed.messages.take().map(|m| *m).unwrap_or_default() {
@@ -620,10 +771,22 @@ async fn finish(
         let text = crate::i18n::UiMessage::new("{text}").arg("text", message.text);
         super::flash::set(session, level, text).await;
     }
+    if let Some(response) = redirect {
+        return response;
+    }
     let form_html = match parsed.form.take() {
         Some(value) => {
-            match render_plugin_form(state, session, plugin, tap_state, request, value, failed)
-                .await
+            match render_plugin_form(
+                state,
+                session,
+                plugin,
+                tap_state,
+                request,
+                declared_headers,
+                value,
+                failed,
+            )
+            .await
             {
                 Ok(html) => Some(html),
                 Err(response) => return response,
@@ -641,9 +804,9 @@ async fn finish(
         }
     }
     if parsed.theme {
-        themed_response(state, session, &request.path, parsed).await
+        themed_response(state, session, plugin, &request.path, parsed).await
     } else {
-        raw_response(parsed)
+        raw_response(plugin, parsed)
     }
 }
 
@@ -669,6 +832,8 @@ struct FailedForm<'a> {
     posted: &'a PostedForm,
     /// Why it was refused.
     errors: &'a [ValidationError],
+    /// The request headers it was posted with.
+    headers: &'a HeaderMap,
 }
 
 /// The outcome of checking a plugin form submission.
@@ -806,6 +971,11 @@ async fn show_failed_form(
     request.params = map("params");
     request.query = map("query");
     request.csrf_token = csrf_token.to_string();
+    let declared: Vec<String> = page
+        .and_then(|p| p.get("request_headers"))
+        .and_then(|v| serde_json::from_value(v.clone()).ok())
+        .unwrap_or_default();
+    request.headers = forwarded_headers(failed.headers, &declared);
 
     let mut parsed = match dispatch_api(state, plugin, &request, tap_state).await {
         Ok(parsed) => parsed,
@@ -831,6 +1001,7 @@ async fn show_failed_form(
         plugin,
         tap_state,
         &request,
+        &declared,
         parsed,
         Some(failed),
     )
@@ -846,6 +1017,7 @@ async fn render_plugin_form(
     plugin: &str,
     tap_state: &RequestState,
     request: &ApiRequest,
+    declared_headers: &[String],
     value: serde_json::Value,
     failed: Option<FailedForm<'_>>,
 ) -> Result<String, Response> {
@@ -892,6 +1064,7 @@ async fn render_plugin_form(
             "path": request.path,
             "params": request.params,
             "query": request.query,
+            "request_headers": declared_headers,
         }),
     );
 
@@ -1018,22 +1191,46 @@ struct RawMultipart {
     files: Vec<(String, String, Option<String>, Vec<u8>)>,
 }
 
+/// Whether a multipart read failed because the body crossed a size limit,
+/// whether the router's layer or the request's own bound stopped it: either
+/// can sit anywhere in the error's chain of causes.
+fn hit_body_limit(error: &axum::extract::multipart::MultipartError) -> bool {
+    if error.status() == StatusCode::PAYLOAD_TOO_LARGE {
+        return true;
+    }
+    let error: &(dyn std::error::Error + 'static) = error;
+    let mut current = Some(error);
+    while let Some(e) = current {
+        if e.is::<http_body_util::LengthLimitError>() {
+            return true;
+        }
+        current = e.source();
+    }
+    false
+}
+
 /// Read every part of a multipart body into memory, without storing any file
 /// yet.
 ///
 /// A body past the router's layered limit, or a malformed stream, fails here;
 /// either way the answer is the same shape `read_upload_part` in
 /// `routes::file` gives: 413 when the limit is what stopped it, 400 otherwise.
-async fn read_raw_multipart(multipart: &mut Multipart) -> Result<RawMultipart, Response> {
+async fn read_raw_multipart(
+    multipart: &mut Multipart,
+    ceiling: u64,
+) -> Result<RawMultipart, Response> {
     let mut raw = RawMultipart::default();
     loop {
         let field = match multipart.next_field().await {
             Ok(Some(field)) => field,
             Ok(None) => break,
-            Err(e) if e.status() == StatusCode::PAYLOAD_TOO_LARGE => {
+            Err(e) if hit_body_limit(&e) => {
                 return Err(error_response(
                     StatusCode::PAYLOAD_TOO_LARGE,
-                    &format!("Request body too large (max {MAX_UPLOAD_BODY_SIZE} bytes)"),
+                    &format!(
+                        "Request body too large (max {})",
+                        crate::file::format_size(ceiling)
+                    ),
                 ));
             }
             Err(_) => {
@@ -1048,10 +1245,13 @@ async fn read_raw_multipart(multipart: &mut Multipart) -> Result<RawMultipart, R
             let content_type = field.content_type().map(str::to_string);
             let data = match field.bytes().await {
                 Ok(bytes) => bytes.to_vec(),
-                Err(e) if e.status() == StatusCode::PAYLOAD_TOO_LARGE => {
+                Err(e) if hit_body_limit(&e) => {
                     return Err(error_response(
                         StatusCode::PAYLOAD_TOO_LARGE,
-                        &format!("Request body too large (max {MAX_UPLOAD_BODY_SIZE} bytes)"),
+                        &format!(
+                            "Request body too large (max {})",
+                            crate::file::format_size(ceiling)
+                        ),
                     ));
                 }
                 Err(_) => {
@@ -1063,11 +1263,23 @@ async fn read_raw_multipart(multipart: &mut Multipart) -> Result<RawMultipart, R
             };
             raw.files.push((name, filename, content_type, data));
         } else {
-            let Ok(value) = field.text().await else {
-                return Err(error_response(
-                    StatusCode::BAD_REQUEST,
-                    "Failed to read multipart data",
-                ));
+            let value = match field.text().await {
+                Ok(value) => value,
+                Err(e) if hit_body_limit(&e) => {
+                    return Err(error_response(
+                        StatusCode::PAYLOAD_TOO_LARGE,
+                        &format!(
+                            "Request body too large (max {})",
+                            crate::file::format_size(ceiling)
+                        ),
+                    ));
+                }
+                Err(_) => {
+                    return Err(error_response(
+                        StatusCode::BAD_REQUEST,
+                        "Failed to read multipart data",
+                    ));
+                }
             };
             if name == crate::routes::helpers::CSRF_FORM_FIELD {
                 raw.token_values.push(value.clone());
@@ -1097,11 +1309,16 @@ async fn read_multipart_fields(
     uploader: uuid::Uuid,
     http_request: Request,
 ) -> Result<(String, Vec<UploadedFile>), Response> {
+    // Bound the whole request, not each part: several valid files must not add
+    // up to more than the body limit.
+    let limit = state.files().upload_body_limit();
+    let http_request =
+        http_request.map(|body| axum::body::Body::new(http_body_util::Limited::new(body, limit)));
     let mut multipart = match Multipart::from_request(http_request, state).await {
         Ok(multipart) => multipart,
         Err(rejection) => return Err(rejection.into_response()),
     };
-    let raw = read_raw_multipart(&mut multipart).await?;
+    let raw = read_raw_multipart(&mut multipart, state.files().upload_ceiling()).await?;
 
     if needs_csrf {
         let token = match raw.token_values.as_slice() {
@@ -1184,7 +1401,7 @@ fn parse_api_response(raw: &str) -> Option<ApiResponse> {
 }
 
 /// Serve a plugin's body verbatim. The default, and unchanged behaviour.
-fn raw_response(parsed: ApiResponse) -> Response {
+fn raw_response(plugin: &str, parsed: ApiResponse) -> Response {
     // A status outside the valid range is a plugin saying something
     // meaningless; serve 500 rather than silently clamping it to a code the
     // plugin never chose.
@@ -1196,6 +1413,7 @@ fn raw_response(parsed: ApiResponse) -> Response {
     response
         .headers_mut()
         .insert(header::CONTENT_TYPE, content_type);
+    apply_plugin_headers(plugin, &parsed.headers, false, &mut response);
     // The plugin's own body, whatever its status: never rewritten into an
     // error page.
     response
@@ -1226,6 +1444,7 @@ fn raw_response(parsed: ApiResponse) -> Response {
 async fn themed_response(
     state: &AppState,
     session: &Session,
+    plugin: &str,
     path: &str,
     parsed: ApiResponse,
 ) -> Response {
@@ -1292,7 +1511,123 @@ async fn themed_response(
         header::CONTENT_TYPE,
         HeaderValue::from_static("text/html; charset=utf-8"),
     );
+    apply_plugin_headers(plugin, &parsed.headers, true, &mut response);
     response
+}
+
+/// The status and `Location` of a redirect the kernel follows, or `None`.
+fn redirect_target(
+    state: &AppState,
+    status: u16,
+    location: &str,
+) -> Option<(StatusCode, HeaderValue)> {
+    let status = StatusCode::from_u16(status)
+        .ok()
+        .filter(|status| matches!(status.as_u16(), 301 | 302 | 303 | 307 | 308))?;
+    let allow_http = state.runtime().site_url.starts_with("http://");
+    if !is_safe_location(location, allow_http) {
+        return None;
+    }
+    Some((status, HeaderValue::from_str(location).ok()?))
+}
+
+/// The redirect a plugin asked for, or `None`, logged, when its status or
+/// location is not one the kernel follows.
+fn redirect_response(
+    state: &AppState,
+    plugin: &str,
+    parsed: &ApiResponse,
+    location: &str,
+) -> Option<Response> {
+    let Some((status, value)) = redirect_target(state, parsed.status, location) else {
+        // Without the query or fragment: a provider's URL carries session
+        // tokens and signatures there.
+        let shown = location.split(['?', '#']).next().unwrap_or_default();
+        tracing::warn!(
+            plugin = %plugin,
+            status = parsed.status,
+            location = %shown.escape_debug(),
+            "refusing a plugin redirect: the status must be 301, 302, 303, 307 or 308 and \
+             the location a path on this site, an https:// URL, or an http:// URL on an \
+             http:// site"
+        );
+        return None;
+    };
+    let mut response = status.into_response();
+    response.headers_mut().insert(header::LOCATION, value);
+    response
+        .extensions_mut()
+        .insert(crate::middleware::PluginBody);
+    apply_plugin_headers(plugin, &parsed.headers, false, &mut response);
+    Some(response)
+}
+
+/// Whether a plugin may send a visitor to `location`: a path starting with
+/// one `/` (`//` and `/\` are another host to a browser), or an absolute
+/// `https://` URL with a host, `http://` too when `allow_http`.
+fn is_safe_location(location: &str, allow_http: bool) -> bool {
+    if location
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_control())
+    {
+        return false;
+    }
+    if let Some(rest) = location.strip_prefix('/') {
+        return !rest.starts_with(['/', '\\']);
+    }
+    let absolute =
+        location.starts_with("https://") || allow_http && location.starts_with("http://");
+    absolute
+        && url::Url::parse(location).is_ok_and(|url| url.host_str().is_some_and(|h| !h.is_empty()))
+}
+
+/// Set the headers a plugin asked for that are on [`PLUGIN_RESPONSE_HEADERS`]
+/// and hold no control character. A themed page is not a download, so it
+/// takes no `content-disposition`.
+fn apply_plugin_headers(
+    plugin: &str,
+    headers: &HashMap<String, String>,
+    themed: bool,
+    response: &mut Response,
+) {
+    /// The (plugin, header) pairs already warned about, so a plugin setting a
+    /// refused header on every response logs it once per process. Bounded in
+    /// entries and name length, because a plugin may make up names from
+    /// request data.
+    const MAX_WARNED: usize = 1024;
+    const MAX_NAME: usize = 64;
+    static WARNED: std::sync::Mutex<std::collections::BTreeSet<(String, String)>> =
+        std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+    for (name, value) in headers {
+        let name = name.to_ascii_lowercase();
+        let Some(&allowed) = PLUGIN_RESPONSE_HEADERS.iter().find(|h| **h == name) else {
+            let name: String = name.chars().take(MAX_NAME).collect();
+            let first = {
+                let mut warned = WARNED.lock().unwrap_or_else(|e| e.into_inner());
+                warned.len() < MAX_WARNED && warned.insert((plugin.to_string(), name.clone()))
+            };
+            if first {
+                tracing::warn!(plugin = %plugin, header = %name, "ignoring a response header plugins may not set");
+            }
+            continue;
+        };
+        if themed && allowed == "content-disposition" {
+            continue;
+        }
+        match HeaderValue::from_str(value) {
+            Ok(header_value) if !value.chars().any(char::is_control) => {
+                response
+                    .headers_mut()
+                    .insert(HeaderName::from_static(allowed), header_value);
+            }
+            _ => tracing::warn!(
+                plugin = %plugin,
+                header = %name,
+                "dropping a response header whose value holds a control character"
+            ),
+        }
+    }
 }
 
 /// A plugin's status code, or 500 when it named something that is not one.
@@ -1484,6 +1819,7 @@ mod tests {
             method: method.to_string(),
             handler_type: handler_type.to_string(),
             local_task: false,
+            request_headers: Vec::new(),
         }
     }
 
@@ -1521,7 +1857,7 @@ mod tests {
             menu("/patch", "PATCH", "handler", "api"), // unsupported method
             menu("/ok", "GET", "handler", "api"),      // same path, other method
         ];
-        let _router = build_plugin_api_router(&menus);
+        let _router = build_plugin_api_router(&menus, 1024);
     }
 
     /// The defect two shipped plugins had: a callback on a page-style entry. The
@@ -1541,6 +1877,7 @@ mod tests {
                 method: "GET".to_string(),
                 handler_type: "page".to_string(),
                 local_task: false,
+                request_headers: Vec::new(),
             },
             MenuDefinition {
                 path: "/tpa/notes".to_string(),
@@ -1554,6 +1891,7 @@ mod tests {
                 method: "GET".to_string(),
                 handler_type: "api".to_string(),
                 local_task: false,
+                request_headers: Vec::new(),
             },
             MenuDefinition {
                 path: "/admin/config/seo".to_string(),
@@ -1567,6 +1905,7 @@ mod tests {
                 method: "GET".to_string(),
                 handler_type: "page".to_string(),
                 local_task: false,
+                request_headers: Vec::new(),
             },
         ];
 
@@ -1595,20 +1934,82 @@ mod tests {
             method: "GET".to_string(),
             handler_type: "page".to_string(),
             local_task: false,
+            request_headers: Vec::new(),
         }];
 
         assert!(unreachable_callbacks(&menus).is_empty());
     }
 
     #[test]
+    fn only_a_site_path_or_an_https_url_is_a_safe_location() {
+        for (location, allow_http, safe) in [
+            ("/thanks", false, true),
+            ("/", false, true),
+            ("https://pay.example.com/c/1", false, true),
+            ("http://pay.example.com/c/1", true, true),
+            ("http://pay.example.com/c/1", false, false),
+            ("//evil.example", false, false),
+            ("/\\evil.example", false, false),
+            ("javascript:alert(1)", false, false),
+            ("ftp://x", false, false),
+            ("https://", false, false),
+            ("thanks", false, false),
+            ("/a b", false, false),
+            ("/a\r\nSet-Cookie: x=1", false, false),
+            ("https://pay.example.com/\u{2028}", false, false),
+        ] {
+            assert_eq!(is_safe_location(location, allow_http), safe, "{location:?}");
+        }
+    }
+
+    #[test]
+    fn only_allowed_headers_without_control_characters_are_served() {
+        let headers: HashMap<String, String> = [
+            ("cache-control", "no-cache"),
+            ("etag", "\"a\u{85}b\""),
+            ("link", "</a>\r\nSet-Cookie: x=1"),
+            ("set-cookie", "x=1"),
+            ("content-disposition", "attachment"),
+        ]
+        .into_iter()
+        .map(|(name, value)| (name.to_string(), value.to_string()))
+        .collect();
+        let mut response = ().into_response();
+        apply_plugin_headers("p", &headers, true, &mut response);
+        let served: Vec<&str> = response.headers().keys().map(|n| n.as_str()).collect();
+        assert_eq!(served, ["cache-control"]);
+    }
+
+    #[test]
+    fn declared_request_headers_are_lowercased_and_credentials_refused() {
+        let mut declared: Vec<String> =
+            ["Accept-Language", "accept-language", "Cookie", "bad name"]
+                .map(String::from)
+                .to_vec();
+        declared.extend((0..20).map(|i| format!("x-h{i}")));
+        let (kept, refused) = declared_request_headers(&declared);
+        assert_eq!(kept.len(), MAX_REQUEST_HEADERS);
+        assert_eq!(kept[0], "accept-language");
+        assert_eq!(
+            refused
+                .iter()
+                .map(|(name, _)| name.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "cookie", "bad name", "x-h15", "x-h16", "x-h17", "x-h18", "x-h19"
+            ]
+        );
+    }
+
+    #[test]
     fn a_plugin_response_is_parsed_from_either_envelope() {
         let object = r#"{"status":201,"body":"{\"ok\":true}","content_type":"application/json"}"#;
-        let response = raw_response(parse_api_response(object).expect("object envelope"));
+        let response = raw_response("p", parse_api_response(object).expect("object envelope"));
         assert_eq!(response.status(), StatusCode::CREATED);
 
         // What a `String`-returning tap would produce.
         let wrapped = serde_json::to_string(object).unwrap();
-        let response = raw_response(parse_api_response(&wrapped).expect("string envelope"));
+        let response = raw_response("p", parse_api_response(&wrapped).expect("string envelope"));
         assert_eq!(response.status(), StatusCode::CREATED);
 
         assert!(parse_api_response("not json").is_none());
@@ -1649,14 +2050,14 @@ mod tests {
     #[test]
     fn an_out_of_range_status_does_not_panic() {
         let raw = r#"{"status":9999,"body":"","content_type":"application/json"}"#;
-        let response = raw_response(parse_api_response(raw).expect("parses"));
+        let response = raw_response("p", parse_api_response(raw).expect("parses"));
         assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
     }
 
     #[test]
     fn a_missing_content_type_defaults_to_json() {
         let raw = r#"{"status":200,"body":"{}"}"#;
-        let response = raw_response(parse_api_response(raw).expect("parses"));
+        let response = raw_response("p", parse_api_response(raw).expect("parses"));
         assert_eq!(
             response.headers().get(header::CONTENT_TYPE).unwrap(),
             "application/json"

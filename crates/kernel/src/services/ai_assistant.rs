@@ -12,7 +12,8 @@
 //! has to act on a tool call before the next call can be made:
 //!
 //! 1. Build the message list: a system message (core prompt, scope prompt, the
-//!    context block), then the transcript, bounded to the last few exchanges.
+//!    site's guidance from its AI profile, the context block), then the
+//!    transcript, bounded to the last few exchanges.
 //! 2. Ask the model, offering the scope's tools.
 //! 3. Run what it asked for. A **read** tool is dispatched immediately. A
 //!    **write** tool is not run at all: it is dispatched in `Describe` mode,
@@ -71,7 +72,9 @@ pub const CONFIG_KEY: &str = "ai_assistant_config";
 
 /// The plugin name usage is logged under, so assistant spend is separable from
 /// the visitor chatbot's (`kernel_chat`) and from any plugin's.
-pub const USAGE_PLUGIN: &str = "kernel_assistant";
+pub const USAGE_PLUGIN: &str = crate::services::ai_provider::KernelAiSource::Assistant
+    .entry()
+    .0;
 
 /// The stock core prompt.
 ///
@@ -445,17 +448,31 @@ pub const HISTORY_DROPPED_NOTE: &str = "[Trovato] Earlier parts of this conversa
 to save space. The context block above is current.";
 
 /// Build the system message for a conversation.
+///
+/// Order: core prompt, scope prompt, the site's guidance when its AI profile
+/// has any ([`crate::services::ai_profile`]), then the context block. Static
+/// text comes first and the per conversation snapshot last, and the guidance
+/// sits below the rules it may not override.
 pub fn system_message(
     config: &AssistantConfig,
     scope_prompt: &str,
+    guidance: Option<&str>,
     conversation: &Conversation,
 ) -> String {
     let mut message = String::with_capacity(
-        config.core_prompt.len() + scope_prompt.len() + conversation.snapshot.len() + 128,
+        config.core_prompt.len()
+            + scope_prompt.len()
+            + guidance.map_or(0, str::len)
+            + conversation.snapshot.len()
+            + 128,
     );
     message.push_str(config.core_prompt.trim_end());
     message.push_str("\n\n");
     message.push_str(scope_prompt.trim());
+    if let Some(guidance) = guidance {
+        message.push_str("\n\n");
+        message.push_str(guidance);
+    }
     message.push_str("\n\n=== CONTEXT ===\n");
     message.push_str(conversation.snapshot.trim_end());
     message.push_str("\n=== END CONTEXT ===\n");
@@ -601,12 +618,14 @@ pub fn transcript_to_messages(entries: &[TranscriptEntry]) -> Vec<ChatMessage> {
 pub fn build_messages(
     config: &AssistantConfig,
     scope_prompt: &str,
+    guidance: Option<&str>,
     conversation: &Conversation,
     entries: &[TranscriptEntry],
 ) -> Vec<ChatMessage> {
     let mut messages = vec![ChatMessage::System(system_message(
         config,
         scope_prompt,
+        guidance,
         conversation,
     ))];
     let (bounded, dropped) = bound_history(entries, config.max_history_exchanges);
@@ -735,6 +754,9 @@ pub struct TurnRequest {
     pub resolved: ResolvedProvider,
     /// The caller, with real permissions, for tap dispatch.
     pub user: UserContext,
+    /// The site's guidance for this scope, rendered from its AI profile
+    /// ([`crate::services::ai_profile`]), or `None` when it has none.
+    pub guidance: Option<String>,
 }
 
 /// One SSE event, as the client sees it.
@@ -754,7 +776,7 @@ pub fn run_turn(
     request: TurnRequest,
 ) -> impl futures_core::Stream<Item = Value> + Send {
     async_stream::stream! {
-        let TurnRequest { conversation, scope, config, resolved, user } = request;
+        let TurnRequest { conversation, scope, config, resolved, user, guidance } = request;
         let db = state.db().clone();
         let plugin = scope.plugin.clone();
         let conversation_id = conversation.id;
@@ -789,6 +811,7 @@ pub fn run_turn(
             let messages = build_messages(
                 &config,
                 config.scope_prompt(&scope),
+                guidance.as_deref(),
                 &conversation,
                 &entries,
             );
@@ -810,6 +833,10 @@ pub fn run_turn(
                 .await
             {
                 Ok(completion) => completion,
+                Err(crate::services::ai_provider::AiCallError::Disabled(disabled)) => {
+                    yield event("error",json!({"message":disabled.to_string()}));
+                    break 'turn;
+                }
                 Err(e) => {
                     // The detail is for the log; the person gets a sentence.
                     warn!(
@@ -1373,6 +1400,7 @@ mod tests {
         let message = system_message(
             &config,
             config.scope_prompt(&scope),
+            None,
             &conversation("Widget 7 has color teal.", Some("7")),
         );
         assert!(message.starts_with("You are Trovato's configuration assistant."));
@@ -1380,8 +1408,88 @@ mod tests {
         assert!(message.contains("=== CONTEXT ===\nWidget 7 has color teal.\n=== END CONTEXT ==="));
         assert!(message.ends_with("Scope: test_widget (id 7)"));
 
-        let no_id = system_message(&config, "p", &conversation("s", None));
+        let no_id = system_message(&config, "p", None, &conversation("s", None));
         assert!(no_id.ends_with("Scope: test_widget"));
+    }
+
+    /// B407a: a site that never set a profile gets the system message it got
+    /// before profiles existed, byte for byte.
+    #[test]
+    fn an_empty_profile_leaves_the_system_message_as_it_was() {
+        use crate::services::ai_profile::{AiProfile, ReplyLanguage, Surface};
+        let config = AssistantConfig::default();
+        let scope = registered();
+        let language = ReplyLanguage {
+            request: "it",
+            site_default: "en",
+        };
+        let guidance =
+            AiProfile::default().render(Surface::Assistant, Some("test_widget"), &language);
+        assert_eq!(guidance, None);
+        let message = system_message(
+            &config,
+            config.scope_prompt(&scope),
+            guidance.as_deref(),
+            &conversation("Widget 7 has color teal.", Some("7")),
+        );
+        let before = format!(
+            "{DEFAULT_CORE_PROMPT}\n\nYou configure a test widget.\n\n=== CONTEXT ===\n\
+             Widget 7 has color teal.\n=== END CONTEXT ===\nScope: test_widget (id 7)"
+        );
+        assert_eq!(message, before);
+    }
+
+    #[test]
+    fn site_guidance_sits_after_the_scope_prompt_and_before_the_context() {
+        use crate::services::ai_profile::{ReplyLanguage, Surface, fixtures::full_profile};
+        let config = AssistantConfig::default();
+        let scope = registered();
+        let language = ReplyLanguage {
+            request: "it",
+            site_default: "en",
+        };
+        let guidance = full_profile()
+            .render(Surface::Assistant, Some("test_widget"), &language)
+            .unwrap();
+        let message = system_message(
+            &config,
+            config.scope_prompt(&scope),
+            Some(&guidance),
+            &conversation("Widget 7 has color teal.", Some("7")),
+        );
+        let core = message
+            .find("You are Trovato's configuration assistant.")
+            .unwrap();
+        let scope_prompt = message.find("You configure a test widget.").unwrap();
+        let open = message.find("=== SITE GUIDANCE ===").unwrap();
+        let close = message.find("=== END SITE GUIDANCE ===").unwrap();
+        let context = message.find("=== CONTEXT ===").unwrap();
+        assert!(core == 0 && core < scope_prompt, "{message}");
+        assert!(
+            scope_prompt < open && open < close && close < context,
+            "{message}"
+        );
+        assert!(message.contains("You configure a test widget.\n\n=== SITE GUIDANCE ===\n"));
+        assert!(message.contains("=== END SITE GUIDANCE ===\n\n=== CONTEXT ===\n"));
+        assert!(message.contains("\nReply in Italian.\n"));
+        assert!(message.contains("\nYour name is Max.\n"));
+        assert!(
+            !message.contains("Ada"),
+            "the chatbot persona stays out: {message}"
+        );
+        assert!(message.ends_with("Scope: test_widget (id 7)"));
+
+        let messages = build_messages(
+            &config,
+            config.scope_prompt(&scope),
+            Some(&guidance),
+            &conversation("s", None),
+            &[user("hello")],
+        );
+        match &messages[0] {
+            ChatMessage::System(text) => assert!(text.contains("=== SITE GUIDANCE ===")),
+            other => panic!("expected the system message first, got {other:?}"),
+        }
     }
 
     #[test]
@@ -1433,7 +1541,7 @@ mod tests {
             ..AssistantConfig::default()
         };
         let entries = vec![user("one"), user("two")];
-        let messages = build_messages(&config, "p", &conversation("s", None), &entries);
+        let messages = build_messages(&config, "p", None, &conversation("s", None), &entries);
 
         assert!(matches!(messages[0], ChatMessage::System(_)));
         match &messages[1] {

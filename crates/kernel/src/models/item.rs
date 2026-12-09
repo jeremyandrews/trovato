@@ -217,10 +217,12 @@ fn filter_conditions(
         conditions.push_str(&format!(" AND stage_id = ANY(${param_idx})"));
         param_idx += 1;
     }
+    // The blog first: group rules only narrow what it admits (hosted
+    // tenancy part 7).
+    conditions.push_str(&crate::tenant_scope::sql_filter("tenant_id"));
     if let Some(g) = group {
         conditions.push_str(&format!(" AND {g}"));
     }
-    conditions.push_str(&crate::tenant_scope::sql_filter("tenant_id"));
     (conditions, param_idx)
 }
 
@@ -393,7 +395,7 @@ impl Item {
             "SELECT id, current_revision_id, type, title, author_id, status, created, changed, \
                     promote, sticky, fields, stage_id, language, item_group_id, retention_days, \
                     comment_mode \
-             FROM item WHERE status = 1 AND stage_id = $1{group}{tenant} \
+             FROM item WHERE status = 1 AND stage_id = $1{tenant}{group} \
              ORDER BY sticky DESC, created DESC LIMIT $2 OFFSET $3",
             tenant = crate::tenant_scope::sql_filter("tenant_id")
         )))
@@ -1283,8 +1285,9 @@ impl Item {
 
     /// The statement [`Self::list_of_type`] runs.
     fn list_of_type_sql(group: Option<&str>) -> String {
-        let group = group.map(|g| format!(" AND {g}")).unwrap_or_default()
-            + &crate::tenant_scope::sql_filter("tenant_id");
+        // The blog first, then the group predicate.
+        let group = crate::tenant_scope::sql_filter("tenant_id")
+            + &group.map(|g| format!(" AND {g}")).unwrap_or_default();
         format!(
             "SELECT id, current_revision_id, type, title, author_id, status, created, changed, promote, sticky, fields, stage_id, language, item_group_id, retention_days, comment_mode FROM item WHERE type = $1{group} ORDER BY created DESC"
         )

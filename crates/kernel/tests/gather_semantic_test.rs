@@ -42,6 +42,7 @@ fn test_display() -> QueryDisplay {
         canonical_url: None,
         routes: Vec::new(),
         feed: None,
+        layout: Default::default(),
     }
 }
 

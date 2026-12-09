@@ -214,14 +214,32 @@
   // --- DOM references (set during init) ---
   let els = {};
 
-  // Initialize Pagefind and preload the WASM index.
-  async function initPagefind() {
+  // How long Pagefind may take to start before the page gives up on it, in
+  // milliseconds. This catches a hung init (pagefind.js loaded but its entry
+  // file or WASM failed, and the runtime waits forever). A load slower than that also ends in the server results.
+  const PAGEFIND_INIT_TIMEOUT_MS = 8000;
+
+  async function loadPagefind() {
     const pagefindPath = (global.scolta && global.scolta.pagefindPath) || '/pagefind/pagefind.js';
     pagefind = await import(pagefindPath);
     await pagefind.init();
     // Warm the index: triggers WASM compilation + fragment download.
     await pagefind.search("");
     console.log("[scolta] Pagefind index preloaded");
+  }
+
+  // Initialize Pagefind and preload the WASM index; rejects after
+  // PAGEFIND_INIT_TIMEOUT_MS so a hung init cannot leave the page waiting.
+  function initPagefind() {
+    let timer;
+    const timeout = new Promise(function (_, reject) {
+      timer = setTimeout(function () {
+        reject(new Error('Pagefind did not start within ' + PAGEFIND_INIT_TIMEOUT_MS + ' ms'));
+      }, PAGEFIND_INIT_TIMEOUT_MS);
+    });
+    return Promise.race([loadPagefind(), timeout]).finally(function () {
+      clearTimeout(timer);
+    });
   }
 
   // --- Scoring functions (preserved exactly from original) ---
@@ -1363,9 +1381,22 @@
 
       const displayTitle = title.length > 90 ? title.substring(0, 87) + "\u2026" : title;
 
-      // Build metadata chips (type badge, location, dates)
+      // Build metadata chips. An index written by Trovato's
+      // `search_result` lens names its own metadata, in its order, under
+      // `lens` (keys) and `lens_<key>` (each one's text): those chips
+      // replace the type badge and the date. Otherwise the type badge and
+      // the date, as before.
       let metaHtml = "";
-      if (itemType) {
+      const lensKeys = meta("lens").split(",").map(function (k) { return k.trim(); })
+        .filter(function (k) { return /^[a-z][a-z0-9_]*$/.test(k); });
+      if (lensKeys.length > 0) {
+        for (const key of lensKeys) {
+          const text = meta("lens_" + key);
+          if (text) {
+            metaHtml += `<span class="scolta-result-lens scolta-result-lens--${key}">${escapeHtml(text)}</span>`;
+          }
+        }
+      } else if (itemType) {
         metaHtml += `<span class="scolta-type-badge">${escapeHtml(formatTypeName(itemType))}</span>`;
       } else if (site) {
         metaHtml += `<span class="scolta-site-badge">${escapeHtml(site)}</span>`;
@@ -1375,7 +1406,7 @@
       }
       if (eventDates) {
         metaHtml += `<span class="scolta-result-event-dates">${escapeHtml(eventDates)}</span>`;
-      } else if (date) {
+      } else if (date && lensKeys.length === 0) {
         metaHtml += `<span class="scolta-result-date">${escapeHtml(date)}</span>`;
       }
 
@@ -1515,16 +1546,14 @@
       }
     });
 
-    // Init Pagefind. The interface stays hidden, and the server results stay
-    // the page, until the index has loaded: with no index built
-    // (/pagefind/pagefind.js answering 404) a visitor keeps the results the
-    // server rendered instead of an empty box (B160). The promise is init's
-    // answer, so search-init.js hides the server results only when it resolves.
+    // Init Pagefind. The interface stays hidden until the index has loaded.
+    // The promise is init's answer: it rejects when Pagefind is unavailable or
+    // hung, and search-init.js then sends the visitor to the server's results.
     root.hidden = true;
     const ready = initPagefind().then(function () {
       root.hidden = false;
     }, function (err) {
-      console.warn("[scolta] Pagefind unavailable; keeping the server results", err);
+      console.warn("[scolta] Pagefind unavailable; falling back to the server results", err);
       pagefind = null;
       root.innerHTML = "";
       throw err;

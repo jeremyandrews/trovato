@@ -126,8 +126,10 @@ administrator holds both implicitly, as every permission here.
 An item in a group is decided by group permissions, not by the site
 permissions above, for every operation its group type governs: a role holding
 `edit any content` cannot edit a private group's content it is not a member
-of. `bypass group access` skips group rules; a migration grants it to every
-role holding `administer site`, and an administrator holds it implicitly. See
+of. `bypass group access` exempts its holder from a group's Deny, leaving the
+site rules to decide, while what a group role grants them still counts; a
+migration grants it to every role holding `administer site`, and an
+administrator holds it implicitly. See
 [Groups](groups.md).
 
 ## Comments, files and media
@@ -321,7 +323,7 @@ cannot be changed.
 
 | Route | Method | Permission |
 |---|---|---|
-| The AI provider, budget, chat and assistant screens | GET, POST | `configure ai`, and `view ai usage` for usage reporting |
+| The AI provider, budget, chat and assistant screens, and AI on and off (`/admin/system/ai`) | GET, POST | `configure ai`, and `view ai usage` for usage reporting |
 
 ## Translation
 
@@ -347,8 +349,9 @@ new stage. On the stages it covers, a visitor finds:
 If a plugin denies an author their own unpublished item, the page hides it but
 the total counts it.
 
-A superuser finds every item, published or not, on Live and on the stage they
-switched to, even an Internal one.
+An administrator holds both search permissions implicitly and skips every
+visibility rule: they find every item, published or not, on Live and on the stage
+they switched to, even an Internal one.
 
 No one else finds or counts another author's unpublished item, even with
 `view any content`, nor an unpublished item, their own included, that only a

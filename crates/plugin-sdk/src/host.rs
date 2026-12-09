@@ -92,6 +92,16 @@ unsafe extern "C" {
         payload_len: i32,
     ) -> i32;
 
+    #[link_name = "push-to"]
+    fn __queue_push_to(
+        owner_ptr: i32,
+        owner_len: i32,
+        queue_name_ptr: i32,
+        queue_name_len: i32,
+        payload_ptr: i32,
+        payload_len: i32,
+    ) -> i32;
+
     #[link_name = "enqueue"]
     fn __queue_enqueue(
         queue_name_ptr: i32,
@@ -111,6 +121,9 @@ unsafe extern "C" {
 
     #[link_name = "send-to-user"]
     fn __mail_send_to_user(req_ptr: i32, req_len: i32) -> i32;
+
+    #[link_name = "send-to-address"]
+    fn __mail_send_to_address(req_ptr: i32, req_len: i32) -> i32;
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -165,6 +178,9 @@ unsafe extern "C" {
 
     #[link_name = "plugin-exists"]
     fn __plugin_exists(name_ptr: i32, name_len: i32) -> i32;
+
+    #[link_name = "caller"]
+    fn __plugin_caller(out_ptr: i32, out_max_len: i32) -> i32;
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -200,6 +216,20 @@ unsafe extern "C" {
         text_len: i32,
         format_ptr: i32,
         format_len: i32,
+        out_ptr: i32,
+        out_max_len: i32,
+    ) -> i32;
+}
+
+#[cfg(target_arch = "wasm32")]
+#[link(wasm_import_module = "trovato:kernel/doc-convert")]
+unsafe extern "C" {
+    #[link_name = "convert-file"]
+    fn __doc_convert_file(
+        id_ptr: i32,
+        id_len: i32,
+        opt_ptr: i32,
+        opt_len: i32,
         out_ptr: i32,
         out_max_len: i32,
     ) -> i32;
@@ -264,6 +294,13 @@ unsafe extern "C" {
     fn __timer_cancel(name_ptr: i32, name_len: i32) -> i32;
     #[link_name = "get"]
     fn __timer_get(name_ptr: i32, name_len: i32, out_ptr: i32, out_max_len: i32) -> i32;
+}
+
+#[cfg(target_arch = "wasm32")]
+#[link(wasm_import_module = "trovato:kernel/geo")]
+unsafe extern "C" {
+    #[link_name = "geocode"]
+    fn __geo_geocode(req_ptr: i32, req_len: i32, out_ptr: i32, out_max_len: i32) -> i32;
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -747,6 +784,50 @@ pub fn queue_push(_queue_name: &str, _payload: &serde_json::Value) -> Result<(),
     Ok(())
 }
 
+/// Push a job into a queue another plugin has shared with the caller (B81a).
+///
+/// The owner lists the caller in the `shared_with` of its `tap_queue_info`
+/// entry. The job drains under the owner's claim and width and reaches its
+/// `tap_queue_worker` as `{ "sender": <caller>, "queue": <queue_name>,
+/// "payload": <payload> }`; the sender is set by the kernel.
+///
+/// # Errors
+///
+/// Returns [`crate::host_errors::ERR_QUEUE_PUSH_REFUSED`] when the owner is not
+/// loaded, does not declare the queue, or does not list the caller, and
+/// another negative host error code if serialization fails or the insert does.
+#[cfg(target_arch = "wasm32")]
+pub fn queue_push_to(
+    owner: &str,
+    queue_name: &str,
+    payload: &serde_json::Value,
+) -> Result<(), i32> {
+    let payload_json =
+        serde_json::to_string(payload).map_err(|_| crate::host_errors::ERR_SDK_SERIALIZE)?;
+    let result = unsafe {
+        __queue_push_to(
+            owner.as_ptr() as i32,
+            owner.len() as i32,
+            queue_name.as_ptr() as i32,
+            queue_name.len() as i32,
+            payload_json.as_ptr() as i32,
+            payload_json.len() as i32,
+        )
+    };
+    if result < 0 { Err(result) } else { Ok(()) }
+}
+
+/// Push into another plugin's shared queue (stub for native testing, always
+/// succeeds).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn queue_push_to(
+    _owner: &str,
+    _queue_name: &str,
+    _payload: &serde_json::Value,
+) -> Result<(), i32> {
+    Ok(())
+}
+
 /// Push a job onto a named plugin queue with options (P11d / D-48).
 ///
 /// Additive companion to [`queue_push`]: carries an optional priority (higher
@@ -925,6 +1006,57 @@ pub fn mail_send_to_user(user_id: &str, subject: &str, body: &str) -> Result<(),
 pub fn mail_send_to_user(user_id: &str, subject: &str, body: &str) -> Result<(), i32> {
     serde_json::to_string(&UserMailRequestWire {
         user_id,
+        subject,
+        body,
+    })
+    .map(|_| ())
+    .map_err(|_| crate::host_errors::ERR_SDK_SERIALIZE)
+}
+
+/// The address mail request as it crosses the boundary.
+#[derive(serde::Serialize)]
+struct AddressMailRequestWire<'a> {
+    address: &'a str,
+    subject: &'a str,
+    body: &'a str,
+}
+
+/// Send a plain text message to one email address the plugin supplies.
+///
+/// Needs `mail` in `host_interfaces`, `mail_addresses = true` under
+/// `[capabilities]` **and** the operator naming the plugin in
+/// `PLUGIN_MAIL_ADDRESS_ALLOW`. The kernel adds a footer saying why the reader
+/// got the message. No attachments. Bounded per plugin and per recipient.
+///
+/// # Errors
+///
+/// [`ERR_MAIL_ADDRESS_DENIED`](crate::host_errors::ERR_MAIL_ADDRESS_DENIED)
+/// without both grants,
+/// [`ERR_MAIL_ADDRESS_INVALID`](crate::host_errors::ERR_MAIL_ADDRESS_INVALID)
+/// when the address is not exactly one plain mailbox,
+/// [`ERR_MAIL_RATE_LIMITED`](crate::host_errors::ERR_MAIL_RATE_LIMITED) past
+/// either bucket, and the codes `mail_send_to_site_contacts` returns for a
+/// malformed message, no SMTP host, or a failed delivery.
+#[cfg(target_arch = "wasm32")]
+pub fn mail_send_to_address(address: &str, subject: &str, body: &str) -> Result<(), i32> {
+    let request_json = serde_json::to_string(&AddressMailRequestWire {
+        address,
+        subject,
+        body,
+    })
+    .map_err(|_| crate::host_errors::ERR_SDK_SERIALIZE)?;
+    let result =
+        unsafe { __mail_send_to_address(request_json.as_ptr() as i32, request_json.len() as i32) };
+    if result < 0 { Err(result) } else { Ok(()) }
+}
+
+/// Send to an address (stub for native testing, always succeeds).
+///
+/// Still builds the request, so a plugin's own tests exercise the encoding.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn mail_send_to_address(address: &str, subject: &str, body: &str) -> Result<(), i32> {
+    serde_json::to_string(&AddressMailRequestWire {
+        address,
         subject,
         body,
     })
@@ -1323,6 +1455,118 @@ pub fn filter_text(text: &str, format: &str) -> Result<String, i32> {
     }
     buf.truncate(result as usize);
     String::from_utf8(buf).map_err(|_| crate::host_errors::ERR_SDK_UTF8)
+}
+
+/// Convert a stored file to Markdown.
+///
+/// `file_id` is a `file_managed` id, `options_json` is `{max_pages?,
+/// max_input_bytes?, save_images?}` or an empty string. Returns the JSON
+/// `{markdown, images, report}`: the images are file ids, saved as permanent
+/// files of the source file's owner, and the Markdown points at them. Declare
+/// `doc-convert` in `host_interfaces`; from cron or the queue worker also
+/// declare `item_background`.
+///
+/// # Errors
+///
+/// [`ERR_DOC_NOT_FOUND`](crate::host_errors::ERR_DOC_NOT_FOUND),
+/// [`ERR_DOC_TOO_LARGE`](crate::host_errors::ERR_DOC_TOO_LARGE),
+/// [`ERR_DOC_NEEDS_OCR`](crate::host_errors::ERR_DOC_NEEDS_OCR),
+/// [`ERR_DOC_MALFORMED`](crate::host_errors::ERR_DOC_MALFORMED),
+/// [`ERR_DOC_UNSUPPORTED`](crate::host_errors::ERR_DOC_UNSUPPORTED),
+/// [`ERR_DOC_TIMED_OUT`](crate::host_errors::ERR_DOC_TIMED_OUT) and
+/// [`ERR_DOC_DENIED`](crate::host_errors::ERR_DOC_DENIED), named by
+/// [`doc_convert_error_name`] as the contract's short codes.
+#[cfg(target_arch = "wasm32")]
+pub fn convert_file(file_id: &str, options_json: &str) -> Result<String, i32> {
+    let mut buf = vec![0u8; 16 * 1024 * 1024];
+    let result = unsafe {
+        __doc_convert_file(
+            file_id.as_ptr() as i32,
+            file_id.len() as i32,
+            options_json.as_ptr() as i32,
+            options_json.len() as i32,
+            buf.as_mut_ptr() as i32,
+            buf.len() as i32,
+        )
+    };
+    if result < 0 {
+        return Err(result);
+    }
+    buf.truncate(result as usize);
+    String::from_utf8(buf).map_err(|_| crate::host_errors::ERR_SDK_UTF8)
+}
+
+/// Convert a stored file to Markdown (stub for native testing: there is no
+/// kernel to ask, so every file is `ERR_DOC_NOT_FOUND`).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn convert_file(_file_id: &str, _options_json: &str) -> Result<String, i32> {
+    Err(crate::host_errors::ERR_DOC_NOT_FOUND)
+}
+
+/// The contract's short name for a [`convert_file`] error code (`not-found`,
+/// `too-large`, `needs-ocr`, `malformed`, `unsupported`, `timed-out`,
+/// `denied`), `None` for any other code.
+pub fn doc_convert_error_name(code: i32) -> Option<&'static str> {
+    use crate::host_errors::*;
+    match code {
+        ERR_DOC_NOT_FOUND => Some("not-found"),
+        ERR_DOC_TOO_LARGE => Some("too-large"),
+        ERR_DOC_NEEDS_OCR => Some("needs-ocr"),
+        ERR_DOC_MALFORMED => Some("malformed"),
+        ERR_DOC_UNSUPPORTED => Some("unsupported"),
+        ERR_DOC_TIMED_OUT => Some("timed-out"),
+        ERR_DOC_DENIED => Some("denied"),
+        _ => None,
+    }
+}
+
+/// Turn an address into coordinates through the site's `geo.geocode` slot.
+///
+/// The kernel validates the request, answers from its cache when it can, and
+/// otherwise asks the providers the operator chose, one at a time and never
+/// faster than each one's declared interval. **A failure to geocode is an
+/// answer, not an error**: a provider that is down, an address nobody knows and
+/// a site with only the built in provider all come back as `Ok` with
+/// [`GeocodeResponse::NotFound`], `Temporary`, `Permanent` or `Unavailable`, so a
+/// save can carry on without a point. Declare `geo` in `host_interfaces`.
+///
+/// The address leaves the site for the vendor the operator chose; see
+/// `docs/design/slots.md`.
+///
+/// # Errors
+///
+/// A host error code, for a failure of the call itself:
+/// [`ERR_NO_SERVICES`](crate::host_errors::ERR_NO_SERVICES) when the kernel has
+/// no geocoding service, [`ERR_SDK_SERIALIZE`](crate::host_errors::ERR_SDK_SERIALIZE)
+/// and [`ERR_SDK_DESERIALIZE`](crate::host_errors::ERR_SDK_DESERIALIZE) for the
+/// wire.
+#[cfg(target_arch = "wasm32")]
+pub fn geocode(
+    request: &crate::types::GeocodeRequest,
+) -> Result<crate::types::GeocodeResponse, i32> {
+    let json = serde_json::to_string(request).map_err(|_| crate::host_errors::ERR_SDK_SERIALIZE)?;
+    let mut buf = vec![0u8; 16 * 1024];
+    let result = unsafe {
+        __geo_geocode(
+            json.as_ptr() as i32,
+            json.len() as i32,
+            buf.as_mut_ptr() as i32,
+            buf.len() as i32,
+        )
+    };
+    if result < 0 {
+        return Err(result);
+    }
+    buf.truncate(result as usize);
+    serde_json::from_slice(&buf).map_err(|_| crate::host_errors::ERR_SDK_DESERIALIZE)
+}
+
+/// Geocode an address (stub for native testing): always `Unavailable`.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn geocode(
+    _request: &crate::types::GeocodeRequest,
+) -> Result<crate::types::GeocodeResponse, i32> {
+    Ok(crate::types::GeocodeResponse::Unavailable)
 }
 
 /// Whether the acting user is an active member of the group (B298c). Needs
@@ -1811,6 +2055,22 @@ pub fn plugin_exists(plugin: &str) -> bool {
     r == 1
 }
 
+/// The plugin whose [`invoke`] started the function now running: the direct
+/// caller, not the first plugin of a chain. `None` in a tap the kernel
+/// dispatched. The kernel sets it, so a plugin can rely on it, for example to
+/// refuse a function to every caller but the one it trusts. Needs
+/// `host_interfaces = ["plugin-api"]`.
+#[cfg(target_arch = "wasm32")]
+pub fn invoke_caller() -> Option<String> {
+    let mut buf = vec![0u8; 256];
+    let n = unsafe { __plugin_caller(buf.as_mut_ptr() as i32, buf.len() as i32) };
+    if n <= 0 {
+        return None;
+    }
+    buf.truncate(n as usize);
+    String::from_utf8(buf).ok()
+}
+
 // --------------------------------------------------------------------------
 // Native stubs for testing — no actual DB access
 // --------------------------------------------------------------------------
@@ -1828,6 +2088,12 @@ pub fn invoke(_plugin: &str, _function: &str, _payload: &str) -> Result<String, 
 #[cfg(not(target_arch = "wasm32"))]
 pub fn plugin_exists(_plugin: &str) -> bool {
     false
+}
+
+/// The invoking plugin (stub for native testing, always `None`).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn invoke_caller() -> Option<String> {
+    None
 }
 
 /// Make an outbound HTTP request (stub for native testing, returns mock 200).
@@ -2104,6 +2370,9 @@ pub mod db {
 
         #[link_name = "insert-many"]
         fn __db_insert_many(t_ptr: i32, t_len: i32, r_ptr: i32, r_len: i32) -> i64;
+
+        #[link_name = "batch"]
+        fn __db_batch(o_ptr: i32, o_len: i32, out_ptr: i32, out_max_len: i32) -> i32;
     }
 
     #[cfg(target_arch = "wasm32")]
@@ -2242,6 +2511,38 @@ pub mod db {
                 r.len() as i32,
             )
         })
+    }
+
+    /// Run 1 to 50 writes on the plugin's own tables in one transaction: all of
+    /// them or none. Each op is `{"op": "insert", "table", "data"}`,
+    /// `{"op": "update", "table", "set"?, "add"?, "where", "guard"?}`,
+    /// `{"op": "delete", "table", "where", "guard"?}` or
+    /// `{"op": "upsert", "table", "data", "conflict"}`, taking what the single
+    /// call takes. `add` maps a column to an integer delta written as
+    /// `col = col + n`. `guard: true` rolls the whole batch back when that
+    /// update or delete matches no row. Ops run in order and cannot refer to
+    /// one another's results. Returns one entry per op: the row for an insert
+    /// or upsert, `{"rows": n}` for an update or delete.
+    ///
+    /// # Errors
+    ///
+    /// A host error code; see [`crate::host_errors`], "Database". Nothing is
+    /// written on any of them: [`crate::host_errors::ERR_DB_GUARD_UNMATCHED`] for
+    /// a guard that matched no row, [`crate::host_errors::ERR_DB_CONSTRAINT`] for
+    /// a unique or exclusion violation, and
+    /// [`crate::host_errors::ERR_DB_BATCH_TOO_LARGE`] for more than 50 ops.
+    #[cfg(target_arch = "wasm32")]
+    pub fn batch(ops: &[serde_json::Value]) -> Result<Vec<serde_json::Value>, i32> {
+        let o = serde_json::to_string(ops).map_err(|_| crate::host_errors::ERR_SDK_SERIALIZE)?;
+        super::item_call(|out, max| unsafe {
+            __db_batch(o.as_ptr() as i32, o.len() as i32, out, max)
+        })
+    }
+
+    /// Batch (stub for native testing, answers one empty row per op).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn batch(ops: &[serde_json::Value]) -> Result<Vec<serde_json::Value>, i32> {
+        Ok(ops.iter().map(|_| serde_json::json!({})).collect())
     }
 
     /// Select (stub for native testing, always no rows).
@@ -2438,16 +2739,9 @@ mod tests {
 
     #[test]
     fn ai_request_stub_returns_mock() {
-        use crate::types::{AiMessage, AiOperationType, AiRequest, AiRequestOptions};
+        use crate::types::{AiMessage, AiRequest};
 
-        let request = AiRequest {
-            operation: AiOperationType::Chat,
-            provider_id: None,
-            model: None,
-            messages: vec![AiMessage::user("Hello")],
-            input: None,
-            options: AiRequestOptions::default(),
-        };
+        let request = AiRequest::chat(vec![AiMessage::user("Hello")]);
 
         let response = ai_request(&request).unwrap();
         assert_eq!(response.content, "Mock AI response");

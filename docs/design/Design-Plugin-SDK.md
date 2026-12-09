@@ -88,7 +88,7 @@ Helpers read and write fields without leaving Rust types: `get_field::<T>`, `set
 
 `ContentTypeDefinition` has a machine name, a label, a description, an optional title label and a list of `FieldDefinition`. A `FieldDefinition` has a name, a `FieldType`, a label, `required`, `cardinality` (1 for one value, `-1` for unlimited), a free `settings` value and a `personal_data` flag that marks it for privacy exports. A builder style `new`, `label`, `required` and `cardinality` keeps definitions short.
 
-`FieldType` is `#[non_exhaustive]`, so a match needs a `_` arm and a new kind never breaks a plugin. It has these kinds: `Text`, `TextLong`, `Integer`, `Float`, `Boolean`, `RecordReference`, `File`, `Date`, `Email`, `Compound`, `Blocks`, `PageBuilder`, `CategoryReference`, `Link`, `List` and `Telephone`.
+`FieldType` is `#[non_exhaustive]`, so a match needs a `_` arm and a new kind never breaks a plugin. It has these kinds: `Text`, `TextLong`, `Integer`, `Float`, `Boolean`, `RecordReference`, `File`, `Date`, `Email`, `Compound`, `Blocks`, `PageBuilder`, `CategoryReference`, `Link`, `List`, `Telephone`, `DateTime` and `Plugin { kind }`, a kind a plugin declares (`tap_field_kinds`).
 
 ### Access results
 

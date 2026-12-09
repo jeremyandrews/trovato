@@ -28,6 +28,7 @@ item_background = false
 | `ai_background` | `false` | `ai-request` from cron and the queue worker, charged to the plugin's own budget. |
 | `user_directory` | `false` | `user-api.load-users`, `find-user-by-name` and `find-users-by-name-prefix`: public facts about other members, by id, exact name or name prefix. Never an address. |
 | `mail_users` | `false` | `mail.send-to-user`: mail a member by id, the kernel resolving the address. |
+| `mail_addresses` | `false` | `mail.send-to-address`: mail one address the plugin supplies, such as a booking guest's. Needs the operator to name the plugin in `PLUGIN_MAIL_ADDRESS_ALLOW` too; without both the call is refused (-59). |
 | `http_max_transfer` | 1 MB | The byte ceiling of one streaming HTTP fetch, clamped to 16 MB. |
 | `public_functions` | `[]` | Functions other plugins may call through `plugin-api.invoke`. |
 
@@ -35,7 +36,7 @@ item_background = false
 
 `item-api`, `db`, `variables`, `request-context`, `user-api`, `cache-api`,
 `plugin-api`, `logging`, `ai-api`, `crypto-api`, `http`, `queue`, `mail`,
-`text-format`, `query`, `vocabulary`, `timer`, `group-api`. What each holds is in `crates/wit/kernel.wit` and
+`text-format`, `query`, `vocabulary`, `timer`, `group-api`, `geo`, `doc-convert`. What each holds is in `crates/wit/kernel.wit` and
 [plugin-development.md](plugin-development.md#host-functions).
 
 Two of them are how a plugin does ordinary website work without `raw_sql`:
@@ -48,8 +49,18 @@ Two of them are how a plugin does ordinary website work without `raw_sql`:
   kernel's item service, which decides access, fires the item taps and keeps
   the item cache right.
 
+- **`doc-convert`** (B297c) converts a stored file (DOCX, ODT, PDF or plain
+  text) to Markdown: `convert-file(file-id, options-json)` returns
+  `{markdown, images, report}`, saving the document's images as permanent files
+  of the source file's owner. In a request the acting user must be able to view
+  the file. From cron or the queue worker the plugin must also declare
+  `item_background`, else the call is `denied`. A PDF with no text layer is
+  `needs-ocr`, its own answer. Errors are `-120` to `-126`
+  ([plugin-error-codes.md](plugin-error-codes.md)). The service and its
+  limits are in [document-conversion.md](design/document-conversion.md).
+
 `db` covers the plugin's own tables: `select`, `insert`, `update` and `delete`
-with conditions, `upsert`, and `insert-many` up to 500 rows.
+with conditions, `upsert`, `insert-many` up to 500 rows, and `batch`, up to 50 writes in one transaction.
 
 `timer` sets, reads and cancels the plugin's own precise timers, and the
 kernel calls `tap_timer` when one is due. Its table, `scheduled_timer`, is on

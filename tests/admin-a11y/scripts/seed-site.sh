@@ -25,3 +25,7 @@ done
 "$TROVATO" migrate
 "$TROVATO" generate --items 40 --comments 60 --tags 24 --users 30 \
     --admin-password "$ADMIN_A11Y_PASSWORD"
+
+# The photo stories and the gathers the interactive spread checks draw
+# (specs/spreads.spec.mjs).
+TROVATO="$TROVATO" "$(dirname "$0")/seed-stories.sh"

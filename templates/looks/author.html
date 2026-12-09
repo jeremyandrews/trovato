@@ -1,0 +1,2 @@
+{#- `author` look (docs/design/display.md, section 2): the byline. Context: `display.values` (prepared by the plan), `display.settings`. -#}
+{%- for value in display.values -%}<span class="lens__author">{% if display.settings.link and value.href %}{{ t(s="by", ctx="byline") }} <a href="{{ value.href }}">{{ value.name }}</a>{% else %}{{ t(s="by {name}", name=value.name) }}{% endif %}</span>{%- endfor -%}

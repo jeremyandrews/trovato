@@ -1,0 +1,1039 @@
+//! [`plan_display`]: one item, its lens configuration, what the viewer may
+//! see and the data loaded for it, in; the [`DisplayTree`] a template
+//! draws, out.
+//!
+//! Pure: no database, no cache, no Tera, no plugin, no clock. Everything it
+//! reads is in [`DisplayInput`], loaded first (`super::load`), and the same
+//! input always plans the same tree. `tap_item_view` is not dispatched here,
+//! nor by anything this module calls: the item page dispatches it once,
+//! before the plan runs, and nothing else ever does.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::Arc;
+
+use serde::Serialize;
+use serde_json::{Map, Value};
+use sha2::{Digest, Sha256};
+use trovato_sdk::types::{FieldDefinition, FieldType};
+use uuid::Uuid;
+
+use super::lens::{LabelPosition, LensField, ResolvedLens};
+use super::looks;
+use super::prepare::{self, values_of};
+use super::tree::{
+    DisplayTree, FieldNode, GroupNode, LensNode, LinkValue, Part, Prepared, RegionNode, Section,
+    Target, TelephoneValue,
+};
+use crate::content::FilterPipeline;
+use crate::settings_schema::{ValidationContext, resolve_heading_level};
+
+/// How deep lenses nest: the item a page draws is at depth 0, and a
+/// reference drawn through a lens at depth 3 draws its own references as
+/// linked labels.
+pub const MAX_DEPTH: usize = 3;
+
+/// The fields of an item the viewer may see: what the item's field access
+/// filter left. A value reaches the tree only when its field is here.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct FieldVisibility {
+    allowed: std::collections::BTreeSet<String>,
+}
+
+impl FieldVisibility {
+    /// The fields `names` allows.
+    pub fn allow<I: IntoIterator<Item = S>, S: Into<String>>(names: I) -> Self {
+        Self {
+            allowed: names.into_iter().map(Into::into).collect(),
+        }
+    }
+
+    /// The keys of `fields`, an item's fields after its field access filter
+    /// ran: the item page's rule, where a field the viewer may not see is
+    /// not in the item at all.
+    pub fn of_filtered(fields: &Value) -> Self {
+        Self::allow(
+            fields
+                .as_object()
+                .into_iter()
+                .flat_map(|o| o.keys().cloned()),
+        )
+    }
+
+    /// Whether `field` may be shown.
+    pub fn allows(&self, field: &str) -> bool {
+        self.allowed.contains(field)
+    }
+}
+
+/// One step of the traversal path: an item, or a gather a page builder
+/// field draws.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
+#[serde(tag = "kind", content = "id", rename_all = "snake_case")]
+pub enum Step {
+    /// An item.
+    Item(Uuid),
+    /// A gather, by query id.
+    Gather(String),
+    /// The page's own item when it has no id yet (the form preview): the
+    /// root of the path, so what it references starts at depth one.
+    Unsaved,
+}
+
+/// The items and gathers between the page and the thing being drawn: one
+/// budget, shared by references drawn through a lens and page builder
+/// gather references (`docs/design/display.md`, "One traversal budget").
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct TraversalPath {
+    steps: Vec<Step>,
+}
+
+impl TraversalPath {
+    /// The path of a page drawing `item`.
+    pub fn starting_at(item: Option<Uuid>) -> Self {
+        Self {
+            steps: vec![item.map_or(Step::Unsaved, Step::Item)],
+        }
+    }
+
+    /// How many steps below the page the end of the path is.
+    pub fn depth(&self) -> usize {
+        self.steps.len().saturating_sub(1)
+    }
+
+    /// Whether a step to `next` may be taken: under the depth limit and not
+    /// already on the path (a cycle).
+    pub fn may_enter(&self, next: &Step) -> bool {
+        self.depth() < MAX_DEPTH && !self.steps.contains(next)
+    }
+
+    /// The path one step further.
+    pub fn enter(&self, next: Step) -> Self {
+        let mut steps = self.steps.clone();
+        steps.push(next);
+        Self { steps }
+    }
+}
+
+/// One item as the plan reads it.
+#[derive(Debug, Clone, Serialize)]
+pub struct ItemData {
+    /// Its id, `None` for an item not saved yet (the form preview).
+    pub id: Option<Uuid>,
+    /// Its type.
+    pub item_type: String,
+    /// Its title.
+    pub title: String,
+    /// Its fields, already cut by its field access filter.
+    pub fields: Value,
+    /// Its type's field definitions, in the type's order.
+    pub definitions: Vec<FieldDefinition>,
+    /// What the pseudo fields show: its address, dates, author, type label
+    /// and search excerpt, as the page loaded them.
+    pub meta: ItemMeta,
+}
+
+/// What an item's pseudo fields (`title`, `created`, `changed`, `author`,
+/// `type`, `read_more`, `excerpt`) show beyond its title.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct ItemMeta {
+    /// Its address, its alias when the page resolved one; `None` is
+    /// `/item/<id>`.
+    pub url: Option<String>,
+    /// When it was created, Unix seconds.
+    pub created: Option<i64>,
+    /// When it last changed, Unix seconds.
+    pub changed: Option<i64>,
+    /// Its author, when the page shows one.
+    pub author: Option<Author>,
+    /// Its type's label.
+    pub type_label: Option<String>,
+    /// The search excerpt with the matches highlighted: markup the snippet
+    /// renderer built from text it escaped once (`crate::search::snippet`).
+    pub excerpt: Option<String>,
+}
+
+/// An item's author as a byline shows it.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Author {
+    /// The name shown.
+    pub name: String,
+    /// Their page, when they have one.
+    pub url: Option<String>,
+}
+
+/// A category term as the category looks draw it.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Term {
+    /// Its label.
+    pub label: String,
+    /// Its page, when the site serves one.
+    pub url: Option<String>,
+    /// Its ancestors from the root, then itself, for `category_trail`.
+    pub trail: Vec<TrailStep>,
+}
+
+/// One step of a term's hierarchy trail.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct TrailStep {
+    /// The term's label.
+    pub label: String,
+    /// Its page, when the site serves one.
+    pub url: Option<String>,
+}
+
+/// What the page loaded for the plan to read: files, referenced items,
+/// aliases, page builder output. All of it already cut to what the viewer
+/// may see.
+#[derive(Debug, Clone, Default)]
+pub struct Support {
+    /// Every file the page may show the viewer, by id, each
+    /// `{id, url, filename, mime, size, alt}`.
+    pub files: HashMap<Uuid, Value>,
+    /// For the `record_reference_template` look: each RecordReference field
+    /// of the page's item, its viewable targets as the template reads them.
+    pub references: HashMap<String, Vec<Value>>,
+    /// For the reference looks: every referenced item the viewer may view,
+    /// with its fields cut by its field access filter, to the depth the
+    /// lenses in use reach.
+    pub items: HashMap<Uuid, ItemData>,
+    /// The lens configurations a nested item may be drawn with, by
+    /// `(item_type, lens)`.
+    pub lenses: HashMap<(String, String), ResolvedLens>,
+    /// The alias of each `/item/<uuid>` a Link field names.
+    pub link_aliases: HashMap<String, String>,
+    /// Each page builder field of the page's item, drawn.
+    pub page_builder: HashMap<String, String>,
+    /// The field kinds the loaded plugins declare, for the `plugin_kind` look.
+    pub field_kinds: crate::content::field_kinds::FieldKinds,
+    /// What the plugins' render taps answered, sanitised, by `(field, delta)`.
+    pub plugin_html: HashMap<(String, usize), String>,
+    /// Every category term a category look names, by id.
+    pub terms: HashMap<Uuid, Term>,
+    /// Whether the image styles plugin serves derivatives: without it an
+    /// image look draws the original file whatever style it names.
+    pub image_styles: bool,
+}
+
+/// What the response is drawn for, beyond the item: the parts of a
+/// fragment cache key the plan does not read itself.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct Context {
+    /// The tenant the page is served for.
+    pub tenant: Uuid,
+    /// The theme drawing it.
+    pub theme: String,
+    /// The theme's resolved settings, shared, not copied: read only when a
+    /// fragment cache key is asked for ([`cache_key`]).
+    #[serde(skip)]
+    pub theme_settings: Option<Arc<crate::theme::settings::ThemeSettings>>,
+    /// The stage the item is read from.
+    pub stage: Option<Uuid>,
+    /// The heading level of the place the lens is drawn (1 on an item page,
+    /// under its `h1`).
+    pub heading_level: u8,
+    /// The request time, Unix seconds, for relative dates: the plan reads
+    /// no clock. In a fragment cache key only when a field draws a relative
+    /// date ([`cache_key`]), so every other key holds across requests.
+    #[serde(skip)]
+    pub now: i64,
+}
+
+/// Everything [`plan_display`] reads.
+#[derive(Debug, Clone)]
+pub struct DisplayInput<'a> {
+    /// The item.
+    pub item: &'a ItemData,
+    /// The lens and its configuration for the item's type.
+    pub lens: &'a ResolvedLens,
+    /// The fields the viewer may see.
+    pub visibility: &'a FieldVisibility,
+    /// The language the page is drawn in.
+    pub locale: &'a str,
+    /// The data loaded for the plan.
+    pub support: &'a Support,
+    /// What the response is drawn for.
+    pub context: &'a Context,
+    /// The items above this one, when it is a referenced item.
+    pub path: TraversalPath,
+}
+
+/// Plan one item's display: its fields in the lens's order, each with its
+/// look, label and prepared values, grouped and placed in the layout's
+/// regions. A field the viewer may not see is not in the tree; a field with
+/// no value, or a value its look cannot draw, is in it with nothing to draw.
+pub fn plan_display(input: &DisplayInput<'_>) -> DisplayTree {
+    let lens = plan_lens(input);
+    let mut tags = BTreeSet::new();
+    collect_tags(&lens, &mut tags);
+    let mut behaviours = std::collections::BTreeSet::new();
+    collect_behaviours(&lens, &mut behaviours);
+    DisplayTree {
+        lens,
+        cache_tags: tags.into_iter().collect(),
+        behaviours,
+    }
+}
+
+/// The behaviours the looks and groups of `node`, and of every lens nested
+/// in it, need.
+fn collect_behaviours(
+    node: &LensNode,
+    out: &mut std::collections::BTreeSet<super::behaviour::Behaviour>,
+) {
+    use super::behaviour::Behaviour;
+    for region in &node.regions {
+        for part in &region.items {
+            if let Part::Group { group } = part {
+                match group.kind {
+                    super::lens::GroupKind::Tabs => {
+                        out.insert(Behaviour::Tabs);
+                    }
+                    super::lens::GroupKind::Accordion => {
+                        out.insert(Behaviour::Accordion);
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    for field in node.fields() {
+        let has_values = match &field.values {
+            Prepared::Values { values } => !values.is_empty(),
+            Prepared::Empty => false,
+            _ => true,
+        };
+        if !has_values {
+            continue;
+        }
+        if let Some(behaviour) = looks::find(&field.look).and_then(looks::Look::behaviour) {
+            out.insert(behaviour);
+        }
+        if let Prepared::Values { values } = &field.values {
+            if values
+                .iter()
+                .any(|v| v.get("full").is_some_and(|f| !f.is_null()))
+            {
+                out.insert(Behaviour::ShowMore);
+            }
+            // A carousel or gallery holds its images in one value.
+            let lightbox = |v: &Value| v.get("lightbox").and_then(Value::as_bool) == Some(true);
+            if values.iter().any(|v| {
+                lightbox(v)
+                    || v.get("images")
+                        .and_then(Value::as_array)
+                        .is_some_and(|images| images.iter().any(lightbox))
+            }) {
+                out.insert(Behaviour::Lightbox);
+            }
+        }
+        if let Prepared::Targets { targets } = &field.values {
+            for target in targets {
+                if let Target::Lens { node } = target {
+                    collect_behaviours(node, out);
+                }
+            }
+        }
+    }
+}
+
+/// The lens tag of `node` and of every lens nested in it.
+fn collect_tags(node: &LensNode, tags: &mut BTreeSet<String>) {
+    tags.insert(lens_tag(&node.item_type, &node.lens));
+    for field in node.fields() {
+        if let Prepared::Targets { targets } = &field.values {
+            for target in targets {
+                if let Target::Lens { node } = target {
+                    collect_tags(node, tags);
+                }
+            }
+        }
+    }
+}
+
+/// The edge cache tag of a lens configuration.
+pub fn lens_tag(item_type: &str, lens: &str) -> String {
+    format!("lens:{item_type}.{lens}")
+}
+
+/// Whether `key` is `<name>_format` for a field `<name>` the item type
+/// declares as text, which makes it that field's text format rather than a
+/// field.
+pub fn is_text_format_key(definitions: &[FieldDefinition], key: &str) -> bool {
+    key.strip_suffix("_format").is_some_and(|name| {
+        definitions.iter().any(|f| {
+            f.field_name == name
+                && matches!(f.field_type, FieldType::Text { .. } | FieldType::TextLong)
+        })
+    })
+}
+
+/// A summary entry (`text_summary_or_trimmed` naming a `summary_field`)
+/// whose own field the item does not hold or the viewer may not see, moved
+/// onto that summary field, so the summary still shows.
+fn summary_fallback(input: &DisplayInput<'_>, entry: &LensField) -> Option<LensField> {
+    if entry.look.as_deref() != Some("text_summary_or_trimmed") {
+        return None;
+    }
+    let summary = entry
+        .settings
+        .get("summary_field")
+        .and_then(Value::as_str)?;
+    let own_shown = input.visibility.allows(&entry.field)
+        && input
+            .item
+            .fields
+            .get(&entry.field)
+            .is_some_and(|v| !v.is_null());
+    if own_shown {
+        return None;
+    }
+    let mut moved = entry.clone();
+    moved.field = summary.to_string();
+    moved.settings.remove("summary_field");
+    Some(moved)
+}
+
+/// The lens node for `input.item`.
+fn plan_lens(input: &DisplayInput<'_>) -> LensNode {
+    let item = input.item;
+    let config = &input.lens.config;
+    let definitions = &item.definitions;
+
+    // The entries drawn, in order: the configuration's, and for the generated
+    // default of `full` the stored values no field declares, in key order,
+    // after them. A teaser lens draws only what it names.
+    let mut entries: Vec<LensField> = config.fields.clone();
+    if input.lens.generated
+        && input.lens.lens == super::lens::FULL
+        && let Some(fields) = item.fields.as_object()
+    {
+        for name in fields.keys() {
+            if !definitions.iter().any(|d| &d.field_name == name) {
+                entries.push(LensField::new(
+                    name,
+                    None,
+                    Map::new(),
+                    LabelPosition::Inline,
+                ));
+            }
+        }
+    }
+
+    let mut regions: Vec<RegionNode> = config
+        .layout
+        .regions()
+        .iter()
+        .map(|name| RegionNode {
+            name: (*name).to_string(),
+            items: Vec::new(),
+        })
+        .collect();
+    let mut group_at: HashMap<String, (usize, usize)> = HashMap::new();
+
+    for entry in &entries {
+        let fallback;
+        let entry = match summary_fallback(input, entry) {
+            Some(f) => {
+                fallback = f;
+                &fallback
+            }
+            None => entry,
+        };
+        let pseudo = super::lens::pseudo_type(&entry.field, definitions);
+        // A field the viewer may not see is not in the tree; a pseudo field
+        // is the item's own (its title, dates, author), not a field.
+        if is_text_format_key(definitions, &entry.field)
+            || (pseudo.is_none() && !input.visibility.allows(&entry.field))
+        {
+            continue;
+        }
+        let pseudo_value;
+        let value = match pseudo {
+            Some(_) => match prepare::pseudo_value(item, &entry.field) {
+                Some(v) => {
+                    pseudo_value = v;
+                    &pseudo_value
+                }
+                None => continue,
+            },
+            None => match item.fields.get(&entry.field) {
+                Some(v) => v,
+                None => continue,
+            },
+        };
+        let definition = definitions.iter().find(|d| d.field_name == entry.field);
+        let Some(node) = plan_field(input, entry, definition, pseudo, value) else {
+            continue;
+        };
+        let group = entry
+            .group
+            .as_ref()
+            .and_then(|name| config.groups.iter().find(|g| &g.name == name));
+        let region_name = group
+            .and_then(|g| g.region.as_deref())
+            .or(entry.region.as_deref())
+            .unwrap_or(config.layout.default_region());
+        let region = regions
+            .iter()
+            .position(|r| r.name == region_name)
+            .unwrap_or(0);
+        match group {
+            None => regions[region].items.push(Part::Field { field: node }),
+            Some(group) => {
+                if let Some(&(r, i)) = group_at.get(&group.name) {
+                    if let Part::Group { group } = &mut regions[r].items[i] {
+                        group.fields.push(node);
+                    }
+                } else {
+                    let label = group
+                        .translations
+                        .get(input.locale)
+                        .cloned()
+                        .unwrap_or_else(|| group.label.clone());
+                    regions[region].items.push(Part::Group {
+                        group: GroupNode {
+                            name: group.name.clone(),
+                            kind: group.kind,
+                            label,
+                            heading_level: resolve_heading_level(
+                                u64::from(group.heading_level),
+                                input.context.heading_level.max(1)
+                                    + u8::try_from(input.path.depth()).unwrap_or(5),
+                            ),
+                            open: group.open,
+                            fields: vec![node],
+                            html: String::new(),
+                        },
+                    });
+                    group_at.insert(
+                        group.name.clone(),
+                        (region, regions[region].items.len() - 1),
+                    );
+                }
+            }
+        }
+    }
+
+    LensNode {
+        lens: input.lens.lens.clone(),
+        item_id: item.id,
+        item_type: item.item_type.clone(),
+        title: item.title.clone(),
+        url: prepare::item_url(item),
+        layout: config.layout,
+        regions,
+    }
+}
+
+/// One field's node, `None` when no look draws its value.
+fn plan_field(
+    input: &DisplayInput<'_>,
+    entry: &LensField,
+    definition: Option<&FieldDefinition>,
+    pseudo: Option<&str>,
+    value: &Value,
+) -> Option<FieldNode> {
+    let field_type = definition.map(|d| &d.field_type);
+    let type_name = field_type.map(super::lens::field_type_name).or(pseudo);
+    let lens = input.lens.lens.as_str();
+    let look_name = match &entry.look {
+        Some(look) => look.clone(),
+        None => match (field_type, pseudo) {
+            (_, Some(pseudo)) => super::lens::pseudo_default_look(pseudo)?.to_string(),
+            // `full` draws what the item page drew, by value shape.
+            _ if lens == super::lens::FULL => looks::look_for_value(field_type, value)?.to_string(),
+            (Some(field_type), None) => looks::default_look(lens, field_type).to_string(),
+            (None, None) => looks::look_for_value(None, value)?.to_string(),
+        },
+    };
+    let look = looks::find(&look_name)?;
+    if let Some(type_name) = type_name
+        && entry.look.is_some()
+        && !look.accepts_name(type_name)
+    {
+        return None;
+    }
+    let mut ctx = ValidationContext::default();
+    // The lens names are read from the registry only for a look with a
+    // lens setting (`reference_lens`), not for every field drawn.
+    let lenses;
+    if look
+        .schema()
+        .settings()
+        .iter()
+        .any(|s| matches!(s.kind, crate::settings_schema::FieldKind::Lens))
+    {
+        lenses = super::lens::lens_names();
+        ctx.lenses = Some(&lenses);
+    }
+    let owner = format!(
+        "lens.{}.{} field {}",
+        input.item.item_type, input.lens.lens, entry.field
+    );
+    let mut settings = look
+        .schema()
+        .read(&Value::Object(entry.settings.clone()), &ctx, &owner);
+    // A heading level is relative to where the lens is drawn: one below the
+    // place's heading, nested lenses one further down, never past h6.
+    if let Some(level) = settings.get("heading_level").and_then(Value::as_u64)
+        && look
+            .schema()
+            .setting("heading_level")
+            .is_some_and(|s| matches!(s.kind, crate::settings_schema::FieldKind::HeadingLevel))
+    {
+        let context =
+            input.context.heading_level.max(1) + u8::try_from(input.path.depth()).unwrap_or(5);
+        settings.insert(
+            "heading_level".into(),
+            Value::from(resolve_heading_level(level, context)),
+        );
+    }
+    // Display strings in the page's language: a look's text settings.
+    let translated = entry.translations.get(input.locale);
+    if let Some(strings) = translated {
+        for (key, text) in strings {
+            if key != "label" && settings.get(key).is_some_and(Value::is_string) {
+                settings.insert(key.clone(), Value::String(text.clone()));
+            }
+        }
+    }
+    let label = translated
+        .and_then(|t| t.get("label").cloned())
+        .or_else(|| entry.label_text.clone())
+        .unwrap_or_else(|| match pseudo {
+            Some(_) => prepare::pseudo_label(&entry.field),
+            None => {
+                crate::content::revision_compare::field_label(&input.item.definitions, &entry.field)
+            }
+        });
+    // The field's `values` setting: which of several values are shown.
+    let cut;
+    let value = if entry.values.first.is_some() || entry.values.offset > 0 {
+        match value {
+            Value::Array(list) => {
+                cut = Value::Array(entry.values.cut(list));
+                &cut
+            }
+            single if entry.values.offset == 0 => single,
+            _ => &Value::Null,
+        }
+    } else {
+        value
+    };
+    let values = match prepare::prepare(input, &look_name, &settings, definition, &values_of(value))
+    {
+        Some(prepared) => prepared,
+        None => prepare(
+            input,
+            &look_name,
+            &settings,
+            &entry.field,
+            definition,
+            value,
+        ),
+    };
+    Some(FieldNode {
+        field: entry.field.clone(),
+        look: look_name,
+        settings,
+        label,
+        label_position: entry.label,
+        values,
+        join: entry.values.join,
+        separator: entry.values.separator.clone(),
+        hide_empty: entry.hide_empty,
+        class: entry.class.clone(),
+        html: String::new(),
+    })
+}
+
+/// The text of a plain value: a string as it is, anything else as JSON.
+fn plain_text(value: &Value) -> String {
+    match value.as_str() {
+        Some(s) => s.to_string(),
+        None => value.to_string(),
+    }
+}
+
+/// The values `look` draws, from the stored `value` and the loaded data.
+fn prepare(
+    input: &DisplayInput<'_>,
+    look: &str,
+    settings: &Map<String, Value>,
+    field: &str,
+    definition: Option<&FieldDefinition>,
+    value: &Value,
+) -> Prepared {
+    use crate::content::field_value::form_values;
+    let support = input.support;
+    match look {
+        "text_formatted" => {
+            let (text, format) = match value.get("value").and_then(Value::as_str) {
+                Some(text) => (
+                    text,
+                    value
+                        .get("format")
+                        .and_then(Value::as_str)
+                        .unwrap_or("plain_text"),
+                ),
+                None => match value.as_str() {
+                    Some(text) => (text, "plain_text"),
+                    None => return Prepared::Empty,
+                },
+            };
+            Prepared::Formatted {
+                html: FilterPipeline::for_format(format).process(text),
+            }
+        }
+        "text_plain" => {
+            let inner = value.get("value").unwrap_or(value);
+            if inner.is_object() || inner.is_array() || inner.is_null() {
+                return Prepared::Empty;
+            }
+            Prepared::Plain {
+                text: FilterPipeline::for_format("plain_text").process(&plain_text(inner)),
+            }
+        }
+        "link" => Prepared::Links {
+            links: form_values(Some(value))
+                .into_iter()
+                .filter_map(|v| {
+                    let uri = v.get("uri").and_then(Value::as_str)?;
+                    let title = v.get("title").and_then(Value::as_str).unwrap_or(uri);
+                    let href = crate::content::field_value::is_valid_link_uri(uri).then(|| {
+                        support
+                            .link_aliases
+                            .get(uri)
+                            .cloned()
+                            .unwrap_or_else(|| uri.to_string())
+                    });
+                    Some(LinkValue {
+                        href,
+                        title: title.to_string(),
+                        new_tab: v.get("new_tab").and_then(Value::as_bool).unwrap_or(false),
+                    })
+                })
+                .collect(),
+        },
+        "list_label" => {
+            let text = form_values(Some(value))
+                .into_iter()
+                .filter_map(Value::as_str)
+                .map(|key| {
+                    definition
+                        .and_then(|d| crate::content::field_value::list_label_for(d, key))
+                        .unwrap_or(key)
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            Prepared::ListLabels {
+                text: if text.is_empty() {
+                    text
+                } else {
+                    FilterPipeline::for_format("plain_text").process(&text)
+                },
+            }
+        }
+        "plugin_kind" => {
+            let registered = match definition.map(|d| &d.field_type) {
+                Some(FieldType::Plugin { kind }) => support.field_kinds.get(kind),
+                _ => None,
+            };
+            let html: Vec<String> = form_values(Some(value))
+                .into_iter()
+                .enumerate()
+                .map(|(delta, v)| match support.plugin_html.get(&(field.to_string(), delta)) {
+                    Some(html) => html.clone(),
+                    None => match registered {
+                        Some(r) => crate::content::field_kinds::default_html(&r.kind, v),
+                        None => crate::content::field_kinds::stored_html(v),
+                    },
+                })
+                .collect();
+            Prepared::Formatted {
+                html: html.join(" "),
+            }
+        }
+        "contact_link" if matches!(definition.map(|d| &d.field_type), Some(FieldType::Email)) => {
+            Prepared::Emails {
+                addresses: form_values(Some(value))
+                    .into_iter()
+                    .filter_map(|v| v.get("value").unwrap_or(v).as_str())
+                    .filter(|a| crate::routes::helpers::is_valid_email(a))
+                    .map(str::to_string)
+                    .collect(),
+            }
+        }
+        "contact_link" => Prepared::Telephones {
+            numbers: form_values(Some(value))
+                .into_iter()
+                .filter_map(|v| {
+                    let entered = v.get("value").and_then(Value::as_str)?;
+                    let dial = v
+                        .get("e164")
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                        .unwrap_or_else(|| {
+                            let plus = if entered.trim_start().starts_with('+') {
+                                "+"
+                            } else {
+                                ""
+                            };
+                            let digits: String =
+                                entered.chars().filter(char::is_ascii_digit).collect();
+                            format!("{plus}{digits}")
+                        });
+                    Some(TelephoneValue {
+                        entered: entered.to_string(),
+                        dial,
+                    })
+                })
+                .collect(),
+        },
+        "file_link" => Prepared::Files {
+            files: crate::content::file_refs::file_field_values(Some(value))
+                .into_iter()
+                .filter_map(|id| {
+                    let file = support.files.get(&id);
+                    if file.is_none() {
+                        tracing::debug!(field = %field, file_id = %id, "file left out: no record, or not servable to this viewer");
+                    }
+                    file.cloned()
+                })
+                .collect(),
+            fallback_alt: input.item.title.clone(),
+        },
+        "record_reference_template" => {
+            let configured = settings
+                .get("image_style")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty());
+            // The field's own `settings.image_style`, read for one release
+            // after it moved to the look (display.md, "Migrating field
+            // settings").
+            let legacy = definition
+                .and_then(|d| d.settings.get("image_style"))
+                .and_then(Value::as_str);
+            Prepared::References {
+                refs: if input.path.depth() == 0 {
+                    support.references.get(field).cloned().unwrap_or_default()
+                } else {
+                    // Below the page only the nested items are loaded, as
+                    // labels are what a template could otherwise draw.
+                    Vec::new()
+                },
+                image_style: configured.or(legacy).unwrap_or("").to_string(),
+            }
+        }
+        "reference_label" | "reference_lens" => {
+            let link = settings.get("link").and_then(Value::as_bool).unwrap_or(true);
+            let lens = settings
+                .get("lens")
+                .and_then(Value::as_str)
+                .unwrap_or(super::lens::FULL);
+            Prepared::Targets {
+                targets: crate::content::file_refs::uuid_values(Some(value))
+                    .into_iter()
+                    // Only a target the viewer may view was loaded: one that
+                    // was not contributes nothing, not even its label.
+                    .filter_map(|id| support.items.get(&id))
+                    .map(|target| plan_target(input, look == "reference_lens", lens, target))
+                    .map(|target| match target {
+                        Target::Label { id, title, .. } if !link => Target::Label {
+                            id,
+                            title,
+                            url: String::new(),
+                        },
+                        other => other,
+                    })
+                    .collect(),
+            }
+        }
+        "blocks" => match value.as_array() {
+            Some(blocks) => Prepared::Blocks {
+                blocks: blocks.clone(),
+            },
+            None => Prepared::Empty,
+        },
+        "page_builder" => match support.page_builder.get(field) {
+            Some(html) if input.path.depth() == 0 => Prepared::PageBuilder { html: html.clone() },
+            _ => Prepared::Empty,
+        },
+        "compound" => match value.get("sections").and_then(Value::as_array) {
+            Some(sections) => Prepared::Sections {
+                sections: prepare_sections(sections),
+            },
+            None => Prepared::Empty,
+        },
+        _ => Prepared::Empty,
+    }
+}
+
+/// One referenced item: through `lens` when `through_lens` and the budget
+/// allows another step, else its linked label.
+fn plan_target(
+    input: &DisplayInput<'_>,
+    through_lens: bool,
+    lens: &str,
+    target: &ItemData,
+) -> Target {
+    let label = || Target::Label {
+        id: target.id.unwrap_or_default(),
+        title: target.title.clone(),
+        url: prepare::item_url(target),
+    };
+    let Some(id) = target.id else {
+        return label();
+    };
+    let step = Step::Item(id);
+    if !through_lens || !input.path.may_enter(&step) {
+        return label();
+    }
+    let generated;
+    let resolved = match input
+        .support
+        .lenses
+        .get(&(target.item_type.clone(), lens.to_string()))
+    {
+        Some(resolved) => resolved,
+        None => {
+            generated = ResolvedLens::generated(lens, &target.definitions);
+            &generated
+        }
+    };
+    let visibility = FieldVisibility::of_filtered(&target.fields);
+    let nested = DisplayInput {
+        item: target,
+        lens: resolved,
+        visibility: &visibility,
+        locale: input.locale,
+        support: input.support,
+        context: input.context,
+        path: input.path.enter(step),
+    };
+    Target::Lens {
+        node: Box::new(plan_lens(&nested)),
+    }
+}
+
+/// Compound sections in weight order, each drawn as text and its data
+/// escaped for a section template.
+fn prepare_sections(sections: &[Value]) -> Vec<Section> {
+    let mut sorted = sections.to_vec();
+    sorted.sort_by_key(|s| s.get("weight").and_then(Value::as_i64).unwrap_or(0));
+    sorted
+        .iter()
+        .map(|section| {
+            let section_type = section
+                .get("type")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown");
+            // Only alphanumerics, hyphens and underscores: the type names a
+            // template.
+            let safe_type: String = section_type
+                .chars()
+                .filter(|c| c.is_alphanumeric() || *c == '-' || *c == '_')
+                .collect();
+            let mut body = String::new();
+            if let Some(data) = section.get("data").and_then(Value::as_object) {
+                for val in data.values() {
+                    if let (Some(text), Some(fmt)) = (
+                        val.get("value").and_then(Value::as_str),
+                        val.get("format").and_then(Value::as_str),
+                    ) {
+                        body.push_str(&FilterPipeline::for_format(fmt).process(text));
+                    } else if let Some(text) = val.as_str() {
+                        body.push_str(&FilterPipeline::for_format("plain_text").process(text));
+                    } else if !val.is_object() && !val.is_array() && !val.is_null() {
+                        // Numbers and booleans as escaped text, not dropped.
+                        body.push_str(
+                            &FilterPipeline::for_format("plain_text").process(&val.to_string()),
+                        );
+                    }
+                }
+            }
+            let escape = looks::escape;
+            let data = match section.get("data").and_then(Value::as_object) {
+                Some(data) => {
+                    let mut clean = Map::new();
+                    for (k, v) in data {
+                        if let Some(s) = v.as_str() {
+                            clean.insert(k.clone(), Value::String(escape(s)));
+                        } else if let Some(obj) = v.as_object() {
+                            let mut inner = Map::new();
+                            for (ik, iv) in obj {
+                                if let Some(s) = iv.as_str() {
+                                    inner.insert(ik.clone(), Value::String(escape(s)));
+                                } else {
+                                    inner.insert(ik.clone(), iv.clone());
+                                }
+                            }
+                            clean.insert(k.clone(), Value::Object(inner));
+                        } else {
+                            clean.insert(k.clone(), v.clone());
+                        }
+                    }
+                    Value::Object(clean)
+                }
+                None => Value::Object(Map::new()),
+            };
+            Section {
+                section_type: safe_type,
+                body,
+                data,
+            }
+        })
+        .collect()
+}
+
+/// A key over every input the plan reads, for a fragment cache: the item
+/// and its fields, the lens configuration and its version, the visibility,
+/// the locale, the loaded data the item's fields name, the path, the
+/// context (tenant, theme, theme settings, stage, heading level) and the
+/// text formats the plan filters text through. Two inputs that agree on all
+/// of it plan the same tree. Computed only when asked for: the plan itself
+/// never builds it.
+pub fn cache_key(input: &DisplayInput<'_>) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(cache_key_material(input).to_string().as_bytes());
+    hex::encode(hasher.finalize())
+}
+
+/// What [`cache_key`] hashes.
+pub(crate) fn cache_key_material(input: &DisplayInput<'_>) -> Value {
+    fn sorted<K: Ord + Serialize + Clone, V: Serialize + Clone>(
+        map: impl Iterator<Item = (K, V)>,
+    ) -> BTreeMap<K, V> {
+        map.collect()
+    }
+    let support = input.support;
+    serde_json::json!({
+        "item": input.item,
+        "lens": {
+            "name": input.lens.lens,
+            "version": input.lens.version,
+            "generated": input.lens.generated,
+            "config": input.lens.config,
+        },
+        "visibility": input.visibility,
+        "locale": input.locale,
+        "path": input.path,
+        "context": input.context,
+        "now": input
+            .lens
+            .config
+            .fields
+            .iter()
+            .any(|f| f.look.as_deref() == Some("date_relative"))
+            .then_some(input.context.now),
+        "theme_settings": input.context.theme_settings.as_deref(),
+        "text_formats": &*crate::content::text_format::all(),
+        "files": sorted(support.files.iter().map(|(k, v)| (*k, v.clone()))),
+        "references": sorted(support.references.iter().map(|(k, v)| (k.clone(), v.clone()))),
+        "items": sorted(support.items.iter().map(|(k, v)| (*k, v.clone()))),
+        "lenses": sorted(support.lenses.iter().map(|((t, l), v)| (format!("{t}.{l}"), (v.version, v.config.clone())))),
+        "link_aliases": sorted(support.link_aliases.iter().map(|(k, v)| (k.clone(), v.clone()))),
+        "page_builder": sorted(support.page_builder.iter().map(|(k, v)| (k.clone(), v.clone()))),
+        "terms": sorted(support.terms.iter().map(|(k, v)| (*k, v.clone()))),
+    })
+}

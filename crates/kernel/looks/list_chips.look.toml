@@ -1,0 +1,4 @@
+# The `list_chips` look (docs/design/display.md, section 2).
+label = "Chips"
+accepts = ["list"]
+classes = ["chips--accent"]

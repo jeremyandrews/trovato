@@ -126,6 +126,26 @@ interface db {
     /// than 500 is refused whole with -82 (ERR_DB_BATCH_TOO_LARGE). Returns
     /// the rows written. Added by B80: a new function, no signature changed.
     insert-many: func(table: string, rows-json: string) -> result<u64, string>;
+
+    /// Run 1 to 50 writes in one transaction: all of them or none. `ops-json`
+    /// is an array of `{"op": "insert", "table", "data"}`, `{"op": "update",
+    /// "table", "set"?, "add"?, "where", "guard"?}`, `{"op": "delete",
+    /// "table", "where", "guard"?}` and `{"op": "upsert", "table", "data",
+    /// "conflict"}`, each taking what its single call takes. `add` maps a
+    /// column to an integer written as `col = col + n`, negative to subtract;
+    /// an update holds `set`, `add` or both. `guard: true` rolls the whole
+    /// batch back when that update or delete matches no row (-87,
+    /// ERR_DB_GUARD_UNMATCHED). A unique or exclusion violation rolls it back
+    /// with -88 (ERR_DB_CONSTRAINT). Every op passes its single call's checks
+    /// before anything runs, so one refusal writes nothing; more than 50 ops
+    /// or an answer too large for the output buffer (rolled back) is -82 and a
+    /// malformed op or an empty array is -14. Ops run in order and
+    /// cannot refer to one another's results, so a plugin that needs an id
+    /// supplies its own. Each statement has the single calls' timeout, and the
+    /// batch is rolled back past three times it. Returns a JSON array with one
+    /// entry per op: the row for insert and upsert, `{"rows": n}` for update
+    /// and delete. Added by B491: a new function, no signature changed.
+    batch: func(ops-json: string) -> result<string, string>;
     query-raw: func(sql: string, params-json: string) -> result<string, string>;
     execute-raw: func(sql: string, params-json: string) -> result<u64, string>;
 
@@ -179,7 +199,7 @@ interface user-api {
     /// costs one query per hundred, not one per member; a malformed id or
     /// more than 100 is refused.
     ///
-    /// Added by B73, after 0.104.0: a new function in an existing interface
+    /// Added by B73 in 0.105.0: a new function in an existing interface
     /// and a new manifest capability; no existing signature changed.
     load-users: func(user-ids: list<string>) -> result<string, string>;
 
@@ -196,7 +216,7 @@ interface user-api {
     /// No status or identity filter beyond the capability gate: a blocked
     /// account or the anonymous account answers like any other.
     ///
-    /// Added by B179, after 0.104.0: a new function in an existing interface
+    /// Added by B179 in 0.105.0: a new function in an existing interface
     /// and no new manifest capability; no existing signature changed.
     find-user-by-name: func(name: string) -> result<string, string>;
 
@@ -209,7 +229,7 @@ interface user-api {
     /// name, matching case-insensitively. `prefix` must be 1 to 255
     /// characters; the same visibility rule as `find-user-by-name` applies.
     ///
-    /// Added by B179, after 0.104.0: a new function in an existing interface
+    /// Added by B179 in 0.105.0: a new function in an existing interface
     /// and no new manifest capability; no existing signature changed.
     find-users-by-name-prefix: func(prefix: string) -> result<string, string>;
 }
@@ -226,6 +246,12 @@ interface plugin-api {
     invoke: func(plugin-name: string, function-name: string, payload: string)
         -> result<string, string>;
     plugin-exists: func(plugin-name: string) -> bool;
+
+    /// The name of the plugin whose `invoke` started the function now
+    /// running: the direct caller, not the first plugin of a chain. `none` in
+    /// a tap the kernel dispatched. The kernel sets it, so the callee cannot
+    /// be told otherwise. Added by B491: a new function, no signature changed.
+    caller: func() -> option<string>;
 }
 
 /// Structured logging.
@@ -291,7 +317,7 @@ interface crypto-api {
     /// is not a usable P-256 key, `header-json` or `claims-json` is not valid
     /// JSON, and a header that names an `alg` other than `ES256`.
     ///
-    /// Added by B273, after 0.106.0: a new function in an existing
+    /// Added by B273 in 0.106.0: a new function in an existing
     /// interface; no existing signature changed.
     sign-jwt-es256: func(key-ref: string, header-json: string, claims-json: string) -> result<string, s32>;
 }
@@ -372,12 +398,22 @@ interface queue {
     /// applies v2 retry/backoff/dead-letter semantics regardless of entry point.
     /// `payload-json` must be well-formed JSON.
     enqueue: func(queue-name: string, payload-json: string, opts-json: string) -> result<_, string>;
+
+    /// Push into a queue another plugin has shared with the caller (B81a).
+    /// The owner declares `shared_with` in its `tap-queue-info` entry; the
+    /// kernel reads that at push time and refuses (`-42`) when the owner is not
+    /// loaded, does not declare the queue, or does not list the caller. The job
+    /// is stored under the owner and reaches its `tap-queue-worker` as
+    /// `{ "sender", "queue", "payload" }`, the sender being the caller's name
+    /// as the kernel knows it. `payload-json` must be well-formed JSON.
+    push-to: func(owner: string, queue-name: string, payload-json: string) -> result<_, string>;
 }
 
 /// Outgoing mail, narrow by construction (added at 0.101).
 ///
-/// **The caller does not name the recipient.** A host function that sends to an
-/// address the plugin supplies is a spam relay, and the blast radius is the
+/// **The caller does not name the recipient** of `send-to-site-contacts` or
+/// `send-to-user`; only `send-to-address`, behind two grants, lets it. A host
+/// function that sends to an address the plugin supplies is a spam relay, and the blast radius is the
 /// site's mail reputation and its SMTP credentials rather than the plugin's own
 /// data. `send-to-site-contacts` sends to the address the site configured
 /// (`site_mail`) and nowhere else: enough for a visitor to reach the site owner,
@@ -406,7 +442,7 @@ interface mail {
 
     /// Send to the site's configured contact address only. No caller recipient.
     ///
-    /// For both functions in this interface, success means the message was
+    /// For every function in this interface, success means the message was
     /// accepted for delivery: written to the kernel's durable outbox, which
     /// sends it with retries. It does not mean delivered, and a later bounce
     /// is not reported back. An error means it was not accepted. (BG18; the
@@ -430,9 +466,34 @@ interface mail {
     /// code for all three); a user who opted out of this plugin's mail; and the
     /// subject and body rules `send-to-site-contacts` applies.
     ///
-    /// Added by B73, after 0.104.0: a new function in an existing interface
+    /// Added by B73 in 0.105.0: a new function in an existing interface
     /// and a new manifest capability; no existing signature changed.
     send-to-user: func(user-id: string, subject: string, body: string) -> result<_, string>;
+
+    /// Send a plain text message to one email address the plugin supplies (a
+    /// booking guest's, a form submitter's), for a plugin that has both grants:
+    /// it declares `mail_addresses = true` under `[capabilities]` and the
+    /// operator names it in `PLUGIN_MAIL_ADDRESS_ALLOW`. Declaring `mail` or
+    /// `mail_users` alone reaches nothing new.
+    ///
+    /// The message goes from the site's `from` address with a footer saying
+    /// the address was given at this site and may be ignored. No attachments,
+    /// no unsubscribe link: the message is transactional.
+    ///
+    /// Bounded by two buckets: `mail_addresses` per plugin (200 an hour by
+    /// default) and `mail_address` per plugin and recipient (5 an hour by
+    /// default). The address is never written to a log line at info or above,
+    /// an error or a return value.
+    ///
+    /// Refused: without either grant (one code, so a plugin cannot probe the
+    /// operator setting); past either bucket; an address that is not exactly
+    /// one plain mailbox; and the subject and body rules
+    /// `send-to-site-contacts` applies. Success means accepted by the outbox,
+    /// not delivered.
+    ///
+    /// Added in 0.107.0: a new function in an existing interface and a new
+    /// manifest capability; no existing signature changed.
+    send-to-address: func(address: string, subject: string, body: string) -> result<_, string>;
 }
 
 /// Text formats: filter text the way the kernel renders a field in a format.
@@ -443,7 +504,7 @@ interface mail {
 /// item forms apply: `plain_text` always, `filtered_html` with
 /// `use filtered_html`, `full_html` with `use full_html`.
 ///
-/// Added by B71, after 0.104.0.
+/// Added by B71 in 0.105.0.
 interface text-format {
     /// Filter `text` through the named format. Errors when the format is
     /// unknown or the acting user may not use it; never returns the text
@@ -479,9 +540,35 @@ interface text-format {
 /// 100 rows, 32 filters, 8 sorts, 3 relationships. Statements run under a
 /// 5 second timeout (-12 when it is hit).
 ///
-/// Added by B80, after 0.105.0: a new interface; no existing signature changed.
+/// Added by B80 in 0.105.0: a new interface; no existing signature changed.
 interface query {
     run: func(definition-json: string, options-json: string) -> result<string, string>;
+}
+
+/// Document conversion: turn a stored file (DOCX, ODT, PDF or plain text) into
+/// Markdown.
+///
+/// `convert-file` takes a `file_managed` id and `options-json`, `{max_pages?,
+/// max_input_bytes?, save_images?}`, every key optional (a limit can only be
+/// made tighter than the site's `doc_convert` setting). It returns
+/// `{markdown, images: [file ids], report: {pages, words, warnings}}`: each
+/// image the document carries is saved as a permanent file of the source
+/// file's owner and the Markdown points at its public URL. The source file is
+/// never changed. The conversion runs under a time limit (`time_limit_secs`,
+/// default 60) and a panic in a parser is an error, not a crash.
+///
+/// The error is a short code: `not-found`, `too-large`, `needs-ocr` (a PDF
+/// without a text layer), `malformed`, `unsupported`, `timed-out` or `denied`.
+/// Through the core ABI each is a negative code, `-120` (`not-found`) to `-126`
+/// (`denied`) in that order, and the SDK names them in `host_errors`.
+///
+/// In a request the acting user must be able to view the file. From cron or
+/// the queue worker the plugin must also declare `item_background`, else
+/// `denied`.
+///
+/// Added by B297c: a new interface; no existing signature changed.
+interface doc-convert {
+    convert-file: func(file-id: string, options-json: string) -> result<string, string>;
 }
 
 /// Owned vocabularies: vocabularies that belong to an owner the plugin
@@ -491,10 +578,30 @@ interface query {
 /// this plugin declared (-90), the id a new machine name (-91 invalid, -92
 /// taken). `list-owned` returns the owner's vocabularies as a JSON array.
 ///
-/// Added by B108, after 0.104.0: a new interface; no existing signature changed.
+/// Added by B108 in 0.105.0: a new interface; no existing signature changed.
 interface vocabulary {
     create-owned: func(request-json: string) -> result<string, string>;
     list-owned: func(owner-type: string, owner-id: string) -> result<string, string>;
+}
+
+/// Geocoding (B320): an address to coordinates, through the `geo.geocode`
+/// provider slot (`SLOT_GEO_GEOCODE`, `docs/design/slots.md`).
+///
+/// `geocode` takes `{"v": 1, "address", "country"?, "language"?}` (the address
+/// at most 512 characters, the country a two letter code) and returns the answer
+/// as JSON discriminated by `result`: `found` with `latitude`, `longitude`,
+/// `label` and `accuracy`; `not_found`; `temporary` or `permanent` with a
+/// `message`; or `unavailable` when only the built in provider is chosen (when
+/// a plugin provider was asked and every one failed, the answer is `temporary`). A failure to geocode is an
+/// answer, never an error, so a save can go on without a point. The kernel
+/// caches answers (30 days, `not_found` one day) and keeps each provider to the
+/// minimum interval its manifest declares. The address goes to the vendor the
+/// operator chose. Errors: -10 when the kernel has no geocoding service, -14 for
+/// a request that is not JSON of this shape.
+///
+/// Added by B320 in 0.107.0: a new interface; no existing signature changed.
+interface geo {
+    geocode: func(request-json: string) -> result<string, string>;
 }
 
 /// Precise timers (B278): work due at a known second, not on the next cron run.
@@ -511,7 +618,7 @@ interface vocabulary {
 /// the site's limit, a repeat under the site's minimum, and a plugin already
 /// holding as many timers as the site allows.
 ///
-/// Added by B278, after 0.106.0: a new interface; no existing signature changed.
+/// Added by B278 in 0.106.0: a new interface; no existing signature changed.
 interface timer {
     set: func(timer-json: string) -> result<_, string>;
     cancel: func(name: string) -> result<bool, string>;
@@ -537,7 +644,7 @@ interface timer {
 /// Errors: -110 invalid, -111 not found, -112 denied, -113 conflict (policy or
 /// state), -114 the group is full.
 ///
-/// Added by B298c, after 0.106.0: a new interface; no existing signature changed.
+/// Added by B298c in 0.106.0: a new interface; no existing signature changed.
 interface group-api {
     is-member: func(group-id: string) -> result<bool, string>;
     member-roles: func(group-id: string) -> result<string, string>;
@@ -603,6 +710,8 @@ world plugin {
     import vocabulary;
     import timer;
     import group-api;
+    import geo;
+    import doc-convert;
 
     // --- Tap export naming convention (PF-3 / D-1, sub-decision 1) ----------
     // Host *import* fields above are kebab-case and match these WIT identifiers
@@ -653,12 +762,16 @@ world plugin {
 
     // Field-level access control. The opaque `field-access-json` carries a
     // BATCH: a FieldAccessBatchInput { user{user_id,authenticated,permissions},
-    // item_type, operation ("view"|"edit"), fields[] } — one dispatch decides a
-    // whole field set for one type. The plugin returns a FieldAccessBatchResult
+    // item_type, operation ("view"|"edit"), fields[], item? } — one dispatch
+    // decides a whole field set for one type. The optional `item` block, present
+    // when the decision is about a real item, is { groups[{group_id, group_type,
+    // relation ("group"|"content"), member, roles[]}] }: the groups holding the
+    // item and the viewer's roles in each. A decision is a function of the
+    // viewer, type, field, operation and that block alone: no item id and no
+    // field value is sent. The plugin returns a FieldAccessBatchResult
     // { decisions: map<field, "Allow"|"Deny"|"NoOpinion"> }; an absent field is
     // NoOpinion. The kernel aggregates deny-wins across plugins with a fail-open
-    // default (NoOpinion / no implementer => visible). Granularity is type-level
-    // (no per-item identity); per-item is a post-1.0 additive `item` block.
+    // default (NoOpinion / no implementer => visible).
     export tap-field-access: func(field-access-json: string) -> string;
 
     // Categories (dispatch pending) — term-json/term-id payloads grounded by the
@@ -734,6 +847,20 @@ world plugin {
     // Search
     export tap-item-update-index: func(item-json: string) -> string;
 
+    // Field kinds (additive): a plugin declares kinds
+    // of field as data. `tap-field-kinds` answers a JSON array of FieldKind
+    // ({name "<plugin>:<kind>", label, parts[{name, label, required, input}]}),
+    // read once when plugins load. The two optional taps below take a
+    // FieldKindRequest {values[{field, delta, kind, settings, value}]} holding
+    // every value of the plugin's kinds in one item, once per plugin per write
+    // or render. `tap-field-validate` answers {values:[normalised...]} in the
+    // same order or {errors:[{field, delta, part, message}]}; the kernel then
+    // re-runs the structural check on what came back. `tap-field-render`
+    // answers {html:[fragment...]}; every fragment is sanitised by the kernel.
+    export tap-field-kinds: func() -> string;
+    export tap-field-validate: func(request-json: string) -> string;
+    export tap-field-render: func(request-json: string) -> string;
+
     // Cron & queues
     export tap-cron: func() -> result<_, string>;
     export tap-queue-info: func() -> string;
@@ -779,6 +906,17 @@ world plugin {
     // end took it must fail (trap or unreadable output), which is retried
     // without falling over, so one attempt never reaches two providers.
     export tap-slot-mail-transport: func(message-json: string) -> string;
+
+    // Provider slot `geo.geocode` (B320). Called only on a plugin the operator
+    // chose for the slot (`SLOT_GEO_GEOCODE`). The input is `{"v": 1, "address",
+    // "country"?, "language"?}`; the output is `{"result":"found","latitude",
+    // "longitude","label","accuracy"}`, `{"result":"not_found"}`,
+    // `{"result":"temporary","message"}` or `{"result":"permanent","message"}`.
+    // Geocoding is idempotent: `temporary` and an unreadable answer fall over to
+    // the next provider, `found`, `not_found` and `permanent` end the chain. A
+    // manifest may declare `[slots.min_interval_ms] "geo.geocode" = 1000`, the
+    // least time between two calls to the provider on one server.
+    export tap-slot-geo-geocode: func(request-json: string) -> string;
 
     // Account-recovery extension point (FR-7c). A plugin provides one or more
     // recovery *methods*; the kernel owns the *flow* (account binding, the flow

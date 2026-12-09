@@ -2808,3 +2808,202 @@ async fn an_imported_item_is_its_own_group_and_never_joins_another() {
         .expect("re-imported");
     db.cleanup().await;
 }
+
+/// A gather's spread, row, wrapper, exposed sorts and offset leave with its
+/// export and arrive with its import unchanged, beside the `format` the
+/// previous release reads (B478e).
+#[tokio::test]
+async fn a_gather_spread_display_survives_export_and_import() {
+    let source = ScratchDb::new("spreadexport").await;
+    let query: trovato_kernel::gather::GatherQuery = serde_json::from_value(serde_json::json!({
+        "query_id": "spread_round_trip",
+        "label": "Spread round trip",
+        "definition": { "base_table": "item", "item_type": "page" },
+        "display": {
+            "format": "grid",
+            "items_per_page": 12,
+            "spread": { "name": "grid", "settings": { "columns": { "base": 1, "md": 3 }, "gap": "lg" } },
+            "row": { "lens": "summary", "first": { "count": 1, "lens": "card" } },
+            "wrapper": {
+                "title": "Posts in {term.label}",
+                "grouping": [{ "field": "created", "transform": "year", "heading_level": 2 }],
+                "summary": true,
+                "pager": "load_more"
+            },
+            "exposed_sorts": [{ "field": "title", "label": "Title" }],
+            "offset": 1
+        },
+        "plugin": "core"
+    }))
+    .expect("the gather deserializes");
+    source
+        .storage()
+        .save(&trovato_kernel::config_storage::ConfigEntity::GatherQuery(
+            Box::new(query.clone()),
+        ))
+        .await
+        .expect("save the gather");
+
+    let export = TempConfigDir::new("spreadexport");
+    if let Err(e) = export_config(&source.storage(), source.pool(), export.path(), false).await {
+        panic!("export must succeed: {e:#}");
+    }
+    let file = std::fs::read_dir(export.path())
+        .expect("the export directory")
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .find(|path| {
+            path.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("gather_query.spread_round_trip"))
+        })
+        .expect("the gather is exported");
+    let exported = std::fs::read_to_string(&file).expect("read the export");
+    assert!(yaml_declares(&exported, "format", "grid"), "{exported}");
+
+    let target = ScratchDb::new("spreadimport").await;
+    let only = TempConfigDir::new("spreadimport");
+    only.write(
+        file.file_name().and_then(|n| n.to_str()).expect("a name"),
+        &exported,
+    );
+    if let Err(e) = import_config(&target.storage(), target.pool(), only.path(), false).await {
+        panic!("the gather must import clean: {e:#}");
+    }
+    let imported = target
+        .storage()
+        .load(entity_types::GATHER_QUERY, "spread_round_trip")
+        .await
+        .expect("load the gather")
+        .and_then(trovato_kernel::config_storage::ConfigEntity::into_gather_query)
+        .expect("the gather is imported");
+    assert_eq!(imported.display.layout, query.display.layout);
+    assert_eq!(imported.display.format, query.display.format);
+
+    source.cleanup().await;
+    target.cleanup().await;
+}
+
+// =============================================================================
+// AI profile (B407a)
+// =============================================================================
+
+/// A profile with every section filled, as stored JSON.
+fn full_ai_profile_json() -> serde_json::Value {
+    serde_json::json!({
+        "brand": {"voice": "Warm, direct, a little dry. Short words."},
+        "language": "follow_visitor",
+        "boundaries": {
+            "decline": "medical advice, legal advice, competitors",
+            "handoff": "I can't help with that here, but our team can.",
+            "handoff_url": "https://example.com/contact"
+        },
+        "surfaces": {
+            "chatbot": {
+                "persona": {"name": "Ada", "tone": "cheerful and patient", "formality": "friendly"},
+                "answer": {"length": "short", "format": "markdown", "cite_sources": true},
+                "use_brand": null
+            },
+            "assistant": {
+                "persona": {"name": "Max", "tone": "precise", "formality": "plain"},
+                "answer": {"length": "medium", "format": "plain", "cite_sources": null},
+                "use_brand": true
+            },
+            "assistant:gather": {
+                "persona": {"name": "", "tone": "patient with query syntax", "formality": "formal"},
+                "answer": {"length": "long", "format": null, "cite_sources": null},
+                "use_brand": null
+            }
+        }
+    })
+}
+
+/// Export a site with every profile section filled, import the set into a
+/// second database, and the `ai_profile` row there is the same JSON.
+#[tokio::test]
+async fn the_ai_profile_survives_export_and_re_import() {
+    use trovato_kernel::services::ai_profile::{AiProfile, AiProfileService, CONFIG_KEY};
+
+    let first = ScratchDb::new("aiprof1").await;
+    let second = ScratchDb::new("aiprof2").await;
+
+    let profile: AiProfile = serde_json::from_value(full_ai_profile_json()).unwrap();
+    AiProfileService::new(first.pool().clone())
+        .save(&profile)
+        .await
+        .expect("a filled profile within its caps saves");
+    let saved = trovato_kernel::models::SiteConfig::get(first.pool(), CONFIG_KEY)
+        .await
+        .unwrap()
+        .expect("the profile is stored under its key");
+    assert_eq!(saved, full_ai_profile_json());
+
+    let exported = TempConfigDir::new("aiprofexport");
+    export_config(&first.storage(), first.pool(), exported.path(), false)
+        .await
+        .expect("export succeeds");
+    assert!(
+        exported.path().join("variable.ai_profile.yml").exists(),
+        "the profile is exported as a variable"
+    );
+    import_config(&second.storage(), second.pool(), exported.path(), false)
+        .await
+        .expect("import succeeds");
+
+    let imported = trovato_kernel::models::SiteConfig::get(second.pool(), CONFIG_KEY)
+        .await
+        .unwrap()
+        .expect("the profile is imported");
+    assert_eq!(
+        imported, saved,
+        "the same ai_profile JSON after the round trip"
+    );
+    let loaded = AiProfileService::new(second.pool().clone())
+        .load()
+        .await
+        .unwrap();
+    assert_eq!(loaded, profile);
+
+    first.cleanup().await;
+    second.cleanup().await;
+}
+
+/// The caps hold through the service: save refuses an over cap profile and
+/// writes nothing; a row stored over its caps (by hand, or by an import)
+/// loads truncated.
+#[tokio::test]
+async fn the_ai_profile_caps_hold_on_save_and_on_load() {
+    use trovato_kernel::services::ai_profile::{
+        AiProfile, AiProfileService, BRAND_VOICE_MAX_CHARS, CONFIG_KEY,
+    };
+
+    let db = ScratchDb::new("aiprofcaps").await;
+    let service = AiProfileService::new(db.pool().clone());
+
+    let mut over = AiProfile::default();
+    over.brand.voice = "ü".repeat(BRAND_VOICE_MAX_CHARS + 1);
+    let err = service
+        .save(&over)
+        .await
+        .expect_err("an over cap voice is refused");
+    assert!(format!("{err:#}").contains("brand.voice"), "{err:#}");
+    assert_eq!(
+        trovato_kernel::models::SiteConfig::get(db.pool(), CONFIG_KEY)
+            .await
+            .unwrap(),
+        None,
+        "a refused save writes nothing"
+    );
+
+    trovato_kernel::models::SiteConfig::set(
+        db.pool(),
+        CONFIG_KEY,
+        serde_json::to_value(&over).unwrap(),
+    )
+    .await
+    .unwrap();
+    let loaded = service.load().await.unwrap();
+    assert_eq!(loaded.brand.voice, "ü".repeat(BRAND_VOICE_MAX_CHARS));
+
+    db.cleanup().await;
+}

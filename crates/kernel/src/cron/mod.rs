@@ -231,6 +231,8 @@ const JOB_ABANDON_SLACK: Duration = Duration::from_secs(30);
 /// Terminal outcome of a single queue job dispatch (P11d drain stats).
 #[derive(Debug, Clone, Copy)]
 enum JobOutcome {
+    /// A policy restriction finished the job.
+    Skipped,
     /// Worker returned; the row was deleted.
     Succeeded,
     /// Worker failed and the row was rescheduled with backoff.
@@ -243,6 +245,7 @@ impl JobOutcome {
     /// Stable name for the outcome, for the per-job log line.
     fn as_str(self) -> &'static str {
         match self {
+            Self::Skipped => "skipped",
             Self::Succeeded => "succeeded",
             Self::Retried => "retried",
             Self::DeadLettered => "dead_lettered",
@@ -267,7 +270,7 @@ impl QueueDrainStats {
     /// Fold one job's terminal outcome into the running totals.
     fn record(&mut self, outcome: JobOutcome) {
         match outcome {
-            JobOutcome::Succeeded => self.succeeded += 1,
+            JobOutcome::Skipped | JobOutcome::Succeeded => self.succeeded += 1,
             JobOutcome::Retried => self.retried += 1,
             JobOutcome::DeadLettered => self.dead_lettered += 1,
         }
@@ -573,6 +576,31 @@ fn parse_queue_concurrency(output: &str) -> BTreeMap<String, usize> {
     widths
 }
 
+/// Whether a `tap_queue_info` result declares `queue` shared with `sender`.
+///
+/// Each entry may carry `"shared_with": [plugin name, ...]`. Deny by default: a
+/// queue that is not declared, or declares no `shared_with`, or does not list
+/// `sender`, is not shared with it. A duplicated name is shared only when every
+/// declaration of it lists `sender`, the safe reading of a contradiction, as
+/// for `concurrency`.
+pub(crate) fn queue_shared_with(output: &str, queue: &str, sender: &str) -> bool {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(output) else {
+        return false;
+    };
+    let mut declared = value
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|q| q.get("name").and_then(serde_json::Value::as_str) == Some(queue))
+        .peekable();
+    declared.peek().is_some()
+        && declared.all(|q| {
+            q.get("shared_with")
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(|names| names.iter().any(|n| n.as_str() == Some(sender)))
+        })
+}
+
 /// Dispatch `tap_queue_worker` for one claimed job and record its terminal
 /// outcome (P11d). Runs as an independent task so a plugin's declared
 /// concurrency actually executes in parallel.
@@ -660,6 +688,8 @@ async fn run_queue_job_inner(
     job: ClaimedJob,
     invocation_sink: Arc<AtomicU64>,
 ) -> Result<JobOutcome> {
+    // A job another plugin pushed was stored already wrapped in the sender
+    // envelope by `push-to`, so every payload is delivered as stored.
     // Infallible: payload came from JSONB and round-trips to a string.
     let input_json = serde_json::to_string(&job.payload).unwrap_or_else(|_| "{}".to_string());
 
@@ -686,9 +716,15 @@ async fn run_queue_job_inner(
     let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
 
     let settled = match outcome {
-        DispatchOutcome::Ok(_) => {
+        DispatchOutcome::Ok(result) => {
             mark_job_succeeded(&pool, job.id).await?;
-            Ok(JobOutcome::Succeeded)
+            let skipped = serde_json::from_str::<serde_json::Value>(&result.output)
+                .is_ok_and(|v| v["status"] == "skipped" && v["reason"] == "ai_disabled");
+            Ok(if skipped {
+                JobOutcome::Skipped
+            } else {
+                JobOutcome::Succeeded
+            })
         }
         // The guest used its whole budget of *guest* CPU and was cut off.
         // Retrying buys another full budget burned against the same wall, so it
@@ -988,6 +1024,10 @@ async fn run_embed_job(
     // applies the P11c per-op timeout + circuit breaker internally.
     let caller = crate::services::ai_provider::AiCaller::kernel(KERNEL_EMBED_PLUGIN, true);
     match ai.embed(&text, &caller).await {
+        Err(e) if crate::services::ai_switch::is_disabled(&e) => {
+            mark_job_succeeded(&pool, job.id).await?;
+            Ok(JobOutcome::Skipped)
+        }
         Ok(Some(result)) => {
             match vector_store {
                 Some(store) if store.is_available().await => {
@@ -1096,6 +1136,8 @@ pub struct CronService {
     /// `CronService` on its own, which is today's behaviour: no plugin
     /// reaches a private or loopback address.
     http_allow: Arc<crate::host::http::PluginHttpAllowRuntime>,
+    /// The operator list of plugins that may mail an address they supply.
+    mail_address_allow: Arc<crate::plugin_mail_allow::PluginMailAddressAllow>,
     pagefind_enabled: bool,
     /// `true` in `host` tenancy mode, where the static (Pagefind) index is not
     /// built (hosted tenancy part 6): it is one bundle for the whole install,
@@ -1114,6 +1156,9 @@ pub struct CronService {
     /// `CronService` on its own; a `query` call from `tap_cron` or
     /// `tap_queue_worker` then gets `ERR_NO_SERVICES`.
     gather: Option<Arc<GatherService>>,
+    /// The document conversion service the background dispatch services carry
+    /// for the `doc-convert` host interface (B297c).
+    doc_convert: Option<Arc<crate::services::doc_convert::DocConvertService>>,
     /// The directory the generated Pagefind index is written to.
     ///
     /// Defaults to `./static/pagefind` so a harness without a `Config` still has
@@ -1174,8 +1219,10 @@ impl CronService {
             vector_store: None,
             http: build_http_client(),
             http_allow: Arc::new(crate::host::http::PluginHttpAllowRuntime::empty()),
+            mail_address_allow: Arc::default(),
             items: None,
             gather: None,
+            doc_convert: None,
             pagefind_enabled: false,
             static_index_off: false,
             pagefind_output_dir: PathBuf::from("./static/pagefind"),
@@ -1205,8 +1252,10 @@ impl CronService {
             vector_store: None,
             http: build_http_client(),
             http_allow: Arc::new(crate::host::http::PluginHttpAllowRuntime::empty()),
+            mail_address_allow: Arc::default(),
             items: None,
             gather: None,
+            doc_convert: None,
             pagefind_enabled: false,
             static_index_off: false,
             pagefind_output_dir: PathBuf::from("./static/pagefind"),
@@ -1338,6 +1387,15 @@ impl CronService {
         self.items = Some(items);
     }
 
+    /// Set the conversion service `tap_cron` and `tap_queue_worker` reach the
+    /// `doc-convert` host interface with.
+    pub fn set_doc_convert_service(
+        &mut self,
+        service: Arc<crate::services::doc_convert::DocConvertService>,
+    ) {
+        self.doc_convert = Some(service);
+    }
+
     /// Set the gather service `tap_cron` and `tap_queue_worker` reach the
     /// `query` host interface with.
     ///
@@ -1355,6 +1413,15 @@ impl CronService {
     /// at startup: the same `Arc` `tap_services` carries.
     pub(crate) fn set_http_allow(&mut self, allow: Arc<crate::host::http::PluginHttpAllowRuntime>) {
         self.http_allow = allow;
+    }
+
+    /// Attach the `PLUGIN_MAIL_ADDRESS_ALLOW` list, so `tap_cron` and
+    /// `tap_queue_worker` honour the same grants a request-path call does.
+    pub(crate) fn set_mail_address_allow(
+        &mut self,
+        allow: Arc<crate::plugin_mail_allow::PluginMailAddressAllow>,
+    ) {
+        self.mail_address_allow = allow;
     }
 
     /// Wire in search, so cron prunes its analytics past the retention window.
@@ -2718,6 +2785,7 @@ impl CronService {
         )
         .with_plugin_runtime(dispatcher.runtime().clone())
         .with_http_allow(self.http_allow.clone())
+        .with_mail_address_allow(self.mail_address_allow.clone())
         // A fresh registry per background dispatch, not a shared one: a
         // background drain is not the hot path `sign-jwt-es256` is for, and
         // `CronService` has no long-lived place to hold one of its own.
@@ -2745,6 +2813,9 @@ impl CronService {
         // viewer and `item_background` before it reads this.
         if let Some(gather) = &self.gather {
             services.set_gather_service(gather);
+        }
+        if let Some(doc_convert) = &self.doc_convert {
+            services.set_doc_convert_service(doc_convert);
         }
         services
     }

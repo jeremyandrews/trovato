@@ -1,0 +1,3 @@
+# The `contact_plain` look (docs/design/display.md, section 2).
+label = "Plain"
+accepts = ["email", "telephone"]

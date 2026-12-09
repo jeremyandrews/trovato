@@ -1,0 +1,55 @@
+# The `table` spread (docs/design/display.md, section 4): one row per
+# result, one column per value. Rows are fields only.
+label = "Table"
+description = "One row per result and one column per value, sortable by the exposed sorts."
+rows = "both"
+row_mode = "fields"
+stylesheets = ["css/spreads/table.css"]
+classes = ["spread-table--sticky"]
+cell_width = "100vw"
+
+[[settings]]
+name = "caption"
+label = "Caption"
+help = "Names the table for screen readers. Empty is the gather's title."
+type = "text"
+max_length = 200
+default = ""
+
+[[settings]]
+name = "caption_visible"
+label = "Show the caption"
+type = "boolean"
+default = false
+
+[[settings]]
+name = "sortable"
+label = "Column headings sort by the exposed sorts"
+type = "boolean"
+default = true
+
+[[settings]]
+name = "sticky_header"
+label = "Header stays in view while scrolling"
+type = "boolean"
+default = false
+
+[[settings]]
+name = "stack_below"
+label = "Stack rows as cards below"
+type = "select"
+default = "md"
+options = [
+  { value = "none", label = "Never" },
+  { value = "sm", label = "Small screens" },
+  { value = "md", label = "Medium screens" },
+  { value = "lg", label = "Large screens" },
+]
+
+[[settings]]
+name = "low_priority"
+label = "Columns hidden first on narrow screens"
+help = "Their keys, separated by commas."
+type = "text"
+max_length = 500
+default = ""

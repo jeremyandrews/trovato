@@ -1,0 +1,10 @@
+# The `read_more` look (docs/design/display.md, section 2).
+label = "Read more link"
+accepts = ["read_more"]
+
+[[settings]]
+name = "text"
+label = "Text"
+type = "text"
+max_length = 64
+default = "Read more"

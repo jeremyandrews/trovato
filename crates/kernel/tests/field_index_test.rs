@@ -135,21 +135,13 @@ fn fields_setting(note_filterable: Option<bool>) -> Value {
 }
 
 async fn site(label: &str) -> Site {
-    site_with_ttl(label, Duration::from_secs(60)).await
-}
-
-/// A site whose content type cache keeps an entry for `type_ttl`.
-///
-/// Its own database, a copy of the seeded [`template`]: every test still
-/// changes only its own items, settings and indexes.
-async fn site_with_ttl(label: &str, type_ttl: Duration) -> Site {
     install_capture();
     let db = ScratchDb::create_from_template(label, template().await).await;
     let pool = db.pool().clone();
 
     let types = Arc::new(ContentTypeRegistry::new(
         pool.clone(),
-        type_ttl,
+        Duration::from_secs(60),
         Default::default(),
     ));
     types.reload_from_db().await.unwrap();
@@ -165,7 +157,7 @@ async fn site_with_ttl(label: &str, type_ttl: Duration) -> Site {
 /// The label of the seeded database the tests copy.
 const TEMPLATE: &str = "field_index_template";
 
-/// The name of the seeded database every [`site_with_ttl`] copies, built on
+/// The name of the seeded database every [`site`] copies, built on
 /// first use.
 ///
 /// Seeded once per test binary rather than once per test (B396): migrating
@@ -989,23 +981,25 @@ async fn drains_at_once_build_every_index() {
     assert!(field_index::missing(&site.pool).await.unwrap().is_empty());
 }
 
-/// After the content type cache lets a type's entry expire, Gather still
-/// reads each field by its kind, from the copy: a number range compares
-/// numbers and uses the field's index.
+/// When the content type cache has no entry for a type, Gather still reads
+/// each field by its kind, from the copy: a number range compares numbers and
+/// uses the field's index.
 ///
 /// Before, Gather read the field kinds from the cache without loading, so
 /// for a gather run after the entry expired every field read from `fields`
 /// as text. The benchmark at a million items caught it as plans reading
 /// `fields` in the middle of a run (Q06 at 12 s), and a number range
-/// compared text: `'250' >= '100'`, `'1000' < '110'`.
+/// compared text: `'250' >= '100'`, `'1000' < '110'`. Entries no longer expire
+/// (B332), but a type another server wrote is still missing here until the
+/// reload; this drops the entry to stand for that.
 #[tokio::test]
-async fn an_expired_content_type_entry_still_reads_by_kind() {
-    let site = site_with_ttl("field_index_expired", Duration::from_secs(1)).await;
+async fn an_uncached_content_type_entry_still_reads_by_kind() {
+    let site = site("field_index_expired").await;
     site.build_indexes().await;
-    tokio::time::sleep(Duration::from_millis(1500)).await;
+    site.types.invalidate(TYPE);
     assert!(
         site.types.get(TYPE).is_none(),
-        "the entry has expired, as the test needs"
+        "the entry is gone, as the test needs"
     );
 
     let def = definition(json!({"filters": [

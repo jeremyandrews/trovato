@@ -1,0 +1,15 @@
+<article class="item item--page">{#
+  The `full` lens: an item as its own page draws it (docs/design/display.md,
+  section 3). Draws the display plan's tree, `display.lens`, and decides
+  nothing: each region's fields and groups in order, then the cleaned plugin
+  view output. A theme's `elements/item*` template, the item page's template
+  before lenses, still takes precedence at each level of specificity.
+#}
+    <header class="item__header">
+        <h1 class="item__title">{{ item.title }}</h1>
+    </header>
+
+    <div class="item__content">
+        {% include "lens/_regions.html" %}{{ plugin_output | safe }} {# SAFE: plugin_output is cleaned by display::plugin_output::sanitize (Policy::Display) #}
+    </div>
+</article>

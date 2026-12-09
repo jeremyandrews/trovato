@@ -28,6 +28,7 @@
     <p>{{ t(s="{count} item you wrote.", plural="{count} items you wrote.", count=impact.items) }}
     {{ t(s="{count} comment you wrote.", plural="{count} comments you wrote.", count=impact.comments) }}</p>
     {% include "elements/erasure-impact.html" %}
+    {% include "elements/release-impact.html" %}
 
     <h2 class="account-page__section account-page__section--small">{{ t(s="Before you go") }}</h2>
     <p>{{ t(s="If you want a copy of your data, download it first: after this you cannot.") }}

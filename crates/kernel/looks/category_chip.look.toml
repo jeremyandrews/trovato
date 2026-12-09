@@ -1,0 +1,9 @@
+# The `category_chip` look (docs/design/display.md, section 2).
+label = "Chip"
+accepts = ["category_reference"]
+
+[[settings]]
+name = "link"
+label = "Link to the term"
+type = "boolean"
+default = true

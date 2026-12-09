@@ -22,6 +22,50 @@
     var UPLOAD_ENDPOINT = '/api/v1/block-editor/upload';
     var PREVIEW_ENDPOINT = '/api/v1/block-editor/preview';
 
+    // The upload limit is the server's, asked for once; the server checks the
+    // upload again and its answer is the one that counts.
+    var limitRequest = null;
+    function requestUploadLimit() {
+        if (!limitRequest) {
+            limitRequest = Trovato.fetchJson('/file/upload-limit').catch(function () { return null; });
+        }
+        return limitRequest;
+    }
+
+    function humanSize(bytes) {
+        var units = [[1073741824, 'GiB'], [1048576, 'MiB'], [1024, 'KiB']];
+        for (var i = 0; i < units.length; i++) {
+            if (bytes >= units[i][0] && bytes % units[i][0] === 0) {
+                return (bytes / units[i][0]) + ' ' + units[i][1];
+            }
+        }
+        return bytes + ' bytes';
+    }
+
+    /**
+     * Upload an image the way the image tool would, after checking it against
+     * the limit that applies to this person.
+     */
+    function uploadImage(file) {
+        return requestUploadLimit().then(function (limit) {
+            if (limit && limit.max_size) {
+                var typed = limit.by_mime && limit.by_mime[file.type];
+                var max = typed ? Math.min(typed, limit.max_size) : limit.max_size;
+                if (file.size > max) {
+                    Trovato.showMessage(tr('File too large (max {size})', { size: humanSize(max) }), 'error');
+                    return { success: 0 };
+                }
+            }
+            var formData = new FormData();
+            formData.append('image', file);
+            return Trovato.fetchJson(UPLOAD_ENDPOINT, { method: 'POST', body: formData })
+                .catch(function (err) {
+                    Trovato.showMessage(err && err.message ? err.message : tr('Upload failed'), 'error');
+                    return { success: 0 };
+                });
+        });
+    }
+
     // -------------------------------------------------------------------------
     // Trovato <-> Editor.js format mapping
     // -------------------------------------------------------------------------
@@ -111,6 +155,23 @@
         // Build tool config based on allowed types
         var tools = buildToolConfig(allowedTypes || []);
 
+        // Say what an image may weigh before one is chosen: the largest limit
+        // among the image types, from the server.
+        requestUploadLimit().then(function (limit) {
+            if (!limit || !limit.max_size) return;
+            var images = ['image/jpeg', 'image/png', 'image/gif', 'image/webp'];
+            var max = Math.max.apply(null, images.map(function (m) {
+                var typed = limit.by_mime && limit.by_mime[m];
+                return typed ? Math.min(typed, limit.max_size) : limit.max_size;
+            }));
+            var note = document.createElement('p');
+            note.className = 'block-editor__limit';
+            note.textContent = tr('Images: max {size}', { size: humanSize(max) });
+            if (container.parentNode) {
+                container.parentNode.insertBefore(note, container.nextSibling);
+            }
+        });
+
         var editor = new EditorJS({
             holder: container,
             data: editorData,
@@ -169,7 +230,7 @@
                 tools.image = {
                     class: ImageTool,
                     config: {
-                        endpoints: { byFile: UPLOAD_ENDPOINT },
+                        uploader: { uploadByFile: uploadImage },
                         field: 'image'
                     }
                 };

@@ -197,6 +197,9 @@ const PROTECTED_TABLES: &[&str] = &[
     "user_roles",
     "user_mail_preference",
     "user_tenant",
+    // Who holds which role on which blog (hosted tenancy part 8): a write
+    // here is a grant.
+    "user_tenant_role",
     "users",
     "webauthn_credentials",
     "webhook",
@@ -440,6 +443,7 @@ mod tests {
                 item_background: false,
                 user_directory: false,
                 mail_users: false,
+                mail_addresses: false,
                 http_max_transfer: None,
                 public_functions: vec![],
             }),
@@ -578,6 +582,7 @@ mod tests {
                 item_background: false,
                 user_directory: false,
                 mail_users: false,
+                mail_addresses: false,
                 http_max_transfer: None,
                 public_functions: vec![],
             }),

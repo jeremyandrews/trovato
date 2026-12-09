@@ -361,7 +361,10 @@ the kernel already makes on its own writes:
   absolute `http`/`https` URL or a local path; a List field's value must be one
   of its `settings.allowed_values` keys; a Telephone field is filled in with
   its E.164 form (when one can be derived from it) before the check runs, as
-  on every other write path. An item's `comment_mode` must be `inherit`,
+  on every other write path; a DateTime field's `value` must be a local time
+  (`YYYY-MM-DDTHH:MM[:SS]`) that exists in its `zone`, an IANA name, and `utc`
+  is computed from the two on the way in (one written in the file is
+  replaced). An item's `comment_mode` must be `inherit`,
   `open`, `closed` or `hidden`.
 - **References**: every id a record names (author, item, parent comment) must
   be stored or on an earlier line.
@@ -391,11 +394,14 @@ At commit, if anything changed, every cache kind is bumped once
 running server drops its copies and serves the imported content on its next
 request, with no restart. One audit row (`import`) records the counts.
 
-A large file takes minutes, longer than the content type registry keeps its
-copy of a type (`CACHE_TTL_CONTENT_TYPES`, 60 seconds by default). An item's
-type is therefore read from the database when the registry's copy has
-expired, never taken as absent: before B451 a 50,000 record file failed at
-the line it reached at 60 seconds with "content type 'page' does not exist".
+A large file takes minutes, longer than the content type registry's reload
+interval (`CACHE_TTL_CONTENT_TYPES`, 60 seconds by default). An item's type is
+read from the database when the registry has no copy of it, never taken as
+absent: before B451 a 50,000 record file failed at the line it reached at 60
+seconds with "content type 'page' does not exist", because the registry's
+copies then expired on that clock. Since B332 they no longer expire (a reload
+removes a type only once its row is gone), and the fallback stays for a type
+another server wrote that this server's reload has not reached yet.
 
 ## Memory
 

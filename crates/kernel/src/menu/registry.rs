@@ -48,6 +48,10 @@ pub struct MenuDefinition {
     /// Whether this is a local task (tab-style navigation on entity pages)
     #[serde(default)]
     pub local_task: bool,
+    /// Request headers an `api` route is handed, as the plugin declared them;
+    /// `routes::plugin_api` normalizes them when it registers the route.
+    #[serde(default)]
+    pub request_headers: Vec<String>,
 }
 
 fn default_true() -> bool {

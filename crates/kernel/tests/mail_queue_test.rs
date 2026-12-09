@@ -29,6 +29,7 @@ use trovato_kernel::services::email::{EmailService, MailSecret, NewMail, SECRET_
 use trovato_kernel::services::mail_transport::SmtpTransport;
 use trovato_kernel::services::mail_worker::{self, DrainScope, Lane, MailWorker};
 use trovato_kernel::tap::UserContext;
+use trovato_test_utils::ports::ReservedPort;
 use uuid::Uuid;
 
 const FROM: &str = "noreply@bg18.example.test";
@@ -182,8 +183,10 @@ fn reset_path(message: &Envelope) -> String {
 #[test]
 fn a_password_reset_waits_out_a_mail_server_outage() {
     run_test(async {
-        let port = SmtpSink::free_port().await;
-        let app = app_mailing(port).await;
+        // Reserved: the mail server is down (every connection is closed), and
+        // no other test can take the port before the sink comes back on it.
+        let port = ReservedPort::new();
+        let app = app_mailing(port.port()).await;
         let name = common::username("bg18reset");
         let email = format!("{name}@bg18.example.test");
         app.create_test_user(&name, "Bg18-Password-123", &email)
@@ -247,10 +250,11 @@ fn a_password_reset_waits_out_a_mail_server_outage() {
 fn temporary_failures_stop_at_the_attempt_cap_and_stay_visible() {
     run_test(async {
         let app = shared_app().await;
-        let port = SmtpSink::free_port().await;
+        // Held until the test ends: every connection to it is closed.
+        let port = ReservedPort::new();
         let mail = outbox(
             &app.db,
-            port,
+            port.port(),
             MailConfig {
                 max_attempts: 2,
                 ..MailConfig::default()
@@ -1206,7 +1210,8 @@ fn retention_skips_a_row_requeued_while_it_waited() {
     run_test(async {
         let _turn = PURGE_LOCK.lock().await;
         let app = shared_app().await;
-        let mail = outbox(&app.db, SmtpSink::free_port().await, MailConfig::default());
+        let dead = ReservedPort::new();
+        let mail = outbox(&app.db, dead.port(), MailConfig::default());
         let tenant = blog(&app.db, None).await;
         // 8 days, body held: a body to clear. 91 days, body cleared: a row to delete.
         for (days, purged) in [(8_i32, false), (91, true)] {
@@ -1301,7 +1306,8 @@ fn retention_clears_old_bodies_and_deletes_old_rows() {
     run_test(async {
         let _turn = PURGE_LOCK.lock().await;
         let app = shared_app().await;
-        let mail = outbox(&app.db, SmtpSink::free_port().await, MailConfig::default());
+        let dead = ReservedPort::new();
+        let mail = outbox(&app.db, dead.port(), MailConfig::default());
         let tenant = blog(&app.db, None).await;
         let mut ids = Vec::new();
         for tag in ["fresh", "old", "ancient", "waiting"] {

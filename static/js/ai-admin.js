@@ -95,8 +95,15 @@
                 body: new URLSearchParams(new FormData(form))
             })
             .then(function(data) {
-                msgEl.textContent = (data.success ? '\u2705 ' : '\u274c ') + data.message;
-                latEl.textContent = fillTemplate(i18n.latency_template, { ms: data.latency_ms });
+                var text = data.code === 'invalid_request' ? i18n.invalid_request : data.message;
+                msgEl.textContent = (data.success ? '\u2705 ' : '\u274c ') + text;
+                if (data.csrf_token) {
+                    var tokenInput = form.querySelector('[name=_token]');
+                    if (tokenInput) tokenInput.value = data.csrf_token;
+                }
+                latEl.textContent = (typeof data.latency_ms === 'number')
+                    ? fillTemplate(i18n.latency_template, { ms: data.latency_ms })
+                    : '';
                 msgEl.style.color = data.success ? 'var(--success, green)' : 'var(--danger, red)';
             })
             .catch(function(err) {

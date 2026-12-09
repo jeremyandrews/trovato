@@ -1,0 +1,10 @@
+# The `reference_lens` look (docs/design/display.md, section 2).
+label = "Through a lens"
+accepts = ["record_reference"]
+draw = "kernel"
+
+[[settings]]
+name = "lens"
+label = "Lens"
+type = "lens"
+default = "full"

@@ -243,13 +243,7 @@ impl<'de> Deserialize<'de> for TextSize {
     }
 }
 
-/// A palette a theme offers. Its light and dark token sets are part (d)'s;
-/// here only its id and name are read, and every other key is left for it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Palette {
-    pub id: String,
-    pub name: String,
-}
+pub use super::palette::Palette;
 
 /// `[options]` in `theme.toml`: which structural options the theme offers,
 /// with which values, and which fonts. An option left out is not offered.
@@ -316,6 +310,9 @@ pub struct ThemeSchema {
     pub font_budget_kb: u32,
     /// The theme's code face, when it is a web font (`font_code`).
     pub font_code: Option<FontId>,
+    /// Its breakpoints, gap scale and colour tokens, which display settings
+    /// are checked against (`theme::tokens`).
+    pub tokens: super::tokens::ThemeTokens,
 }
 
 impl Default for ThemeSchema {
@@ -328,6 +325,7 @@ impl Default for ThemeSchema {
             defaults: ThemeSettings::kernel_defaults(),
             font_budget_kb: DEFAULT_FONT_BUDGET_KB,
             font_code: None,
+            tokens: super::tokens::ThemeTokens::default(),
         }
     }
 }
@@ -415,7 +413,7 @@ pub const FIELDS: &[&str] = &[
 ];
 
 /// `#rrggbb`, lowercased.
-fn parse_accent(value: &str) -> Option<String> {
+pub(crate) fn parse_accent(value: &str) -> Option<String> {
     let hex = value.strip_prefix('#')?;
     (hex.len() == 6 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
         .then(|| format!("#{}", hex.to_ascii_lowercase()))
@@ -807,6 +805,8 @@ pub struct ManifestSettings {
     pub font_budget_kb: Option<u32>,
     pub font_budget_reason: String,
     pub font_code: Option<FontId>,
+    /// `[breakpoints]`, `[gap_scale]` and `color_tokens`.
+    pub tokens: super::tokens::ManifestTokens,
 }
 
 impl ManifestSettings {
@@ -960,12 +960,14 @@ impl ManifestSettings {
             featured_images: first_or_keep(inherited.featured_images, &options.featured_images),
             ..inherited.clone()
         };
+        let tokens = self.tokens.apply(&base.tokens)?;
         let schema = ThemeSchema {
             options,
             palettes,
             defaults: defaults.clone(),
             font_budget_kb,
             font_code,
+            tokens,
         };
         // The manifest's own defaults, each within its own lists.
         defaults = ThemeSettings::from_input(&schema, &self.defaults, &defaults)
@@ -1042,19 +1044,11 @@ mod tests {
                 post_list: Some(PostList::Log),
                 ..Default::default()
             },
-            palettes: vec![
-                Palette {
-                    id: "bonaccia".into(),
-                    name: "Bonaccia".into(),
-                },
-                Palette {
-                    id: "burrasca".into(),
-                    name: "Burrasca".into(),
-                },
-            ],
+            palettes: crate::theme::palette::tests::fixtures()[..2].to_vec(),
             font_budget_kb: Some(250),
             font_budget_reason: "Literata roman and italic".into(),
             font_code: None,
+            tokens: Default::default(),
         };
         manifest.apply(&ThemeSchema::default(), true).unwrap()
     }
@@ -1323,6 +1317,7 @@ mod tests {
             palettes: vec![Palette {
                 id: "masthead".into(),
                 name: "Masthead".into(),
+                ..crate::theme::palette::tests::fixtures().remove(2)
             }],
             ..Default::default()
         };
@@ -1378,6 +1373,7 @@ mod tests {
             palettes: vec![Palette {
                 id: "bonaccia".into(),
                 name: "Again".into(),
+                ..crate::theme::palette::tests::fixtures().remove(2)
             }],
             ..Default::default()
         };

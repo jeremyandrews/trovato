@@ -1,0 +1,10 @@
+# The `image_url` look (docs/design/display.md, section 2).
+label = "URL only"
+accepts = ["file"]
+
+[[settings]]
+name = "image_style"
+label = "Image style"
+type = "text"
+max_length = 64
+default = ""

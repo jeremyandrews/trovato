@@ -1,0 +1,20 @@
+<!DOCTYPE html>
+<html>
+<head><title>Sample</title><style>p { color: red }</style><script>alert(1)</script></head>
+<body onload="evil()">
+<h1>Field Notes</h1>
+<p onclick="evil()">Some <strong>strong</strong> and <em>emphasised</em> text with a
+<a href="https://example.com/a?b=1">link</a>, <a href="javascript:evil()">a bad link</a>
+and <code>code</code>.</p>
+<iframe src="https://evil.example/"></iframe>
+<form action="/post"><input name="q"><button>Go</button></form>
+<h2>Items</h2>
+<ul><li>One<ul><li>Nested</li></ul></li><li>Two</li></ul>
+<ol><li>First</li><li>Second</li></ol>
+<table><tr><th>Name</th><th>Qty</th></tr><tr><td>Apple</td><td>3</td></tr></table>
+<p><img src="https://example.com/pic.png" alt="A picture"></p>
+<blockquote><p>Quoted words.</p></blockquote>
+<pre>line one
+line two</pre>
+</body>
+</html>

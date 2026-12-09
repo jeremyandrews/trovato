@@ -58,22 +58,25 @@
 
 {#- A one line field: text, email, url, tel, number, date, password, search,
     file. `attrs` is extra attributes written in the calling template
-    (min, max, step, data-…), never user input. -#}
-{% macro field(name, label, value="", type="text", id="", hint="", required=false, optional=false, errors=false, width="", autocomplete="", attrs="", disabled=false, readonly=false, wrapper="") %}
+    (min, max, step, data-…), never user input. `unit` is the unit a number
+    is entered in, already translated, shown after the input and describing
+    it. -#}
+{% macro field(name, label, value="", type="text", id="", hint="", required=false, optional=false, errors=false, width="", autocomplete="", attrs="", disabled=false, readonly=false, wrapper="", unit="") %}
 {% set fid = id | default(value=name) %}{% if not fid %}{% set fid = name %}{% endif %}
-{% set_global error = "" %}{% if errors %}{% for e in errors %}{% if not error and e is object and e.field is defined and e.field == fid %}{% set_global error = t_message(m=e) %}{% endif %}{% endfor %}{% endif %}
+{% set_global error = "" %}{% if errors %}{% for e in errors %}{% if not error and e is object and e.field is defined and (e.field == fid or e.field == name) %}{% set_global error = t_message(m=e) %}{% endif %}{% endfor %}{% endif %}
 <div class="form-item form-item--{{ type }}{% if error %} form-item--error{% endif %}{% if wrapper %} {{ wrapper }}{% endif %}">
     {% if label %}<label class="form-item__label" for="{{ fid }}">{{ label }}{% if required %} <span class="form-item__need">{{ t(s="(required)") }}</span>{% elif optional %} <span class="form-item__need">{{ t(s="(optional)") }}</span>{% endif %}</label>{% endif %}{% if hint %}
     <p class="form-item__description" id="{{ fid }}-hint">{{ hint }}</p>{% endif %}{% if error %}
     <p class="form-item__error" id="{{ fid }}-error"><span class="visually-hidden">{{ t(s="Error:") }}</span> {{ error | safe }}</p>{% endif %} {# SAFE: error is t_message output, already escaped #}
-    <input type="{{ type }}" id="{{ fid }}" name="{{ name }}" class="{% if type == 'file' %}form-file{% else %}form-text{% endif %}{% if width %} form-text--w{{ width }}{% endif %}"{% if type != "file" and type != "password" and value ~ "" != "" %} value="{{ value }}"{% endif %}{% if hint or error %} aria-describedby="{% if hint %}{{ fid }}-hint{% endif %}{% if hint and error %} {% endif %}{% if error %}{{ fid }}-error{% endif %}"{% endif %}{% if error %} aria-invalid="true"{% endif %}{% if autocomplete %} autocomplete="{{ autocomplete }}"{% endif %}{% if required %} required{% endif %}{% if disabled %} disabled{% endif %}{% if readonly %} readonly{% endif %}{% if attrs %} {{ attrs | safe }}{% endif %}> {# SAFE: attrs is written in the calling template, never user input #}
+    <input type="{{ type }}" id="{{ fid }}" name="{{ name }}" class="{% if type == 'file' %}form-file{% else %}form-text{% endif %}{% if width %} form-text--w{{ width }}{% endif %}"{% if type != "file" and type != "password" and value ~ "" != "" %} value="{{ value }}"{% endif %}{% if hint or error or unit %} aria-describedby="{% if hint %}{{ fid }}-hint{% endif %}{% if hint and error %} {% endif %}{% if error %}{{ fid }}-error{% endif %}{% if unit %}{% if hint or error %} {% endif %}{{ fid }}-unit{% endif %}"{% endif %}{% if error %} aria-invalid="true"{% endif %}{% if autocomplete %} autocomplete="{{ autocomplete }}"{% endif %}{% if required %} required{% endif %}{% if disabled %} disabled{% endif %}{% if readonly %} readonly{% endif %}{% if attrs %} {{ attrs | safe }}{% endif %}> {# SAFE: attrs is written in the calling template, never user input #}{% if unit %}
+    <span class="form-item__unit" id="{{ fid }}-unit">{{ unit }}</span>{% endif %}
 </div>
 {% endmacro field %}
 
 {#- A multi line field. -#}
 {% macro textarea(name, label, value="", id="", hint="", rows=5, required=false, optional=false, errors=false, attrs="", disabled=false, wrapper="") %}
 {% set fid = id | default(value=name) %}{% if not fid %}{% set fid = name %}{% endif %}
-{% set_global error = "" %}{% if errors %}{% for e in errors %}{% if not error and e is object and e.field is defined and e.field == fid %}{% set_global error = t_message(m=e) %}{% endif %}{% endfor %}{% endif %}
+{% set_global error = "" %}{% if errors %}{% for e in errors %}{% if not error and e is object and e.field is defined and (e.field == fid or e.field == name) %}{% set_global error = t_message(m=e) %}{% endif %}{% endfor %}{% endif %}
 <div class="form-item form-item--textarea{% if error %} form-item--error{% endif %}{% if wrapper %} {{ wrapper }}{% endif %}">
     {% if label %}<label class="form-item__label" for="{{ fid }}">{{ label }}{% if required %} <span class="form-item__need">{{ t(s="(required)") }}</span>{% elif optional %} <span class="form-item__need">{{ t(s="(optional)") }}</span>{% endif %}</label>{% endif %}{% if hint %}
     <p class="form-item__description" id="{{ fid }}-hint">{{ hint }}</p>{% endif %}{% if error %}
@@ -88,9 +91,9 @@
     `native` set is a language named in itself: never translated, and marked
     with its own `lang` (its value). `empty` adds a first,
     empty option with that text. -#}
-{% macro select(name, label, options, value="", id="", hint="", required=false, optional=false, errors=false, empty="", translate_options=false, multiple=false, values=false, attrs="", disabled=false, wrapper="") %}
+{% macro select(name, label, options, value="", id="", hint="", required=false, optional=false, errors=false, empty="", translate_options=false, multiple=false, values=false, attrs="", disabled=false, wrapper="", groups=false) %}
 {% set fid = id | default(value=name) %}{% if not fid %}{% set fid = name %}{% endif %}
-{% set_global error = "" %}{% if errors %}{% for e in errors %}{% if not error and e is object and e.field is defined and e.field == fid %}{% set_global error = t_message(m=e) %}{% endif %}{% endfor %}{% endif %}
+{% set_global error = "" %}{% if errors %}{% for e in errors %}{% if not error and e is object and e.field is defined and (e.field == fid or e.field == name) %}{% set_global error = t_message(m=e) %}{% endif %}{% endfor %}{% endif %}
 <div class="form-item form-item--select{% if error %} form-item--error{% endif %}{% if wrapper %} {{ wrapper }}{% endif %}">
     {% if label %}<label class="form-item__label" for="{{ fid }}">{{ label }}{% if required %} <span class="form-item__need">{{ t(s="(required)") }}</span>{% elif optional %} <span class="form-item__need">{{ t(s="(optional)") }}</span>{% endif %}</label>{% endif %}{% if hint %}
     <p class="form-item__description" id="{{ fid }}-hint">{{ hint }}</p>{% endif %}{% if error %}
@@ -101,6 +104,7 @@
         {% if o is object and o.native is defined and o.native %}{% set native = true %}{% else %}{% set native = false %}{% endif %}
         <option value="{{ v }}"{% if multiple %}{% if values and v in values %} selected{% endif %}{% elif v ~ "" == value ~ "" %} selected{% endif %}{% if native %} lang="{{ v }}"{% endif %}>{% if translate_options and not native %}{{ t(s=l) }}{% else %}{{ l }}{% endif %}</option>
         {% endfor %}
+        {% if groups %}{% for g in groups %}<optgroup label="{{ g.0 }}">{% for o in g.1 %}<option value="{{ o.0 }}"{% if o.0 ~ "" == value ~ "" %} selected{% endif %}>{{ o.1 }}</option>{% endfor %}</optgroup>{% endfor %}{% endif %}
     </select>
 </div>
 {% endmacro select %}
@@ -108,7 +112,7 @@
 {#- One checkbox, its label beside it. -#}
 {% macro checkbox(name, label, checked=false, id="", value="1", hint="", errors=false, attrs="", disabled=false, wrapper="") %}
 {% set fid = id | default(value=name) %}{% if not fid %}{% set fid = name %}{% endif %}
-{% set_global error = "" %}{% if errors %}{% for e in errors %}{% if not error and e is object and e.field is defined and e.field == fid %}{% set_global error = t_message(m=e) %}{% endif %}{% endfor %}{% endif %}
+{% set_global error = "" %}{% if errors %}{% for e in errors %}{% if not error and e is object and e.field is defined and (e.field == fid or e.field == name) %}{% set_global error = t_message(m=e) %}{% endif %}{% endfor %}{% endif %}
 <div class="form-item form-item--checkbox{% if error %} form-item--error{% endif %}{% if wrapper %} {{ wrapper }}{% endif %}">
     <div class="form-checkbox-wrapper">
         <input type="checkbox" id="{{ fid }}" name="{{ name }}" value="{{ value }}" class="form-checkbox"{% if hint or error %} aria-describedby="{% if hint %}{{ fid }}-hint{% endif %}{% if hint and error %} {% endif %}{% if error %}{{ fid }}-error{% endif %}"{% endif %}{% if error %} aria-invalid="true"{% endif %}{% if checked %} checked{% endif %}{% if disabled %} disabled{% endif %}{% if attrs %} {{ attrs | safe }}{% endif %}> {# SAFE: attrs is written in the calling template #}
@@ -126,7 +130,7 @@
     option's value is its own field name (posted as 1). -#}
 {% macro choices(name, legend, options, value="", values=false, type="radio", id="", hint="", required=false, optional=false, errors=false, translate_options=false, names="", disabled=false, wrapper="") %}
 {% set fid = id | default(value=name) %}{% if not fid %}{% set fid = name %}{% endif %}
-{% set_global error = "" %}{% if errors %}{% for e in errors %}{% if not error and e is object and e.field is defined and e.field == fid %}{% set_global error = t_message(m=e) %}{% endif %}{% endfor %}{% endif %}
+{% set_global error = "" %}{% if errors %}{% for e in errors %}{% if not error and e is object and e.field is defined and (e.field == fid or e.field == name) %}{% set_global error = t_message(m=e) %}{% endif %}{% endfor %}{% endif %}
 <fieldset class="fieldset fieldset--choices{% if error %} form-item--error{% endif %}{% if wrapper %} {{ wrapper }}{% endif %}"{% if hint or error %} aria-describedby="{% if hint %}{{ fid }}-hint{% endif %}{% if hint and error %} {% endif %}{% if error %}{{ fid }}-error{% endif %}"{% endif %}>
     <legend class="fieldset__legend">{{ legend }}{% if required %} <span class="form-item__need">{{ t(s="(required)") }}</span>{% elif optional %} <span class="form-item__need">{{ t(s="(optional)") }}</span>{% endif %}</legend>{% if hint %}
     <p class="form-item__description" id="{{ fid }}-hint">{{ hint }}</p>{% endif %}{% if error %}

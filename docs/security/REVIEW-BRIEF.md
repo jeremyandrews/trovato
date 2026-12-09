@@ -682,7 +682,7 @@ served.
 
 **Where.** `crates/kernel/src/content/page_builder.rs`,
 `content/page_builder_components.rs`, `templates/pb/`,
-`plugins/trovato_page_builder` (off by default).
+`plugins/trovato_page_builder` (enabled on fresh installations).
 
 An editor supplies values that land inside a `style=` attribute on four
 components: `backgroundImage` and `backgroundColor` on hero, `backgroundColor`
@@ -712,8 +712,7 @@ intact and survives ammonia.
 page builder produces no `<style>` block; the inline `style=` attributes across
 the whole kernel template set are what require the directive, and the page
 builder is one producer among several. It is, however, the concrete path by
-which non kernel input reaches an inline style. `KNOWN-ISSUES.md` records the
-gap (BL-67, class 1.0) and notes the plugin is off by default.
+which non kernel input reaches an inline style.
 
 Its `iframe` allowance (added for YouTube embeds) is neutralised by the shipped
 CSP, since there is no `frame-src` or `child-src` and `default-src 'self'`
@@ -994,7 +993,6 @@ From `KNOWN-ISSUES.md`, scoped to 0.104.0:
 - Security findings from private development are not independently verified.
   Open (BL-66), classed post: an independent review is welcome and does not
   block 1.0. This is the reason for this review.
-- Page builder components accept arbitrary inline CSS. Open (BL-67).
 - CSP `style-src` keeps `'unsafe-inline'` for 305 inline `style=` attributes
   across 44 templates, plus 22 `<style>` blocks. Open, 1.0.
 - `script-src` has no `'unsafe-inline'`, nonce or hash, and four stock templates

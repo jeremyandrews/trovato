@@ -1,7 +1,7 @@
 # Contributing to Trovato
 
 <!-- version:begin -->
-Trovato is at 0.106.0 and the work between here and 1.0 is happening in public.
+Trovato is at 0.107.0 and the work between here and 1.0 is happening in public.
 <!-- version:end -->
 [ROADMAP.md](ROADMAP.md) says what that work is, and the admin screens listed
 there are the most approachable place to start.
@@ -61,6 +61,35 @@ with `UPDATE_AGENT_GUIDE=1 cargo test -p trovato-kernel --test agent_guide_test`
 
 Before writing a test, decide its scope and pick the lightest tool that
 covers it: [docs/testing-pyramid.md](docs/testing-pyramid.md).
+
+### How to test fast
+
+Once per checkout, build the WASM fixture plugins the integration tests load,
+and have PostgreSQL and Redis reachable at `$DATABASE_URL` and `$REDIS_URL`
+(`docker compose up`, see "Integration tests need PostgreSQL and Redis" below):
+
+```bash
+./scripts/ci-build-plugins.sh
+```
+
+Then two commands, and no others:
+
+```bash
+./scripts/test-changed.sh   # while iterating: only the tests your change touches
+./scripts/test-all.sh       # once, before you finish: every test, in parallel lanes
+```
+
+`test-changed.sh` runs the unit tests of every crate with a changed file and the
+integration targets the change selects (the script's header has the rules; name
+targets yourself with `./scripts/test-changed.sh front_page_test`). It is the
+inner loop only. `test-all.sh` builds every test binary once, runs the
+integration binaries in three lanes at once (each with its own database,
+`<name>_lane<k>`, and Redis index, so they share nothing), and runs the unit
+and doc tests beside them. After touching `crates/kernel-test-common` or another
+shared fixture, run `./scripts/test-all.sh --lanes 1`: one lane on
+`$DATABASE_URL` itself, the single database run "The local gate is stronger than
+CI" below asks for. What was measured, and what each lane count saved, is in
+[docs/performance/test-suite.md](docs/performance/test-suite.md).
 
 ### The local gate is stronger than CI
 
@@ -177,6 +206,14 @@ Note that the tooling cannot enforce this on its own right now. Under SemVer's
 Gate` job will not fail one until the project reaches 1.0.0. Until then it is
 held by review. If your change touches the SDK's public surface, say so in the
 pull request.
+
+When a comment or doc records which release added part of the contract, it
+names the release the addition ships in: "Added by B273 in 0.106.0". For a
+change you are making now that is the version `Cargo.toml` names, because
+`Cargo.toml` names the next release; never write "after" it.
+`scripts/provenance-check.sh` fails a line that names a release past
+`Cargo.toml`'s or one that was never tagged, in CI and in `scripts/pre-commit-check.sh`. See
+[docs/design/Versioning.md](docs/design/Versioning.md#saying-which-release-added-something).
 
 ## Versioning
 

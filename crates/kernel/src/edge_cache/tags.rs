@@ -1,11 +1,12 @@
 //! The cache tag vocabulary, and the per-request collector that records what
 //! a response was built from.
 //!
-//! Three kinds of tag: [`SITE`] (added by the `edge_cache` middleware to
+//! Four kinds of tag: [`SITE`] (added by the `edge_cache` middleware to
 //! every response it marks public: menus, tiles, aliases, settings, theme
 //! and language all render on every page, so nothing else needs to ask for
-//! it), [`ITEMS`] (a response that ran a gather query), and [`item_tag`] (one
-//! per item loaded while serving a response). [`record_item`] and
+//! it), [`ITEMS`] (a response that ran a gather query), [`item_tag`] (one
+//! per item loaded while serving a response), and a display configuration's
+//! (`lens:<item_type>.<lens>`, [`record_tag`]). [`record_item`] and
 //! [`record_items`] add to whichever collector [`scope`] opened for the
 //! current task; outside one (cron, the queue worker, a command line
 //! process) they are a no-op.
@@ -55,6 +56,13 @@ pub fn record_item(id: Uuid) {
 /// Record that this response ran a gather query.
 pub fn record_items() {
     record(ITEMS);
+}
+
+/// Record a display configuration tag this response was drawn with
+/// (`lens:<item_type>.<lens>`), so saving that configuration purges this
+/// response and no other.
+pub fn record_tag(tag: &str) {
+    record(tag);
 }
 
 #[cfg(test)]

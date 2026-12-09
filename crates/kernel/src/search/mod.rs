@@ -117,6 +117,9 @@ pub struct SearchResult {
     pub rank: f32,
     /// Snippet with highlighted matches.
     pub snippet: Option<String>,
+    /// When the item was created, for the `search_result` lens's date.
+    #[serde(default)]
+    pub created: i64,
 }
 
 /// What a search may return to a viewer: the single statement the count query
@@ -287,6 +290,108 @@ impl SearchVisibility {
         )
     }
 
+    /// The item check's answer for this viewer as one SQL expression over
+    /// the `item` row, without the search text, the stage list or the
+    /// plugins: `TRUE` for the bypass, else the site rule for an ungoverned
+    /// row and the group predicate for a governed one, as
+    /// [`Self::predicate`] decides them. For a listing of something items
+    /// vouch for (the media library, B437) rather than of the items
+    /// themselves. The site rule's author placeholder is whatever the
+    /// caller asked [`crate::content::ItemService`] to build it with.
+    pub(crate) fn item_rule_sql(&self) -> String {
+        if self.admin_bypass {
+            return "TRUE".to_string();
+        }
+        let site = self
+            .site_rule
+            .as_ref()
+            .map_or(crate::access::sql::PUBLISHED_ONLY, |r| r.as_sql());
+        match &self.group {
+            Some(group) => group.deciding_governed_rows(site),
+            None => format!("({site})"),
+        }
+    }
+
+    /// [`Self::item_rule_sql`] with the plugins' answers taken in, for a
+    /// listing of things items vouch for (the media library, B437). The
+    /// plugins are asked about the rows of their region that `candidates`
+    /// (a SQL condition over the `item` row) selects on [`Self::stage_ids`],
+    /// once, as [`Self::plugin_correction`] asks for a search: a row a plugin
+    /// denies is taken out and one a plugin grants is added, so the rule is
+    /// the item check's answer on plugin decided rows too. When more rows
+    /// than [`PLUGIN_REGION_LIMIT`] match, or they cannot be read, the whole
+    /// region is left out: the listing fails closed.
+    pub(crate) async fn item_rule_with_plugins(&self, pool: &PgPool, candidates: &str) -> String {
+        let rule = self.item_rule_sql();
+        let Some(plugins) = self.plugins.as_ref().filter(|_| !self.admin_bypass) else {
+            return rule;
+        };
+        // A governed row is decided by group rules before any plugin.
+        let ungoverned = self
+            .group
+            .as_ref()
+            .map(|g| format!(" AND NOT ({})", g.governed_sql()))
+            .unwrap_or_default();
+        let rows: std::result::Result<Vec<RegionRow>, sqlx::Error> = sqlx::query_as(
+            // Built from the region, the group predicate and the caller's
+            // condition, whose names and ids the query builder escaped, and
+            // compile-time constants: no raw input.
+            AssertSqlSafe(format!(
+                "SELECT id, type, author_id, status, stage_id{fields} FROM item \
+                 WHERE stage_id = ANY($1){tenant} AND ({region}){ungoverned} AND ({candidates}) \
+                 LIMIT $2",
+                // The declared keys of the declared types alone, as search
+                // reads them (B411).
+                fields = plugins
+                    .fields_sql
+                    .as_deref()
+                    .map(|f| format!(", COALESCE({f}, 'null'::jsonb) AS fields"))
+                    .unwrap_or_default(),
+                region = plugins.region,
+                tenant = crate::tenant_scope::sql_filter("tenant_id"),
+            )),
+        )
+        .bind(&self.stage_ids)
+        .bind(PLUGIN_REGION_LIMIT + 1)
+        .fetch_all(pool)
+        .await;
+        let shut_region = || format!("(({rule}) AND NOT (({}){ungoverned}))", plugins.region);
+        let rows = match rows {
+            Ok(rows) if rows.len() as i64 <= PLUGIN_REGION_LIMIT => rows,
+            Ok(_) => {
+                tracing::warn!(
+                    limit = PLUGIN_REGION_LIMIT,
+                    "a listing matched more rows a plugin may decide than are asked about; \
+                     it leaves them out"
+                );
+                return shut_region();
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "the rows plugins decide could not be read; \
+                     the listing leaves them out");
+                return shut_region();
+            }
+        };
+        if rows.is_empty() {
+            return rule;
+        }
+        let correction = plugins.judge.judge(rows).await;
+        let mut rule = format!("({rule})");
+        if !correction.denied.is_empty() {
+            rule = format!(
+                "({rule} AND item.id NOT IN {})",
+                crate::access::sql::id_list(&correction.denied)
+            );
+        }
+        if !correction.granted.is_empty() {
+            rule = format!(
+                "({rule} OR item.id IN {})",
+                crate::access::sql::id_list(&correction.granted)
+            );
+        }
+        rule
+    }
+
     /// [`Self::predicate`] with the plugins' answers on the rows they
     /// decide: the rows a plugin denied, bound at `$denied`, taken out, and
     /// the rows a plugin granted, bound at `$granted`, added. Unchanged when
@@ -311,11 +416,11 @@ impl SearchVisibility {
                  OR item.id = ANY(${granted}::uuid[])"
             )
         };
-        let tenant = crate::tenant_scope::sql_filter("item.tenant_id");
-        if tenant.is_empty() {
-            predicate
-        } else {
-            format!("({predicate}){tenant}")
+        // The blog first, then the rest: group rules only narrow what the
+        // tenant filter admits (hosted tenancy part 7).
+        match crate::tenant_scope::sql_condition("item.tenant_id") {
+            Some(tenant) => format!("{tenant} AND ({predicate})"),
+            None => predicate,
         }
     }
 
@@ -340,7 +445,7 @@ impl SearchVisibility {
             AssertSqlSafe(format!(
                 "SELECT id, type, author_id, status, stage_id{fields} FROM item \
                  WHERE search_vector @@ to_tsquery('english', $1) \
-                 AND stage_id = ANY($2) AND ({region}){ungoverned}{tenant} \
+                 AND stage_id = ANY($2){tenant} AND ({region}){ungoverned} \
                  LIMIT $3",
                 // The statement without fields is the one search ran
                 // before B411, so a site no plugin declares fields on runs
@@ -821,7 +926,8 @@ impl SearchService {
                         {source},
                         to_tsquery('english', $1),
                         '{options}'
-                    ) as snippet
+                    ) as snippet,
+                    created
                 FROM item
                 LEFT JOIN unnest($6::text[], $7::real[]) AS boost(item_type, factor)
                     ON boost.item_type = item.type
@@ -992,6 +1098,7 @@ struct SearchResultRow {
     title: String,
     rank: f32,
     snippet: Option<String>,
+    created: i64,
 }
 
 impl From<SearchResultRow> for SearchResult {
@@ -1003,6 +1110,7 @@ impl From<SearchResultRow> for SearchResult {
             rank: row.rank,
             // The one place a snippet is built: see [`snippet`].
             snippet: row.snippet.as_deref().map(snippet::render),
+            created: row.created,
         }
     }
 }
@@ -1092,10 +1200,10 @@ mod tests {
             )
         })
         .await;
-        let filter = format!(" AND item.tenant_id = '{tenant}'::uuid");
-        assert_eq!(plain, format!("({}){filter}", v.predicate()));
+        let filter = format!("item.tenant_id = '{tenant}'::uuid AND ");
+        assert_eq!(plain, format!("{filter}({})", v.predicate()));
         assert!(
-            corrected.starts_with("(((") && corrected.ends_with(&format!("::uuid[])){filter}")),
+            corrected.starts_with(&format!("{filter}(((")) && corrected.ends_with("::uuid[]))"),
             "{corrected}"
         );
     }
@@ -1124,6 +1232,7 @@ mod tests {
                 title: "Test Page".to_string(),
                 rank: 0.5,
                 snippet: Some("<mark>Test</mark> content".to_string()),
+                created: 0,
             }],
             total: 1,
             offset: 0,

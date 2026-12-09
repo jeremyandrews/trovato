@@ -75,7 +75,7 @@
 
 {# Words static/js/ai-admin.js puts into #test-message and #test-latency (B253). #}
 <script id="ai-i18n" type="application/json">
-{"testing_connection": "{{ t(s='Testing connection...') }}", "latency_template": "{{ t(s='Latency: {ms}ms') }}", "request_failed_template": "{{ t(s='Request failed: {error}') }}"}
+{"invalid_request": "{{ t(s='Invalid request.') }}", "testing_connection": "{{ t(s='Testing connection...') }}", "latency_template": "{{ t(s='Latency: {ms}ms') }}", "request_failed_template": "{{ t(s='Request failed: {error}') }}"}
 </script>
 
 {% if providers | length > 0 %}

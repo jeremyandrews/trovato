@@ -1,0 +1,10 @@
+name = "recheck"
+defaultTargets = ["replay", "exporter"]
+[[lean_exe]]
+name = "replay"
+root = "Replay"
+[[lean_exe]]
+name = "exporter"
+root = "ExportCli"
+[[lean_lib]]
+name = "UpstreamChecker"

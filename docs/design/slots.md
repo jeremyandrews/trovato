@@ -33,6 +33,9 @@ logs such an unchosen provider once at startup.
   `builtin`, `plugin:<machine name>`, or for a `chain` or `all` slot a comma
   separated list of those, each provider at most once. It is environment, not
   admin configuration: no plugin, admin form or config import can change it.
+- **The pace**, in the plugin manifest: `[slots.min_interval_ms]` maps a slot id to the
+  least milliseconds between two calls to this provider. Only a slot whose vendor
+  limits callers needs it; the slot's own service enforces it (`geo.geocode` does).
 - **The offer**, in the plugin manifest: `[slots] provides = ["mail.transport"]`.
   The plugin must implement the slot's tap, and must not declare a host
   interface the slot forbids. Both are checked when the manifest loads.
@@ -114,7 +117,7 @@ them would put untrusted code on the security path or on every request.
 ## Adding a slot
 
 1. Add a `SlotDef` to `SLOTS` in `slots/mod.rs`: `id`, `tap`, `builtin`, `mode`,
-   `forbidden_interfaces`, and `default_from` (the slot whose choice this one
+   `forbidden_interfaces`, `failure_rule` (a path to the code that decides) and `default_from` (the slot whose choice this one
    follows when its own setting is unset). The setting is read for every slot in
    `SLOTS` by `SlotChoices::from_settings`, the startup check (`check_providers`,
    called from `AppState::new`) and the guard against disabling a provider
@@ -132,13 +135,17 @@ them would put untrusted code on the security path or on every request.
    `TapDispatcher::dispatch_to_plugin_outcome`, never `dispatch` (which calls every
    implementer). `services/mail_slot.rs` is the model, and `build_transport` is
    where `state.rs` turns the operator's choice into the providers.
+   A slot whose work is idempotent and worth caching is a service of its own with the
+   chain inside it: `services/geo.rs` is the model for that kind.
 4. Write the shared contract test suite once and run it against the built in
    provider and against the example plugin (`crates/kernel/tests/mail_slot_test.rs`,
    `contract_suite`, is the model). `slots_test.rs` is the model for the startup
    refusal and the disable guard.
 5. Write the failure rule: which failures fall over, which stop, which retry, with
    `slots::run_chain` (or `ask_all` for an `all` slot) as the helper. State it in
-   the WIT comment and the SDK docs, and test each branch.
+   the WIT comment and the SDK docs, and test each branch. A vendor that limits callers
+   gets a `[slots.min_interval_ms]` entry in the provider manifest, which the slot's own
+   service enforces (`services/geo.rs`).
 6. Name the host interfaces a provider must not declare.
 7. Document the setting in `.env.example`, `INSTALL.md` and the deployment page.
 8. Ship one example plugin and a page for it, and add it to
@@ -156,6 +163,65 @@ not declare the `mail` host interface, since a transport that could also send ma
 through the kernel would send through itself. The plugin that ships with it is
 `trovato_mail_postmark`.
 
+## The geocode slot
+
+`geo.geocode`, `chain`, setting `SLOT_GEO_GEOCODE` (default `builtin`), tap
+`tap_slot_geo_geocode`. A provider must not declare the `db` or `mail` host
+interface: it is handed an address and answers a point. Every lookup goes through
+one `GeoService` (`services/geo.rs`), whether it comes from kernel code or from a
+plugin through the `geo` host interface (`geocode(request-json) -> string`, deny
+unless declared). The built in provider answers "not available": with only it
+chosen, a valid lookup is `unavailable`, nothing is cached and nothing leaves the site.
+
+**The contract.** The request is `{"v": 1, "address", "country"?, "language"?}`:
+the address as one string of at most 512 characters, an optional two letter
+country code to bias the answer, and the site language for the label. The answer
+is discriminated by `result`:
+
+- `found`: `latitude`, `longitude`, a normalised `label` and the provider's
+  `accuracy` word (`house`, `street`, `city`, whatever the vendor says);
+- `not_found`: the vendor knows no such place. An answer, not an error;
+- `temporary`: the provider could not answer now, with a `message`;
+- `permanent`: the request is refused and trying again cannot help, with a `message`.
+
+The host interface returns the same JSON, plus `unavailable` when no provider
+could answer (only the built in one is chosen). A failure to geocode is never an
+error code, and **a geocoding failure never fails a save**: a plugin that fills a
+point in `tap-field-validate` leaves it empty. The kernel refuses a request over
+the limits (`permanent`, before any provider) and a `found` whose coordinates are
+out of range counts as a failed attempt.
+
+**The failure rule.** Geocoding is idempotent, so the chain falls over on any
+failure that is not certain to repeat: `temporary`, a trap, a timeout, unreadable
+output, coordinates out of range, a provider whose turn did not come in time.
+`found` and `not_found` end the chain, and so does `permanent`. If every provider
+failed the lookup is `temporary`; the built in provider counts as a provider that
+failed with "not available".
+
+**The cache.** The `geocode_cache` table holds one row per distinct lookup, keyed
+by the SHA-256 of the normalised address (whitespace collapsed, case ignored), the
+country bias and the language, separated so text cannot slide from one field into
+the next. A row holds the answer and the provider that gave it, and expires after
+`GEOCODE_CACHE_DAYS` (30) for `found`, one day for `not_found`. Failures are never
+cached. The address itself is not stored, only its hash and the provider's label.
+A repeated lookup is served from the row with no provider call. A database error
+only means a lookup goes to the provider.
+
+**The rate limit.** A provider may declare the least time between two calls to it
+in its manifest, `[slots.min_interval_ms]` with the slot id as the key (at most one
+hour). The service enforces it per server, per provider: calls start at least that
+far apart, and a call that would wait more than two seconds for its turn is a
+failed attempt for that provider, which is never called, so a burst degrades to
+fewer points rather than to a stuck save. With several servers the limit holds on
+each, so a vendor limit shared across a fleet is the operator's to divide.
+
+**Privacy.** The address leaves the site for the vendor of the provider the
+operator chose, which is why the choice is the operator's alone and the default
+sends nothing. The address is not logged. Operators: [deployment/geocoding.md](../deployment/geocoding.md).
+The plugin that ships with it is `trovato_geo_nominatim`, tested against a mock on
+`127.0.0.1`; `crates/kernel/tests/geo_slot_test.rs` is the contract suite, run
+against the built in provider and the plugin.
+
 ## Planned slots
 
 Next:
@@ -168,10 +234,13 @@ Candidates, none built yet:
 
 - `message.send` (`chain`): SMS and chat notifications.
 - `text.translate` (`one`): machine translation for editors.
-- `geo.geocode` (`chain`): address to coordinates, results cached.
 - `file.scan` (`all`): malware scanning on upload; any "infected" refuses.
 - `privacy.consent` (`one`): the consent banner and the scripts it gates,
-  described as data like the human check.
+  described as data like the human check. Waiting: the research in
+  [privacy-and-consent.md](privacy-and-consent.md) found no requirement for an
+  outside consent manager, and a slot is chosen for the whole install while a
+  banner provider would be per blog, so the built in banner comes first and
+  this slot is designed when a site needs a certified consent manager.
 - `media.embed` (`chain`): resolving remote media beyond the built in providers.
 
 ## Decided against

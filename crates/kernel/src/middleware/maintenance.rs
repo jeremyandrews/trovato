@@ -1,4 +1,6 @@
-//! Maintenance mode (B107).
+//! Maintenance mode (B107), and the disable gate of a blog (hosted tenancy
+//! part 8, [`crate::middleware::tenant::refuse_on_disabled_blog`]), which
+//! runs first in the same layer.
 //!
 //! While the `maintenance_mode` site setting is on, every request is answered
 //! `503 Service Unavailable` with a themed page and `Retry-After`, except:
@@ -82,6 +84,14 @@ pub async fn check_maintenance(
     request: Request<Body>,
     next: Next,
 ) -> Response {
+    // A disabled blog first (hosted tenancy part 8): its own 503, for all
+    // but its members, whatever the site wide mode.
+    if let Some(refused) =
+        crate::middleware::tenant::refuse_on_disabled_blog(&state, &session, request.uri().path())
+            .await
+    {
+        return refused;
+    }
     if is_exempt(request.uri().path()) {
         return next.run(request).await;
     }

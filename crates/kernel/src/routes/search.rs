@@ -3,11 +3,12 @@
 use axum::{
     Json, Router,
     extract::{Query, State},
-    http::StatusCode,
+    http::{HeaderMap, StatusCode, header},
     response::{Html, IntoResponse, Response},
     routing::get,
 };
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use tera::Context;
 use uuid::Uuid;
 
@@ -94,6 +95,9 @@ const SEARCH_MAX_PER_PAGE: i64 = 50;
 /// Longest query the beacon accepts, in bytes, before normalization.
 const MAX_BEACON_QUERY_BYTES: usize = 500;
 
+/// Largest request body the beacon reads, in bytes.
+const MAX_BEACON_BODY_BYTES: usize = 4096;
+
 /// Largest result count the beacon accepts.
 const MAX_BEACON_RESULTS: i64 = 100_000;
 
@@ -110,11 +114,23 @@ struct SearchLog {
 /// `scolta.js` reports each one here with `navigator.sendBeacon`, once, after
 /// its results render. Validated, counted in memory, answered 204; nothing
 /// touches the database. No CSRF token: the request changes nothing a visitor
-/// owns, and the rate limiter files it under the `search` bucket.
+/// owns, and the rate limiter files it under its own `search_log` bucket.
 async fn log_browser_search(
     State(state): State<AppState>,
-    Json(body): Json<SearchLog>,
+    request: axum::extract::Request,
 ) -> Response {
+    // The origin is judged from the headers alone, before the body is read, so
+    // a cross-site post costs nothing and always answers 403.
+    if !beacon_origin_ok(request.headers(), request.uri()) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let Ok(bytes) = axum::body::to_bytes(request.into_body(), MAX_BEACON_BODY_BYTES).await else {
+        return crate::error::AppError::bad_request("body is too large").into_response();
+    };
+    let Ok(body) = serde_json::from_slice::<SearchLog>(&bytes) else {
+        return crate::error::AppError::bad_request("body must be JSON with query and results")
+            .into_response();
+    };
     if body.query.len() > MAX_BEACON_QUERY_BYTES {
         return crate::error::AppError::bad_request("query is too long").into_response();
     }
@@ -132,6 +148,37 @@ async fn log_browser_search(
     StatusCode::NO_CONTENT.into_response()
 }
 
+/// Whether a beacon post came from this site's own pages.
+///
+/// A present `Sec-Fetch-Site` must say `same-origin` or `none`. Without it
+/// (an older browser), a present `Origin` must name the request's `Host`. A
+/// request with neither header is accepted so old browsers still count. This
+/// stops other sites making their visitors' browsers post invented queries
+/// into this site's search report; it does not stop a script calling the
+/// endpoint directly, which can send any headers it likes.
+fn beacon_origin_ok(headers: &HeaderMap, uri: &axum::http::Uri) -> bool {
+    if let Some(site) = headers.get("sec-fetch-site") {
+        return matches!(site.to_str(), Ok("same-origin" | "none"));
+    }
+    let Some(origin) = headers.get(header::ORIGIN) else {
+        return true;
+    };
+    let Some(origin) = origin.to_str().ok() else {
+        return false;
+    };
+    let authority = origin
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .unwrap_or(origin);
+    // HTTP/2 carries the host as the request's authority, with no `Host`
+    // header.
+    let host = headers
+        .get(header::HOST)
+        .and_then(|h| h.to_str().ok())
+        .or_else(|| uri.authority().map(|a| a.as_str()));
+    host.is_some_and(|host| host.eq_ignore_ascii_case(authority))
+}
+
 /// Search query parameters.
 #[derive(Debug, Deserialize)]
 pub struct SearchQuery {
@@ -143,6 +190,10 @@ pub struct SearchQuery {
     /// Results per page.
     #[serde(default = "default_limit")]
     pub limit: i64,
+    /// `server` asks for the server's results even where the browser search
+    /// would serve the page (B284).
+    #[serde(default)]
+    pub engine: Option<String>,
 }
 
 fn default_page() -> i64 {
@@ -172,12 +223,73 @@ pub struct SearchResultJson {
 /// ([`UrlAlias::canonical_urls_for_ids`]), never one lookup per result.
 #[derive(Debug, Serialize)]
 struct SearchResultView {
+    /// The result drawn through the `search_result` lens.
+    html: String,
     id: Uuid,
     item_type: String,
     title: String,
     rank: f32,
     snippet: Option<String>,
     url: String,
+}
+
+/// The engine that serves one `/search` request (B284).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Engine {
+    /// The in browser Pagefind search; the server runs no query.
+    Pagefind,
+    /// The server's results; the page loads no Pagefind.
+    Server,
+}
+
+/// Which engine serves this request: [`Engine::Pagefind`] when the viewer may
+/// see exactly what the anonymous visitor the static index is built for sees,
+/// else [`Engine::Server`].
+///
+/// The rule: Pagefind when the viewer is not an administrator, reads Live and
+/// nothing else, has no right to their own unpublished items, did not ask for
+/// `engine=server`, the index is published (`pagefind-entry.json` exists),
+/// and the anonymous role holds `access content` and `search content` (the
+/// index is empty otherwise). Server mode for everyone else.
+///
+/// A signed in viewer must also hold exactly the anonymous role's
+/// permissions (`same_permissions`): a grant they have that anonymous lacks
+/// may open rows or fields the index does not hold, and a grant anonymous has
+/// that they lack may withhold a field the index shows. One known
+/// imprecision: group membership and plugin access rules are not tested here
+/// because they apply to anonymous visitors too, and would end Pagefind mode
+/// on any site that has them.
+fn choose_engine(
+    visibility: &crate::search::SearchVisibility,
+    engine_flag: Option<&str>,
+    index_published: bool,
+    anonymous_may_search: bool,
+    same_permissions: bool,
+) -> Engine {
+    if same_as_anonymous(visibility, engine_flag)
+        && index_published
+        && anonymous_may_search
+        && same_permissions
+    {
+        Engine::Pagefind
+    } else {
+        Engine::Server
+    }
+}
+
+/// The part of [`choose_engine`]'s rule that needs no lookup: the viewer is
+/// not an administrator, reads Live and nothing else, has no right to their
+/// own unpublished items, and did not ask for `engine=server`. The handler
+/// asks this first, so a request that fails it pays for no file or
+/// permission check.
+fn same_as_anonymous(
+    visibility: &crate::search::SearchVisibility,
+    engine_flag: Option<&str>,
+) -> bool {
+    !visibility.admin_bypass
+        && visibility.stage_ids == [crate::models::stage::LIVE_STAGE_ID]
+        && visibility.own_unpublished_author.is_none()
+        && engine_flag != Some("server")
 }
 
 /// HTML search page.
@@ -187,9 +299,18 @@ async fn search_html(
     Query(params): Query<SearchQuery>,
 ) -> Response {
     let query = params.q.clone().unwrap_or_default();
-    let page = params.page.max(1);
-    let limit = params.limit.clamp(1, 50);
-    let offset = (page - 1) * limit;
+    // The JSON route bound, kept here too: a longer query is refused with the page and a message, nothing searched or echoed.
+    let too_long = query.len() > crate::search::MAX_QUERY_LENGTH;
+    let query = if too_long { String::new() } else { query };
+    // The same saturating window the JSON route uses: a huge `page` cannot
+    // wrap the offset negative.
+    let window = crate::pagination::PageParams {
+        page: Some(params.page),
+        per_page: Some(params.limit),
+        ..Default::default()
+    }
+    .window(SEARCH_PER_PAGE, SEARCH_MAX_PER_PAGE);
+    let (page, limit, offset) = (window.page, window.per_page, window.offset);
 
     // Live, or the session's stage with Live beneath it for a holder of
     // `use stages`: the one resolver every read path uses.
@@ -200,15 +321,106 @@ async fn search_html(
     let stage_ids = read_stages(&state, &viewer, session_stage(&session).await).await;
     // The one statement of what this viewer may be shown (B248): the count
     // and the page below are both built from it, so they agree by
-    // construction.
-    let visibility = state.items().search_visibility(&viewer, &stage_ids).await;
-
-    // Execute search
-    let mut results = match state
-        .search()
-        .search(&query, &visibility, limit, offset)
-        .await
-    {
+    // construction. A query that is too long searches nothing, so it builds
+    // no visibility and the page is the server's, with its message.
+    let visibility = if too_long {
+        None
+    } else {
+        Some(state.items().search_visibility(&viewer, &stage_ids).await)
+    };
+    // One engine per request (B284): decided once here, and only that
+    // engine's work is done below.
+    let forced_server = params.engine.as_deref() == Some("server");
+    let engine = match &visibility {
+        Some(visibility)
+            if !crate::cron::static_index_off(state.runtime().tenant_resolution)
+                && same_as_anonymous(visibility, params.engine.as_deref()) =>
+        {
+            let index_published = tokio::fs::metadata(
+                state
+                    .runtime()
+                    .pagefind_output_dir
+                    .join("pagefind-entry.json"),
+            )
+            .await
+            .is_ok_and(|m| m.is_file());
+            // Read only when an index is published, so a site with none pays
+            // nothing for it.
+            let anonymous = if index_published {
+                state.permissions().anonymous_permissions().await.ok()
+            } else {
+                None
+            };
+            let anonymous_may_search = anonymous
+                .as_ref()
+                .is_some_and(|p| p.contains(SEARCH_PERMISSION) && p.contains(ACCESS_CONTENT));
+            let same_permissions = anonymous.as_ref().is_some_and(|anon| {
+                !viewer.authenticated
+                    || (viewer.permissions.iter().all(|p| anon.contains(p))
+                        && anon.iter().all(|p| viewer.permissions.contains(p)))
+            });
+            choose_engine(
+                visibility,
+                params.engine.as_deref(),
+                index_published,
+                anonymous_may_search,
+                same_permissions,
+            )
+        }
+        _ => Engine::Server,
+    };
+    if engine == Engine::Pagefind {
+        // The browser searches: no query, no result pipeline, no form.
+        let mut context = Context::new();
+        context.insert("query", &query);
+        context.insert("engine", "pagefind");
+        context.insert("keep_engine_flag", &false);
+        super::helpers::inject_site_context(&state, &session, &mut context, "/search").await;
+        let site_name = context
+            .get("site_name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("Trovato")
+            .to_string();
+        let settings = crate::search::SearchSettings::load(state.db(), state.cache()).await;
+        let mut scolta = settings.scolta_config(&site_name);
+        // The AI switch (B409b), as the site context just read it: with search
+        // AI off the browser asks for no expansion, summary or follow up.
+        let search_ai = context
+            .get("ai_allowed")
+            .and_then(|allowed| allowed.get("search"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        if !search_ai {
+            scolta.scoring.ai_expand_query = false;
+            scolta.scoring.ai_summarize = false;
+            scolta.scoring.ai_max_followups = 0;
+        }
+        context.insert("scolta_config", &scolta);
+        return match state.theme().tera().render("search.html", &context) {
+            Ok(html) => Html(html).into_response(),
+            Err(e) => {
+                tracing::error!(error = ?e, "failed to render search template");
+                super::helpers::render_server_error("Search results could not be displayed.")
+            }
+        };
+    }
+    let searched = match (&visibility, engine) {
+        (Some(visibility), Engine::Server) => {
+            state
+                .search()
+                .search(&query, visibility, limit, offset)
+                .await
+        }
+        _ => Ok(crate::search::SearchResults {
+            query: String::new(),
+            results: Vec::new(),
+            total: 0,
+            offset,
+            limit,
+            no_terms: false,
+        }),
+    };
+    let mut results = match searched {
         Ok(r) => r,
         Err(e) => {
             tracing::error!(error = %e, "search failed");
@@ -242,6 +454,99 @@ async fn search_html(
     let language = crate::i18n::request_language().unwrap_or_else(|| state.default_language());
     let ids: Vec<String> = results.results.iter().map(|r| r.id.to_string()).collect();
     let urls = UrlAlias::canonical_urls_for_ids(state.db(), &ids, &stage_ids, &language).await;
+    // Each result drawn through the `search_result` lens: its title linked,
+    // the highlighted snippet as its excerpt, its type and its date, from
+    // the result row (the snippet was redacted above for a field the viewer
+    // may not see). A type whose lens a site builder gave item fields has
+    // its results' items loaded, one batch for the page, each cut by the
+    // viewer's item and field access; the generated lens reads no field and
+    // loads nothing.
+    let mut fields_of: HashMap<Uuid, serde_json::Value> = HashMap::new();
+    let types_with_fields: std::collections::HashSet<String> = results
+        .results
+        .iter()
+        .map(|r| r.item_type.clone())
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .filter(|item_type| {
+            let definitions = state
+                .content_types()
+                .get(item_type)
+                .map(|t| t.fields.clone())
+                .unwrap_or_default();
+            crate::display::store::resolve(
+                item_type,
+                crate::display::lens::SEARCH_RESULT,
+                &definitions,
+            )
+            .config
+            .fields
+            .iter()
+            .any(|f| crate::display::lens::pseudo_type(&f.field, &definitions).is_none())
+        })
+        .collect();
+    if !types_with_fields.is_empty() {
+        let ids: Vec<Uuid> = results
+            .results
+            .iter()
+            .filter(|r| types_with_fields.contains(&r.item_type))
+            .map(|r| r.id)
+            .collect();
+        let items = state.items().load_many(&ids).await.unwrap_or_default();
+        for item in state.items().filter_viewable(items, &viewer, "view").await {
+            fields_of.insert(item.id, item.fields);
+        }
+    }
+    let mut type_labels: HashMap<String, String> = HashMap::new();
+    let rows: Vec<crate::display::listing::Row> = results
+        .results
+        .iter()
+        .map(|r| {
+            let url = urls
+                .get(&r.id.to_string())
+                .cloned()
+                .unwrap_or_else(|| format!("/item/{}", r.id));
+            let type_label = type_labels
+                .entry(r.item_type.clone())
+                .or_insert_with(|| {
+                    state
+                        .content_types()
+                        .get(&r.item_type)
+                        .map(|t| t.label.clone())
+                        .unwrap_or_else(|| r.item_type.clone())
+                })
+                .clone();
+            crate::display::listing::Row {
+                id: Some(r.id),
+                item_type: r.item_type.clone(),
+                title: r.title.clone(),
+                fields: fields_of
+                    .remove(&r.id)
+                    .unwrap_or_else(|| serde_json::Value::Object(serde_json::Map::new())),
+                meta: crate::display::plan::ItemMeta {
+                    url: Some(url),
+                    created: Some(r.created),
+                    changed: None,
+                    author: None,
+                    type_label: Some(type_label),
+                    excerpt: r.snippet.clone(),
+                },
+                files: HashMap::new(),
+            }
+        })
+        .collect();
+    let options = crate::display::listing::Options::new(
+        crate::display::lens::SEARCH_RESULT,
+        &language,
+        &stage_ids,
+    );
+    let drawn = crate::display::listing::render(&state, &viewer, rows, options).await;
+    let display_behaviours = drawn.scripts();
+    let drawn_rows: HashMap<Uuid, String> = drawn
+        .rows
+        .into_iter()
+        .filter_map(|row| Some((row.id?, row.html)))
+        .collect();
     let result_views: Vec<SearchResultView> = results
         .results
         .into_iter()
@@ -251,6 +556,7 @@ async fn search_html(
                 .cloned()
                 .unwrap_or_else(|| format!("/item/{}", r.id));
             SearchResultView {
+                html: drawn_rows.get(&r.id).cloned().unwrap_or_default(),
                 id: r.id,
                 item_type: r.item_type,
                 title: r.title,
@@ -279,9 +585,12 @@ async fn search_html(
     let mut context = Context::new();
     context.insert("search_form", &search_form);
     context.insert("query", &query);
+    context.insert("query_too_long", &too_long);
+    context.insert("max_query_length", &crate::search::MAX_QUERY_LENGTH);
     // Each snippet is already HTML, escaped exactly once by
     // `crate::search::snippet::render`; the template prints it `| safe`.
     context.insert("results", &result_views);
+    context.insert("display_behaviours", &display_behaviours);
     let total = results.total;
     context.insert("total", &total);
     // A query with no word left to search for (`a`, `it's`, `&`): the page
@@ -293,31 +602,18 @@ async fn search_html(
     context.insert("has_prev", &(page > 1));
     context.insert("has_next", &(page < total_pages));
     context.insert("prev_page", &(page - 1));
-    context.insert("next_page", &(page + 1));
+    context.insert("next_page", &page.saturating_add(1));
 
     // Inject site context for page layout (header, nav, footer)
     super::helpers::inject_site_context(&state, &session, &mut context, "/search").await;
 
-    // The browser's ranking and AI settings, from the one settings model (read
-    // through the cache). The site name comes from the context just injected
-    // rather than a second read.
-    let site_name = context
-        .get("site_name")
-        .and_then(|v| v.as_str())
-        .unwrap_or("Trovato")
-        .to_string();
-    let settings = crate::search::SearchSettings::load(state.db(), state.cache()).await;
-    context.insert("scolta_config", &settings.scolta_config(&site_name));
-    // In `host` tenancy mode there is no static index to load (hosted
-    // tenancy part 6): the page is the server's results, filtered to the
-    // request's blog, and the browser search is not started.
-    context.insert(
-        "static_index",
-        &!crate::cron::static_index_off(state.runtime().tenant_resolution),
-    );
+    context.insert("engine", "server");
+    // The pager keeps the flag when the request had it.
+    context.insert("keep_engine_flag", &forced_server);
 
     // Render template
     match state.theme().tera().render("search.html", &context) {
+        Ok(html) if too_long => (StatusCode::BAD_REQUEST, Html(html)).into_response(),
         Ok(html) => Html(html).into_response(),
         Err(e) => {
             tracing::error!(error = ?e, "failed to render search template");
@@ -455,5 +751,55 @@ mod tests {
         assert!(!may_search(&anon));
         anon.permissions = vec![SEARCH_PERMISSION.to_string(), ACCESS_CONTENT.to_string()];
         assert!(may_search(&anon));
+    }
+}
+
+#[cfg(test)]
+mod engine_tests {
+    use super::*;
+    use crate::models::stage::LIVE_STAGE_ID;
+    use crate::search::SearchVisibility;
+    use uuid::Uuid;
+
+    fn visibility(admin: bool, stages: Vec<Uuid>, own: Option<Uuid>) -> SearchVisibility {
+        SearchVisibility {
+            admin_bypass: admin,
+            stage_ids: stages,
+            own_unpublished_author: own,
+            group: None,
+            site_rule: None,
+            plugins: None,
+        }
+    }
+
+    fn choose(v: &SearchVisibility, flag: Option<&str>, index: bool, anon: bool) -> Engine {
+        choose_engine(v, flag, index, anon, true)
+    }
+
+    #[test]
+    fn a_viewer_who_sees_what_anonymous_sees_gets_pagefind() {
+        let v = visibility(false, vec![LIVE_STAGE_ID], None);
+        assert_eq!(choose(&v, None, true, true), Engine::Pagefind);
+    }
+
+    #[test]
+    fn each_condition_alone_sends_the_request_to_the_server() {
+        let live = visibility(false, vec![LIVE_STAGE_ID], None);
+        assert_eq!(choose(&live, Some("server"), true, true), Engine::Server);
+        assert_eq!(choose(&live, None, false, true), Engine::Server);
+        assert_eq!(choose(&live, None, true, false), Engine::Server);
+        let admin = visibility(true, vec![LIVE_STAGE_ID], None);
+        assert_eq!(choose(&admin, None, true, true), Engine::Server);
+        let author = visibility(false, vec![LIVE_STAGE_ID], Some(Uuid::now_v7()));
+        assert_eq!(choose(&author, None, true, true), Engine::Server);
+        let staged = visibility(false, vec![Uuid::now_v7(), LIVE_STAGE_ID], None);
+        assert_eq!(choose(&staged, None, true, true), Engine::Server);
+        let no_stage = visibility(false, vec![], None);
+        assert_eq!(choose(&no_stage, None, true, true), Engine::Server);
+        // A signed in viewer whose permissions differ from anonymous's.
+        assert_eq!(
+            choose_engine(&live, None, true, true, false),
+            Engine::Server
+        );
     }
 }

@@ -17,9 +17,9 @@
 //! 3. A plugin Deny wins over every role grant; only the administrator
 //!    bypass, a group's grant and the published fast path decide before
 //!    plugins are read.
-//! 4. An item in a private group (or a private group itself) is never
-//!    visible to an outsider or a pending or invited member who does not
-//!    hold `bypass group access`.
+//! 4. An item in a private group (or a private group itself, or a group
+//!    listed in a private group) is never visible to an outsider or a
+//!    pending or invited member who does not hold `bypass group access`.
 //! 5. A step that decides does not read the facts of the steps after it:
 //!    changing the plugins' answers never changes a decision taken before
 //!    step 5.
@@ -284,12 +284,14 @@ fn in_private_governing_group(f: &AccessFacts) -> bool {
         GroupAccessFacts::Unreadable => false,
         GroupAccessFacts::Read {
             own_type, groups, ..
-        } => match own_type {
-            Some(t) => t.private && t.governs.iter().any(|g| g == "view"),
-            None => groups
-                .iter()
-                .any(|g| g.group_type.private && g.group_type.governs.iter().any(|o| o == "view")),
-        },
+        } => {
+            own_type
+                .as_ref()
+                .is_some_and(|t| t.private && t.governs.iter().any(|g| g == "view"))
+                || groups.iter().any(|g| {
+                    g.group_type.private && g.group_type.governs.iter().any(|o| o == "view")
+                })
+        }
     }
 }
 
@@ -376,6 +378,8 @@ proptest! {
         ],
         roles in subset(&["a", "b", "c"]),
         as_group in any::<bool>(),
+        nested in any::<bool>(),
+        own in group_type(),
     ) {
         f.operation = "view".to_string();
         f.viewer.admin = false;
@@ -387,7 +391,19 @@ proptest! {
             group.governs.push("view".to_string());
         }
         let standing = Standing { membership, roles };
-        f.groups = if as_group {
+        f.groups = if as_group && nested {
+            // A group item listed in the private group, the viewer no
+            // active member of either (B480).
+            GroupAccessFacts::Read {
+                own_type: Some(own),
+                own_standing: Standing { membership, roles: Vec::new() },
+                listed_as_content: true,
+                groups: vec![GroupStanding {
+                    group_type: group,
+                    standing,
+                }],
+            }
+        } else if as_group {
             GroupAccessFacts::Read {
                 own_type: Some(group),
                 own_standing: standing,

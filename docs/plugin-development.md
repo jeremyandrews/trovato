@@ -24,6 +24,7 @@ For the signatures on one page (taps, host calls, field types, builders), see
 15. [Testing](#testing)
 16. [Deployment](#deployment)
 17. [Best Practices](#best-practices)
+18. [Money](#money)
 
 ---
 
@@ -593,6 +594,16 @@ limit; nothing in the protocol changes to accommodate one call that large.
 |-----|-------|--------|-------------|
 | `tap_item_info` | None | `Vec<ContentTypeDefinition>` | Register content types and fields |
 
+#### Field Kinds
+
+| Tap | Input | Output | Description |
+|-----|-------|--------|-------------|
+| `tap_field_kinds` | None | `Vec<FieldKind>` | Declare the kinds of field this plugin adds, read once when plugins load |
+| `tap_field_validate` | `FieldKindRequest` | `FieldValidateResponse` | Optional: normalise or refuse this plugin's values on write |
+| `tap_field_render` | `FieldKindRequest` | `FieldRenderResponse` | Optional: render this plugin's values; the kernel sanitises the markup |
+
+See [Field kinds a plugin declares](#field-kinds-a-plugin-declares).
+
 #### Item Lifecycle
 
 | Tap | Input | Output | Description |
@@ -683,8 +694,8 @@ use `tap_form_validate` for that.
 | `tap_admin_nav` | None | `Vec<AdminNavDefinition>` | Admin sidebar links and dashboard cards ([below](#admin-sidebar-links-and-dashboard-cards)) |
 | `tap_cron` | `CronInput` (`timestamp`) | `Result<(), String>` | Background tasks |
 | `tap_timer` | `TimerInput` | `{}`, or `{"error": "..."}` (fail) | One of the plugin's timers is due ([timer docs](plugin-timers.md)): **should be idempotent** |
-| `tap_queue_info` | None | `[{name, concurrency}]` | Declare owned queues + worker concurrency ([queue docs](plugin-queue.md)) |
-| `tap_queue_worker` | Job payload | Any plain return succeeds. Result workers may return a retryable or permanent error | Process one queued job — **must be idempotent** ([queue docs](plugin-queue.md)) |
+| `tap_queue_info` | None | `[{name, concurrency, shared_with?}]` | Declare owned queues, worker concurrency and the plugins that may `queue_push_to` a queue ([queue docs](plugin-queue.md#sharing-a-queue-with-other-plugins)) |
+| `tap_queue_worker` | Job payload, or `{sender, queue, payload}` for a job another plugin pushed | Any plain return succeeds. Result workers may return a retryable or permanent error | Process one queued job — **must be idempotent** ([queue docs](plugin-queue.md)) |
 | `tap_cache_purge` | `{tags: [string], all: bool}` | `Result<_, String>` | Edge cache purge (B303): the tags that changed, or `all: true` for everything. A notification: only enqueue delivery (`queue_push`/`queue_enqueue`) and let `tap_queue_worker` do the actual purge, so the plugin queue's retry and backoff cover a CDN that is briefly unreachable. See [docs/deployment/cdn.md](deployment/cdn.md). |
 | `tap_install` | None | `Result<(), String>` | First-time setup |
 | `tap_enable`, `tap_disable` | | | Declared in the WIT, not called by the kernel yet |
@@ -738,6 +749,129 @@ fn tap_item_info() -> Vec<ContentTypeDefinition> {
 | Link | `FieldType::Link` | A hyperlink: `{"uri": "<url>", "title": "<text>", "new_tab": true}`, `title` omitted when empty and `new_tab` omitted when false. `uri` is an absolute `http`/`https` URL or a local path (`/item/<uuid>` included); anything else (`javascript:`, `data:`, `mailto:`, a protocol-relative `//host`) is refused. Added in B302. `FieldType` is `#[non_exhaustive]`, so a plugin that matches on it needs a `_` arm |
 | List | `FieldType::List` | One choice from a fixed set, stored as the chosen key (a JSON string). The allowed keys and labels live in `FieldDefinition::settings.allowed_values` (`FieldDefinition::allowed_values`); a written value must be one of the keys. Single or multiple is the field's ordinary `cardinality`. An exposed gather filter on a `List` field renders a select of **Any** plus its allowed values (labels shown, keys submitted) with no widget of its own, and a multiple `List` field filters with `jsonb_array_contains` rather than `equals`. Added in B302. `FieldType` is `#[non_exhaustive]`, so a plugin that matches on it needs a `_` arm |
 | Telephone | `FieldType::Telephone` | A telephone number: `{"value": "<as entered>", "e164": "+<digits>"}`, `e164` filled in on write when the number has a recognisable country prefix (a leading `+` or `00`), omitted otherwise. Added in B302. `FieldType` is `#[non_exhaustive]`, so a plugin that matches on it needs a `_` arm |
+| Date and time | `FieldType::DateTime` | A wall clock time in an IANA zone: `{"value": "2026-12-01T22:00", "zone": "America/New_York", "utc": "2026-12-02T03:00:00Z"}`. A writer sends `value` and `zone`; the kernel computes `utc` on every write and ignores one it is sent. A missing or unknown zone, an unparseable time and a time inside a spring forward gap are refused, naming the field; a time inside a fall back overlap is the earlier instant. Single valued. The field's `settings.default_zone` names the zone its form selects first. Gather sorts and compares by `utc`. Not indexed by search. `FieldType` is `#[non_exhaustive]`, so a plugin that matches on it needs a `_` arm |
+| Plugin kind | `FieldType::Plugin { kind }` | A kind of field a plugin declares with `tap_field_kinds`: one JSON object of named parts. See [Field kinds a plugin declares](#field-kinds-a-plugin-declares). Added in the next release. `FieldType` is `#[non_exhaustive]`, so a plugin that matches on it needs a `_` arm |
+
+### Field kinds a plugin declares
+
+A plugin can add a new kind of field (an address, a geographic point, a rating
+scale) without a kernel release. It declares the kind as data: a short ordered
+list of named parts, each one of the kernel's existing inputs. The kernel then
+builds the form, parses and stores the value, checks it on every write path and
+shows it, with no WASM call at form time or at display time. A plugin that
+declares kinds and does nothing else already works.
+
+Export `tap_field_kinds` and list it in `[taps] implements`:
+
+```rust
+use trovato_sdk::plugin_tap;
+use trovato_sdk::types::{FieldKind, FieldKindPart, PartInput};
+
+#[plugin_tap]
+pub fn tap_field_kinds() -> Vec<FieldKind> {
+    vec![
+        FieldKind::new("myplugin:point", "Geographic point")
+            .part(FieldKindPart::new("lat", "Latitude", PartInput::number()).required())
+            .part(FieldKindPart::new("lon", "Longitude", PartInput::number()).required())
+            .part(FieldKindPart::new("label", "Place name", PartInput::text())),
+    ]
+}
+```
+
+A content type names the kind with `FieldType::Plugin { kind: "myplugin:point".into() }`,
+from `tap_item_info`, the add field form (it lists each enabled plugin's kinds
+after the built in ones, labelled with the kind's label and plugin) or a config
+file. Field settings are carried as they are; there is no settings form.
+
+**The declaration.** A kind is named `<plugin machine name>:<name>`: the prefix
+must be the declaring plugin's own name, so one plugin cannot claim another's
+kind, and `<name>` is `[a-z][a-z0-9_]{0,31}`. It has a label and 1 to 16
+parts. A part has a `name` (`[a-z][a-z0-9_]{0,31}`, unique in the kind), a
+`label`, `required` (default false) and one `input`:
+
+| Input | Stored as | Options |
+|---|---|---|
+| `text`, `textarea` | a JSON string | `max_length`, default 4096 (at most 16384) |
+| `number` | a JSON number | optional `min`, `max`, `step` |
+| `date` | a `YYYY-MM-DD` string | |
+| `checkbox` | a JSON boolean | |
+| `email`, `tel` | a JSON string | |
+| `select` | the chosen key, a string | 1 to 256 `{key, label}` options |
+
+The kernel reads the declarations once, when plugins load, and keeps them in one
+registry. A declaration that fails the check (a kind not prefixed by the
+plugin's name, a bad or repeated part name, more than 16 parts, a select with
+no options) is refused as a whole, logged at error with the reason, and the
+plugin still loads without it. Enabling or disabling a plugin takes effect when
+the server restarts, as every plugin change does, and that is when the registry
+is rebuilt.
+
+**The stored shape.** A value is one JSON object mapping part names to values:
+strings for every input but `number` (a JSON number) and `checkbox` (a boolean).
+An empty optional part is omitted. A multi value field stores an array of such
+objects. `{"lat": 45.464211, "lon": 9.191383, "label": "Milan"}` is a value of
+the example above.
+
+**The structural check.** One function, called by every write path (the item
+form, the JSON item API, a plugin's `save-item`, config import and
+`trovato import`), accepts a value only when it is an object holding declared
+parts only, every required part is present and not empty, each part has the JSON
+type its input stores, numbers are within `min` and `max`, a select value is one
+of the options, text is within `max_length` and the serialised value is at most
+16 KiB. A refusal shows beside the part's input on the form
+(`<field>_<part>`, `<field>[<delta>]_<part>` in a multi value field) and in the
+API's 422 body (`loc.lat`, `stops[1].lat`).
+
+**Display.** With no plugin call, each non empty part is shown as escaped text
+after its label.
+
+**Two optional taps** add behaviour. Each is called at most once per plugin per
+item, never per value, inside the dispatcher's ordinary time budget, with
+every value of that plugin's kinds in the item and nothing else (no other
+field, no user):
+
+```json
+{"values": [{"field": "loc", "delta": 0, "kind": "myplugin:point",
+             "settings": {}, "value": {"lat": 45.46, "lon": 9.19}}]}
+```
+
+- `tap_field_validate` runs on every write, for the plugin's values the write
+  changes, after the structural check. Answer `{"values": [<value>, ...]}` with
+  the (normalised) values in the same order, or
+  `{"errors": [{"field": "loc", "delta": 0, "part": "lat", "message": "..."}]}`.
+  The kernel runs the structural check again on what came back, so a plugin
+  cannot store a value its declaration does not allow. A trap, a timeout,
+  malformed JSON or a count mismatch refuses the write with a generic message
+  and logs the plugin's error: a write fails closed.
+- `tap_field_render` runs once per item render. Answer
+  `{"html": [<fragment per value>, ...]}`. Every fragment is sanitised by the
+  kernel's HTML cleaner (a `<script>`, an event handler and a `javascript:` link
+  never survive, and neither does a `class` attribute) and is at most 64 KiB.
+  A failure, a timeout or a count mismatch falls back to the default display for
+  that plugin's values, logged once per render at warn.
+
+**When the plugin is disabled.** A stored value is never lost and the item page
+still renders: the stored parts are shown as escaped text under their part
+names. A save that leaves the field untouched succeeds. A write that changes
+the field, through the form, the API, `save-item`, `trovato import` or a config
+import, is refused with a message naming the kind and its plugin, and a config
+import of a type that uses the kind is refused the same way. (The command line
+`trovato config import` loads the enabled plugins that declare kinds so it can
+check them. A config set that disables the plugin refuses the kind; one that
+enables it for the first time does not carry the kind, so enable the plugin
+first and import the set after.)
+
+**Search and Gather.** The kernel indexes nothing for a plugin kind. A plugin
+that wants its values searched contributes text through `tap_item_update_index`.
+A Gather condition on `fields.<name>.<part>` works for a single value field
+(the path reads into the stored object, as for any JSON object field); it is not
+supported for a multi value field, whose value is an array.
+
+The worked example is `plugins/trovato_field_kind_ref`: the kind
+`trovato_field_kind_ref:point`, a validate tap that refuses a latitude outside
+-90 to 90 and a longitude outside -180 to 180 with a message per part and
+normalises both to six decimals, and a render tap. It is a test and
+documentation aid, not enabled by default.
 
 ### Field Options
 
@@ -1010,9 +1144,9 @@ only wants to offer active accounts checks `user.status == "active"` itself,
 the same way the `load_users` example above does.
 
 ABI: `load-users` is in the existing `user-api` interface, with a new
-manifest capability, `user_directory` (B73, after 0.104.0). `find-user-by-name`
+manifest capability, `user_directory` (B73 in 0.105.0). `find-user-by-name`
 and `find-users-by-name-prefix` are two more functions in the same interface,
-sharing that capability (B179, after 0.104.0). No existing signature changed.
+sharing that capability (B179 in 0.105.0). No existing signature changed.
 
 ### Mailing a Member
 
@@ -1065,7 +1199,7 @@ worker idempotent, as every queue worker must be. Look recipients up with `host:
 100 first if the plugin needs their names or languages.
 
 ABI: a new function, `send-to-user`, in the existing `mail` interface and a
-new manifest capability, `mail_users` (B73, after 0.104.0). No existing
+new manifest capability, `mail_users` (B73 in 0.105.0). No existing
 signature changed.
 
 ### Signing a JWT
@@ -1123,7 +1257,7 @@ match host::crypto_sign_jwt_es256("apns_main", &header, &claims) {
 wrapper) that names a different `alg` is refused rather than overridden.
 
 ABI: a new function, `sign-jwt-es256`, in the existing `crypto-api` interface;
-no existing signature changed (B273, after 0.106.0).
+no existing signature changed (B273 in 0.106.0).
 
 ### Item Operations
 
@@ -1286,6 +1420,39 @@ output buffer. Filter with the format the text was written in, and when the
 author's format is not one the viewer's request may use, fall back to
 `plain_text`, which is always allowed and escapes everything.
 
+### Calling an AI Provider
+
+Declare `ai-api` in `host_interfaces` and call `host::ai_request`. The AI types
+(`AiRequest`, `AiRequestOptions`, `AiMessage`, `AiUsage`, `AiOperationType`,
+`AiRequestContext`, `AiRequestDecision` and `AiResponse`) are
+`#[non_exhaustive]`, so a later minor release can add a field or a variant
+without breaking your plugin: build them with their constructors and `with_`
+setters, never a struct literal, and match an enum with a wildcard arm. The
+`trovato_ai` field rule is the model:
+
+```rust
+use trovato_sdk::host;
+use trovato_sdk::types::{AiMessage, AiRequest, AiRequestOptions};
+
+let request = AiRequest::chat(vec![
+    AiMessage::system("Respond with only the requested content."),
+    AiMessage::user(&prompt),
+])
+.with_options(AiRequestOptions::new().with_max_tokens(500));
+let response = host::ai_request(&request)?;
+```
+
+The kernel serves `Chat` and `Embedding` (`AiRequest::embedding(text)`) and
+refuses any other operation, including one named by a newer SDK, with
+`ERR_AI_OPERATION_UNSUPPORTED` before it looks for a provider.
+
+The access verdicts `AccessResult` and `FieldAccessResult` are
+`#[non_exhaustive]` for the same reason: return their variants as before and
+match them with a wildcard arm. Unreadable item and comment access answers count as Deny, including unknown
+variants and malformed JSON. An unreadable field vote hides that field. An
+unreadable batch hides every requested field because its coverage is unknown.
+These rules keep a broken or newer plugin from opening access.
+
 ### Reaching private addresses from plugins
 
 A plugin's outbound HTTP (`request` and the streaming `http-open`) refuses a
@@ -1341,6 +1508,55 @@ missing its port, or one naming a plugin that parses but is not installed
 also gets attention at startup: the first two refuse to start, naming the bad
 entry; the last logs one warning and is otherwise inert, since the plugin may
 simply not be installed on this deployment yet.
+
+### Geocoding: an address to coordinates
+
+Declare `geo` in `host_interfaces`. `host::geocode` turns an address into a
+point through the site's `geo.geocode` slot (the operator chooses the provider,
+for example `plugins/trovato_geo_nominatim`; see
+[deployment/geocoding.md](deployment/geocoding.md)). The kernel validates the
+request (the address at most 512 characters), answers from its cache when it
+can, and otherwise asks the providers in order, never faster than each one's
+declared interval. **A failure to geocode is an answer, not an error**: the
+result is `Found { latitude, longitude, label, accuracy }`, `NotFound`,
+`Temporary`, `Permanent` or `Unavailable` (only the built in provider is
+chosen; when providers were asked and all failed, `Temporary`), so a save can go on without a point.
+
+The pattern for an address field kind is `tap_field_validate` (field kinds, above)
+filling the point parts and leaving them empty on anything but `Found` (clear the old point first, so an edited address never keeps the previous address's coordinates):
+
+```rust
+#[plugin_tap]
+pub fn tap_field_validate(request: FieldKindRequest) -> FieldValidateResponse {
+    let values = request.values.iter().map(|entry| {
+        let mut value = entry.value.clone();
+        // A point saved with an earlier address is not this address's point.
+        for part in ["lat", "lon", "label"] {
+            value.as_object_mut().map(|o| o.remove(part));
+        }
+        let address = value.get("address").and_then(Value::as_str).unwrap_or("");
+        if let Ok(GeocodeResponse::Found { latitude, longitude, label, .. }) =
+            host::geocode(&GeocodeRequest::new(address))
+        {
+            value["lat"] = json!(latitude);
+            value["lon"] = json!(longitude);
+            value["label"] = json!(label);
+        } // any other answer: the point stays empty and the save succeeds
+        value
+    }).collect();
+    FieldValidateResponse::accept(values)
+}
+```
+
+`plugins/test_geo_caller` is this plugin, tested end to end. Set `country` (two
+letters) and `language` on the `GeocodeRequest` to bias the answer. **The address
+is sent to the operator's geocoding vendor**: say so wherever your plugin's
+users type one. A lookup may wait up to two seconds for a provider's turn, inside
+the time your tap may run, so geocode a few addresses per save, not hundreds.
+To be a provider yourself, implement `tap_slot_geo_geocode` (a
+`GeocodeRequest` in, a `GeocodeResponse` out) and declare
+`[slots] provides = ["geo.geocode"]`, with `[slots.min_interval_ms]` if your vendor
+limits callers; a provider declares neither `db` nor `mail`.
 
 ### Timers
 
@@ -1478,6 +1694,43 @@ viewers without `access content`.
 unpublished item is Neutral. If all plugins return Neutral, the kernel falls back to role permissions: `"{operation} any content"`, `"{operation} any {type}"` and `"{operation} {type} content"`, then for the item's signed in author `"{operation} own content"` and `"{operation} own {type}"`, and for an author viewing their own unpublished item, `"view own unpublished content"`.
 
 **A visitor with no session cannot be granted a write.** A `Grant` of any operation but `view` to a user whose `user_authenticated` is false is ignored: the kernel counts it as Neutral and logs a warning naming the plugin, once per plugin and operation. The anonymous user is never an item's author either: its id is the nil UUID, which is also the author of every item written by config import, so the "own" permissions never reach it. A site that does want anonymous visitors to edit grants the anonymous role a permission for any author's items, such as `edit {type} content` (declared by `crud_for_type`) or `edit any content`, which still works. A `Grant` of `view` to the anonymous visitor works as before.
+
+### Field access (`tap_field_access`)
+
+`tap_field_access` decides which fields of a type a viewer may see (`"view"`)
+or change (`"edit"`). One dispatch decides a batch of fields:
+
+```rust
+#[plugin_tap]
+pub fn tap_field_access(input: FieldAccessBatchInput) -> FieldAccessBatchResult { /* ... */ }
+```
+
+`FieldAccessBatchInput` carries `user` (`user_id`, `authenticated`,
+`permissions`), `item_type`, `operation`, `fields` and an optional `item`.
+`item` is present when the decision is about a real item and holds
+`groups`: every group that holds the item (and the item itself when it is a
+group), each with `group_id`, `group_type`, `relation` (`"group"` when the
+item is the group, `"content"` when it is content in it), `member` (the viewer
+is an active member) and `roles` (every role name of the group's type the
+viewer holds there, by the rule item access uses, the anonymous floor
+included). `item` is `None` when the decision is about a type alone, such as
+a create form outside any group.
+
+**The contract.** A decision must be a function of the viewer, the type, the
+field, the operation and the `item` block, and of nothing else. No separate item
+id and no field value is sent (when the item is itself a group, its entry
+names the group id, which is the item's id), so a decision keyed on anything
+but the block is outside the contract; the kernel
+caches each answer under the viewer, the type, the field, the operation and a
+hash of the block, and a decision that read anything else could be served to
+the wrong item. When the group facts cannot be read the block is sent with
+`groups: []`, so a rule that needs a group role denies.
+
+`item` is optional with a serde default: a plugin built before it existed
+still parses the input. A field a plugin leaves out of its result is
+`NoOpinion`, which the kernel treats as visible; any `Deny` wins. See
+`plugins/trovato_field_access_ref` for the three rule patterns, including
+`group_role_rules`, and [Field tiers per group](groups.md#field-tiers-per-group).
 
 ---
 
@@ -1692,6 +1945,12 @@ body size cap (`MAX_REQUEST_BODY`, the 8 MiB plugin I/O ceiling) applies to
 this case exactly as it always has, because `request.body` still crosses the
 WASM boundary.
 
+`request.csrf_token` is a stand in, not yet a token. Write it into the page
+verbatim (escaping is fine, hashing or splitting is not); when the page is
+served the kernel replaces it with one real, single use token, and only then
+opens the session. A page that never writes it mints no token. A stand in
+in a response header or a redirect location is left as is.
+
 **A file in the form is different.** When the request's `Content-Type` is
 `multipart/form-data`, the kernel parses it itself before dispatch: every part
 carrying a filename is stored through the same `FileService` `/file/upload`
@@ -1806,7 +2065,7 @@ serialized): the kernel draws it with the theme's element templates rather
 than showing the JSON, as it does for `tap_item_view` output.
 
 `ApiResponse::form`, `ApiResponse::with_form`, `ApiRequest::form_values` and
-`ApiRequest::form_value` were added after 0.105.0 (B83b). Each is optional,
+`ApiRequest::form_value` were added in 0.106.0 (B83b). Each is optional,
 so a plugin built before them is unchanged.
 
 ### Showing a Status Message
@@ -1835,15 +2094,83 @@ In the response JSON the field is `messages`, a list of `{"level", "text"}`;
 an unknown or missing level is `status`.
 
 `ApiResponse::messages`, `ApiResponse::with_message`, `StatusMessage` and
-`MessageLevel` were added after 0.105.0 (B85b). The field is optional, so a
+`MessageLevel` were added in 0.106.0 (B85b). The field is optional, so a
 plugin built before it is unchanged.
+
+### Request and Response Headers
+
+A route names the request headers it needs, and receives those and no others:
+
+```rust
+MenuRoute::api("POST", "/shop/webhook", "webhook")
+    .request_headers(["Stripe-Signature"]),
+MenuRoute::api("GET", "/shop/catalogue", "catalogue")
+    .request_headers(["Accept-Language"]),
+```
+
+`request.headers` holds the declared names the request carried, keyed by
+lowercase name; `request.header("Accept-Language")` reads one whatever its
+case. A header sent more than once arrives as one value joined with `, `, and a
+value that is not UTF-8 is left out. A route that declares nothing gets an
+empty map. The kernel lowercases the names when the routes are registered and
+refuses, with a warning naming the plugin, the route and the header, any name
+that is not a valid header name, any past the first 16, and `cookie`,
+`authorization` and `proxy-authorization`, which never reach a plugin. Reading
+a header changes nothing about CSRF: a state changing request still needs its
+token or a bearer token.
+
+A response may set headers from this list, and only these:
+`cache-control`, `content-disposition`, `content-language`, `etag`, `expires`,
+`last-modified`, `link`, `retry-after`, `vary`, `x-robots-tag`.
+
+```rust
+ApiResponse::with_status(200, csv)
+    .content_type("text/csv; charset=utf-8")
+    .with_header("Content-Disposition", "attachment; filename=\"orders.csv\"")
+```
+
+Any other name (`set-cookie`, `location`, `content-type`, `content-length`, the
+security headers the kernel sets) is ignored and logged once. A value holding a
+line break or another control character is dropped with a warning. A themed
+response ignores `content-disposition`. `cache-control` is kept only on a
+response no visitor's session or credentials went into: when the request
+carries the session cookie or an `Authorization` header, or the response sets
+a cookie, the kernel serves `private, no-store` instead. A page that renders
+no form and sets no status message opens no session and sets no cookie, so its
+`cache-control` survives.
+
+A response may redirect. `ApiResponse::redirect(location)` answers 303, and
+`redirect_with_status(location, status)` takes 301, 302, 303, 307 or 308. A
+location is a path on this site starting with one `/` (not `//`, not `/\`), or
+an absolute `https://` URL with a host; `http://` only when the site's own URL
+is `http://`. No whitespace or control character anywhere. Anything else, or a
+location with any other status, is served as 500 and logged with the plugin's
+name, never followed. A redirect ignores the body, `theme`, `title` and `form`,
+and keeps its status messages for the page the visitor lands on.
+
+POST then redirect, the shape a checkout takes:
+
+```rust
+fn start_checkout(request: &ApiRequest) -> ApiResponse {
+    // The kernel checked the CSRF token before this ran.
+    let session_url = create_provider_session(request); // https://pay.example.com/...
+    ApiResponse::redirect(session_url)
+        .with_message(StatusMessage::status("Taking you to the payment page."))
+}
+```
+
+`MenuRoute::request_headers`, `ApiRequest::headers`, `ApiRequest::header`,
+`ApiResponse::headers`, `ApiResponse::location`, `ApiResponse::with_header`,
+`ApiResponse::redirect` and `ApiResponse::redirect_with_status` were added in
+0.107.0 (B489). Every field is optional, so a plugin built before them is
+unchanged.
 
 ### Escaping HTML
 
 Anything a visitor or an editor typed goes through `render::escape_html`
 (also `trovato_sdk::escape_html`) before it lands in HTML your plugin writes
 itself: the kernel does not sanitize a `tap_api` body or a view tap's string.
-It replaces `&`, `<`, `>`, `"` and `'`. Added after 0.105.0 (B83b); before it
+It replaces `&`, `<`, `>`, `"` and `'`. Added in 0.106.0 (B83b); before it
 each plugin carried its own copy.
 
 ---
@@ -1905,6 +2232,49 @@ column, store the key as text or filter on it in a [query](#queries).
 
 To count, sum or group your own rows, use `host::query` with `group_by` and
 `aggregates` ([Queries](#queries)) rather than raw SQL.
+
+### Several writes at once
+
+`db::batch` commits up to 50 writes on your own tables together or not at all.
+Each op is an `insert`, `update`, `delete` or `upsert` taking what its single
+call takes, and passes the same checks before anything runs. An `update` also
+takes `add`, a map of column to integer written as `col = col + n` (negative
+subtracts), and an `update` or `delete` with `"guard": true` rolls the whole
+batch back when it matches no row. The result has one entry per op: the row for
+an insert or upsert, `{"rows": n}` otherwise.
+
+Reserving part of a refundable balance, only if that much is left:
+
+```rust
+let batch = db::batch(&[
+    json!({"op": "update", "table": "pay_payable", "guard": true,
+           "add": {"refundable_minor": -amount},
+           "where": [{"field": "id", "op": "=", "value": payable},
+                     {"field": "refundable_minor", "op": ">=", "value": amount}]}),
+    json!({"op": "insert", "table": "pay_refund",
+           "data": {"id": refund_id, "payable": payable, "amount_minor": amount}}),
+]);
+match batch {
+    Ok(_) => { /* reserved, and the refund row is written */ }
+    Err(host_errors::ERR_DB_GUARD_UNMATCHED) => { /* less than `amount` was left */ }
+    Err(host_errors::ERR_DB_CONSTRAINT) => { /* this refund id was already recorded */ }
+    Err(code) => { /* any other host error */ }
+}
+```
+
+Two requests reserving at once cannot overspend: the second update waits for
+the first to commit, then checks the balance that is left. With 1,000 left,
+reservations of 600 and 600 let one through, while 400 and 400 both fit.
+
+Ops cannot refer to one another's results, so a row whose id a later op needs
+gets an id the plugin made itself, such as a UUID. More than 50 ops is `-82`,
+a malformed op, an empty array, or an `update` with neither `set` nor `add`, the
+same column in both, or a delta that is not an integer, is `-14`. A table outside
+your allowlist is `-16`, and a bad name `-15`. Each statement has the 5 second
+limit a single call has, and the batch is rolled back past 15 seconds in all
+(`-12`). The answer comes back through the same 256 KiB output buffer as an
+`insert`'s, so a batch whose answer would not fit is rolled back and answers `-82`;
+keep returned rows small. There is no raw SQL in a batch.
 
 ### Raw SQL (Requires `raw_sql`)
 
@@ -2017,6 +2387,19 @@ if host::plugin_exists("other_plugin") {
     )?;
 }
 ```
+
+A function reached through `invoke` can ask which plugin called it:
+
+```rust
+// Refuse everyone but the payments plugin.
+if host::invoke_caller().as_deref() != Some("payments") {
+    return Err("refund is only for the payments plugin".to_string());
+}
+```
+
+`invoke_caller` is the direct caller, so in a chain from A to B to C, C sees B.
+It is `None` in a tap the kernel dispatched. The kernel sets it, so the callee
+cannot be told a different name.
 
 ---
 
@@ -2543,8 +2926,18 @@ the one `target` kept, and such a link gets `rel="noopener noreferrer"`.
 
 The kernel's accessibility checks apply to plugin components too: an `image`
 field without alt text that is not marked decorative is refused on save, and
-the component renders as an accessibility error rather than as an unlabelled
-image. A page whose headings skip a level is logged as a warning.
+a stored one is not drawn rather than drawn as an unlabelled image. A page
+whose headings skip a level is logged as a warning.
+
+A component that cannot be drawn, because its template fails (a variable it
+does not guard with `default`, a filter given the wrong type), its template is
+missing, or it fails the accessibility checks, hides only itself: the rest of
+the page renders. A visitor sees nothing in its place; someone with `use page
+builder` sees `<div class="pb-render-error" role="note">` saying the
+component, by its `label`, could not be shown, in the canvas and on the page
+(`templates/pb/render-error.html`); a component with zones shows none of its
+children then, on either. The failure is logged with the component type and
+the item.
 
 ### Stylesheets
 
@@ -2552,8 +2945,10 @@ image. A page whose headings skip a level is logged as a warning.
 kernel serves an enabled plugin's `static/` at `/static/plugins/<plugin>/`,
 and a page links each stylesheet in its `<head>` once, and only if a component
 that declares it is on the page. The standard components' styles,
-`/static/css/page-builder.css`, are linked the same way. The editor loads a
-component's stylesheets into the canvas too, so the preview matches the page.
+`/static/css/page-builder.css`, are linked the same way. The editor's canvas
+is a frame that links the site's own sheets (those the stock `base.html`
+links for the item's page) and the stylesheets of the components on the
+canvas, in page order, so the canvas matches the page.
 
 Write the CSS against your own classes, and set colours on the component's
 own elements: the theme colours headings and paragraphs, and a heading on a
@@ -2562,13 +2957,17 @@ as specific (`.promo-cards .promo-cards__title`).
 
 ### In the editor
 
-The editor needs no change for a new component. Each field type has its
-editor control (a textarea for `rich_text` with a server-rendered preview, a
-media library picker with an alt text box and a decorative checkbox for
-`image`, a search box for `reference`, a sortable list for `list`), and the
-canvas shows a plugin component by asking the kernel to render it
-(`POST /api/v1/page-builder/preview`) with the same template, sanitizer and
-checks as the page, so what the editor shows is what the page will show.
+The editor needs no change for a new component, and a component needs no
+React code. Each field type has its editor control (a textarea for
+`rich_text` with a server-rendered preview, a media library picker with an alt
+text box and a decorative checkbox for `image`, a search box for `reference`,
+a sortable list for `list`). The canvas draws every component, the standard
+set's and yours alike, by asking the kernel to render it
+(`POST /api/v1/page-builder/preview`, batched) with the same template,
+sanitizer and checks as the page, in a frame styled by the site's own
+stylesheets, so what the editor shows is what the page will show. A component
+with zones gets the editor's drop zones where its template draws each zone's
+children. See [page-builder.md](page-builder.md#the-canvas).
 
 ### A complete example
 
@@ -2833,6 +3232,12 @@ Plugins can be enabled or disabled at `/admin/plugins` or with `trovato plugin e
 
 ---
 
+## Money
+
+Use `trovato_sdk::money` for amounts, checked arithmetic, percentage shares, allocation and locale aware input and display. Store `amount_minor` in a `BIGINT` and the ISO 4217 currency code in a `CHAR(3)`. When applying a rate, store its basis points and the named rounding rule on the line. See the [money crate example](../crates/money/README.md).
+
+---
+
 ## Appendix: Complete Example
 
 Here's a complete blog plugin example. It is a teaching example: the shipped
@@ -2979,3 +3384,8 @@ weight = 0
 [capabilities]
 host_interfaces = []
 ```
+
+
+### Handling disabled AI
+
+An AI request refused by the site returns `ERR_AI_DISABLED` (`ai_disabled`, value `-29`) on the normal negative integer error path. Skip the work and log once per job. A field rule can leave the field alone and let the item save finish. Generic plugin HTTP returns the same code for a configured AI provider host under a global restriction.

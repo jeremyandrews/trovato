@@ -103,6 +103,26 @@ network's. The migration that makes the statistics per blog is
 `_incompatible_` (see `UPGRADING.md`): stop every server of the previous
 release before it runs.
 
+Part 7 makes groups per blog. A blog sees the network's group types (every
+type saved on `NETWORK_HOST`, from the CLI or before this part) and its own
+(saved on its own host), never another blog's: another blog's type is not
+listed, not readable and cannot be used to create a group, and two blogs may
+each own a type of the same machine name with different settings. A blog
+cannot save or delete a network type, nor take a network type's name, and
+the network cannot take a name a blog owns. A group, the items in it and its
+memberships all belong to the group's blog: an item of another blog cannot
+be put in a group (refused exactly as a missing item is), another blog's
+group cannot be changed or read (refused exactly as a missing group is),
+and a membership, whoever the member is, is stored on the group's blog
+(`group_relationship.tenant_id`). A group's counts, a member's list of
+groups and the cached group grants behind every listing (keyed by blog in
+Redis) are per blog. In every listing the blog filter comes first and the
+group rules only narrow what it admits. Deleting a blog deletes its own
+group types and, with its items, its groups. Group roles map from the
+viewer's roles on the blog (part 8, below). The migration is `_incompatible_`
+(see `UPGRADING.md`): stop every server of the previous release before it
+runs.
+
 What each cache, Redis key family, plugin storage call and job is:
 
 | Thing | Scope |
@@ -129,17 +149,20 @@ What each cache, Redis key family, plugin storage call and job is:
 | Static search index (Pagefind bundle) | off in `host` mode: not built, not served (part 6) |
 | Plugin `variables` | per blog, falling back to the network's value |
 | Plugin `cache-api` | per blog |
-| Plugin `db` tables | refused on a blog's host over content tables (part 2), over `plugin_queue` and `config_revision`, and over the search tables (part 6) |
+| Plugin `db` tables | refused on a blog's host over content tables (part 2), over `plugin_queue` and `config_revision`, over the search tables (part 6) and over the group tables (part 7) |
 | Plugin `queue` jobs and kernel embed jobs (`plugin_queue`) | per blog: the enqueuing blog, `NULL` for network wide |
 | Dead-letter queue endpoints (`/api/v1/queue/dlq`) | per blog on a blog's host; every job on `NETWORK_HOST` |
 | Plugin `timer` timers (`scheduled_timer`) | network wide: unique per plugin and name, not yet per blog |
 | `tap_cron` and the kernel's own cron tasks | network wide |
 | Mail outbox (`mail_outbox`) | per blog (its own `tenant_id`) |
 | Search index queue (`search_index_queue`) | network wide; emptied by cron in `host` mode, where the static index is off |
+| Group types (`group_type`) | network types (`tenant_id` NULL) seen by every blog, and each blog's own (part 7) |
+| Group memberships and grouped items (`group_relationship`), counts (`group_stats`), individual roles | per blog, the group's blog (part 7) |
+| Group grants cache (Redis `group:grants:...`) | per blog on a blog (`group:grants:blog:{blog}:...`), today's keys on the network; the user epoch stays per user and is replaced by a change on any blog (part 7) |
 
 Still shared between blogs until later parts land: plugin timers, the cron
-cycle itself, imports and the CLI (which write to the default blog);
-blog roles; and the admin screen
+cycle itself, imports and the CLI (which write to the default blog); and
+the admin screen
 for blog creation (the CLI is the only way to create a blog today). Do not point real traffic from several
 owners at one install in `host` mode until those parts land, even though
 resolution itself refuses an unrecognised host cleanly.
@@ -251,3 +274,60 @@ polls every 250&nbsp;ms.
 
 There is no admin screen for this yet (a follow-up part); `trovato blog
 create` is the only way today.
+
+## Roles and membership
+
+An account is the network's and signs in on every blog, but what it may do
+on a blog depends on the roles it holds there. Blog roles are ordinary
+Trovato roles (the same roles, permissions and checks a single site uses)
+that belong to one blog. Every blog starts with three:
+
+- `owner`: everything on the blog's content (create, edit and delete any
+  item, publish, revisions, moderation transitions), its categories,
+  comments, redirects and groups, `bypass group access` on the blog, and adding and removing its members. `trovato blog create --owner`
+  makes the owner a member holding it. Blogs created before this release
+  get the three roles when the release migrates, and their owners hold
+  `owner`.
+- `author`: create content, edit and delete their own, publish it, and
+  comment.
+- `moderator`: moderate comments.
+
+A blog may add its own roles, and add permissions to any of its roles:
+
+```sh
+trovato blog role add jibnotes editor --permission "edit any content"
+trovato blog member add jibnotes carol --role editor
+trovato blog member add jibnotes dave@example.com --role author --role moderator
+trovato blog member list jibnotes
+```
+
+A role held on one blog grants nothing on another, and a blog's own role is
+invisible to every other blog. No blog role ever holds a network only
+permission: the network's item types (and group types, whose saving
+creates an item type, until item types are per blog), gathers and text
+formats, plugins,
+access rules, stages, themes and templates, the network's account list, or
+an unfiltered text format. Such a permission is refused when given to a blog
+role and ignored if a row grants it anyway. The network's administrators
+(`users.is_admin`, and roles assigned network wide with `trovato user
+role-add`) keep everything on every blog.
+
+`member add` answers the same whether or not an account of that name or
+address exists, and a blog's member list shows its own members only. Group
+types inside a blog map to its roles by name ([groups](../groups.md)).
+
+## Disabling a blog
+
+```sh
+trovato blog disable jibnotes
+trovato blog enable jibnotes
+```
+
+A disabled blog still resolves (it is not a `404`), but answers `503` "not
+available" on every path to everyone except its own members, who sign in on
+the blog's own host (the sign in routes, by password, passkey or an
+external provider, and sign out stay reachable, exactly those routes) and read its
+content as before; a member whose account is blocked is refused like
+anyone else. Its feeds, sitemap, search and API answer `503` too. The
+change reaches every server within a poll, with no restart. Enabling the
+blog restores everything.

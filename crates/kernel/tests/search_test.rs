@@ -20,6 +20,7 @@ fn test_search_results_serde() {
                 title: "Test Page".to_string(),
                 rank: 0.5,
                 snippet: Some("<mark>test</mark> content here".to_string()),
+                created: 0,
             },
             SearchResult {
                 id: Uuid::now_v7(),
@@ -27,6 +28,7 @@ fn test_search_results_serde() {
                 title: "Blog Post".to_string(),
                 rank: 0.3,
                 snippet: None,
+                created: 0,
             },
         ],
         total: 2,
@@ -56,6 +58,7 @@ fn test_search_result_fields() {
         title: "My Article".to_string(),
         rank: 0.75,
         snippet: Some("Article content".to_string()),
+        created: 0,
     };
 
     assert_eq!(result.id, id);

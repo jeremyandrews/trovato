@@ -1,0 +1,17 @@
+# The `legacy_template` spread: a gather whose `format` is `custom`, drawn
+# with the template it names exactly as before spreads (docs/design/display.md,
+# section 4). Not offered in the gather builder; read for one release.
+label = "Named template (older gathers)"
+description = "Draws the named gather template with the context it always had."
+rows = "both"
+row_mode = "fields"
+cell_width = "100vw"
+offered = false
+
+[[settings]]
+name = "template"
+label = "Template"
+type = "text"
+max_length = 120
+default = ""
+hidden = true

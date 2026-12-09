@@ -221,8 +221,8 @@ pub fn is_sheet_hash(value: &str) -> bool {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::super::settings::{
-        FeaturedImages, HeaderStyle, ManifestOptions, ManifestSettings, Palette, PostList,
-        SettingsInput, Sidebar, ThemeSchema,
+        FeaturedImages, HeaderStyle, ManifestOptions, ManifestSettings, PostList, SettingsInput,
+        Sidebar, ThemeSchema,
     };
     use super::*;
     use proptest::prelude::*;
@@ -247,19 +247,11 @@ mod tests {
                 palette: Some("bonaccia".into()),
                 ..Default::default()
             },
-            palettes: vec![
-                Palette {
-                    id: "bonaccia".into(),
-                    name: "Bonaccia".into(),
-                },
-                Palette {
-                    id: "burrasca".into(),
-                    name: "Burrasca".into(),
-                },
-            ],
+            palettes: crate::theme::palette::tests::fixtures()[..2].to_vec(),
             font_budget_kb: Some(250),
             font_budget_reason: "a test".into(),
             font_code: None,
+            tokens: Default::default(),
         }
         .apply(&ThemeSchema::default(), true)
         .unwrap()

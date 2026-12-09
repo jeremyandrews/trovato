@@ -1,0 +1,2 @@
+{#- `date` look (docs/design/display.md, section 2): the date. Context: `display.values` (prepared by the plan), `display.settings`. -#}
+{%- for value in display.values -%}<time datetime="{{ value.datetime }}">{{ value.text }}</time>{%- endfor -%}

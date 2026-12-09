@@ -107,6 +107,12 @@ pub fn form_text(field_type: &FieldType, value: Option<&Value>) -> String {
         FieldType::Telephone => scalar_text(scalar_of(value)).unwrap_or_default(),
         // A Link has no `value` key to read with `scalar_of`: its text widget
         // shows the `uri`.
+        // A DateTime shows its local time; the zone is its sibling select.
+        FieldType::DateTime => value
+            .get("value")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
         FieldType::Link => value
             .get("uri")
             .and_then(Value::as_str)
@@ -172,6 +178,15 @@ pub fn form_link_new_tab(value: Option<&Value>) -> bool {
         .and_then(|v| v.get("new_tab"))
         .and_then(Value::as_bool)
         .unwrap_or(false)
+}
+
+/// The zone a DateTime widget's sibling select shows for a stored value.
+pub fn form_datetime_zone(value: Option<&Value>) -> Option<String> {
+    value
+        .filter(|v| !v.is_null())
+        .and_then(|v| v.get("zone"))
+        .and_then(Value::as_str)
+        .map(str::to_string)
 }
 
 /// The values a multi value field's widgets show, one per stored value: a
@@ -391,6 +406,16 @@ pub fn check_value_shape(field: &FieldDefinition, value: &Value) -> Option<Strin
             }
             None
         }
+        FieldType::DateTime => {
+            if !value.is_object() {
+                return Some("needs a date and time and a time zone.".to_string());
+            }
+            // `utc` is not judged: the write path computes it (and so ignores a
+            // client supplied one) after this check, from `value` and `zone`.
+            crate::content::datetime::resolve_value(value)
+                .err()
+                .map(|error| error.to_string())
+        }
         // No shape of its own to keep beyond what `check_one` judges.
         _ => None,
     }
@@ -408,14 +433,17 @@ pub fn canonicalize_field_values(
     fields: &mut Value,
     definitions: &[FieldDefinition],
     previous: Option<&Value>,
+    kinds: &crate::content::field_kinds::FieldKinds,
 ) {
     let Some(map) = fields.as_object_mut() else {
         return;
     };
-    for field in definitions
-        .iter()
-        .filter(|f| matches!(f.field_type, FieldType::Telephone | FieldType::Link))
-    {
+    for field in definitions.iter().filter(|f| {
+        matches!(
+            f.field_type,
+            FieldType::Telephone | FieldType::Link | FieldType::DateTime | FieldType::Plugin { .. }
+        )
+    }) {
         let name = &field.field_name;
         if previous.is_some_and(|p| p.get(name) == map.get(name)) {
             continue;
@@ -423,8 +451,16 @@ pub fn canonicalize_field_values(
         let Some(value) = map.get_mut(name) else {
             continue;
         };
-        if matches!(field.field_type, FieldType::Link) {
+        if let FieldType::Plugin { kind } = &field.field_type {
+            // A kind that is not available is left for the write check to
+            // refuse; the plugin's declaration says what is empty.
+            if let Some(registered) = kinds.get(kind) {
+                crate::content::field_kinds::canonicalize_value(&registered.kind, value);
+            }
+        } else if matches!(field.field_type, FieldType::Link) {
             canonicalize_link_value(value);
+        } else if matches!(field.field_type, FieldType::DateTime) {
+            canonicalize_datetime_value(value);
         } else {
             canonicalize_telephone_value(value);
         }
@@ -458,6 +494,20 @@ fn canonicalize_link_value(value: &mut Value) {
             }
         }
         _ => {}
+    }
+}
+
+/// Canonicalise one DateTime value in place: its zone takes the database's
+/// spelling and `utc` is computed from `value` and `zone`, replacing any the
+/// writer sent. A value that does not resolve is left as it is, for
+/// [`check_value_shape`] to refuse in words.
+pub(crate) fn canonicalize_datetime_value(value: &mut Value) {
+    if let Ok(resolved) = crate::content::datetime::resolve_value(value) {
+        *value = serde_json::json!({
+            "value": resolved.local,
+            "zone": resolved.zone,
+            "utc": resolved.utc,
+        });
     }
 }
 
@@ -794,7 +844,11 @@ fn check_one(
             wrapped_scalar
         }
         FieldType::Text { .. } | FieldType::Date | FieldType::File => wrapped_scalar,
-        FieldType::List | FieldType::Link | FieldType::Telephone => {
+        // The parts are judged by the one write check, which has the kind's
+        // declaration (`content::field_kinds::check_value`); a value that is
+        // not an object is refused here as the other kinds are.
+        FieldType::Plugin { .. } => value.is_object(),
+        FieldType::List | FieldType::Link | FieldType::Telephone | FieldType::DateTime => {
             return check_value_shape(field, value)
                 .map_or(Ok(()), |message| Err(format!("{label}: {message}")));
         }
@@ -829,6 +883,8 @@ fn type_name(field_type: &FieldType) -> &'static str {
         FieldType::Link => "link",
         FieldType::List => "list value",
         FieldType::Telephone => "telephone number",
+        FieldType::DateTime => "date and time",
+        FieldType::Plugin { .. } => "set of parts",
         _ => "value",
     }
 }
@@ -1125,15 +1181,15 @@ mod tests {
     fn canonicalize_drops_an_empty_link_title_and_a_false_new_tab() {
         let defs = vec![FieldDefinition::new("l", FieldType::Link).label("Link")];
         let mut fields = json!({ "l": {"uri": "/about", "title": "", "new_tab": false} });
-        canonicalize_field_values(&mut fields, &defs, None);
+        canonicalize_field_values(&mut fields, &defs, None, &Default::default());
         assert_eq!(fields["l"], json!({"uri": "/about"}));
 
         let mut fields = json!({ "l": {"uri": "/about", "title": null, "new_tab": null} });
-        canonicalize_field_values(&mut fields, &defs, None);
+        canonicalize_field_values(&mut fields, &defs, None, &Default::default());
         assert_eq!(fields["l"], json!({"uri": "/about"}));
 
         let mut fields = json!({ "l": {"uri": "/about", "title": "About", "new_tab": true} });
-        canonicalize_field_values(&mut fields, &defs, None);
+        canonicalize_field_values(&mut fields, &defs, None, &Default::default());
         assert_eq!(
             fields["l"],
             json!({"uri": "/about", "title": "About", "new_tab": true})
@@ -1144,7 +1200,7 @@ mod tests {
     fn canonicalize_fills_e164_and_leaves_an_unchanged_value_alone() {
         let defs = vec![FieldDefinition::new("f", FieldType::Telephone).label("Tel")];
         let mut fields = json!({ "f": "+39 0583 123456" });
-        canonicalize_field_values(&mut fields, &defs, None);
+        canonicalize_field_values(&mut fields, &defs, None, &Default::default());
         assert_eq!(
             fields["f"],
             json!({"value": "+39 0583 123456", "e164": "+390583123456"})
@@ -1154,7 +1210,7 @@ mod tests {
         // was, byte for byte.
         let stored = json!({ "f": {"value": "+39 0583 123456", "e164": "+390583123456"} });
         let mut same = stored.clone();
-        canonicalize_field_values(&mut same, &defs, Some(&stored));
+        canonicalize_field_values(&mut same, &defs, Some(&stored), &Default::default());
         assert_eq!(same, stored);
 
         // A multi value field's array is canonicalised element by element.
@@ -1164,7 +1220,7 @@ mod tests {
                 .cardinality(-1),
         ];
         let mut multi = json!({ "f": ["+39 0583 123456", "0583 123456"] });
-        canonicalize_field_values(&mut multi, &multi_defs, None);
+        canonicalize_field_values(&mut multi, &multi_defs, None, &Default::default());
         assert_eq!(
             multi["f"],
             json!([

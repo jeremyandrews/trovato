@@ -298,6 +298,10 @@ impl LanguageSet {
     pub async fn load(pool: &sqlx::PgPool) -> anyhow::Result<Self> {
         let languages = crate::models::Language::list_all(pool).await?;
         let known: Vec<String> = languages.iter().map(|l| l.id.clone()).collect();
+        // A custom language's reply language rule is written with its label.
+        crate::services::ai_profile::set_site_language_names(
+            languages.iter().map(|l| (l.id.clone(), l.label.clone())),
+        );
         let default = languages
             .iter()
             .find(|l| l.is_default)

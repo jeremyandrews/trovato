@@ -168,6 +168,11 @@ fn internal(e: anyhow::Error) -> ToolError {
 
 /// A write one of the item write gates refused, or the error as it is.
 fn write_error(e: anyhow::Error) -> ToolError {
+    if let Some(invalid) = e.downcast_ref::<crate::content::PageBuilderInvalid>()
+        && let Some((field, _)) = invalid.0.first()
+    {
+        return ToolError::invalid(format!("/fields/{field}"), invalid.to_string());
+    }
     match e.downcast_ref::<WriteDenied>() {
         Some(denied) => ToolError::forbidden(denied.to_string()),
         None => internal(e),
@@ -177,7 +182,7 @@ fn write_error(e: anyhow::Error) -> ToolError {
 /// An item-level access denial answers as "not found" so existence is not
 /// revealed; a write gate refusal is the permission error it is.
 fn item_error(e: anyhow::Error, id: Uuid) -> ToolError {
-    if e.downcast_ref::<WriteDenied>().is_some() {
+    if e.is::<WriteDenied>() || e.is::<crate::content::PageBuilderInvalid>() {
         return write_error(e);
     }
     if e.to_string().contains("access denied") {
@@ -605,8 +610,15 @@ fn search_query() -> Tool {
         "Full-text search across all published content. Returns matching items with relevance \
          scores and text snippets highlighting matches.",
         Effect::Read,
-        ACCESS_CONTENT,
+        crate::routes::search::SEARCH_PERMISSION,
         |ctx: ToolContext, input: SearchInput| async move {
+            // The tool's own permission is `search content`, so the catalog
+            // lists it only to a caller who can use it. The HTTP search routes
+            // also ask for `access content`, so this does too, refusing the
+            // same way the invoker does for `search content`.
+            if !ctx.user.can(ACCESS_CONTENT) {
+                return Err(ToolError::forbidden(ACCESS_CONTENT));
+            }
             let query = input.query.trim();
             if query.is_empty() {
                 return Err(ToolError::invalid("/query", "query cannot be empty"));
@@ -1138,4 +1150,36 @@ fn proposal_get() -> Tool {
             })
         },
     )
+}
+
+#[cfg(test)]
+mod write_error_tests {
+    use super::{ToolError, item_error};
+    use crate::content::PageBuilderInvalid;
+    use crate::content::page_builder_components::FieldError;
+
+    /// A layout refused on an item write is an input error at the field, not
+    /// an internal failure or a "not found".
+    #[test]
+    fn a_refused_layout_is_an_input_error_at_its_field() {
+        let refused = PageBuilderInvalid(vec![(
+            "field_layout".to_string(),
+            FieldError {
+                location: String::new(),
+                component: String::new(),
+                field: String::new(),
+                message: "You do not have permission to edit this layout.".to_string(),
+            },
+        )]);
+        match item_error(refused.into(), uuid::Uuid::nil()) {
+            ToolError::InvalidInput { pointer, message } => {
+                assert_eq!(pointer, "/fields/field_layout");
+                assert!(
+                    message.contains("permission to edit this layout"),
+                    "{message}"
+                );
+            }
+            other => panic!("expected an input error, got {other:?}"),
+        }
+    }
 }

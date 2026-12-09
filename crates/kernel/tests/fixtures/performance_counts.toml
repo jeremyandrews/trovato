@@ -46,8 +46,12 @@ count = 1
 sql = "select r.* from roles r join user_roles ur on r.id = ur.role_id where ur.user_id = $? order by r.name"
 
 ["admin_comments.admin.cold".statements."select:site_config:897f0424"]
-count = 4
+count = 3
 sql = "select value from site_config where key = $? and tenant_id = $?"
+
+["admin_comments.admin.cold".statements."select:site_config:d511eadb"]
+count = 1
+sql = "select key, value from site_config where tenant_id = $? and key in (?)"
 
 ["admin_comments.admin.cold".statements."select:users:37216782"]
 count = 1
@@ -84,8 +88,12 @@ count = 1
 sql = "select c.id, c.item_id, c.parent_id, c.author_id, c.subject, c.body, c.body_format, c.status, c.created, c.changed, c.tombstone, c.depth from comment c left join users u on u.id = c.author_id where ?=? order by c.created desc, c.id desc limit $? offset $?"
 
 ["admin_comments.admin.warm".statements."select:site_config:897f0424"]
-count = 4
+count = 3
 sql = "select value from site_config where key = $? and tenant_id = $?"
+
+["admin_comments.admin.warm".statements."select:site_config:d511eadb"]
+count = 1
+sql = "select key, value from site_config where tenant_id = $? and key in (?)"
 
 ["admin_content.admin.cold"]
 queries = 16
@@ -134,8 +142,12 @@ count = 1
 sql = "select r.* from roles r join user_roles ur on r.id = ur.role_id where ur.user_id = $? order by r.name"
 
 ["admin_content.admin.cold".statements."select:site_config:897f0424"]
-count = 3
+count = 2
 sql = "select value from site_config where key = $? and tenant_id = $?"
+
+["admin_content.admin.cold".statements."select:site_config:d511eadb"]
+count = 1
+sql = "select key, value from site_config where tenant_id = $? and key in (?)"
 
 ["admin_content.admin.cold".statements."select:users:37216782"]
 count = 1
@@ -180,8 +192,12 @@ count = 1
 sql = "select id, label, weight, is_default, direction from language order by weight, id"
 
 ["admin_content.admin.warm".statements."select:site_config:897f0424"]
-count = 3
+count = 2
 sql = "select value from site_config where key = $? and tenant_id = $?"
+
+["admin_content.admin.warm".statements."select:site_config:d511eadb"]
+count = 1
+sql = "select key, value from site_config where tenant_id = $? and key in (?)"
 
 ["admin_content_landing.admin.cold"]
 queries = 9
@@ -218,8 +234,12 @@ count = 1
 sql = "select r.* from roles r join user_roles ur on r.id = ur.role_id where ur.user_id = $? order by r.name"
 
 ["admin_content_landing.admin.cold".statements."select:site_config:897f0424"]
-count = 2
+count = 1
 sql = "select value from site_config where key = $? and tenant_id = $?"
+
+["admin_content_landing.admin.cold".statements."select:site_config:d511eadb"]
+count = 1
+sql = "select key, value from site_config where tenant_id = $? and key in (?)"
 
 ["admin_content_landing.admin.cold".statements."select:users:37216782"]
 count = 1
@@ -248,8 +268,12 @@ count = 1
 sql = "select count(*) from item where status = ?"
 
 ["admin_content_landing.admin.warm".statements."select:site_config:897f0424"]
-count = 2
+count = 1
 sql = "select value from site_config where key = $? and tenant_id = $?"
+
+["admin_content_landing.admin.warm".statements."select:site_config:d511eadb"]
+count = 1
+sql = "select key, value from site_config where tenant_id = $? and key in (?)"
 
 ["admin_dashboard.admin.cold"]
 queries = 19
@@ -302,8 +326,12 @@ count = 1
 sql = "select id, item_type, title, author_id, changed, state, ahead from ( select i.id, i.type as item_type, r.title, r.author_id, r.created as changed, coalesce(r.moderation_state, case when r.status = ? then ? else ? end) as state, (r.id is distinct from i.current_revision_id) as ahead from item i join item_type t on t.type = i.type and t.settings -> ? = ?::jsonb join lateral ( select ir.id, ir.title, ir.author_id, ir.created, ir.status, ir.moderation_state from ((select lr.id as rid, lr.created as at, lr.id as ord from item_revision lr where lr.item_id = i.id and lr.stage_id is null order by lr.created desc, lr.id desc limit ?) union all (select sp.revision_id, sp.published_at, sp.publish_order from stage_published_revision sp where sp.item_id = i.id order by sp.published_at desc, sp.publish_order desc limit ?)) w join item_revision ir on ir.id = w.rid order by w.at desc, w.ord desc limit ? ) r on true ) latest where state <> ? and ($?::text is null or state = $?) order by changed desc, id desc limit $?"
 
 ["admin_dashboard.admin.cold".statements."select:site_config:897f0424"]
-count = 3
+count = 2
 sql = "select value from site_config where key = $? and tenant_id = $?"
+
+["admin_dashboard.admin.cold".statements."select:site_config:d511eadb"]
+count = 1
+sql = "select key, value from site_config where tenant_id = $? and key in (?)"
 
 ["admin_dashboard.admin.cold".statements."select:system_log:809b84cf"]
 count = 1
@@ -360,8 +388,12 @@ count = 1
 sql = "select id, item_type, title, author_id, changed, state, ahead from ( select i.id, i.type as item_type, r.title, r.author_id, r.created as changed, coalesce(r.moderation_state, case when r.status = ? then ? else ? end) as state, (r.id is distinct from i.current_revision_id) as ahead from item i join item_type t on t.type = i.type and t.settings -> ? = ?::jsonb join lateral ( select ir.id, ir.title, ir.author_id, ir.created, ir.status, ir.moderation_state from ((select lr.id as rid, lr.created as at, lr.id as ord from item_revision lr where lr.item_id = i.id and lr.stage_id is null order by lr.created desc, lr.id desc limit ?) union all (select sp.revision_id, sp.published_at, sp.publish_order from stage_published_revision sp where sp.item_id = i.id order by sp.published_at desc, sp.publish_order desc limit ?)) w join item_revision ir on ir.id = w.rid order by w.at desc, w.ord desc limit ? ) r on true ) latest where state <> ? and ($?::text is null or state = $?) order by changed desc, id desc limit $?"
 
 ["admin_dashboard.admin.warm".statements."select:site_config:897f0424"]
-count = 3
+count = 2
 sql = "select value from site_config where key = $? and tenant_id = $?"
+
+["admin_dashboard.admin.warm".statements."select:site_config:d511eadb"]
+count = 1
+sql = "select key, value from site_config where tenant_id = $? and key in (?)"
 
 ["admin_dashboard.admin.warm".statements."select:system_log:809b84cf"]
 count = 1
@@ -414,8 +446,12 @@ count = 1
 sql = "select r.* from roles r join user_roles ur on r.id = ur.role_id where ur.user_id = $? order by r.name"
 
 ["admin_files.admin.cold".statements."select:site_config:897f0424"]
-count = 2
+count = 1
 sql = "select value from site_config where key = $? and tenant_id = $?"
+
+["admin_files.admin.cold".statements."select:site_config:d511eadb"]
+count = 1
+sql = "select key, value from site_config where tenant_id = $? and key in (?)"
 
 ["admin_files.admin.cold".statements."select:users:37216782"]
 count = 2
@@ -448,8 +484,12 @@ count = 1
 sql = "select count(*) from file_managed where ?=?"
 
 ["admin_files.admin.warm".statements."select:site_config:897f0424"]
-count = 2
+count = 1
 sql = "select value from site_config where key = $? and tenant_id = $?"
+
+["admin_files.admin.warm".statements."select:site_config:d511eadb"]
+count = 1
+sql = "select key, value from site_config where tenant_id = $? and key in (?)"
 
 ["admin_files.admin.warm".statements."select:users:37216782"]
 count = 1
@@ -486,8 +526,12 @@ count = 1
 sql = "select r.* from roles r join user_roles ur on r.id = ur.role_id where ur.user_id = $? order by r.name"
 
 ["admin_people.admin.cold".statements."select:site_config:897f0424"]
-count = 2
+count = 1
 sql = "select value from site_config where key = $? and tenant_id = $?"
+
+["admin_people.admin.cold".statements."select:site_config:d511eadb"]
+count = 1
+sql = "select key, value from site_config where tenant_id = $? and key in (?)"
 
 ["admin_people.admin.cold".statements."select:user_roles:931698ea"]
 count = 1
@@ -524,8 +568,12 @@ count = 1
 sql = "select * from roles order by name"
 
 ["admin_people.admin.warm".statements."select:site_config:897f0424"]
-count = 2
+count = 1
 sql = "select value from site_config where key = $? and tenant_id = $?"
+
+["admin_people.admin.warm".statements."select:site_config:d511eadb"]
+count = 1
+sql = "select key, value from site_config where tenant_id = $? and key in (?)"
 
 ["admin_people.admin.warm".statements."select:user_roles:931698ea"]
 count = 1
@@ -570,8 +618,12 @@ count = 1
 sql = "select r.* from roles r join user_roles ur on r.id = ur.role_id where ur.user_id = $? order by r.name"
 
 ["admin_people_landing.admin.cold".statements."select:site_config:897f0424"]
-count = 2
+count = 1
 sql = "select value from site_config where key = $? and tenant_id = $?"
+
+["admin_people_landing.admin.cold".statements."select:site_config:d511eadb"]
+count = 1
+sql = "select key, value from site_config where tenant_id = $? and key in (?)"
 
 ["admin_people_landing.admin.cold".statements."select:users:37216782"]
 count = 1
@@ -596,8 +648,12 @@ count = 1
 sql = "select prefs from admin_preference where user_id = $?"
 
 ["admin_people_landing.admin.warm".statements."select:site_config:897f0424"]
-count = 2
+count = 1
 sql = "select value from site_config where key = $? and tenant_id = $?"
+
+["admin_people_landing.admin.warm".statements."select:site_config:d511eadb"]
+count = 1
+sql = "select key, value from site_config where tenant_id = $? and key in (?)"
 
 ["admin_people_landing.admin.warm".statements."select:users:5a42aa32"]
 count = 1
@@ -630,8 +686,12 @@ count = 1
 sql = "select r.* from roles r join user_roles ur on r.id = ur.role_id where ur.user_id = $? order by r.name"
 
 ["admin_reports_landing.admin.cold".statements."select:site_config:897f0424"]
-count = 2
+count = 1
 sql = "select value from site_config where key = $? and tenant_id = $?"
+
+["admin_reports_landing.admin.cold".statements."select:site_config:d511eadb"]
+count = 1
+sql = "select key, value from site_config where tenant_id = $? and key in (?)"
 
 ["admin_reports_landing.admin.cold".statements."select:system_log:809b84cf"]
 count = 1
@@ -656,8 +716,12 @@ count = 1
 sql = "select prefs from admin_preference where user_id = $?"
 
 ["admin_reports_landing.admin.warm".statements."select:site_config:897f0424"]
-count = 2
+count = 1
 sql = "select value from site_config where key = $? and tenant_id = $?"
+
+["admin_reports_landing.admin.warm".statements."select:site_config:d511eadb"]
+count = 1
+sql = "select key, value from site_config where tenant_id = $? and key in (?)"
 
 ["admin_reports_landing.admin.warm".statements."select:system_log:809b84cf"]
 count = 1
@@ -723,14 +787,14 @@ sql = "select count(*) from api_tokens where user_id = $?"
 count = 1
 sql = "select value from site_config where key = $? and tenant_id = $?"
 
-["api_token_create.user.post".statements."with:security_audit_log:9360be9d"]
+["api_token_create.user.post".statements."with:security_audit_log:3a406865"]
 count = 1
-sql = "with event as (insert into security_audit_log (kind, user_id, actor_id, subject_hash, outcome, ip_address, user_agent, details, id) values ($?)) insert into api_tokens (id, user_id, name, token_hash, expires_at) values ($?) returning *"
+sql = "with event as (insert into security_audit_log (kind, user_id, actor_id, subject_hash, outcome, ip_address, user_agent, details, id) values ($?)) insert into api_tokens (id, user_id, name, token_hash, expires_at, scopes, tools, apply) values ($?) returning *"
 
 ["category.anonymous.cold"]
-queries = 20
+queries = 21
 cache_gets = 23
-cache_misses = 14
+cache_misses = 13
 cache_sets = 0
 plugin_calls = 0
 host_calls = 0
@@ -780,6 +844,10 @@ sql = "select value from site_config where key = $? and tenant_id = $?"
 ["category.anonymous.cold".statements."select:tile:cc3dd263"]
 count = 4
 sql = "select * from tile where region = $? and stage_id = $? and status = ? order by weight asc, label asc"
+
+["category.anonymous.cold".statements."select:url_alias:702b69bf"]
+count = 1
+sql = "select a.id, a.source, a.alias, a.language, a.stage_id, a.created, a.changed, true as exact, (select o.alias from url_alias o where o.source = a.source and o.stage_id = a.stage_id and o.language = $? order by o.created desc, o.id desc limit ?) as own_alias from url_alias a where a.alias = any($?) and a.language = any($?) and a.stage_id = $? order by (a.language = $?) desc, a.created desc, a.id desc limit ?"
 
 ["category.anonymous.cold".statements."select:url_alias:8f9302ee"]
 count = 1
@@ -852,9 +920,9 @@ count = 1
 sql = "set local statement_timeout = ?"
 
 ["category.user.cold"]
-queries = 22
+queries = 23
 cache_gets = 24
-cache_misses = 15
+cache_misses = 14
 cache_sets = 0
 plugin_calls = 0
 host_calls = 0
@@ -912,6 +980,10 @@ sql = "select value from site_config where key = $? and tenant_id = $?"
 ["category.user.cold".statements."select:tile:cc3dd263"]
 count = 4
 sql = "select * from tile where region = $? and stage_id = $? and status = ? order by weight asc, label asc"
+
+["category.user.cold".statements."select:url_alias:702b69bf"]
+count = 1
+sql = "select a.id, a.source, a.alias, a.language, a.stage_id, a.created, a.changed, true as exact, (select o.alias from url_alias o where o.source = a.source and o.stage_id = a.stage_id and o.language = $? order by o.created desc, o.id desc limit ?) as own_alias from url_alias a where a.alias = any($?) and a.language = any($?) and a.stage_id = $? order by (a.language = $?) desc, a.created desc, a.id desc limit ?"
 
 ["category.user.cold".statements."select:url_alias:8f9302ee"]
 count = 1
@@ -1009,9 +1081,9 @@ sql = "insert into mail_outbox (tenant_id, kind, priority, category, recipient, 
 count = 1
 sql = "select id, current_revision_id, type, title, author_id, status, created, changed, promote, sticky, fields, stage_id, language, item_group_id, retention_days, comment_mode, tenant_id from item where id = $?"
 
-["comment.admin.post".statements."select:item_type:4deef075"]
+["comment.admin.post".statements."select:item_type:e27377fa"]
 count = 1
-sql = "select type as type_name, label, description, has_title, title_label, plugin, settings from item_type where type = $?"
+sql = "select type as type_name, label, description, has_title, title_label, plugin, coalesce(settings, ?::jsonb) as settings from item_type where type = $?"
 
 ["comment.admin.post".statements."select:site_config:897f0424"]
 count = 4
@@ -1023,7 +1095,7 @@ sql = "select * from users where id = $?"
 
 ["feed.anonymous.cold"]
 queries = 12
-cache_gets = 14
+cache_gets = 17
 cache_misses = 10
 cache_sets = 0
 plugin_calls = 0
@@ -1081,7 +1153,7 @@ sql = "set local statement_timeout = ?"
 
 ["feed.anonymous.warm"]
 queries = 9
-cache_gets = 14
+cache_gets = 17
 cache_misses = 0
 cache_sets = 0
 plugin_calls = 0
@@ -1128,7 +1200,7 @@ sql = "set local statement_timeout = ?"
 ["front.anonymous.cold"]
 queries = 17
 cache_gets = 20
-cache_misses = 13
+cache_misses = 12
 cache_sets = 0
 plugin_calls = 0
 host_calls = 0
@@ -1240,7 +1312,7 @@ sql = "set local statement_timeout = ?"
 ["front.user.cold"]
 queries = 19
 cache_gets = 21
-cache_misses = 14
+cache_misses = 13
 cache_sets = 0
 plugin_calls = 0
 host_calls = 0
@@ -1383,9 +1455,9 @@ sql = "select id, current_revision_id, type, title, author_id, status, created, 
 count = 1
 sql = "select language from item_translation where item_id = $? order by language"
 
-["item.anonymous.cold".statements."select:item_type:4deef075"]
+["item.anonymous.cold".statements."select:item_type:e27377fa"]
 count = 1
-sql = "select type as type_name, label, description, has_title, title_label, plugin, settings from item_type where type = $?"
+sql = "select type as type_name, label, description, has_title, title_label, plugin, coalesce(settings, ?::jsonb) as settings from item_type where type = $?"
 
 ["item.anonymous.cold".statements."select:menu_link:17337ab4"]
 count = 1
@@ -1441,9 +1513,9 @@ sql = "select id, current_revision_id, type, title, author_id, status, created, 
 count = 1
 sql = "select language from item_translation where item_id = $? order by language"
 
-["item.anonymous.warm".statements."select:item_type:4deef075"]
+["item.anonymous.warm".statements."select:item_type:e27377fa"]
 count = 1
-sql = "select type as type_name, label, description, has_title, title_label, plugin, settings from item_type where type = $?"
+sql = "select type as type_name, label, description, has_title, title_label, plugin, coalesce(settings, ?::jsonb) as settings from item_type where type = $?"
 
 ["item.anonymous.warm".statements."select:site_config:5ae99b77"]
 count = 1
@@ -1495,9 +1567,9 @@ sql = "select id, current_revision_id, type, title, author_id, status, created, 
 count = 1
 sql = "select language from item_translation where item_id = $? order by language"
 
-["item.user.cold".statements."select:item_type:4deef075"]
+["item.user.cold".statements."select:item_type:e27377fa"]
 count = 1
-sql = "select type as type_name, label, description, has_title, title_label, plugin, settings from item_type where type = $?"
+sql = "select type as type_name, label, description, has_title, title_label, plugin, coalesce(settings, ?::jsonb) as settings from item_type where type = $?"
 
 ["item.user.cold".statements."select:menu_link:17337ab4"]
 count = 1
@@ -1561,9 +1633,9 @@ sql = "select id, current_revision_id, type, title, author_id, status, created, 
 count = 1
 sql = "select language from item_translation where item_id = $? order by language"
 
-["item.user.warm".statements."select:item_type:4deef075"]
+["item.user.warm".statements."select:item_type:e27377fa"]
 count = 1
-sql = "select type as type_name, label, description, has_title, title_label, plugin, settings from item_type where type = $?"
+sql = "select type as type_name, label, description, has_title, title_label, plugin, coalesce(settings, ?::jsonb) as settings from item_type where type = $?"
 
 ["item.user.warm".statements."select:site_config:5ae99b77"]
 count = 1
@@ -1588,6 +1660,422 @@ sql = "select * from users where id = $?"
 ["item.user.warm".statements."with:comment:68ebaf3a"]
 count = 1
 sql = 'with recursive comment_tree as ( select id, item_id, parent_id, author_id, subject, body, body_format, status, created, changed, tombstone, depth, array[lpad((case when $? then ? - created else created end)::text, ?) || id::text] as sort_path from comment where item_id = $? and parent_id is null and status = $? union all select c.id, c.item_id, c.parent_id, c.author_id, c.subject, c.body, c.body_format, c.status, c.created, c.changed, c.tombstone, c.depth, ct.sort_path || (lpad(c.created::text, ?) || c.id::text) from comment c join comment_tree ct on c.parent_id = ct.id where c.status = $? ) select id, item_id, parent_id, author_id, subject, body, body_format, status, created, changed, tombstone, depth from comment_tree order by sort_path collate "C"'
+
+["lens_feed_20.anonymous.cold"]
+queries = 12
+cache_gets = 17
+cache_misses = 10
+cache_sets = 0
+plugin_calls = 0
+host_calls = 0
+gathers = 1
+renders = 0
+
+["lens_feed_20.anonymous.cold".statements."commit:-:9505cacb"]
+count = 1
+sql = "commit"
+
+["lens_feed_20.anonymous.cold".statements."select:category_tag:5621d87a"]
+count = 1
+sql = "select id, label from category_tag where id = any($?)"
+
+["lens_feed_20.anonymous.cold".statements."select:item:076749da"]
+count = 1
+sql = "select i.id, i.changed, nullif(btrim(u.display_name), ?) as display_name, u.name from item i left join users u on u.id = i.author_id where i.id = any($?)"
+
+["lens_feed_20.anonymous.cold".statements."select:role_permissions:fd553152"]
+count = 1
+sql = "select permission from role_permissions where role_id = $?"
+
+["lens_feed_20.anonymous.cold".statements."select:select:0e348cbb"]
+count = 1
+sql = 'select row_to_json(t) from (select "item".* from "item" where "item"."status" = ? and "item"."status" = ? and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc limit ? offset ?) t'
+
+["lens_feed_20.anonymous.cold".statements."select:select:e5881287"]
+count = 1
+sql = 'select jsonb_build_object(?, to_jsonb(t.id), ?, to_jsonb(t.type), ?, to_jsonb(t.author_id), ?, to_jsonb(t.stage_id), ?, to_jsonb(t.status)) from (select "item".* from "item" where "item"."status" = ? and "item"."status" = ? and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc limit ? offset ?) t'
+
+["lens_feed_20.anonymous.cold".statements."select:site_config:897f0424"]
+count = 1
+sql = "select value from site_config where key = $? and tenant_id = $?"
+
+["lens_feed_20.anonymous.cold".statements."select:url_alias:5d2797e1"]
+count = 1
+sql = "select alias, changed from url_alias where source = $? and stage_id = $? order by (language = $?) desc, created desc, id desc limit ?"
+
+["lens_feed_20.anonymous.cold".statements."select:url_alias:8f9302ee"]
+count = 1
+sql = "select distinct on (source) source, alias from url_alias where source = any($?) and stage_id = any($?) order by source, (language = $?) desc, created desc, id desc"
+
+["lens_feed_20.anonymous.cold".statements."select:users:37216782"]
+count = 1
+sql = "select * from users where id = $?"
+
+["lens_feed_20.anonymous.cold".statements."select:users:f3c15ad8"]
+count = 1
+sql = "select * from users where id = any($?)"
+
+["lens_feed_20.anonymous.cold".statements."set:-:a19f4b64"]
+count = 1
+sql = "set local statement_timeout = ?"
+
+["lens_feed_20.anonymous.warm"]
+queries = 9
+cache_gets = 17
+cache_misses = 0
+cache_sets = 0
+plugin_calls = 0
+host_calls = 0
+gathers = 1
+renders = 0
+
+["lens_feed_20.anonymous.warm".statements."commit:-:9505cacb"]
+count = 1
+sql = "commit"
+
+["lens_feed_20.anonymous.warm".statements."select:category_tag:5621d87a"]
+count = 1
+sql = "select id, label from category_tag where id = any($?)"
+
+["lens_feed_20.anonymous.warm".statements."select:item:076749da"]
+count = 1
+sql = "select i.id, i.changed, nullif(btrim(u.display_name), ?) as display_name, u.name from item i left join users u on u.id = i.author_id where i.id = any($?)"
+
+["lens_feed_20.anonymous.warm".statements."select:select:0e348cbb"]
+count = 1
+sql = 'select row_to_json(t) from (select "item".* from "item" where "item"."status" = ? and "item"."status" = ? and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc limit ? offset ?) t'
+
+["lens_feed_20.anonymous.warm".statements."select:select:e5881287"]
+count = 1
+sql = 'select jsonb_build_object(?, to_jsonb(t.id), ?, to_jsonb(t.type), ?, to_jsonb(t.author_id), ?, to_jsonb(t.stage_id), ?, to_jsonb(t.status)) from (select "item".* from "item" where "item"."status" = ? and "item"."status" = ? and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc limit ? offset ?) t'
+
+["lens_feed_20.anonymous.warm".statements."select:site_config:897f0424"]
+count = 1
+sql = "select value from site_config where key = $? and tenant_id = $?"
+
+["lens_feed_20.anonymous.warm".statements."select:url_alias:8f9302ee"]
+count = 1
+sql = "select distinct on (source) source, alias from url_alias where source = any($?) and stage_id = any($?) order by source, (language = $?) desc, created desc, id desc"
+
+["lens_feed_20.anonymous.warm".statements."select:users:37216782"]
+count = 1
+sql = "select * from users where id = $?"
+
+["lens_feed_20.anonymous.warm".statements."set:-:a19f4b64"]
+count = 1
+sql = "set local statement_timeout = ?"
+
+["lens_feed_5.anonymous.cold"]
+queries = 12
+cache_gets = 15
+cache_misses = 8
+cache_sets = 0
+plugin_calls = 0
+host_calls = 0
+gathers = 1
+renders = 0
+
+["lens_feed_5.anonymous.cold".statements."commit:-:9505cacb"]
+count = 1
+sql = "commit"
+
+["lens_feed_5.anonymous.cold".statements."select:category_tag:5621d87a"]
+count = 1
+sql = "select id, label from category_tag where id = any($?)"
+
+["lens_feed_5.anonymous.cold".statements."select:item:076749da"]
+count = 1
+sql = "select i.id, i.changed, nullif(btrim(u.display_name), ?) as display_name, u.name from item i left join users u on u.id = i.author_id where i.id = any($?)"
+
+["lens_feed_5.anonymous.cold".statements."select:role_permissions:fd553152"]
+count = 1
+sql = "select permission from role_permissions where role_id = $?"
+
+["lens_feed_5.anonymous.cold".statements."select:select:0e348cbb"]
+count = 1
+sql = 'select row_to_json(t) from (select "item".* from "item" where "item"."status" = ? and "item"."status" = ? and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc limit ? offset ?) t'
+
+["lens_feed_5.anonymous.cold".statements."select:select:e5881287"]
+count = 1
+sql = 'select jsonb_build_object(?, to_jsonb(t.id), ?, to_jsonb(t.type), ?, to_jsonb(t.author_id), ?, to_jsonb(t.stage_id), ?, to_jsonb(t.status)) from (select "item".* from "item" where "item"."status" = ? and "item"."status" = ? and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc limit ? offset ?) t'
+
+["lens_feed_5.anonymous.cold".statements."select:site_config:897f0424"]
+count = 1
+sql = "select value from site_config where key = $? and tenant_id = $?"
+
+["lens_feed_5.anonymous.cold".statements."select:url_alias:5d2797e1"]
+count = 1
+sql = "select alias, changed from url_alias where source = $? and stage_id = $? order by (language = $?) desc, created desc, id desc limit ?"
+
+["lens_feed_5.anonymous.cold".statements."select:url_alias:8f9302ee"]
+count = 1
+sql = "select distinct on (source) source, alias from url_alias where source = any($?) and stage_id = any($?) order by source, (language = $?) desc, created desc, id desc"
+
+["lens_feed_5.anonymous.cold".statements."select:users:37216782"]
+count = 1
+sql = "select * from users where id = $?"
+
+["lens_feed_5.anonymous.cold".statements."select:users:f3c15ad8"]
+count = 1
+sql = "select * from users where id = any($?)"
+
+["lens_feed_5.anonymous.cold".statements."set:-:a19f4b64"]
+count = 1
+sql = "set local statement_timeout = ?"
+
+["lens_feed_5.anonymous.warm"]
+queries = 9
+cache_gets = 15
+cache_misses = 0
+cache_sets = 0
+plugin_calls = 0
+host_calls = 0
+gathers = 1
+renders = 0
+
+["lens_feed_5.anonymous.warm".statements."commit:-:9505cacb"]
+count = 1
+sql = "commit"
+
+["lens_feed_5.anonymous.warm".statements."select:category_tag:5621d87a"]
+count = 1
+sql = "select id, label from category_tag where id = any($?)"
+
+["lens_feed_5.anonymous.warm".statements."select:item:076749da"]
+count = 1
+sql = "select i.id, i.changed, nullif(btrim(u.display_name), ?) as display_name, u.name from item i left join users u on u.id = i.author_id where i.id = any($?)"
+
+["lens_feed_5.anonymous.warm".statements."select:select:0e348cbb"]
+count = 1
+sql = 'select row_to_json(t) from (select "item".* from "item" where "item"."status" = ? and "item"."status" = ? and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc limit ? offset ?) t'
+
+["lens_feed_5.anonymous.warm".statements."select:select:e5881287"]
+count = 1
+sql = 'select jsonb_build_object(?, to_jsonb(t.id), ?, to_jsonb(t.type), ?, to_jsonb(t.author_id), ?, to_jsonb(t.stage_id), ?, to_jsonb(t.status)) from (select "item".* from "item" where "item"."status" = ? and "item"."status" = ? and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc limit ? offset ?) t'
+
+["lens_feed_5.anonymous.warm".statements."select:site_config:897f0424"]
+count = 1
+sql = "select value from site_config where key = $? and tenant_id = $?"
+
+["lens_feed_5.anonymous.warm".statements."select:url_alias:8f9302ee"]
+count = 1
+sql = "select distinct on (source) source, alias from url_alias where source = any($?) and stage_id = any($?) order by source, (language = $?) desc, created desc, id desc"
+
+["lens_feed_5.anonymous.warm".statements."select:users:37216782"]
+count = 1
+sql = "select * from users where id = $?"
+
+["lens_feed_5.anonymous.warm".statements."set:-:a19f4b64"]
+count = 1
+sql = "set local statement_timeout = ?"
+
+["lens_listing_20.anonymous.cold"]
+queries = 16
+cache_gets = 20
+cache_misses = 12
+cache_sets = 0
+plugin_calls = 0
+host_calls = 0
+gathers = 1
+renders = 1
+
+["lens_listing_20.anonymous.cold".statements."commit:-:9505cacb"]
+count = 1
+sql = "commit"
+
+["lens_listing_20.anonymous.cold".statements."select:menu_link:17337ab4"]
+count = 1
+sql = "select id, menu_name, path, title, parent_id, weight, hidden, plugin, stage_id, created, changed from menu_link where stage_id = $? order by menu_name asc, weight asc, title asc"
+
+["lens_listing_20.anonymous.cold".statements."select:role_permissions:fd553152"]
+count = 1
+sql = "select permission from role_permissions where role_id = $?"
+
+["lens_listing_20.anonymous.cold".statements."select:select:0e348cbb"]
+count = 1
+sql = 'select row_to_json(t) from (select "item".* from "item" where "item"."status" = ? and "item"."status" = ? and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc limit ? offset ?) t'
+
+["lens_listing_20.anonymous.cold".statements."select:select:e5881287"]
+count = 1
+sql = 'select jsonb_build_object(?, to_jsonb(t.id), ?, to_jsonb(t.type), ?, to_jsonb(t.author_id), ?, to_jsonb(t.stage_id), ?, to_jsonb(t.status)) from (select "item".* from "item" where "item"."status" = ? and "item"."status" = ? and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc limit ? offset ?) t'
+
+["lens_listing_20.anonymous.cold".statements."select:site_config:5ae99b77"]
+count = 1
+sql = "select key, value, updated from site_config where tenant_id = $?"
+
+["lens_listing_20.anonymous.cold".statements."select:site_config:897f0424"]
+count = 1
+sql = "select value from site_config where key = $? and tenant_id = $?"
+
+["lens_listing_20.anonymous.cold".statements."select:tile:cc3dd263"]
+count = 4
+sql = "select * from tile where region = $? and stage_id = $? and status = ? order by weight asc, label asc"
+
+["lens_listing_20.anonymous.cold".statements."select:url_alias:8f9302ee"]
+count = 1
+sql = "select distinct on (source) source, alias from url_alias where source = any($?) and stage_id = any($?) order by source, (language = $?) desc, created desc, id desc"
+
+["lens_listing_20.anonymous.cold".statements."select:users:37216782"]
+count = 2
+sql = "select * from users where id = $?"
+
+["lens_listing_20.anonymous.cold".statements."select:users:f3c15ad8"]
+count = 1
+sql = "select * from users where id = any($?)"
+
+["lens_listing_20.anonymous.cold".statements."set:-:a19f4b64"]
+count = 1
+sql = "set local statement_timeout = ?"
+
+["lens_listing_20.anonymous.warm"]
+queries = 13
+cache_gets = 20
+cache_misses = 0
+cache_sets = 0
+plugin_calls = 0
+host_calls = 0
+gathers = 1
+renders = 1
+
+["lens_listing_20.anonymous.warm".statements."commit:-:9505cacb"]
+count = 1
+sql = "commit"
+
+["lens_listing_20.anonymous.warm".statements."select:select:0e348cbb"]
+count = 1
+sql = 'select row_to_json(t) from (select "item".* from "item" where "item"."status" = ? and "item"."status" = ? and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc limit ? offset ?) t'
+
+["lens_listing_20.anonymous.warm".statements."select:select:e5881287"]
+count = 1
+sql = 'select jsonb_build_object(?, to_jsonb(t.id), ?, to_jsonb(t.type), ?, to_jsonb(t.author_id), ?, to_jsonb(t.stage_id), ?, to_jsonb(t.status)) from (select "item".* from "item" where "item"."status" = ? and "item"."status" = ? and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc limit ? offset ?) t'
+
+["lens_listing_20.anonymous.warm".statements."select:site_config:5ae99b77"]
+count = 1
+sql = "select key, value, updated from site_config where tenant_id = $?"
+
+["lens_listing_20.anonymous.warm".statements."select:site_config:897f0424"]
+count = 1
+sql = "select value from site_config where key = $? and tenant_id = $?"
+
+["lens_listing_20.anonymous.warm".statements."select:tile:cc3dd263"]
+count = 4
+sql = "select * from tile where region = $? and stage_id = $? and status = ? order by weight asc, label asc"
+
+["lens_listing_20.anonymous.warm".statements."select:url_alias:8f9302ee"]
+count = 1
+sql = "select distinct on (source) source, alias from url_alias where source = any($?) and stage_id = any($?) order by source, (language = $?) desc, created desc, id desc"
+
+["lens_listing_20.anonymous.warm".statements."select:users:37216782"]
+count = 2
+sql = "select * from users where id = $?"
+
+["lens_listing_20.anonymous.warm".statements."set:-:a19f4b64"]
+count = 1
+sql = "set local statement_timeout = ?"
+
+["lens_listing_5.anonymous.cold"]
+queries = 16
+cache_gets = 18
+cache_misses = 10
+cache_sets = 0
+plugin_calls = 0
+host_calls = 0
+gathers = 1
+renders = 1
+
+["lens_listing_5.anonymous.cold".statements."commit:-:9505cacb"]
+count = 1
+sql = "commit"
+
+["lens_listing_5.anonymous.cold".statements."select:menu_link:17337ab4"]
+count = 1
+sql = "select id, menu_name, path, title, parent_id, weight, hidden, plugin, stage_id, created, changed from menu_link where stage_id = $? order by menu_name asc, weight asc, title asc"
+
+["lens_listing_5.anonymous.cold".statements."select:role_permissions:fd553152"]
+count = 1
+sql = "select permission from role_permissions where role_id = $?"
+
+["lens_listing_5.anonymous.cold".statements."select:select:0e348cbb"]
+count = 1
+sql = 'select row_to_json(t) from (select "item".* from "item" where "item"."status" = ? and "item"."status" = ? and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc limit ? offset ?) t'
+
+["lens_listing_5.anonymous.cold".statements."select:select:e5881287"]
+count = 1
+sql = 'select jsonb_build_object(?, to_jsonb(t.id), ?, to_jsonb(t.type), ?, to_jsonb(t.author_id), ?, to_jsonb(t.stage_id), ?, to_jsonb(t.status)) from (select "item".* from "item" where "item"."status" = ? and "item"."status" = ? and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc limit ? offset ?) t'
+
+["lens_listing_5.anonymous.cold".statements."select:site_config:5ae99b77"]
+count = 1
+sql = "select key, value, updated from site_config where tenant_id = $?"
+
+["lens_listing_5.anonymous.cold".statements."select:site_config:897f0424"]
+count = 1
+sql = "select value from site_config where key = $? and tenant_id = $?"
+
+["lens_listing_5.anonymous.cold".statements."select:tile:cc3dd263"]
+count = 4
+sql = "select * from tile where region = $? and stage_id = $? and status = ? order by weight asc, label asc"
+
+["lens_listing_5.anonymous.cold".statements."select:url_alias:8f9302ee"]
+count = 1
+sql = "select distinct on (source) source, alias from url_alias where source = any($?) and stage_id = any($?) order by source, (language = $?) desc, created desc, id desc"
+
+["lens_listing_5.anonymous.cold".statements."select:users:37216782"]
+count = 2
+sql = "select * from users where id = $?"
+
+["lens_listing_5.anonymous.cold".statements."select:users:f3c15ad8"]
+count = 1
+sql = "select * from users where id = any($?)"
+
+["lens_listing_5.anonymous.cold".statements."set:-:a19f4b64"]
+count = 1
+sql = "set local statement_timeout = ?"
+
+["lens_listing_5.anonymous.warm"]
+queries = 13
+cache_gets = 18
+cache_misses = 0
+cache_sets = 0
+plugin_calls = 0
+host_calls = 0
+gathers = 1
+renders = 1
+
+["lens_listing_5.anonymous.warm".statements."commit:-:9505cacb"]
+count = 1
+sql = "commit"
+
+["lens_listing_5.anonymous.warm".statements."select:select:0e348cbb"]
+count = 1
+sql = 'select row_to_json(t) from (select "item".* from "item" where "item"."status" = ? and "item"."status" = ? and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc limit ? offset ?) t'
+
+["lens_listing_5.anonymous.warm".statements."select:select:e5881287"]
+count = 1
+sql = 'select jsonb_build_object(?, to_jsonb(t.id), ?, to_jsonb(t.type), ?, to_jsonb(t.author_id), ?, to_jsonb(t.stage_id), ?, to_jsonb(t.status)) from (select "item".* from "item" where "item"."status" = ? and "item"."status" = ? and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc limit ? offset ?) t'
+
+["lens_listing_5.anonymous.warm".statements."select:site_config:5ae99b77"]
+count = 1
+sql = "select key, value, updated from site_config where tenant_id = $?"
+
+["lens_listing_5.anonymous.warm".statements."select:site_config:897f0424"]
+count = 1
+sql = "select value from site_config where key = $? and tenant_id = $?"
+
+["lens_listing_5.anonymous.warm".statements."select:tile:cc3dd263"]
+count = 4
+sql = "select * from tile where region = $? and stage_id = $? and status = ? order by weight asc, label asc"
+
+["lens_listing_5.anonymous.warm".statements."select:url_alias:8f9302ee"]
+count = 1
+sql = "select distinct on (source) source, alias from url_alias where source = any($?) and stage_id = any($?) order by source, (language = $?) desc, created desc, id desc"
+
+["lens_listing_5.anonymous.warm".statements."select:users:37216782"]
+count = 2
+sql = "select * from users where id = $?"
+
+["lens_listing_5.anonymous.warm".statements."set:-:a19f4b64"]
+count = 1
+sql = "set local statement_timeout = ?"
 
 ["login.anonymous.cold"]
 queries = 9
@@ -1683,9 +2171,9 @@ sql = "select id, current_revision_id, type, title, author_id, status, created, 
 count = 1
 sql = "select language from item_translation where item_id = $? order by language"
 
-["media_refs_1.anonymous.cold".statements."select:item_type:4deef075"]
+["media_refs_1.anonymous.cold".statements."select:item_type:e27377fa"]
 count = 1
-sql = "select type as type_name, label, description, has_title, title_label, plugin, settings from item_type where type = $?"
+sql = "select type as type_name, label, description, has_title, title_label, plugin, coalesce(settings, ?::jsonb) as settings from item_type where type = $?"
 
 ["media_refs_1.anonymous.cold".statements."select:menu_link:17337ab4"]
 count = 1
@@ -1745,9 +2233,9 @@ sql = "select id, current_revision_id, type, title, author_id, status, created, 
 count = 1
 sql = "select language from item_translation where item_id = $? order by language"
 
-["media_refs_1.anonymous.warm".statements."select:item_type:4deef075"]
+["media_refs_1.anonymous.warm".statements."select:item_type:e27377fa"]
 count = 1
-sql = "select type as type_name, label, description, has_title, title_label, plugin, settings from item_type where type = $?"
+sql = "select type as type_name, label, description, has_title, title_label, plugin, coalesce(settings, ?::jsonb) as settings from item_type where type = $?"
 
 ["media_refs_1.anonymous.warm".statements."select:site_config:5ae99b77"]
 count = 1
@@ -1807,9 +2295,9 @@ sql = "select id, current_revision_id, type, title, author_id, status, created, 
 count = 1
 sql = "select language from item_translation where item_id = $? order by language"
 
-["media_refs_10.anonymous.cold".statements."select:item_type:4deef075"]
+["media_refs_10.anonymous.cold".statements."select:item_type:e27377fa"]
 count = 1
-sql = "select type as type_name, label, description, has_title, title_label, plugin, settings from item_type where type = $?"
+sql = "select type as type_name, label, description, has_title, title_label, plugin, coalesce(settings, ?::jsonb) as settings from item_type where type = $?"
 
 ["media_refs_10.anonymous.cold".statements."select:menu_link:17337ab4"]
 count = 1
@@ -1869,9 +2357,9 @@ sql = "select id, current_revision_id, type, title, author_id, status, created, 
 count = 1
 sql = "select language from item_translation where item_id = $? order by language"
 
-["media_refs_10.anonymous.warm".statements."select:item_type:4deef075"]
+["media_refs_10.anonymous.warm".statements."select:item_type:e27377fa"]
 count = 1
-sql = "select type as type_name, label, description, has_title, title_label, plugin, settings from item_type where type = $?"
+sql = "select type as type_name, label, description, has_title, title_label, plugin, coalesce(settings, ?::jsonb) as settings from item_type where type = $?"
 
 ["media_refs_10.anonymous.warm".statements."select:site_config:5ae99b77"]
 count = 1
@@ -1951,6 +2439,166 @@ sql = "select pass from users where id = $?"
 count = 1
 sql = "update users set pass = $?, pass_changed = case when $? then users.pass_changed else now() end from (select id, pass <> ? as had_password from users where id = $? for update) as before where users.id = before.id returning before.had_password"
 
+["promoted_front_10.anonymous.cold"]
+queries = 13
+cache_gets = 15
+cache_misses = 12
+cache_sets = 0
+plugin_calls = 0
+host_calls = 0
+gathers = 0
+renders = 1
+
+["promoted_front_10.anonymous.cold".statements."select:item:c70859c2"]
+count = 1
+sql = "select id, current_revision_id, type, title, author_id, status, created, changed, promote, sticky, fields, stage_id, language, item_group_id, retention_days, comment_mode from item where status = ? and promote = ? and stage_id = $? order by sticky desc, created desc limit $? offset $?"
+
+["promoted_front_10.anonymous.cold".statements."select:menu_link:17337ab4"]
+count = 1
+sql = "select id, menu_name, path, title, parent_id, weight, hidden, plugin, stage_id, created, changed from menu_link where stage_id = $? order by menu_name asc, weight asc, title asc"
+
+["promoted_front_10.anonymous.cold".statements."select:role_permissions:fd553152"]
+count = 1
+sql = "select permission from role_permissions where role_id = $?"
+
+["promoted_front_10.anonymous.cold".statements."select:site_config:5ae99b77"]
+count = 1
+sql = "select key, value, updated from site_config where tenant_id = $?"
+
+["promoted_front_10.anonymous.cold".statements."select:site_config:897f0424"]
+count = 1
+sql = "select value from site_config where key = $? and tenant_id = $?"
+
+["promoted_front_10.anonymous.cold".statements."select:tile:cc3dd263"]
+count = 4
+sql = "select * from tile where region = $? and stage_id = $? and status = ? order by weight asc, label asc"
+
+["promoted_front_10.anonymous.cold".statements."select:url_alias:8f9302ee"]
+count = 1
+sql = "select distinct on (source) source, alias from url_alias where source = any($?) and stage_id = any($?) order by source, (language = $?) desc, created desc, id desc"
+
+["promoted_front_10.anonymous.cold".statements."select:users:37216782"]
+count = 2
+sql = "select * from users where id = $?"
+
+["promoted_front_10.anonymous.cold".statements."select:users:f3c15ad8"]
+count = 1
+sql = "select * from users where id = any($?)"
+
+["promoted_front_10.anonymous.warm"]
+queries = 10
+cache_gets = 15
+cache_misses = 0
+cache_sets = 0
+plugin_calls = 0
+host_calls = 0
+gathers = 0
+renders = 1
+
+["promoted_front_10.anonymous.warm".statements."select:item:c70859c2"]
+count = 1
+sql = "select id, current_revision_id, type, title, author_id, status, created, changed, promote, sticky, fields, stage_id, language, item_group_id, retention_days, comment_mode from item where status = ? and promote = ? and stage_id = $? order by sticky desc, created desc limit $? offset $?"
+
+["promoted_front_10.anonymous.warm".statements."select:site_config:5ae99b77"]
+count = 1
+sql = "select key, value, updated from site_config where tenant_id = $?"
+
+["promoted_front_10.anonymous.warm".statements."select:site_config:897f0424"]
+count = 1
+sql = "select value from site_config where key = $? and tenant_id = $?"
+
+["promoted_front_10.anonymous.warm".statements."select:tile:cc3dd263"]
+count = 4
+sql = "select * from tile where region = $? and stage_id = $? and status = ? order by weight asc, label asc"
+
+["promoted_front_10.anonymous.warm".statements."select:url_alias:8f9302ee"]
+count = 1
+sql = "select distinct on (source) source, alias from url_alias where source = any($?) and stage_id = any($?) order by source, (language = $?) desc, created desc, id desc"
+
+["promoted_front_10.anonymous.warm".statements."select:users:37216782"]
+count = 2
+sql = "select * from users where id = $?"
+
+["promoted_front_5.anonymous.cold"]
+queries = 13
+cache_gets = 13
+cache_misses = 10
+cache_sets = 0
+plugin_calls = 0
+host_calls = 0
+gathers = 0
+renders = 1
+
+["promoted_front_5.anonymous.cold".statements."select:item:c70859c2"]
+count = 1
+sql = "select id, current_revision_id, type, title, author_id, status, created, changed, promote, sticky, fields, stage_id, language, item_group_id, retention_days, comment_mode from item where status = ? and promote = ? and stage_id = $? order by sticky desc, created desc limit $? offset $?"
+
+["promoted_front_5.anonymous.cold".statements."select:menu_link:17337ab4"]
+count = 1
+sql = "select id, menu_name, path, title, parent_id, weight, hidden, plugin, stage_id, created, changed from menu_link where stage_id = $? order by menu_name asc, weight asc, title asc"
+
+["promoted_front_5.anonymous.cold".statements."select:role_permissions:fd553152"]
+count = 1
+sql = "select permission from role_permissions where role_id = $?"
+
+["promoted_front_5.anonymous.cold".statements."select:site_config:5ae99b77"]
+count = 1
+sql = "select key, value, updated from site_config where tenant_id = $?"
+
+["promoted_front_5.anonymous.cold".statements."select:site_config:897f0424"]
+count = 1
+sql = "select value from site_config where key = $? and tenant_id = $?"
+
+["promoted_front_5.anonymous.cold".statements."select:tile:cc3dd263"]
+count = 4
+sql = "select * from tile where region = $? and stage_id = $? and status = ? order by weight asc, label asc"
+
+["promoted_front_5.anonymous.cold".statements."select:url_alias:8f9302ee"]
+count = 1
+sql = "select distinct on (source) source, alias from url_alias where source = any($?) and stage_id = any($?) order by source, (language = $?) desc, created desc, id desc"
+
+["promoted_front_5.anonymous.cold".statements."select:users:37216782"]
+count = 2
+sql = "select * from users where id = $?"
+
+["promoted_front_5.anonymous.cold".statements."select:users:f3c15ad8"]
+count = 1
+sql = "select * from users where id = any($?)"
+
+["promoted_front_5.anonymous.warm"]
+queries = 10
+cache_gets = 13
+cache_misses = 0
+cache_sets = 0
+plugin_calls = 0
+host_calls = 0
+gathers = 0
+renders = 1
+
+["promoted_front_5.anonymous.warm".statements."select:item:c70859c2"]
+count = 1
+sql = "select id, current_revision_id, type, title, author_id, status, created, changed, promote, sticky, fields, stage_id, language, item_group_id, retention_days, comment_mode from item where status = ? and promote = ? and stage_id = $? order by sticky desc, created desc limit $? offset $?"
+
+["promoted_front_5.anonymous.warm".statements."select:site_config:5ae99b77"]
+count = 1
+sql = "select key, value, updated from site_config where tenant_id = $?"
+
+["promoted_front_5.anonymous.warm".statements."select:site_config:897f0424"]
+count = 1
+sql = "select value from site_config where key = $? and tenant_id = $?"
+
+["promoted_front_5.anonymous.warm".statements."select:tile:cc3dd263"]
+count = 4
+sql = "select * from tile where region = $? and stage_id = $? and status = ? order by weight asc, label asc"
+
+["promoted_front_5.anonymous.warm".statements."select:url_alias:8f9302ee"]
+count = 1
+sql = "select distinct on (source) source, alias from url_alias where source = any($?) and stage_id = any($?) order by source, (language = $?) desc, created desc, id desc"
+
+["promoted_front_5.anonymous.warm".statements."select:users:37216782"]
+count = 2
+sql = "select * from users where id = $?"
+
 ["registration_form.anonymous.post"]
 queries = 23
 cache_gets = 3
@@ -2011,7 +2659,7 @@ sql = "select * from users where lower(mail) = lower($?)"
 
 ["search.anonymous.cold"]
 queries = 16
-cache_gets = 9
+cache_gets = 12
 cache_misses = 7
 cache_sets = 1
 plugin_calls = 0
@@ -2027,9 +2675,9 @@ sql = "select count(*), numnode(to_tsquery(?)) from item where search_vector @@ 
 count = 1
 sql = "select id, current_revision_id, type, title, author_id, status, created, changed, promote, sticky, fields, stage_id, language, item_group_id, retention_days, comment_mode, tenant_id from item where id = $?"
 
-["search.anonymous.cold".statements."select:item:c79e8656"]
+["search.anonymous.cold".statements."select:item:b5c664bd"]
 count = 1
-sql = "select id, type, title, ts_rank(search_vector, to_tsquery(?)) * coalesce(boost.factor, ?::real) as rank, ts_headline( ?, translate( regexp_replace( coalesce(title, ?) || ? || coalesce( fields->?->>?, case when jsonb_typeof(fields->?) = ? then fields->>? end, fields->?->>?, case when jsonb_typeof(fields->?) = ? then fields->>? end, ? ), ? ), u&? ), to_tsquery(?), ? ) as snippet from item left join unnest($?::text[], $?::real[]) as boost(item_type, factor) on boost.item_type = item.type where search_vector @@ to_tsquery(?) and status = ? and stage_id = any($?) order by rank desc, created desc limit $? offset $?"
+sql = "select id, type, title, ts_rank(search_vector, to_tsquery(?)) * coalesce(boost.factor, ?::real) as rank, ts_headline( ?, translate( regexp_replace( coalesce(title, ?) || ? || coalesce( fields->?->>?, case when jsonb_typeof(fields->?) = ? then fields->>? end, fields->?->>?, case when jsonb_typeof(fields->?) = ? then fields->>? end, ? ), ? ), u&? ), to_tsquery(?), ? ) as snippet, created from item left join unnest($?::text[], $?::real[]) as boost(item_type, factor) on boost.item_type = item.type where search_vector @@ to_tsquery(?) and status = ? and stage_id = any($?) order by rank desc, created desc limit $? offset $?"
 
 ["search.anonymous.cold".statements."select:item:e224c386"]
 count = 1
@@ -2065,7 +2713,7 @@ sql = "select * from users where id = $?"
 
 ["search.anonymous.warm"]
 queries = 12
-cache_gets = 9
+cache_gets = 12
 cache_misses = 0
 cache_sets = 0
 plugin_calls = 0
@@ -2077,9 +2725,9 @@ renders = 0
 count = 1
 sql = "select count(*), numnode(to_tsquery(?)) from item where search_vector @@ to_tsquery(?) and status = ? and stage_id = any($?)"
 
-["search.anonymous.warm".statements."select:item:c79e8656"]
+["search.anonymous.warm".statements."select:item:b5c664bd"]
 count = 1
-sql = "select id, type, title, ts_rank(search_vector, to_tsquery(?)) * coalesce(boost.factor, ?::real) as rank, ts_headline( ?, translate( regexp_replace( coalesce(title, ?) || ? || coalesce( fields->?->>?, case when jsonb_typeof(fields->?) = ? then fields->>? end, fields->?->>?, case when jsonb_typeof(fields->?) = ? then fields->>? end, ? ), ? ), u&? ), to_tsquery(?), ? ) as snippet from item left join unnest($?::text[], $?::real[]) as boost(item_type, factor) on boost.item_type = item.type where search_vector @@ to_tsquery(?) and status = ? and stage_id = any($?) order by rank desc, created desc limit $? offset $?"
+sql = "select id, type, title, ts_rank(search_vector, to_tsquery(?)) * coalesce(boost.factor, ?::real) as rank, ts_headline( ?, translate( regexp_replace( coalesce(title, ?) || ? || coalesce( fields->?->>?, case when jsonb_typeof(fields->?) = ? then fields->>? end, fields->?->>?, case when jsonb_typeof(fields->?) = ? then fields->>? end, ? ), ? ), u&? ), to_tsquery(?), ? ) as snippet, created from item left join unnest($?::text[], $?::real[]) as boost(item_type, factor) on boost.item_type = item.type where search_vector @@ to_tsquery(?) and status = ? and stage_id = any($?) order by rank desc, created desc limit $? offset $?"
 
 ["search.anonymous.warm".statements."select:item:e224c386"]
 count = 1
@@ -2107,7 +2755,7 @@ sql = "select * from users where id = $?"
 
 ["search.user.cold"]
 queries = 18
-cache_gets = 10
+cache_gets = 13
 cache_misses = 7
 cache_sets = 1
 plugin_calls = 0
@@ -2115,9 +2763,9 @@ host_calls = 0
 gathers = 0
 renders = 0
 
-["search.user.cold".statements."select:item:3b0be5c3"]
+["search.user.cold".statements."select:item:20a2eac5"]
 count = 1
-sql = "select id, type, title, ts_rank(search_vector, to_tsquery(?)) * coalesce(boost.factor, ?::real) as rank, ts_headline( ?, translate( regexp_replace( coalesce(title, ?) || ? || coalesce( fields->?->>?, case when jsonb_typeof(fields->?) = ? then fields->>? end, fields->?->>?, case when jsonb_typeof(fields->?) = ? then fields->>? end, ? ), ? ), u&? ), to_tsquery(?), ? ) as snippet from item left join unnest($?::text[], $?::real[]) as boost(item_type, factor) on boost.item_type = item.type where search_vector @@ to_tsquery(?) and ((item.status = ? or (item.author_id = $? and item.type in (?)))) and stage_id = any($?) order by rank desc, created desc limit $? offset $?"
+sql = "select id, type, title, ts_rank(search_vector, to_tsquery(?)) * coalesce(boost.factor, ?::real) as rank, ts_headline( ?, translate( regexp_replace( coalesce(title, ?) || ? || coalesce( fields->?->>?, case when jsonb_typeof(fields->?) = ? then fields->>? end, fields->?->>?, case when jsonb_typeof(fields->?) = ? then fields->>? end, ? ), ? ), u&? ), to_tsquery(?), ? ) as snippet, created from item left join unnest($?::text[], $?::real[]) as boost(item_type, factor) on boost.item_type = item.type where search_vector @@ to_tsquery(?) and ((item.status = ? or (item.author_id = $? and item.type in (?)))) and stage_id = any($?) order by rank desc, created desc limit $? offset $?"
 
 ["search.user.cold".statements."select:item:573ce99e"]
 count = 1
@@ -2169,7 +2817,7 @@ sql = "select * from users where id = $?"
 
 ["search.user.warm"]
 queries = 12
-cache_gets = 10
+cache_gets = 13
 cache_misses = 0
 cache_sets = 0
 plugin_calls = 0
@@ -2177,9 +2825,9 @@ host_calls = 0
 gathers = 0
 renders = 0
 
-["search.user.warm".statements."select:item:3b0be5c3"]
+["search.user.warm".statements."select:item:20a2eac5"]
 count = 1
-sql = "select id, type, title, ts_rank(search_vector, to_tsquery(?)) * coalesce(boost.factor, ?::real) as rank, ts_headline( ?, translate( regexp_replace( coalesce(title, ?) || ? || coalesce( fields->?->>?, case when jsonb_typeof(fields->?) = ? then fields->>? end, fields->?->>?, case when jsonb_typeof(fields->?) = ? then fields->>? end, ? ), ? ), u&? ), to_tsquery(?), ? ) as snippet from item left join unnest($?::text[], $?::real[]) as boost(item_type, factor) on boost.item_type = item.type where search_vector @@ to_tsquery(?) and ((item.status = ? or (item.author_id = $? and item.type in (?)))) and stage_id = any($?) order by rank desc, created desc limit $? offset $?"
+sql = "select id, type, title, ts_rank(search_vector, to_tsquery(?)) * coalesce(boost.factor, ?::real) as rank, ts_headline( ?, translate( regexp_replace( coalesce(title, ?) || ? || coalesce( fields->?->>?, case when jsonb_typeof(fields->?) = ? then fields->>? end, fields->?->>?, case when jsonb_typeof(fields->?) = ? then fields->>? end, ? ), ? ), u&? ), to_tsquery(?), ? ) as snippet, created from item left join unnest($?::text[], $?::real[]) as boost(item_type, factor) on boost.item_type = item.type where search_vector @@ to_tsquery(?) and ((item.status = ? or (item.author_id = $? and item.type in (?)))) and stage_id = any($?) order by rank desc, created desc limit $? offset $?"
 
 ["search.user.warm".statements."select:item:573ce99e"]
 count = 1
@@ -2250,3 +2898,843 @@ sql = "select * from users where lower(name) = lower($?)"
 ["signup.anonymous.post".statements."select:users:fb08b630"]
 count = 1
 sql = "select * from users where lower(mail) = lower($?)"
+
+["spread_carousel_20.anonymous.cold"]
+queries = 16
+cache_gets = 20
+cache_misses = 12
+cache_sets = 0
+plugin_calls = 0
+host_calls = 0
+gathers = 1
+renders = 1
+
+["spread_carousel_20.anonymous.cold".statements."commit:-:9505cacb"]
+count = 1
+sql = "commit"
+
+["spread_carousel_20.anonymous.cold".statements."select:menu_link:17337ab4"]
+count = 1
+sql = "select id, menu_name, path, title, parent_id, weight, hidden, plugin, stage_id, created, changed from menu_link where stage_id = $? order by menu_name asc, weight asc, title asc"
+
+["spread_carousel_20.anonymous.cold".statements."select:role_permissions:fd553152"]
+count = 1
+sql = "select permission from role_permissions where role_id = $?"
+
+["spread_carousel_20.anonymous.cold".statements."select:select:0e348cbb"]
+count = 1
+sql = 'select row_to_json(t) from (select "item".* from "item" where "item"."status" = ? and "item"."status" = ? and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc limit ? offset ?) t'
+
+["spread_carousel_20.anonymous.cold".statements."select:select:e5881287"]
+count = 1
+sql = 'select jsonb_build_object(?, to_jsonb(t.id), ?, to_jsonb(t.type), ?, to_jsonb(t.author_id), ?, to_jsonb(t.stage_id), ?, to_jsonb(t.status)) from (select "item".* from "item" where "item"."status" = ? and "item"."status" = ? and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc limit ? offset ?) t'
+
+["spread_carousel_20.anonymous.cold".statements."select:site_config:5ae99b77"]
+count = 1
+sql = "select key, value, updated from site_config where tenant_id = $?"
+
+["spread_carousel_20.anonymous.cold".statements."select:site_config:897f0424"]
+count = 1
+sql = "select value from site_config where key = $? and tenant_id = $?"
+
+["spread_carousel_20.anonymous.cold".statements."select:tile:cc3dd263"]
+count = 4
+sql = "select * from tile where region = $? and stage_id = $? and status = ? order by weight asc, label asc"
+
+["spread_carousel_20.anonymous.cold".statements."select:url_alias:8f9302ee"]
+count = 1
+sql = "select distinct on (source) source, alias from url_alias where source = any($?) and stage_id = any($?) order by source, (language = $?) desc, created desc, id desc"
+
+["spread_carousel_20.anonymous.cold".statements."select:users:37216782"]
+count = 2
+sql = "select * from users where id = $?"
+
+["spread_carousel_20.anonymous.cold".statements."select:users:f3c15ad8"]
+count = 1
+sql = "select * from users where id = any($?)"
+
+["spread_carousel_20.anonymous.cold".statements."set:-:a19f4b64"]
+count = 1
+sql = "set local statement_timeout = ?"
+
+["spread_carousel_20.anonymous.warm"]
+queries = 13
+cache_gets = 20
+cache_misses = 0
+cache_sets = 0
+plugin_calls = 0
+host_calls = 0
+gathers = 1
+renders = 1
+
+["spread_carousel_20.anonymous.warm".statements."commit:-:9505cacb"]
+count = 1
+sql = "commit"
+
+["spread_carousel_20.anonymous.warm".statements."select:select:0e348cbb"]
+count = 1
+sql = 'select row_to_json(t) from (select "item".* from "item" where "item"."status" = ? and "item"."status" = ? and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc limit ? offset ?) t'
+
+["spread_carousel_20.anonymous.warm".statements."select:select:e5881287"]
+count = 1
+sql = 'select jsonb_build_object(?, to_jsonb(t.id), ?, to_jsonb(t.type), ?, to_jsonb(t.author_id), ?, to_jsonb(t.stage_id), ?, to_jsonb(t.status)) from (select "item".* from "item" where "item"."status" = ? and "item"."status" = ? and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc limit ? offset ?) t'
+
+["spread_carousel_20.anonymous.warm".statements."select:site_config:5ae99b77"]
+count = 1
+sql = "select key, value, updated from site_config where tenant_id = $?"
+
+["spread_carousel_20.anonymous.warm".statements."select:site_config:897f0424"]
+count = 1
+sql = "select value from site_config where key = $? and tenant_id = $?"
+
+["spread_carousel_20.anonymous.warm".statements."select:tile:cc3dd263"]
+count = 4
+sql = "select * from tile where region = $? and stage_id = $? and status = ? order by weight asc, label asc"
+
+["spread_carousel_20.anonymous.warm".statements."select:url_alias:8f9302ee"]
+count = 1
+sql = "select distinct on (source) source, alias from url_alias where source = any($?) and stage_id = any($?) order by source, (language = $?) desc, created desc, id desc"
+
+["spread_carousel_20.anonymous.warm".statements."select:users:37216782"]
+count = 2
+sql = "select * from users where id = $?"
+
+["spread_carousel_20.anonymous.warm".statements."set:-:a19f4b64"]
+count = 1
+sql = "set local statement_timeout = ?"
+
+["spread_carousel_5.anonymous.cold"]
+queries = 16
+cache_gets = 18
+cache_misses = 10
+cache_sets = 0
+plugin_calls = 0
+host_calls = 0
+gathers = 1
+renders = 1
+
+["spread_carousel_5.anonymous.cold".statements."commit:-:9505cacb"]
+count = 1
+sql = "commit"
+
+["spread_carousel_5.anonymous.cold".statements."select:menu_link:17337ab4"]
+count = 1
+sql = "select id, menu_name, path, title, parent_id, weight, hidden, plugin, stage_id, created, changed from menu_link where stage_id = $? order by menu_name asc, weight asc, title asc"
+
+["spread_carousel_5.anonymous.cold".statements."select:role_permissions:fd553152"]
+count = 1
+sql = "select permission from role_permissions where role_id = $?"
+
+["spread_carousel_5.anonymous.cold".statements."select:select:0e348cbb"]
+count = 1
+sql = 'select row_to_json(t) from (select "item".* from "item" where "item"."status" = ? and "item"."status" = ? and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc limit ? offset ?) t'
+
+["spread_carousel_5.anonymous.cold".statements."select:select:e5881287"]
+count = 1
+sql = 'select jsonb_build_object(?, to_jsonb(t.id), ?, to_jsonb(t.type), ?, to_jsonb(t.author_id), ?, to_jsonb(t.stage_id), ?, to_jsonb(t.status)) from (select "item".* from "item" where "item"."status" = ? and "item"."status" = ? and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc limit ? offset ?) t'
+
+["spread_carousel_5.anonymous.cold".statements."select:site_config:5ae99b77"]
+count = 1
+sql = "select key, value, updated from site_config where tenant_id = $?"
+
+["spread_carousel_5.anonymous.cold".statements."select:site_config:897f0424"]
+count = 1
+sql = "select value from site_config where key = $? and tenant_id = $?"
+
+["spread_carousel_5.anonymous.cold".statements."select:tile:cc3dd263"]
+count = 4
+sql = "select * from tile where region = $? and stage_id = $? and status = ? order by weight asc, label asc"
+
+["spread_carousel_5.anonymous.cold".statements."select:url_alias:8f9302ee"]
+count = 1
+sql = "select distinct on (source) source, alias from url_alias where source = any($?) and stage_id = any($?) order by source, (language = $?) desc, created desc, id desc"
+
+["spread_carousel_5.anonymous.cold".statements."select:users:37216782"]
+count = 2
+sql = "select * from users where id = $?"
+
+["spread_carousel_5.anonymous.cold".statements."select:users:f3c15ad8"]
+count = 1
+sql = "select * from users where id = any($?)"
+
+["spread_carousel_5.anonymous.cold".statements."set:-:a19f4b64"]
+count = 1
+sql = "set local statement_timeout = ?"
+
+["spread_carousel_5.anonymous.warm"]
+queries = 13
+cache_gets = 18
+cache_misses = 0
+cache_sets = 0
+plugin_calls = 0
+host_calls = 0
+gathers = 1
+renders = 1
+
+["spread_carousel_5.anonymous.warm".statements."commit:-:9505cacb"]
+count = 1
+sql = "commit"
+
+["spread_carousel_5.anonymous.warm".statements."select:select:0e348cbb"]
+count = 1
+sql = 'select row_to_json(t) from (select "item".* from "item" where "item"."status" = ? and "item"."status" = ? and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc limit ? offset ?) t'
+
+["spread_carousel_5.anonymous.warm".statements."select:select:e5881287"]
+count = 1
+sql = 'select jsonb_build_object(?, to_jsonb(t.id), ?, to_jsonb(t.type), ?, to_jsonb(t.author_id), ?, to_jsonb(t.stage_id), ?, to_jsonb(t.status)) from (select "item".* from "item" where "item"."status" = ? and "item"."status" = ? and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc limit ? offset ?) t'
+
+["spread_carousel_5.anonymous.warm".statements."select:site_config:5ae99b77"]
+count = 1
+sql = "select key, value, updated from site_config where tenant_id = $?"
+
+["spread_carousel_5.anonymous.warm".statements."select:site_config:897f0424"]
+count = 1
+sql = "select value from site_config where key = $? and tenant_id = $?"
+
+["spread_carousel_5.anonymous.warm".statements."select:tile:cc3dd263"]
+count = 4
+sql = "select * from tile where region = $? and stage_id = $? and status = ? order by weight asc, label asc"
+
+["spread_carousel_5.anonymous.warm".statements."select:url_alias:8f9302ee"]
+count = 1
+sql = "select distinct on (source) source, alias from url_alias where source = any($?) and stage_id = any($?) order by source, (language = $?) desc, created desc, id desc"
+
+["spread_carousel_5.anonymous.warm".statements."select:users:37216782"]
+count = 2
+sql = "select * from users where id = $?"
+
+["spread_carousel_5.anonymous.warm".statements."set:-:a19f4b64"]
+count = 1
+sql = "set local statement_timeout = ?"
+
+["spread_gallery_20.anonymous.cold"]
+queries = 17
+cache_gets = 13
+cache_misses = 5
+cache_sets = 0
+plugin_calls = 0
+host_calls = 0
+gathers = 1
+renders = 1
+
+["spread_gallery_20.anonymous.cold".statements."commit:-:9505cacb"]
+count = 1
+sql = "commit"
+
+["spread_gallery_20.anonymous.cold".statements."select:file_managed:91b0d142"]
+count = 1
+sql = "select f.id, f.owner_id, f.uri, f.filename, f.filemime, f.filesize, f.alt_text, f.tenant_id, coalesce(array_agg(fr.item_id) filter (where fr.item_id is not null), ?) as item_ids from file_managed f left join file_reference fr on fr.file_id = f.id where f.uri = any($?) or f.id = any($?) group by f.id"
+
+["spread_gallery_20.anonymous.cold".statements."select:menu_link:17337ab4"]
+count = 1
+sql = "select id, menu_name, path, title, parent_id, weight, hidden, plugin, stage_id, created, changed from menu_link where stage_id = $? order by menu_name asc, weight asc, title asc"
+
+["spread_gallery_20.anonymous.cold".statements."select:role_permissions:fd553152"]
+count = 1
+sql = "select permission from role_permissions where role_id = $?"
+
+["spread_gallery_20.anonymous.cold".statements."select:select:0e348cbb"]
+count = 1
+sql = 'select row_to_json(t) from (select "item".* from "item" where "item"."status" = ? and "item"."status" = ? and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc limit ? offset ?) t'
+
+["spread_gallery_20.anonymous.cold".statements."select:select:e5881287"]
+count = 1
+sql = 'select jsonb_build_object(?, to_jsonb(t.id), ?, to_jsonb(t.type), ?, to_jsonb(t.author_id), ?, to_jsonb(t.stage_id), ?, to_jsonb(t.status)) from (select "item".* from "item" where "item"."status" = ? and "item"."status" = ? and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc limit ? offset ?) t'
+
+["spread_gallery_20.anonymous.cold".statements."select:site_config:5ae99b77"]
+count = 1
+sql = "select key, value, updated from site_config where tenant_id = $?"
+
+["spread_gallery_20.anonymous.cold".statements."select:site_config:897f0424"]
+count = 1
+sql = "select value from site_config where key = $? and tenant_id = $?"
+
+["spread_gallery_20.anonymous.cold".statements."select:tile:cc3dd263"]
+count = 4
+sql = "select * from tile where region = $? and stage_id = $? and status = ? order by weight asc, label asc"
+
+["spread_gallery_20.anonymous.cold".statements."select:url_alias:8f9302ee"]
+count = 1
+sql = "select distinct on (source) source, alias from url_alias where source = any($?) and stage_id = any($?) order by source, (language = $?) desc, created desc, id desc"
+
+["spread_gallery_20.anonymous.cold".statements."select:users:37216782"]
+count = 3
+sql = "select * from users where id = $?"
+
+["spread_gallery_20.anonymous.cold".statements."set:-:a19f4b64"]
+count = 1
+sql = "set local statement_timeout = ?"
+
+["spread_gallery_20.anonymous.warm"]
+queries = 14
+cache_gets = 13
+cache_misses = 0
+cache_sets = 0
+plugin_calls = 0
+host_calls = 0
+gathers = 1
+renders = 1
+
+["spread_gallery_20.anonymous.warm".statements."commit:-:9505cacb"]
+count = 1
+sql = "commit"
+
+["spread_gallery_20.anonymous.warm".statements."select:file_managed:91b0d142"]
+count = 1
+sql = "select f.id, f.owner_id, f.uri, f.filename, f.filemime, f.filesize, f.alt_text, f.tenant_id, coalesce(array_agg(fr.item_id) filter (where fr.item_id is not null), ?) as item_ids from file_managed f left join file_reference fr on fr.file_id = f.id where f.uri = any($?) or f.id = any($?) group by f.id"
+
+["spread_gallery_20.anonymous.warm".statements."select:select:0e348cbb"]
+count = 1
+sql = 'select row_to_json(t) from (select "item".* from "item" where "item"."status" = ? and "item"."status" = ? and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc limit ? offset ?) t'
+
+["spread_gallery_20.anonymous.warm".statements."select:select:e5881287"]
+count = 1
+sql = 'select jsonb_build_object(?, to_jsonb(t.id), ?, to_jsonb(t.type), ?, to_jsonb(t.author_id), ?, to_jsonb(t.stage_id), ?, to_jsonb(t.status)) from (select "item".* from "item" where "item"."status" = ? and "item"."status" = ? and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc limit ? offset ?) t'
+
+["spread_gallery_20.anonymous.warm".statements."select:site_config:5ae99b77"]
+count = 1
+sql = "select key, value, updated from site_config where tenant_id = $?"
+
+["spread_gallery_20.anonymous.warm".statements."select:site_config:897f0424"]
+count = 1
+sql = "select value from site_config where key = $? and tenant_id = $?"
+
+["spread_gallery_20.anonymous.warm".statements."select:tile:cc3dd263"]
+count = 4
+sql = "select * from tile where region = $? and stage_id = $? and status = ? order by weight asc, label asc"
+
+["spread_gallery_20.anonymous.warm".statements."select:url_alias:8f9302ee"]
+count = 1
+sql = "select distinct on (source) source, alias from url_alias where source = any($?) and stage_id = any($?) order by source, (language = $?) desc, created desc, id desc"
+
+["spread_gallery_20.anonymous.warm".statements."select:users:37216782"]
+count = 2
+sql = "select * from users where id = $?"
+
+["spread_gallery_20.anonymous.warm".statements."set:-:a19f4b64"]
+count = 1
+sql = "set local statement_timeout = ?"
+
+["spread_gallery_5.anonymous.cold"]
+queries = 17
+cache_gets = 13
+cache_misses = 5
+cache_sets = 0
+plugin_calls = 0
+host_calls = 0
+gathers = 1
+renders = 1
+
+["spread_gallery_5.anonymous.cold".statements."commit:-:9505cacb"]
+count = 1
+sql = "commit"
+
+["spread_gallery_5.anonymous.cold".statements."select:file_managed:91b0d142"]
+count = 1
+sql = "select f.id, f.owner_id, f.uri, f.filename, f.filemime, f.filesize, f.alt_text, f.tenant_id, coalesce(array_agg(fr.item_id) filter (where fr.item_id is not null), ?) as item_ids from file_managed f left join file_reference fr on fr.file_id = f.id where f.uri = any($?) or f.id = any($?) group by f.id"
+
+["spread_gallery_5.anonymous.cold".statements."select:menu_link:17337ab4"]
+count = 1
+sql = "select id, menu_name, path, title, parent_id, weight, hidden, plugin, stage_id, created, changed from menu_link where stage_id = $? order by menu_name asc, weight asc, title asc"
+
+["spread_gallery_5.anonymous.cold".statements."select:role_permissions:fd553152"]
+count = 1
+sql = "select permission from role_permissions where role_id = $?"
+
+["spread_gallery_5.anonymous.cold".statements."select:select:0e348cbb"]
+count = 1
+sql = 'select row_to_json(t) from (select "item".* from "item" where "item"."status" = ? and "item"."status" = ? and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc limit ? offset ?) t'
+
+["spread_gallery_5.anonymous.cold".statements."select:select:e5881287"]
+count = 1
+sql = 'select jsonb_build_object(?, to_jsonb(t.id), ?, to_jsonb(t.type), ?, to_jsonb(t.author_id), ?, to_jsonb(t.stage_id), ?, to_jsonb(t.status)) from (select "item".* from "item" where "item"."status" = ? and "item"."status" = ? and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc limit ? offset ?) t'
+
+["spread_gallery_5.anonymous.cold".statements."select:site_config:5ae99b77"]
+count = 1
+sql = "select key, value, updated from site_config where tenant_id = $?"
+
+["spread_gallery_5.anonymous.cold".statements."select:site_config:897f0424"]
+count = 1
+sql = "select value from site_config where key = $? and tenant_id = $?"
+
+["spread_gallery_5.anonymous.cold".statements."select:tile:cc3dd263"]
+count = 4
+sql = "select * from tile where region = $? and stage_id = $? and status = ? order by weight asc, label asc"
+
+["spread_gallery_5.anonymous.cold".statements."select:url_alias:8f9302ee"]
+count = 1
+sql = "select distinct on (source) source, alias from url_alias where source = any($?) and stage_id = any($?) order by source, (language = $?) desc, created desc, id desc"
+
+["spread_gallery_5.anonymous.cold".statements."select:users:37216782"]
+count = 3
+sql = "select * from users where id = $?"
+
+["spread_gallery_5.anonymous.cold".statements."set:-:a19f4b64"]
+count = 1
+sql = "set local statement_timeout = ?"
+
+["spread_gallery_5.anonymous.warm"]
+queries = 14
+cache_gets = 13
+cache_misses = 0
+cache_sets = 0
+plugin_calls = 0
+host_calls = 0
+gathers = 1
+renders = 1
+
+["spread_gallery_5.anonymous.warm".statements."commit:-:9505cacb"]
+count = 1
+sql = "commit"
+
+["spread_gallery_5.anonymous.warm".statements."select:file_managed:91b0d142"]
+count = 1
+sql = "select f.id, f.owner_id, f.uri, f.filename, f.filemime, f.filesize, f.alt_text, f.tenant_id, coalesce(array_agg(fr.item_id) filter (where fr.item_id is not null), ?) as item_ids from file_managed f left join file_reference fr on fr.file_id = f.id where f.uri = any($?) or f.id = any($?) group by f.id"
+
+["spread_gallery_5.anonymous.warm".statements."select:select:0e348cbb"]
+count = 1
+sql = 'select row_to_json(t) from (select "item".* from "item" where "item"."status" = ? and "item"."status" = ? and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc limit ? offset ?) t'
+
+["spread_gallery_5.anonymous.warm".statements."select:select:e5881287"]
+count = 1
+sql = 'select jsonb_build_object(?, to_jsonb(t.id), ?, to_jsonb(t.type), ?, to_jsonb(t.author_id), ?, to_jsonb(t.stage_id), ?, to_jsonb(t.status)) from (select "item".* from "item" where "item"."status" = ? and "item"."status" = ? and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc limit ? offset ?) t'
+
+["spread_gallery_5.anonymous.warm".statements."select:site_config:5ae99b77"]
+count = 1
+sql = "select key, value, updated from site_config where tenant_id = $?"
+
+["spread_gallery_5.anonymous.warm".statements."select:site_config:897f0424"]
+count = 1
+sql = "select value from site_config where key = $? and tenant_id = $?"
+
+["spread_gallery_5.anonymous.warm".statements."select:tile:cc3dd263"]
+count = 4
+sql = "select * from tile where region = $? and stage_id = $? and status = ? order by weight asc, label asc"
+
+["spread_gallery_5.anonymous.warm".statements."select:url_alias:8f9302ee"]
+count = 1
+sql = "select distinct on (source) source, alias from url_alias where source = any($?) and stage_id = any($?) order by source, (language = $?) desc, created desc, id desc"
+
+["spread_gallery_5.anonymous.warm".statements."select:users:37216782"]
+count = 2
+sql = "select * from users where id = $?"
+
+["spread_gallery_5.anonymous.warm".statements."set:-:a19f4b64"]
+count = 1
+sql = "set local statement_timeout = ?"
+
+["spread_grid_20.anonymous.cold"]
+queries = 16
+cache_gets = 20
+cache_misses = 12
+cache_sets = 0
+plugin_calls = 0
+host_calls = 0
+gathers = 1
+renders = 1
+
+["spread_grid_20.anonymous.cold".statements."commit:-:9505cacb"]
+count = 1
+sql = "commit"
+
+["spread_grid_20.anonymous.cold".statements."select:menu_link:17337ab4"]
+count = 1
+sql = "select id, menu_name, path, title, parent_id, weight, hidden, plugin, stage_id, created, changed from menu_link where stage_id = $? order by menu_name asc, weight asc, title asc"
+
+["spread_grid_20.anonymous.cold".statements."select:role_permissions:fd553152"]
+count = 1
+sql = "select permission from role_permissions where role_id = $?"
+
+["spread_grid_20.anonymous.cold".statements."select:select:0e348cbb"]
+count = 1
+sql = 'select row_to_json(t) from (select "item".* from "item" where "item"."status" = ? and "item"."status" = ? and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc limit ? offset ?) t'
+
+["spread_grid_20.anonymous.cold".statements."select:select:e5881287"]
+count = 1
+sql = 'select jsonb_build_object(?, to_jsonb(t.id), ?, to_jsonb(t.type), ?, to_jsonb(t.author_id), ?, to_jsonb(t.stage_id), ?, to_jsonb(t.status)) from (select "item".* from "item" where "item"."status" = ? and "item"."status" = ? and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc limit ? offset ?) t'
+
+["spread_grid_20.anonymous.cold".statements."select:site_config:5ae99b77"]
+count = 1
+sql = "select key, value, updated from site_config where tenant_id = $?"
+
+["spread_grid_20.anonymous.cold".statements."select:site_config:897f0424"]
+count = 1
+sql = "select value from site_config where key = $? and tenant_id = $?"
+
+["spread_grid_20.anonymous.cold".statements."select:tile:cc3dd263"]
+count = 4
+sql = "select * from tile where region = $? and stage_id = $? and status = ? order by weight asc, label asc"
+
+["spread_grid_20.anonymous.cold".statements."select:url_alias:8f9302ee"]
+count = 1
+sql = "select distinct on (source) source, alias from url_alias where source = any($?) and stage_id = any($?) order by source, (language = $?) desc, created desc, id desc"
+
+["spread_grid_20.anonymous.cold".statements."select:users:37216782"]
+count = 2
+sql = "select * from users where id = $?"
+
+["spread_grid_20.anonymous.cold".statements."select:users:f3c15ad8"]
+count = 1
+sql = "select * from users where id = any($?)"
+
+["spread_grid_20.anonymous.cold".statements."set:-:a19f4b64"]
+count = 1
+sql = "set local statement_timeout = ?"
+
+["spread_grid_20.anonymous.warm"]
+queries = 13
+cache_gets = 20
+cache_misses = 0
+cache_sets = 0
+plugin_calls = 0
+host_calls = 0
+gathers = 1
+renders = 1
+
+["spread_grid_20.anonymous.warm".statements."commit:-:9505cacb"]
+count = 1
+sql = "commit"
+
+["spread_grid_20.anonymous.warm".statements."select:select:0e348cbb"]
+count = 1
+sql = 'select row_to_json(t) from (select "item".* from "item" where "item"."status" = ? and "item"."status" = ? and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc limit ? offset ?) t'
+
+["spread_grid_20.anonymous.warm".statements."select:select:e5881287"]
+count = 1
+sql = 'select jsonb_build_object(?, to_jsonb(t.id), ?, to_jsonb(t.type), ?, to_jsonb(t.author_id), ?, to_jsonb(t.stage_id), ?, to_jsonb(t.status)) from (select "item".* from "item" where "item"."status" = ? and "item"."status" = ? and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc limit ? offset ?) t'
+
+["spread_grid_20.anonymous.warm".statements."select:site_config:5ae99b77"]
+count = 1
+sql = "select key, value, updated from site_config where tenant_id = $?"
+
+["spread_grid_20.anonymous.warm".statements."select:site_config:897f0424"]
+count = 1
+sql = "select value from site_config where key = $? and tenant_id = $?"
+
+["spread_grid_20.anonymous.warm".statements."select:tile:cc3dd263"]
+count = 4
+sql = "select * from tile where region = $? and stage_id = $? and status = ? order by weight asc, label asc"
+
+["spread_grid_20.anonymous.warm".statements."select:url_alias:8f9302ee"]
+count = 1
+sql = "select distinct on (source) source, alias from url_alias where source = any($?) and stage_id = any($?) order by source, (language = $?) desc, created desc, id desc"
+
+["spread_grid_20.anonymous.warm".statements."select:users:37216782"]
+count = 2
+sql = "select * from users where id = $?"
+
+["spread_grid_20.anonymous.warm".statements."set:-:a19f4b64"]
+count = 1
+sql = "set local statement_timeout = ?"
+
+["spread_grid_5.anonymous.cold"]
+queries = 16
+cache_gets = 18
+cache_misses = 10
+cache_sets = 0
+plugin_calls = 0
+host_calls = 0
+gathers = 1
+renders = 1
+
+["spread_grid_5.anonymous.cold".statements."commit:-:9505cacb"]
+count = 1
+sql = "commit"
+
+["spread_grid_5.anonymous.cold".statements."select:menu_link:17337ab4"]
+count = 1
+sql = "select id, menu_name, path, title, parent_id, weight, hidden, plugin, stage_id, created, changed from menu_link where stage_id = $? order by menu_name asc, weight asc, title asc"
+
+["spread_grid_5.anonymous.cold".statements."select:role_permissions:fd553152"]
+count = 1
+sql = "select permission from role_permissions where role_id = $?"
+
+["spread_grid_5.anonymous.cold".statements."select:select:0e348cbb"]
+count = 1
+sql = 'select row_to_json(t) from (select "item".* from "item" where "item"."status" = ? and "item"."status" = ? and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc limit ? offset ?) t'
+
+["spread_grid_5.anonymous.cold".statements."select:select:e5881287"]
+count = 1
+sql = 'select jsonb_build_object(?, to_jsonb(t.id), ?, to_jsonb(t.type), ?, to_jsonb(t.author_id), ?, to_jsonb(t.stage_id), ?, to_jsonb(t.status)) from (select "item".* from "item" where "item"."status" = ? and "item"."status" = ? and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc limit ? offset ?) t'
+
+["spread_grid_5.anonymous.cold".statements."select:site_config:5ae99b77"]
+count = 1
+sql = "select key, value, updated from site_config where tenant_id = $?"
+
+["spread_grid_5.anonymous.cold".statements."select:site_config:897f0424"]
+count = 1
+sql = "select value from site_config where key = $? and tenant_id = $?"
+
+["spread_grid_5.anonymous.cold".statements."select:tile:cc3dd263"]
+count = 4
+sql = "select * from tile where region = $? and stage_id = $? and status = ? order by weight asc, label asc"
+
+["spread_grid_5.anonymous.cold".statements."select:url_alias:8f9302ee"]
+count = 1
+sql = "select distinct on (source) source, alias from url_alias where source = any($?) and stage_id = any($?) order by source, (language = $?) desc, created desc, id desc"
+
+["spread_grid_5.anonymous.cold".statements."select:users:37216782"]
+count = 2
+sql = "select * from users where id = $?"
+
+["spread_grid_5.anonymous.cold".statements."select:users:f3c15ad8"]
+count = 1
+sql = "select * from users where id = any($?)"
+
+["spread_grid_5.anonymous.cold".statements."set:-:a19f4b64"]
+count = 1
+sql = "set local statement_timeout = ?"
+
+["spread_grid_5.anonymous.warm"]
+queries = 13
+cache_gets = 18
+cache_misses = 0
+cache_sets = 0
+plugin_calls = 0
+host_calls = 0
+gathers = 1
+renders = 1
+
+["spread_grid_5.anonymous.warm".statements."commit:-:9505cacb"]
+count = 1
+sql = "commit"
+
+["spread_grid_5.anonymous.warm".statements."select:select:0e348cbb"]
+count = 1
+sql = 'select row_to_json(t) from (select "item".* from "item" where "item"."status" = ? and "item"."status" = ? and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc limit ? offset ?) t'
+
+["spread_grid_5.anonymous.warm".statements."select:select:e5881287"]
+count = 1
+sql = 'select jsonb_build_object(?, to_jsonb(t.id), ?, to_jsonb(t.type), ?, to_jsonb(t.author_id), ?, to_jsonb(t.stage_id), ?, to_jsonb(t.status)) from (select "item".* from "item" where "item"."status" = ? and "item"."status" = ? and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc limit ? offset ?) t'
+
+["spread_grid_5.anonymous.warm".statements."select:site_config:5ae99b77"]
+count = 1
+sql = "select key, value, updated from site_config where tenant_id = $?"
+
+["spread_grid_5.anonymous.warm".statements."select:site_config:897f0424"]
+count = 1
+sql = "select value from site_config where key = $? and tenant_id = $?"
+
+["spread_grid_5.anonymous.warm".statements."select:tile:cc3dd263"]
+count = 4
+sql = "select * from tile where region = $? and stage_id = $? and status = ? order by weight asc, label asc"
+
+["spread_grid_5.anonymous.warm".statements."select:url_alias:8f9302ee"]
+count = 1
+sql = "select distinct on (source) source, alias from url_alias where source = any($?) and stage_id = any($?) order by source, (language = $?) desc, created desc, id desc"
+
+["spread_grid_5.anonymous.warm".statements."select:users:37216782"]
+count = 2
+sql = "select * from users where id = $?"
+
+["spread_grid_5.anonymous.warm".statements."set:-:a19f4b64"]
+count = 1
+sql = "set local statement_timeout = ?"
+
+["spread_table_20.anonymous.cold"]
+queries = 16
+cache_gets = 20
+cache_misses = 13
+cache_sets = 0
+plugin_calls = 0
+host_calls = 0
+gathers = 1
+renders = 1
+
+["spread_table_20.anonymous.cold".statements."commit:-:9505cacb"]
+count = 1
+sql = "commit"
+
+["spread_table_20.anonymous.cold".statements."select:menu_link:17337ab4"]
+count = 1
+sql = "select id, menu_name, path, title, parent_id, weight, hidden, plugin, stage_id, created, changed from menu_link where stage_id = $? order by menu_name asc, weight asc, title asc"
+
+["spread_table_20.anonymous.cold".statements."select:role_permissions:fd553152"]
+count = 1
+sql = "select permission from role_permissions where role_id = $?"
+
+["spread_table_20.anonymous.cold".statements."select:select:0e348cbb"]
+count = 1
+sql = 'select row_to_json(t) from (select "item".* from "item" where "item"."status" = ? and "item"."status" = ? and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc limit ? offset ?) t'
+
+["spread_table_20.anonymous.cold".statements."select:select:e5881287"]
+count = 1
+sql = 'select jsonb_build_object(?, to_jsonb(t.id), ?, to_jsonb(t.type), ?, to_jsonb(t.author_id), ?, to_jsonb(t.stage_id), ?, to_jsonb(t.status)) from (select "item".* from "item" where "item"."status" = ? and "item"."status" = ? and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc limit ? offset ?) t'
+
+["spread_table_20.anonymous.cold".statements."select:site_config:5ae99b77"]
+count = 1
+sql = "select key, value, updated from site_config where tenant_id = $?"
+
+["spread_table_20.anonymous.cold".statements."select:site_config:897f0424"]
+count = 1
+sql = "select value from site_config where key = $? and tenant_id = $?"
+
+["spread_table_20.anonymous.cold".statements."select:tile:cc3dd263"]
+count = 4
+sql = "select * from tile where region = $? and stage_id = $? and status = ? order by weight asc, label asc"
+
+["spread_table_20.anonymous.cold".statements."select:url_alias:8f9302ee"]
+count = 1
+sql = "select distinct on (source) source, alias from url_alias where source = any($?) and stage_id = any($?) order by source, (language = $?) desc, created desc, id desc"
+
+["spread_table_20.anonymous.cold".statements."select:users:37216782"]
+count = 2
+sql = "select * from users where id = $?"
+
+["spread_table_20.anonymous.cold".statements."select:users:f3c15ad8"]
+count = 1
+sql = "select * from users where id = any($?)"
+
+["spread_table_20.anonymous.cold".statements."set:-:a19f4b64"]
+count = 1
+sql = "set local statement_timeout = ?"
+
+["spread_table_20.anonymous.warm"]
+queries = 13
+cache_gets = 20
+cache_misses = 0
+cache_sets = 0
+plugin_calls = 0
+host_calls = 0
+gathers = 1
+renders = 1
+
+["spread_table_20.anonymous.warm".statements."commit:-:9505cacb"]
+count = 1
+sql = "commit"
+
+["spread_table_20.anonymous.warm".statements."select:select:0e348cbb"]
+count = 1
+sql = 'select row_to_json(t) from (select "item".* from "item" where "item"."status" = ? and "item"."status" = ? and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc limit ? offset ?) t'
+
+["spread_table_20.anonymous.warm".statements."select:select:e5881287"]
+count = 1
+sql = 'select jsonb_build_object(?, to_jsonb(t.id), ?, to_jsonb(t.type), ?, to_jsonb(t.author_id), ?, to_jsonb(t.stage_id), ?, to_jsonb(t.status)) from (select "item".* from "item" where "item"."status" = ? and "item"."status" = ? and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc limit ? offset ?) t'
+
+["spread_table_20.anonymous.warm".statements."select:site_config:5ae99b77"]
+count = 1
+sql = "select key, value, updated from site_config where tenant_id = $?"
+
+["spread_table_20.anonymous.warm".statements."select:site_config:897f0424"]
+count = 1
+sql = "select value from site_config where key = $? and tenant_id = $?"
+
+["spread_table_20.anonymous.warm".statements."select:tile:cc3dd263"]
+count = 4
+sql = "select * from tile where region = $? and stage_id = $? and status = ? order by weight asc, label asc"
+
+["spread_table_20.anonymous.warm".statements."select:url_alias:8f9302ee"]
+count = 1
+sql = "select distinct on (source) source, alias from url_alias where source = any($?) and stage_id = any($?) order by source, (language = $?) desc, created desc, id desc"
+
+["spread_table_20.anonymous.warm".statements."select:users:37216782"]
+count = 2
+sql = "select * from users where id = $?"
+
+["spread_table_20.anonymous.warm".statements."set:-:a19f4b64"]
+count = 1
+sql = "set local statement_timeout = ?"
+
+["spread_table_5.anonymous.cold"]
+queries = 16
+cache_gets = 18
+cache_misses = 11
+cache_sets = 0
+plugin_calls = 0
+host_calls = 0
+gathers = 1
+renders = 1
+
+["spread_table_5.anonymous.cold".statements."commit:-:9505cacb"]
+count = 1
+sql = "commit"
+
+["spread_table_5.anonymous.cold".statements."select:menu_link:17337ab4"]
+count = 1
+sql = "select id, menu_name, path, title, parent_id, weight, hidden, plugin, stage_id, created, changed from menu_link where stage_id = $? order by menu_name asc, weight asc, title asc"
+
+["spread_table_5.anonymous.cold".statements."select:role_permissions:fd553152"]
+count = 1
+sql = "select permission from role_permissions where role_id = $?"
+
+["spread_table_5.anonymous.cold".statements."select:select:0e348cbb"]
+count = 1
+sql = 'select row_to_json(t) from (select "item".* from "item" where "item"."status" = ? and "item"."status" = ? and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc limit ? offset ?) t'
+
+["spread_table_5.anonymous.cold".statements."select:select:e5881287"]
+count = 1
+sql = 'select jsonb_build_object(?, to_jsonb(t.id), ?, to_jsonb(t.type), ?, to_jsonb(t.author_id), ?, to_jsonb(t.stage_id), ?, to_jsonb(t.status)) from (select "item".* from "item" where "item"."status" = ? and "item"."status" = ? and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc limit ? offset ?) t'
+
+["spread_table_5.anonymous.cold".statements."select:site_config:5ae99b77"]
+count = 1
+sql = "select key, value, updated from site_config where tenant_id = $?"
+
+["spread_table_5.anonymous.cold".statements."select:site_config:897f0424"]
+count = 1
+sql = "select value from site_config where key = $? and tenant_id = $?"
+
+["spread_table_5.anonymous.cold".statements."select:tile:cc3dd263"]
+count = 4
+sql = "select * from tile where region = $? and stage_id = $? and status = ? order by weight asc, label asc"
+
+["spread_table_5.anonymous.cold".statements."select:url_alias:8f9302ee"]
+count = 1
+sql = "select distinct on (source) source, alias from url_alias where source = any($?) and stage_id = any($?) order by source, (language = $?) desc, created desc, id desc"
+
+["spread_table_5.anonymous.cold".statements."select:users:37216782"]
+count = 2
+sql = "select * from users where id = $?"
+
+["spread_table_5.anonymous.cold".statements."select:users:f3c15ad8"]
+count = 1
+sql = "select * from users where id = any($?)"
+
+["spread_table_5.anonymous.cold".statements."set:-:a19f4b64"]
+count = 1
+sql = "set local statement_timeout = ?"
+
+["spread_table_5.anonymous.warm"]
+queries = 13
+cache_gets = 18
+cache_misses = 0
+cache_sets = 0
+plugin_calls = 0
+host_calls = 0
+gathers = 1
+renders = 1
+
+["spread_table_5.anonymous.warm".statements."commit:-:9505cacb"]
+count = 1
+sql = "commit"
+
+["spread_table_5.anonymous.warm".statements."select:select:0e348cbb"]
+count = 1
+sql = 'select row_to_json(t) from (select "item".* from "item" where "item"."status" = ? and "item"."status" = ? and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc limit ? offset ?) t'
+
+["spread_table_5.anonymous.warm".statements."select:select:e5881287"]
+count = 1
+sql = 'select jsonb_build_object(?, to_jsonb(t.id), ?, to_jsonb(t.type), ?, to_jsonb(t.author_id), ?, to_jsonb(t.stage_id), ?, to_jsonb(t.status)) from (select "item".* from "item" where "item"."status" = ? and "item"."status" = ? and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc limit ? offset ?) t'
+
+["spread_table_5.anonymous.warm".statements."select:site_config:5ae99b77"]
+count = 1
+sql = "select key, value, updated from site_config where tenant_id = $?"
+
+["spread_table_5.anonymous.warm".statements."select:site_config:897f0424"]
+count = 1
+sql = "select value from site_config where key = $? and tenant_id = $?"
+
+["spread_table_5.anonymous.warm".statements."select:tile:cc3dd263"]
+count = 4
+sql = "select * from tile where region = $? and stage_id = $? and status = ? order by weight asc, label asc"
+
+["spread_table_5.anonymous.warm".statements."select:url_alias:8f9302ee"]
+count = 1
+sql = "select distinct on (source) source, alias from url_alias where source = any($?) and stage_id = any($?) order by source, (language = $?) desc, created desc, id desc"
+
+["spread_table_5.anonymous.warm".statements."select:users:37216782"]
+count = 2
+sql = "select * from users where id = $?"
+
+["spread_table_5.anonymous.warm".statements."set:-:a19f4b64"]
+count = 1
+sql = "set local statement_timeout = ?"

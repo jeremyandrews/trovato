@@ -451,6 +451,7 @@ pub fn tap_form_validate(input: serde_json::Value) -> serde_json::Value {
 ///
 /// A post that did not come from the kernel-built form (no build id, so the
 /// kernel checked only its token) gets `page` back and changes nothing.
+#[allow(clippy::result_large_err)] // `Err(ApiResponse)` is the early answer, past the lint's size since 0.107.0.
 fn checked_values(
     request: &ApiRequest,
     form_id: &str,

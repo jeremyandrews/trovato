@@ -64,6 +64,14 @@
 //!   - `-14`: no rows, or rows that disagree on their columns
 //!   - `≥ 0`: rows inserted, all of them in one statement
 //!
+//! - **`batch(ops_ptr, ops_len, out_ptr, out_max_len) → i32`** (B491)
+//!   - `-82`: more than 50 ops, or an answer too large for the buffer ([`ERR_DB_BATCH_TOO_LARGE`]), nothing written
+//!   - `-14`: no ops, or an op that is malformed, unknown, or has neither `set` nor `add`
+//!   - `-16`: an op names a table outside the allowlist; `-15`: a bad identifier
+//!   - `-87`: a guarded op matched no row ([`ERR_DB_GUARD_UNMATCHED`]), rolled back
+//!   - `-88`: a unique or exclusion constraint refused a write ([`ERR_DB_CONSTRAINT`]), rolled back
+//!   - `≥ 0`: bytes written (a JSON array, one entry per op), all ops committed together
+//!
 //! - **`execute-raw(sql_ptr, sql_len, params_ptr, params_len) → i64`**
 //!   - `-1`: memory missing, `-2`: SQL read failed, `-3`: params read failed
 //!   - `≥ 0`: rows affected
@@ -224,6 +232,14 @@
 //!   - `-36`: DB insert failed ([`ERR_QUEUE_INSERT_FAILED`])
 //!   - `0`: success
 //!
+//! - **`push-to(owner_ptr, owner_len, queue_ptr, queue_len, payload_ptr, payload_len) → i32`**
+//!   (B81a: additive; pushes into a queue another plugin shares with the caller)
+//!   - `-1`: memory missing, `-2`/`-3`/`-4`: owner, queue or payload read failed
+//!   - `-34`: malformed payload JSON ([`ERR_QUEUE_INVALID_PAYLOAD`])
+//!   - `-36`: DB insert failed ([`ERR_QUEUE_INSERT_FAILED`])
+//!   - `-42`: refused ([`ERR_QUEUE_PUSH_REFUSED`])
+//!   - `0`: success
+//!
 //! ## Text format (`trovato:kernel/text-format`)
 //!
 //! - **`filter-text(text_ptr, text_len, format_ptr, format_len, out_ptr, out_max_len) → i32`**
@@ -271,7 +287,7 @@
 //!
 //! ## Crypto API JWT signing (`trovato:kernel/crypto-api` `sign-jwt-es256`)
 //!
-//! Added by B273, after 0.106.0: a new function in the existing `crypto-api`
+//! Added by B273 in 0.106.0: a new function in the existing `crypto-api`
 //! interface; no existing signature changed. The key material never crosses
 //! into WASM memory.
 //!
@@ -364,8 +380,21 @@ pub const ERR_RAW_SQL_NOT_DECLARED: i32 = -17;
 /// `insert-many` was given more than 500 rows. Refused whole, before anything
 /// is written: split the batch.
 ///
-/// Added by B80, after 0.105.0.
+/// Added by B80 in 0.105.0.
 pub const ERR_DB_BATCH_TOO_LARGE: i32 = -82;
+
+/// A guarded `update` or `delete` of `batch` matched no row. The whole batch is
+/// rolled back: nothing it held was written.
+///
+/// Added by B491 in 0.107.0.
+pub const ERR_DB_GUARD_UNMATCHED: i32 = -87;
+
+/// A unique or exclusion constraint refused a write of `batch`, which is rolled
+/// back whole. It tells "this fact was already recorded" from a broken database
+/// ([`ERR_SQL_FAILED`]).
+///
+/// Added by B491 in 0.107.0.
+pub const ERR_DB_CONSTRAINT: i32 = -88;
 
 // =============================================================================
 // AI API errors (`trovato:kernel/ai-api`)
@@ -403,6 +432,9 @@ pub const ERR_AI_PERMISSION_DENIED: i32 = -27;
 /// [`ERR_AI_PERMISSION_DENIED`] (the human `use ai` permission plane), so the two
 /// denials are separable in logs and tests.
 pub const ERR_AI_BACKGROUND_DENIED: i32 = -28;
+
+/// AI was disabled by the operator or the site. Skip this work.
+pub const ERR_AI_DISABLED: i32 = -29;
 
 /// The requested [`crate::types::AiOperationType`] has no route on this
 /// provider — either the kernel does not serve that operation yet
@@ -450,7 +482,7 @@ pub const ERR_ITEM_BACKGROUND_DENIED: i32 = -61;
 /// not this: the delete is decided first, and a refusal is
 /// [`ERR_ITEM_ACCESS_DENIED`].
 ///
-/// Added by B68, after 0.104.0.
+/// Added by B68 in 0.105.0.
 pub const ERR_ITEM_NOT_FOUND: i32 = -62;
 
 /// An `item-api` write was made from inside item write taps nested
@@ -461,7 +493,7 @@ pub const ERR_ITEM_NOT_FOUND: i32 = -62;
 /// never fires back into a plugin whose write tap is already running, and this
 /// bounds the chain across plugins.
 ///
-/// Added by B68, after 0.104.0.
+/// Added by B68 in 0.105.0.
 pub const ERR_ITEM_WRITE_DEPTH: i32 = -63;
 
 /// An `item-api` call was made on a dispatch path that carries no item service,
@@ -479,7 +511,7 @@ pub const ERR_ITEM_SERVICE_UNAVAILABLE: i32 = -64;
 /// `CategoryReference` field holds something that is not a tag of its category
 /// (or is not the list of tag ids that field stores). Nothing was written.
 ///
-/// Added by B72, after 0.104.0.
+/// Added by B72 in 0.105.0.
 pub const ERR_ITEM_INVALID_FIELDS: i32 = -65;
 
 // =============================================================================
@@ -490,19 +522,19 @@ pub const ERR_ITEM_INVALID_FIELDS: i32 = -65;
 /// `plain_text` is always allowed, `filtered_html` needs `use filtered_html`,
 /// `full_html` needs `use full_html`. Nothing was filtered.
 ///
-/// Added by B71, after 0.104.0.
+/// Added by B71 in 0.105.0.
 pub const ERR_TEXT_FORMAT_NOT_PERMITTED: i32 = -70;
 
 /// The requested text format does not exist. The kernel knows `plain_text`,
 /// `filtered_html` and `full_html`.
 ///
-/// Added by B71, after 0.104.0.
+/// Added by B71 in 0.105.0.
 pub const ERR_TEXT_FORMAT_UNKNOWN: i32 = -71;
 
 /// The filtered text is larger than the output buffer. Refused rather than
 /// truncated, since cutting filtered HTML could leave a broken tag.
 ///
-/// Added by B71, after 0.104.0.
+/// Added by B71 in 0.105.0.
 pub const ERR_TEXT_FORMAT_TOO_LARGE: i32 = -72;
 
 // =============================================================================
@@ -514,7 +546,7 @@ pub const ERR_TEXT_FORMAT_TOO_LARGE: i32 = -72;
 /// content, a `url` filter that is not `equals` or `in`, or anything else the
 /// gather validator rejects. The host log carries the reason.
 ///
-/// Added by B80, after 0.105.0.
+/// Added by B80 in 0.105.0.
 pub const ERR_QUERY_INVALID: i32 = -80;
 
 /// The definition exceeds a bound: more than 100 rows per call, 32 filters
@@ -522,7 +554,7 @@ pub const ERR_QUERY_INVALID: i32 = -80;
 /// groups nested past 3, or more than 8 `group_by` columns or aggregates. Refused rather than capped, so a plugin never
 /// mistakes a truncated answer for the whole one.
 ///
-/// Added by B80, after 0.105.0.
+/// Added by B80 in 0.105.0.
 pub const ERR_QUERY_BOUND: i32 = -81;
 
 // =============================================================================
@@ -533,19 +565,19 @@ pub const ERR_QUERY_BOUND: i32 = -81;
 /// `[[vocabulary_owners]]`: a plugin creates and lists vocabularies only for
 /// the owners it declared.
 ///
-/// Added by B108, after 0.104.0.
+/// Added by B108 in 0.105.0.
 pub const ERR_VOCABULARY_OWNER_UNDECLARED: i32 = -90;
 
 /// The vocabulary id is not a machine name (lowercase letters, digits and
 /// underscores, at most 32), the label is empty, or the owner id is empty or
 /// longer than 255.
 ///
-/// Added by B108, after 0.104.0.
+/// Added by B108 in 0.105.0.
 pub const ERR_VOCABULARY_INVALID: i32 = -91;
 
 /// A vocabulary with this id exists, owned or not.
 ///
-/// Added by B108, after 0.104.0.
+/// Added by B108 in 0.105.0.
 pub const ERR_VOCABULARY_EXISTS: i32 = -92;
 
 // =============================================================================
@@ -558,26 +590,26 @@ pub const ERR_VOCABULARY_EXISTS: i32 = -92;
 /// mapped to a *different* plugin: the host never says which, so a refusal
 /// cannot be used to probe whether a key-ref belongs to someone else.
 ///
-/// Added by B273, after 0.106.0.
+/// Added by B273 in 0.106.0.
 pub const ERR_CRYPTO_KEY_UNMAPPED: i32 = -83;
 
 /// The key-ref resolved to key material that is not a usable P-256 PKCS#8
 /// private key: the wrong curve, or not a key at all. Nothing was signed.
 ///
-/// Added by B273, after 0.106.0.
+/// Added by B273 in 0.106.0.
 pub const ERR_CRYPTO_KEY_INVALID: i32 = -84;
 
 /// `header-json` or `claims-json` was not valid JSON (or `header-json` was
 /// not a JSON object). Nothing was signed.
 ///
-/// Added by B273, after 0.106.0.
+/// Added by B273 in 0.106.0.
 pub const ERR_CRYPTO_JWT_INVALID_JSON: i32 = -85;
 
 /// `header-json` named an `alg` other than `ES256`. The host always signs
 /// with ES256 and refuses to sign under a different name instead of silently
 /// overriding it.
 ///
-/// Added by B273, after 0.106.0.
+/// Added by B273 in 0.106.0.
 pub const ERR_CRYPTO_JWT_ALG_OVERRIDE: i32 = -86;
 
 // Timer errors (`trovato:kernel/timer`)
@@ -586,26 +618,26 @@ pub const ERR_CRYPTO_JWT_ALG_OVERRIDE: i32 = -86;
 /// The timer name is empty, over 255 bytes or holds a control character, or
 /// the run time is not a time that can be stored.
 ///
-/// Added by B278, after 0.106.0.
+/// Added by B278 in 0.106.0.
 pub const ERR_TIMER_INVALID: i32 = -95;
 
 /// The payload is larger than the site allows (`timer_settings`
 /// `max_payload_bytes`, default 4096 bytes of JSON).
 ///
-/// Added by B278, after 0.106.0.
+/// Added by B278 in 0.106.0.
 pub const ERR_TIMER_PAYLOAD_TOO_LARGE: i32 = -96;
 
 /// The repeat interval is shorter than the site allows (`timer_settings`
 /// `min_repeat_secs`, default 60 seconds), or not a positive number.
 ///
-/// Added by B278, after 0.106.0.
+/// Added by B278 in 0.106.0.
 pub const ERR_TIMER_REPEAT_TOO_SHORT: i32 = -97;
 
 /// The plugin already holds as many timers as the site allows
 /// (`timer_settings` `max_per_plugin`, default 10,000). Registering a name it
 /// already holds replaces that timer and is not refused.
 ///
-/// Added by B278, after 0.106.0.
+/// Added by B278 in 0.106.0.
 pub const ERR_TIMER_LIMIT: i32 = -98;
 
 // =============================================================================
@@ -614,29 +646,73 @@ pub const ERR_TIMER_LIMIT: i32 = -98;
 
 /// The group id or the request is not valid.
 ///
-/// Added by B298c, after 0.106.0.
+/// Added by B298c in 0.106.0.
 pub const ERR_GROUP_INVALID: i32 = -110;
 
 /// The group, the item or the user does not exist, or the id is not a group.
 ///
-/// Added by B298c, after 0.106.0.
+/// Added by B298c in 0.106.0.
 pub const ERR_GROUP_NOT_FOUND: i32 = -111;
 
 /// The acting user may not do that in this group.
 ///
-/// Added by B298c, after 0.106.0.
+/// Added by B298c in 0.106.0.
 pub const ERR_GROUP_DENIED: i32 = -112;
 
 /// The group's join policy or the membership's state does not allow it (a
 /// closed group, a request already waiting, an invitation that expired).
 ///
-/// Added by B298c, after 0.106.0.
+/// Added by B298c in 0.106.0.
 pub const ERR_GROUP_CONFLICT: i32 = -113;
 
 /// The group is at its `max_members`.
 ///
-/// Added by B298c, after 0.106.0.
+/// Added by B298c in 0.106.0.
 pub const ERR_GROUP_LIMIT: i32 = -114;
+
+// =============================================================================
+// Document conversion errors (`trovato:kernel/doc-convert`)
+// =============================================================================
+
+/// The file does not exist, its id is not a uuid, or its bytes are gone from
+/// storage (`not-found`).
+///
+/// Added by B297c in 0.107.0.
+pub const ERR_DOC_NOT_FOUND: i32 = -120;
+
+/// The file or its page count is over the site's conversion limits, or the
+/// result does not fit the output buffer (`too-large`).
+///
+/// Added by B297c in 0.107.0.
+pub const ERR_DOC_TOO_LARGE: i32 = -121;
+
+/// A PDF with no text layer: it needs OCR, which is not a failure of the
+/// file (`needs-ocr`).
+///
+/// Added by B297c in 0.107.0.
+pub const ERR_DOC_NEEDS_OCR: i32 = -122;
+
+/// The file is not a valid document of its kind, or the converter failed on
+/// it (`malformed`).
+///
+/// Added by B297c in 0.107.0.
+pub const ERR_DOC_MALFORMED: i32 = -123;
+
+/// A file type the converter does not handle (`unsupported`).
+///
+/// Added by B297c in 0.107.0.
+pub const ERR_DOC_UNSUPPORTED: i32 = -124;
+
+/// The conversion ran past the time limit and was abandoned (`timed-out`).
+///
+/// Added by B297c in 0.107.0.
+pub const ERR_DOC_TIMED_OUT: i32 = -125;
+
+/// The acting user may not view the file, or the call came from cron or the
+/// queue worker and the plugin does not declare `item_background` (`denied`).
+///
+/// Added by B297c in 0.107.0.
+pub const ERR_DOC_DENIED: i32 = -126;
 
 // =============================================================================
 // HTTP API errors (`trovato:kernel/http`)
@@ -690,6 +766,11 @@ pub const ERR_QUEUE_INVALID_OPTS: i32 = -35;
 
 /// Queue `enqueue`: the database insert failed.
 pub const ERR_QUEUE_INSERT_FAILED: i32 = -36;
+
+/// Queue `push-to`: the push was refused. The owner is not loaded, does not
+/// declare the queue, or does not list the caller in its `shared_with`; nothing
+/// was stored (B81a).
+pub const ERR_QUEUE_PUSH_REFUSED: i32 = -42;
 
 // =============================================================================
 // Mail API errors (`trovato:kernel/mail`) — added at KERNEL_API_VERSION (0,101)
@@ -746,6 +827,17 @@ pub const ERR_MAIL_RECIPIENT_UNAVAILABLE: i32 = -57;
 /// The user opted out of this plugin's mail with the unsubscribe link. Nothing
 /// was sent; do not retry. Added by B73.
 pub const ERR_MAIL_OPTED_OUT: i32 = -58;
+
+/// The plugin called `send-to-address` without both grants: the
+/// `mail_addresses = true` capability in its manifest and a place in the
+/// operator's `PLUGIN_MAIL_ADDRESS_ALLOW`. One code for both, so a plugin
+/// cannot probe the operator setting. Nothing was sent. Added by B483.
+pub const ERR_MAIL_ADDRESS_DENIED: i32 = -59;
+
+/// `send-to-address` was given something other than exactly one plain
+/// mailbox: a display name, a list, a control character, too long, or not an
+/// address at all. Nothing was sent. Added by B483.
+pub const ERR_MAIL_ADDRESS_INVALID: i32 = -66;
 
 // =============================================================================
 // User directory errors (`trovato:kernel/user-api` `load-users`,

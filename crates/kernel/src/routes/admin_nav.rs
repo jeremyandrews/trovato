@@ -628,6 +628,22 @@ pub const LINKS: &[Link] = &[
         )
     },
     Link {
+        synonyms: &[
+            "ai off",
+            "kill switch",
+            "disable ai",
+            "turn off ai",
+            "emergency",
+        ],
+        ..page(
+            Extend,
+            "AI on and off",
+            AI_SWITCH_PATH,
+            Permission("configure ai"),
+            "Turn all AI, or one AI feature, off and back on.",
+        )
+    },
+    Link {
         synonyms: &["openai", "anthropic", "llm", "api keys", "models"],
         ..page(
             Extend,
@@ -683,6 +699,18 @@ pub const LINKS: &[Link] = &[
             "/admin/config/site",
             Permission("administer site"),
             "The site's name, front page, email and maintenance mode.",
+        )
+    },
+    Link {
+        synonyms: &[
+            "uploads", "images", "photos", "exif", "gps", "privacy", "metadata",
+        ],
+        ..page(
+            Configuration,
+            "Files and uploads",
+            "/admin/config/media",
+            Permission("administer site"),
+            "What happens to the hidden details in uploaded images, such as the place a photo was taken.",
         )
     },
     Link {
@@ -1970,16 +1998,130 @@ pub async fn insert_context(
     let (search_form, palette_form) = search_forms(state, viewer, &lang, &q).await;
     context.insert("admin_search_form", &search_form);
     context.insert("admin_palette_form", &palette_form);
+    // The site name and the AI switch (B409b) in one statement: every admin
+    // page carries the banner while any AI is off.
+    let rows: Result<Vec<(String, serde_json::Value)>, sqlx::Error> = sqlx::query_as(
+        "SELECT key, value FROM site_config WHERE tenant_id = $1 \
+         AND key IN ('site_name', 'ai_switch')",
+    )
+    .bind(crate::models::tenant::DEFAULT_TENANT_ID)
+    .fetch_all(state.db())
+    .await;
+    let (site_name, ai_switch) = match rows {
+        Ok(rows) => {
+            let value = |key: &str| rows.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone());
+            (value("site_name"), value("ai_switch"))
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "could not read the site name and AI switch");
+            // Unreadable: the banner says AI is off for that reason, as the
+            // switch itself refuses everything then.
+            (None, Some(serde_json::Value::Null))
+        }
+    };
     if !context.contains_key("site_name") {
-        let site_name = crate::models::SiteConfig::site_name(state.db())
-            .await
-            .unwrap_or_else(|_| "Trovato".to_string());
+        let site_name = site_name
+            .as_ref()
+            .and_then(|v| v.as_str())
+            .unwrap_or("Trovato")
+            .to_string();
         context.insert("site_name", &site_name);
     }
+    context.insert(
+        "admin_ai",
+        &AdminAi::new(state, viewer, path, ai_switch.as_ref(), tz),
+    );
     AdminShell {
         lang,
         tz,
         locale: state.locale().cloned(),
+    }
+}
+
+/// Where an administrator turns AI off and on (B409b).
+pub const AI_SWITCH_PATH: &str = "/admin/system/ai";
+
+/// What every admin page says about the AI switch: the banner while any AI
+/// is off, and on the dashboard and the AI pages a line leading to the
+/// switch for someone who may use it.
+#[derive(Debug, Serialize)]
+pub struct AdminAi {
+    /// The restrictions in force, most sweeping first; empty when all AI is on.
+    pub notices: Vec<AiNoticeView>,
+    /// Whether the viewer may open the switch page.
+    pub can_manage: bool,
+    /// Whether this page shows the line leading to the switch when all is on.
+    pub show_link: bool,
+}
+
+/// One restriction as the banner and the switch page word it.
+#[derive(Debug, Serialize)]
+pub struct AiNoticeView {
+    /// `operator`, `emergency` or `feature`.
+    pub level: &'static str,
+    /// Whether it covers all AI.
+    pub all: bool,
+    /// The features it covers, by their labels, when it does not cover all.
+    pub features: Vec<&'static str>,
+    /// Who set it; empty when unknown.
+    pub changed_by: String,
+    /// When, as a UTC timestamp for `<time datetime>`; empty when unknown.
+    pub changed_at_utc: String,
+    /// When, in the viewer's timezone.
+    pub changed_at_local: String,
+    /// The reason given.
+    pub reason: String,
+}
+
+impl AiNoticeView {
+    /// Word `notice` for a viewer in `tz`.
+    pub fn new(notice: &crate::services::ai_switch::OffNotice, tz: chrono_tz::Tz) -> Self {
+        use crate::services::ai_switch::AiLevel;
+        let at = (notice.changed_at > 0)
+            .then(|| chrono::DateTime::from_timestamp(notice.changed_at, 0))
+            .flatten();
+        Self {
+            level: match notice.level {
+                AiLevel::Operator => "operator",
+                AiLevel::Emergency => "emergency",
+                AiLevel::Feature => "feature",
+            },
+            all: notice.features.is_empty(),
+            features: notice.features.iter().map(|f| f.label()).collect(),
+            changed_by: notice.changed_by.clone(),
+            changed_at_utc: at
+                .map(|at| at.format("%Y-%m-%dT%H:%M:%SZ").to_string())
+                .unwrap_or_default(),
+            changed_at_local: at
+                .map(|at| {
+                    at.with_timezone(&tz)
+                        .format("%Y-%m-%d %H:%M %Z")
+                        .to_string()
+                })
+                .unwrap_or_default(),
+            reason: notice.reason.clone(),
+        }
+    }
+}
+
+impl AdminAi {
+    /// What `viewer` is told on the admin page at `path`, with `ai_switch`
+    /// the stored site setting (`None` when absent, a value that does not
+    /// parse when unreadable).
+    pub fn new(
+        state: &crate::state::AppState,
+        viewer: &UserContext,
+        path: &str,
+        ai_switch: Option<&serde_json::Value>,
+        tz: chrono_tz::Tz,
+    ) -> Self {
+        let (_, notices) = state.ai_providers().switch_view(ai_switch);
+        let can_manage = viewer.can(super::admin_ai_switch::PERMISSION);
+        Self {
+            notices: notices.iter().map(|n| AiNoticeView::new(n, tz)).collect(),
+            can_manage,
+            show_link: can_manage && (path == "/admin" || path.starts_with("/admin/system/ai-")),
+        }
     }
 }
 
