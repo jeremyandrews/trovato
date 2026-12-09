@@ -3,9 +3,12 @@
 //! Provides Tera-based template rendering with template suggestion resolution
 //! and RenderElement to HTML conversion.
 
+pub mod accent;
 pub mod choice;
+pub mod colour;
 pub mod compile;
 mod engine;
+pub mod palette;
 pub mod registry;
 mod render;
 pub mod settings;

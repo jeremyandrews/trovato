@@ -419,8 +419,9 @@ chose for each. `theme_admin` stays network only: the admin is the network's.
 `ThemeSettings::validate(theme: &ThemeInfo, raw: &Value) -> Result<Self>`,
 which parses into the typed struct, checks every value against the kernel
 bounds and the theme's declared options, checks the two web font family cap
-and the font budget, and returns the value to store (part (d) adds the
-adjusted accent; upload checks are part (j)'s). A `theme_settings.<machine name>` write is refused unless that theme
+and the font budget, and returns the value to store: the owner's accent as
+chosen, never the adjusted one, which is derived where it is needed (see
+"Part (d), first half"; upload checks are part (j)'s). A `theme_settings.<machine name>` write is refused unless that theme
 is offered to the blog (`themes_offered` or its `themes_extra`) and installed,
 the same check as `theme_default`. Reads parse the stored JSON field by field
 (`deny_unknown_fields` applies to writes only; on read an unknown key is
@@ -702,8 +703,9 @@ scheduled theme changes, settings import and export (BL candidates later).
 - **Accent.** The owner picks one accent: from three suggested swatches (the chosen
   palette's own accent and the accents of the theme's other two palettes,
   each in the chosen palette's mode) or a colour input, always shown with its hex value and a plain
-  colour name (nearest of about 30 names, "deep teal", "brick red"). On write
-  the kernel derives a light and a dark variant by moving OKLCH lightness
+  colour name (nearest of about 30 names, "deep teal", "brick red"). From
+  it (stored as chosen; see "Part (d), first half") the kernel derives a
+  light and a dark variant by moving OKLCH lightness
   only (hue and chroma kept, chroma reduced only if the colour falls out of
   sRGB gamut), separately per mode, until:
   - links reach 4.5:1 against every surface of that mode;
@@ -1711,3 +1713,84 @@ uses). Nothing had changed since part (b).
   (part (d)); web fonts (part (e)); uploads and the alt text escaping guard
   (part (j), where alt text lives on media items); the customise screen and
   preview (parts (k) and (l)).
+
+## Part (d), first half: what this run built
+
+**Facts rechecked on `origin/main` at `21912ea9` (2026-12-09).** As listed
+for part (c): `Palette` held an id and a name, `ThemeSettings.accent` an
+`#rrggbb` or `None`, `compile.rs` had `RULE_COUNT` 1, `COMPILER` 1 and an
+empty `scheme_blocks`, and the kernel had no colour math. No shipped theme
+declares a palette; only the `bg27b_themes` fixtures and unit test
+manifests do.
+
+- `crates/kernel/src/theme/colour.rs`: `Oklch` and `Oklab`, conversions
+  to and from linear sRGB (Ottosson's matrices), gamut check and chroma
+  reduction (`fit_gamut`, lightness and hue kept), WCAG 2 relative
+  luminance and contrast, APCA Lc (APCA W3 0.0.98G-4g, the SA98G
+  constants), OKLab distance, and `Vision`: typical, protanopia,
+  deuteranopia and tritanopia (Machado, Oliveira and Fernandes 2009,
+  severity 1.0, on linear RGB), tritanopia (Brettel, Viénot and Mollon
+  1997, folded into linear RGB from DaltonLens-Python's model, whose output
+  the tests check against) and achromatopsia (luminance only). Each matrix
+  is a constant with its source.
+- **Token format.** Each `[[palettes]]` table holds `light` and `dark`
+  tables (`light = { page = "oklch(0.985 0.005 230)", … }`, or
+  `[palettes.light]`, the same TOML) with all fifteen tokens: `page`,
+  `surface`, `surface-quote`, `surface-code`, `surface-header`, `text`,
+  `text-muted`, `text-faint`, `border`, `accent`, `ok`, `warn`, `error`,
+  `diff-add`, `diff-del`. A value is `oklch(L C H)` in plain decimals, `L` 0
+  to 1, `C` 0 to 0.4, `H` 0 to 360, parsed into numbers at discovery; the
+  string goes no further, so nothing written in a manifest can reach a
+  stylesheet.
+- `crates/kernel/src/theme/palette.rs`: `Tokens`, `Palette` (moved from
+  `settings.rs`, which re-exports it) and the rules, checked at discovery
+  in both modes for a child's palettes and its base's alike. The theme is
+  refused, with the palette, the mode, the rule and the numbers, when a
+  palette lacks a token set or a token, writes a value any other way, or
+  has: a token outside the sRGB gamut (added here, since contrast of a
+  colour no screen shows means nothing); a light surface, `--surface-header`
+  included, under relative luminance 0.5, or a dark one over 0.05; in dark
+  mode `--page` lightness under 0.18, `--text` lightness over 0.95, body
+  text on `--page` or `--surface` outside 7:1 to 15:1 or under APCA |Lc| 75;
+  in any vision body text under 7:1 on `--page`, `--surface` or either diff
+  tint, muted or faint text under 4.5:1 on `--page` or `--surface`, or
+  `--ok` and `--error`, or `--diff-add` and `--diff-del`, closer than OKLab
+  distance 0.08; or its own accent failing an accent rule.
+- `crates/kernel/src/theme/accent.rs`: `adjust(palette, accent)`, a pure
+  function giving per mode the accent as `Oklch`, `--on-accent` (`--text`
+  or `--page`, whichever has more contrast on the fill, at least 4.5:1),
+  whether it differs from the owner's colour, and a fallback reason. It
+  moves OKLCH lightness only, in steps of 0.001 outwards from the owner's
+  to the first lightness at which the accent reaches 4.5:1 on every surface
+  of the mode (so UI parts their 3:1) and `--on-accent` 4.5:1 on it, in
+  every vision, then halves the last step ten times towards the owner's,
+  so it lands within about a millionth of the nearest passing lightness;
+  with none, the palette's own accent and the reason. Under the polarity
+  rule black on a light palette and white on a dark one always pass, so an
+  owner's colour is always reachable on a palette discovery accepts; the
+  fallback covers a palette built some other way.
+- **Stored and derived.** `ThemeSettings` stores the owner's accent as
+  chosen (`#rrggbb`, or empty for the palette's own) and nothing derived;
+  the adjusted accents are computed from the palette and that input
+  wherever they are needed (the compiler, the customise screen). This
+  replaces the earlier "returns the value to store (part (d) adds the
+  adjusted accent)"; `ThemeSettings::validate` and `choice::write` are
+  unchanged, since adjustment never refuses.
+- **Speed.** In a release build on the Mac Studio, `adjust` takes 82
+  microseconds on average over the 24 hue inputs and the three fixture
+  palettes, 369 at the slowest, and 230 when one mode tries every
+  lightness and falls back; checking a palette takes about 8. So the
+  second half can call it once per blog per theme map rebuild without a
+  cache; nothing calls it yet.
+- **Fixtures.** `bg27b_themes/harbour` declares `bonaccia` (cool, a blue
+  accent) and `burrasca` (warm, a brick accent), and `cove` adds `secca`
+  (green), each passing every rule; the unit tests read their palettes from
+  those files. Body text APCA Lc on `--page`: 99.4, 99.0, 98.9 in light
+  mode and -89.6, -87.6, -89.7 in dark.
+- **Not built here (the second half, BG27db):** compiling the tokens and
+  the adjusted accent into the per blog sheet (the `:root` aliases of the
+  component properties and the scheme blocks), raising `RULE_COUNT` and
+  `COMPILER`, the `base.css` replacements (`--control-border`,
+  `--button-secondary`, the focus ring, `--gradient-hero`), `scheme.js`,
+  the reader control and `data-scheme-default`. Until then no page or
+  stylesheet changes.
