@@ -1,0 +1,8 @@
+# The front page's address; variable.site_front_page.yml names it.
+id: 0193a5a0-0b44-7000-8000-000000000002
+source: /item/0193a5a0-0b44-7000-8000-000000000001
+alias: /hosting
+language: en
+stage_id: 0193a5a0-0000-7000-8000-000000000001
+created: 1796688000
+changed: 1796688000

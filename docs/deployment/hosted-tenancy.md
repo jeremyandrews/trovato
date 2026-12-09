@@ -331,3 +331,52 @@ content as before; a member whose account is blocked is refused like
 anyone else. Its feeds, sitemap, search and API answer `503` too. The
 change reaches every server within a poll, with no restart. Enabling the
 blog restores everything.
+
+## The network's own front page
+
+A network has two names a visitor may type: `NETWORK_HOST` (for example
+`trovato.site`), where network administration stays, and the bare
+`BASE_DOMAIN` (`trovato.blog`), under which every blog lives. Both can serve
+the same front page, saying what the network is and which sites it hosts.
+The kernel names neither host; the settings do.
+
+DNS: point both `trovato.site` and `trovato.blog` (and `*.trovato.blog`) at
+the proxy. Certificates: the wildcard `*.trovato.blog` does not cover
+`trovato.blog` itself, so request one DNS-01 certificate naming both
+`trovato.blog` and `*.trovato.blog`; `trovato.site` has its own.
+`/_tenant/domain-allowed` answers `404` for the apex, as for any name under
+`BASE_DOMAIN`, so on-demand issuance never covers it.
+
+Then, in this order:
+
+```sh
+trovato config import deploy/network-site/config
+trovato blog domain add default trovato.blog
+```
+
+The first loads a starting page from the repository: one Basic Page item,
+its alias `/hosting`, and `site_front_page` set to that alias, so `/` on the
+network serves it. Before importing, check the contact address in
+`deploy/network-site/config/item.0193a5a0-0b44-7000-8000-000000000001.yml`
+(`hosting@trovato.site`): it is the one value meant to be changed. Running
+the import again writes the same rows, so it changes nothing; it also puts
+back any edit made since in the item editor, so after the first import edit
+the page there, not the file.
+
+The second routes `trovato.blog` to the default blog, the network itself, at
+once and with no restart. Only the default blog may take the `BASE_DOMAIN`
+apex; `NETWORK_HOST` is refused for every blog, and a name another blog
+already holds is refused naming that blog. The network's links and canonical
+addresses stay on `SITE_URL` on both names, and signing in on `trovato.blog`
+is a separate session from `trovato.site`. A blog's own host keeps its own
+front page: the alias `/hosting` is the network's, so on a blog `/` falls
+back to the blog's listing.
+
+To list a hosted site, edit the page (Content, then "Trovato hosting") and
+replace the line "None yet: the first sites are moving in now." with one
+list line per site, its name linked to its full address and one line saying
+what it is:
+
+```html
+<li><a href="https://jibnotes.trovato.blog">Jib notes</a>: notes on sailing small boats.</li>
+```

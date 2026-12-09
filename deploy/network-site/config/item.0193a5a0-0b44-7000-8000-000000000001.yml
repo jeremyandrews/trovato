@@ -1,0 +1,29 @@
+# The hosted network's own front page, a Basic Page (`page`). Load it with
+#   trovato config import deploy/network-site/config
+# and edit it afterwards in the item editor, or edit this file first.
+#
+# Check before importing: the contact address in the last paragraph,
+# hosting@trovato.site, is the one value meant to be changed.
+#
+# To list a hosted site, replace the "None yet" line with one line per site:
+#   <li><a href="https://jibnotes.trovato.blog">Jib notes</a>: notes on sailing small boats.</li>
+id: 0193a5a0-0b44-7000-8000-000000000001
+type: page
+title: Trovato hosting
+language: en
+status: 1
+promote: false
+sticky: false
+created: 1796688000
+changed: 1796688000
+fields:
+  body:
+    format: filtered_html
+    value: |
+      <p>This is a small hosting network for websites built with Trovato, run from Italy. It is in early preview: a handful of sites, added by hand.</p>
+      <h2>Sites hosted here</h2>
+      <ul>
+      <li>None yet: the first sites are moving in now.</li>
+      </ul>
+      <p>Trovato is an open source content management system; learn more at <a href="https://trovato.rs">trovato.rs</a>.</p>
+      <p>Questions: write to <a href="mailto:hosting@trovato.site">hosting@trovato.site</a>.</p>

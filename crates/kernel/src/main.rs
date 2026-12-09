@@ -320,6 +320,11 @@ enum BlogAction {
         #[command(subcommand)]
         action: BlogRoleAction,
     },
+    /// A blog's domains.
+    Domain {
+        #[command(subcommand)]
+        action: BlogDomainAction,
+    },
     /// Disable a blog: it answers 503 "not available" to everyone but its
     /// own members, live without a restart.
     Disable {
@@ -330,6 +335,18 @@ enum BlogAction {
     Enable {
         /// The blog's machine name.
         machine_name: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum BlogDomainAction {
+    /// Add a further domain to a blog, live without a restart. The
+    /// `BASE_DOMAIN` apex is taken only by `default`, the network itself.
+    Add {
+        /// The blog's machine name.
+        machine_name: String,
+        /// The host name to route to the blog.
+        hostname: String,
     },
 }
 
@@ -2237,6 +2254,27 @@ async fn run_blog_command(action: BlogAction) -> Result<()> {
             println!(
                 "{}",
                 bump_from_cli(&config, &[CacheKind::Permissions]).await
+            );
+        }
+        BlogAction::Domain {
+            action:
+                BlogDomainAction::Add {
+                    machine_name,
+                    hostname,
+                },
+        } => {
+            let hostname = services::tenant_service::add_domain(
+                &pool,
+                &machine_name,
+                &hostname,
+                config.runtime.base_domain.as_deref(),
+                config.runtime.network_host.as_deref(),
+            )
+            .await?;
+            println!("{hostname} now serves {machine_name}.");
+            println!(
+                "{}",
+                bump_from_cli(&config, &[CacheKind::TenantDomains]).await
             );
         }
         BlogAction::Disable { machine_name } => {

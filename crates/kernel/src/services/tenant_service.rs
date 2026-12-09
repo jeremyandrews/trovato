@@ -1,7 +1,7 @@
-//! Creating a blog (BG4 part a).
+//! Creating a blog (BG4 part a), and adding a domain to one (BG44).
 //!
-//! One function, called from both `trovato blog create` (the CLI) and the
-//! admin screen a later part adds: it is the one code path that inserts the
+//! [`create_blog`], called from both `trovato blog create` (the CLI) and the
+//! admin screen a later part adds, is the one code path that inserts the
 //! `tenant` row, its `tenant_domain` row(s), the `user_tenant` row for
 //! the owner, the blog's seeded roles with the owner holding `owner`
 //! (`services::blog_roles`), and bumps `CacheKind::TenantDomains` so a host-mode server
@@ -11,7 +11,9 @@ use anyhow::{Context, Result, bail};
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use crate::models::tenant::{RESERVED_LABELS, Tenant, is_reserved_domain, normalize_host};
+use crate::models::tenant::{
+    DEFAULT_TENANT_ID, RESERVED_LABELS, Tenant, TenantDomain, is_reserved_domain, normalize_host,
+};
 
 /// A blog just created: enough for a caller to report it or link to it.
 #[derive(Debug, Clone)]
@@ -147,6 +149,60 @@ pub async fn create_blog(
         tenant,
         primary_domain,
     })
+}
+
+/// Add `hostname` to the existing blog `machine_name` as a further,
+/// non-primary domain, live without a restart, and return it normalised.
+///
+/// Refused when the name is reserved (see [`may_take`]) or already routed,
+/// naming the blog that holds it.
+pub async fn add_domain(
+    pool: &PgPool,
+    machine_name: &str,
+    hostname: &str,
+    base_domain: Option<&str>,
+    network_host: Option<&str>,
+) -> Result<String> {
+    let hostname =
+        normalize_host(hostname).with_context(|| format!("{hostname} is not a valid hostname"))?;
+    let tenant = Tenant::find_by_machine_name(pool, machine_name)
+        .await?
+        .with_context(|| format!("no blog with machine name '{machine_name}'"))?;
+    if !may_take(&hostname, tenant.id, base_domain, network_host) {
+        bail!("{hostname} cannot be a domain of {machine_name}");
+    }
+    if let Some(taken) = TenantDomain::find_by_hostname(pool, &hostname).await? {
+        let holder = Tenant::find_by_id(pool, taken.tenant_id)
+            .await?
+            .map_or_else(|| taken.tenant_id.to_string(), |t| t.machine_name);
+        bail!("{hostname} is already a domain of {holder}");
+    }
+    sqlx::query(
+        "INSERT INTO tenant_domain (id, tenant_id, hostname, is_primary, created) \
+         VALUES (gen_random_uuid(), $1, $2, FALSE, EXTRACT(EPOCH FROM NOW())::BIGINT)",
+    )
+    .bind(tenant.id)
+    .bind(&hostname)
+    .execute(pool)
+    .await
+    .with_context(|| format!("failed to add {hostname} (already routed elsewhere?)"))?;
+    crate::cache::generation::bump(crate::cache::generation::CacheKind::TenantDomains);
+    Ok(hostname)
+}
+
+/// Whether the blog `tenant` may take `hostname`: never a reserved name
+/// ([`is_reserved_domain`]), except that the default blog, the network
+/// itself, may take the `BASE_DOMAIN` apex so its front page answers there.
+fn may_take(
+    hostname: &str,
+    tenant: Uuid,
+    base_domain: Option<&str>,
+    network_host: Option<&str>,
+) -> bool {
+    let apex_for_the_network = tenant == DEFAULT_TENANT_ID
+        && base_domain == Some(hostname)
+        && network_host != Some(hostname);
+    apex_for_the_network || !is_reserved_domain(hostname, base_domain, network_host)
 }
 
 /// A machine name safe to use in a hostname label and as a `tenant.machine_name`.

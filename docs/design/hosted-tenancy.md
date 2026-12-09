@@ -176,6 +176,11 @@ CLI and the admin screen call through, if it equals the base domain, is a
 subdomain of it, or matches a reserved-host list (`www`, `admin`, the
 configured network host, `localhost`, any RFC 6761 special-use name). This
 check lives in one function so there is one place to extend the reserved list.
+**Amended in BG44:** the default blog alone may take the `BASE_DOMAIN` apex
+itself, through `trovato blog domain add default {BASE_DOMAIN}`
+(`tenant_service::add_domain`), so the network's own front page answers
+there as well as on `NETWORK_HOST`; the domain stays out of the default
+blog's address, which remains `SITE_URL`.
 
 ### A configured network host
 

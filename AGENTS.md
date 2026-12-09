@@ -101,7 +101,7 @@ UPDATE_AGENT_GUIDE=1 cargo test -p trovato-kernel --test agent_guide_test
 - Plugin API, `KERNEL_API_VERSION` in `crates/kernel/src/plugin/mod.rs`: `(0, 107)`, declared in a manifest as `api_version = "0.107"`
 - CLI subcommands, from `crates/kernel/src/main.rs`:
   - `trovato ai`: `off`, `on`, `status`
-  - `trovato blog`: `create`, `disable`, `enable`, `member`, `role`
+  - `trovato blog`: `create`, `disable`, `domain`, `enable`, `member`, `role`
   - `trovato cache`: `clear`
   - `trovato config`: `export`, `import`
   - `trovato doc`: `convert`
