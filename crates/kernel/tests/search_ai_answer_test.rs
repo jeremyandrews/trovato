@@ -1,3 +1,4 @@
+// Tests are allowed to use unwrap/expect freely.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 //! B375: the search AI endpoints return the model's whole answer.
 //!
@@ -133,9 +134,15 @@ async fn configure(app: &'static TestApp, base_url: &str, protocol: &str) {
     for key in keys {
         saved.push((key, SiteConfig::get(&app.db, key).await.unwrap()));
     }
+    // Only usage rows this run wrote are removed.
+    let started: i64 = sqlx::query_scalar("SELECT EXTRACT(EPOCH FROM NOW())::bigint")
+        .fetch_one(&app.db)
+        .await
+        .unwrap();
     common::defer_cleanup(move || async move {
-        sqlx::query("DELETE FROM ai_usage_log WHERE provider_id = $1")
+        sqlx::query("DELETE FROM ai_usage_log WHERE provider_id = $1 AND created >= $2")
             .bind(PROVIDER)
+            .bind(started)
             .execute(&app.db)
             .await
             .unwrap();
@@ -143,7 +150,7 @@ async fn configure(app: &'static TestApp, base_url: &str, protocol: &str) {
             match value {
                 Some(v) => SiteConfig::set(&app.db, key, v).await.unwrap(),
                 None => {
-                    let _ = SiteConfig::delete(&app.db, key).await;
+                    SiteConfig::delete(&app.db, key).await.unwrap();
                 }
             }
         }

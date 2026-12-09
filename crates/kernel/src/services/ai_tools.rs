@@ -749,7 +749,7 @@ mod tests {
         let value = json!({"choices": [{"message": {
             "content": [
                 {"type": "text", "text": "Hello "},
-                {"type": "refusal", "refusal": "skipped"},
+                {"type": "refusal", "refusal": "skipped", "text": "private"},
                 {"type": "text", "text": "world"},
             ],
             "reasoning_content": "private",
