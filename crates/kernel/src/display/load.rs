@@ -179,7 +179,19 @@ pub(crate) async fn render(
         let Some(value) = request.fields.get(name) else {
             continue;
         };
-        match crate::routes::helpers::render_page_builder_field(state, viewer, value).await {
+        // The span names the item in the log line of a component that
+        // cannot be drawn.
+        let span = tracing::info_span!(
+            "page_builder_field",
+            item_id = ?request.id,
+            field = %name
+        );
+        match tracing::Instrument::instrument(
+            crate::routes::helpers::render_page_builder_field(state, viewer, value),
+            span,
+        )
+        .await
+        {
             Ok(rendered) => {
                 support.page_builder.insert(name.clone(), rendered.html);
                 for sheet in rendered.stylesheets {

@@ -18,3 +18,6 @@
 }
 .pb-server-preview__note { font-size: 12px; color: #667085; }
 .pb-server-preview__zone { min-height: 48px; }
+/* Puck's drawer headings are grey 05 on its light grey, 4.35:1; grey 04 is
+   above 4.5:1 (WCAG 1.4.3). */
+.pb-editor [class*="_ComponentList-title_"] { color: var(--puck-color-grey-04, #5a5a5a); }

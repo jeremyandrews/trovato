@@ -18,6 +18,13 @@
 //! defaults filled in, into [`RenderedPage::root`]: what page, region and
 //! tile templates receive as `page_root` ([`page_root_values`]).
 //!
+//! A component that cannot be drawn (its template errors or is missing, or
+//! it fails the accessibility checks) hides only itself: the rest of the
+//! page, its zone siblings included, renders. A viewer who may compose
+//! layouts sees a placeholder in its place, `pb/render-error.html`, naming
+//! the component; anyone else sees nothing there. The failure is logged once,
+//! with the component type (the caller's span carries the item id).
+//!
 //! Security: each component is sanitized individually via Ammonia before
 //! assembly, and the allowlist carries no `style` attribute: a component
 //! expresses a variant as a declared class, never as inline CSS. The page
@@ -34,7 +41,7 @@ pub fn may_edit_layout(user: &crate::tap::UserContext) -> bool {
 use std::collections::HashMap;
 use std::sync::LazyLock;
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
@@ -58,6 +65,10 @@ static MD_HEADING_RE: LazyLock<Regex> =
 /// The standard components' stylesheet, linked whenever a page builder
 /// component renders.
 pub const STANDARD_STYLESHEET: &str = "/static/css/page-builder.css";
+
+/// The template drawn in place of a component that could not be drawn, for a
+/// viewer who may compose layouts.
+pub const RENDER_ERROR_TEMPLATE: &str = "pb/render-error.html";
 
 /// Maximum zone depth to prevent infinite recursion from malformed JSON.
 const MAX_RECURSION_DEPTH: usize = MAX_ZONE_DEPTH;
@@ -361,6 +372,11 @@ fn image_without_alt(
 /// stylesheets the rendered components declared. The caller wraps the HTML in
 /// the page-level Tera template and links the stylesheets in its head.
 ///
+/// A component that cannot be drawn is left out, the rest of the page
+/// rendered; `may_edit` (the viewer may compose layouts, see
+/// [`may_edit_layout`]) puts the `pb/render-error.html` placeholder in its
+/// place. Only a page nested beyond the zone depth limit is an error.
+///
 /// After rendering, validates heading hierarchy across the full page
 /// and logs warnings for skipped heading levels.
 pub fn render_puck_page(
@@ -368,12 +384,41 @@ pub fn render_puck_page(
     tera: &tera::Tera,
     registry: &ComponentRegistry,
     references: &ResolvedReferences,
-    _may_edit: bool,
+    may_edit: bool,
+) -> Result<RenderedPage> {
+    render_page(page, tera, registry, references, may_edit, false)
+}
+
+/// [`render_puck_page`] for the editor's canvas: each top level component's
+/// zones are drawn as one empty `<div class="pb-zone-slot
+/// pb-zone-slot--{zone}">` each, where the zone's children would be, for
+/// the editor to mount its own drop zone in; the children themselves are
+/// previewed one by one. Everything else is drawn as the page draws it.
+pub fn render_puck_preview(
+    page: &PuckPage,
+    tera: &tera::Tera,
+    registry: &ComponentRegistry,
+    references: &ResolvedReferences,
+    may_edit: bool,
+) -> Result<RenderedPage> {
+    render_page(page, tera, registry, references, may_edit, true)
+}
+
+/// [`render_puck_page`], with zone slots for the canvas when `zone_slots`.
+fn render_page(
+    page: &PuckPage,
+    tera: &tera::Tera,
+    registry: &ComponentRegistry,
+    references: &ResolvedReferences,
+    may_edit: bool,
+    zone_slots: bool,
 ) -> Result<RenderedPage> {
     let renderer = Renderer {
         tera,
         registry,
         references,
+        may_edit,
+        zone_slots,
     };
     let root = page_root_values(page.root.as_ref(), registry, references);
     let mut stylesheets = vec![STANDARD_STYLESHEET.to_string()];
@@ -400,17 +445,6 @@ pub fn render_puck_page(
         scripts: Vec::new(),
         root,
     })
-}
-
-/// Not yet written: B538 red test glue.
-pub fn render_puck_preview(
-    page: &PuckPage,
-    tera: &tera::Tera,
-    registry: &ComponentRegistry,
-    references: &ResolvedReferences,
-    may_edit: bool,
-) -> Result<RenderedPage> {
-    render_puck_page(page, tera, registry, references, may_edit)
 }
 
 /// A page's root values as page, region and tile templates receive them, in
@@ -523,6 +557,12 @@ struct Renderer<'a> {
     tera: &'a tera::Tera,
     registry: &'a ComponentRegistry,
     references: &'a ResolvedReferences,
+    /// The viewer may compose layouts: a component that cannot be drawn
+    /// shows the placeholder rather than nothing.
+    may_edit: bool,
+    /// Draw a top level component's zones as empty slots for the editor's
+    /// canvas ([`render_puck_preview`]).
+    zone_slots: bool,
 }
 
 impl Renderer<'_> {
@@ -557,7 +597,7 @@ impl Renderer<'_> {
                 template = %def.template,
                 "page builder component template not found, skipping"
             );
-            return Ok(String::new());
+            return Ok(self.placeholder(def));
         }
 
         // Accessibility validation
@@ -568,7 +608,7 @@ impl Renderer<'_> {
                     error = %fatal,
                     "accessibility validation failed, skipping component"
                 );
-                return Ok(format!("<!-- a11y error: {fatal} -->"));
+                return Ok(self.placeholder(def));
             }
             Ok(warnings) => {
                 for w in &warnings {
@@ -592,12 +632,25 @@ impl Renderer<'_> {
         }
         context.insert("variant_classes", &variant_classes(def, &component.props));
 
-        // Recursively render zone children BEFORE rendering parent
+        // Recursively render zone children BEFORE rendering parent. A child
+        // that cannot be drawn is its own placeholder; only the depth limit
+        // fails the page.
         if !component.zones.is_empty() {
             let mut rendered_zones: HashMap<String, Vec<String>> = HashMap::new();
 
             // Collect all zones by iterating the actual keys
             for (zone_key, children) in &component.zones {
+                if self.zone_slots && depth == 0 {
+                    if is_zone_slot_name(zone_key) {
+                        rendered_zones.insert(
+                            zone_key.clone(),
+                            vec![format!(
+                                r#"<div class="pb-zone-slot pb-zone-slot--{zone_key}"></div>"#
+                            )],
+                        );
+                    }
+                    continue;
+                }
                 let zone_html: Vec<String> = children
                     .iter()
                     .map(|child| self.render_component(child, depth + 1, stylesheets))
@@ -609,9 +662,18 @@ impl Renderer<'_> {
         }
 
         // Render template
-        let html = self.tera.render(&def.template, &context).with_context(|| {
-            format!("failed to render component '{}'", component.component_type)
-        })?;
+        let html = match self.tera.render(&def.template, &context) {
+            Ok(html) => html,
+            Err(e) => {
+                tracing::error!(
+                    component_type = %component.component_type,
+                    template = %def.template,
+                    error = %format!("{:#}", anyhow::Error::from(e)),
+                    "page builder component failed to render, skipping"
+                );
+                return Ok(self.placeholder(def));
+            }
+        };
 
         for sheet in &def.stylesheets {
             if !stylesheets.contains(sheet) {
@@ -625,6 +687,35 @@ impl Renderer<'_> {
             &html,
         ))
     }
+
+    /// What a component that could not be drawn renders to: nothing for a
+    /// viewer who may not compose layouts, and for one who may, the
+    /// `pb/render-error.html` note naming it (a fixed English note if even
+    /// that template cannot be drawn).
+    fn placeholder(&self, def: &ComponentDefinition) -> String {
+        if !self.may_edit {
+            return String::new();
+        }
+        let mut context = tera::Context::new();
+        context.insert("label", &def.label);
+        self.tera
+            .render(RENDER_ERROR_TEMPLATE, &context)
+            .unwrap_or_else(|_| {
+                format!(
+                    r#"<div class="pb-render-error" role="note">The {} component could not be shown.</div>"#,
+                    tera::escape_html(&def.label)
+                )
+            })
+    }
+}
+
+/// Whether `zone` may name a canvas zone slot's class: letters, digits, `-`
+/// and `_`, as every declared zone name is.
+fn is_zone_slot_name(zone: &str) -> bool {
+    !zone.is_empty()
+        && zone
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
 /// The template's view of `props`: each declared field, normalized to its

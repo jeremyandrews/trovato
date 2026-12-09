@@ -1772,21 +1772,50 @@ const MAX_PAGE_REFERENCES: usize = 20;
 /// spread) if the gather exists and `viewer` may run it. Anything else is left
 /// out, and the template renders without it. The item page, the front page and
 /// the revision preview all render through here.
+///
+/// A component that cannot be drawn hides only itself; a viewer who may
+/// compose layouts sees a placeholder naming it.
 pub async fn render_page_builder_field(
     state: &AppState,
     viewer: &UserContext,
     value: &serde_json::Value,
 ) -> anyhow::Result<crate::content::page_builder::RenderedPage> {
-    use crate::content::page_builder::{PuckPage, ResolvedReferences, collect_references};
-    use crate::content::page_builder_components::ReferenceTarget;
+    use crate::content::page_builder::PuckPage;
     use anyhow::Context as _;
 
     let page: PuckPage =
         serde_json::from_value(value.clone()).context("failed to parse page builder JSON")?;
-    let mut resolved = ResolvedReferences::default();
-    let mut spread_stylesheets: Vec<String> = Vec::new();
-    let mut spread_scripts: Vec<String> = Vec::new();
-    for key in collect_references(&page, state.theme().components())
+    let references = resolve_page_references(state, viewer, &page).await;
+    render_page_builder_with(state, viewer, value, &references, false)
+}
+
+/// What a page's references resolved to for one viewer, and what each
+/// gather reference's spread needs attached: see
+/// [`resolve_page_references`].
+#[derive(Debug, Default)]
+pub struct PageReferences {
+    /// What each reference resolved to.
+    pub resolved: crate::content::page_builder::ResolvedReferences,
+    /// Each resolved gather reference's stylesheets and modules.
+    spreads: Vec<(
+        crate::content::page_builder::ReferenceKey,
+        Vec<String>,
+        Vec<String>,
+    )>,
+}
+
+/// Resolve `page`'s references as `viewer` sees them, at most
+/// [`MAX_PAGE_REFERENCES`], each once: see [`render_page_builder_field`].
+pub async fn resolve_page_references(
+    state: &AppState,
+    viewer: &UserContext,
+    page: &crate::content::page_builder::PuckPage,
+) -> PageReferences {
+    use crate::content::page_builder::collect_references;
+    use crate::content::page_builder_components::ReferenceTarget;
+
+    let mut out = PageReferences::default();
+    for key in collect_references(page, state.theme().components())
         .iter()
         .take(MAX_PAGE_REFERENCES)
     {
@@ -1820,7 +1849,7 @@ pub async fn render_page_builder_field(
                     .get(&id_string)
                     .cloned()
                     .unwrap_or_else(|| format!("/item/{id}"));
-                resolved.insert(
+                out.resolved.insert(
                     key,
                     serde_json::json!({
                         "id": item.id,
@@ -1836,23 +1865,65 @@ pub async fn render_page_builder_field(
                 else {
                     continue;
                 };
-                for sheet in reference.stylesheets {
-                    if !spread_stylesheets.contains(&sheet) {
-                        spread_stylesheets.push(sheet);
-                    }
-                }
-                for script in reference.scripts {
-                    if !spread_scripts.contains(&script) {
-                        spread_scripts.push(script);
-                    }
-                }
-                resolved.insert(key, reference.value);
+                out.resolved.insert(key, reference.value);
+                out.spreads
+                    .push((key.clone(), reference.stylesheets, reference.scripts));
             }
         }
     }
-    let mut rendered = state
-        .theme()
-        .render_page_builder_content(value, &resolved, false)?;
+    out
+}
+
+/// Render a page builder value (a whole page, or a page of one component
+/// the editor previews) with references already resolved by
+/// [`resolve_page_references`], for `viewer`. Links the stylesheets and
+/// modules of the gather references this value holds, and no others.
+/// `canvas` draws the top level components' zones as empty slots for the
+/// editor ([`crate::content::page_builder::render_puck_preview`]). Reads
+/// nothing.
+pub fn render_page_builder_with(
+    state: &AppState,
+    viewer: &UserContext,
+    value: &serde_json::Value,
+    references: &PageReferences,
+    canvas: bool,
+) -> anyhow::Result<crate::content::page_builder::RenderedPage> {
+    use crate::content::page_builder::{PuckPage, collect_references};
+    use anyhow::Context as _;
+
+    let page: PuckPage =
+        serde_json::from_value(value.clone()).context("failed to parse page builder JSON")?;
+    let mut spread_stylesheets: Vec<String> = Vec::new();
+    let mut spread_scripts: Vec<String> = Vec::new();
+    for key in collect_references(&page, state.theme().components())
+        .iter()
+        .take(MAX_PAGE_REFERENCES)
+    {
+        let Some((_, sheets, scripts)) = references.spreads.iter().find(|(k, _, _)| k == key)
+        else {
+            continue;
+        };
+        for sheet in sheets {
+            if !spread_stylesheets.contains(sheet) {
+                spread_stylesheets.push(sheet.clone());
+            }
+        }
+        for script in scripts {
+            if !spread_scripts.contains(script) {
+                spread_scripts.push(script.clone());
+            }
+        }
+    }
+    let may_edit = crate::content::page_builder::may_edit_layout(viewer);
+    let mut rendered = if canvas {
+        state
+            .theme()
+            .render_page_builder_preview(value, &references.resolved, may_edit)?
+    } else {
+        state
+            .theme()
+            .render_page_builder_content(value, &references.resolved, may_edit)?
+    };
     for sheet in spread_stylesheets {
         if !rendered.stylesheets.contains(&sheet) {
             rendered.stylesheets.push(sheet);

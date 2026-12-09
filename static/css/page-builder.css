@@ -179,6 +179,21 @@ details[open] > .pb-accordion__title::before { transform: rotate(45deg); }
 .pb-bg--brand:is(.pb-hero, .pb-cta, .pb-section) :is(h2, h3, h4, h5, h6, p, li) { color: inherit; }
 
 /* ==========================================================================
+   A component that could not be drawn, as an editor sees it
+   (templates/pb/render-error.html); a visitor sees nothing there.
+   Dark red on pale red, above 7:1 (WCAG 1.4.3).
+   ========================================================================== */
+.pb-render-error {
+  margin: 1rem 0;
+  padding: 0.75rem 1rem;
+  border: 2px dashed #b42318;
+  border-radius: 6px;
+  background: #fef3f2;
+  color: #7a271a;
+  font-size: 0.95rem;
+}
+
+/* ==========================================================================
    Responsive
    ========================================================================== */
 @media (max-width: 768px) {
