@@ -1,4 +1,5 @@
 //! Fixture: the `file.scan` provider of `test_file_scan`, declared in its
-//! manifest as one that asks for the hash only. The code is shared.
+//! manifest as one that asks for the hash only. `src/scan.rs` is a link to the
+//! code of `test_file_scan`.
 
-include!("../../test_file_scan/src/scan.rs");
+include!("scan.rs");
