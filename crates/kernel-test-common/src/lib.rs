@@ -1573,3 +1573,69 @@ pub fn sitemap_chunk_paths(index: &str) -> Vec<String> {
         .filter_map(|loc| loc.find("/sitemap-items-").map(|at| loc[at..].to_string()))
         .collect()
 }
+
+/// The advisory lock suites take around enabling a fixture plugin for a boot.
+const BOOT_PLUGIN_LOCK: i64 = 0x0040_0000_0001;
+
+/// Build a test app with `plugins` enabled for its boot, then put their
+/// status back as it was.
+///
+/// `AppState` loads only the plugins the database lists as enabled when it is
+/// built, so a plugin enabled afterwards (`ensure_plugin_enabled`) is on but
+/// is not in the plugin runtime. Boots take one advisory lock, so no two
+/// see each other's change.
+pub async fn boot_with_plugins_enabled(
+    plugins: &[&str],
+    customize: impl FnOnce(&mut Config),
+) -> TestApp {
+    trovato_test_utils::env::load_dotenv();
+    let url = std::env::var("DATABASE_URL").expect("DATABASE_URL");
+    ensure_database_migrated(&url).await;
+    let pool = sqlx::PgPool::connect(&url)
+        .await
+        .expect("connect to enable plugins for the boot");
+    let mut lock = pool.acquire().await.expect("acquire the boot lock");
+    sqlx::query("SELECT pg_advisory_lock($1)")
+        .bind(BOOT_PLUGIN_LOCK)
+        .execute(&mut *lock)
+        .await
+        .expect("take the boot lock");
+    let mut before = Vec::new();
+    for name in plugins {
+        let status: Option<i16> =
+            sqlx::query_scalar("SELECT status FROM plugin_status WHERE name = $1")
+                .bind(name)
+                .fetch_optional(&pool)
+                .await
+                .expect("read plugin status");
+        before.push((*name, status));
+        trovato_kernel::plugin::status::install_plugin(&pool, name, "1.0.0")
+            .await
+            .expect("enable the plugin for the boot");
+    }
+    let app = TestApp::with_config(customize).await;
+    for (name, status) in before {
+        match status {
+            Some(status) => {
+                sqlx::query("UPDATE plugin_status SET status = $1 WHERE name = $2")
+                    .bind(status)
+                    .bind(name)
+                    .execute(&pool)
+                    .await
+            }
+            None => {
+                sqlx::query("DELETE FROM plugin_status WHERE name = $1")
+                    .bind(name)
+                    .execute(&pool)
+                    .await
+            }
+        }
+        .expect("put the plugin status back");
+    }
+    sqlx::query("SELECT pg_advisory_unlock($1)")
+        .bind(BOOT_PLUGIN_LOCK)
+        .execute(&mut *lock)
+        .await
+        .expect("release the boot lock");
+    app
+}
