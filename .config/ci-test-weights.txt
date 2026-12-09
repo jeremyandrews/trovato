@@ -41,7 +41,10 @@
 # on the others.
 @shard1 0
 @shard2 0
-@shard3 0
+# Shard 3 also runs the doc tests; its passes measured 1202 s against the 1200 s budget
+# in run 47689176235 (B384b) with a planned load equal to the others, so it carries
+# 60 s of fixed cost until the next full remeasure (docs/testing-ci.md, Remeasuring).
+@shard3 60
 @shard4 150
 
 trovato-doc-convert::convert_test 3.5
@@ -87,6 +90,7 @@ trovato-kernel::ai_provider_test_connection_test 3.9
 trovato-kernel::ai_send_path_test 4.7
 trovato-kernel::ai_usage_budget_test 6.6
 trovato-kernel::alias_resolution_test 4.2
+trovato-kernel::anonymous_release_test 4.8
 trovato-kernel::anonymous_write_access_test 7.9
 trovato-kernel::api_ai_assist_test 3.9
 trovato-kernel::api_parity_test 4.1
@@ -242,7 +246,7 @@ trovato-kernel::login_tile_test 4.4
 trovato-kernel::logout_button_style_test 0.0
 trovato-kernel::logout_test 4.4
 trovato-kernel::mail_admin_test 12.3
-trovato-kernel::mail_queue_test 9.7
+trovato-kernel::mail_queue_test 15.0
 trovato-kernel::mail_slot_test 30.4
 trovato-kernel::maintenance_mode_test 4.7
 trovato-kernel::media_alt_text_test 4.4
