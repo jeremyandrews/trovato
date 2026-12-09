@@ -136,8 +136,13 @@ impl BatchService {
         Ok(())
     }
 
-    /// Complete a batch operation with a result.
-    pub async fn complete(&self, id: Uuid, result: Option<serde_json::Value>) -> Result<()> {
+    /// Complete a batch operation of `total` items with a result.
+    pub async fn complete(
+        &self,
+        id: Uuid,
+        total: u64,
+        result: Option<serde_json::Value>,
+    ) -> Result<()> {
         let mut operation = self.get(id).await?.context("batch operation not found")?;
         // A cancel that landed while the last chunk ran stands.
         if operation.status == BatchStatus::Cancelled {
@@ -145,6 +150,7 @@ impl BatchService {
         }
 
         operation.status = BatchStatus::Complete;
+        operation.progress.total = total;
         operation.progress.complete();
         operation.result = result;
         operation.updated = chrono::Utc::now().timestamp();

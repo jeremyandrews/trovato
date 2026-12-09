@@ -281,7 +281,7 @@ impl BatchExecutor {
         }
         let message = action.message(tally.succeeded, tally.failed);
         self.batch
-            .complete(id, Some(tally.json(Some(&message))))
+            .complete(id, total as u64, Some(tally.json(Some(&message))))
             .await
             .context("complete batch")?;
         Ok(Step::Done)
