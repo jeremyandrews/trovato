@@ -45,7 +45,15 @@ BEGIN
                             AND def->'field_type' ? 'Text' THEN 'text'
                        ELSE NULL
                    END AS kind,
-                   def->'settings'->'allowed_values' AS allowed_values
+                   def->'settings'->'allowed_values' AS allowed_values,
+                   -- The limit the kernel reads (field_limits.rs): an object of
+                   -- only boolean view and edit, with view true. Anything else
+                   -- is open there, so it is not left out here.
+                   (jsonb_typeof(def->'settings'->'access') = 'object'
+                    AND ((def->'settings'->'access') - 'view'::text - 'edit'::text) = '{}'::jsonb
+                    AND def->'settings'->'access'->'view' = 'true'::jsonb
+                    AND COALESCE(jsonb_typeof(def->'settings'->'access'->'edit') = 'boolean', true)
+                   ) AS limited
             FROM item_type it,
                  jsonb_array_elements(
                      CASE WHEN jsonb_typeof(it.settings->'fields') = 'array'
@@ -76,22 +84,15 @@ BEGIN
             LEFT JOIN field_kinds fk ON fk.field_name = bf.name
             WHERE COALESCE(fk.kind, 'text') <> 'telephone'
         )
-        SELECT n.field_name, COALESCE(c.weight, 'D') AS weight, n.kind, n.allowed_values
+        SELECT n.field_name, COALESCE(c.weight, 'D') AS weight, n.kind, n.allowed_values,
+               EXISTS (SELECT 1 FROM field_kinds k
+                       WHERE k.field_name = n.field_name AND k.limited) AS limited
         FROM names n
         LEFT JOIN search_field_config c
             ON c.bundle = p_type AND c.field_name = n.field_name
         WHERE n.field_name IS NOT NULL
     LOOP
-        IF EXISTS (
-            SELECT 1 FROM item_type it,
-                 jsonb_array_elements(
-                     CASE WHEN jsonb_typeof(it.settings->'fields') = 'array'
-                          THEN it.settings->'fields' ELSE '[]'::jsonb END
-                 ) AS def
-            WHERE it.type = p_type
-              AND def->>'field_name' = field.field_name
-              AND def->'settings'->'access'->'view' = 'true'::jsonb
-        ) THEN
+        IF field.limited THEN
             CONTINUE;
         END IF;
         IF field.kind = 'link' THEN

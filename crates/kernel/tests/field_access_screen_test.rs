@@ -220,7 +220,9 @@ fn a_role_ticked_to_change_but_not_to_see_is_refused_with_its_row_error() {
         let (status, body) = s.save(app, &ticked).await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
         assert!(
-            body.contains("error-summary") && body.contains("but not see it"),
+            body.contains("error-summary")
+                && body.contains("but not see it")
+                && body.contains("form-item__error"),
             "{body}"
         );
         assert!(
@@ -246,5 +248,47 @@ fn anyone_ticked_with_roles_ticked_saves_as_open() {
         let (status, body) = s.save(app, &ticked).await;
         assert!(status.is_redirection(), "{status}: {body}");
         assert!(s.access_of(app, "budget").await.is_null());
+    });
+}
+
+#[test]
+fn open_change_on_a_field_only_some_roles_see_is_refused_at_its_box() {
+    run_test(async {
+        let app = app();
+        let s = Screen::new(app).await;
+        let ticked = vec![
+            Screen::any("note", "view"),
+            Screen::any("note", "edit"),
+            Screen::any("budget", "edit"),
+        ];
+        let (status, body) = s.save(app, &ticked).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(body.contains("only some roles can see it"), "{body}");
+        assert!(
+            body.contains(r#"id="any-budget-edit-error""#)
+                && body.contains(r#"aria-describedby="any-budget-edit-error""#),
+            "the error sits at its box and the box points at it"
+        );
+        assert!(s.access_of(app, "budget").await.is_null());
+    });
+}
+
+#[test]
+fn revoking_a_deleted_fields_permissions_keeps_the_other_fields_grants() {
+    run_test(async {
+        let app = app();
+        let s = Screen::new(app).await;
+        let perm =
+            |op, field| trovato_kernel::content::field_limits::permission(op, &s.type_name, field);
+        for name in [perm("view", "note"), perm("edit", "budget")] {
+            Role::add_permission(&app.db, s.crew, &name).await.unwrap();
+        }
+        app.state
+            .roles()
+            .revoke_field_permissions(&s.type_name, Some("note"))
+            .await
+            .unwrap();
+        assert!(!s.granted(app, "view", "note").await);
+        assert!(s.granted(app, "edit", "budget").await);
     });
 }
